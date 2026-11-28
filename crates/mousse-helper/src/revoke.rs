@@ -290,9 +290,11 @@ impl Removal {
     /// Run `f` unless networking is paused, under the lock the pause
     /// changes under: a pause either comes after `f` returned or is seen
     /// here. `None` when paused.
+    /// Must-fail control `direct-resume-while-paused` (tests only): the
+    /// pause decides nothing here.
     pub fn unpaused<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
         let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        (!self.is_paused()).then(f)
+        (!self.is_paused() || cfg!(mousse_control = "direct-resume-while-paused")).then(f)
     }
 
     /// Call `f` (under the pause's lock, so keep it short: spawn work) each

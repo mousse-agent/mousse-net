@@ -58,7 +58,7 @@ control = [
   { name = "direct-cli-question-kept", breaks = "the CLI host keeps a question on screen after its request ended, so the next one never shows", env = { RUSTFLAGS = '--cfg mousse_control="direct-cli-question-kept"' } },
   { name = "direct-pin-after-removal", breaks = "a join stores its host after peer.forget of that host", env = { RUSTFLAGS = '--cfg mousse_control="direct-pin-after-removal"' } },
   { name = "direct-pending-outlives-removal", breaks = "a removal of the host keeps the kept pending record of a join to it", env = { RUSTFLAGS = '--cfg mousse_control="direct-pending-outlives-removal"' } },
-  { name = "direct-resume-while-paused", breaks = "startup recovery runs while networking is paused", env = { RUSTFLAGS = '--cfg mousse_control="direct-resume-while-paused"' } },
+  { name = "direct-resume-while-paused", breaks = "Pair with IP work (startup recovery, its dial) runs while networking is paused: the pause lock decides nothing", env = { RUSTFLAGS = '--cfg mousse_control="direct-resume-while-paused"' } },
   { name = "direct-no-startup-recovery", breaks = "nothing is recovered at startup", env = { RUSTFLAGS = '--cfg mousse_control="direct-no-startup-recovery"' } },
   { name = "direct-unreadable-names-only", breaks = "join.status counts only kept records whose names do not read", env = { RUSTFLAGS = '--cfg mousse_control="direct-unreadable-names-only"' } },
   { name = "direct-receipt-unfenced", breaks = "a join that reaches the code after a removal of its host still stores its pending record", env = { RUSTFLAGS = '--cfg mousse_control="direct-receipt-unfenced"' } },
