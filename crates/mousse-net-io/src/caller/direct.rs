@@ -63,6 +63,18 @@ pub struct DirectSetup {
     /// Identities this profile denied: an unpinned dial refuses them
     /// before this device's certificate goes out.
     pub denied: DeniedCheck,
+    /// Whether the flow may contact the host now (networking not paused),
+    /// asked right before each dial and again, under the flow's lock, once
+    /// its TLS is up and before the pairing hears of the connection. A
+    /// `false` ends the flow with an error, its records kept. `None`:
+    /// always.
+    pub may_contact: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl DirectSetup {
+    fn may_contact(&self) -> bool {
+        self.may_contact.as_ref().is_none_or(|f| f())
+    }
 }
 
 /// What a Pair with IP join tells its UI, in order.
@@ -167,6 +179,8 @@ pub struct DirectJoin {
     lookup: DirectLookup,
     address: DirectAddress,
     cancel: Box<dyn Fn() -> Result<DirectCancel, DirectJoinError> + Send + Sync>,
+    /// A recovery of a record that carried a cancel when it was listed.
+    cancelled_at_start: bool,
     stop: Box<dyn Fn() + Send + Sync>,
     task: tokio::task::JoinHandle<Result<DirectJoined, NetError>>,
 }
@@ -187,6 +201,12 @@ impl DirectJoin {
     /// The typed address the flow dials.
     pub fn address(&self) -> DirectAddress {
         self.address
+    }
+
+    /// Whether this is a recovery of a record that already carried a
+    /// cancel when startup listed it: it runs only to deliver that cancel.
+    pub fn was_cancelled(&self) -> bool {
+        self.cancelled_at_start
     }
 
     /// Where the flow stands now, and each change after (only the latest
@@ -806,6 +826,15 @@ impl<F: CodeExchangeFactory> Drop for FlowOver<F> {
         let mut f = lock_flow(&self.0);
         f.events = None;
         f.hold = None;
+        // A cancel still waiting is answered: the flow ended without
+        // storing it (a record that did not read, a stop). Must-fail
+        // control (tests only): left waiting.
+        if !cfg!(mousse_control = "direct-cancel-waits-forever") {
+            f.cancel_asked = false;
+            for waiter in f.cancel_waiters.drain(..) {
+                let _ = waiter.send(Err(DirectCancelFailed::NotRecorded));
+            }
+        }
     }
 }
 
@@ -855,10 +884,26 @@ where
         setup: &DirectSetup,
         name: &str,
     ) -> Result<DirectResumed, NetError> {
-        let found = setup.records.pending_slots()?;
+        self.resume_direct_with(&*setup.records.clone(), |_| Some(setup.clone()), name)
+    }
+
+    /// [`Caller::resume_direct`] with the setup of each recovery chosen by
+    /// `setup_for` before anything of it runs: `None` leaves that record
+    /// alone (not recovered now).
+    pub fn resume_direct_with(
+        self: &Arc<Self>,
+        records: &dyn DirectRecords,
+        mut setup_for: impl FnMut(&crate::PendingSlot) -> Option<DirectSetup>,
+        name: &str,
+    ) -> Result<DirectResumed, NetError> {
+        let found = records.pending_slots()?;
         let damaged = found.slots.iter().filter(|s| s.attempt.is_none()).count();
         let mut joins = Vec::new();
         for slot in found.slots {
+            let Some(setup) = setup_for(&slot) else {
+                continue;
+            };
+            let cancelled = slot.cancelled;
             let pairing = DirectJoinerPairing::resume(
                 slot.address,
                 slot.lookup,
@@ -868,7 +913,9 @@ where
                 self.limits.core(),
             )
             .map_err(|e| NetError::Refused(format!("pair with ip: {}", e.name())))?;
-            joins.push(self.spawn_direct(pairing, setup.clone(), Some(slot.attempt)));
+            let mut join = self.spawn_direct(pairing, setup, Some(slot.attempt));
+            join.cancelled_at_start = cancelled;
+            joins.push(join);
         }
         Ok(DirectResumed {
             joins,
@@ -923,6 +970,7 @@ where
             lookup,
             address,
             cancel,
+            cancelled_at_start: false,
             stop,
             task,
         }
@@ -1021,6 +1069,10 @@ where
             }
         };
         let addr = SocketAddr::new(address.ip, address.port);
+        if !lock_flow(flow).setup.may_contact() {
+            lock_flow(flow).failed = Some(NetError::Refused("networking is paused".into()));
+            return None;
+        }
         // The address policy applies to every Pair with IP dial, a
         // recovery of a record kept under another policy included. Must-fail
         // control (tests only): not checked.
@@ -1054,6 +1106,13 @@ where
         let (cmd_tx, cmd_rx) = conn::channel();
         {
             let mut f = lock_flow(flow);
+            // Paused while the dial was outstanding: the pairing never hears
+            // of this connection. Must-fail control (tests only): asked only
+            // before the dial.
+            if !cfg!(mousse_control = "direct-contact-checked-once") && !f.setup.may_contact() {
+                f.failed = Some(NetError::Refused("networking is paused".into()));
+                return None;
+            }
             f.dial = None;
             f.step(|p| p.on_connected(peer, handshake.exporters.pair));
             // Stopped, a cancel while the dial was outstanding, or a far
@@ -1294,6 +1353,7 @@ mod tests {
                 records: records.clone(),
                 pins: pins.clone(),
                 denied: Arc::new(|_| false),
+                may_contact: None,
             },
             hold: None,
             events: Some(events_tx),

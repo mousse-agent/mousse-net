@@ -227,7 +227,20 @@ pub struct Removal {
     /// Counts removals applied in memory (journaled first), so relay
     /// allow-sets are pushed after each one (Phase 3 §B.5).
     removed: watch::Sender<u64>,
+    /// The one lock the pause changes under. Work that must never run
+    /// paused (a Pair with IP flow starting or dialling, a durable write of
+    /// one) decides and acts under it: [`Removal::unpaused`].
+    gate: Mutex<()>,
+    /// Called under `gate` each time the pause ends.
+    on_resume: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Tests (must-fail control `direct-remove-two-lookups`): runs between
+    /// the old two-step lookup's reads.
+    #[cfg(debug_assertions)]
+    between_lookups: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
+
+/// What [`Removal::remove_detailed`] removed, when it removed something.
+pub type RemovedGrant = mousse_net_io::RemovedGrant;
 
 impl Removal {
     /// The removals of `host`, journaled in `dir` (the grant table's
@@ -243,6 +256,10 @@ impl Removal {
             steps: Mutex::new(()),
             paused,
             removed,
+            gate: Mutex::new(()),
+            on_resume: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            between_lookups: Mutex::new(None),
         });
         if let Err(why) = removal.settle() {
             removal.pause(format!("replaying removals failed: {why}"));
@@ -270,38 +287,96 @@ impl Removal {
         self.removed.subscribe()
     }
 
+    /// Run `f` unless networking is paused, under the lock the pause
+    /// changes under: a pause either comes after `f` returned or is seen
+    /// here. `None` when paused.
+    pub fn unpaused<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        (!self.is_paused()).then(f)
+    }
+
+    /// Call `f` (under the pause's lock, so keep it short: spawn work) each
+    /// time the pause ends.
+    pub fn on_resume(&self, f: impl Fn() + Send + Sync + 'static) {
+        *self.on_resume.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+    }
+
+    /// Tests: run `f` between the reads of the old two-step lookup (only a
+    /// build with the must-fail control `direct-remove-two-lookups` has
+    /// them).
+    #[cfg(test)]
+    pub fn set_between_lookups(&self, f: impl FnMut() + Send + 'static) {
+        *self
+            .between_lookups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+    }
+
     /// Remove `grant` (§5.4 step 2).
     pub fn remove(self: &Arc<Self>, grant: GrantId) -> Result<Removed, JournalFailed> {
+        self.remove_detailed(grant).map(|(removed, _)| removed)
+    }
+
+    /// [`Removal::remove`], with what was removed. The grant, committed or
+    /// provisional (the app got a Pair with IP grant's id with `enrolled`),
+    /// is found and removed by one host call under one lock, so a first
+    /// stream committing it meanwhile cannot make it look gone. The id is
+    /// journaled first; a grant that turns out gone leaves nothing to
+    /// replay.
+    pub fn remove_detailed(
+        self: &Arc<Self>,
+        grant: GrantId,
+    ) -> Result<(Removed, Option<RemovedGrant>), JournalFailed> {
         let _steps = self.steps.lock().unwrap_or_else(|e| e.into_inner());
-        // A provisional (Pair with IP) grant is removed the same way: the
-        // app got its id with `enrolled`.
-        let known = self.host.grants().iter().any(|g| g.id == grant)
-            || self.host.provisional_grants().iter().any(|g| g.id == grant);
-        if !known {
-            return Ok(Removed::Gone);
+        // Must-fail control (tests only): the old lookup, committed grants
+        // then provisional ones, each read on its own.
+        #[cfg(debug_assertions)]
+        if cfg!(mousse_control = "direct-remove-two-lookups") {
+            let committed = self.host.grants().iter().any(|g| g.id == grant);
+            if let Some(f) = self
+                .between_lookups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+            {
+                f();
+            }
+            let provisional = self.host.provisional_grants().iter().any(|g| g.id == grant);
+            if !committed && !provisional {
+                return Ok((Removed::Gone, None));
+            }
         }
         if !cfg!(mousse_control = "no-revoke-journal") {
             self.journal.add(grant.0).map_err(JournalFailed)?;
         }
         crate::peer::crash_point("removal-journaled");
-        let removed = self.host.remove_grant(grant);
+        let Some((what, removed)) = self.host.remove_grant_of(grant) else {
+            // Nothing to remove: the entry just added has nothing to replay.
+            if !self.is_paused() {
+                if let Err(e) = self.journal.clear() {
+                    applog::line(format!("clearing the removal journal failed: {e}"));
+                }
+            }
+            return Ok((Removed::Gone, None));
+        };
         // In memory the grant is gone either way: relays hear it now.
         self.removed.send_modify(|n| *n += 1);
-        match removed {
-            Ok(_) => {
+        let removed = match removed {
+            Ok(()) => {
                 if !self.is_paused() {
                     if let Err(e) = self.journal.clear() {
                         // Harmless: a replay finds the grant gone.
                         applog::line(format!("clearing the removal journal failed: {e}"));
                     }
                 }
-                Ok(Removed::Saved)
+                Removed::Saved
             }
             Err(e) => {
                 self.pause(format!("saving the grant table failed: {e}"));
-                Ok(Removed::Paused)
+                Removed::Paused
             }
-        }
+        };
+        Ok((removed, Some(what)))
     }
 
     /// Apply a removal from an owner-role device (Phase 4 D.4) and return
@@ -409,7 +484,10 @@ impl Removal {
     fn pause(self: &Arc<Self>, reason: String) {
         applog::line(format!("networking paused: {reason}"));
         self.host.pause(ErrorCode::InternalError);
-        let first = self.paused.send_replace(Some(reason)).is_none();
+        let first = {
+            let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+            self.paused.send_replace(Some(reason)).is_none()
+        };
         if first {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(retry(Arc::downgrade(self)));
@@ -424,7 +502,16 @@ impl Removal {
             Ok(()) => {
                 applog::line("networking resumed: the grant table is saved");
                 self.host.resume();
+                let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
                 self.paused.send_replace(None);
+                if let Some(f) = self
+                    .on_resume
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                {
+                    f();
+                }
                 true
             }
             Err(_) => false,
@@ -522,6 +609,51 @@ mod tests {
         let ids: Vec<_> = second.grants().iter().map(|g| g.id).collect();
         assert_eq!(ids, vec![older.id], "the older grant stays");
         assert!(host(&dir).provisional_grants().is_empty(), "saved");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A provisional grant whose first stream commits it while Remove looks
+    /// it up is removed all the same: one lookup, under the host's lock.
+    #[tokio::test]
+    async fn a_grant_committed_during_the_lookup_is_still_removed() {
+        use mousse_net_core::grants::{NewGrant, Role};
+        use mousse_net_core::pairing::InvitationId;
+        use mousse_net_io::store::GrantStore;
+        use mousse_net_io::Clock;
+        let dir = temp_dir("commit-race");
+        drop(host(&dir));
+        let device = peer();
+        let store = GrantStore::in_dir(&dir);
+        let mut table = store.load().unwrap();
+        let (provisional, _) = table
+            .add_provisional(
+                NewGrant {
+                    identity: device,
+                    name: "laptop".into(),
+                    role: Role::owner(),
+                    authorizing_owner: OwnerRef::from_bytes([7; 16]),
+                    expires_at: None,
+                    enrolled_by: Some(InvitationId([1; 16])),
+                },
+                mousse_net_core::ConnectionId(1),
+                SystemClock::new().now(),
+            )
+            .unwrap();
+        store.save(&table).unwrap();
+
+        let host = host(&dir);
+        let removal = Removal::start(host.clone(), &dir);
+        // The first stream commits it between the two reads of the old
+        // lookup (only that lookup has a gap to run this in).
+        let committing = host.clone();
+        removal.set_between_lookups(move || committing.commit_for_tests(provisional));
+        let (removed, what) = removal.remove_detailed(provisional).unwrap();
+        // Without the gap, commit it now: Remove of a committed grant.
+        host.commit_for_tests(provisional);
+        assert_eq!(removed, Removed::Saved);
+        assert_eq!(what.map(|w| w.identity), Some(device));
+        assert!(host.grants().is_empty(), "{:?}", host.grants());
+        assert!(host.provisional_grants().is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -1291,7 +1291,9 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
         grant: GrantId,
         grants: &mut GrantTable,
     ) -> Vec<DirectHostAction> {
-        let Some(undone) = grants.provisional(grant).map(|g| removal(g, grant)) else {
+        // Only a grant a direct invitation made: anything else is not this
+        // machine's to remove.
+        let Some(undone) = grants.provisional(grant).and_then(|g| removal(g, grant)) else {
             return Vec::new();
         };
         self.enrolled.retain(|_, e| e.grant != grant);
@@ -1300,7 +1302,7 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
             .into_iter()
             .map(DirectHostAction::Grant)
             .collect();
-        actions.extend(undone);
+        actions.push(undone);
         actions
     }
 

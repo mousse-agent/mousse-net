@@ -94,15 +94,16 @@ struct Flow {
     /// The last progress step shown.
     step: Option<&'static str>,
     cmds: mpsc::UnboundedSender<Cmd>,
-    /// Where the flow stores the pairing; says whether a removal of the
-    /// host refused it.
-    store: Arc<crate::direct::DirectStore>,
+    /// The flow's fence: whether one of its writes was refused, and the
+    /// host's generation at its pin.
+    fence: Arc<crate::direct::FlowFence>,
     /// Cancelled: it runs on only to deliver the cancel, and no request
     /// takes it.
     cancelled: bool,
 }
 
 /// What a cancel came to.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Cancelled {
     /// The cancel is stored (or nothing of the flow is left to cancel).
     Safe,
@@ -459,14 +460,37 @@ pub fn join(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Optio
         Err(e) => return Some(error(id, "bad_code", e.to_string())),
     };
     let key = flow_key(lookup.as_str(), &address.to_string());
-    // Under the gate a pause stops flows under: this join starts before
-    // the pause, which then stops it, or sees it and is refused.
-    let _gate = shared.direct_gate.lock().unwrap_or_else(|e| e.into_inner());
-    if shared.removal.is_paused() {
-        return Some(paused(shared, id));
+    // Decided under the pause's lock: the flow starts before a pause (which
+    // then stops it, and fences its writes) or not at all.
+    match shared
+        .removal
+        .unpaused(|| start_join(shared, id, &key, &address, code))
+    {
+        Some(reply) => reply,
+        None => Some(paused(shared, id)),
     }
+}
+
+/// [`join`], once the request is checked: take a running recovery, refuse
+/// a blocked or busy key, or start a flow.
+fn start_join(
+    shared: &Arc<Shared>,
+    id: &Value,
+    key: &str,
+    address: &mousse_net_core::pairing::DirectAddress,
+    code: &str,
+) -> Option<Value> {
     let name = {
         let mut st = state(shared);
+        // A cancel of this join could not be stored: its record may still
+        // be claimed, so nothing starts it again in this process.
+        if st.direct.blocked.contains(key) {
+            return Some(error(
+                id,
+                "store_failed",
+                "an earlier cancel of this join could not be stored; restart Mousse to try again",
+            ));
+        }
         let attached = st.direct.flows.iter_mut().find(|(_, f)| f.key == key);
         if let Some((flow, entry)) = attached {
             if entry.request.is_some() || entry.cancelled {
@@ -488,7 +512,7 @@ pub fn join(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Optio
         }
         st.name.clone()
     };
-    let (setup, store) = flow_setup(shared);
+    let (setup, fence) = flow_setup(shared);
     let join = match shared
         .caller
         .join_direct(&setup, &address.to_string(), code, &name)
@@ -502,30 +526,76 @@ pub fn join(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Optio
             return Some(error(id, code, e.to_string()));
         }
     };
-    start(shared, join, Some(id.clone()), false, store);
+    start(shared, join, Some(id.clone()), false, fence);
     None
 }
 
-/// What a flow starting now uses: the records, the denied identities, and
-/// a store fenced against a removal of the host from now on (and against
-/// a pause).
-fn flow_setup(
-    shared: &Arc<Shared>,
-) -> (mousse_net_io::DirectSetup, Arc<crate::direct::DirectStore>) {
-    let fence = shared.direct_fence();
-    let paused_by = Arc::downgrade(shared);
-    let fence: crate::direct::JoinFence = Arc::new(move |identity| {
-        // Networking paused: nothing is stored until it resumes.
-        if paused_by.upgrade().is_none_or(|s| s.removal.is_paused()) {
-            return None;
-        }
-        fence(identity)
+/// The fence of the flows of this channel: every durable write of a join
+/// naming a host (its receipt, its pin) is decided here, under the peers
+/// lock the caller holds and the pause's lock, and only for a join that
+/// started after the host's last removal and while no removal of it waits
+/// to drop its records.
+struct AppFence {
+    shared: std::sync::Weak<Shared>,
+    /// The join sequence when the flow started (see `Core::join_seq`).
+    started: u64,
+}
+
+impl crate::direct::WriteFence for AppFence {
+    fn write(
+        &self,
+        host: &mousse_net_core::identity::IdentityPublicKey,
+        write: &mut dyn FnMut() -> Result<(), mousse_net_io::NetError>,
+    ) -> Result<u64, crate::direct::FenceError> {
+        use crate::direct::{FenceError, Fenced};
+        let Some(shared) = self.shared.upgrade() else {
+            return Err(FenceError::Fenced(Fenced::Paused));
+        };
+        let decided = shared.removal.unpaused(|| {
+            let gen = {
+                let core = super::super::lock(&shared.core);
+                if core
+                    .join_voided
+                    .get(host)
+                    .is_some_and(|v| *v > self.started)
+                {
+                    return Err(FenceError::Fenced(Fenced::Removed));
+                }
+                core.peer_gen.get(host).copied().unwrap_or(0)
+            };
+            // A removal whose drop of records did not finish: fenced too
+            // (and when the journal cannot be read).
+            match crate::direct::ForgetJournal::in_dir(&shared.info.state_dir).load() {
+                Ok(hosts) if !hosts.contains(&hex(host.as_bytes())) => {}
+                _ => return Err(FenceError::Fenced(Fenced::Removed)),
+            }
+            write().map_err(FenceError::Write)?;
+            Ok(gen)
+        });
+        decided.unwrap_or(Err(FenceError::Fenced(Fenced::Paused)))
+    }
+}
+
+/// What a flow starting now uses: the records, the denied identities, its
+/// own fence (from now on), and the pause's lock for whether it may
+/// contact a host.
+fn flow_setup(shared: &Arc<Shared>) -> (mousse_net_io::DirectSetup, Arc<crate::direct::FlowFence>) {
+    let started = super::super::lock(&shared.core).join_seq;
+    let fence: Arc<dyn crate::direct::WriteFence> = Arc::new(AppFence {
+        shared: Arc::downgrade(shared),
+        started,
+    });
+    let weak = Arc::downgrade(shared);
+    let may_contact: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+        weak.upgrade()
+            .is_some_and(|s| s.removal.unpaused(|| ()).is_some())
     });
     crate::direct::setup(
         &shared.info.state_dir,
         shared.caller.addr_policy().clone(),
         shared.direct_denied.clone(),
         Some(fence),
+        Some(may_contact),
     )
 }
 
@@ -536,9 +606,13 @@ fn start(
     join: DirectJoin,
     request: Option<Value>,
     recovery: bool,
-    store: Arc<crate::direct::DirectStore>,
+    fence: Arc<crate::direct::FlowFence>,
 ) -> String {
     let key = flow_key(join.lookup().as_str(), &join.address().to_string());
+    // A recovery of a record already cancelled runs only to deliver it.
+    // Must-fail control (tests only): taken as not cancelled.
+    let cancelled =
+        join.was_cancelled() && !cfg!(mousse_control = "direct-cancelled-recovery-open");
     let (cmds, rx) = mpsc::unbounded_channel();
     let flow = {
         let mut st = state(shared);
@@ -548,16 +622,16 @@ fn start(
             flow.clone(),
             Flow {
                 request,
-                key,
+                key: key.clone(),
                 step: None,
                 cmds,
-                store,
-                cancelled: false,
+                fence,
+                cancelled,
             },
         );
         flow
     };
-    tokio::spawn(drive(shared.clone(), flow.clone(), join, rx, recovery));
+    tokio::spawn(drive(shared.clone(), flow.clone(), key, join, rx, recovery));
     flow
 }
 
@@ -613,6 +687,7 @@ fn show(shared: &Shared, flow: &str, step: Option<&'static str>) {
 async fn drive(
     shared: Arc<Shared>,
     flow: String,
+    key: String,
     mut join: DirectJoin,
     mut cmds: mpsc::UnboundedReceiver<Cmd>,
     recovery: bool,
@@ -622,6 +697,10 @@ async fn drive(
     let mut passed = recovery;
     let mut paired: Option<DirectPaired> = None;
     let mut watching = true;
+    // The outcome of a cancel handed to the flow: the flow's entry stays
+    // until it is known, and a cancel that could not be stored has blocked
+    // the key by then.
+    let mut cancel: Option<oneshot::Receiver<Cancelled>> = None;
     show(&shared, &flow, step_of(*watch.borrow_and_update(), passed));
     loop {
         tokio::select! {
@@ -652,12 +731,28 @@ async fn drive(
                 Some(Cmd::Cancel(done)) => match join.cancel() {
                     // Answered once the cancel is safe, never before.
                     Ok(pending) => {
+                        let (outcome_tx, outcome_rx) = oneshot::channel();
+                        cancel = Some(outcome_rx);
+                        let (shared, key) = (shared.clone(), key.clone());
                         tokio::spawn(async move {
-                            let _ = done.send(match pending.confirmed().await {
+                            let outcome = match pending.confirmed().await {
                                 Ok(()) => Cancelled::Safe,
                                 Err(DirectCancelFailed::NotRecorded) => Cancelled::NotRecorded,
                                 Err(DirectCancelFailed::Paired) => Cancelled::Paired,
-                            });
+                            };
+                            // Before anyone learns of it: the key stays
+                            // blocked for the rest of the process. Must-fail
+                            // control (tests only): not blocked.
+                            if outcome == Cancelled::NotRecorded
+                                && !cfg!(mousse_control = "direct-unrecorded-cancel-unblocked")
+                            {
+                                state(&shared).direct.blocked.insert(key);
+                                applog::line(
+                                    "a Pair with IP cancel could not be stored; the join is stopped",
+                                );
+                            }
+                            let _ = outcome_tx.send(outcome);
+                            let _ = done.send(outcome);
                         });
                     }
                     Err(_) => {
@@ -666,6 +761,9 @@ async fn drive(
                 },
                 Some(Cmd::Stop) | None => {
                     join.stop();
+                    if let Some(outcome) = cancel.take() {
+                        let _ = outcome.await;
+                    }
                     state(&shared).direct.flows.remove(&flow);
                     return;
                 }
@@ -673,22 +771,37 @@ async fn drive(
         }
     }
     let result = join.finish().await;
-    let (request, store) = match state(&shared).direct.flows.remove(&flow) {
-        Some(entry) => (entry.request, entry.store),
+    let cancelled = match cancel.take() {
+        Some(outcome) => outcome.await.ok(),
+        None => None,
+    };
+    let (request, fence) = match state(&shared).direct.flows.remove(&flow) {
+        Some(entry) => (entry.request, entry.fence),
         // Stopped meanwhile (a pause answered it).
         None => return,
     };
     let body = match result {
         Ok(joined) if joined.end == DirectEnd::Paired => match paired {
-            Some(p) => paired_body(&shared, &flow, &p, joined.connection, &store),
+            Some(p) => paired_body(&shared, &flow, &p, joined.connection, &fence),
             None => failure(&flow, "store_failed", "the pairing was not stored", None),
         },
-        Ok(_) if store.was_fenced() => failure(
+        _ if cancelled == Some(Cancelled::NotRecorded) => failure(
             &flow,
-            "removed",
-            "the host was removed, or networking paused, while the join ran; nothing was stored",
+            "store_failed",
+            "the cancel could not be stored; the join is stopped",
             None,
         ),
+        _ if fence.refused() == Some(crate::direct::Fenced::Removed) => failure(
+            &flow,
+            "removed",
+            "the host was removed while the join ran; nothing was stored",
+            None,
+        ),
+        _ if fence.refused() == Some(crate::direct::Fenced::Paused)
+            || shared.removal.is_paused() =>
+        {
+            failure(&flow, "paused", "networking is paused", None)
+        }
         Ok(joined) => end_body(&flow, joined.end, joined.dial),
         Err(_) => {
             applog::line("a Pair with IP join stopped: its records could not be read or stored");
@@ -824,7 +937,7 @@ fn paired_body(
     flow: &str,
     p: &DirectPaired,
     connection: Option<mousse_net_io::Connection>,
-    store: &crate::direct::DirectStore,
+    fence: &crate::direct::FlowFence,
 ) -> Value {
     applog::line(format!("joined {} by Pair with IP", short_id(&p.identity)));
     shared.forget_routes(&p.identity);
@@ -851,7 +964,7 @@ fn paired_body(
         let gen = if cfg!(mousse_control = "direct-pin-after-removal") {
             shared.peer_gen(&p.identity)
         } else {
-            store.stored_gen(&p.identity)?
+            fence.gen_of(&p.identity)?
         };
         shared.add_outbound(conn, gen, fields).ok()
     });
@@ -915,28 +1028,14 @@ pub fn cancel(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Opt
                 shared.event(error(&id, "no_join", "that join paired before the cancel"));
                 return;
             }
-            // Not stored: the flow stops, is never started again here, and
-            // its request is answered with the store failure.
+            // Not stored: the flow has stopped and its key is blocked; the
+            // flow answers its own request with the store failure.
             Cancelled::NotRecorded => {
-                let entry = {
-                    let mut st = state(&shared);
-                    let entry = st.direct.flows.remove(&flow);
-                    if let Some(entry) = &entry {
-                        st.direct.blocked.insert(entry.key.clone());
-                    }
-                    entry
-                };
-                let reason = "the cancel could not be stored; the join is stopped";
-                if let Some(entry) = entry {
-                    let _ = entry.cmds.send(Cmd::Stop);
-                    if let Some(request) = entry.request {
-                        let mut reply = failure(&flow, "store_failed", reason, None);
-                        reply["re"] = request;
-                        shared.event(reply);
-                    }
-                }
-                applog::line("a Pair with IP cancel could not be stored; the join is stopped");
-                shared.event(error(&id, "store_failed", reason));
+                shared.event(error(
+                    &id,
+                    "store_failed",
+                    "the cancel could not be stored; the join is stopped",
+                ));
                 return;
             }
         }
@@ -1015,16 +1114,63 @@ pub fn resume(shared: &Arc<Shared>) {
     if !crate::direct::enabled() {
         return;
     }
-    // Under the gate a pause stops flows under, and never while paused:
-    // the pause's end starts them. Must-fail control (tests only): the
-    // pause is not checked.
-    let _gate = shared.direct_gate.lock().unwrap_or_else(|e| e.into_inner());
-    if shared.removal.is_paused() && !cfg!(mousse_control = "direct-resume-while-paused") {
-        return;
+    // First the drops of records a removal could not finish, under the
+    // peers lock, which is taken before the pause's lock, never under it.
+    let dir = &shared.info.state_dir;
+    let retried = mousse_net_io::store::PeerStore::in_dir(dir)
+        .lock()
+        .and_then(|held| crate::direct::retry_forgets(dir, &held));
+    if retried.is_err() {
+        applog::line(
+            "dropping the kept Pair with IP records of a removed host failed again; that host stays fenced",
+        );
     }
+    // Decided under the pause's lock, and never while paused: the pause's
+    // end starts them. Must-fail control (tests only): the pause is not
+    // checked.
+    if cfg!(mousse_control = "direct-resume-while-paused") {
+        resume_now(shared);
+    } else if shared.removal.unpaused(|| resume_now(shared)).is_none() {
+        applog::line("networking is paused: the kept Pair with IP records wait for it to resume");
+    }
+}
+
+fn resume_now(shared: &Arc<Shared>) {
+    let dir = &shared.info.state_dir;
     let name = state(shared).name.clone();
-    let (setup, store) = flow_setup(shared);
-    match shared.caller.resume_direct(&setup, &name) {
+    let (blocked, running): (HashSet<String>, HashSet<String>) = {
+        let st = state(shared);
+        (
+            st.direct.blocked.clone(),
+            st.direct.flows.values().map(|f| f.key.clone()).collect(),
+        )
+    };
+    // Each recovery gets its own fence; a blocked key, or one a flow still
+    // runs for, is left alone.
+    let mut fences = Vec::new();
+    let mut shared_fence = None;
+    let records = mousse_net_io::DirectRecordStore::in_dir(dir);
+    let resumed = shared.caller.resume_direct_with(
+        &records,
+        |slot| {
+            let key = flow_key(slot.lookup.as_str(), &slot.address.to_string());
+            if blocked.contains(&key) || running.contains(&key) {
+                return None;
+            }
+            // Must-fail control (tests only): one fence for every recovery.
+            let (setup, fence) = if cfg!(mousse_control = "direct-fence-shared") {
+                shared_fence
+                    .get_or_insert_with(|| flow_setup(shared))
+                    .clone()
+            } else {
+                flow_setup(shared)
+            };
+            fences.push(fence);
+            Some(setup)
+        },
+        &name,
+    );
+    match resumed {
         Ok(resumed) => {
             // Bad names and bad contents alike; never their file names.
             // Must-fail control (tests only): bad contents not counted.
@@ -1040,14 +1186,8 @@ pub fn resume(shared: &Arc<Shared>) {
                     "{unreadable} kept Pair with IP record(s) could not be read; they are kept"
                 ));
             }
-            for join in resumed.joins {
-                let key = flow_key(join.lookup().as_str(), &join.address().to_string());
-                // A flow whose cancel could not be stored stays stopped.
-                if state(shared).direct.blocked.contains(&key) {
-                    join.stop();
-                    continue;
-                }
-                start(shared, join, None, true, store.clone());
+            for (join, fence) in resumed.joins.into_iter().zip(fences) {
+                start(shared, join, None, true, fence);
             }
         }
         Err(_) => applog::line("listing the kept Pair with IP records failed"),
@@ -1058,17 +1198,13 @@ pub fn resume(shared: &Arc<Shared>) {
 /// the next start or resume), and each waiting request is answered
 /// `paused`.
 pub fn pause(shared: &Shared) {
-    let _gate = shared.direct_gate.lock().unwrap_or_else(|e| e.into_inner());
-    let flows: Vec<Flow> = state(shared).direct.flows.drain().map(|(_, f)| f).collect();
-    for flow in flows {
+    // Each flow is told to stop and removes its own entry once it has
+    // (after a cancel it waits for); its writes are fenced meanwhile.
+    let mut st = state(shared);
+    for flow in st.direct.flows.values_mut() {
         let _ = flow.cmds.send(Cmd::Stop);
-        if let Some(id) = flow.request {
+        if let Some(id) = flow.request.take() {
             shared.event(paused(shared, &id));
         }
     }
-}
-
-/// Whether no flow runs (a resume starts them again only then).
-pub fn idle(shared: &Shared) -> bool {
-    state(shared).direct.flows.is_empty()
 }

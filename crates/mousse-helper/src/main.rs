@@ -114,7 +114,16 @@
         mousse_control = "direct-resume-while-paused",
         mousse_control = "direct-unreadable-names-only",
         mousse_control = "direct-cli-any-route",
-        mousse_control = "direct-cli-stale-answer"
+        mousse_control = "direct-cli-stale-answer",
+        mousse_control = "direct-remove-two-lookups",
+        mousse_control = "direct-receipt-unfenced",
+        mousse_control = "direct-cancelled-recovery-open",
+        mousse_control = "direct-unrecorded-cancel-unblocked",
+        mousse_control = "direct-drop-stops-ticket-drop",
+        mousse_control = "direct-cli-question-kept",
+        mousse_control = "recv-tail-kept",
+        mousse_control = "queued-json-kept",
+        mousse_control = "direct-fence-shared"
     )
 ))]
 compile_error!("a mousse_control build has a deliberate defect and is for tests only; build it without --release");
@@ -236,6 +245,15 @@ compile_error!("test-in-person lets a typed ticket count as scanned from the hos
     mousse_control = "direct-unreadable-names-only",
     mousse_control = "direct-cli-any-route",
     mousse_control = "direct-cli-stale-answer",
+    mousse_control = "direct-remove-two-lookups",
+    mousse_control = "direct-receipt-unfenced",
+    mousse_control = "direct-cancelled-recovery-open",
+    mousse_control = "direct-unrecorded-cancel-unblocked",
+    mousse_control = "direct-drop-stops-ticket-drop",
+    mousse_control = "direct-cli-question-kept",
+    mousse_control = "recv-tail-kept",
+    mousse_control = "queued-json-kept",
+    mousse_control = "direct-fence-shared",
     feature = "test-in-person"
 ))]
 const _: () = {
@@ -859,36 +877,54 @@ async fn invite_direct(dir: &Path, tailnet: bool) -> Result<(), String> {
     direct::wipe_code(&mut first);
     println!("waiting for the device to connect");
     let _ = std::io::stdout().flush();
-    // One question per request, in the order asked; a request seen again
-    // (its device left or came back) is not asked twice.
-    let mut asked: Vec<String> = Vec::new();
-    let mut queued: VecDeque<(String, String)> = VecDeque::new();
-    let mut asking: Option<(String, tokio::task::JoinHandle<bool>)> = None;
-    // Requests that ended while their question was on screen: its answer
-    // is dropped, never sent under an id a new request may reuse.
-    let mut retired: Vec<String> = Vec::new();
-    loop {
-        if asking.is_none() {
-            if let Some((request, question)) = queued.pop_front() {
-                let ask = tokio::task::spawn_blocking(move || ask_yes_no(&question));
-                asking = Some((request, ask));
+    // Lines typed, read by a thread of their own: a question that ends
+    // leaves no read behind to take the next question's answer.
+    let (line_tx, mut lines) = tokio::sync::mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut line = String::new();
+        while matches!(stdin.lock().read_line(&mut line), Ok(n) if n > 0) {
+            if line_tx.send(std::mem::take(&mut line)).is_err() {
+                break;
             }
         }
-        let answered = async {
-            match asking.as_mut() {
-                Some((_, ask)) => ask.await.unwrap_or(false),
-                None => std::future::pending().await,
+    });
+    let mut stdin_open = true;
+    // One question at a time, in the order asked, each known by the
+    // generation the host gave it: the same question sent again is not
+    // asked twice, and an answer names the question it answers.
+    let mut seen: Vec<u64> = Vec::new();
+    let mut queued: VecDeque<(String, u64, String)> = VecDeque::new();
+    let mut current: Option<(String, u64)> = None;
+    loop {
+        if current.is_none() {
+            if let Some((request, gen, question)) = queued.pop_front() {
+                // Lines typed before this question showed answer nothing.
+                while lines.try_recv().is_ok() {}
+                print!("{question} [y/N] ");
+                let _ = std::io::stdout().flush();
+                current = Some((request, gen));
+                if !stdin_open {
+                    // No more input: the question is declined, as before.
+                    let (request, gen) = current.take().unwrap_or_default();
+                    ch.send(&json!({"answer": false, "request": request, "gen": gen}))
+                        .await?;
+                    println!();
+                }
             }
-        };
+        }
         let event = tokio::select! {
-            yes = answered => {
-                if let Some((request, _)) = asking.take() {
-                    if let Some(at) = retired.iter().position(|r| *r == request) {
-                        retired.remove(at);
-                        println!("that request ended before the answer; nothing was sent");
-                    } else {
-                        ch.send(&json!({"answer": yes, "request": request})).await?;
+            line = lines.recv(), if stdin_open => {
+                let yes = match line {
+                    Some(line) => matches!(line.trim(), "y" | "Y" | "yes" | "Yes"),
+                    None => {
+                        stdin_open = false;
+                        false
                     }
+                };
+                if let Some((request, gen)) = current.take() {
+                    ch.send(&json!({"answer": yes, "request": request, "gen": gen}))
+                        .await?;
                 }
                 continue;
             }
@@ -906,29 +942,30 @@ async fn invite_direct(dir: &Path, tailnet: bool) -> Result<(), String> {
             }
             Some("approval") => {
                 let request = event["request"].as_str().unwrap_or("").to_owned();
+                let gen = event["gen"].as_u64().unwrap_or(0);
                 let name = printable(event["name"].as_str().unwrap_or(""));
                 let device = event["device"].as_str().unwrap_or("").to_owned();
                 if event["decision"] == "allowed" && event["state"] == "away" {
                     println!("waiting for \"{name}\" ({device}) to reconnect");
-                } else if !asked.contains(&request) {
-                    asked.push(request.clone());
+                } else if !seen.contains(&gen) {
+                    seen.push(gen);
                     let question = format!(
                         "\"{name}\" ({device}) typed the code. Does that device show {device}? Allow it?"
                     );
-                    queued.push_back((request, question));
+                    queued.push_back((request, gen, question));
                 }
             }
             Some("approval_ended") => {
-                let request = event["request"].as_str().unwrap_or("").to_owned();
-                queued.retain(|(r, _)| *r != request);
-                // The device may pass the code again: a new prompt then.
-                asked.retain(|r| *r != request);
-                // Must-fail control (tests only): the question on screen
-                // stays live.
-                let on_screen = asking.as_ref().is_some_and(|(r, _)| *r == request);
-                if on_screen && !cfg!(mousse_control = "direct-cli-stale-answer") {
+                let gen = event["gen"].as_u64();
+                queued.retain(|(_, g, _)| Some(*g) != gen);
+                // Retired at once, whatever was typed meanwhile: the host
+                // refuses an answer to a question that ended. Must-fail
+                // control (tests only): the question on screen stays.
+                let on_screen = current.as_ref().is_some_and(|(_, g)| Some(*g) == gen);
+                if on_screen && !cfg!(mousse_control = "direct-cli-question-kept") {
+                    println!();
                     println!("that request ended; the question on screen no longer counts");
-                    retired.push(request);
+                    current = None;
                 }
             }
             Some("stale") => {

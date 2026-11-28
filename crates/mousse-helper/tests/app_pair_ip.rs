@@ -754,11 +754,282 @@ fn the_cli_invite_shows_no_address_that_is_not_local() {
     drop(serve);
 }
 
-/// The CLI host retires a question whose request ended: its late answer is
-/// not sent, and the same device passing the code again gets a new
-/// question.
+/// The kept pending records in `dir`.
+fn pending_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    match std::fs::read_dir(dir.join("direct")) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "pending"))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// A TCP relay to `target` that connects only once released: what is
+/// dialled through it waits, before any byte reaches the host.
+struct HeldRelay {
+    port: u16,
+    accepted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+fn held_relay(target: &str) -> HeldRelay {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = std::sync::Arc::new(AtomicBool::new(false));
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let target = target.to_owned();
+    let seen = accepted.clone();
+    std::thread::spawn(move || {
+        let Ok((inbound, _)) = listener.accept() else {
+            return;
+        };
+        seen.store(true, Ordering::SeqCst);
+        if released.recv().is_err() {
+            return;
+        }
+        let Ok(outbound) = std::net::TcpStream::connect(&target) else {
+            return;
+        };
+        let (mut a, mut b) = (inbound.try_clone().unwrap(), outbound.try_clone().unwrap());
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut a, &mut b);
+            let _ = b.shutdown(std::net::Shutdown::Write);
+        });
+        let (mut a, mut b) = (outbound, inbound);
+        let _ = std::io::copy(&mut a, &mut b);
+        let _ = b.shutdown(std::net::Shutdown::Write);
+    });
+    HeldRelay {
+        port,
+        accepted,
+        release,
+    }
+}
+
+/// A join that started before `peer.forget` of its host but reaches the
+/// code after it stores nothing, not even its pending record: its first
+/// durable write is fenced like its pin, and it ends `removed`.
 #[test]
-fn the_cli_invite_asks_again_after_a_request_ends() {
+fn a_join_reaching_the_code_after_a_forget_stores_no_record() {
+    let mut r = rig("pip-rcpt", MINOR4);
+    let inv = invite(&mut r.a);
+    let relay = held_relay(inv["address"].as_str().unwrap());
+    let address = format!("127.0.0.1:{}", relay.port);
+    let id = r.b.start(
+        "join.direct",
+        json!({"address": address, "code": inv["code"]}),
+    );
+    let start = Instant::now();
+    while !relay.accepted.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(start.elapsed() < WAIT, "no dial");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let a_identity = r.a.identity.clone();
+    r.b.call("peer.forget", json!({"identity": a_identity}));
+    relay.release.send(()).unwrap();
+
+    let refused = r.b.reply(id);
+    assert_eq!(refused["error"], "removed", "{refused}");
+    assert!(
+        pending_files(&r.b_end.dir).is_empty(),
+        "a record was stored"
+    );
+    assert_eq!(peer_of(&mut r.b, &a_identity), Value::Null);
+}
+
+/// A removal that cannot drop every Pair with IP record that may name its
+/// device (here one that does not read) is not reported done: `peer.forget`
+/// and `grant.remove` answer `store_failed`, the host stays journaled, and
+/// a later removal finishes the drop once the record is gone.
+#[test]
+fn a_removal_that_cannot_drop_a_record_is_not_reported_done() {
+    let mut r = rig("pip-rmfail", MINOR4);
+    std::fs::create_dir_all(r.b_end.dir.join("direct")).unwrap();
+    let damaged = r.b_end.dir.join("direct").join("damaged.pending");
+    std::fs::write(&damaged, b"damaged").unwrap();
+    let a_identity = r.a.identity.clone();
+    let forgot = r.b.request("peer.forget", json!({"identity": a_identity}));
+    assert_eq!(forgot["error"], "store_failed", "{forgot}");
+    let journal = std::fs::read_to_string(r.b_end.dir.join("direct-forget.json")).unwrap();
+    assert!(journal.contains(&a_identity), "{journal}");
+
+    // The host side: Remove of a grant whose device a kept record of this
+    // computer may name.
+    std::fs::create_dir_all(r.a_end.dir.join("direct")).unwrap();
+    std::fs::write(
+        r.a_end.dir.join("direct").join("damaged.pending"),
+        b"damaged",
+    )
+    .unwrap();
+    let b_identity = r.b.identity.clone();
+    let added = r.a.call(
+        "grant.add",
+        json!({"identity": b_identity, "name": "peerB"}),
+    );
+    let removed =
+        r.a.request("grant.remove", json!({"grant": added["grant"]}));
+    assert_eq!(removed["error"], "store_failed", "{removed}");
+    assert!(
+        !has_grant(&mut r.a, &b_identity),
+        "the grant is gone all the same"
+    );
+
+    // Once the record is gone, the next removal finishes the first one.
+    std::fs::remove_file(&damaged).unwrap();
+    let again = r.b.call("peer.forget", json!({"identity": a_identity}));
+    assert!(again.get("error").is_none(), "{again}");
+    let journal = std::fs::read_to_string(r.b_end.dir.join("direct-forget.json")).unwrap();
+    assert!(!journal.contains(&a_identity), "{journal}");
+}
+
+/// After a restart, the recovery of a join cancelled while away runs only
+/// to tell the host: a `join.direct` with the same address and code is
+/// refused `busy`, never attached to it.
+#[test]
+fn a_recovered_cancel_takes_no_new_join() {
+    let fast = [("DIRECT_RETRY_FIRST_MS", "100")];
+    let mut r = rig_with("pip-cxrec", &fast);
+    let inv = invite(&mut r.a);
+    let invitation = inv["invitation"].as_str().unwrap().to_owned();
+    let code = inv["code"].as_str().unwrap().to_owned();
+    let id = join(&mut r.b, &inv, &code);
+    let waiting = progress(&r.b, "awaiting_approval", 0);
+    approval_for(&r.a, &invitation, |m| m["state"] == "connected");
+    r.a.kill();
+    progress(&r.b, "reconnecting", 0);
+    let cancel =
+        r.b.call("join.direct.cancel", json!({"flow": waiting["flow"]}));
+    assert!(cancel.get("error").is_none(), "{cancel}");
+    assert_eq!(r.b.reply(id)["error"], "cancelled");
+
+    r.b.kill();
+    let mut env = MINOR4.to_vec();
+    env.extend_from_slice(&fast);
+    let mut b = r.b_end.app("peerB", &env);
+    b.hello();
+    r.b = b;
+    let again = join(&mut r.b, &inv, &code);
+    let refused = r.b.reply(again);
+    assert_eq!(refused["error"], "busy", "{refused}");
+}
+
+/// Make the kept pending records in `dir` unwritable (or writable again).
+fn records_writable(dir: &std::path::Path, writable: bool) {
+    for file in pending_files(dir) {
+        let mut perms = std::fs::metadata(&file).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(!writable);
+        std::fs::set_permissions(&file, perms).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if writable { 0o755 } else { 0o555 };
+        std::fs::set_permissions(dir.join("direct"), std::fs::Permissions::from_mode(mode))
+            .unwrap();
+    }
+}
+
+/// A cancel whose mark cannot be stored stops its flow and blocks that
+/// join for the rest of the process: by the time the cancel is answered,
+/// a `join.direct` with the same address and code is refused.
+#[test]
+fn a_cancel_that_cannot_be_stored_blocks_its_join() {
+    let mut r = rig("pip-cxblk", MINOR4);
+    let inv = invite(&mut r.a);
+    let invitation = inv["invitation"].as_str().unwrap().to_owned();
+    let code = inv["code"].as_str().unwrap().to_owned();
+    let id = join(&mut r.b, &inv, &code);
+    let waiting = progress(&r.b, "awaiting_approval", 0);
+    approval_for(&r.a, &invitation, |m| m["state"] == "connected");
+    assert_eq!(pending_files(&r.b_end.dir).len(), 1);
+    records_writable(&r.b_end.dir, false);
+    let cancel =
+        r.b.request("join.direct.cancel", json!({"flow": waiting["flow"]}));
+    records_writable(&r.b_end.dir, true);
+    assert_eq!(cancel["error"], "store_failed", "{cancel}");
+    assert_eq!(r.b.reply(id)["error"], "store_failed");
+
+    let again = join(&mut r.b, &inv, &code);
+    let refused = r.b.reply(again);
+    assert_eq!(refused["error"], "store_failed", "{refused}");
+    assert!(
+        refused["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("earlier cancel"),
+        "{refused}"
+    );
+}
+
+/// Each recovery has its own fence: one whose host was forgotten ends
+/// `removed`, and another one, declined, still ends `declined`.
+#[test]
+fn a_forgotten_host_changes_no_other_recovery() {
+    let mut r = rig("pip-fence", MINOR4);
+    let c_end = Endpoint::init("pip-fencec");
+    let mut c = c_end.app("hostC", MINOR4);
+    c.hello();
+    let inv_a = invite(&mut r.a);
+    let inv_c = invite(&mut c);
+    let a_invitation = inv_a["invitation"].as_str().unwrap().to_owned();
+    let c_invitation = inv_c["invitation"].as_str().unwrap().to_owned();
+    join(&mut r.b, &inv_a, inv_a["code"].as_str().unwrap());
+    let a_ask = approval_for(&r.a, &a_invitation, |m| m["state"] == "connected");
+    join(&mut r.b, &inv_c, inv_c["code"].as_str().unwrap());
+    let c_ask = approval_for(&c, &c_invitation, |m| m["state"] == "connected");
+    let a_seen = r.a.events("approval").len();
+    let c_seen = c.events("approval").len();
+
+    restart_b(&mut r);
+    for (host, seen) in [(&r.a, a_seen), (&c, c_seen)] {
+        host.wait("B back by its recovery", WAIT, |st| {
+            st.messages
+                .iter()
+                .filter(|m| m["ev"] == "approval")
+                .skip(seen)
+                .find(|m| m["state"] == "connected")
+                .cloned()
+        });
+    }
+    let a_identity = r.a.identity.clone();
+    r.b.call("peer.forget", json!({"identity": a_identity}));
+    r.a.call(
+        "approval.answer",
+        json!({"request": a_ask["request"], "yes": true}),
+    );
+    let removed = r.b.event("join.direct.ended", |m| m["error"] == "removed");
+    c.call(
+        "approval.answer",
+        json!({"request": c_ask["request"], "yes": false}),
+    );
+    let other =
+        r.b.event("join.direct.ended", |m| m["flow"] != removed["flow"]);
+    assert_eq!(other["error"], "declined", "{other}");
+    drop(c);
+}
+
+/// Wait until `needle` was printed `n` times.
+fn printed(cli: &Cli, needle: &str, n: usize) {
+    let start = Instant::now();
+    while cli.out().matches(needle).count() < n {
+        assert!(
+            start.elapsed() < WAIT,
+            "{needle} not printed {n} times: {}",
+            cli.out()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// The CLI host retires each question as soon as its request ends: the
+/// next question shows at once, a request that ends twice leaves nothing
+/// behind, and one answer to the third question pairs.
+#[test]
+fn the_cli_invite_retires_each_ended_question_at_once() {
     let a_end = Endpoint::init("pip-cliaska");
     let b_end = Endpoint::init("pip-cliaskb");
     let serve = a_end.cli_env(
@@ -775,33 +1046,20 @@ fn the_cli_invite_asks_again_after_a_request_ends() {
         .to_owned();
     let mut b = b_end.app("peerB", MINOR4);
     b.hello();
-    let first = b.start("join.direct", json!({"address": address, "code": code}));
-    let waiting = progress(&b, "awaiting_approval", 0);
-    invite.wait_for("Allow it?");
-
-    // B cancels: the question on screen no longer counts.
-    b.call("join.direct.cancel", json!({"flow": waiting["flow"]}));
-    assert_eq!(b.reply(first)["error"], "cancelled");
-    invite.wait_for("no longer counts");
-    // The cancelled flow ends once the host has it; then B joins again.
-    b.event("join.direct.ended", |m| m["flow"] == waiting["flow"]);
+    for round in 1..=2 {
+        let seen = progress_count(&b);
+        let id = b.start("join.direct", json!({"address": address, "code": code}));
+        let waiting = progress(&b, "awaiting_approval", seen);
+        printed(&invite, "Allow it?", round);
+        b.call("join.direct.cancel", json!({"flow": waiting["flow"]}));
+        assert_eq!(b.reply(id)["error"], "cancelled");
+        printed(&invite, "no longer counts", round);
+        b.event("join.direct.ended", |m| m["flow"] == waiting["flow"]);
+    }
     let seen = progress_count(&b);
     let again = b.start("join.direct", json!({"address": address, "code": code}));
     progress(&b, "awaiting_approval", seen);
-    // The stale answer is dropped; the new question gets its own.
-    invite.type_line("y\n");
-    invite.wait_for("nothing was sent");
-    let start = Instant::now();
-    while invite.out().matches("Allow it?").count() < 2 {
-        assert!(start.elapsed() < WAIT, "no new question: {}", invite.out());
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    none_within(
-        &b,
-        Duration::from_millis(300),
-        "a pairing before the answer",
-        |m| m.get("re") == Some(&json!(again)) && m.get("error").is_none(),
-    );
+    printed(&invite, "Allow it?", 3);
     invite.type_line("y\n");
     let joined = b.reply(again);
     assert!(joined.get("error").is_none(), "{joined}");

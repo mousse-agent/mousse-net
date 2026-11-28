@@ -305,7 +305,7 @@ struct State {
     /// Approval questions waiting for an answer, by request id.
     pending: Mutex<HashMap<String, ApprovalRequest>>,
     /// Pair with IP approval questions, by request id.
-    direct: Mutex<HashMap<String, DirectRequestId>>,
+    direct: Mutex<DirectQuestions>,
     stop: Notify,
 }
 
@@ -568,7 +568,7 @@ pub async fn run(
         ticket_identity: real_identity,
         waiters: Mutex::new(HashMap::new()),
         pending: Mutex::new(HashMap::new()),
-        direct: Mutex::new(HashMap::new()),
+        direct: Mutex::new(DirectQuestions::default()),
         stop: Notify::new(),
     });
     print_line(format!(
@@ -1044,6 +1044,52 @@ fn direct_request_id(req: &DirectRequestId) -> String {
     )
 }
 
+/// The Pair with IP approval questions open for `invite --direct`. Each
+/// question gets a generation of its own when it opens: a request id comes
+/// back when the same device passes the code again, and an answer counts
+/// only for the question it was given to, however late it arrives.
+#[derive(Default)]
+pub(crate) struct DirectQuestions {
+    next: u64,
+    open: HashMap<String, (DirectRequestId, u64)>,
+}
+
+impl DirectQuestions {
+    /// The question `id` was asked (again): its generation, a new one if
+    /// it was not open.
+    pub(crate) fn ask(&mut self, id: &str, request: DirectRequestId) -> u64 {
+        if let Some((_, gen)) = self.open.get(id) {
+            return *gen;
+        }
+        self.next += 1;
+        self.open.insert(id.to_owned(), (request, self.next));
+        self.next
+    }
+
+    /// The question `id` ended: its generation, if it was open.
+    pub(crate) fn end(&mut self, id: &str) -> Option<u64> {
+        self.open.remove(id).map(|(_, gen)| gen)
+    }
+
+    /// The request an answer to question `id` of generation `gen` decides,
+    /// if that very question is still open on `invitation`. Must-fail
+    /// control (tests only): the generation is not checked.
+    pub(crate) fn answerable(
+        &self,
+        id: &str,
+        gen: Option<u64>,
+        invitation: &InvitationId,
+    ) -> Option<DirectRequestId> {
+        let (request, open) = self.open.get(id)?;
+        let same = cfg!(mousse_control = "direct-cli-stale-answer") || gen == Some(*open);
+        (same && request.invitation == *invitation).then_some(*request)
+    }
+
+    fn close_invitation(&mut self, invitation: &InvitationId) {
+        self.open.retain(|_, (r, _)| r.invitation != *invitation);
+    }
+}
+
 /// A Pair with IP host event, for the inviting command (`invite --direct`).
 fn on_direct_event(state: &State, event: DirectEvent) {
     let waiter = |id: &InvitationId| state.waiters.lock().ok().and_then(|w| w.get(id).cloned());
@@ -1062,9 +1108,11 @@ fn on_direct_event(state: &State, event: DirectEvent) {
                 crate::printable(&a.name),
                 short_id(&a.request.identity)
             ));
-            if let Ok(mut p) = state.direct.lock() {
-                p.insert(id.clone(), a.request);
-            }
+            let gen = state
+                .direct
+                .lock()
+                .map(|mut p| p.ask(&id, a.request))
+                .unwrap_or(0);
             let presence = match a.presence {
                 RequestPresence::Connected => "connected",
                 RequestPresence::Away => "away",
@@ -1078,6 +1126,7 @@ fn on_direct_event(state: &State, event: DirectEvent) {
                 json!({
                     "event": "approval",
                     "request": id,
+                    "gen": gen,
                     "name": a.name,
                     "device": short_id(&a.request.identity),
                     "state": presence,
@@ -1087,9 +1136,7 @@ fn on_direct_event(state: &State, event: DirectEvent) {
         }
         DirectEvent::ApprovalEnded { request, reason } => {
             let id = direct_request_id(&request);
-            if let Ok(mut p) = state.direct.lock() {
-                p.remove(&id);
-            }
+            let gen = state.direct.lock().ok().and_then(|mut p| p.end(&id));
             let reason = match reason {
                 ApprovalEnd::Enrolled => "enrolled",
                 ApprovalEnd::Cancelled => "cancelled",
@@ -1099,7 +1146,7 @@ fn on_direct_event(state: &State, event: DirectEvent) {
             };
             (
                 request.invitation,
-                json!({"event": "approval_ended", "request": id, "reason": reason}),
+                json!({"event": "approval_ended", "request": id, "gen": gen, "reason": reason}),
             )
         }
         DirectEvent::Enrolled {
@@ -1482,14 +1529,17 @@ async fn invite_direct_session(state: &State, ch: &mut Channel, tailnet: bool) {
                 Ok(Some(msg)) => {
                     let yes = msg.get("answer").and_then(Value::as_bool).unwrap_or(false);
                     let id = msg.get("request").and_then(Value::as_str).unwrap_or("");
-                    let req = state.direct.lock().ok().and_then(|p| {
-                        p.get(id).filter(|r| r.invitation == invitation).cloned()
-                    });
+                    let gen = msg.get("gen").and_then(Value::as_u64);
+                    let req = state
+                        .direct
+                        .lock()
+                        .ok()
+                        .and_then(|p| p.answerable(id, gen, &invitation));
                     let done = match req {
                         Some(req) if yes => state.host.allow_direct(&req, None),
                         Some(req) => state.host.decline_direct(&req),
                         None => Err(mousse_net_io::NetError::Refused(
-                            "no such approval request is waiting".into(),
+                            "that question is no longer open".into(),
                         )),
                     };
                     if let Err(e) = done {
@@ -1510,7 +1560,7 @@ async fn invite_direct_session(state: &State, ch: &mut Channel, tailnet: bool) {
         w.remove(&invitation);
     }
     if let Ok(mut p) = state.direct.lock() {
-        p.retain(|_, r| r.invitation != invitation);
+        p.close_invitation(&invitation);
     }
 }
 
@@ -1520,4 +1570,40 @@ pub fn default_state_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     home.join(".mousse-helper")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mousse_net_core::identity::SoftwareKey;
+    use mousse_net_io::rng::os_rng;
+
+    /// An answer counts only for the question it was given to: once that
+    /// question ended, a late answer finds nothing, also when the same
+    /// device's next request reuses its id.
+    #[test]
+    fn an_answer_counts_only_for_the_question_it_was_given_to() {
+        let invitation = InvitationId([1; 16]);
+        let request = DirectRequestId {
+            invitation,
+            identity: SoftwareKey::generate(&mut os_rng()).public_key(),
+        };
+        let mut questions = DirectQuestions::default();
+        let first = questions.ask("r", request);
+        assert_eq!(questions.ask("r", request), first, "asked again");
+        assert_eq!(questions.end("r"), Some(first));
+        let second = questions.ask("r", request);
+        assert_ne!(second, first);
+        assert!(questions
+            .answerable("r", Some(first), &invitation)
+            .is_none());
+        assert!(questions.answerable("r", None, &invitation).is_none());
+        assert!(questions
+            .answerable("r", Some(second), &InvitationId([2; 16]))
+            .is_none());
+        assert_eq!(
+            questions.answerable("r", Some(second), &invitation),
+            Some(request)
+        );
+    }
 }

@@ -214,9 +214,6 @@ struct Shared {
     /// The identities a Pair with IP first contact refuses before its own
     /// certificate goes out: those this profile denied.
     direct_denied: mousse_net_io::tls::DeniedCheck,
-    /// Taken while Pair with IP flows start, stop for a pause, or resume,
-    /// so a pause never misses a flow starting with it.
-    direct_gate: Mutex<()>,
     info: AppInfo,
     limits: HelperLimits,
     engine: Arc<Engine>,
@@ -444,7 +441,6 @@ impl App {
             relay: relay::State::new(&info),
             ssh: info.ssh.clone(),
             direct_denied,
-            direct_gate: Mutex::new(()),
             info,
             limits,
             engine,
@@ -457,6 +453,17 @@ impl App {
         // registered, before the first request is read: a `join.direct`
         // for one of them always finds its flow. Must-fail control (tests
         // only): nothing is recovered at startup.
+        // Each end of a pause starts them again (the hook runs under the
+        // pause's lock, so it only spawns).
+        {
+            let weak = Arc::downgrade(&shared);
+            let runtime = tokio::runtime::Handle::current();
+            shared.removal.on_resume(move || {
+                if let Some(shared) = weak.upgrade() {
+                    runtime.spawn(async move { pairing::resume_direct_now(&shared) });
+                }
+            });
+        }
         if !cfg!(mousse_control = "direct-no-startup-recovery") {
             pairing::resume_direct_now(&shared);
         }
@@ -704,23 +711,6 @@ impl Shared {
     /// The generation of `pin` (see `Core::peer_gen`).
     fn peer_gen(&self, pin: &IdentityPublicKey) -> u64 {
         lock(&self.core).peer_gen.get(pin).copied().unwrap_or(0)
-    }
-
-    /// The fence of a Pair with IP join starting now: it may store a host
-    /// only if no removal of that host made joins void since, and then
-    /// learns the host's peer generation, which the path it publishes must
-    /// still match. Read under the peers lock by the store.
-    fn direct_fence(self: &Arc<Self>) -> crate::direct::JoinFence {
-        let started = lock(&self.core).join_seq;
-        let shared = Arc::downgrade(self);
-        Arc::new(move |identity| {
-            let shared = shared.upgrade()?;
-            let core = lock(&shared.core);
-            if core.join_voided.get(identity).is_some_and(|v| *v > started) {
-                return None;
-            }
-            Some(core.peer_gen.get(identity).copied().unwrap_or(0))
-        })
     }
 
     /// The join generation of `pin` (see `Core::join_gen`).
@@ -1504,11 +1494,10 @@ impl Core {
 async fn read_stdin(shared: Arc<Shared>) {
     let mut stdin = tokio::io::stdin();
     let size = usize::try_from(crate::limits::get().net.io().read_buffer_bytes()).unwrap_or(32_768);
-    let mut buf = vec![0u8; size];
-    // Room for one whole frame and one read, so it never moves: the bytes
-    // read are wiped once used (a typed code among them), and a move
-    // would leave a copy behind.
-    let mut inbuf: Vec<u8> = Vec::with_capacity(frame::MAX_FRAME + 4 + size);
+    let mut buf = zeroize::Zeroizing::new(vec![0u8; size]);
+    // The bytes read (a typed code among them) are wiped once decoded,
+    // however the reading ends: `RecvBuf` owns that.
+    let mut inbuf = frame::RecvBuf::new(size);
     loop {
         let n = match stdin.read(&mut buf).await {
             Ok(0) | Err(_) => {
@@ -1517,11 +1506,11 @@ async fn read_stdin(shared: Arc<Shared>) {
             }
             Ok(n) => n,
         };
-        inbuf.extend_from_slice(&buf[..n]);
+        inbuf.push(&buf[..n]);
         buf[..n].zeroize();
         let mut at = 0;
         loop {
-            match frame::decode(&inbuf[at..]) {
+            match frame::decode(&inbuf.pending()[at..]) {
                 Ok(Some((frame, used))) => {
                     at += used;
                     if let Err(end) = shared.on_frame(frame) {
@@ -1536,8 +1525,7 @@ async fn read_stdin(shared: Arc<Shared>) {
                 }
             }
         }
-        inbuf[..at].zeroize();
-        inbuf.drain(..at);
+        inbuf.consume(at);
     }
 }
 

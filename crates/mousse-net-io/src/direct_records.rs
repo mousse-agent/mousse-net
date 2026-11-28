@@ -82,6 +82,8 @@ pub struct PendingSlot {
     /// takes only this attempt's record: one written later at the same
     /// lookup and address belongs to the flow that wrote it.
     pub attempt: Option<AttemptId>,
+    /// The record carries a cancel already (`false` when it did not read).
+    pub cancelled: bool,
 }
 
 fn changed_under_us() -> NetError {
@@ -183,6 +185,7 @@ impl DirectRecords for MemoryDirectRecords {
                 lookup: p.lookup.clone(),
                 address: p.address,
                 attempt: Some(p.attempt),
+                cancelled: p.cancelled,
             })
             .collect();
         slots.sort_by_key(|s| (s.lookup.as_str().to_owned(), s.address.to_text()));
@@ -392,11 +395,11 @@ impl DirectRecords for DirectRecordStore {
                     .push(store_err(&path, "not a pending record's name"));
                 continue;
             };
-            let attempt = match fs::read(&path) {
+            let read = match fs::read(&path) {
                 Ok(bytes) => DirectPending::from_bytes(&bytes)
                     .ok()
                     .filter(|p| p.lookup == lookup && p.address == address)
-                    .map(|p| p.attempt),
+                    .map(|p| (p.attempt, p.cancelled)),
                 // Gone since the listing: settled by another flow.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => None,
@@ -404,7 +407,8 @@ impl DirectRecords for DirectRecordStore {
             out.slots.push(PendingSlot {
                 lookup,
                 address,
-                attempt,
+                attempt: read.map(|r| r.0),
+                cancelled: read.is_some_and(|r| r.1),
             });
         }
         out.slots
@@ -509,6 +513,7 @@ mod tests {
                 lookup: p.lookup.clone(),
                 address: p.address,
                 attempt: Some(p.attempt),
+                cancelled: p.cancelled,
             };
             assert_eq!(
                 store.pending_slots().unwrap().slots,
@@ -672,10 +677,11 @@ mod tests {
         let gone = store.pending_path(&k7qm, &a.address).with_extension("gone");
         fs::write(&gone, a.to_bytes()).unwrap();
         let found = store.pending_slots().unwrap();
-        let slot = |p: &DirectPending, attempt| PendingSlot {
+        let slot = |p: &DirectPending, attempt: Option<AttemptId>| PendingSlot {
             lookup: k7qm.clone(),
             address: p.address,
             attempt,
+            cancelled: attempt.is_some() && p.cancelled,
         };
         assert_eq!(
             found.slots,

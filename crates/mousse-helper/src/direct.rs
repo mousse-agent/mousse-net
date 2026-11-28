@@ -24,7 +24,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mousse_net_core::control::DIRECT_MINOR_VERSION;
@@ -178,49 +177,174 @@ impl Completions {
     }
 }
 
-/// Whether a join that started earlier may still store `identity`, checked
-/// under the peers lock: `Some(peer generation)` when it may (the
-/// generation a path it publishes must still match), `None` when the host
-/// was removed meanwhile (`peer.forget`, or a removal of its grant here).
-pub type JoinFence = Arc<dyn Fn(&IdentityPublicKey) -> Option<u64> + Send + Sync>;
+/// Why a fenced write was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fenced {
+    /// The host was removed since the join started (`peer.forget`, or a
+    /// removal of its grant here), or its removal still waits to drop its
+    /// records.
+    Removed,
+    /// Networking is paused.
+    Paused,
+}
+
+/// A fenced write's failure.
+pub enum FenceError {
+    /// Refused: nothing was written.
+    Fenced(Fenced),
+    /// Allowed, and the write itself failed.
+    Write(NetError),
+}
+
+/// Decides whether a Pair with IP join may still make a durable write
+/// naming a host: its pending receipt or its pin. Called under the peers
+/// lock, which a removal holds while it marks the host and drops its
+/// records, so every such write lands before the removal (which then drops
+/// it) or is refused.
+pub trait WriteFence: Send + Sync {
+    /// Run `write` if the join may still write for `host`, and return
+    /// `host`'s peer generation at the write (the one a path it publishes
+    /// must still match).
+    fn write(
+        &self,
+        host: &IdentityPublicKey,
+        write: &mut dyn FnMut() -> Result<(), NetError>,
+    ) -> Result<u64, FenceError>;
+}
+
+/// One flow's view of its fence: every durable write naming a host goes
+/// through [`FlowFence::write`], and the flow remembers whether one was
+/// refused and the host's generation at its last write.
+pub struct FlowFence {
+    fence: Option<Arc<dyn WriteFence>>,
+    refused: Mutex<Option<Fenced>>,
+    gens: Mutex<HashMap<IdentityPublicKey, u64>>,
+}
+
+impl FlowFence {
+    pub fn new(fence: Option<Arc<dyn WriteFence>>) -> Self {
+        Self {
+            fence,
+            refused: Mutex::new(None),
+            gens: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Run `write`, naming `host`, under the peers lock `held` and the
+    /// fence.
+    fn write(
+        &self,
+        _held: &PeersLock<'_>,
+        host: &IdentityPublicKey,
+        mut write: impl FnMut() -> Result<(), NetError>,
+    ) -> Result<(), NetError> {
+        let Some(fence) = &self.fence else {
+            return write();
+        };
+        match fence.write(host, &mut write) {
+            Ok(gen) => {
+                self.gens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(*host, gen);
+                Ok(())
+            }
+            Err(FenceError::Write(e)) => Err(e),
+            Err(FenceError::Fenced(why)) => {
+                *self.refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
+                Err(NetError::Refused(match why {
+                    Fenced::Removed => "the host was removed while the join ran".into(),
+                    Fenced::Paused => "networking is paused".into(),
+                }))
+            }
+        }
+    }
+
+    /// Why a write of this flow was refused, if one was.
+    pub fn refused(&self) -> Option<Fenced> {
+        *self.refused.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `host`'s peer generation at this flow's last write naming it.
+    pub fn gen_of(&self, host: &IdentityPublicKey) -> Option<u64> {
+        self.gens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(host)
+            .copied()
+    }
+}
+
+/// The joiner's records in one state directory, with every write of a
+/// pending receipt through its flow's fence. Deleting a receipt is never
+/// fenced; neither is the ledger, which names no host.
+pub struct FencedRecords {
+    dir: PathBuf,
+    inner: DirectRecordStore,
+    fence: Arc<FlowFence>,
+}
+
+impl DirectRecords for FencedRecords {
+    fn hold(
+        &self,
+        lookup: &mousse_net_core::pairing::DirectLookup,
+    ) -> Result<Option<mousse_net_io::store::FlowHold>, NetError> {
+        self.inner.hold(lookup)
+    }
+
+    fn load(
+        &self,
+        lookup: &mousse_net_core::pairing::DirectLookup,
+        address: &DirectAddress,
+    ) -> Result<
+        (
+            Option<mousse_net_core::pairing::DirectLedger>,
+            Option<mousse_net_core::pairing::DirectPending>,
+        ),
+        NetError,
+    > {
+        self.inner.load(lookup, address)
+    }
+
+    fn swap_ledger(
+        &self,
+        expected: Option<&mousse_net_core::pairing::DirectLedger>,
+        record: &mousse_net_core::pairing::DirectLedger,
+    ) -> Result<(), NetError> {
+        self.inner.swap_ledger(expected, record)
+    }
+
+    fn swap_pending(
+        &self,
+        lookup: &mousse_net_core::pairing::DirectLookup,
+        address: &DirectAddress,
+        expected: Option<&mousse_net_core::pairing::DirectPending>,
+        record: Option<&mousse_net_core::pairing::DirectPending>,
+    ) -> Result<(), NetError> {
+        // Must-fail control (tests only): receipts are written unfenced.
+        let Some(r) = record.filter(|_| !cfg!(mousse_control = "direct-receipt-unfenced")) else {
+            return self.inner.swap_pending(lookup, address, expected, record);
+        };
+        let peers = PeerStore::in_dir(&self.dir);
+        let held = peers.lock()?;
+        self.fence.write(&held, &r.host, || {
+            self.inner.swap_pending(lookup, address, expected, Some(r))
+        })
+    }
+
+    fn pending_slots(&self) -> Result<mousse_net_io::PendingSlots, NetError> {
+        self.inner.pending_slots()
+    }
+}
 
 /// The joiner's Pair with IP writes in one state directory.
 pub struct DirectStore {
     dir: PathBuf,
     policy: AddrPolicy,
-    fence: Option<JoinFence>,
-    /// The peer generation each stored host had when it was stored.
-    stored: Mutex<HashMap<IdentityPublicKey, u64>>,
-    /// A store was refused because its host was removed meanwhile.
-    fenced: AtomicBool,
+    fence: Arc<FlowFence>,
 }
 
 impl DirectStore {
-    pub fn new(dir: &Path, policy: AddrPolicy, fence: Option<JoinFence>) -> Self {
-        Self {
-            dir: dir.to_path_buf(),
-            policy,
-            fence,
-            stored: Mutex::new(HashMap::new()),
-            fenced: AtomicBool::new(false),
-        }
-    }
-
-    /// The peer generation `identity` had when this store wrote it.
-    pub fn stored_gen(&self, identity: &IdentityPublicKey) -> Option<u64> {
-        self.stored
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(identity)
-            .copied()
-    }
-
-    /// Whether a store was refused because its host was removed while the
-    /// join ran.
-    pub fn was_fenced(&self) -> bool {
-        self.fenced.load(Ordering::SeqCst)
-    }
-
     fn store_paired(&self, paired: &DirectPaired) -> Result<(), NetError> {
         let route = owner_route(&self.policy, &paired.address)
             .ok_or_else(|| NetError::Store("the typed address is never dialled".into()))?
@@ -230,40 +354,40 @@ impl DirectStore {
         let at = crate::peer::now_secs();
         let peers = PeerStore::in_dir(&self.dir);
         let held = peers.lock()?;
-        // Under the peers lock, which a removal advances the generations
-        // under: the join stores before the removal or not at all.
-        // Must-fail control (tests only): not checked.
-        let gen = match &self.fence {
-            Some(fence) if !cfg!(mousse_control = "direct-pin-after-removal") => {
-                match fence(&paired.identity) {
-                    Some(gen) => Some(gen),
-                    None => {
-                        self.fenced.store(true, Ordering::SeqCst);
-                        return Err(NetError::Refused(
-                            "the host was removed while the join ran".into(),
-                        ));
-                    }
-                }
-            }
-            Some(fence) => fence(&paired.identity).or(Some(0)),
-            None => None,
-        };
+        let write = || self.write_paired(&held, paired, &identity, &role, &route, at);
+        // Must-fail control (tests only): the pin is written unfenced.
+        if cfg!(mousse_control = "direct-pin-after-removal") {
+            return write();
+        }
+        self.fence.write(&held, &paired.identity, write)
+    }
+
+    /// The host's row, its owner approval and the completion record.
+    fn write_paired(
+        &self,
+        held: &PeersLock<'_>,
+        paired: &DirectPaired,
+        identity: &str,
+        role: &str,
+        route: &str,
+        at: u64,
+    ) -> Result<(), NetError> {
         held.update(
             |list| match list.iter_mut().find(|p| p.identity == identity) {
                 Some(p) => {
                     p.name = paired.name.clone();
-                    p.role = role.clone();
-                    if !p.addresses.contains(&route) {
-                        p.addresses.push(route.clone());
+                    p.role = role.to_owned();
+                    if !p.addresses.iter().any(|a| a == route) {
+                        p.addresses.push(route.to_owned());
                     }
                 }
                 None => list.push(PeerRecord {
                     name: paired.name.clone(),
-                    identity: identity.clone(),
-                    role: role.clone(),
+                    identity: identity.to_owned(),
+                    role: role.to_owned(),
                     routes: Vec::new(),
                     last_route: None,
-                    addresses: vec![route.clone()],
+                    addresses: vec![route.to_owned()],
                     offered: Vec::new(),
                     paired_at: at,
                 }),
@@ -271,13 +395,13 @@ impl DirectStore {
         )?;
         // A LAN literal needs no approval; a tailnet (or other) address is
         // the owner's, approved by typing it.
-        let automatic = LocalRoute::parse(&route).is_ok_and(|r| self.policy.automatic(&r));
+        let automatic = LocalRoute::parse(route).is_ok_and(|r| self.policy.automatic(&r));
         if !automatic {
             ApprovalStore::in_dir(&self.dir).add(
-                &held,
+                held,
                 &[Approval {
-                    identity: identity.clone(),
-                    destination: route.clone(),
+                    identity: identity.to_owned(),
+                    destination: route.to_owned(),
                     source: APPROVAL_SOURCE_OWNER.into(),
                     at,
                 }],
@@ -290,20 +414,13 @@ impl DirectStore {
         }
         let record = DirectCompletion {
             invitation: hex(&paired.invitation.0),
-            host_identity: identity,
+            host_identity: identity.to_owned(),
             name: paired.name.clone(),
-            role,
-            route,
+            role: role.to_owned(),
+            route: route.to_owned(),
             at,
         };
-        Completions::in_dir(&self.dir).save(&paired.invitation, &record)?;
-        if let Some(gen) = gen {
-            self.stored
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(paired.identity, gen);
-        }
-        Ok(())
+        Completions::in_dir(&self.dir).save(&paired.invitation, &record)
     }
 }
 
@@ -313,42 +430,131 @@ impl DirectPins for DirectStore {
     }
 }
 
-/// What a Pair with IP join uses in `dir`: the records on disk, the pins
-/// written by the returned [`DirectStore`] (fenced by `fence` against a
-/// removal of the host while the join runs), and the profile's denied
-/// identities.
+/// What one Pair with IP flow uses in `dir`: the records on disk and the
+/// pins, each write naming a host through the flow's own fence (returned
+/// too, for what it refused and the host's generation), the profile's
+/// denied identities, and whether it may contact a host now.
 pub fn setup(
     dir: &Path,
     policy: AddrPolicy,
     denied: DeniedCheck,
-    fence: Option<JoinFence>,
-) -> (DirectSetup, Arc<DirectStore>) {
-    let store = Arc::new(DirectStore::new(dir, policy, fence));
+    fence: Option<Arc<dyn WriteFence>>,
+    may_contact: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+) -> (DirectSetup, Arc<FlowFence>) {
+    let fence = Arc::new(FlowFence::new(fence));
     let setup = DirectSetup {
-        records: Arc::new(DirectRecordStore::in_dir(dir)),
-        pins: store.clone(),
+        records: Arc::new(FencedRecords {
+            dir: dir.to_path_buf(),
+            inner: DirectRecordStore::in_dir(dir),
+            fence: fence.clone(),
+        }),
+        pins: Arc::new(DirectStore {
+            dir: dir.to_path_buf(),
+            policy,
+            fence: fence.clone(),
+        }),
         denied,
+        may_contact,
     };
-    (setup, store)
+    (setup, fence)
 }
 
-/// Delete, durably, every kept Pair with IP pending record whose host is
-/// `identity` (hex), under the peers lock: the host was removed, and no
-/// recovery, now or after a restart, may pair with it again. A running flow
-/// on such a record finds it gone at its next write and ends. Must-fail
-/// control (tests only): the records stay.
-pub fn forget_pending(dir: &Path, _held: &PeersLock<'_>, identity: &str) -> Result<(), NetError> {
-    if cfg!(mousse_control = "direct-pending-outlives-removal") {
-        return Ok(());
+/// The hosts whose removal still has to drop their kept pending records,
+/// in `direct-forget.json`: written before the drop, cleared after it. A
+/// host listed here is fenced like a removed one, so a record the drop
+/// could not delete pairs with nobody, also after a restart, until a retry
+/// deletes it.
+pub struct ForgetJournal {
+    path: PathBuf,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct ForgetFile {
+    hosts: Vec<String>,
+}
+
+impl ForgetJournal {
+    pub fn in_dir(dir: &Path) -> Self {
+        Self {
+            path: dir.join("direct-forget.json"),
+        }
     }
+
+    /// The hosts listed (hex identities).
+    pub fn load(&self) -> Result<Vec<String>, NetError> {
+        match fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice::<ForgetFile>(&bytes)
+                .map(|f| f.hosts)
+                .map_err(|e| store_err(&self.path, e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(store_err(&self.path, e)),
+        }
+    }
+
+    fn save(&self, hosts: Vec<String>) -> Result<(), NetError> {
+        let bytes =
+            serde_json::to_vec(&ForgetFile { hosts }).map_err(|e| store_err(&self.path, e))?;
+        write_atomic(&self.path, &bytes)
+    }
+
+    fn add(&self, identity: &str) -> Result<(), NetError> {
+        let mut hosts = self.load()?;
+        if !hosts.iter().any(|h| h == identity) {
+            hosts.push(identity.to_owned());
+            self.save(hosts)?;
+        }
+        Ok(())
+    }
+
+    fn remove(&self, identity: &str) -> Result<(), NetError> {
+        let mut hosts = self.load()?;
+        let before = hosts.len();
+        hosts.retain(|h| h != identity);
+        if hosts.len() != before {
+            self.save(hosts)?;
+        }
+        Ok(())
+    }
+}
+
+/// Delete, durably, every Pair with IP record naming the host `identity`
+/// (hex): its completions and the kept pending records of joins to it,
+/// under the peers lock. The host was removed, and no recovery, now or
+/// after a restart, may pair with it again. The host is journaled first
+/// and stays journaled, so fenced (no join stores it), until every record
+/// that may name it is gone: a record that cannot be read or deleted is
+/// an error, never skipped, and the drop is retried with every later one
+/// and at each start.
+pub fn forget_pending(dir: &Path, held: &PeersLock<'_>, identity: &str) -> Result<(), NetError> {
+    ForgetJournal::in_dir(dir).add(identity)?;
+    retry_forgets(dir, held)
+}
+
+/// Finish the drops of every journaled host (see [`forget_pending`]). The
+/// hosts still journaled after an error stay fenced. Must-fail control
+/// (tests only): the pending records stay.
+pub fn retry_forgets(dir: &Path, held: &PeersLock<'_>) -> Result<(), NetError> {
+    let journal = ForgetJournal::in_dir(dir);
+    for identity in journal.load()? {
+        Completions::in_dir(dir).remove_naming(held, &identity)?;
+        if !cfg!(mousse_control = "direct-pending-outlives-removal") {
+            purge_pending(dir, held, &identity)?;
+        }
+        journal.remove(&identity)?;
+    }
+    Ok(())
+}
+
+fn purge_pending(dir: &Path, _held: &PeersLock<'_>, identity: &str) -> Result<(), NetError> {
     let records = DirectRecordStore::in_dir(dir);
     let found = records.pending_slots()?;
+    if !found.unreadable.is_empty() || found.slots.iter().any(|s| s.attempt.is_none()) {
+        return Err(NetError::Store(
+            "a kept Pair with IP record does not read, so it may name the removed host".into(),
+        ));
+    }
     for slot in found.slots {
-        // A record that does not read is never recovered (its recovery
-        // fails and keeps it), so it pairs with nobody; it stays.
-        let Ok((_, pending)) = records.load(&slot.lookup, &slot.address) else {
-            continue;
-        };
+        let (_, pending) = records.load(&slot.lookup, &slot.address)?;
         if let Some(p) = pending.filter(|p| hex(p.host.as_bytes()) == identity) {
             records.swap_pending(&slot.lookup, &slot.address, Some(&p), None)?;
         }
@@ -433,9 +639,6 @@ pub async fn join_cli(
     use mousse_net_io::store::{short_id, GrantStore};
     use mousse_net_io::{DirectDialFailure, DirectJoinEvent};
 
-    if !enabled() {
-        return Err(UNSUPPORTED.into());
-    }
     let dir = side.endpoint.dir().to_path_buf();
     let policy = side.caller.addr_policy().clone();
     let address = typed_address(&policy, address).map_err(str::to_owned)?;
@@ -462,7 +665,7 @@ pub async fn join_cli(
             .as_ref()
             .is_some_and(|table| table.is_denied(identity))
     });
-    let (setup, _) = setup(&dir, policy, denied, None);
+    let (setup, _) = setup(&dir, policy, denied, None, None);
     let started = side
         .caller
         .join_direct(&setup, &address.to_string(), code.trim(), name);

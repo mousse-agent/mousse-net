@@ -1101,17 +1101,33 @@ fn store_ticket_approvals(shared: &Shared, ticket: &Ticket, approved: &[String])
 /// relay entry, so a record a failed delete leaves restores no relay
 /// writes; and its records are deleted. The peer stays paired, so its
 /// paths, their dials and renewals (`Core::peer_gen`) are left alone.
+///
+/// Returns the drop of its Pair with IP records (see
+/// [`crate::peer::Dropped`]); the other failures are logged.
 fn forget_completions(shared: &Shared, identity: &str) -> Result<(), NetError> {
     let peers = peers(shared);
-    let held = peers.lock()?;
+    let held = peers.lock();
     if let Ok(pin) = identity_from_hex(identity) {
         super::lock(&shared.core).void_joins(pin);
     }
-    let ended = super::relay::end_pairings(shared, &held, identity);
-    let removed = crate::peer::drop_completions(&shared.info.state_dir, &held, identity);
+    let held = held?;
+    if let Err(e) = super::relay::end_pairings(shared, &held, identity) {
+        applog::line(format!(
+            "ending the removed host's relay pairings failed: {e}"
+        ));
+    }
+    let dropped = crate::peer::drop_completions(&shared.info.state_dir, &held, identity);
     drop(held);
-    settle(shared, &removed?);
-    ended
+    match dropped {
+        Ok(dropped) => {
+            settle(shared, &dropped.tickets);
+            dropped.direct
+        }
+        Err(e) => {
+            applog::line(format!("dropping link completion records failed: {e}"));
+            Ok(())
+        }
+    }
 }
 
 /// Clear the pending marks of `tickets`, whose completion records a
@@ -1168,35 +1184,31 @@ fn remove_grant(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value 
     let Some(grant) = map.get("grant").and_then(Value::as_u64) else {
         return error(id, "bad_request", "grant.remove needs grant");
     };
-    let committed = shared.host.grants();
-    // A provisional (Pair with IP) grant names its device too, unless the
-    // device keeps an older committed grant, which stays with its records.
-    let provisional = || {
-        shared
-            .host
-            .provisional_grants()
-            .into_iter()
-            .find(|g| g.id == GrantId(grant))
-            .filter(|p| !committed.iter().any(|g| g.identity == p.identity))
-            .map(|g| g.identity)
+    // Looked up and removed, committed or provisional, in one host call:
+    // what it removed names the device, unless the device keeps an older
+    // committed grant, which stays with its records.
+    let (removed, what) = match shared.removal.remove_detailed(GrantId(grant)) {
+        Ok((removed, what)) => (Ok(removed), what),
+        Err(e) => (Err(e), None),
     };
-    let identity = committed
-        .iter()
-        .find(|g| g.id == GrantId(grant))
-        .map(|g| g.identity)
-        .or_else(provisional)
-        .map(|identity| hex(identity.as_bytes()));
-    let removed = shared.removal.remove(GrantId(grant));
     if matches!(removed, Ok(Removed::Saved | Removed::Paused)) {
         super::reset_unserved(shared);
     }
-    if let (Ok(Removed::Saved | Removed::Paused), Some(identity)) = (&removed, &identity) {
+    if let Some(what) = what.filter(|w| !w.still_granted) {
         // Its approvals go too (§1.3), with any completion record.
-        if let Err(e) = forget_completions(shared, identity) {
-            applog::line(format!("dropping link completion records failed: {e}"));
-        }
-        if let Ok(pin) = identity_from_hex(identity) {
-            shared.forget_routes(&pin);
+        let dropped = forget_completions(shared, &hex(what.identity.as_bytes()));
+        shared.forget_routes(&what.identity);
+        if let Err(e) = dropped {
+            // The grant is gone; the records naming its device stay fenced
+            // and are dropped on a later removal or at start.
+            applog::line(format!(
+                "dropping the Pair with IP records of a removed device failed: {e}"
+            ));
+            return error(
+                id,
+                "store_failed",
+                "the grant is removed, but records naming its device could not be dropped yet; they stay blocked and are dropped later",
+            );
         }
     }
     match removed {
@@ -1296,10 +1308,13 @@ fn forget_peer(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
         }
         crate::peer::drop_completions(&shared.info.state_dir, &held, &key)
     });
-    match updated {
-        Ok(tickets) => settle(shared, &tickets),
+    let direct = match updated {
+        Ok(dropped) => {
+            settle(shared, &dropped.tickets);
+            dropped.direct
+        }
         Err(e) => return error(id, "store_failed", e.to_string()),
-    }
+    };
     shared.forget_routes(&identity);
     super::relay::forget_peer(shared, &identity);
     // Its outbound connections go with it, and so do those still opening:
@@ -1309,6 +1324,19 @@ fn forget_peer(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
         if !entry.inbound && entry.identity == identity {
             entry.conn.close(ErrorCode::Cancelled);
         }
+    }
+    drop(core);
+    if let Err(e) = direct {
+        // The host stays journaled, so fenced, until the drop finishes on a
+        // later removal or at start.
+        applog::line(format!(
+            "dropping the Pair with IP records of a forgotten host failed: {e}"
+        ));
+        return error(
+            id,
+            "store_failed",
+            "the device is forgotten, but records naming it could not be dropped yet; they stay blocked and are dropped later",
+        );
     }
     json!({"re": id, "forgotten": forgotten})
 }
@@ -1445,10 +1473,8 @@ pub async fn watch_pause(shared: Arc<Shared>) {
             None => {
                 shared.event(json!({"ev": "net.resumed"}));
                 shared.keep.kick(super::paths::Kick::Reset(None));
-                // The Pair with IP flows a pause stopped go on.
-                if direct::idle(&shared) {
-                    direct::resume(&shared);
-                }
+                // The Pair with IP flows a pause stopped go on: the
+                // removal's resume hook starts them.
             }
         }
     }
