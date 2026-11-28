@@ -518,6 +518,17 @@ fn run_hook(slot: &Mutex<Option<PairingHook>>) {
 }
 
 /// A host. Cheap to clone; all clones share state.
+/// What [`Host::remove_grant_of`] removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemovedGrant {
+    /// The device it was granted to.
+    pub identity: IdentityPublicKey,
+    /// It was a provisional (Pair with IP) grant, not committed yet.
+    pub provisional: bool,
+    /// The device still holds an older committed grant, which stays.
+    pub still_granted: bool,
+}
+
 pub struct Host<F: CodeExchangeFactory = CpaceExchangeFactory> {
     shared: Arc<Shared<F>>,
 }
@@ -2130,6 +2141,12 @@ where
         Ok((grant, false))
     }
 
+    /// Whether this profile denied `identity`: a Pair with IP first contact
+    /// refuses such a far end before its own certificate goes out.
+    pub fn is_denied(&self, identity: &IdentityPublicKey) -> bool {
+        lock(&self.shared).grants.is_denied(identity)
+    }
+
     /// The live grant `identity` holds on this endpoint, if any and if it
     /// is served: the host serves grants (no enrollment waits for a save
     /// to settle) and this one is not waiting for a role edit to settle.
@@ -2251,19 +2268,66 @@ where
     /// retrying, and if it stops before a retry works the grant is back on
     /// the next start.
     pub fn remove_grant(&self, grant: GrantId) -> Result<bool, NetError> {
-        let mut inner = lock(&self.shared);
-        if inner.grants.get(grant).is_none() {
-            return Ok(false);
+        match self.remove_grant_of(grant) {
+            None => Ok(false),
+            Some((_, saved)) => saved.map(|()| true),
         }
+    }
+
+    /// [`Host::remove_grant`], committed or provisional, found and removed
+    /// under one lock (a first stream committing it meanwhile changes
+    /// nothing): what was removed, and whether the removal was saved.
+    /// `None`: no such grant.
+    pub fn remove_grant_of(&self, grant: GrantId) -> Option<(RemovedGrant, Result<(), NetError>)> {
+        let mut inner = lock(&self.shared);
+        let provisional = inner.grants.is_provisional(grant);
+        let identity = inner
+            .grants
+            .get(grant)
+            .or_else(|| inner.grants.provisional(grant))
+            .map(|g| g.identity)?;
+        let removed = RemovedGrant {
+            identity,
+            provisional,
+            still_granted: provisional && inner.grants.grants().any(|g| g.identity == identity),
+        };
         if cfg!(mousse_control = "keep-removed-grant") {
             // The control build (tests only) reports success and changes
             // nothing.
-            return Ok(true);
+            return Some((removed, Ok(())));
+        }
+        // A Pair with IP grant not committed yet: its enrollment goes too,
+        // so no first stream commits it, and the removal is saved before
+        // it is reported (`EnrollmentUndone`). An older committed grant of
+        // the identity stays. Must-fail control (tests only): only
+        // committed grants can be removed.
+        if provisional && cfg!(mousse_control = "direct-remove-committed-only") {
+            return None;
+        }
+        let inner = &mut *inner;
+        if provisional {
+            let before = inner.checkpoint();
+            let actions = inner.direct.remove_provisional(grant, &mut inner.grants);
+            if !actions.is_empty() {
+                return Some((removed, inner.settle_direct(before, actions)));
+            }
         }
         let events = inner.grants.remove(grant);
         inner.apply_grant_events(events);
-        inner.persist()?;
-        Ok(true)
+        Some((removed, inner.persist()))
+    }
+
+    /// Tests: commit the provisional grant `grant` now, as its device's
+    /// first stream would. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn commit_for_tests(&self, grant: GrantId) {
+        let mut inner = lock(&self.shared);
+        let now = self.shared.clock.now();
+        if let Ok(events) = inner.grants.commit(grant, now) {
+            inner.apply_grant_events(events);
+            let _ = inner.persist();
+        }
     }
 
     /// Deny an identity host-wide: its grant goes, its connections close and

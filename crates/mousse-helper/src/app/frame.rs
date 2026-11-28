@@ -129,6 +129,81 @@ pub fn decode(buf: &[u8]) -> Result<Option<(Frame, usize)>, FrameError> {
     Ok(Some((frame, LEN + n)))
 }
 
+/// The bytes read from the app and not decoded yet. Every byte it ever
+/// held is wiped once decoded, and the whole buffer when it is dropped (on
+/// end of input and on a malformed frame too): a typed code may be among
+/// them. The bytes left over are copied down and the room they leave is
+/// wiped. Its block is allocated once, with room for one whole frame and
+/// one read, and kept at full length (the bytes in use are counted), so no
+/// copy hides in spare capacity or in a block freed by a reallocation.
+pub struct RecvBuf {
+    bytes: Vec<u8>,
+    len: usize,
+}
+
+impl RecvBuf {
+    /// A buffer for reads of up to `read` bytes.
+    pub fn new(read: usize) -> Self {
+        Self {
+            bytes: vec![0u8; MAX_FRAME + LEN + read],
+            len: 0,
+        }
+    }
+
+    /// Add bytes read.
+    pub fn push(&mut self, more: &[u8]) {
+        let end = self.len + more.len();
+        if end > self.bytes.len() {
+            // Not reached: a frame's length is checked before it is
+            // complete, and a read is at most `read` bytes.
+            let mut bigger = vec![0u8; end];
+            bigger[..self.len].copy_from_slice(&self.bytes[..self.len]);
+            zeroize::Zeroize::zeroize(&mut self.bytes);
+            self.bytes = bigger;
+        }
+        self.bytes[self.len..end].copy_from_slice(more);
+        self.len = end;
+    }
+
+    /// The bytes not decoded yet.
+    pub fn pending(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    /// The first `used` bytes were decoded: drop them, wiping what they
+    /// and the moved remainder leave behind.
+    pub fn consume(&mut self, used: usize) {
+        use zeroize::Zeroize;
+        if used == 0 {
+            return;
+        }
+        let left = self.len - used;
+        // Must-fail control (tests only): the prefix is wiped and the rest
+        // moved down, which leaves the remainder's old copy behind.
+        if cfg!(mousse_control = "recv-tail-kept") {
+            self.bytes[..used].zeroize();
+            self.bytes.copy_within(used..self.len, 0);
+            self.len = left;
+            return;
+        }
+        self.bytes.copy_within(used..self.len, 0);
+        self.bytes[left..self.len].zeroize();
+        self.len = left;
+    }
+
+    /// Everything the buffer holds, in use or not (tests).
+    #[cfg(test)]
+    fn whole(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for RecvBuf {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.bytes);
+    }
+}
+
 fn with_header(kind: u8, body_len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(LEN + 1 + body_len);
     out.extend_from_slice(&((body_len + 1) as u32).to_be_bytes());
@@ -139,12 +214,16 @@ fn with_header(kind: u8, body_len: usize) -> Vec<u8> {
 /// A JSON frame. A value that does not fit in a frame is replaced by an
 /// error the other end can read.
 pub fn json(value: &Value) -> Vec<u8> {
-    let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    let mut body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
     if body.len() + 1 > MAX_FRAME {
+        // Not sent, and wiped all the same (whole capacity).
+        zeroize::Zeroize::zeroize(&mut body);
         return json(&serde_json::json!({"ev": "error", "reason": "message too large"}));
     }
     let mut out = with_header(JSON, body.len());
     out.extend_from_slice(&body);
+    // The frame is the only copy left of a code it carries.
+    zeroize::Zeroize::zeroize(&mut body);
     out
 }
 
@@ -170,6 +249,29 @@ pub fn credit(handle: u32, bytes: u32) -> Vec<u8> {
 mod tests {
     use super::*;
     use serde_json::json as j;
+
+    fn count(hay: &[u8], needle: &[u8]) -> usize {
+        hay.windows(needle.len()).filter(|w| *w == needle).count()
+    }
+
+    /// A partial frame after a decoded one is copied down, and its old
+    /// place wiped: one copy of a code remains, never two.
+    #[test]
+    fn a_partial_frame_moved_down_leaves_no_copy_behind() {
+        let mut buf = RecvBuf::new(64);
+        // Longer than what follows it, so the old copy is not overwritten
+        // by the move itself.
+        let first = json(&j!({"op": "x", "pad": "p".repeat(200)}));
+        let second = json(&j!({"op": "join.direct", "code": "QQQQ-RRRR-SSSS"}));
+        buf.push(&first);
+        buf.push(&second[..second.len() - 2]);
+        buf.consume(first.len());
+        assert_eq!(count(buf.whole(), b"QQQQ-RRRR"), 1);
+        buf.push(&second[second.len() - 2..]);
+        let (_, used) = decode(buf.pending()).unwrap().unwrap();
+        buf.consume(used);
+        assert_eq!(count(buf.whole(), b"QQQQ-RRRR"), 0);
+    }
 
     #[test]
     fn frames_round_trip_and_wait_for_their_last_byte() {

@@ -26,11 +26,11 @@ use mousse_net_core::control::{AuthorizedState, ControlMessage};
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::MuxRole;
 use mousse_net_core::pairing::{
-    AttemptId, CodeExchangeFactory, DirectEnd, DirectJoinError, DirectJoinerAction,
+    AttemptId, CodeExchangeFactory, DirectAddress, DirectEnd, DirectJoinError, DirectJoinerAction,
     DirectJoinerPairing, DirectJoinerState, DirectLookup, DirectPaired, EXPORTER_LEN,
 };
 use mousse_net_core::{ConnectionId, ErrorCode, Millis};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{lock, Caller, Paths};
 use crate::clock::Clock;
@@ -63,6 +63,18 @@ pub struct DirectSetup {
     /// Identities this profile denied: an unpinned dial refuses them
     /// before this device's certificate goes out.
     pub denied: DeniedCheck,
+    /// Whether the flow may contact the host now (networking not paused),
+    /// asked right before each dial and again, under the flow's lock, once
+    /// its TLS is up and before the pairing hears of the connection. A
+    /// `false` ends the flow with an error, its records kept. `None`:
+    /// always.
+    pub may_contact: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl DirectSetup {
+    fn may_contact(&self) -> bool {
+        self.may_contact.as_ref().is_none_or(|f| f())
+    }
 }
 
 /// What a Pair with IP join tells its UI, in order.
@@ -79,6 +91,47 @@ pub enum DirectJoinEvent {
     Ended(DirectEnd),
 }
 
+/// Why the last dial of a Pair with IP flow failed, so a UI can tell "Can't
+/// reach that address" from "Can't reach Mousse at that address".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectDialFailure {
+    /// No TCP connection to the address.
+    Unreachable,
+    /// A TCP connection, but no Mousse TLS handshake (or a far end this
+    /// profile denied).
+    NotMousse,
+    /// The address policy never dials the address (unspecified, multicast,
+    /// reserved or documentation ranges, loopback outside tests): checked
+    /// before every dial, a recovery's included, so nothing was sent.
+    Forbidden,
+}
+
+/// Why a cancel was not confirmed ([`DirectCancel::confirmed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectCancelFailed {
+    /// The cancel mark could not be stored, and the flow ended with its
+    /// pending record unmarked: a later recovery of that record would not
+    /// carry the cancel.
+    NotRecorded,
+    /// The flow paired first.
+    Paired,
+}
+
+/// A cancel handed to a flow: confirmed once it is safe, that is once the
+/// pending record's cancel mark is stored, or once the flow ended with no
+/// pending record of its own left unmarked. A cancel that waits for the
+/// lookup's hold (another flow has it) stays wanted and is taken with the
+/// flow's next recovery.
+pub struct DirectCancel(oneshot::Receiver<Result<(), DirectCancelFailed>>);
+
+impl DirectCancel {
+    /// Wait for the outcome. A flow that ended without confirming (a store
+    /// failure, a stop) reads as [`DirectCancelFailed::NotRecorded`].
+    pub async fn confirmed(self) -> Result<(), DirectCancelFailed> {
+        self.0.await.unwrap_or(Err(DirectCancelFailed::NotRecorded))
+    }
+}
+
 /// How a Pair with IP join ended.
 pub struct DirectJoined {
     /// The flow's end.
@@ -90,6 +143,9 @@ pub struct DirectJoined {
     /// the host's session was displaced), and the next ordinary pinned dial
     /// reaches the host.
     pub connection: Option<Connection>,
+    /// Why the flow's last dial failed, when it did (a first contact that
+    /// ends on a failed dial ends with no host code).
+    pub dial: Option<DirectDialFailure>,
 }
 
 /// The recoveries started at startup ([`Caller::resume_direct`]).
@@ -101,6 +157,9 @@ pub struct DirectResumed {
     /// Files kept as pending records whose names do not read: each may
     /// hold a code that passed. They are left as they are.
     pub unreadable: Vec<NetError>,
+    /// Pending records whose names read but whose contents did not: each
+    /// has a recovery in `joins`, which fails and keeps the record.
+    pub damaged: usize,
 }
 
 impl std::fmt::Debug for DirectJoined {
@@ -108,6 +167,7 @@ impl std::fmt::Debug for DirectJoined {
         f.debug_struct("DirectJoined")
             .field("end", &self.end)
             .field("connection", &self.connection.as_ref().map(|c| c.id()))
+            .field("dial", &self.dial)
             .finish()
     }
 }
@@ -115,7 +175,12 @@ impl std::fmt::Debug for DirectJoined {
 /// A running Pair with IP join.
 pub struct DirectJoin {
     events: mpsc::UnboundedReceiver<DirectJoinEvent>,
-    cancel: Box<dyn Fn() -> Result<(), DirectJoinError> + Send + Sync>,
+    state: watch::Receiver<DirectJoinerState>,
+    lookup: DirectLookup,
+    address: DirectAddress,
+    cancel: Box<dyn Fn() -> Result<DirectCancel, DirectJoinError> + Send + Sync>,
+    /// A recovery of a record that carried a cancel when it was listed.
+    cancelled_at_start: bool,
     stop: Box<dyn Fn() + Send + Sync>,
     task: tokio::task::JoinHandle<Result<DirectJoined, NetError>>,
 }
@@ -127,13 +192,37 @@ impl DirectJoin {
         self.events.recv().await
     }
 
+    /// The typed lookup the flow is kept under. Part of the code: never log
+    /// it.
+    pub fn lookup(&self) -> &DirectLookup {
+        &self.lookup
+    }
+
+    /// The typed address the flow dials.
+    pub fn address(&self) -> DirectAddress {
+        self.address
+    }
+
+    /// Whether this is a recovery of a record that already carried a
+    /// cancel when startup listed it: it runs only to deliver that cancel.
+    pub fn was_cancelled(&self) -> bool {
+        self.cancelled_at_start
+    }
+
+    /// Where the flow stands now, and each change after (only the latest
+    /// state is kept, so a quick step may be skipped). For a UI's progress.
+    pub fn state(&self) -> watch::Receiver<DirectJoinerState> {
+        self.state.clone()
+    }
+
     /// The person cancelled (wire.md 10.9): before the code passed this
     /// ends the flow; after, the pending record is marked cancelled first,
     /// and the cancel reaches the host now (connected) or with the next
     /// recovery (away). A flow that has not loaded its records yet (it is
     /// starting, or a recovery at startup waits for its lookup's hold)
-    /// takes the cancel once it has.
-    pub fn cancel(&self) -> Result<(), DirectJoinError> {
+    /// takes the cancel once it has. The returned [`DirectCancel`] says
+    /// when the cancel is safe: report it to the person only then.
+    pub fn cancel(&self) -> Result<DirectCancel, DirectJoinError> {
         (self.cancel)()
     }
 
@@ -182,6 +271,14 @@ struct DirectFlow<F: CodeExchangeFactory> {
     waiting_hold: bool,
     /// The handle cancelled before the records were loaded.
     cancel_wanted: bool,
+    /// The handle cancelled and the cancel is not confirmed yet: kept
+    /// across a refused hold, and taken by the next recovery.
+    cancel_asked: bool,
+    /// Who waits for the cancel's confirmation.
+    cancel_waiters: Vec<oneshot::Sender<Result<(), DirectCancelFailed>>>,
+    /// Why the last dial failed, if it did; cleared by a dial that
+    /// connects.
+    dial: Option<DirectDialFailure>,
     /// The order of what the flow handed out, for tests.
     #[cfg(test)]
     trace: Vec<&'static str>,
@@ -256,6 +353,40 @@ impl<F: CodeExchangeFactory> DirectFlow<F> {
         #[cfg(test)]
         self.trace.push("publish");
         self.state.send_replace(self.pairing.state());
+        self.settle_cancel();
+    }
+
+    /// Confirm or refuse a waiting cancel once its outcome is known: safe
+    /// when the stored pending record carries the cancel, or when the flow
+    /// ended with no stored record of its own left unmarked.
+    fn settle_cancel(&mut self) {
+        if !self.cancel_asked {
+            return;
+        }
+        let saved = self.pairing.saved_pending();
+        let safe = saved.is_none_or(|p| p.cancelled);
+        let marked = saved.is_some_and(|p| p.cancelled);
+        // Must-fail control (tests only): a cancel is confirmed as soon as
+        // it is asked, stored or not.
+        let outcome = if cfg!(mousse_control = "direct-cancel-unrecorded") {
+            Some(Ok(()))
+        } else {
+            match self.pairing.state() {
+                DirectJoinerState::Paired | DirectJoinerState::Ended(DirectEnd::Paired) => {
+                    Some(Err(DirectCancelFailed::Paired))
+                }
+                DirectJoinerState::Ended(_) if safe => Some(Ok(())),
+                DirectJoinerState::Ended(_) => Some(Err(DirectCancelFailed::NotRecorded)),
+                _ if marked => Some(Ok(())),
+                _ => None,
+            }
+        };
+        if let Some(outcome) = outcome {
+            self.cancel_asked = false;
+            for waiter in self.cancel_waiters.drain(..) {
+                let _ = waiter.send(outcome);
+            }
+        }
     }
 
     /// Carry out `actions` in order: the hold, the loads, every write (each
@@ -358,7 +489,13 @@ impl<F: CodeExchangeFactory> DirectFlow<F> {
                     }
                     let now = self.clock.now();
                     let mut actions = self.pairing.on_records(ledger.as_ref(), &pending, now);
-                    if std::mem::take(&mut self.cancel_wanted)
+                    // A cancel asked before the records were loaded, or one
+                    // whose hold another flow had: taken now, before any
+                    // dial. Must-fail control (tests only): a refused hold
+                    // drops the cancel.
+                    let kept = self.cancel_asked
+                        && !cfg!(mousse_control = "direct-cancel-dropped-on-busy-hold");
+                    if (std::mem::take(&mut self.cancel_wanted) || kept)
                         && self.pairing.state() == DirectJoinerState::Connecting
                     {
                         actions.extend(self.pairing.cancel().unwrap_or_default());
@@ -408,16 +545,21 @@ impl<F: CodeExchangeFactory> DirectFlow<F> {
     }
 
     /// The handle's cancel.
-    fn cancel(&mut self) -> Result<(), DirectJoinError> {
+    fn cancel(&mut self) -> Result<DirectCancel, DirectJoinError> {
         if self.stopped {
             return Err(DirectJoinError::WrongState);
         }
+        let (tx, rx) = oneshot::channel();
         // Nothing loaded yet: the cancel is taken once the records are.
         if self.pairing.state() == DirectJoinerState::Holding {
             self.cancel_wanted = true;
-            return Ok(());
+            self.cancel_asked = true;
+            self.cancel_waiters.push(tx);
+            return Ok(DirectCancel(rx));
         }
         let actions = self.pairing.cancel()?;
+        self.cancel_asked = true;
+        self.cancel_waiters.push(tx);
         let wire = self.run(actions);
         // The abort and the close are queued before the state goes out: the
         // driver, seeing the flow away, drops the connection, and that
@@ -425,13 +567,18 @@ impl<F: CodeExchangeFactory> DirectFlow<F> {
         self.hand_to_connection(wire);
         self.leave_connection_if_done();
         self.publish();
-        Ok(())
+        Ok(DirectCancel(rx))
     }
 
     /// The handle's stop: from here nothing reaches the pairing, the
     /// connection closes, then the hold goes.
     fn stop(&mut self) {
         self.stopped = true;
+        // A cancel not confirmed by now never is.
+        self.cancel_asked = false;
+        for waiter in self.cancel_waiters.drain(..) {
+            let _ = waiter.send(Err(DirectCancelFailed::NotRecorded));
+        }
         if let Some((_, tx)) = self.active.take() {
             let _ = tx.send(Cmd::Close(ErrorCode::NoError));
         }
@@ -679,6 +826,15 @@ impl<F: CodeExchangeFactory> Drop for FlowOver<F> {
         let mut f = lock_flow(&self.0);
         f.events = None;
         f.hold = None;
+        // A cancel still waiting is answered: the flow ended without
+        // storing it (a record that did not read, a stop). Must-fail
+        // control (tests only): left waiting.
+        if !cfg!(mousse_control = "direct-cancel-waits-forever") {
+            f.cancel_asked = false;
+            for waiter in f.cancel_waiters.drain(..) {
+                let _ = waiter.send(Err(DirectCancelFailed::NotRecorded));
+            }
+        }
     }
 }
 
@@ -728,9 +884,26 @@ where
         setup: &DirectSetup,
         name: &str,
     ) -> Result<DirectResumed, NetError> {
-        let found = setup.records.pending_slots()?;
+        self.resume_direct_with(&*setup.records.clone(), |_| Some(setup.clone()), name)
+    }
+
+    /// [`Caller::resume_direct`] with the setup of each recovery chosen by
+    /// `setup_for` before anything of it runs: `None` leaves that record
+    /// alone (not recovered now).
+    pub fn resume_direct_with(
+        self: &Arc<Self>,
+        records: &dyn DirectRecords,
+        mut setup_for: impl FnMut(&crate::PendingSlot) -> Option<DirectSetup>,
+        name: &str,
+    ) -> Result<DirectResumed, NetError> {
+        let found = records.pending_slots()?;
+        let damaged = found.slots.iter().filter(|s| s.attempt.is_none()).count();
         let mut joins = Vec::new();
         for slot in found.slots {
+            let Some(setup) = setup_for(&slot) else {
+                continue;
+            };
+            let cancelled = slot.cancelled;
             let pairing = DirectJoinerPairing::resume(
                 slot.address,
                 slot.lookup,
@@ -740,11 +913,14 @@ where
                 self.limits.core(),
             )
             .map_err(|e| NetError::Refused(format!("pair with ip: {}", e.name())))?;
-            joins.push(self.spawn_direct(pairing, setup.clone(), Some(slot.attempt)));
+            let mut join = self.spawn_direct(pairing, setup, Some(slot.attempt));
+            join.cancelled_at_start = cancelled;
+            joins.push(join);
         }
         Ok(DirectResumed {
             joins,
             unreadable: found.unreadable,
+            damaged,
         })
     }
 
@@ -756,6 +932,7 @@ where
     ) -> DirectJoin {
         let (events_tx, events) = mpsc::unbounded_channel();
         let (state_tx, state) = watch::channel(pairing.state());
+        let (lookup, address) = (pairing.lookup().clone(), pairing.address());
         let flow: SharedDirect<F> = Arc::new(Mutex::new(DirectFlow {
             pairing,
             setup,
@@ -769,9 +946,13 @@ where
             startup,
             waiting_hold: false,
             cancel_wanted: false,
+            cancel_asked: false,
+            cancel_waiters: Vec::new(),
+            dial: None,
             #[cfg(test)]
             trace: Vec::new(),
         }));
+        let watching = state.clone();
         let cancelling = flow.clone();
         let cancel = Box::new(move || lock_flow(&cancelling).cancel());
         let stopping = flow.clone();
@@ -785,7 +966,11 @@ where
         });
         DirectJoin {
             events,
+            state: watching,
+            lookup,
+            address,
             cancel,
+            cancelled_at_start: false,
             stop,
             task,
         }
@@ -824,6 +1009,7 @@ where
                     return Ok(DirectJoined {
                         end,
                         connection: None,
+                        dial: lock_flow(flow).dial,
                     })
                 }
                 DirectJoinerState::Away => {
@@ -869,8 +1055,10 @@ where
                 f.setup.denied.clone(),
             )
         };
-        let failed = |flow: &SharedDirect<F>| {
-            lock_flow(flow).step(|p| p.on_dial_failed());
+        let failed = |flow: &SharedDirect<F>, why: DirectDialFailure| {
+            let mut f = lock_flow(flow);
+            f.dial = Some(why);
+            f.step(|p| p.on_dial_failed());
             None
         };
         let own = match self.certs.current() {
@@ -881,8 +1069,20 @@ where
             }
         };
         let addr = SocketAddr::new(address.ip, address.port);
+        if !lock_flow(flow).setup.may_contact() {
+            lock_flow(flow).failed = Some(NetError::Refused("networking is paused".into()));
+            return None;
+        }
+        // The address policy applies to every Pair with IP dial, a
+        // recovery of a record kept under another policy included. Must-fail
+        // control (tests only): not checked.
+        if self.addr_policy().class_of(addr) == crate::pipe::AddrClass::Forbidden
+            && !cfg!(mousse_control = "direct-dial-unchecked")
+        {
+            return failed(flow, DirectDialFailure::Forbidden);
+        }
         let Ok(pipe) = connect_addr(addr, ms(self.limits.io().connect_timeout_ms())).await else {
-            return failed(flow);
+            return failed(flow, DirectDialFailure::Unreachable);
         };
         let shook = match pin {
             Some(pin) => tls::connect(pipe, &own, pin, self.clock.clone(), self.policy).await,
@@ -899,13 +1099,21 @@ where
                 lock_flow(flow).step(|p| p.on_connected(own_key, [0u8; EXPORTER_LEN]));
                 return None;
             }
-            Err(_) => return failed(flow),
+            Err(_) => return failed(flow, DirectDialFailure::NotMousse),
         };
         let peer = handshake.peer.identity;
         let conn = self.next_conn_id();
         let (cmd_tx, cmd_rx) = conn::channel();
         {
             let mut f = lock_flow(flow);
+            // Paused while the dial was outstanding: the pairing never hears
+            // of this connection. Must-fail control (tests only): asked only
+            // before the dial.
+            if !cfg!(mousse_control = "direct-contact-checked-once") && !f.setup.may_contact() {
+                f.failed = Some(NetError::Refused("networking is paused".into()));
+                return None;
+            }
+            f.dial = None;
             f.step(|p| p.on_connected(peer, handshake.exporters.pair));
             // Stopped, a cancel while the dial was outstanding, or a far
             // end the flow refuses: the connection goes unused.
@@ -1017,6 +1225,7 @@ where
                     return Some(DirectJoined {
                         end: DirectEnd::Paired,
                         connection,
+                        dial: None,
                     });
                 }
                 DirectJoinerState::Ended(_) | DirectJoinerState::Away => return None,
@@ -1144,6 +1353,7 @@ mod tests {
                 records: records.clone(),
                 pins: pins.clone(),
                 denied: Arc::new(|_| false),
+                may_contact: None,
             },
             hold: None,
             events: Some(events_tx),
@@ -1155,6 +1365,9 @@ mod tests {
             startup,
             waiting_hold: false,
             cancel_wanted: false,
+            cancel_asked: false,
+            cancel_waiters: Vec::new(),
+            dial: None,
             trace: Vec::new(),
         }));
         Rig {

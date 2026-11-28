@@ -24,7 +24,7 @@ use crate::term::{self, ClientEnd};
 /// An open endpoint and its caller.
 pub struct CallerSide {
     pub endpoint: Endpoint,
-    pub caller: Caller,
+    pub caller: Arc<Caller>,
 }
 
 impl CallerSide {
@@ -42,7 +42,10 @@ impl CallerSide {
             crate::limits::get().net,
         );
         caller.use_flow_records(Arc::new(endpoint.flow_records()));
-        Ok(Self { endpoint, caller })
+        Ok(Self {
+            endpoint,
+            caller: Arc::new(caller),
+        })
     }
 
     fn peers(&self) -> PeerStore {
@@ -874,23 +877,48 @@ fn replay_held(
     Ok(Some(record))
 }
 
+/// What [`drop_completions`] dropped.
+pub(crate) struct Dropped {
+    /// The tickets of the link completion records dropped, whose pending
+    /// marks the caller clears once the lock is released.
+    pub tickets: Vec<[u8; 32]>,
+    /// The drop of the Pair with IP records naming the host, reported on
+    /// its own: a failure keeps the host journaled and fenced, and the
+    /// removal is not reported done.
+    pub direct: Result<(), NetError>,
+}
+
 /// The host `identity` (hex) was removed (`peer.forget`, or a removal of
 /// its grant): delete its approvals and every completion record naming it,
-/// under the peers lock, so no replay brings it back. Returns their
-/// tickets, whose pending marks the caller clears once the lock is
-/// released. `held` is the peers lock the removal holds.
+/// under the peers lock, so no replay brings it back. The link records go
+/// whatever becomes of the Pair with IP ones. `held` is the peers lock the
+/// removal holds.
 pub(crate) fn drop_completions(
     dir: &Path,
     held: &PeersLock<'_>,
     identity: &str,
-) -> Result<Vec<[u8; 32]>, NetError> {
+) -> Result<Dropped, NetError> {
     // Must-fail control: the records stay, and a later replay restores
     // the removed host.
     if cfg!(mousse_control = "replay-after-removal") {
-        return Ok(Vec::new());
+        return Ok(Dropped {
+            tickets: Vec::new(),
+            direct: Ok(()),
+        });
     }
     ApprovalStore::in_dir(dir).remove_identity(held, identity)?;
-    CompletionStore::in_dir(dir).remove_naming(held, identity)
+    // Any Pair with IP record naming the host: its completions and the
+    // kept pending records of joins to it; no recovery pairs with it again.
+    let direct = crate::direct::forget_pending(dir, held, identity);
+    // Must-fail control (tests only): a failed Pair with IP drop stops the
+    // link records' drop, as it did.
+    if cfg!(mousse_control = "direct-drop-stops-ticket-drop") {
+        if let Err(e) = &direct {
+            return Err(NetError::Store(e.to_string()));
+        }
+    }
+    let tickets = CompletionStore::in_dir(dir).remove_naming(held, identity)?;
+    Ok(Dropped { tickets, direct })
 }
 
 /// A readable reason for a failed or closed connection.
@@ -1254,7 +1282,7 @@ async fn run_slice(side: &CallerSide, opts: &SliceCheck, steps: &mut Steps) {
 }
 
 /// Ask the host for its build over a `helper-info` stream.
-async fn host_build(conn: &Connection) -> Result<String, String> {
+pub(crate) async fn host_build(conn: &Connection) -> Result<String, String> {
     let stream = conn
         .open_stream(
             mousse_net_core::mux::PriorityClass::Interactive,
@@ -1435,6 +1463,53 @@ mod tests {
         );
         assert_eq!(now[0].last_route.as_deref(), Some(route.as_str()));
         drop(side);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Pair with IP record that cannot be dropped (here one that does not
+    /// read) does not keep the removed host's link records: those go, and
+    /// the failure is reported on its own, with the host journaled.
+    #[test]
+    fn a_failed_direct_drop_still_drops_the_link_records() {
+        let dir =
+            std::env::temp_dir().join(format!("mousse-helper-drop-{}", hex(&random_bytes::<6>())));
+        std::fs::create_dir_all(dir.join("direct")).unwrap();
+        let host = hex(&[3u8; 33]);
+        let ticket = [7u8; 32];
+        CompletionStore::in_dir(&dir)
+            .save(&CompletionRecord {
+                ticket_hash: hex(&ticket),
+                host_identity: host.clone(),
+                outcome: COMPLETION_PAIRED.into(),
+                peer: PeerRecord {
+                    name: "host".into(),
+                    identity: host.clone(),
+                    role: "owner".into(),
+                    routes: Vec::new(),
+                    last_route: None,
+                    addresses: Vec::new(),
+                    offered: Vec::new(),
+                    paired_at: 0,
+                },
+                approvals: Vec::new(),
+                expires_at: now_secs() + 3_600,
+                at: now_secs(),
+                relay: None,
+            })
+            .unwrap();
+        std::fs::write(dir.join("direct").join("damaged.pending"), b"damaged").unwrap();
+
+        let peers = PeerStore::in_dir(&dir);
+        let held = peers.lock().unwrap();
+        let dropped = drop_completions(&dir, &held, &host).unwrap();
+        drop(held);
+        assert!(dropped.direct.is_err());
+        assert_eq!(dropped.tickets, vec![ticket]);
+        assert!(CompletionStore::in_dir(&dir).list().unwrap().is_empty());
+        assert_eq!(
+            crate::direct::ForgetJournal::in_dir(&dir).load().unwrap(),
+            vec![host]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

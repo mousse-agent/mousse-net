@@ -32,6 +32,7 @@
 
 mod budget;
 mod changes;
+pub use changes::listed_interface_ips;
 mod engine_ops;
 mod frame;
 mod lan;
@@ -59,6 +60,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+use zeroize::Zeroize;
 
 use mousse_net_core::grants::GrantId;
 use mousse_net_core::identity::IdentityPublicKey;
@@ -209,6 +211,9 @@ struct Shared {
     relay: relay::State,
     /// SSH routes: `ssh.*` and the connection window (Phase 1b §3).
     ssh: Arc<crate::ssh::Ssh>,
+    /// The identities a Pair with IP first contact refuses before its own
+    /// certificate goes out: those this profile denied.
+    direct_denied: mousse_net_io::tls::DeniedCheck,
     info: AppInfo,
     limits: HelperLimits,
     engine: Arc<Engine>,
@@ -309,6 +314,22 @@ struct Core {
     /// paths. A join reads it before it starts and stores the peer only if
     /// it has not changed, checked under the peers lock.
     join_gen: HashMap<IdentityPublicKey, u64>,
+    /// Counts every join made void ([`Core::void_joins`]); a Pair with IP
+    /// join notes it when it starts, before its host is known.
+    join_seq: u64,
+    /// Per peer, the `join_seq` its joins were last made void at: a Pair
+    /// with IP join that started before stores nothing for it.
+    join_voided: HashMap<IdentityPublicKey, u64>,
+}
+
+impl Core {
+    /// Make every join to `pin` running now void (see `join_gen`). Call
+    /// under the peers lock.
+    fn void_joins(&mut self, pin: IdentityPublicKey) {
+        *self.join_gen.entry(pin).or_default() += 1;
+        self.join_seq += 1;
+        self.join_voided.insert(pin, self.join_seq);
+    }
 }
 
 /// Why a connection that finished opening was closed instead of published.
@@ -381,6 +402,9 @@ impl App {
         let limits = *crate::limits::helper();
         let (ended, _) = watch::channel(None);
         let (keep, kicks) = paths::Keep::new();
+        let denied_by = host.clone();
+        let direct_denied: mousse_net_io::tls::DeniedCheck =
+            Arc::new(move |identity| denied_by.is_denied(identity));
         let shared = Arc::new(Shared {
             core: Mutex::new(Core {
                 hello: false,
@@ -402,6 +426,8 @@ impl App {
                 ending: None,
                 peer_gen: HashMap::new(),
                 join_gen: HashMap::new(),
+                join_seq: 0,
+                join_voided: HashMap::new(),
             }),
             wake_writer: Notify::new(),
             ended,
@@ -414,6 +440,7 @@ impl App {
             refusals: refusals::Refusals::in_dir(&info.state_dir),
             relay: relay::State::new(&info),
             ssh: info.ssh.clone(),
+            direct_denied,
             info,
             limits,
             engine,
@@ -422,6 +449,24 @@ impl App {
             shared.clone(),
             shared.admission.watch_hellos(),
         ));
+        // The kept Pair with IP records are recovered, and their flows
+        // registered, before the first request is read: a `join.direct`
+        // for one of them always finds its flow. Must-fail control (tests
+        // only): nothing is recovered at startup.
+        // Each end of a pause starts them again (the hook runs under the
+        // pause's lock, so it only spawns).
+        {
+            let weak = Arc::downgrade(&shared);
+            let runtime = tokio::runtime::Handle::current();
+            shared.removal.on_resume(move || {
+                if let Some(shared) = weak.upgrade() {
+                    runtime.spawn(async move { pairing::resume_direct_now(&shared) });
+                }
+            });
+        }
+        if !cfg!(mousse_control = "direct-no-startup-recovery") {
+            pairing::resume_direct_now(&shared);
+        }
         tokio::spawn(read_stdin(shared.clone()));
         tokio::spawn(write_stdout(shared.clone()));
         tokio::spawn(pairing::watch_pause(shared.clone()));
@@ -581,15 +626,19 @@ impl Shared {
         }
     }
 
-    fn reply(&self, core: &mut Core, value: Value) {
+    fn reply(&self, core: &mut Core, mut value: Value) {
         core.out.json(&value);
+        // A code shown to the owner leaves no copy here but the frame,
+        // which is wiped once written.
+        crate::direct::wipe_code(&mut value);
         self.queued(core);
     }
 
     /// Queue an event for the app.
-    fn event(&self, value: Value) {
+    fn event(&self, mut value: Value) {
         let mut core = lock(&self.core);
         core.out.json(&value);
+        crate::direct::wipe_code(&mut value);
         self.queued(&core);
     }
 
@@ -957,6 +1006,9 @@ impl Shared {
     }
 
     fn on_request(self: &Arc<Self>, map: Map<String, Value>) {
+        // A typed code (`join.direct`, `join.code`) is wiped once the
+        // request is answered.
+        let map = crate::direct::WipeCode(map);
         let id = map.get("id").cloned().unwrap_or(Value::Null);
         let op = map.get("op").and_then(Value::as_str).unwrap_or("");
         let mut core = lock(&self.core);
@@ -1135,11 +1187,11 @@ impl Shared {
             #[cfg(debug_assertions)]
             "test.ssh_dial" => {
                 drop(core);
-                tokio::spawn(ssh_dial_op(self.clone(), id, map));
+                tokio::spawn(ssh_dial_op(self.clone(), id, map.take()));
             }
             op if crate::ssh::OPS.contains(&op) => {
                 drop(core);
-                tokio::spawn(ssh_op(self.clone(), id, op.to_owned(), map));
+                tokio::spawn(ssh_op(self.clone(), id, op.to_owned(), map.take()));
             }
             op if pairing::OPS.contains(&op) => {
                 drop(core);
@@ -1442,8 +1494,10 @@ impl Core {
 async fn read_stdin(shared: Arc<Shared>) {
     let mut stdin = tokio::io::stdin();
     let size = usize::try_from(crate::limits::get().net.io().read_buffer_bytes()).unwrap_or(32_768);
-    let mut buf = vec![0u8; size];
-    let mut inbuf: Vec<u8> = Vec::new();
+    let mut buf = zeroize::Zeroizing::new(vec![0u8; size]);
+    // The bytes read (a typed code among them) are wiped once decoded,
+    // however the reading ends: `RecvBuf` owns that.
+    let mut inbuf = frame::RecvBuf::new(size);
     loop {
         let n = match stdin.read(&mut buf).await {
             Ok(0) | Err(_) => {
@@ -1452,10 +1506,11 @@ async fn read_stdin(shared: Arc<Shared>) {
             }
             Ok(n) => n,
         };
-        inbuf.extend_from_slice(&buf[..n]);
+        inbuf.push(&buf[..n]);
+        buf[..n].zeroize();
         let mut at = 0;
         loop {
-            match frame::decode(&inbuf[at..]) {
+            match frame::decode(&inbuf.pending()[at..]) {
                 Ok(Some((frame, used))) => {
                     at += used;
                     if let Err(end) = shared.on_frame(frame) {
@@ -1470,7 +1525,7 @@ async fn read_stdin(shared: Arc<Shared>) {
                 }
             }
         }
-        inbuf.drain(..at);
+        inbuf.consume(at);
     }
 }
 
@@ -1497,7 +1552,13 @@ async fn write_stdout(shared: Arc<Shared>) {
         };
         // One frame at a time, flushed: an interactive frame waits behind
         // at most the frame being written and the pipe's buffer.
-        if stdout.write_all(&bytes).await.is_err() || stdout.flush().await.is_err() {
+        let mut bytes = bytes;
+        let written = stdout.write_all(&bytes).await.is_ok() && stdout.flush().await.is_ok();
+        // A control frame may carry a code: wiped once written.
+        if matches!(meta, out::Meta::Json) {
+            bytes.zeroize();
+        }
+        if !written {
             shared.end(End::Eof);
             return;
         }

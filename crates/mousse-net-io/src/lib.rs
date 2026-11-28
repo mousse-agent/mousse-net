@@ -49,9 +49,10 @@ pub mod watch;
 
 pub use admission::{HelloSeen, Room, StreamAdmission, BOT_LABELS};
 pub use caller::{
-    is_lan_route, route_rank, Caller, CandidateSource, CodeEntry, DirectJoin, DirectJoinEvent,
-    DirectJoined, DirectPins, DirectResumed, DirectSetup, JoinOutcome, LaterCandidates, NoCode,
-    PathEvent, Reached, RouteClass, Search, Step1Failures,
+    is_lan_route, route_rank, Caller, CandidateSource, CodeEntry, DirectCancel, DirectCancelFailed,
+    DirectDialFailure, DirectJoin, DirectJoinEvent, DirectJoined, DirectPins, DirectResumed,
+    DirectSetup, JoinOutcome, LaterCandidates, NoCode, PathEvent, Reached, RouteClass, Search,
+    Step1Failures,
 };
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use conn::{
@@ -64,7 +65,7 @@ pub use endpoint::{Endpoint, PortChoice};
 pub use error::NetError;
 pub use host::{
     AppliedRemoval, ApprovalRequest, ConnectedGrantError, DirectEvent, DirectInvite, Host,
-    HostConfig, HostEvent, Refusal, RoleEditError, RoleEditing,
+    HostConfig, HostEvent, Refusal, RemovedGrant, RoleEditError, RoleEditing,
 };
 pub use limits::Limits;
 pub use preauth::{ListenerKind, PreAuthSlot, PreAuthStats};
@@ -137,7 +138,13 @@ pub type SharedSigner = Arc<dyn IdentitySigner + Send + Sync>;
         mousse_control = "direct-on-any-transport",
         mousse_control = "direct-miss-closes-at-once",
         mousse_control = "direct-live-place-without-source",
-        mousse_control = "direct-commit-unsaved"
+        mousse_control = "direct-commit-unsaved",
+        mousse_control = "direct-cancel-dropped-on-busy-hold",
+        mousse_control = "direct-cancel-unrecorded",
+        mousse_control = "direct-dial-unchecked",
+        mousse_control = "direct-remove-committed-only",
+        mousse_control = "direct-contact-checked-once",
+        mousse_control = "direct-cancel-waits-forever"
     )
 ))]
 compile_error!("a mousse_control build has a deliberate defect and is for tests only; build it without --release");
@@ -202,7 +209,13 @@ compile_error!("a mousse_control build has a deliberate defect and is for tests 
     mousse_control = "direct-on-any-transport",
     mousse_control = "direct-miss-closes-at-once",
     mousse_control = "direct-live-place-without-source",
-    mousse_control = "direct-commit-unsaved"
+    mousse_control = "direct-commit-unsaved",
+    mousse_control = "direct-cancel-dropped-on-busy-hold",
+    mousse_control = "direct-cancel-unrecorded",
+    mousse_control = "direct-dial-unchecked",
+    mousse_control = "direct-remove-committed-only",
+    mousse_control = "direct-contact-checked-once",
+    mousse_control = "direct-cancel-waits-forever"
 ))]
 const _: () = {
     let profile = env!("MOUSSE_BUILD_PROFILE").as_bytes();
