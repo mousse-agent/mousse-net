@@ -79,6 +79,8 @@ mousse_net_core::define_limits! {
         app_credit_budget_bytes = "APP_CREDIT_BUDGET_BYTES": 8_388_608, [262_144, 1_073_741_824];
         /// App channel: part of that budget only interactive streams may use.
         app_credit_interactive_reserve_bytes = "APP_CREDIT_INTERACTIVE_RESERVE_BYTES": 1_048_576, [0, 1_073_741_824];
+        /// App channel: a pool of its own, apart from that budget, for a bot's chat and calls (`mousse.botsub`, `mousse.botrpc`), which draw on nothing else: thread streams can't take it and bot streams can't take the budget. Not for the browser view (`mousse.botview`, always bulk). One bot stream holds at most a quarter of it (and at most APP_STREAM_CREDIT_BYTES), so a stalled reader can't pin it. Default: one connection's BOT_STREAMS_PER_CONNECTION (16) at 256 KiB each. At least 1 MiB, four full 256 KiB windows; at most 16 MiB, so all app credit stays within the budget plus 16 MiB.
+        app_credit_bot_reserve_bytes = "APP_CREDIT_BOT_RESERVE_BYTES": 4_194_304, [1_048_576, 16_777_216];
         /// App channel: most credit one stream holds at a time, in each direction the helper grants it.
         app_stream_credit_bytes = "APP_STREAM_CREDIT_BYTES": 262_144, [65_536, 16_777_216];
         /// App channel: a stream is read from the engine only while the app's credit covers what is buffered plus this much (at least one engine chunk, 64 KiB).
@@ -95,8 +97,20 @@ mousse_net_core::define_limits! {
         keep_retry_first_ms = "KEEP_RETRY_FIRST_MS": 1_000, [10, 60_000];
         /// Keep connected: longest wait between redials of a host that could not be reached; not below the first wait.
         keep_retry_max_ms = "KEEP_RETRY_MAX_MS": 60_000, [10, 3_600_000];
-        /// Relay first: a direct path takes over from a relayed one unless the relayed path's round trip is shorter by more than this.
+        /// Relay first: a direct path takes over from a relayed one unless the relayed path's round trip is shorter by more than this (a LAN path always does).
         relay_switch_margin_ms = "RELAY_SWITCH_MARGIN_MS": 20, [0, 1_000];
+        /// Moving to the LAN: wait after a host is reached another way before its LAN candidates are first probed; each next wait doubles (Phase 1b §1.4).
+        lan_probe_first_ms = "LAN_PROBE_FIRST_MS": 5_000, [100, 600_000];
+        /// Moving to the LAN: longest wait between probes of one host; not below the first.
+        lan_probe_max_ms = "LAN_PROBE_MAX_MS": 300_000, [100, 3_600_000];
+        /// Moving to the LAN: hosts probed at once (one probe per host).
+        lan_probe_parallel = "LAN_PROBE_PARALLEL": 2, [1, 16];
+        /// Moving to the LAN: a LAN path that ends sooner than this after it came up counts as a flap.
+        lan_stable_ms = "LAN_STABLE_MS": 60_000, [1_000, 3_600_000];
+        /// Moving to the LAN: how long a flap holds off the next probe of that host, and its redials and renewals try the LAN after the tailnet; each next flap doubles it.
+        lan_flap_cooldown_ms = "LAN_FLAP_COOLDOWN_MS": 60_000, [1_000, 3_600_000];
+        /// Moving to the LAN: longest hold-off after flaps; not below the first.
+        lan_flap_cooldown_max_ms = "LAN_FLAP_COOLDOWN_MAX_MS": 1_800_000, [1_000, 86_400_000];
         /// Oldest removal ("remove on all my hosts") a host accepts or an admin device keeps queued; also how long a host keeps removal ids (tighten only).
         removal_max_age_secs = "REMOVAL_MAX_AGE_SECS": 2_592_000, [86_400, 2_592_000];
         /// How long one side of `mousse-removal` waits for the other's message (the removal, or the host's answer).
@@ -159,6 +173,8 @@ mousse_net_core::define_limits! {
         join_probes_max = "JOIN_PROBES_MAX": 2, [1, 2];
         /// App mode: after an inbound connection is live, how long the caller's `HELLO` may take before the connection is closed unannounced.
         inbound_hello_wait_ms = "INBOUND_HELLO_WAIT_MS": 10_000, [100, 60_000];
+        /// App mode: the shortest time between two `peer.incompatible` events for one device (`docs/pair-with-ip-design.md` §5).
+        peer_incompatible_gap_ms = "PEER_INCOMPATIBLE_GAP_MS": 3_600_000, [3_600_000, 86_400_000];
         /// Checks only: how long `init` waits before it makes the endpoint, so a check can stop the app during the first start. Run for the app (`--app`), its stdin closing still ends it at once.
         init_hold_ms = "INIT_HOLD_MS": 0, [0, 60_000];
         /// Through a relay: connect, outer TLS, upgrade, `CALL` or `JOIN`, the splice and step 1, for one try; above the relay's refusal deadline (Phase 3 §B.6).
@@ -234,6 +250,18 @@ mousse_net_core::define_limits! {
             return Err(LimitError::Conflict(format!(
                 "KEEP_RETRY_MAX_MS ({}) is below KEEP_RETRY_FIRST_MS ({})",
                 h.keep_retry_max_ms, h.keep_retry_first_ms
+            )));
+        }
+        if h.lan_probe_max_ms < h.lan_probe_first_ms {
+            return Err(LimitError::Conflict(format!(
+                "LAN_PROBE_MAX_MS ({}) is below LAN_PROBE_FIRST_MS ({})",
+                h.lan_probe_max_ms, h.lan_probe_first_ms
+            )));
+        }
+        if h.lan_flap_cooldown_max_ms < h.lan_flap_cooldown_ms {
+            return Err(LimitError::Conflict(format!(
+                "LAN_FLAP_COOLDOWN_MAX_MS ({}) is below LAN_FLAP_COOLDOWN_MS ({})",
+                h.lan_flap_cooldown_max_ms, h.lan_flap_cooldown_ms
             )));
         }
     }
@@ -620,6 +648,19 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(err.contains("APP_STREAM_CREDIT_BYTES"), "{err}");
+        // The bot credit pool is bounded: all app credit stays within the
+        // budget plus 16 MiB, and the pool holds at least four full 256 KiB
+        // windows, so one stalled bot stream leaves room for the others.
+        for bad in ["16777217", "1048575", "65536", "0"] {
+            let err = Limits::from_vars(vars(&[("MOUSSE_NET_APP_CREDIT_BOT_RESERVE_BYTES", bad)]))
+                .unwrap_err();
+            assert!(err.contains("APP_CREDIT_BOT_RESERVE_BYTES"), "{err}");
+        }
+        assert!(Limits::from_vars(vars(&[(
+            "MOUSSE_NET_APP_CREDIT_BOT_RESERVE_BYTES",
+            "16777216"
+        )]))
+        .is_ok());
         // Hosted handles rotate at least twice an overlap apart (§B.4), so
         // at most two handles per relay are live.
         let err = Limits::from_vars(vars(&[
@@ -642,6 +683,7 @@ mod tests {
         let h = HelperLimits::DEFAULT;
         assert_eq!(h.app_credit_budget_bytes, 8 << 20);
         assert_eq!(h.app_credit_interactive_reserve_bytes, 1 << 20);
+        assert_eq!(h.app_credit_bot_reserve_bytes, 4 << 20);
         assert_eq!(h.app_stream_credit_bytes, 256 << 10);
         assert_eq!(h.app_read_ahead_bytes, 64 << 10);
         assert_eq!(h.app_control_queue_bytes, 1 << 20);

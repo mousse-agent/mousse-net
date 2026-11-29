@@ -24,6 +24,10 @@ mousse_net_core::define_limits! {
         outcome_retry_first_ms = "OUTCOME_RETRY_FIRST_MS": 250, [10, 10_000];
         /// Longest wait between those reconnects; not below the first wait.
         outcome_retry_max_ms = "OUTCOME_RETRY_MAX_MS": 2_000, [10, 60_000];
+        /// Pair with IP joiner: wait before the first recovery of a kept pending record (wire.md 10.9); each next wait doubles.
+        direct_retry_first_ms = "DIRECT_RETRY_FIRST_MS": 1_000, [100, 60_000];
+        /// Pair with IP joiner: longest wait between recoveries of a kept pending record; not below the first wait.
+        direct_retry_max_ms = "DIRECT_RETRY_MAX_MS": 300_000, [1_000, 3_600_000];
         /// Longest time between readings of both clocks for connection deadlines, renewal and the host's step 2 timers (wire.md 6 closes in the second after the deadline; tighten only).
         clock_recheck_ms = "CLOCK_RECHECK_MS": 1_000, [10, 1_000];
         /// How often a write still pending checks the connection deadline.
@@ -52,15 +56,23 @@ mousse_net_core::define_limits! {
         streams_per_endpoint = "STREAMS_PER_ENDPOINT": 128, [1, 1_024];
         /// Engine streams (labels starting `mousse-`) per connection, counted apart from the two caps above so they never take the app's places (tighten only).
         engine_streams_per_connection = "OWN_STREAMS_PER_CONNECTION": 4, [1, 4];
+        /// Bot streams (labels `mousse.botsub`, `mousse.botrpc`, `mousse.botview`) per connection, counted apart from the app's caps so thread streams never take their places, and never taking the app's; a peer's open beyond it is refused with REFUSED_STREAM. At most STREAMS_PER_CONNECTION's default, so a connection queues at most twice its app streams' initial credit.
+        bot_streams_per_connection = "BOT_STREAMS_PER_CONNECTION": 16, [1, 32];
+        /// Bot streams all connections of one endpoint may have open together, apart from STREAMS_PER_ENDPOINT; a peer's open beyond it is refused with REFUSED_STREAM. At most STREAMS_PER_ENDPOINT's default.
+        bot_streams_per_endpoint = "BOT_STREAMS_PER_ENDPOINT": 64, [1, 128];
         /// Caller: candidate addresses for one host dialled at once (Phase 1a §6).
         dial_parallel = "DIAL_PARALLEL": 4, [1, 64];
         /// Caller: how long one candidate address may take to connect and pass step 1 before the next is tried (Phase 1a §6).
         dial_timeout_ms = "DIAL_TIMEOUT_MS": 2_000, [100, 60_000];
-        /// Caller: candidates kept for one search, in order: the last working route, the owner's addresses, approved hints, then browse results (Phase 1b §1.4).
+        /// Caller: candidates kept for one search, LAN first, then tailnet, public and tunnel, then ssh; the last working route first within its class (Phase 1b §1.4).
         dial_max_candidates = "DIAL_MAX_CANDIDATES": 16, [1, 64];
-        /// Caller: wait after the `tcp` tier starts before `ws`/`wss` candidates start (at once when there is no `tcp` candidate; Phase 1b §1.4).
+        /// Caller: of those, places only LAN candidates may take, so browse results that arrive late still fit (at most half of DIAL_MAX_CANDIDATES; Phase 1b §1.4).
+        dial_lan_reserved = "DIAL_LAN_RESERVED": 4, [0, 32];
+        /// Caller: when a LAN candidate is known at the start of a search, how long tailnet candidates wait for it (they start at once when the LAN ones are done; Phase 1b §1.4).
+        lan_head_start_ms = "LAN_HEAD_START_MS": 1_000, [0, 10_000];
+        /// Caller: wait after tailnet candidates start before public `tcp` and `ws`/`wss` candidates start (at once with no LAN or tailnet candidate; Phase 1b §1.4).
         tier_head_start_ms = "TIER_HEAD_START_MS": 500, [0, 10_000];
-        /// Caller: latest start of the `ssh` tier, from the start of the search; it starts earlier once the `tcp` and `ws` tiers are done (Phase 1b §1.4).
+        /// Caller: latest start of the `ssh` tier, from the start of the search; it starts earlier once every other class is done (Phase 1b §1.4).
         dial_fast_tiers_ms = "DIAL_FAST_TIERS_MS": 12_000, [1_000, 60_000];
         /// Caller: one whole search across every tier; past it the search ends unreachable (Phase 1b §1.4).
         dial_search_ms = "DIAL_SEARCH_MS": 45_000, [5_000, 300_000];
@@ -98,6 +110,12 @@ mousse_net_core::define_limits! {
             return Err(LimitError::Conflict(format!(
                 "OUTCOME_RETRY_MAX_MS ({}) is below OUTCOME_RETRY_FIRST_MS ({})",
                 io.outcome_retry_max_ms, io.outcome_retry_first_ms
+            )));
+        }
+        if io.direct_retry_max_ms < io.direct_retry_first_ms {
+            return Err(LimitError::Conflict(format!(
+                "DIRECT_RETRY_MAX_MS ({}) is below DIRECT_RETRY_FIRST_MS ({})",
+                io.direct_retry_max_ms, io.direct_retry_first_ms
             )));
         }
     }
@@ -156,6 +174,27 @@ impl Limits {
                  certificate would be due for renewal at once",
                 out.core.renew_lead_secs(),
                 out.io.cert_lifetime_secs()
+            )));
+        }
+        // Each connection's mux keeps at least every place its admission
+        // gives (app + bot + engine; the driver raises MAX_PEER_STREAMS to
+        // that), so the places together must fit the spec's ceiling on
+        // peer streams, or the app's could take the mux's last ones.
+        let places = out.io.streams_per_connection()
+            + out.io.bot_streams_per_connection()
+            + out.io.engine_streams_per_connection();
+        let ceiling = CoreLimits::SPECS
+            .iter()
+            .find(|s| s.name == "MAX_PEER_STREAMS")
+            .map_or(u64::MAX, |s| s.max);
+        if places > ceiling {
+            return Err(LimitError::Conflict(format!(
+                "STREAMS_PER_CONNECTION ({}) + BOT_STREAMS_PER_CONNECTION ({}) + \
+                 OWN_STREAMS_PER_CONNECTION ({}) is more than the {ceiling} streams a \
+                 peer may have open on one connection",
+                out.io.streams_per_connection(),
+                out.io.bot_streams_per_connection(),
+                out.io.engine_streams_per_connection()
             )));
         }
         Ok(out)
@@ -262,6 +301,25 @@ mod tests {
     }
 
     #[test]
+    fn a_connections_places_fit_the_spec_ceiling_on_peer_streams() {
+        // A lower MAX_PEER_STREAMS is raised per connection, not refused.
+        assert!(Limits::DEFAULT
+            .with_overrides(&[("MAX_PEER_STREAMS", 1)])
+            .is_ok());
+        // 1 024 app + 16 bot + 4 engine places can't fit 1 024.
+        assert!(matches!(
+            Limits::DEFAULT.with_overrides(&[("STREAMS_PER_CONNECTION", 1_024)]),
+            Err(LimitError::Conflict(_))
+        ));
+        assert!(Limits::DEFAULT
+            .with_overrides(&[
+                ("STREAMS_PER_CONNECTION", 1_004),
+                ("BOT_STREAMS_PER_CONNECTION", 16),
+            ])
+            .is_ok());
+    }
+
+    #[test]
     fn limits_that_must_agree_are_checked() {
         assert!(matches!(
             Limits::DEFAULT
@@ -284,6 +342,46 @@ mod tests {
             ])
             .unwrap();
         assert_eq!(l.io().outcome_retry_first_ms(), 5_000);
+    }
+
+    #[test]
+    fn bot_stream_caps_stay_within_the_app_caps_defaults() {
+        let d = IoLimits::DEFAULT;
+        assert_eq!(d.bot_streams_per_connection(), 16);
+        assert_eq!(d.bot_streams_per_endpoint(), 64);
+        let l = Limits::DEFAULT
+            .with_overrides(&[
+                ("BOT_STREAMS_PER_CONNECTION", 32),
+                ("BOT_STREAMS_PER_ENDPOINT", 1),
+            ])
+            .unwrap();
+        assert_eq!(l.io().bot_streams_per_connection(), 32);
+        assert_eq!(l.io().bot_streams_per_endpoint(), 1);
+        // Bounded: bot places can at most double what the app's default
+        // caps let a peer queue unread, and never switch the room off.
+        for (name, bad) in [
+            ("BOT_STREAMS_PER_CONNECTION", 33),
+            ("BOT_STREAMS_PER_CONNECTION", 0),
+            ("BOT_STREAMS_PER_ENDPOINT", 129),
+            ("BOT_STREAMS_PER_ENDPOINT", 0),
+        ] {
+            assert!(
+                matches!(
+                    Limits::DEFAULT.with_overrides(&[(name, bad)]),
+                    Err(LimitError::OutOfRange { .. })
+                ),
+                "{name}={bad}"
+            );
+        }
+        let spec = |name: &str| IoLimits::SPECS.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(
+            spec("BOT_STREAMS_PER_CONNECTION").max,
+            spec("STREAMS_PER_CONNECTION").default
+        );
+        assert_eq!(
+            spec("BOT_STREAMS_PER_ENDPOINT").max,
+            spec("STREAMS_PER_ENDPOINT").default
+        );
     }
 
     #[test]

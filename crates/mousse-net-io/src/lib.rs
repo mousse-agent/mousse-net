@@ -11,7 +11,10 @@
 //!   the step 2 gate over one TLS connection, and hands out streams.
 //! - [`host`]: the host side: accepts connections, runs step 2 and pairing,
 //!   owns the grant table.
-//! - [`caller`]: the caller side: dials known hosts and joins with a ticket.
+//! - [`caller`]: the caller side: dials known hosts and joins with a ticket
+//!   or, with Pair with IP, an address and a code.
+//! - [`direct_records`]: a Pair with IP joiner's ledger, pending records and
+//!   lookup holds.
 //! - [`endpoint`]: one profile's helper on a device: its state directory,
 //!   locks, kept port and profile id.
 //! - [`keystore`] and [`store`]: the identity key and the local state files.
@@ -27,6 +30,7 @@ pub mod caller;
 pub mod certs;
 pub mod clock;
 pub mod conn;
+pub mod direct_records;
 pub mod discovery;
 pub mod endpoint;
 mod error;
@@ -43,20 +47,25 @@ pub mod store;
 pub mod tls;
 pub mod watch;
 
-pub use admission::StreamAdmission;
+pub use admission::{HelloSeen, Room, StreamAdmission, BOT_LABELS};
 pub use caller::{
-    Caller, CandidateSource, CodeEntry, JoinOutcome, LaterCandidates, NoCode, PathEvent, Reached,
-    RouteClass, Search, Step1Failures,
+    is_lan_route, route_rank, Caller, CandidateSource, CodeEntry, DirectCancel, DirectCancelFailed,
+    DirectDialFailure, DirectJoin, DirectJoinEvent, DirectJoined, DirectPins, DirectResumed,
+    DirectSetup, JoinOutcome, LaterCandidates, NoCode, PathEvent, Reached, RouteClass, Search,
+    Step1Failures,
 };
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use conn::{
     CloseReason, ConnStatus, Connection, LivePermit, MuxStream, StreamReader, StreamWriter,
 };
+pub use direct_records::{
+    DirectRecordStore, DirectRecords, MemoryDirectRecords, PendingSlot, PendingSlots,
+};
 pub use endpoint::{Endpoint, PortChoice};
 pub use error::NetError;
 pub use host::{
-    AppliedRemoval, ApprovalRequest, ConnectedGrantError, Host, HostConfig, HostEvent, Refusal,
-    RoleEditError, RoleEditing,
+    AppliedRemoval, ApprovalRequest, ConnectedGrantError, DirectEvent, DirectInvite, Host,
+    HostConfig, HostEvent, Refusal, RemovedGrant, RoleEditError, RoleEditing,
 };
 pub use limits::Limits;
 pub use preauth::{ListenerKind, PreAuthSlot, PreAuthStats};
@@ -115,6 +124,7 @@ pub type SharedSigner = Arc<dyn IdentitySigner + Send + Sync>;
         mousse_control = "stale-renewal-routes",
         mousse_control = "unbounded-candidates",
         mousse_control = "ssh-races-lan",
+        mousse_control = "no-lan-head-start",
         mousse_control = "bind-all-lan-off",
         mousse_control = "pin-stored-memory-only",
         mousse_control = "restricted-store-readable-by-old-helper",
@@ -124,7 +134,17 @@ pub type SharedSigner = Arc<dyn IdentitySigner + Send + Sync>;
         mousse_control = "grant-from-stale-connection",
         mousse_control = "live-permit-ignored",
         mousse_control = "connected-grant-while-paused",
-        mousse_control = "connected-grant-answers-unsaved"
+        mousse_control = "connected-grant-answers-unsaved",
+        mousse_control = "direct-on-any-transport",
+        mousse_control = "direct-miss-closes-at-once",
+        mousse_control = "direct-live-place-without-source",
+        mousse_control = "direct-commit-unsaved",
+        mousse_control = "direct-cancel-dropped-on-busy-hold",
+        mousse_control = "direct-cancel-unrecorded",
+        mousse_control = "direct-dial-unchecked",
+        mousse_control = "direct-remove-committed-only",
+        mousse_control = "direct-contact-checked-once",
+        mousse_control = "direct-cancel-waits-forever"
     )
 ))]
 compile_error!("a mousse_control build has a deliberate defect and is for tests only; build it without --release");
@@ -175,6 +195,7 @@ compile_error!("a mousse_control build has a deliberate defect and is for tests 
     mousse_control = "stale-renewal-routes",
     mousse_control = "unbounded-candidates",
     mousse_control = "ssh-races-lan",
+    mousse_control = "no-lan-head-start",
     mousse_control = "bind-all-lan-off",
     mousse_control = "pin-stored-memory-only",
     mousse_control = "restricted-store-readable-by-old-helper",
@@ -184,7 +205,17 @@ compile_error!("a mousse_control build has a deliberate defect and is for tests 
     mousse_control = "grant-from-stale-connection",
     mousse_control = "live-permit-ignored",
     mousse_control = "connected-grant-while-paused",
-    mousse_control = "connected-grant-answers-unsaved"
+    mousse_control = "connected-grant-answers-unsaved",
+    mousse_control = "direct-on-any-transport",
+    mousse_control = "direct-miss-closes-at-once",
+    mousse_control = "direct-live-place-without-source",
+    mousse_control = "direct-commit-unsaved",
+    mousse_control = "direct-cancel-dropped-on-busy-hold",
+    mousse_control = "direct-cancel-unrecorded",
+    mousse_control = "direct-dial-unchecked",
+    mousse_control = "direct-remove-committed-only",
+    mousse_control = "direct-contact-checked-once",
+    mousse_control = "direct-cancel-waits-forever"
 ))]
 const _: () = {
     let profile = env!("MOUSSE_BUILD_PROFILE").as_bytes();
@@ -285,6 +316,8 @@ pub const CONTROL: Option<&str> = if cfg!(mousse_control = "skip-pin-check") {
     Some("unbounded-candidates")
 } else if cfg!(mousse_control = "ssh-races-lan") {
     Some("ssh-races-lan")
+} else if cfg!(mousse_control = "no-lan-head-start") {
+    Some("no-lan-head-start")
 } else if cfg!(mousse_control = "bind-all-lan-off") {
     Some("bind-all-lan-off")
 } else {

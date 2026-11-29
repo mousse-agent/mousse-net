@@ -9,6 +9,8 @@
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
+mod direct;
+mod direct_joiner;
 mod relay;
 
 use std::collections::VecDeque;
@@ -21,9 +23,11 @@ use rand_core::{Rng, SeedableRng, TryCryptoRng, TryRng};
 use serde_json::{json, Value as J};
 use sha2::Sha256;
 
+use crate::cbor::FieldError;
 use crate::cbor::{self, Value};
 use crate::control::{
-    negotiate_version, AuthorizedState, ControlMessage, HelloOutcome, HelloState, VersionSupport,
+    connection_version, negotiate_version, AuthorizedState, ControlError, ControlMessage,
+    DirectRecovery, HelloOutcome, HelloState, VersionSupport, DIRECT_MINOR_VERSION,
 };
 use crate::grants::{GrantTable, OwnerRef, Role};
 use crate::identity::{IdentityPublicKey, RawSignature, SoftwareKey};
@@ -36,6 +40,7 @@ use crate::pairing::{
     RouteHost, SessionExporters, Ticket, TicketSecret, JOIN_PROOF_KEY_INFO, SID_DOMAIN,
     TICKET_VERSION,
 };
+use crate::pairing::{DirectCode, DirectLookup, DIRECT_CODE_ALPHABET, DIRECT_CODE_LEN};
 use crate::session_cert::{
     self, build_certificate, PendingCertificate, SessionKey, ValidityWindow,
 };
@@ -104,6 +109,9 @@ fn checked_in(name: &str) -> Option<String> {
         "cbor.json",
         "control.json",
         "der-raw.json",
+        "direct-code.json",
+        "direct-host.json",
+        "direct-joiner.json",
         "hello.json",
         "join-proof.json",
         "mux.json",
@@ -573,7 +581,7 @@ fn authz_vectors() -> J {
     let a = hex(identity(&IDENTITY_A).public_key().as_bytes());
     let b = hex(identity(&IDENTITY_B).public_key().as_bytes());
     let now = T + 60;
-    json!({
+    let mut doc = json!({
         "description": "Step 2 on the host after step 1 passed (`cases`), and the caller's gate (`caller_cases`). Host cases: `grants` and `denied` set up the table (grants added in order, then denials), the gate opens at wall time `now` and monotonic time 0 ms, then `steps` run in order. Caller cases: the gate starts awaiting AUTHORIZED; `sent_join_proof` means this side queued a JOIN_PROOF; `promote` means the joiner accepted PAIRED; `host_stream` asks what the host identity `host` may do on a stream it opened, from the caller endpoint's own `local_grants` at `now` (the role of its live grant, or none; wire.md 8.2); `state` is the gate state after the step. Verdicts: allow, ignore, close:<code>.",
         "identities": { "a": a, "b": b },
         "cases": [
@@ -812,7 +820,165 @@ fn authz_vectors() -> J {
                 ],
             },
         ],
-    })
+    });
+    doc["description"] = json!(format!(
+        "{} {}",
+        s_of(&doc["description"]),
+        "Host traffic `join_direct` is a JOIN_DIRECT, which follows the JOIN_PROOF rows. Caller cases with `start` `pairing_only` begin in the pairing-only state of an unpinned Pair with IP connection (wire.md 8.2), shown as `pairing_only:<step>`; `promote_direct` means the pairing layer verified the host's confirmation and accepted PAIRED."
+    ));
+    extend(&mut doc["cases"], direct_host_cases(now));
+    extend(&mut doc["caller_cases"], direct_caller_cases());
+    doc
+}
+
+fn s_of(v: &J) -> &str {
+    v.as_str().expect("string")
+}
+
+fn extend(list: &mut J, more: Vec<J>) {
+    list.as_array_mut().expect("array").extend(more);
+}
+
+/// Host gate rows for `JOIN_DIRECT` (Pair with IP): those of `JOIN_PROOF`.
+fn direct_host_cases(now: u64) -> Vec<J> {
+    vec![
+        json!({
+            "name": "no_grant_join_direct",
+            "description": "A JOIN_DIRECT from a device with no grant is let through like a JOIN_PROOF; once admitted, the connection is pairing only.",
+            "grants": [], "denied": [], "peer": "b", "now": now,
+            "step2": "await_join_proof",
+            "steps": [
+                { "op": "check", "traffic": "join_direct", "verdict": "allow" },
+                { "op": "admit_join_only" },
+                { "op": "check", "traffic": "pairing", "verdict": "allow" },
+                { "op": "check", "traffic": "join_direct", "verdict": "close:protocol_error" },
+            ],
+        }),
+        json!({
+            "name": "no_grant_two_proofs_before_admission",
+            "description": "One proof per connection, even before the host admits it: a JOIN_PROOF after a JOIN_DIRECT closes.",
+            "grants": [], "denied": [], "peer": "b", "now": now,
+            "step2": "await_join_proof",
+            "steps": [
+                { "op": "check", "traffic": "join_direct", "verdict": "allow" },
+                { "op": "check", "traffic": "join_proof", "verdict": "close:protocol_error" },
+            ],
+        }),
+        json!({
+            "name": "no_grant_join_direct_after_join_proof",
+            "grants": [], "denied": [], "peer": "b", "now": now,
+            "step2": "await_join_proof",
+            "steps": [
+                { "op": "check", "traffic": "join_proof", "verdict": "allow" },
+                { "op": "check", "traffic": "join_direct", "verdict": "close:protocol_error" },
+            ],
+        }),
+        json!({
+            "name": "live_grant_one_join_direct",
+            "description": "A granted device may send one JOIN_DIRECT or JOIN_PROOF, before any stream; a second one of either closes.",
+            "grants": [{ "identity": "a", "role": "owner", "expires_at": null }], "denied": [], "peer": "a", "now": now,
+            "step2": "live",
+            "steps": [
+                { "op": "check", "traffic": "join_direct", "verdict": "allow" },
+                { "op": "check", "traffic": "join_proof", "verdict": "close:protocol_error" },
+            ],
+        }),
+        json!({
+            "name": "live_grant_join_direct_after_stream",
+            "grants": [{ "identity": "a", "role": "owner", "expires_at": null }], "denied": [], "peer": "a", "now": now,
+            "step2": "live",
+            "steps": [
+                { "op": "check", "traffic": "stream", "verdict": "allow" },
+                { "op": "check", "traffic": "join_direct", "verdict": "close:protocol_error" },
+            ],
+        }),
+    ]
+}
+
+/// The pairing-only caller state.
+fn direct_caller_cases() -> Vec<J> {
+    vec![
+        json!({
+            "name": "pairing_only_pairs",
+            "description": "An unpinned Pair with IP connection: the host answers JOIN_DIRECT with AUTHORIZED join_only, the code exchange runs, PAIRED arrives, and only promote_direct makes the connection live.",
+            "start": "pairing_only",
+            "steps": [
+                { "op": "check", "traffic": "hello", "verdict": "allow", "state": "pairing_only:awaiting_answer" },
+                { "op": "check", "traffic": "keepalive", "verdict": "allow", "state": "pairing_only:awaiting_answer" },
+                { "op": "check", "traffic": "authorized_join_only", "verdict": "allow", "state": "pairing_only:join_only" },
+                { "op": "check", "traffic": "pairing", "verdict": "allow", "state": "pairing_only:join_only" },
+                { "op": "promote_direct", "state": "pairing_only:join_only" },
+                { "op": "check", "traffic": "paired", "verdict": "allow", "state": "pairing_only:paired" },
+                { "op": "check", "traffic": "pairing", "verdict": "ignore", "state": "pairing_only:paired" },
+                { "op": "promote_direct", "state": "live" },
+                { "op": "check", "traffic": "stream", "verdict": "allow", "state": "live" },
+            ],
+        }),
+        json!({
+            "name": "pairing_only_live_notice_then_answer",
+            "description": "The host already grants this device: step 2's AUTHORIZED live is only a notice and the connection stays pairing only.",
+            "start": "pairing_only",
+            "steps": [
+                { "op": "check", "traffic": "authorized_live", "verdict": "allow", "state": "pairing_only:notice_seen" },
+                { "op": "check", "traffic": "authorized_join_only", "verdict": "allow", "state": "pairing_only:join_only" },
+            ],
+        }),
+        json!({
+            "name": "pairing_only_second_authorized_live",
+            "start": "pairing_only",
+            "steps": [
+                { "op": "check", "traffic": "authorized_live", "verdict": "allow", "state": "pairing_only:notice_seen" },
+                { "op": "check", "traffic": "authorized_live", "verdict": "close:protocol_error", "state": "closed:protocol_error" },
+            ],
+        }),
+        json!({
+            "name": "pairing_only_code_exchange_before_join_only",
+            "start": "pairing_only",
+            "steps": [
+                { "op": "check", "traffic": "authorized_live", "verdict": "allow", "state": "pairing_only:notice_seen" },
+                { "op": "check", "traffic": "pairing", "verdict": "close:protocol_error", "state": "closed:protocol_error" },
+            ],
+        }),
+        json!({
+            "name": "pairing_only_paired_before_join_only",
+            "start": "pairing_only",
+            "steps": [
+                { "op": "check", "traffic": "paired", "verdict": "close:protocol_error", "state": "closed:protocol_error" },
+            ],
+        }),
+        json!({
+            "name": "pairing_only_refuses_streams",
+            "description": "No stream at any step before promote_direct.",
+            "start": "pairing_only",
+            "steps": [
+                { "op": "check", "traffic": "authorized_join_only", "verdict": "allow", "state": "pairing_only:join_only" },
+                { "op": "check", "traffic": "paired", "verdict": "allow", "state": "pairing_only:paired" },
+                { "op": "check", "traffic": "stream", "verdict": "close:protocol_error", "state": "closed:protocol_error" },
+            ],
+        }),
+        json!({
+            "name": "pairing_only_stream_first",
+            "start": "pairing_only",
+            "steps": [
+                { "op": "check", "traffic": "stream", "verdict": "close:protocol_error", "state": "closed:protocol_error" },
+            ],
+        }),
+        json!({
+            "name": "pairing_only_second_join_only",
+            "start": "pairing_only",
+            "steps": [
+                { "op": "check", "traffic": "authorized_join_only", "verdict": "allow", "state": "pairing_only:join_only" },
+                { "op": "check", "traffic": "authorized_join_only", "verdict": "close:protocol_error", "state": "closed:protocol_error" },
+            ],
+        }),
+        json!({
+            "name": "pairing_only_join_direct_from_host",
+            "start": "pairing_only",
+            "steps": [
+                { "op": "check", "traffic": "caller_only", "verdict": "close:protocol_error", "state": "closed:protocol_error" },
+            ],
+        }),
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -1287,6 +1453,99 @@ fn der_raw_vectors() -> J {
 }
 
 // ---------------------------------------------------------------------------
+// Direct code
+// ---------------------------------------------------------------------------
+
+fn direct_code_json(code: &DirectCode) -> J {
+    json!({
+        "code": code.as_str(),
+        "lookup": code.lookup().as_str(),
+        "secret": hex(code.secret().as_bytes()),
+    })
+}
+
+fn direct_code_vectors() -> J {
+    let mut seeded = [0u8; DIRECT_CODE_LEN];
+    ChaCha20Rng::from_seed([0x5a; 32]).fill_bytes(&mut seeded);
+    let ascending: [u8; DIRECT_CODE_LEN] = std::array::from_fn(|i| i as u8);
+    let draws: [(&str, [u8; DIRECT_CODE_LEN]); 7] = [
+        ("all_zero", [0x00; DIRECT_CODE_LEN]),
+        ("all_ones", [0xff; DIRECT_CODE_LEN]),
+        ("digits", ascending),
+        ("high_bits_ignored", ascending.map(|b| b | 0xe0)),
+        ("first_letters", ascending.map(|b| b + 0x0a)),
+        ("last_letters", ascending.map(|b| b + 0x14)),
+        ("seeded", seeded),
+    ];
+    let draws: Vec<J> = draws
+        .iter()
+        .map(|(name, draw)| {
+            let code = DirectCode::from_draw(draw);
+            let mut case = direct_code_json(&code);
+            case["name"] = json!(name);
+            case["draw"] = json!(hex(draw));
+            case["display"] = json!(code.to_display().as_str());
+            case
+        })
+        .collect();
+    let accepted: Vec<J> = [
+        ("canonical", "K7QM2XPA9RTE"),
+        ("display_form", "K7QM-2XPA-9RTE"),
+        ("lowercase", "k7qm-2xpa-9rte"),
+        ("mixed_case", "k7Qm2xPa9rTe"),
+        ("spaces", "K7QM 2XPA 9RTE"),
+        ("leading_and_trailing_spaces", "  K7QM2XPA9RTE  "),
+        ("extra_dashes", "--K7QM--2XPA--9RTE--"),
+        ("spaces_and_dashes_anywhere", "K 7-Q M2X-P A9R-T E"),
+        ("o_reads_as_zero", "OoOo-0000-0000"),
+        ("i_and_l_read_as_one", "IiLl-1111-1111"),
+        ("all_folding_lowercase", "oil0-ilo1-loil"),
+    ]
+    .iter()
+    .map(|(name, input)| {
+        let code = DirectCode::parse(input).expect("accepted input");
+        let mut case = direct_code_json(&code);
+        case["name"] = json!(name);
+        case["input"] = json!(input);
+        case
+    })
+    .collect();
+    let rejected: Vec<J> = [
+        ("empty", ""),
+        ("only_separators", " - - "),
+        ("eleven_characters", "K7QM-2XPA-9RT"),
+        ("thirteen_characters", "K7QM-2XPA-9RTEX"),
+        ("u_is_not_in_the_alphabet", "K7QM-2XPA-9RTU"),
+        ("lowercase_u", "k7qm-2xpa-9rtu"),
+        ("dot_separator", "K7QM.2XPA.9RTE"),
+        ("underscore_separator", "K7QM_2XPA_9RTE"),
+        ("tab", "K7QM\t2XPA9RTE"),
+        ("newline", "K7QM2XPA9RTE\n"),
+        ("non_ascii_letter", "K7QM-2XPA-9RTÉ"),
+        ("fullwidth_digits", "１２３４５６７８９０１２"),
+        ("cyrillic_o", "K7QМ-2XPA-9RTО"),
+        ("no_break_space", "K7QM\u{a0}2XPA9RTE"),
+        ("bad_character_before_length", "K7QM!"),
+        ("bad_character_after_twelve", "K7QM2XPA9RTE!"),
+        ("bad_character_after_thirteen", "K7QM2XPA9RTEX!"),
+        ("long_s_is_not_ascii", "K7QM2XPA9RT\u{17f}"),
+    ]
+    .iter()
+    .map(|(name, input)| {
+        let error = DirectCode::parse(input).expect_err("rejected input");
+        json!({ "name": name, "input": input, "error": error.code() })
+    })
+    .collect();
+    json!({
+        "description": "The direct code (spec wire.md 10.9). `draws`: 12 drawn bytes to the code, its display form, the lookup (characters 1 to 4) and the secret (characters 5 to 12, as hex of their ASCII bytes). `accepted`: typed text to the canonical code. `rejected`: typed text that is not a code, with the error; a bad character is reported before a wrong length.",
+        "alphabet": std::str::from_utf8(DIRECT_CODE_ALPHABET).expect("ascii"),
+        "draws": draws,
+        "accepted": accepted,
+        "rejected": rejected,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Mux frames and control messages
 // ---------------------------------------------------------------------------
 
@@ -1519,7 +1778,7 @@ fn control_vectors() -> J {
             role: Role::owner(),
         },
     ];
-    let valid: Vec<J> = messages
+    let mut valid: Vec<J> = messages
         .iter()
         .map(|m| {
             let bytes = m.encode();
@@ -1527,8 +1786,69 @@ fn control_vectors() -> J {
             json!({ "type": m.type_number(), "hex": hex(&bytes) })
         })
         .collect();
+    let lookup = DirectLookup::from_canonical("K7QM").expect("lookup");
+    let receipt = InvitationId([0xcc; 16]);
+    let direct = [
+        (
+            "join_direct",
+            ControlMessage::JoinDirect {
+                lookup: lookup.clone(),
+                name: "Laptop".into(),
+                recovery: None,
+            },
+        ),
+        (
+            "join_direct_recovery",
+            ControlMessage::JoinDirect {
+                lookup: lookup.clone(),
+                name: "Laptop".into(),
+                recovery: Some(DirectRecovery {
+                    receipt,
+                    cancel: false,
+                }),
+            },
+        ),
+        (
+            "join_direct_cancel",
+            ControlMessage::JoinDirect {
+                lookup,
+                name: "Laptop".into(),
+                recovery: Some(DirectRecovery {
+                    receipt,
+                    cancel: true,
+                }),
+            },
+        ),
+        (
+            "authorized_direct",
+            ControlMessage::AuthorizedDirect {
+                invitation: receipt,
+                not_received: false,
+            },
+        ),
+        (
+            "authorized_direct_not_received",
+            ControlMessage::AuthorizedDirect {
+                invitation: receipt,
+                not_received: true,
+            },
+        ),
+    ];
+    let mut before_minor_4 = Vec::new();
+    for (name, m) in &direct {
+        let bytes = m.encode();
+        assert_eq!(
+            &ControlMessage::decode_at(&bytes, DIRECT_MINOR_VERSION).expect("round trip"),
+            m
+        );
+        valid.push(json!({ "name": name, "type": m.type_number(), "minor": DIRECT_MINOR_VERSION, "hex": hex(&bytes) }));
+        let error = ControlMessage::decode_at(&bytes, DIRECT_MINOR_VERSION - 1)
+            .expect_err("not at minor 3");
+        before_minor_4
+            .push(json!({ "name": name, "hex": hex(&bytes), "error": control_error_name(&error) }));
+    }
     let enc = |entries: Vec<(u64, Value)>| hex(&cbor::encode(&Value::Map(entries)));
-    json!({
+    let mut doc = json!({
         "description": "Control messages (spec wire.md, \"Control messages\"). Valid messages decode and re-encode to `hex`. Invalid ones are rejected; the connection closes with protocol_error.",
         "valid": valid,
         "invalid": [
@@ -1554,7 +1874,196 @@ fn control_vectors() -> J {
                 (0, Value::Uint(4)), (1, Value::Bytes(vec![0; 16])), (2, Value::Bytes(vec![0; 1025])),
             ]) },
         ],
-    })
+    });
+    extend(&mut doc["invalid"], direct_invalid_controls());
+    doc["before_minor_4"] = json!(before_minor_4);
+    doc["description"] = json!(format!(
+        "{} {}",
+        s_of(&doc["description"]),
+        "Cases with `minor` hold messages defined from that agreed minor version on (JOIN_DIRECT, AUTHORIZED keys 2 and 3, wire.md 11); they are decoded as on a connection that agreed it. Every rejection closes with protocol_error; for diagnostics, the minor-4 cases also name the first rule broken in `error`: unknown_type, missing:<key>, unknown_field:<key>, wrong_type:<key>, invalid:<key> or cbor. `before_minor_4`: valid minor-4 messages received on a connection that agreed minor 3, rejected as a minor-3 decoder rejects them."
+    ));
+    doc
+}
+
+/// The name of a control-message error in vectors.
+fn control_error_name(e: &ControlError) -> String {
+    match e {
+        ControlError::TooLarge => "too_large".into(),
+        ControlError::UnknownType(_) => "unknown_type".into(),
+        ControlError::Field(FieldError::Cbor(_)) => "cbor".into(),
+        ControlError::Field(FieldError::NotAMap) => "not_a_map".into(),
+        ControlError::Field(FieldError::Missing(k)) => format!("missing:{k}"),
+        ControlError::Field(FieldError::Unknown(k)) => format!("unknown_field:{k}"),
+        ControlError::Field(FieldError::WrongType(k)) => format!("wrong_type:{k}"),
+        ControlError::Field(FieldError::Invalid(k)) => format!("invalid:{k}"),
+    }
+}
+
+/// Malformed `JOIN_DIRECT` and `AUTHORIZED` keys 2 and 3, decoded at minor 4.
+fn direct_invalid_controls() -> Vec<J> {
+    let id = || Value::Bytes(vec![0xcc; 16]);
+    let text = |s: &str| Value::Text(s.into());
+    let join = |extra: Vec<(u64, Value)>| {
+        let mut e = vec![(0, Value::Uint(7)), (1, text("K7QM")), (2, text("Laptop"))];
+        e.extend(extra);
+        e
+    };
+    let authorized = |state: u64, extra: Vec<(u64, Value)>| {
+        let mut e = vec![(0, Value::Uint(2)), (1, Value::Uint(state))];
+        e.extend(extra);
+        e
+    };
+    // Canonical CBOR has no `true` (wire.md 3): the last value byte `01`
+    // becomes `f5`.
+    let with_true = |entries: Vec<(u64, Value)>| {
+        let mut bytes = cbor::encode(&Value::Map(entries));
+        if let Some(last) = bytes.last_mut() {
+            *last = 0xf5;
+        }
+        bytes
+    };
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "join_direct_lookup_3_characters",
+            cbor::encode(&Value::Map(vec![
+                (0, Value::Uint(7)),
+                (1, text("K7Q")),
+                (2, text("Laptop")),
+            ])),
+        ),
+        (
+            "join_direct_lookup_5_characters",
+            cbor::encode(&Value::Map(vec![
+                (0, Value::Uint(7)),
+                (1, text("K7QM2")),
+                (2, text("Laptop")),
+            ])),
+        ),
+        (
+            "join_direct_lookup_lowercase",
+            cbor::encode(&Value::Map(vec![
+                (0, Value::Uint(7)),
+                (1, text("k7qm")),
+                (2, text("Laptop")),
+            ])),
+        ),
+        (
+            "join_direct_lookup_letter_o",
+            cbor::encode(&Value::Map(vec![
+                (0, Value::Uint(7)),
+                (1, text("K7QO")),
+                (2, text("Laptop")),
+            ])),
+        ),
+        (
+            "join_direct_lookup_as_bytes",
+            cbor::encode(&Value::Map(vec![
+                (0, Value::Uint(7)),
+                (1, Value::Bytes(b"K7QM".to_vec())),
+                (2, text("Laptop")),
+            ])),
+        ),
+        (
+            "join_direct_without_lookup",
+            cbor::encode(&Value::Map(vec![(0, Value::Uint(7)), (2, text("Laptop"))])),
+        ),
+        (
+            "join_direct_without_name",
+            cbor::encode(&Value::Map(vec![(0, Value::Uint(7)), (1, text("K7QM"))])),
+        ),
+        (
+            "join_direct_empty_name",
+            cbor::encode(&Value::Map(vec![
+                (0, Value::Uint(7)),
+                (1, text("K7QM")),
+                (2, text("")),
+            ])),
+        ),
+        (
+            "join_direct_name_129_bytes",
+            cbor::encode(&Value::Map(vec![
+                (0, Value::Uint(7)),
+                (1, text("K7QM")),
+                (2, text(&"n".repeat(129))),
+            ])),
+        ),
+        (
+            "join_direct_receipt_15_bytes",
+            cbor::encode(&Value::Map(join(vec![(3, Value::Bytes(vec![0xcc; 15]))]))),
+        ),
+        (
+            "join_direct_receipt_as_text",
+            cbor::encode(&Value::Map(join(vec![(3, text("receipt"))]))),
+        ),
+        (
+            "join_direct_cancel_without_receipt",
+            cbor::encode(&Value::Map(join(vec![(4, Value::Uint(1))]))),
+        ),
+        (
+            "join_direct_cancel_0",
+            cbor::encode(&Value::Map(join(vec![(3, id()), (4, Value::Uint(0))]))),
+        ),
+        (
+            "join_direct_cancel_2",
+            cbor::encode(&Value::Map(join(vec![(3, id()), (4, Value::Uint(2))]))),
+        ),
+        (
+            "join_direct_cancel_true",
+            with_true(join(vec![(3, id()), (4, Value::Uint(1))])),
+        ),
+        (
+            "join_direct_extra_key",
+            cbor::encode(&Value::Map(join(vec![(3, id()), (5, Value::Uint(1))]))),
+        ),
+        (
+            "authorized_invitation_with_live",
+            cbor::encode(&Value::Map(authorized(1, vec![(2, id())]))),
+        ),
+        (
+            "authorized_invitation_15_bytes",
+            cbor::encode(&Value::Map(authorized(
+                2,
+                vec![(2, Value::Bytes(vec![0xcc; 15]))],
+            ))),
+        ),
+        (
+            "authorized_not_received_without_invitation",
+            cbor::encode(&Value::Map(authorized(2, vec![(3, Value::Uint(1))]))),
+        ),
+        (
+            "authorized_not_received_with_live",
+            cbor::encode(&Value::Map(authorized(
+                1,
+                vec![(2, id()), (3, Value::Uint(1))],
+            ))),
+        ),
+        (
+            "authorized_not_received_0",
+            cbor::encode(&Value::Map(authorized(
+                2,
+                vec![(2, id()), (3, Value::Uint(0))],
+            ))),
+        ),
+        (
+            "authorized_not_received_true",
+            with_true(authorized(2, vec![(2, id()), (3, Value::Uint(1))])),
+        ),
+        (
+            "authorized_extra_key",
+            cbor::encode(&Value::Map(authorized(
+                2,
+                vec![(2, id()), (4, Value::Uint(1))],
+            ))),
+        ),
+    ];
+    cases
+        .into_iter()
+        .map(|(name, bytes)| {
+            let error = ControlMessage::decode_at(&bytes, DIRECT_MINOR_VERSION)
+                .expect_err("invalid control message");
+            json!({ "name": name, "minor": DIRECT_MINOR_VERSION, "hex": hex(&bytes), "error": control_error_name(&error) })
+        })
+        .collect()
 }
 
 fn hello_vectors() -> J {
@@ -1564,7 +2073,7 @@ fn hello_vectors() -> J {
         oldest_minor,
     };
     let case = |name: &str, local: VersionSupport, peer: (u64, u64)| {
-        let result = match negotiate_version(local, peer.0, peer.1) {
+        let outcome = |r: Result<u64, ErrorCode>| match r {
             Ok(minor) => json!(minor),
             Err(code) => json!(format!("close:{}", code.name())),
         };
@@ -1572,7 +2081,8 @@ fn hello_vectors() -> J {
             "name": name,
             "local": { "major": local.major, "minor": local.minor, "oldest_minor": local.oldest_minor },
             "peer": { "major": peer.0, "minor": peer.1 },
-            "result": result,
+            "result": outcome(negotiate_version(local, peer.0, peer.1)),
+            "connection": outcome(connection_version(local, peer.0, peer.1)),
         })
     };
     let local = VersionSupport::LOCAL;
@@ -1603,7 +2113,7 @@ fn hello_vectors() -> J {
         })
     };
     json!({
-        "description": "HELLO version negotiation (spec wire.md, \"Versions\"). `local` is what the receiving side speaks (its newest and oldest minor version), `peer` is the HELLO it received. `result` is the minor version both sides use, or the close code. `this_build` is what this mousse-net-core build speaks; `hello` is its HELLO. `repeated`: several HELLOs arrive on one connection, as control-message bytes, in order. Only the first counts; each later one is `ignored`, whatever it holds. `agreed` is the connection's minor version at the end (null if the first HELLO closed it).",
+        "description": "HELLO version negotiation (spec wire.md, \"Versions\"). `local` is what the receiving side speaks (its newest and oldest minor version), `peer` is the HELLO it received. `result` is the minor version from the receiving side's own range (steps 1 to 4), or the close code. `connection` is what the connection does: the same, except that it also closes with `UNSUPPORTED_VERSION` when the peer would refuse `result` (below the peer's minor - 1, which a peer never speaks). `this_build` is what this mousse-net-core build speaks; `hello` is its HELLO. `repeated`: several HELLOs arrive on one connection, as control-message bytes, in order. Only the first counts; each later one is `ignored`, whatever it holds. `agreed` is the connection's minor version at the end (null if the first HELLO closed it).",
         "this_build": { "major": local.major, "minor": local.minor, "oldest_minor": local.oldest_minor },
         "hello": hex(&ControlMessage::hello().encode()),
         "cases": [
@@ -2473,10 +2983,13 @@ fn all_vectors() -> Vec<(&'static str, J)> {
         ("join-proof.json", proof_vectors()),
         ("cbor.json", cbor_vectors()),
         ("der-raw.json", der_raw_vectors()),
+        ("direct-code.json", direct_code_vectors()),
         ("mux.json", mux_vectors()),
         ("control.json", control_vectors()),
         ("hello.json", hello_vectors()),
         ("pairing-attempts.json", pairing_attempt_vectors()),
+        ("direct-host.json", direct::direct_host_vectors()),
+        ("direct-joiner.json", direct_joiner::direct_joiner_vectors()),
         ("relay-admission.json", relay::relay_admission_vectors()),
     ]
 }

@@ -28,7 +28,7 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_JOIN_PROOF_WAIT_MS` | 10000 | 1000 to 10000 | Host: time a connection with no grant has to send its `JOIN_PROOF` (wire.md 8). |
 | `MOUSSE_NET_KEEPALIVE_MS` | 15000 | 1000 to 15000 | `PING` after this long without sending (wire.md 9.4). |
 | `MOUSSE_NET_IDLE_TIMEOUT_MS` | 45000 | 30000 to 45000 | Close after this long without receiving; at least two of the peer's keepalives (wire.md 9.4). |
-| `MOUSSE_NET_MAX_PEER_STREAMS` | 1024 | 1 to 1024 | Streams the peer may have open; more are refused (wire.md 9.2). |
+| `MOUSSE_NET_MAX_PEER_STREAMS` | 1024 | 1 to 1024 | Streams the peer may have open; more are refused (wire.md 9.2). Checked before the I/O layer's places, so on each connection it is raised, where lower, to every place that connection's stream admission gives: `STREAMS_PER_CONNECTION` + `BOT_STREAMS_PER_CONNECTION` + `OWN_STREAMS_PER_CONNECTION` (52 by default). That sum may not pass 1024; a larger one stops startup. |
 | `MOUSSE_NET_SEND_CHUNK_BYTES` | 16384 | 1024 to 16384 | Largest `DATA` payload sent (wire.md 9.4). |
 | `MOUSSE_NET_CREDIT_RETURN_BYTES` | 65536 | 1024 to 65536 | Consumed bytes that trigger a `CREDIT` (wire.md 9.3). |
 | `MOUSSE_NET_CLOCK_SKEW_SECS` | 600 | 0 to 600 | Clock difference allowed on peer-signed times: certificates, session deadlines, ticket expiry (wire.md 1). |
@@ -38,6 +38,12 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_TICKET_LIFETIME_SECS` | 600 | 60 to 600 | How long a new pairing ticket is valid (wire.md 10.2). |
 | `MOUSSE_NET_HOST_ATTEMPTS_PER_INVITATION` | 3 | 1 to 3 | Code attempts the host allows per invitation (wire.md 10.7). |
 | `MOUSSE_NET_JOINER_ATTEMPTS_PER_FLOW` | 3 | 1 to 3 | Code attempts the joiner allows per ticket; the stored record holds at most 3 (wire.md 10.7). |
+| `MOUSSE_NET_DIRECT_INVITE_LIFETIME_SECS` | 600 | 60 to 600 | Pair with IP: how long a new invitation takes lookups and attempts (wire.md 10.9). |
+| `MOUSSE_NET_DIRECT_HOST_ATTEMPTS` | 5 | 1 to 5 | Pair with IP: code attempts the host allows per invitation (wire.md 10.9). |
+| `MOUSSE_NET_DIRECT_JOINER_ATTEMPTS` | 5 | 1 to 5 | Pair with IP: code attempts the joiner allows per typed lookup in 24 h (wire.md 10.9). |
+| `MOUSSE_NET_DIRECT_ALLOW_WINDOW_SECS` | 300 | 60 to 300 | Pair with IP: how long after a device passed the code its request may be allowed and claimed, also past the invitation's expiry (wire.md 10.9). |
+| `MOUSSE_NET_DIRECT_MAX_OPEN` | 4 | 1 to 4 | Pair with IP: invitations open at once on one endpoint (wire.md 10.9). |
+| `MOUSSE_NET_DIRECT_MISS_HOLD_MS` | 1000 | 1000 to 5000 | Pair with IP: how long the host holds a `JOIN_DIRECT` that found no invitation, with its pre-authorization place, before it closes; lengthen only (wire.md 10.9). |
 
 ## I/O
 
@@ -47,6 +53,8 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_OUTCOME_RETRIES` | 4 | 0 to 20 | Reconnects a join makes to learn an outcome a dropped connection left pending. |
 | `MOUSSE_NET_OUTCOME_RETRY_FIRST_MS` | 250 | 10 to 10000 | Wait before the first of those reconnects; each next wait doubles. |
 | `MOUSSE_NET_OUTCOME_RETRY_MAX_MS` | 2000 | 10 to 60000 | Longest of those waits; not below the first. |
+| `MOUSSE_NET_DIRECT_RETRY_FIRST_MS` | 1000 | 100 to 60000 | Pair with IP joiner: wait before the first recovery of a kept pending record (wire.md 10.9); each next wait doubles. |
+| `MOUSSE_NET_DIRECT_RETRY_MAX_MS` | 300000 | 1000 to 3600000 | Longest wait between those recoveries; not below the first. |
 | `MOUSSE_NET_CLOCK_RECHECK_MS` | 1000 | 10 to 1000 | Longest time between readings of both clocks: connection deadlines, renewal, the host's step 2 timers (wire.md 6). |
 | `MOUSSE_NET_DEADLINE_POLL_MS` | 50 | 1 to 1000 | How often a pending write checks the connection deadline. |
 | `MOUSSE_NET_CLOSE_LINGER_MS` | 2000 | 100 to 30000 | Time a closing connection has to send its last frame and shut the pipe, while it reads and drops what the peer still sends. |
@@ -58,14 +66,18 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_CERT_LIFETIME_SECS` | 86400 | 3600 to 86400 | Lifetime of the session certificates this device issues; verifiers reject more than 24 h (wire.md 5.2). |
 | `MOUSSE_NET_MDNS_ROTATE_MS` | 900000 | 60000 to 900000 | How often the mDNS instance name changes (privacy.md). |
 | `MOUSSE_NET_MDNS_ROTATE_CHECK_MS` | 5000 | 100 to 30000 | How often the advertiser checks whether the name is due to change. |
-| `MOUSSE_NET_STREAMS_PER_CONNECTION` | 32 | 1 to 1024 | Open streams on one connection, both directions counted. A peer's open past it is reset with `REFUSED_STREAM`; an own open fails with `StreamLimit`. With the engine's 256 KiB initial credit per stream, this bounds what one connection can queue unread (wire.md 9.2). |
-| `MOUSSE_NET_OWN_STREAMS_PER_CONNECTION` | 4 | 1 to 4 | Engine streams (labels starting `mousse-`, wire.md 9.5) open on one connection, both directions counted apart from `STREAMS_PER_CONNECTION` and `STREAMS_PER_ENDPOINT`, so the engine never takes the app's places. A peer's open past it is reset with `REFUSED_STREAM`. Tighten only. |
+| `MOUSSE_NET_STREAMS_PER_CONNECTION` | 32 | 1 to 1024 | Open streams on one connection, both directions counted. A peer's open past it is reset with `REFUSED_STREAM`; an own open fails with `StreamLimit`. With the engine's 256 KiB initial credit per stream, this and the two places below bound what one connection can queue unread: 52 streams, 13 MiB by default (wire.md 9.2). |
+| `MOUSSE_NET_BOT_STREAMS_PER_CONNECTION` | 16 | 1 to 32 | Bot streams (labels `mousse.botsub`, `mousse.botrpc`, `mousse.botview`) open on one connection, both directions counted apart from `STREAMS_PER_CONNECTION`, `STREAMS_PER_ENDPOINT` and `OWN_STREAMS_PER_CONNECTION`, so thread streams filling those never refuse a bot's chat, call or browser view. Bot streams never take the app's places either: one past this cap is refused (`REFUSED_STREAM` from a peer, `StreamLimit` for an own open). At most 32, the app's default per-connection cap. |
+| `MOUSSE_NET_BOT_STREAMS_PER_ENDPOINT` | 64 | 1 to 128 | Bot streams all connections of one endpoint may have open together, apart from `STREAMS_PER_ENDPOINT`. With it, an endpoint's app and bot streams hold at most 192 × 256 KiB = 48 MiB of initial credit by default, plus 1 MiB per connection for engine streams. At most 128, the app's default endpoint cap. |
+| `MOUSSE_NET_OWN_STREAMS_PER_CONNECTION` | 4 | 1 to 4 | Engine streams (labels starting `mousse-`, wire.md 9.5) open on one connection, both directions counted apart from `STREAMS_PER_CONNECTION`, `STREAMS_PER_ENDPOINT` and the bot places, so the engine never takes the app's places. A peer's open past it is reset with `REFUSED_STREAM`. Tighten only. |
 | `MOUSSE_NET_STREAMS_PER_ENDPOINT` | 128 | 1 to 1024 | Open streams on all of an endpoint's connections together, host and caller sides alike; past it as above. |
 | `MOUSSE_NET_DIAL_PARALLEL` | 4 | 1 to 64 | Caller: candidate addresses for one host dialled at once (Phase 1a §6). |
 | `MOUSSE_NET_DIAL_TIMEOUT_MS` | 2000 | 100 to 60000 | Caller: time one candidate address has to connect and pass step 1 before it is given up (Phase 1a §6). |
-| `MOUSSE_NET_DIAL_MAX_CANDIDATES` | 16 | 1 to 64 | Caller: candidates kept for one search, in order: the last working route, the owner's addresses, approved hints, then browse results (Phase 1b §1.4). |
-| `MOUSSE_NET_TIER_HEAD_START_MS` | 500 | 0 to 10000 | Caller: wait after the `tcp` tier starts before `ws`/`wss` candidates start; at once when there is no `tcp` candidate. Also when the `ssh` tier starts if the last working route was `ssh`. |
-| `MOUSSE_NET_DIAL_FAST_TIERS_MS` | 12000 | 1000 to 60000 | Caller: latest start of the `ssh` tier, from the start of the search; it starts earlier once the `tcp` and `ws` tiers are done, so an SSH login never races a LAN path. |
+| `MOUSSE_NET_DIAL_MAX_CANDIDATES` | 16 | 1 to 64 | Caller: candidates dialled in one search, in class order: LAN, tailnet, internet and tunnel, then SSH (Phase 1b §1.4). A hostname counts with the class it resolves to. |
+| `MOUSSE_NET_DIAL_LAN_RESERVED` | 4 | 0 to 32 | Caller: of those, places only LAN candidates may take, so tailnet and internet hints or a browse result never crowd the LAN out. At most half the candidates. |
+| `MOUSSE_NET_LAN_HEAD_START_MS` | 1000 | 0 to 10000 | Caller: wait after LAN candidates start before tailnet ones start, when a LAN candidate is known at the start (a stored or owner address, a fresh browse, a name that resolves to the LAN). At once when there is none or once every LAN candidate failed; a browse still running never holds the tailnet back. |
+| `MOUSSE_NET_TIER_HEAD_START_MS` | 500 | 0 to 10000 | Caller: wait after the tailnet class starts before internet and tunnel candidates start; at once when there is no LAN or tailnet candidate. |
+| `MOUSSE_NET_DIAL_FAST_TIERS_MS` | 12000 | 1000 to 60000 | Caller: latest start of SSH candidates, from the start of the search; they start earlier once every other class is done, so an SSH login never races a LAN path. The last working route only orders candidates within their class. |
 | `MOUSSE_NET_DIAL_SEARCH_MS` | 45000 | 5000 to 300000 | Caller: one whole search across every tier; past it the search ends unreachable. |
 | `MOUSSE_NET_WS_DIAL_TIMEOUT_MS` | 10000 | 500 to 60000 | Caller: one `ws`/`wss` try: connect, outer TLS, upgrade and step 1. |
 | `MOUSSE_NET_SSH_DIAL_TIMEOUT_MS` | 20000 | 1000 to 120000 | Caller: one `ssh` try: login, marker, remote `pipe` and step 1. |
@@ -106,6 +118,7 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_COMPUTER_NAME_MAX_BYTES` | 64 | 1 to 64 | Longest default device name taken from the computer name (names are at most 64 bytes). |
 | `MOUSSE_NET_APP_CREDIT_BUDGET_BYTES` | 8388608 | 262144 to 1073741824 | App mode: credit the helper grants the app in all, for data going to the engine. |
 | `MOUSSE_NET_APP_CREDIT_INTERACTIVE_RESERVE_BYTES` | 1048576 | 0 to 1073741824 | App mode: the part of that budget only interactive streams may use; below the budget. |
+| `MOUSSE_NET_APP_CREDIT_BOT_RESERVE_BYTES` | 4194304 | 1048576 to 16777216 | App mode: a credit pool of its own, apart from that budget, for a bot's chat and calls (`mousse.botsub`, `mousse.botrpc`), which draw on nothing else: thread streams filling the budget never stall them, and bot streams never take the budget or its interactive reserve. One bot stream holds at most a quarter of the pool (and at most `APP_STREAM_CREDIT_BYTES`), so a stalled reader can't pin it. A bot's browser view (`mousse.botview`) counts as bulk and never uses it. The default holds one connection's 16 bot streams at 256 KiB each; at least four full 256 KiB windows; all app credit stays within the budget plus 16 MiB. |
 | `MOUSSE_NET_APP_STREAM_CREDIT_BYTES` | 262144 | 65536 to 16777216 | App mode: most credit one stream holds; at most the budget less the reserve. |
 | `MOUSSE_NET_APP_READ_AHEAD_BYTES` | 65536 | 65536 to 16777216 | App mode: the helper reads an engine stream only while the app's credit covers what it has queued for the app plus this. At least one `DATA` payload (65 536), so a read never goes past the app's credit. |
 | `MOUSSE_NET_APP_CONTROL_QUEUE_BYTES` | 1048576 | 65536 to 67108864 | App mode: JSON and `CREDIT` queued for an app that is not reading; past it the channel ends and the helper exits. |
@@ -114,7 +127,13 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_REMOVAL_RETRY_MS` | 1000 | 10 to 60000 | While networking is paused because a removal (`grant.remove`) could not be saved, how often the helper tries the save again (Phase 1a §5.4). |
 | `MOUSSE_NET_KEEP_RETRY_FIRST_MS` | 1000 | 10 to 60000 | App mode: wait before redialling a paired host that could not be reached; each next wait doubles (Phase 1a §6). |
 | `MOUSSE_NET_KEEP_RETRY_MAX_MS` | 60000 | 10 to 3600000 | App mode: longest wait between those redials; not below the first. |
-| `MOUSSE_NET_RELAY_SWITCH_MARGIN_MS` | 20 | 0 to 1000 | App mode, relay first: a host with a relay route is dialled through the relay first, then its direct routes are tried in the background. A direct path that comes up takes over (`path.reopen`) unless the relayed path's round trip (best of three `PING`s on each) is shorter by more than this. A tie goes to the direct path. The tries repeat on the `KEEP_RETRY_*` waits while the relayed path stays up. |
+| `MOUSSE_NET_RELAY_SWITCH_MARGIN_MS` | 20 | 0 to 1000 | App mode, relay first: a host with a relay route is dialled through the relay first, then its direct routes are tried in the background. A direct path that comes up takes over (`path.reopen`) unless the relayed path's round trip (best of three `PING`s on each) is shorter by more than this. A tie goes to the direct path, and a LAN path always takes over. The tries repeat on the `KEEP_RETRY_*` waits while the relayed path stays up. |
+| `MOUSSE_NET_LAN_PROBE_FIRST_MS` | 5000 | 100 to 600000 | App mode: a host reached off the LAN (tailnet, internet, tunnel, SSH) is probed on its LAN candidates this long after, in the background; a LAN path that answers with the pinned key takes over (`path.reopen`). Each wait is within a fifth either way. A network change or a wake starts the waits over. |
+| `MOUSSE_NET_LAN_PROBE_MAX_MS` | 300000 | 100 to 3600000 | App mode: longest wait between those probes, which double from the first; not below the first. |
+| `MOUSSE_NET_LAN_PROBE_PARALLEL` | 2 | 1 to 16 | App mode: LAN probes running at once, one per host. |
+| `MOUSSE_NET_LAN_STABLE_MS` | 60000 | 1000 to 3600000 | App mode: a LAN path that ends sooner than this after coming up counts as a flap. |
+| `MOUSSE_NET_LAN_FLAP_COOLDOWN_MS` | 60000 | 1000 to 3600000 | App mode: no LAN probe for this long after a flap, and redials and renewals try the LAN after the tailnet; it doubles with each flap. A LAN path that lasts resets it. |
+| `MOUSSE_NET_LAN_FLAP_COOLDOWN_MAX_MS` | 1800000 | 1000 to 86400000 | App mode: longest of those hold-offs; not below the first. |
 | `MOUSSE_NET_REMOVAL_MAX_AGE_SECS` | 2592000 | 86400 to 2592000 | "Remove on all my hosts" (Phase 4 Part D): the oldest removal a host accepts and an admin device keeps queued, and how long a host keeps removal ids. Tighten only. |
 | `MOUSSE_NET_REMOVAL_ANSWER_WAIT_MS` | 10000 | 1000 to 120000 | How long one side of `mousse-removal` waits for the other's message (the signed removal, or the host's answer). |
 | `MOUSSE_NET_PLUS_TIMEOUT_MS` | 10000 | 1000 to 60000 | One Plus request. |
@@ -157,6 +176,7 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_JOIN_PROBE_MS` | 10000 | 500 to 10000 | App mode: one `join.probe`, under one deadline over every route it tries (lookup, outer TLS and WebSocket, inner TLS); no route starts after it, and the answer is `timeout` (`docs/pairing-flow-design.md` §5). |
 | `MOUSSE_NET_JOIN_PROBES_MAX` | 2 | 1 to 2 | App mode: `join.probe`s running at once (one app channel per helper); another, or a second for the same ticket, is `busy`. |
 | `MOUSSE_NET_INBOUND_HELLO_WAIT_MS` | 10000 | 100 to 60000 | App mode: after an inbound connection is live, how long the caller's `HELLO` may take. `conn.up` waits for it, so `both` follows the agreed minor; past it the connection closes with `PROTOCOL_ERROR` and is never announced. |
+| `MOUSSE_NET_PEER_INCOMPATIBLE_GAP_MS` | 3600000 | 3600000 to 86400000 | App mode: the shortest time between two `peer.incompatible` events for one paired device whose incoming connections are refused for version (`docs/pair-with-ip-design.md` §5), across restarts and after its refusal clears. Its refusal is still kept each time. |
 | `MOUSSE_NET_INIT_HOLD_MS` | 0 | 0 to 60000 | Checks only: how long `init` waits before it makes the endpoint, so the hard-kill check can stop the app during a first start. Run for the app (`--app`), its stdin closing still ends it at once. |
 
 ## Settings
@@ -268,7 +288,7 @@ count as unknown names.
 | Variable | What it does |
 | --- | --- |
 | `MOUSSE_NET_TEST_EXTRA_ROOT` | A DER certificate file the outer `wss` TLS trusts besides the platform's roots, for a test tunnel stand-in (Phase 1b §4.2). Nothing is installed in an OS store. |
-| `MOUSSE_NET_TEST_HELLO_MINOR` | The helper speaks this older newest minor version (and the one before it), as a peer from before it does; a value at or above the build's own is ignored (wire.md 2). |
+| `MOUSSE_NET_TEST_HELLO_MINOR` | The helper speaks this older newest minor version (and the one before it), as a peer from before it does, or `4`, the Pair with IP minor, before the build's own minor reaches it; any other value at or above the build's own is ignored (wire.md 2). |
 | `MOUSSE_NET_TEST_CLASS_MAP` | Maps loopback ports to address classes, so checks can stand in for tailnet and public routes (Phase 1b §1.2): `<port>=<class>` entries (`lan`, `tailnet` or `public`) separated by commas, plus an optional `*=<class>` for every loopback port the map leaves out (otherwise `lan`). An inbound loopback connection takes the class of the listener port it arrived on when the map names that port. |
 | `MOUSSE_NET_SSH_BIN` | The `ssh` client to run instead of the system's (Phase 1b §3.1). |
 | `MOUSSE_NET_TEST_SSH_CONFIG` | The ssh config `ssh -G` reads instead of the user's own and the system's, so tests never read the owner's ssh config (Phase 1b §3.7). Every later call reads only the route's own config. |
@@ -328,6 +348,9 @@ These are protocol constants, not limits, so they are not settings:
 - The verifier's 24 h certificate maximum (`MAX_LIFETIME_SECS`); a device
   can only issue shorter certificates (`CERT_LIFETIME_SECS`).
 - The joiner record's bound of 3 attempts: the stored format rejects more.
+- The direct code (wire.md 10.9): the Crockford base32 alphabet, 12
+  characters, and the split into a 4-character lookup and an 8-character
+  secret. Both ends read the code the same way.
 - Engine-stream messages: at most 262 144 bytes (wire.md 9.5). Plus's fixed
   maxima (`REQUEST_MAX` 16 384, `DIR_ENTRY_MAX` 4096, `MAIL_ENVELOPE_MAX`
   8192, `DEPOSIT_TOKENS_MAX` 256, `BLOCK_MAX_LIFETIME` 172 800 s, the

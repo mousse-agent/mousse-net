@@ -515,7 +515,7 @@ impl CallerDev {
 
     fn on_mux_event(&mut self, sim: &mut Sim, conn: ConnectionId, event: MuxEvent) {
         match event {
-            MuxEvent::Control(bytes) => match ControlMessage::decode(&bytes) {
+            MuxEvent::Control(bytes) => match crate::sim::decode_control(&bytes) {
                 Ok(msg) => {
                     if self.gate_allows(sim, conn, CallerTraffic::of(&msg)) {
                         self.on_control(sim, conn, msg)
@@ -556,6 +556,7 @@ impl CallerDev {
         match cc.gate.check(traffic) {
             Verdict::Allow => true,
             Verdict::Ignore => false,
+            Verdict::Commit(_) => unreachable!("the caller gate commits nothing"),
             Verdict::Close(code) => {
                 sim.say(
                     self.id,
@@ -600,7 +601,11 @@ impl CallerDev {
                     }
                     ControlMessage::CodeAbort { attempt, .. } => flow.on_code_abort(attempt),
                     ControlMessage::Paired { host_name, role } => flow.on_paired(host_name, role),
-                    ControlMessage::JoinProof { .. } => {
+                    // Caller-only; the others are not defined at the
+                    // simulation's minor and never decode (`decode_control`).
+                    ControlMessage::JoinProof { .. }
+                    | ControlMessage::JoinDirect { .. }
+                    | ControlMessage::AuthorizedDirect { .. } => {
                         return self.close(sim, conn, ErrorCode::ProtocolError)
                     }
                 };
@@ -818,7 +823,13 @@ impl CallerDev {
                     &hc.ep.auth.exporters.pair,
                 );
                 let sid = [0; mousse_net_core::pairing::SID_LEN];
-                let _ = factory.start(ExchangeRole::Initiator, &code, &binding, &sid, &mut sim.rng);
+                let _ = factory.start(
+                    ExchangeRole::Initiator,
+                    code.as_bytes(),
+                    &binding,
+                    &sid,
+                    &mut sim.rng,
+                );
             }
         }
         match flow.submit_code(&code, &mut sim.rng) {

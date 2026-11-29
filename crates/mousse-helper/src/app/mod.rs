@@ -32,16 +32,20 @@
 
 mod budget;
 mod changes;
+pub use changes::listed_interface_ips;
 mod engine_ops;
 mod frame;
+mod lan;
 mod out;
 mod pairing;
 mod paths;
+mod refusals;
 mod relay;
 mod relay_store;
 mod routes;
 
 pub use changes::{clock, interface_ips, interface_source};
+pub use lan::LanFlaps;
 pub use paths::{browse_source, StoreCandidates};
 pub(crate) use relay::dial_join_route;
 
@@ -56,6 +60,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+use zeroize::Zeroize;
 
 use mousse_net_core::grants::GrantId;
 use mousse_net_core::identity::IdentityPublicKey;
@@ -64,14 +69,14 @@ use mousse_net_core::{ErrorCode, BOTH_WAYS_MIN_MINOR};
 use mousse_net_io::pipe::RouteKind;
 use mousse_net_io::store::{hex, short_id};
 use mousse_net_io::{
-    Caller, CloseReason, Connection, Host, HostEvent, ListenerKind, MuxStream, NetError,
+    Caller, CloseReason, Connection, HelloSeen, Host, HostEvent, ListenerKind, MuxStream, NetError,
     RouteClass, StreamAdmission, StreamReader, StreamWriter,
 };
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch, Notify};
 
-use self::budget::Budget;
+use self::budget::{Budget, Credit};
 use self::frame::Frame;
 use self::out::{Meta, Out};
 use crate::applog;
@@ -94,6 +99,9 @@ pub const FEATURES: &[&str] = &[
     GRANT_ROLES,
     GRANT_ADD_CONNECTED,
     "managed-tunnel",
+    // `unsupported_version {peer_minor}`, `peer.incompatible` and
+    // `version_refusal` on peer and grant rows (`refusals.rs`).
+    "version-refusals",
 ];
 
 /// The feature an app lists in its hello `features` to take streams of
@@ -105,7 +113,7 @@ const GRANT_ROLES: &str = "grant-roles";
 const GRANT_ADD_CONNECTED: &str = "grant-add-connected";
 
 /// The stream labels an inbound connection passes on to the app (§3.2).
-pub const LABELS: [&str; 6] = [
+pub const LABELS: [&str; 9] = [
     "mousse.hello",
     "mousse.rpc",
     "mousse.sub",
@@ -113,6 +121,14 @@ pub const LABELS: [&str; 6] = [
     "mousse.put",
     // One editor tunnel (Phase 1b §9.2).
     "mousse.tunnel",
+    // Bot streams, with places of their own apart from the app's caps
+    // (`BOT_STREAMS_PER_CONNECTION`): a bot's feed and chat subscriptions,
+    // its calls, and its live browser view (a latest-wins picture stream:
+    // the sender skips stale pictures when credit runs short, nothing is
+    // stored or retried).
+    mousse_net_io::BOT_LABELS[0],
+    mousse_net_io::BOT_LABELS[1],
+    mousse_net_io::BOT_LABELS[2],
 ];
 
 /// What the app learns in the `hello` reply.
@@ -131,6 +147,9 @@ pub struct AppInfo {
     pub state_dir: PathBuf,
     /// Where to look for paired hosts that moved (Phase 1a §6).
     pub browse: Option<Arc<mousse_net_io::discovery::CachedBrowse>>,
+    /// Hosts whose LAN paths keep dropping (shared with
+    /// [`StoreCandidates`]).
+    pub lan_flaps: Arc<LanFlaps>,
     /// The identity key, to sign this host's manifest.
     pub signer: mousse_net_io::SharedSigner,
     /// The endpoint id and where its identity is kept: the relay seed is
@@ -187,9 +206,14 @@ struct Shared {
     admission: Arc<StreamAdmission>,
     pairing: Mutex<pairing::State>,
     keep: paths::Keep,
+    /// The last refusal for version, per paired device.
+    refusals: refusals::Refusals,
     relay: relay::State,
     /// SSH routes: `ssh.*` and the connection window (Phase 1b §3).
     ssh: Arc<crate::ssh::Ssh>,
+    /// The identities a Pair with IP first contact refuses before its own
+    /// certificate goes out: those this profile denied.
+    direct_denied: mousse_net_io::tls::DeniedCheck,
     info: AppInfo,
     limits: HelperLimits,
     engine: Arc<Engine>,
@@ -223,6 +247,10 @@ struct ConnEntry {
     caller_opened: bool,
     /// Outbound through a relay: the route, for its bulk companion.
     via: Option<mousse_net_core::relay_endpoint::RelayRoute>,
+    /// The class of its route as `conn.up` named it (`lan`, `tailnet`, ...).
+    class: Option<String>,
+    /// When it was published.
+    since: tokio::time::Instant,
     /// How often `peer.forget` had removed the peer when this was published
     /// ([`Core::peer_gen`]): once it differs, the path is closing.
     gen: u64,
@@ -231,6 +259,8 @@ struct ConnEntry {
 struct StreamEntry {
     conn: u64,
     class: PriorityClass,
+    /// The part of the credit budget it draws on (from its label and class).
+    credit: Credit,
     writer: StreamWriter,
     /// The app accepted it (always, for a stream it opened).
     accepted: bool,
@@ -267,8 +297,9 @@ struct Core {
     streams: BTreeMap<u32, StreamEntry>,
     next_conn: u64,
     next_handle: u32,
-    /// The last stream granted credit, per class (streams take turns).
-    turn: [u32; 2],
+    /// The last stream granted credit, per credit kind (streams take
+    /// turns).
+    turn: [u32; 3],
     dropped: u64,
     buffered: u64,
     peak_buffered: u64,
@@ -283,6 +314,22 @@ struct Core {
     /// paths. A join reads it before it starts and stores the peer only if
     /// it has not changed, checked under the peers lock.
     join_gen: HashMap<IdentityPublicKey, u64>,
+    /// Counts every join made void ([`Core::void_joins`]); a Pair with IP
+    /// join notes it when it starts, before its host is known.
+    join_seq: u64,
+    /// Per peer, the `join_seq` its joins were last made void at: a Pair
+    /// with IP join that started before stores nothing for it.
+    join_voided: HashMap<IdentityPublicKey, u64>,
+}
+
+impl Core {
+    /// Make every join to `pin` running now void (see `join_gen`). Call
+    /// under the peers lock.
+    fn void_joins(&mut self, pin: IdentityPublicKey) {
+        *self.join_gen.entry(pin).or_default() += 1;
+        self.join_seq += 1;
+        self.join_voided.insert(pin, self.join_seq);
+    }
 }
 
 /// Why a connection that finished opening was closed instead of published.
@@ -292,6 +339,8 @@ enum Stale {
     Paused,
     /// Its peer was forgotten meanwhile.
     Forgotten,
+    /// Its routes changed meanwhile.
+    Rerouted,
 }
 
 fn lock(core: &Mutex<Core>) -> MutexGuard<'_, Core> {
@@ -325,6 +374,21 @@ fn error(id: &Value, error: &str, reason: impl Into<String>) -> Value {
     json!({"re": id, "error": error, "reason": reason.into()})
 }
 
+/// Every connection's version decision, as its driver made it
+/// (`refusals.rs`): an agreement clears the device's refusal, a refusal is
+/// kept, whether or not the connection was then authorized or announced.
+async fn watch_hellos(shared: Arc<Shared>, mut hellos: mpsc::UnboundedReceiver<HelloSeen>) {
+    while let Some(seen) = hellos.recv().await {
+        let paired = || shared.paired(&seen.peer);
+        if shared
+            .refusals
+            .record(&seen, paired, crate::peer::now_secs())
+        {
+            shared.version_refused(&seen);
+        }
+    }
+}
+
 impl App {
     /// Start the channel on stdin and stdout.
     pub fn start(
@@ -338,6 +402,9 @@ impl App {
         let limits = *crate::limits::helper();
         let (ended, _) = watch::channel(None);
         let (keep, kicks) = paths::Keep::new();
+        let denied_by = host.clone();
+        let direct_denied: mousse_net_io::tls::DeniedCheck =
+            Arc::new(move |identity| denied_by.is_denied(identity));
         let shared = Arc::new(Shared {
             core: Mutex::new(Core {
                 hello: false,
@@ -346,18 +413,21 @@ impl App {
                 budget: Budget::new(
                     limits.app_credit_budget_bytes(),
                     limits.app_credit_interactive_reserve_bytes(),
+                    limits.app_credit_bot_reserve_bytes(),
                 ),
                 conns: HashMap::new(),
                 streams: BTreeMap::new(),
                 next_conn: 1,
                 next_handle: 1,
-                turn: [0, 0],
+                turn: [0, 0, 0],
                 dropped: 0,
                 buffered: 0,
                 peak_buffered: 0,
                 ending: None,
                 peer_gen: HashMap::new(),
                 join_gen: HashMap::new(),
+                join_seq: 0,
+                join_voided: HashMap::new(),
             }),
             wake_writer: Notify::new(),
             ended,
@@ -367,12 +437,36 @@ impl App {
             removal,
             pairing: Mutex::new(pairing::State::new(info.name.clone())),
             keep,
+            refusals: refusals::Refusals::in_dir(&info.state_dir),
             relay: relay::State::new(&info),
             ssh: info.ssh.clone(),
+            direct_denied,
             info,
             limits,
             engine,
         });
+        tokio::spawn(watch_hellos(
+            shared.clone(),
+            shared.admission.watch_hellos(),
+        ));
+        // The kept Pair with IP records are recovered, and their flows
+        // registered, before the first request is read: a `join.direct`
+        // for one of them always finds its flow. Must-fail control (tests
+        // only): nothing is recovered at startup.
+        // Each end of a pause starts them again (the hook runs under the
+        // pause's lock, so it only spawns).
+        {
+            let weak = Arc::downgrade(&shared);
+            let runtime = tokio::runtime::Handle::current();
+            shared.removal.on_resume(move || {
+                if let Some(shared) = weak.upgrade() {
+                    runtime.spawn(async move { pairing::resume_direct_now(&shared) });
+                }
+            });
+        }
+        if !cfg!(mousse_control = "direct-no-startup-recovery") {
+            pairing::resume_direct_now(&shared);
+        }
         tokio::spawn(read_stdin(shared.clone()));
         tokio::spawn(write_stdout(shared.clone()));
         tokio::spawn(pairing::watch_pause(shared.clone()));
@@ -532,16 +626,66 @@ impl Shared {
         }
     }
 
-    fn reply(&self, core: &mut Core, value: Value) {
+    fn reply(&self, core: &mut Core, mut value: Value) {
         core.out.json(&value);
+        // A code shown to the owner leaves no copy here but the frame,
+        // which is wiped once written.
+        crate::direct::wipe_code(&mut value);
         self.queued(core);
     }
 
     /// Queue an event for the app.
-    fn event(&self, value: Value) {
+    fn event(&self, mut value: Value) {
         let mut core = lock(&self.core);
         core.out.json(&value);
+        crate::direct::wipe_code(&mut value);
         self.queued(&core);
+    }
+
+    /// A connection with `identity` agreed a version, seen at `seen`: its
+    /// refusal for version goes, unless one seen later was kept.
+    fn clear_refusal(&self, identity: &IdentityPublicKey, seen: tokio::time::Instant) {
+        if self.refusals.clear(identity, seen) {
+            applog::line(format!(
+                "{} agreed a version: its refusal is cleared",
+                short_id(identity)
+            ));
+        }
+    }
+
+    /// Whether `identity` holds a grant here or this computer pins it.
+    fn paired(&self, identity: &IdentityPublicKey) -> bool {
+        if self.host.live_grant(identity).is_some() {
+            return true;
+        }
+        let key = hex(identity.as_bytes());
+        mousse_net_io::store::PeerStore::in_dir(&self.info.state_dir)
+            .load()
+            .is_ok_and(|list| list.iter().any(|p| p.identity == key))
+    }
+
+    /// A paired device's refusal for version was kept: an incoming one
+    /// also raises `peer.incompatible`, at most once per
+    /// `PEER_INCOMPATIBLE_GAP_MS`.
+    fn version_refused(&self, seen: &HelloSeen) {
+        let identity = seen.peer;
+        applog::line(format!(
+            "{} speaks minor versions up to {}: no common version",
+            short_id(&identity),
+            seen.peer_minor
+        ));
+        let gap = crate::limits::ms(self.limits.peer_incompatible_gap_ms());
+        if seen.inbound
+            && self
+                .refusals
+                .take_turn(&identity, crate::peer::now_secs(), gap)
+        {
+            self.event(json!({
+                "ev": "peer.incompatible",
+                "identity": hex(identity.as_bytes()),
+                "peer_minor": seen.peer_minor,
+            }));
+        }
     }
 
     /// Publish a connection: `conn.up`. While networking is paused it is
@@ -552,7 +696,16 @@ impl Shared {
         inbound: bool,
         fields: Value,
     ) -> Result<u64, Stale> {
-        self.publish(conn, inbound, None, fields)
+        self.publish(conn, inbound, None, None, fields)
+    }
+
+    /// The routes of `pin` changed (an address set, an approval given or
+    /// taken back, the host forgotten): the caller's route generation is
+    /// bumped under the core lock, which a path that must still match it
+    /// is published under ([`Shared::add_outbound_routed`]).
+    fn forget_routes(&self, pin: &IdentityPublicKey) {
+        let _core = lock(&self.core);
+        self.caller.forget_routes(Some(pin));
     }
 
     /// The generation of `pin` (see `Core::peer_gen`).
@@ -574,7 +727,19 @@ impl Shared {
         gen: u64,
         fields: Value,
     ) -> Result<u64, Stale> {
-        self.publish(conn, false, Some(gen), fields)
+        self.publish(conn, false, Some(gen), None, fields)
+    }
+
+    /// [`Shared::add_outbound`] for a path found on `pin`'s routes at
+    /// route generation `routes`: if they changed since, it is closed.
+    fn add_outbound_routed(
+        self: &Arc<Self>,
+        conn: Connection,
+        gen: u64,
+        routes: u64,
+        fields: Value,
+    ) -> Result<u64, Stale> {
+        self.publish(conn, false, Some(gen), Some(routes), fields)
     }
 
     /// Note that outbound connection `no` runs through a relay route.
@@ -589,6 +754,7 @@ impl Shared {
         conn: Connection,
         inbound: bool,
         gen: Option<u64>,
+        routes: Option<u64>,
         mut fields: Value,
     ) -> Result<u64, Stale> {
         let identity = *conn.peer();
@@ -616,6 +782,16 @@ impl Shared {
                     return Err(Stale::Forgotten);
                 }
             }
+            // Route edits bump the generation under this lock.
+            if routes.is_some_and(|routes| self.caller.route_generation(&identity) != routes) {
+                drop(core);
+                conn.close(ErrorCode::Cancelled);
+                applog::line(format!(
+                    "closed a new path to {}: its routes changed meanwhile",
+                    short_id(&identity)
+                ));
+                return Err(Stale::Rerouted);
+            }
             // Under the core lock `path.reopened` takes, so the app can
             // reopen this path as soon as it sees `conn.up`.
             let reopen = !inbound && self.caller.is_reopening(&conn);
@@ -632,9 +808,20 @@ impl Shared {
                     reopen,
                     caller_opened: false,
                     via: None,
+                    class: fields
+                        .pointer("/route/class")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    since: tokio::time::Instant::now(),
                     gen,
                 },
             );
+            // A connection that agreed a version clears the device's
+            // refusal for version before the app hears of it.
+            let agreed_at = conn.minor().and(conn.hello_at());
+            if let Some(seen) = agreed_at {
+                self.clear_refusal(&identity, seen);
+            }
             fields["ev"] = json!("conn.up");
             fields["conn"] = json!(no);
             fields["identity"] = json!(hex(identity.as_bytes()));
@@ -644,9 +831,22 @@ impl Shared {
             core.out.conn_event(no, &fields);
             self.queued(&core);
             tokio::spawn(conn_task(self.clone(), no, conn.clone(), inbound));
+            if agreed_at.is_none() {
+                // The peer's `HELLO` is still on its way: its agreement
+                // clears the refusal when it comes.
+                let (shared, conn) = (self.clone(), conn.clone());
+                tokio::spawn(async move {
+                    if conn.hello_minor().await.is_some() {
+                        if let Some(seen) = conn.hello_at() {
+                            shared.clear_refusal(&identity, seen);
+                        }
+                    }
+                });
+            }
             if !inbound {
                 let shared = self.clone();
                 tokio::spawn(async move { relay::ensure_keys(&shared, &conn).await });
+                self.keep.lan.wake();
             }
             no
         };
@@ -680,6 +880,11 @@ impl Shared {
         drop(core);
         relay::conn_gone(self, no);
         if !entry.inbound {
+            if entry.class.as_deref() == Some(mousse_net_io::RouteClass::Lan.name()) {
+                self.info
+                    .lan_flaps
+                    .lan_down(entry.identity, entry.since.elapsed(), &self.limits);
+            }
             self.keep.kick(paths::Kick::Look);
             if entry.via.is_some() {
                 let shared = self.clone();
@@ -705,6 +910,7 @@ impl Shared {
         let handle = core.next_handle;
         core.next_handle += 1;
         let class = stream.class();
+        let credit = Credit::of(stream.label(), class);
         let (reader, writer) = stream.split();
         let (tx, rx) = mpsc::unbounded_channel();
         let wake = Arc::new(Notify::new());
@@ -713,6 +919,7 @@ impl Shared {
             StreamEntry {
                 conn: no,
                 class,
+                credit,
                 writer: writer.clone(),
                 accepted,
                 rx: Rx::Open,
@@ -790,15 +997,18 @@ impl Shared {
         let unused = s.tx_credit;
         s.tx_credit = 0;
         s.tx_window -= unused;
-        let class = s.class;
+        let credit = s.credit;
         core.out.take_credit(handle);
-        core.budget.give_back(class, unused);
+        core.budget.give_back(credit, unused);
         core.regrant(&self.limits);
         self.wake_writer.notify_one();
         Ok(())
     }
 
     fn on_request(self: &Arc<Self>, map: Map<String, Value>) {
+        // A typed code (`join.direct`, `join.code`) is wiped once the
+        // request is answered.
+        let map = crate::direct::WipeCode(map);
         let id = map.get("id").cloned().unwrap_or(Value::Null);
         let op = map.get("op").and_then(Value::as_str).unwrap_or("");
         let mut core = lock(&self.core);
@@ -837,6 +1047,7 @@ impl Shared {
                     "preauth_refused": per_kind(mousse_net_io::PreAuthStats::refused),
                     "re": id,
                     "open_streams": a.open_streams(),
+                    "bot_streams": a.bot_streams(),
                     "queued_bytes": a.queued_bytes(),
                     "peak_queued_bytes": a.peak_queued_bytes(),
                     "held_bytes": a.held_bytes(),
@@ -976,11 +1187,11 @@ impl Shared {
             #[cfg(debug_assertions)]
             "test.ssh_dial" => {
                 drop(core);
-                tokio::spawn(ssh_dial_op(self.clone(), id, map));
+                tokio::spawn(ssh_dial_op(self.clone(), id, map.take()));
             }
             op if crate::ssh::OPS.contains(&op) => {
                 drop(core);
-                tokio::spawn(ssh_op(self.clone(), id, op.to_owned(), map));
+                tokio::spawn(ssh_op(self.clone(), id, op.to_owned(), map.take()));
             }
             op if pairing::OPS.contains(&op) => {
                 drop(core);
@@ -1137,8 +1348,8 @@ impl Shared {
         };
         let n = n.min(s.tx_window);
         s.tx_window -= n;
-        let class = s.class;
-        core.budget.give_back(class, n);
+        let credit = s.credit;
+        core.budget.give_back(credit, n);
         core.regrant(&self.limits);
         self.wake_writer.notify_one();
     }
@@ -1157,9 +1368,9 @@ impl Shared {
         let left = s.tx_window;
         s.tx_window = 0;
         s.tx_credit = 0;
-        let class = s.class;
+        let credit = s.credit;
         core.out.take_credit(handle);
-        core.budget.give_back(class, left);
+        core.budget.give_back(credit, left);
         core.maybe_remove(handle);
         core.regrant(&self.limits);
         self.wake_writer.notify_one();
@@ -1225,7 +1436,7 @@ fn drop_stream(core: &mut Core, handle: u32) -> bool {
     core.out.discard(handle);
     let unheard = core.out.unannounce(handle);
     core.buffered = core.buffered.saturating_sub(s.rx_buffered);
-    core.budget.give_back(s.class, s.tx_window);
+    core.budget.give_back(s.credit, s.tx_window);
     s.wake.notify_one();
     !unheard
 }
@@ -1239,19 +1450,23 @@ impl Core {
         }
     }
 
-    /// Grant credit to streams that can take more, interactive first,
-    /// streams taking turns within a class.
+    /// Grant credit to streams that can take more: bot chat and calls,
+    /// then interactive, then bulk, streams taking turns within a kind.
     fn regrant(&mut self, limits: &HelperLimits) {
-        let max = limits.app_stream_credit_bytes();
-        for (slot, class) in [PriorityClass::Interactive, PriorityClass::Bulk]
+        for (slot, credit) in [Credit::Bot, Credit::Interactive, Credit::Bulk]
             .into_iter()
             .enumerate()
         {
+            // A bot stream holds at most a share of the bot pool, so one
+            // whose reader stalls can't pin all of it.
+            let max = self
+                .budget
+                .stream_max(credit, limits.app_stream_credit_bytes());
             let wanting: Vec<u32> = self
                 .streams
                 .iter()
                 .filter(|(_, s)| {
-                    s.class == class && s.accepted && s.tx.is_some() && s.tx_window < max
+                    s.credit == credit && s.accepted && s.tx.is_some() && s.tx_window < max
                 })
                 .map(|(h, _)| *h)
                 .collect();
@@ -1263,7 +1478,7 @@ impl Core {
                 let Some(s) = self.streams.get_mut(&handle) else {
                     continue;
                 };
-                let got = self.budget.take(class, max - s.tx_window);
+                let got = self.budget.take(credit, max - s.tx_window);
                 if got == 0 {
                     break;
                 }
@@ -1279,8 +1494,10 @@ impl Core {
 async fn read_stdin(shared: Arc<Shared>) {
     let mut stdin = tokio::io::stdin();
     let size = usize::try_from(crate::limits::get().net.io().read_buffer_bytes()).unwrap_or(32_768);
-    let mut buf = vec![0u8; size];
-    let mut inbuf: Vec<u8> = Vec::new();
+    let mut buf = zeroize::Zeroizing::new(vec![0u8; size]);
+    // The bytes read (a typed code among them) are wiped once decoded,
+    // however the reading ends: `RecvBuf` owns that.
+    let mut inbuf = frame::RecvBuf::new(size);
     loop {
         let n = match stdin.read(&mut buf).await {
             Ok(0) | Err(_) => {
@@ -1289,10 +1506,11 @@ async fn read_stdin(shared: Arc<Shared>) {
             }
             Ok(n) => n,
         };
-        inbuf.extend_from_slice(&buf[..n]);
+        inbuf.push(&buf[..n]);
+        buf[..n].zeroize();
         let mut at = 0;
         loop {
-            match frame::decode(&inbuf[at..]) {
+            match frame::decode(&inbuf.pending()[at..]) {
                 Ok(Some((frame, used))) => {
                     at += used;
                     if let Err(end) = shared.on_frame(frame) {
@@ -1307,7 +1525,7 @@ async fn read_stdin(shared: Arc<Shared>) {
                 }
             }
         }
-        inbuf.drain(..at);
+        inbuf.consume(at);
     }
 }
 
@@ -1334,7 +1552,13 @@ async fn write_stdout(shared: Arc<Shared>) {
         };
         // One frame at a time, flushed: an interactive frame waits behind
         // at most the frame being written and the pipe's buffer.
-        if stdout.write_all(&bytes).await.is_err() || stdout.flush().await.is_err() {
+        let mut bytes = bytes;
+        let written = stdout.write_all(&bytes).await.is_ok() && stdout.flush().await.is_ok();
+        // A control frame may carry a code: wiped once written.
+        if matches!(meta, out::Meta::Json) {
+            bytes.zeroize();
+        }
+        if !written {
             shared.end(End::Eof);
             return;
         }

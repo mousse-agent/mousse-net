@@ -21,7 +21,14 @@
 //! has made a join-only connection live). A caller that sent a `JOIN_PROOF`
 //! takes a first `AUTHORIZED {live}` as step 2's notice and waits for the
 //! host's answer to the proof: the next `AUTHORIZED`, or `PAIRED` when the
-//! host's grant came from that proof's invitation.
+//! host's grant came from that proof's invitation. On the host, `JOIN_DIRECT`
+//! (Pair with IP) follows the `JOIN_PROOF` rows; on a pinned caller it counts
+//! as the proof.
+//!
+//! An unpinned Pair with IP connection starts the caller gate in its own
+//! **pairing-only** state ([`CallerGate::pairing_only`]): no stream ever,
+//! and live only when the pairing layer says so after it verified the
+//! host's confirmation and `PAIRED`.
 //!
 //! **Grants point one way.** The host's grant lets the caller use the host;
 //! it says nothing about what the host may do on the caller. A live caller
@@ -34,7 +41,7 @@ use crate::control::{AuthorizedState, ControlMessage};
 use crate::grants::{GrantId, GrantTable, Role};
 use crate::identity::IdentityPublicKey;
 use crate::limits::Limits;
-use crate::pairing::InvitationId;
+use crate::pairing::{AttemptId, InvitationId};
 use crate::time::{Millis, UnixTime};
 use crate::{ConnectionId, ErrorCode};
 
@@ -44,6 +51,14 @@ pub enum Step2 {
     /// A live grant.
     Live {
         /// The grant.
+        grant: GrantId,
+        /// Its role.
+        role: Role,
+    },
+    /// A provisional grant (Pair with IP, wire.md 10.9): bind to it and say
+    /// live; the first stream frame commits it.
+    Provisional {
+        /// The provisional grant.
         grant: GrantId,
         /// Its role.
         role: Role,
@@ -58,6 +73,12 @@ pub enum Step2 {
 pub fn decide(grants: &GrantTable, peer: &IdentityPublicKey, now: UnixTime) -> Step2 {
     if grants.is_denied(peer) {
         return Step2::Close(ErrorCode::NotAuthorized);
+    }
+    if let Some(grant) = grants.provisional_grant(peer, now) {
+        return Step2::Provisional {
+            grant: grant.id,
+            role: grant.role.clone(),
+        };
     }
     match grants.live_grant(peer, now) {
         Some(grant) => Step2::Live {
@@ -77,7 +98,7 @@ pub enum Traffic {
     Hello,
     /// `GOAWAY`.
     GoAway,
-    /// `JOIN_PROOF`.
+    /// `JOIN_PROOF` or `JOIN_DIRECT`: both follow the same rows (wire.md 8).
     JoinProof,
     /// `CODE_EXCHANGE` or `CODE_ABORT`.
     Pairing,
@@ -94,11 +115,15 @@ impl Traffic {
     pub fn of(message: &ControlMessage) -> Traffic {
         match message {
             ControlMessage::Hello { .. } => Traffic::Hello,
-            ControlMessage::JoinProof { .. } => Traffic::JoinProof,
+            ControlMessage::JoinProof { .. } | ControlMessage::JoinDirect { .. } => {
+                Traffic::JoinProof
+            }
             ControlMessage::CodeExchange { .. } | ControlMessage::CodeAbort { .. } => {
                 Traffic::Pairing
             }
-            ControlMessage::Authorized { .. } | ControlMessage::Paired { .. } => Traffic::HostOnly,
+            ControlMessage::Authorized { .. }
+            | ControlMessage::AuthorizedDirect { .. }
+            | ControlMessage::Paired { .. } => Traffic::HostOnly,
         }
     }
 }
@@ -112,6 +137,13 @@ pub enum Verdict {
     Ignore,
     /// Close the connection with this code.
     Close(ErrorCode),
+    /// The first stream frame on a connection bound to a provisional grant
+    /// (wire.md 8.1): have the grant committed
+    /// ([`crate::pairing::DirectHostPairing::on_first_stream`]), call
+    /// [`ConnectionGate::committed`] on every connection the host lists,
+    /// then check the frame again; if the commit closed the connection,
+    /// drop it. Nothing on the stream runs before.
+    Commit(GrantId),
 }
 
 /// A connection's step 2 state.
@@ -146,6 +178,14 @@ pub struct ConnectionGate {
     proof_seen: bool,
     /// A stream frame was let through on this connection.
     stream_seen: bool,
+    /// Live under a provisional grant that has not committed (wire.md 8.1).
+    provisional: bool,
+    /// On the connection a direct enrollment ran on, the attempt whose
+    /// `CODE_ABORT` may still cancel the provisional grant.
+    cancel_attempt: Option<AttemptId>,
+    /// The host holds this connection after a lookup that found nothing
+    /// (wire.md 10.9), until it closes it.
+    held: bool,
 }
 
 impl ConnectionGate {
@@ -171,9 +211,17 @@ impl ConnectionGate {
         mono: Millis,
         limits: &Limits,
     ) -> Self {
+        let mut provisional = false;
         let state = match decide(grants, &peer, now) {
             Step2::Live { grant, .. } => match grants.bind(conn, grant, now) {
                 Ok(()) => GateState::Live { grant },
+                Err(_) => GateState::Closed(ErrorCode::NotAuthorized),
+            },
+            Step2::Provisional { grant, .. } => match grants.bind(conn, grant, now) {
+                Ok(()) => {
+                    provisional = true;
+                    GateState::Live { grant }
+                }
                 Err(_) => GateState::Closed(ErrorCode::NotAuthorized),
             },
             Step2::AwaitJoinProof => GateState::AwaitingJoinProof {
@@ -187,6 +235,9 @@ impl ConnectionGate {
             state,
             proof_seen: false,
             stream_seen: false,
+            provisional,
+            cancel_attempt: None,
+            held: false,
         }
     }
 
@@ -205,14 +256,39 @@ impl ConnectionGate {
         &self.state
     }
 
+    /// Live under a provisional grant that has not committed yet.
+    pub fn is_provisional(&self) -> bool {
+        self.provisional && !self.held && matches!(self.state, GateState::Live { .. })
+    }
+
+    /// Check an inbound control message: [`ConnectionGate::check`] for its
+    /// class, except the one `CODE_ABORT` a live gate lets through
+    /// (wire.md 8.1): the abort of the attempt that enrolled this connection,
+    /// while its provisional grant has not committed.
+    pub fn check_message(&mut self, message: &ControlMessage) -> Verdict {
+        if let ControlMessage::CodeAbort { attempt, .. } = message {
+            if self.is_provisional() && self.cancel_attempt == Some(*attempt) {
+                return Verdict::Allow;
+            }
+        }
+        self.check(Traffic::of(message))
+    }
+
     /// Check inbound traffic. A `Close` verdict also closes the gate.
     pub fn check(&mut self, traffic: Traffic) -> Verdict {
         use Traffic::*;
         let verdict = match (&self.state, traffic) {
             (GateState::Closed(_), _) => Verdict::Ignore,
             (_, Keepalive | Hello | GoAway) => Verdict::Allow,
+            // Held after a miss: nothing else counts until the close.
+            _ if self.held => Verdict::Ignore,
             (_, HostOnly) => Verdict::Close(ErrorCode::ProtocolError),
-            (GateState::AwaitingJoinProof { .. }, JoinProof) => Verdict::Allow,
+            // One proof per connection (wire.md 8): `JOIN_PROOF` and
+            // `JOIN_DIRECT` share it, even before the host admits either.
+            (GateState::AwaitingJoinProof { .. }, JoinProof) if !self.proof_seen => Verdict::Allow,
+            (GateState::AwaitingJoinProof { .. }, JoinProof) => {
+                Verdict::Close(ErrorCode::ProtocolError)
+            }
             #[cfg(not(any(mousse_control = "break-authz", mousse_control = "admit-ungranted")))]
             (GateState::AwaitingJoinProof { .. }, Pairing | Stream) => {
                 Verdict::Close(ErrorCode::NotAuthorized)
@@ -241,6 +317,9 @@ impl ConnectionGate {
             (GateState::Live { .. }, JoinProof) => Verdict::Close(ErrorCode::ProtocolError),
             // A late pairing message means nothing on a live connection.
             (GateState::Live { .. }, Pairing) => Verdict::Ignore,
+            // Nothing runs under a provisional grant: the first stream frame
+            // commits it first (wire.md 8.1).
+            (GateState::Live { grant }, Stream) if self.provisional => Verdict::Commit(*grant),
             (GateState::Live { .. }, Stream) => Verdict::Allow,
         };
         match (verdict, traffic) {
@@ -274,6 +353,45 @@ impl ConnectionGate {
         }
     }
 
+    /// A direct pairing bound this connection to `grant`
+    /// ([`crate::pairing::DirectHostAction::Enrolled`] or
+    /// [`crate::pairing::DirectHostAction::Bound`]): it is live under it, and
+    /// while `provisional` its first stream frame commits it first. On the
+    /// enrolled connection `cancel_attempt` is the attempt whose
+    /// `CODE_ABORT` may still cancel it.
+    pub fn bind_direct(
+        &mut self,
+        grant: GrantId,
+        provisional: bool,
+        cancel_attempt: Option<AttemptId>,
+    ) {
+        if matches!(self.state, GateState::Closed(_)) {
+            return;
+        }
+        self.state = GateState::Live { grant };
+        self.provisional = provisional;
+        self.cancel_attempt = cancel_attempt.filter(|_| provisional);
+    }
+
+    /// The provisional grant this connection is bound to committed, on
+    /// this connection's first stream frame or another's
+    /// ([`crate::pairing::DirectHostAction::Committed`] lists every bound
+    /// connection): it is live as any other, and the cancel exception ends.
+    pub fn committed(&mut self) {
+        self.provisional = false;
+        self.cancel_attempt = None;
+    }
+
+    /// The host holds this connection after a lookup that found nothing
+    /// ([`crate::pairing::DirectHostAction::MissHold`]): until the I/O
+    /// layer closes it, only keepalive, `HELLO` and `GOAWAY` pass; nothing
+    /// else, a stream frame included, is let through or commits anything.
+    /// The join-proof timer stops: the hold's own close
+    /// (`INVITATION_INVALID`, after the full hold) is the only one.
+    pub fn hold(&mut self) {
+        self.held = true;
+    }
+
     /// The bound grant ended ([`crate::grants::GrantEvent::CloseChannels`]),
     /// or the connection must close for another reason.
     pub fn close(&mut self, code: ErrorCode) {
@@ -285,7 +403,7 @@ impl ConnectionGate {
     /// When [`ConnectionGate::on_timeout`] must next run.
     pub fn poll_timeout(&self) -> Option<Millis> {
         match self.state {
-            GateState::AwaitingJoinProof { deadline } => Some(deadline),
+            GateState::AwaitingJoinProof { deadline } if !self.held => Some(deadline),
             _ => None,
         }
     }
@@ -293,7 +411,7 @@ impl ConnectionGate {
     /// Close a connection whose join proof is overdue.
     pub fn on_timeout(&mut self, mono: Millis) -> Option<ErrorCode> {
         match self.state {
-            GateState::AwaitingJoinProof { deadline } if mono >= deadline => {
+            GateState::AwaitingJoinProof { deadline } if mono >= deadline && !self.held => {
                 self.state = GateState::Closed(ErrorCode::NotAuthorized);
                 Some(ErrorCode::NotAuthorized)
             }
@@ -320,7 +438,7 @@ pub enum CallerTraffic {
     /// Any stream frame: `OPEN`, `DATA`, `CREDIT`, `FIN`, `RESET`.
     Stream,
     /// A control message the caller never accepts from a host
-    /// (`JOIN_PROOF`).
+    /// (`JOIN_PROOF`, `JOIN_DIRECT`).
     CallerOnly,
 }
 
@@ -330,11 +448,16 @@ impl CallerTraffic {
         match message {
             ControlMessage::Hello { .. } => CallerTraffic::Hello,
             ControlMessage::Authorized { state } => CallerTraffic::Authorized(*state),
+            ControlMessage::AuthorizedDirect { .. } => {
+                CallerTraffic::Authorized(AuthorizedState::JoinOnly)
+            }
             ControlMessage::CodeExchange { .. } | ControlMessage::CodeAbort { .. } => {
                 CallerTraffic::Pairing
             }
             ControlMessage::Paired { .. } => CallerTraffic::Paired,
-            ControlMessage::JoinProof { .. } => CallerTraffic::CallerOnly,
+            ControlMessage::JoinProof { .. } | ControlMessage::JoinDirect { .. } => {
+                CallerTraffic::CallerOnly
+            }
         }
     }
 }
@@ -353,8 +476,26 @@ pub enum CallerGateState {
     JoinOnly,
     /// The host said live, or pairing finished: normal channels.
     Live,
+    /// An unpinned Pair with IP connection (wire.md 8.2): pairing messages
+    /// only, no streams, until the pairing layer has verified the host's
+    /// confirmation and `PAIRED` ([`CallerGate::promote_direct`]).
+    PairingOnly(PairingOnlyStep),
     /// Closed with this code.
     Closed(ErrorCode),
+}
+
+/// Where a pairing-only connection is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairingOnlyStep {
+    /// Waiting for the host's answer to `JOIN_DIRECT`.
+    AwaitingAnswer,
+    /// The host said `AUTHORIZED {live}` (step 2's notice for a device it
+    /// already grants); its answer to `JOIN_DIRECT` is still due.
+    NoticeSeen,
+    /// The host said `AUTHORIZED {join_only}`: the code exchange may run.
+    JoinOnly,
+    /// `PAIRED` arrived; the connection waits for the pairing layer.
+    Paired,
 }
 
 /// The caller-side gate for one connection. Until the host has authorized
@@ -382,11 +523,25 @@ impl CallerGate {
         }
     }
 
-    /// This side sent a `JOIN_PROOF`. Call it when the proof is queued,
-    /// before reading anything else from the host. A host that already
-    /// grants this device says `AUTHORIZED {live}` first and then answers
-    /// the proof with a second `AUTHORIZED`, so the connection is not live
-    /// until that answer.
+    /// A Pair with IP first contact: an unpinned connection (wire.md 5.4)
+    /// that can do nothing but this pairing. It accepts `HELLO`,
+    /// `AUTHORIZED`, `CODE_EXCHANGE`, `CODE_ABORT`, `PAIRED`, `GOAWAY` and
+    /// keepalive, and refuses every stream. A second `AUTHORIZED {live}`,
+    /// and a code-exchange message before `AUTHORIZED {join_only}`, close
+    /// it. Only [`CallerGate::promote_direct`] makes it live.
+    pub fn pairing_only() -> Self {
+        Self {
+            state: CallerGateState::PairingOnly(PairingOnlyStep::AwaitingAnswer),
+            proof_sent: true,
+        }
+    }
+
+    /// This side sent a `JOIN_PROOF`, or a `JOIN_DIRECT` on a pinned
+    /// connection (recovery), which counts as the proof. Call it when the
+    /// message is queued, before reading anything else from the host. A
+    /// host that already grants this device says `AUTHORIZED {live}` first
+    /// and then answers the proof with a second `AUTHORIZED`, so the
+    /// connection is not live until that answer.
     pub fn sent_join_proof(&mut self) {
         self.proof_sent = true;
         // A `live` that was read before the proof went out is the notice.
@@ -414,6 +569,7 @@ impl CallerGate {
             (S::Closed(_), _) => Verdict::Ignore,
             (_, T::Keepalive | T::Hello | T::GoAway) => Verdict::Allow,
             (_, T::CallerOnly) => Verdict::Close(ErrorCode::ProtocolError),
+            (S::PairingOnly(step), traffic) => self.check_pairing_only(step, traffic),
             (S::AwaitingAuthorization, T::Authorized(state)) => {
                 self.state = match state {
                     AuthorizedState::Live if self.proof_sent => S::AwaitingProofAnswer,
@@ -451,6 +607,35 @@ impl CallerGate {
             self.state = S::Closed(code);
         }
         verdict
+    }
+
+    /// The rows of a pairing-only connection (wire.md 8.2), after
+    /// keepalive, `HELLO`, `GOAWAY` and caller-only messages.
+    fn check_pairing_only(&mut self, step: PairingOnlyStep, traffic: CallerTraffic) -> Verdict {
+        use CallerTraffic as T;
+        use PairingOnlyStep as P;
+        let next = match (step, traffic) {
+            (P::AwaitingAnswer, T::Authorized(AuthorizedState::Live)) => P::NoticeSeen,
+            (P::AwaitingAnswer | P::NoticeSeen, T::Authorized(AuthorizedState::JoinOnly)) => {
+                P::JoinOnly
+            }
+            (P::JoinOnly, T::Pairing) => P::JoinOnly,
+            (P::JoinOnly, T::Paired) => P::Paired,
+            // A late code-exchange message after `PAIRED` means nothing.
+            (P::Paired, T::Pairing) => return Verdict::Ignore,
+            _ => return Verdict::Close(ErrorCode::ProtocolError),
+        };
+        self.state = CallerGateState::PairingOnly(next);
+        Verdict::Allow
+    }
+
+    /// The pairing layer verified the host's confirmation and accepted
+    /// `PAIRED` on a pairing-only connection: it is live. Does nothing
+    /// before `PAIRED` has passed this gate, or on any other connection.
+    pub fn promote_direct(&mut self) {
+        if self.state == CallerGateState::PairingOnly(PairingOnlyStep::Paired) {
+            self.state = CallerGateState::Live;
+        }
     }
 
     /// The joiner's pairing accepted `PAIRED`
@@ -523,6 +708,56 @@ mod tests {
         )
         .unwrap();
         t
+    }
+
+    /// wire.md 8.1: under a provisional grant the first stream frame asks
+    /// for a commit, and only the enrolled attempt's `CODE_ABORT` passes,
+    /// until the commit. Step 2 binds a new connection to the provisional
+    /// grant rather than to the identity's older grant.
+    #[test]
+    fn a_provisional_grant_holds_the_first_stream_and_passes_only_its_abort() {
+        let mut grants = table_with(1);
+        let old = grants.live_grant(&id(1), NOW).unwrap().id;
+        // The pairing connection: live under the old grant at step 2.
+        let mut enrolled =
+            ConnectionGate::open(ConnectionId(1), id(1), &mut grants, NOW, Millis(0));
+        let (p, _) = grants
+            .add_provisional(
+                NewGrant {
+                    identity: id(1),
+                    name: "phone".into(),
+                    role: Role::owner(),
+                    authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
+                    expires_at: None,
+                    enrolled_by: Some(InvitationId([3; 16])),
+                },
+                ConnectionId(1),
+                NOW,
+            )
+            .unwrap();
+        enrolled.bind_direct(p, true, Some(AttemptId([7; 16])));
+        let abort = |attempt: u8| ControlMessage::CodeAbort {
+            attempt: AttemptId([attempt; 16]),
+            code: ErrorCode::Cancelled,
+        };
+        assert_eq!(enrolled.check_message(&abort(8)), Verdict::Ignore);
+        assert_eq!(enrolled.check_message(&abort(7)), Verdict::Allow);
+        assert_eq!(enrolled.check(Traffic::Stream), Verdict::Commit(p));
+        enrolled.committed();
+        assert_eq!(enrolled.check(Traffic::Stream), Verdict::Allow);
+        assert_eq!(enrolled.check_message(&abort(7)), Verdict::Ignore);
+        // Held after a miss, a gate bound to a provisional grant lets
+        // nothing through and commits nothing.
+        let mut held = ConnectionGate::open(ConnectionId(3), id(1), &mut grants, NOW, Millis(0));
+        held.hold();
+        assert_eq!(held.check(Traffic::Stream), Verdict::Ignore);
+        assert_eq!(held.check(Traffic::Keepalive), Verdict::Allow);
+
+        let mut other = ConnectionGate::open(ConnectionId(2), id(1), &mut grants, NOW, Millis(0));
+        assert_eq!(other.state(), &GateState::Live { grant: p });
+        assert_ne!(p, old);
+        assert_eq!(other.check_message(&abort(7)), Verdict::Ignore);
+        assert_eq!(other.check(Traffic::Stream), Verdict::Commit(p));
     }
 
     #[test]
@@ -678,6 +913,36 @@ mod tests {
         }
     }
 
+    /// Nothing but [`CallerGate::promote_direct`] after `PAIRED` makes a
+    /// pairing-only connection live: not the join-only promotion, not a
+    /// proof, not `AUTHORIZED {live}`.
+    #[test]
+    fn only_promote_direct_after_paired_makes_a_pairing_only_connection_live() {
+        let mut gate = CallerGate::pairing_only();
+        gate.sent_join_proof();
+        assert_eq!(
+            gate.check(CallerTraffic::Authorized(AuthorizedState::Live)),
+            Verdict::Allow
+        );
+        gate.promote();
+        gate.promote_direct();
+        assert!(!gate.is_live());
+        gate.check(CallerTraffic::Authorized(AuthorizedState::JoinOnly));
+        gate.promote();
+        gate.promote_direct();
+        assert!(!gate.is_live());
+        assert_eq!(gate.check(CallerTraffic::Paired), Verdict::Allow);
+        gate.promote();
+        gate.sent_join_proof();
+        assert!(!gate.is_live());
+        assert_eq!(
+            gate.host_stream_authority(&table_with(9), &id(9), NOW),
+            None
+        );
+        gate.promote_direct();
+        assert!(gate.is_live());
+    }
+
     /// The host's `AUTHORIZED {live}` lets the caller use the host. It
     /// gives the host nothing on the caller: privileged work on a stream the
     /// host opened needs the caller's own grant for the host.
@@ -720,6 +985,18 @@ mod tests {
         assert_eq!(
             gate.on_timeout(Millis(100 + Limits::DEFAULT.join_proof_wait_ms())),
             Some(ErrorCode::NotAuthorized)
+        );
+    }
+
+    #[test]
+    fn a_held_connection_has_no_join_proof_timer() {
+        let mut grants = GrantTable::new();
+        let mut gate = ConnectionGate::open(ConnectionId(1), id(2), &mut grants, NOW, Millis(100));
+        gate.hold();
+        assert_eq!(gate.poll_timeout(), None);
+        assert_eq!(
+            gate.on_timeout(Millis(100 + Limits::DEFAULT.join_proof_wait_ms())),
+            None
         );
     }
 

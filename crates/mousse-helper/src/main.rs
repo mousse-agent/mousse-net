@@ -60,6 +60,8 @@
         mousse_control = "stale-renewal-routes",
         mousse_control = "unbounded-candidates",
         mousse_control = "ssh-races-lan",
+        mousse_control = "no-lan-head-start",
+        mousse_control = "no-lan-upgrade",
         mousse_control = "bind-all-lan-off",
         mousse_control = "inbound-before-live",
         mousse_control = "journal-pins-link",
@@ -99,7 +101,29 @@
         mousse_control = "completion-omits-relay-admission",
         mousse_control = "completion-replays-retired-tag",
         mousse_control = "completion-stores-clear-tag",
-        mousse_control = "relay-replay-after-forget"
+        mousse_control = "relay-replay-after-forget",
+        mousse_control = "direct-ops-ungated",
+        mousse_control = "direct-done-pin-only",
+        mousse_control = "direct-approval-per-connection",
+        mousse_control = "direct-cli-denied-unread",
+        mousse_control = "direct-cli-echoes-args",
+        mousse_control = "direct-cli-ungated",
+        mousse_control = "direct-pending-outlives-removal",
+        mousse_control = "direct-pin-after-removal",
+        mousse_control = "direct-no-startup-recovery",
+        mousse_control = "direct-resume-while-paused",
+        mousse_control = "direct-unreadable-names-only",
+        mousse_control = "direct-cli-any-route",
+        mousse_control = "direct-cli-stale-answer",
+        mousse_control = "direct-remove-two-lookups",
+        mousse_control = "direct-receipt-unfenced",
+        mousse_control = "direct-cancelled-recovery-open",
+        mousse_control = "direct-unrecorded-cancel-unblocked",
+        mousse_control = "direct-drop-stops-ticket-drop",
+        mousse_control = "direct-cli-question-kept",
+        mousse_control = "recv-tail-kept",
+        mousse_control = "queued-json-kept",
+        mousse_control = "direct-fence-shared"
     )
 ))]
 compile_error!("a mousse_control build has a deliberate defect and is for tests only; build it without --release");
@@ -166,6 +190,8 @@ compile_error!("test-in-person lets a typed ticket count as scanned from the hos
     mousse_control = "stale-renewal-routes",
     mousse_control = "unbounded-candidates",
     mousse_control = "ssh-races-lan",
+    mousse_control = "no-lan-head-start",
+    mousse_control = "no-lan-upgrade",
     mousse_control = "bind-all-lan-off",
     mousse_control = "inbound-before-live",
     mousse_control = "journal-pins-link",
@@ -206,6 +232,28 @@ compile_error!("test-in-person lets a typed ticket count as scanned from the hos
     mousse_control = "completion-replays-retired-tag",
     mousse_control = "completion-stores-clear-tag",
     mousse_control = "relay-replay-after-forget",
+    mousse_control = "direct-ops-ungated",
+    mousse_control = "direct-done-pin-only",
+    mousse_control = "direct-approval-per-connection",
+    mousse_control = "direct-cli-denied-unread",
+    mousse_control = "direct-cli-echoes-args",
+    mousse_control = "direct-cli-ungated",
+    mousse_control = "direct-pending-outlives-removal",
+    mousse_control = "direct-pin-after-removal",
+    mousse_control = "direct-no-startup-recovery",
+    mousse_control = "direct-resume-while-paused",
+    mousse_control = "direct-unreadable-names-only",
+    mousse_control = "direct-cli-any-route",
+    mousse_control = "direct-cli-stale-answer",
+    mousse_control = "direct-remove-two-lookups",
+    mousse_control = "direct-receipt-unfenced",
+    mousse_control = "direct-cancelled-recovery-open",
+    mousse_control = "direct-unrecorded-cancel-unblocked",
+    mousse_control = "direct-drop-stops-ticket-drop",
+    mousse_control = "direct-cli-question-kept",
+    mousse_control = "recv-tail-kept",
+    mousse_control = "queued-json-kept",
+    mousse_control = "direct-fence-shared",
     feature = "test-in-person"
 ))]
 const _: () = {
@@ -225,6 +273,7 @@ const _: () = {
 
 mod app;
 mod applog;
+mod direct;
 mod engine;
 mod ipc;
 mod limits;
@@ -344,6 +393,14 @@ enum Command {
         /// Print only the ticket line, no QR code.
         #[arg(long)]
         no_qr: bool,
+        /// Pair with IP: show this computer's address and a 12-character
+        /// code for the joining device to type (`join-direct`), no ticket.
+        #[arg(long, conflicts_with_all = ["link", "qr", "no_qr"])]
+        direct: bool,
+        /// With --direct, show this computer's tailnet address instead of
+        /// its local network address.
+        #[arg(long, requires = "direct")]
+        tailnet: bool,
     },
     /// Pair with a host using its ticket.
     Join {
@@ -358,6 +415,12 @@ enum Command {
         /// Address to use instead of the ticket's, as tcp://host:port.
         #[arg(long = "route")]
         routes: Vec<String>,
+    },
+    /// Pair with IP: pair with the host showing `address` and a code; the
+    /// code is asked for at a prompt, never taken from an argument.
+    JoinDirect {
+        /// The address the host shows, as IPv4:port or [IPv6]:port.
+        address: String,
     },
     /// List the hosts this endpoint paired with.
     Peers,
@@ -791,6 +854,171 @@ async fn invite(dir: &Path, link: bool, no_qr: bool) -> Result<(), String> {
     }
 }
 
+/// `invite --direct`: a Pair with IP invitation on the running host. Prints
+/// the address and the code, asks about each device that passed the code,
+/// and ends when one is enrolled or the invitation ends.
+async fn invite_direct(dir: &Path, tailnet: bool) -> Result<(), String> {
+    let way = if tailnet { "tailnet" } else { "lan" };
+    let mut ch = ipc::request(dir, json!({"cmd": "invite", "direct": true, "way": way}))
+        .await?
+        .ok_or("no host is running for this endpoint (start `serve` first)")?;
+    let mut first = ch
+        .recv()
+        .await?
+        .ok_or("the host closed the control channel")?;
+    if let Some(e) = first.get("error").and_then(Value::as_str) {
+        return Err(e.to_owned());
+    }
+    println!("ADDRESS {}", first["address"].as_str().unwrap_or(""));
+    println!(
+        "CODE {} (type it on the joining device)",
+        first["code"].as_str().unwrap_or("")
+    );
+    direct::wipe_code(&mut first);
+    println!("waiting for the device to connect");
+    let _ = std::io::stdout().flush();
+    // Lines typed, read by a thread of their own: a question that ends
+    // leaves no read behind to take the next question's answer.
+    let (line_tx, mut lines) = tokio::sync::mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut line = String::new();
+        while matches!(stdin.lock().read_line(&mut line), Ok(n) if n > 0) {
+            if line_tx.send(std::mem::take(&mut line)).is_err() {
+                break;
+            }
+        }
+    });
+    let mut stdin_open = true;
+    // One question at a time, in the order asked, each known by the
+    // generation the host gave it: the same question sent again is not
+    // asked twice, and an answer names the question it answers.
+    let mut seen: Vec<u64> = Vec::new();
+    let mut queued: VecDeque<(String, u64, String)> = VecDeque::new();
+    let mut current: Option<(String, u64)> = None;
+    loop {
+        if current.is_none() {
+            if let Some((request, gen, question)) = queued.pop_front() {
+                // Lines typed before this question showed answer nothing.
+                while lines.try_recv().is_ok() {}
+                print!("{question} [y/N] ");
+                let _ = std::io::stdout().flush();
+                current = Some((request, gen));
+                if !stdin_open {
+                    // No more input: the question is declined, as before.
+                    let (request, gen) = current.take().unwrap_or_default();
+                    ch.send(&json!({"answer": false, "request": request, "gen": gen}))
+                        .await?;
+                    println!();
+                }
+            }
+        }
+        let event = tokio::select! {
+            line = lines.recv(), if stdin_open => {
+                let yes = match line {
+                    Some(line) => matches!(line.trim(), "y" | "Y" | "yes" | "Yes"),
+                    None => {
+                        stdin_open = false;
+                        false
+                    }
+                };
+                if let Some((request, gen)) = current.take() {
+                    ch.send(&json!({"answer": yes, "request": request, "gen": gen}))
+                        .await?;
+                }
+                continue;
+            }
+            event = ch.recv() => event?,
+        };
+        let Some(event) = event else {
+            return Err("the host closed the control channel".into());
+        };
+        match event.get("event").and_then(Value::as_str) {
+            Some("attempt") => {
+                println!(
+                    "a code attempt was made ({} left)",
+                    event["attempts_left"].as_u64().unwrap_or(0)
+                );
+            }
+            Some("approval") => {
+                let request = event["request"].as_str().unwrap_or("").to_owned();
+                let gen = event["gen"].as_u64().unwrap_or(0);
+                let name = printable(event["name"].as_str().unwrap_or(""));
+                let device = event["device"].as_str().unwrap_or("").to_owned();
+                if event["decision"] == "allowed" && event["state"] == "away" {
+                    println!("waiting for \"{name}\" ({device}) to reconnect");
+                } else if !seen.contains(&gen) {
+                    seen.push(gen);
+                    let question = format!(
+                        "\"{name}\" ({device}) typed the code. Does that device show {device}? Allow it?"
+                    );
+                    queued.push_back((request, gen, question));
+                }
+            }
+            Some("approval_ended") => {
+                let gen = event["gen"].as_u64();
+                queued.retain(|(_, g, _)| Some(*g) != gen);
+                // Retired at once, whatever was typed meanwhile: the host
+                // refuses an answer to a question that ended. Must-fail
+                // control (tests only): the question on screen stays.
+                let on_screen = current.as_ref().is_some_and(|(_, g)| Some(*g) == gen);
+                if on_screen && !cfg!(mousse_control = "direct-cli-question-kept") {
+                    println!();
+                    println!("that request ended; the question on screen no longer counts");
+                    current = None;
+                }
+            }
+            Some("stale") => {
+                println!(
+                    "that request is no longer waiting: {}",
+                    event["error"].as_str().unwrap_or("")
+                );
+            }
+            Some("enrolled") => {
+                println!(
+                    "paired: grant {} for {}",
+                    event["grant"],
+                    event["device"].as_str().unwrap_or("")
+                );
+                return Ok(());
+            }
+            Some("ended") => {
+                return Err(format!(
+                    "the invitation ended: {}",
+                    event["reason"].as_str().unwrap_or("")
+                ))
+            }
+            _ => {
+                if let Some(e) = event.get("error").and_then(Value::as_str) {
+                    return Err(e.to_owned());
+                }
+            }
+        }
+        let _ = std::io::stdout().flush();
+    }
+}
+
+/// The command line. An error in a `join-direct` command line is reported
+/// in fixed words: clap would print the argument it did not expect, and a
+/// code typed after the address must never be echoed.
+fn parse_cli() -> Cli {
+    use clap::error::ErrorKind;
+    match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e)
+            if !matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion)
+                && std::env::args().any(|a| a == "join-direct")
+                && !cfg!(mousse_control = "direct-cli-echoes-args") =>
+        {
+            eprintln!(
+                "error: join-direct takes only the host's address; type the code at the prompt it shows"
+            );
+            std::process::exit(2);
+        }
+        Err(e) => e.exit(),
+    }
+}
+
 /// How long a ticket stays valid, for people: whole minutes from a minute
 /// up, else seconds.
 fn validity(secs: u64) -> String {
@@ -892,7 +1120,34 @@ async fn run(cli: Cli) -> Result<i32, String> {
             };
             serve::run(&dir, insecure, opts, created).await?;
         }
-        Command::Invite { link, qr: _, no_qr } => invite(&dir, link, no_qr).await?,
+        Command::Invite {
+            direct: true,
+            tailnet,
+            ..
+        } => {
+            // Refused here, before the running host is asked: this
+            // command's own build must speak minor 4 too. Must-fail
+            // control (tests only): not checked.
+            if !direct::enabled() && !cfg!(mousse_control = "direct-cli-ungated") {
+                return Err(direct::UNSUPPORTED.into());
+            }
+            invite_direct(&dir, tailnet).await?
+        }
+        Command::Invite {
+            link, qr: _, no_qr, ..
+        } => invite(&dir, link, no_qr).await?,
+        Command::JoinDirect { address } => {
+            // Refused before the endpoint opens, the code is asked for or
+            // anything is dialled. Must-fail control (tests only): not
+            // checked here.
+            if !direct::enabled() && !cfg!(mousse_control = "direct-cli-ungated") {
+                return Err(direct::UNSUPPORTED.into());
+            }
+            let side = peer::CallerSide::open(&dir, insecure)?;
+            // Before the code passes, a device sends its computer name only.
+            let line = direct::join_cli(&side, &address, &computer_name()).await?;
+            println!("{line}");
+        }
         Command::Join {
             ticket,
             arrival,
@@ -971,7 +1226,7 @@ async fn run(cli: Cli) -> Result<i32, String> {
 }
 
 fn main() {
-    let cli = Cli::parse();
+    let cli = parse_cli();
     // Limits come from MOUSSE_NET_* once, before anything runs.
     if let Err(e) = limits::init_from_env() {
         eprintln!("error: {e}");

@@ -55,12 +55,19 @@ The code exchange used by "Send link" pairing (CPace) is specified in
 - **The ticket version fixes the pairing algorithms.** Ticket version `1`
   means CPace profile 1 ([`cpace.md`](cpace.md)), the join proof of 10.3 and
   the transcript of 10.5. There is no algorithm negotiation inside a
-  ticket version; a new profile needs a new ticket version.
+  ticket version; a new profile needs a new ticket version. A ticketless
+  kind has no ticket version: the algorithms of kind 3 (direct, 10.9) are
+  fixed by minor `4` and the ceremony version in its binding transcript.
 - **Security requirements never weaken within a major version.** A newer
   minor version may add requirements; it MUST NOT relax any MUST of this
   document (TLS policy in 5.4, the checks of 5.4, pins, grants, the join
   proof, attempt limits). Two compatible minors therefore always meet the
-  stricter set of rules.
+  stricter set of rules. One exception, on the caller only: on a
+  pairing-only connection the person started with Pair with IP (5.4, 8.2),
+  check 9 of 5.4 is replaced by the code exchange's confirmation over both
+  identity keys, and the caller trusts nothing from the host before it
+  verifies. The host's checks do not change, and every other dial,
+  including a Pair with IP recovery, is pinned.
 
 **Minor version negotiation.** Each side speaks one major version and a
 range of minor versions, from its oldest to its newest. An implementation
@@ -85,14 +92,30 @@ never sees them. Minor `3` makes one connection carry calls both ways: on a
 connection whose `agreed` minor is at least `3`, the host may open
 application streams, and the caller serves them under its own grant for the
 host (8, step 5). Below minor `3` a host opens no application stream, and a
-caller resets any it receives with `REFUSED_STREAM`.
+caller resets any it receives with `REFUSED_STREAM`. Minor `4` (draft: this
+version still sends minor `3`) adds Pair with IP: `JOIN_DIRECT` and
+`AUTHORIZED` keys 2 and 3 (section 11). They are defined only on a
+connection whose `agreed` minor is at least `4`; a receiver closes with
+`PROTOCOL_ERROR` on one that arrives below it, as on any message its
+version does not define. Vectors: `control.json` `before_minor_4`.
 
 **Only the first `HELLO` counts.** The peer's first `HELLO` on a connection
 fixes `agreed` or closes the connection. A later `HELLO` on the same
 connection has no effect, whatever its fields hold: it is ignored, not
 negotiated again and not an error. A side does not wait for the peer's
-`HELLO` before sending its own next messages (section 8). Vectors:
+`HELLO` before sending its own next messages (section 8), with one
+exception: a Pair with IP joiner waits for the host's `HELLO` before it
+sends `JOIN_DIRECT`, because it needs `agreed`. If `agreed` is below `4` it
+closes with `UNSUPPORTED_VERSION` (the host runs an older version). Vectors:
 `hello.json` `cases` and `repeated`.
+
+Since a peer speaks only its newest minor and the one before it, a side
+MAY also close with `UNSUPPORTED_VERSION` when `agreed` is below the peer's
+minor − 1: the peer refuses it anyway. Doing so at the peer's `HELLO` keeps
+a caller from going live on a connection the host refuses once it reads the
+caller's `HELLO`. A side that closes with `UNSUPPORTED_VERSION` sends its
+own `HELLO` before the `GOAWAY` (it does not drop a `HELLO` still queued),
+so the peer always learns its newest minor.
 
 ## 3. Canonical CBOR
 
@@ -351,6 +374,13 @@ Each side verifies the peer's certificate at its own wall time `now`, with an
   path switches alike;
 - **a joiner's first contact with a host**: the host endpoint's identity
   from the ticket;
+- **a Pair with IP joiner's first contact** (10.9): no pin. Checks 1 to 8
+  and 10 and the full TLS policy still apply, and the caller refuses a
+  certificate whose identity is its own endpoint's key or one this profile
+  denied before its own certificate goes out. The identity it saw is only a
+  candidate: the connection is pairing only (8.2) and the caller trusts that
+  identity only once the host's code-exchange confirmation verifies. A
+  recovery connection after that is pinned to the verified identity;
 - **a host accepting a connection**: no pin; step 2 decides (section 8).
 
 Pins belong to one endpoint. Another profile's endpoint on the same device
@@ -542,6 +572,10 @@ the TLS client and the **host** is the TLS server.
    the connection starts and before it reads any control message from the
    caller. It sends nothing to say that it awaits a proof:
    - identity denied: close with `NOT_AUTHORIZED`;
+   - a provisional grant (Pair with IP, 10.9), whether or not the identity
+     also holds a grant: bind the connection to the provisional grant and
+     send `AUTHORIZED {state: live}`. Its first stream frame commits that
+     grant (8.1);
    - a live grant: bind the connection to it and send
      `AUTHORIZED {state: live}`;
    - otherwise: wait for a `JOIN_PROOF`. If none arrives within **10 s**,
@@ -565,9 +599,15 @@ the TLS client and the **host** is the TLS server.
 
    On a join-only connection only pairing messages are allowed. When pairing
    enrolls the device, the connection becomes live under the new grant.
+
+   `JOIN_DIRECT` (Pair with IP, minor `4`) passes the host's gate exactly as
+   `JOIN_PROOF` does (8.1): from a connection awaiting a proof, or once from
+   a live one before any stream frame, and a connection may carry one of the
+   two at most. How the host answers it is in 10.9.
 4. **The caller opens streams first.** A host opens no stream on a
    connection until the caller has opened one. A caller that sent a
-   `JOIN_PROOF` opens no stream before the host's answer to it. So a host
+   `JOIN_PROOF` or a `JOIN_DIRECT` opens no stream before the host's answer
+   to it. So a host
    stream can never cross the answer to a proof. This rule only orders
    streams; it gives the host no authority (step 5).
 5. **Grants point one way.** Step 2 and the host's `AUTHORIZED` decide what
@@ -596,13 +636,34 @@ connection's state:
 | Traffic | Awaiting proof | Join-only | Live |
 |---|---|---|---|
 | `PING`, `PONG`, `HELLO`, `GOAWAY` | allow | allow | allow |
-| `JOIN_PROOF` | allow | close `PROTOCOL_ERROR` | allow once, before any stream frame; otherwise close `PROTOCOL_ERROR` |
+| `JOIN_PROOF`, `JOIN_DIRECT` | allow once (one of the two); a second closes `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` | allow once (one of the two), before any stream frame; otherwise close `PROTOCOL_ERROR` |
 | `CODE_EXCHANGE`, `CODE_ABORT` | close `NOT_AUTHORIZED` | allow | ignore |
 | Any stream frame (`OPEN`, `DATA`, `CREDIT`, `FIN`, `RESET`) | close `NOT_AUTHORIZED` | close `NOT_AUTHORIZED` | allow |
 | `AUTHORIZED`, `PAIRED` (host-only messages) | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` |
 
 After a close, everything else is ignored. A valid identity with no grant can
 therefore never reach RPC or any other channel.
+
+A live connection bound to a **provisional** grant (Pair with IP, 10.9)
+follows the live column with two differences, until the grant commits:
+
+- **First stream frame.** The gate does not let it through on its own: it
+  answers "commit first". The I/O layer has the host commit the grant
+  (10.9, "Provisional grant") and store the grant table with it before it
+  releases that frame or anything after it; when the commit fails, the
+  connection closes with `GRANT_REVOKED`, and when it cannot be stored,
+  with `INTERNAL_ERROR`. After the commit every connection bound to that grant,
+  not only the one whose frame committed it, is live as any other.
+- **Cancel.** On the connection the host enrolled after a code exchange, a
+  `CODE_ABORT` whose attempt id is the attempt that passed on that
+  connection is allowed. Every other `CODE_EXCHANGE` and `CODE_ABORT` is
+  ignored, as on any live connection, and so is that one once the grant
+  has committed, whichever connection committed it.
+
+A connection the host holds after a lookup that found nothing (10.9,
+"Lookup") lets only `PING`, `PONG`, `HELLO` and `GOAWAY` through until the
+host closes it; everything else, a stream frame included, is ignored and
+commits nothing.
 
 ### 8.2 What the caller accepts
 
@@ -618,7 +679,8 @@ the host's answer to the proof (8, step 3). If it read the notice before its
 proof went out, it moves to awaiting the answer when it sends the proof. A
 caller that has had no answer 10 s after sending its proof closes the
 connection with `NOT_AUTHORIZED`; a joiner's flow then ends (10.6 rule
-7).
+7). On a pinned connection a `JOIN_DIRECT` (a Pair with IP recovery, 10.9)
+counts as the proof in all of this.
 
 | Traffic from the host | Awaiting `AUTHORIZED` | Awaiting the answer | Join-only | Live |
 |---|---|---|---|---|
@@ -627,12 +689,36 @@ connection with `NOT_AUTHORIZED`; a joiner's flow then ends (10.6 rule
 | `CODE_EXCHANGE`, `CODE_ABORT` | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` | allow | ignore |
 | `PAIRED` | close `PROTOCOL_ERROR` | allow, then live (the answer to the proof) | allow | close `PROTOCOL_ERROR` |
 | Any stream frame, including a stream the host opens | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` | allow |
-| `JOIN_PROOF` (caller-only message) | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` |
+| `JOIN_PROOF`, `JOIN_DIRECT` (caller-only messages) | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` |
 
 So a host can never open a stream on a caller that has not been told it is
 live. Being live lets the host's streams through this gate only; what they
 may do is decided by the caller's own grants (8, step 5). After a close,
 everything else is ignored. Vectors: `authz.json` `caller_cases`.
+
+**Pairing only.** The first contact of Pair with IP is not pinned (5.4), so
+the caller starts that connection in its own state, **pairing only**, and
+not in the table above. It can do nothing but this pairing: it accepts
+`HELLO`, `AUTHORIZED`, `CODE_EXCHANGE`, `CODE_ABORT`, `PAIRED`, `GOAWAY` and
+keepalive (`PING`, `PONG`), and never a stream. Keepalive is needed here:
+the host may wait up to 5 minutes for its person to allow the join, longer
+than the 45 s idle timeout (9.4). It becomes live only when the joiner has
+verified the host's code-exchange confirmation and accepted `PAIRED`;
+`AUTHORIZED {live}` never makes it live.
+
+| Traffic from the host | Awaiting the answer | Notice seen | Join-only | Paired |
+|---|---|---|---|---|
+| `PING`, `PONG`, `HELLO`, `GOAWAY` | allow | allow | allow | allow |
+| `AUTHORIZED {live}` | allow, then notice seen (step 2's notice for a device the host grants) | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` |
+| `AUTHORIZED {join_only}` | allow, then join-only | allow, then join-only | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` |
+| `CODE_EXCHANGE`, `CODE_ABORT` | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` | allow | ignore |
+| `PAIRED` | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` | allow, then paired | close `PROTOCOL_ERROR` |
+| Any stream frame | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` |
+| `JOIN_PROOF`, `JOIN_DIRECT` | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` | close `PROTOCOL_ERROR` |
+
+From paired, the connection is live once the joiner's pairing has verified
+the host's confirmation (10.9); until then nothing from the host is
+trusted. Vectors: `authz.json` caller cases with `start` `pairing_only`.
 
 ## 9. Mux
 
@@ -699,7 +785,12 @@ An unknown error code in `RESET` or `GOAWAY` is not a frame error; treat it as
   `OPEN` is answered with `RESET REFUSED_STREAM`; the connection stays up.
 - A side may keep fewer, counting its own streams too (the reference
   implementation keeps 32 per connection and 128 per endpoint, to bound
-  the initial credit it has granted). It answers an `OPEN` past its own
+  the initial credit it has granted. Its engine streams have 4 places per
+  connection of their own, and its application's bot streams 16 per
+  connection and 64 per endpoint, each counted apart from the 32 and the
+  128 and from each other, so neither waits behind the rest or takes
+  their places. Its limit on streams opened by its peer, above, holds all
+  of a connection's places: 52). It answers an `OPEN` past its own
   limit the same way: `RESET REFUSED_STREAM`, connection up. A sender that
   gets `REFUSED_STREAM` may open the stream again once one of its streams
   on that connection has ended.
@@ -819,8 +910,10 @@ host's record and in the ticket.
 |---|---|---|
 | In person | 1 | Join proof, then the host owner approves with one tap. No code. |
 | Send link | 2 | Join proof, then the code exchange with a 6-digit code shown on the host. |
+| Direct | 3 | Lookup, code exchange with the 12-character code, then the host owner approves (10.9). |
 
-Browsers always use "Send link".
+Browsers always use "Send link". Kind 3 has no ticket and never appears in
+one: a ticket with kind 3 is `unknown_kind` (10.2).
 
 **The kind is believed only as far as the ticket's arrival supports it.**
 "In person" skips the code, so it is safe only when the ticket came straight
@@ -1304,6 +1397,467 @@ lost `PAIRED` (10.6, rule 8). When a pairing replaces a grant, the
 connection it ran on is bound to the new grant and every other connection
 bound to the old one closes with `GRANT_REVOKED`.
 
+### 10.9 Direct flow
+
+The direct flow pairs two endpoints with no ticket: the host shows its
+address and a **direct code**, and the joiner's owner types both. The host
+owner then allows the device, as in person (10.4).
+
+#### Code
+
+- **Alphabet:** Crockford base32, `0123456789ABCDEFGHJKMNPQRSTVWXYZ` (no
+  `I`, `L`, `O`, `U`).
+- **Length:** 12 characters. The host shows them as three groups of four
+  joined by `-`: `K7QM-2XPA-9RTE`.
+- **Generation:** draw 12 bytes; byte `b` becomes `ALPHABET[b & 0x1f]`.
+  Every character is uniform and independent; nothing is redrawn except as
+  the host's lookup rule below says.
+- **Lookup `L`:** characters 1 to 4 (20 bits). It finds the invitation on
+  the host and is sent inside TLS; it is not secret once used. When a new
+  code's lookup equals the lookup of another open direct invitation of the
+  same endpoint, the host draws a whole new code.
+- **Secret `S`:** characters 5 to 12 (40 bits), as their 8 ASCII bytes. It
+  is the code exchange's password and is never sent. It is independent of
+  `L`.
+- **Entry:** the joiner reads typed text as follows. ASCII spaces (0x20) and
+  `-` are dropped; ASCII letters are uppercased; `O` reads as `0`, and `I`
+  and `L` as `1`. Any other character is `bad_character`. If what remains is
+  not 12 characters long, it is `wrong_length`. A bad character is reported
+  before a wrong length. Either error means the text is not a code: nothing
+  is dialled and no attempt is spent.
+
+The code, `L` and `S` are never logged. Vectors: `direct-code.json`.
+
+#### Invitation
+
+The host keeps each direct invitation **in memory only**: the invitation id
+`I` (16 random bytes), the code, `expires_at`, the attempts left, the role
+it offers and the authorizing owner, the approval requests, and the
+outcomes it keeps for recovery (below). A restart ends every direct
+invitation; grants they made stay. Creating one draws `I` (16 bytes), then
+the code (12 bytes, drawn again while its lookup is the lookup of another
+open direct invitation of this endpoint). At most `DIRECT_MAX_OPEN` (4)
+direct invitations are open at once on an endpoint; another is refused
+until one ends. An invitation **takes attempts** while it is open and
+before `expires_at` = creation time + `DIRECT_INVITE_LIFETIME_SECS` (600).
+It ends on enrollment, decline, the owner's cancel, exhaustion, and at
+expiry unless a request is still inside its Allow window. The host's own
+timer ends it at expiry; an attempt refused at `expires_at` closes only its
+connection.
+
+#### Binding
+
+```
+D   = H(CBOR {1: "mousse-direct-invite-v1", 2: L (text, 4), 3: I (bytes, 16)})
+CI  = CBOR {1: "mousse-direct-pair-v1",
+            2: D,
+            3: 3,                                 (kind)
+            4: 1,                                 (direct ceremony version)
+            5: [[1, joiner identity key], [2, host identity key]],
+            6: pair exporter (EXPORTER-mousse-pair-v1)}
+sid = the attempt's session id (10.5)
+PRS = S, its 8 ASCII bytes
+```
+
+`H` is SHA-256 and the maps are canonical CBOR (section 3). The code
+exchange is CPace profile 1 as in 10.5: empty AD, the joiner the initiator,
+the host the responder, both confirmations, `ISK` unused. `D` holds only
+public values, and nothing on the wire before `msg_a` depends on `S`;
+`msg_a` does, through the generator ([`cpace.md`](cpace.md) 5.1). Key 4 is
+1 for the life of kind 3 and never appears on the wire; a new ceremony is a
+new kind. Vectors: `cpace-ristretto255-sha512-mousse.json` `pairing_runs`
+(every value from the inputs), `direct-host.json` `before_msg_a`.
+
+#### Lookup
+
+The joiner dials the typed address, sends `HELLO` and waits for the host's
+(it needs `agreed`; with `agreed < 4` it closes with `UNSUPPORTED_VERSION`),
+then sends `JOIN_DIRECT {1: L, 2: name}`. The name is the computer name, as
+for a sent link (10.3). `JOIN_DIRECT` passes the host's gate as
+`JOIN_PROOF` does (8.1); step 2 runs first as for any connection, and its
+`AUTHORIZED {live}` notice is not the answer. The host answers it only on a
+connection its TCP listener accepted, the one that took a
+pre-authorization place for it at accept; on any other (WebSocket, pipe,
+relay circuit, a connection no listener admitted) it closes with
+`INVITATION_INVALID` at once, with no hold. A host that admits no new
+connections for now (paused) closes it with `INTERNAL_ERROR`. From a live
+connection, `JOIN_DIRECT` first takes a new pre-authorization place counted
+against the connection's source address; with none free the host closes
+with `INTERNAL_ERROR`. Then, in this order:
+
+- the joiner's identity is the host's own, or denied here: close with
+  `NOT_AUTHORIZED`, whatever the lookup;
+- an invitation that takes attempts with this `L`: the connection becomes
+  join-only for it and the host answers `AUTHORIZED {1: join_only, 2: I}`;
+- anything else: the host holds the connection, and with it its
+  pre-authorization place, for `DIRECT_MISS_HOLD_MS` (1000 ms), then closes
+  it with `INVITATION_INVALID`. The place stays taken for the full hold
+  even when the joiner closes sooner. Until the hold ends, the connection
+  lets only `PING`, `PONG`, `HELLO` and `GOAWAY` through (8.1), also when it
+  was live. The 10 s wait for a `JOIN_PROOF` (section 8,
+  step 2) stops for a held connection: the hold's close, after the full
+  hold, is the only one. A device that holds a grant here gets the same
+  answer. Every "no open invitation" (another endpoint's code, a typo
+  in `L`, expired, used up, cancelled, a restart) looks the same.
+
+#### Attempt
+
+**One attempt per connection.** The joiner debits its own count, then sends
+`CODE_EXCHANGE {A, msg_a}` with a fresh attempt id `A`. The host, for the
+first message of a new attempt:
+
+1. refuses it at or after `expires_at`, or once the invitation stopped
+   taking attempts, by closing with `INVITATION_INVALID` (a running attempt
+   ends the same way: a code passes only before `expires_at`);
+2. refuses a second attempt on the connection by closing with
+   `PROTOCOL_ERROR`, with no debit;
+3. closes with `ATTEMPTS_EXHAUSTED` when none are left;
+4. otherwise **debits first** (`DIRECT_HOST_ATTEMPTS`, 5 per invitation,
+   across all connections), tells its owner the attempts left (the code
+   stays the same) and draws the attempt's CPace scalar, then answers
+   `CODE_EXCHANGE {A, msg_b}`.
+
+A repeat on an attempt follows 10.7 ("No resends"). A wrong code fails at
+the joiner when it checks `Tb`: it sends `CODE_ABORT {A, PAIRING_FAILED}`
+and closes; the next try is a new connection. When no attempts are left, no
+attempt runs and no request is inside its Allow window, the invitation ends
+and its join-only connections close with `ATTEMPTS_EXHAUSTED`.
+
+#### Requests
+
+When the host verifies `Ta`, the device **passed the code**. The host opens
+an **approval request keyed by (invitation, joiner identity)**, not by
+connection, and asks its owner, showing the name from `JOIN_DIRECT`, the
+short device id and the role. The role and the name belong to the request;
+the role the owner picks with the answer goes to that enrollment only.
+
+- **One request per identity.** The same identity passing again (on a new
+  connection) keeps its request: the same id, now pointing at the new
+  connection. Another identity that passes gets its own request.
+- A request is **connected** while its connection is up and **away** once it
+  closed without `CANCELLED`; it is kept either way.
+- **The Allow window.** A request may be allowed, and claimed by recovery,
+  until `DIRECT_ALLOW_WINDOW_SECS` (300) after its identity first passed the
+  code, also past `expires_at`. Then it ends, and its connection, if up,
+  closes with `INVITATION_INVALID`. While any request is inside its window
+  the invitation neither ends at expiry nor for lack of attempts; at
+  `expires_at` it stops taking lookups and attempts, and its join-only
+  connections without a request close with `INVITATION_INVALID`.
+- **Allow, connected:** enrollment (10.8) on that connection with receipt
+  `I`, except that the grant it adds is provisional (below); the host sends
+  `PAIRED {host name, role}`. Every other request ends and its connection
+  closes with `INVITATION_INVALID`.
+- **Allow, away:** the request is marked allowed, every other request ends
+  as above, and the invitation takes no lookups or attempts. The device's
+  recovery (below) is enrolled at once. Enrollment always happens on a
+  connection of the device that passed the code.
+- **Decline:** the request's connection closes with `PAIRING_DECLINED` and
+  the invitation ends; every other connection closes with
+  `INVITATION_INVALID`.
+- **The joiner cancels.** Connected: `CODE_ABORT {A, CANCELLED}`, then a
+  close with `CANCELLED`; the host ends the request and closes the
+  connection with `CANCELLED`. Only the attempt that passed
+  counts, the one the request remembers (a recovery that moves the request
+  to another connection keeps it): a `CODE_ABORT` naming another attempt,
+  one merely running on the request's connection included, ends no
+  request (that running attempt still counts as failed). Away: the cancel comes with its recovery.
+  Only a close without `CANCELLED` keeps a request.
+- **Cancel crossing Allow.** The cancel wins while the grant is
+  provisional. A `CODE_ABORT {A, CANCELLED}` for the attempt that passed
+  (it passes the live gate, 8.1), or a `GOAWAY` with `CANCELLED`, on the
+  connection the host enrolled, or a cancel by recovery, removes the
+  provisional grant and nothing else, and the host closes with `CANCELLED`.
+  The cancel counts where it arrives: once the host has let the
+  `CODE_ABORT` or the `GOAWAY` in, a first stream on another connection
+  after it commits nothing. The host stores the removal before it answers
+  `CANCELLED` or reports it; when it cannot, the grant stays and the host
+  closes with `INTERNAL_ERROR`, so the joiner keeps its record and its next
+  cancel removes the grant. Until that cancel is stored, the grant commits
+  nothing: a first stream on a connection bound to it closes with
+  `INTERNAL_ERROR`, even when the failed write may have reached the disk.
+  A committed grant is never cancelled: the `CODE_ABORT` is ignored, the
+  `GOAWAY` is an ordinary close, and a recovery's cancel is answered as a
+  recovery without one (`PAIRED`).
+- A declined or cancelled request's outcome is kept with the invitation
+  until its Allow window ends, for its recovery. Which identities passed
+  the code is kept until the host forgets the invitation.
+
+#### Provisional grant
+
+Direct enrollment adds a **provisional grant**: the identity, the request's
+name, the role the owner allowed, the invitation's authorizing owner and
+grant expiry, receipt `I`, and a mark that a direct invitation made it. It is
+stored with the grant table and survives a restart. It is not the
+identity's grant yet: step 2 binds a new connection of that identity to it
+(section 8), but a grant the identity already holds stays, and so do the
+connections bound to that grant.
+
+- **Before it is made,** at Allow or when a recovery claims an Allow, the
+  host checks everything that can fail: the identity is not denied, and
+  the grant expiry, if any, is still ahead. A failed check changes nothing
+  in the grant table, and a claim that fails it sends nothing before its
+  close (no `AUTHORIZED`). Making it never closes the connection it is
+  made on: that connection is detached from any grant first, even when it
+  was bound to the provisional grant this one replaces. Allow is refused (`denied`, checked first, or
+  `grant_expired`); at a claim the invitation ends with
+  `INVITATION_INVALID` (its requests, the allowed one too, end as
+  dismissed) and the connection closes with it.
+- **It commits** on the first stream frame of any connection bound to it:
+  the connection the host enrolled, a recovery connection, or the joiner's
+  first ordinary connection after `PAIRED`. The I/O layer reports that
+  frame and has the commit done and stored before it releases the stream
+  (8.1), so a restart never finds provisional a grant a stream ran under.
+  Committing first checks that the identity is not denied and the grant has
+  not expired, then, in one step, replaces the identity's grant, if any
+  (its connections close with `GRANT_REVOKED`), and makes the provisional
+  grant the identity's grant, with the same id and receipt `I`. The
+  connections bound to it stay bound. When a check fails, the provisional
+  grant is removed, its connections close with `GRANT_REVOKED`, and the old
+  grant and its connections stay.
+- **It is removed** by a cancel (above), by a denial of the identity, at its
+  expiry, and when another direct invitation makes a new provisional grant
+  for the identity. Its connections close with `GRANT_REVOKED` (the
+  cancelling connection with `CANCELLED`), before the host reports the
+  removal; the removal is reported also when no connection was bound.
+- On the enrolled connection, a `CODE_ABORT` for the attempt that passed
+  with any code other than `CANCELLED` passes the gate and is ignored.
+
+A recovery opens no stream before the host's answer (section 8, step 4), so
+a joiner that cancelled never commits the grant it is cancelling. A device
+that already held a grant may commit through another of its connections
+before its cancel arrives; that cancel then comes too late.
+
+#### Recovery
+
+A joiner whose connection closed after the host's confirmation verified
+reconnects **pinned** to the host key it verified and sends `JOIN_DIRECT
+{1: L, 2: name, 3: I, 4?: 1}` (key 4: it cancels). No code is needed. The
+host answers, in this order:
+
+1. an unexpired provisional or committed grant for this identity, made by
+   a direct invitation, with receipt `I` (also after a restart; a receipt
+   from a ticket never matches): with the cancel flag, a provisional grant is
+   removed and the host closes with `CANCELLED`. Otherwise, and for a
+   committed grant whatever the flag, the host answers `PAIRED {host name,
+   role}` with the grant's role. When step 2 did not bind the connection to
+   that grant (it appeared later, for example by an Allow on the original
+   connection, or step 2 bound the identity's older grant), the host binds
+   it first, and sends `AUTHORIZED {live}` first when step 2 sent none;
+2. no direct invitation `I` with this `L`: the miss hold, as for a lookup;
+   from here on, with the cancel flag the host first retires every
+   attempt and pairing connection of this identity on the invitation (they
+   close with `CANCELLED`), whatever the answer below;
+3. a kept outcome for this identity: close with `PAIRING_DECLINED` or
+   `CANCELLED`; with the cancel flag, an invitation its retirements leave
+   with nothing to take then ends, as in 4;
+4. with the cancel flag (its attempts and connections retired, so a
+   confirmation still on its way opens no request after the cancel): the
+   request, if any, ends; then the host closes with
+   `CANCELLED` (an invitation that no longer takes anything gets the miss
+   hold instead: one neither allowed nor open with its own deadline ahead or
+   a request inside its Allow window, whether or not the host's timer has
+   run). An allowed request that is cancelled ends the invitation;
+   so does any cancel that leaves it with no attempts, no running attempt
+   and no request inside its Allow window (`ATTEMPTS_EXHAUSTED`);
+5. this identity's request is allowed: `AUTHORIZED {join_only, I}`,
+   enrollment on this connection, `PAIRED`;
+6. its request waits for Allow: `AUTHORIZED {join_only, I}`; the request
+   (same id, same prompt) now points at this connection and an older
+   connection of it closes with `PATH_REPLACED`;
+7. the invitation takes attempts and this identity never passed the code
+   on it (the host never had its `msg_c`): `AUTHORIZED {join_only, I,
+   not_received}`;
+8. anything else (expired, consumed by another device, another identity,
+   an identity that passed the code whose outcome is forgotten): the miss
+   hold.
+
+Only the identity that passed the code learns that it was declined.
+
+#### Limits
+
+| Limit | Default | Allowed |
+|---|---|---|
+| `DIRECT_INVITE_LIFETIME_SECS` | 600 | 60 to 600 |
+| `DIRECT_HOST_ATTEMPTS` | 5 | 1 to 5 |
+| `DIRECT_JOINER_ATTEMPTS` | 5 | 1 to 5 |
+| `DIRECT_ALLOW_WINDOW_SECS` | 300 | 60 to 300 |
+| `DIRECT_MAX_OPEN` | 4 | 1 to 4 |
+| `DIRECT_MISS_HOLD_MS` | 1000 | 1000 to 5000 |
+
+Each is set by `MOUSSE_NET_<name>` and can only move toward safety: fewer
+attempts and invitations, shorter lives and windows, longer holds
+([`../docs/limits.md`](../docs/limits.md)). The code's alphabet, length and
+4 + 8 split are fixed.
+
+#### Records
+
+The host stores nothing for a direct invitation. What outlives it is the
+grant enrollment made, provisional or committed, with receipt `I` and the
+mark that a direct invitation made it (section 7, 10.8), stored with the
+grant table; recovery reads it, also after a restart. Vectors:
+`direct-host.json`.
+
+#### Joiner
+
+**Before dialing.** The joiner reads the typed address with the route
+grammar (10.2.1): `<IPv4>:<port>` or `[<IPv6>]:<port>`, leading and
+trailing spaces dropped, no DNS names, and no IPv4-mapped IPv6 address
+(`::ffff:0:0/96`; the IPv4 form is typed instead); anything else is
+`bad_address`. It
+reads the code as "Code" above; a text that is not a code is `bad_code`.
+The address is read first. Neither error dials or spends an attempt.
+
+**Hold.** One flow at a time works on a typed lookup. A flow first takes the
+lookup's **hold** (a lock the operating system releases if the app dies),
+then loads the ledger and the pending records under it; when another flow
+on the device has it, a new flow ends at once (busy) and nothing is loaded
+or dialled. The flow keeps the hold until it ends, or until its
+connection ends with its pending record kept (it is away), after its last
+write; going on from away, for a recovery connection or a cancel, takes it
+again and reloads the records, so a flow never acts on a record another
+flow changed since. A flow that already has a pending record takes only
+that record again, the one its own attempt `A` wrote (key 8): a newer
+record at the same address belongs to another flow, and when its own is
+gone the flow ends (settled) and acts on nothing. A cancel that cannot take
+the hold leaves the flow away and the record as it was. A recovery that
+cannot take it dials nothing and stays away. A flow whose dial fails
+before TLS is up (no answer, or a recovery's pinned TLS meeting another
+key) gives the hold back: a first contact ends (closed, with no code), a
+recovery stays away with its record for a later try. A flow keeps the hold while its pin is being
+stored (step 7): nothing on the connection, a second `PAIRED` or a
+protocol error included, ends the flow or gives the hold back before the
+pin is stored. A pin that cannot be stored is a failed write: the pending
+record stays, the joiner closes with `INTERNAL_ERROR`, gives the hold back,
+and the flow ends. A start with no attempts left for the
+typed lookup ends with `ATTEMPTS_EXHAUSTED` before dialing.
+
+**Ledger.** The joiner counts its attempts per **typed lookup**, not per key
+the far end shows, in a durable record stored under `L`:
+
+```
+{1: "mousse-direct-joiner-v1", 2: L (text, 4), 3: attempts left (0 to 5),
+ 4: time of the first debit (uint)}
+```
+
+A start has `DIRECT_JOINER_ATTEMPTS` (5) attempts when no record counts. A
+record counts until 24 hours (86 400 s, fixed) after its first debit; after
+that a start begins with every attempt again, and its first debit sets a
+new first-debit time. The record is read again at the debit: when its 24
+hours ended after the start, the debit begins a new record (every attempt
+but this one, first debit now), still written against the record as
+loaded. A record for another lookup is refused. A far end
+that shows a new identity key on every connection therefore still draws
+from the same count.
+
+**Pending record.** Once the host's confirmation verified, the host key
+and `I` are authenticated. The joiner stores, under `L` and the typed
+address (one record per lookup and address; a flow at another address
+never replaces it):
+
+```
+{1: "mousse-direct-pending-v1", 2: L (text, 4), 3: host identity key (65 bytes),
+ 4: I (16 bytes), 5: address (text, canonical: the IPv4 dotted form, or
+ the IPv6 form of RFC 5952 in hex groups, lowercase, in brackets; then ":"
+ and the port),
+ 6: time the host's confirmation verified (uint), 7: cancelled (0 or 1),
+ 8: A, the attempt that passed (16 bytes)}
+```
+
+A record whose address text is not in that canonical form is refused.
+Every write of either record is durable **before** what depends on it goes
+out, and is a compare and swap on the stored record as this flow last read
+or wrote it, as in 10.7. A write that fails or finds the record changed
+sends nothing that waited for it; the joiner closes with `INTERNAL_ERROR`
+(a connection that was to close after the write, as on a cancel, is still
+up and closes so) and the flow ends. Times in both records are uints up to
+2^64 - 1; a reader keeps every bit.
+
+**First contact.** One flow is one Connect; it runs at most one attempt.
+
+1. The joiner dials the typed address with no pin (5.4). A far end that
+   shows the joiner's own identity key ends the flow (own device); the
+   joiner closes with `PAIRING_FAILED` and sends nothing else.
+2. It waits for the host's `HELLO`. With `agreed < 4` it closes with
+   `UNSUPPORTED_VERSION`: the host needs an update. Otherwise it sends
+   `JOIN_DIRECT {1: L, 2: name}`.
+3. A first `AUTHORIZED {live}` is step 2's notice, not the answer. The
+   answer is `AUTHORIZED {join_only, I}` (with key 3 it is a protocol error
+   here) or a close: a host close with `INVITATION_INVALID` means no open
+   invitation, with nothing debited.
+4. On the answer it debits: it writes the ledger with one attempt fewer
+   (the first debit also sets the first-debit time), then sends
+   `CODE_EXCHANGE {A, msg_a}` with a fresh attempt id `A`. With no attempts
+   left it closes with `ATTEMPTS_EXHAUSTED` instead.
+5. It checks `Tb` in `msg_b`. If it fails, it sends `CODE_ABORT {A,
+   PAIRING_FAILED}` and closes with `PAIRING_FAILED` (`ATTEMPTS_EXHAUSTED`
+   when none are left); the next try is a new Connect. A `CODE_ABORT` from
+   the host for `A` ends the flow the same way, without the joiner's
+   `CODE_ABORT`; after the code passed (step 6) it only closes the
+   connection with `PAIRING_FAILED`, and the pending record stays.
+6. If `Tb` verifies, it writes the pending record, then shows "Waiting for
+   Allow" and sends `CODE_EXCHANGE {A, msg_c}`.
+7. It accepts `PAIRED` only now (or on a recovery, below), and never once
+   it has cancelled (except as the answer to its cancelling recovery,
+   below). It then stores the pin, the typed address as an owner route and
+   a completion record keyed by `I`, makes the connection live (8.2,
+   pairing only), and only then deletes the pending record. It opens no
+   stream before this point. Its first stream frame on a connection to the
+   host commits the host's provisional grant (8.1); when it opens one is up
+   to the application (`direct-joiner.json` has it open one at once on the
+   pairing connection).
+
+**Ends that settle a pending record.** A close by the host with
+`PAIRING_DECLINED`, `CANCELLED`, `INVITATION_INVALID` or
+`ATTEMPTS_EXHAUSTED` deletes the pending record and ends the flow; so do
+`PAIRED` (after the pin) and `not_received` (below). Every other end keeps
+it: a broken connection, `INTERNAL_ERROR` (a paused or busy host),
+`NOT_AUTHORIZED` after the 10 s wait for an answer (8.2), a protocol error,
+a host that now agrees a minor below 4. No timer drops a kept record: the
+joiner recovers it later, with backoff, and when it starts.
+
+**Recovery.** While a pending record exists, every connection of the flow
+is a recovery, dialled **pinned** to its host key at its address. After the
+host's `HELLO` (minor 4 or more, as above) the joiner sends `JOIN_DIRECT
+{1: L, 2: name, 3: I}`, with key 4 when the record is marked cancelled; no
+code is needed, and none of the ledger's attempts: a recovery runs with
+none left. A Connect whose typed address and lookup match a stored pending
+record resumes it as a recovery instead of starting a new attempt. Any
+other Connect starts a new flow; pending records at other addresses stay as
+they are, each recovered on its own. A recovery sends `JOIN_DIRECT` and
+waits for the answer for 10 s, as a first contact does (8.2); an
+`AUTHORIZED {live}` alone does not end that wait. A host that now agrees a
+minor below 4 does not end a recovery: the joiner closes with
+`UNSUPPORTED_VERSION` and stays away with its record, for a later try. The
+answers:
+
+- `AUTHORIZED {live}` (step 2's, or the host's own when it binds the
+  connection to a grant that appeared after step 2), then `PAIRED`:
+  enrolled (from the grant's receipt); as step 7;
+- `AUTHORIZED {join_only, I}`: the request waits for Allow ("Waiting for
+  Allow"), or it was allowed while away and `PAIRED` follows; an `I` other
+  than the record's is a protocol error;
+- `AUTHORIZED {join_only, I, not_received}`: the host never had this
+  device's confirmation. The joiner deletes the pending record, closes with
+  `NO_ERROR` and tells the person to connect again with the code (the code
+  is never stored), with the attempts left;
+- a close: as "Ends that settle a pending record".
+
+**Cancel.** Before the code passed, a cancel ends the flow: a running
+attempt is aborted with `CODE_ABORT {A, CANCELLED}` (its debit stays) and
+the connection closes with `CANCELLED`. After it passed, the joiner first
+marks the pending record cancelled (durably); connected, it then sends
+`CODE_ABORT {A, CANCELLED}` on the connection that ran the attempt and
+closes with `CANCELLED` (on a recovery connection, which ran no attempt, it
+only closes with `CANCELLED`). Either way the record stays until a recovery,
+which carries the cancel flag, hears the host's settling answer, so a
+cancel that crossed the host's Allow still reaches the host. A joiner that
+cancelled ignores a `PAIRED` that crosses its cancel and pins nothing. A
+`PAIRED` in answer to the recovery that carries the cancel flag is the
+host's settling answer: the grant committed before the cancel arrived (a
+device that already held a grant committed it through another of its
+connections), and the joiner takes it as step 7.
+Vectors: `direct-joiner.json`.
+
 ## 11. Control messages
 
 Each `CONTROL` frame carries exactly one message: a canonical CBOR map whose
@@ -1314,11 +1868,18 @@ extra keys and field rule failures close the connection with
 | Type | Name | Direction | Fields |
 |---|---|---|---|
 | 1 | `HELLO` | both, first | `1`: uint major version, `2`: uint newest minor version (section 2) |
-| 2 | `AUTHORIZED` | host → caller | `1`: uint state, `1` live or `2` join-only. Sent at step 2, and once more as the answer to a `JOIN_PROOF` on a live connection (section 8). Authorizes the caller on the host only (section 8, step 5) |
+| 2 | `AUTHORIZED` | host → caller | `1`: uint state, `1` live or `2` join-only. Sent at step 2, and once more as the answer to a `JOIN_PROOF` on a live connection (section 8). Authorizes the caller on the host only (section 8, step 5). From minor `4`, in answer to a `JOIN_DIRECT` only: `2`?: bytes invitation id (16), only with join-only; `3`?: uint `1`, not received (the host has no request from this identity), only with key `2` and only in answer to a `JOIN_DIRECT` with a receipt |
 | 3 | `JOIN_PROOF` | caller → host | `1`: bytes invitation id (16), `2`: bytes mac (32), `3`: text joiner name (1–128 bytes, not covered by the MAC) |
 | 4 | `CODE_EXCHANGE` | both | `1`: bytes attempt id (16), `2`: bytes payload (1–1024) |
 | 5 | `CODE_ABORT` | both | `1`: bytes attempt id (16), `2`: uint error code (at most 65 535; unknown codes read as `INTERNAL_ERROR`) |
 | 6 | `PAIRED` | host → joiner | `1`: text host name (1–128 bytes), `2`: text role (section 7 rules). Sent on enrollment (10.8), and as the answer to a `JOIN_PROOF` on a live connection whose grant this invitation made (section 8, step 3) |
+| 7 | `JOIN_DIRECT` | caller → host, minor `4` | `1`: text lookup (exactly 4 characters of the code alphabet, canonical, 10.9), `2`: text joiner name (1–128 bytes), `3`?: bytes receipt, the invitation id (16), only when recovering, `4`?: uint `1`, cancel, only with key `3` |
+
+A flag (`AUTHORIZED` key `3`, `JOIN_DIRECT` key `4`) is absent when false
+and holds exactly `1` when true; any other value is a field rule failure
+(canonical CBOR has no `true`, section 3). `JOIN_DIRECT` and `AUTHORIZED`
+keys `2` and `3` are defined only on a connection whose `agreed` minor is
+at least `4` (section 2). Vectors: `control.json`.
 
 ## 12. Error codes
 

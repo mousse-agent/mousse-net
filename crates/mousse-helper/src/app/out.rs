@@ -34,6 +34,27 @@ struct Item {
     announces: Option<u32>,
 }
 
+impl Drop for Item {
+    /// A JSON frame may carry a code: wiped however it leaves the queue
+    /// (written, replaced, taken back, or dropped with the queue).
+    /// Must-fail control (tests only): left as it was.
+    fn drop(&mut self) {
+        if matches!(self.meta, Meta::Json) && !cfg!(mousse_control = "queued-json-kept") {
+            #[cfg(test)]
+            if self.bytes.iter().any(|b| *b != 0) {
+                WIPED.with(|w| w.set(w.get() + 1));
+            }
+            zeroize::Zeroize::zeroize(&mut self.bytes);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// JSON frames wiped while still queued (tests).
+    static WIPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The queues.
 #[derive(Default)]
 pub struct Out {
@@ -250,17 +271,17 @@ impl Out {
     pub fn next(&mut self) -> Option<(Vec<u8>, Meta)> {
         #[cfg(mousse_control = "fifo-writer")]
         {
-            let item = self.fifo.pop_front()?;
+            let mut item = self.fifo.pop_front()?;
             if !matches!(item.meta, Meta::Data { .. }) {
                 self.control_bytes = self.control_bytes.saturating_sub(item.bytes.len());
             }
-            Some((item.bytes, item.meta))
+            Some((std::mem::take(&mut item.bytes), item.meta))
         }
         #[cfg(not(mousse_control = "fifo-writer"))]
         {
-            if let Some(item) = self.control.pop_front() {
+            if let Some(mut item) = self.control.pop_front() {
                 self.control_bytes -= item.bytes.len();
-                return Some((item.bytes, item.meta));
+                return Some((std::mem::take(&mut item.bytes), item.meta));
             }
             if let Some((&handle, &bytes)) = self.credits.iter().next() {
                 let n = bytes.min(u64::from(u32::MAX));
@@ -276,7 +297,7 @@ impl Out {
                     let Some(queue) = self.data.get_mut(&handle) else {
                         continue;
                     };
-                    let Some(item) = queue.pop_front() else {
+                    let Some(mut item) = queue.pop_front() else {
                         self.data.remove(&handle);
                         continue;
                     };
@@ -285,7 +306,7 @@ impl Out {
                     } else {
                         self.turns[turn].push_back(handle);
                     }
-                    return Some((item.bytes, item.meta));
+                    return Some((std::mem::take(&mut item.bytes), item.meta));
                 }
             }
             None
@@ -319,6 +340,20 @@ mod tests {
             });
         }
         seen
+    }
+
+    /// A JSON frame that never leaves the queue (the channel ends first, or
+    /// a newer event replaces it) is wiped all the same.
+    #[test]
+    fn a_json_frame_dropped_while_queued_is_wiped() {
+        WIPED.with(|w| w.set(0));
+        let mut out = Out::default();
+        out.json(&json!({"ev": "x", "code": "QQQQ-RRRR-SSSS"}));
+        out.conn_event(1, &json!({"ev": "conn.a"}));
+        out.conn_event(1, &json!({"ev": "conn.b"}));
+        assert_eq!(WIPED.with(|w| w.get()), 1, "the replaced event");
+        drop(out);
+        assert_eq!(WIPED.with(|w| w.get()), 3, "the queue's frames");
     }
 
     #[test]

@@ -5,14 +5,16 @@
 //!   `path.reopen {identity, from, conn}`: the app reopens its channels on
 //!   `conn` and sends `path.reopened {conn}`, and only then does the old
 //!   path close with `PATH_REPLACED`. A renewal try that fails is
-//!   `path.renew_failed {identity, why, reason}`; the caller tries again
+//!   `path.renew_failed {identity, why, reason}` (with `peer_minor` when
+//!   the host shares no version with this computer); the caller tries again
 //!   later, until the old path's deadline.
 //! - **Network changes.** The watcher reports interface changes and wakes
 //!   (a jump of the monotonic clock). Either way every connection must
 //!   answer a `PING` within `WAKE_PING_MS` or it is closed as dead, the
 //!   browse cache is dropped, and every paired host without a path is
-//!   dialled again at once, its backoff reset. (`serve` also announces the
-//!   mDNS record again.)
+//!   dialled again at once, its backoff reset, and every host reached off
+//!   the LAN is probed on it again soon. (`serve` also announces the mDNS
+//!   record again.)
 //! - **Test hooks**, debug builds only: `MOUSSE_HELPER_INTERFACES_FILE`
 //!   names a file whose lines are the interface list, read at every poll;
 //!   `MOUSSE_HELPER_MANUAL_CLOCK=1` runs the helper on a clock the app moves
@@ -96,12 +98,18 @@ pub async fn forward_renewals(shared: Arc<Shared>) {
             }
             PathEvent::RenewFailed { pin, error } => {
                 applog::line(format!("renewing {} failed: {error}", short_id(&pin)));
-                shared.event(json!({
+                let mut event = json!({
                     "ev": "path.renew_failed",
                     "identity": hex(pin.as_bytes()),
                     "why": crate::peer::reason_of(&error),
                     "reason": crate::peer::describe(&error),
-                }));
+                });
+                // Refused for version: the refusal itself is kept from the
+                // connection's own report (`super::watch_hellos`).
+                if let mousse_net_io::NetError::Version { peer_minor, .. } = error {
+                    event["peer_minor"] = json!(peer_minor);
+                }
+                shared.event(event);
             }
         }
     }
@@ -161,6 +169,10 @@ pub async fn on_change(shared: Arc<Shared>, change: NetChange) {
         });
     }
     while pings.join_next().await.is_some() {}
+    shared
+        .keep
+        .lan
+        .rearm(crate::limits::ms(shared.limits.lan_probe_first_ms()));
     shared.keep.kick(paths::Kick::Reset(None));
 }
 

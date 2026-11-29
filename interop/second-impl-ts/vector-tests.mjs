@@ -5,11 +5,15 @@ import { bytes, decode, encode, hex } from './cbor.ts';
 import { authenticateNativePeer, checkRaw, DerReader, derToRaw, issueCertificate, lanCandidate, nativeTlsPolicy, publicKey,
   rawToDer, SessionLifetime, sha256, signCertificateVerify, verify, verifyCertificate } from './certificate.ts';
 import * as cpace from './cpace.ts';
-import { PairingJoiner } from './pairing.ts';
+import { DIRECT_CODE_ALPHABET, directCode, directCodeFromDraw, directCpaceInputs, directInviteDigest, directTranscript,
+  displayDirectCode, parseDirectCode } from './direct-code.ts';
+import { decodeLedger, decodePending, encodeLedger, encodePending } from './direct-joiner.ts';
+import { PairingJoiner, trafficOf } from './pairing.ts';
 import { Gate, step2, Streams } from './session.ts';
 import * as relay from './relay.ts';
 import * as wire from './wire.ts';
-import { memoryFlowStore, replayAttemptSequence, replayEndToEnd } from './pairing-replay.mjs';
+import { memoryFlowStore, replayAttemptSequence, replayBeforeMsgA, replayDirectJoinerSequence, replayDirectSequence,
+  replayEndToEnd } from './pairing-replay.mjs';
 
 const directory = new URL('../../spec/vectors/', import.meta.url);
 const fixtures = new Map(readdirSync(directory).filter(file => file.endsWith('.json'))
@@ -42,6 +46,24 @@ function outcome(expected, fn) {
     }
   });
   for (const item of v.raw_only) add(item.name, () => outcome(item.result, () => checkRaw(bytes(item.input))));
+}
+
+{
+  const [v, add] = file('direct-code.json');
+  const same = (code, item) => {
+    assert.equal(code.code, item.code);
+    assert.equal(code.lookup, item.lookup);
+    matches(code.secret, item.secret);
+  };
+  add('alphabet', () => assert.equal(v.alphabet, DIRECT_CODE_ALPHABET));
+  for (const item of v.draws) add(`draw ${item.name}`, () => {
+    const code = directCodeFromDraw(bytes(item.draw));
+    same(code, item);
+    assert.equal(displayDirectCode(code.code), item.display);
+    same(parseDirectCode(item.display), item);
+  });
+  for (const item of v.accepted) add(`accepted ${item.name}`, () => same(parseDirectCode(item.input), item));
+  for (const item of v.rejected) add(`rejected ${item.name}`, () => outcome(item.error, () => parseDirectCode(item.input)));
 }
 
 {
@@ -166,9 +188,11 @@ function outcome(expected, fn) {
     }
   });
   for (const item of v.caller_cases) add(item.name, () => {
-    const gate = new Gate('caller');
+    const gate = item.start === 'pairing_only' ? Gate.pairingOnly() : new Gate('caller');
+    assert.ok(item.start === undefined || item.start === 'pairing_only', `unknown start ${item.start}`);
     for (const step of item.steps) {
       if (step.op === 'promote') gate.promote();
+      else if (step.op === 'promote_direct') gate.promoteDirect();
       else if (step.op === 'sent_join_proof') gate.sentJoinProof(step.mono_ms ?? 0);
       else if (step.op === 'host_stream') {
         const localGrants = item.local_grants.map(grant => ({ ...grant, identity: v.identities[grant.identity] }));
@@ -259,13 +283,23 @@ function outcome(expected, fn) {
 
 {
   const [v, add] = file('control.json');
-  const names = ['HELLO', 'AUTHORIZED', 'JOIN_PROOF', 'CODE_EXCHANGE', 'CODE_ABORT', 'PAIRED'];
-  for (const [i, item] of v.valid.entries()) add(`valid ${i + 1}`, () => {
-    const message = wire.decodeControl(bytes(item.hex));
+  const names = ['HELLO', 'AUTHORIZED', 'JOIN_PROOF', 'CODE_EXCHANGE', 'CODE_ABORT', 'PAIRED', 'JOIN_DIRECT'];
+  const classes = { HELLO: 'hello', JOIN_PROOF: 'join_proof', CODE_EXCHANGE: 'pairing', CODE_ABORT: 'pairing',
+    PAIRED: 'paired', JOIN_DIRECT: 'join_direct' };
+  for (const [i, item] of v.valid.entries()) add(item.name ?? `valid ${i + 1}`, () => {
+    const message = wire.decodeControl(bytes(item.hex), item.minor);
     assert.equal(message.type, names[item.type - 1]);
     matches(wire.encodeControl(message), item.hex);
+    // The gate classifies every decoded message (wire.md 8).
+    const expected = message.type === 'AUTHORIZED' ? `authorized_${message.state}` : classes[message.type];
+    assert.equal(trafficOf(message), expected);
   });
-  for (const item of v.invalid) add(item.name, () => outcome('protocol_error', () => wire.decodeControl(bytes(item.hex))));
+  for (const item of v.invalid) add(item.name, () =>
+    outcome('protocol_error', () => wire.decodeControl(bytes(item.hex), item.minor)));
+  for (const item of v.before_minor_4) add(`before minor 4 / ${item.name}`, () => {
+    wire.decodeControl(bytes(item.hex), wire.directMinor);
+    outcome('protocol_error', () => wire.decodeControl(bytes(item.hex), wire.directMinor - 1));
+  });
 }
 
 {
@@ -417,6 +451,47 @@ function outcome(expected, fn) {
       default: assert.fail(`unknown rejection stage ${r.stage}`);
     }
   });
+  // Kind 3, Pair with IP (wire.md 10.9 "Binding"): every value rebuilt from the inputs.
+  for (const r of v.pairing_runs) add(`pairing run ${r.name}`, () => {
+    const prs = bytes(r.PRS);
+    const code = directCode(r.lookup + prs.toString('latin1'));
+    const binding = { host: bytes(r.host_identity), joiner: bytes(r.joiner_identity), exporter: bytes(r.pair_exporter) };
+    const inputs = directCpaceInputs(code, bytes(r.invitation), binding, bytes(r.attempt));
+    matches(directInviteDigest(r.lookup, bytes(r.invitation)), r.D);
+    matches(inputs.digest, r.D);
+    matches(inputs.ci, r.CI);
+    matches(directTranscript(bytes(r.D), binding), r.CI);
+    matches(inputs.sid, r.sid);
+    matches(inputs.prs, r.PRS);
+    const generator = cpace.generator(inputs.prs, inputs.ci, inputs.sid);
+    assert.equal(generator.zpad, r.zpad_len);
+    // The generator string: lv(DSI), lv(PRS), then the zero padding's length byte and the zeros.
+    const at = cpace.prependLen(cpace.DSI).length + cpace.prependLen(inputs.prs).length;
+    assert.equal(generator.input[at], r.zpad_len);
+    assert.ok(generator.input.subarray(at + 1, at + 1 + r.zpad_len).every(x => x === 0));
+    matches(cpace.prependLen(inputs.ci), hex(generator.input.subarray(at + 1 + r.zpad_len, at + 1 + r.zpad_len +
+      cpace.prependLen(inputs.ci).length)));
+    const g = generator.point.toBytes();
+    matches(g, r.g);
+    const [ya, yb] = [r.ya, r.yb].map(x => cpace.sampleScalar(() => bytes(x)));
+    matches(cpace.scalarMult(ya, g), r.Ya);
+    matches(cpace.scalarMult(yb, g), r.Yb);
+    const a = cpace.initiate(inputs, () => bytes(r.ya));
+    matches(a.message, r.msg_a);
+    matches(a.message.subarray(1, 33), r.Ya);
+    const b = cpace.respond(inputs, a.message, () => bytes(r.yb));
+    matches(b.message, r.msg_b);
+    matches(b.message.subarray(1, 33), r.Yb);
+    matches(b.message.subarray(-64), r.Tb);
+    matches(cpace.scalarMultVerified(ya, bytes(r.Yb)), r.K);
+    matches(cpace.scalarMultVerified(yb, bytes(r.Ya)), r.K);
+    const outA = a.finish(b.message);
+    matches(outA.isk, r.ISK);
+    matches(outA.message, r.Ta);
+    matches(outA.message, r.msg_c);
+    matches(cpace.confirmationKey(inputs.sid, outA.isk), r.mac_key);
+    matches(b.finish(outA.message).isk, r.ISK);
+  });
 }
 
 {
@@ -427,6 +502,36 @@ function outcome(expected, fn) {
 {
   const [v, add] = file('pairing-attempts.json');
   for (const sequence of v.sequences) add(sequence.name, () => replayAttemptSequence(sequence, v.conventions));
+}
+
+{
+  const [v, add] = file('direct-host.json');
+  for (const sequence of v.sequences) add(sequence.name, () => replayDirectSequence(sequence, v.conventions));
+  add('before_msg_a', () => replayBeforeMsgA(v.before_msg_a, v.conventions));
+}
+
+{
+  const [v, add] = file('direct-joiner.json');
+  for (const sequence of v.sequences) add(sequence.name, () => replayDirectJoinerSequence(sequence, v.conventions));
+  // Both record formats with times above 2^53 - 1: read whole, written back byte for byte.
+  for (const item of v.records) {
+    add(`records ${item.kind}`, () => {
+      if (item.kind === 'ledger') {
+        const ledger = decodeLedger(bytes(item.bytes), item.lookup);
+        assert.deepEqual(ledger, { lookup: item.lookup, left: item.attempts_left, firstDebit: BigInt(item.first_debit) });
+        matches(encodeLedger(ledger), item.bytes);
+      } else {
+        const pending = decodePending(bytes(item.bytes), item.lookup);
+        assert.equal(hex(pending.host), item.host);
+        assert.equal(hex(pending.invitation), item.invitation);
+        assert.equal(pending.address, item.address);
+        assert.equal(pending.verifiedAt, BigInt(item.verified_at));
+        assert.equal(pending.cancelled, item.cancelled);
+        assert.equal(hex(pending.attempt), item.attempt);
+        matches(encodePending(pending), item.bytes);
+      }
+    });
+  }
 }
 
 {

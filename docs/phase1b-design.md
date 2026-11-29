@@ -32,9 +32,11 @@ part B), so "Send link" is in scope and its checks are not DEFERRED.
    its source. A peer can never make this computer run `ssh`. Loopback is
    dialled in release builds only as an owner-entered plain `ws` address,
    the local hop of a tunnel client.
-3. **Dial in bounded tiers:** `tcp`, then `ws` after a head start, then
-   `ssh` (§1.4). An SSH login is never raced against a LAN path, unless the
-   last working route was SSH.
+3. **The LAN first, in bounded classes:** LAN, then tailnet, then
+   internet and tunnel, then SSH (§1.4). The last working route only
+   breaks ties within its class, so an SSH login is never raced against a
+   LAN path, and a host reached another way moves to the LAN once it
+   answers there.
 4. **Adding over SSH is its own bootstrap** (§3.4). It uses no invitation,
    no CPace and no wire change. After the owner consents on A, B grants A
    through its daemon, and A pins B from the reply of the verified SSH
@@ -178,21 +180,33 @@ is an allowlist: an address in none of the first three rows is
 
 - **Candidates.** The list is built from the current store on every
   search, never from a remembered list (§1.5), and filtered through the
-  approvals (§1.3). The order is: last working route, owner addresses,
-  approved hints, then browse results. At most `DIAL_MAX_CANDIDATES` are
-  kept, in that order.
-- **Concurrency.** Each tier keeps 1a's race, `DIAL_PARALLEL` tries at
-  once.
-- **Tiers:**
-  1. **`tcp`**, each try `DIAL_TIMEOUT_MS`. mDNS browse runs beside it, up
-     to `BROWSE_WAIT_MS`, and its results join the tier's queue as they
-     arrive.
-  2. **`ws`/`wss`**, starting `TIER_HEAD_START_MS` after tier 1 (at once if
-     tier 1 is empty). Each try gets `WS_DIAL_TIMEOUT_MS`.
-  3. **`ssh`**, one route at a time, each try `SSH_DIAL_TIMEOUT_MS`. It
-     starts when tiers 1 and 2 are finished, or `DIAL_FAST_TIERS_MS` after
-     the search began, whichever comes first. When the last working route
-     was `ssh`, it starts after `TIER_HEAD_START_MS` instead.
+  approvals (§1.3). Each candidate gets the class of its address
+  (`AddrPolicy::class_of`); a hostname gets the class of the best address
+  it resolves to, within the try's timeout, and the classes after LAN wait
+  while names resolve. The order is by class: LAN, tailnet, internet and
+  tunnel, then SSH. Within a class the last working route comes first,
+  then owner addresses, approved hints, then browse results. At most
+  `DIAL_MAX_CANDIDATES` are dialled, and `DIAL_LAN_RESERVED` of those
+  places (at most half) are kept for LAN candidates, browse results
+  included.
+- **Concurrency.** Each class keeps 1a's race, `DIAL_PARALLEL` tries at
+  once. A `tcp` try gets `DIAL_TIMEOUT_MS`, a `ws`/`wss` one
+  `WS_DIAL_TIMEOUT_MS`, an `ssh` one `SSH_DIAL_TIMEOUT_MS`.
+- **Classes:**
+  1. **LAN**, at once. The mDNS browse runs beside it, up to
+     `BROWSE_WAIT_MS`, and its results join as they arrive; fresh cached
+     results are candidates from the start.
+  2. **Tailnet**, `LAN_HEAD_START_MS` after LAN when a LAN candidate was
+     known at the start (stored, owner-entered, a fresh browse, or a name
+     that resolved to the LAN). With no known LAN candidate it starts at
+     once: a browse still running never holds the tailnet back. It starts
+     early once every LAN candidate failed.
+  3. **Internet and tunnel**, `TIER_HEAD_START_MS` after the tailnet (at
+     once if there is no LAN or tailnet candidate), or earlier once every
+     class before it is done.
+  4. **SSH**, one route at a time. It starts when every other class is
+     done, or `DIAL_FAST_TIERS_MS` after the search began, whichever comes
+     first, also when the last working route was `ssh`.
 - **Whole search:** ends with `unreachable` after `DIAL_SEARCH_MS`.
 - **Winner:** the first try to pass step 1 wins, as in 1a. A pin mismatch
   moves on, and the host's own refusal stops the search.
@@ -202,9 +216,26 @@ is an allowlist: an address in none of the first three rows is
   named `auth_denied`, `host_key_changed` or `host_key_unknown` is not
   retried (`retry_ms: null`) until the owner acts. Repeated denied logins
   trip fail2ban and `ufw limit`.
-- **No upgrade while connected.** A path that came up over `ws` or `ssh`
-  stays until it drops or renews. The renewal or reconnect dials in tier
-  order with the current list. A live upgrade is Phase 2 work.
+- **Renewals** search the same way, browse included, so a renewal on the
+  tailnet comes back on the LAN when the LAN answers.
+- **Moving to the LAN while connected.** A host reached any way but the
+  LAN is probed in the background on its LAN candidates only (stored LAN
+  literals and browse results under the automatic rule), first
+  `LAN_PROBE_FIRST_MS` after it came up, then after waits that double up
+  to `LAN_PROBE_MAX_MS`, each within a fifth either way. A network change
+  or a wake starts the waits over. At most `LAN_PROBE_PARALLEL` probes
+  run, one per host. A LAN path that passes step 1 with the pinned key
+  takes over as a renewal does: `conn.up`, then `path.reopen {from}`; the
+  old path stays until the app answers `path.reopened`. There is no
+  round-trip race. A pin mismatch leaves the live path alone. A probe
+  never runs beside a dial, a renewal or another new path for the host,
+  and it is dropped if the computer pauses, the host is forgotten or its
+  addresses or approvals change meanwhile. A LAN path that ends within
+  `LAN_STABLE_MS` holds probes off for `LAN_FLAP_COOLDOWN_MS`, doubling up
+  to `LAN_FLAP_COOLDOWN_MAX_MS`; meanwhile the keeper's redials and
+  renewals still dial the LAN, but after the tailnet (`lan_demoted`). A relayed host is left to the relay's
+  own upgrade (`RELAY_SWITCH_MARGIN_MS`), where a LAN path always takes over. With
+  this computer's LAN off there is no browse.
 
 ### 1.5 This computer's own routes
 
@@ -386,12 +417,35 @@ in a terminal. The ideas come from v1 (`transports/ssh.ts:157-205`,
 - **App-run profiles only.** SSH reaches profiles that Mousse runs, through
   their selector. A standalone `serve` is not reachable over SSH in 1b, and
   `pipe` has no `--state` form.
-- **Windows remotes** (`cmd` form, `.cmd` launchers) are in 1b only if S1
-  is clean: key logon reaches a GUI-session helper's named pipe, the remote
-  process exits when the session is killed, and a space in the path works.
-  Otherwise SSH add refuses a Windows remote with "Adding a Windows
-  computer over SSH isn't supported yet." PowerShell as the remote default
-  shell is not supported in 1b.
+- **Windows remotes** (Windows OpenSSH Server, its default shell `cmd` or
+  PowerShell). On Windows the launchers are `mousse-helper.cmd` and
+  `mousse-cli.cmd` in `%MOUSSE_HOME%\bin`: `@echo off`, `setlocal
+  DisableDelayedExpansion`, `set "MOUSSE_HOME=<home>"`, the target with
+  `%*` (`call` for the app's own `mousse-cli.cmd`), `exit /b %ERRORLEVEL%`.
+  `cmd` reads a `.cmd` file in the OEM code page, so paths are written
+  relative to `%USERPROFILE%` or `%LOCALAPPDATA%` where they can be, else as
+  printable ASCII, with `%` written `%%` (`%%%%` on a `call` line). A path
+  neither way can hold gets no launcher, and the app logs why.
+  `MOUSSE_HOME` is exactly the app's string: the daemon's pipe name is a
+  digest of it.
+- **Command form (`cmd`):** `.\.mousse\bin\<launcher>.cmd <args>`. Windows
+  OpenSSH starts the session in the profile folder, so the path is
+  relative: no quotes, no `%VAR%`, no spaces, whatever the user folder is
+  called. **(`powershell`):** the same, then `; exit $LASTEXITCODE`;
+  PowerShell passes stdin and stdout to the launcher byte for byte, but
+  would otherwise end with its own exit code.
+- **Which shell.** A route starts with its shell unknown. `ssh.run` tries
+  the `sh` form; when the answer says `exec` "is not recognized as an
+  internal or external command" (`cmd`) or "as the name of a cmdlet" / "as
+  a name of a cmdlet" (PowerShell 5.1 / 7), the helper keeps that shell in
+  the route's record, runs the request once more in its form, and answers
+  `shell` beside `reply`. Later sessions and pipe dials use the kept
+  shell; a route kept as `sh` that gets that answer learns it again. The
+  app passes the shell to `peer.addresses.set`. Resolving the route again
+  keeps the shell only for the same host and port. A Windows shell the
+  helper cannot name (another display language, or bash as the default
+  shell on Windows) stays `windows_remote_unsupported`; bash on Windows is
+  out of scope.
 - **Marker.** `pipe` and `mousse-cli net-engine ssh` write the line
   `mousse-ssh/1` to stdout before anything else. The client discards
   everything up to and including that line, at most
@@ -458,7 +512,8 @@ confirmed, plus the SSH login.
      label, networking, identity?}]}`. That is every profile of that OS
      account, paired elsewhere or not. It holds no paths.
    - A missing launcher (`127`, or "not found") is `remote_not_installed`.
-     For a Windows remote, see §3.3.
+     For a Windows remote, "is not recognized" or "The system cannot find
+     the path specified" after the Windows form is too (§3.3).
 3. **A, the owner picks** an existing profile, or "New profile" with a
    label. The list never hides or refuses a profile because it belongs to
    another set of devices, as the PLAN requires.
@@ -549,7 +604,8 @@ and any remote where the daemon is not running. Both answer
 
 **SSH connections per add:** a key fetch when the route has no pin, then
 sessions 1 and 2, then the pipe dial. That is four, under the window's
-five. Adding the SSH route to a computer A already pairs with skips step 4
+five. A Windows remote takes one more, once per route, for session 1 in
+the `sh` form: five. Adding the SSH route to a computer A already pairs with skips step 4
 on A: A holds B's pin and is granted, so it only stores the route.
 
 ### 3.5 Errors shown (one line each; details in the tooltip)
@@ -558,13 +614,13 @@ on A: A holds B's pin and is granted, so it only stores the route.
 |---|---|
 | `auth_denied` | "SSH sign-in was refused. Mousse uses your SSH keys or agent, never a password." |
 | `host_key_changed` | "<host>'s SSH key changed." Check and trust again |
-| `remote_not_installed` | "Mousse isn't installed for <user> on <host>." |
+| `remote_not_installed` | "Mousse isn't installed for <user> on <host>, or needs an update. Install or update it there, then open it once." |
 | `remote_not_running` | "Mousse isn't running for <user> on <host>. Sign in there and open it once." |
 | `remote_no_endpoint` | "That profile is gone on <host>." |
 | `remote_failed` | "Mousse on <host> didn't answer as expected." |
 | `removed` | "<host> removed this computer's access." Add again |
 | `ssh_proxy_unsupported` | "Jump hosts aren't supported yet." |
-| `windows_remote_unsupported` | "Adding a Windows computer over SSH isn't supported yet." (only if S1 fails) |
+| `windows_remote_unsupported` | "Adding a Windows computer over SSH isn't supported yet." (only for a Windows shell the helper cannot name, §3.3) |
 
 ### 3.6 Direction and journals
 
@@ -1267,9 +1323,17 @@ written.
 | `MOUSSE_NET_WS_MESSAGE_MAX_BYTES` | 65536 | tighten only; the floor is set while building (§15) | One received ws message |
 | `MOUSSE_NET_IPC_LINE_MAX_BYTES` | 65536 | 1024 to 65536 (tighten) | One IPC line |
 | `MOUSSE_NET_IPC_FIRST_LINE_WAIT_MS` | 2000 | 100 to 2000 (tighten) | Time for the first IPC line |
-| `MOUSSE_NET_TIER_HEAD_START_MS` | 500 | 0 to 10000 | Wait before `ws` candidates start |
+| `MOUSSE_NET_LAN_HEAD_START_MS` | 1000 | 0 to 10000 | Wait before tailnet candidates start, when a LAN one is known |
+| `MOUSSE_NET_TIER_HEAD_START_MS` | 500 | 0 to 10000 | Wait before internet and tunnel candidates start |
 | `MOUSSE_NET_DIAL_MAX_CANDIDATES` | 16 | 1 to 64 | Candidates per search |
-| `MOUSSE_NET_DIAL_FAST_TIERS_MS` | 12000 | 1000 to 60000 | Latest start of the `ssh` tier |
+| `MOUSSE_NET_DIAL_LAN_RESERVED` | 4 | 0 to 32 | Of those, places kept for LAN candidates |
+| `MOUSSE_NET_DIAL_FAST_TIERS_MS` | 12000 | 1000 to 60000 | Latest start of SSH candidates |
+| `MOUSSE_NET_LAN_PROBE_FIRST_MS` | 5000 | 100 to 600000 | First LAN probe of a host reached another way |
+| `MOUSSE_NET_LAN_PROBE_MAX_MS` | 300000 | 100 to 3600000 | Longest wait between LAN probes |
+| `MOUSSE_NET_LAN_PROBE_PARALLEL` | 2 | 1 to 16 | LAN probes at once |
+| `MOUSSE_NET_LAN_STABLE_MS` | 60000 | 1000 to 3600000 | A LAN path shorter than this is a flap |
+| `MOUSSE_NET_LAN_FLAP_COOLDOWN_MS` | 60000 | 1000 to 3600000 | No LAN probe after a flap, doubling |
+| `MOUSSE_NET_LAN_FLAP_COOLDOWN_MAX_MS` | 1800000 | 1000 to 86400000 | Longest flap hold-off |
 | `MOUSSE_NET_DIAL_SEARCH_MS` | 45000 | 5000 to 300000 | One whole search |
 | `MOUSSE_NET_WS_DIAL_TIMEOUT_MS` | 10000 | 500 to 60000 | One `ws` try: connect, outer TLS, upgrade, step 1 |
 | `MOUSSE_NET_SSH_DIAL_TIMEOUT_MS` | 20000 | 1000 to 120000 | One `ssh` try: login, marker, remote `pipe`, step 1 |
@@ -1392,6 +1456,7 @@ control = [
   { name = "stale-renewal-routes", breaks = "renewals dial the remembered list after an edit", env = { RUSTFLAGS = '--cfg mousse_control="stale-renewal-routes"' } },
   { name = "unbounded-candidates", breaks = "the search ignores DIAL_MAX_CANDIDATES and DIAL_SEARCH_MS", env = { RUSTFLAGS = '--cfg mousse_control="unbounded-candidates"' } },
   { name = "ssh-races-lan", breaks = "ssh candidates start with tcp ones", env = { RUSTFLAGS = '--cfg mousse_control="ssh-races-lan"' } },
+  { name = "no-lan-head-start", breaks = "tailnet candidates start with LAN ones, so a faster tailnet wins", env = { RUSTFLAGS = '--cfg mousse_control="no-lan-head-start"' } },
   { name = "bind-all-lan-off", breaks = "the listener binds 0.0.0.0 with LAN off", env = { RUSTFLAGS = '--cfg mousse_control="bind-all-lan-off"' } },
 ]
 
@@ -1683,8 +1748,10 @@ E = engine repo (`phase-1b`), M = Mousse (`net-engine-1b`).
 **Risks**
 
 1. **Windows as an SSH remote.** The shell, launcher and named-pipe access
-   differ. v1 never supported it. S1 decides, and on failure Windows
-   remotes are refused with `windows_remote_unsupported`.
+   differ. v1 never supported it. Settled by S1 item 8: supported with
+   `cmd` or PowerShell as the default shell (§3.3). The shell is told from
+   English error text; another display language stays
+   `windows_remote_unsupported`.
 2. **Internet exposure.** Port forwards and tunnels put the listener on
    the internet. Security still rests on the pin and step 2, which every
    route shares and Phase 0 vectors cover. Denial of service is not
@@ -1801,12 +1868,23 @@ S1, the pipe:
    `not found` (`remote_not_installed`). Windows `ssh.exe` with
    `ConnectTimeout` prints nothing for a refused port at `LogLevel=ERROR`,
    so exit 255 with empty stderr maps to `unreachable`.
-8. Windows remotes: **no-go.** A key logon reaching a GUI-session pipe was
-   not tested (an S4U task needs admin rights here; no `sshd` installed),
-   nor `sshd`'s session teardown. The `cmd /c` form works only as
-   `""<launcher>" <args>"` (a path with `&` or parentheses breaks the plain
-   form). SSH add refuses Windows remotes with
-   `windows_remote_unsupported` in 1b.
+8. Windows remotes: **go** (measured 2026-11-28 over SSH into Windows 11
+   with OpenSSH Server, default shell `cmd`, code page 437, from another
+   PC). The session starts in `%USERPROFILE%`. The installed `mousse-helper
+   pipe --profile <selector>` run over SSH reached the GUI session's
+   helper (it printed the marker, which it does only after the helper's
+   `{"ok":true}`), so an SSH logon opens the helper's named pipe. Killing
+   the SSH client ended the remote `pipe` within 5 s. stdin passes through
+   `cmd` unchanged. The earlier `&` and parentheses problem was the plain
+   form with an absolute path; the relative form `.\.mousse\bin\<launcher>.cmd`
+   has none, and the launcher quotes its target. Through real `cmd.exe /c`
+   and `powershell.exe -c` (5.1), every byte value, CRLF and 1 MiB of
+   random bytes round-trip unchanged through a `.cmd` launcher, the exit
+   code passes through (PowerShell only with `; exit $LASTEXITCODE`), and
+   targets in folders with a space, `&`, `(`, `%` and non-ASCII names work
+   (`mousse-net-io/tests/windows_shells.rs`). Same run: the packaged
+   `mousse-cli.cmd net-engine ssh` read an empty stdin in `--cli` mode
+   (Electron's main process); Mousse runs it as plain Node.
 
 S2, route policy:
 

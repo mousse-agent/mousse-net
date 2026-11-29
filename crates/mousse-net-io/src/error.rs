@@ -12,11 +12,24 @@ pub enum NetError {
     Io(std::io::Error),
     /// Our step 1 check refused the peer's session certificate.
     PeerCertificate(CertError),
+    /// An unpinned Pair with IP dial (wire.md 5.4) refused the far end's
+    /// identity before this device's certificate went out: it is this
+    /// endpoint's own key, or one this profile denied.
+    PairPeer(crate::tls::UnpinnedRefusal),
     /// The TLS handshake failed for another reason (the peer refused our
     /// certificate, no common protocol, a wrong ALPN or key exchange group).
     Tls(String),
     /// The connection was closed before it reached the expected state.
     Closed(CloseReason),
+    /// The connection was closed with `UNSUPPORTED_VERSION` (by either
+    /// side) after the peer's `HELLO` was read: the two sides share no
+    /// version. `peer_minor` is the newest minor version that `HELLO` named.
+    Version {
+        /// How it closed.
+        reason: CloseReason,
+        /// The newest minor version the peer speaks.
+        peer_minor: u64,
+    },
     /// A step took too long.
     Timeout(&'static str),
     /// The pairing ticket cannot be used (bad form).
@@ -62,6 +75,7 @@ impl NetError {
                 | NetError::Tls(_)
                 | NetError::Timeout(_)
                 | NetError::PeerCertificate(_)
+                | NetError::PairPeer(_)
                 | NetError::Relay(_)
                 | NetError::Ssh { .. }
                 | NetError::Forbidden(_)
@@ -74,8 +88,13 @@ impl fmt::Display for NetError {
         match self {
             NetError::Io(e) => write!(f, "connection failed: {e}"),
             NetError::PeerCertificate(e) => write!(f, "peer certificate refused: {e}"),
+            NetError::PairPeer(e) => write!(f, "peer refused: {e}"),
             NetError::Tls(e) => write!(f, "TLS handshake failed: {e}"),
             NetError::Closed(reason) => write!(f, "connection closed: {reason}"),
+            NetError::Version { reason, peer_minor } => write!(
+                f,
+                "connection closed: {reason}; the peer speaks minor versions up to {peer_minor}"
+            ),
             NetError::Timeout(what) => write!(f, "timed out: {what}"),
             NetError::Ticket(e) => write!(f, "pairing ticket: {e}"),
             NetError::Join(e) => match e.code() {

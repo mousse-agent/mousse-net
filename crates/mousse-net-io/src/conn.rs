@@ -35,10 +35,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use mousse_net_core::authz::{Traffic, Verdict};
+#[allow(unused_imports)] // Used by the debug-only test hook and docs.
+use mousse_net_core::control::DIRECT_MINOR_VERSION;
 use mousse_net_core::control::{ControlMessage, HelloOutcome, HelloState, VersionSupport};
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::{
@@ -52,10 +54,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tokio_rustls::TlsStream;
 
-use crate::admission::{ConnStreams, StreamAdmission, StreamPermit};
+use crate::admission::{ConnStreams, HelloSeen, Room, StreamAdmission, StreamPermit};
 use crate::clock::Clock;
 use crate::error::NetError;
-use crate::limits::{ms, Limits};
+use crate::limits::{ms, CoreLimits, Limits};
 use crate::pipe::Pipe;
 
 /// The driver's limits, from [`Limits`], as the types it uses.
@@ -78,28 +80,44 @@ pub(crate) struct DriverLimits {
     rx_chunk: usize,
 }
 
-/// The variable that makes a debug build speak an older newest minor
-/// version, as an older peer does (tests only; release builds ignore it).
+/// The variable that makes a debug build speak another newest minor
+/// version (tests only; release builds ignore it): an older one, as an
+/// older peer does, or the minor that adds Pair with IP
+/// ([`DIRECT_MINOR_VERSION`]) before the build's own minor reaches it.
 pub const TEST_HELLO_MINOR_VAR: &str = "MOUSSE_NET_TEST_HELLO_MINOR";
 
 /// The versions this side speaks: [`VersionSupport::LOCAL`], or in a debug
-/// build with [`TEST_HELLO_MINOR_VAR`] set, that newest minor (never above
-/// the build's own) and the one before it.
+/// build with [`TEST_HELLO_MINOR_VAR`] set, what `test_version` makes of it.
 fn local_version() -> VersionSupport {
-    let local = VersionSupport::LOCAL;
     #[cfg(debug_assertions)]
-    if let Some(minor) = std::env::var(TEST_HELLO_MINOR_VAR)
+    if let Some(version) = std::env::var(TEST_HELLO_MINOR_VAR)
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
-        .filter(|m| *m < local.minor)
+        .and_then(test_version)
     {
-        return VersionSupport {
-            major: local.major,
-            minor,
-            oldest_minor: minor.saturating_sub(1),
-        };
+        return version;
     }
-    local
+    VersionSupport::LOCAL
+}
+
+/// The versions a debug build speaks when a test asks for newest minor
+/// `minor`: an older one than the build's own, or [`DIRECT_MINOR_VERSION`]
+/// (never anything else newer), with the one before it. `None` keeps
+/// [`VersionSupport::LOCAL`].
+#[cfg(debug_assertions)]
+fn test_version(minor: u64) -> Option<VersionSupport> {
+    let local = VersionSupport::LOCAL;
+    (minor < local.minor || minor == DIRECT_MINOR_VERSION).then_some(VersionSupport {
+        major: local.major,
+        minor,
+        oldest_minor: minor.saturating_sub(1),
+    })
+}
+
+/// The newest minor version this side sends in `HELLO`: the build's own, or
+/// in a debug build the one [`TEST_HELLO_MINOR_VAR`] names.
+pub fn local_minor() -> u64 {
+    local_version().minor
 }
 
 impl DriverLimits {
@@ -227,6 +245,10 @@ pub(crate) struct Outbox {
 pub(crate) trait Role: Send + 'static {
     /// The driver queued `HELLO`; queue whatever comes next.
     fn on_start(&mut self, out: &mut Outbox);
+    /// The peer's first `HELLO` agreed on `minor`. A role that must not
+    /// send before it knows the version (a Pair with IP joiner) starts
+    /// here.
+    fn on_hello(&mut self, _minor: u64, _out: &mut Outbox) {}
     /// Decide what to do with inbound traffic (`message` is the decoded
     /// control message, if it is one).
     fn check(&mut self, traffic: Traffic, message: Option<&ControlMessage>) -> Verdict;
@@ -236,6 +258,9 @@ pub(crate) trait Role: Send + 'static {
     fn may_open(&self) -> bool;
     /// The connection ended.
     fn on_closed(&mut self, reason: &CloseReason);
+    /// The peer's `GOAWAY` arrived, with this code; [`Role::on_closed`]
+    /// follows once the connection is torn down.
+    fn on_goaway(&mut self, _code: ErrorCode) {}
     /// The owner typed a pairing code (send link, joiner only).
     fn on_code(&mut self, _code: PairingCode, out: &mut Outbox) {
         out.close = Some(ErrorCode::ProtocolError);
@@ -264,6 +289,9 @@ pub(crate) enum Cmd {
     Release(StreamId, u64),
     Control(ControlMessage),
     Close(ErrorCode),
+    /// A role's step from outside the driver, applied as one: control
+    /// messages that come with a close go out before its `GOAWAY`.
+    Apply(Outbox),
     Status(ConnStatus),
     Code(PairingCode),
     /// Answered when the peer's next `PONG` arrives.
@@ -626,6 +654,9 @@ pub struct Connection {
     incoming: tokio::sync::Mutex<mpsc::UnboundedReceiver<MuxStream>>,
     /// The minor version both sides agreed, once the peer's `HELLO` came.
     minor: watch::Receiver<Option<u64>>,
+    /// The newest minor version the peer's first `HELLO` named, whether or
+    /// not it was accepted, and when that `HELLO` was read.
+    peer_hello: Arc<OnceLock<(u64, Instant)>>,
     /// Set by [`Connection::close`] at once and by the driver when the
     /// connection starts to close for any reason.
     shutting: Arc<Liveness>,
@@ -667,6 +698,33 @@ impl Connection {
     /// caller's `HELLO` arrives ([`Connection::hello_minor`] waits).
     pub fn minor(&self) -> Option<u64> {
         *self.minor.borrow()
+    }
+
+    /// The newest minor version the peer's first `HELLO` named, once it
+    /// arrived, also when no version was agreed. Set before the connection
+    /// reads as closed, so a connection that closed with
+    /// `UNSUPPORTED_VERSION` after that `HELLO` always has it.
+    pub fn peer_minor(&self) -> Option<u64> {
+        self.peer_hello.get().map(|(minor, _)| *minor)
+    }
+
+    /// When the peer's first `HELLO` was read: on a connection that agreed
+    /// a version, when that became known.
+    pub fn hello_at(&self) -> Option<Instant> {
+        self.peer_hello.get().map(|(_, at)| *at)
+    }
+
+    /// The error for a connection that closed with `reason` before it
+    /// reached the state its caller waited for: [`NetError::Version`] when
+    /// either side closed it with `UNSUPPORTED_VERSION` after the peer's
+    /// `HELLO` was read, otherwise [`NetError::Closed`].
+    pub fn closed_error(&self, reason: CloseReason) -> NetError {
+        match (reason.code(), self.peer_minor()) {
+            (Some(ErrorCode::UnsupportedVersion), Some(peer_minor)) => {
+                NetError::Version { reason, peer_minor }
+            }
+            _ => NetError::Closed(reason),
+        }
     }
 
     /// Wait for the peer's first `HELLO` and return the agreed minor
@@ -868,6 +926,32 @@ pub(crate) fn channel() -> (mpsc::UnboundedSender<Cmd>, mpsc::UnboundedReceiver<
 /// places, apart from the app's stream caps.
 pub const ENGINE_LABEL_PREFIX: &str = "mousse-";
 
+/// The mux limits of a connection admitted by `streams`: `MAX_PEER_STREAMS`
+/// raised, where it is lower, to every place `streams` gives a connection
+/// (app, bot and engine), so the mux never refuses a peer's open before its
+/// room's cap is looked at. A caller or host may take its admission from
+/// another configuration ([`Caller::use_stream_admission`],
+/// [`HostConfig::streams`]); this is where the two meet. Memory stays
+/// bounded: those places are, and the mux holds no stream they refuse.
+///
+/// [`Caller::use_stream_admission`]: crate::Caller::use_stream_admission
+/// [`HostConfig::streams`]: crate::HostConfig::streams
+fn mux_limits(limits: &Limits, streams: &StreamAdmission) -> CoreLimits {
+    let core = *limits.core();
+    let spec_max = CoreLimits::SPECS
+        .iter()
+        .find(|s| s.name == "MAX_PEER_STREAMS")
+        .map_or(u64::MAX, |s| s.max);
+    let places = u64::try_from(streams.places_per_connection())
+        .unwrap_or(u64::MAX)
+        .min(spec_max);
+    if core.max_peer_streams() >= places {
+        return core;
+    }
+    core.with_overrides(&[("MAX_PEER_STREAMS", places)])
+        .unwrap_or(core)
+}
+
 /// Start the driver task for one connection.
 pub(crate) fn spawn<P: Pipe>(
     start: Start<P>,
@@ -879,6 +963,7 @@ pub(crate) fn spawn<P: Pipe>(
     let (closing_tx, _) = watch::channel(false);
     let (accept_tx, accept_rx) = mpsc::unbounded_channel();
     let (minor, minor_rx) = watch::channel(None);
+    let peer_hello = Arc::new(OnceLock::new());
     let shutting = Arc::new(Liveness::default());
     let connection = Connection {
         id: start.conn,
@@ -889,10 +974,15 @@ pub(crate) fn spawn<P: Pipe>(
         status: status_rx,
         incoming: tokio::sync::Mutex::new(accept_rx),
         minor: minor_rx,
+        peer_hello: peer_hello.clone(),
         shutting: shutting.clone(),
     };
     let driver = Driver {
-        mux: Mux::with_limits(start.side, start.clock.mono(), start.limits.core()),
+        mux: Mux::with_limits(
+            start.side,
+            start.clock.mono(),
+            &mux_limits(&start.limits, &start.streams),
+        ),
         limits: DriverLimits::new(&start.limits),
         admit: start.streams.connection(),
         permits: HashMap::new(),
@@ -910,6 +1000,10 @@ pub(crate) fn spawn<P: Pipe>(
         pings: Vec::new(),
         hello: HelloState::new(local_version()),
         minor,
+        peer_hello,
+        own_hello_out: false,
+        peer: start.peer,
+        inbound: start.side == MuxRole::Host,
         reason: None,
         before_close: VecDeque::new(),
         fences: Vec::new(),
@@ -946,6 +1040,16 @@ struct Driver {
     hello: HelloState,
     /// Where the agreed minor version is published for the handle.
     minor: watch::Sender<Option<u64>>,
+    /// Where the minor version the peer's first `HELLO` named, and when it
+    /// was read, are kept for the handle.
+    peer_hello: Arc<OnceLock<(u64, Instant)>>,
+    /// This side's own `HELLO`, the mux's first frame, has gone to the
+    /// writer. Closing drops what the mux still holds.
+    own_hello_out: bool,
+    /// The peer's identity, proven in step 1.
+    peer: IdentityPublicKey,
+    /// The peer dialled this endpoint.
+    inbound: bool,
     reason: Option<CloseReason>,
     /// Encoded frames a closing step produced, sent before the GOAWAY.
     before_close: VecDeque<Vec<u8>>,
@@ -960,17 +1064,7 @@ fn classify(frame: &Frame) -> Result<(Traffic, Option<ControlMessage>), ErrorCod
         Frame::GoAway { .. } => (Traffic::GoAway, None),
         Frame::Control { payload } => {
             let message = ControlMessage::decode(payload).map_err(|_| ErrorCode::ProtocolError)?;
-            let traffic = match &message {
-                ControlMessage::Hello { .. } => Traffic::Hello,
-                ControlMessage::JoinProof { .. } => Traffic::JoinProof,
-                ControlMessage::CodeExchange { .. } | ControlMessage::CodeAbort { .. } => {
-                    Traffic::Pairing
-                }
-                ControlMessage::Authorized { .. } | ControlMessage::Paired { .. } => {
-                    Traffic::HostOnly
-                }
-            };
-            (traffic, Some(message))
+            (Traffic::of(&message), Some(message))
         }
         _ => (Traffic::Stream, None),
     })
@@ -1116,9 +1210,33 @@ impl Driver {
     /// The next frame to send: the messages a closing step produced, then
     /// the mux's frames.
     fn next_frame(&mut self) -> Option<Vec<u8>> {
-        self.before_close
-            .pop_front()
-            .or_else(|| self.mux.poll_transmit(self.clock.mono()))
+        if let Some(frame) = self.before_close.pop_front() {
+            return Some(frame);
+        }
+        let frame = self.mux.poll_transmit(self.clock.mono());
+        // The first `HELLO` is queued before anything else.
+        self.own_hello_out |= frame.is_some();
+        frame
+    }
+
+    /// Close with `UNSUPPORTED_VERSION`. The peer learns this side's newest
+    /// minor from its `HELLO`; if that still waits in the mux, which
+    /// closing empties, it goes out ahead of the `GOAWAY` instead.
+    fn refuse_version(&mut self) -> Verdict {
+        if !self.own_hello_out && !self.mux.is_closing() {
+            let local = local_version();
+            let hello = ControlMessage::Hello {
+                major_version: local.major,
+                minor_version: local.minor,
+            };
+            self.before_close.push_back(
+                Frame::Control {
+                    payload: hello.encode(),
+                }
+                .encode(),
+            );
+        }
+        Verdict::Close(ErrorCode::UnsupportedVersion)
     }
 
     fn next_wake(&self) -> Instant {
@@ -1255,11 +1373,7 @@ impl Driver {
                     ))
                 } else if !self.role.may_open() {
                     Err(NetError::Refused("the connection is not authorized".into()))
-                } else if let Some(permit) = if label.starts_with(ENGINE_LABEL_PREFIX) {
-                    self.admit.try_admit_engine()
-                } else {
-                    self.admit.try_admit()
-                } {
+                } else if let Some(permit) = self.admit.try_admit_in(Room::of(&label)) {
                     self.mux
                         .open_stream(class, &label)
                         .map(|id| self.new_stream(id, class, label, permit))
@@ -1299,6 +1413,11 @@ impl Driver {
                 }
             }
             Cmd::Close(code) => self.close(code),
+            Cmd::Apply(out) => {
+                if self.refuse_if_expired().is_none() {
+                    self.apply(out);
+                }
+            }
             Cmd::Status(status) => {
                 let _ = self.status.send(status);
             }
@@ -1456,6 +1575,12 @@ impl Driver {
                     return;
                 }
             };
+            // A peer's GOAWAY counts where it is read: the role acts on its
+            // code now, in the same step as the gate, before anything else
+            // the role does can come between (a Pair with IP cancel).
+            if let Frame::GoAway { code } = &frame {
+                self.role.on_goaway(*code);
+            }
             let verdict = match classify(&frame) {
                 Err(code) => Verdict::Close(code),
                 Ok((traffic, message)) => self.gate(traffic, message.as_ref()),
@@ -1472,6 +1597,10 @@ impl Driver {
                     }
                 },
                 Verdict::Ignore => {}
+                // Only Pair with IP binds a connection to a provisional
+                // grant, and io does not run it yet: nothing commits here,
+                // so the frame is refused.
+                Verdict::Commit(_) => self.close(ErrorCode::GrantRevoked),
                 Verdict::Close(code) => self.close(code),
             }
             inbuf.drain(..used);
@@ -1491,7 +1620,22 @@ impl Driver {
                 else {
                     return Verdict::Close(ErrorCode::ProtocolError);
                 };
-                match self.hello.on_hello(*major_version, *minor_version) {
+                // Kept before the verdict, so whoever sees the close can
+                // tell how new the peer is. Only the first `HELLO` sets it.
+                let at = Instant::now();
+                let _ = self.peer_hello.set((*minor_version, at));
+                let outcome = self.hello.on_hello(*major_version, *minor_version);
+                if outcome != HelloOutcome::Ignored {
+                    // Reported whatever follows: authorization, publication.
+                    self.admit.admission().hello_seen(HelloSeen {
+                        peer: self.peer,
+                        peer_minor: *minor_version,
+                        agreed: self.hello.agreed(),
+                        at,
+                        inbound: self.inbound,
+                    });
+                }
+                match outcome {
                     HelloOutcome::Agreed(minor) => {
                         self.minor.send_if_modified(|m| {
                             let first = m.is_none();
@@ -1502,12 +1646,21 @@ impl Driver {
                         });
                     }
                     HelloOutcome::Ignored => return Verdict::Ignore,
-                    HelloOutcome::Close(code) => return Verdict::Close(code),
+                    // No common version, or one the peer refuses (wire.md
+                    // 2): refused here, before any step-2 answer counts.
+                    HelloOutcome::Close(_) => return self.refuse_version(),
                 }
             }
             Traffic::Keepalive | Traffic::GoAway => {}
-            _ if self.hello.agreed().is_none() => return Verdict::Close(ErrorCode::ProtocolError),
-            _ => {}
+            _ => match self.hello.agreed() {
+                None => return Verdict::Close(ErrorCode::ProtocolError),
+                // A message the agreed minor version does not define
+                // (JOIN_DIRECT and AUTHORIZED key 2 before minor 4).
+                Some(agreed) if message.is_some_and(|m| !m.defined_at(agreed)) => {
+                    return Verdict::Close(ErrorCode::ProtocolError)
+                }
+                Some(_) => {}
+            },
         }
         self.role.check(traffic, message)
     }
@@ -1519,12 +1672,11 @@ impl Driver {
                 class,
                 label,
             } => {
-                // Admission: a stream past either cap is refused before
-                // anything is queued for it (Phase 1a §2.2).
-                let permit = if label.starts_with(ENGINE_LABEL_PREFIX) {
-                    self.admit.try_admit_engine()
-                } else {
-                    self.admit_peer_stream()
+                // Admission: a stream past either cap of its room is
+                // refused before anything is queued for it (Phase 1a §2.2).
+                let permit = match Room::of(&label) {
+                    Room::App => self.admit_peer_stream(),
+                    room => self.admit.try_admit_in(room),
                 };
                 let Some(permit) = permit else {
                     self.admit.refused();
@@ -1572,6 +1724,13 @@ impl Driver {
                     return;
                 };
                 if matches!(message, ControlMessage::Hello { .. }) {
+                    // Only the peer's first HELLO gets here: the gate
+                    // ignores a repeat.
+                    if let Some(minor) = self.hello.agreed() {
+                        let mut out = Outbox::default();
+                        self.role.on_hello(minor, &mut out);
+                        self.apply(out);
+                    }
                     return;
                 }
                 let mut out = Outbox::default();
@@ -1706,6 +1865,24 @@ mod tests {
         tokio::time::timeout(WAIT, fut)
             .await
             .unwrap_or_else(|_| panic!("timed out: {what}"))
+    }
+
+    /// The test hook speaks an older minor, or the Pair with IP minor
+    /// before the build's own reaches it (with the one before it), and
+    /// nothing else newer.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_test_hook_speaks_older_minors_and_the_pair_with_ip_minor_only() {
+        let local = VersionSupport::LOCAL;
+        let direct = test_version(DIRECT_MINOR_VERSION).expect("pair with ip minor");
+        assert_eq!(
+            (direct.major, direct.minor, direct.oldest_minor),
+            (local.major, DIRECT_MINOR_VERSION, DIRECT_MINOR_VERSION - 1)
+        );
+        assert_eq!(test_version(DIRECT_MINOR_VERSION + 1), None);
+        assert_eq!(test_version(u64::MAX), None);
+        let older = test_version(2).expect("older minor");
+        assert_eq!((older.minor, older.oldest_minor), (2, 1));
     }
 
     /// A sleep moves the wall clock and the monotonic clock (which counts
@@ -1884,6 +2061,15 @@ mod tests {
         deadline_in: u64,
         streams: Arc<StreamAdmission>,
     ) -> (Connection, Peer, Valve, Arc<ManualClock>) {
+        connected_limits(deadline_in, Limits::DEFAULT, streams).await
+    }
+
+    /// [`connected_with`], with the connection's own `limits`.
+    async fn connected_limits(
+        deadline_in: u64,
+        limits: Limits,
+        streams: Arc<StreamAdmission>,
+    ) -> (Connection, Peer, Valve, Arc<ManualClock>) {
         let clock = Arc::new(ManualClock::new());
         let cert = |clock: Arc<ManualClock>| {
             CertManager::new(Arc::new(SoftwareKey::generate(&mut os_rng())), clock)
@@ -1919,7 +2105,7 @@ mod tests {
                 kx_group: handshake.kx_group,
                 deadline: UnixTime(clock.now().0 + deadline_in),
                 clock: clock.clone(),
-                limits: Limits::DEFAULT,
+                limits,
                 streams,
             },
             Box::new(OpenRole),
@@ -2373,6 +2559,75 @@ mod tests {
                 "late DATA changed the reset's code"
             );
         }
+    }
+
+    /// A connection whose stream admission comes from another configuration
+    /// than its own limits (as `Caller::use_stream_admission` and
+    /// `HostConfig::streams` allow): its mux keeps room for every place the
+    /// admission gives, so a peer filling the app's places still opens bot
+    /// streams, and the admission's caps still refuse the rest.
+    #[tokio::test]
+    async fn the_mux_keeps_room_for_every_place_of_a_shared_admission() {
+        let own = |pairs: &[(&str, u64)]| Limits::DEFAULT.with_overrides(pairs).unwrap();
+        // The connection's own limits: 1 app + 1 bot + 1 engine place, and
+        // a mux that keeps 3 peer streams.
+        let limits = own(&[
+            ("STREAMS_PER_CONNECTION", 1),
+            ("BOT_STREAMS_PER_CONNECTION", 1),
+            ("OWN_STREAMS_PER_CONNECTION", 1),
+            ("MAX_PEER_STREAMS", 3),
+        ]);
+        // The admission it is given: 2 app + 2 bot + 1 engine place.
+        let admission = StreamAdmission::new(&own(&[
+            ("STREAMS_PER_CONNECTION", 2),
+            ("BOT_STREAMS_PER_CONNECTION", 2),
+            ("OWN_STREAMS_PER_CONNECTION", 1),
+        ]));
+        let (conn, mut peer, _valve, _clock) =
+            connected_limits(3_600, limits, admission.clone()).await;
+        for label in [
+            "mousse.sub",
+            "mousse.sub",
+            "mousse.botsub",
+            "mousse.botview",
+        ] {
+            peer.mux
+                .open_stream(PriorityClass::Interactive, label)
+                .unwrap();
+        }
+        peer.flush().await;
+        for n in 0..4 {
+            let s = within(&format!("stream {n}"), conn.accept_stream())
+                .await
+                .unwrap();
+            assert_eq!(
+                s.label(),
+                [
+                    "mousse.sub",
+                    "mousse.sub",
+                    "mousse.botsub",
+                    "mousse.botview"
+                ][n]
+            );
+        }
+        assert_eq!(admission.open_streams(), 2);
+        assert_eq!(admission.bot_streams(), 2);
+        // Past the admission's own caps, opens are still refused.
+        let extra = peer
+            .mux
+            .open_stream(PriorityClass::Interactive, "mousse.botrpc")
+            .unwrap();
+        peer.flush().await;
+        assert!(
+            within(
+                "the refusal",
+                peer.read_until(|f| matches!(
+                    f,
+                    Frame::Reset { stream, code: ErrorCode::RefusedStream } if *stream == extra
+                ))
+            )
+            .await
+        );
     }
 
     /// A peer splitting its data into one-byte DATA frames while nobody

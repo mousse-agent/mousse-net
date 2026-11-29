@@ -22,17 +22,22 @@ use std::sync::{Arc, Mutex};
 
 use mousse_net_core::grants::{GrantId, Role};
 use mousse_net_core::identity::{IdentityPublicKey, SoftwareKey};
-use mousse_net_core::pairing::{CpaceExchangeFactory, InvitationId, InvitationKind};
+use mousse_net_core::pairing::{
+    ApprovalEnd, CpaceExchangeFactory, DirectRequestId, InvitationId, InvitationKind,
+    RequestDecision, RequestPresence,
+};
 use mousse_net_core::ErrorCode;
 use mousse_net_io::discovery::{Advertiser, CachedBrowse};
 use mousse_net_io::pipe::ws::{self, WsTarget};
-use mousse_net_io::pipe::{accept_tcp, route_from_addr, route_uri, Pipe, RouteKind};
+use mousse_net_io::pipe::{
+    accept_tcp, route_from_addr, route_uri, AddrClass, AddrPolicy, LocalRoute, Pipe, RouteKind,
+};
 use mousse_net_io::rng::{os_rng, random_bytes};
-use mousse_net_io::routes::{RoutesConfig, RoutesStore};
+use mousse_net_io::routes::{RoutesConfig, RoutesStore, Way};
 use mousse_net_io::store::{hex, short_id};
 use mousse_net_io::{
-    ApprovalRequest, Caller, Host, HostConfig, HostEvent, ListenerKind, PortChoice, PreAuthSlot,
-    SharedSigner,
+    ApprovalRequest, Caller, DirectEvent, Host, HostConfig, HostEvent, ListenerKind, PortChoice,
+    PreAuthSlot, SharedSigner,
 };
 use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream};
@@ -65,6 +70,28 @@ fn break_mode() -> Option<String> {
     std::env::var("MOUSSE_HELPER_BREAK").ok()
 }
 
+/// The address the socket serving `ip` binds: `ip`. Test hook, debug
+/// builds only: with `MOUSSE_HELPER_TEST_LOOPBACK=1` nothing listens
+/// beyond this computer. Every interface (`0.0.0.0`, `::`) binds loopback
+/// instead, and any other address that is not loopback does not bind, as
+/// if it were not there. The socket still stands for `ip`, so what is
+/// served and advertised is unchanged.
+fn socket_ip(ip: IpAddr) -> std::io::Result<IpAddr> {
+    #[cfg(debug_assertions)]
+    if std::env::var("MOUSSE_HELPER_TEST_LOOPBACK").as_deref() == Ok("1") {
+        return match ip {
+            IpAddr::V4(v4) if v4.is_unspecified() => Ok(std::net::Ipv4Addr::LOCALHOST.into()),
+            IpAddr::V6(v6) if v6.is_unspecified() => Ok(std::net::Ipv6Addr::LOCALHOST.into()),
+            ip if ip.is_loopback() => Ok(ip),
+            ip => Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!("{ip} is not loopback, and tests listen on loopback only"),
+            )),
+        };
+    }
+    Ok(ip)
+}
+
 /// What the listener serves now, for `hello`, tickets and `routes.config`.
 #[derive(Clone, Debug, Default)]
 pub struct ListenState {
@@ -90,7 +117,81 @@ pub struct ListenState {
     pub managed_tunnel: Option<String>,
 }
 
+/// The way of an address the listener serves without `routes.json`:
+/// IPv4 literals of class `lan` or `tailnet` under `policy`.
+pub fn served_way(policy: &AddrPolicy, route: &LocalRoute) -> Option<Way> {
+    let (Some(ip), Some(port)) = (route.ip(), route.port()) else {
+        return None;
+    };
+    if !ip.is_ipv4() || !matches!(route, LocalRoute::Tcp { .. }) {
+        return None;
+    }
+    match policy.class_of(SocketAddr::new(ip, port)) {
+        AddrClass::Lan => Some(Way::Lan),
+        AddrClass::Tailnet => Some(Way::Tailnet),
+        _ => None,
+    }
+}
+
+/// The `lan` and `tailnet` candidates of a listener on `ip`:`port` without
+/// `routes.json`: every address it serves (for `0.0.0.0`, each usable one
+/// of `addrs`), uncapped, with the way of its class. The 1.1 advertisement
+/// ([`crate::serve::route_hints`]) is the same list cut to eight before it
+/// is classed; selection must not inherit that cut.
+pub fn listener_candidates(
+    policy: &AddrPolicy,
+    ip: IpAddr,
+    port: u16,
+    addrs: &[IpAddr],
+) -> Vec<(Way, String)> {
+    served_hints(ip, port, addrs)
+        .iter()
+        .filter_map(|hint| {
+            let route = LocalRoute::parse(hint).ok()?;
+            Some((served_way(policy, &route)?, route.uri()))
+        })
+        .collect()
+}
+
+/// The addresses a Pair with IP invitation can show from `candidates`
+/// (routes of one way): their IPv4 TCP literals, in order.
+pub fn direct_addresses<'a>(candidates: impl IntoIterator<Item = &'a str>) -> Vec<SocketAddr> {
+    candidates
+        .into_iter()
+        .filter_map(|r| {
+            let parsed = LocalRoute::parse(r).ok()?;
+            if !matches!(parsed, LocalRoute::Tcp { .. }) {
+                return None;
+            }
+            let addr = SocketAddr::new(parsed.ip()?, parsed.port()?);
+            addr.is_ipv4().then_some(addr)
+        })
+        .collect()
+}
+
 impl ListenState {
+    /// The `lan` and `tailnet` candidates this listener serves now,
+    /// uncapped, each with its way (`docs/pairing-flow-design.md` §2):
+    /// without `routes.json` what `--listen-ip` serves, classed by
+    /// `policy`; with it, what the config selects for the sockets bound.
+    /// The app's inventory and `invite --direct` both choose from it.
+    pub fn private_candidates(
+        &self,
+        policy: &AddrPolicy,
+        interfaces: &[IpAddr],
+    ) -> Vec<(Way, String)> {
+        match self.listen_ip {
+            Some(ip) => listener_candidates(policy, ip, self.port, interfaces),
+            None => self
+                .config
+                .candidates(interfaces, &self.bound, self.port)
+                .into_iter()
+                .filter(|c| matches!(c.way, Way::Lan | Way::Tailnet))
+                .map(|c| (c.way, c.route))
+                .collect(),
+        }
+    }
+
     /// Advertise what `config` selects for the sockets bound now, plus the
     /// command line's tunnels.
     pub fn readvertise(&mut self, interfaces: &[IpAddr]) {
@@ -175,7 +276,11 @@ async fn reconcile(
         if sockets.contains_key(&ip) {
             continue;
         }
-        match TcpListener::bind(SocketAddr::new(ip, port)).await {
+        let opened = match socket_ip(ip) {
+            Ok(at) => TcpListener::bind(SocketAddr::new(at, port)).await,
+            Err(e) => Err(e),
+        };
+        match opened {
             Ok(listener) => {
                 print_line(format!("listening on {ip}:{port}"));
                 sockets.insert(ip, Socket::open(listener, accepted.clone()));
@@ -199,6 +304,8 @@ struct State {
     waiters: Mutex<HashMap<InvitationId, mpsc::UnboundedSender<Value>>>,
     /// Approval questions waiting for an answer, by request id.
     pending: Mutex<HashMap<String, ApprovalRequest>>,
+    /// Pair with IP approval questions, by request id.
+    direct: Mutex<DirectQuestions>,
     stop: Notify,
 }
 
@@ -355,10 +462,19 @@ pub async fn run(
     let mut sockets: HashMap<IpAddr, Socket> = HashMap::new();
     let mut unbound: Vec<IpAddr> = Vec::new();
     let mut bound_port = None;
+    // The fixed port asked for on an address the test hook kept from
+    // binding (see [`socket_ip`]): the port that bind would have kept.
+    let mut refused_fixed = None;
     for ip in &plan {
-        let listener = match bound_port {
-            None => endpoint.bind(*ip, choice).await,
-            Some(port) => TcpListener::bind(SocketAddr::new(*ip, port))
+        let listener = match (socket_ip(*ip), bound_port) {
+            (Err(e), _) => {
+                if let PortChoice::Fixed(port) = choice {
+                    refused_fixed = refused_fixed.or(Some(port).filter(|p| *p != 0));
+                }
+                Err(mousse_net_io::NetError::from(e))
+            }
+            (Ok(at), None) => endpoint.bind(at, choice).await,
+            (Ok(at), Some(port)) => TcpListener::bind(SocketAddr::new(at, port))
                 .await
                 .map_err(mousse_net_io::NetError::from),
         };
@@ -377,6 +493,7 @@ pub async fn run(
         }
     }
     let port = bound_port
+        .or(refused_fixed)
         .or(endpoint.fixed_port())
         .or(endpoint.kept_port())
         .ok_or("listen: no selected address could be bound and no port is kept yet")?;
@@ -456,6 +573,7 @@ pub async fn run(
         ticket_identity: real_identity,
         waiters: Mutex::new(HashMap::new()),
         pending: Mutex::new(HashMap::new()),
+        direct: Mutex::new(DirectQuestions::default()),
         stop: Notify::new(),
     });
     print_line(format!(
@@ -497,10 +615,23 @@ pub async fn run(
         // The ssh tier opens SSH routes set up by `ssh.resolve` (Phase 1b §3).
         let ssh = Arc::new(crate::ssh::Ssh::new(endpoint.dir()));
         caller.use_ssh_dialer(Arc::new(crate::ssh::Dialer(ssh.clone())));
-        // Renewals search from the store as it is then (Phase 1b §1.5).
+        // mDNS only where the helper advertises too (never on loopback,
+        // never with LAN off); debug builds may read a browse file instead.
+        let browse = crate::app::browse_source(opts.mdns && lan_on).map(|source| {
+            Arc::new(CachedBrowse::new(
+                source,
+                clock.clone(),
+                crate::limits::get().net.io(),
+            ))
+        });
+        // Renewals search from the store as it is then, with the browse
+        // (Phase 1b §1.4 and §1.5).
+        let lan_flaps = Arc::new(crate::app::LanFlaps::default());
         caller.use_candidates(Arc::new(crate::app::StoreCandidates {
             dir: endpoint.dir().to_path_buf(),
             policy: caller.addr_policy().clone(),
+            browse: browse.clone(),
+            flaps: lan_flaps.clone(),
         }));
         let info = crate::app::AppInfo {
             identity: real_identity,
@@ -510,15 +641,8 @@ pub async fn run(
             ws_port,
             listen: listen.clone(),
             state_dir: endpoint.dir().to_path_buf(),
-            // mDNS only where the helper advertises too (never on
-            // loopback); debug builds may read a browse file instead.
-            browse: crate::app::browse_source(opts.mdns && lan_on).map(|source| {
-                Arc::new(CachedBrowse::new(
-                    source,
-                    clock.clone(),
-                    crate::limits::get().net.io(),
-                ))
-            }),
+            browse,
+            lan_flaps,
             manual_clock,
             signer: signer.clone(),
             endpoint_id: endpoint.endpoint_id().to_owned(),
@@ -911,6 +1035,170 @@ fn on_event(state: &State, event: HostEvent) {
             role.as_str()
         )),
         HostEvent::StoreFailed(e) => print_line(format!("saving grants failed: {e}")),
+        HostEvent::Direct(event) => on_direct_event(state, event),
+    }
+}
+
+/// The id of one Pair with IP approval question: the invitation and the
+/// full fingerprint of the device, the same while it comes and goes.
+fn direct_request_id(req: &DirectRequestId) -> String {
+    format!(
+        "direct-{}-{}",
+        hex(&req.invitation.0),
+        hex(&req.identity.fingerprint())
+    )
+}
+
+/// The Pair with IP approval questions open for `invite --direct`. Each
+/// question gets a generation of its own when it opens: a request id comes
+/// back when the same device passes the code again, and an answer counts
+/// only for the question it was given to, however late it arrives.
+#[derive(Default)]
+pub(crate) struct DirectQuestions {
+    next: u64,
+    open: HashMap<String, (DirectRequestId, u64)>,
+}
+
+impl DirectQuestions {
+    /// The question `id` was asked (again): its generation, a new one if
+    /// it was not open.
+    pub(crate) fn ask(&mut self, id: &str, request: DirectRequestId) -> u64 {
+        if let Some((_, gen)) = self.open.get(id) {
+            return *gen;
+        }
+        self.next += 1;
+        self.open.insert(id.to_owned(), (request, self.next));
+        self.next
+    }
+
+    /// The question `id` ended: its generation, if it was open.
+    pub(crate) fn end(&mut self, id: &str) -> Option<u64> {
+        self.open.remove(id).map(|(_, gen)| gen)
+    }
+
+    /// The request an answer to question `id` of generation `gen` decides,
+    /// if that very question is still open on `invitation`. Must-fail
+    /// control (tests only): the generation is not checked.
+    pub(crate) fn answerable(
+        &self,
+        id: &str,
+        gen: Option<u64>,
+        invitation: &InvitationId,
+    ) -> Option<DirectRequestId> {
+        let (request, open) = self.open.get(id)?;
+        let same = cfg!(mousse_control = "direct-cli-stale-answer") || gen == Some(*open);
+        (same && request.invitation == *invitation).then_some(*request)
+    }
+
+    fn close_invitation(&mut self, invitation: &InvitationId) {
+        self.open.retain(|_, (r, _)| r.invitation != *invitation);
+    }
+}
+
+/// A Pair with IP host event, for the inviting command (`invite --direct`).
+fn on_direct_event(state: &State, event: DirectEvent) {
+    let waiter = |id: &InvitationId| state.waiters.lock().ok().and_then(|w| w.get(id).cloned());
+    let (invitation, message) = match event {
+        DirectEvent::Code {
+            invitation,
+            attempts_left,
+        } => (
+            invitation,
+            json!({"event": "attempt", "attempts_left": attempts_left}),
+        ),
+        DirectEvent::Approval(a) => {
+            let id = direct_request_id(&a.request);
+            print_line(format!(
+                "approval requested for {} ({}) request {id}",
+                crate::printable(&a.name),
+                short_id(&a.request.identity)
+            ));
+            let gen = state
+                .direct
+                .lock()
+                .map(|mut p| p.ask(&id, a.request))
+                .unwrap_or(0);
+            let presence = match a.presence {
+                RequestPresence::Connected => "connected",
+                RequestPresence::Away => "away",
+            };
+            let decision = match a.decision {
+                RequestDecision::Pending => "pending",
+                RequestDecision::Allowed => "allowed",
+            };
+            (
+                a.request.invitation,
+                json!({
+                    "event": "approval",
+                    "request": id,
+                    "gen": gen,
+                    "name": a.name,
+                    "device": short_id(&a.request.identity),
+                    "state": presence,
+                    "decision": decision,
+                }),
+            )
+        }
+        DirectEvent::ApprovalEnded { request, reason } => {
+            let id = direct_request_id(&request);
+            let gen = state.direct.lock().ok().and_then(|mut p| p.end(&id));
+            let reason = match reason {
+                ApprovalEnd::Enrolled => "enrolled",
+                ApprovalEnd::Cancelled => "cancelled",
+                ApprovalEnd::Declined => "declined",
+                ApprovalEnd::Dismissed => "dismissed",
+                ApprovalEnd::WindowEnded => "window_ended",
+            };
+            (
+                request.invitation,
+                json!({"event": "approval_ended", "request": id, "gen": gen, "reason": reason}),
+            )
+        }
+        DirectEvent::Enrolled {
+            invitation,
+            grant,
+            identity,
+            role,
+        } => {
+            print_line(format!(
+                "enrolled grant {} {} as {} (provisional until its first stream)",
+                grant.0,
+                short_id(&identity),
+                role.as_str()
+            ));
+            (
+                invitation,
+                json!({"event": "enrolled", "grant": grant.0, "device": short_id(&identity)}),
+            )
+        }
+        DirectEvent::Committed { grant, identity } => {
+            print_line(format!(
+                "grant {} {} committed",
+                grant.0,
+                short_id(&identity)
+            ));
+            return;
+        }
+        DirectEvent::EnrollmentUndone {
+            grant, identity, ..
+        } => {
+            print_line(format!(
+                "provisional grant {} {} removed",
+                grant.0,
+                short_id(&identity)
+            ));
+            return;
+        }
+        DirectEvent::Ended { invitation, reason } => {
+            print_line(format!("invitation ended: {}", reason.name()));
+            (
+                invitation,
+                json!({"event": "ended", "reason": reason.name()}),
+            )
+        }
+    };
+    if let Some(tx) = waiter(&invitation) {
+        let _ = tx.send(message);
     }
 }
 
@@ -986,6 +1274,11 @@ async fn control_session(state: Arc<State>, mut ch: Channel) {
         "stop" => {
             let _ = ch.send(&json!({"stopping": true})).await;
             state.stop.notify_one();
+            return;
+        }
+        "invite" if request.get("direct").and_then(Value::as_bool) == Some(true) => {
+            let tailnet = request.get("way").and_then(Value::as_str) == Some("tailnet");
+            invite_direct_session(&state, &mut ch, tailnet).await;
             return;
         }
         "invite" => {
@@ -1147,10 +1440,175 @@ async fn invite_session(state: &State, ch: &mut Channel, link: bool) {
     }
 }
 
+/// The address a Pair with IP invitation shows: the way's first IPv4
+/// candidate, chosen as the app's `invite.create` chooses (never a public
+/// forward, never loopback outside tests). `None` when the way has none.
+fn direct_address(state: &State, tailnet: bool) -> Option<SocketAddr> {
+    let listen = state
+        .listen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let policy = AddrPolicy::for_build().ok()?;
+    let interfaces = crate::app::listed_interface_ips().unwrap_or_default();
+    let way = if tailnet { Way::Tailnet } else { Way::Lan };
+    // Must-fail control (tests only): any IPv4 listener route that is not
+    // tailnet counts as the local network.
+    if cfg!(mousse_control = "direct-cli-any-route") {
+        return listen.routes.iter().find_map(|r| {
+            let addr = *direct_addresses([r.as_str()]).first()?;
+            let is_tailnet = mousse_net_io::pipe::classify(addr.ip()) == AddrClass::Tailnet;
+            (is_tailnet == tailnet).then_some(addr)
+        });
+    }
+    let routes: Vec<String> = listen
+        .private_candidates(&policy, &interfaces)
+        .into_iter()
+        .filter(|(w, _)| *w == way)
+        .map(|(_, r)| r)
+        .collect();
+    direct_addresses(routes.iter().map(String::as_str))
+        .first()
+        .copied()
+}
+
+/// One Pair with IP invitation (`invite --direct`), from its code to
+/// enrolment: the address and code go to the inviting command to show,
+/// each approval question is answered there, and the command going away
+/// cancels the invitation.
+async fn invite_direct_session(state: &State, ch: &mut Channel, tailnet: bool) {
+    if !crate::direct::enabled() {
+        let _ = ch.send(&reply_error(crate::direct::UNSUPPORTED)).await;
+        return;
+    }
+    let Some(address) = direct_address(state, tailnet) else {
+        let way = if tailnet { "tailnet" } else { "local network" };
+        let _ = ch
+            .send(&reply_error(format!(
+                "the listener serves no {way} IPv4 address"
+            )))
+            .await;
+        return;
+    };
+    let role = mousse_net_core::grants::Role::owner();
+    let created = match state.host.invite_direct(address, role) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ch.send(&reply_error(e.to_string())).await;
+            return;
+        }
+    };
+    let invitation = created.invitation;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    if let Ok(mut w) = state.waiters.lock() {
+        w.insert(invitation, tx);
+    }
+    // Shown only by the inviting command, never logged.
+    let mut first = {
+        let code = created.code.to_display();
+        json!({
+            "address": created.address.to_string(),
+            "code": code.as_str(),
+            "attempts_left": created.attempts_left,
+            "expires_at": created.expires_at.secs(),
+        })
+    };
+    let sent = ch.send(&first).await;
+    crate::direct::wipe_code(&mut first);
+    let mut finished = sent.is_err();
+    while !finished {
+        tokio::select! {
+            event = rx.recv() => match event {
+                Some(event) => {
+                    let last = matches!(
+                        event.get("event").and_then(Value::as_str),
+                        Some("enrolled" | "ended")
+                    );
+                    if ch.send(&event).await.is_err() || last {
+                        finished = true;
+                    }
+                }
+                None => finished = true,
+            },
+            answer = ch.recv() => match answer {
+                Ok(Some(msg)) => {
+                    let yes = msg.get("answer").and_then(Value::as_bool).unwrap_or(false);
+                    let id = msg.get("request").and_then(Value::as_str).unwrap_or("");
+                    let gen = msg.get("gen").and_then(Value::as_u64);
+                    let req = state
+                        .direct
+                        .lock()
+                        .ok()
+                        .and_then(|p| p.answerable(id, gen, &invitation));
+                    let done = match req {
+                        Some(req) if yes => state.host.allow_direct(&req, None),
+                        Some(req) => state.host.decline_direct(&req),
+                        None => Err(mousse_net_io::NetError::Refused(
+                            "that question is no longer open".into(),
+                        )),
+                    };
+                    if let Err(e) = done {
+                        let _ = ch
+                            .send(&json!({"event": "stale", "request": id, "error": e.to_string()}))
+                            .await;
+                    }
+                }
+                // The inviting command went away: the invitation ends.
+                _ => {
+                    state.host.cancel_direct(&invitation);
+                    finished = true;
+                }
+            },
+        }
+    }
+    if let Ok(mut w) = state.waiters.lock() {
+        w.remove(&invitation);
+    }
+    if let Ok(mut p) = state.direct.lock() {
+        p.close_invitation(&invitation);
+    }
+}
+
 /// The default state directory: `.mousse-helper` in the user's home.
 pub fn default_state_dir() -> PathBuf {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     home.join(".mousse-helper")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mousse_net_core::identity::SoftwareKey;
+    use mousse_net_io::rng::os_rng;
+
+    /// An answer counts only for the question it was given to: once that
+    /// question ended, a late answer finds nothing, also when the same
+    /// device's next request reuses its id.
+    #[test]
+    fn an_answer_counts_only_for_the_question_it_was_given_to() {
+        let invitation = InvitationId([1; 16]);
+        let request = DirectRequestId {
+            invitation,
+            identity: SoftwareKey::generate(&mut os_rng()).public_key(),
+        };
+        let mut questions = DirectQuestions::default();
+        let first = questions.ask("r", request);
+        assert_eq!(questions.ask("r", request), first, "asked again");
+        assert_eq!(questions.end("r"), Some(first));
+        let second = questions.ask("r", request);
+        assert_ne!(second, first);
+        assert!(questions
+            .answerable("r", Some(first), &invitation)
+            .is_none());
+        assert!(questions.answerable("r", None, &invitation).is_none());
+        assert!(questions
+            .answerable("r", Some(second), &InvitationId([2; 16]))
+            .is_none());
+        assert_eq!(
+            questions.answerable("r", Some(second), &invitation),
+            Some(request)
+        );
+    }
 }
