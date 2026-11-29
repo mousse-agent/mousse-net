@@ -14,9 +14,9 @@
 //!   `join.status {}`, dropped by `join.ack {invitation}` and by a removal
 //!   of the host.
 //! - **The gate** ([`enabled`]): every Pair with IP operation answers
-//!   `unsupported` unless this build speaks wire minor 4, which a release
-//!   build does only once `PROTOCOL_MINOR_VERSION` is 4; a debug build
-//!   speaks it with `MOUSSE_NET_TEST_HELLO_MINOR=4`.
+//!   `unsupported` unless this build speaks wire minor 4, as it does since
+//!   `PROTOCOL_MINOR_VERSION` is 4; a debug build lowered with
+//!   `MOUSSE_NET_TEST_HELLO_MINOR=3` does not.
 //! - **The code** is never logged and never put in an error message: store
 //!   errors of the joiner's records name files after the code's lookup, so
 //!   they are reported in fixed words, never by their text.

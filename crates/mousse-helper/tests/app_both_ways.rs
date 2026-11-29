@@ -1,7 +1,9 @@
 //! One connection carries calls both ways (minor 3): the host opens app
 //! streams on the caller's connection, and the caller serves them under its
 //! own grant for the host (wire.md 8, step 5). `conn.up {both}` says so; a
-//! removal of that grant resets them; with a minor 2 peer nothing changes.
+//! removal of that grant resets them. A peer one minor back (minor 3, the
+//! oldest this build speaks) still connects, and calls still go both
+//! ways; one two minors back is refused at `HELLO` (`app_version_refusals`).
 //!
 //! A is the host, B joined it: B's outbound connection is the only one.
 
@@ -114,29 +116,24 @@ fn removing_the_grant_cuts_the_hosts_calls_and_keeps_the_connection() {
     );
 }
 
+/// A peer one minor back, as the build before Pair with IP, pairs and
+/// connects at minor 3, and the connection still carries calls both ways.
 #[test]
-fn with_a_minor_2_peer_calls_stay_one_way() {
+fn a_minor_3_peer_connects_and_calls_go_both_ways() {
     let (_ae, _be) = (Endpoint::init("bya"), Endpoint::init("byb"));
     let mut a = _ae.app("hostA", &[]);
     a.hello();
-    // B speaks minor 2, as a peer from before this change.
+    // B speaks minor 3, as a peer from before Pair with IP.
     let mut b = _be.app_raw(
         "peerB",
         &[],
         0,
-        &[("MOUSSE_NET_TEST_HELLO_MINOR", Path::new("2"))],
+        &[("MOUSSE_NET_TEST_HELLO_MINOR", Path::new("3"))],
     );
     b.hello();
     let (j, _) = paired(&mut a, &mut b);
     let up_a = a.event("conn.up", |m| m["conn"] == j.a_conn);
-    assert_eq!(up_a["both"], false, "{up_a}");
-    let refused = a.request(
-        "stream.open",
-        json!({"conn": j.a_conn, "label": "mousse.rpc", "class": "interactive"}),
-    );
-    assert_eq!(refused["error"], "one_way", "{refused}");
-    assert!(b
-        .events("stream.incoming")
-        .iter()
-        .all(|m| m["conn"] != j.b_conn));
+    assert_eq!(up_a["both"], true, "{up_a}");
+    a.open(j.a_conn, "mousse.rpc", "interactive");
+    incoming_on_b(&b, j.b_conn, 0);
 }

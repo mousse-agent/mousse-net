@@ -2,9 +2,7 @@
 //! real TCP and TLS on loopback, against a scripted joiner that speaks the
 //! wire messages itself with the real code exchange.
 //!
-//! Both sides speak minor 4 through the debug-only test hook
-//! (`MOUSSE_NET_TEST_HELLO_MINOR`); the variable is process wide, so every
-//! test in this binary sets it before anything starts.
+//! Both sides speak this build's minor, 4, the one that adds Pair with IP.
 //!
 //! What each test pins, and the must-fail control that breaks it:
 //!
@@ -37,7 +35,7 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -55,7 +53,6 @@ use mousse_net_core::pairing::{
 };
 use mousse_net_core::ErrorCode;
 use mousse_net_io::certs::CertManager;
-use mousse_net_io::conn::TEST_HELLO_MINOR_VAR;
 use mousse_net_io::pipe::{accept_tcp, connect_tcp, route_from_addr};
 use mousse_net_io::private::faults::{plan_replaces, Fault};
 use mousse_net_io::rng::os_rng;
@@ -71,12 +68,8 @@ use tokio::task::JoinHandle;
 
 const HOLD_MS: u64 = Limits::DEFAULT.core().direct_miss_hold_ms();
 
-/// Speak minor 4 on both sides. Set once, before any connection reads it.
-fn minor_4() {
-    static SET: Once = Once::new();
-    const _: () = assert!(VersionSupport::LOCAL.minor < DIRECT_MINOR_VERSION);
-    SET.call_once(|| std::env::set_var(TEST_HELLO_MINOR_VAR, DIRECT_MINOR_VERSION.to_string()));
-}
+// This build speaks the Pair with IP minor.
+const _: () = assert!(VersionSupport::LOCAL.minor == DIRECT_MINOR_VERSION);
 
 // ---------------------------------------------------------------------------
 // The host: a TCP listener that admits each connection as serve.rs does
@@ -591,7 +584,6 @@ async fn ordinary(host: &DirectHost, joiner: &Joiner) -> Peer {
 /// the owner allows.
 #[tokio::test]
 async fn the_code_then_allow_pairs_and_the_first_stream_commits() {
-    minor_4();
     let mut host = DirectHost::start(new_signer(), None).await;
     let joiner = Joiner::new();
     let invite = host.invite();
@@ -647,7 +639,6 @@ async fn the_code_then_allow_pairs_and_the_first_stream_commits() {
 /// `INVITATION_INVALID`. No attempt is debited.
 #[tokio::test]
 async fn a_wrong_lookup_is_held_for_the_full_hold() {
-    minor_4();
     let host = DirectHost::start(new_signer(), None).await;
     let invite = host.invite();
     let joiner = Joiner::new();
@@ -680,7 +671,6 @@ async fn a_wrong_lookup_is_held_for_the_full_hold() {
 /// once, even for the right lookup. A relay circuit is registered as one.
 #[tokio::test]
 async fn only_the_tcp_listener_answers_a_lookup() {
-    minor_4();
     let host = DirectHost::start(new_signer(), None).await;
     let invite = host.invite();
     let joiner = Joiner::new();
@@ -744,7 +734,6 @@ async fn only_the_tcp_listener_answers_a_lookup() {
 /// `INTERNAL_ERROR`; with one free, the place is held through the miss.
 #[tokio::test]
 async fn a_granted_devices_lookup_takes_a_place_counted_against_its_source() {
-    minor_4();
     let host = DirectHost::start(new_signer(), None).await;
     let invite = host.invite();
     let joiner = Joiner::new();
@@ -793,7 +782,6 @@ async fn a_granted_devices_lookup_takes_a_place_counted_against_its_source() {
 /// at once and told it is paired.
 #[tokio::test]
 async fn allow_while_away_enrolls_on_the_recovery_connection() {
-    minor_4();
     let mut host = DirectHost::start(new_signer(), None).await;
     let joiner = Joiner::new();
     let invite = host.invite();
@@ -858,7 +846,6 @@ async fn allow_while_away_enrolls_on_the_recovery_connection() {
 /// removes the provisional grant, and nothing else.
 #[tokio::test]
 async fn a_cancel_crossing_allow_removes_the_provisional_grant() {
-    minor_4();
     let mut host = DirectHost::start(new_signer(), None).await;
     let joiner = Joiner::new();
     let invite = host.invite();
@@ -896,7 +883,6 @@ async fn a_cancel_crossing_allow_removes_the_provisional_grant() {
 /// provisional; once a save works, the next restart finds it committed.
 #[tokio::test]
 async fn a_provisional_grant_survives_a_restart_and_its_commit_is_saved() {
-    minor_4();
     let dir = temp_dir("direct-restart");
     let signer = new_signer();
     let joiner = Joiner::new();
@@ -954,7 +940,6 @@ async fn a_provisional_grant_survives_a_restart_and_its_commit_is_saved() {
 /// invitation stays open; the next connection with the right code passes.
 #[tokio::test]
 async fn a_wrong_secret_is_debited_and_the_code_stays() {
-    minor_4();
     let mut host = DirectHost::start(new_signer(), None).await;
     let joiner = Joiner::new();
     let invite = host.invite();
@@ -983,7 +968,6 @@ async fn a_wrong_secret_is_debited_and_the_code_stays() {
 /// still there, and its next cancel removes it for good.
 #[tokio::test]
 async fn a_cancel_whose_removal_cannot_be_saved_is_not_answered_cancelled() {
-    minor_4();
     let dir = temp_dir("direct-cancel-save");
     let signer = new_signer();
     let joiner = Joiner::new();
@@ -1025,7 +1009,6 @@ async fn a_cancel_whose_removal_cannot_be_saved_is_not_answered_cancelled() {
 /// cancel still removes it.
 #[tokio::test]
 async fn a_commit_that_cannot_be_saved_leaves_the_cancel_working() {
-    minor_4();
     let dir = temp_dir("direct-commit-save");
     let joiner = Joiner::new();
     let mut host = DirectHost::start(new_signer(), Some(dir.clone())).await;
@@ -1062,7 +1045,6 @@ async fn a_commit_that_cannot_be_saved_leaves_the_cancel_working() {
 /// as a busy host might.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancel_past_the_gate_beats_a_later_first_stream() {
-    minor_4();
     let mut host = DirectHost::start(new_signer(), None).await;
     let joiner = Joiner::new();
     let invite = host.invite();
@@ -1113,7 +1095,6 @@ async fn a_cancel_past_the_gate_beats_a_later_first_stream() {
 /// the peer leaves at once, and frees it after.
 #[tokio::test]
 async fn a_miss_keeps_its_place_for_the_whole_hold_after_the_peer_leaves() {
-    minor_4();
     let host = DirectHost::start(new_signer(), None).await;
     let invite = host.invite();
     let joiner = Joiner::new();
@@ -1143,7 +1124,6 @@ async fn a_miss_keeps_its_place_for_the_whole_hold_after_the_peer_leaves() {
 /// enroll on it: the device counts as away, and its recovery is enrolled.
 #[tokio::test]
 async fn an_allow_after_the_host_closed_the_connection_waits_for_recovery() {
-    minor_4();
     let mut host = DirectHost::start(new_signer(), None).await;
     let joiner = Joiner::new();
     let invite = host.invite();
@@ -1182,7 +1162,6 @@ async fn an_allow_after_the_host_closed_the_connection_waits_for_recovery() {
 /// had a kind of their own.
 #[tokio::test]
 async fn a_ticket_re_pair_and_receipt_still_work_over_a_relay() {
-    minor_4();
     let mut host = DirectHost::start(new_signer(), None).await;
     let caller = new_caller(new_signer());
     let relay_join = |host: &DirectHost| {
@@ -1282,7 +1261,6 @@ async fn a_ticket_re_pair_and_receipt_still_work_over_a_relay() {
 /// `PAIRED`, its prompt ends as dismissed, and the invitation ends.
 #[tokio::test]
 async fn an_allow_whose_enrollment_cannot_be_saved_is_an_error() {
-    minor_4();
     let dir = temp_dir("direct-enroll-save");
     let joiner = Joiner::new();
     let mut host = DirectHost::start(new_signer(), Some(dir.clone())).await;
@@ -1324,7 +1302,6 @@ async fn an_allow_whose_enrollment_cannot_be_saved_is_an_error() {
 /// took while it stays open.
 #[tokio::test]
 async fn a_receipt_recovery_that_ends_live_frees_its_place() {
-    minor_4();
     let mut host = DirectHost::start(new_signer(), None).await;
     let joiner = Joiner::new();
     let invite = host.invite();
@@ -1355,7 +1332,6 @@ async fn a_receipt_recovery_that_ends_live_frees_its_place() {
 /// `INVITATION_INVALID`.
 #[tokio::test]
 async fn a_held_provisional_connection_ignores_its_stream_until_the_hold_ends() {
-    minor_4();
     let mut host = DirectHost::start(new_signer(), None).await;
     let joiner = Joiner::new();
     let invite = host.invite();
@@ -1388,7 +1364,6 @@ async fn cancel_attempt(peer: &mut Peer) {
 /// open: that connection's own cancel still removes the grant.
 #[tokio::test]
 async fn a_recovery_cancel_that_cannot_be_stored_leaves_the_enrolled_cancel_working() {
-    minor_4();
     let dir = temp_dir("direct-rollback-recovery");
     let joiner = Joiner::new();
     let mut host = DirectHost::start(new_signer(), Some(dir.clone())).await;
@@ -1418,7 +1393,6 @@ async fn a_recovery_cancel_that_cannot_be_stored_leaves_the_enrolled_cancel_work
 /// enrolled on, which can still cancel it.
 #[tokio::test]
 async fn a_replacing_enrollment_that_cannot_be_stored_leaves_the_first_cancel_working() {
-    minor_4();
     let dir = temp_dir("direct-rollback-replace");
     let joiner = Joiner::new();
     let mut host = DirectHost::start(new_signer(), Some(dir.clone())).await;
@@ -1452,7 +1426,6 @@ async fn a_replacing_enrollment_that_cannot_be_stored_leaves_the_first_cancel_wo
 /// change that is still waiting to be saved: the host keeps retrying it.
 #[tokio::test]
 async fn a_failed_cancel_save_keeps_an_earlier_unsaved_change_waiting() {
-    minor_4();
     let dir = temp_dir("direct-unsaved");
     let signer = new_signer();
     let joiner = Joiner::new();
@@ -1494,7 +1467,6 @@ async fn a_failed_cancel_save_keeps_an_earlier_unsaved_change_waiting() {
 /// cancel is repeated, which removes the grant.
 #[tokio::test]
 async fn a_grant_whose_cancel_was_not_stored_commits_nothing() {
-    minor_4();
     let dir = temp_dir("direct-cancel-pending");
     let joiner = Joiner::new();
     let mut host = DirectHost::start(new_signer(), Some(dir.clone())).await;
@@ -1526,7 +1498,6 @@ async fn a_grant_whose_cancel_was_not_stored_commits_nothing() {
 /// the closing driver right after the gate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_goaway_cancel_beats_a_later_first_stream() {
-    minor_4();
     let mut host = DirectHost::start(new_signer(), None).await;
     let joiner = Joiner::new();
     let invite = host.invite();
@@ -1565,7 +1536,6 @@ async fn a_goaway_cancel_beats_a_later_first_stream() {
 /// reports nothing, and the grant it could not remove commits nothing.
 #[tokio::test]
 async fn a_goaway_cancel_that_cannot_be_stored_reports_nothing() {
-    minor_4();
     let dir = temp_dir("direct-goaway-save");
     let joiner = Joiner::new();
     let mut host = DirectHost::start(new_signer(), Some(dir.clone())).await;
@@ -1598,7 +1568,6 @@ async fn a_goaway_cancel_that_cannot_be_stored_reports_nothing() {
 /// still cancels: the grant that Allow made is removed.
 #[tokio::test]
 async fn an_abort_admitted_before_an_allow_still_cancels() {
-    minor_4();
     let mut host = DirectHost::start(new_signer(), None).await;
     let joiner = Joiner::new();
     let invite = host.invite();
@@ -1627,7 +1596,6 @@ async fn an_abort_admitted_before_an_allow_still_cancels() {
 /// connection looks codes up and recovers by receipt as usual.
 #[tokio::test]
 async fn after_a_commit_the_enrolled_connection_keeps_the_one_proof_rule() {
-    minor_4();
     let mut host = DirectHost::start(new_signer(), None).await;
     let joiner = Joiner::new();
     let invite = host.invite();
@@ -1659,7 +1627,6 @@ async fn after_a_commit_the_enrolled_connection_keeps_the_one_proof_rule() {
 /// older committed grant stays with its connection.
 #[tokio::test]
 async fn removing_a_provisional_grant_undoes_it_and_keeps_the_older_grant() {
-    minor_4();
     let mut host = DirectHost::start(new_signer(), None).await;
     let joiner = Joiner::new();
     host.host

@@ -22,9 +22,7 @@ use crate::{Bug, RunConfig};
 pub(crate) type DevId = usize;
 
 /// Decode a control message as the simulation's connections agree it: every
-/// device speaks [`VersionSupport::LOCAL`], so a message that minor does not
-/// define (Pair with IP's, from minor 4) is malformed before either gate
-/// sees it.
+/// device speaks [`VersionSupport::LOCAL`].
 pub(crate) fn decode_control(bytes: &[u8]) -> Result<ControlMessage, ControlError> {
     ControlMessage::decode_at(bytes, VersionSupport::LOCAL.minor)
 }
@@ -517,14 +515,13 @@ mod tests {
     use mousse_net_core::control::{AuthorizedState, DIRECT_MINOR_VERSION};
     use mousse_net_core::pairing::{DirectLookup, InvitationId};
 
-    // The simulation speaks a minor before Pair with IP's.
-    const _: () = assert!(VersionSupport::LOCAL.minor < DIRECT_MINOR_VERSION);
+    // The simulation speaks the Pair with IP minor.
+    const _: () = assert!(VersionSupport::LOCAL.minor == DIRECT_MINOR_VERSION);
 
-    /// A minor-4 `AUTHORIZED` or `JOIN_DIRECT` never reaches a simulated
-    /// gate: a paired caller would otherwise read the `AUTHORIZED` as
-    /// join-only and stay open.
+    /// At the simulation's minor, Pair with IP's messages decode and reach
+    /// the gates, as on a real minor-4 connection.
     #[test]
-    fn messages_from_a_later_minor_are_malformed() {
+    fn messages_of_the_pair_with_ip_minor_decode() {
         let direct = [
             ControlMessage::AuthorizedDirect {
                 invitation: InvitationId([7; 16]),
@@ -537,7 +534,7 @@ mod tests {
             },
         ];
         for message in direct {
-            assert!(decode_control(&message.encode()).is_err(), "{message:?}");
+            assert_eq!(decode_control(&message.encode()), Ok(message.clone()));
         }
         let live = ControlMessage::Authorized {
             state: AuthorizedState::Live,

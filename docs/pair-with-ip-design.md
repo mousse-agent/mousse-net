@@ -525,14 +525,16 @@ invitation, at most 600 s, is gone.
 
 ### Helper protocol as built (phase 2)
 
-What the helper serves until phase 4 lists `pair-with-ip`:
+What the helper serves; it lists `pair-with-ip` in its features since
+phase 4:
 
 - **Gate.** Every Pair with IP operation, and the new forms of shared
   ones (`invite.create {kind: "direct"}`, `join.status` without
   `ticket_hash`, `join.ack {invitation}`), answers `{error:
-  "unsupported"}` unless the helper speaks wire minor 4: a release build
-  only once `PROTOCOL_MINOR_VERSION` is 4, a debug build with
-  `MOUSSE_NET_TEST_HELLO_MINOR=4`. Startup recovery runs only then too.
+  "unsupported"}` unless the helper speaks wire minor 4, as every build
+  does since `PROTOCOL_MINOR_VERSION` is 4; a debug build lowered with
+  `MOUSSE_NET_TEST_HELLO_MINOR=3` does not, which keeps the gate tested.
+  Startup recovery runs only at minor 4 too.
   The CLI checks its own build first: `join-direct` refuses before it
   opens the endpoint, asks for a code or dials, and `invite --direct`
   before it asks the running host, which checks again.
@@ -655,8 +657,7 @@ What the helper serves until phase 4 lists `pair-with-ip`:
   standard input buffer.
 - **No new limits.** The flows use the existing `DIRECT_*` limits.
 - **Not yet:** ranking physical interfaces before virtual adapters (waits
-  for the hand check on Windows); the `pair-with-ip` feature and minor 4
-  (phase 4).
+  for the hand check on Windows).
 
 ### App
 
@@ -785,15 +786,16 @@ stream, Remove.
 | 1 | Spec, vectors, core: code, kind 3, `JOIN_DIRECT`, binding, `DirectHostPairing`, `DirectJoinerPairing`, ledger, pending record, pairing-only gate, all gated on `agreed ≥ 4` while the constant stays 3; second implementation | `cargo test -p mousse-net-core && cargo check -p mousse-net-core --target wasm32-unknown-unknown`; `npm test` in `interop/second-impl-ts` |
 | 2 | io and helper: `connect_unpinned`, miss hold, listener check, host and caller drivers, `DirectRecords`, operations, CLI, sim drills, must-fail controls (`direct-unpinned-dial`, `direct-skip-allow`, `direct-ledger-by-key`, `direct-proof-depends-on-secret`, `direct-enroll-without-connection`) | `cargo test -p mousse-helper --test app_pair_ip`; `cargo run -p mousse-sim -- run pairing-direct`; `mousse-check` must-fail |
 | 3 | App: Pair with IP tabs in both dialogs, on mousse-agent/mousse#2039 | `node scripts/verify.mjs tests/netEngine/pairing.test.ts tests/renderer/engineDevicesSection.test.ts` |
-| 4 | Raise `PROTOCOL_MINOR_VERSION` to 4 and list `pair-with-ip` in the helper's features, after the release that carries phase 0 is out | `cargo test --workspace` (`hello.json` with the new range) |
+| 4 | Raise `PROTOCOL_MINOR_VERSION` to 4 and list `pair-with-ip` in the helper's features, after the release that carries phase 0 is out. **Done**: the raise-to-4 test hook is gone, the Pair with IP tests run at the real minor, and the tests of the gate lower a helper to minor 3 | `cargo test --workspace` (`hello.json` with the new range: minor 3 agreed, minor 2 refused); `app_both_ways` (a minor-3 peer still connects) and `app_version_refusals` (a minor-2 peer is refused both ways, with its minor reported) |
 
-**The bump is last.** `PROTOCOL_MINOR_VERSION` (`crates/mousse-net-core/src/lib.rs:168`)
+**The bump is last.** `PROTOCOL_MINOR_VERSION` (`crates/mousse-net-core/src/lib.rs`)
 is what `HELLO` sends, and nightlies are cut from the engine pin every day.
-Phases 1 to 3 land with the constant at 3. The existing test hook can only
-lower the minor (`MOUSSE_NET_TEST_HELLO_MINOR`, io `conn.rs:80-95`), so
-phase 1 adds a debug-only way to speak minor 4 for tests; the kind-3 paths
-are reached only through it, and no build in between cuts anyone off or
-advertises a feature it cannot serve.
+Phases 1 to 3 landed with the constant at 3. The existing test hook could
+only lower the minor (`MOUSSE_NET_TEST_HELLO_MINOR`, io `conn.rs`), so
+phase 1 added a debug-only way to speak minor 4 for tests; the kind-3 paths
+were reached only through it, and no build in between cut anyone off or
+advertised a feature it could not serve. Phase 4 raised the constant and
+removed that way again: the hook only lowers the minor.
 
 Not checked by these commands: two real computers on one LAN and on
 Tailscale, which address comes first with virtual adapters on Windows, and

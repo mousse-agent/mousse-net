@@ -5,8 +5,10 @@
 //! wait, and once the host updates the same keeper connects and the
 //! refusal is gone before `conn.up`.
 //!
-//! A, the host, is made older with `MOUSSE_NET_TEST_HELLO_MINOR`; B, which
-//! dials it, is current. Each side sees the other's minor once.
+//! A, the host, is made older with `MOUSSE_NET_TEST_HELLO_MINOR`: minor 2,
+//! two before this build's, the newest one it refuses at `HELLO` (it
+//! speaks its own minor and the one before). B, which dials it, is
+//! current. Each side sees the other's minor once.
 
 mod common;
 
@@ -16,7 +18,11 @@ use std::time::{Duration, Instant};
 use common::*;
 use serde_json::{json, Value};
 
-const OLD: &str = "1";
+const OLD: &str = "2";
+const OLD_MINOR: u64 = 2;
+
+// Two minors back: outside this build's window.
+const _: () = assert!(OLD_MINOR + 2 == mousse_net_core::PROTOCOL_MINOR_VERSION);
 
 /// `app`'s grant for `identity`, as `grants.list` shows it.
 fn grant_of(app: &mut App, identity: &str) -> Value {
@@ -81,7 +87,7 @@ fn a_host_refused_for_version_is_reported_kept_retried_and_cleared_once_it_updat
     // B's keeper is refused, and waits its longest before the next try,
     // which it makes by itself.
     let (first, first_at) = nth_refused(&b, 0);
-    assert_eq!(first["peer_minor"], 1, "{first}");
+    assert_eq!(first["peer_minor"], OLD_MINOR, "{first}");
     assert_eq!(first["retry_ms"], longest, "{first}");
     let (_, second_at) = nth_refused(&b, 1);
     let gap = second_at - first_at;
@@ -94,16 +100,16 @@ fn a_host_refused_for_version_is_reported_kept_retried_and_cleared_once_it_updat
 
     // Both keep it as the device's last refusal.
     let on_b = peer_of(&mut b, &a_id)["version_refusal"].clone();
-    assert_eq!(on_b["peer_minor"], 1, "{on_b}");
+    assert_eq!(on_b["peer_minor"], OLD_MINOR, "{on_b}");
     assert_eq!(on_b["local_minor"], newest, "{on_b}");
     let on_a = grant_of(&mut a, &b_id)["version_refusal"].clone();
     assert_eq!(on_a["peer_minor"], newest, "{on_a}");
-    assert_eq!(on_a["local_minor"], 1, "{on_a}");
+    assert_eq!(on_a["local_minor"], OLD_MINOR, "{on_a}");
 
     // "Check again" is a dial: refused at once, with A's minor.
     let again = b.request("dial", json!({"identity": a_id}));
     assert_eq!(again["error"], "unsupported_version", "{again}");
-    assert_eq!(again["peer_minor"], 1, "{again}");
+    assert_eq!(again["peer_minor"], OLD_MINOR, "{again}");
 
     // A current device A knows nothing of raises nothing.
     let mut c = ce.app("peerC", &[]);

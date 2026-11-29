@@ -102,6 +102,9 @@ pub const FEATURES: &[&str] = &[
     // `unsupported_version {peer_minor}`, `peer.incompatible` and
     // `version_refusal` on peer and grant rows (`refusals.rs`).
     "version-refusals",
+    // Pair with IP: `invite.create {kind: "direct"}`, `join.direct`,
+    // `join.direct.cancel` and their events (`pairing/direct.rs`).
+    "pair-with-ip",
 ];
 
 /// The feature an app lists in its hello `features` to take streams of

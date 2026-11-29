@@ -80,10 +80,8 @@ pub(crate) struct DriverLimits {
     rx_chunk: usize,
 }
 
-/// The variable that makes a debug build speak another newest minor
-/// version (tests only; release builds ignore it): an older one, as an
-/// older peer does, or the minor that adds Pair with IP
-/// ([`DIRECT_MINOR_VERSION`]) before the build's own minor reaches it.
+/// The variable that makes a debug build speak an older newest minor
+/// version, as an older peer does (tests only; release builds ignore it).
 pub const TEST_HELLO_MINOR_VAR: &str = "MOUSSE_NET_TEST_HELLO_MINOR";
 
 /// The versions this side speaks: [`VersionSupport::LOCAL`], or in a debug
@@ -101,13 +99,12 @@ fn local_version() -> VersionSupport {
 }
 
 /// The versions a debug build speaks when a test asks for newest minor
-/// `minor`: an older one than the build's own, or [`DIRECT_MINOR_VERSION`]
-/// (never anything else newer), with the one before it. `None` keeps
-/// [`VersionSupport::LOCAL`].
+/// `minor`: an older one than the build's own (never a newer one), with
+/// the one before it. `None` keeps [`VersionSupport::LOCAL`].
 #[cfg(debug_assertions)]
 fn test_version(minor: u64) -> Option<VersionSupport> {
     let local = VersionSupport::LOCAL;
-    (minor < local.minor || minor == DIRECT_MINOR_VERSION).then_some(VersionSupport {
+    (minor < local.minor).then_some(VersionSupport {
         major: local.major,
         minor,
         oldest_minor: minor.saturating_sub(1),
@@ -1867,22 +1864,22 @@ mod tests {
             .unwrap_or_else(|_| panic!("timed out: {what}"))
     }
 
-    /// The test hook speaks an older minor, or the Pair with IP minor
-    /// before the build's own reaches it (with the one before it), and
-    /// nothing else newer.
+    /// The test hook speaks an older minor (with the one before it), and
+    /// never the build's own or a newer one.
     #[cfg(debug_assertions)]
     #[test]
-    fn the_test_hook_speaks_older_minors_and_the_pair_with_ip_minor_only() {
+    fn the_test_hook_speaks_older_minors_only() {
         let local = VersionSupport::LOCAL;
-        let direct = test_version(DIRECT_MINOR_VERSION).expect("pair with ip minor");
+        let older = test_version(local.minor - 1).expect("older minor");
         assert_eq!(
-            (direct.major, direct.minor, direct.oldest_minor),
-            (local.major, DIRECT_MINOR_VERSION, DIRECT_MINOR_VERSION - 1)
+            (older.major, older.minor, older.oldest_minor),
+            (local.major, local.minor - 1, local.minor - 2)
         );
-        assert_eq!(test_version(DIRECT_MINOR_VERSION + 1), None);
+        assert_eq!(test_version(local.minor), None);
+        assert_eq!(test_version(local.minor + 1), None);
         assert_eq!(test_version(u64::MAX), None);
-        let older = test_version(2).expect("older minor");
-        assert_eq!((older.minor, older.oldest_minor), (2, 1));
+        let two_back = test_version(2).expect("older minor");
+        assert_eq!((two_back.minor, two_back.oldest_minor), (2, 1));
     }
 
     /// A sleep moves the wall clock and the monotonic clock (which counts

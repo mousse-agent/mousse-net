@@ -1,13 +1,41 @@
 {
   "cases": [
     {
+      "connection": 4,
+      "local": {
+        "major": 1,
+        "minor": 4,
+        "oldest_minor": 3
+      },
+      "name": "same_version",
+      "peer": {
+        "major": 1,
+        "minor": 4
+      },
+      "result": 4
+    },
+    {
+      "connection": "close:unsupported_version",
+      "local": {
+        "major": 1,
+        "minor": 4,
+        "oldest_minor": 3
+      },
+      "name": "peer_newer_minor",
+      "peer": {
+        "major": 1,
+        "minor": 7
+      },
+      "result": 4
+    },
+    {
       "connection": 3,
       "local": {
         "major": 1,
-        "minor": 3,
-        "oldest_minor": 2
+        "minor": 4,
+        "oldest_minor": 3
       },
-      "name": "same_version",
+      "name": "peer_previous_minor",
       "peer": {
         "major": 1,
         "minor": 3
@@ -18,22 +46,22 @@
       "connection": "close:unsupported_version",
       "local": {
         "major": 1,
-        "minor": 3,
-        "oldest_minor": 2
+        "minor": 4,
+        "oldest_minor": 3
       },
-      "name": "peer_newer_minor",
+      "name": "peer_two_minors_back",
       "peer": {
         "major": 1,
-        "minor": 7
+        "minor": 2
       },
-      "result": 3
+      "result": "close:unsupported_version"
     },
     {
       "connection": "close:unsupported_version",
       "local": {
         "major": 1,
-        "minor": 3,
-        "oldest_minor": 2
+        "minor": 4,
+        "oldest_minor": 3
       },
       "name": "peer_major_2",
       "peer": {
@@ -46,8 +74,8 @@
       "connection": "close:unsupported_version",
       "local": {
         "major": 1,
-        "minor": 3,
-        "oldest_minor": 2
+        "minor": 4,
+        "oldest_minor": 3
       },
       "name": "peer_major_0",
       "peer": {
@@ -128,24 +156,24 @@
     }
   ],
   "description": "HELLO version negotiation (spec wire.md, \"Versions\"). `local` is what the receiving side speaks (its newest and oldest minor version), `peer` is the HELLO it received. `result` is the minor version from the receiving side's own range (steps 1 to 4), or the close code. `connection` is what the connection does: the same, except that it also closes with `UNSUPPORTED_VERSION` when the peer would refuse `result` (below the peer's minor - 1, which a peer never speaks). `this_build` is what this mousse-net-core build speaks; `hello` is its HELLO. `repeated`: several HELLOs arrive on one connection, as control-message bytes, in order. Only the first counts; each later one is `ignored`, whatever it holds. `agreed` is the connection's minor version at the end (null if the first HELLO closed it).",
-  "hello": "a3000101010203",
+  "hello": "a3000101010204",
   "repeated": [
     {
-      "agreed": 3,
+      "agreed": 4,
       "hellos": [
         {
-          "control": "a3000101010203",
-          "result": 3
+          "control": "a3000101010204",
+          "result": 4
         },
         {
-          "control": "a3000101010203",
+          "control": "a3000101010204",
           "result": "ignored"
         }
       ],
       "local": {
         "major": 1,
-        "minor": 3,
-        "oldest_minor": 2
+        "minor": 4,
+        "oldest_minor": 3
       },
       "name": "second_hello_same"
     },
@@ -169,11 +197,11 @@
       "name": "second_hello_other_minor"
     },
     {
-      "agreed": 3,
+      "agreed": 4,
       "hellos": [
         {
-          "control": "a3000101010203",
-          "result": 3
+          "control": "a3000101010204",
+          "result": 4
         },
         {
           "control": "a3000101020200",
@@ -182,8 +210,8 @@
       ],
       "local": {
         "major": 1,
-        "minor": 3,
-        "oldest_minor": 2
+        "minor": 4,
+        "oldest_minor": 3
       },
       "name": "second_hello_other_major"
     },
@@ -195,21 +223,21 @@
           "result": "close:unsupported_version"
         },
         {
-          "control": "a3000101010203",
+          "control": "a3000101010204",
           "result": "ignored"
         }
       ],
       "local": {
         "major": 1,
-        "minor": 3,
-        "oldest_minor": 2
+        "minor": 4,
+        "oldest_minor": 3
       },
       "name": "first_hello_refused"
     }
   ],
   "this_build": {
     "major": 1,
-    "minor": 3,
-    "oldest_minor": 2
+    "minor": 4,
+    "oldest_minor": 3
   }
 }

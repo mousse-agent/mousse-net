@@ -28,7 +28,7 @@ export type Control =
   | { type: 'JOIN_DIRECT'; lookup: string; name: string; receipt?: Uint8Array; cancel?: true };
 
 export type Version = { major: UInt; minor: UInt };
-export const hello = { type: 'HELLO', major: 1, minor: 3 } as const;
+export const hello = { type: 'HELLO', major: 1, minor: 4 } as const;
 /** The minor version that adds JOIN_DIRECT and AUTHORIZED keys 2 and 3. */
 export const directMinor = 4;
 const lookupPattern = /^[0-9A-HJKMNP-TV-Z]{4}$/;
