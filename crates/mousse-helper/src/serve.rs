@@ -398,7 +398,7 @@ pub async fn run(
         .map_err(|e| e.to_string())?;
     if let Some(e) = key.move_failed() {
         crate::applog::line(format!(
-            "the identity key could not be moved to its owner-only file yet ({e}); it is tried again at the next start"
+            "the identity key could not be moved to where this build keeps it yet ({e}); it is tried again at the next start"
         ));
     }
     let real_identity = endpoint.identity();

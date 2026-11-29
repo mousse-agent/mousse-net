@@ -292,7 +292,7 @@ impl Plus {
         .map_err(|e| Failure::Local(format!("Plus key: {e}")))?;
         if let Some(e) = stored.move_failed() {
             applog::line(format!(
-                "the Plus key could not be moved to its owner-only file yet ({e}); it is tried again on its next use"
+                "the Plus key could not be moved to where this build keeps it yet ({e}); it is tried again on its next use"
             ));
         }
         let key = stored.software_key().clone();

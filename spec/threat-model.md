@@ -361,13 +361,21 @@ nothing reached the app.
   directory) instead. Only file permissions protect it: root on that
   server, a backup or a copy of its disk has the key, and can act as that
   endpoint until its grants are removed on the devices that trust it.
-- **macOS builds with no stable signature** (ad hoc or unsigned, such as
-  nightlies) keep the identity key, the Plus key and the relay seed in the
-  same owner-only files, never in the Keychain: the Keychain trusts such a
-  build only until the next one, and would ask the user again for every
-  item after each update. A secret an earlier build kept in the Keychain is
-  read once and moved to its file. These keys have the headless server's
-  protection: file permissions only. A Developer ID build uses the Keychain.
+- **On macOS** the Keychain lets a program read an item without asking only
+  if the item names it: by signing team for a team-signed build, by exact
+  binary otherwise. A **team-signed build** (Developer ID, as nightlies
+  are) keeps the identity key, the Plus key and the relay seed in Keychain
+  items it made itself, under the service `Mousse Net`, which every later
+  build of the team reads without asking. A build **not signed by a team**
+  (ad hoc or unsigned) would be asked again for every item after each
+  update, so it keeps them in the same owner-only files as a headless
+  server, never in the Keychain, with that protection: file permissions
+  only. A secret an earlier build kept elsewhere moves on first use: read
+  once (from an item that doesn't trust the build, the user is asked once
+  per item), written to the new place, then recorded there. Items under
+  the old service `mousse-net` are left in place, since removing them can
+  ask the user too. A refused prompt leaves the identity and the relay seed
+  where they were; neither is ever replaced by a new one.
 - Identity keys must sign without a user-presence prompt while the device is
   unlocked ([`wire.md`](wire.md) 4.1), so that renewal works; a hardware key
   therefore protects against copying, not against use by code running as
