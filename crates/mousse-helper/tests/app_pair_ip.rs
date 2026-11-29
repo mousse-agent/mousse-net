@@ -366,9 +366,7 @@ fn decline_ends_the_join() {
 /// afterwards finds none. Takes a minute: the lifetime cannot be shorter.
 #[test]
 fn an_expired_invitation_ends_and_finds_no_join() {
-    let mut env = Vec::<(&str, &str)>::new();
-    env.push(("DIRECT_INVITE_LIFETIME_SECS", "60"));
-    let mut r = rig("pip-exp", &env);
+    let mut r = rig("pip-exp", &[("DIRECT_INVITE_LIFETIME_SECS", "60")]);
     let inv = invite(&mut r.a);
     let invitation = inv["invitation"].as_str().unwrap().to_owned();
     let ended = r.a.wait("invite.ended", Duration::from_secs(90), |st| {
@@ -502,9 +500,7 @@ fn rig_with(tag: &str, b_env: &[(&str, &str)]) -> Rig {
     let b_end = Endpoint::init(&format!("{tag}b"));
     let mut a = a_end.app("hostA", &[]);
     a.hello();
-    let mut env = Vec::<(&str, &str)>::new();
-    env.extend_from_slice(b_env);
-    let mut b = b_end.app("peerB", &env);
+    let mut b = b_end.app("peerB", b_env);
     b.hello();
     Rig { a, b, a_end, b_end }
 }
@@ -558,9 +554,7 @@ fn a_forget_drops_the_kept_record_of_a_join_to_that_host() {
     approval_for(&r.a, &invitation, |m| m["decision"] == "allowed");
     let asked = r.a.events("approval").len();
 
-    let mut env = Vec::<(&str, &str)>::new();
-    env.extend_from_slice(&fast);
-    let mut b = r.b_end.app("peerB", &env);
+    let mut b = r.b_end.app("peerB", &fast);
     b.hello();
     r.b = b;
     std::thread::sleep(Duration::from_millis(1500));
@@ -587,9 +581,7 @@ fn a_helper_paused_at_startup_recovers_nothing_until_it_resumes() {
 
     let journal = r.b_end.dir.join("revoke.journal");
     std::fs::write(&journal, b"not a journal").unwrap();
-    let mut env = Vec::<(&str, &str)>::new();
-    env.extend_from_slice(&b_env);
-    let mut b = r.b_end.app("peerB", &env);
+    let mut b = r.b_end.app("peerB", &b_env);
     let hello = b.hello();
     assert!(hello["paused"].is_string(), "{hello}");
     r.b = b;
@@ -903,9 +895,7 @@ fn a_recovered_cancel_takes_no_new_join() {
     assert_eq!(r.b.reply(id)["error"], "cancelled");
 
     r.b.kill();
-    let mut env = Vec::<(&str, &str)>::new();
-    env.extend_from_slice(&fast);
-    let mut b = r.b_end.app("peerB", &env);
+    let mut b = r.b_end.app("peerB", &fast);
     b.hello();
     r.b = b;
     let again = join(&mut r.b, &inv, &code);
