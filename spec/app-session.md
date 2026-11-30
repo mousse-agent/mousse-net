@@ -37,7 +37,7 @@ Open one `mousse.rpc` stream per call. Send
 The deadline is a positive integer number of milliseconds, at most 86,400,000
 by default. The call may include string `idem`. The reply is
 `{"t":"result","result":…}` or `{"t":"error","error":{"code":"…","reason":"…"}}`,
-followed by FIN. `reason` is optional and intended for machine use. Bot calls
+followed by FIN. A handler can send `{t:"progress",data:…}` before the final reply. `reason` is optional and intended for machine use. Bot calls
 use `mousse.botrpc`; crossing the bot and thread lanes returns `forbidden`.
 
 After a disconnect, use `result.get` on a fresh stream with the original `id`
@@ -61,7 +61,8 @@ and text come from the owning service.
 Call `routed.stream.open` with `{kind:"lists"}` or
 `{kind:"thread",threadId:…}`. The result gives `descriptor`, `subject`,
 `kind` and `head:{epoch,seq}`. The subject is the owner-side ID carried in
-record bodies. When the host lacks the lists stream, poll
+record bodies (`mousse:lists` for lists). When the host lacks the lists
+stream, poll
 `routed.projects.list` and `routed.threads.list` for their respective arrays.
 Polling supplies neither live activity nor chat status. A permission refusal
 is distinct from an unsupported stream.
@@ -76,7 +77,8 @@ on the same stream, collect `snapshot` pages at their common `target` until
 `done:true`, install them, then subscribe from that target. Each entry in a
 page's `records` array provides `epoch`, `seq`, and `recvTs`. Two parts per
 entry carry the signed event envelope bytes then its signature, in entry
-order. Verify them before applying or caching. Bot streams use `mousse.botsub`.
+order. Verify the detached Ed25519 signature over the exact envelope bytes
+before applying or caching. Bot streams use `mousse.botsub`.
 
 The signed envelopes for a display snapshot are
 `thread.snapshot.begin` ({threadId,snapshot,totalBytes,chunks,sha256}),
@@ -108,6 +110,7 @@ Turn lifecycle and metadata events refresh their corresponding fields. Live
 `delta` messages carry `data` and optional `key` outside the durable cursor.
 On a gap or failed append, reacquire the authoritative snapshot. Close private
 stream allocations with `routed.stream.close` using the same target parameters.
+Send `{t:"unsubscribe"}` to end just the subscription.
 
 ## Send and human input
 
@@ -145,5 +148,7 @@ Provider-specific question and approval content is passed through that API.
 [`vectors/app-session/session.json`](vectors/app-session/session.json) contains
 hand-authored exchanges at the application stream boundary. `steps` are
 ordered caller and host messages. `partsHex` contains binary parts in order.
+`publishDelta` is a fixture action that drives the host and is never sent
+on the wire. The RPC results use a stub domain service.
 A `reset` case supplies a raw JSON header with a valid length prefix and
 expects a transport reset. Stubbed store records exercise framing only.
