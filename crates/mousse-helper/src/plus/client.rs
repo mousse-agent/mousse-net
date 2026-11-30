@@ -316,7 +316,15 @@ impl Plus {
         };
         let stored = match loaded {
             Some(loaded) => loaded,
-            None if store.has_set_aside() => store.create_fresh(self.storage, &self.endpoint_id),
+            None if store.has_set_aside() => {
+                // A start cut short after the set-aside but before the link
+                // was forgotten: the link made with the lost key goes now.
+                let file = self.load();
+                if file.endpoint_id.is_some() || file.link.is_some() {
+                    self.forget_link()?;
+                }
+                store.create_fresh(self.storage, &self.endpoint_id)
+            }
             None => store.create(self.storage, &self.endpoint_id),
         }
         .map_err(|e| Failure::Local(format!("Plus key: {e}")))?;
@@ -328,15 +336,21 @@ impl Plus {
         Ok(stored.software_key().clone())
     }
 
-    /// The Plus key is lost: set it aside and forget the link here, as an
-    /// unlink does, so the app shows Plus as not linked.
+    /// The Plus key is lost: forget the link here, as an unlink does, so
+    /// the app shows Plus as not linked, then set the key aside. A start cut
+    /// short between the two does the rest on its next try (`key_from`).
     fn lose_key(&self, detail: &str) -> Result<(), Failure> {
         applog::line(format!(
             "the Plus key is lost ({detail}); it is set aside and Plus is no longer linked here"
         ));
+        self.forget_link()?;
         self.key_store
             .set_aside(self.now())
-            .map_err(|e| Failure::Local(format!("Plus key: {e}")))?;
+            .map_err(|e| Failure::Local(format!("Plus key: {e}")))
+    }
+
+    /// Forget the link made with a lost key.
+    fn forget_link(&self) -> Result<(), Failure> {
         *self.token.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.update(|f| {
             f.endpoint_id = None;
@@ -931,6 +945,29 @@ mod tests {
         let (again, _rx) = open(&standin, &dir);
         assert_eq!(again.key().unwrap().public_key(), fresh.public_key());
         assert!(again.link_start().await.is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A start cut short after the lost key was set aside but before the
+    /// link was forgotten finishes the unlink on its next start.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unlink_cut_short_after_the_set_aside_is_finished_next_time() {
+        use crate::plus::tests::{linked, open, temp_dir};
+        let standin = crate::plus::plus_standin::PlusStandIn::start();
+        let dir = temp_dir("pluscut");
+        let (plus, _rx) = linked(&standin, &dir).await;
+        let old = plus.key().unwrap();
+        drop(plus);
+        // The record went aside; plus.json still holds the link.
+        IdentityStore::plus_key(&dir).set_aside(1).unwrap();
+        let (plus, mut rx) = open(&standin, &dir);
+        assert!(plus.is_linked());
+        let fresh = plus.key().unwrap();
+        assert_ne!(fresh.public_key(), old.public_key());
+        assert!(!plus.is_linked());
+        assert_eq!(plus.status()["linked"], false);
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event, json!({"ev": "plus.link", "state": "unlinked"}));
         let _ = fs::remove_dir_all(&dir);
     }
 
