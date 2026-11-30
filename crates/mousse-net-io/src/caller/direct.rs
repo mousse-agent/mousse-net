@@ -1103,7 +1103,9 @@ where
                 return None;
             }
         };
-        if !lock_flow(flow).setup.may_contact() {
+        // A name is not even resolved while paused. Each address is
+        // checked again below, right before its dial and once its TLS is up.
+        if address.name().is_some() && !lock_flow(flow).setup.may_contact() {
             lock_flow(flow).failed = Some(NetError::Refused("networking is paused".into()));
             return None;
         }
