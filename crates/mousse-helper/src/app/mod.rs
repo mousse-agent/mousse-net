@@ -102,6 +102,10 @@ pub const FEATURES: &[&str] = &[
     // `unsupported_version {peer_minor}`, `peer.incompatible` and
     // `version_refusal` on peer and grant rows (`refusals.rs`).
     "version-refusals",
+    // An in-person link pairs with its host's short device id confirmed:
+    // `confirmed` on `join`, `join.check` and `join.probe`, and `host_device`
+    // and `needs_confirm` in the `join.check` reply (`pairing::admit`).
+    "confirmed-link",
 ];
 
 /// `serve --front`: the app binds the front addresses and runs mDNS

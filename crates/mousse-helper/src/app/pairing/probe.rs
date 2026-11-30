@@ -159,10 +159,12 @@ pub fn start(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Opti
             "join.probe needs a string or number id",
         ));
     }
-    if let Some(field) = map
-        .keys()
-        .find(|k| !matches!(k.as_str(), "id" | "op" | "ticket" | "arrival" | "approved"))
-    {
+    if let Some(field) = map.keys().find(|k| {
+        !matches!(
+            k.as_str(),
+            "id" | "op" | "ticket" | "arrival" | "confirmed" | "approved"
+        )
+    }) {
         return Some(error(
             id,
             "bad_request",
@@ -172,10 +174,9 @@ pub fn start(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Opti
     let Some(text) = map.get("ticket").and_then(Value::as_str) else {
         return Some(error(id, "bad_request", "join.probe needs ticket"));
     };
-    let arrival = match map.get("arrival").and_then(Value::as_str) {
-        Some("scan") => Arrival::InAppScan,
-        Some("link") => Arrival::Link,
-        _ => return Some(error(id, "bad_request", "arrival is scan or link")),
+    let came = match super::came_from(map, None) {
+        Ok(came) => came,
+        Err(why) => return Some(error(id, "bad_request", why)),
     };
     let approved: Vec<String> = match map.get("approved") {
         None => Vec::new(),
@@ -197,7 +198,7 @@ pub fn start(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Opti
         Ok(t) => t,
         Err(e) => return Some(error(id, "bad_ticket", e)),
     };
-    let arrival = match super::admit(shared, id, &ticket, arrival) {
+    let arrival = match super::admit(shared, id, &ticket, &came) {
         Ok(arrival) => arrival,
         Err(reply) => return Some(reply),
     };
