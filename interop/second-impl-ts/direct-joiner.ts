@@ -584,6 +584,9 @@ export class DirectJoiner {
     const expected = connection.recovery ? this.state === 'recovering' || this.state === 'awaiting_allow'
       : this.state === 'awaiting_allow';
     if (!pending || !expected) return this.fail('protocol_error');
+    // This joiner does no I/O: `address` is the typed one, which for a typed IP
+    // address is the one reached; an I/O layer that dials a name passes the
+    // socket address its connection reached instead (wire.md 10.9 step 7).
     const pairing = { host: pending.host, address: pending.address, invitation: pending.invitation, name: msg.name,
       role: msg.role };
     this.pinning = true;

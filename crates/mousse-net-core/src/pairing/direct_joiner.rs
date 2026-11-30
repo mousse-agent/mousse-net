@@ -145,8 +145,9 @@ impl DirectAddress {
 }
 
 /// Whether every label of a (lowercased) name is a number as the C
-/// library's IPv4 reader takes one: decimal digits, or `0x` and hex digits
-/// (`0x7f000001`, `127.0x1`).
+/// library's IPv4 reader takes one: decimal digits, or `0x` and hex digits,
+/// none included (`0x7f000001`, `127.0x1`, `0x`). Spelling alone: the
+/// number of labels and their values do not matter (wire.md 10.9).
 fn numeric_spelling(name: &str) -> bool {
     name.split('.').all(|label| match label.strip_prefix("0x") {
         Some(hex) => hex.bytes().all(|b| b.is_ascii_hexdigit()),

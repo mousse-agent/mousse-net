@@ -1703,10 +1703,15 @@ grant table; recovery reads it, also after a restart. Vectors:
 grammar (10.2.1): `<name>:<port>`, `<IPv4>:<port>` or `[<IPv6>]:<port>`,
 leading and trailing spaces dropped, a name lowercased, and no IPv4-mapped
 IPv6 address (`::ffff:0:0/96`; the IPv4 form is typed instead); anything
-else is `bad_address`. A name whose every label is a number, decimal or
-hexadecimal after `0x` (`0x7f000001`, `192.168.1.0x14`), is `bad_address`
-too: a system resolver may read it as an IPv4 address without asking DNS,
-and one endpoint would then be kept under two addresses. A joiner that
+else is `bad_address`. A name whose every label is a number is
+`bad_address` too: a label is a number when it is decimal digits, or `0x`
+followed by hexadecimal digits or by nothing (`0x` alone reads as zero to
+some resolvers); `0x7f000001`, `192.168.1.0x14` and `0x.0x1` are refused.
+A system resolver may read such a name as an IPv4 address without asking
+DNS, and one endpoint would then be kept under two addresses. The rule
+reads the spelling of each label only, not how many labels there are or
+what they add up to, so a name such as `0x1.0x2.0x3.0x4.0x5` is refused
+as well. A joiner that
 does not dial names refuses a name as `bad_address` too. It
 reads the code as "Code" above; a text that is not a code is `bad_code`.
 The address is read first. Neither error dials or spends an attempt.

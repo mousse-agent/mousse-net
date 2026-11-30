@@ -206,11 +206,13 @@ fn sequences() -> Vec<J> {
         }),
         json!({
             "name": "an_ipv4_spelled_the_old_way_is_not_a_name",
-            "description": "A typed host whose every label is a number, decimal or hexadecimal after 0x, is an IPv4 address spelled the way a system resolver may still read one (0x7f000001 is 127.0.0.1). It is refused as bad_address before anything is loaded or dialled, so one endpoint is never kept under two addresses. A name with a label that is not a number is a name.",
+            "description": "A typed host whose every label is a number, decimal or 0x followed by hexadecimal digits or by nothing, is an IPv4 address spelled the way a system resolver may still read one (0x7f000001 is 127.0.0.1; 0x alone reads as zero). It is refused as bad_address before anything is loaded or dialled, so one endpoint is never kept under two addresses; the rule reads spelling only, whatever the number of labels. A name with a label that is not a number is a name.",
             "steps": [
                 { "op": "start", "code": "right", "address": "0xC0A80114:47100", "result": "bad_address", "ledger": null },
                 { "op": "start", "code": "right", "address": "192.168.1.0x14:47100", "result": "bad_address", "ledger": null },
                 { "op": "start", "code": "right", "address": "0xc0.0xa8.0x1.0x14:47100", "result": "bad_address", "ledger": null },
+                { "op": "start", "code": "right", "address": "0x:47100", "result": "bad_address", "ledger": null },
+                { "op": "start", "code": "right", "address": "0x.0x1.0x2.0x3.0x4:47100", "result": "bad_address", "ledger": null },
                 { "op": "start", "code": "right", "address": "0xdesk:47100", "result": "ok" },
                 { "op": "connect", "conn": 1, "host": "host", "state": "awaiting_allow", "pendings": [["0xdesk:47100", "pending"]] },
             ],
