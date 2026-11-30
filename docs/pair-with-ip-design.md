@@ -168,7 +168,8 @@ counted as the proof (`authz.rs:390-396`).
 ### 1.4 Wire flow
 
 1. **Dial.** The joiner parses `<IPv4>:<port>` or `[<IPv6>]:<port>` with the
-   route grammar (`pairing/route.rs`); no DNS in this version. It approves
+   route grammar (`pairing/route.rs`); the core and the joiner's records
+   also read `<name>:<port>`, which the helper does not dial yet. It approves
    exactly that destination and dials it. The host shows IPv4 addresses
    only, as its LAN and tailnet inventory does today
    (`app/pairing/availability.rs:81`); an IPv6-only network is out of scope

@@ -947,7 +947,7 @@ fn paired_body(
     let role = p.role.as_str().to_owned();
     let conn = connection.and_then(|conn| {
         let policy = shared.caller.addr_policy();
-        let addr = SocketAddr::new(p.address.ip, p.address.port);
+        let addr = p.address.socket()?;
         let route = LocalRoute::parse(&format!("tcp://{}", p.address)).ok()?;
         let reached = Reached {
             route,
