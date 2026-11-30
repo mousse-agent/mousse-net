@@ -38,6 +38,35 @@ const ENDPOINT_FILE: &str = "endpoint.json";
 const DIR_LOCK_FILE: &str = "endpoint.lock";
 const ID_LOCK_DIR: &str = "mousse-net-endpoints";
 
+fn write_endpoint_file(dir: &Path, file: &EndpointFile) -> Result<(), NetError> {
+    let bytes = serde_json::to_vec_pretty(file).map_err(|e| NetError::Store(e.to_string()))?;
+    write_atomic(&dir.join(ENDPOINT_FILE), &bytes)
+}
+
+/// Copy the owner's listener settings from the endpoint folder `aside`
+/// into `dir`: `routes.json`, if it has one, and its fixed port, which is
+/// returned. A setting that can't be read fails: an endpoint must not start
+/// listening where its owner did not choose.
+fn take_settings(aside: &Path, dir: &Path) -> Result<Option<u16>, NetError> {
+    let failed = |e: String| NetError::Store(format!("settings from {}: {e}", aside.display()));
+    if let Some(config) = crate::routes::RoutesStore::in_dir(aside)
+        .load()
+        .map_err(|e| failed(e.to_string()))?
+    {
+        crate::routes::RoutesStore::in_dir(dir).save(&config)?;
+    }
+    #[derive(Deserialize)]
+    struct Ports {
+        #[serde(default)]
+        fixed_port: Option<u16>,
+    }
+    let path = aside.join(ENDPOINT_FILE);
+    let bytes = fs::read(&path).map_err(|e| failed(format!("{}: {e}", path.display())))?;
+    let ports: Ports =
+        serde_json::from_slice(&bytes).map_err(|e| failed(format!("{}: {e}", path.display())))?;
+    Ok(ports.fixed_port.filter(|port| *port != 0))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct EndpointFile {
     version: u32,
@@ -159,9 +188,12 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    /// Whether `dir` holds an endpoint.
+    /// Whether `dir` holds an endpoint: its file and its identity record,
+    /// the last thing [`Endpoint::create`] writes.
     pub fn exists(dir: &Path) -> bool {
         dir.join(ENDPOINT_FILE).exists()
+            && (cfg!(mousse_control = "shared-endpoint-state")
+                || IdentityStore::new(&private_state_dir(dir)).exists())
     }
 
     /// Create a new endpoint in `dir` with a new identity key. `profile_id`
@@ -170,6 +202,24 @@ impl Endpoint {
         dir: &Path,
         profile_id: Option<&str>,
         storage: KeyStorage,
+    ) -> Result<(Self, StoredIdentity), NetError> {
+        Self::create_with(dir, profile_id, storage, None)
+    }
+
+    /// [`Endpoint::create`], taking the owner's listener settings from
+    /// `settings_from`, the folder of an endpoint set aside because its key
+    /// was lost: its `routes.json` (read as a start reads it) and its fixed
+    /// port, nothing else. Settings that can't be read fail the creation.
+    ///
+    /// The identity record is written last: everything before it (the
+    /// settings, the endpoint file) is written again by a creation that
+    /// was cut short and runs again, and once the record is there the
+    /// endpoint starts with the owner's settings.
+    pub fn create_with(
+        dir: &Path,
+        profile_id: Option<&str>,
+        storage: KeyStorage,
+        settings_from: Option<&Path>,
     ) -> Result<(Self, StoredIdentity), NetError> {
         // Nothing in an existing folder is touched before the lock is held:
         // another process may be writing in it.
@@ -190,6 +240,20 @@ impl Endpoint {
         };
         owner_for_profile(&profile_id)?;
         let endpoint_id = hex(&random_bytes::<16>());
+        let fixed_port = match settings_from {
+            Some(aside) => take_settings(aside, dir)?,
+            None => None,
+        };
+        let file = EndpointFile {
+            version: 1,
+            endpoint_id,
+            profile_id,
+            port: None,
+            fixed_port,
+            ws_port: None,
+        };
+        write_endpoint_file(dir, &file)?;
+        let endpoint_id = &file.endpoint_id;
         let key_store = IdentityStore::new(&private_state_dir(dir));
         let identity = if cfg!(mousse_control = "shared-endpoint-state") {
             // One process at a time creates or reuses the shared key, so
@@ -198,23 +262,15 @@ impl Endpoint {
             let key = if key_store.exists() {
                 key_store.load(true)?
             } else {
-                key_store.create(storage, &endpoint_id)?
+                key_store.create(storage, endpoint_id)?
             };
             drop(guard);
             key
         } else {
-            key_store.create(storage, &endpoint_id)?
+            key_store.create(storage, endpoint_id)?
         };
         let public = mousse_net_core::identity::IdentitySigner::public_key(&identity);
         let id_lock = lock_file(&identity_lock_path(dir, &public), false)?;
-        let file = EndpointFile {
-            version: 1,
-            endpoint_id,
-            profile_id,
-            port: None,
-            fixed_port: None,
-            ws_port: None,
-        };
         let endpoint = Self {
             dir: dir.to_path_buf(),
             file,
@@ -225,7 +281,6 @@ impl Endpoint {
                 _identity: id_lock,
             },
         };
-        endpoint.save()?;
         Ok((endpoint, identity))
     }
 
@@ -281,9 +336,7 @@ impl Endpoint {
     }
 
     fn save(&self) -> Result<(), NetError> {
-        let bytes =
-            serde_json::to_vec_pretty(&self.file).map_err(|e| NetError::Store(e.to_string()))?;
-        write_atomic(&self.dir.join(ENDPOINT_FILE), &bytes)
+        write_endpoint_file(&self.dir, &self.file)
     }
 
     /// The state directory.
@@ -335,45 +388,6 @@ impl Endpoint {
     /// identity key.
     pub fn plus_key_store(&self) -> IdentityStore {
         IdentityStore::plus_key(&private_state_dir(&self.dir))
-    }
-
-    /// Take the owner's listener settings from the folder of an endpoint
-    /// that was set aside (its key was lost): its `routes.json`, read as a
-    /// start reads it, and its fixed port. Nothing else is taken, so this
-    /// endpoint listens as the owner chose before its first bind. A setting
-    /// that can't be read is skipped; what was skipped is returned.
-    pub fn take_settings_from(&mut self, aside: &Path) -> Result<Vec<String>, NetError> {
-        if self.shared {
-            return Err(NetError::Refused(
-                "this endpoint is open for a caller command only".into(),
-            ));
-        }
-        let mut skipped = Vec::new();
-        match crate::routes::RoutesStore::in_dir(aside).load() {
-            Ok(Some(config)) => crate::routes::RoutesStore::in_dir(&self.dir).save(&config)?,
-            Ok(None) => {}
-            Err(e) => skipped.push(format!("routes: {e}")),
-        }
-        #[derive(Deserialize)]
-        struct Ports {
-            #[serde(default)]
-            fixed_port: Option<u16>,
-        }
-        let path = aside.join(ENDPOINT_FILE);
-        let ports = fs::read(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| serde_json::from_slice::<Ports>(&bytes).map_err(|e| e.to_string()));
-        match ports {
-            Ok(Ports {
-                fixed_port: Some(port),
-            }) if port != 0 => {
-                self.file.fixed_port = Some(port);
-                self.save()?;
-            }
-            Ok(_) => {}
-            Err(e) => skipped.push(format!("fixed port: {}: {e}", path.display())),
-        }
-        Ok(skipped)
     }
 
     /// The kept port, if any.
@@ -559,6 +573,26 @@ mod tests {
         assert_eq!(ep.kept_port(), Some(new_port));
         drop((again, new));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A creation cut short before the identity record was written left an
+    /// endpoint file only: that is no endpoint yet, and creating it again
+    /// works.
+    #[test]
+    fn an_endpoint_file_without_an_identity_is_made_again() {
+        let dir = temp_dir("ep-half");
+        let (ep, _) = Endpoint::create(&dir, None, KeyStorage::InsecureFile).unwrap();
+        drop(ep);
+        fs::remove_file(dir.join("identity.json")).unwrap();
+        fs::remove_file(dir.join("identity.key")).unwrap();
+        assert!(dir.join(ENDPOINT_FILE).exists());
+        assert!(!Endpoint::exists(&dir));
+        assert!(Endpoint::open(&dir).is_err());
+        let (ep, _) = Endpoint::create(&dir, None, KeyStorage::InsecureFile).unwrap();
+        drop(ep);
+        assert!(Endpoint::exists(&dir));
+        assert!(Endpoint::open(&dir).is_ok());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

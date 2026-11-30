@@ -123,10 +123,12 @@ caller today.
   them off first thing, for every command, and exits with `2` if it
   can't. A read that would have asked fails at once and is told apart by
   the Keychain's lock state.
-- `init --app --settings-from <dir>`: after making the endpoint, take the
-  owner's listener settings from `<dir>`, an endpoint folder set aside
-  after `identity_lost`: its `routes.json` and its fixed port, nothing
-  else. A setting that can't be read is skipped with a warning.
+- `init --app --settings-from <dir>`: take the owner's listener settings
+  from `<dir>`, an endpoint folder set aside after `identity_lost`: its
+  `routes.json` and its fixed port, nothing else. They are taken before
+  the new identity record, which is written last, so an init cut short
+  leaves no endpoint and runs again in full. A setting that can't be read
+  fails the init (`2`) and no endpoint is made.
 - A Plus key that is lost while the identity is fine never fails a start:
   its record is set aside (`plus-key.json.lost-<time>`), Plus reads as not
   linked (`plus.link` `unlinked`), and the next Link makes a new key under

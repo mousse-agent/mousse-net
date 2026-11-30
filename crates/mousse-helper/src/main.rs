@@ -339,10 +339,11 @@ enum Command {
         /// `init` behind.
         #[arg(long)]
         app: bool,
-        /// With --app: after creating the endpoint, take the owner's
-        /// listener settings (`routes.json` and the fixed port) from this
-        /// endpoint folder, one that was set aside because its key was
-        /// lost. Nothing else is taken from it.
+        /// With --app: take the owner's listener settings (`routes.json`
+        /// and the fixed port) from this endpoint folder, one that was set
+        /// aside because its key was lost, before the new identity is
+        /// written. Nothing else is taken from it; settings that can't be
+        /// read fail `init`.
         #[arg(
             long,
             value_name = "DIR",
@@ -1117,13 +1118,13 @@ async fn run(cli: Cli) -> Result<i32, Fail> {
                 create_headless(&dir, profile.as_deref(), headless)?;
                 return Ok(0);
             }
-            let (mut endpoint, _) =
-                Endpoint::create(&dir, profile.as_deref(), storage(insecure)).map_err(Fail::net)?;
-            if let Some(aside) = settings_from {
-                for skipped in endpoint.take_settings_from(&aside).map_err(Fail::net)? {
-                    eprintln!("warning: a setting was not taken over: {skipped}");
-                }
-            }
+            let (endpoint, _) = Endpoint::create_with(
+                &dir,
+                profile.as_deref(),
+                storage(insecure),
+                settings_from.as_deref(),
+            )
+            .map_err(Fail::net)?;
             println!(
                 "created endpoint {} in {}",
                 short_id(&endpoint.identity()),
