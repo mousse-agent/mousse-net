@@ -25,16 +25,23 @@ export const ledgerWindowSecs = 86400;
 export const answerWaitSecs = 10;
 const ledgerDomain = 'mousse-direct-joiner-v1';
 const pendingDomain = 'mousse-direct-pending-v1';
+/** The longest typed address: a 253-byte name, ':' and a five-digit port. */
+const maxAddressBytes = 259;
 
 /**
- * The typed address in its canonical text: `<IPv4>:<port>` or `[<IPv6>]:<port>`
- * read with the route grammar (10.2.1), leading and trailing spaces dropped, no
- * DNS names and no IPv4-mapped IPv6 address. IPv4 stays dotted; IPv6 is written
- * in RFC 5952 form (hex groups only).
+ * The typed address in its canonical text: `<name>:<port>`, `<IPv4>:<port>` or
+ * `[<IPv6>]:<port>` read with the route grammar (10.2.1), leading and trailing
+ * spaces dropped, and no IPv4-mapped IPv6 address. A name is lowercased; IPv4
+ * stays dotted; IPv6 is written in RFC 5952 form (hex groups only). A name whose
+ * every label is a number (decimal, or hex after `0x`) is an IPv4 address spelled
+ * the old way and is refused.
  */
 export function parseDirectAddress(text: string): string {
   const route = routeHint(`tcp://${text.replace(/^ +| +$/g, '')}`);
-  if (!('tcp' in route) || 'dns' in route.tcp.host) return fail('bad_address');
+  if (!('tcp' in route)) return fail('bad_address');
+  if ('dns' in route.tcp.host && route.tcp.host.dns.split('.').every((label) => /^(0x[0-9a-f]*|[0-9]+)$/.test(label))) {
+    return fail('bad_address');
+  }
   // No IPv4-mapped IPv6 address (::ffff:0:0/96): the IPv4 form is typed instead.
   if ('ipv6' in route.tcp.host && route.tcp.host.ipv6.startsWith(`${'0'.repeat(20)}ffff`)) return fail('bad_address');
   return `${hostText(route.tcp.host)}:${route.tcp.port}`;
@@ -85,7 +92,7 @@ export function decodePending(data: Uint8Array, lookup: string): DirectPending {
   const cancelled = value.get(7n);
   const attempt = value.get(8n);
   requireThat(byteString(host, 65) && validPoint(host) && byteString(invitation, 16) &&
-    textString(address, 1, 255) && isUint(verifiedAt) && isUint(cancelled, 1n) && byteString(attempt, 16),
+    textString(address, 1, maxAddressBytes) && isUint(verifiedAt) && isUint(cancelled, 1n) && byteString(attempt, 16),
   'invalid_pending');
   let canonical: string | undefined;
   try { canonical = parseDirectAddress(address); } catch { /* refused below */ }
@@ -125,8 +132,10 @@ export interface DirectJoinerStore {
   save(kind: DirectRecordKind, lookup: string, address: string, next: Uint8Array | null,
     previous: Uint8Array | undefined): boolean;
   /**
-   * Durably store the pin, the typed address as an owner route and a completion
-   * record keyed by the invitation id. Return only once durable; throw if not.
+   * Durably store the pin, the address the connection reached as an owner route
+   * (the I/O layer's socket address; for a typed IP address, `address`) and a
+   * completion record keyed by the invitation id. Return only once durable;
+   * throw if not.
    */
   savePairing(pairing: DirectPairing): void;
 }
@@ -263,8 +272,11 @@ export class DirectJoiner {
   }
 
   /** A new flow from the pending record stored under `lookup` at `address` (no code). */
-  static resume(context: DirectJoinerContext, lookup: string, address: string): DirectStart {
+  static resume(context: DirectJoinerContext, lookup: string, typed: string): DirectStart {
     const effects: DirectJoinerEffect[] = [];
+    // Every lookup is by the canonical address, as the record was kept.
+    let address: string;
+    try { address = parseDirectAddress(typed); } catch { return { result: 'bad_address', effects }; }
     const records = DirectJoiner.hold(context, lookup, address, effects);
     if (records === undefined) return { result: 'busy', effects: [...effects, { joiner: { ended: 'busy' } }] };
     if (records === null) return { result: 'internal_error', effects };
@@ -572,6 +584,9 @@ export class DirectJoiner {
     const expected = connection.recovery ? this.state === 'recovering' || this.state === 'awaiting_allow'
       : this.state === 'awaiting_allow';
     if (!pending || !expected) return this.fail('protocol_error');
+    // This joiner does no I/O: `address` is the typed one, which for a typed IP
+    // address is the one reached; an I/O layer that dials a name passes the
+    // socket address its connection reached instead (wire.md 10.9 step 7).
     const pairing = { host: pending.host, address: pending.address, invitation: pending.invitation, name: msg.name,
       role: msg.role };
     this.pinning = true;

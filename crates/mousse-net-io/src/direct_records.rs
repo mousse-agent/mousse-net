@@ -14,6 +14,8 @@ use mousse_net_core::pairing::{
 };
 
 use crate::error::NetError;
+use sha2::{Digest, Sha256};
+
 use crate::store::{hex, unhex, write_atomic, FlowHold};
 
 /// A joiner's Pair with IP records. Every write is a compare and swap: it
@@ -138,7 +140,7 @@ impl DirectRecords for MemoryDirectRecords {
         let ledger = inner.ledgers.get(lookup.as_str()).cloned();
         let pending = inner
             .pending
-            .get(&(lookup.as_str().to_owned(), *address))
+            .get(&(lookup.as_str().to_owned(), address.clone()))
             .cloned();
         Ok((ledger, pending))
     }
@@ -165,7 +167,7 @@ impl DirectRecords for MemoryDirectRecords {
         record: Option<&DirectPending>,
     ) -> Result<(), NetError> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (lookup.as_str().to_owned(), *address);
+        let key = (lookup.as_str().to_owned(), address.clone());
         if inner.pending.get(&key) != expected {
             return Err(changed_under_us());
         }
@@ -183,7 +185,7 @@ impl DirectRecords for MemoryDirectRecords {
             .values()
             .map(|p| PendingSlot {
                 lookup: p.lookup.clone(),
-                address: p.address,
+                address: p.address.clone(),
                 attempt: Some(p.attempt),
                 cancelled: p.cancelled,
             })
@@ -198,7 +200,9 @@ impl DirectRecords for MemoryDirectRecords {
 
 /// Records on disk, in a `direct` folder only the owner can read: the
 /// ledger in `<lookup>.ledger`, each pending record in
-/// `<lookup>-<address as hex>.pending`, both canonical CBOR (wire.md 10.9),
+/// `<lookup>-<address as hex>.pending` at an IP address and
+/// `<lookup>-n<SHA-256 of the address, hex>.pending` at a name (a name's hex
+/// would not fit a file name), both canonical CBOR (wire.md 10.9),
 /// each written atomically. A swap holds an exclusive lock on
 /// `direct/records.lock` while it reads, compares and writes; a flow's hold
 /// is an exclusive lock on `direct/<lookup>.lock`, which the OS releases if
@@ -244,11 +248,12 @@ impl DirectRecordStore {
 
     /// The pending record file of `lookup` at `address`.
     pub fn pending_path(&self, lookup: &DirectLookup, address: &DirectAddress) -> PathBuf {
-        self.dir.join(format!(
-            "{}-{}.pending",
-            lookup.as_str(),
-            hex(address.to_text().as_bytes())
-        ))
+        let text = address.to_text();
+        let at = match address.name() {
+            None => hex(text.as_bytes()),
+            Some(_) => format!("n{}", hex(&Sha256::digest(text.as_bytes()))),
+        };
+        self.dir.join(format!("{}-{at}.pending", lookup.as_str()))
     }
 
     fn make_dir(&self) -> Result<(), NetError> {
@@ -286,13 +291,39 @@ impl DirectRecordStore {
         Ok(Some(pending))
     }
 
-    /// The lookup and address a pending record's file name says.
-    fn read_name(stem: &str) -> Option<(DirectLookup, DirectAddress)> {
+    /// The lookup a pending record's file name says, and its address: the
+    /// IP address itself, or for a name the digest the record's address
+    /// must have.
+    fn read_name(stem: &str) -> Option<(DirectLookup, KeptAt)> {
         let (l, a) = stem.split_once('-')?;
         let lookup = DirectLookup::from_canonical(l)?;
+        if let Some(digest) = a.strip_prefix('n') {
+            let digest: [u8; 32] = unhex(digest).ok()?.try_into().ok()?;
+            return Some((lookup, KeptAt::Name(digest)));
+        }
         let text = String::from_utf8(unhex(a).ok()?).ok()?;
-        let address = DirectAddress::parse(&text).filter(|p| p.to_text() == text)?;
-        Some((lookup, address))
+        let address = DirectAddress::parse_ip(&text).filter(|p| p.to_text() == text)?;
+        Some((lookup, KeptAt::Ip(address)))
+    }
+}
+
+/// Where a pending record file says its record is kept.
+enum KeptAt {
+    /// At this IP address.
+    Ip(DirectAddress),
+    /// At the name whose canonical text has this SHA-256 digest.
+    Name([u8; 32]),
+}
+
+impl KeptAt {
+    fn holds(&self, address: &DirectAddress) -> bool {
+        match self {
+            KeptAt::Ip(at) => at == address,
+            KeptAt::Name(digest) => {
+                address.name().is_some()
+                    && Sha256::digest(address.to_text().as_bytes()).as_slice() == digest
+            }
+        }
     }
 }
 
@@ -390,19 +421,32 @@ impl DirectRecords for DirectRecordStore {
             let Some(stem) = name.strip_suffix(".pending") else {
                 continue;
             };
-            let Some((lookup, address)) = Self::read_name(stem) else {
+            let Some((lookup, at)) = Self::read_name(stem) else {
                 out.unreadable
                     .push(store_err(&path, "not a pending record's name"));
                 continue;
             };
-            let read = match fs::read(&path) {
+            let record = match fs::read(&path) {
                 Ok(bytes) => DirectPending::from_bytes(&bytes)
                     .ok()
-                    .filter(|p| p.lookup == lookup && p.address == address)
-                    .map(|p| (p.attempt, p.cancelled)),
+                    .filter(|p| p.lookup == lookup && at.holds(&p.address)),
                 // Gone since the listing: settled by another flow.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => None,
+            };
+            let read = record.as_ref().map(|p| (p.attempt, p.cancelled));
+            let address = match at {
+                KeptAt::Ip(address) => address,
+                KeptAt::Name(_) => match record {
+                    Some(p) => p.address,
+                    // Only the record says the name: one that does not
+                    // read has no flow to stop, and is reported.
+                    None => {
+                        out.unreadable
+                            .push(store_err(&path, "a pending record that does not read"));
+                        continue;
+                    }
+                },
             };
             out.slots.push(PendingSlot {
                 lookup,
@@ -511,7 +555,7 @@ mod tests {
             assert_eq!(store.load(&k7qm, &at_a).unwrap(), (Some(spent), None));
             let slot = |p: &DirectPending| PendingSlot {
                 lookup: p.lookup.clone(),
-                address: p.address,
+                address: p.address.clone(),
                 attempt: Some(p.attempt),
                 cancelled: p.cancelled,
             };
@@ -679,7 +723,7 @@ mod tests {
         let found = store.pending_slots().unwrap();
         let slot = |p: &DirectPending, attempt: Option<AttemptId>| PendingSlot {
             lookup: k7qm.clone(),
-            address: p.address,
+            address: p.address.clone(),
             attempt,
             cancelled: attempt.is_some() && p.cancelled,
         };
@@ -689,6 +733,80 @@ mod tests {
         );
         assert_eq!(found.unreadable.len(), 1, "{:?}", found.unreadable);
         assert!(!gone.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A record at a name is filed under the digest of the name, so the
+    /// longest name still fits a file name; startup reads the name from the
+    /// record. A record at an IP address keeps the file name records had
+    /// before names, so one kept by an older build still reads. A name's
+    /// file that does not read, or holds a record for another name, is an
+    /// error to its flow and reported at startup, never a record.
+    #[test]
+    fn records_at_a_name_are_filed_by_digest_and_ip_files_keep_their_names() {
+        let k7qm = DirectLookup::from_canonical("K7QM").unwrap();
+        let dir = temp_dir("direct-names");
+        let store = DirectRecordStore::in_dir(&dir);
+        let longest = format!(
+            "{}.{}.{}.{}:65535",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        let named = pending(&k7qm, &longest);
+        assert_eq!(named.address.name().map(str::len), Some(253));
+        store
+            .swap_pending(&k7qm, &named.address, None, Some(&named))
+            .unwrap();
+        let file = store.pending_path(&k7qm, &named.address);
+        let file_name = file.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(file_name.starts_with("K7QM-n"), "{file_name}");
+        assert_eq!(file_name.len(), "K7QM-n".len() + 64 + ".pending".len());
+        assert_eq!(
+            store.load(&k7qm, &named.address).unwrap().1,
+            Some(named.clone())
+        );
+
+        // Kept by a build before names: the file name is the address's hex.
+        let ip = pending(&k7qm, "[fe80::1]:47100");
+        fs::write(
+            store
+                .dir
+                .join("K7QM-5b666538303a3a315d3a3437313030.pending"),
+            ip.to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(store.load(&k7qm, &ip.address).unwrap().1, Some(ip.clone()));
+
+        let found = store.pending_slots().unwrap();
+        let slot = |p: &DirectPending| PendingSlot {
+            lookup: k7qm.clone(),
+            address: p.address.clone(),
+            attempt: Some(p.attempt),
+            cancelled: p.cancelled,
+        };
+        assert_eq!(found.slots, vec![slot(&ip), slot(&named)]);
+        assert!(found.unreadable.is_empty(), "{:?}", found.unreadable);
+
+        // The digest is SHA-256 of the canonical address text.
+        let other = pending(&k7qm, "desk.home.arpa:47100");
+        assert_eq!(
+            store.pending_path(&k7qm, &other.address),
+            store.dir.join(
+                "K7QM-n7dc274d8d12066ccf590ce77072c403d29711aa0e277557ce72b179e5126c0ea.pending"
+            )
+        );
+
+        // Another name's record under this name's file, and a damaged one.
+        fs::write(store.pending_path(&k7qm, &other.address), named.to_bytes()).unwrap();
+        assert!(store.load(&k7qm, &other.address).is_err());
+        let found = store.pending_slots().unwrap();
+        assert_eq!(found.slots, vec![slot(&ip), slot(&named)]);
+        assert_eq!(found.unreadable.len(), 1, "{:?}", found.unreadable);
+        fs::write(store.pending_path(&k7qm, &other.address), b"junk").unwrap();
+        assert!(store.load(&k7qm, &other.address).is_err());
+        assert_eq!(store.pending_slots().unwrap().unreadable.len(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }
 
