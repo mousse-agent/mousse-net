@@ -214,7 +214,7 @@ pub fn invite(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
     state(shared).direct.invitations.push(created.invitation);
     // Shown only to the owner, never logged.
     let code = created.code.to_display();
-    json!({
+    let mut reply = json!({
         "re": id,
         "invitation": invitation_hex(&created.invitation),
         "kind": "direct",
@@ -224,7 +224,13 @@ pub fn invite(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
         "attempts_left": created.attempts_left,
         "expires_at": created.expires_at.secs(),
         "ways": [way],
-    })
+    });
+    // The name the joiner may type instead of the IP address, with the same
+    // port; only when it is one `join.direct` reads.
+    if let Some(name) = crate::direct::host_name() {
+        reply["host_name"] = json!(name);
+    }
+    reply
 }
 
 /// `invite.cancel` of a kind 3 invitation.
