@@ -1,0 +1,16 @@
+phase = "app-session"
+title = "Phone caller app session"
+plan = "spec/app-session.md"
+
+[[check]]
+id = "app-session.phone-caller"
+title = "A native phone caller replays the app-session vectors against a desktop host"
+plan = "spec/app-session.md"
+targets = ["phone-to-desktop"]
+judge = "marker"
+app = true
+placeholder = "The native phone app-session client and its live desktop runner have yet to land in mousse-mobile."
+device_steps = "Pair the native caller with the pinned desktop build, identify it with deviceKind=phone, then check hello, list access, thread replay and RPC. Repeat with the invalid deadline control and require the check to detect the refusal."
+control = [
+  { name = "invalid-deadline", breaks = "the phone caller sends zero as the RPC deadline for an exchange that should succeed", missing = "The live native caller runner must implement the deadline control." },
+]
