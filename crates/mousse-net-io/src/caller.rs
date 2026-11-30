@@ -110,6 +110,8 @@ use crate::tls::{self, Handshake, TlsPolicy};
 use crate::SharedSigner;
 
 mod direct;
+#[cfg(mousse_test_hooks)]
+pub use direct::DirectDialPause;
 pub use direct::{
     DirectCancel, DirectCancelFailed, DirectDialFailure, DirectJoin, DirectJoinEvent, DirectJoined,
     DirectPins, DirectResumed, DirectSetup,
@@ -316,6 +318,9 @@ pub struct Caller<F: CodeExchangeFactory + Clone = CpaceExchangeFactory> {
     settling: Mutex<HashMap<[u8; 32], SharedJoiner<F>>>,
     opener: Opener,
     candidates: Option<Arc<dyn CandidateSource>>,
+    /// Test hook: where Pair with IP drivers pause ([`direct::DirectDialPause`]).
+    #[cfg(mousse_test_hooks)]
+    direct_dial_pause: Option<Arc<direct::DirectDialPause>>,
 }
 
 /// Opens pipes for routes: `tcp` itself, other kinds through their
@@ -615,6 +620,8 @@ where
             records: Arc::new(MemoryFlowRecords::default()),
             streams: StreamAdmission::new(&limits),
             settling: Mutex::new(HashMap::new()),
+            #[cfg(mousse_test_hooks)]
+            direct_dial_pause: None,
         }
     }
 
@@ -646,6 +653,13 @@ where
     /// Resolve names with `resolver` (by default the system's).
     pub fn use_resolver(&mut self, resolver: Arc<dyn Resolver>) {
         self.opener.resolver = resolver;
+    }
+
+    /// Test hook (debug builds only): pause every Pair with IP driver at
+    /// `pause` ([`direct::DirectDialPause`]).
+    #[cfg(mousse_test_hooks)]
+    pub fn pause_direct_dials(&mut self, pause: Arc<direct::DirectDialPause>) {
+        self.direct_dial_pause = Some(pause);
     }
 
     /// Open `ws` and `wss` pipes with `dialer` instead of the built-in

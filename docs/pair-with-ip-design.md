@@ -168,8 +168,9 @@ counted as the proof (`authz.rs:390-396`).
 ### 1.4 Wire flow
 
 1. **Dial.** The joiner parses `<IPv4>:<port>` or `[<IPv6>]:<port>` with the
-   route grammar (`pairing/route.rs`); the core and the joiner's records
-   also read `<name>:<port>`, which the helper does not dial yet. It approves
+   route grammar (`pairing/route.rs`), or `<name>:<port>`, which the I/O
+   layer resolves and tries address by address (`wire.md` 10.9, "Dialling
+   a name"). It approves
    exactly that destination and dials it. The host shows IPv4 addresses
    only, as its LAN and tailnet inventory does today
    (`app/pairing/availability.rs:81`); an IPv6-only network is out of scope
@@ -513,10 +514,12 @@ invitation, at most 600 s, is gone.
   window ends it with `approval.ended`.
 - `join.status` lists direct completions by `I`; `join.ack {invitation: I}`
   acknowledges one (§1.4 step 9).
-- `join.direct {address, code}` → `join.progress {step: connecting |
-  checking_code | awaiting_approval | reconnecting, short_id}`, then the
-  join reply or an error: `bad_address`, `bad_code`, `unreachable`,
-  `not_mousse`, `needs_update`, `busy`, `invitation_invalid`,
+- `join.direct {address, code}` (`address` a name or an IP address and a
+  port) → `join.progress {step: connecting | checking_code |
+  awaiting_approval | reconnecting, short_id}`, then the join reply or an
+  error: `bad_address`, `bad_code`, `not_found` (a name that does not
+  resolve), `unreachable`, `not_mousse`, `needs_update`, `busy`,
+  `invitation_invalid`,
   `pairing_failed {attempts_left}`, `attempts_exhausted`, `declined`,
   `cancelled`, `paused`. With a pending record for the same `L` it resumes
   that flow (§1.6).

@@ -924,6 +924,9 @@ fn end_body(flow: &str, end: DirectEnd, dial: Option<DirectDialFailure>) -> Valu
                     "can't reach Mousse at that address",
                     None,
                 ),
+                Some(DirectDialFailure::NotFound) => {
+                    failure(flow, "not_found", "can't find that computer by name", None)
+                }
                 _ => failure(flow, "unreachable", "can't reach that address", None),
             },
         },

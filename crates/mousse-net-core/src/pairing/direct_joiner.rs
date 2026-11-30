@@ -113,6 +113,15 @@ impl DirectAddress {
         Self::parse(text).filter(|a| a.ip().is_some())
     }
 
+    /// The address of a connected socket, kept as an owner route: an
+    /// IPv4-mapped IPv6 address is kept as its IPv4 address, as one is typed.
+    pub fn from_socket(addr: SocketAddr) -> Self {
+        Self {
+            host: DirectHost::Ip(addr.ip().to_canonical()),
+            port: addr.port(),
+        }
+    }
+
     /// The IP address, when the address is one.
     pub fn ip(&self) -> Option<IpAddr> {
         match self.host {

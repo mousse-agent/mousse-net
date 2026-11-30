@@ -440,7 +440,7 @@ enum Command {
     /// Pair with IP: pair with the host showing `address` and a code; the
     /// code is asked for at a prompt, never taken from an argument.
     JoinDirect {
-        /// The address the host shows, as IPv4:port or [IPv6]:port.
+        /// The address the host shows, as name:port, IPv4:port or [IPv6]:port.
         address: String,
     },
     /// List the hosts this endpoint paired with.

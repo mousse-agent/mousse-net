@@ -197,6 +197,37 @@ fn pairs_from_the_ops_end_to_end() {
     }
 }
 
+/// `join.direct` takes a name: the helper resolves `localhost` (whatever
+/// order the system gives its addresses), pairs over the address that
+/// answers, and keeps that address as the owner address, not the name.
+#[test]
+fn a_typed_name_pairs_and_keeps_the_address_it_reached() {
+    let mut r = rig("pip-name", MINOR4);
+    let inv = invite(&mut r.a);
+    let invitation = inv["invitation"].as_str().unwrap().to_owned();
+    let address = inv["address"].as_str().unwrap().to_owned();
+    let port = address.rsplit_once(':').unwrap().1;
+    let id = r.b.start(
+        "join.direct",
+        json!({"address": format!("LocalHost:{port}"), "code": inv["code"]}),
+    );
+    let ask = approval_for(&r.a, &invitation, |_| true);
+    r.a.call(
+        "approval.answer",
+        json!({"request": ask["request"], "yes": true}),
+    );
+    let joined = r.b.reply(id);
+    assert!(joined.get("error").is_none(), "{joined}");
+    assert_eq!(joined["identity"], r.a.identity.as_str(), "{joined}");
+    let peer = peer_of(&mut r.b, &r.a.identity);
+    let kept = peer["addresses"].as_array().unwrap().clone();
+    let reached = [format!("tcp://{address}"), format!("tcp://[::1]:{port}")];
+    assert!(
+        kept.len() == 1 && reached.iter().any(|a| kept[0] == a.as_str()),
+        "{peer}"
+    );
+}
+
 /// Allow while the joiner is away marks the same request allowed, and the
 /// grant is made only when the joiner is back: here a restarted helper
 /// whose startup recovery, with no request from the app, claims it.
