@@ -2,7 +2,7 @@
 
 This is the caller-facing application layer over an authenticated [Mousse Net
 session](wire.md). The reference host is desktop Mousse at
-[mousse@2a1a885](https://github.com/mousse-agent/mousse/tree/2a1a8859542f5f045f3830dcd7f4c78ee35da2e2/src/mms/netEngine/session).
+[mousse@7143f92](https://github.com/mousse-agent/mousse/tree/7143f92e998fbf8b2907c95c98422c2b00177d88/src/mms/netEngine/session).
 The phone opens streams on an existing connection. The host authorizes requests
 using the authenticated caller and its grant.
 
@@ -47,7 +47,7 @@ Preserve the original send identity on retries. An uncertain result does not
 justify issuing another write under a new ID.
 
 The fixed wire error discriminator is `error.code`, from desktop
-[`NET_ERRORS`](https://github.com/mousse-agent/mousse/blob/2a1a8859542f5f045f3830dcd7f4c78ee35da2e2/src/shared/net/errors.ts).
+[`NET_ERRORS`](https://github.com/mousse-agent/mousse/blob/7143f92e998fbf8b2907c95c98422c2b00177d88/src/shared/net/errors.ts).
 Common codes are `bad_request`, `too_large`, `forbidden`, `stream_unknown`,
 `snapshot_required`, `peer_offline` and `internal`. Unrecognized exceptions
 are sent as `internal`. Subscriptions that were created can end with
@@ -77,8 +77,7 @@ on the same stream, collect `snapshot` pages at their common `target` until
 `done:true`, install them, then subscribe from that target. Each entry in a
 page's `records` array provides `epoch`, `seq`, and `recvTs`. Two parts per
 entry carry the signed event envelope bytes then its signature, in entry
-order. Verify the detached Ed25519 signature over the exact envelope bytes
-before applying or caching. Bot streams use `mousse.botsub`.
+order. Apply the paired record trust rule below. Bot streams use `mousse.botsub`.
 
 The signed envelopes for a display snapshot are
 `thread.snapshot.begin` ({threadId,snapshot,totalBytes,chunks,sha256}),
@@ -92,8 +91,7 @@ Live thread deltas carry this same body in the frame's `data`.
 A lists snapshot has `kind:"mousse.lists"`, `version:1`, and `projects`,
 `threads`, `status`, and `chats`. A thread snapshot carries `thread`,
 `messages`, `queue`, `pendingQuestions`, `activeTurn` and optional
-`turnState` and `earlier`. The thread stream starts with the newest window
-(up to 200 messages). Use `routed.thread.messages` with `threadId`, `before`
+`turnState` and `earlier`. The thread stream starts with the newest window. Use `routed.thread.messages` with `threadId`, `before`
 and `limit` to read older messages. Return the `before` cursor exactly as supplied by the host. Keep owner IDs and merge by message ID.
 An `earlier` cursor indicates older history. A transcript sync with
 `partial:true` updates only its supplied rows. An oversized routed reply
@@ -108,7 +106,7 @@ and replaces the row with that ID or inserts it. `thread.messages` carries
 `queue.updated` carries `items` and `questions.updated` carries `pending`.
 Turn lifecycle and metadata events refresh their corresponding fields. Live
 `delta` messages carry `data` and optional `key` outside the durable cursor.
-On a gap or failed append, reacquire the authoritative snapshot. Close private
+On a gap, reacquire the authoritative snapshot. Close private
 stream allocations with `routed.stream.close` using the same target parameters.
 Send `{t:"unsubscribe"}` to end just the subscription.
 
@@ -140,8 +138,111 @@ checks whether the request is still pending and whether the caller may
 settle it.
 Approval history is available through `routed.threads.approvalRequests`.
 The supported action names, payload keys, and versions are listed in the
-desktop [routed method table](https://github.com/mousse-agent/mousse/blob/2a1a8859542f5f045f3830dcd7f4c78ee35da2e2/src/shared/bridge/routed.ts).
+desktop [routed method table](https://github.com/mousse-agent/mousse/blob/7143f92e998fbf8b2907c95c98422c2b00177d88/src/shared/bridge/routed.ts).
 Provider-specific question and approval content is passed through that API.
+
+
+## Phone interoperability rules
+
+### Discovery and access
+
+There is no lists feature in `mousse.hello`. Call `net.info` with `{}` on
+`mousse.rpc`. Its `routed` map uses unprefixed method names and integer
+versions. Use `routed["stream.open"]` to discover the lists stream. If a
+successful discovery reply lacks that entry, use the polling calls above.
+Once support is advertised, a refusal to open the stream is a refusal.
+Surface it without attempting polling as an alternative route to the data.
+An older host can also return `forbidden` for an unknown method, so a refusal
+alone cannot establish that an advertised feature is missing.
+
+### Record trust
+
+The desktop signs the exact record envelope bytes with its Ed25519 node key.
+The paired caller gets no binding for that signing key in this protocol.
+Accept records only on the live, pinned connection to the stream's owner,
+after checking the stream is bound to that pairing. Apply that check to
+snapshot and replay records alike. The signature bytes still occupy their
+part of the frame. Binding the signing key to the pairing remains open. The wire identity signer only accepts
+[typed records](wire.md#41-identity-key).
+Continue checking the snapshot subject, length and digest before installation.
+
+### Subscription cursors and rows
+
+Start a new stream in the positive epoch returned by the host. When starting
+with no installed rows, use that epoch and sequence zero to request history,
+and honor any snapshot requirement. Use a saved cursor only for state that
+was actually installed. In particular, the head from open describes the
+owner's state and is not evidence that the caller has installed it.
+
+The phone's transcript window uses an 8 MiB message budget and can contain
+more than 200 rows. The 200-row limit applies to the private desktop
+transcript window. The outer signed snapshot still has its own size cap.
+A growing message on the phone stream sends the whole projected row. Replace
+by message ID. Base-relative text appends are an optimization of the local GUI
+protocol and are not a phone stream update form.
+
+### Admissions and attachments
+
+Keep the same `clientRequestId` for one logical send, even across reconnects.
+After a lost reply, `result.get` queries the original RPC ID, while
+`routed.orchestrator.sendAccepted` takes `{threadId,clientRequestId}` and
+returns `{accepted:boolean}` inside the routed success envelope. This checks
+the durable send receipt for that thread. A negative lookup does not by itself
+prove that an in-flight send cannot still be admitted. A send can enter the
+queue while a turn is active. Observe queue and turn events for delivery state.
+
+For a thread send, the staged keys are `content` and `images`. A staged
+value contains the JSON encoding of the value it replaces. General file
+attachments are refused on this method. Bot file attachments use the separate
+flow below.
+
+### Bots
+
+Discover versions in `net.info.bots`. Open the device's bots feed with
+`bridge.bots.open` or a bot's chat stream with `bridge.bot.open` and
+`{botId}`. Make bot calls on `mousse.botrpc` and subscribe on
+`mousse.botsub`. The owner controls which device may reach which bot and
+at what access level. `bots.chat.send` requires Use access or higher and
+takes `{botId,text,clientRequestId}`. Reuse the ID when retrying the same
+message.
+
+A paired device with Use access to the bot can call `bots.chat.file` with
+`{botId,path:"face.png"}` once the owner has saved the picture. The reply
+contains `name`, `mime`, `size`, `offset`, `dataB64`, and `image:true`
+for a PNG. Read at most 40 KiB per page and advance the optional byte
+`offset` by the decoded length until reaching `size`. A missing file gives
+`stream_unknown`, with reason `bot_unavailable` on a recognized phone.
+
+When the host advertises `bots.send.open` and `bots.chat.send` version 2
+or later, open `bots.send.open` with `{botId,send,items}`, where the
+ordered items contain `blob` and `size`. Upload the returned stages over
+`mousse.put`, then submit all of them in `bots.chat.send` as
+`sent:[{stage,name}]`. The stages must belong to this device, send and bot.
+A call cannot combine `sent` with the older `staged` attachment form.
+
+### Pending input and revisions
+
+Pending records carry `requestId`, questions and, for an approval, approval
+metadata such as `answerPath`. The answer map can carry an approval's offered
+rejection choice as well as its allow choice. A recorded rejection is a
+successfully settled answer. A caller that loses a race can receive
+`{ok:false,reason:"already_answered",answeredBy?,decision?}` inside the
+routed success envelope. Cancellation can include `reason:"cancelled"` and
+`cancelReason`. Other failed settlements can return just `{ok:false}`.
+First accepted answer wins across devices. The owner's approval policy and
+device permission ceiling constrain what the caller can authorize.
+
+Include the displayed `runId` when sending Stop (`routed.orchestrator.abort`)
+or Steer (`routed.orchestrator.steer`), so a stale action cannot affect a
+replacement run. Both methods take an optional `runId`. Observe the action's reply and subsequent turn state.
+
+The model catalog revision is the opaque `models` string on private lists
+that supply it. Refresh the catalog when it changes. Thread settings have
+a separate numeric `settingsRevision`. Pass it as `ifRevision` when the host advertises
+`routed.threads.setModel` version 2 or later or
+`routed.threads.setPermissionMode` version 3 or later. A stale
+revision is refused with `thread_settings_changed`. Never silently strip
+the guard to retry a stale edit.
 
 ## Vectors
 

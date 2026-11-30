@@ -24,6 +24,13 @@ One Mousse endpoint on a server with no app (design `docs/phase34-design.md`
   profile's endpoint, in its own state directory, starts alongside.
 - **Other commands:** `peers`, `grants`, `remove`, `term`, `stop`, with the
   same `--state` (or `MOUSSE_HELPER_STATE`).
+- **Exit statuses:** `2` for an ordinary failure. On macOS a key that
+  can't be used exits with its own status, printed and exited the same
+  way as for the app: `20` the key or relay seed is gone, `21` the
+  Keychain is locked, `22` the key is in the team's Keychain item and this
+  helper is not team-signed, `23` `init` could not store the key
+  (`docs/phase1a-design.md` §1, **Exit.**). The helper never shows a
+  Keychain dialog. Elsewhere these are ordinary failures.
 
 ## systemd
 

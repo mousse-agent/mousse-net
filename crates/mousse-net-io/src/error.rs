@@ -41,6 +41,15 @@ pub enum NetError {
     Signer(String),
     /// A local state file or the keystore failed.
     Store(String),
+    /// The endpoint's secrets can't be used, for a reason the app acts on
+    /// (macOS only for now): see [`KeystoreFailure`](crate::keystore::KeystoreFailure).
+    /// `detail` says what each place answered, for diagnostics only.
+    Keystore {
+        /// What was decided.
+        failure: crate::keystore::KeystoreFailure,
+        /// What each place answered.
+        detail: String,
+    },
     /// The peer reset the stream with this code.
     StreamReset(mousse_net_core::ErrorCode),
     /// A local call was refused (unknown stream, wrong state).
@@ -103,6 +112,9 @@ impl fmt::Display for NetError {
             },
             NetError::Signer(e) => write!(f, "identity signer: {e}"),
             NetError::Store(e) => write!(f, "local state: {e}"),
+            NetError::Keystore { failure, detail } => {
+                write!(f, "local state: keystore: {}: {detail}", failure.text())
+            }
             NetError::StreamReset(c) => write!(f, "stream reset ({})", c.name()),
             NetError::Refused(e) => write!(f, "refused: {e}"),
             NetError::StreamLimit => f.write_str("too many open streams"),
@@ -110,6 +122,17 @@ impl fmt::Display for NetError {
             NetError::Ssh { reason, detail } if detail.is_empty() => write!(f, "ssh: {reason}"),
             NetError::Ssh { reason, detail } => write!(f, "ssh: {reason} ({detail})"),
             NetError::Forbidden(e) => write!(f, "forbidden address: {e}"),
+        }
+    }
+}
+
+impl NetError {
+    /// The helper's exit status for this error, when it has its own (the
+    /// app acts on it); `None` for an ordinary failure.
+    pub fn exit_status(&self) -> Option<i32> {
+        match self {
+            NetError::Keystore { failure, .. } => Some(failure.exit_status()),
+            _ => None,
         }
     }
 }
