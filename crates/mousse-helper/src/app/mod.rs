@@ -882,7 +882,7 @@ impl Shared {
             if !inbound {
                 let shared = self.clone();
                 tokio::spawn(async move { relay::ensure_keys(&shared, &conn).await });
-                self.keep.lan.wake();
+                self.keep.kick(paths::Kick::PathUp(identity));
             }
             no
         };
@@ -921,7 +921,7 @@ impl Shared {
                     .lan_flaps
                     .lan_down(entry.identity, entry.since.elapsed(), &self.limits);
             }
-            self.keep.kick(paths::Kick::Look);
+            self.keep.kick(paths::Kick::PathLost(entry.identity));
             if entry.via.is_some() {
                 let shared = self.clone();
                 tokio::spawn(async move { relay::drop_companion(&shared, no).await });

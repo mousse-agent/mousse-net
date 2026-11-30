@@ -36,10 +36,18 @@
 //!   `KEEP_RETRY_MAX_MS`; each failure is a `dial.failed` event. A host
 //!   that refuses this device (`not_authorized`, `grant_revoked`) is not
 //!   tried again until something changes: `dial`, `peer.add`,
-//!   `peer.addresses.set`, networking resuming, or a restart. A host that
-//!   shares no version with this computer (`unsupported_version`) is never
-//!   parked: it is tried again at `KEEP_RETRY_MAX_MS`, so it is found once
-//!   it updates, and `dial` tries it at once ("Check again").
+//!   `peer.addresses.set`, networking resuming, a path to it coming up
+//!   some other way, or a restart. Only a refusal from a dial that started
+//!   after the last of those parks it: one from a dial already out when
+//!   something changed is stale, and the host is tried again at once
+//!   (`dial` itself waits for a dial already out and takes its outcome, so
+//!   that one still parks). A
+//!   host that shares no version with this computer
+//!   (`unsupported_version`) is never parked: it is tried again at
+//!   `KEEP_RETRY_MAX_MS`, so it is found once it updates, and `dial` tries
+//!   it at once ("Check again"). Losing the last outbound path to a host
+//!   makes it due again after `KEEP_RETRY_FIRST_MS` at most. Each host's
+//!   place in this is one [`DialState`].
 //! - **Browse file.** Debug builds read hosts from the file named by
 //!   `MOUSSE_HELPER_BROWSE_FILE` instead of mDNS: one `ip:port` per line.
 
@@ -627,10 +635,17 @@ pub struct Keep {
 pub enum Kick {
     /// The app completed hello, so the keeper can start dialing.
     Start,
-    /// Connections changed: dial hosts with none that are due.
-    Look,
-    /// Try now and start the waits over: one host, or all of them.
+    /// Something changed: try now and start the waits over, one host or
+    /// all of them. A refusal from a dial already out is stale.
     Reset(Option<IdentityPublicKey>),
+    /// The app's `dial`: try now and start the waits over. A dial already
+    /// out is the app's dial too (it waits for it and takes its outcome),
+    /// so its refusal still parks the host.
+    Retry(IdentityPublicKey),
+    /// An outbound path to the host came up, by any dial.
+    PathUp(IdentityPublicKey),
+    /// An outbound path to the host closed.
+    PathLost(IdentityPublicKey),
 }
 
 impl Keep {
@@ -955,7 +970,7 @@ pub async fn dial_op(shared: Arc<Shared>, id: Value, identity: String) {
     let reply = match identity_from_hex(&identity) {
         Err(_) => error(&id, "bad_request", "dial needs identity (hex)"),
         Ok(pin) => {
-            shared.keep.kick(Kick::Reset(Some(pin)));
+            shared.keep.kick(Kick::Retry(pin));
             match dial(&shared, pin, true).await {
                 Ok(d) => json!({"re": id, "conn": d.conn, "already": d.already}),
                 Err(DialError::NoPeer(why)) => error(&id, "no_peer", why),
@@ -1052,13 +1067,210 @@ pub fn set_addresses(shared: &Shared, id: &Value, map: &Map<String, Value>) -> V
     }
 }
 
-/// When a host may be dialled again.
-struct Retry {
-    due: Instant,
-    wait: Duration,
-    /// The host refused this device: wait for a reset.
-    parked: bool,
-    running: bool,
+/// Where the keeper is with one paired host. Every change is a
+/// [`DialState::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DialState {
+    /// Dial once `due` comes and the host has no outbound path; the next
+    /// failure waits `wait`.
+    Waiting { due: Instant, wait: Duration },
+    /// Dial `attempt` is out. `changed`: something changed since it
+    /// started (a reset, a path coming up), so a refusal it brings is
+    /// stale and can't park the host. `wait` as in `Waiting`.
+    Dialling {
+        attempt: u64,
+        wait: Duration,
+        changed: bool,
+    },
+    /// The host refused this device on a dial that started after the last
+    /// change: not dialled until something changes.
+    Parked,
+}
+
+/// How a keeper's dial ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DialEnd {
+    /// It found a path, or one was up already.
+    Up,
+    /// The host refused this device ([`refused`]).
+    Refused,
+    /// The host shares no version with this computer.
+    Version,
+    /// Anything else: unreachable, timed out.
+    Failed,
+}
+
+/// Something that moves a host's [`DialState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DialEvent {
+    /// The keeper looks at the host; `has_path`: it has an outbound path
+    /// now (a successor that is ready, or one `dial` opened).
+    Look { has_path: bool },
+    /// Dial `attempt` ended.
+    Ended { attempt: u64, end: DialEnd },
+    /// Something changed: try now and start the waits over
+    /// (`Kick::Reset`).
+    Reset,
+    /// Try now and start the waits over, joining a dial already out
+    /// (`Kick::Retry`).
+    Retry,
+    /// An outbound path to the host came up, by any dial.
+    PathUp,
+    /// An outbound path to the host closed.
+    PathLost,
+}
+
+/// What the keeper does after a step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DialAction {
+    /// Nothing.
+    None,
+    /// Start dial `attempt`.
+    Dial(u64),
+    /// Report the failed dial (`dial.failed`), with the wait before the
+    /// next try (`None`: parked).
+    Report(Option<Duration>),
+}
+
+/// The keeper's waits (`KEEP_RETRY_FIRST_MS`, `KEEP_RETRY_MAX_MS`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Waits {
+    pub first: Duration,
+    pub longest: Duration,
+}
+
+impl DialState {
+    /// A host the keeper has not dialled yet: due now.
+    pub(crate) fn new(now: Instant, waits: Waits) -> Self {
+        Self::Waiting {
+            due: now,
+            wait: waits.first,
+        }
+    }
+
+    /// When the keeper must look again, if it waits for a time.
+    pub(crate) fn due(&self) -> Option<Instant> {
+        match self {
+            Self::Waiting { due, .. } => Some(*due),
+            Self::Dialling { .. } | Self::Parked => None,
+        }
+    }
+
+    /// A dial is out.
+    pub(crate) fn dialling(&self) -> bool {
+        matches!(self, Self::Dialling { .. })
+    }
+
+    /// The state after `event` at `now`, and what to do. `next_attempt` is
+    /// the number a new dial takes.
+    pub(crate) fn step(
+        self,
+        event: DialEvent,
+        now: Instant,
+        waits: Waits,
+        next_attempt: u64,
+    ) -> (Self, DialAction) {
+        use DialAction as A;
+        use DialEvent as E;
+        let reset = Self::Waiting {
+            due: now,
+            wait: waits.first,
+        };
+        match (self, event) {
+            (Self::Waiting { due, wait }, E::Look { has_path: false }) if now >= due => (
+                Self::Dialling {
+                    attempt: next_attempt,
+                    wait,
+                    changed: false,
+                },
+                A::Dial(next_attempt),
+            ),
+            (
+                Self::Dialling {
+                    attempt,
+                    wait,
+                    changed,
+                },
+                E::Ended {
+                    attempt: ended,
+                    end,
+                },
+            ) if ended == attempt => {
+                match end {
+                    // Up: if it drops, the next try is after the first wait.
+                    DialEnd::Up => (
+                        Self::Waiting {
+                            due: now + waits.first,
+                            wait: waits.first,
+                        },
+                        A::None,
+                    ),
+                    DialEnd::Refused if !changed => (Self::Parked, A::Report(None)),
+                    // Refused before something changed: try again at once.
+                    DialEnd::Refused => (reset, A::Report(Some(Duration::ZERO))),
+                    // Refused for version: never parked, so the host is
+                    // found once it updates, but tried at the longest wait
+                    // only (a `dial` tries at once).
+                    DialEnd::Version => (
+                        Self::Waiting {
+                            due: now + waits.longest,
+                            wait: waits.longest,
+                        },
+                        A::Report(Some(waits.longest)),
+                    ),
+                    DialEnd::Failed => (
+                        Self::Waiting {
+                            due: now + wait,
+                            wait: (wait * 2).min(waits.longest),
+                        },
+                        A::Report(Some(wait)),
+                    ),
+                }
+            }
+            // A dial out while something changes: its refusal is stale.
+            (Self::Dialling { attempt, .. }, E::Reset | E::PathUp) => (
+                Self::Dialling {
+                    attempt,
+                    wait: waits.first,
+                    changed: true,
+                },
+                A::None,
+            ),
+            (
+                Self::Dialling {
+                    attempt, changed, ..
+                },
+                E::Retry,
+            ) => (
+                Self::Dialling {
+                    attempt,
+                    wait: waits.first,
+                    changed,
+                },
+                A::None,
+            ),
+            (Self::Waiting { .. } | Self::Parked, E::Reset | E::Retry) => (reset, A::None),
+            // A path came up some other way: the host takes this device
+            // again.
+            (Self::Parked, E::PathUp) => (
+                Self::Waiting {
+                    due: now + waits.first,
+                    wait: waits.first,
+                },
+                A::None,
+            ),
+            // The last path closing makes the host due within the first
+            // wait; a later due date belongs to failures before the path.
+            (Self::Waiting { due, .. }, E::PathLost) => (
+                Self::Waiting {
+                    due: due.min(now + waits.first),
+                    wait: waits.first,
+                },
+                A::None,
+            ),
+            (state, _) => (state, A::None),
+        }
+    }
 }
 
 /// Whether to wait for something to change before trying again: the host
@@ -1079,11 +1291,14 @@ fn refused(e: &NetError) -> bool {
 /// `hello` until the channel ends.
 pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedReceiver<Kick>) {
     let limits = shared.limits;
-    let first = crate::limits::ms(limits.keep_retry_first_ms());
-    let longest = crate::limits::ms(limits.keep_retry_max_ms());
+    let waits = Waits {
+        first: crate::limits::ms(limits.keep_retry_first_ms()),
+        longest: crate::limits::ms(limits.keep_retry_max_ms()),
+    };
     let (done_tx, mut done) =
-        mpsc::unbounded_channel::<(IdentityPublicKey, Result<(), NetError>)>();
-    let mut hosts: HashMap<IdentityPublicKey, Retry> = HashMap::new();
+        mpsc::unbounded_channel::<(IdentityPublicKey, u64, Result<(), NetError>)>();
+    let mut hosts: HashMap<IdentityPublicKey, DialState> = HashMap::new();
+    let mut attempts: u64 = 0;
     // Other background work can signal before the app completes hello.
     loop {
         match kicks.recv().await {
@@ -1100,21 +1315,20 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
                 .load()
                 .unwrap_or_default();
             let pins: Vec<IdentityPublicKey> = peers.iter().filter_map(|p| p.pin().ok()).collect();
-            hosts.retain(|pin, r| r.running || pins.contains(pin));
+            hosts.retain(|pin, r| r.dialling() || pins.contains(pin));
             for pin in pins {
-                let retry = hosts.entry(pin).or_insert(Retry {
-                    due: now,
-                    wait: first,
-                    parked: false,
-                    running: false,
-                });
-                if retry.running || retry.parked || now < retry.due {
+                let state = *hosts.entry(pin).or_insert(DialState::new(now, waits));
+                if !state.due().is_some_and(|due| now >= due) {
                     continue;
                 }
-                if !outbound(&shared, &pin).is_empty() {
+                let has_path = !outbound(&shared, &pin).is_empty();
+                let (state, action) =
+                    state.step(DialEvent::Look { has_path }, now, waits, attempts + 1);
+                hosts.insert(pin, state);
+                let DialAction::Dial(attempt) = action else {
                     continue;
-                }
-                retry.running = true;
+                };
+                attempts = attempt;
                 let (shared, done_tx) = (shared.clone(), done_tx.clone());
                 tokio::spawn(async move {
                     // Paused or forgotten meanwhile: nothing to report.
@@ -1122,14 +1336,13 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
                         Err(DialError::Failed(e)) => Err(e),
                         _ => Ok(()),
                     };
-                    let _ = done_tx.send((pin, result));
+                    let _ = done_tx.send((pin, attempt, result));
                 });
             }
         }
         let next = hosts
             .values()
-            .filter(|r| !r.running && !r.parked)
-            .map(|r| r.due)
+            .filter_map(DialState::due)
             .filter(|due| *due > now)
             .min();
         let sleep = async {
@@ -1138,41 +1351,49 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
                 None => std::future::pending().await,
             }
         };
+        // A step that starts no dial: those happen above.
+        let move_host = |hosts: &mut HashMap<IdentityPublicKey, DialState>,
+                         pin: &IdentityPublicKey,
+                         event: DialEvent| {
+            if let Some(state) = hosts.get_mut(pin) {
+                *state = state.step(event, Instant::now(), waits, attempts + 1).0;
+            }
+        };
         tokio::select! {
             kick = kicks.recv() => match kick {
                 None => return,
-                Some(Kick::Look | Kick::Start) => {}
+                Some(Kick::Start) => {}
                 Some(Kick::Reset(which)) => {
-                    for (pin, r) in hosts.iter_mut() {
-                        if which.is_none_or(|w| w == *pin) {
-                            r.due = Instant::now();
-                            r.wait = first;
-                            r.parked = false;
-                        }
+                    let pins: Vec<_> = hosts
+                        .keys()
+                        .filter(|pin| which.is_none_or(|w| w == **pin))
+                        .copied()
+                        .collect();
+                    for pin in pins {
+                        move_host(&mut hosts, &pin, DialEvent::Reset);
                     }
                 }
+                Some(Kick::Retry(pin)) => move_host(&mut hosts, &pin, DialEvent::Retry),
+                Some(Kick::PathUp(pin)) => move_host(&mut hosts, &pin, DialEvent::PathUp),
+                Some(Kick::PathLost(pin)) => move_host(&mut hosts, &pin, DialEvent::PathLost),
             },
-            Some((pin, result)) = done.recv() => {
-                let Some(r) = hosts.get_mut(&pin) else { continue };
-                r.running = false;
-                match result {
-                    // Up: if it drops, the next try is after the first wait.
-                    Ok(()) => {
-                        r.wait = first;
-                        r.due = Instant::now() + first;
-                    }
-                    Err(e) => {
-                        let parked = refused(&e);
-                        r.parked = parked;
-                        // Refused for version: never parked, so the host is
-                        // found once it updates, but tried at the longest
-                        // wait only (a `dial` tries at once).
-                        if matches!(e, NetError::Version { .. }) {
-                            r.wait = longest;
-                        }
-                        r.due = Instant::now() + r.wait;
-                        let retry_ms = (!parked).then_some(r.wait.as_millis() as u64);
-                        r.wait = (r.wait * 2).min(longest);
+            Some((pin, attempt, result)) = done.recv() => {
+                let Some(state) = hosts.get(&pin).copied() else { continue };
+                let end = match &result {
+                    Ok(()) => DialEnd::Up,
+                    Err(e) if refused(e) => DialEnd::Refused,
+                    Err(NetError::Version { .. }) => DialEnd::Version,
+                    Err(_) => DialEnd::Failed,
+                };
+                let (state, action) = state.step(
+                    DialEvent::Ended { attempt, end },
+                    Instant::now(),
+                    waits,
+                    attempts + 1,
+                );
+                hosts.insert(pin, state);
+                if let (Err(e), DialAction::Report(retry)) = (result, action) {
+                        let retry_ms = retry.map(|wait| wait.as_millis() as u64);
                         applog::line(format!("dial {} failed: {e}", short_id(&pin)));
                         let mut event = json!({
                             "ev": "dial.failed",
@@ -1185,7 +1406,6 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
                             event["peer_minor"] = json!(peer_minor);
                         }
                         shared.event(event);
-                    }
                 }
             }
             () = sleep => {}
@@ -1264,4 +1484,117 @@ pub(super) fn forget_address(shared: &Shared, uri: &str) -> Result<(), NetError>
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod dial_state_tests {
+    use super::{DialAction as A, DialEnd, DialEvent as E, DialState as S, Waits};
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    const W: Waits = Waits {
+        first: Duration::from_secs(1),
+        longest: Duration::from_secs(60),
+    };
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    /// Every step of a host's dial state, from each state, as a table:
+    /// the state before, the event, the state after and what to do. `now`
+    /// is `t`; the next dial would be attempt 8.
+    #[test]
+    fn every_step_of_the_dial_state() {
+        let t = Instant::now();
+        let waiting = |due: Instant, wait: u64| S::Waiting {
+            due,
+            wait: secs(wait),
+        };
+        let dialling = |attempt: u64, wait: u64, changed: bool| S::Dialling {
+            attempt,
+            wait: secs(wait),
+            changed,
+        };
+        let ended = |attempt: u64, end: DialEnd| E::Ended { attempt, end };
+        let free = E::Look { has_path: false };
+        let held = E::Look { has_path: true };
+        #[rustfmt::skip]
+        let table: &[(&str, S, E, S, A)] = &[
+            ("due, no path: dial", waiting(t, 4), free, dialling(8, 4, false), A::Dial(8)),
+            ("due, a path is up: nothing", waiting(t, 4), held, waiting(t, 4), A::None),
+            ("not due yet", waiting(t + secs(2), 4), free, waiting(t + secs(2), 4), A::None),
+            ("up", dialling(7, 4, false), ended(7, DialEnd::Up), waiting(t + secs(1), 1), A::None),
+            ("failed: back off", dialling(7, 4, false), ended(7, DialEnd::Failed), waiting(t + secs(4), 8), A::Report(Some(secs(4)))),
+            ("failed at the longest wait", dialling(7, 60, false), ended(7, DialEnd::Failed), waiting(t + secs(60), 60), A::Report(Some(secs(60)))),
+            ("version: the longest wait, never parked", dialling(7, 1, false), ended(7, DialEnd::Version), waiting(t + secs(60), 60), A::Report(Some(secs(60)))),
+            ("refused: parked", dialling(7, 4, false), ended(7, DialEnd::Refused), S::Parked, A::Report(None)),
+            ("a refusal after a reset is stale: at once", dialling(7, 1, true), ended(7, DialEnd::Refused), waiting(t, 1), A::Report(Some(Duration::ZERO))),
+            ("an end of another attempt is ignored", dialling(7, 4, false), ended(6, DialEnd::Refused), dialling(7, 4, false), A::None),
+            ("a reset while dialling", dialling(7, 8, false), E::Reset, dialling(7, 1, true), A::None),
+            ("the app's dial joins a dial out: its refusal still parks", dialling(7, 8, false), E::Retry, dialling(7, 1, false), A::None),
+            ("the app's dial keeps an earlier change", dialling(7, 8, true), E::Retry, dialling(7, 1, true), A::None),
+            ("the app's dial while waiting", waiting(t + secs(30), 32), E::Retry, waiting(t, 1), A::None),
+            ("the app's dial unparks", S::Parked, E::Retry, waiting(t, 1), A::None),
+            ("a path up while dialling", dialling(7, 8, false), E::PathUp, dialling(7, 1, true), A::None),
+            ("a path lost while dialling", dialling(7, 8, false), E::PathLost, dialling(7, 8, false), A::None),
+            ("no look while dialling", dialling(7, 8, false), free, dialling(7, 8, false), A::None),
+            ("a reset while waiting", waiting(t + secs(30), 32), E::Reset, waiting(t, 1), A::None),
+            ("a reset unparks", S::Parked, E::Reset, waiting(t, 1), A::None),
+            ("a path up some other way unparks", S::Parked, E::PathUp, waiting(t + secs(1), 1), A::None),
+            ("parked: no look dials", S::Parked, free, S::Parked, A::None),
+            ("parked: a path lost changes nothing", S::Parked, E::PathLost, S::Parked, A::None),
+            ("a path lost: due within the first wait", waiting(t + secs(30), 32), E::PathLost, waiting(t + secs(1), 1), A::None),
+            ("a path lost keeps an earlier due date", waiting(t, 4), E::PathLost, waiting(t, 1), A::None),
+            ("a path up while waiting", waiting(t + secs(2), 4), E::PathUp, waiting(t + secs(2), 4), A::None),
+        ];
+        for (name, before, event, after, action) in table {
+            assert_eq!(before.step(*event, t, W, 8), (*after, *action), "{name}");
+        }
+    }
+
+    /// The race behind a pairing left on "connecting": the keeper's dial is
+    /// held by a host that doesn't take this device yet; the pairing ends
+    /// (a reset) while it is out; the stale refusal then comes back. The
+    /// host is tried again at once instead of parked, and once a path is up
+    /// and later closes (replaced, while an inbound link stays), it is due
+    /// again within the first wait.
+    #[test]
+    fn a_refusal_after_a_reset_and_a_close_after_a_successor() {
+        let t = Instant::now();
+        let s = S::new(t, W);
+        let (s, a) = s.step(E::Look { has_path: false }, t, W, 1);
+        assert_eq!(a, A::Dial(1));
+        let (s, _) = s.step(E::Reset, t, W, 2);
+        let (s, a) = s.step(
+            E::Ended {
+                attempt: 1,
+                end: DialEnd::Refused,
+            },
+            t,
+            W,
+            2,
+        );
+        assert_eq!(a, A::Report(Some(Duration::ZERO)));
+        let (s, a) = s.step(E::Look { has_path: false }, t, W, 2);
+        assert_eq!(a, A::Dial(2), "dialled again at once, not parked");
+        let (s, _) = s.step(
+            E::Ended {
+                attempt: 2,
+                end: DialEnd::Up,
+            },
+            t,
+            W,
+            3,
+        );
+        // A successor is ready when the old path closes: nothing to dial.
+        let later = t + secs(5);
+        let (s, _) = s.step(E::PathLost, later, W, 3);
+        assert_eq!(s.step(E::Look { has_path: true }, later, W, 3).1, A::None);
+        // The last path closes: dialled again.
+        assert_eq!(
+            s.step(E::Look { has_path: false }, later, W, 3).1,
+            A::Dial(3)
+        );
+    }
 }
