@@ -133,7 +133,9 @@ caller today.
   or an identity record (an endpoint that lost only one of them is still
   one). It writes a marker (`endpoint.init`, never over a file there)
   naming the endpoint id it makes, and removes it after the identity
-  record; the next open removes one left behind. An endpoint file without
+  record; the next open removes one left behind that names its endpoint.
+  A retry sets the earlier init's files aside before replacing its marker.
+  An endpoint file without
   a record is an init cut short only while the marker names that
   endpoint. A file named like the marker that isn't one stops init with
   nothing written. Files an init cut short left are renamed aside with

@@ -62,14 +62,26 @@ fn read_marker(dir: &Path) -> Result<Option<String>, NetError> {
     }
 }
 
-/// Write the init marker naming `endpoint_id`; never over a file there.
+/// Write the init marker naming `endpoint_id`; never over a file there,
+/// staged in a new file of its own.
 fn write_marker(dir: &Path, endpoint_id: &str) -> Result<(), NetError> {
+    use std::io::Write;
     let path = dir.join(INIT_MARKER);
-    let staged = dir.join(format!("{INIT_MARKER}.new"));
-    write_atomic(&staged, endpoint_id.as_bytes())?;
-    let linked = fs::hard_link(&staged, &path);
+    let staged = dir.join(format!("{INIT_MARKER}.new-{}", hex(&random_bytes::<8>())));
+    let failed = |p: &Path, e: io::Error| NetError::Store(format!("{}: {e}", p.display()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)
+        .map_err(|e| failed(&staged, e))?;
+    let written = file
+        .write_all(endpoint_id.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| failed(&staged, e))
+        .and_then(|()| fs::hard_link(&staged, &path).map_err(|e| failed(&path, e)));
+    drop(file);
     let _ = fs::remove_file(&staged);
-    linked.map_err(|e| NetError::Store(format!("{}: {e}", path.display())))
+    written
 }
 
 /// Remove the init marker of an endpoint whose identity record is written.
@@ -313,11 +325,10 @@ impl Endpoint {
             }
             // A marker here is an earlier init's that was cut short (one
             // naming another endpoint than the file here was refused
-            // above); anything else stops this one, nothing written.
-            if read_marker(dir)?.is_some() {
-                remove_marker(dir)?;
-            }
-            write_marker(dir, &endpoint_id)?;
+            // above); anything else stops this one, nothing written. That
+            // init's files go aside before its marker goes, so a retry
+            // cut short anywhere here is still taken for one.
+            let earlier = read_marker(dir)?;
             let at = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos() as u64);
@@ -333,6 +344,10 @@ impl Endpoint {
                         .map_err(|e| NetError::Store(format!("{}: {e}", path.display())))?;
                 }
             }
+            if earlier.is_some() {
+                remove_marker(dir)?;
+            }
+            write_marker(dir, &endpoint_id)?;
         }
         let fixed_port = match settings_from {
             Some(aside) => take_settings(aside, dir)?,
@@ -418,8 +433,9 @@ impl Endpoint {
         let identity = IdentityStore::new(&private_state_dir(dir)).public_key()?;
         let id_lock = lock_file(&identity_lock_path(dir, &identity), shared)?;
         // An init that ended after the identity record left its marker: it
-        // means nothing now. A file there that is not a marker stays.
-        if !shared && matches!(read_marker(dir), Ok(Some(_))) {
+        // means nothing now. Anything else there (not a marker, or one
+        // naming another endpoint) stays.
+        if !shared && matches!(read_marker(dir), Ok(Some(id)) if id == file.endpoint_id) {
             remove_marker(dir)?;
         }
         Ok(Self {
@@ -766,6 +782,66 @@ mod tests {
             assert_eq!(snapshot(&dir), before, "{made}");
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    /// A retry of an init cut short that fails while setting the earlier
+    /// files aside (here a key file it can't look at) leaves that init's
+    /// marker as it was, so the next retry still runs.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_retry_that_fails_setting_files_aside_can_run_again() {
+        let dir = temp_dir("ep-retry");
+        let (ep, _) = Endpoint::create(&dir, None, KeyStorage::InsecureFile).unwrap();
+        drop(ep);
+        fs::remove_file(dir.join("identity.json")).unwrap();
+        fs::write(dir.join(INIT_MARKER), endpoint_id(&dir)).unwrap();
+        let key = dir.join("identity.key");
+        let chmod = |args: &[&str]| {
+            let ok = std::process::Command::new("/bin/chmod")
+                .args(args)
+                .arg(&key)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "chmod {args:?}");
+        };
+        chmod(&["+a", "everyone deny readattr"]);
+        let failed = Endpoint::create(&dir, None, KeyStorage::InsecureFile);
+        chmod(&["-N"]);
+        assert!(failed.is_err());
+        assert!(!Endpoint::exists(&dir));
+        let (ep, _) = Endpoint::create(&dir, None, KeyStorage::InsecureFile).unwrap();
+        drop(ep);
+        assert!(Endpoint::exists(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file at a name the marker could be staged under is not written
+    /// over or removed.
+    #[test]
+    fn the_marker_is_staged_in_a_file_of_its_own() {
+        let dir = temp_dir("ep-staged");
+        fs::create_dir_all(&dir).unwrap();
+        let other = dir.join(format!("{INIT_MARKER}.new"));
+        fs::write(&other, b"not the helper's").unwrap();
+        let (ep, _) = Endpoint::create(&dir, None, KeyStorage::InsecureFile).unwrap();
+        drop(ep);
+        assert_eq!(fs::read(&other).unwrap(), b"not the helper's");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An open removes only the marker naming its own endpoint.
+    #[test]
+    fn an_open_leaves_a_marker_naming_another_endpoint() {
+        let dir = temp_dir("ep-othermark");
+        let (ep, _) = Endpoint::create(&dir, None, KeyStorage::InsecureFile).unwrap();
+        drop(ep);
+        let other = "0123456789abcdef0123456789abcdef";
+        assert_ne!(endpoint_id(&dir), other);
+        fs::write(dir.join(INIT_MARKER), other).unwrap();
+        drop(Endpoint::open(&dir).unwrap());
+        assert_eq!(fs::read(dir.join(INIT_MARKER)).unwrap(), other.as_bytes());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// An endpoint that lost only one of its records is not a creation cut
