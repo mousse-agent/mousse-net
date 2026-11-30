@@ -45,6 +45,16 @@
 //! Phase 4): a separate P-256 key made when the endpoint first links to
 //! Plus, so Plus never learns the identity key. It lives in `plus-key.json`
 //! and the keystore entry `endpoint-<id>-plus`, kept like the identity.
+//!
+//! **No dialogs (macOS).** The helper turns Keychain dialogs off for its
+//! whole life before it touches a secret ([`never_ask`]). A read the
+//! Keychain would have asked the user about fails instead, and each failed
+//! read is told apart: the item is gone, the Keychain is locked, this build
+//! is not allowed to read the item while the Keychain is unlocked, or
+//! anything else (not decided). A load that finds no key decides from what
+//! every place the key could be answered ([`KeystoreFailure`]): only when
+//! each says the key is gone, or not readable by this team-signed build, is
+//! the identity lost. Other systems keep failing as they always have.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -101,6 +111,178 @@ impl KeyStorage {
             KeyStorage::KeystoreOrFile => "keystore-or-file",
         }
     }
+}
+
+/// Why an endpoint's secrets can't be used, decided without asking anyone.
+/// Each is an exit status of the helper, which the app acts on (the app
+/// protocol's exit statuses, `docs/phase1a-design.md` §1). Only macOS
+/// decides these for now; on other systems a failed read stays an ordinary
+/// failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeystoreFailure {
+    /// Status 20, `identity_lost`: no place gave the recorded key, and every
+    /// place it could be said it is gone, or that this team-signed build may
+    /// not read it while the Keychain is unlocked. The same for a relay seed
+    /// that state here was derived from. A new identity is the only way on.
+    IdentityLost,
+    /// Status 21, `keystore_locked`: the Keychain is locked. Nothing is
+    /// decided; trying again once it is unlocked may work.
+    Locked,
+    /// Status 22, `keystore_other_build`: an item holds the secret, and this
+    /// build, not signed by a team, may not read it (a development or ad hoc
+    /// build run on the installed app's state).
+    OtherBuild,
+    /// Status 23, `keystore_store_failed`: a new key could not be stored in
+    /// the Keychain.
+    StoreFailed,
+}
+
+impl KeystoreFailure {
+    /// The helper's exit status.
+    pub fn exit_status(self) -> i32 {
+        match self {
+            KeystoreFailure::IdentityLost => 20,
+            KeystoreFailure::Locked => 21,
+            KeystoreFailure::OtherBuild => 22,
+            KeystoreFailure::StoreFailed => 23,
+        }
+    }
+
+    /// The status's name in the app protocol.
+    pub fn name(self) -> &'static str {
+        match self {
+            KeystoreFailure::IdentityLost => "identity_lost",
+            KeystoreFailure::Locked => "keystore_locked",
+            KeystoreFailure::OtherBuild => "keystore_other_build",
+            KeystoreFailure::StoreFailed => "keystore_store_failed",
+        }
+    }
+
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            KeystoreFailure::IdentityLost => "the key is lost",
+            KeystoreFailure::Locked => "the Keychain is locked",
+            KeystoreFailure::OtherBuild => "this build may not read the key",
+            KeystoreFailure::StoreFailed => "the new key could not be stored",
+        }
+    }
+}
+
+/// What one read of a place answered when it gave no key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    /// Nothing there.
+    Gone,
+    /// An item is there, and this build may not read it; the Keychain was
+    /// unlocked before and after a second read.
+    NotTrusted,
+    /// The Keychain is locked.
+    Locked,
+    /// Anything else: an unknown error, a lock state that changed between
+    /// two looks, a key that is not the recorded one.
+    Uncertain,
+}
+
+/// A read of one place that gave no key, and why.
+#[derive(Clone, Debug)]
+struct Miss {
+    answer: Answer,
+    detail: String,
+}
+
+impl Miss {
+    fn new(answer: Answer, detail: impl Into<String>) -> Self {
+        Self {
+            answer,
+            detail: detail.into(),
+        }
+    }
+
+    fn at(mut self, place: &str) -> Self {
+        self.detail = format!("{place}: {}", self.detail);
+        self
+    }
+}
+
+impl From<Miss> for NetError {
+    fn from(miss: Miss) -> Self {
+        NetError::Store(format!("keystore: {}", miss.detail))
+    }
+}
+
+/// Why the relay seed did not move with the identity key.
+#[derive(Debug)]
+enum SeedMove {
+    /// Nothing decided (a write failed, a read was locked or uncertain).
+    Failed(String),
+    /// The old item answered without the seed.
+    Unreadable(Miss),
+}
+
+/// What a load that found no key decides from what each place answered
+/// (`misses`, one per place read), for a process that keeps secrets as
+/// `mode` says. A locked Keychain decides nothing; nor does any uncertain
+/// answer. Otherwise an item this build is not signed to read is the other
+/// build's; and if every place said gone, or not readable by this
+/// team-signed build, the key is lost. Other systems (`Mode::Shared`) fail
+/// as they always have.
+fn verdict(mode: Mode, misses: &[Miss]) -> NetError {
+    let detail = misses
+        .iter()
+        .map(|m| m.detail.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let any = |answer| misses.iter().any(|m| m.answer == answer);
+    let failure = if mode == Mode::Shared || misses.is_empty() {
+        None
+    } else if any(Answer::Locked) {
+        Some(KeystoreFailure::Locked)
+    } else if any(Answer::Uncertain) {
+        None
+    } else if any(Answer::NotTrusted) && mode != Mode::Own {
+        Some(KeystoreFailure::OtherBuild)
+    } else {
+        Some(KeystoreFailure::IdentityLost)
+    };
+    match failure {
+        Some(failure) => NetError::Keystore { failure, detail },
+        None => NetError::Store(format!("keystore: {detail}")),
+    }
+}
+
+/// A new key that could not be stored in an item.
+fn not_stored(mode: Mode, miss: Miss) -> NetError {
+    let failure = match (mode, miss.answer) {
+        (Mode::Shared, _) => return miss.into(),
+        (_, Answer::Locked) => KeystoreFailure::Locked,
+        _ => KeystoreFailure::StoreFailed,
+    };
+    NetError::Keystore {
+        failure,
+        detail: miss.detail,
+    }
+}
+
+/// Turn Keychain dialogs off for the rest of this process (macOS): a read
+/// or write that would ask the user fails at once instead. The helper calls
+/// it first thing, for every command; if it fails, the helper must not go
+/// on. Elsewhere there is nothing to turn off.
+pub fn never_ask() -> Result<(), NetError> {
+    #[cfg(all(target_os = "macos", feature = "os-keystore"))]
+    {
+        use security_framework::os::macos::keychain::SecKeychain;
+        let off = |e: String| NetError::Store(format!("keystore: Keychain dialogs stay on: {e}"));
+        let guard = SecKeychain::disable_user_interaction().map_err(|e| off(e.to_string()))?;
+        // Dropping the guard turns dialogs back on: it is kept for the life
+        // of the process.
+        std::mem::forget(guard);
+        match SecKeychain::user_interaction_allowed() {
+            Ok(false) => {}
+            Ok(true) => return Err(off("the switch did not change".into())),
+            Err(e) => return Err(off(e.to_string())),
+        }
+    }
+    Ok(())
 }
 
 /// The record of a secret in the items a team-signed macOS build made
@@ -276,10 +458,35 @@ impl IdentityStore {
     /// `storage` means the keystore where this process keeps secrets in
     /// it: on macOS, the build's own Keychain items if it is signed by a
     /// team, and otherwise an owner-only file.
+    ///
+    /// A key the keystore would not take fails the creation; on macOS that
+    /// is [`KeystoreFailure::StoreFailed`], or [`KeystoreFailure::Locked`]
+    /// while the Keychain is locked.
     pub fn create(
         &self,
         storage: KeyStorage,
         endpoint_id: &str,
+    ) -> Result<StoredIdentity, NetError> {
+        self.create_named(storage, endpoint_id, false)
+    }
+
+    /// [`IdentityStore::create`], under a keystore entry name no earlier
+    /// key used: for a key made after an earlier one was lost
+    /// ([`IdentityStore::set_aside`]), so the item that may still hold the
+    /// lost key is never written over.
+    pub fn create_fresh(
+        &self,
+        storage: KeyStorage,
+        endpoint_id: &str,
+    ) -> Result<StoredIdentity, NetError> {
+        self.create_named(storage, endpoint_id, true)
+    }
+
+    fn create_named(
+        &self,
+        storage: KeyStorage,
+        endpoint_id: &str,
+        fresh: bool,
     ) -> Result<StoredIdentity, NetError> {
         if self.exists() {
             return Err(NetError::Store(format!(
@@ -296,26 +503,28 @@ impl IdentityStore {
             let text = Zeroizing::new(hex(secret.as_slice()));
             write_atomic(&self.dir.join(name), text.as_bytes())
         };
-        let user = format!("{}{}", keyring_user(endpoint_id), self.user_suffix);
+        let mut user = format!("{}{}", keyring_user(endpoint_id), self.user_suffix);
+        if fresh {
+            user = format!("{user}-{}", hex(&random_bytes::<4>()));
+        }
+        let mode = self.keystore.mode();
         let (place, keyring_user) = match storage {
-            KeyStorage::OsKeystore | KeyStorage::KeystoreOrFile => {
-                match Place::home(self.keystore.mode()) {
-                    Place::File => {
-                        in_file(self.file_key_file)?;
-                        (Some(Place::File), Some(user))
-                    }
-                    Place::Item(service) => {
-                        match self.keystore.set(service, &user, secret.as_slice()) {
-                            Ok(()) => (Some(Place::Item(service)), Some(user)),
-                            Err(_) if storage == KeyStorage::KeystoreOrFile => {
-                                in_file(self.file_key_file)?;
-                                (Some(Place::File), None)
-                            }
-                            Err(e) => return Err(e),
+            KeyStorage::OsKeystore | KeyStorage::KeystoreOrFile => match Place::home(mode) {
+                Place::File => {
+                    in_file(self.file_key_file)?;
+                    (Some(Place::File), Some(user))
+                }
+                Place::Item(service) => {
+                    match self.keystore.set(service, &user, secret.as_slice()) {
+                        Ok(()) => (Some(Place::Item(service)), Some(user)),
+                        Err(_) if storage == KeyStorage::KeystoreOrFile => {
+                            in_file(self.file_key_file)?;
+                            (Some(Place::File), None)
                         }
+                        Err(miss) => return Err(not_stored(mode, miss)),
                     }
                 }
-            }
+            },
             KeyStorage::File => {
                 in_file(self.file_key_file)?;
                 (Some(Place::File), None)
@@ -417,8 +626,9 @@ impl IdentityStore {
         })
     }
 
-    /// The key kept at `place`. Reading an item the keystore doesn't trust
-    /// this build for asks the user.
+    /// The key kept at `place`, when it is the only place to look. A key
+    /// file is read as it always was; an item that gives no key is judged
+    /// alone ([`verdict`]).
     fn read_at(
         &self,
         place: Place,
@@ -427,55 +637,75 @@ impl IdentityStore {
     ) -> Result<SoftwareKey, NetError> {
         match place {
             Place::File => self.read_key_file(expected),
-            Place::Item(service) => {
+            Place::Item(_) => {
                 let user = file
                     .keyring_user
                     .as_deref()
                     .ok_or_else(|| NetError::Store("identity file has no keystore entry".into()))?;
-                key_from_secret(&self.keystore.get(service, user)?, expected)
+                self.find(place, user, expected)
+                    .map_err(|miss| verdict(self.keystore.mode(), &[miss]))
             }
         }
     }
 
     /// The key at `place` if it is there and is the recorded one, asking
-    /// nobody: `place` is the key file or this build's own item.
-    fn quiet_read(
+    /// nobody, or what the place answered.
+    fn find(
         &self,
         place: Place,
         user: &str,
         expected: &IdentityPublicKey,
-    ) -> Option<SoftwareKey> {
+    ) -> Result<SoftwareKey, Miss> {
         match place {
-            Place::File => self.read_key_file(expected).ok(),
+            Place::File => {
+                let path = self.dir.join(self.file_key_file);
+                match fs::symlink_metadata(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(Miss::new(Answer::Gone, "no key file"));
+                    }
+                    _ => {}
+                }
+                self.read_key_file(expected)
+                    .map_err(|e| Miss::new(Answer::Uncertain, e.to_string()))
+            }
             Place::Item(service) => {
-                let secret = self.keystore.get_if_any(service, user).ok()??;
-                key_from_secret(&secret, expected).ok()
+                let place = format!("{:?} item", self.keystore.service_name(service));
+                let secret = self
+                    .keystore
+                    .read(service, user)
+                    .map_err(|miss| miss.at(&place))?;
+                key_from_secret(&secret, expected)
+                    .map_err(|e| Miss::new(Answer::Uncertain, format!("{place}: {e}")))
             }
         }
     }
 
     /// Move a secret meant for the keystore from where the record says it
-    /// is (`at`) to where this build keeps it (`home`):
+    /// is (`at`) to where this build keeps it (`home`). Nothing asks the
+    /// user ([`never_ask`]):
     ///
     /// - The key is taken from `home` if a move cut short already put it
-    ///   there, or from the owner-only key file if a build kept it there;
-    ///   neither asks the user. Otherwise it is read from `at` this once
-    ///   (an item the Keychain doesn't trust this build for asks the user).
-    ///   If that fails, loading fails as it always has, and nothing is
-    ///   written.
-    /// - The key is written to `home`.
+    ///   there, or from the owner-only key file if a build kept it there.
+    ///   Otherwise it is read from `at`. If no place gives it, loading fails
+    ///   with what the places answered ([`verdict`]), and nothing is written.
+    /// - The key is written to `home`, only if `home` answered that nothing
+    ///   is there: an item or file that could not be read is never written
+    ///   over.
     /// - For the identity key (not the Plus key), the endpoint's relay seed
     ///   moves too, the same way. The seed has no record of its own, so the
-    ///   record is switched only after the seed is at `home`.
+    ///   record is switched only after the seed is at `home`. A seed whose
+    ///   old item this build may not read is lost, and with it the identity
+    ///   ([`KeystoreFailure::IdentityLost`]): what was derived from it can't
+    ///   be derived again.
     /// - Then the record is switched to `home`. It keeps naming the
     ///   keystore entry. An item at `at` stays in place. Owner-only files
     ///   the secrets came from are removed once they are in this build's own
     ///   items.
     ///
-    /// If a step fails (the seed refused, a write failed) the key still
-    /// loads, reported where its record still says, the reason is in
-    /// [`StoredIdentity::move_failed`], and the move goes on at the next
-    /// load, without asking for what already moved.
+    /// If a step fails without deciding anything (a write failed, the seed
+    /// read was locked or uncertain) the key still loads, reported where its
+    /// record still says, the reason is in [`StoredIdentity::move_failed`],
+    /// and the move goes on at the next load.
     fn move_home(
         &self,
         file: &IdentityFile,
@@ -487,29 +717,58 @@ impl IdentityStore {
             .keyring_user
             .as_deref()
             .ok_or_else(|| NetError::Store("identity file has no keystore entry".into()))?;
-        let failed = |key, e: NetError| Ok((key, at.storage(), Some(e.to_string())));
-        let key = match self.quiet_read(home, user, expected) {
-            Some(key) => key,
-            None => {
-                let key = match (at, home) {
-                    (Place::Item(_), Place::Item(_)) => {
-                        self.quiet_read(Place::File, user, expected)
+        let mode = self.keystore.mode();
+        let failed = |key, e: String| Ok((key, at.storage(), Some(e)));
+        let key = match self.find(home, user, expected) {
+            Ok(key) => key,
+            Err(at_home) => {
+                let home_empty = at_home.answer == Answer::Gone;
+                let mut misses = vec![at_home];
+                let mut key = None;
+                if let (Place::Item(_), Place::Item(_)) = (at, home) {
+                    match self.find(Place::File, user, expected) {
+                        Ok(found) => key = Some(found),
+                        Err(miss) => misses.push(miss),
                     }
-                    _ => None,
-                };
+                }
                 let key = match key {
                     Some(key) => key,
-                    None => self.read_at(at, file, expected)?,
+                    None => match self.find(at, user, expected) {
+                        Ok(key) => key,
+                        Err(miss) => {
+                            misses.push(miss);
+                            return Err(verdict(mode, &misses));
+                        }
+                    },
                 };
+                if !home_empty {
+                    return failed(key, format!("not moved: {}", misses[0].detail));
+                }
                 if let Err(e) = self.write_at(home, user, key.secret_bytes().as_slice()) {
-                    return failed(key, e);
+                    return failed(key, e.to_string());
                 }
                 key
             }
         };
         if self.user_suffix.is_empty() {
-            if let Err(e) = self.move_relay_seed(user, at, home) {
-                return failed(key, NetError::Store(format!("relay seed: {e}")));
+            match self.move_relay_seed(user, at, home) {
+                Ok(()) => {}
+                Err(SeedMove::Failed(e)) => {
+                    return failed(key, format!("relay seed: {e}"));
+                }
+                Err(SeedMove::Unreadable(miss)) => {
+                    return match verdict(mode, std::slice::from_ref(&miss)) {
+                        NetError::Keystore {
+                            failure:
+                                failure @ (KeystoreFailure::IdentityLost | KeystoreFailure::OtherBuild),
+                            detail,
+                        } => Err(NetError::Keystore {
+                            failure,
+                            detail: format!("relay seed: {detail}"),
+                        }),
+                        _ => failed(key, format!("relay seed: {}", miss.detail)),
+                    };
+                }
             }
         }
         if let Err(e) = self.write_file(&IdentityFile {
@@ -518,7 +777,7 @@ impl IdentityStore {
             storage: home.record().into(),
             keyring_user: file.keyring_user.clone(),
         }) {
-            return failed(key, e);
+            return failed(key, e.to_string());
         }
         if home == Place::Item(Service::Own) {
             let mut files = vec![self.file_key_file];
@@ -539,7 +798,7 @@ impl IdentityStore {
                 let text = Zeroizing::new(hex(secret));
                 write_atomic(&self.dir.join(self.file_key_file), text.as_bytes())
             }
-            Place::Item(service) => self.keystore.set(service, user, secret),
+            Place::Item(service) => Ok(self.keystore.set(service, user, secret)?),
         }
     }
 
@@ -547,37 +806,50 @@ impl IdentityStore {
     /// from `at` to `home`, unless it is at `home` already or there is none.
     /// A seed in its file (an earlier build kept it there) is taken from
     /// the file without asking.
-    fn move_relay_seed(&self, user: &str, at: Place, home: Place) -> Result<(), NetError> {
-        let endpoint_id = user
-            .strip_prefix("endpoint-")
-            .ok_or_else(|| NetError::Store(format!("keystore entry {user:?} names no endpoint")))?;
+    fn move_relay_seed(&self, user: &str, at: Place, home: Place) -> Result<(), SeedMove> {
+        let endpoint_id = user.strip_prefix("endpoint-").ok_or_else(|| {
+            SeedMove::Failed(format!("keystore entry {user:?} names no endpoint"))
+        })?;
         let seed_user = relay_seed_user(endpoint_id);
         let path = self.dir.join(RELAY_SEED_FILE);
+        let failed = |e: NetError| SeedMove::Failed(e.to_string());
         let secret = match home {
             Place::File if path.exists() => return Ok(()),
             Place::File => None,
             Place::Item(service) => {
-                if self.keystore.get_if_any(service, &seed_user)?.is_some() {
-                    return Ok(());
+                match self.keystore.read(service, &seed_user) {
+                    Ok(_) => return Ok(()),
+                    Err(miss) if miss.answer == Answer::Gone => {}
+                    Err(miss) => return Err(SeedMove::Failed(miss.detail)),
                 }
-                read_seed_file(&path)?
+                read_seed_file(&path).map_err(failed)?
             }
         };
         let secret = match (secret, at) {
             (Some(secret), _) => Some(secret),
-            (None, Place::Item(service)) => self.keystore.get_if_any(service, &seed_user)?,
+            (None, Place::Item(service)) => match self.keystore.read(service, &seed_user) {
+                Ok(secret) => Some(secret),
+                Err(miss) if miss.answer == Answer::Gone => None,
+                Err(miss) => {
+                    let place = format!("{:?} item", self.keystore.service_name(service));
+                    return Err(SeedMove::Unreadable(miss.at(&place)));
+                }
+            },
             (None, Place::File) => None,
         };
         let Some(secret) = secret else {
             return Ok(());
         };
-        let seed = parse_seed(&secret)?;
+        let seed = parse_seed(&secret).map_err(failed)?;
         match home {
             Place::File => {
                 let text = Zeroizing::new(hex(seed.as_slice()));
-                write_atomic(&path, text.as_bytes())
+                write_atomic(&path, text.as_bytes()).map_err(failed)
             }
-            Place::Item(service) => self.keystore.set(service, &seed_user, seed.as_slice()),
+            Place::Item(service) => self
+                .keystore
+                .set(service, &seed_user, seed.as_slice())
+                .map_err(|miss| SeedMove::Failed(miss.detail)),
         }
     }
 
@@ -590,6 +862,33 @@ impl IdentityStore {
                 .map_err(|e| NetError::Store(format!("{}: {e}", path.display())))?,
         );
         key_from_secret(&Zeroizing::new(unhex(text.trim())?), expected)
+    }
+
+    /// Set this store's key aside after it was lost: its record (and its
+    /// key files, if any) are renamed to `<name>.lost-<at>`, keeping their
+    /// bytes. Its keystore item is left as it is. The next key is made with
+    /// [`IdentityStore::create_fresh`].
+    pub fn set_aside(&self, at: u64) -> Result<(), NetError> {
+        for name in [self.file, self.file_key_file, self.insecure_file] {
+            let path = self.dir.join(name);
+            if !path.exists() {
+                continue;
+            }
+            let aside = self.dir.join(format!("{name}.lost-{at}"));
+            fs::rename(&path, &aside)
+                .map_err(|e| NetError::Store(format!("{}: {e}", path.display())))?;
+        }
+        Ok(())
+    }
+
+    /// Whether a key of this store was set aside.
+    pub fn has_set_aside(&self) -> bool {
+        let prefix = format!("{}.lost-", self.file);
+        fs::read_dir(&self.dir).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        })
     }
 
     /// Delete the identity: the keystore entry where this process keeps it,
@@ -724,12 +1023,29 @@ pub fn relay_seed_user(endpoint_id: &str) -> String {
 /// can't be read, or says elsewhere, this fails without asking anyone
 /// rather than make a new seed. An endpoint that never used the keystore
 /// never asks it.
+///
+/// On macOS a seed item that gives no seed fails as an identity does
+/// ([`IdentityStore::load`]): locked, the other build's, or lost.
 pub fn relay_seed(
     dir: &Path,
     endpoint_id: &str,
     storage: KeyStorage,
 ) -> Result<Zeroizing<[u8; 32]>, NetError> {
-    relay_seed_in(dir, endpoint_id, storage, &Keystore::default())
+    relay_seed_in(dir, endpoint_id, storage, &Keystore::default(), false)
+}
+
+/// [`relay_seed`] for an endpoint whose state holds what was derived from
+/// its seed (`derived`: relay registrations, pair secrets, sealed secrets).
+/// A team-signed macOS build then never makes a new seed in place of a
+/// missing one: the seed is lost, and the endpoint with it
+/// ([`KeystoreFailure::IdentityLost`]).
+pub fn relay_seed_derived(
+    dir: &Path,
+    endpoint_id: &str,
+    storage: KeyStorage,
+    derived: bool,
+) -> Result<Zeroizing<[u8; 32]>, NetError> {
+    relay_seed_in(dir, endpoint_id, storage, &Keystore::default(), derived)
 }
 
 fn relay_seed_in(
@@ -737,20 +1053,30 @@ fn relay_seed_in(
     endpoint_id: &str,
     storage: KeyStorage,
     keystore: &Keystore,
+    derived: bool,
 ) -> Result<Zeroizing<[u8; 32]>, NetError> {
     let user = relay_seed_user(endpoint_id);
     let mode = keystore.mode();
     match (storage, Place::home(mode)) {
         (KeyStorage::OsKeystore | KeyStorage::KeystoreOrFile, Place::Item(service)) => {
-            if let Some(secret) = keystore.get_if_any(service, &user)? {
-                return parse_seed(&secret);
-            }
-            // Linux and Windows have kept the seed here from the start.
-            if mode == Mode::Own {
-                new_seed_allowed(dir, Place::Item(service))?;
+            match keystore.read(service, &user) {
+                Ok(secret) => return parse_seed(&secret),
+                Err(miss) if miss.answer == Answer::Gone => {
+                    // Linux and Windows have kept the seed here from the
+                    // start.
+                    if mode == Mode::Own {
+                        if derived {
+                            return Err(verdict(mode, &[miss.at("relay seed")]));
+                        }
+                        new_seed_allowed(dir, Place::Item(service))?;
+                    }
+                }
+                Err(miss) => return Err(verdict(mode, &[miss.at("relay seed")])),
             }
             let seed = Zeroizing::new(random_bytes::<32>());
-            keystore.set(service, &user, seed.as_slice())?;
+            keystore
+                .set(service, &user, seed.as_slice())
+                .map_err(|miss| not_stored(mode, miss))?;
             Ok(seed)
         }
         _ => {
@@ -782,13 +1108,16 @@ fn relay_seed_in(
 /// The OS keystore as the stores reach it, and where this process keeps
 /// secrets meant for it. Tests put a stand-in here, or make one the
 /// default for their thread, or use the real keystore as a build of
-/// another kind under test service names.
+/// another kind under test service names, on macOS in a keychain file of
+/// their own.
 #[derive(Clone, Debug)]
 struct Keystore {
     #[cfg(test)]
     fake: Option<std::sync::Arc<tests::FakeKeystore>>,
     #[cfg(test)]
     real_as: Option<Mode>,
+    #[cfg(test)]
+    keychain_file: Option<PathBuf>,
 }
 
 // Outside tests there is nothing to fill in, but the tests' default isn't empty.
@@ -800,6 +1129,8 @@ impl Default for Keystore {
             fake: tests::THREAD_KEYSTORE.with(|fake| fake.borrow().clone()),
             #[cfg(test)]
             real_as: None,
+            #[cfg(test)]
+            keychain_file: None,
         }
     }
 }
@@ -831,32 +1162,37 @@ impl Keystore {
         }
     }
 
-    fn set(&self, service: Service, user: &str, secret: &[u8]) -> Result<(), NetError> {
+    /// The keychain file to use instead of the user's default keychain.
+    fn keychain_file(&self) -> Option<&Path> {
+        #[cfg(test)]
+        if let Some(file) = &self.keychain_file {
+            return Some(file);
+        }
+        None
+    }
+
+    /// Store `secret`, or why it was not stored (locked, or anything else).
+    fn set(&self, service: Service, user: &str, secret: &[u8]) -> Result<(), Miss> {
         #[cfg(test)]
         if let Some(fake) = &self.fake {
             return fake.set(service, user, secret);
         }
-        os_keystore::set(self.service_name(service), user, secret)
+        os_keystore::set(
+            self.service_name(service),
+            user,
+            secret,
+            self.keychain_file(),
+        )
     }
 
-    fn get(&self, service: Service, user: &str) -> Result<Zeroizing<Vec<u8>>, NetError> {
+    /// The secret, or what the item answered: [`Answer::Gone`] when there
+    /// is none.
+    fn read(&self, service: Service, user: &str) -> Result<Zeroizing<Vec<u8>>, Miss> {
         #[cfg(test)]
         if let Some(fake) = &self.fake {
-            return fake.get(service, user);
+            return fake.read(service, user);
         }
-        os_keystore::get(self.service_name(service), user)
-    }
-
-    fn get_if_any(
-        &self,
-        service: Service,
-        user: &str,
-    ) -> Result<Option<Zeroizing<Vec<u8>>>, NetError> {
-        #[cfg(test)]
-        if let Some(fake) = &self.fake {
-            return fake.get_if_any(service, user);
-        }
-        os_keystore::get_if_any(self.service_name(service), user)
+        os_keystore::read(self.service_name(service), user, self.keychain_file())
     }
 
     fn delete(&self, service: Service, user: &str) -> Result<(), NetError> {
@@ -864,7 +1200,7 @@ impl Keystore {
         if let Some(fake) = &self.fake {
             return fake.delete(service, user);
         }
-        os_keystore::delete(self.service_name(service), user)
+        os_keystore::delete(self.service_name(service), user, self.keychain_file())
     }
 }
 
@@ -975,43 +1311,151 @@ fn keystore_secret(stored: &[u8]) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(as_text.unwrap_or_else(|| stored.to_vec()))
 }
 
-/// The OS keystore, when this build has one (feature `os-keystore`, on by
-/// default). The relay builds without it: it keeps no endpoint identity,
-/// and a static Linux build cannot link the Secret Service client.
-#[cfg(feature = "os-keystore")]
+/// The macOS Keychain, called as the `keyring` crate's macOS backend calls
+/// it (a generic password named by service and account in the user's
+/// default keychain), so that a failed read keeps its status code and the
+/// same keychain can be asked whether it is locked.
+///
+/// With dialogs off ([`never_ask`]) a read the Keychain would ask about
+/// fails with `errSecAuthFailed` (macOS 26: both for an item this build is
+/// not trusted for and for a locked keychain) or
+/// `errSecInteractionNotAllowed`. Such a read is told apart by the
+/// keychain's lock state, looked at after the read; while unlocked, the
+/// item is read once more and the state looked at again, so a keychain
+/// unlocked or locked in between is never taken for an item this build may
+/// not read.
+#[cfg(all(feature = "os-keystore", target_os = "macos"))]
 mod os_keystore {
-    use super::{keystore_secret, keystore_text, NetError};
+    use super::{keystore_secret, keystore_text, Answer, Miss, NetError};
+    use security_framework::base::Error;
+    use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
+    use security_framework::os::macos::passwords::find_generic_password;
+    use std::path::Path;
     use zeroize::Zeroizing;
 
-    fn entry(service: &str, user: &str) -> Result<keyring::Entry, NetError> {
-        keyring::Entry::new(service, user).map_err(|e| NetError::Store(format!("keystore: {e}")))
+    const ITEM_NOT_FOUND: i32 = -25300;
+    const AUTH_FAILED: i32 = -25293;
+    const INTERACTION_NOT_ALLOWED: i32 = -25308;
+
+    fn would_ask(e: &Error) -> bool {
+        matches!(e.code(), AUTH_FAILED | INTERACTION_NOT_ALLOWED)
     }
 
-    pub fn set(service: &str, user: &str, secret: &[u8]) -> Result<(), NetError> {
-        entry(service, user)?
-            .set_secret(keystore_text(secret).as_bytes())
-            .map_err(|e| NetError::Store(format!("keystore: {e}")))
+    fn text(e: &Error) -> String {
+        format!("{e} ({})", e.code())
     }
 
-    pub fn get(service: &str, user: &str) -> Result<Zeroizing<Vec<u8>>, NetError> {
-        let stored = Zeroizing::new(
-            entry(service, user)?
-                .get_secret()
-                .map_err(|e| NetError::Store(format!("keystore: {e}")))?,
-        );
-        Ok(keystore_secret(&stored))
+    /// The keychain `keyring` reads: the user domain's default one.
+    fn keychain(file: Option<&Path>) -> Result<SecKeychain, Miss> {
+        match file {
+            Some(file) => SecKeychain::open(file),
+            None => SecKeychain::default_for_domain(SecPreferencesDomain::User),
+        }
+        .map_err(|e| Miss::new(Answer::Uncertain, format!("the keychain: {}", text(&e))))
     }
 
-    /// The secret, or `None` when there is no entry.
-    pub fn get_if_any(service: &str, user: &str) -> Result<Option<Zeroizing<Vec<u8>>>, NetError> {
-        match entry(service, user)?.get_secret() {
-            Ok(stored) => Ok(Some(keystore_secret(&Zeroizing::new(stored)))),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(NetError::Store(format!("keystore: {e}"))),
+    /// Whether `keychain` is unlocked; `None` if that can't be told.
+    fn unlocked(keychain: &SecKeychain) -> Option<bool> {
+        crate::private::keychain_unlocked(keychain).ok()
+    }
+
+    pub fn read(
+        service: &str,
+        user: &str,
+        file: Option<&Path>,
+    ) -> Result<Zeroizing<Vec<u8>>, Miss> {
+        let keychain = keychain(file)?;
+        let find = || {
+            find_generic_password(Some(std::slice::from_ref(&keychain)), service, user)
+                .map(|(password, _)| keystore_secret(&Zeroizing::new(password.to_vec())))
+        };
+        let first = match find() {
+            Ok(secret) => return Ok(secret),
+            Err(e) if e.code() == ITEM_NOT_FOUND => {
+                return Err(Miss::new(Answer::Gone, text(&e)));
+            }
+            Err(e) if would_ask(&e) => e,
+            Err(e) => return Err(Miss::new(Answer::Uncertain, text(&e))),
+        };
+        match unlocked(&keychain) {
+            Some(false) => return Err(Miss::new(Answer::Locked, text(&first))),
+            None => {
+                return Err(Miss::new(
+                    Answer::Uncertain,
+                    format!("{}; the lock state can't be read", text(&first)),
+                ))
+            }
+            Some(true) => {}
+        }
+        match find() {
+            Ok(secret) => Ok(secret),
+            Err(e) if would_ask(&e) && unlocked(&keychain) == Some(true) => Err(Miss::new(
+                Answer::NotTrusted,
+                format!("{}; the keychain is unlocked", text(&e)),
+            )),
+            Err(e) => Err(Miss::new(
+                Answer::Uncertain,
+                format!("{}, then {}", text(&first), text(&e)),
+            )),
         }
     }
 
-    pub fn delete(service: &str, user: &str) -> Result<(), NetError> {
+    pub fn set(service: &str, user: &str, secret: &[u8], file: Option<&Path>) -> Result<(), Miss> {
+        let keychain = keychain(file)?;
+        keychain
+            .set_generic_password(service, user, keystore_text(secret).as_bytes())
+            .map_err(|e| {
+                let answer = if would_ask(&e) && unlocked(&keychain) == Some(false) {
+                    Answer::Locked
+                } else {
+                    Answer::Uncertain
+                };
+                Miss::new(answer, text(&e))
+            })
+    }
+
+    pub fn delete(service: &str, user: &str, file: Option<&Path>) -> Result<(), NetError> {
+        let keychain = keychain(file)?;
+        match find_generic_password(Some(std::slice::from_ref(&keychain)), service, user) {
+            Ok((_, item)) => {
+                item.delete();
+                Ok(())
+            }
+            Err(e) if e.code() == ITEM_NOT_FOUND => Ok(()),
+            Err(e) => Err(NetError::Store(format!("keystore: {}", text(&e)))),
+        }
+    }
+}
+
+/// The OS keystore on other systems (feature `os-keystore`, on by default):
+/// Windows Credential Manager or the Secret Service, through `keyring`.
+/// The relay builds without it: it keeps no endpoint identity, and a static
+/// Linux build cannot link the Secret Service client.
+#[cfg(all(feature = "os-keystore", not(target_os = "macos")))]
+mod os_keystore {
+    use super::{keystore_secret, keystore_text, Answer, Miss, NetError};
+    use std::path::Path;
+    use zeroize::Zeroizing;
+
+    fn entry(service: &str, user: &str) -> Result<keyring::Entry, Miss> {
+        keyring::Entry::new(service, user).map_err(|e| Miss::new(Answer::Uncertain, e.to_string()))
+    }
+
+    pub fn set(service: &str, user: &str, secret: &[u8], _: Option<&Path>) -> Result<(), Miss> {
+        entry(service, user)?
+            .set_secret(keystore_text(secret).as_bytes())
+            .map_err(|e| Miss::new(Answer::Uncertain, e.to_string()))
+    }
+
+    pub fn read(service: &str, user: &str, _: Option<&Path>) -> Result<Zeroizing<Vec<u8>>, Miss> {
+        match entry(service, user)?.get_secret() {
+            Ok(stored) => Ok(keystore_secret(&Zeroizing::new(stored))),
+            Err(keyring::Error::NoEntry) => Err(Miss::new(Answer::Gone, "no entry")),
+            Err(e) => Err(Miss::new(Answer::Uncertain, e.to_string())),
+        }
+    }
+
+    pub fn delete(service: &str, user: &str, _: Option<&Path>) -> Result<(), NetError> {
         match entry(service, user)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(NetError::Store(format!("keystore: {e}"))),
@@ -1021,27 +1465,22 @@ mod os_keystore {
 
 #[cfg(not(feature = "os-keystore"))]
 mod os_keystore {
-    use super::NetError;
+    use super::{Answer, Miss, NetError};
+    use std::path::Path;
     use zeroize::Zeroizing;
 
-    fn none() -> NetError {
-        NetError::Store("keystore: this build has no OS keystore".into())
+    const NONE: &str = "this build has no OS keystore";
+
+    pub fn set(_: &str, _: &str, _: &[u8], _: Option<&Path>) -> Result<(), Miss> {
+        Err(Miss::new(Answer::Uncertain, NONE))
     }
 
-    pub fn set(_service: &str, _user: &str, _secret: &[u8]) -> Result<(), NetError> {
-        Err(none())
+    pub fn read(_: &str, _: &str, _: Option<&Path>) -> Result<Zeroizing<Vec<u8>>, Miss> {
+        Err(Miss::new(Answer::Uncertain, NONE))
     }
 
-    pub fn get(_service: &str, _user: &str) -> Result<Zeroizing<Vec<u8>>, NetError> {
-        Err(none())
-    }
-
-    pub fn get_if_any(_service: &str, _user: &str) -> Result<Option<Zeroizing<Vec<u8>>>, NetError> {
-        Err(none())
-    }
-
-    pub fn delete(_service: &str, _user: &str) -> Result<(), NetError> {
-        Err(none())
+    pub fn delete(_: &str, _: &str, _: Option<&Path>) -> Result<(), NetError> {
+        Err(NetError::Store(format!("keystore: {NONE}")))
     }
 }
 
@@ -1163,21 +1602,27 @@ mod tests {
         assert_eq!(keystore_secret(&secret).as_slice(), secret);
     }
 
-    /// A keystore in memory that behaves like the macOS Keychain towards a
-    /// series of builds: an item trusts the build that made it, or every
-    /// build of its team if a team-signed build made it. Reading, changing
-    /// or removing an item the current build isn't trusted for asks the
-    /// user (a prompt, counted), and the prompt can be refused. An item that
-    /// isn't there is not asked about.
+    /// A keystore in memory that behaves like the macOS Keychain with
+    /// dialogs off ([`never_ask`]) towards a series of builds: an item
+    /// trusts the build that made it, or every build of its team if a
+    /// team-signed build made it. Nothing ever asks the user. Reading an
+    /// item the current build isn't trusted for fails at once
+    /// ([`Answer::NotTrusted`], counted). While locked, reading an item that
+    /// is there, or writing, fails ([`Answer::Locked`]); an item that isn't
+    /// there is [`Answer::Gone`], locked or not (as measured on macOS 26). A
+    /// read can be made to answer something else ([`FakeKeystore::answer`]),
+    /// and an item is never written over with another secret.
     #[derive(Debug, Default)]
     pub(super) struct FakeKeystore {
         build: Mutex<(Option<Mode>, u32)>,
-        refuse: AtomicBool,
-        /// Prompts from this number on (counted since the last update) are
-        /// refused: one allowed, the next denied.
-        refuse_after: AtomicUsize,
+        locked: AtomicBool,
+        /// Every item may be read by every build, as if each had once been
+        /// allowed for all applications.
+        open: AtomicBool,
+        refuse_writes: AtomicBool,
+        answers: Mutex<HashMap<(Service, String), Answer>>,
         calls: AtomicUsize,
-        prompts: AtomicUsize,
+        denied: AtomicUsize,
         entries: Mutex<HashMap<(Service, String), FakeItem>>,
     }
 
@@ -1188,7 +1633,6 @@ mod tests {
         fn new(mode: Mode) -> Arc<Self> {
             let fake = Arc::new(Self::default());
             fake.update_to(mode);
-            fake.refuse_after.store(usize::MAX, Ordering::SeqCst);
             fake
         }
 
@@ -1196,6 +1640,7 @@ mod tests {
             Keystore {
                 fake: Some(self.clone()),
                 real_as: None,
+                keychain_file: None,
             }
         }
 
@@ -1204,21 +1649,40 @@ mod tests {
         }
 
         /// The next build, of the kind `mode` is: Own is team-signed;
-        /// Shared stands for an ad hoc macOS build from before this change
-        /// (or Linux, where nothing asks); Files never writes.
+        /// Shared stands for an ad hoc macOS build from before team signing
+        /// (or Linux, where nothing is refused); Files never writes.
         fn update_to(&self, mode: Mode) {
             let mut build = self.build.lock().unwrap();
             *build = (Some(mode), build.1 + 1);
             self.calls.store(0, Ordering::SeqCst);
-            self.prompts.store(0, Ordering::SeqCst);
+            self.denied.store(0, Ordering::SeqCst);
         }
 
         fn calls(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
         }
 
-        fn prompts(&self) -> usize {
-            self.prompts.load(Ordering::SeqCst)
+        /// Reads refused because the item doesn't trust this build.
+        fn denied(&self) -> usize {
+            self.denied.load(Ordering::SeqCst)
+        }
+
+        fn lock(&self, locked: bool) {
+            self.locked.store(locked, Ordering::SeqCst);
+        }
+
+        fn open_to_all(&self) {
+            self.open.store(true, Ordering::SeqCst);
+        }
+
+        /// Reads of this item answer `answer` from now on (`None`: as the
+        /// item is).
+        fn answer(&self, service: Service, user: &str, answer: Option<Answer>) {
+            let mut answers = self.answers.lock().unwrap();
+            match answer {
+                Some(answer) => answers.insert((service, user.to_owned()), answer),
+                None => answers.remove(&(service, user.to_owned())),
+            };
         }
 
         fn holds(&self, service: Service, user: &str) -> bool {
@@ -1232,86 +1696,95 @@ mod tests {
                 .map(|(secret, _)| secret.clone())
         }
 
-        /// Count the call; ask the user if the item exists and doesn't
-        /// trust this build.
-        fn ask(&self, trusts: Option<Option<u32>>) -> Result<(), NetError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
+        /// The item is gone, as if removed in Keychain Access.
+        fn remove(&self, service: Service, user: &str) {
+            self.entries
+                .lock()
+                .unwrap()
+                .remove(&(service, user.to_owned()));
+        }
+
+        /// Every item's name.
+        fn names(&self) -> Vec<(Service, String)> {
+            let mut names: Vec<_> = self.entries.lock().unwrap().keys().cloned().collect();
+            names.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+            names
+        }
+
+        fn trusted(&self, trusts: Option<u32>) -> bool {
             let (mode, id) = *self.build.lock().unwrap();
-            let trusted = match trusts {
-                None => true,
-                Some(None) => mode == Some(Mode::Own),
-                Some(Some(build)) => build == id,
-            };
-            if trusted {
-                return Ok(());
-            }
-            let prompt = self.prompts.fetch_add(1, Ordering::SeqCst);
-            if self.refuse.load(Ordering::SeqCst)
-                || prompt >= self.refuse_after.load(Ordering::SeqCst)
-            {
-                return Err(NetError::Store("keystore: the user refused".into()));
-            }
-            Ok(())
+            self.open.load(Ordering::SeqCst)
+                || match trusts {
+                    None => mode == Some(Mode::Own),
+                    Some(build) => build == id,
+                }
         }
 
-        fn trusts(&self, service: Service, user: &str) -> Option<Option<u32>> {
-            let entries = self.entries.lock().unwrap();
-            entries
-                .get(&(service, user.to_owned()))
-                .map(|(_, trusts)| *trusts)
-        }
-
-        pub(super) fn set(
-            &self,
-            service: Service,
-            user: &str,
-            secret: &[u8],
-        ) -> Result<(), NetError> {
-            let trusts = self.trusts(service, user);
-            self.ask(trusts)?;
+        pub(super) fn set(&self, service: Service, user: &str, secret: &[u8]) -> Result<(), Miss> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.refuse_writes.load(Ordering::SeqCst) {
+                return Err(Miss::new(Answer::Uncertain, "the write was refused"));
+            }
+            if self.locked.load(Ordering::SeqCst) {
+                return Err(Miss::new(Answer::Locked, "locked"));
+            }
             let (mode, id) = *self.build.lock().unwrap();
             assert_ne!(
                 mode,
                 Some(Mode::Files),
                 "a build without a team wrote to the keystore"
             );
+            let mut entries = self.entries.lock().unwrap();
+            let key = (service, user.to_owned());
             // Changing an item keeps whom it trusts.
-            let trusts = trusts.unwrap_or(if mode == Some(Mode::Own) {
-                None
-            } else {
-                Some(id)
-            });
-            self.entries
-                .lock()
-                .unwrap()
-                .insert((service, user.into()), (secret.to_vec(), trusts));
+            let trusts = match entries.get(&key) {
+                Some((old, trusts)) => {
+                    assert_eq!(old, secret, "the secret of {key:?} was written over");
+                    *trusts
+                }
+                None if mode == Some(Mode::Own) => None,
+                None => Some(id),
+            };
+            entries.insert(key, (secret.to_vec(), trusts));
             Ok(())
         }
 
-        pub(super) fn get(
+        pub(super) fn read(
             &self,
             service: Service,
             user: &str,
-        ) -> Result<Zeroizing<Vec<u8>>, NetError> {
-            self.get_if_any(service, user)?
-                .ok_or_else(|| NetError::Store("keystore: no entry".into()))
-        }
-
-        pub(super) fn get_if_any(
-            &self,
-            service: Service,
-            user: &str,
-        ) -> Result<Option<Zeroizing<Vec<u8>>>, NetError> {
-            self.ask(self.trusts(service, user))?;
-            Ok(self.secret(service, user).map(Zeroizing::new))
+        ) -> Result<Zeroizing<Vec<u8>>, Miss> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(answer) = self
+                .answers
+                .lock()
+                .unwrap()
+                .get(&(service, user.to_owned()))
+            {
+                return Err(Miss::new(*answer, format!("{answer:?} (made so)")));
+            }
+            let item = self
+                .entries
+                .lock()
+                .unwrap()
+                .get(&(service, user.to_owned()))
+                .cloned();
+            let Some((secret, trusts)) = item else {
+                return Err(Miss::new(Answer::Gone, "no item"));
+            };
+            if self.locked.load(Ordering::SeqCst) {
+                return Err(Miss::new(Answer::Locked, "locked"));
+            }
+            if !self.trusted(trusts) {
+                self.denied.fetch_add(1, Ordering::SeqCst);
+                return Err(Miss::new(Answer::NotTrusted, "not trusted"));
+            }
+            Ok(Zeroizing::new(secret))
         }
 
         pub(super) fn delete(&self, service: Service, user: &str) -> Result<(), NetError> {
-            self.ask(self.trusts(service, user))?;
-            self.entries
-                .lock()
-                .unwrap()
-                .remove(&(service, user.to_owned()));
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.remove(service, user);
             Ok(())
         }
     }
@@ -1366,7 +1839,8 @@ mod tests {
             let created = store.create(KeyStorage::OsKeystore, "ep1").unwrap();
             public.get_or_insert(created.public_key());
         }
-        let seed = relay_seed_in(dir, "ep1", KeyStorage::OsKeystore, &fake.keystore()).unwrap();
+        let seed =
+            relay_seed_in(dir, "ep1", KeyStorage::OsKeystore, &fake.keystore(), false).unwrap();
         (public.unwrap(), seed)
     }
 
@@ -1383,7 +1857,7 @@ mod tests {
         for (store, _) in stores(dir, &fake.keystore()) {
             storage.get_or_insert(store.load(false)?.storage());
         }
-        relay_seed_in(dir, "ep1", storage.unwrap(), &fake.keystore())
+        relay_seed_in(dir, "ep1", storage.unwrap(), &fake.keystore(), false)
     }
 
     fn seed_file(dir: &Path) -> Option<Vec<u8>> {
@@ -1515,96 +1989,355 @@ mod tests {
             if build == Mode::Files || asked == KeyStorage::File {
                 assert_eq!(fake.calls(), 0, "{row}: the keystore was asked");
             }
-            assert_eq!(fake.prompts(), 0, "{row}");
+            assert_eq!(fake.denied(), 0, "{row}");
             fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    fn status(result: Result<impl std::fmt::Debug, NetError>) -> Option<i32> {
+        result.expect_err("loaded").exit_status()
+    }
+
+    fn identity_bytes(dir: &Path) -> Vec<u8> {
+        fs::read(dir.join(IDENTITY_FILE)).unwrap()
+    }
+
+    /// The rule a load that found no key decides by, answer by answer, for
+    /// each kind of build. Other systems never decide anything.
+    #[test]
+    fn what_the_places_answered_decides_the_status() {
+        use Answer::{Gone, Locked, NotTrusted, Uncertain};
+        // Rows: the answers -> the status for a team-signed build, for one
+        // without a team.
+        let rows: [(&[Answer], Option<i32>, Option<i32>); 10] = [
+            (&[Gone], Some(20), Some(20)),
+            (&[Gone, Gone, Gone], Some(20), Some(20)),
+            (&[NotTrusted], Some(20), Some(22)),
+            (&[Gone, NotTrusted], Some(20), Some(22)),
+            (&[Locked], Some(21), Some(21)),
+            (&[Gone, Locked, NotTrusted], Some(21), Some(21)),
+            (&[Uncertain], None, None),
+            (&[Gone, Uncertain], None, None),
+            (&[Uncertain, NotTrusted], None, None),
+            (&[], None, None),
+        ];
+        for (answers, own, files) in rows {
+            let misses: Vec<Miss> = answers.iter().map(|a| Miss::new(*a, "x")).collect();
+            assert_eq!(
+                verdict(Mode::Own, &misses).exit_status(),
+                own,
+                "{answers:?}"
+            );
+            assert_eq!(
+                verdict(Mode::Files, &misses).exit_status(),
+                files,
+                "{answers:?}"
+            );
+            assert_eq!(
+                verdict(Mode::Shared, &misses).exit_status(),
+                None,
+                "{answers:?}"
+            );
         }
     }
 
     /// The case nightly users are in: an ad hoc nightly kept the keys and
     /// the relay seed in Keychain items only it was trusted for. The first
-    /// team-signed build asks once per item, moves each to an item it makes
-    /// itself, and from then on no build of the team asks again.
+    /// team-signed build may not read them and asks nobody: the identity is
+    /// lost (20), nothing is written, and every later start says the same
+    /// without a dialog. A build without a team says the items are another
+    /// build's (22).
     #[test]
-    fn a_team_signed_build_asks_once_per_old_item_and_never_again() {
+    fn old_items_this_build_may_not_read_are_lost_without_asking() {
+        for (build, expected) in [(Mode::Own, 20), (Mode::Files, 22)] {
+            let fake = FakeKeystore::new(Mode::Shared);
+            let dir = temp_dir("idlost");
+            made_by(&dir, &fake, Mode::Shared);
+            let before = identity_bytes(&dir);
+            let items = fake.names();
+            for _ in 0..3 {
+                fake.update_to(build);
+                assert_eq!(status(start(&dir, &fake)), Some(expected), "{build:?}");
+                assert!(fake.denied() > 0);
+            }
+            assert_eq!(identity_bytes(&dir), before);
+            assert_eq!(fake.names(), items, "{build:?}: an item was written");
+            assert!(!dir.join(FILE_KEY_FILE).exists());
+            assert_eq!(seed_file(&dir), None);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// Old items this build may read (made by the team, or allowed for
+    /// every application) move into the build's own items without a
+    /// dialog, and from then on no build of the team reads the old ones.
+    #[test]
+    fn readable_old_items_move_to_own_items() {
         let fake = FakeKeystore::new(Mode::Shared);
         let dir = temp_dir("idown");
         let (public, seed) = made_by(&dir, &fake, Mode::Shared);
+        fake.open_to_all();
         fake.update_to(Mode::Own);
         assert_eq!(start(&dir, &fake).unwrap().as_slice(), seed.as_slice());
-        // The identity key, the relay seed, the Plus key.
-        assert_eq!(fake.prompts(), 3);
         for (store, user) in stores(&dir, &fake.keystore()) {
             let moved = record(&dir, store.file);
             assert_eq!(moved.storage, OWN_KEYCHAIN);
             assert_eq!(moved.keyring_user.as_deref(), Some(user));
             assert!(fake.holds(OWN, user));
-            // Removing the old item could ask the user, so it stays.
+            // The old item stays.
             assert!(fake.holds(SHARED, user));
             assert!(!dir.join(store.file_key_file).exists());
         }
         assert_eq!(own_seed(&fake).as_deref(), Some(seed.as_slice()));
         assert!(fake.holds(SHARED, SEED));
-        assert_eq!(seed_file(&dir), None);
-        for _ in 0..3 {
-            assert_eq!(start(&dir, &fake).unwrap().as_slice(), seed.as_slice());
+        // The next update: another build, same team; the old items are
+        // gone by now.
+        for user in ["endpoint-ep1", "endpoint-ep1-plus", SEED] {
+            fake.remove(SHARED, user);
         }
-        assert_eq!(fake.prompts(), 3, "asked again after the move");
-        // The next update: another build, same team.
         fake.update_to(Mode::Own);
         assert_eq!(start(&dir, &fake).unwrap().as_slice(), seed.as_slice());
         assert_eq!(load_identity(&dir, &fake).public_key(), public);
-        assert_eq!(fake.prompts(), 0, "a later team build was asked");
+        assert_eq!(fake.denied(), 0);
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Refusing the prompt for the key fails the load and changes nothing;
-    /// refusing it for the seed leaves the record on the old item and makes
-    /// no new seed. Once the user allows it, the same key and seed move.
+    /// The identity's own item is gone (removed, or a reset Keychain): lost.
+    /// A seed item gone while state here was derived from it is lost too;
+    /// with nothing derived from it yet, a new seed is made as before.
     #[test]
-    fn a_refused_prompt_makes_no_new_identity_and_no_new_seed() {
-        // Rows: which prompt is refused: the key's (0) or the seed's (1).
-        for refused in [0, 1] {
-            let fake = FakeKeystore::new(Mode::Shared);
-            let dir = temp_dir("idrefuse");
-            let (public, seed) = made_by(&dir, &fake, Mode::Shared);
-            let store = IdentityStore::new(&dir).with_keystore(fake.keystore());
-            let before = fs::read(dir.join(IDENTITY_FILE)).unwrap();
-            fake.update_to(Mode::Own);
-            fake.refuse_after.store(refused, Ordering::SeqCst);
-            let loaded = store.load(false);
-            assert_eq!(fs::read(dir.join(IDENTITY_FILE)).unwrap(), before);
-            assert!(!fake.holds(OWN, SEED));
-            if refused == 0 {
-                assert!(loaded.is_err());
-                assert!(!fake.holds(OWN, "endpoint-ep1"));
-            } else {
-                let loaded = loaded.unwrap();
-                assert_eq!(loaded.public_key(), public);
-                assert!(loaded.move_failed().is_some());
-                // The seed is not given out this start, and none is made.
-                let now = relay_seed_in(&dir, "ep1", loaded.storage(), &fake.keystore());
-                assert!(now.is_err());
-                assert!(!fake.holds(OWN, SEED));
+    fn a_missing_item_is_a_lost_identity() {
+        let fake = FakeKeystore::new(Mode::Own);
+        let dir = temp_dir("idgone");
+        made_by(&dir, &fake, Mode::Own);
+        fake.remove(OWN, SEED);
+        let derived = |d| relay_seed_in(&dir, "ep1", KeyStorage::OsKeystore, &fake.keystore(), d);
+        assert_eq!(status(derived(true)), Some(20));
+        assert!(!fake.holds(OWN, SEED));
+        let seed = derived(false).unwrap();
+        assert_eq!(derived(true).unwrap().as_slice(), seed.as_slice());
+        fake.remove(OWN, "endpoint-ep1");
+        let before = identity_bytes(&dir);
+        assert_eq!(status(start(&dir, &fake)), Some(20));
+        assert_eq!(identity_bytes(&dir), before);
+        // Through the endpoint, as `serve` and the caller commands load it.
+        THREAD_KEYSTORE.with(|k| *k.borrow_mut() = Some(fake.clone()));
+        let ep_dir = temp_dir("epgone");
+        let (endpoint, _) =
+            crate::endpoint::Endpoint::create(&ep_dir, None, KeyStorage::OsKeystore).unwrap();
+        let user = keyring_user(endpoint.endpoint_id());
+        drop(endpoint);
+        fake.remove(OWN, &user);
+        let endpoint = crate::endpoint::Endpoint::open(&ep_dir).unwrap();
+        assert_eq!(status(endpoint.load_identity(false)), Some(20));
+        THREAD_KEYSTORE.with(|k| *k.borrow_mut() = None);
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&ep_dir).unwrap();
+    }
+
+    /// A locked Keychain decides nothing: no new identity, no new seed,
+    /// nothing written; once unlocked the same keys load.
+    #[test]
+    fn a_locked_keychain_decides_nothing() {
+        // Rows: who made the items -> the build that loads them.
+        for (maker, build) in [(Mode::Own, Mode::Own), (Mode::Shared, Mode::Own)] {
+            let fake = FakeKeystore::new(maker);
+            let dir = temp_dir("idlocked");
+            let (public, seed) = made_by(&dir, &fake, maker);
+            fake.open_to_all();
+            let before = identity_bytes(&dir);
+            let items = fake.names();
+            fake.update_to(build);
+            fake.lock(true);
+            assert_eq!(status(start(&dir, &fake)), Some(21), "{maker:?}");
+            if maker == Mode::Own {
+                let seed_now =
+                    relay_seed_in(&dir, "ep1", KeyStorage::OsKeystore, &fake.keystore(), true);
+                assert_eq!(status(seed_now), Some(21));
+                // A new endpoint's key can't be stored either.
+                let other = temp_dir("idlocked2");
+                let made = IdentityStore::new(&other)
+                    .with_keystore(fake.keystore())
+                    .create(KeyStorage::OsKeystore, "ep2");
+                assert_eq!(status(made), Some(21));
+                assert!(!other.join(IDENTITY_FILE).exists());
+                fs::remove_dir_all(&other).unwrap();
             }
-            assert!(!dir.join(FILE_KEY_FILE).exists());
-            assert_eq!(seed_file(&dir), None);
-            // The next start is allowed: only what hadn't moved is asked for.
-            fake.update_to(Mode::Own);
-            fake.refuse_after.store(usize::MAX, Ordering::SeqCst);
+            assert_eq!(identity_bytes(&dir), before);
+            assert_eq!(fake.names(), items);
+            fake.lock(false);
             assert_eq!(start(&dir, &fake).unwrap().as_slice(), seed.as_slice());
             assert_eq!(load_identity(&dir, &fake).public_key(), public);
-            assert_eq!(fake.prompts(), 3 - refused, "refused={refused}");
-            assert_eq!(record(&dir, IDENTITY_FILE).storage, OWN_KEYCHAIN);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// A build without a team (a development build) run on the installed
+    /// app's state: the team's items are not lost, they are another
+    /// build's (22), and nothing is written. The team's next build still
+    /// loads them.
+    #[test]
+    fn the_teams_items_are_another_builds_for_a_build_without_a_team() {
+        let fake = FakeKeystore::new(Mode::Own);
+        let dir = temp_dir("idother");
+        let (public, seed) = made_by(&dir, &fake, Mode::Own);
+        let before = identity_bytes(&dir);
+        fake.update_to(Mode::Files);
+        assert_eq!(status(start(&dir, &fake)), Some(22));
+        assert_eq!(identity_bytes(&dir), before);
+        assert!(!dir.join(FILE_KEY_FILE).exists());
+        fake.update_to(Mode::Own);
+        assert_eq!(start(&dir, &fake).unwrap().as_slice(), seed.as_slice());
+        assert_eq!(load_identity(&dir, &fake).public_key(), public);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The Keychain won't take a new endpoint's key: `init` fails with 23
+    /// and leaves no identity. Headless (keystore or file) still falls back
+    /// to the file; other systems fail as before.
+    #[test]
+    fn a_key_the_keychain_will_not_take_fails_with_its_own_status() {
+        // Rows: the build, the storage asked for -> the status, or `Ok`.
+        let rows = [
+            (Mode::Own, KeyStorage::OsKeystore, Some(23)),
+            (Mode::Own, KeyStorage::KeystoreOrFile, None),
+            (Mode::Shared, KeyStorage::OsKeystore, None),
+        ];
+        for (build, asked, expected) in rows {
+            let fake = FakeKeystore::new(build);
+            fake.refuse_writes.store(true, Ordering::SeqCst);
+            THREAD_KEYSTORE.with(|k| *k.borrow_mut() = Some(fake.clone()));
+            let dir = temp_dir("idrefused");
+            let made = crate::endpoint::Endpoint::create(&dir, None, asked);
+            match (asked, made) {
+                (KeyStorage::KeystoreOrFile, made) => {
+                    assert_eq!(made.unwrap().1.storage(), KeyStorage::File);
+                }
+                (_, Err(e)) => {
+                    assert_eq!(e.exit_status(), expected, "{build:?}");
+                    assert!(!dir.join(IDENTITY_FILE).exists());
+                    assert!(!crate::endpoint::Endpoint::exists(&dir));
+                }
+                (_, Ok(_)) => panic!("{build:?}: created"),
+            }
+            THREAD_KEYSTORE.with(|k| *k.borrow_mut() = None);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// An answer that decides nothing (an unknown error) never makes a new
+    /// identity: an ordinary failure, retried later.
+    #[test]
+    fn an_uncertain_answer_is_an_ordinary_failure() {
+        let fake = FakeKeystore::new(Mode::Own);
+        let dir = temp_dir("iduncertain");
+        let (public, _) = made_by(&dir, &fake, Mode::Own);
+        fake.answer(OWN, "endpoint-ep1", Some(Answer::Uncertain));
+        let failed = IdentityStore::new(&dir)
+            .with_keystore(fake.keystore())
+            .load(false);
+        assert_eq!(status(failed), None);
+        fake.answer(OWN, "endpoint-ep1", None);
+        assert_eq!(load_identity(&dir, &fake).public_key(), public);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A move cut short: the key is at its new place, the record still
+    /// names the old item, and the old item has gone since. If the new place
+    /// can't be read this time (uncertain), the key is not lost: an ordinary
+    /// failure, and the next load finds it.
+    #[test]
+    fn an_interrupted_move_with_an_unreadable_copy_is_not_lost() {
+        let fake = FakeKeystore::new(Mode::Shared);
+        let dir = temp_dir("idinterrupted");
+        let (public, seed) = made_by(&dir, &fake, Mode::Shared);
+        fake.open_to_all();
+        // The seed's read fails this start: the key moved, the record did not.
+        fake.update_to(Mode::Own);
+        fake.answer(SHARED, SEED, Some(Answer::Uncertain));
+        assert!(load_identity(&dir, &fake).move_failed().is_some());
+        assert!(fake.holds(OWN, "endpoint-ep1"));
+        assert_eq!(record(&dir, IDENTITY_FILE).storage, "os-keystore");
+        fake.answer(SHARED, SEED, None);
+        fake.remove(SHARED, "endpoint-ep1");
+        for answer in [Answer::Uncertain, Answer::Locked] {
+            fake.answer(OWN, "endpoint-ep1", Some(answer));
+            let failed = IdentityStore::new(&dir)
+                .with_keystore(fake.keystore())
+                .load(false);
+            assert_ne!(status(failed), Some(20), "{answer:?}");
+        }
+        // Control: with the new place gone too, the key is lost.
+        fake.answer(OWN, "endpoint-ep1", Some(Answer::Gone));
+        let failed = IdentityStore::new(&dir)
+            .with_keystore(fake.keystore())
+            .load(false);
+        assert_eq!(status(failed), Some(20));
+        fake.answer(OWN, "endpoint-ep1", None);
+        let loaded = load_identity(&dir, &fake);
+        assert_eq!(loaded.public_key(), public);
+        assert_eq!(loaded.move_failed(), None);
+        assert_eq!(start(&dir, &fake).unwrap().as_slice(), seed.as_slice());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The identity key is readable but its relay seed's old item is not:
+    /// the seed is lost, so is the endpoint (20; 22 for a build without a
+    /// team), and no seed is made. A seed read that is locked or uncertain
+    /// decides nothing: the key loads, relays are off, no seed is made, and
+    /// the next start moves the same seed.
+    #[test]
+    fn a_seed_this_build_may_not_read_loses_the_endpoint() {
+        // Rows: the seed's answer, the build -> the status of the load
+        // (`None`: the key loads).
+        let rows = [
+            (Answer::NotTrusted, Mode::Own, Some(20)),
+            (Answer::NotTrusted, Mode::Files, Some(22)),
+            (Answer::Locked, Mode::Own, None),
+            (Answer::Uncertain, Mode::Own, None),
+            (Answer::Uncertain, Mode::Files, None),
+        ];
+        for (answer, build, expected) in rows {
+            let row = format!("{answer:?} {build:?}");
+            let fake = FakeKeystore::new(Mode::Shared);
+            let dir = temp_dir("seedlost");
+            let (public, seed) = made_by(&dir, &fake, Mode::Shared);
+            fake.open_to_all();
+            let before = identity_bytes(&dir);
+            fake.update_to(build);
+            fake.answer(SHARED, SEED, Some(answer));
+            let loaded = IdentityStore::new(&dir)
+                .with_keystore(fake.keystore())
+                .load(false);
+            match expected {
+                Some(_) => assert_eq!(status(loaded), expected, "{row}"),
+                None => {
+                    let loaded = loaded.unwrap();
+                    assert_eq!(loaded.public_key(), public, "{row}");
+                    assert!(loaded.move_failed().is_some(), "{row}");
+                    let now = relay_seed_in(&dir, "ep1", loaded.storage(), &fake.keystore(), false);
+                    assert!(now.is_err(), "{row}");
+                }
+            }
+            assert_eq!(identity_bytes(&dir), before, "{row}");
+            assert!(!fake.holds(OWN, SEED), "{row}");
+            assert_eq!(seed_file(&dir), None, "{row}");
+            fake.answer(SHARED, SEED, None);
+            fake.update_to(build);
+            assert_eq!(
+                start(&dir, &fake).unwrap().as_slice(),
+                seed.as_slice(),
+                "{row}"
+            );
             fs::remove_dir_all(&dir).unwrap();
         }
     }
 
     /// Keys and a seed an ad hoc or unsigned build kept in owner-only
     /// files, made there or moved there from an older build's items, move
-    /// into the team-signed build's own items without asking, and the files
-    /// go.
+    /// into the team-signed build's own items, and the files go.
     #[test]
-    fn files_from_a_build_without_a_team_move_to_own_items_without_asking() {
+    fn files_from_a_build_without_a_team_move_to_own_items() {
         // Rows: the build before the unsigned one, if any.
         for older in [None, Some(Mode::Shared)] {
             let fake = FakeKeystore::new(Mode::Files);
@@ -1613,6 +2346,7 @@ mod tests {
                 None => made_by(&dir, &fake, Mode::Files),
                 Some(older) => {
                     let made = made_by(&dir, &fake, older);
+                    fake.open_to_all();
                     fake.update_to(Mode::Files);
                     start(&dir, &fake).unwrap();
                     made
@@ -1621,7 +2355,6 @@ mod tests {
             assert_eq!(seed_file(&dir).as_deref(), Some(seed.as_slice()));
             fake.update_to(Mode::Own);
             assert_eq!(start(&dir, &fake).unwrap().as_slice(), seed.as_slice());
-            assert_eq!(fake.prompts(), 0, "{older:?}");
             assert_eq!(load_identity(&dir, &fake).public_key(), public);
             for (store, user) in stores(&dir, &fake.keystore()) {
                 assert_eq!(record(&dir, store.file).storage, OWN_KEYCHAIN);
@@ -1645,7 +2378,7 @@ mod tests {
                 store.create(KeyStorage::File, "ep1").unwrap();
             }
             let storage = load_identity(&dir, &fake).storage();
-            let seed = relay_seed_in(&dir, "ep1", storage, &fake.keystore()).unwrap();
+            let seed = relay_seed_in(&dir, "ep1", storage, &fake.keystore(), false).unwrap();
             for later in [Mode::Own, Mode::Files, Mode::Shared] {
                 fake.update_to(later);
                 assert_eq!(start(&dir, &fake).unwrap().as_slice(), seed.as_slice());
@@ -1657,18 +2390,17 @@ mod tests {
     }
 
     /// An ad hoc or unsigned build keeps everything in owner-only files: a
-    /// key and seed an earlier build kept in Keychain items move to files,
-    /// asked for once, and are never asked for again.
+    /// key and seed an earlier build kept in Keychain items it may read
+    /// move to files once, and the items are not read again.
     #[test]
-    fn without_a_team_keychain_secrets_move_to_files_once() {
-        // Rows: the earlier build, and the prompts its items cost.
-        for (earlier, prompts) in [(Mode::Shared, 3), (Mode::Own, 3)] {
+    fn without_a_team_readable_keychain_secrets_move_to_files_once() {
+        for earlier in [Mode::Shared, Mode::Own] {
             let fake = FakeKeystore::new(earlier);
             let dir = temp_dir("idmove");
             let (_, seed) = made_by(&dir, &fake, earlier);
+            fake.open_to_all();
             fake.update_to(Mode::Files);
             assert_eq!(start(&dir, &fake).unwrap().as_slice(), seed.as_slice());
-            assert_eq!(fake.prompts(), prompts, "{earlier:?}");
             for (store, user) in stores(&dir, &fake.keystore()) {
                 let moved = record(&dir, store.file);
                 assert_eq!(moved.storage, "file");
@@ -1681,8 +2413,8 @@ mod tests {
             for _ in 0..3 {
                 assert_eq!(start(&dir, &fake).unwrap().as_slice(), seed.as_slice());
             }
-            assert_eq!(fake.calls(), calls, "asked again after the move");
-            // Removing the old items could ask the user, so they stay.
+            assert_eq!(fake.calls(), calls, "read again after the move");
+            // Deleting leaves the old items alone.
             IdentityStore::new(&dir)
                 .with_keystore(fake.keystore())
                 .delete()
@@ -1694,12 +2426,16 @@ mod tests {
         }
     }
 
-    /// Linux and Windows keep using the keystore as before: nothing moves.
+    /// Linux and Windows keep using the keystore as before: nothing moves,
+    /// and a missing entry is an ordinary failure, with no status of its
+    /// own.
     #[test]
     fn on_other_systems_keys_stay_in_the_keystore() {
         let fake = FakeKeystore::new(Mode::Shared);
         let dir = temp_dir("idshared");
         let (_, seed) = made_by(&dir, &fake, Mode::Shared);
+        // Linux and Windows refuse no program.
+        fake.open_to_all();
         fake.update_to(Mode::Shared);
         assert_eq!(start(&dir, &fake).unwrap().as_slice(), seed.as_slice());
         for (store, _) in stores(&dir, &fake.keystore()) {
@@ -1708,46 +2444,67 @@ mod tests {
         }
         assert_eq!(seed_file(&dir), None);
         assert!(!fake.holds(OWN, "endpoint-ep1"));
+        fake.remove(SHARED, SEED);
+        let seed_now = relay_seed_in(&dir, "ep1", KeyStorage::OsKeystore, &fake.keystore(), true);
+        assert!(seed_now.is_ok());
         IdentityStore::new(&dir)
             .with_keystore(fake.keystore())
             .delete()
             .unwrap();
         assert!(!fake.holds(SHARED, "endpoint-ep1"));
+        fs::write(dir.join(IDENTITY_FILE), {
+            let mut file = IdentityFile {
+                version: 1,
+                public_key: hex(SoftwareKey::generate(&mut os_rng()).public_key().as_bytes()),
+                storage: "os-keystore".into(),
+                keyring_user: None,
+            };
+            file.keyring_user = Some("endpoint-ep1".into());
+            serde_json::to_vec(&file).unwrap()
+        })
+        .unwrap();
+        for answer in [Answer::Gone, Answer::Locked, Answer::NotTrusted] {
+            fake.answer(SHARED, "endpoint-ep1", Some(answer));
+            let failed = IdentityStore::new(&dir)
+                .with_keystore(fake.keystore())
+                .load(false);
+            assert_eq!(status(failed), None, "{answer:?}");
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Deleting removes the build's own item; an older build's item stays,
-    /// since removing it can ask the user.
+    /// Deleting removes the build's own item; an older build's item stays.
     #[test]
-    fn deleting_removes_only_items_that_dont_ask() {
+    fn deleting_removes_only_the_builds_own_items() {
         let fake = FakeKeystore::new(Mode::Shared);
         let dir = temp_dir("iddelete");
         made_by(&dir, &fake, Mode::Shared);
+        fake.open_to_all();
         fake.update_to(Mode::Own);
         start(&dir, &fake).unwrap();
         fake.update_to(Mode::Own);
         let store = IdentityStore::new(&dir).with_keystore(fake.keystore());
         store.delete().unwrap();
         assert!(!store.exists());
-        assert_eq!(fake.prompts(), 0);
         assert!(!fake.holds(OWN, "endpoint-ep1"));
         assert!(fake.holds(SHARED, "endpoint-ep1"));
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// After the seed was refused, every later build, of any kind, still
-    /// gets the original seed.
+    /// After a seed read that decided nothing, every later build, of any
+    /// kind, still gets the original seed.
     #[test]
-    fn a_refused_seed_is_never_replaced_by_a_later_build() {
+    fn a_seed_not_moved_is_never_replaced_by_a_later_build() {
         for first in [Mode::Own, Mode::Files] {
             for later in [Mode::Own, Mode::Files] {
                 let fake = FakeKeystore::new(Mode::Shared);
                 let dir = temp_dir("seedleft");
                 let (_, earlier) = made_by(&dir, &fake, Mode::Shared);
+                fake.open_to_all();
                 fake.update_to(first);
-                fake.refuse_after.store(1, Ordering::SeqCst);
+                fake.answer(SHARED, SEED, Some(Answer::Uncertain));
                 assert!(start(&dir, &fake).is_err());
-                fake.refuse_after.store(usize::MAX, Ordering::SeqCst);
+                fake.answer(SHARED, SEED, None);
                 fake.update_to(later);
                 let seed = start(&dir, &fake).unwrap();
                 assert_eq!(seed.as_slice(), earlier.as_slice(), "{first:?} {later:?}");
@@ -1760,7 +2517,7 @@ mod tests {
     fn a_relay_seed_is_made_only_where_the_record_says_the_identity_is() {
         // Rows: (the identity record, the build, storage passed) -> whether
         // a seed is made. No seed exists anywhere yet. When none may be
-        // made, nothing asks the user and nothing is written.
+        // made, nothing is written.
         #[derive(Clone, Copy, Debug)]
         enum Record {
             Missing,
@@ -1809,10 +2566,10 @@ mod tests {
                 }
             }
             fake.update_to(build);
-            let first = relay_seed_in(&dir, "ep1", asked, &fake.keystore());
-            assert_eq!(fake.prompts(), 0, "{row}");
+            let first = relay_seed_in(&dir, "ep1", asked, &fake.keystore(), false);
+            assert_eq!(fake.denied(), 0, "{row}");
             if made {
-                let again = relay_seed_in(&dir, "ep1", asked, &fake.keystore()).unwrap();
+                let again = relay_seed_in(&dir, "ep1", asked, &fake.keystore(), false).unwrap();
                 assert_eq!(first.unwrap().as_slice(), again.as_slice(), "{row}");
             } else {
                 assert!(first.is_err(), "{row}");
@@ -1824,44 +2581,42 @@ mod tests {
     }
 
     /// A move cut short after the key reached its new place (a crash, a
-    /// failed write, a refused seed): the next load takes the key from
-    /// there and doesn't ask for it, so a refusal then can't block a key
-    /// that has moved.
+    /// failed write, a seed read that decided nothing): the next load takes
+    /// the key from there and doesn't read the old item for it.
     #[test]
-    fn a_move_cut_short_finishes_without_asking_for_the_key_again() {
+    fn a_move_cut_short_finishes_without_reading_the_old_key_again() {
         for build in [Mode::Own, Mode::Files] {
             let fake = FakeKeystore::new(Mode::Shared);
             let dir = temp_dir("idcut");
             let (public, seed) = made_by(&dir, &fake, Mode::Shared);
-            // The seed's prompt is refused: the key is moved, the record is
-            // not switched.
+            fake.open_to_all();
             fake.update_to(build);
-            fake.refuse_after.store(1, Ordering::SeqCst);
+            fake.answer(SHARED, SEED, Some(Answer::Uncertain));
             assert!(load_identity(&dir, &fake).move_failed().is_some());
-            // Next start: every prompt is refused; the key still loads.
+            // Next start: the old key item can't be read; the key still loads.
             fake.update_to(build);
-            fake.refuse_after.store(0, Ordering::SeqCst);
+            fake.answer(SHARED, "endpoint-ep1", Some(Answer::Uncertain));
             let loaded = load_identity(&dir, &fake);
             assert_eq!(loaded.public_key(), public);
             assert!(loaded.move_failed().is_some());
-            assert_eq!(fake.prompts(), 1, "{build:?}: only the seed was asked for");
-            // The start after: the seed is allowed, and the move finishes.
+            // The start after: the seed reads, and the move finishes.
             fake.update_to(build);
-            fake.refuse_after.store(usize::MAX, Ordering::SeqCst);
+            fake.answer(SHARED, SEED, None);
             let loaded = load_identity(&dir, &fake);
             assert_eq!(loaded.move_failed(), None);
-            assert_eq!(fake.prompts(), 1);
             assert_eq!(
                 record(&dir, IDENTITY_FILE).storage,
                 Place::home(build).record()
             );
-            let now = relay_seed_in(&dir, "ep1", loaded.storage(), &fake.keystore()).unwrap();
+            let now =
+                relay_seed_in(&dir, "ep1", loaded.storage(), &fake.keystore(), false).unwrap();
             assert_eq!(now.as_slice(), seed.as_slice());
             fs::remove_dir_all(&dir).unwrap();
         }
 
-        // Control: a key file with another key is not used; the old item is
-        // asked for the key, and its refusal fails the load.
+        // Control: a key file with another key is not used; the old item
+        // this build may not read is then asked nobody, and the load fails
+        // without deciding the key lost (the file is not a clean "gone").
         let fake = FakeKeystore::new(Mode::Shared);
         let dir = temp_dir("idcut2");
         made_by(&dir, &fake, Mode::Shared);
@@ -1872,16 +2627,15 @@ mod tests {
         )
         .unwrap();
         fake.update_to(Mode::Own);
-        fake.refuse_after.store(0, Ordering::SeqCst);
         let store = IdentityStore::new(&dir).with_keystore(fake.keystore());
-        assert!(store.load(false).is_err());
-        assert_eq!(fake.prompts(), 1);
+        assert_eq!(status(store.load(false)), None);
+        assert_eq!(fake.denied(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The record can't be switched (here: the state folder is read-only):
     /// the key still loads and says why the move failed, and the next load
-    /// finishes it without asking for anything again.
+    /// finishes it.
     #[cfg(unix)]
     #[test]
     fn a_record_that_cant_be_switched_still_loads_and_finishes_later() {
@@ -1890,6 +2644,7 @@ mod tests {
             let fake = FakeKeystore::new(Mode::Shared);
             let dir = temp_dir("idro");
             let (public, seed) = made_by(&dir, &fake, Mode::Shared);
+            fake.open_to_all();
             // So the files the move writes are there already.
             fake.update_to(Mode::Files);
             let store = IdentityStore::new(&dir).with_keystore(fake.keystore());
@@ -1913,7 +2668,8 @@ mod tests {
             assert_eq!(loaded.public_key(), public);
             assert!(loaded.move_failed().is_some());
             assert_eq!(record(&dir, IDENTITY_FILE).storage, "os-keystore");
-            let now = relay_seed_in(&dir, "ep1", loaded.storage(), &fake.keystore()).unwrap();
+            let now =
+                relay_seed_in(&dir, "ep1", loaded.storage(), &fake.keystore(), false).unwrap();
             assert_eq!(now.as_slice(), seed.as_slice(), "{build:?}");
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
             let again = store.load(false).unwrap();
@@ -1922,9 +2678,8 @@ mod tests {
                 record(&dir, IDENTITY_FILE).storage,
                 Place::home(build).record()
             );
-            let now = relay_seed_in(&dir, "ep1", again.storage(), &fake.keystore()).unwrap();
+            let now = relay_seed_in(&dir, "ep1", again.storage(), &fake.keystore(), false).unwrap();
             assert_eq!(now.as_slice(), seed.as_slice(), "{build:?}");
-            assert_eq!(fake.prompts(), 0, "{build:?}");
             fs::remove_dir_all(&dir).unwrap();
         }
     }
@@ -1942,18 +2697,18 @@ mod tests {
         let id = endpoint.endpoint_id().to_owned();
         let earlier = relay_seed(endpoint.dir(), &id, key.storage()).unwrap();
         drop(endpoint);
+        fake.open_to_all();
         let seed_now = |build: Mode| {
             fake.update_to(build);
             let endpoint = Endpoint::open(&dir).unwrap();
             let key = endpoint.load_identity(false).unwrap();
-            relay_seed(endpoint.dir(), &id, key.storage())
+            relay_seed_derived(endpoint.dir(), &id, key.storage(), true)
         };
-
-        // The first team-signed build: the seed's prompt is refused, so
+        // The first team-signed build: the seed's read decides nothing, so
         // relays are off this start, with no new seed.
-        fake.refuse_after.store(1, Ordering::SeqCst);
+        fake.answer(SHARED, &relay_seed_user(&id), Some(Answer::Uncertain));
         assert!(seed_now(Mode::Own).is_err());
-        fake.refuse_after.store(usize::MAX, Ordering::SeqCst);
+        fake.answer(SHARED, &relay_seed_user(&id), None);
         // Later builds: same seed every time.
         for build in [Mode::Own, Mode::Own, Mode::Files, Mode::Own] {
             let seed = seed_now(build).unwrap();
@@ -1964,52 +2719,237 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A lost Plus key is set aside, bytes kept; the next one is made under
+    /// a name no earlier key used, so the old item is never written over.
+    #[test]
+    fn a_lost_plus_key_is_set_aside_and_the_next_gets_a_fresh_name() {
+        let fake = FakeKeystore::new(Mode::Own);
+        let dir = temp_dir("pluslost");
+        made_by(&dir, &fake, Mode::Own);
+        let plus = IdentityStore::plus_key(&dir).with_keystore(fake.keystore());
+        let old = fs::read(dir.join(PLUS_FILE)).unwrap();
+        fake.remove(OWN, "endpoint-ep1-plus");
+        assert_eq!(status(plus.load(false)), Some(20));
+        assert!(!plus.has_set_aside());
+        plus.set_aside(1234).unwrap();
+        assert!(!plus.exists());
+        assert!(plus.has_set_aside());
+        assert_eq!(fs::read(dir.join("plus-key.json.lost-1234")).unwrap(), old);
+        // The identity is untouched.
+        load_identity(&dir, &fake);
+        let fresh = plus.create_fresh(KeyStorage::OsKeystore, "ep1").unwrap();
+        let name = record(&dir, PLUS_FILE).keyring_user.unwrap();
+        assert!(name.starts_with("endpoint-ep1-plus-"), "{name}");
+        assert!(fake.holds(OWN, &name));
+        assert!(!fake.holds(OWN, "endpoint-ep1-plus"));
+        assert_eq!(plus.load(false).unwrap().public_key(), fresh.public_key());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn each_endpoint_has_its_own_keystore_entry() {
         assert_eq!(keyring_user("ab12"), "endpoint-ab12");
         assert_ne!(keyring_user("a"), keyring_user("b"));
     }
 
-    /// The real Keychain, as a build of the kind `mode` is, under test
-    /// service names, so the user's own items are never touched.
+    /// A throwaway keychain file for the real-Keychain tests, in
+    /// `MOUSSE_TEST_KEYCHAIN_DIR` (or the tests' temporary folder). It is
+    /// never added to the keychain search list, and its files are removed
+    /// when dropped. The user's own keychains are never touched.
     #[cfg(all(target_os = "macos", feature = "os-keystore"))]
-    fn real_keychain_as(mode: Mode) -> Keystore {
-        Keystore {
-            fake: None,
-            real_as: Some(mode),
-        }
+    struct TestKeychain {
+        path: PathBuf,
     }
 
-    /// Removes the named items of the test services when dropped.
     #[cfg(all(target_os = "macos", feature = "os-keystore"))]
-    struct TestItems(Keystore, Vec<(Service, String)>);
+    impl TestKeychain {
+        const PASSWORD: &'static str = "mousse-net-test";
 
-    #[cfg(all(target_os = "macos", feature = "os-keystore"))]
-    impl Drop for TestItems {
-        fn drop(&mut self) {
-            for (service, user) in &self.1 {
-                let _ = self.0.delete(*service, user);
+        fn new(tag: &str) -> Self {
+            let dir = std::env::var_os("MOUSSE_TEST_KEYCHAIN_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| temp_dir("keychains"));
+            let path = dir.join(format!("{tag}-{}.keychain", hex(&random_bytes::<6>())));
+            let keychain = Self { path };
+            keychain.security(&["create-keychain", "-p", Self::PASSWORD]);
+            // No locking after a while or on sleep while the test runs.
+            keychain.security(&["set-keychain-settings"]);
+            keychain
+        }
+
+        /// `security <args> <this keychain>`, which must succeed.
+        fn security(&self, args: &[&str]) {
+            let status = std::process::Command::new("/usr/bin/security")
+                .args(args)
+                .arg(&self.path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "security {args:?}");
+        }
+
+        fn lock(&self) {
+            self.security(&["lock-keychain"]);
+        }
+
+        fn unlock(&self) {
+            self.security(&["unlock-keychain", "-p", Self::PASSWORD]);
+        }
+
+        /// The real Keychain, as a build of the kind `mode` is, in this
+        /// file under test service names.
+        fn as_build(&self, mode: Mode) -> Keystore {
+            Keystore {
+                fake: None,
+                real_as: Some(mode),
+                keychain_file: Some(self.path.clone()),
             }
         }
+
+        /// An item no program is trusted for, as an earlier ad hoc build's
+        /// item is for a later build.
+        fn add_untrusted(&self, keystore: &Keystore, service: Service, user: &str, secret: &[u8]) {
+            let name = keystore.service_name(service);
+            let text = hex(secret);
+            self.security(&[
+                "add-generic-password",
+                "-s",
+                name,
+                "-a",
+                user,
+                "-w",
+                &text,
+                "-T",
+                "",
+            ]);
+        }
     }
 
-    /// What an earlier build left in the real Keychain (test service
-    /// names): an identity key and a relay seed for a new endpoint, under
-    /// the old service. The test binary writes them itself, so the Keychain
-    /// trusts it and nothing asks the user.
     #[cfg(all(target_os = "macos", feature = "os-keystore"))]
-    fn earlier_items(
-        dir: &Path,
-        keystore: &Keystore,
-    ) -> (String, SoftwareKey, [u8; 32], TestItems) {
+    impl Drop for TestKeychain {
+        fn drop(&mut self) {
+            let mut db = self.path.clone().into_os_string();
+            db.push("-db");
+            let _ = fs::remove_file(&self.path);
+            let _ = fs::remove_file(PathBuf::from(db));
+        }
+    }
+
+    /// The user's keychain search list, which the tests must leave as it is.
+    #[cfg(all(target_os = "macos", feature = "os-keystore"))]
+    fn search_list() -> Vec<u8> {
+        std::process::Command::new("/usr/bin/security")
+            .args(["list-keychains", "-d", "user"])
+            .output()
+            .unwrap()
+            .stdout
+    }
+
+    /// Runs `load` on its own thread and gives its exit status (`Ok` if it
+    /// loaded). Twenty seconds without an answer means something waits on
+    /// a dialog.
+    #[cfg(all(target_os = "macos", feature = "os-keystore"))]
+    fn answer_of<T: Send + 'static>(
+        load: impl FnOnce() -> Result<T, NetError> + Send + 'static,
+    ) -> Result<T, Option<i32>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load().map_err(|e| e.exit_status()));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(20))
+            .expect("no answer in 20 s: a dialog may be up")
+    }
+
+    /// A record that names an item `user` under the build's own service.
+    #[cfg(all(target_os = "macos", feature = "os-keystore"))]
+    fn own_record(dir: &Path, key: &SoftwareKey, user: &str) {
+        IdentityStore::new(dir)
+            .write_file(&IdentityFile {
+                version: 1,
+                public_key: hex(key.public_key().as_bytes()),
+                storage: OWN_KEYCHAIN.into(),
+                keyring_user: Some(user.into()),
+            })
+            .unwrap();
+    }
+
+    /// With dialogs off, on this Mac's real Keychain (a keychain file of
+    /// its own): an item this program may not read, a missing item and a
+    /// locked keychain each give their status at once, and never a dialog.
+    /// Run by hand on a Mac:
+    /// `MOUSSE_TEST_KEYCHAIN_DIR=<folder> cargo test -p mousse-net-io -- --ignored real_keychain`.
+    #[cfg(all(target_os = "macos", feature = "os-keystore"))]
+    #[test]
+    #[ignore]
+    fn real_keychain_answers_without_dialogs() {
+        use security_framework::os::macos::keychain::SecKeychain;
+        let listed = search_list();
+        never_ask().unwrap();
+        assert_eq!(SecKeychain::user_interaction_allowed().ok(), Some(false));
+        let keychain = TestKeychain::new("answers");
+        let own = keychain.as_build(Mode::Own);
+        let files = keychain.as_build(Mode::Files);
+        let load = |dir: &Path, keystore: &Keystore| {
+            let store = IdentityStore::new(dir).with_keystore(keystore.clone());
+            answer_of(move || store.load(false).map(|key| key.public_key()))
+        };
+
+        // Its own item: loads.
+        let mine = temp_dir("kc-mine");
         let id = hex(&random_bytes::<16>());
-        let items = TestItems(
-            keystore.clone(),
-            [SHARED, OWN]
-                .into_iter()
-                .flat_map(|s| [(s, keyring_user(&id)), (s, relay_seed_user(&id))])
-                .collect(),
-        );
+        let created = IdentityStore::new(&mine)
+            .with_keystore(own.clone())
+            .create(KeyStorage::OsKeystore, &id)
+            .unwrap();
+        assert_eq!(created.storage(), KeyStorage::OsKeystore);
+        assert_eq!(load(&mine, &own), Ok(created.public_key()));
+
+        // An item no program is trusted for: lost for a team-signed build,
+        // another build's for one without a team.
+        let theirs = temp_dir("kc-theirs");
+        let key = SoftwareKey::generate(&mut os_rng());
+        let user = keyring_user(&hex(&random_bytes::<16>()));
+        keychain.add_untrusted(&own, OWN, &user, key.secret_bytes().as_slice());
+        own_record(&theirs, &key, &user);
+        assert_eq!(load(&theirs, &own), Err(Some(20)));
+        assert_eq!(load(&theirs, &files), Err(Some(22)));
+
+        // No item at all: lost.
+        let gone = temp_dir("kc-gone");
+        own_record(&gone, &key, &keyring_user(&hex(&random_bytes::<16>())));
+        assert_eq!(load(&gone, &own), Err(Some(20)));
+
+        // Locked: nothing decided, nothing stored. A missing item reads
+        // the same locked or not.
+        keychain.lock();
+        assert_eq!(load(&mine, &own), Err(Some(21)));
+        assert_eq!(load(&theirs, &own), Err(Some(21)));
+        assert_eq!(load(&gone, &own), Err(Some(20)));
+        let new = temp_dir("kc-new");
+        let store = IdentityStore::new(&new).with_keystore(own.clone());
+        let made = answer_of(move || {
+            store
+                .create(KeyStorage::OsKeystore, &hex(&random_bytes::<16>()))
+                .map(|key| key.public_key())
+        });
+        assert_eq!(made, Err(Some(21)));
+        assert!(!new.join(IDENTITY_FILE).exists());
+
+        keychain.unlock();
+        assert_eq!(load(&mine, &own), Ok(created.public_key()));
+        assert_eq!(search_list(), listed, "the keychain search list changed");
+        for dir in [mine, theirs, gone, new] {
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// What an earlier build left in the real Keychain (a keychain file,
+    /// test service names): an identity key and a relay seed for a new
+    /// endpoint, under the old service. The test binary writes them itself,
+    /// so the Keychain trusts it.
+    #[cfg(all(target_os = "macos", feature = "os-keystore"))]
+    fn earlier_items(dir: &Path, keystore: &Keystore) -> (String, SoftwareKey, [u8; 32]) {
+        never_ask().unwrap();
+        let id = hex(&random_bytes::<16>());
         let key = SoftwareKey::generate(&mut os_rng());
         keystore
             .set(SHARED, &keyring_user(&id), key.secret_bytes().as_slice())
@@ -2024,21 +2964,22 @@ mod tests {
                 keyring_user: Some(keyring_user(&id)),
             })
             .unwrap();
-        (id, key, seed, items)
+        (id, key, seed)
     }
 
-    /// With this Mac's real Keychain, as a team-signed build: a key and a
-    /// relay seed an earlier build kept under the old service move into
-    /// items under the build's own service, and keep working once the old
-    /// items are gone. Run by hand on a Mac:
-    /// `cargo test -p mousse-net-io -- --ignored real_keychain`.
+    /// With the real Keychain (a keychain file), as a team-signed build: a
+    /// key and a relay seed an earlier build kept under the old service
+    /// move into items under the build's own service, and keep working once
+    /// the old items are gone. Run by hand on a Mac, as above.
     #[cfg(all(target_os = "macos", feature = "os-keystore"))]
     #[test]
     #[ignore]
     fn real_keychain_items_move_to_own_items_on_a_team_signed_build() {
-        let keystore = real_keychain_as(Mode::Own);
+        let listed = search_list();
+        let keychain = TestKeychain::new("move-own");
+        let keystore = keychain.as_build(Mode::Own);
         let dir = temp_dir("idkeychain-own");
-        let (id, key, seed, items) = earlier_items(&dir, &keystore);
+        let (id, key, seed) = earlier_items(&dir, &keystore);
         let store = IdentityStore::new(&dir).with_keystore(keystore.clone());
         let loaded = store.load(false).unwrap();
         assert_eq!(loaded.public_key(), key.public_key());
@@ -2046,21 +2987,23 @@ mod tests {
         assert_eq!(loaded.storage(), KeyStorage::OsKeystore);
         assert_eq!(record(&dir, IDENTITY_FILE).storage, OWN_KEYCHAIN);
         assert_eq!(
-            keystore.get(OWN, &relay_seed_user(&id)).unwrap().as_slice(),
+            keystore
+                .read(OWN, &relay_seed_user(&id))
+                .unwrap()
+                .as_slice(),
             seed
         );
         // From now on only the own items are used.
         keystore.delete(SHARED, &keyring_user(&id)).unwrap();
         keystore.delete(SHARED, &relay_seed_user(&id)).unwrap();
         assert_eq!(store.load(false).unwrap().public_key(), key.public_key());
-        let again = relay_seed_in(&dir, &id, KeyStorage::OsKeystore, &keystore).unwrap();
+        let again = relay_seed_in(&dir, &id, KeyStorage::OsKeystore, &keystore, true).unwrap();
         assert_eq!(again.as_slice(), seed);
         assert!(!dir.join(FILE_KEY_FILE).exists() && !dir.join(RELAY_SEED_FILE).exists());
-        drop(items);
-        assert!(keystore
-            .get_if_any(OWN, &keyring_user(&id))
-            .unwrap()
-            .is_none());
+        keystore.delete(OWN, &keyring_user(&id)).unwrap();
+        let gone = keystore.read(OWN, &keyring_user(&id)).unwrap_err();
+        assert_eq!(gone.answer, Answer::Gone);
+        assert_eq!(search_list(), listed);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2070,17 +3013,18 @@ mod tests {
     #[test]
     #[ignore]
     fn real_keychain_items_move_to_files_on_an_ad_hoc_build() {
-        let keystore = real_keychain_as(Mode::Files);
+        let keychain = TestKeychain::new("move-files");
+        let keystore = keychain.as_build(Mode::Files);
         let dir = temp_dir("idkeychain-files");
-        let (id, key, seed, items) = earlier_items(&dir, &keystore);
+        let (id, key, seed) = earlier_items(&dir, &keystore);
         let store = IdentityStore::new(&dir).with_keystore(keystore.clone());
         let loaded = store.load(false).unwrap();
         assert_eq!(loaded.public_key(), key.public_key());
         assert_eq!(loaded.storage(), KeyStorage::File);
         assert_eq!(record(&dir, IDENTITY_FILE).storage, "file");
-        drop(items);
+        drop(keychain);
         assert_eq!(store.load(false).unwrap().public_key(), key.public_key());
-        let again = relay_seed_in(&dir, &id, KeyStorage::File, &keystore).unwrap();
+        let again = relay_seed_in(&dir, &id, KeyStorage::File, &keystore, true).unwrap();
         assert_eq!(again.as_slice(), seed);
         fs::remove_dir_all(&dir).unwrap();
     }

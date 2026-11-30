@@ -7,9 +7,10 @@
 //!   access for the current user. A folder's entry is inherited by what is
 //!   created in it, so new files start owner-only as well.
 //!
-//! This is the only module with `unsafe` code: the Windows security calls
-//! and, on Unix, reading the effective user id (`geteuid`) that the control
-//! socket compares with its peer's.
+//! This is the only module with `unsafe` code: the Windows security calls,
+//! on Unix reading the effective user id (`geteuid`) that the control
+//! socket compares with its peer's, and on macOS asking the Keychain
+//! whether it is locked.
 
 use std::fs;
 use std::io;
@@ -224,6 +225,31 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::create_pipe_server;
+
+/// Whether `keychain` is unlocked, as `SecKeychainGetStatus` reports it, or
+/// the status code of a failed query. The binding is not in the
+/// `security-framework` crates.
+#[cfg(all(target_os = "macos", feature = "os-keystore"))]
+#[allow(unsafe_code)]
+pub(crate) fn keychain_unlocked(
+    keychain: &security_framework::os::macos::keychain::SecKeychain,
+) -> Result<bool, i32> {
+    use core_foundation::base::TCFType;
+    /// `kSecUnlockStateStatus` in `SecKeychain.h`.
+    const UNLOCKED: u32 = 1;
+    #[link(name = "Security", kind = "framework")]
+    extern "C" {
+        fn SecKeychainGetStatus(keychain: *const std::ffi::c_void, status: *mut u32) -> i32;
+    }
+    let mut status = 0u32;
+    // SAFETY: the keychain reference is valid for as long as `keychain`
+    // lives, and `status` is a writable u32 (`SecKeychainStatus` is UInt32).
+    let code = unsafe { SecKeychainGetStatus(keychain.as_CFTypeRef(), &mut status) };
+    if code != 0 {
+        return Err(code);
+    }
+    Ok(status & UNLOCKED != 0)
+}
 
 #[cfg(unix)]
 pub use imp::current_uid;
