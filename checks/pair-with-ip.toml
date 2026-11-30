@@ -152,6 +152,7 @@ local = [
 control = [
   { name = "direct-remove-two-lookups", breaks = "Remove looks a grant up in two reads, so a grant committed between them looks gone", env = { RUSTFLAGS = '--cfg mousse_control="direct-remove-two-lookups"' } },
   { name = "direct-drop-stops-ticket-drop", breaks = "a Pair with IP record that cannot be dropped keeps the removed host's link records", env = { RUSTFLAGS = '--cfg mousse_control="direct-drop-stops-ticket-drop"' } },
+  { name = "direct-host-name-localhost", breaks = "a host named localhost gives that name next to its address", env = { RUSTFLAGS = '--cfg mousse_control="direct-host-name-localhost"' } },
   { name = "direct-cli-stale-answer", breaks = "the CLI host applies a late answer to the next question under the same request id", env = { RUSTFLAGS = '--cfg mousse_control="direct-cli-stale-answer"' } },
   { name = "recv-tail-kept", breaks = "decoding a frame leaves a copy of the partial frame after it in the receive buffer", env = { RUSTFLAGS = '--cfg mousse_control="recv-tail-kept"' } },
   { name = "queued-json-kept", breaks = "a JSON frame dropped from the send queue unwritten is not wiped", env = { RUSTFLAGS = '--cfg mousse_control="queued-json-kept"' } },

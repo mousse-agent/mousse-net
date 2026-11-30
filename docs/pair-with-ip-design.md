@@ -544,13 +544,16 @@ What the helper serves until phase 4 lists `pair-with-ip`:
   way's IPv4 candidates in inventory order (`route` picks one; a `route`
   the way does not offer is `way_unavailable` with `route_not_offered`).
   `invite --direct` chooses from the same uncapped, way-aware candidates,
-  so it never shows a public forward or a capped-off address. Both also
-  give `host_name`, this computer's name as the operating system has it,
-  lowercased, when it is a name `join.direct` reads (the route grammar's
-  DNS labels; otherwise the field is left out). It goes with the same port
-  as `address`; whether it resolves on the joiner's network is not
-  checked, so the app keeps the IP address and port in view and the joiner
-  can type either (`invite --direct` prints it as `NAME`).
+  so it never shows a public forward or a capped-off address.
+  `invite.create` also gives `host_name`, this computer's name as the
+  operating system has it, lowercased, when it is a name `join.direct`
+  reads (the route grammar's DNS labels) and not one that means the
+  joiner's own computer by definition (`localhost`,
+  `localhost.localdomain`, or a name under either, RFC 6761 §6.3);
+  otherwise, or when the name can't be read, the field is left out. It
+  goes with the same port as `address`; whether it resolves on the
+  joiner's network is not checked, so the app keeps the IP address and
+  port in view and the joiner can type either.
   `invite.code {invitation, code, attempts_left}` follows every attempt,
   with the same code. `enrolled` adds `kind: "direct"` and `provisional:
   true`; the grant commits on the device's first stream

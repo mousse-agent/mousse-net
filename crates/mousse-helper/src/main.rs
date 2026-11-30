@@ -939,9 +939,6 @@ async fn invite_direct(dir: &Path, tailnet: bool) -> Result<(), String> {
         return Err(e.to_owned());
     }
     println!("ADDRESS {}", first["address"].as_str().unwrap_or(""));
-    if let Some(name) = first["host_name"].as_str() {
-        println!("NAME {name}");
-    }
     println!(
         "CODE {} (type it on the joining device)",
         first["code"].as_str().unwrap_or("")

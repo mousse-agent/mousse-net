@@ -115,17 +115,22 @@ fn pairs_from_the_ops_end_to_end() {
     assert_eq!(inv["kind"], "direct", "{inv}");
     assert_eq!(inv["ways"], json!(["lan"]), "{inv}");
     assert!(inv.get("uri").is_none(), "no ticket: {inv}");
-    // Next to the IP address and port: this computer's name, lowercased,
-    // when it is one a joiner can type.
-    let os = gethostname::gethostname()
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    let typable = mousse_net_core::pairing::DirectAddress::parse(&format!("{os}:1"))
-        .is_some_and(|a| a.name().is_some());
-    match inv.get("host_name") {
-        Some(name) => assert_eq!(name, os.as_str(), "{inv}"),
-        None => assert!(!typable, "{os:?} is a name a joiner can type: {inv}"),
-    }
+    // Next to the IP address and port: exactly this computer's name,
+    // lowercased, when a joiner can type it and it is not a `localhost`
+    // name; otherwise no field (fixed names: the helper's unit tests).
+    let os = gethostname::gethostname().to_string_lossy().into_owned();
+    let expected = mousse_net_core::pairing::DirectAddress::parse(&format!("{os}:1"))
+        .and_then(|a| a.name().map(str::to_owned))
+        .filter(|n| {
+            !["localhost", "localhost.localdomain"]
+                .iter()
+                .any(|l| n == l || n.ends_with(&format!(".{l}")))
+        });
+    assert_eq!(
+        inv.get("host_name").and_then(|n| n.as_str()),
+        expected.as_deref(),
+        "{os:?}: {inv}"
+    );
     let invitation = inv["invitation"].as_str().unwrap().to_owned();
     let code = inv["code"].as_str().unwrap().to_owned();
     let first_left = inv["attempts_left"].as_u64().unwrap();
