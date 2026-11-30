@@ -916,23 +916,6 @@ fn a_recovered_cancel_takes_no_new_join() {
     assert_eq!(refused["error"], "busy", "{refused}");
 }
 
-/// Make the kept pending records in `dir` unwritable (or writable again).
-fn records_writable(dir: &std::path::Path, writable: bool) {
-    for file in pending_files(dir) {
-        let mut perms = std::fs::metadata(&file).unwrap().permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        perms.set_readonly(!writable);
-        std::fs::set_permissions(&file, perms).unwrap();
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if writable { 0o755 } else { 0o555 };
-        std::fs::set_permissions(dir.join("direct"), std::fs::Permissions::from_mode(mode))
-            .unwrap();
-    }
-}
-
 /// A cancel whose mark cannot be stored stops its flow and blocks that
 /// join for the rest of the process: by the time the cancel is answered,
 /// a `join.direct` with the same address and code is refused.
@@ -946,10 +929,14 @@ fn a_cancel_that_cannot_be_stored_blocks_its_join() {
     let waiting = progress(&r.b, "awaiting_approval", 0);
     approval_for(&r.a, &invitation, |m| m["state"] == "connected");
     assert_eq!(pending_files(&r.b_end.dir).len(), 1);
-    records_writable(&r.b_end.dir, false);
+    // The store restores file permissions before writing. A directory in
+    // place of the lock file makes the write fail on every platform.
+    let lock = r.b_end.dir.join("direct").join("records.lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
     let cancel =
         r.b.request("join.direct.cancel", json!({"flow": waiting["flow"]}));
-    records_writable(&r.b_end.dir, true);
+    std::fs::remove_dir(&lock).unwrap();
     assert_eq!(cancel["error"], "store_failed", "{cancel}");
     assert_eq!(r.b.reply(id)["error"], "store_failed");
 
