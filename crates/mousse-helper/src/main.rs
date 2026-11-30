@@ -123,7 +123,8 @@
         mousse_control = "direct-cli-question-kept",
         mousse_control = "recv-tail-kept",
         mousse_control = "queued-json-kept",
-        mousse_control = "direct-fence-shared"
+        mousse_control = "direct-fence-shared",
+        mousse_control = "front-token-unchecked"
     )
 ))]
 compile_error!("a mousse_control build has a deliberate defect and is for tests only; build it without --release");
@@ -254,6 +255,7 @@ compile_error!("test-in-person lets a typed ticket count as scanned from the hos
     mousse_control = "recv-tail-kept",
     mousse_control = "queued-json-kept",
     mousse_control = "direct-fence-shared",
+    mousse_control = "front-token-unchecked",
     feature = "test-in-person"
 ))]
 const _: () = {
@@ -275,6 +277,7 @@ mod app;
 mod applog;
 mod direct;
 mod engine;
+mod front;
 mod ipc;
 mod limits;
 mod peer;
@@ -386,6 +389,10 @@ enum Command {
         /// closes.
         #[arg(long, conflicts_with = "headless")]
         app: bool,
+        /// With --app: bind only loopback here; the app binds every other
+        /// address on this port and runs mDNS (docs/phase1b-design.md §1.6).
+        #[arg(long, requires = "app")]
+        front: bool,
         #[command(flatten)]
         headless: Headless,
     },
@@ -1160,6 +1167,7 @@ async fn run(cli: Cli) -> Result<i32, Fail> {
             tunnels,
             name,
             app,
+            front,
             headless,
         } => {
             // A headless first start keeps the endpoint it created, and
@@ -1183,6 +1191,7 @@ async fn run(cli: Cli) -> Result<i32, Fail> {
                 app,
                 ws_port,
                 tunnels,
+                front,
             };
             serve::run(&dir, insecure, opts, created).await?;
         }
