@@ -282,6 +282,39 @@ fn a_dial_waiting_behind_the_keeper_takes_its_refusal() {
     );
 }
 
+/// The keeper's dial is held by a host that doesn't take this device yet.
+/// While it is out, the host grants this device and the owner changes the
+/// host's addresses (a reset). The refusal the held dial then brings is
+/// from before that change: the keeper dials again at once and connects,
+/// instead of parking the host with no path for good.
+#[test]
+fn a_refusal_from_before_a_reset_does_not_park_the_host() {
+    let a_end = Endpoint::init("staleA");
+    let b_end = Endpoint::init("staleB");
+    let mut a = a_end.app("hostA", &[("JOIN_PROOF_WAIT_MS", "2000")]);
+    a.hello();
+    let mut b = b_end.app("peerB", &[]);
+    b.hello();
+    let a_route = route_of(&mut a);
+    let (identity, name) = (a.identity.clone(), a.name.clone());
+    b.call(
+        "peer.add",
+        json!({"identity": identity, "name": name, "routes": [a_route]}),
+    );
+    // The keeper's dial is out, and A holds it for its proof window.
+    std::thread::sleep(Duration::from_millis(500));
+    let (b_identity, b_name) = (b.identity.clone(), b.name.clone());
+    a.call("grant.add", json!({"identity": b_identity, "name": b_name}));
+    b.call(
+        "peer.addresses.set",
+        json!({"identity": identity, "routes": []}),
+    );
+    let failed = b.event("dial.failed", |m| m["identity"] == identity.as_str());
+    assert_eq!(failed["why"], "not_authorized", "{failed}");
+    assert_eq!(failed["retry_ms"], 0, "tried again at once: {failed}");
+    wait_outbound(&b, &identity, 0);
+}
+
 const PUBLIC: [&str; 7] = [
     "tcp://8.8.8.8:7443",
     "tcp://203.0.113.9:7443",
