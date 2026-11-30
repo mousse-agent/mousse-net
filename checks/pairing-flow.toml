@@ -44,6 +44,22 @@ control = [
 ]
 
 [[check]]
+id = "pairing-flow.confirmed-link"
+title = "An in-person ticket that came as a link pairs only with its host's short device id confirmed; a plain link, or one confirmed with any other id, is refused by join and join.probe before anything is dialled; confirmed goes only with arrival link"
+plan = "spec/wire.md §10.1; docs/pairing-flow-design.md §4"
+targets = ["windows-x64", "macos-arm64", "linux-x64"]
+min_tests = 3
+local = [
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_confirmed_link", "--no-fail-fast"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_confirmed_link", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_confirmed_link", "--no-fail-fast"] },
+]
+control = [
+  { name = "confirmed-link-any-id", breaks = "a link confirmed with another device's id pairs", env = { RUSTFLAGS = '--cfg mousse_control="confirmed-link-any-id"' } },
+  { name = "link-accepts-kind1", breaks = "a pasted in-person ticket is taken as scanned", env = { RUSTFLAGS = '--cfg mousse_control="link-accepts-kind1"' } },
+]
+
+[[check]]
 id = "pairing-flow.join-probe"
 title = "join.probe is reachable only when the inner TLS matches the ticket's host; it dials only what join would dial, never a relay, under one deadline; it pairs, stores and announces nothing; probes are capped, and cancel, pause and channel close end them once and free the slot"
 plan = "docs/pairing-flow-design.md §5 and §12"

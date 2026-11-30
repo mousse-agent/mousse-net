@@ -24,7 +24,8 @@
 //!   its creation, never one held by an open invitation or a recovery
 //!   entry. `routes.available {}` reports each way's state, reason and
 //!   routes.
-//! - **Joiner:** `join {ticket, arrival: scan|link, approved, pinned}`,
+//! - **Joiner:** `join {ticket, arrival: scan|link, confirmed?, approved,
+//!   pinned}`,
 //!   `join.code`, `join.cancel`, `join.status`, `join.ack`; events
 //!   `join.progress`, `join.code_needed`, `join.attempt_failed`.
 //!   `join.check {ticket, arrival}` reports what a join would refuse and
@@ -35,7 +36,10 @@
 //!   approved?}` and `join.probe.cancel {probe}` (feature `join-probe`)
 //!   report whether the ticket's host answers on a route a join would
 //!   dial, pairing nothing (see [`probe`]). An
-//!   in-person ticket needs `arrival: scan`. A `pinned` in-person join is
+//!   in-person ticket needs `arrival: scan`, or `arrival: link` with
+//!   `confirmed`: the host's short device id the person compared with the
+//!   host's screen (see [`admit`]); `join.check` reports that id as
+//!   `host_device`. A `pinned` in-person join is
 //!   one the app recorded before it started: the ticket's host counts as
 //!   pinned, and repeated past the ticket's expiry it learns whether a
 //!   lost `PAIRED` enrolled it. A link join ignores `pinned` (see
@@ -586,10 +590,9 @@ fn start_join(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Opt
         Err(e) => return Some(error(id, "bad_ticket", e)),
     };
     // 1.0 apps send no arrival: their tickets came from the in-app scanner.
-    let arrival = match str_field(map, "arrival") {
-        None | Some("scan") => Arrival::InAppScan,
-        Some("link") => Arrival::Link,
-        Some(_) => return Some(error(id, "bad_request", "arrival is scan or link")),
+    let came = match came_from(map, Some(Arrival::InAppScan)) {
+        Ok(came) => came,
+        Err(why) => return Some(error(id, "bad_request", why)),
     };
     let approved: Vec<String> = match map.get("approved") {
         None | Some(Value::Null) => Vec::new(),
@@ -601,7 +604,7 @@ fn start_join(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Opt
         }
         Some(_) => return Some(error(id, "bad_request", "approved is a list of routes")),
     };
-    let arrival = match admit(shared, id, &ticket, arrival) {
+    let arrival = match admit(shared, id, &ticket, &came) {
         Ok(arrival) => arrival,
         Err(reply) => return Some(reply),
     };
@@ -642,23 +645,78 @@ fn start_join(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Opt
     None
 }
 
+/// How a ticket reached this computer, as `join`, `join.check` and
+/// `join.probe` take it: `arrival` (`scan` or `link`) and, with `link`, the
+/// host's short device id the person `confirmed` against the host's screen.
+pub(super) struct Came {
+    pub arrival: Arrival,
+    pub confirmed: Option<String>,
+}
+
+/// Reads `arrival` (`default` when absent; required when `None`) and
+/// `confirmed`, or why they are malformed.
+pub(super) fn came_from(
+    map: &Map<String, Value>,
+    default: Option<Arrival>,
+) -> Result<Came, &'static str> {
+    let arrival = match (str_field(map, "arrival"), default) {
+        (Some("scan"), _) => Arrival::InAppScan,
+        (Some("link"), _) => Arrival::Link,
+        (None, Some(default)) if matches!(map.get("arrival"), None | Some(Value::Null)) => default,
+        _ => return Err("arrival is scan or link"),
+    };
+    let confirmed = match map.get("confirmed") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if arrival == Arrival::Link => Some(id.clone()),
+        Some(Value::String(_)) => return Err("confirmed goes with arrival link"),
+        Some(_) => return Err("confirmed is a short device id"),
+    };
+    Ok(Came { arrival, confirmed })
+}
+
+/// Whether `typed` names the short device id `id` (16 hex digits), however
+/// it was spaced, dashed or cased as shown.
+fn same_device(typed: &str, id: &str) -> bool {
+    let typed: String = typed
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    typed.len() == id.len() && typed == id
+}
+
 /// The refusals `join`, `join.check` and `join.probe` share before the
 /// ticket's flow record is read: the arrival an in-person ticket needs,
 /// and the pause. The arrival to join with, or the error reply.
-fn admit(shared: &Shared, id: &Value, ticket: &Ticket, arrival: Arrival) -> Result<Arrival, Value> {
-    let mut arrival = arrival;
-    // An in-person ticket skips the code, so it pairs only from a scan of
-    // the host's screen: one that came as a link may have been swapped.
+///
+/// An in-person ticket skips the code, so it pairs only when its host is
+/// the one on the screen in front of the person: scanned from it, or a link
+/// whose host short device id the person confirmed against that screen
+/// (`confirmed`). A plain link, or one confirmed with another id, may have
+/// been swapped and is refused before anything is dialled.
+fn admit(shared: &Shared, id: &Value, ticket: &Ticket, came: &Came) -> Result<Arrival, Value> {
+    let mut arrival = came.arrival;
     if ticket.kind == InvitationKind::InPerson && arrival == Arrival::Link {
+        let host = short_id(&ticket.host_identity);
+        let confirmed = came.confirmed.as_deref().is_some_and(|typed| {
+            // Must-fail control: any confirmed id is taken as the host's.
+            cfg!(mousse_control = "confirmed-link-any-id") || same_device(typed, &host)
+        });
         // Must-fail control: the link is taken as a scan.
-        if cfg!(mousse_control = "link-accepts-kind1") {
+        if confirmed || cfg!(mousse_control = "link-accepts-kind1") {
             arrival = Arrival::InAppScan;
+        } else if came.confirmed.is_some() {
+            return Err(error(
+                id,
+                "pairing_failed",
+                "the confirmed device id is not this link's host (PAIRING_FAILED)",
+            ));
         } else {
             return Err(error(
                 id,
                 "pairing_failed",
-                "an in-person ticket pairs only when scanned from the host's screen \
-                 (PAIRING_FAILED)",
+                "an in-person ticket pairs only when scanned from the host's screen, or as a \
+                 link with its host's device id confirmed (PAIRING_FAILED)",
             ));
         }
     }

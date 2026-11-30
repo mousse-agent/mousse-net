@@ -935,6 +935,20 @@ a fake host nor end as "already paired"; nothing is pinned. A held pin does
 not change this. Kind 2 is accepted from either arrival. Vectors:
 `pairing-e2e.json` `swapped_in_person_link`.
 
+**A confirmed link counts as an in-app scan.** An app may show the person
+the short device id of a kind 1 link's host: the first 8 bytes of the host
+identity key's fingerprint, as 16 lowercase hex digits (an app may group and
+capitalize them). The host shows its own id on the screen next to the
+person. Only when the person confirms that the two are the same does the app
+pass the link to the pairing flow as an in-app scan, with the id it
+confirmed; the layer that admits the join first compares that id with the
+one it derives from the ticket's host key, ignoring spaces, dashes and case,
+and a mismatch ends the flow with `PAIRING_FAILED` before the joiner dials.
+A link with no confirmed id stays a link. A swapped link names the
+attacker's key, whose id the person would have to accept against the real
+host's screen; matching a chosen 64-bit id is a second-preimage search of
+the fingerprint.
+
 **A device never pairs with itself.** A joiner whose own identity key is the
 ticket's host identity ends the flow with `PAIRING_FAILED` before it dials
 (10.3 covers the host side). Vectors: `pairing-e2e.json` `own_ticket`.

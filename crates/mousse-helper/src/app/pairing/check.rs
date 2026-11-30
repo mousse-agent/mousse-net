@@ -1,4 +1,4 @@
-//! `join.check {ticket, arrival}`: what a join of a link would do, with no
+//! `join.check {ticket, arrival, confirmed?}`: what a join of a link would do, with no
 //! network traffic (`docs/pairing-flow-design.md` §4).
 //!
 //! The decisions are the ones `join` makes, not a copy: the arrival rule
@@ -11,13 +11,17 @@
 //! and no socket is opened.
 //!
 //! The reply has one entry per ticket hint, in ticket order:
-//! `{route, way, eligibility, destination, reason, local}`.
+//! `{route, way, eligibility, destination, reason, local}`. It also gives
+//! the ticket's `host_device` (the host's short device id, which an
+//! in-person link must be confirmed by) and `needs_confirm`: an in-person
+//! ticket that came as a link with no `confirmed` id yet.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use mousse_net_core::pairing::{Arrival, InvitationKind};
 use mousse_net_io::pipe::{classify, AddrClass, AddrPolicy, LocalRoute};
+use mousse_net_io::store::short_id;
 use serde_json::{json, Map, Value};
 
 use super::super::paths::{hint_decision, HintDecision};
@@ -129,7 +133,7 @@ fn hint_entry(
 pub fn check(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Option<Value> {
     if let Some(field) = map
         .keys()
-        .find(|k| !matches!(k.as_str(), "id" | "op" | "ticket" | "arrival"))
+        .find(|k| !matches!(k.as_str(), "id" | "op" | "ticket" | "arrival" | "confirmed"))
     {
         return Some(error(
             id,
@@ -140,16 +144,29 @@ pub fn check(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Opti
     let Some(text) = map.get("ticket").and_then(Value::as_str) else {
         return Some(error(id, "bad_request", "join.check needs ticket"));
     };
-    let arrival = match map.get("arrival").and_then(Value::as_str) {
-        Some("scan") => Arrival::InAppScan,
-        Some("link") => Arrival::Link,
-        _ => return Some(error(id, "bad_request", "arrival is scan or link")),
+    let came = match super::came_from(map, None) {
+        Ok(came) => came,
+        Err(why) => return Some(error(id, "bad_request", why)),
     };
     let ticket = match crate::peer::parse_ticket(text) {
         Ok(t) => t,
         Err(e) => return Some(error(id, "bad_ticket", e)),
     };
-    let arrival = match super::admit(shared, id, &ticket, arrival) {
+    // An in-person link not confirmed yet: inspected as the scan it becomes
+    // once the person confirms its host's device id, and reported so. A
+    // confirmed id that is not the host's is refused, as `join` refuses it.
+    let needs_confirm = ticket.kind == InvitationKind::InPerson
+        && came.arrival == Arrival::Link
+        && came.confirmed.is_none();
+    let came = if needs_confirm {
+        super::Came {
+            arrival: Arrival::InAppScan,
+            confirmed: None,
+        }
+    } else {
+        came
+    };
+    let arrival = match super::admit(shared, id, &ticket, &came) {
         Ok(arrival) => arrival,
         Err(reply) => return Some(reply),
     };
@@ -176,6 +193,8 @@ pub fn check(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Opti
             InvitationKind::SendLink => "link",
         },
         "invitation": super::invitation_hex(&ticket.invitation),
+        "host_device": short_id(&ticket.host_identity),
+        "needs_confirm": needs_confirm,
         "hints": hints,
     });
     // Must-fail control: inspection dials each destination to approve.

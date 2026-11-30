@@ -21,6 +21,7 @@ use mousse_net_core::pairing::Ticket;
 use mousse_net_core::relay::proof::RelayId;
 use mousse_net_core::relay_endpoint::{RelayEndpoint, RelayRoute};
 use mousse_net_core::UnixTime;
+use mousse_net_io::store::short_id;
 use serde_json::{json, Value};
 
 /// A loopback listener that counts the connections it takes.
@@ -384,10 +385,27 @@ fn refusals_come_before_any_traffic() {
 
     let in_person = a.call("invite.create", json!({}));
     let ticket = with_routes(&in_person, &routes);
+    // Pasted and not confirmed yet: inspected, and reported as needing its
+    // host's device id confirmed (a join refuses it until then).
     let pasted = b
         .app
         .request("join.check", json!({"ticket": ticket, "arrival": "link"}));
-    assert_eq!(pasted["error"], "pairing_failed", "{pasted}");
+    assert_eq!(pasted["needs_confirm"], true, "{pasted}");
+    let host = short_id(&Ticket::from_fragment(&ticket).unwrap().host_identity);
+    assert_eq!(pasted["host_device"], host.as_str(), "{pasted}");
+    // Confirmed with another device's id: refused, as a join refuses it.
+    let wrong = b.app.request(
+        "join.check",
+        json!({"ticket": ticket, "arrival": "link", "confirmed": "0000 0000 0000 0000"}),
+    );
+    assert_eq!(wrong["error"], "pairing_failed", "{wrong}");
+    // Confirmed with the host's: inspected as a scan.
+    let right = b.app.request(
+        "join.check",
+        json!({"ticket": ticket, "arrival": "link", "confirmed": host}),
+    );
+    assert_eq!(right["needs_confirm"], false, "{right}");
+    assert_eq!(right["host_device"], host.as_str(), "{right}");
 
     let own = b.app.call("invite.create", json!({"kind": "link"}));
     let reply = b.app.request(
