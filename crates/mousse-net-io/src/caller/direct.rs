@@ -1501,7 +1501,8 @@ mod tests {
             cancel_asked: false,
             cancel_waiters: Vec::new(),
             dial: None,
-            reached: None,
+            // As a dial to the typed address leaves it.
+            reached: ADDRESS.parse().ok(),
             trace: Vec::new(),
         }));
         Rig {
