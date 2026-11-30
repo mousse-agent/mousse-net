@@ -558,7 +558,7 @@ pub async fn run(
                 bound_port = Some(listener.local_addr().map_err(|e| e.to_string())?.port());
             }
             Err(e) if stored.is_some() => print_line(format!("could not pick a port: {e}")),
-            Err(e) => return Err(format!("listen: {e}")),
+            Err(e) => return Err(format!("listen: {e}").into()),
         }
     }
     let mut port = bound_port
