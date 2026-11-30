@@ -365,7 +365,8 @@ pub async fn accept_loop(
 ) {
     let pending = Arc::new(Semaphore::new(pending_max));
     loop {
-        let (mut stream, _) = match listener.accept().await {
+        // As a connection the helper accepts itself: no Nagle delay.
+        let (mut stream, _) = match mousse_net_io::pipe::accept_tcp(&listener).await {
             Ok(accepted) => accepted,
             Err(e) => {
                 crate::applog::line(format!("front: accept failed: {e}"));
