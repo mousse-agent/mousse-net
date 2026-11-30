@@ -335,6 +335,66 @@ fn init_for_the_app_exits_when_its_stdin_closes() {
     assert!(init.out().contains("created endpoint"), "{}", init.out());
 }
 
+/// `init --app --settings-from`, after an endpoint's key was lost: the new
+/// endpoint takes the owner's listener settings from the folder set aside
+/// (`routes.json`, the fixed port) before anything binds, and nothing else.
+/// A setting that can't be read is skipped with a warning; the new endpoint
+/// is made anyway.
+#[test]
+fn a_new_endpoint_takes_the_listener_settings_of_the_one_set_aside() {
+    let old = Endpoint::init("aside");
+    let routes = json!({"lan": true, "tailnet": true, "public": [], "tunnels": [], "port": 47123});
+    std::fs::write(old.dir.join("routes.json"), routes.to_string()).unwrap();
+    let file = old.dir.join("endpoint.json");
+    let mut ep: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    ep["fixed_port"] = json!(47123);
+    ep["port"] = json!(47999);
+    std::fs::write(&file, ep.to_string()).unwrap();
+    std::fs::write(old.dir.join("peers.json"), b"{}").unwrap();
+
+    let new = Endpoint {
+        dir: temp_dir("fromaside"),
+    };
+    let aside = old.dir.to_str().unwrap();
+    let mut init = new.cli_env(&["init", "--app", "--settings-from", aside], &[]);
+    assert_eq!(init.exit_within(WAIT), Some(0), "{}", init.err());
+    let read = |path: std::path::PathBuf| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    };
+    let taken = read(new.dir.join("routes.json"));
+    assert_eq!(taken["lan"], true);
+    assert_eq!(taken["tailnet"], true);
+    assert_eq!(taken["port"], 47123);
+    let made = read(new.dir.join("endpoint.json"));
+    assert_eq!(made["fixed_port"], 47123);
+    assert_eq!(made["port"], serde_json::Value::Null);
+    assert_ne!(made["endpoint_id"], ep["endpoint_id"]);
+    assert!(!new.dir.join("peers.json").exists());
+
+    // Unreadable settings: skipped, said so, and the endpoint is made.
+    std::fs::write(old.dir.join("routes.json"), b"{not json").unwrap();
+    std::fs::write(&file, b"").unwrap();
+    let other = Endpoint {
+        dir: temp_dir("fromaside2"),
+    };
+    let mut init = other.cli_env(&["init", "--app", "--settings-from", aside], &[]);
+    assert_eq!(init.exit_within(WAIT), Some(0), "{}", init.err());
+    assert!(init.err().contains("routes"), "{}", init.err());
+    assert!(init.err().contains("fixed port"), "{}", init.err());
+    assert!(!other.dir.join("routes.json").exists());
+    assert_eq!(
+        read(other.dir.join("endpoint.json"))["fixed_port"],
+        serde_json::Value::Null
+    );
+
+    // Only for the app.
+    let third = Endpoint {
+        dir: temp_dir("fromaside3"),
+    };
+    let mut init = third.cli(&["init", "--settings-from", aside], false);
+    assert_eq!(init.exit_within(WAIT), Some(2), "{}", init.err());
+}
+
 /// A device with no grant dials in and waits for a proof it never sends:
 /// the host's app hears nothing of it, before or after the proof wait
 /// closes it (Phase 1b §6.1, the helper's `inbound`).
