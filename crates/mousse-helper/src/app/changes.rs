@@ -164,7 +164,7 @@ pub async fn on_change(shared: Arc<Shared>, change: NetChange) {
                     "closing the path to {}: no answer after the change",
                     short_id(conn.peer())
                 ));
-                conn.close(ErrorCode::IdleTimeout);
+                conn.close_unresponsive();
             }
         });
     }

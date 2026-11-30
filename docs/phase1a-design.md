@@ -222,12 +222,14 @@ and a final write stalled on credit with FIN queued behind it.
   - E2 therefore caps open streams at 32 per connection (both directions
     counted) and 128 per helper. Bot streams (`mousse.botsub`,
     `mousse.botrpc`, `mousse.botview`) have places of their own, 16 per
-    connection and 64 per helper, and engine streams 4 per connection.
-    That keeps initial credit at or below 13 MiB per connection (52
-    streams) and 48 MiB per helper for app and bot streams (192 streams),
-    plus 1 MiB per connection for engine streams. Each connection raises
-    its mux's `MAX_PEER_STREAMS`, where lower, to all of the places its
-    admission gives (52 by default), so the mux never refuses an open
+    connection and 64 per helper, the app's control streams
+    (`mousse.hello`, open as long as the connection) 4 per connection, and
+    engine streams 4 per connection. That keeps initial credit at or below
+    14 MiB per connection (56 streams) and 48 MiB per helper for app and
+    bot streams (192 streams), plus 2 MiB per connection for control and
+    engine streams. Each connection raises its mux's `MAX_PEER_STREAMS`,
+    where lower, to all of the places its admission gives (56 by default),
+    so the mux never refuses an open
     before its room's cap is looked at.
   - A peer's open beyond a cap is reset; E2 names the reset code in
     `spec/wire.md`. The app session queues its own opens past the cap.
@@ -277,7 +279,11 @@ Events carry `ev`.
   - Events: `grant.closed {grant, connections}` and `store.failed`.
 - **Connections:** `dial {identity}`.
   - Events: `conn.up {conn, identity, dir, grant?, role, deadline}` and
-    `conn.down {conn, identity, reason}`.
+    `conn.down {conn, identity, reason}`. `reason` is the close code's
+    name, `connection_dropped`, `io_error`, or `unresponsive` when the
+    peer stopped answering (no answer in time after a probe `PING`: the
+    liveness check in `mousse-net-core`'s mux, or the check after a
+    wake).
 - **Paths:** `path.reopened {conn}`.
   - Events: `path.reopen {identity, from, conn}` and `path.renew_failed`.
 - **Streams:** `stream.open {conn, label, class}` returns `{handle}`.
@@ -1382,9 +1388,9 @@ Not touched: `sync/session.ts`, `sync/supervisor.ts`, `transports/*`,
    every 5 s).
 3. **The reaction** (app mode) is the same for both changes: drop the
    browse cache, ping every connection, inbound and outbound, and close
-   any that does not answer within `WAKE_PING_MS` with `IDLE_TIMEOUT`,
-   then reset every host's backoff so the ones without a path are
-   dialled at once. §8 asks for the ping after a wake only; it runs after
+   any that does not answer within `WAKE_PING_MS` with `IDLE_TIMEOUT`
+   (`conn.down` reason `unresponsive`), then reset every host's backoff
+   so the ones without a path are dialled at once. §8 asks for the ping after a wake only; it runs after
    an interface change too, since a lost interface leaves TCP paths
    silently dead until the 45 s idle timeout. `Connection::ping` uses a
    new core `Mux::ping`, which reuses a `PING` already queued or

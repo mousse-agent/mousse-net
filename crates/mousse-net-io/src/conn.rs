@@ -173,6 +173,11 @@ pub enum CloseReason {
     PipeClosed,
     /// The pipe failed.
     Io(String),
+    /// The peer stopped answering: nothing came back in time after a
+    /// probe `PING` (a waiting call's, the keepalive, or the check after a
+    /// wake). The `GOAWAY` sent says `IDLE_TIMEOUT`, but the idle timeout
+    /// did not run out; the link is taken for dead.
+    Unresponsive,
 }
 
 impl CloseReason {
@@ -192,6 +197,7 @@ impl fmt::Display for CloseReason {
             CloseReason::Peer(c) => write!(f, "closed by the peer ({})", c.name()),
             CloseReason::PipeClosed => f.write_str("the connection dropped"),
             CloseReason::Io(e) => write!(f, "the connection failed: {e}"),
+            CloseReason::Unresponsive => f.write_str("the peer stopped answering"),
         }
     }
 }
@@ -286,6 +292,8 @@ pub(crate) enum Cmd {
     },
     Finish(StreamId),
     Reset(StreamId, ErrorCode),
+    /// Close as [`CloseReason::Unresponsive`].
+    CloseUnresponsive,
     Release(StreamId, u64),
     Control(ControlMessage),
     Close(ErrorCode),
@@ -861,6 +869,14 @@ impl Connection {
         let _ = self.cmd.send(Cmd::Close(code));
     }
 
+    /// Close a connection that did not answer a [`Connection::ping`] in
+    /// time: like [`Connection::close`] with `IDLE_TIMEOUT`, but it ends
+    /// with [`CloseReason::Unresponsive`].
+    pub fn close_unresponsive(&self) {
+        self.shutting.mark();
+        let _ = self.cmd.send(Cmd::CloseUnresponsive);
+    }
+
     /// Whether the connection is closing or closed: [`Connection::close`]
     /// was called, or the driver started to shut down (the peer's
     /// `GOAWAY`, the certificate's deadline, a failed pipe, any close).
@@ -1270,7 +1286,10 @@ impl Driver {
             return;
         }
         if let Err(e) = self.mux.on_timeout(mono) {
-            self.reason.get_or_insert(CloseReason::Local(e.code));
+            self.reason.get_or_insert(match e.liveness {
+                Some(_) => CloseReason::Unresponsive,
+                None => CloseReason::Local(e.code),
+            });
         }
         if !self.mux.is_closing() {
             let mut out = Outbox::default();
@@ -1413,6 +1432,10 @@ impl Driver {
                 }
             }
             Cmd::Close(code) => self.close(code),
+            Cmd::CloseUnresponsive => {
+                self.reason.get_or_insert(CloseReason::Unresponsive);
+                self.close(ErrorCode::IdleTimeout);
+            }
             Cmd::Apply(out) => {
                 if self.refuse_if_expired().is_none() {
                     self.apply(out);

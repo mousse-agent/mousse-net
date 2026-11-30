@@ -58,10 +58,11 @@ pub fn owner_route(policy: &AddrPolicy, address: &DirectAddress) -> Option<Local
 
 /// The typed address, parsed with the route grammar and checked against
 /// the address policy as an owner route is (`peer.addresses.set`): what the
-/// person typed counts as approved, unless it is never dialled.
+/// person typed counts as approved, unless it is never dialled. An IP
+/// address only: a name is not dialled yet.
 pub fn typed_address(policy: &AddrPolicy, text: &str) -> Result<DirectAddress, &'static str> {
     let address =
-        DirectAddress::parse(text).ok_or("the address is not an IP address and a port")?;
+        DirectAddress::parse_ip(text).ok_or("the address is not an IP address and a port")?;
     match owner_route(policy, &address) {
         Some(_) => Ok(address),
         None => Err("that address is never dialled"),
@@ -748,4 +749,23 @@ pub async fn join_cli(
         other => format!("pairing ended: {other:?}"),
     };
     Err(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the person types is an IP address and a port: a name is not
+    /// dialled yet, so it is refused before anything is loaded or dialled.
+    #[test]
+    fn a_typed_address_is_an_ip_address() {
+        let policy = AddrPolicy::release();
+        assert_eq!(
+            typed_address(&policy, " 192.168.1.20:47100 ").map(|a| a.to_text()),
+            Ok("192.168.1.20:47100".to_owned())
+        );
+        assert!(typed_address(&policy, "office-pc:47100").is_err());
+        assert!(typed_address(&policy, "office-pc.home.arpa:47100").is_err());
+        assert!(typed_address(&policy, "0.0.0.0:47100").is_err());
+    }
 }

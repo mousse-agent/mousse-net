@@ -414,7 +414,7 @@ fn after_a_wake_a_dead_path_is_closed_and_the_host_redialled_at_once() {
             .find(|m| m["ev"] == "conn.down" && m["conn"] == old)
             .cloned()
     });
-    assert_eq!(down["reason"], "idle_timeout", "{down}");
+    assert_eq!(down["reason"], "unresponsive", "{down}");
     let up = nth_up(&b, "out", &a.identity, 1, soon);
     assert_ne!(up["conn"], old);
     assert!(
@@ -422,6 +422,53 @@ fn after_a_wake_a_dead_path_is_closed_and_the_host_redialled_at_once() {
         "{:?}",
         b.events("dial.failed")
     );
+}
+
+/// A path that dies without a word while a call waits on it is closed as
+/// `unresponsive` within the liveness bound (a probe after 1 s, then 4 s
+/// for any answer), long before the 45 s idle timeout, and the host is
+/// dialled again.
+#[test]
+fn a_dead_path_with_a_call_waiting_closes_as_unresponsive_within_seconds() {
+    let a_end = Endpoint::init("lva");
+    let b_end = Endpoint::init("lvb");
+    let mut a = a_end.app("hostA", &[]);
+    a.hello();
+    let mut b = app(&b_end, "peerB", &[], &[]);
+    b.hello();
+    let a_route = route_of(&mut a);
+    let relay = Relay::to(&a_route);
+    trust(&mut a, &mut b, &[&relay.route]);
+    let old = nth_up(&b, "out", &a.identity, 0, WAIT)["conn"]
+        .as_u64()
+        .unwrap();
+
+    // The path dies without closing; the host is still at its own address.
+    relay.set(FREEZE);
+    b.call(
+        "peer.addresses.set",
+        json!({"identity": a.identity, "routes": [a_route]}),
+    );
+    let start = std::time::Instant::now();
+    let call = b.open(old, "mousse.rpc", "interactive");
+    b.send(call, b"are you there?", false);
+    let down = b.wait("the dead path to close", Duration::from_secs(15), |st| {
+        st.messages
+            .iter()
+            .find(|m| m["ev"] == "conn.down" && m["conn"] == old)
+            .cloned()
+    });
+    let took = start.elapsed();
+    assert_eq!(down["reason"], "unresponsive", "{down}");
+    let bound = Duration::from_millis(
+        CoreLimits::DEFAULT.liveness_call_probe_ms() + CoreLimits::DEFAULT.liveness_pong_wait_ms(),
+    );
+    assert!(
+        took <= bound + Duration::from_secs(1),
+        "closed after {took:?}"
+    );
+    let up = nth_up(&b, "out", &a.identity, 1, WAIT);
+    assert_ne!(up["conn"], old);
 }
 
 /// After an interface change, a host that was down is dialled again at
