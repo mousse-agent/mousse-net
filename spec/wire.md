@@ -1713,10 +1713,21 @@ A system resolver may read such a name as an IPv4 address without asking
 DNS, and one endpoint would then be kept under two addresses. The rule
 reads the spelling of each label only, not how many labels there are or
 what they add up to, so a name such as `0x1.0x2.0x3.0x4.0x5` is refused
-as well. A joiner that
-does not dial names refuses a name as `bad_address` too. It
+as well. It
 reads the code as "Code" above; a text that is not a code is `bad_code`.
 The address is read first. Neither error dials or spends an attempt.
+
+**Dialling a name.** The joiner resolves a typed name with the operating
+system's resolver and tries each distinct address it returns, in that
+order, skipping any its address policy never dials (the policy is applied
+to each socket address, as to a typed IP address). Resolving and every
+try share one time budget. A TCP or TLS failure before the host's `HELLO`
+moves on to the next address; the first connection whose TLS succeeds is
+the flow's connection, and whatever happens on it ends that Connect, so a
+name never runs more than one attempt. A name that does not resolve, or
+resolves only to addresses the policy never dials, ends the flow with
+nothing sent (not found, or forbidden) and no attempt spent. A typed IP
+address is one try.
 
 **Hold.** One flow at a time works on a typed lookup. A flow first takes the
 lookup's **hold** (a lock the operating system releases if the app dies),
@@ -1833,7 +1844,9 @@ a host that now agrees a minor below 4. No timer drops a kept record: the
 joiner recovers it later, with backoff, and when it starts.
 
 **Recovery.** While a pending record exists, every connection of the flow
-is a recovery, dialled **pinned** to its host key at its address. After the
+is a recovery, dialled **pinned** to its host key at its address; a name is
+resolved again, under the address policy as it is then, and an address
+whose TLS shows another key is skipped like a failed one. After the
 host's `HELLO` (minor 4 or more, as above) the joiner sends `JOIN_DIRECT
 {1: L, 2: name, 3: I}`, with key 4 when the record is marked cancelled; no
 code is needed, and none of the ledger's attempts: a recovery runs with

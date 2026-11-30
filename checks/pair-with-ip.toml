@@ -113,10 +113,10 @@ args = ["--bug", "direct-debit-after-send"]
 
 [[check]]
 id = "pair-with-ip.joiner-io"
-title = "The joiner side in mousse-net-io over loopback TLS at minor 4: unpinned first contact, records, recovery and cancel; a cancel is confirmed only once its mark is stored, a cancel whose lookup another flow holds is kept for the next recovery, and the address policy is applied before every dial"
-plan = "docs/pair-with-ip-design.md §1.4, §1.6 and §7 (phase 2, joiner side)"
+title = "The joiner side in mousse-net-io over loopback TLS at minor 4: unpinned first contact, records, recovery and cancel; a cancel is confirmed only once its mark is stored, a cancel whose lookup another flow holds is kept for the next recovery, and the address policy is applied before every dial; a typed name is resolved and its addresses tried in order with one attempt, a recovery at a name resolves again and stays pinned, and the address reached is kept as the owner route"
+plan = "docs/pair-with-ip-design.md §1.4, §1.6 and §7 (phase 2, joiner side); wire.md 10.9 \"Dialling a name\""
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
-min_tests = 23
+min_tests = 26
 local = [
   { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "--test", "direct_joiner", "--no-fail-fast"] },
   { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-net-io", "--test", "direct_joiner", "--no-fail-fast"] },
@@ -128,6 +128,8 @@ control = [
   { name = "direct-dial-unchecked", breaks = "a Pair with IP dial skips the address policy", env = { RUSTFLAGS = '--cfg mousse_control="direct-dial-unchecked"' } },
   { name = "direct-contact-checked-once", breaks = "a pause that lands while the dial is outstanding does not stop the code attempt", env = { RUSTFLAGS = '--cfg mousse_control="direct-contact-checked-once"' } },
   { name = "direct-cancel-waits-forever", breaks = "a cancel still waiting when its flow fails is never answered", env = { RUSTFLAGS = '--cfg mousse_control="direct-cancel-waits-forever"' } },
+  { name = "direct-name-first-only", breaks = "a typed name's dial tries only the first address it resolved to", env = { RUSTFLAGS = '--cfg mousse_control="direct-name-first-only"' } },
+  { name = "direct-name-kept-as-route", breaks = "a typed name is kept as the owner route instead of the address the verified connection reached", env = { RUSTFLAGS = '--cfg mousse_control="direct-name-kept-as-route"' } },
 ]
 
 [[check]]

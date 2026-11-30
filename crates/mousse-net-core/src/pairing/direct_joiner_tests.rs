@@ -115,6 +115,9 @@ fn typed_addresses() {
     let ip = DirectAddress::parse_ip("10.0.0.2:47100").unwrap();
     assert_eq!(ip.socket(), Some("10.0.0.2:47100".parse().unwrap()));
     assert_eq!(ip.name(), None);
+    assert_eq!(DirectAddress::from_socket(ip.socket().unwrap()), ip);
+    let mapped: std::net::SocketAddr = "[::ffff:10.0.0.2]:47100".parse().unwrap();
+    assert_eq!(DirectAddress::from_socket(mapped), ip);
 }
 
 /// A bad address or code is refused before anything is dialled; the

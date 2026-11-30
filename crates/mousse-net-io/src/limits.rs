@@ -28,6 +28,10 @@ mousse_net_core::define_limits! {
         direct_retry_first_ms = "DIRECT_RETRY_FIRST_MS": 1_000, [100, 60_000];
         /// Pair with IP joiner: longest wait between recoveries of a kept pending record; not below the first wait.
         direct_retry_max_ms = "DIRECT_RETRY_MAX_MS": 300_000, [1_000, 3_600_000];
+        /// Pair with IP joiner: one dial of a typed name, resolving it and trying the addresses it resolved to; each try is also bounded by CONNECT_TIMEOUT_MS and HANDSHAKE_TIMEOUT_MS.
+        direct_name_dial_ms = "DIRECT_NAME_DIAL_MS": 20_000, [1_000, 120_000];
+        /// Pair with IP joiner: addresses of a typed name tried in one dial, in the resolver's order.
+        direct_name_addresses = "DIRECT_NAME_ADDRESSES": 8, [1, 32];
         /// Longest time between readings of both clocks for connection deadlines, renewal and the host's step 2 timers (wire.md 6 closes in the second after the deadline; tighten only).
         clock_recheck_ms = "CLOCK_RECHECK_MS": 1_000, [10, 1_000];
         /// How often a write still pending checks the connection deadline.
