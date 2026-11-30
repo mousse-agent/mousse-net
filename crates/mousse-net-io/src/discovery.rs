@@ -10,6 +10,7 @@
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -88,6 +89,21 @@ impl RotatingName {
     }
 }
 
+/// mDNS daemons this process started.
+static DAEMONS: AtomicU64 = AtomicU64::new(0);
+
+/// How many mDNS daemons (each with its multicast sockets) this process
+/// started: none when the app runs mDNS for the helper.
+pub fn daemons_started() -> u64 {
+    DAEMONS.load(Ordering::Relaxed)
+}
+
+/// Start an mDNS daemon, counted.
+fn daemon() -> Result<ServiceDaemon, NetError> {
+    DAEMONS.fetch_add(1, Ordering::Relaxed);
+    ServiceDaemon::new().map_err(mdns_err)
+}
+
 fn mdns_err(e: mdns_sd::Error) -> NetError {
     NetError::Io(std::io::Error::other(e.to_string()))
 }
@@ -114,7 +130,7 @@ impl Advertiser {
     /// Start advertising `port`, rotating the name as `limits` say. Opens
     /// multicast sockets.
     pub fn start(port: u16, clock: Arc<dyn Clock>, limits: &IoLimits) -> Result<Self, NetError> {
-        let daemon = ServiceDaemon::new().map_err(mdns_err)?;
+        let daemon = daemon()?;
         let rotating = RotatingName::new(&mut os_rng(), clock.mono(), limits.mdns_rotate_ms());
         let check = ms(limits.mdns_rotate_check_ms());
         daemon
@@ -175,7 +191,7 @@ impl Advertiser {
 
 /// Look for Mousse hosts on the LAN for `wait`. Opens multicast sockets.
 pub async fn browse(wait: Duration) -> Result<Vec<SocketAddr>, NetError> {
-    let daemon = ServiceDaemon::new().map_err(mdns_err)?;
+    let daemon = daemon()?;
     let events = daemon.browse(SERVICE_TYPE).map_err(mdns_err)?;
     let mut found = BTreeSet::new();
     let deadline = tokio::time::Instant::now() + wait;

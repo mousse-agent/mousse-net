@@ -335,6 +335,112 @@ fn init_for_the_app_exits_when_its_stdin_closes() {
     assert!(init.out().contains("created endpoint"), "{}", init.out());
 }
 
+/// The owner's listener settings in an endpoint folder set aside after its
+/// key was lost: LAN and tailnet on, a fixed port, and a pairing that must
+/// not be taken over.
+fn set_aside_endpoint() -> (Endpoint, serde_json::Value) {
+    let old = Endpoint::init("aside");
+    let routes = json!({"lan": true, "tailnet": true, "public": [], "tunnels": [], "port": 47123});
+    std::fs::write(old.dir.join("routes.json"), routes.to_string()).unwrap();
+    let file = old.dir.join("endpoint.json");
+    let mut ep: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    ep["fixed_port"] = json!(47123);
+    ep["port"] = json!(47999);
+    std::fs::write(&file, ep.to_string()).unwrap();
+    std::fs::write(old.dir.join("peers.json"), b"{}").unwrap();
+    (old, ep)
+}
+
+fn read_json(path: std::path::PathBuf) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// `init --app --settings-from`, after an endpoint's key was lost: the new
+/// endpoint takes the owner's listener settings from the folder set aside
+/// (`routes.json`, the fixed port) before anything binds, and nothing else.
+/// Settings that can't be read fail `init` and leave no identity, so the
+/// app runs `init` again rather than start without them.
+#[test]
+fn a_new_endpoint_takes_the_listener_settings_of_the_one_set_aside() {
+    let (old, ep) = set_aside_endpoint();
+    let new = Endpoint {
+        dir: temp_dir("fromaside"),
+    };
+    let aside = old.dir.to_str().unwrap();
+    let mut init = new.cli_env(&["init", "--app", "--settings-from", aside], &[]);
+    assert_eq!(init.exit_within(WAIT), Some(0), "{}", init.err());
+    let taken = read_json(new.dir.join("routes.json"));
+    assert_eq!(taken["lan"], true);
+    assert_eq!(taken["tailnet"], true);
+    assert_eq!(taken["port"], 47123);
+    let made = read_json(new.dir.join("endpoint.json"));
+    assert_eq!(made["fixed_port"], 47123);
+    assert_eq!(made["port"], serde_json::Value::Null);
+    assert_ne!(made["endpoint_id"], ep["endpoint_id"]);
+    assert!(new.dir.join("identity.json").exists());
+    assert!(!new.dir.join("peers.json").exists());
+
+    // Unreadable settings: init fails and writes no identity.
+    for broken in ["routes.json", "endpoint.json"] {
+        let (old, _) = set_aside_endpoint();
+        std::fs::write(old.dir.join(broken), b"{not json").unwrap();
+        let other = Endpoint {
+            dir: temp_dir("fromaside2"),
+        };
+        let aside = old.dir.to_str().unwrap();
+        let mut init = other.cli_env(&["init", "--app", "--settings-from", aside], &[]);
+        assert_eq!(init.exit_within(WAIT), Some(2), "{broken}: {}", init.err());
+        assert!(init.err().contains(broken), "{}", init.err());
+        assert!(!other.dir.join("identity.json").exists(), "{broken}");
+    }
+
+    // Only for the app.
+    let third = Endpoint {
+        dir: temp_dir("fromaside3"),
+    };
+    let mut init = third.cli(&["init", "--settings-from", aside], false);
+    assert_eq!(init.exit_within(WAIT), Some(2), "{}", init.err());
+}
+
+/// An `init --app --settings-from` ended (the app went away) while it
+/// reads the settings leaves no identity record, so the app's next start
+/// runs `init` again, which makes the endpoint with the owner's settings.
+/// The settings read is held open with a FIFO.
+#[cfg(unix)]
+#[test]
+fn an_init_ended_while_taking_the_settings_runs_again_in_full() {
+    let (old, _) = set_aside_endpoint();
+    let routes = old.dir.join("routes.json");
+    let saved = std::fs::read(&routes).unwrap();
+    std::fs::remove_file(&routes).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&routes)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let new = Endpoint {
+        dir: temp_dir("fromasidecut"),
+    };
+    let aside = old.dir.to_str().unwrap();
+    let mut init = new.cli_env(&["init", "--app", "--settings-from", aside], &[]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(init.exit_within(Duration::ZERO), None, "{}", init.err());
+    init.end_stdin();
+    assert_eq!(init.exit_within(WAIT), Some(3), "{}", init.err());
+    assert!(!new.dir.join("identity.json").exists());
+
+    std::fs::remove_file(&routes).unwrap();
+    std::fs::write(&routes, saved).unwrap();
+    let mut init = new.cli_env(&["init", "--app", "--settings-from", aside], &[]);
+    assert_eq!(init.exit_within(WAIT), Some(0), "{}", init.err());
+    assert!(new.dir.join("identity.json").exists());
+    assert_eq!(read_json(new.dir.join("routes.json"))["lan"], true);
+    assert_eq!(
+        read_json(new.dir.join("endpoint.json"))["fixed_port"],
+        47123
+    );
+}
+
 /// A device with no grant dials in and waits for a proof it never sends:
 /// the host's app hears nothing of it, before or after the proof wait
 /// closes it (Phase 1b §6.1, the helper's `inbound`).
@@ -393,4 +499,56 @@ fn under_the_egress_fence_a_dial_off_loopback_is_refused_and_logged() {
     };
     assert!(logged.contains("\"helper\""), "{logged}");
     assert!(logged.contains("10.255.255.1:9"), "{logged}");
+}
+
+/// The process as the app starts it, on a Keychain that has no item for its
+/// key: Keychain dialogs are off before anything runs, and the keystore
+/// answer reaches the exit status (22 for a build without a team, which
+/// may not read a team build's item) rather than a generic 2. The keychain
+/// is a throwaway file, never added to the search list. It runs only where
+/// the helper has the hooks it needs for that (never the release profile),
+/// so it can't reach the user's keychains.
+#[cfg(all(target_os = "macos", mousse_test_hooks))]
+#[test]
+fn the_helper_never_asks_and_exits_with_the_keystore_status() {
+    let endpoint = Endpoint::init("nask");
+    let record = endpoint.dir.join("identity.json");
+    let mut identity = read_json(record.clone());
+    identity["storage"] = json!("own-keychain");
+    identity["keyring_user"] = json!("mousse-net-process-test");
+    std::fs::write(&record, serde_json::to_vec(&identity).unwrap()).unwrap();
+    let keychain = std::env::var_os("MOUSSE_TEST_KEYCHAIN_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| endpoint.dir.clone())
+        .join(format!("nask-{}.keychain", std::process::id()));
+    let security = |args: &[&str]| {
+        let status = std::process::Command::new("/usr/bin/security")
+            .args(args)
+            .arg(&keychain)
+            .status()
+            .unwrap();
+        assert!(status.success(), "security {args:?}");
+    };
+    // The helper must take the keychain file (its I/O crate built with the
+    // hook too) before it runs on a key; otherwise it would read the
+    // user's default keychain.
+    let probe = endpoint
+        .command(&["serve"])
+        .env("MOUSSE_HELPER_TEST_SAY_DIALOGS", "only")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&probe.stderr);
+    assert!(said.contains("keychain file hook: on"), "{said}");
+    assert_eq!(probe.status.code(), Some(0), "{said}");
+    security(&["create-keychain", "-p", "mousse-net-test"]);
+    let out = endpoint
+        .command(&["serve"])
+        .env("MOUSSE_HELPER_TEST_KEYCHAIN_FILE", &keychain)
+        .env("MOUSSE_HELPER_TEST_SAY_DIALOGS", "1")
+        .output()
+        .unwrap();
+    security(&["delete-keychain"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("keychain dialogs: off"), "{err}");
+    assert_eq!(out.status.code(), Some(22), "{err}");
 }

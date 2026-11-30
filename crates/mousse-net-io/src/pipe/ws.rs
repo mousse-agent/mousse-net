@@ -502,13 +502,23 @@ fn extra_root() -> Result<Option<CertificateDer<'static>>, NetError> {
 /// debug builds; ALPN `http/1.1`.
 fn outer_tls() -> Result<Arc<rustls::ClientConfig>, NetError> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    #[cfg(not(target_os = "android"))]
     let verifier = match extra_root()? {
         Some(root) => {
             rustls_platform_verifier::Verifier::new_with_extra_roots([root], provider.clone())
         }
         None => rustls_platform_verifier::Verifier::new(provider.clone()),
-    }
-    .map_err(|e| NetError::Refused(format!("outer TLS: {e}")))?;
+    };
+    #[cfg(target_os = "android")]
+    let verifier = match extra_root()? {
+        Some(_) => {
+            return Err(NetError::Refused(format!(
+                "{TEST_EXTRA_ROOT_VAR} is not supported on Android"
+            )));
+        }
+        None => rustls_platform_verifier::Verifier::new(provider.clone()),
+    };
+    let verifier = verifier.map_err(|e| NetError::Refused(format!("outer TLS: {e}")))?;
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| NetError::Refused(format!("outer TLS: {e}")))?

@@ -78,6 +78,21 @@ control = [
 ]
 
 [[check]]
+id = "phase1b.front"
+title = "LAN front: with --front the helper binds only loopback, the app's forwarded connections pass only with the run's token and a bound front address, take their pre-auth place for the real peer, carry the app's local address and close when it is unbound; mDNS and browsing go through the app"
+plan = "docs/phase1b-design.md §1.6"
+targets = ["windows-x64", "macos-arm64", "linux-x64"]
+min_tests = 4
+local = [
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_front", "--no-fail-fast"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_front", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_front", "--no-fail-fast"] },
+]
+control = [
+  { name = "front-token-unchecked", breaks = "a front connection passes with any token", env = { RUSTFLAGS = '--cfg mousse_control="front-token-unchecked"' } },
+]
+
+[[check]]
 id = "phase1b.ssh"
 title = "ssh-stdio through the system client and a local test server: one constrained config per route with the kept ssh -G options, strict pinned host keys written from the probed bytes, atomic rotation, marker and preamble, pipe --profile to the running helper ending when the helper closes, the window per resolved host and port"
 plan = "docs/phase1b-design.md §3 and §15 (E9)"

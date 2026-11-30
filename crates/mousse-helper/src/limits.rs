@@ -173,6 +173,14 @@ mousse_net_core::define_limits! {
         join_probes_max = "JOIN_PROBES_MAX": 2, [1, 2];
         /// App mode: after an inbound connection is live, how long the caller's `HELLO` may take before the connection is closed unannounced.
         inbound_hello_wait_ms = "INBOUND_HELLO_WAIT_MS": 10_000, [100, 60_000];
+        /// Front (`serve --front`): how long a connection from the app has to send its header line (Phase 1b §1.6; tighten only).
+        front_header_wait_ms = "FRONT_HEADER_WAIT_MS": 2_000, [100, 2_000];
+        /// Front: connections from the app waiting for their header at once; one more is closed at accept (tighten only).
+        front_pending_max = "FRONT_PENDING_MAX": 64, [1, 64];
+        /// Front: dropped connections are logged at most once per this long, with how many there were.
+        front_drop_log_ms = "FRONT_DROP_LOG_MS": 10_000, [1_000, 3_600_000];
+        /// Front: addresses kept from one `front.found` (tighten only).
+        front_found_max = "FRONT_FOUND_MAX": 64, [1, 64];
         /// App mode: the shortest time between two `peer.incompatible` events for one device (`docs/pair-with-ip-design.md` §5).
         peer_incompatible_gap_ms = "PEER_INCOMPATIBLE_GAP_MS": 3_600_000, [3_600_000, 86_400_000];
         /// Checks only: how long `init` waits before it makes the endpoint, so a check can stop the app during the first start. Run for the app (`--app`), its stdin closing still ends it at once.

@@ -1181,10 +1181,10 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
         if !inv.is_live() {
             return Err(DirectHostError::NotOpen);
         }
-        if !inv
+        if inv
             .requests
             .get(&request.identity)
-            .is_some_and(|r| now < r.passed_at.plus(window))
+            .is_none_or(|r| now >= r.passed_at.plus(window))
         {
             return Err(DirectHostError::UnknownRequest);
         }

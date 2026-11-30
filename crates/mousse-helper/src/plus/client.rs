@@ -17,10 +17,11 @@ use std::time::Duration;
 
 use mousse_net_core::cbor::Value;
 use mousse_net_core::identity::SoftwareKey;
-use mousse_net_io::keystore::{IdentityStore, KeyStorage};
+use mousse_net_io::keystore::{IdentityStore, KeyStorage, KeystoreFailure, StoredIdentity};
 use mousse_net_io::rng::random_bytes;
 use mousse_net_io::store::{hex, unhex, write_atomic};
 use mousse_net_io::Clock;
+use mousse_net_io::NetError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
 use tokio::sync::mpsc;
@@ -277,6 +278,13 @@ impl Plus {
     }
 
     /// The Plus key, made on first use and kept like the identity key.
+    ///
+    /// A Plus key that is lost (its Keychain item gone, or one this build
+    /// may not read) never touches the endpoint: its record is set aside
+    /// (`plus-key.json.lost-<time>`, bytes kept), Plus reads as not linked,
+    /// and this call makes a new key under a name no earlier key used, for
+    /// the next Link. The account still lists the old link; without its key
+    /// it can't be unlinked from here.
     fn key(&self) -> Result<SoftwareKey, Failure> {
         let mut slot = self.key.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(k) = slot.as_ref() {
@@ -284,15 +292,77 @@ impl Plus {
         }
         let store = &self.key_store;
         let insecure = self.storage == KeyStorage::InsecureFile;
-        let stored = if store.exists() {
-            store.load(insecure)
-        } else {
-            store.create(self.storage, &self.endpoint_id)
-        }
-        .map_err(|e| Failure::Local(format!("Plus key: {e}")))?;
-        let key = stored.software_key().clone();
+        let key = self.key_from(store.exists().then(|| store.load(insecure)))?;
         *slot = Some(key.clone());
         Ok(key)
+    }
+
+    /// The Plus key from what loading it gave (`None`: there is none yet):
+    /// the key loaded, or a new one.
+    fn key_from(
+        &self,
+        loaded: Option<Result<StoredIdentity, NetError>>,
+    ) -> Result<SoftwareKey, Failure> {
+        let store = &self.key_store;
+        let loaded = match loaded {
+            Some(Err(NetError::Keystore {
+                failure: KeystoreFailure::IdentityLost,
+                detail,
+            })) => {
+                self.lose_key(&detail)?;
+                None
+            }
+            loaded => loaded,
+        };
+        let stored = match loaded {
+            Some(loaded) => loaded,
+            None if store.has_set_aside() => {
+                // A start cut short after the set-aside but before the link
+                // was forgotten: the link made with the lost key goes now.
+                let file = self.load();
+                if file.endpoint_id.is_some() || file.link.is_some() {
+                    self.forget_link()?;
+                }
+                store.create_fresh(self.storage, &self.endpoint_id)
+            }
+            None => store.create(self.storage, &self.endpoint_id),
+        }
+        .map_err(|e| Failure::Local(format!("Plus key: {e}")))?;
+        if let Some(e) = stored.move_failed() {
+            applog::line(format!(
+                "the Plus key could not be moved to where this build keeps it yet ({e}); it is tried again on its next use"
+            ));
+        }
+        Ok(stored.software_key().clone())
+    }
+
+    /// The Plus key is lost: forget the link here, as an unlink does, so
+    /// the app shows Plus as not linked, then set the key aside. A start cut
+    /// short between the two does the rest on its next try (`key_from`).
+    fn lose_key(&self, detail: &str) -> Result<(), Failure> {
+        applog::line(format!(
+            "the Plus key is lost ({detail}); it is set aside and Plus is no longer linked here"
+        ));
+        self.forget_link()?;
+        self.key_store
+            .set_aside(self.now())
+            .map_err(|e| Failure::Local(format!("Plus key: {e}")))
+    }
+
+    /// Forget the link made with a lost key.
+    fn forget_link(&self) -> Result<(), Failure> {
+        *self.token.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.update(|f| {
+            f.endpoint_id = None;
+            f.link = None;
+            f.account = None;
+            f.usage = None;
+            f.link_result = None;
+            f.lease_requests.clear();
+            f.admission_requests.clear();
+        })?;
+        self.event(json!({"ev": "plus.link", "state": "unlinked"}));
+        Ok(())
     }
 
     fn note_reached(&self, reached: bool) {
@@ -354,8 +424,9 @@ impl Plus {
                 }
             }
         }
-        let endpoint = self.linked_id()?;
+        // The key first: a lost one unlinks.
         let key = self.key()?;
+        let endpoint = self.linked_id()?;
         let nonce = random_bytes::<16>();
         let body =
             proto::token_request(&key, &endpoint, &self.transport.origin().text, now, &nonce);
@@ -471,6 +542,10 @@ impl Plus {
                     return;
                 }
             };
+            // A lost key ended the link it was started with.
+            if self.load().link.is_none() {
+                return;
+            }
             let body = proto::link_poll(&key, &id, self.now());
             let wait = match self.call("/v1/link/poll", Some(&body), None).await {
                 Ok(answer) => {
@@ -823,6 +898,94 @@ mod tests {
             b.next();
         }
         assert_eq!(b.next(), ms(helper().plus_retry_max_ms()));
+    }
+
+    /// After the approved link, the first client's poll task refreshes the
+    /// account and writes plus.json; a test that reopens the files waits for
+    /// that write (its `plus.status` event) so two live clients don't race.
+    async fn account_refreshed(mut rx: tokio::sync::mpsc::UnboundedReceiver<Json>) {
+        loop {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(20), rx.recv())
+                .await
+                .expect("plus.status in time")
+                .unwrap();
+            if ev["ev"] == "plus.status" {
+                return;
+            }
+        }
+    }
+
+    /// A Plus key found lost (its Keychain item gone) unlinks here, is set
+    /// aside with its bytes, and the next key is a new one under a new
+    /// name, which a later start loads. The endpoint is not touched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lost_plus_key_is_set_aside_and_plus_reads_as_not_linked() {
+        use crate::plus::tests::{linked, open, temp_dir};
+        let standin = crate::plus::plus_standin::PlusStandIn::start();
+        let dir = temp_dir("pluslost");
+        let (plus, rx) = linked(&standin, &dir).await;
+        account_refreshed(rx).await;
+        let old = plus.key().unwrap();
+        let old_record = fs::read(dir.join("plus-key.json")).unwrap();
+        drop(plus);
+        // The next start: the key's item is gone.
+        let (plus, mut rx) = open(&standin, &dir);
+        let lost = NetError::Keystore {
+            failure: KeystoreFailure::IdentityLost,
+            detail: "no item".into(),
+        };
+        let fresh = plus.key_from(Some(Err(lost))).unwrap();
+        assert_ne!(fresh.public_key(), old.public_key());
+        assert!(!plus.is_linked());
+        assert_eq!(plus.status()["linked"], false);
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event, json!({"ev": "plus.link", "state": "unlinked"}));
+        let aside: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("plus-key.json.lost-")
+            })
+            .collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(fs::read(aside[0].path()).unwrap(), old_record);
+        // Another kind of failure decides nothing: no new key.
+        let locked = NetError::Keystore {
+            failure: KeystoreFailure::Locked,
+            detail: "locked".into(),
+        };
+        assert!(plus.key_from(Some(Err(locked))).is_err());
+        drop(plus);
+        let (again, _rx) = open(&standin, &dir);
+        assert_eq!(again.key().unwrap().public_key(), fresh.public_key());
+        assert!(again.link_start().await.is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A start cut short after the lost key was set aside but before the
+    /// link was forgotten finishes the unlink on its next start.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unlink_cut_short_after_the_set_aside_is_finished_next_time() {
+        use crate::plus::tests::{linked, open, temp_dir};
+        let standin = crate::plus::plus_standin::PlusStandIn::start();
+        let dir = temp_dir("pluscut");
+        let (plus, rx) = linked(&standin, &dir).await;
+        account_refreshed(rx).await;
+        let old = plus.key().unwrap();
+        drop(plus);
+        // The record went aside; plus.json still holds the link.
+        IdentityStore::plus_key(&dir).set_aside(1).unwrap();
+        let (plus, mut rx) = open(&standin, &dir);
+        assert!(plus.is_linked());
+        let fresh = plus.key().unwrap();
+        assert_ne!(fresh.public_key(), old.public_key());
+        assert!(!plus.is_linked());
+        assert_eq!(plus.status()["linked"], false);
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event, json!({"ev": "plus.link", "state": "unlinked"}));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -40,7 +40,7 @@ pub use direct_host::{
     DirectRequestId, RequestDecision, RequestPresence,
 };
 pub use direct_joiner::{
-    DirectAddress, DirectEnd, DirectJoinError, DirectJoinerAction, DirectJoinerPairing,
+    DirectAddress, DirectEnd, DirectHost, DirectJoinError, DirectJoinerAction, DirectJoinerPairing,
     DirectJoinerState, DirectLedger, DirectPaired, DirectPending, DIRECT_JOINER_ATTEMPTS,
     DIRECT_LEDGER_DOMAIN, DIRECT_LEDGER_LIFE_SECS, DIRECT_PENDING_DOMAIN,
 };

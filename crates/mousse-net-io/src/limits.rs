@@ -28,6 +28,10 @@ mousse_net_core::define_limits! {
         direct_retry_first_ms = "DIRECT_RETRY_FIRST_MS": 1_000, [100, 60_000];
         /// Pair with IP joiner: longest wait between recoveries of a kept pending record; not below the first wait.
         direct_retry_max_ms = "DIRECT_RETRY_MAX_MS": 300_000, [1_000, 3_600_000];
+        /// Pair with IP joiner: one dial of a typed name, resolving it and trying the addresses it resolved to; each try is also bounded by CONNECT_TIMEOUT_MS and HANDSHAKE_TIMEOUT_MS.
+        direct_name_dial_ms = "DIRECT_NAME_DIAL_MS": 20_000, [1_000, 120_000];
+        /// Pair with IP joiner: addresses of a typed name tried in one dial, in the resolver's order.
+        direct_name_addresses = "DIRECT_NAME_ADDRESSES": 8, [1, 32];
         /// Longest time between readings of both clocks for connection deadlines, renewal and the host's step 2 timers (wire.md 6 closes in the second after the deadline; tighten only).
         clock_recheck_ms = "CLOCK_RECHECK_MS": 1_000, [10, 1_000];
         /// How often a write still pending checks the connection deadline.
@@ -56,6 +60,8 @@ mousse_net_core::define_limits! {
         streams_per_endpoint = "STREAMS_PER_ENDPOINT": 128, [1, 1_024];
         /// Engine streams (labels starting `mousse-`) per connection, counted apart from the two caps above so they never take the app's places (tighten only).
         engine_streams_per_connection = "OWN_STREAMS_PER_CONNECTION": 4, [1, 4];
+        /// The app's control streams (label `mousse.hello`: its hello, pairing back and reverse access, open as long as the connection) per connection, counted apart from the app's caps so a connection's own hello never takes a call's place, and never taking the app's; a peer's open beyond it is refused with REFUSED_STREAM (tighten only).
+        control_streams_per_connection = "CONTROL_STREAMS_PER_CONNECTION": 4, [1, 4];
         /// Bot streams (labels `mousse.botsub`, `mousse.botrpc`, `mousse.botview`) per connection, counted apart from the app's caps so thread streams never take their places, and never taking the app's; a peer's open beyond it is refused with REFUSED_STREAM. At most STREAMS_PER_CONNECTION's default, so a connection queues at most twice its app streams' initial credit.
         bot_streams_per_connection = "BOT_STREAMS_PER_CONNECTION": 16, [1, 32];
         /// Bot streams all connections of one endpoint may have open together, apart from STREAMS_PER_ENDPOINT; a peer's open beyond it is refused with REFUSED_STREAM. At most STREAMS_PER_ENDPOINT's default.
@@ -177,11 +183,12 @@ impl Limits {
             )));
         }
         // Each connection's mux keeps at least every place its admission
-        // gives (app + bot + engine; the driver raises MAX_PEER_STREAMS to
+        // gives (app + bot + control + engine; the driver raises MAX_PEER_STREAMS to
         // that), so the places together must fit the spec's ceiling on
         // peer streams, or the app's could take the mux's last ones.
         let places = out.io.streams_per_connection()
             + out.io.bot_streams_per_connection()
+            + out.io.control_streams_per_connection()
             + out.io.engine_streams_per_connection();
         let ceiling = CoreLimits::SPECS
             .iter()
@@ -190,10 +197,11 @@ impl Limits {
         if places > ceiling {
             return Err(LimitError::Conflict(format!(
                 "STREAMS_PER_CONNECTION ({}) + BOT_STREAMS_PER_CONNECTION ({}) + \
-                 OWN_STREAMS_PER_CONNECTION ({}) is more than the {ceiling} streams a \
-                 peer may have open on one connection",
+                 CONTROL_STREAMS_PER_CONNECTION ({}) + OWN_STREAMS_PER_CONNECTION ({}) \
+                 is more than the {ceiling} streams a peer may have open on one connection",
                 out.io.streams_per_connection(),
                 out.io.bot_streams_per_connection(),
+                out.io.control_streams_per_connection(),
                 out.io.engine_streams_per_connection()
             )));
         }
@@ -306,14 +314,14 @@ mod tests {
         assert!(Limits::DEFAULT
             .with_overrides(&[("MAX_PEER_STREAMS", 1)])
             .is_ok());
-        // 1 024 app + 16 bot + 4 engine places can't fit 1 024.
+        // 1 024 app + 16 bot + 4 control + 4 engine places can't fit 1 024.
         assert!(matches!(
             Limits::DEFAULT.with_overrides(&[("STREAMS_PER_CONNECTION", 1_024)]),
             Err(LimitError::Conflict(_))
         ));
         assert!(Limits::DEFAULT
             .with_overrides(&[
-                ("STREAMS_PER_CONNECTION", 1_004),
+                ("STREAMS_PER_CONNECTION", 1_000),
                 ("BOT_STREAMS_PER_CONNECTION", 16),
             ])
             .is_ok());

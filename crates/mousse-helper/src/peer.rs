@@ -31,11 +31,11 @@ impl CallerSide {
     /// Open the endpoint in `dir` (taking its lock) and load its key.
     /// Pairing flow records (attempts left per ticket) live in the
     /// endpoint's owner-only state, so they survive a restart.
-    pub fn open(dir: &Path, insecure_file_key: bool) -> Result<Self, String> {
+    pub fn open(dir: &Path, insecure_file_key: bool) -> Result<Self, crate::Fail> {
         let endpoint = crate::open_endpoint(dir, true)?;
         let key = endpoint
             .load_identity(insecure_file_key)
-            .map_err(|e| e.to_string())?;
+            .map_err(crate::Fail::net)?;
         let mut caller = Caller::new(
             Arc::new(key),
             Arc::new(SystemClock::new()),
@@ -310,6 +310,12 @@ impl From<Failure> for String {
     }
 }
 
+impl From<Failure> for crate::Fail {
+    fn from(f: Failure) -> Self {
+        f.text.into()
+    }
+}
+
 /// One lowercase word for why a connection failed or closed.
 pub fn reason_of(e: &NetError) -> String {
     match e {
@@ -317,6 +323,7 @@ pub fn reason_of(e: &NetError) -> String {
             "pin_mismatch".into()
         }
         NetError::PeerCertificate(_) => "peer_certificate".into(),
+        NetError::Closed(CloseReason::Unresponsive) => "unresponsive".into(),
         NetError::Closed(reason) => match reason.code() {
             Some(code) => code.name().to_lowercase(),
             None => "connection_dropped".into(),

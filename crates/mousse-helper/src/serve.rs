@@ -14,6 +14,11 @@
 //! that socket opens or closes, and closing it closes the connections it
 //! accepted. Only served addresses are advertised. Without the file the
 //! listener binds `--listen-ip`, as in 1a.
+//!
+//! **The LAN front (§1.6).** With `--front` (app mode only) the helper
+//! binds only the plan's loopback addresses. The app binds the others on
+//! the same port and forwards their connections to the front listener on
+//! loopback, after a header line ([`crate::front`]).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -61,6 +66,9 @@ pub struct ServeOptions {
     /// `--tunnel`: public `wss` URLs of the owner's tunnels to this
     /// listener, advertised in tickets.
     pub tunnels: Vec<String>,
+    /// `--front` (app mode only): the app binds every address that is not
+    /// loopback, and runs mDNS ([`crate::front`]).
+    pub front: bool,
 }
 
 /// A deliberate defect for the cross-machine must-fail control, read from
@@ -195,7 +203,29 @@ impl ListenState {
     /// Advertise what `config` selects for the sockets bound now, plus the
     /// command line's tunnels.
     pub fn readvertise(&mut self, interfaces: &[IpAddr]) {
-        let mut routes = self.config.advertised(interfaces, &self.bound, self.port);
+        let routes = self.config.advertised(interfaces, &self.bound, self.port);
+        self.set_routes(routes);
+    }
+
+    /// Advertise what is served now: with `routes.json` what it selects
+    /// ([`ListenState::readvertise`]); without it what `--listen-ip`
+    /// serves while it is bound, else nothing. Plus the tunnels.
+    pub fn readvertise_served(&mut self, interfaces: &[IpAddr]) {
+        match self.listen_ip {
+            None => self.readvertise(interfaces),
+            Some(ip) => {
+                let routes = if self.bound.contains(&ip) {
+                    route_hints(ip, self.port)
+                } else {
+                    Vec::new()
+                };
+                self.set_routes(routes);
+            }
+        }
+    }
+
+    /// `routes`, then the command line's tunnels and the managed tunnel.
+    fn set_routes(&mut self, mut routes: Vec<String>) {
         for t in &self.extra {
             if !routes.contains(t) {
                 routes.push(t.clone());
@@ -214,9 +244,15 @@ impl ListenState {
 /// The listen state, shared by the accept loop and the app channel.
 pub type SharedListen = Arc<Mutex<ListenState>>;
 
-/// One accepted TCP connection: the pipe, the peer, and a signal that its
-/// socket closed.
-type Accepted = (TcpStream, SocketAddr, watch::Receiver<bool>);
+/// One accepted TCP connection: the pipe, the peer, the local address it
+/// came to when that is not the pipe's own (a front connection), and a
+/// signal that its socket closed.
+type Accepted = (
+    TcpStream,
+    SocketAddr,
+    Option<SocketAddr>,
+    watch::Receiver<bool>,
+);
 
 /// One listening TCP socket. Dropping it stops accepting and tells the
 /// connections it accepted to close.
@@ -232,7 +268,7 @@ impl Socket {
             loop {
                 match accept_tcp(&listener).await {
                     Ok((pipe, addr)) => {
-                        if accepted.send((pipe, addr, signal.clone())).is_err() {
+                        if accepted.send((pipe, addr, None, signal.clone())).is_err() {
                             return;
                         }
                     }
@@ -254,16 +290,14 @@ impl Drop for Socket {
     }
 }
 
-/// Open the sockets `config` selects for `interfaces` that are not open
-/// yet, close the ones it no longer selects. Returns the unbound ones.
+/// Open the sockets of `want` that are not open yet, close the ones it no
+/// longer lists. Returns the unbound ones.
 async fn reconcile(
-    config: &RoutesConfig,
-    interfaces: &[IpAddr],
+    want: Vec<IpAddr>,
     port: u16,
     sockets: &mut HashMap<IpAddr, Socket>,
     accepted: &mpsc::UnboundedSender<Accepted>,
 ) -> Vec<IpAddr> {
-    let want = config.bind_plan(interfaces);
     sockets.retain(|ip, _| {
         let keep = want.contains(ip);
         if !keep {
@@ -376,6 +410,13 @@ async fn accept_holding<P: Pipe>(
     Some(conn)
 }
 
+/// The bind plan split into the addresses the helper binds and the front
+/// addresses the app binds: with `front`, every one that is not loopback
+/// is a front address.
+fn split_plan(plan: Vec<IpAddr>, front: bool) -> (Vec<IpAddr>, Vec<IpAddr>) {
+    plan.into_iter().partition(|ip| !front || ip.is_loopback())
+}
+
 /// Run until stopped (Ctrl-C or the `stop` control request).
 /// `opened` is an endpoint this process just created and still holds the
 /// locks of (a headless first start); otherwise the endpoint is opened here.
@@ -384,7 +425,7 @@ pub async fn run(
     insecure_file_key: bool,
     opts: ServeOptions,
     opened: Option<mousse_net_io::Endpoint>,
-) -> Result<(), String> {
+) -> Result<(), crate::Fail> {
     let mut endpoint = match opened {
         Some(endpoint) => endpoint,
         None => crate::open_endpoint(state_dir, false)?,
@@ -395,9 +436,24 @@ pub async fn run(
     }
     let key = endpoint
         .load_identity(insecure_file_key)
-        .map_err(|e| e.to_string())?;
+        .map_err(crate::Fail::net)?;
+    if let Some(e) = key.move_failed() {
+        crate::applog::line(format!(
+            "the identity key could not be moved to where this build keeps it yet ({e}); it is tried again at the next start"
+        ));
+    }
     let real_identity = endpoint.identity();
     let key_storage = key.storage();
+    // The app's relays need the relay seed: one that is lost loses the
+    // endpoint, decided before anything listens.
+    let mut relay_seed = if opts.app {
+        Some(
+            crate::app::relay_seed(endpoint.dir(), endpoint.endpoint_id(), key_storage)
+                .map_err(crate::Fail::net)?,
+        )
+    } else {
+        None
+    };
     let (clock, manual_clock) = crate::app::clock();
     let mut config = HostConfig::for_endpoint(&endpoint, opts.name.clone(), clock.clone())
         .map_err(|e| e.to_string())?;
@@ -453,6 +509,10 @@ pub async fn run(
         Some(config) => config.bind_plan(&interfaces),
         None => vec![opts.listen_ip],
     };
+    // With the front, the helper binds only loopback; the app binds the
+    // rest (the front addresses) on the same port.
+    let front_mode = opts.app && opts.front;
+    let (plan, front_plan) = split_plan(plan, front_mode);
     let (accepted_tx, mut accepted_rx) = mpsc::unbounded_channel::<Accepted>();
     let mut sockets: HashMap<IpAddr, Socket> = HashMap::new();
     let mut unbound: Vec<IpAddr> = Vec::new();
@@ -484,10 +544,24 @@ pub async fn run(
                 print_line(format!("could not listen on {ip}: {e}"));
                 unbound.push(*ip);
             }
-            Err(e) => return Err(format!("listen: {e}")),
+            Err(e) => return Err(format!("listen: {e}").into()),
         }
     }
-    let port = bound_port
+    // No loopback socket fixed the port: the front addresses get the one
+    // a bind would have, kept or saved as for any listener.
+    if bound_port.is_none() && !front_plan.is_empty() {
+        match endpoint
+            .bind(std::net::Ipv4Addr::LOCALHOST.into(), choice)
+            .await
+        {
+            Ok(listener) => {
+                bound_port = Some(listener.local_addr().map_err(|e| e.to_string())?.port());
+            }
+            Err(e) if stored.is_some() => print_line(format!("could not pick a port: {e}")),
+            Err(e) => return Err(format!("listen: {e}").into()),
+        }
+    }
+    let mut port = bound_port
         .or(refused_fixed)
         .or(endpoint.fixed_port())
         .or(endpoint.kept_port())
@@ -495,7 +569,9 @@ pub async fn run(
     let bound: Vec<IpAddr> = sockets.keys().copied().collect();
     let mut routes = match &stored {
         Some(config) => config.advertised(&interfaces, &bound, port),
-        None => route_hints(opts.listen_ip, port),
+        // A front address is not served until the app binds it.
+        None if bound.contains(&opts.listen_ip) => route_hints(opts.listen_ip, port),
+        None => Vec::new(),
     };
     let mut extra = Vec::new();
     for tunnel in &opts.tunnels {
@@ -531,7 +607,7 @@ pub async fn run(
     let ws_listener = if opts.app || ws_required {
         match endpoint.bind_ws(opts.ws_port).await {
             Ok(listener) => Some(listener),
-            Err(error) if ws_required => return Err(format!("ws listen: {error}")),
+            Err(error) if ws_required => return Err(format!("ws listen: {error}").into()),
             Err(error) => {
                 eprintln!("optional local tunnel origin unavailable: {error}");
                 None
@@ -544,7 +620,8 @@ pub async fn run(
         Some(l) => Some(l.local_addr().map_err(|e| e.to_string())?.port()),
         None => None,
     };
-    let advertiser = if opts.mdns && lan_on {
+    // With the front, the app runs mDNS: no daemon here.
+    let advertiser = if opts.mdns && lan_on && !front_mode {
         Some(
             Advertiser::start(port, clock.clone(), crate::limits::get().net.io())
                 .map_err(|e| format!("mDNS: {e}"))?,
@@ -557,6 +634,68 @@ pub async fn run(
     // listener answers only `pipe` and `status` (Phase 1b §3.3).
     let mut control = Some(ControlListener::bind(state_dir).await?);
     let token = hex(&random_bytes::<32>());
+    // The front: its listener on loopback, and what the app is told.
+    let (front_tx, mut front_rx) = mpsc::unbounded_channel::<crate::front::FrontAccepted>();
+    let (port_tx, mut port_rx) = mpsc::unbounded_channel::<crate::front::PortChange>();
+    let mut front_tasks = Vec::new();
+    let mut front = if front_mode {
+        let listener = TcpListener::bind(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .map_err(|e| format!("front listen: {e}"))?;
+        let front_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let io = crate::limits::get().net.io();
+        let mdns = (opts.mdns && lan_on).then(|| {
+            mousse_net_io::discovery::RotatingName::new(
+                &mut os_rng(),
+                clock.mono(),
+                io.mdns_rotate_ms(),
+            )
+        });
+        let (events, front_events) = mpsc::unbounded_channel();
+        let (bound_requests, bound_rx) = mpsc::unbounded_channel();
+        // Only a fixed-port setting makes the port fixed; a kept or picked
+        // one may move to where the app could bind.
+        let fixed =
+            endpoint.fixed_port().is_some() || matches!(choice, PortChoice::Fixed(p) if p != 0);
+        let front = Arc::new(crate::front::Front::new(
+            zeroize::Zeroizing::new(hex(&random_bytes::<32>())),
+            front_port,
+            port,
+            fixed,
+            front_plan.clone(),
+            mdns,
+            crate::front::Links {
+                events,
+                port_changes: port_tx.clone(),
+                bound_requests,
+            },
+        ));
+        front.set_own(bound.clone(), unbound.clone());
+        let helper = crate::limits::helper();
+        front_tasks.push(tokio::spawn(crate::front::accept_loop(
+            listener,
+            front.clone(),
+            front_tx.clone(),
+            crate::limits::ms(helper.front_header_wait_ms()),
+            usize::try_from(helper.front_pending_max()).unwrap_or(usize::MAX),
+            crate::limits::ms(helper.front_drop_log_ms()),
+        )));
+        front_tasks.push(tokio::spawn(crate::front::bound_loop(
+            front.clone(),
+            listen.clone(),
+            bound_rx,
+        )));
+        if front.mdns_name().is_some() {
+            front_tasks.push(tokio::spawn(crate::front::rotate_loop(
+                front.clone(),
+                clock.clone(),
+                crate::limits::ms(io.mdns_rotate_check_ms()),
+            )));
+        }
+        Some((front, Some(front_events)))
+    } else {
+        None
+    };
     if let Some(control) = &control {
         ipc::write_control_file(state_dir, control.addr(), &token)?;
     }
@@ -571,14 +710,23 @@ pub async fn run(
         direct: Mutex::new(DirectQuestions::default()),
         stop: Notify::new(),
     });
+    let mdns_name = match (&advertiser, &front) {
+        (Some(a), _) => Some(a.current_name()),
+        (None, Some((front, _))) => front.mdns_name(),
+        (None, None) => None,
+    };
     print_line(format!(
-        "ready {} port {} build {} routes {}{}{}",
+        "ready {} port {} build {} routes {}{}{}{}",
         short_id(&real_identity),
         port,
         crate::BUILD,
         routes.join(" "),
-        match &advertiser {
-            Some(a) => format!(" mdns {}", a.current_name()),
+        match mdns_name {
+            Some(name) => format!(" mdns {name}"),
+            None => String::new(),
+        },
+        match &front {
+            Some((front, _)) => format!(" front {}", front.port()),
             None => String::new(),
         },
         match ws_port {
@@ -612,7 +760,11 @@ pub async fn run(
         caller.use_ssh_dialer(Arc::new(crate::ssh::Dialer(ssh.clone())));
         // mDNS only where the helper advertises too (never on loopback,
         // never with LAN off); debug builds may read a browse file instead.
-        let browse = crate::app::browse_source(opts.mdns && lan_on).map(|source| {
+        let browse = crate::app::browse_source(
+            opts.mdns && lan_on,
+            front.as_ref().map(|(front, _)| front.clone()),
+        )
+        .map(|source| {
             Arc::new(CachedBrowse::new(
                 source,
                 clock.clone(),
@@ -632,7 +784,6 @@ pub async fn run(
             identity: real_identity,
             name: opts.name.clone(),
             profile: endpoint.profile_id().to_owned(),
-            port,
             ws_port,
             listen: listen.clone(),
             state_dir: endpoint.dir().to_path_buf(),
@@ -640,9 +791,11 @@ pub async fn run(
             lan_flaps,
             manual_clock,
             signer: signer.clone(),
-            endpoint_id: endpoint.endpoint_id().to_owned(),
-            key_storage,
+            relay_seed: relay_seed
+                .take()
+                .unwrap_or_else(|| Err("no relay seed was read".into())),
             ssh,
+            front: front.as_ref().map(|(front, _)| front.clone()),
         };
         Some(crate::app::App::start(
             host.clone(),
@@ -662,6 +815,18 @@ pub async fn run(
         });
         None
     };
+    // The front's events go to the app.
+    if let (Some(app), Some((_, events))) = (&app, front.as_mut()) {
+        if let Some(mut events) = events.take() {
+            let app = app.clone();
+            front_tasks.push(tokio::spawn(async move {
+                while let Some(event) = events.recv().await {
+                    app.event(event);
+                }
+            }));
+        }
+    }
+    let front = front.map(|(front, _)| front);
     // After the app, so the relay client's pairings are there (Phase 4).
     if let Some(plus) = plus {
         engine.set_plus(plus);
@@ -677,7 +842,7 @@ pub async fn run(
 
     loop {
         tokio::select! {
-            Some((pipe, addr, closing)) = accepted_rx.recv() => {
+            Some((pipe, addr, local, closing)) = accepted_rx.recv() => {
                 // A place in the TCP pool before anything is read; none
                 // while paused (the removal is not saved yet).
                 match host.admit(ListenerKind::Tcp, Some(addr.ip())) {
@@ -687,13 +852,53 @@ pub async fn run(
                     }
                     Ok(slot) => match &app {
                         Some(app) => {
-                            tokio::spawn(app_connection(host.clone(), app.clone(), pipe, addr, slot, closing));
+                            tokio::spawn(app_connection(host.clone(), app.clone(), pipe, addr, local, slot, closing));
                         }
                         None => {
                             tokio::spawn(handle_connection(host.clone(), pipe, addr, slot, closing));
                         }
                     },
                 }
+            },
+            // A front connection with a good header: as if accepted here.
+            Some((pipe, peer, local, closing)) = front_rx.recv() => {
+                let _ = accepted_tx.send((pipe, peer, Some(local), closing));
+            },
+            // The app moved the front addresses to another port (the kept
+            // one was taken): keep it, as a bind would have.
+            Some((moved, done)) = port_rx.recv() => {
+                // The helper's own (loopback) sockets move too, all or
+                // none: each is opened on the new port first.
+                let mut opened = Vec::new();
+                let mut kept = Ok(());
+                for ip in sockets.keys().copied().collect::<Vec<_>>() {
+                    let at = match socket_ip(ip) {
+                        Ok(at) => TcpListener::bind(SocketAddr::new(at, moved)).await,
+                        Err(e) => Err(e),
+                    };
+                    match at {
+                        Ok(listener) => opened.push((ip, listener)),
+                        Err(e) => {
+                            kept = Err(format!("could not listen on {ip}:{moved}: {e}"));
+                            break;
+                        }
+                    }
+                }
+                if kept.is_ok() {
+                    kept = endpoint.keep_port(moved).map_err(|e| e.to_string());
+                }
+                if kept.is_ok() {
+                    print_line(format!("the app could not listen on port {port}; port {moved} is kept instead"));
+                    for (ip, listener) in opened {
+                        sockets.insert(ip, Socket::open(listener, accepted_tx.clone()));
+                    }
+                    port = moved;
+                    listen.lock().unwrap_or_else(|e| e.into_inner()).port = moved;
+                    if let Some(front) = &front {
+                        front.set_listen_port(moved);
+                    }
+                }
+                let _ = done.send(kept);
             },
             accepted = accept_ws(&ws_listener) => match accepted {
                 // A place in the ws pool before anything is read. Control
@@ -752,10 +957,19 @@ pub async fn run(
                     // The config in effect: list edits since the start
                     // apply without a restart.
                     let config = listen.lock().unwrap_or_else(|e| e.into_inner()).config.clone();
-                    let unbound = reconcile(&config, &interfaces, port, &mut sockets, &accepted_tx).await;
+                    let (want, front_want) = split_plan(config.bind_plan(&interfaces), front.is_some());
+                    let unbound = reconcile(want, port, &mut sockets, &accepted_tx).await;
+                    let own: Vec<IpAddr> = sockets.keys().copied().collect();
+                    let served = match &front {
+                        Some(front) => {
+                            front.set_own(own, unbound);
+                            front.set_plan(front_want);
+                            front.served()
+                        }
+                        None => (own, unbound),
+                    };
                     let mut st = listen.lock().unwrap_or_else(|e| e.into_inner());
-                    st.bound = sockets.keys().copied().collect();
-                    st.unbound = unbound;
+                    (st.bound, st.unbound) = served;
                     st.readvertise(&interfaces);
                 }
                 if let Some(app) = &app {
@@ -773,6 +987,9 @@ pub async fn run(
     if let Some(app) = &app {
         app.close_all();
     }
+    for task in front_tasks {
+        task.abort();
+    }
     drop(sockets);
     host.close_all(ErrorCode::NoError);
     tokio::time::sleep(crate::limits::ms(crate::limits::helper().stop_linger_ms())).await;
@@ -783,7 +1000,7 @@ pub async fn run(
     drop(endpoint);
     print_line("stopped");
     match ended.and_then(|end| end.error()) {
-        Some(e) => Err(e),
+        Some(e) => Err(e.into()),
         None => Ok(()),
     }
 }
@@ -854,11 +1071,13 @@ async fn app_connection(
     app: crate::app::App,
     pipe: TcpStream,
     addr: SocketAddr,
+    local: Option<SocketAddr>,
     slot: PreAuthSlot,
     closing: watch::Receiver<bool>,
 ) {
-    // The listener's own address: a check's class map names its port.
-    let local = pipe.local_addr().ok();
+    // The listener's own address (for a front connection, the app's
+    // socket): a check's class map names its port.
+    let local = local.or_else(|| pipe.local_addr().ok());
     if let Some(conn) = accept_holding(&host, pipe, addr, slot).await {
         if let Some(no) = app.inbound(conn, RouteKind::Tcp, Some(addr), local).await {
             app.close_with_socket(no, closing);

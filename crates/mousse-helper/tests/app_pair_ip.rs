@@ -200,6 +200,37 @@ fn pairs_from_the_ops_end_to_end() {
     }
 }
 
+/// `join.direct` takes a name: the helper resolves `localhost` (whatever
+/// order the system gives its addresses), pairs over the address that
+/// answers, and keeps that address as the owner address, not the name.
+#[test]
+fn a_typed_name_pairs_and_keeps_the_address_it_reached() {
+    let mut r = rig("pip-name", MINOR4);
+    let inv = invite(&mut r.a);
+    let invitation = inv["invitation"].as_str().unwrap().to_owned();
+    let address = inv["address"].as_str().unwrap().to_owned();
+    let port = address.rsplit_once(':').unwrap().1;
+    let id = r.b.start(
+        "join.direct",
+        json!({"address": format!("LocalHost:{port}"), "code": inv["code"]}),
+    );
+    let ask = approval_for(&r.a, &invitation, |_| true);
+    r.a.call(
+        "approval.answer",
+        json!({"request": ask["request"], "yes": true}),
+    );
+    let joined = r.b.reply(id);
+    assert!(joined.get("error").is_none(), "{joined}");
+    assert_eq!(joined["identity"], r.a.identity.as_str(), "{joined}");
+    let peer = peer_of(&mut r.b, &r.a.identity);
+    let kept = peer["addresses"].as_array().unwrap().clone();
+    let reached = [format!("tcp://{address}"), format!("tcp://[::1]:{port}")];
+    assert!(
+        kept.len() == 1 && reached.iter().any(|a| kept[0] == a.as_str()),
+        "{peer}"
+    );
+}
+
 /// Allow while the joiner is away marks the same request allowed, and the
 /// grant is made only when the joiner is back: here a restarted helper
 /// whose startup recovery, with no request from the app, claims it.
@@ -903,23 +934,6 @@ fn a_recovered_cancel_takes_no_new_join() {
     assert_eq!(refused["error"], "busy", "{refused}");
 }
 
-/// Make the kept pending records in `dir` unwritable (or writable again).
-fn records_writable(dir: &std::path::Path, writable: bool) {
-    for file in pending_files(dir) {
-        let mut perms = std::fs::metadata(&file).unwrap().permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        perms.set_readonly(!writable);
-        std::fs::set_permissions(&file, perms).unwrap();
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if writable { 0o755 } else { 0o555 };
-        std::fs::set_permissions(dir.join("direct"), std::fs::Permissions::from_mode(mode))
-            .unwrap();
-    }
-}
-
 /// A cancel whose mark cannot be stored stops its flow and blocks that
 /// join for the rest of the process: by the time the cancel is answered,
 /// a `join.direct` with the same address and code is refused.
@@ -933,10 +947,14 @@ fn a_cancel_that_cannot_be_stored_blocks_its_join() {
     let waiting = progress(&r.b, "awaiting_approval", 0);
     approval_for(&r.a, &invitation, |m| m["state"] == "connected");
     assert_eq!(pending_files(&r.b_end.dir).len(), 1);
-    records_writable(&r.b_end.dir, false);
+    // The store restores file permissions before writing. A directory in
+    // place of the lock file makes the write fail on every platform.
+    let lock = r.b_end.dir.join("direct").join("records.lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
     let cancel =
         r.b.request("join.direct.cancel", json!({"flow": waiting["flow"]}));
-    records_writable(&r.b_end.dir, true);
+    std::fs::remove_dir(&lock).unwrap();
     assert_eq!(cancel["error"], "store_failed", "{cancel}");
     assert_eq!(r.b.reply(id)["error"], "store_failed");
 

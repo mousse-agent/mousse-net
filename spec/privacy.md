@@ -63,9 +63,11 @@ add. Each later phase updates this document before it ships.
   ([`wire.md`](wire.md) 10.3). The label is meant to follow only after the
   host's confirmation verified; version 1 has no message for that yet, so a
   send-link grant is named after the computer.
-- An in-person ticket is accepted only from the app's own scanner
-  ([`wire.md`](wire.md) 10.1), so a swapped link cannot make the joiner send
-  its full name to a fake host that way.
+- An in-person ticket is accepted only from the app's own scanner, or as a
+  link once the person has compared its host's short device id with the
+  host's screen ([`wire.md`](wire.md) 10.1). A swapped link names another
+  key, whose id does not match, so it cannot make the joiner send its full
+  name to a fake host that way.
 - **Pair with IP has no pin on first contact.** A joiner shows its identity
   key, its computer name and the code's lookup (the first 4 characters) to
   whatever Mousse endpoint answers at the address it typed, before the code

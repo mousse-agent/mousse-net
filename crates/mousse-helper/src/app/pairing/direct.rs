@@ -924,6 +924,9 @@ fn end_body(flow: &str, end: DirectEnd, dial: Option<DirectDialFailure>) -> Valu
                     "can't reach Mousse at that address",
                     None,
                 ),
+                Some(DirectDialFailure::NotFound) => {
+                    failure(flow, "not_found", "can't find that computer by name", None)
+                }
                 _ => failure(flow, "unreachable", "can't reach that address", None),
             },
         },
@@ -947,7 +950,7 @@ fn paired_body(
     let role = p.role.as_str().to_owned();
     let conn = connection.and_then(|conn| {
         let policy = shared.caller.addr_policy();
-        let addr = SocketAddr::new(p.address.ip, p.address.port);
+        let addr = p.address.socket()?;
         let route = LocalRoute::parse(&format!("tcp://{}", p.address)).ok()?;
         let reached = Reached {
             route,

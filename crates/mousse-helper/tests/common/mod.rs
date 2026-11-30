@@ -200,6 +200,17 @@ impl Endpoint {
         App::spawn(cmd, self.dir.clone(), name)
     }
 
+    /// The helper with exactly `args` (for example `serve --app --front
+    /// ...`), and `MOUSSE_NET_<name>` overrides.
+    pub fn app_exact(&self, name: &str, env: &[(&str, &str)], args: &[&str]) -> App {
+        let mut cmd = self.command(args);
+        cmd.stdin(Stdio::piped());
+        for (k, v) in env {
+            cmd.env(format!("MOUSSE_NET_{k}"), v);
+        }
+        App::spawn(cmd, self.dir.clone(), name)
+    }
+
     pub fn log(&self) -> String {
         std::fs::read_to_string(self.dir.join("helper.log")).unwrap_or_default()
     }

@@ -790,11 +790,13 @@ An unknown error code in `RESET` or `GOAWAY` is not a frame error; treat it as
 - A side may keep fewer, counting its own streams too (the reference
   implementation keeps 32 per connection and 128 per endpoint, to bound
   the initial credit it has granted. Its engine streams have 4 places per
-  connection of their own, and its application's bot streams 16 per
-  connection and 64 per endpoint, each counted apart from the 32 and the
-  128 and from each other, so neither waits behind the rest or takes
-  their places. Its limit on streams opened by its peer, above, holds all
-  of a connection's places: 52). It answers an `OPEN` past its own
+  connection of their own, its application's control streams
+  (`mousse.hello`, open as long as the connection) 4 per connection, and
+  its application's bot streams 16 per connection and 64 per endpoint,
+  each counted apart from the 32 and the 128 and from each other, so none
+  waits behind the rest or takes their places. Its limit on streams
+  opened by its peer, above, holds all of a connection's places: 56). It
+  answers an `OPEN` past its own
   limit the same way: `RESET REFUSED_STREAM`, connection up. A sender that
   gets `REFUSED_STREAM` may open the stream again once one of its streams
   on that connection has ended.
@@ -936,6 +938,44 @@ dials, so a swapped link that claims "in person" can neither be approved by
 a fake host nor end as "already paired"; nothing is pinned. A held pin does
 not change this. Kind 2 is accepted from either arrival. Vectors:
 `pairing-e2e.json` `swapped_in_person_link`.
+
+**A confirmed link counts as an in-app scan.** The short device id of a
+key is the first 8 bytes of its fingerprint, as 16 lowercase hex digits. A
+helper that lists the feature `confirmed-link` in its `hello` admits a kind 1
+link once the person has compared its host's id with the host's screen:
+
+1. The host shows its own name and its id (its `hello.device`), all 16
+   digits; an app may group them for reading (`0a1b 2c3d 4e5f 6071`) and
+   capitalize them.
+2. The joining app reads the pasted link with `join.check` and
+   `"arrival": "link"`. Its reply's `host_device` is the id of the ticket's
+   host key. The app shows it, all 16 digits, apart from the name: the name
+   is the link's unsigned `n`, which nothing checks, so the app labels it as
+   the name the link gives. The person compares the id with the host's
+   screen and says yes.
+3. Only then does the app send the join, with the id the person compared:
+
+   ```json
+   {"op": "join", "ticket": "<ticket>", "arrival": "link", "confirmed": "<the 16 hex digits>"}
+   ```
+
+   `join.probe` takes the same two fields. The helper compares `confirmed`
+   with the id it derives from the ticket's host key, ignoring spaces, dashes
+   and ASCII case. If they match, it admits the ticket as an in-app scan;
+   otherwise it ends the flow with `PAIRING_FAILED` before the joiner dials.
+   `confirmed` with `"arrival": "scan"` is `bad_request`.
+
+A link with no confirmed id stays a link and is refused. A swapped link names
+the attacker's key, whose id the person would have to accept against the
+real host's screen; matching a chosen 64-bit id is a second-preimage search
+of the fingerprint. The confirmation binds the host key, not one
+invitation: the same id admits another ticket from the same host, and an app
+drops a confirmation when the pasted link changes.
+
+A `join` with no `arrival` (or `null`) still counts as a scan, as before this
+feature. The helper cannot tell a paste from a scan, so the app must send
+`"arrival": "link"` for every link that did not come from its own scanner:
+pasted, typed, or opened from another app or the system camera.
 
 **A device never pairs with itself.** A joiner whose own identity key is the
 ticket's host identity ends the flow with `PAIRING_FAILED` before it dials
@@ -1704,12 +1744,42 @@ grant table; recovery reads it, also after a restart. Vectors:
 #### Joiner
 
 **Before dialing.** The joiner reads the typed address with the route
-grammar (10.2.1): `<IPv4>:<port>` or `[<IPv6>]:<port>`, leading and
-trailing spaces dropped, no DNS names, and no IPv4-mapped IPv6 address
-(`::ffff:0:0/96`; the IPv4 form is typed instead); anything else is
-`bad_address`. It
+grammar (10.2.1): `<name>:<port>`, `<IPv4>:<port>` or `[<IPv6>]:<port>`,
+leading and trailing spaces dropped, a name lowercased, and no IPv4-mapped
+IPv6 address (`::ffff:0:0/96`; the IPv4 form is typed instead); anything
+else is `bad_address`. A name whose every label is a number is
+`bad_address` too: a label is a number when it is decimal digits, or `0x`
+followed by hexadecimal digits or by nothing (`0x` alone reads as zero to
+some resolvers); `0x7f000001`, `192.168.1.0x14` and `0x.0x1` are refused.
+A system resolver may read such a name as an IPv4 address without asking
+DNS, and one endpoint would then be kept under two addresses. The rule
+reads the spelling of each label only, not how many labels there are or
+what they add up to, so a name such as `0x1.0x2.0x3.0x4.0x5` is refused
+as well. It
 reads the code as "Code" above; a text that is not a code is `bad_code`.
 The address is read first. Neither error dials or spends an attempt.
+
+**Dialling a name.** The joiner resolves a typed name with the operating
+system's resolver and tries each distinct address it returns, in that
+order, skipping any its address policy never dials. The policy is applied
+to each socket address exactly as to a typed IP address, so a name never
+reaches an address a typed one could not: IPv4 link-local (169.254/16, two
+computers on one cable with no DHCP) is a local network address and is
+dialled either way; IPv6 link-local is refused either way. At most a set
+number of the addresses the policy allows are dialled (skipped ones do not
+count), and resolving and every try share one time budget. A TCP or TLS
+failure before the host's `HELLO` moves on to the next address; the first
+connection whose TLS succeeds is the flow's connection, and whatever
+happens on it ends that Connect, so a name never runs more than one
+attempt. The one exception is a far end that shows the joiner's own key:
+it ends the flow (own device) as for a typed address, the name being this
+device's own. A name that does not resolve, or resolves only to addresses
+the policy never dials, ends the flow with nothing sent (not found, or
+forbidden) and no attempt spent. When every address it tried failed, the
+flow reports the most telling failure of an address it tried (not Mousse
+over unreachable), never "forbidden" for a skipped one. A cancel while the
+name is being resolved or tried ends the flow at once, its hold released
+and the lookup abandoned. A typed IP address is one try.
 
 **Hold.** One flow at a time works on a typed lookup. A flow first takes the
 lookup's **hold** (a lock the operating system releases if the app dies),
@@ -1760,14 +1830,18 @@ never replaces it):
 
 ```
 {1: "mousse-direct-pending-v1", 2: L (text, 4), 3: host identity key (65 bytes),
- 4: I (16 bytes), 5: address (text, canonical: the IPv4 dotted form, or
- the IPv6 form of RFC 5952 in hex groups, lowercase, in brackets; then ":"
- and the port),
+ 4: I (16 bytes), 5: address (text, canonical: the name lowercased, the
+ IPv4 dotted form, or the IPv6 form of RFC 5952 in hex groups, lowercase,
+ in brackets; then ":" and the port),
  6: time the host's confirmation verified (uint), 7: cancelled (0 or 1),
  8: A, the attempt that passed (16 bytes)}
 ```
 
-A record whose address text is not in that canonical form is refused.
+A record whose address text is not in that canonical form is refused. A
+record is kept at the address as typed, in that canonical form, and every
+lookup of a record reads the typed address the same way first: a name
+stays a name, whatever it resolved to, and a record kept at a name and one
+kept at an IP address of the same host are two records.
 Every write of either record is durable **before** what depends on it goes
 out, and is a compare and swap on the stored record as this flow last read
 or wrote it, as in 10.7. A write that fails or finds the record changed
@@ -1802,7 +1876,9 @@ up and closes so) and the flow ends. Times in both records are uints up to
    Allow" and sends `CODE_EXCHANGE {A, msg_c}`.
 7. It accepts `PAIRED` only now (or on a recovery, below), and never once
    it has cancelled (except as the answer to its cancelling recovery,
-   below). It then stores the pin, the typed address as an owner route and
+   below). It then stores the pin, the socket address this connection
+   reached as an owner route (the typed address when that is an IP
+   address; never a typed name) and
    a completion record keyed by `I`, makes the connection live (8.2,
    pairing only), and only then deletes the pending record. It opens no
    stream before this point. Its first stream frame on a connection to the
@@ -1820,7 +1896,9 @@ a host that now agrees a minor below 4. No timer drops a kept record: the
 joiner recovers it later, with backoff, and when it starts.
 
 **Recovery.** While a pending record exists, every connection of the flow
-is a recovery, dialled **pinned** to its host key at its address. After the
+is a recovery, dialled **pinned** to its host key at its address; a name is
+resolved again, under the address policy as it is then, and an address
+whose TLS shows another key is skipped like a failed one. After the
 host's `HELLO` (minor 4 or more, as above) the joiner sends `JOIN_DIRECT
 {1: L, 2: name, 3: I}`, with key 4 when the record is marked cancelled; no
 code is needed, and none of the ledger's attempts: a recovery runs with

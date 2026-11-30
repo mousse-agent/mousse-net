@@ -7,6 +7,9 @@
 //! - calls [`Mux::on_timeout`] at [`Mux::poll_timeout`].
 
 mod frame;
+mod liveness;
+#[cfg(test)]
+mod liveness_tests;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -16,6 +19,9 @@ pub use frame::{
     decode as decode_frame, frame_type, Frame, FrameError, PriorityClass, StreamId, HEADER_LEN,
     MAX_CONTROL_PAYLOAD, MAX_LABEL_LEN, MAX_OPEN_PAYLOAD, MAX_PAYLOAD,
 };
+pub use liveness::{LivenessFailure, Probe};
+
+use liveness::{Action, Liveness, Queued, Step, Waits};
 
 use crate::limits::Limits;
 use crate::time::Millis;
@@ -112,11 +118,31 @@ impl fmt::Debug for MuxEvent {
 pub struct MuxError {
     /// The code sent in `GOAWAY`.
     pub code: ErrorCode,
+    /// Set when the cause was a peer that stopped answering (the code is
+    /// then `IDLE_TIMEOUT`, the nearest wire code).
+    pub liveness: Option<LivenessFailure>,
+}
+
+impl MuxError {
+    /// A failure with `code` and no other cause.
+    pub const fn code(code: ErrorCode) -> Self {
+        Self {
+            code,
+            liveness: None,
+        }
+    }
 }
 
 impl fmt::Display for MuxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "mux connection error: {}", self.code.name())
+        match self.liveness {
+            Some(l) => write!(
+                f,
+                "mux connection error: the peer did not answer ({:?} probe, {} ms)",
+                l.probe, l.waited_ms
+            ),
+            None => write!(f, "mux connection error: {}", self.code.name()),
+        }
     }
 }
 
@@ -170,6 +196,8 @@ struct Stream {
     recv_to_credit: u64,
     peer_fin: bool,
     peer_initiated: bool,
+    /// Bytes sent the peer has not yet returned as credit.
+    unreturned: u64,
 }
 
 impl Stream {
@@ -185,6 +213,7 @@ impl Stream {
             recv_to_credit: 0,
             peer_fin: false,
             peer_initiated,
+            unreturned: 0,
         }
     }
 
@@ -215,6 +244,8 @@ pub struct Mux {
     goaway_sent: bool,
     keepalive_ms: u64,
     idle_timeout_ms: u64,
+    liveness: Liveness,
+    waits: Waits,
     max_peer_streams: usize,
     send_chunk: usize,
     credit_return: u64,
@@ -227,8 +258,8 @@ impl Mux {
         Self::with_limits(role, now, &Limits::DEFAULT)
     }
 
-    /// [`Mux::new`] with other limits (keepalive, idle timeout, peer
-    /// streams, send chunk and credit return).
+    /// [`Mux::new`] with other limits (keepalive, idle timeout, liveness
+    /// waits, peer streams, send chunk and credit return).
     pub fn with_limits(role: MuxRole, now: Millis, limits: &Limits) -> Self {
         Self {
             role,
@@ -249,6 +280,8 @@ impl Mux {
             goaway_sent: false,
             keepalive_ms: limits.keepalive_ms(),
             idle_timeout_ms: limits.idle_timeout_ms(),
+            liveness: Liveness::Heard,
+            waits: Waits::from_limits(limits),
             max_peer_streams: usize::try_from(limits.max_peer_streams()).unwrap_or(usize::MAX),
             send_chunk: usize::try_from(limits.send_chunk_bytes()).unwrap_or(usize::MAX),
             credit_return: limits.credit_return_bytes(),
@@ -394,7 +427,28 @@ impl Mux {
 
     fn fail(&mut self, code: ErrorCode) -> MuxError {
         self.close(code);
-        MuxError { code }
+        MuxError::code(code)
+    }
+
+    /// Run one step of the liveness check and do what it asks.
+    fn liveness_step(&mut self, step: Step) -> Result<(), MuxError> {
+        let (next, action) = self.liveness.step(step, self.waits);
+        self.liveness = next;
+        match action {
+            Action::Nothing => Ok(()),
+            Action::Ping => {
+                self.queue_ping();
+                Ok(())
+            }
+            Action::Fail(failure) => {
+                let code = ErrorCode::IdleTimeout;
+                self.close(code);
+                Err(MuxError {
+                    code,
+                    liveness: Some(failure),
+                })
+            }
+        }
     }
 
     /// Feed bytes received from the pipe.
@@ -412,6 +466,7 @@ impl Mux {
             };
             self.rx.drain(..used);
             self.last_received = now;
+            self.liveness_step(Step::Received)?;
             self.handle(frame, now, &mut events)?;
             if self.closing.is_some() {
                 break;
@@ -474,6 +529,7 @@ impl Mux {
             Frame::Credit { stream, increment } => {
                 self.check_known(stream)?;
                 if let Some(s) = self.streams.get_mut(&stream.0) {
+                    s.unreturned = s.unreturned.saturating_sub(u64::from(increment));
                     s.send_credit += u64::from(increment);
                     if s.send_credit > MAX_CREDIT {
                         return Err(self.fail(ErrorCode::FlowControl));
@@ -565,12 +621,21 @@ impl Mux {
         if self.goaway_sent {
             return None;
         }
-        let frame = match self.control.pop_front() {
-            Some(frame) => Some(frame),
+        // Whether the frame leaves a call waiting for the peer: an `OPEN`,
+        // or data or `FIN` on a stream the peer has not finished.
+        let (frame, call) = match self.control.pop_front() {
+            Some(frame) => {
+                let open = matches!(frame, Frame::Open { .. });
+                Some((frame, open))
+            }
             None => self
                 .next_stream_frame(PriorityClass::Interactive)
                 .or_else(|| self.next_stream_frame(PriorityClass::Bulk)),
         }?;
+        if call {
+            // A send step never fails; only a timer does.
+            let _ = self.liveness_step(Step::SentCall(now));
+        }
         if matches!(frame, Frame::GoAway { .. }) {
             self.goaway_sent = true;
         }
@@ -581,7 +646,7 @@ impl Mux {
         Some(frame.encode())
     }
 
-    fn next_stream_frame(&mut self, class: PriorityClass) -> Option<Frame> {
+    fn next_stream_frame(&mut self, class: PriorityClass) -> Option<(Frame, bool)> {
         let slot = class as usize;
         let after = self.cursor[slot];
         let pick = self
@@ -593,25 +658,40 @@ impl Mux {
         self.cursor[slot] = pick;
         let s = self.streams.get_mut(&pick)?;
         let stream = StreamId(pick);
+        let call = !s.peer_fin;
         if !s.out.is_empty() {
             let n = s.out.len().min(self.send_chunk).min(s.send_credit as usize);
             let payload: Vec<u8> = s.out.drain(..n).collect();
             s.send_credit -= n as u64;
-            return Some(Frame::Data { stream, payload });
+            s.unreturned += n as u64;
+            return Some((Frame::Data { stream, payload }, call));
         }
         s.fin_sent = true;
         if s.done() {
             self.streams.remove(&pick);
         }
-        Some(Frame::Fin { stream })
+        Some((Frame::Fin { stream }, call))
     }
 
     /// Ask the peer for a `PONG` now (to learn whether the path still
     /// works, say after a wake). A `PING` already queued or unanswered
     /// serves: its `PONG` is the answer, reported as [`MuxEvent::Pong`].
     pub fn ping(&mut self) {
-        if self.closing.is_some()
-            || self.outstanding_ping.is_some()
+        if self.closing.is_some() {
+            return;
+        }
+        self.queue_ping();
+    }
+
+    /// What a `PING` sent now may wait behind: stream bytes the peer has not
+    /// yet returned as credit (see [`liveness`]).
+    fn queued_ahead(&self) -> Queued {
+        Queued(self.streams.values().map(|s| s.unreturned).sum())
+    }
+
+    /// Queue a `PING` unless one is queued or unanswered.
+    fn queue_ping(&mut self) {
+        if self.outstanding_ping.is_some()
             || self.control.iter().any(|f| matches!(f, Frame::Ping { .. }))
         {
             return;
@@ -627,14 +707,19 @@ impl Mux {
         if self.closing.is_some() {
             return None;
         }
-        Some(
-            self.last_sent
-                .plus(self.keepalive_ms)
-                .min(self.last_received.plus(self.idle_timeout_ms)),
-        )
+        let keepalive = self
+            .last_sent
+            .plus(self.keepalive_ms)
+            .min(self.last_received.plus(self.idle_timeout_ms));
+        Some(match self.liveness.wake_at(self.waits) {
+            Some(at) => keepalive.min(at),
+            None => keepalive,
+        })
     }
 
     /// Run timers: close after the idle timeout without hearing from the
+    /// peer, or when the peer sent nothing in time after a probe `PING`
+    /// ([`MuxError::liveness`]); probe a call that has waited for the
     /// peer; queue a `PING` after the keepalive time without sending.
     pub fn on_timeout(&mut self, now: Millis) -> Result<(), MuxError> {
         if self.closing.is_some() {
@@ -643,6 +728,7 @@ impl Mux {
         if now.since(self.last_received) >= self.idle_timeout_ms {
             return Err(self.fail(ErrorCode::IdleTimeout));
         }
+        self.liveness_step(Step::Timer(now, self.queued_ahead()))?;
         if now.since(self.last_sent) >= self.keepalive_ms
             && !self.control.iter().any(|f| matches!(f, Frame::Ping { .. }))
         {
@@ -650,6 +736,7 @@ impl Mux {
             self.control.push_back(Frame::Ping {
                 opaque: self.ping_counter.to_be_bytes(),
             });
+            self.liveness_step(Step::Keepalive(now, self.queued_ahead()))?;
         }
         Ok(())
     }
@@ -736,9 +823,7 @@ mod tests {
         }
         assert_eq!(
             h.receive(&chunk, Millis(0)),
-            Err(MuxError {
-                code: ErrorCode::FlowControl
-            })
+            Err(MuxError::code(ErrorCode::FlowControl))
         );
         assert!(h.is_closing());
         assert_eq!(
@@ -797,9 +882,7 @@ mod tests {
         .encode()
     }
 
-    const PROTOCOL: Result<Vec<MuxEvent>, MuxError> = Err(MuxError {
-        code: ErrorCode::ProtocolError,
-    });
+    const PROTOCOL: Result<Vec<MuxEvent>, MuxError> = Err(MuxError::code(ErrorCode::ProtocolError));
 
     #[test]
     fn opening_with_the_wrong_parity_or_reusing_an_id_is_rejected() {
@@ -835,9 +918,7 @@ mod tests {
         .encode();
         assert_eq!(
             h.receive(&data, Millis(0)),
-            Err(MuxError {
-                code: ErrorCode::ProtocolError
-            })
+            Err(MuxError::code(ErrorCode::ProtocolError))
         );
     }
 
@@ -862,7 +943,12 @@ mod tests {
     #[test]
     fn tightened_keepalive_and_idle_limits_are_used() {
         let limits = Limits::DEFAULT
-            .with_overrides(&[("KEEPALIVE_MS", 5_000), ("IDLE_TIMEOUT_MS", 30_000)])
+            .with_overrides(&[
+                ("KEEPALIVE_MS", 5_000),
+                ("IDLE_TIMEOUT_MS", 30_000),
+                // Long enough that the idle timeout comes first.
+                ("LIVENESS_PONG_WAIT_MS", 30_000),
+            ])
             .unwrap();
         let mut m = Mux::with_limits(MuxRole::Caller, Millis(0), &limits);
         assert_eq!(m.poll_timeout(), Some(Millis(5_000)));
@@ -911,9 +997,7 @@ mod tests {
             .is_ok());
         assert_eq!(
             m.on_timeout(Millis(last + Limits::DEFAULT.idle_timeout_ms())),
-            Err(MuxError {
-                code: ErrorCode::IdleTimeout
-            })
+            Err(MuxError::code(ErrorCode::IdleTimeout))
         );
     }
 

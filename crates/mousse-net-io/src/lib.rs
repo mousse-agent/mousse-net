@@ -48,6 +48,8 @@ pub mod tls;
 pub mod watch;
 
 pub use admission::{HelloSeen, Room, StreamAdmission, BOT_LABELS};
+#[cfg(mousse_test_hooks)]
+pub use caller::DirectDialPause;
 pub use caller::{
     is_lan_route, route_rank, Caller, CandidateSource, CodeEntry, DirectCancel, DirectCancelFailed,
     DirectDialFailure, DirectJoin, DirectJoinEvent, DirectJoined, DirectPins, DirectResumed,
@@ -74,6 +76,18 @@ pub use tls::TlsPolicy;
 use std::sync::Arc;
 
 use mousse_net_core::identity::IdentitySigner;
+
+/// Set up Android's platform certificate verifier before dialing a secure
+/// WebSocket or relay. Call this from JNI at app startup with the application
+/// context and package the verifier's Android library in the app.
+#[cfg(target_os = "android")]
+pub fn init_android_tls(
+    env: &mut jni::Env<'_>,
+    context: jni::objects::JObject<'_>,
+) -> Result<(), NetError> {
+    rustls_platform_verifier::android::init_with_env(env, context)
+        .map_err(|e| NetError::Refused(format!("init Android TLS: {e:?}")))
+}
 
 /// An identity signer that can be shared across tasks.
 pub type SharedSigner = Arc<dyn IdentitySigner + Send + Sync>;
@@ -144,7 +158,12 @@ pub type SharedSigner = Arc<dyn IdentitySigner + Send + Sync>;
         mousse_control = "direct-dial-unchecked",
         mousse_control = "direct-remove-committed-only",
         mousse_control = "direct-contact-checked-once",
-        mousse_control = "direct-cancel-waits-forever"
+        mousse_control = "direct-cancel-waits-forever",
+        mousse_control = "direct-name-first-only",
+        mousse_control = "direct-name-kept-as-route",
+        mousse_control = "direct-name-cap-counts-forbidden",
+        mousse_control = "direct-name-forbidden-wins",
+        mousse_control = "direct-cancel-waits-for-dial"
     )
 ))]
 compile_error!("a mousse_control build has a deliberate defect and is for tests only; build it without --release");
@@ -215,7 +234,12 @@ compile_error!("a mousse_control build has a deliberate defect and is for tests 
     mousse_control = "direct-dial-unchecked",
     mousse_control = "direct-remove-committed-only",
     mousse_control = "direct-contact-checked-once",
-    mousse_control = "direct-cancel-waits-forever"
+    mousse_control = "direct-cancel-waits-forever",
+    mousse_control = "direct-name-first-only",
+    mousse_control = "direct-name-kept-as-route",
+    mousse_control = "direct-name-cap-counts-forbidden",
+    mousse_control = "direct-name-forbidden-wins",
+    mousse_control = "direct-cancel-waits-for-dial"
 ))]
 const _: () = {
     let profile = env!("MOUSSE_BUILD_PROFILE").as_bytes();

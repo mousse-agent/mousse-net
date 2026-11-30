@@ -102,10 +102,18 @@ pub const FEATURES: &[&str] = &[
     // `unsupported_version {peer_minor}`, `peer.incompatible` and
     // `version_refusal` on peer and grant rows (`refusals.rs`).
     "version-refusals",
+    // An in-person link pairs with its host's short device id confirmed:
+    // `confirmed` on `join`, `join.check` and `join.probe`, and `host_device`
+    // and `needs_confirm` in the `join.check` reply (`pairing::admit`).
+    "confirmed-link",
     // Pair with IP: `invite.create {kind: "direct"}`, `join.direct`,
     // `join.direct.cancel` and their events (`pairing/direct.rs`).
     "pair-with-ip",
 ];
+
+/// `serve --front`: the app binds the front addresses and runs mDNS
+/// (`hello` `front`, `front.*`; Phase 1b §1.6). Listed only with `--front`.
+const FRONT: &str = "front";
 
 /// The feature an app lists in its hello `features` to take streams of
 /// grants whose role is not `owner`.
@@ -134,6 +142,32 @@ pub const LABELS: [&str; 9] = [
     mousse_net_io::BOT_LABELS[2],
 ];
 
+/// The relay seed of the endpoint in `dir`, kept where its identity is
+/// (`storage`). A seed that is lost, or that only another build may read,
+/// loses the endpoint: pair secrets and relay keys come from it. That is
+/// the error, for the helper's exit status. Anything else that keeps the
+/// seed from being read only turns relays off this run (the inner error),
+/// and no new seed is made while relay state derived from the old one is
+/// here.
+pub fn relay_seed(
+    dir: &std::path::Path,
+    endpoint_id: &str,
+    storage: mousse_net_io::keystore::KeyStorage,
+) -> Result<Result<zeroize::Zeroizing<[u8; 32]>, String>, mousse_net_io::NetError> {
+    use mousse_net_io::keystore::KeystoreFailure;
+    let derived = relay_store::Files::in_dir(dir).derived_from_seed();
+    match mousse_net_io::keystore::relay_seed_derived(dir, endpoint_id, storage, derived) {
+        Ok(seed) => Ok(Ok(seed)),
+        Err(
+            e @ mousse_net_io::NetError::Keystore {
+                failure: KeystoreFailure::IdentityLost | KeystoreFailure::OtherBuild,
+                ..
+            },
+        ) => Err(e),
+        Err(e) => Ok(Err(e.to_string())),
+    }
+}
+
 /// What the app learns in the `hello` reply.
 pub struct AppInfo {
     pub identity: IdentityPublicKey,
@@ -141,7 +175,6 @@ pub struct AppInfo {
     /// `hello`) names another.
     pub name: String,
     pub profile: String,
-    pub port: u16,
     /// The loopback ws listener's port, while it runs (Phase 1b §4.1).
     pub ws_port: Option<u16>,
     /// What the listener serves now (Phase 1b §1.5): the routes tickets
@@ -155,16 +188,18 @@ pub struct AppInfo {
     pub lan_flaps: Arc<LanFlaps>,
     /// The identity key, to sign this host's manifest.
     pub signer: mousse_net_io::SharedSigner,
-    /// The endpoint id and where its identity is kept: the relay seed is
-    /// kept the same way.
-    pub endpoint_id: String,
-    pub key_storage: mousse_net_io::keystore::KeyStorage,
+    /// The relay seed, read once at start ([`relay_seed`]), or why relays
+    /// are off this run.
+    pub relay_seed: Result<zeroize::Zeroizing<[u8; 32]>, String>,
     /// Debug builds with `MOUSSE_HELPER_MANUAL_CLOCK=1`: the clock
     /// `test.clock` moves.
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub manual_clock: Option<Arc<mousse_net_io::ManualClock>>,
     /// SSH routes (Phase 1b §3), shared with the caller's `ssh` tier.
     pub ssh: Arc<crate::ssh::Ssh>,
+    /// `--front`: the app binds the front addresses and runs mDNS
+    /// (Phase 1b §1.6).
+    pub front: Option<Arc<crate::front::Front>>,
 }
 
 /// Why the channel ended.
@@ -362,6 +397,7 @@ fn close_word(reason: &CloseReason) -> String {
         CloseReason::Local(code) | CloseReason::Peer(code) => code.name().into(),
         CloseReason::PipeClosed => "connection_dropped".into(),
         CloseReason::Io(_) => "io_error".into(),
+        CloseReason::Unresponsive => "unresponsive".into(),
     }
 }
 
@@ -598,6 +634,11 @@ impl App {
     /// An event from the host: pairing, grants, the grant store.
     pub fn host_event(&self, event: HostEvent) {
         pairing::host_event(&self.shared, event);
+    }
+
+    /// Queue an event for the app.
+    pub fn event(&self, value: Value) {
+        self.shared.event(value);
     }
 
     /// Close every connection the channel opened (the host closes its own).
@@ -849,7 +890,7 @@ impl Shared {
             if !inbound {
                 let shared = self.clone();
                 tokio::spawn(async move { relay::ensure_keys(&shared, &conn).await });
-                self.keep.lan.wake();
+                self.keep.kick(paths::Kick::PathUp(identity));
             }
             no
         };
@@ -888,7 +929,7 @@ impl Shared {
                     .lan_flaps
                     .lan_down(entry.identity, entry.since.elapsed(), &self.limits);
             }
-            self.keep.kick(paths::Kick::Look);
+            self.keep.kick(paths::Kick::PathLost(entry.identity));
             if entry.via.is_some() {
                 let shared = self.clone();
                 tokio::spawn(async move { relay::drop_companion(&shared, no).await });
@@ -1062,6 +1103,7 @@ impl Shared {
                     "peak_app_buffered_bytes": core.peak_buffered,
                     "app_credit_out_bytes": core.budget.used(),
                     "dropped_frames": core.dropped,
+                    "mdns_daemons": mousse_net_io::discovery::daemons_started(),
                 });
                 self.reply(&mut core, reply);
             }
@@ -1182,6 +1224,21 @@ impl Shared {
                 let route = map.get("route").and_then(Value::as_str).map(str::to_owned);
                 tokio::spawn(routes::test(self.clone(), id, route));
             }
+            "front.bound" if self.info.front.is_some() => {
+                drop(core);
+                // Answered in order by the front's own task: moving the
+                // port waits for the serve loop.
+                if let Some(front) = &self.info.front {
+                    front.queue_bound(id, map.take());
+                }
+            }
+            "front.found" if self.info.front.is_some() => {
+                if let Some(front) = &self.info.front {
+                    let max = usize::try_from(self.limits.front_found_max()).unwrap_or(usize::MAX);
+                    let reply = crate::front::found_op(front, &id, &map, max);
+                    self.reply(&mut core, reply);
+                }
+            }
             #[cfg(debug_assertions)]
             "test.clock" => {
                 let reply = changes::test_clock(self, &id, &map);
@@ -1258,7 +1315,7 @@ impl Shared {
             "build": crate::BUILD,
             "identity": hex(self.info.identity.as_bytes()),
             "device": short_id(&self.info.identity),
-            "port": self.info.port,
+            "port": listen.port,
             "ws_port": self.info.ws_port,
             "managed_tunnel": self.info.ws_port.is_some(),
             "routes": listen.routes,
@@ -1268,7 +1325,14 @@ impl Shared {
         });
         // Only a 1.2 app reads the list; 1.1 and 1.0 replies stay as they were.
         if agreed >= 2 {
-            reply["features"] = json!(FEATURES);
+            let mut features = FEATURES.to_vec();
+            if self.info.front.is_some() {
+                features.push(FRONT);
+            }
+            reply["features"] = json!(features);
+        }
+        if let Some(front) = &self.info.front {
+            reply["front"] = front.hello();
         }
         reply
     }

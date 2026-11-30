@@ -20,6 +20,7 @@
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use mousse_net_core::authz::{CallerGate, CallerTraffic, Traffic, Verdict};
 use mousse_net_core::control::{AuthorizedState, ControlMessage};
@@ -31,6 +32,7 @@ use mousse_net_core::pairing::{
 };
 use mousse_net_core::{ConnectionId, ErrorCode, Millis};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
 
 use super::{lock, Caller, Paths};
 use crate::clock::Clock;
@@ -101,9 +103,75 @@ pub enum DirectDialFailure {
     /// profile denied).
     NotMousse,
     /// The address policy never dials the address (unspecified, multicast,
-    /// reserved or documentation ranges, loopback outside tests): checked
-    /// before every dial, a recovery's included, so nothing was sent.
+    /// reserved or documentation ranges, loopback outside tests), or none of
+    /// the addresses a typed name resolved to: checked before every dial, a
+    /// recovery's included, so nothing was sent there.
     Forbidden,
+    /// The typed name did not resolve (or not within the time a name's dial
+    /// has): "Can't find that computer".
+    NotFound,
+}
+
+/// Of two failures of addresses a dial tried, the one that tells the
+/// person more: something that answered but is not Mousse says more than
+/// an address nothing answered at.
+fn telling(before: Option<DirectDialFailure>, now: DirectDialFailure) -> DirectDialFailure {
+    match before {
+        Some(DirectDialFailure::NotMousse) => DirectDialFailure::NotMousse,
+        _ => now,
+    }
+}
+
+/// Wait until the flow is no longer connecting: a cancel, a stop, or a
+/// step of the dial itself moved it on. The flow's own state is read
+/// first, then after every change: a cancel published before the caller
+/// marked the state seen is not missed. Must-fail control (tests only):
+/// only a change after that is seen.
+async fn left_connecting<F: CodeExchangeFactory>(
+    flow: &SharedDirect<F>,
+    state: &mut watch::Receiver<DirectJoinerState>,
+) {
+    let mut check = !cfg!(mousse_control = "direct-cancel-before-seen");
+    loop {
+        if check {
+            let moved = {
+                let f = lock_flow(flow);
+                f.stopped || f.pairing.state() != DirectJoinerState::Connecting
+            };
+            if moved {
+                return;
+            }
+        }
+        check = true;
+        if state.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Test hook (debug builds only, never the release profile): holds a Pair
+/// with IP driver after it read "connecting" and before it marks that
+/// state seen, so a test can land a cancel in between.
+#[cfg(mousse_test_hooks)]
+#[derive(Default)]
+pub struct DirectDialPause {
+    /// Notified when a driver reaches that point.
+    pub reached: tokio::sync::Notify,
+    /// The driver waits here until notified.
+    pub go: tokio::sync::Notify,
+}
+
+/// How long the next step of a dial may take: `step_ms`, or what is left of
+/// a name's `budget` if that is less. `None` once the budget is spent.
+fn within_budget(budget: Option<Instant>, step_ms: u64) -> Option<Duration> {
+    let step = ms(step_ms);
+    match budget {
+        None => Some(step),
+        Some(at) => {
+            let left = at.saturating_duration_since(Instant::now());
+            (!left.is_zero()).then(|| left.min(step))
+        }
+    }
 }
 
 /// Why a cancel was not confirmed ([`DirectCancel::confirmed`]).
@@ -200,7 +268,7 @@ impl DirectJoin {
 
     /// The typed address the flow dials.
     pub fn address(&self) -> DirectAddress {
-        self.address
+        self.address.clone()
     }
 
     /// Whether this is a recovery of a record that already carried a
@@ -279,6 +347,8 @@ struct DirectFlow<F: CodeExchangeFactory> {
     /// Why the last dial failed, if it did; cleared by a dial that
     /// connects.
     dial: Option<DirectDialFailure>,
+    /// The socket address the current connection reached.
+    reached: Option<SocketAddr>,
     /// The order of what the flow handed out, for tests.
     #[cfg(test)]
     trace: Vec<&'static str>,
@@ -425,14 +495,27 @@ impl<F: CodeExchangeFactory> DirectFlow<F> {
                 // The pin is acknowledged to the pairing (which deletes
                 // the pending record and ends the flow) only once the
                 // connection is live: `Wire::Live`.
-                DirectJoinerAction::Paired(paired) => match self.setup.pins.store(&paired) {
-                    Ok(()) => {
-                        self.emit(DirectJoinEvent::Paired(paired));
-                        out.push(Wire::Live);
-                        Vec::new()
+                // The address kept as an owner route is the one the
+                // verified connection reached: a typed name is not kept,
+                // whatever it resolves to later.
+                DirectJoinerAction::Paired(mut paired) => {
+                    let stored = self.reached.and_then(|reached| {
+                        // Must-fail control (tests only): the typed name is
+                        // kept.
+                        if !cfg!(mousse_control = "direct-name-kept-as-route") {
+                            paired.address = DirectAddress::from_socket(reached);
+                        }
+                        self.setup.pins.store(&paired).ok()
+                    });
+                    match stored {
+                        Some(()) => {
+                            self.emit(DirectJoinEvent::Paired(paired));
+                            out.push(Wire::Live);
+                            Vec::new()
+                        }
+                        None => self.pairing.on_persist_failed(),
                     }
-                    Err(_) => self.pairing.on_persist_failed(),
-                },
+                }
                 DirectJoinerAction::Send(message) => {
                     out.push(Wire::Send(message));
                     Vec::new()
@@ -851,8 +934,8 @@ where
     F::Exchange: Send,
 {
     /// Start a Pair with IP Connect from what the person typed: `address`
-    /// (`<IPv4>:<port>` or `[<IPv6>]:<port>`) and `code`. A bad address,
-    /// code or name is refused here, before anything is loaded or dialled.
+    /// (`<name>:<port>`, `<IPv4>:<port>` or `[<IPv6>]:<port>`) and `code`. A bad address, code or name is refused
+    /// here, before anything is loaded or dialled.
     /// The flow then runs on its own task: it takes the lookup's hold,
     /// dials, pairs, and recovers a kept pending record with backoff until
     /// it ends ([`DirectJoin::finish`]).
@@ -949,6 +1032,7 @@ where
             cancel_asked: false,
             cancel_waiters: Vec::new(),
             dial: None,
+            reached: None,
             #[cfg(test)]
             trace: Vec::new(),
         }));
@@ -1024,7 +1108,26 @@ where
                     }
                 }
                 DirectJoinerState::Connecting => {
-                    if let Some(dialled) = self.dial_direct(flow).await {
+                    // A cancel abandons the dial where it is, a lookup
+                    // still outstanding included: the flow ends and lets
+                    // its hold go at once. Must-fail control (tests only):
+                    // the dial runs to its end first.
+                    #[cfg(mousse_test_hooks)]
+                    if let Some(pause) = &self.direct_dial_pause {
+                        pause.reached.notify_one();
+                        pause.go.notified().await;
+                    }
+                    state.borrow_and_update();
+                    let dialled = if cfg!(mousse_control = "direct-cancel-waits-for-dial") {
+                        self.dial_direct(flow).await
+                    } else {
+                        tokio::select! {
+                            biased;
+                            () = left_connecting(flow, &mut state) => None,
+                            dialled = self.dial_direct(flow) => dialled,
+                        }
+                    };
+                    if let Some(dialled) = dialled {
                         if let Some(joined) = self.follow_direct(&mut state, dialled).await {
                             return Ok(joined);
                         }
@@ -1068,38 +1171,143 @@ where
                 return None;
             }
         };
-        let addr = SocketAddr::new(address.ip, address.port);
-        if !lock_flow(flow).setup.may_contact() {
+        // A name is not even resolved while paused. Each address is
+        // checked again below, right before its dial and once its TLS is up.
+        // Must-fail control (tests only): a name is resolved while paused.
+        if address.name().is_some()
+            && !cfg!(mousse_control = "direct-name-resolved-while-paused")
+            && !lock_flow(flow).setup.may_contact()
+        {
             lock_flow(flow).failed = Some(NetError::Refused("networking is paused".into()));
             return None;
         }
-        // The address policy applies to every Pair with IP dial, a
-        // recovery of a record kept under another policy included. Must-fail
-        // control (tests only): not checked.
-        if self.addr_policy().class_of(addr) == crate::pipe::AddrClass::Forbidden
-            && !cfg!(mousse_control = "direct-dial-unchecked")
-        {
-            return failed(flow, DirectDialFailure::Forbidden);
+        // One time budget for a name: resolving it and trying what it
+        // resolved to. An IP address is one try, as before.
+        let budget = address
+            .name()
+            .map(|_| Instant::now() + ms(self.limits.io().direct_name_dial_ms()));
+        let addrs = match self.direct_candidates(&address, budget).await {
+            Ok(addrs) => addrs,
+            Err(why) => return failed(flow, why),
+        };
+        // The first address whose TCP and TLS both succeed is the one: the
+        // pairing exchange runs on it alone, so a name never spends more
+        // than one attempt. A failure before that moves on to the next.
+        // What a failed dial reports: the most telling failure of an
+        // address actually tried; "forbidden" only when the policy refused
+        // every address there was.
+        let mut tried: Option<DirectDialFailure> = None;
+        let mut forbidden = false;
+        // Only addresses the policy allows count toward a name's cap.
+        let cap = match address.name() {
+            Some(_) => self.limits.io().direct_name_addresses() as usize,
+            None => usize::MAX,
+        };
+        let mut dialled = 0usize;
+        let counts_forbidden = cfg!(mousse_control = "direct-name-cap-counts-forbidden");
+        let mut reached = None;
+        for addr in addrs {
+            // Out of time: the rest of the answer, refused addresses
+            // included, is not even looked at.
+            if budget.is_some_and(|at| Instant::now() >= at) {
+                tried.get_or_insert(DirectDialFailure::Unreachable);
+                break;
+            }
+            {
+                let f = lock_flow(flow);
+                // Stopped, or cancelled while an earlier address was tried.
+                if f.stopped || f.pairing.state() != DirectJoinerState::Connecting {
+                    return None;
+                }
+                if !f.setup.may_contact() {
+                    drop(f);
+                    lock_flow(flow).failed = Some(NetError::Refused("networking is paused".into()));
+                    return None;
+                }
+            }
+            // Must-fail control (tests only): refused addresses count too.
+            if counts_forbidden {
+                if dialled == cap {
+                    break;
+                }
+                dialled += 1;
+            }
+            // The address policy applies to every Pair with IP dial, a
+            // recovery of a record kept under another policy included, and
+            // to each address a name resolves to exactly as to a typed IP
+            // address. Must-fail control (tests only): not checked.
+            if self.addr_policy().class_of(addr) == crate::pipe::AddrClass::Forbidden
+                && !cfg!(mousse_control = "direct-dial-unchecked")
+            {
+                forbidden = true;
+                // Must-fail control (tests only): the refusal replaces a
+                // failure of an address tried before it.
+                if cfg!(mousse_control = "direct-name-forbidden-wins") {
+                    tried = Some(DirectDialFailure::Forbidden);
+                }
+                continue;
+            }
+            if !counts_forbidden {
+                if dialled == cap {
+                    break;
+                }
+                dialled += 1;
+            }
+            let Some(connect_for) = within_budget(budget, self.limits.io().connect_timeout_ms())
+            else {
+                // Out of time before this address: it was not refused.
+                tried.get_or_insert(DirectDialFailure::Unreachable);
+                break;
+            };
+            let Ok(pipe) = connect_addr(addr, connect_for).await else {
+                tried = Some(telling(tried, DirectDialFailure::Unreachable));
+                continue;
+            };
+            let handshake = async {
+                match pin {
+                    Some(pin) => {
+                        tls::connect(pipe, &own, pin, self.clock.clone(), self.policy).await
+                    }
+                    None => {
+                        tls::connect_unpinned(
+                            pipe,
+                            &own,
+                            denied.clone(),
+                            self.clock.clone(),
+                            self.policy,
+                        )
+                        .await
+                    }
+                }
+            };
+            let shook = match budget {
+                Some(at) => tokio::time::timeout_at(at, handshake)
+                    .await
+                    .unwrap_or_else(|_| Err(NetError::Refused("out of time".into()))),
+                None => handshake.await,
+            };
+            match shook {
+                Ok(done) => {
+                    reached = Some((addr, done));
+                    break;
+                }
+                // The far end is this device: refused before this side's
+                // certificate went out. The flow ends as "own device".
+                Err(NetError::PairPeer(UnpinnedRefusal::OwnEndpoint)) => {
+                    let own_key = self.identity();
+                    lock_flow(flow).step(|p| p.on_connected(own_key, [0u8; EXPORTER_LEN]));
+                    return None;
+                }
+                Err(_) => tried = Some(telling(tried, DirectDialFailure::NotMousse)),
+            }
         }
-        let Ok(pipe) = connect_addr(addr, ms(self.limits.io().connect_timeout_ms())).await else {
-            return failed(flow, DirectDialFailure::Unreachable);
-        };
-        let shook = match pin {
-            Some(pin) => tls::connect(pipe, &own, pin, self.clock.clone(), self.policy).await,
-            None => {
-                tls::connect_unpinned(pipe, &own, denied, self.clock.clone(), self.policy).await
-            }
-        };
-        let (stream, handshake) = match shook {
-            Ok(done) => done,
-            // The far end is this device: refused before this side's
-            // certificate went out. The flow ends as "own device".
-            Err(NetError::PairPeer(UnpinnedRefusal::OwnEndpoint)) => {
-                let own_key = self.identity();
-                lock_flow(flow).step(|p| p.on_connected(own_key, [0u8; EXPORTER_LEN]));
-                return None;
-            }
-            Err(_) => return failed(flow, DirectDialFailure::NotMousse),
+        let Some((addr, (stream, handshake))) = reached else {
+            let why = match tried {
+                Some(why) => why,
+                None if forbidden => DirectDialFailure::Forbidden,
+                None => DirectDialFailure::Unreachable,
+            };
+            return failed(flow, why);
         };
         let peer = handshake.peer.identity;
         let conn = self.next_conn_id();
@@ -1114,6 +1322,7 @@ where
                 return None;
             }
             f.dial = None;
+            f.reached = Some(addr);
             f.step(|p| p.on_connected(peer, handshake.exporters.pair));
             // Stopped, a cancel while the dial was outstanding, or a far
             // end the flow refuses: the connection goes unused.
@@ -1167,6 +1376,50 @@ where
             connection,
             handshake,
         })
+    }
+
+    /// The socket addresses to try for the typed address, in order: an IP
+    /// address as typed; a name as the resolver returns it (the operating
+    /// system's order), each address once. The address policy is applied to
+    /// each before its dial, and at most `DIRECT_NAME_ADDRESSES` of those
+    /// it allows are dialled.
+    async fn direct_candidates(
+        &self,
+        address: &DirectAddress,
+        budget: Option<Instant>,
+    ) -> Result<Vec<SocketAddr>, DirectDialFailure> {
+        let Some(name) = address.name() else {
+            return Ok(address.socket().into_iter().collect());
+        };
+        // A check's egress fence resolves no name (debug builds only).
+        if crate::pipe::test_egress::check_name(name, address.port).is_err() {
+            return Err(DirectDialFailure::Forbidden);
+        }
+        let resolve = self.opener.resolver.resolve(name, address.port);
+        let found = match budget {
+            Some(at) => tokio::time::timeout_at(at, resolve)
+                .await
+                .unwrap_or_else(|_| Err(NetError::Refused("out of time".into()))),
+            None => resolve.await,
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<SocketAddr> = found
+            .map_err(|_| DirectDialFailure::NotFound)?
+            .into_iter()
+            // Must-fail control (tests only): a repeated address is dialled
+            // again.
+            .filter(|addr| {
+                seen.insert(*addr) || cfg!(mousse_control = "direct-name-dial-duplicates")
+            })
+            .collect();
+        // Must-fail control (tests only): only the first address is tried.
+        if cfg!(mousse_control = "direct-name-first-only") {
+            out.truncate(1);
+        }
+        if out.is_empty() {
+            return Err(DirectDialFailure::NotFound);
+        }
+        Ok(out)
     }
 
     /// Admit a paired connection into the host's session, and make it the
@@ -1306,7 +1559,7 @@ mod tests {
         startup: Option<Option<AttemptId>>,
     ) -> Rig {
         let pairing = DirectJoinerPairing::resume(
-            stored.address,
+            stored.address.clone(),
             stored.lookup.clone(),
             key(),
             "laptop",
@@ -1368,6 +1621,8 @@ mod tests {
             cancel_asked: false,
             cancel_waiters: Vec::new(),
             dial: None,
+            // As a dial to the typed address leaves it.
+            reached: ADDRESS.parse().ok(),
             trace: Vec::new(),
         }));
         Rig {

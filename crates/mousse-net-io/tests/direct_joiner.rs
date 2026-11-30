@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,10 +30,12 @@ use mousse_net_core::pairing::{
 };
 use mousse_net_core::{ConnectionId, ErrorCode, UnixTime};
 use mousse_net_io::certs::CertManager;
+use mousse_net_io::pipe::{ResolveFuture, Resolver};
 use mousse_net_io::tls::DeniedCheck;
 use mousse_net_io::{
-    tls, Caller, Clock, DirectJoin, DirectJoinEvent, DirectPins, DirectRecordStore, DirectRecords,
-    DirectSetup, Limits, MemoryDirectRecords, NetError, SharedSigner, SystemClock, TlsPolicy,
+    tls, Caller, Clock, DirectDialPause, DirectJoin, DirectJoinEvent, DirectPins,
+    DirectRecordStore, DirectRecords, DirectSetup, Limits, MemoryDirectRecords, NetError,
+    SharedSigner, SystemClock, TlsPolicy,
 };
 use rand_core::{TryCryptoRng, TryRng};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -573,8 +575,57 @@ impl Joiner {
     }
 
     fn with_signer(signer: SharedSigner, records: Arc<dyn DirectRecords>) -> Self {
+        Self::with_parts(signer, records, None)
+    }
+
+    /// A joiner whose names `resolver` resolves.
+    fn resolving(records: Arc<dyn DirectRecords>, resolver: Arc<StubResolver>) -> Self {
+        Self::with_parts(new_signer(), records, Some(resolver))
+    }
+
+    fn with_parts(
+        signer: SharedSigner,
+        records: Arc<dyn DirectRecords>,
+        resolver: Option<Arc<StubResolver>>,
+    ) -> Self {
+        Self::with_limits(signer, records, resolver, limits())
+    }
+
+    fn with_limits(
+        signer: SharedSigner,
+        records: Arc<dyn DirectRecords>,
+        resolver: Option<Arc<StubResolver>>,
+        limits: Limits,
+    ) -> Self {
+        Self::built(signer, records, resolver, limits, None)
+    }
+
+    /// A joiner resolving names with `resolver` whose drivers stop at
+    /// `pause` each time they are about to dial.
+    fn pausing(
+        records: Arc<dyn DirectRecords>,
+        resolver: Arc<StubResolver>,
+        pause: Arc<DirectDialPause>,
+    ) -> Self {
+        Self::built(new_signer(), records, Some(resolver), limits(), Some(pause))
+    }
+
+    fn built(
+        signer: SharedSigner,
+        records: Arc<dyn DirectRecords>,
+        resolver: Option<Arc<StubResolver>>,
+        limits: Limits,
+        pause: Option<Arc<DirectDialPause>>,
+    ) -> Self {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
-        let caller = Arc::new(Caller::new(signer.clone(), clock, limits()));
+        let mut caller = Caller::new(signer.clone(), clock, limits);
+        if let Some(resolver) = resolver {
+            caller.use_resolver(resolver);
+        }
+        if let Some(pause) = pause {
+            caller.pause_direct_dials(pause);
+        }
+        let caller = Arc::new(caller);
         let pins = Arc::new(Pins::default());
         let nobody: DeniedCheck = Arc::new(|_| false);
         Self {
@@ -588,6 +639,18 @@ impl Joiner {
             },
             pins,
         }
+    }
+
+    /// The same device after a restart, resolving names with `resolver`.
+    fn restarted_with(&self, resolver: Arc<StubResolver>) -> Self {
+        let mut again = Self::with_parts(
+            self.signer.clone(),
+            self.setup.records.clone(),
+            Some(resolver),
+        );
+        again.pins = self.pins.clone();
+        again.setup.pins = self.pins.clone();
+        again
     }
 
     /// The same device after a restart: a new caller over the same store.
@@ -1323,7 +1386,7 @@ async fn a_cancel_right_after_startup_is_taken() {
             .unwrap()
             .identity(),
         invitation: InvitationId([7; 16]),
-        address,
+        address: address.clone(),
         verified_at: UnixTime(1_790_000_000),
         cancelled: false,
         attempt: AttemptId([5; 16]),
@@ -1559,6 +1622,368 @@ async fn a_cancel_while_away_outlasts_a_busy_hold() {
     assert_eq!(joined.end, DirectEnd::Closed(Some(ErrorCode::Cancelled)));
     assert!(host.logged("approval_ended:Cancelled"));
     assert!(joiner.pins.stored.lock().unwrap().is_empty());
+}
+
+/// Names resolve to what the test says, in that order; with no answer a
+/// name does not resolve. It counts the lookups. While `parked`, a lookup
+/// never answers.
+#[derive(Default)]
+struct StubResolver {
+    answer: Mutex<Vec<SocketAddr>>,
+    asked: AtomicUsize,
+    parked: AtomicBool,
+}
+
+impl StubResolver {
+    fn answering(addrs: &[SocketAddr]) -> Arc<Self> {
+        let r = Arc::new(Self::default());
+        *r.answer.lock().unwrap() = addrs.to_vec();
+        r
+    }
+}
+
+impl Resolver for StubResolver {
+    fn resolve<'a>(&'a self, _name: &'a str, _port: u16) -> ResolveFuture<'a> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let answer = self.answer.lock().unwrap().clone();
+        let parked = self.parked.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if parked {
+                std::future::pending::<()>().await;
+            }
+            if answer.is_empty() {
+                Err(NetError::Refused("no such name".into()))
+            } else {
+                Ok(answer)
+            }
+        })
+    }
+}
+
+/// A loopback port nothing listens on: a dial there fails at TCP.
+async fn closed_port() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    drop(l);
+    addr
+}
+
+/// A loopback port that accepts and closes at once: TCP works, TLS does
+/// not (not Mousse). It counts the connections it took.
+struct NotMousse {
+    addr: SocketAddr,
+    taken: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for NotMousse {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn not_mousse() -> NotMousse {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let taken = Arc::new(AtomicUsize::new(0));
+    let counted = taken.clone();
+    let task = tokio::spawn(async move {
+        while let Ok((sock, _)) = l.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            drop(sock);
+        }
+    });
+    NotMousse { addr, taken, task }
+}
+
+/// Join `name` (port 47100) with `code` through `joiner`'s resolver.
+fn join_name(joiner: &Joiner, code: &str) -> DirectJoin {
+    joiner
+        .caller
+        .join_direct(&joiner.setup, "desk.test:47100", code, "laptop")
+        .unwrap()
+}
+
+/// A typed name is resolved, and what it resolves to is tried in order,
+/// each address once: a TCP failure and a TLS failure move on to the next,
+/// and the first that answers as Mousse runs the one attempt. The record
+/// is kept at the name; the address kept as an owner route is the one the
+/// verified connection reached.
+#[tokio::test]
+async fn a_name_tries_its_addresses_in_order_and_spends_one_attempt() {
+    let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
+    let closed = closed_port().await;
+    let junk = not_mousse().await;
+    let resolver = StubResolver::answering(&[closed, junk.addr, closed, junk.addr, host.addr]);
+    let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
+    let joiner = Joiner::resolving(records.clone(), resolver.clone());
+    let mut join = joiner
+        .caller
+        .join_direct(&joiner.setup, "Desk.Test:47100", &host.code, "laptop")
+        .unwrap();
+    assert_eq!(next(&mut join).await, DirectJoinEvent::CodePassed);
+    let lookup = DirectLookup::from_canonical(&host.code[..4]).unwrap();
+    let at_name = DirectAddress::parse("desk.test:47100").unwrap();
+    assert!(records.load(&lookup, &at_name).unwrap().1.is_some());
+    host.allow(joiner.identity()).await;
+    let paired = until(&mut join, |e| matches!(e, DirectJoinEvent::Paired(_))).await;
+    let DirectJoinEvent::Paired(paired) = paired else {
+        unreachable!()
+    };
+    assert_eq!(paired.address, DirectAddress::from_socket(host.addr));
+    assert_eq!(
+        joiner.pins.stored.lock().unwrap()[0].address,
+        DirectAddress::from_socket(host.addr)
+    );
+    let joined = within("the end", join.finish()).await.unwrap();
+    assert_eq!(joined.end, DirectEnd::Paired);
+    assert_eq!(ledger(records.as_ref(), &host.code), Some(4), "one attempt");
+    assert_eq!(resolver.asked.load(Ordering::SeqCst), 1);
+    // Each address once: listed twice before the host, the non-Mousse port
+    // was dialled once.
+    assert_eq!(junk.taken.load(Ordering::SeqCst), 1);
+}
+
+/// The one attempt is the first host whose TLS succeeds: when that host
+/// refuses the code, the flow ends there, and another Mousse host the
+/// name resolves to is never dialled.
+#[tokio::test]
+async fn a_name_whose_first_host_refuses_the_code_tries_no_other() {
+    let code = "K7QM-2XPA-9RTE";
+    let refuses = TestHost::start(
+        new_signer(),
+        Some(&wrong_secret(code)),
+        DIRECT_MINOR_VERSION,
+    )
+    .await;
+    let other = TestHost::start(new_signer(), Some(code), DIRECT_MINOR_VERSION).await;
+    let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
+    let resolver = StubResolver::answering(&[refuses.addr, other.addr]);
+    let joiner = Joiner::resolving(records.clone(), resolver);
+    let joined = within("the refusal", join_name(&joiner, code).finish())
+        .await
+        .unwrap();
+    assert_eq!(joined.end, DirectEnd::CodeFailed { attempts_left: 4 });
+    assert_eq!(ledger(records.as_ref(), code), Some(4), "one attempt");
+    let handshakes = other.state.lock().unwrap().handshakes;
+    assert_eq!(handshakes, 0, "{:?}", other.log());
+}
+
+/// Addresses the policy refuses do not count toward a name's address cap:
+/// a host after more refused addresses than the cap is still dialled.
+#[tokio::test]
+async fn refused_addresses_do_not_use_up_a_names_tries() {
+    let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
+    let cap = limits().io().direct_name_addresses() as u8;
+    let mut answer: Vec<SocketAddr> = (1..=cap + 1)
+        .map(|i| SocketAddr::from(([192, 0, 2, i], 7443)))
+        .collect();
+    answer.push(host.addr);
+    let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
+    let joiner = Joiner::resolving(records, StubResolver::answering(&answer));
+    let mut join = join_name(&joiner, &host.code);
+    assert_eq!(next(&mut join).await, DirectJoinEvent::CodePassed);
+    join.stop();
+}
+
+/// A failed name dial reports what happened at an address it tried: a
+/// refused address after it does not turn "unreachable" or "not Mousse"
+/// into "forbidden", and "not Mousse" tells more than "unreachable".
+#[tokio::test]
+async fn a_name_dial_reports_the_failure_of_an_address_it_tried() {
+    let closed = closed_port().await;
+    let junk = not_mousse().await;
+    let refused: SocketAddr = "192.0.2.1:7443".parse().unwrap();
+    for (answer, why) in [
+        (
+            vec![closed, refused],
+            mousse_net_io::DirectDialFailure::Unreachable,
+        ),
+        (
+            vec![junk.addr, closed, refused],
+            mousse_net_io::DirectDialFailure::NotMousse,
+        ),
+    ] {
+        let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
+        let joiner = Joiner::resolving(records.clone(), StubResolver::answering(&answer));
+        let joined = within("the failure", join_name(&joiner, "ABCD-EFGH-JKMN").finish())
+            .await
+            .unwrap();
+        assert_eq!(joined.dial, Some(why), "{answer:?}");
+        assert_eq!(ledger(records.as_ref(), "ABCD-EFGH-JKMN"), None);
+    }
+}
+
+/// A name reaches exactly what a typed IP address reaches: the address
+/// policy decides both. IPv4 link-local (169.254/16, a direct cable with
+/// no DHCP) is a local network address and dialled either way (nothing
+/// answers there, so the dial ends "unreachable"); IPv6 link-local and a
+/// documentation range are refused either way.
+#[tokio::test]
+async fn a_name_dials_what_a_typed_address_dials() {
+    let quick = Limits::DEFAULT
+        .with_overrides(&[("CONNECT_TIMEOUT_MS", 300), ("DIRECT_NAME_DIAL_MS", 1_000)])
+        .unwrap();
+    use mousse_net_io::DirectDialFailure::{Forbidden, Unreachable};
+    for (typed, why) in [
+        ("169.254.77.1:9", Unreachable),
+        ("[fe80::1]:9", Forbidden),
+        ("192.0.2.1:9", Forbidden),
+    ] {
+        let at: SocketAddr = typed.parse().unwrap();
+        let mut ends = Vec::new();
+        for name in [false, true] {
+            let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
+            let joiner = Joiner::with_limits(
+                new_signer(),
+                records,
+                Some(StubResolver::answering(&[at])),
+                quick,
+            );
+            let address = if name { "desk.test:9" } else { typed };
+            let join = joiner
+                .caller
+                .join_direct(&joiner.setup, address, "ABCD-EFGH-JKMN", "laptop")
+                .unwrap();
+            let joined = within("the dial", join.finish()).await.unwrap();
+            ends.push(joined.dial);
+        }
+        assert_eq!(ends, vec![Some(why), Some(why)], "{typed}");
+    }
+}
+
+/// A cancel while the name is still being looked up ends the flow at once
+/// and lets its hold go: the same name and code can be tried again right
+/// away, with the first lookup still outstanding.
+#[tokio::test]
+async fn a_cancel_during_a_slow_lookup_frees_the_lookup_at_once() {
+    let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
+    let resolver = StubResolver::answering(&[host.addr]);
+    resolver.parked.store(true, Ordering::SeqCst);
+    let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
+    let joiner = Joiner::resolving(records, resolver.clone());
+    let join = join_name(&joiner, &host.code);
+    wait_for("the lookup", || resolver.asked.load(Ordering::SeqCst) == 1).await;
+    let cancel = join.cancel().unwrap();
+    within("the cancel", cancel.confirmed()).await.unwrap();
+    let joined = within("the end", join.finish()).await.unwrap();
+    assert_ne!(joined.end, DirectEnd::Busy);
+    resolver.parked.store(false, Ordering::SeqCst);
+    let mut again = join_name(&joiner, &host.code);
+    assert_eq!(next(&mut again).await, DirectJoinEvent::CodePassed);
+    again.stop();
+}
+
+/// A cancel landing after the driver read "connecting" but before it
+/// marked that state seen still ends the flow at once: no lookup starts,
+/// and the same name and code can be tried again right away.
+#[tokio::test]
+async fn a_cancel_landing_before_the_dial_starts_ends_the_flow_at_once() {
+    let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
+    let resolver = StubResolver::answering(&[host.addr]);
+    resolver.parked.store(true, Ordering::SeqCst);
+    let pause = Arc::new(DirectDialPause::default());
+    let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
+    let joiner = Joiner::pausing(records, resolver.clone(), pause.clone());
+    let join = join_name(&joiner, &host.code);
+    within("the driver about to dial", pause.reached.notified()).await;
+    let cancel = join.cancel().unwrap();
+    within("the cancel", cancel.confirmed()).await.unwrap();
+    pause.go.notify_one();
+    let joined = within("the end", join.finish()).await.unwrap();
+    assert_ne!(joined.end, DirectEnd::Busy);
+    assert_eq!(resolver.asked.load(Ordering::SeqCst), 0, "no lookup");
+    resolver.parked.store(false, Ordering::SeqCst);
+    let mut again = join_name(&joiner, &host.code);
+    within("the retry about to dial", pause.reached.notified()).await;
+    pause.go.notify_one();
+    assert_eq!(next(&mut again).await, DirectJoinEvent::CodePassed);
+    again.stop();
+}
+
+/// While networking is paused, a typed name is not even resolved: the
+/// flow ends with an error before any lookup, and nothing is spent.
+#[tokio::test]
+async fn a_name_is_not_resolved_while_paused() {
+    let resolver = StubResolver::answering(&["192.168.1.20:47100".parse().unwrap()]);
+    let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
+    let mut joiner = Joiner::resolving(records.clone(), resolver.clone());
+    joiner.setup.may_contact = Some(Arc::new(|| false));
+    let ended = within("the end", join_name(&joiner, "ABCD-EFGH-JKMN").finish()).await;
+    assert!(ended.is_err(), "{ended:?}");
+    assert_eq!(resolver.asked.load(Ordering::SeqCst), 0, "no lookup");
+    assert_eq!(ledger(records.as_ref(), "ABCD-EFGH-JKMN"), None);
+}
+
+/// A name none of whose addresses the policy dials sends nothing and
+/// spends nothing; a name that does not resolve is "not found".
+#[tokio::test]
+async fn a_name_that_resolves_to_nothing_dialable_sends_nothing() {
+    let forbidden: Vec<SocketAddr> = vec![
+        "192.0.2.1:7443".parse().unwrap(),
+        "0.0.0.0:7443".parse().unwrap(),
+    ];
+    for (answer, why) in [
+        (forbidden, mousse_net_io::DirectDialFailure::Forbidden),
+        (Vec::new(), mousse_net_io::DirectDialFailure::NotFound),
+    ] {
+        let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
+        let joiner = Joiner::resolving(records.clone(), StubResolver::answering(&answer));
+        let join = joiner
+            .caller
+            .join_direct(&joiner.setup, "desk.test:7443", "ABCD-EFGH-JKMN", "laptop")
+            .unwrap();
+        let joined = within("the refusal", join.finish()).await.unwrap();
+        assert_eq!(joined.end, DirectEnd::Closed(None));
+        assert_eq!(joined.dial, Some(why));
+        assert_eq!(ledger(records.as_ref(), "ABCD-EFGH-JKMN"), None);
+    }
+}
+
+/// A recovery of a record kept at a name resolves the name again and stays
+/// pinned to the host key the code authenticated: after the name moved,
+/// another Mousse host at its first address is skipped at TLS, and the
+/// real host at the next address answers the recovery with no code.
+#[tokio::test]
+async fn a_recovery_at_a_name_resolves_again_and_takes_only_the_pinned_key() {
+    let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
+    let (records, dir) = disk("direct-name-recovery");
+    let joiner = Joiner::resolving(records.clone(), StubResolver::answering(&[host.addr]));
+    let mut join = joiner
+        .caller
+        .join_direct(&joiner.setup, "desk.test:47100", &host.code, "laptop")
+        .unwrap();
+    assert_eq!(next(&mut join).await, DirectJoinEvent::CodePassed);
+    host.state.lock().unwrap().lose_paired = true;
+    host.allow(joiner.identity()).await;
+    assert_eq!(next(&mut join).await, DirectJoinEvent::Away);
+    join.stop();
+    assert_eq!(ledger(records.as_ref(), &host.code), Some(4));
+
+    // The name now answers with another Mousse host first.
+    let impostor = TestHost::start(new_signer(), Some(&host.code), DIRECT_MINOR_VERSION).await;
+    let moved = StubResolver::answering(&[impostor.addr, host.addr]);
+    let again = joiner.restarted_with(moved.clone());
+    let mut joins = again
+        .caller
+        .resume_direct(&again.setup, "laptop")
+        .unwrap()
+        .joins;
+    assert_eq!(joins.len(), 1);
+    let joined = within("recovery", joins.remove(0).finish()).await.unwrap();
+    assert_eq!(joined.end, DirectEnd::Paired);
+    assert!(moved.asked.load(Ordering::SeqCst) >= 1, "resolved again");
+    assert!(!impostor.logged("approval:"), "{:?}", impostor.log());
+    assert_eq!(
+        ledger(records.as_ref(), &host.code),
+        Some(4),
+        "no new attempt"
+    );
+    assert_eq!(
+        joiner.pins.stored.lock().unwrap()[0].address,
+        DirectAddress::from_socket(host.addr)
+    );
+    std::fs::remove_dir_all(dir).ok();
 }
 
 /// The address policy is applied before every Pair with IP dial: an

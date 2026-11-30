@@ -16,6 +16,7 @@ tokio = { version = "=1.54.1", features = ["rt", "net", "io-util", "macros", "sy
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["logging", "aws_lc_rs"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "logging", "aws_lc_rs", "prefer-post-quantum"] }
 rand_core = { version = "=0.10.1", default-features = false }
+sha2 = { version = "=0.11.1", default-features = false }
 getrandom = { version = "=0.4.3", features = ["sys_rng"] }
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 serde = { version = "=1.0.229", features = ["derive"] }
@@ -29,6 +30,9 @@ futures-core = { version = "=0.3.34", default-features = false }
 futures-sink = { version = "=0.3.34", default-features = false }
 httparse = "=1.10.1"
 
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "=0.22.4"
+
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
 
@@ -37,7 +41,11 @@ keyring = { version = "=3.6.3", features = ["windows-native"], optional = true }
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_System_WindowsProgramming"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "=3.6.3", features = ["apple-native"], optional = true }
+# The Keychain, called as the `keyring` crate's macOS backend did, so a
+# failed read keeps its status code and the keychain it was read from can be
+# asked whether it is locked.
+security-framework = { version = "=3.7.0", optional = true }
+core-foundation = { version = "=0.10.1", optional = true }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 keyring = { version = "=3.6.3", features = ["sync-secret-service", "crypto-rust"], optional = true }
@@ -47,7 +55,7 @@ keyring = { version = "=3.6.3", features = ["sync-secret-service", "crypto-rust"
 # keeps no endpoint identity, and its static Linux build cannot link the
 # Secret Service client.
 default = ["os-keystore"]
-os-keystore = ["dep:keyring"]
+os-keystore = ["dep:keyring", "dep:security-framework", "dep:core-foundation"]
 
 [[test]]
 # Its own main: the test's executable is also the echo program it runs.
