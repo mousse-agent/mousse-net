@@ -277,7 +277,11 @@ Events carry `ev`.
   - Events: `grant.closed {grant, connections}` and `store.failed`.
 - **Connections:** `dial {identity}`.
   - Events: `conn.up {conn, identity, dir, grant?, role, deadline}` and
-    `conn.down {conn, identity, reason}`.
+    `conn.down {conn, identity, reason}`. `reason` is the close code's
+    name, `connection_dropped`, `io_error`, or `unresponsive` when the
+    peer stopped answering (no answer in time after a probe `PING`: the
+    liveness check in `mousse-net-core`'s mux, or the check after a
+    wake).
 - **Paths:** `path.reopened {conn}`.
   - Events: `path.reopen {identity, from, conn}` and `path.renew_failed`.
 - **Streams:** `stream.open {conn, label, class}` returns `{handle}`.
@@ -1382,9 +1386,9 @@ Not touched: `sync/session.ts`, `sync/supervisor.ts`, `transports/*`,
    every 5 s).
 3. **The reaction** (app mode) is the same for both changes: drop the
    browse cache, ping every connection, inbound and outbound, and close
-   any that does not answer within `WAKE_PING_MS` with `IDLE_TIMEOUT`,
-   then reset every host's backoff so the ones without a path are
-   dialled at once. §8 asks for the ping after a wake only; it runs after
+   any that does not answer within `WAKE_PING_MS` with `IDLE_TIMEOUT`
+   (`conn.down` reason `unresponsive`), then reset every host's backoff
+   so the ones without a path are dialled at once. §8 asks for the ping after a wake only; it runs after
    an interface change too, since a lost interface leaves TCP paths
    silently dead until the 45 s idle timeout. `Connection::ping` uses a
    new core `Mux::ping`, which reuses a `PING` already queued or

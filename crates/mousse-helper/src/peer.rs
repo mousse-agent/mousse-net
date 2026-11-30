@@ -323,6 +323,7 @@ pub fn reason_of(e: &NetError) -> String {
             "pin_mismatch".into()
         }
         NetError::PeerCertificate(_) => "peer_certificate".into(),
+        NetError::Closed(CloseReason::Unresponsive) => "unresponsive".into(),
         NetError::Closed(reason) => match reason.code() {
             Some(code) => code.name().to_lowercase(),
             None => "connection_dropped".into(),

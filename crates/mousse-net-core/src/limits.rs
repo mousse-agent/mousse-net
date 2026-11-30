@@ -218,6 +218,10 @@ define_limits! {
         keepalive_ms = "KEEPALIVE_MS": 15_000, [1_000, 15_000];
         /// Close after this long without receiving (wire.md 9.4; at least two of the peer's keepalives, tighten only).
         idle_timeout_ms = "IDLE_TIMEOUT_MS": 45_000, [30_000, 45_000];
+        /// A call that sent on a stream the peer has not finished, and has heard nothing from the peer for this long, sends a PING to check the link (local; no wire change).
+        liveness_call_probe_ms = "LIVENESS_CALL_PROBE_MS": 1_000, [100, 15_000];
+        /// After a probe PING (a waiting call's or the keepalive), how long the peer has to send anything before the connection closes as unresponsive (local; GOAWAY carries IDLE_TIMEOUT).
+        liveness_pong_wait_ms = "LIVENESS_PONG_WAIT_MS": 4_000, [1_000, 30_000];
         /// Streams the peer may have open at once; more are refused (wire.md 9.2; tighten only).
         max_peer_streams = "MAX_PEER_STREAMS": 1_024, [1, 1_024];
         /// Largest DATA payload this side sends (wire.md 9.4; tighten only).
@@ -276,6 +280,10 @@ mod tests {
         // wire.md 9.2 to 9.4.
         assert_eq!(d.keepalive_ms(), 15_000);
         assert_eq!(d.idle_timeout_ms(), 45_000);
+        // Local, not in the spec: a waiting call learns of a dead link
+        // within 1 + 4 s, a quiet one within the keepalive + 4 s.
+        assert_eq!(d.liveness_call_probe_ms(), 1_000);
+        assert_eq!(d.liveness_pong_wait_ms(), 4_000);
         assert_eq!(d.max_peer_streams(), 1_024);
         assert_eq!(d.send_chunk_bytes(), 16_384);
         assert_eq!(d.credit_return_bytes(), 65_536);

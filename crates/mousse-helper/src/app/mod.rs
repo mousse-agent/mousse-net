@@ -390,6 +390,7 @@ fn close_word(reason: &CloseReason) -> String {
         CloseReason::Local(code) | CloseReason::Peer(code) => code.name().into(),
         CloseReason::PipeClosed => "connection_dropped".into(),
         CloseReason::Io(_) => "io_error".into(),
+        CloseReason::Unresponsive => "unresponsive".into(),
     }
 }
 
