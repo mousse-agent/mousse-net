@@ -178,6 +178,7 @@ enum Mode {
     /// by a named team.
     Own,
     /// Owner-only files: any other macOS build.
+    #[cfg(any(target_os = "macos", test))]
     Files,
 }
 
@@ -203,6 +204,7 @@ impl Place {
         match mode {
             Mode::Shared => Place::Item(Service::Shared),
             Mode::Own => Place::Item(Service::Own),
+            #[cfg(any(target_os = "macos", test))]
             Mode::Files => Place::File,
         }
     }
