@@ -69,6 +69,32 @@ pub fn typed_address(policy: &AddrPolicy, text: &str) -> Result<DirectAddress, &
     }
 }
 
+/// This computer's name as the operating system has it, when a joiner can
+/// type it ([`typable_host_name`]); whether it resolves is up to the
+/// joiner's network. A failed lookup leaves it out: the pinned
+/// `gethostname` panics when the Windows call fails, and the invitation
+/// must still reach the app.
+pub fn host_name() -> Option<String> {
+    let os = std::panic::catch_unwind(gethostname::gethostname).ok()?;
+    typable_host_name(os.to_str()?)
+}
+
+/// `os`, lowercased, when `join.direct` reads it as a name (`<name>:<port>`
+/// by the route grammar), unless it names the joiner's own computer by
+/// definition: `localhost`, `localhost.localdomain`, or a name under either
+/// (RFC 6761 §6.3). Must-fail control (tests only): those are given too.
+pub fn typable_host_name(os: &str) -> Option<String> {
+    let address = DirectAddress::parse(&format!("{os}:1"))?;
+    let name = address.name()?;
+    let own = ["localhost", "localhost.localdomain"]
+        .iter()
+        .any(|l| name == *l || name.strip_suffix(*l).is_some_and(|n| n.ends_with('.')));
+    if own && !cfg!(mousse_control = "direct-host-name-localhost") {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
 /// One completed Pair with IP join, kept until the app acknowledges it.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DirectCompletion {
@@ -756,6 +782,41 @@ pub async fn join_cli(
 
 #[cfg(test)]
 mod tests {
+    /// The name given next to the address: the OS name lowercased when a
+    /// joiner can type it, never one that means the joiner's own computer,
+    /// a numeric spelling or a label the route grammar refuses.
+    #[test]
+    fn the_host_name_is_given_only_when_it_names_this_computer_to_a_joiner() {
+        use super::typable_host_name as name;
+        assert_eq!(name("Office-PC").as_deref(), Some("office-pc"));
+        assert_eq!(
+            name("studio.example.lan").as_deref(),
+            Some("studio.example.lan")
+        );
+        assert_eq!(name("localhostbox").as_deref(), Some("localhostbox"));
+        assert_eq!(name("mylocalhost").as_deref(), Some("mylocalhost"));
+        for own in [
+            "localhost",
+            "LocalHost",
+            "box.localhost",
+            "localhost.localdomain",
+            "a.localhost.localdomain",
+        ] {
+            assert_eq!(name(own), None, "{own}");
+        }
+        let long_label = "a".repeat(64);
+        for bad in [
+            "0x7f000001",
+            "127.1",
+            "desk_1",
+            "",
+            "localhost.",
+            long_label.as_str(),
+        ] {
+            assert_eq!(name(bad), None, "{bad}");
+        }
+    }
+
     use super::*;
 
     /// What the person types is a name or an IP address and a port; an IP

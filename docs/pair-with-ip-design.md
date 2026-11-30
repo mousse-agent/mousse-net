@@ -495,8 +495,8 @@ invitation, at most 600 s, is gone.
 ### Helper protocol (1.2 additions, feature `pair-with-ip`)
 
 - `invite.create {kind: "direct", way: "lan" | "tailnet", route?, role?}` →
-  `{invitation, kind, address, addresses, code, attempts_left, expires_at,
-  ways}`; no `uri`. `address` is the first candidate of the way;
+  `{invitation, kind, address, addresses, host_name?, code, attempts_left,
+  expires_at, ways}`; no `uri`. `address` is the first candidate of the way;
   `addresses` lists the others. Ranking physical interfaces before virtual
   adapters (WSL, Hyper-V, Docker, VPN) waits for the hand check on Windows.
   Other ways and unknown fields are `bad_request`.
@@ -547,6 +547,15 @@ phase 4:
   the way does not offer is `way_unavailable` with `route_not_offered`).
   `invite --direct` chooses from the same uncapped, way-aware candidates,
   so it never shows a public forward or a capped-off address.
+  `invite.create` also gives `host_name`, this computer's name as the
+  operating system has it, lowercased, when it is a name `join.direct`
+  reads (the route grammar's DNS labels) and not one that means the
+  joiner's own computer by definition (`localhost`,
+  `localhost.localdomain`, or a name under either, RFC 6761 §6.3);
+  otherwise, or when the name can't be read, the field is left out. It
+  goes with the same port as `address`; whether it resolves on the
+  joiner's network is not checked, so the app keeps the IP address and
+  port in view and the joiner can type either.
   `invite.code {invitation, code, attempts_left}` follows every attempt,
   with the same code. `enrolled` adds `kind: "direct"` and `provisional:
   true`; the grant commits on the device's first stream
