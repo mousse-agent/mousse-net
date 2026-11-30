@@ -75,8 +75,8 @@ fn a_peer_opening_past_the_connection_cap_is_refused() {
 /// feed, chat, call or browser view: bot labels have places of their own,
 /// and past those a bot stream is refused rather than taking an app place.
 /// A's own cap on peer streams is set to one: the connection raises it to
-/// every place A's admission gives (32 app + 3 bot + 4 engine), so all 35
-/// app and bot streams open.
+/// every place A's admission gives (32 app + 3 bot + 4 control + 4
+/// engine), so all 35 app and bot streams open.
 #[test]
 fn thread_streams_filling_their_places_never_block_a_bot_stream() {
     let mut p = pair_up(
@@ -223,6 +223,64 @@ fn the_endpoint_cap_counts_every_connection_and_own_opens_wait_for_a_place() {
         std::thread::sleep(Duration::from_millis(50));
     }
     p.a.assert_clean();
+}
+
+/// A connection's `mousse.hello` stays open as long as the connection. It
+/// takes a control place of its own, so with one call place on A, B's
+/// first call still opens next to it; a second call is refused at once
+/// while the first is open, and opens once it has ended.
+#[test]
+fn a_held_hello_leaves_the_one_call_place_to_a_call() {
+    let mut p = pair_up("hellocap", &[("STREAMS_PER_CONNECTION", "1")], &ROOMY);
+    p.b.open(p.b_conn, "mousse.hello", "interactive");
+    p.a.incoming(p.a_conn, 0);
+    let call = p.b.open(p.b_conn, "mousse.rpc", "interactive");
+    let served = p.a.incoming(p.a_conn, 1);
+    let incoming = p.a.event("stream.incoming", |m| m["handle"] == served);
+    assert_eq!(incoming["label"], "mousse.rpc");
+
+    // The one call place is held: the next call is refused at once.
+    let start = Instant::now();
+    let second = p.b.open(p.b_conn, "mousse.rpc", "interactive");
+    let r = p.b.event("stream.reset", |m| m["handle"] == second);
+    assert_eq!(r["code"], "refused_stream");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "refused after {:?}",
+        start.elapsed()
+    );
+    let stats = p.a.stats();
+    assert_eq!(stats["open_streams"], 1, "{stats}");
+    assert_eq!(stats["refused_streams"], 1, "{stats}");
+
+    // The first call ends; its place is used again.
+    p.b.call("stream.reset", json!({"handle": call, "code": "cancelled"}));
+    let start = Instant::now();
+    loop {
+        let again = p.b.open(p.b_conn, "mousse.rpc", "interactive");
+        // A is handed it, or B hears it was refused (the place not free yet).
+        let served = loop {
+            if p.a.events("stream.incoming").len() > 2 {
+                break true;
+            }
+            if p.b
+                .events("stream.reset")
+                .iter()
+                .any(|m| m["handle"] == again)
+            {
+                break false;
+            }
+            assert!(start.elapsed() < WAIT, "no answer to the open");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        if served {
+            break;
+        }
+        assert!(start.elapsed() < WAIT, "the place never freed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    p.a.assert_clean();
+    p.b.assert_clean();
 }
 
 #[test]

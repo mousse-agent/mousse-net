@@ -14,12 +14,16 @@
 //! reader is gone, so bytes still waiting in a finished stream's queue keep
 //! counting.
 //!
-//! Two kinds of stream have places of their own, apart from those caps, so
-//! app streams filling theirs never refuse them ([`Room`]): engine streams
-//! (labels starting `mousse-`, `OWN_STREAMS_PER_CONNECTION`) and bot
-//! streams ([`BOT_LABELS`], `BOT_STREAMS_PER_CONNECTION` and
-//! `BOT_STREAMS_PER_ENDPOINT`). Bot streams can't take the app's places
-//! either: a bot label past its own caps is refused, never moved over.
+//! Three kinds of stream have places of their own, apart from those caps,
+//! so app streams filling theirs never refuse them ([`Room`]): engine
+//! streams (labels starting `mousse-`, `OWN_STREAMS_PER_CONNECTION`), the
+//! app's control streams ([`CONTROL_LABELS`],
+//! `CONTROL_STREAMS_PER_CONNECTION`) and bot streams ([`BOT_LABELS`],
+//! `BOT_STREAMS_PER_CONNECTION` and `BOT_STREAMS_PER_ENDPOINT`). Control
+//! and bot streams can't take the app's places either: one past its own
+//! caps is refused, never moved over. So a connection's `mousse.hello`,
+//! which stays open as long as the connection, never holds a place a call
+//! needs.
 //!
 //! Shared by every connection of the endpoint, it also carries each
 //! connection's version decision ([`HelloSeen`]) to whoever watches them.
@@ -41,6 +45,13 @@ use crate::limits::Limits;
 /// traffic filling the app's caps never refuses a bot's chat, call or view.
 pub const BOT_LABELS: [&str; 3] = ["mousse.botsub", "mousse.botrpc", "mousse.botview"];
 
+/// Labels of the app's control streams: `mousse.hello`, which carries the
+/// app hello, pairing back and the reverse-access exchange, and stays open
+/// as long as the connection. They take places of their own
+/// (`CONTROL_STREAMS_PER_CONNECTION`), so a connection's own hello never
+/// holds one of the places its calls need.
+pub const CONTROL_LABELS: [&str; 1] = ["mousse.hello"];
+
 /// Which places a stream takes, from its label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Room {
@@ -49,6 +60,9 @@ pub enum Room {
     /// Bot streams' ([`BOT_LABELS`]): `BOT_STREAMS_PER_CONNECTION` and
     /// `BOT_STREAMS_PER_ENDPOINT`.
     Bot,
+    /// The app's control streams' ([`CONTROL_LABELS`]):
+    /// `CONTROL_STREAMS_PER_CONNECTION`.
+    Control,
     /// Engine streams' (labels starting `mousse-`):
     /// `OWN_STREAMS_PER_CONNECTION`.
     Engine,
@@ -61,6 +75,8 @@ impl Room {
             Self::Engine
         } else if BOT_LABELS.contains(&label) {
             Self::Bot
+        } else if CONTROL_LABELS.contains(&label) {
+            Self::Control
         } else {
             Self::App
         }
@@ -101,6 +117,8 @@ pub struct StreamAdmission {
     per_endpoint: usize,
     /// Engine streams per connection, apart from the two caps.
     engine_per_connection: usize,
+    /// The app's control streams per connection, apart from the app's caps.
+    control_per_connection: usize,
     /// Bot streams per connection and per endpoint, apart from the app's.
     bot_per_connection: usize,
     bot_per_endpoint: usize,
@@ -117,7 +135,8 @@ pub struct StreamAdmission {
 impl StreamAdmission {
     /// Places from `limits` (`STREAMS_PER_CONNECTION`,
     /// `STREAMS_PER_ENDPOINT`, `OWN_STREAMS_PER_CONNECTION`,
-    /// `BOT_STREAMS_PER_CONNECTION`, `BOT_STREAMS_PER_ENDPOINT`).
+    /// `CONTROL_STREAMS_PER_CONNECTION`, `BOT_STREAMS_PER_CONNECTION`,
+    /// `BOT_STREAMS_PER_ENDPOINT`).
     pub fn new(limits: &Limits) -> Arc<Self> {
         let io = limits.io();
         let n = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
@@ -125,6 +144,7 @@ impl StreamAdmission {
             per_connection: n(io.streams_per_connection()),
             per_endpoint: n(io.streams_per_endpoint()),
             engine_per_connection: n(io.engine_streams_per_connection()),
+            control_per_connection: n(io.control_streams_per_connection()),
             bot_per_connection: n(io.bot_streams_per_connection()),
             bot_per_endpoint: n(io.bot_streams_per_endpoint()),
             open: Mutex::new(Places::default()),
@@ -138,12 +158,13 @@ impl StreamAdmission {
     }
 
     /// Places one connection has in every room together: the app's, the
-    /// bots' and the engine's. A connection's mux must keep at least this
-    /// many peer streams, or it would refuse an open before its room is
-    /// looked at.
+    /// bots', the app's control streams' and the engine's. A connection's
+    /// mux must keep at least this many peer streams, or it would refuse an
+    /// open before its room is looked at.
     pub fn places_per_connection(&self) -> usize {
         self.per_connection
             .saturating_add(self.bot_per_connection)
+            .saturating_add(self.control_per_connection)
             .saturating_add(self.engine_per_connection)
     }
 
@@ -161,7 +182,8 @@ impl StreamAdmission {
         }
     }
 
-    /// App streams open now on all connections (not bot or engine streams).
+    /// App streams open now on all connections (not bot, control or engine
+    /// streams).
     pub fn open_streams(&self) -> usize {
         self.open.lock().unwrap_or_else(|e| e.into_inner()).app
     }
@@ -206,6 +228,7 @@ impl StreamAdmission {
             admission: self.clone(),
             open: Arc::new(AtomicUsize::new(0)),
             engine_open: Arc::new(AtomicUsize::new(0)),
+            control_open: Arc::new(AtomicUsize::new(0)),
             bot_open: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -244,6 +267,8 @@ pub(crate) struct ConnStreams {
     open: Arc<AtomicUsize>,
     /// Engine streams open on this connection.
     engine_open: Arc<AtomicUsize>,
+    /// The app's control streams open on this connection.
+    control_open: Arc<AtomicUsize>,
     /// Bot streams open on this connection.
     bot_open: Arc<AtomicUsize>,
 }
@@ -255,6 +280,7 @@ impl ConnStreams {
             Room::App => self.try_admit(),
             Room::Bot => self.try_admit_bot(),
             Room::Engine => self.try_admit_engine(),
+            Room::Control => self.try_admit_control(),
         }
     }
 
@@ -315,6 +341,25 @@ impl ConnStreams {
         }))
     }
 
+    /// A place for one of the app's control streams ([`CONTROL_LABELS`]),
+    /// counted apart from the app's caps.
+    pub(crate) fn try_admit_control(&self) -> Option<Arc<StreamPermit>> {
+        let _guard = self
+            .admission
+            .open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.control_open.load(Ordering::Relaxed) >= self.admission.control_per_connection {
+            return None;
+        }
+        self.control_open.fetch_add(1, Ordering::Relaxed);
+        Some(Arc::new(StreamPermit {
+            admission: self.admission.clone(),
+            conn: self.control_open.clone(),
+            room: Room::Control,
+        }))
+    }
+
     /// The `no-stream-cap` control: a place whatever the caps say.
     #[cfg(mousse_control = "no-stream-cap")]
     pub(crate) fn admit_anyway(&self) -> Arc<StreamPermit> {
@@ -351,7 +396,8 @@ impl ConnStreams {
 pub(crate) struct StreamPermit {
     admission: Arc<StreamAdmission>,
     conn: Arc<AtomicUsize>,
-    /// Which places it holds; an engine stream's has no endpoint total.
+    /// Which places it holds; an engine or control stream's has no endpoint
+    /// total.
     room: Room,
 }
 
@@ -365,7 +411,7 @@ impl Drop for StreamPermit {
         match self.room {
             Room::App => open.app = open.app.saturating_sub(1),
             Room::Bot => open.bot = open.bot.saturating_sub(1),
-            Room::Engine => {}
+            Room::Engine | Room::Control => {}
         }
         let _ = self
             .conn
@@ -431,6 +477,42 @@ mod tests {
         assert_eq!(Room::of("mousse.sub"), Room::App);
         assert_eq!(Room::of("mousse.botviewer"), Room::App);
         assert_eq!(Room::of("mousse-grants"), Room::Engine);
+        assert_eq!(Room::of("mousse.hello"), Room::Control);
+        assert_eq!(Room::of("mousse.rpc"), Room::App);
+    }
+
+    /// A connection's long-lived `mousse.hello` holds a control place, not
+    /// one of the calls': with one call place, one call still opens next to
+    /// it; the next call is refused at once while that one is held, and
+    /// opens once it ends.
+    #[test]
+    fn a_hello_leaves_the_call_places_to_calls() {
+        let admission = StreamAdmission::new(
+            &Limits::DEFAULT
+                .with_overrides(&[
+                    ("STREAMS_PER_CONNECTION", 1),
+                    ("CONTROL_STREAMS_PER_CONNECTION", 2),
+                ])
+                .unwrap(),
+        );
+        let a = admission.connection();
+        let _hello = a.try_admit_in(Room::of("mousse.hello")).expect("hello");
+        let call = a
+            .try_admit_in(Room::of("mousse.rpc"))
+            .expect("a call next to the hello");
+        assert!(
+            a.try_admit_in(Room::of("mousse.rpc")).is_none(),
+            "the one call place is held"
+        );
+        assert_eq!(admission.open_streams(), 1, "the hello is not a call");
+        drop(call);
+        assert!(
+            a.try_admit_in(Room::of("mousse.rpc")).is_some(),
+            "the place is reused"
+        );
+        // Control places have their own cap and never spill into the calls'.
+        let _access = a.try_admit_in(Room::Control).unwrap();
+        assert!(a.try_admit_in(Room::Control).is_none(), "control cap");
     }
 
     #[test]
