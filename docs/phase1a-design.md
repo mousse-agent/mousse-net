@@ -129,6 +129,12 @@ caller today.
   the new identity record, which is written last, so an init cut short
   leaves no endpoint and runs again in full. A setting that can't be read
   fails the init (`2`) and no endpoint is made.
+- `init` never writes over a file. It refuses a folder with an endpoint
+  or an identity record (an endpoint that lost only one of them is still
+  one). It writes a marker (`endpoint.init`) first and removes it after
+  the identity record; an endpoint file without a record is an init cut
+  short only while the marker is there. Files such an init left are
+  renamed aside with their bytes before the new ones are written.
 - A Plus key that is lost while the identity is fine never fails a start:
   its record is set aside (`plus-key.json.lost-<time>`), Plus reads as not
   linked (`plus.link` `unlinked`), and the next Link makes a new key under

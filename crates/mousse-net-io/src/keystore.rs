@@ -460,9 +460,10 @@ impl IdentityStore {
         self
     }
 
-    /// Whether an identity exists here.
+    /// Whether an identity exists here. A record that can't be looked at
+    /// counts as one: nothing may be made over it.
     pub fn exists(&self) -> bool {
-        self.dir.join(self.file).exists()
+        present(&self.dir.join(self.file)).unwrap_or(true)
     }
 
     /// Create a new identity for the endpoint `endpoint_id`. Fails if one
@@ -782,19 +783,27 @@ impl IdentityStore {
                 Err(SeedMove::Failed(e)) => {
                     return failed(key, format!("relay seed: {e}"));
                 }
-                Err(SeedMove::Unreadable(miss)) => {
-                    return match verdict(mode, std::slice::from_ref(&miss)) {
-                        NetError::Keystore {
-                            failure:
-                                failure @ (KeystoreFailure::IdentityLost | KeystoreFailure::OtherBuild),
-                            detail,
-                        } => Err(NetError::Keystore {
-                            failure,
+                Err(SeedMove::Unreadable(miss)) => match verdict(mode, std::slice::from_ref(&miss))
+                {
+                    // A team build: the key moves without the seed. The seed
+                    // is decided when it is read, where relay state derived
+                    // from it is known; none is made before the record
+                    // switches ([`relay_seed_in`]).
+                    NetError::Keystore {
+                        failure: KeystoreFailure::IdentityLost,
+                        ..
+                    } => {}
+                    NetError::Keystore {
+                        failure: KeystoreFailure::OtherBuild,
+                        detail,
+                    } => {
+                        return Err(NetError::Keystore {
+                            failure: KeystoreFailure::OtherBuild,
                             detail: format!("relay seed: {detail}"),
-                        }),
-                        _ => failed(key, format!("relay seed: {}", miss.detail)),
-                    };
-                }
+                        })
+                    }
+                    _ => return failed(key, format!("relay seed: {}", miss.detail)),
+                },
             }
         }
         if let Err(e) = self.write_file(&IdentityFile {
@@ -840,7 +849,7 @@ impl IdentityStore {
         let path = self.dir.join(RELAY_SEED_FILE);
         let failed = |e: NetError| SeedMove::Failed(e.to_string());
         let secret = match home {
-            Place::File if path.exists() => return Ok(()),
+            Place::File if present(&path).map_err(failed)? => return Ok(()),
             Place::File => None,
             Place::Item(service) => {
                 match self.keystore.read(service, &seed_user) {
@@ -897,7 +906,7 @@ impl IdentityStore {
     pub fn set_aside(&self, at: u64) -> Result<(), NetError> {
         for name in [self.file, self.file_key_file, self.insecure_file] {
             let path = self.dir.join(name);
-            if !path.exists() {
+            if !present(&path)? {
                 continue;
             }
             let aside = self.dir.join(format!("{name}.lost-{at}"));
@@ -963,9 +972,20 @@ fn parse_seed(secret: &[u8]) -> Result<Zeroizing<[u8; 32]>, NetError> {
     Ok(Zeroizing::new(bytes))
 }
 
+/// Whether there is a file at `path`. Only a file the system says is not
+/// there is absent: one that can't be looked at (permissions, an ACL) is an
+/// error, never "absent".
+pub(crate) fn present(path: &Path) -> Result<bool, NetError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(NetError::Store(format!("{}: {e}", path.display()))),
+    }
+}
+
 /// The relay seed file's secret, if there is one; it must be owner-only.
 fn read_seed_file(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, NetError> {
-    if !path.exists() {
+    if !present(path)? {
         return Ok(None);
     }
     check_owner_only(path)?;
@@ -1110,7 +1130,7 @@ fn relay_seed_in(
         _ => {
             let insecure = storage == KeyStorage::InsecureFile;
             let path = dir.join(RELAY_SEED_FILE);
-            if !insecure && path.exists() {
+            if !insecure && present(&path)? {
                 check_owner_only(&path)?;
             }
             match fs::read_to_string(&path) {
@@ -1246,14 +1266,15 @@ impl Keystore {
     }
 
     /// The keychain file to use instead of the user's default keychain:
-    /// a test's own, or in debug builds `MOUSSE_HELPER_TEST_KEYCHAIN_FILE`,
-    /// which process tests set so they never reach the user's keychains.
+    /// a test's own, or `MOUSSE_HELPER_TEST_KEYCHAIN_FILE` in builds with
+    /// test hooks (never the release profile), which process tests set so
+    /// they never reach the user's keychains.
     fn keychain_file(&self) -> Option<PathBuf> {
         #[cfg(test)]
         if let Some(file) = &self.keychain_file {
             return Some(file.clone());
         }
-        #[cfg(debug_assertions)]
+        #[cfg(mousse_test_hooks)]
         if let Some(file) = std::env::var_os("MOUSSE_HELPER_TEST_KEYCHAIN_FILE") {
             return Some(PathBuf::from(file));
         }
@@ -2363,6 +2384,67 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A team build whose old seed item it may not read moves the key
+    /// anyway; the seed is decided when it is read: lost (20) with relay
+    /// state derived from it, otherwise a new one is made, after the record
+    /// says the key is in the build's own item.
+    #[test]
+    fn an_old_seed_a_team_build_may_not_read_is_decided_with_relay_state() {
+        let fake = FakeKeystore::new(Mode::Shared);
+        let dir = temp_dir("seedtrust");
+        let (public, seed) = made_by(&dir, &fake, Mode::Shared);
+        fake.open_to_all();
+        fake.update_to(Mode::Own);
+        fake.answer(SHARED, SEED, Some(Answer::NotTrusted));
+        let loaded = load_identity(&dir, &fake);
+        assert_eq!(loaded.public_key(), public);
+        assert_eq!(loaded.move_failed(), None);
+        assert_eq!(record(&dir, IDENTITY_FILE).storage, OWN_KEYCHAIN);
+        assert!(!fake.holds(OWN, SEED));
+        let now = relay_seed_in(&dir, "ep1", KeyStorage::OsKeystore, &fake.keystore(), true);
+        assert_eq!(status(now), Some(20));
+        assert!(!fake.holds(OWN, SEED));
+        let now = relay_seed_in(&dir, "ep1", KeyStorage::OsKeystore, &fake.keystore(), false);
+        let new = now.unwrap();
+        assert_ne!(new.as_slice(), seed.as_slice());
+        assert_eq!(own_seed(&fake).as_deref(), Some(new.as_slice()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A seed file the system won't let this process look at (an ACL that
+    /// denies reading its attributes) is not a missing seed: with the seed
+    /// gone from both items and relay state derived from it, nothing is
+    /// decided (relays stay off) rather than `20`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_seed_file_that_cannot_be_looked_at_is_not_missing() {
+        let fake = FakeKeystore::new(Mode::Shared);
+        let dir = temp_dir("seedacl");
+        let (_, seed) = made_by(&dir, &fake, Mode::Shared);
+        fake.open_to_all();
+        fake.update_to(Mode::Own);
+        start(&dir, &fake).unwrap();
+        fake.remove(OWN, SEED);
+        fake.remove(SHARED, SEED);
+        let path = dir.join(RELAY_SEED_FILE);
+        write_atomic(&path, hex(seed.as_slice()).as_bytes()).unwrap();
+        let chmod = |args: &[&str]| {
+            let ok = std::process::Command::new("/bin/chmod")
+                .args(args)
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "chmod {args:?}");
+        };
+        chmod(&["+a", "everyone deny readattr"]);
+        let now = relay_seed_in(&dir, "ep1", KeyStorage::OsKeystore, &fake.keystore(), true);
+        chmod(&["-N"]);
+        assert!(now.is_err());
+        assert_eq!(status(now), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The Keychain won't take a new endpoint's key: `init` fails with 23
     /// and leaves no identity. Headless (keystore or file) still falls back
     /// to the file; other systems fail as before.
@@ -2453,8 +2535,9 @@ mod tests {
     }
 
     /// The identity key is readable but its relay seed's old item is not:
-    /// the seed is lost, so is the endpoint (20; 22 for a build without a
-    /// team), and no seed is made. A seed read that is locked or uncertain
+    /// a build without a team gives 22 and makes no seed (a team build's
+    /// case is [`an_old_seed_a_team_build_may_not_read_is_decided_with_relay_state`]).
+    /// A seed read that is locked or uncertain
     /// decides nothing: the key loads, relays are off, no seed is made, and
     /// the next start moves the same seed.
     #[test]
@@ -2462,7 +2545,6 @@ mod tests {
         // Rows: the seed's answer, the build -> the status of the load
         // (`None`: the key loads).
         let rows = [
-            (Answer::NotTrusted, Mode::Own, Some(20)),
             (Answer::NotTrusted, Mode::Files, Some(22)),
             (Answer::Locked, Mode::Own, None),
             (Answer::Uncertain, Mode::Own, None),
