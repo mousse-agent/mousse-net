@@ -21,7 +21,7 @@ pub use frame::{
 };
 pub use liveness::{LivenessFailure, Probe};
 
-use liveness::{Action, Liveness, Step, Waits};
+use liveness::{Action, Liveness, Queued, Step, Waits};
 
 use crate::limits::Limits;
 use crate::time::Millis;
@@ -196,6 +196,8 @@ struct Stream {
     recv_to_credit: u64,
     peer_fin: bool,
     peer_initiated: bool,
+    /// Bytes sent the peer has not yet returned as credit.
+    unreturned: u64,
 }
 
 impl Stream {
@@ -211,6 +213,7 @@ impl Stream {
             recv_to_credit: 0,
             peer_fin: false,
             peer_initiated,
+            unreturned: 0,
         }
     }
 
@@ -526,6 +529,7 @@ impl Mux {
             Frame::Credit { stream, increment } => {
                 self.check_known(stream)?;
                 if let Some(s) = self.streams.get_mut(&stream.0) {
+                    s.unreturned = s.unreturned.saturating_sub(u64::from(increment));
                     s.send_credit += u64::from(increment);
                     if s.send_credit > MAX_CREDIT {
                         return Err(self.fail(ErrorCode::FlowControl));
@@ -659,6 +663,7 @@ impl Mux {
             let n = s.out.len().min(self.send_chunk).min(s.send_credit as usize);
             let payload: Vec<u8> = s.out.drain(..n).collect();
             s.send_credit -= n as u64;
+            s.unreturned += n as u64;
             return Some((Frame::Data { stream, payload }, call));
         }
         s.fin_sent = true;
@@ -676,6 +681,12 @@ impl Mux {
             return;
         }
         self.queue_ping();
+    }
+
+    /// What a `PING` sent now may wait behind: stream bytes the peer has not
+    /// yet returned as credit (see [`liveness`]).
+    fn queued_ahead(&self) -> Queued {
+        Queued(self.streams.values().map(|s| s.unreturned).sum())
     }
 
     /// Queue a `PING` unless one is queued or unanswered.
@@ -717,7 +728,7 @@ impl Mux {
         if now.since(self.last_received) >= self.idle_timeout_ms {
             return Err(self.fail(ErrorCode::IdleTimeout));
         }
-        self.liveness_step(Step::Timer(now))?;
+        self.liveness_step(Step::Timer(now, self.queued_ahead()))?;
         if now.since(self.last_sent) >= self.keepalive_ms
             && !self.control.iter().any(|f| matches!(f, Frame::Ping { .. }))
         {
@@ -725,7 +736,7 @@ impl Mux {
             self.control.push_back(Frame::Ping {
                 opaque: self.ping_counter.to_be_bytes(),
             });
-            self.liveness_step(Step::Keepalive(now))?;
+            self.liveness_step(Step::Keepalive(now, self.queued_ahead()))?;
         }
         Ok(())
     }
