@@ -48,6 +48,8 @@ pub mod tls;
 pub mod watch;
 
 pub use admission::{HelloSeen, Room, StreamAdmission, BOT_LABELS};
+#[cfg(mousse_test_hooks)]
+pub use caller::DirectDialPause;
 pub use caller::{
     is_lan_route, route_rank, Caller, CandidateSource, CodeEntry, DirectCancel, DirectCancelFailed,
     DirectDialFailure, DirectJoin, DirectJoinEvent, DirectJoined, DirectPins, DirectResumed,

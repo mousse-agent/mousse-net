@@ -123,23 +123,42 @@ fn telling(before: Option<DirectDialFailure>, now: DirectDialFailure) -> DirectD
 }
 
 /// Wait until the flow is no longer connecting: a cancel, a stop, or a
-/// step of the dial itself moved it on.
+/// step of the dial itself moved it on. The flow's own state is read
+/// first, then after every change: a cancel published before the caller
+/// marked the state seen is not missed. Must-fail control (tests only):
+/// only a change after that is seen.
 async fn left_connecting<F: CodeExchangeFactory>(
     flow: &SharedDirect<F>,
     state: &mut watch::Receiver<DirectJoinerState>,
 ) {
+    let mut check = !cfg!(mousse_control = "direct-cancel-before-seen");
     loop {
+        if check {
+            let moved = {
+                let f = lock_flow(flow);
+                f.stopped || f.pairing.state() != DirectJoinerState::Connecting
+            };
+            if moved {
+                return;
+            }
+        }
+        check = true;
         if state.changed().await.is_err() {
             return;
         }
-        let moved = {
-            let f = lock_flow(flow);
-            f.stopped || f.pairing.state() != DirectJoinerState::Connecting
-        };
-        if moved {
-            return;
-        }
     }
+}
+
+/// Test hook (debug builds only, never the release profile): holds a Pair
+/// with IP driver after it read "connecting" and before it marks that
+/// state seen, so a test can land a cancel in between.
+#[cfg(mousse_test_hooks)]
+#[derive(Default)]
+pub struct DirectDialPause {
+    /// Notified when a driver reaches that point.
+    pub reached: tokio::sync::Notify,
+    /// The driver waits here until notified.
+    pub go: tokio::sync::Notify,
 }
 
 /// How long the next step of a dial may take: `step_ms`, or what is left of
@@ -1093,6 +1112,11 @@ where
                     // still outstanding included: the flow ends and lets
                     // its hold go at once. Must-fail control (tests only):
                     // the dial runs to its end first.
+                    #[cfg(mousse_test_hooks)]
+                    if let Some(pause) = &self.direct_dial_pause {
+                        pause.reached.notify_one();
+                        pause.go.notified().await;
+                    }
                     state.borrow_and_update();
                     let dialled = if cfg!(mousse_control = "direct-cancel-waits-for-dial") {
                         self.dial_direct(flow).await
@@ -1149,7 +1173,11 @@ where
         };
         // A name is not even resolved while paused. Each address is
         // checked again below, right before its dial and once its TLS is up.
-        if address.name().is_some() && !lock_flow(flow).setup.may_contact() {
+        // Must-fail control (tests only): a name is resolved while paused.
+        if address.name().is_some()
+            && !cfg!(mousse_control = "direct-name-resolved-while-paused")
+            && !lock_flow(flow).setup.may_contact()
+        {
             lock_flow(flow).failed = Some(NetError::Refused("networking is paused".into()));
             return None;
         }
@@ -1179,6 +1207,12 @@ where
         let counts_forbidden = cfg!(mousse_control = "direct-name-cap-counts-forbidden");
         let mut reached = None;
         for addr in addrs {
+            // Out of time: the rest of the answer, refused addresses
+            // included, is not even looked at.
+            if budget.is_some_and(|at| Instant::now() >= at) {
+                tried.get_or_insert(DirectDialFailure::Unreachable);
+                break;
+            }
             {
                 let f = lock_flow(flow);
                 // Stopped, or cancelled while an earlier address was tried.
@@ -1372,7 +1406,11 @@ where
         let mut out: Vec<SocketAddr> = found
             .map_err(|_| DirectDialFailure::NotFound)?
             .into_iter()
-            .filter(|addr| seen.insert(*addr))
+            // Must-fail control (tests only): a repeated address is dialled
+            // again.
+            .filter(|addr| {
+                seen.insert(*addr) || cfg!(mousse_control = "direct-name-dial-duplicates")
+            })
             .collect();
         // Must-fail control (tests only): only the first address is tried.
         if cfg!(mousse_control = "direct-name-first-only") {
