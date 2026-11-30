@@ -500,3 +500,42 @@ fn under_the_egress_fence_a_dial_off_loopback_is_refused_and_logged() {
     assert!(logged.contains("\"helper\""), "{logged}");
     assert!(logged.contains("10.255.255.1:9"), "{logged}");
 }
+
+/// The process as the app starts it, on a Keychain that has no item for its
+/// key: Keychain dialogs are off before anything runs, and the keystore
+/// answer reaches the exit status (22 for a build without a team, which
+/// may not read a team build's item) rather than a generic 2. The keychain
+/// is a throwaway file, never added to the search list.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_helper_never_asks_and_exits_with_the_keystore_status() {
+    let endpoint = Endpoint::init("nask");
+    let record = endpoint.dir.join("identity.json");
+    let mut identity = read_json(record.clone());
+    identity["storage"] = json!("own-keychain");
+    identity["keyring_user"] = json!("mousse-net-process-test");
+    std::fs::write(&record, serde_json::to_vec(&identity).unwrap()).unwrap();
+    let keychain = std::env::var_os("MOUSSE_TEST_KEYCHAIN_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| endpoint.dir.clone())
+        .join(format!("nask-{}.keychain", std::process::id()));
+    let security = |args: &[&str]| {
+        let status = std::process::Command::new("/usr/bin/security")
+            .args(args)
+            .arg(&keychain)
+            .status()
+            .unwrap();
+        assert!(status.success(), "security {args:?}");
+    };
+    security(&["create-keychain", "-p", "mousse-net-test"]);
+    let out = endpoint
+        .command(&["serve"])
+        .env("MOUSSE_HELPER_TEST_KEYCHAIN_FILE", &keychain)
+        .env("MOUSSE_HELPER_TEST_SAY_DIALOGS", "1")
+        .output()
+        .unwrap();
+    security(&["delete-keychain"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("keychain dialogs: off"), "{err}");
+    assert_eq!(out.status.code(), Some(22), "{err}");
+}

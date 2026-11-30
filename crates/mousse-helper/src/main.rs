@@ -1300,6 +1300,16 @@ fn main() {
         eprintln!("error: {e}");
         std::process::exit(2);
     }
+    // Debug builds only: tests read here whether dialogs are off.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("MOUSSE_HELPER_TEST_SAY_DIALOGS").is_some() {
+        let state = match mousse_net_io::keystore::dialogs_allowed() {
+            Some(false) => "off",
+            Some(true) => "on",
+            None => "unknown",
+        };
+        eprintln!("keychain dialogs: {state}");
+    }
     // Limits come from MOUSSE_NET_* once, before anything runs.
     if let Err(e) = limits::init_from_env() {
         eprintln!("error: {e}");

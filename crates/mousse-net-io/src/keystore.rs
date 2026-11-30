@@ -286,6 +286,18 @@ pub fn never_ask() -> Result<(), NetError> {
     Ok(())
 }
 
+/// Whether the Keychain may show dialogs to this process (`None`: there is
+/// no such switch here, or it could not be read).
+pub fn dialogs_allowed() -> Option<bool> {
+    #[cfg(all(target_os = "macos", feature = "os-keystore"))]
+    {
+        use security_framework::os::macos::keychain::SecKeychain;
+        SecKeychain::user_interaction_allowed().ok()
+    }
+    #[cfg(not(all(target_os = "macos", feature = "os-keystore")))]
+    None
+}
+
 /// The record of a secret in the items a team-signed macOS build made
 /// itself. Builds from before them don't know it, so they fail to load the
 /// identity rather than make a new one.
@@ -1233,11 +1245,17 @@ impl Keystore {
         }
     }
 
-    /// The keychain file to use instead of the user's default keychain.
-    fn keychain_file(&self) -> Option<&Path> {
+    /// The keychain file to use instead of the user's default keychain:
+    /// a test's own, or in debug builds `MOUSSE_HELPER_TEST_KEYCHAIN_FILE`,
+    /// which process tests set so they never reach the user's keychains.
+    fn keychain_file(&self) -> Option<PathBuf> {
         #[cfg(test)]
         if let Some(file) = &self.keychain_file {
-            return Some(file);
+            return Some(file.clone());
+        }
+        #[cfg(debug_assertions)]
+        if let Some(file) = std::env::var_os("MOUSSE_HELPER_TEST_KEYCHAIN_FILE") {
+            return Some(PathBuf::from(file));
         }
         None
     }
@@ -1252,7 +1270,7 @@ impl Keystore {
             self.service_name(service),
             user,
             secret,
-            self.keychain_file(),
+            self.keychain_file().as_deref(),
         )
     }
 
@@ -1263,7 +1281,11 @@ impl Keystore {
         if let Some(fake) = &self.fake {
             return fake.read(service, user);
         }
-        os_keystore::read(self.service_name(service), user, self.keychain_file())
+        os_keystore::read(
+            self.service_name(service),
+            user,
+            self.keychain_file().as_deref(),
+        )
     }
 
     fn delete(&self, service: Service, user: &str) -> Result<(), NetError> {
@@ -1271,7 +1293,11 @@ impl Keystore {
         if let Some(fake) = &self.fake {
             return fake.delete(service, user);
         }
-        os_keystore::delete(self.service_name(service), user, self.keychain_file())
+        os_keystore::delete(
+            self.service_name(service),
+            user,
+            self.keychain_file().as_deref(),
+        )
     }
 }
 
