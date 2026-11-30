@@ -83,6 +83,15 @@ fn typed_addresses() {
         ("desk_1:47100", None),
         ("desk.123:47100", None),
         ("user@desk:47100", None),
+        // IPv4 spelled the old way is not a name.
+        ("0x7f000001:47100", None),
+        ("0X7F000001:47100", None),
+        ("0xc0a80114:47100", None),
+        ("192.168.0x1:47100", None),
+        ("0x7f.0x0.0x0.0x1:47100", None),
+        ("0x:47100", None),
+        ("0xdesk:47100", Some("0xdesk:47100")),
+        ("desk.0x1:47100", Some("desk.0x1:47100")),
         ("192.168.1.20", None),
         ("192.168.1.20:0", None),
         ("192.168.1.020:47100", None),
@@ -103,7 +112,6 @@ fn typed_addresses() {
     assert_eq!(DirectAddress::parse_ip("office-pc:47100"), None);
     let ip = DirectAddress::parse_ip("10.0.0.2:47100").unwrap();
     assert_eq!(ip.socket(), Some("10.0.0.2:47100".parse().unwrap()));
-    assert_eq!(DirectAddress::from_socket(ip.socket().unwrap()), ip);
     assert_eq!(ip.name(), None);
 }
 

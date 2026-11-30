@@ -1703,8 +1703,11 @@ grant table; recovery reads it, also after a restart. Vectors:
 grammar (10.2.1): `<name>:<port>`, `<IPv4>:<port>` or `[<IPv6>]:<port>`,
 leading and trailing spaces dropped, a name lowercased, and no IPv4-mapped
 IPv6 address (`::ffff:0:0/96`; the IPv4 form is typed instead); anything
-else is `bad_address`. A joiner that does not dial names refuses a name as
-`bad_address` too. It
+else is `bad_address`. A name whose every label is a number, decimal or
+hexadecimal after `0x` (`0x7f000001`, `192.168.1.0x14`), is `bad_address`
+too: a system resolver may read it as an IPv4 address without asking DNS,
+and one endpoint would then be kept under two addresses. A joiner that
+does not dial names refuses a name as `bad_address` too. It
 reads the code as "Code" above; a text that is not a code is `bad_code`.
 The address is read first. Neither error dials or spends an attempt.
 
@@ -1765,9 +1768,10 @@ never replaces it):
 ```
 
 A record whose address text is not in that canonical form is refused. A
-record is kept at the address as typed: a name stays a name, whatever it
-resolved to, and a record kept at a name and one kept at an IP address of
-the same host are two records.
+record is kept at the address as typed, in that canonical form, and every
+lookup of a record reads the typed address the same way first: a name
+stays a name, whatever it resolved to, and a record kept at a name and one
+kept at an IP address of the same host are two records.
 Every write of either record is durable **before** what depends on it goes
 out, and is a compare and swap on the stored record as this flow last read
 or wrote it, as in 10.7. A write that fails or finds the record changed
@@ -1802,7 +1806,9 @@ up and closes so) and the flow ends. Times in both records are uints up to
    Allow" and sends `CODE_EXCHANGE {A, msg_c}`.
 7. It accepts `PAIRED` only now (or on a recovery, below), and never once
    it has cancelled (except as the answer to its cancelling recovery,
-   below). It then stores the pin, the typed address as an owner route and
+   below). It then stores the pin, the socket address this connection
+   reached as an owner route (the typed address when that is an IP
+   address; never a typed name) and
    a completion record keyed by `I`, makes the connection live (8.2,
    pairing only), and only then deletes the pending record. It opens no
    stream before this point. Its first stream frame on a connection to the

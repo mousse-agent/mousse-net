@@ -1628,6 +1628,51 @@ async fn a_typed_name_is_refused_before_anything_is_loaded() {
     assert_eq!(ledger(records.as_ref(), "ABCD-EFGH-JKMN"), None);
 }
 
+/// A pending record kept at a name (written by a build that dials names)
+/// is left on disk at startup: this build does not dial names, so no
+/// recovery starts for it, and a record at an IP address beside it is
+/// still recovered.
+#[tokio::test]
+async fn startup_leaves_a_record_kept_at_a_name_alone() {
+    minor_4();
+    let (records, dir) = disk("direct-named-startup");
+    let lookup = DirectLookup::from_canonical("K7QM").unwrap();
+    let kept = |address: &str| DirectPending {
+        lookup: lookup.clone(),
+        host: *CertManager::new(new_signer(), Arc::new(SystemClock::new()))
+            .current()
+            .unwrap()
+            .identity(),
+        invitation: InvitationId([7; 16]),
+        address: DirectAddress::parse(address).unwrap(),
+        verified_at: UnixTime(1_790_000_000),
+        cancelled: false,
+        attempt: AttemptId([5; 16]),
+    };
+    let named = kept("desk.home.arpa:47100");
+    let at_ip = kept("192.0.2.1:47100");
+    for p in [&named, &at_ip] {
+        records
+            .swap_pending(&lookup, &p.address, None, Some(p))
+            .unwrap();
+    }
+    let joiner = Joiner::new(records.clone());
+    let resumed = joiner
+        .caller
+        .resume_direct(&joiner.setup, "laptop")
+        .unwrap();
+    let addresses: Vec<DirectAddress> = resumed.joins.iter().map(|j| j.address()).collect();
+    assert_eq!(addresses, vec![at_ip.address.clone()]);
+    for join in resumed.joins {
+        join.stop();
+    }
+    assert_eq!(
+        records.load(&lookup, &named.address).unwrap().1,
+        Some(named.clone())
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// A cancel still waiting when its flow fails (here the store stops
 /// reading while another flow holds the lookup) is answered, never left
 /// waiting: not recorded.

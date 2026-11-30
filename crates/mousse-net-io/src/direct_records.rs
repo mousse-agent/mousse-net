@@ -789,8 +789,16 @@ mod tests {
         assert_eq!(found.slots, vec![slot(&ip), slot(&named)]);
         assert!(found.unreadable.is_empty(), "{:?}", found.unreadable);
 
-        // Another name's record under this name's file, and a damaged one.
+        // The digest is SHA-256 of the canonical address text.
         let other = pending(&k7qm, "desk.home.arpa:47100");
+        assert_eq!(
+            store.pending_path(&k7qm, &other.address),
+            store.dir.join(
+                "K7QM-n7dc274d8d12066ccf590ce77072c403d29711aa0e277557ce72b179e5126c0ea.pending"
+            )
+        );
+
+        // Another name's record under this name's file, and a damaged one.
         fs::write(store.pending_path(&k7qm, &other.address), named.to_bytes()).unwrap();
         assert!(store.load(&k7qm, &other.address).is_err());
         let found = store.pending_slots().unwrap();

@@ -75,7 +75,9 @@ pub enum DirectHost {
 }
 
 /// The address the person typed: `<name>:<port>`, `<IPv4>:<port>` or
-/// `[<IPv6>]:<port>`, as the route grammar reads them (wire.md 10.2.1).
+/// `[<IPv6>]:<port>`, as the route grammar reads them (wire.md 10.2.1), with
+/// no name that is an IPv4 address spelled the old way (wire.md 10.9,
+/// "Before dialing").
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DirectAddress {
     /// The host's name or IP address.
@@ -87,7 +89,10 @@ pub struct DirectAddress {
 impl DirectAddress {
     /// Read a typed address. Leading and trailing ASCII spaces are dropped;
     /// anything else that is not a name or an IP address and a port is
-    /// refused. A name is kept lowercased.
+    /// refused. A name is kept lowercased. A name whose every label is a
+    /// number (decimal, or hexadecimal after `0x`) is refused: a system
+    /// resolver may read it as an IPv4 address without asking DNS, and the
+    /// same endpoint would then be kept under two addresses.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim_matches(' ');
         let (host, port) = text.rsplit_once(':')?;
@@ -97,6 +102,7 @@ impl DirectAddress {
             // An IPv4-mapped address is an IPv4 address: type that.
             RouteHost::Ipv6(v6) if v6.to_ipv4_mapped().is_some() => return None,
             RouteHost::Ipv6(v6) => DirectHost::Ip(IpAddr::V6(v6)),
+            RouteHost::Dns(name) if numeric_spelling(&name) => return None,
             RouteHost::Dns(name) => DirectHost::Name(name),
         };
         Some(Self { host, port })
@@ -105,14 +111,6 @@ impl DirectAddress {
     /// [`DirectAddress::parse`], IP addresses only.
     pub fn parse_ip(text: &str) -> Option<Self> {
         Self::parse(text).filter(|a| a.ip().is_some())
-    }
-
-    /// An address at an IP address.
-    pub fn from_socket(addr: SocketAddr) -> Self {
-        Self {
-            host: DirectHost::Ip(addr.ip()),
-            port: addr.port(),
-        }
     }
 
     /// The IP address, when the address is one.
@@ -144,6 +142,16 @@ impl DirectAddress {
             DirectHost::Name(name) => format!("{name}:{}", self.port),
         }
     }
+}
+
+/// Whether every label of a (lowercased) name is a number as the C
+/// library's IPv4 reader takes one: decimal digits, or `0x` and hex digits
+/// (`0x7f000001`, `127.0x1`).
+fn numeric_spelling(name: &str) -> bool {
+    name.split('.').all(|label| match label.strip_prefix("0x") {
+        Some(hex) => hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        None => label.bytes().all(|b| b.is_ascii_digit()),
+    })
 }
 
 impl fmt::Display for DirectAddress {

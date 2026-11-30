@@ -903,6 +903,12 @@ where
         let damaged = found.slots.iter().filter(|s| s.attempt.is_none()).count();
         let mut joins = Vec::new();
         for slot in found.slots {
+            // A record kept at a name (by a later build) stays on disk and
+            // is not recovered: this build does not dial names, and a flow
+            // for it would only try again forever.
+            if slot.address.name().is_some() {
+                continue;
+            }
             let Some(setup) = setup_for(&slot) else {
                 continue;
             };
