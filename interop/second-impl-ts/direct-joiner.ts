@@ -27,14 +27,14 @@ const ledgerDomain = 'mousse-direct-joiner-v1';
 const pendingDomain = 'mousse-direct-pending-v1';
 
 /**
- * The typed address in its canonical text: `<IPv4>:<port>` or `[<IPv6>]:<port>`
- * read with the route grammar (10.2.1), leading and trailing spaces dropped, no
- * DNS names and no IPv4-mapped IPv6 address. IPv4 stays dotted; IPv6 is written
- * in RFC 5952 form (hex groups only).
+ * The typed address in its canonical text: `<name>:<port>`, `<IPv4>:<port>` or
+ * `[<IPv6>]:<port>` read with the route grammar (10.2.1), leading and trailing
+ * spaces dropped, and no IPv4-mapped IPv6 address. A name is lowercased; IPv4
+ * stays dotted; IPv6 is written in RFC 5952 form (hex groups only).
  */
 export function parseDirectAddress(text: string): string {
   const route = routeHint(`tcp://${text.replace(/^ +| +$/g, '')}`);
-  if (!('tcp' in route) || 'dns' in route.tcp.host) return fail('bad_address');
+  if (!('tcp' in route)) return fail('bad_address');
   // No IPv4-mapped IPv6 address (::ffff:0:0/96): the IPv4 form is typed instead.
   if ('ipv6' in route.tcp.host && route.tcp.host.ipv6.startsWith(`${'0'.repeat(20)}ffff`)) return fail('bad_address');
   return `${hostText(route.tcp.host)}:${route.tcp.port}`;

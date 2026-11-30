@@ -33,7 +33,7 @@
 //! the pending record) is held until then.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use rand_core::CryptoRng;
 
@@ -64,38 +64,84 @@ pub const DIRECT_LEDGER_DOMAIN: &str = "mousse-direct-joiner-v1";
 /// Domain string at key 1 of a stored [`DirectPending`].
 pub const DIRECT_PENDING_DOMAIN: &str = "mousse-direct-pending-v1";
 
-/// The address the person typed: `<IPv4>:<port>` or `[<IPv6>]:<port>`, as
-/// the route grammar reads them (wire.md 10.2.1). No DNS names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// The host part of a [`DirectAddress`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DirectHost {
+    /// An IP address.
+    Ip(IpAddr),
+    /// A DNS name as the route grammar reads it (wire.md 10.2.1), lowercased.
+    /// The I/O layer resolves it; the core never does.
+    Name(String),
+}
+
+/// The address the person typed: `<name>:<port>`, `<IPv4>:<port>` or
+/// `[<IPv6>]:<port>`, as the route grammar reads them (wire.md 10.2.1).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DirectAddress {
-    /// The host's IP address.
-    pub ip: IpAddr,
+    /// The host's name or IP address.
+    pub host: DirectHost,
     /// TCP port, 1 to 65535.
     pub port: u16,
 }
 
 impl DirectAddress {
     /// Read a typed address. Leading and trailing ASCII spaces are dropped;
-    /// anything else that is not an IP address and a port is refused.
+    /// anything else that is not a name or an IP address and a port is
+    /// refused. A name is kept lowercased.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim_matches(' ');
         let (host, port) = text.rsplit_once(':')?;
         let port = parse_port(port)?;
-        let ip = match parse_host(host)? {
-            RouteHost::Ipv4(v4) => IpAddr::V4(v4),
+        let host = match parse_host(host)? {
+            RouteHost::Ipv4(v4) => DirectHost::Ip(IpAddr::V4(v4)),
             // An IPv4-mapped address is an IPv4 address: type that.
             RouteHost::Ipv6(v6) if v6.to_ipv4_mapped().is_some() => return None,
-            RouteHost::Ipv6(v6) => IpAddr::V6(v6),
-            RouteHost::Dns(_) => return None,
+            RouteHost::Ipv6(v6) => DirectHost::Ip(IpAddr::V6(v6)),
+            RouteHost::Dns(name) => DirectHost::Name(name),
         };
-        Some(Self { ip, port })
+        Some(Self { host, port })
+    }
+
+    /// [`DirectAddress::parse`], IP addresses only.
+    pub fn parse_ip(text: &str) -> Option<Self> {
+        Self::parse(text).filter(|a| a.ip().is_some())
+    }
+
+    /// An address at an IP address.
+    pub fn from_socket(addr: SocketAddr) -> Self {
+        Self {
+            host: DirectHost::Ip(addr.ip()),
+            port: addr.port(),
+        }
+    }
+
+    /// The IP address, when the address is one.
+    pub fn ip(&self) -> Option<IpAddr> {
+        match self.host {
+            DirectHost::Ip(ip) => Some(ip),
+            DirectHost::Name(_) => None,
+        }
+    }
+
+    /// The socket address, when the address is an IP address.
+    pub fn socket(&self) -> Option<SocketAddr> {
+        self.ip().map(|ip| SocketAddr::new(ip, self.port))
+    }
+
+    /// The name, when the address is one.
+    pub fn name(&self) -> Option<&str> {
+        match &self.host {
+            DirectHost::Ip(_) => None,
+            DirectHost::Name(name) => Some(name),
+        }
     }
 
     /// The canonical text form, as stored in a [`DirectPending`].
     pub fn to_text(&self) -> String {
-        match self.ip {
-            IpAddr::V4(v4) => format!("{v4}:{}", self.port),
-            IpAddr::V6(v6) => format!("[{v6}]:{}", self.port),
+        match &self.host {
+            DirectHost::Ip(IpAddr::V4(v4)) => format!("{v4}:{}", self.port),
+            DirectHost::Ip(IpAddr::V6(v6)) => format!("[{v6}]:{}", self.port),
+            DirectHost::Name(name) => format!("{name}:{}", self.port),
         }
     }
 }
@@ -235,8 +281,8 @@ impl DirectPending {
 /// Why a joiner call was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectJoinError {
-    /// The address is not `<IPv4>:<port>` or `[<IPv6>]:<port>`. Nothing is
-    /// dialled.
+    /// The address is not `<name>:<port>`, `<IPv4>:<port>` or
+    /// `[<IPv6>]:<port>`. Nothing is dialled.
     BadAddress,
     /// The code is not a code. Nothing is dialled and no attempt is spent.
     BadCode(DirectCodeError),
@@ -268,7 +314,7 @@ impl DirectJoinError {
 impl fmt::Display for DirectJoinError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            DirectJoinError::BadAddress => "the address is not an IP address and a port",
+            DirectJoinError::BadAddress => "the address is not a name or an IP address and a port",
             DirectJoinError::BadCode(_) => "the code is not a 12-character code",
             DirectJoinError::AttemptsExhausted => "no attempts left for this code",
             DirectJoinError::InvalidName => "invalid device name",
@@ -676,7 +722,7 @@ impl<F: CodeExchangeFactory> DirectJoinerPairing<F> {
 
     /// The typed address to dial.
     pub fn address(&self) -> DirectAddress {
-        self.address
+        self.address.clone()
     }
 
     /// The typed lookup: the key of both records.
@@ -989,7 +1035,7 @@ impl<F: CodeExchangeFactory> DirectJoinerPairing<F> {
                     lookup: self.lookup.clone(),
                     host,
                     invitation,
-                    address: self.address,
+                    address: self.address.clone(),
                     verified_at: now,
                     cancelled: false,
                     attempt,
@@ -1007,7 +1053,7 @@ impl<F: CodeExchangeFactory> DirectJoinerPairing<F> {
                         name: String::new(),
                         role: Role::owner(),
                         invitation,
-                        address: self.address,
+                        address: self.address.clone(),
                     }));
                 }
                 // The pending record is durable before `msg_c` goes out: from
@@ -1073,7 +1119,7 @@ impl<F: CodeExchangeFactory> DirectJoinerPairing<F> {
             name: host_name,
             role,
             invitation: pending.invitation,
-            address: self.address,
+            address: self.address.clone(),
         })]
     }
 

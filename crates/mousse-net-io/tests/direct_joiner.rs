@@ -27,8 +27,8 @@ use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::{Mux, MuxEvent, MuxRole, PriorityClass};
 use mousse_net_core::pairing::{
     AttemptId, CpaceExchangeFactory, DirectAddress, DirectEnd, DirectHostAction, DirectHostPairing,
-    DirectInvitationParams, DirectLookup, DirectPaired, DirectPending, DirectRequestId,
-    InvitationId, DIRECT_CODE_ALPHABET,
+    DirectInvitationParams, DirectJoinError, DirectLookup, DirectPaired, DirectPending,
+    DirectRequestId, InvitationId, DIRECT_CODE_ALPHABET,
 };
 use mousse_net_core::{ConnectionId, ErrorCode, UnixTime};
 use mousse_net_io::certs::CertManager;
@@ -1347,7 +1347,7 @@ async fn a_cancel_right_after_startup_is_taken() {
             .unwrap()
             .identity(),
         invitation: InvitationId([7; 16]),
-        address,
+        address: address.clone(),
         verified_at: UnixTime(1_790_000_000),
         cancelled: false,
         attempt: AttemptId([5; 16]),
@@ -1606,6 +1606,26 @@ async fn a_dial_the_policy_forbids_sends_nothing() {
         joined.dial,
         Some(mousse_net_io::DirectDialFailure::Forbidden)
     );
+}
+
+/// A typed name is not dialled by this build: the Connect is refused as a
+/// bad address before anything is loaded, dialled or spent.
+#[tokio::test]
+async fn a_typed_name_is_refused_before_anything_is_loaded() {
+    minor_4();
+    let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
+    let joiner = Joiner::new(records.clone());
+    let refused = joiner
+        .caller
+        .join_direct(
+            &joiner.setup,
+            "desk.home.arpa:7443",
+            "ABCD-EFGH-JKMN",
+            "laptop",
+        )
+        .err();
+    assert_eq!(refused, Some(DirectJoinError::BadAddress));
+    assert_eq!(ledger(records.as_ref(), "ABCD-EFGH-JKMN"), None);
 }
 
 /// A cancel still waiting when its flow fails (here the store stops

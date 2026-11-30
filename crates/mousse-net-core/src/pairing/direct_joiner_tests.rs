@@ -60,8 +60,10 @@ fn start(
     }
 }
 
-/// Inputs: the address forms the route grammar reads, and what it does not
-/// (DNS names, no port, port 0, a leading zero, an unbracketed IPv6).
+/// Inputs: the address forms the route grammar reads (a DNS name, kept
+/// lowercased, an IPv4 or a bracketed IPv6 address, each with a port), and
+/// what it does not (no port, port 0, a leading zero, an unbracketed IPv6,
+/// an IPv4-mapped IPv6 address, a name the grammar refuses).
 #[test]
 fn typed_addresses() {
     for (text, canonical) in [
@@ -69,7 +71,18 @@ fn typed_addresses() {
         (" 192.168.1.20:47100 ", Some("192.168.1.20:47100")),
         ("[fe80::1]:47100", Some("[fe80::1]:47100")),
         ("[FE80:0::1]:1", Some("[fe80::1]:1")),
-        ("desk.local:47100", None),
+        ("desk.local:47100", Some("desk.local:47100")),
+        (" Office-PC:47100 ", Some("office-pc:47100")),
+        ("Desk-1.Home.Arpa:65535", Some("desk-1.home.arpa:65535")),
+        ("desk.local", None),
+        ("desk.local:0", None),
+        ("desk.local:65536", None),
+        ("desk..local:47100", None),
+        ("desk.local.:47100", None),
+        ("-desk:47100", None),
+        ("desk_1:47100", None),
+        ("desk.123:47100", None),
+        ("user@desk:47100", None),
         ("192.168.1.20", None),
         ("192.168.1.20:0", None),
         ("192.168.1.020:47100", None),
@@ -84,6 +97,14 @@ fn typed_addresses() {
             "{text:?}"
         );
     }
+    let name = DirectAddress::parse("Office-PC:47100").unwrap();
+    assert_eq!(name.name(), Some("office-pc"));
+    assert_eq!((name.ip(), name.socket()), (None, None));
+    assert_eq!(DirectAddress::parse_ip("office-pc:47100"), None);
+    let ip = DirectAddress::parse_ip("10.0.0.2:47100").unwrap();
+    assert_eq!(ip.socket(), Some("10.0.0.2:47100".parse().unwrap()));
+    assert_eq!(DirectAddress::from_socket(ip.socket().unwrap()), ip);
+    assert_eq!(ip.name(), None);
 }
 
 /// A bad address or code is refused before anything is dialled; the
@@ -92,7 +113,7 @@ fn typed_addresses() {
 fn bad_input_is_refused_before_dialing() {
     let name = |r: Result<_, &'static str>| r.err();
     assert_eq!(
-        name(start("desk:1", "nope", None, None, T)),
+        name(start("desk_1:1", "nope", None, None, T)),
         Some("bad_address")
     );
     assert_eq!(
@@ -145,6 +166,25 @@ fn records_round_trip_and_refuse_what_they_cannot_hold() {
         .position(|w| w == b"fe80")
         .expect("address text");
     odd[at..at + 4].copy_from_slice(b"FE80");
+    assert_eq!(
+        DirectPending::from_bytes(&odd),
+        Err(DirectJoinError::BadRecord)
+    );
+    // A record at a name keeps the name; it too must be canonical.
+    let named = DirectPending {
+        address: DirectAddress::parse("office-pc.home.arpa:47100").unwrap(),
+        ..pending.clone()
+    };
+    assert_eq!(
+        DirectPending::from_bytes(&named.to_bytes()),
+        Ok(named.clone())
+    );
+    let mut odd = named.to_bytes();
+    let at = odd
+        .windows(6)
+        .position(|w| w == b"office")
+        .expect("address text");
+    odd[at..at + 6].copy_from_slice(b"Office");
     assert_eq!(
         DirectPending::from_bytes(&odd),
         Err(DirectJoinError::BadRecord)
@@ -372,7 +412,7 @@ fn paired_in_answer_to_a_cancelling_recovery_is_taken() {
         cancelled: true,
     };
     let mut flow = DirectJoinerPairing::resume(
-        pending.address,
+        pending.address.clone(),
         lookup(),
         key(2),
         "Laptop",

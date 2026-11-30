@@ -1700,10 +1700,11 @@ grant table; recovery reads it, also after a restart. Vectors:
 #### Joiner
 
 **Before dialing.** The joiner reads the typed address with the route
-grammar (10.2.1): `<IPv4>:<port>` or `[<IPv6>]:<port>`, leading and
-trailing spaces dropped, no DNS names, and no IPv4-mapped IPv6 address
-(`::ffff:0:0/96`; the IPv4 form is typed instead); anything else is
-`bad_address`. It
+grammar (10.2.1): `<name>:<port>`, `<IPv4>:<port>` or `[<IPv6>]:<port>`,
+leading and trailing spaces dropped, a name lowercased, and no IPv4-mapped
+IPv6 address (`::ffff:0:0/96`; the IPv4 form is typed instead); anything
+else is `bad_address`. A joiner that does not dial names refuses a name as
+`bad_address` too. It
 reads the code as "Code" above; a text that is not a code is `bad_code`.
 The address is read first. Neither error dials or spends an attempt.
 
@@ -1756,14 +1757,17 @@ never replaces it):
 
 ```
 {1: "mousse-direct-pending-v1", 2: L (text, 4), 3: host identity key (65 bytes),
- 4: I (16 bytes), 5: address (text, canonical: the IPv4 dotted form, or
- the IPv6 form of RFC 5952 in hex groups, lowercase, in brackets; then ":"
- and the port),
+ 4: I (16 bytes), 5: address (text, canonical: the name lowercased, the
+ IPv4 dotted form, or the IPv6 form of RFC 5952 in hex groups, lowercase,
+ in brackets; then ":" and the port),
  6: time the host's confirmation verified (uint), 7: cancelled (0 or 1),
  8: A, the attempt that passed (16 bytes)}
 ```
 
-A record whose address text is not in that canonical form is refused.
+A record whose address text is not in that canonical form is refused. A
+record is kept at the address as typed: a name stays a name, whatever it
+resolved to, and a record kept at a name and one kept at an IP address of
+the same host are two records.
 Every write of either record is durable **before** what depends on it goes
 out, and is a compare and swap on the stored record as this flow last read
 or wrote it, as in 10.7. A write that fails or finds the record changed

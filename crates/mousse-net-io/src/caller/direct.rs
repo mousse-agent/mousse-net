@@ -18,7 +18,6 @@
 //! - A kept pending record is recovered with backoff while the flow runs,
 //!   and at startup ([`Caller::resume_direct`]).
 
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use mousse_net_core::authz::{CallerGate, CallerTraffic, Traffic, Verdict};
@@ -200,7 +199,7 @@ impl DirectJoin {
 
     /// The typed address the flow dials.
     pub fn address(&self) -> DirectAddress {
-        self.address
+        self.address.clone()
     }
 
     /// Whether this is a recovery of a record that already carried a
@@ -851,8 +850,9 @@ where
     F::Exchange: Send,
 {
     /// Start a Pair with IP Connect from what the person typed: `address`
-    /// (`<IPv4>:<port>` or `[<IPv6>]:<port>`) and `code`. A bad address,
-    /// code or name is refused here, before anything is loaded or dialled.
+    /// (`<IPv4>:<port>` or `[<IPv6>]:<port>`; a name is not dialled yet and
+    /// is `bad_address`) and `code`. A bad address, code or name is refused
+    /// here, before anything is loaded or dialled.
     /// The flow then runs on its own task: it takes the lookup's hold,
     /// dials, pairs, and recovers a kept pending record with backoff until
     /// it ends ([`DirectJoin::finish`]).
@@ -863,6 +863,9 @@ where
         code: &str,
         name: &str,
     ) -> Result<DirectJoin, DirectJoinError> {
+        if DirectAddress::parse(address).is_some_and(|a| a.ip().is_none()) {
+            return Err(DirectJoinError::BadAddress);
+        }
         let pairing = DirectJoinerPairing::with_limits(
             address,
             code,
@@ -1068,7 +1071,10 @@ where
                 return None;
             }
         };
-        let addr = SocketAddr::new(address.ip, address.port);
+        // A record kept at a name is not dialled by this build.
+        let Some(addr) = address.socket() else {
+            return failed(flow, DirectDialFailure::Unreachable);
+        };
         if !lock_flow(flow).setup.may_contact() {
             lock_flow(flow).failed = Some(NetError::Refused("networking is paused".into()));
             return None;
@@ -1306,7 +1312,7 @@ mod tests {
         startup: Option<Option<AttemptId>>,
     ) -> Rig {
         let pairing = DirectJoinerPairing::resume(
-            stored.address,
+            stored.address.clone(),
             stored.lookup.clone(),
             key(),
             "laptop",

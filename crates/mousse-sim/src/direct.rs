@@ -1594,7 +1594,7 @@ impl<'a> Drive<'a> {
                     let Some((lookup, address)) = record
                         .as_ref()
                         .or(expected.as_ref())
-                        .map(|p| (p.lookup.clone(), p.address))
+                        .map(|p| (p.lookup.clone(), p.address.clone()))
                     else {
                         continue;
                     };
@@ -1674,7 +1674,7 @@ impl<'a> Drive<'a> {
                     name: HOST_NAME.into(),
                     role: Role::owner(),
                     invitation: p.invitation,
-                    address: p.address,
+                    address: p.address.clone(),
                 });
             }
         }
