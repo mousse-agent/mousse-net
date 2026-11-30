@@ -1301,15 +1301,24 @@ fn main() {
         std::process::exit(2);
     }
     // Builds with test hooks only (never the release profile): tests read
-    // here whether dialogs are off.
+    // here whether dialogs are off and whether the keychain file hook is
+    // in; `only` ends the process there.
     #[cfg(mousse_test_hooks)]
-    if std::env::var_os("MOUSSE_HELPER_TEST_SAY_DIALOGS").is_some() {
+    if let Some(say) = std::env::var_os("MOUSSE_HELPER_TEST_SAY_DIALOGS") {
         let state = match mousse_net_io::keystore::dialogs_allowed() {
             Some(false) => "off",
             Some(true) => "on",
             None => "unknown",
         };
-        eprintln!("keychain dialogs: {state}");
+        let hook = if mousse_net_io::keystore::keychain_file_hook() {
+            "on"
+        } else {
+            "off"
+        };
+        eprintln!("keychain dialogs: {state}, keychain file hook: {hook}");
+        if say == "only" {
+            std::process::exit(0);
+        }
     }
     // Limits come from MOUSSE_NET_* once, before anything runs.
     if let Err(e) = limits::init_from_env() {

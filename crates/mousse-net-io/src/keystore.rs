@@ -286,6 +286,13 @@ pub fn never_ask() -> Result<(), NetError> {
     Ok(())
 }
 
+/// Whether this build takes `MOUSSE_HELPER_TEST_KEYCHAIN_FILE` (test hooks,
+/// never the release profile); a process test checks it before it runs a
+/// helper that would otherwise reach the user's keychains.
+pub fn keychain_file_hook() -> bool {
+    cfg!(mousse_test_hooks)
+}
+
 /// Whether the Keychain may show dialogs to this process (`None`: there is
 /// no such switch here, or it could not be read).
 pub fn dialogs_allowed() -> Option<bool> {
@@ -783,27 +790,19 @@ impl IdentityStore {
                 Err(SeedMove::Failed(e)) => {
                     return failed(key, format!("relay seed: {e}"));
                 }
-                Err(SeedMove::Unreadable(miss)) => match verdict(mode, std::slice::from_ref(&miss))
-                {
-                    // A team build: the key moves without the seed. The seed
-                    // is decided when it is read, where relay state derived
-                    // from it is known; none is made before the record
-                    // switches ([`relay_seed_in`]).
-                    NetError::Keystore {
-                        failure: KeystoreFailure::IdentityLost,
-                        ..
-                    } => {}
-                    NetError::Keystore {
-                        failure: KeystoreFailure::OtherBuild,
-                        detail,
-                    } => {
-                        return Err(NetError::Keystore {
-                            failure: KeystoreFailure::OtherBuild,
+                Err(SeedMove::Unreadable(miss)) => {
+                    return match verdict(mode, std::slice::from_ref(&miss)) {
+                        NetError::Keystore {
+                            failure:
+                                failure @ (KeystoreFailure::IdentityLost | KeystoreFailure::OtherBuild),
+                            detail,
+                        } => Err(NetError::Keystore {
+                            failure,
                             detail: format!("relay seed: {detail}"),
-                        })
-                    }
-                    _ => return failed(key, format!("relay seed: {}", miss.detail)),
-                },
+                        }),
+                        _ => failed(key, format!("relay seed: {}", miss.detail)),
+                    };
+                }
             }
         }
         if let Err(e) = self.write_file(&IdentityFile {
@@ -849,7 +848,15 @@ impl IdentityStore {
         let path = self.dir.join(RELAY_SEED_FILE);
         let failed = |e: NetError| SeedMove::Failed(e.to_string());
         let secret = match home {
-            Place::File if present(&path).map_err(failed)? => return Ok(()),
+            // A seed file already there must be one this build can use (an
+            // owner-only file with a seed in it), or the move stays pending.
+            Place::File if present(&path).map_err(failed)? => {
+                return match read_seed_file(&path) {
+                    Ok(Some(secret)) => parse_seed(&secret).map(|_| ()).map_err(failed),
+                    Ok(None) => Err(SeedMove::Failed(format!("{}: gone", path.display()))),
+                    Err(e) => Err(failed(e)),
+                };
+            }
             Place::File => None,
             Place::Item(service) => {
                 match self.keystore.read(service, &seed_user) {
@@ -2384,33 +2391,6 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A team build whose old seed item it may not read moves the key
-    /// anyway; the seed is decided when it is read: lost (20) with relay
-    /// state derived from it, otherwise a new one is made, after the record
-    /// says the key is in the build's own item.
-    #[test]
-    fn an_old_seed_a_team_build_may_not_read_is_decided_with_relay_state() {
-        let fake = FakeKeystore::new(Mode::Shared);
-        let dir = temp_dir("seedtrust");
-        let (public, seed) = made_by(&dir, &fake, Mode::Shared);
-        fake.open_to_all();
-        fake.update_to(Mode::Own);
-        fake.answer(SHARED, SEED, Some(Answer::NotTrusted));
-        let loaded = load_identity(&dir, &fake);
-        assert_eq!(loaded.public_key(), public);
-        assert_eq!(loaded.move_failed(), None);
-        assert_eq!(record(&dir, IDENTITY_FILE).storage, OWN_KEYCHAIN);
-        assert!(!fake.holds(OWN, SEED));
-        let now = relay_seed_in(&dir, "ep1", KeyStorage::OsKeystore, &fake.keystore(), true);
-        assert_eq!(status(now), Some(20));
-        assert!(!fake.holds(OWN, SEED));
-        let now = relay_seed_in(&dir, "ep1", KeyStorage::OsKeystore, &fake.keystore(), false);
-        let new = now.unwrap();
-        assert_ne!(new.as_slice(), seed.as_slice());
-        assert_eq!(own_seed(&fake).as_deref(), Some(new.as_slice()));
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
     /// A seed file the system won't let this process look at (an ACL that
     /// denies reading its attributes) is not a missing seed: with the seed
     /// gone from both items and relay state derived from it, nothing is
@@ -2535,9 +2515,8 @@ mod tests {
     }
 
     /// The identity key is readable but its relay seed's old item is not:
-    /// a build without a team gives 22 and makes no seed (a team build's
-    /// case is [`an_old_seed_a_team_build_may_not_read_is_decided_with_relay_state`]).
-    /// A seed read that is locked or uncertain
+    /// the seed is lost, so is the endpoint (20; 22 for a build without a
+    /// team), and no seed is made. A seed read that is locked or uncertain
     /// decides nothing: the key loads, relays are off, no seed is made, and
     /// the next start moves the same seed.
     #[test]
@@ -2545,6 +2524,7 @@ mod tests {
         // Rows: the seed's answer, the build -> the status of the load
         // (`None`: the key loads).
         let rows = [
+            (Answer::NotTrusted, Mode::Own, Some(20)),
             (Answer::NotTrusted, Mode::Files, Some(22)),
             (Answer::Locked, Mode::Own, None),
             (Answer::Uncertain, Mode::Own, None),
@@ -2642,6 +2622,32 @@ mod tests {
             }
             fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    /// A seed file already where the seed moves to that this build can't
+    /// use (here a link to nothing) is not a finished move: the record is
+    /// not switched, and once it is gone the seed moves as usual.
+    #[cfg(unix)]
+    #[test]
+    fn an_unusable_seed_file_leaves_the_move_pending() {
+        let fake = FakeKeystore::new(Mode::Shared);
+        let dir = temp_dir("seeddangle");
+        let (public, seed) = made_by(&dir, &fake, Mode::Shared);
+        fake.open_to_all();
+        fake.update_to(Mode::Files);
+        let path = dir.join(RELAY_SEED_FILE);
+        std::os::unix::fs::symlink(dir.join("nothing-here"), &path).unwrap();
+        let before = identity_bytes(&dir);
+        let loaded = load_identity(&dir, &fake);
+        assert_eq!(loaded.public_key(), public);
+        assert!(loaded.move_failed().is_some());
+        assert_eq!(identity_bytes(&dir), before);
+        fs::remove_file(&path).unwrap();
+        let loaded = load_identity(&dir, &fake);
+        assert_eq!(loaded.move_failed(), None);
+        assert_eq!(record(&dir, IDENTITY_FILE).storage, "file");
+        assert_eq!(seed_file(&dir).as_deref(), Some(seed.as_slice()));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// An ad hoc or unsigned build keeps everything in owner-only files: a

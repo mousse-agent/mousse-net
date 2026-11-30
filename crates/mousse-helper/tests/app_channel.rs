@@ -529,6 +529,17 @@ fn the_helper_never_asks_and_exits_with_the_keystore_status() {
             .unwrap();
         assert!(status.success(), "security {args:?}");
     };
+    // The helper must take the keychain file (its I/O crate built with the
+    // hook too) before it runs on a key; otherwise it would read the
+    // user's default keychain.
+    let probe = endpoint
+        .command(&["serve"])
+        .env("MOUSSE_HELPER_TEST_SAY_DIALOGS", "only")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&probe.stderr);
+    assert!(said.contains("keychain file hook: on"), "{said}");
+    assert_eq!(probe.status.code(), Some(0), "{said}");
     security(&["create-keychain", "-p", "mousse-net-test"]);
     let out = endpoint
         .command(&["serve"])
