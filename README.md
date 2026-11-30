@@ -87,3 +87,22 @@ cargo run -p mousse-check -- report phase0
 ## License
 
 [MIT](LICENSE)
+
+
+## Pinning the Rust engine
+
+Pin both `mousse-net-core` and `mousse-net-io` to the same Git tag. Tags use
+`v<wire-major>.<wire-minor>.<patch>`. Each protocol minor starts at patch 0.
+Subsequent releases compatible with that wire minor increment the patch.
+The first tag for protocol 1.3 is `v1.3.0`. Tags identify the tested commit on
+`main` and stay fixed once published.
+
+On Android, call `mousse_net_io::init_android_tls` from JNI with the
+application context before dialing secure WebSockets or relays. Include the
+[platform verifier's Android library](https://docs.rs/rustls-platform-verifier/0.7.1/rustls_platform_verifier/#android)
+in the app. Use `default-features = false` when using app-owned identity
+storage.
+
+The phone spike found release-only failures in some path renewal, port change
+and candidate timing tests. The same tests passed in debug on the Android
+emulator and iOS simulator.

@@ -75,6 +75,18 @@ use std::sync::Arc;
 
 use mousse_net_core::identity::IdentitySigner;
 
+/// Set up Android's platform certificate verifier before dialing a secure
+/// WebSocket or relay. Call this from JNI at app startup with the application
+/// context and package the verifier's Android library in the app.
+#[cfg(target_os = "android")]
+pub fn init_android_tls(
+    env: &mut jni::Env<'_>,
+    context: jni::objects::JObject<'_>,
+) -> Result<(), NetError> {
+    rustls_platform_verifier::android::init_with_env(env, context)
+        .map_err(|e| NetError::Refused(format!("init Android TLS: {e:?}")))
+}
+
 /// An identity signer that can be shared across tasks.
 pub type SharedSigner = Arc<dyn IdentitySigner + Send + Sync>;
 

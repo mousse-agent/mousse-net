@@ -1868,6 +1868,7 @@ dependencies = [
  "getrandom 0.4.3",
  "httparse",
  "if-addrs",
+ "jni",
  "keyring",
  "libc",
  "mdns-sd",
