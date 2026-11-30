@@ -900,6 +900,21 @@ mod tests {
         assert_eq!(b.next(), ms(helper().plus_retry_max_ms()));
     }
 
+    /// After the approved link, the first client's poll task refreshes the
+    /// account and writes plus.json; a test that reopens the files waits for
+    /// that write (its `plus.status` event) so two live clients don't race.
+    async fn account_refreshed(mut rx: tokio::sync::mpsc::UnboundedReceiver<Json>) {
+        loop {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(20), rx.recv())
+                .await
+                .expect("plus.status in time")
+                .unwrap();
+            if ev["ev"] == "plus.status" {
+                return;
+            }
+        }
+    }
+
     /// A Plus key found lost (its Keychain item gone) unlinks here, is set
     /// aside with its bytes, and the next key is a new one under a new
     /// name, which a later start loads. The endpoint is not touched.
@@ -908,7 +923,8 @@ mod tests {
         use crate::plus::tests::{linked, open, temp_dir};
         let standin = crate::plus::plus_standin::PlusStandIn::start();
         let dir = temp_dir("pluslost");
-        let (plus, _rx) = linked(&standin, &dir).await;
+        let (plus, rx) = linked(&standin, &dir).await;
+        account_refreshed(rx).await;
         let old = plus.key().unwrap();
         let old_record = fs::read(dir.join("plus-key.json")).unwrap();
         drop(plus);
@@ -955,7 +971,8 @@ mod tests {
         use crate::plus::tests::{linked, open, temp_dir};
         let standin = crate::plus::plus_standin::PlusStandIn::start();
         let dir = temp_dir("pluscut");
-        let (plus, _rx) = linked(&standin, &dir).await;
+        let (plus, rx) = linked(&standin, &dir).await;
+        account_refreshed(rx).await;
         let old = plus.key().unwrap();
         drop(plus);
         // The record went aside; plus.json still holds the link.
