@@ -222,12 +222,14 @@ and a final write stalled on credit with FIN queued behind it.
   - E2 therefore caps open streams at 32 per connection (both directions
     counted) and 128 per helper. Bot streams (`mousse.botsub`,
     `mousse.botrpc`, `mousse.botview`) have places of their own, 16 per
-    connection and 64 per helper, and engine streams 4 per connection.
-    That keeps initial credit at or below 13 MiB per connection (52
-    streams) and 48 MiB per helper for app and bot streams (192 streams),
-    plus 1 MiB per connection for engine streams. Each connection raises
-    its mux's `MAX_PEER_STREAMS`, where lower, to all of the places its
-    admission gives (52 by default), so the mux never refuses an open
+    connection and 64 per helper, the app's control streams
+    (`mousse.hello`, open as long as the connection) 4 per connection, and
+    engine streams 4 per connection. That keeps initial credit at or below
+    14 MiB per connection (56 streams) and 48 MiB per helper for app and
+    bot streams (192 streams), plus 2 MiB per connection for control and
+    engine streams. Each connection raises its mux's `MAX_PEER_STREAMS`,
+    where lower, to all of the places its admission gives (56 by default),
+    so the mux never refuses an open
     before its room's cap is looked at.
   - A peer's open beyond a cap is reset; E2 names the reset code in
     `spec/wire.md`. The app session queues its own opens past the cap.
