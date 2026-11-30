@@ -515,6 +515,30 @@ impl Endpoint {
         self.file.fixed_port
     }
 
+    /// Keep `port` as this endpoint's port from now on, as a bind that got
+    /// it would: the Mousse app's front found the kept one taken and
+    /// listens on `port` instead. A fixed port is never replaced.
+    pub fn keep_port(&mut self, port: u16) -> Result<(), NetError> {
+        if self.shared {
+            return Err(NetError::Refused(
+                "this endpoint is open for a caller command only".into(),
+            ));
+        }
+        if self.file.fixed_port.is_some() {
+            return Err(NetError::Refused("the port is fixed".into()));
+        }
+        if self.file.port == Some(port) {
+            return Ok(());
+        }
+        let before = self.file.clone();
+        self.file.port = Some(port);
+        if let Err(e) = self.save() {
+            self.file = before;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Bind this endpoint's listener on `ip`, and keep the port it got.
     pub async fn bind(&mut self, ip: IpAddr, choice: PortChoice) -> Result<TcpListener, NetError> {
         if self.shared {

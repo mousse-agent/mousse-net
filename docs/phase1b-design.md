@@ -294,6 +294,80 @@ The helper reads `<state>/routes.json`, which `routes.config` writes:
   from this network": many routers do not loop a port forward back to the
   inside. Saving is never blocked.
 
+### 1.6 The LAN front (`serve --app --front`)
+
+With `--front` (only with `--app`), the Mousse app owns every socket the
+LAN can reach, and mDNS, so the system's firewall and privacy prompts name
+only Mousse. Standalone `serve` and app mode without `--front` are
+unchanged.
+
+- **Plan.** The bind plan is made as in §1.5. The helper binds its
+  loopback addresses itself. Every other address (`0.0.0.0`, tailnet,
+  forwarded-to) is a *front address*: the app binds it, on the helper's
+  port. When no loopback socket fixed the port, the helper picks it as a
+  bind on `127.0.0.1` would (kept, fixed or any, saved as usual) and lets
+  go of that socket at once. That check cannot see a port another program
+  holds on a LAN address, so a port that is not *fixed* (a fixed-port
+  setting: `--port <n>` or `routes.json` `port`) may move: when the app
+  finds it taken, it binds a free one and reports it in `front.bound`;
+  the helper keeps that port from then on, as a bind would. A fixed port
+  is never replaced.
+- **Front listener.** One TCP socket on `127.0.0.1`, a new port each run.
+  The app forwards each connection it accepts there, after one ASCII
+  line of at most 256 bytes (the longest token, plan address and two
+  `[<ipv6>%<scope>]:65535` addresses, single spaces):
+
+      MOUSSE-FRONT/1 <token> <plan-ip> <peer> <local>\n
+
+  `token` is 64 lowercase hex characters (32 random bytes per run,
+  compared in constant time); `plan-ip` is the front address whose socket
+  took it, as in the plan; `peer` and `local` are socket addresses
+  (`1.2.3.4:5`, `[fe80::1]:5`), `local` the accepting socket's own. The
+  helper reads the line byte by byte, never past `\n`, within
+  `FRONT_HEADER_WAIT_MS`, with at most `FRONT_PENDING_MAX` connections
+  waiting for one; a connection that sends no header loses its place at
+  that deadline, so local programs holding places stall the app's
+  connections for at most that long. A wrong token, a `plan-ip` not bound
+  now, a malformed or late line, or one over the cap: closed. Drops are
+  logged at most once per `FRONT_DROP_LOG_MS`, with their count, never
+  the token. A good line: served as if the helper had accepted it, its
+  pre-auth place taken for `peer` (§6.2), `conn.up`'s class read from
+  `local`, and closed when `plan-ip` stops being bound or leaves the plan.
+- **mDNS.** The helper starts no mDNS daemon. With mDNS on and LAN on it
+  keeps the rotating name and its timer and tells the app each name; the
+  app announces it and re-announces on interface changes by itself.
+  Looking for moved hosts asks the app (`front.browse`); the debug browse
+  file still wins.
+- **Protocol** (feature `front`, listed only with `--front`):
+  - `hello` adds `front {port, token, listen_port, fixed, addrs, mdns:
+    {name, port} | null}`. `port` is the front listener; `fixed` says the
+    port is a fixed-port setting; `addrs` are the front addresses, all
+    pending: neither `bound` nor `unbound`, not advertised.
+  - event `front.plan {addrs, listen_port, fixed}`: the front addresses
+    changed (interface watcher, with `routes.json`).
+  - `front.bound {bound, unbound, port?}` → `{routes, unbound, port}`: the
+    front addresses the app holds open now and those it could not open.
+    Addresses not in the plan are ignored. The served addresses become
+    the helper's loopback sockets plus `bound`, and routes are advertised
+    again (§1.5; without `routes.json`, `--listen-ip`'s routes only while
+    it is bound). A front address no longer bound closes its connections.
+    `port` (optional; an older app leaves it out) is the port the app
+    bound instead of `listen_port`, which it found taken. With a port that
+    is not fixed, the helper keeps it (the endpoint's kept port), serves
+    and advertises it, moves its own loopback sockets there (all or none),
+    closes what was bound on the old port and sends `front.mdns` with it;
+    `bound` and `unbound` then refer to the new port. If the helper cannot
+    move (a loopback socket cannot open there, or the port cannot be
+    saved): `port_failed` and nothing changes. With a fixed port, a `port` other than `listen_port` is
+    `bad_request` and nothing changes. Requests are answered in order.
+  - event `front.mdns {name, port}`: the name rotated, or the port moved.
+  - event `front.browse {browse, wait_ms}`: look for hosts for `wait_ms`
+    and answer with `front.found {browse, addrs}` → `{}`, at most
+    `FRONT_FOUND_MAX` socket addresses. An unknown or late `browse` is
+    acknowledged and ignored; no answer in time means nothing was found.
+  - `stats` adds `mdns_daemons`: daemons this helper started (none with
+    the front).
+
 ## 2. `tcp` to a tailnet or port forward
 
 The pipe needs no new code. What 1b adds:

@@ -1211,14 +1211,24 @@ impl BrowseSource for FileBrowse {
 }
 
 /// The browse source: in debug builds the file named by
-/// `MOUSSE_HELPER_BROWSE_FILE` if set, else mDNS when `mdns` (never on a
-/// loopback-only helper), else none.
-pub fn browse_source(mdns: bool) -> Option<Arc<dyn BrowseSource>> {
+/// `MOUSSE_HELPER_BROWSE_FILE` if set, else when `mdns` (never on a
+/// loopback-only helper) the app through `front`, or mDNS without one,
+/// else none.
+pub fn browse_source(
+    mdns: bool,
+    front: Option<Arc<crate::front::Front>>,
+) -> Option<Arc<dyn BrowseSource>> {
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("MOUSSE_HELPER_BROWSE_FILE") {
         return Some(Arc::new(FileBrowse(path.into())));
     }
-    mdns.then(|| Arc::new(mousse_net_io::discovery::MdnsBrowse) as Arc<dyn BrowseSource>)
+    if !mdns {
+        return None;
+    }
+    Some(match front {
+        Some(front) => Arc::new(crate::front::FrontBrowse(front)),
+        None => Arc::new(mousse_net_io::discovery::MdnsBrowse),
+    })
 }
 
 /// `ssh.forget`: the route's address `uri` leaves every peer's owner
