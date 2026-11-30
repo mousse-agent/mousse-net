@@ -112,6 +112,36 @@ pub enum DirectDialFailure {
     NotFound,
 }
 
+/// Of two failures of addresses a dial tried, the one that tells the
+/// person more: something that answered but is not Mousse says more than
+/// an address nothing answered at.
+fn telling(before: Option<DirectDialFailure>, now: DirectDialFailure) -> DirectDialFailure {
+    match before {
+        Some(DirectDialFailure::NotMousse) => DirectDialFailure::NotMousse,
+        _ => now,
+    }
+}
+
+/// Wait until the flow is no longer connecting: a cancel, a stop, or a
+/// step of the dial itself moved it on.
+async fn left_connecting<F: CodeExchangeFactory>(
+    flow: &SharedDirect<F>,
+    state: &mut watch::Receiver<DirectJoinerState>,
+) {
+    loop {
+        if state.changed().await.is_err() {
+            return;
+        }
+        let moved = {
+            let f = lock_flow(flow);
+            f.stopped || f.pairing.state() != DirectJoinerState::Connecting
+        };
+        if moved {
+            return;
+        }
+    }
+}
+
 /// How long the next step of a dial may take: `step_ms`, or what is left of
 /// a name's `budget` if that is less. `None` once the budget is spent.
 fn within_budget(budget: Option<Instant>, step_ms: u64) -> Option<Duration> {
@@ -1059,7 +1089,21 @@ where
                     }
                 }
                 DirectJoinerState::Connecting => {
-                    if let Some(dialled) = self.dial_direct(flow).await {
+                    // A cancel abandons the dial where it is, a lookup
+                    // still outstanding included: the flow ends and lets
+                    // its hold go at once. Must-fail control (tests only):
+                    // the dial runs to its end first.
+                    state.borrow_and_update();
+                    let dialled = if cfg!(mousse_control = "direct-cancel-waits-for-dial") {
+                        self.dial_direct(flow).await
+                    } else {
+                        tokio::select! {
+                            biased;
+                            () = left_connecting(flow, &mut state) => None,
+                            dialled = self.dial_direct(flow) => dialled,
+                        }
+                    };
+                    if let Some(dialled) = dialled {
                         if let Some(joined) = self.follow_direct(&mut state, dialled).await {
                             return Ok(joined);
                         }
@@ -1121,7 +1165,18 @@ where
         // The first address whose TCP and TLS both succeed is the one: the
         // pairing exchange runs on it alone, so a name never spends more
         // than one attempt. A failure before that moves on to the next.
-        let mut last = DirectDialFailure::Unreachable;
+        // What a failed dial reports: the most telling failure of an
+        // address actually tried; "forbidden" only when the policy refused
+        // every address there was.
+        let mut tried: Option<DirectDialFailure> = None;
+        let mut forbidden = false;
+        // Only addresses the policy allows count toward a name's cap.
+        let cap = match address.name() {
+            Some(_) => self.limits.io().direct_name_addresses() as usize,
+            None => usize::MAX,
+        };
+        let mut dialled = 0usize;
+        let counts_forbidden = cfg!(mousse_control = "direct-name-cap-counts-forbidden");
         let mut reached = None;
         for addr in addrs {
             {
@@ -1136,21 +1191,42 @@ where
                     return None;
                 }
             }
+            // Must-fail control (tests only): refused addresses count too.
+            if counts_forbidden {
+                if dialled == cap {
+                    break;
+                }
+                dialled += 1;
+            }
             // The address policy applies to every Pair with IP dial, a
-            // recovery of a record kept under another policy included.
-            // Must-fail control (tests only): not checked.
+            // recovery of a record kept under another policy included, and
+            // to each address a name resolves to exactly as to a typed IP
+            // address. Must-fail control (tests only): not checked.
             if self.addr_policy().class_of(addr) == crate::pipe::AddrClass::Forbidden
                 && !cfg!(mousse_control = "direct-dial-unchecked")
             {
-                last = DirectDialFailure::Forbidden;
+                forbidden = true;
+                // Must-fail control (tests only): the refusal replaces a
+                // failure of an address tried before it.
+                if cfg!(mousse_control = "direct-name-forbidden-wins") {
+                    tried = Some(DirectDialFailure::Forbidden);
+                }
                 continue;
+            }
+            if !counts_forbidden {
+                if dialled == cap {
+                    break;
+                }
+                dialled += 1;
             }
             let Some(connect_for) = within_budget(budget, self.limits.io().connect_timeout_ms())
             else {
+                // Out of time before this address: it was not refused.
+                tried.get_or_insert(DirectDialFailure::Unreachable);
                 break;
             };
             let Ok(pipe) = connect_addr(addr, connect_for).await else {
-                last = DirectDialFailure::Unreachable;
+                tried = Some(telling(tried, DirectDialFailure::Unreachable));
                 continue;
             };
             let handshake = async {
@@ -1188,11 +1264,16 @@ where
                     lock_flow(flow).step(|p| p.on_connected(own_key, [0u8; EXPORTER_LEN]));
                     return None;
                 }
-                Err(_) => last = DirectDialFailure::NotMousse,
+                Err(_) => tried = Some(telling(tried, DirectDialFailure::NotMousse)),
             }
         }
         let Some((addr, (stream, handshake))) = reached else {
-            return failed(flow, last);
+            let why = match tried {
+                Some(why) => why,
+                None if forbidden => DirectDialFailure::Forbidden,
+                None => DirectDialFailure::Unreachable,
+            };
+            return failed(flow, why);
         };
         let peer = handshake.peer.identity;
         let conn = self.next_conn_id();
@@ -1265,9 +1346,9 @@ where
 
     /// The socket addresses to try for the typed address, in order: an IP
     /// address as typed; a name as the resolver returns it (the operating
-    /// system's order), each address once, at most
-    /// `DIRECT_NAME_ADDRESSES` of them. The address policy is applied to
-    /// each before its dial.
+    /// system's order), each address once. The address policy is applied to
+    /// each before its dial, and at most `DIRECT_NAME_ADDRESSES` of those
+    /// it allows are dialled.
     async fn direct_candidates(
         &self,
         address: &DirectAddress,
@@ -1287,13 +1368,12 @@ where
                 .unwrap_or_else(|_| Err(NetError::Refused("out of time".into()))),
             None => resolve.await,
         };
-        let mut out: Vec<SocketAddr> = Vec::new();
-        for addr in found.map_err(|_| DirectDialFailure::NotFound)? {
-            if !out.contains(&addr) {
-                out.push(addr);
-            }
-        }
-        out.truncate(self.limits.io().direct_name_addresses() as usize);
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<SocketAddr> = found
+            .map_err(|_| DirectDialFailure::NotFound)?
+            .into_iter()
+            .filter(|addr| seen.insert(*addr))
+            .collect();
         // Must-fail control (tests only): only the first address is tried.
         if cfg!(mousse_control = "direct-name-first-only") {
             out.truncate(1);

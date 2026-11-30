@@ -113,10 +113,10 @@ args = ["--bug", "direct-debit-after-send"]
 
 [[check]]
 id = "pair-with-ip.joiner-io"
-title = "The joiner side in mousse-net-io over loopback TLS at minor 4: unpinned first contact, records, recovery and cancel; a cancel is confirmed only once its mark is stored, a cancel whose lookup another flow holds is kept for the next recovery, and the address policy is applied before every dial; a typed name is resolved and its addresses tried in order with one attempt, a recovery at a name resolves again and stays pinned, and the address reached is kept as the owner route"
+title = "The joiner side in mousse-net-io over loopback TLS at minor 4: unpinned first contact, records, recovery and cancel; a cancel is confirmed only once its mark is stored, a cancel whose lookup another flow holds is kept for the next recovery, and the address policy is applied before every dial; a typed name is resolved and its addresses tried in order with one attempt (refused ones skipped and not counted, the failure of an address tried reported over a refusal, a cancel during the lookup ending the flow at once), a recovery at a name resolves again and stays pinned, and the address reached is kept as the owner route"
 plan = "docs/pair-with-ip-design.md §1.4, §1.6 and §7 (phase 2, joiner side); wire.md 10.9 \"Dialling a name\""
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
-min_tests = 26
+min_tests = 31
 local = [
   { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "--test", "direct_joiner", "--no-fail-fast"] },
   { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-net-io", "--test", "direct_joiner", "--no-fail-fast"] },
@@ -130,6 +130,9 @@ control = [
   { name = "direct-cancel-waits-forever", breaks = "a cancel still waiting when its flow fails is never answered", env = { RUSTFLAGS = '--cfg mousse_control="direct-cancel-waits-forever"' } },
   { name = "direct-name-first-only", breaks = "a typed name's dial tries only the first address it resolved to", env = { RUSTFLAGS = '--cfg mousse_control="direct-name-first-only"' } },
   { name = "direct-name-kept-as-route", breaks = "a typed name is kept as the owner route instead of the address the verified connection reached", env = { RUSTFLAGS = '--cfg mousse_control="direct-name-kept-as-route"' } },
+  { name = "direct-name-cap-counts-forbidden", breaks = "addresses the policy refuses count toward a name's address cap, so an allowed address after them is never tried", env = { RUSTFLAGS = '--cfg mousse_control="direct-name-cap-counts-forbidden"' } },
+  { name = "direct-name-forbidden-wins", breaks = "a forbidden address tried after an allowed one that failed is what the dial reports", env = { RUSTFLAGS = '--cfg mousse_control="direct-name-forbidden-wins"' } },
+  { name = "direct-cancel-waits-for-dial", breaks = "a cancel during a slow lookup waits for the lookup to end before the flow ends and lets its hold go", env = { RUSTFLAGS = '--cfg mousse_control="direct-cancel-waits-for-dial"' } },
 ]
 
 [[check]]

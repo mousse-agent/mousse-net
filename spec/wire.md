@@ -1719,15 +1719,25 @@ The address is read first. Neither error dials or spends an attempt.
 
 **Dialling a name.** The joiner resolves a typed name with the operating
 system's resolver and tries each distinct address it returns, in that
-order, skipping any its address policy never dials (the policy is applied
-to each socket address, as to a typed IP address). Resolving and every
-try share one time budget. A TCP or TLS failure before the host's `HELLO`
-moves on to the next address; the first connection whose TLS succeeds is
-the flow's connection, and whatever happens on it ends that Connect, so a
-name never runs more than one attempt. A name that does not resolve, or
-resolves only to addresses the policy never dials, ends the flow with
-nothing sent (not found, or forbidden) and no attempt spent. A typed IP
-address is one try.
+order, skipping any its address policy never dials. The policy is applied
+to each socket address exactly as to a typed IP address, so a name never
+reaches an address a typed one could not: IPv4 link-local (169.254/16, two
+computers on one cable with no DHCP) is a local network address and is
+dialled either way; IPv6 link-local is refused either way. At most a set
+number of the addresses the policy allows are dialled (skipped ones do not
+count), and resolving and every try share one time budget. A TCP or TLS
+failure before the host's `HELLO` moves on to the next address; the first
+connection whose TLS succeeds is the flow's connection, and whatever
+happens on it ends that Connect, so a name never runs more than one
+attempt. The one exception is a far end that shows the joiner's own key:
+it ends the flow (own device) as for a typed address, the name being this
+device's own. A name that does not resolve, or resolves only to addresses
+the policy never dials, ends the flow with nothing sent (not found, or
+forbidden) and no attempt spent. When every address it tried failed, the
+flow reports the most telling failure of an address it tried (not Mousse
+over unreachable), never "forbidden" for a skipped one. A cancel while the
+name is being resolved or tried ends the flow at once, its hold released
+and the lookup abandoned. A typed IP address is one try.
 
 **Hold.** One flow at a time works on a typed lookup. A flow first takes the
 lookup's **hold** (a lock the operating system releases if the app dies),
