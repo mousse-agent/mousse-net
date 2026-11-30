@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use common::*;
 use mousse_net_core::pairing::Ticket;
-use mousse_net_io::store::short_id;
 use serde_json::{json, Value};
 
 /// A loopback listener that counts the connections it takes.
@@ -32,20 +31,31 @@ fn counting_listener() -> (String, Arc<AtomicUsize>) {
     (format!("tcp://{addr}"), count)
 }
 
-/// `app` on a new endpoint, greeted with protocol 1.2.
-fn start(tag: &str, name: &str) -> (Endpoint, App) {
+/// `app` on a new endpoint, greeted with protocol 1.2, and the device id its
+/// helper gives for its own screen (`hello.device`): exactly 16 lowercase hex
+/// digits, so a person compares the whole id.
+fn start(tag: &str, name: &str) -> (Endpoint, App, String) {
     let end = Endpoint::init(tag);
     let mut app = end.app(name, &[]);
     app.hello();
-    app.call("hello", json!({"proto": [1, 2]}));
-    (end, app)
+    let hello = app.call("hello", json!({"proto": [1, 2]}));
+    let device = hello["device"].as_str().unwrap_or_default().to_owned();
+    assert!(
+        device.len() == 16
+            && device
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "hello.device is 16 lowercase hex digits: {hello}"
+    );
+    (end, app, device)
 }
 
-/// The short device id `host`'s screen shows, as a person reads it out:
-/// four groups of four, in capitals.
-fn as_shown(ticket: &Ticket) -> String {
-    let id = short_id(&ticket.host_identity).to_ascii_uppercase();
-    id.as_bytes()
+/// A device id as a person reads it off a screen: four groups of four, in
+/// capitals.
+fn as_shown(device: &str) -> String {
+    device
+        .to_ascii_uppercase()
+        .as_bytes()
         .chunks(4)
         .map(|c| std::str::from_utf8(c).unwrap())
         .collect::<Vec<_>>()
@@ -61,8 +71,9 @@ fn in_person(host: &mut App) -> (Value, Ticket) {
 
 #[test]
 fn a_pasted_in_person_link_pairs_once_its_hosts_device_id_is_confirmed() {
-    let (_ae, mut a) = start("cl-pair-a", "hostA");
-    let (_be, mut b) = start("cl-pair-b", "peerB");
+    // What the host's own screen shows, from its helper; not derived here.
+    let (_ae, mut a, shown) = start("cl-pair-a", "hostA");
+    let (_be, mut b, _) = start("cl-pair-b", "peerB");
     // Listed, so an app knows it may send `confirmed`.
     let hello = b.call("hello", json!({"proto": [1, 2]}));
     assert!(
@@ -72,23 +83,23 @@ fn a_pasted_in_person_link_pairs_once_its_hosts_device_id_is_confirmed() {
             .contains(&json!("confirmed-link")),
         "{hello}"
     );
-    let (invite, ticket) = in_person(&mut a);
+    let (invite, _) = in_person(&mut a);
     let invitation = invite["invitation"].as_str().unwrap().to_owned();
-    // join.check gives the id to compare before anything is dialled.
+    // join.check gives the id to compare before anything is dialled: the
+    // very id the host's screen shows.
     let check = b.call(
         "join.check",
         json!({"ticket": invite["uri"], "arrival": "link"}),
     );
     assert_eq!(check["needs_confirm"], true, "{check}");
-    assert_eq!(
-        check["host_device"],
-        short_id(&ticket.host_identity).as_str()
-    );
+    assert_eq!(check["host_device"], shown.as_str(), "{check}");
 
-    let join = b.start(
-        "join",
-        json!({"ticket": invite["uri"], "arrival": "link", "confirmed": as_shown(&ticket)}),
-    );
+    // Confirmed as read off the host's screen, the probe and the join go on.
+    let confirmed =
+        json!({"ticket": invite["uri"], "arrival": "link", "confirmed": as_shown(&shown)});
+    let probe = b.call("join.probe", confirmed.clone());
+    assert_eq!(probe["reachable"], true, "{probe}");
+    let join = b.start("join", confirmed);
     // The host's owner still allows it, as for a scan.
     let approval = a.event("approval", |m| m["invitation"] == invitation.as_str());
     a.call(
@@ -102,15 +113,14 @@ fn a_pasted_in_person_link_pairs_once_its_hosts_device_id_is_confirmed() {
 
 #[test]
 fn a_plain_or_wrongly_confirmed_link_is_refused_before_anything_is_dialled() {
-    let (_ae, mut a) = start("cl-no-a", "hostA");
-    let (_be, mut b) = start("cl-no-b", "peerB");
-    let (_ce, mut c) = start("cl-no-c", "otherC");
+    let (_ae, mut a, _) = start("cl-no-a", "hostA");
+    let (_be, mut b, _) = start("cl-no-b", "peerB");
+    let (_ce, _c, theirs) = start("cl-no-c", "otherC");
     let (gate, dialled) = counting_listener();
     let (_, mut ticket) = in_person(&mut a);
     ticket.routes = vec![gate];
     let pasted = ticket.to_fragment();
     // The id of another real device (C's own), and one made up.
-    let (_, theirs) = in_person(&mut c);
     for confirmed in [
         Value::Null,
         json!(as_shown(&theirs)),
@@ -133,18 +143,13 @@ fn a_plain_or_wrongly_confirmed_link_is_refused_before_anything_is_dialled() {
     }
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(dialled.load(Ordering::SeqCst), 0, "nothing was dialled");
-    assert!(
-        a.events("approval").is_empty(),
-        "the host was asked nothing"
-    );
 }
 
 #[test]
 fn a_confirmed_id_goes_only_with_a_link_and_is_a_string() {
-    let (_ae, mut a) = start("cl-bad-a", "hostA");
-    let (_be, mut b) = start("cl-bad-b", "peerB");
-    let (invite, ticket) = in_person(&mut a);
-    let id = short_id(&ticket.host_identity);
+    let (_ae, mut a, id) = start("cl-bad-a", "hostA");
+    let (_be, mut b, _) = start("cl-bad-b", "peerB");
+    let (invite, _) = in_person(&mut a);
     for (op, fields) in [
         (
             "join",

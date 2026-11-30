@@ -40,7 +40,6 @@ local = [
 control = [
   { name = "check-dials-destination", breaks = "inspection makes network traffic", env = { RUSTFLAGS = '--cfg mousse_control="check-dials-destination"' } },
   { name = "check-auto-approves-public", breaks = "a public hint is reported automatic", env = { RUSTFLAGS = '--cfg mousse_control="check-auto-approves-public"' } },
-  { name = "link-accepts-kind1", breaks = "a pasted in-person ticket is taken as scanned", env = { RUSTFLAGS = '--cfg mousse_control="link-accepts-kind1"' } },
 ]
 
 [[check]]

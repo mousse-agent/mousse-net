@@ -77,6 +77,7 @@ Additions only. A 1.2 helper serves a 1.1 app unchanged.
   | `grant-add-connected` | `grant.add_connected` |
   | `managed-tunnel` | `routes.managed_tunnel`; `managed_tunnel` in `hello`; the managed tunnel as a `tunnel` candidate (§3.1) |
   | `version-refusals` | `unsupported_version {peer_minor}` on `dial`, `peer_minor` on `dial.failed`, the `peer.incompatible` event, `version_refusal` on `peers.list` and `grants.list` rows (below) |
+  | `confirmed-link` | `arrival: "link"` with `confirmed` on `join`, `join.probe` and `join.check`; `host_device` and `needs_confirm` in the `join.check` reply (§4, `spec/wire.md` 10.1) |
   | `pair-with-ip` | `invite.create {kind: "direct"}`, `join.direct`, `join.direct.cancel`, `join.progress`, `join.direct.ended`, kind 3 `approval` fields, `join.status {}` and `join.ack {invitation}` (`docs/pair-with-ip-design.md` §4). Not listed yet: until minor 4 ships, these answer `unsupported` unless the helper speaks wire minor 4 |
 
 - **Refusals for version** (`docs/pair-with-ip-design.md` §5). When a
@@ -796,7 +797,6 @@ which is the file's `phase`. The role checks are therefore in
 | | `invite-all-ways` | a selected ticket carries another way's hint |
 | `pairing.join-check` | `check-dials-destination` | inspection makes network traffic |
 | | `check-auto-approves-public` | a public hint is reported `automatic` |
-| | `link-accepts-kind1` (existing) | a pasted in-person ticket is taken as scanned |
 | `pairing-flow.confirmed-link` | `confirmed-link-any-id` | a link confirmed with another device's id pairs |
 | | `link-accepts-kind1` (existing) | a pasted in-person ticket is taken as scanned |
 | `pairing.join-probe` | `probe-accepts-outer-tls` | success without the inner identity |
