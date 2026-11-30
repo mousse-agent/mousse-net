@@ -35,10 +35,54 @@ use crate::rng::random_bytes;
 use crate::store::{hex, write_atomic};
 
 const ENDPOINT_FILE: &str = "endpoint.json";
-/// Written first by [`Endpoint::create`] and removed after the identity
-/// record: an endpoint file without a record is an init cut short only
-/// while this is there.
+/// Written first by [`Endpoint::create`], naming the endpoint id it makes,
+/// and removed after the identity record (or by the next open): an
+/// endpoint file without a record is an init cut short only while this
+/// names that endpoint.
 const INIT_MARKER: &str = "endpoint.init";
+
+/// The endpoint id an init marker in `dir` names: `None` when there is no
+/// marker. A file there that is not one (not an endpoint id) is an error,
+/// and it is left as it is.
+fn read_marker(dir: &Path) -> Result<Option<String>, NetError> {
+    let path = dir.join(INIT_MARKER);
+    match fs::read(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(NetError::Store(format!("{}: {e}", path.display()))),
+        Ok(bytes) => String::from_utf8(bytes)
+            .ok()
+            .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(Some)
+            .ok_or_else(|| {
+                NetError::Store(format!(
+                    "{} is not an init marker; it is left as it is",
+                    path.display()
+                ))
+            }),
+    }
+}
+
+/// Write the init marker naming `endpoint_id`; never over a file there.
+fn write_marker(dir: &Path, endpoint_id: &str) -> Result<(), NetError> {
+    let path = dir.join(INIT_MARKER);
+    let staged = dir.join(format!("{INIT_MARKER}.new"));
+    write_atomic(&staged, endpoint_id.as_bytes())?;
+    let linked = fs::hard_link(&staged, &path);
+    let _ = fs::remove_file(&staged);
+    linked.map_err(|e| NetError::Store(format!("{}: {e}", path.display())))
+}
+
+/// Remove the init marker of an endpoint whose identity record is written.
+fn remove_marker(dir: &Path) -> Result<(), NetError> {
+    let path = dir.join(INIT_MARKER);
+    match fs::remove_file(&path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(NetError::Store(format!(
+            "{}: the endpoint is made but its init marker can't be removed: {e}",
+            path.display()
+        ))),
+        _ => Ok(()),
+    }
+}
 const DIR_LOCK_FILE: &str = "endpoint.lock";
 const ID_LOCK_DIR: &str = "mousse-net-endpoints";
 
@@ -193,15 +237,21 @@ pub struct Endpoint {
 
 impl Endpoint {
     /// Whether `dir` holds an endpoint: its endpoint file, unless that was
-    /// left by a creation cut short (its marker there and no identity
-    /// record, the last thing [`Endpoint::create`] writes). A file that
-    /// can't be looked at counts as there.
+    /// left by a creation cut short (no identity record, the last thing
+    /// [`Endpoint::create`] writes, and a marker naming that endpoint). A
+    /// file that can't be looked at counts as there.
     pub fn exists(dir: &Path) -> bool {
-        let there = |name: &str| crate::keystore::present(&dir.join(name));
-        there(ENDPOINT_FILE).unwrap_or(true)
+        let cut_short = || {
+            let path = dir.join(ENDPOINT_FILE);
+            let file = fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<EndpointFile>(&bytes).ok());
+            matches!((read_marker(dir), file), (Ok(Some(id)), Some(file)) if id == file.endpoint_id)
+        };
+        crate::keystore::present(&dir.join(ENDPOINT_FILE)).unwrap_or(true)
             && (cfg!(mousse_control = "shared-endpoint-state")
                 || IdentityStore::new(&private_state_dir(dir)).exists()
-                || !there(INIT_MARKER).unwrap_or(false))
+                || !cut_short())
     }
 
     /// Create a new endpoint in `dir` with a new identity key. `profile_id`
@@ -253,6 +303,7 @@ impl Endpoint {
         };
         owner_for_profile(&profile_id)?;
         let key_store = IdentityStore::new(&private_state_dir(dir));
+        let endpoint_id = hex(&random_bytes::<16>());
         if !cfg!(mousse_control = "shared-endpoint-state") {
             if key_store.exists() {
                 return Err(NetError::Store(format!(
@@ -260,7 +311,13 @@ impl Endpoint {
                     dir.display()
                 )));
             }
-            write_atomic(&dir.join(INIT_MARKER), b"")?;
+            // A marker here is an earlier init's that was cut short (one
+            // naming another endpoint than the file here was refused
+            // above); anything else stops this one, nothing written.
+            if read_marker(dir)?.is_some() {
+                remove_marker(dir)?;
+            }
+            write_marker(dir, &endpoint_id)?;
             let at = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos() as u64);
@@ -277,7 +334,6 @@ impl Endpoint {
                 }
             }
         }
-        let endpoint_id = hex(&random_bytes::<16>());
         let fixed_port = match settings_from {
             Some(aside) => take_settings(aside, dir)?,
             None => None,
@@ -306,7 +362,7 @@ impl Endpoint {
         } else {
             key_store.create(storage, endpoint_id)?
         };
-        let _ = fs::remove_file(dir.join(INIT_MARKER));
+        remove_marker(dir)?;
         let public = mousse_net_core::identity::IdentitySigner::public_key(&identity);
         let id_lock = lock_file(&identity_lock_path(dir, &public), false)?;
         let endpoint = Self {
@@ -361,6 +417,11 @@ impl Endpoint {
         owner_for_profile(&file.profile_id)?;
         let identity = IdentityStore::new(&private_state_dir(dir)).public_key()?;
         let id_lock = lock_file(&identity_lock_path(dir, &identity), shared)?;
+        // An init that ended after the identity record left its marker: it
+        // means nothing now. A file there that is not a marker stays.
+        if !shared && matches!(read_marker(dir), Ok(Some(_))) {
+            remove_marker(dir)?;
+        }
         Ok(Self {
             dir: dir.to_path_buf(),
             file,
@@ -637,7 +698,7 @@ mod tests {
         let endpoint = fs::read(dir.join(ENDPOINT_FILE)).unwrap();
         let key = fs::read(dir.join("identity.key")).unwrap();
         fs::remove_file(dir.join("identity.json")).unwrap();
-        fs::write(dir.join(INIT_MARKER), b"").unwrap();
+        fs::write(dir.join(INIT_MARKER), endpoint_id(&dir)).unwrap();
         assert!(!Endpoint::exists(&dir));
         assert!(Endpoint::open(&dir).is_err());
         let (ep, _) = Endpoint::create(&dir, None, KeyStorage::InsecureFile).unwrap();
@@ -648,6 +709,63 @@ mod tests {
         assert_eq!(files_from(&dir, "endpoint.json.init-"), vec![endpoint]);
         assert_eq!(files_from(&dir, "identity.key.lost-"), vec![key]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn endpoint_id(dir: &Path) -> String {
+        let file: EndpointFile =
+            serde_json::from_slice(&fs::read(dir.join(ENDPOINT_FILE)).unwrap()).unwrap();
+        file.endpoint_id
+    }
+
+    /// The files `init` could touch in `dir`, with their bytes.
+    fn snapshot(dir: &Path) -> Vec<Option<Vec<u8>>> {
+        ["identity.json", "identity.key", ENDPOINT_FILE, INIT_MARKER]
+            .map(|name| fs::read(dir.join(name)).ok())
+            .into()
+    }
+
+    /// An init that ended after its identity record left its marker: the
+    /// next open removes it, so an identity record lost later is not taken
+    /// for a creation cut short.
+    #[test]
+    fn a_marker_left_after_the_identity_record_means_nothing() {
+        let dir = temp_dir("ep-stale");
+        let (ep, _) = Endpoint::create(&dir, None, KeyStorage::InsecureFile).unwrap();
+        drop(ep);
+        fs::write(dir.join(INIT_MARKER), endpoint_id(&dir)).unwrap();
+        assert!(Endpoint::exists(&dir));
+        drop(Endpoint::open(&dir).unwrap());
+        assert!(!dir.join(INIT_MARKER).exists());
+        fs::remove_file(dir.join("identity.json")).unwrap();
+        let before = snapshot(&dir);
+        assert!(Endpoint::create(&dir, None, KeyStorage::InsecureFile).is_err());
+        assert_eq!(snapshot(&dir), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file named like the marker that init did not write (here with
+    /// other bytes in it) stops init, and nothing is written or removed,
+    /// in a new folder or in an endpoint that lost its identity record.
+    #[test]
+    fn a_marker_init_did_not_write_is_left_as_it_is() {
+        for made in [false, true] {
+            let dir = temp_dir("ep-foreign");
+            if made {
+                let (ep, _) = Endpoint::create(&dir, None, KeyStorage::InsecureFile).unwrap();
+                drop(ep);
+                fs::remove_file(dir.join("identity.json")).unwrap();
+            } else {
+                fs::create_dir_all(&dir).unwrap();
+            }
+            fs::write(dir.join(INIT_MARKER), b"someone else's notes").unwrap();
+            let before = snapshot(&dir);
+            assert!(
+                Endpoint::create(&dir, None, KeyStorage::InsecureFile).is_err(),
+                "{made}"
+            );
+            assert_eq!(snapshot(&dir), before, "{made}");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// An endpoint that lost only one of its records is not a creation cut
