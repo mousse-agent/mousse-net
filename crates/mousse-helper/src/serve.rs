@@ -561,7 +561,7 @@ pub async fn run(
             Err(e) => return Err(format!("listen: {e}")),
         }
     }
-    let port = bound_port
+    let mut port = bound_port
         .or(refused_fixed)
         .or(endpoint.fixed_port())
         .or(endpoint.kept_port())
@@ -636,6 +636,7 @@ pub async fn run(
     let token = hex(&random_bytes::<32>());
     // The front: its listener on loopback, and what the app is told.
     let (front_tx, mut front_rx) = mpsc::unbounded_channel::<crate::front::FrontAccepted>();
+    let (port_tx, mut port_rx) = mpsc::unbounded_channel::<crate::front::PortChange>();
     let mut front_tasks = Vec::new();
     let mut front = if front_mode {
         let listener = TcpListener::bind(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)))
@@ -651,13 +652,23 @@ pub async fn run(
             )
         });
         let (events, front_events) = mpsc::unbounded_channel();
+        let (bound_requests, bound_rx) = mpsc::unbounded_channel();
+        // Only a fixed-port setting makes the port fixed; a kept or picked
+        // one may move to where the app could bind.
+        let fixed =
+            endpoint.fixed_port().is_some() || matches!(choice, PortChoice::Fixed(p) if p != 0);
         let front = Arc::new(crate::front::Front::new(
             zeroize::Zeroizing::new(hex(&random_bytes::<32>())),
             front_port,
             port,
+            fixed,
             front_plan.clone(),
             mdns,
-            events,
+            crate::front::Links {
+                events,
+                port_changes: port_tx.clone(),
+                bound_requests,
+            },
         ));
         front.set_own(bound.clone(), unbound.clone());
         let helper = crate::limits::helper();
@@ -667,6 +678,12 @@ pub async fn run(
             front_tx.clone(),
             crate::limits::ms(helper.front_header_wait_ms()),
             usize::try_from(helper.front_pending_max()).unwrap_or(usize::MAX),
+            crate::limits::ms(helper.front_drop_log_ms()),
+        )));
+        front_tasks.push(tokio::spawn(crate::front::bound_loop(
+            front.clone(),
+            listen.clone(),
+            bound_rx,
         )));
         if front.mdns_name().is_some() {
             front_tasks.push(tokio::spawn(crate::front::rotate_loop(
@@ -767,7 +784,6 @@ pub async fn run(
             identity: real_identity,
             name: opts.name.clone(),
             profile: endpoint.profile_id().to_owned(),
-            port,
             ws_port,
             listen: listen.clone(),
             state_dir: endpoint.dir().to_path_buf(),
@@ -847,6 +863,42 @@ pub async fn run(
             // A front connection with a good header: as if accepted here.
             Some((pipe, peer, local, closing)) = front_rx.recv() => {
                 let _ = accepted_tx.send((pipe, peer, Some(local), closing));
+            },
+            // The app moved the front addresses to another port (the kept
+            // one was taken): keep it, as a bind would have.
+            Some((moved, done)) = port_rx.recv() => {
+                // The helper's own (loopback) sockets move too, all or
+                // none: each is opened on the new port first.
+                let mut opened = Vec::new();
+                let mut kept = Ok(());
+                for ip in sockets.keys().copied().collect::<Vec<_>>() {
+                    let at = match socket_ip(ip) {
+                        Ok(at) => TcpListener::bind(SocketAddr::new(at, moved)).await,
+                        Err(e) => Err(e),
+                    };
+                    match at {
+                        Ok(listener) => opened.push((ip, listener)),
+                        Err(e) => {
+                            kept = Err(format!("could not listen on {ip}:{moved}: {e}"));
+                            break;
+                        }
+                    }
+                }
+                if kept.is_ok() {
+                    kept = endpoint.keep_port(moved).map_err(|e| e.to_string());
+                }
+                if kept.is_ok() {
+                    print_line(format!("the app could not listen on port {port}; port {moved} is kept instead"));
+                    for (ip, listener) in opened {
+                        sockets.insert(ip, Socket::open(listener, accepted_tx.clone()));
+                    }
+                    port = moved;
+                    listen.lock().unwrap_or_else(|e| e.into_inner()).port = moved;
+                    if let Some(front) = &front {
+                        front.set_listen_port(moved);
+                    }
+                }
+                let _ = done.send(kept);
             },
             accepted = accept_ws(&ws_listener) => match accepted {
                 // A place in the ws pool before anything is read. Control

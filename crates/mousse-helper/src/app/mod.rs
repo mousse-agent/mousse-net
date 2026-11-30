@@ -168,7 +168,6 @@ pub struct AppInfo {
     /// `hello`) names another.
     pub name: String,
     pub profile: String,
-    pub port: u16,
     /// The loopback ws listener's port, while it runs (Phase 1b §4.1).
     pub ws_port: Option<u16>,
     /// What the listener serves now (Phase 1b §1.5): the routes tickets
@@ -1219,9 +1218,10 @@ impl Shared {
             }
             "front.bound" if self.info.front.is_some() => {
                 drop(core);
+                // Answered in order by the front's own task: moving the
+                // port waits for the serve loop.
                 if let Some(front) = &self.info.front {
-                    let reply = crate::front::bound_op(front, &self.info.listen, &id, &map);
-                    self.event(reply);
+                    front.queue_bound(id, map.take());
                 }
             }
             "front.found" if self.info.front.is_some() => {
@@ -1307,7 +1307,7 @@ impl Shared {
             "build": crate::BUILD,
             "identity": hex(self.info.identity.as_bytes()),
             "device": short_id(&self.info.identity),
-            "port": self.info.port,
+            "port": listen.port,
             "ws_port": self.info.ws_port,
             "managed_tunnel": self.info.ws_port.is_some(),
             "routes": listen.routes,

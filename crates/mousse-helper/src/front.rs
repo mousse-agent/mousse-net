@@ -14,12 +14,16 @@
 //! accepted itself: its pre-auth place is taken for `peer`, and it closes
 //! when `plan-ip` stops being bound. mDNS goes the same way: the helper
 //! keeps the rotating name and asks the app to browse.
+//!
+//! A port that is not fixed may move: when the app finds it taken on a
+//! front address, it binds another and reports it in `front.bound`; the
+//! helper keeps that one from then on.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mousse_net_io::discovery::{BrowseFuture, BrowseSource, RotatingName};
 use serde_json::{json, Map, Value};
@@ -31,8 +35,23 @@ use zeroize::Zeroizing;
 /// The first word of every header.
 pub const MAGIC: &str = "MOUSSE-FRONT/1";
 
-/// Longest header, its `\n` included.
-pub const HEADER_MAX_BYTES: usize = 200;
+/// The token: 32 random bytes in lowercase hex.
+pub const TOKEN_HEX: usize = 64;
+
+/// Longest IP address text: `ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255`.
+const IP_MAX: usize = 45;
+
+/// Longest IPv6 scope id suffix: `%4294967295`.
+const SCOPE_MAX: usize = 11;
+
+/// Longest socket address text: `[<ip>%<scope>]:65535`.
+const SOCKET_ADDR_MAX: usize = 1 + IP_MAX + SCOPE_MAX + 2 + 5;
+
+/// Longest header, its `\n` included: the magic word, the token, a plan
+/// address and two socket addresses at their longest, single spaces
+/// between them (256 bytes).
+pub const HEADER_MAX_BYTES: usize =
+    MAGIC.len() + 1 + TOKEN_HEX + 1 + IP_MAX + 1 + SOCKET_ADDR_MAX + 1 + SOCKET_ADDR_MAX + 1;
 
 /// A connection the front listener passed on: the pipe, the peer, the
 /// address the app's socket accepted it on, and the signal that its front
@@ -140,6 +159,24 @@ struct State {
     /// The helper's own (loopback) sockets.
     own_bound: Vec<IpAddr>,
     own_unbound: Vec<IpAddr>,
+    /// The port every front address listens on.
+    listen_port: u16,
+}
+
+/// A port the app moved the front addresses to, for the serve loop to
+/// keep; it answers whether it did.
+pub type PortChange = (u16, oneshot::Sender<Result<(), String>>);
+
+/// A `front.bound` request: its id and fields.
+pub type BoundRequest = (Value, Map<String, Value>);
+
+/// Where the front sends what it cannot do itself: events for the app,
+/// port changes for the serve loop, and `front.bound` requests for
+/// [`bound_loop`], which answers them one at a time, in order.
+pub struct Links {
+    pub events: mpsc::UnboundedSender<Value>,
+    pub port_changes: mpsc::UnboundedSender<PortChange>,
+    pub bound_requests: mpsc::UnboundedSender<BoundRequest>,
 }
 
 /// The front's shared state: the token, the front addresses and what the
@@ -148,11 +185,11 @@ pub struct Front {
     token: Zeroizing<String>,
     /// The front listener's port.
     port: u16,
-    /// The port every front address listens on.
-    listen_port: u16,
+    /// The port came from a fixed-port setting: it is never replaced.
+    fixed: bool,
     state: Mutex<State>,
     mdns: Mutex<Option<RotatingName>>,
-    events: mpsc::UnboundedSender<Value>,
+    links: Links,
     next_browse: AtomicU64,
     browses: Mutex<HashMap<u64, oneshot::Sender<Vec<SocketAddr>>>>,
 }
@@ -163,26 +200,28 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Front {
     /// A front with listener `port`, front addresses `plan` on
-    /// `listen_port` (all pending), and the helper's own sockets. Events
-    /// for the app go to `events`.
+    /// `listen_port` (all pending; `fixed` if that port is a fixed
+    /// setting), sending what it cannot do itself to `links`.
     pub fn new(
         token: Zeroizing<String>,
         port: u16,
         listen_port: u16,
+        fixed: bool,
         plan: Vec<IpAddr>,
         mdns: Option<RotatingName>,
-        events: mpsc::UnboundedSender<Value>,
+        links: Links,
     ) -> Self {
         Self {
             token,
             port,
-            listen_port,
+            fixed,
             state: Mutex::new(State {
                 plan,
+                listen_port,
                 ..State::default()
             }),
             mdns: Mutex::new(mdns),
-            events,
+            links,
             next_browse: AtomicU64::new(1),
             browses: Mutex::new(HashMap::new()),
         }
@@ -193,6 +232,36 @@ impl Front {
         self.port
     }
 
+    /// The port every front address listens on now.
+    pub fn listen_port(&self) -> u16 {
+        lock(&self.state).listen_port
+    }
+
+    /// Queue a `front.bound` request for [`bound_loop`].
+    pub fn queue_bound(&self, id: Value, map: Map<String, Value>) {
+        let _ = self.links.bound_requests.send((id, map));
+    }
+
+    /// The front addresses move to `port`: every one bound on the old port
+    /// closes its connections and is pending again, and the app hears the
+    /// mDNS record's new port (`front.mdns`).
+    pub fn set_listen_port(&self, port: u16) {
+        let mut st = lock(&self.state);
+        if st.listen_port == port {
+            return;
+        }
+        st.listen_port = port;
+        for closing in st.bound.values() {
+            let _ = closing.send(true);
+        }
+        st.bound.clear();
+        st.unbound.clear();
+        drop(st);
+        if let Some(name) = self.mdns_name() {
+            self.send(json!({"ev": "front.mdns", "name": name, "port": port}));
+        }
+    }
+
     /// The mDNS name the app announces now, if it announces one.
     pub fn mdns_name(&self) -> Option<String> {
         lock(&self.mdns).as_ref().map(|n| n.current().to_owned())
@@ -200,21 +269,25 @@ impl Front {
 
     /// `hello`'s `front`.
     pub fn hello(&self) -> Value {
-        let addrs = lock(&self.state).plan.clone();
+        let (addrs, listen_port) = {
+            let st = lock(&self.state);
+            (st.plan.clone(), st.listen_port)
+        };
         let mdns = self
             .mdns_name()
-            .map(|name| json!({"name": name, "port": self.listen_port}));
+            .map(|name| json!({"name": name, "port": listen_port}));
         json!({
             "port": self.port,
             "token": self.token.as_str(),
-            "listen_port": self.listen_port,
+            "listen_port": listen_port,
+            "fixed": self.fixed,
             "addrs": addrs,
             "mdns": mdns,
         })
     }
 
     fn send(&self, event: Value) {
-        let _ = self.events.send(event);
+        let _ = self.links.events.send(event);
     }
 
     /// The closing signal of `ip` while it is a front address bound now.
@@ -253,8 +326,14 @@ impl Front {
         });
         st.unbound.retain(|ip| plan.contains(ip));
         st.plan = plan.clone();
+        let listen_port = st.listen_port;
         drop(st);
-        self.send(json!({"ev": "front.plan", "addrs": plan, "listen_port": self.listen_port}));
+        self.send(json!({
+            "ev": "front.plan",
+            "addrs": plan,
+            "listen_port": listen_port,
+            "fixed": self.fixed,
+        }));
     }
 
     /// The app holds `bound` open and could not open `unbound`; addresses
@@ -317,10 +396,11 @@ impl Front {
         &self,
         poll: impl FnOnce(&mut RotatingName) -> Option<String>,
     ) -> Option<Value> {
+        let port = self.listen_port();
         let mut name = lock(&self.mdns);
         let name = name.as_mut()?;
         poll(name)?;
-        Some(json!({"ev": "front.mdns", "name": name.current(), "port": self.listen_port}))
+        Some(json!({"ev": "front.mdns", "name": name.current(), "port": port}))
     }
 
     /// The app's answer to browse `id` (`front.found`). An unknown or
@@ -354,15 +434,63 @@ impl BrowseSource for FrontBrowse {
     }
 }
 
+/// Dropped front connections, logged at most once per period with how
+/// many there were, so a local process opening connections cannot fill
+/// the log.
+pub struct DropLog {
+    every: Duration,
+    last: Option<Instant>,
+    dropped: u64,
+}
+
+impl DropLog {
+    pub fn new(every: Duration) -> Self {
+        Self {
+            every,
+            last: None,
+            dropped: 0,
+        }
+    }
+
+    /// Count one dropped at `now` for `why`: the line to log, if one is due.
+    pub fn note(&mut self, why: &HeaderError, now: Instant) -> Option<String> {
+        self.dropped += 1;
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < self.every)
+        {
+            return None;
+        }
+        let line = format!(
+            "front: dropped {} connection(s) since the last line; the last one: {why}",
+            self.dropped
+        );
+        self.last = Some(now);
+        self.dropped = 0;
+        Some(line)
+    }
+}
+
+fn log_drop(log: &Mutex<DropLog>, why: &HeaderError) {
+    if let Some(line) = lock(log).note(why, Instant::now()) {
+        crate::applog::line(line);
+    }
+}
+
 /// Accept front connections and pass those with a good header to
-/// `accepted`, at most `pending_max` waiting for their header at a time.
+/// `accepted`, at most `pending_max` waiting for their header at a time,
+/// each for at most `wait`: a connection that holds a place without a
+/// header loses it at that deadline. Drops are logged at most once per
+/// `log_every`.
 pub async fn accept_loop(
     listener: TcpListener,
     front: Arc<Front>,
     accepted: mpsc::UnboundedSender<FrontAccepted>,
     wait: Duration,
     pending_max: usize,
+    log_every: Duration,
 ) {
+    let drops = Arc::new(Mutex::new(DropLog::new(log_every)));
     let pending = Arc::new(Semaphore::new(pending_max));
     loop {
         // As a connection the helper accepts itself: no Nagle delay.
@@ -375,11 +503,12 @@ pub async fn accept_loop(
             }
         };
         let Ok(place) = pending.clone().try_acquire_owned() else {
-            crate::applog::line(format!("front: dropped: {}", HeaderError::Busy));
+            log_drop(&drops, &HeaderError::Busy);
             continue;
         };
         let front = front.clone();
         let accepted = accepted.clone();
+        let drops = drops.clone();
         tokio::spawn(async move {
             let checked = match read_line(&mut stream, wait).await {
                 Ok(line) => front.check(&line),
@@ -390,7 +519,7 @@ pub async fn accept_loop(
                 Ok((header, closing)) => {
                     let _ = accepted.send((stream, header.peer, header.local, closing));
                 }
-                Err(e) => crate::applog::line(format!("front: dropped: {e}")),
+                Err(e) => log_drop(&drops, &e),
             }
         });
     }
@@ -426,8 +555,27 @@ fn addr_list<T: std::str::FromStr>(
     }
 }
 
-/// `front.bound {bound, unbound}` → `{routes, unbound, port}`.
-pub fn bound_op(
+/// Answer the queued `front.bound` requests one at a time, in order.
+pub async fn bound_loop(
+    front: Arc<Front>,
+    listen: crate::serve::SharedListen,
+    mut requests: mpsc::UnboundedReceiver<BoundRequest>,
+) {
+    while let Some((id, map)) = requests.recv().await {
+        let reply = bound_op(&front, &listen, &id, &map).await;
+        front.send(reply);
+    }
+}
+
+fn bad_request(id: &Value, reason: impl Into<String>) -> Value {
+    json!({"re": id, "error": "bad_request", "reason": reason.into()})
+}
+
+/// `front.bound {bound, unbound, port?}` → `{routes, unbound, port}`. A
+/// `port` other than the current one moves the front addresses there and
+/// keeps it, unless the port is fixed (then `bad_request`, nothing
+/// changed).
+pub async fn bound_op(
     front: &Front,
     listen: &crate::serve::SharedListen,
     id: &Value,
@@ -437,8 +585,34 @@ pub fn bound_op(
         .and_then(|bound| Ok((bound, addr_list::<IpAddr>(map, "unbound")?)));
     let (bound, unbound) = match lists {
         Ok(lists) => lists,
-        Err(e) => return json!({"re": id, "error": "bad_request", "reason": e}),
+        Err(e) => return bad_request(id, e),
     };
+    let port = match map.get("port") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p != 0)
+        {
+            Some(port) => Some(port),
+            None => return bad_request(id, "port is 1 to 65535"),
+        },
+    };
+    if let Some(port) = port.filter(|p| *p != front.listen_port()) {
+        if front.fixed {
+            return bad_request(id, "the port is fixed and is never replaced");
+        }
+        let (done, kept) = oneshot::channel();
+        let kept = match front.links.port_changes.send((port, done)) {
+            Ok(()) => kept
+                .await
+                .unwrap_or_else(|_| Err("the helper is stopping".into())),
+            Err(_) => Err("the helper is stopping".into()),
+        };
+        if let Err(e) = kept {
+            return json!({"re": id, "error": "port_failed", "reason": e});
+        }
+    }
     front.apply_bound(&bound, &unbound);
     let interfaces = crate::app::interface_ips();
     let mut st = listen.lock().unwrap_or_else(|e| e.into_inner());
@@ -473,18 +647,39 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(2);
 
     fn front(plan: &[&str]) -> (Arc<Front>, mpsc::UnboundedReceiver<Value>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (front, events, _) = front_with(plan, false);
+        (front, events)
+    }
+
+    /// A front on port 7443 (`fixed` or not), its events and the port
+    /// changes it asks the serve loop for.
+    fn front_with(
+        plan: &[&str],
+        fixed: bool,
+    ) -> (
+        Arc<Front>,
+        mpsc::UnboundedReceiver<Value>,
+        mpsc::UnboundedReceiver<PortChange>,
+    ) {
+        let (events, events_rx) = mpsc::unbounded_channel();
+        let (port_changes, ports_rx) = mpsc::unbounded_channel();
+        let (bound_requests, _) = mpsc::unbounded_channel();
         let plan = plan.iter().map(|ip| ip.parse().unwrap()).collect();
         let mdns = RotatingName::new(&mut ChaCha20Rng::from_seed([1; 32]), Millis(0), 60_000);
         let front = Front::new(
             Zeroizing::new(TOKEN.into()),
             1000,
             7443,
+            fixed,
             plan,
             Some(mdns),
-            tx,
+            Links {
+                events,
+                port_changes,
+                bound_requests,
+            },
         );
-        (Arc::new(front), rx)
+        (Arc::new(front), events_rx, ports_rx)
     }
 
     fn ip(text: &str) -> IpAddr {
@@ -536,6 +731,96 @@ mod tests {
                 "{line:?}"
             );
         }
+    }
+
+    /// The longest header there can be: the longest plan address and two
+    /// of the longest socket addresses (IPv6 with a scope id, port 65535).
+    #[tokio::test]
+    async fn a_header_of_the_longest_addresses_fits_and_one_byte_more_does_not() {
+        let ip = "0000:0000:0000:0000:0000:0000:255.255.255.255";
+        let addr = format!("[{ip}%4294967295]:65535");
+        let line = format!("{MAGIC} {TOKEN} {ip} {addr} {addr}\n");
+        assert_eq!(line.len(), HEADER_MAX_BYTES);
+        let (mut app, mut helper) = tokio::io::duplex(1024);
+        app.write_all(line.as_bytes()).await.unwrap();
+        let read = read_line(&mut helper, WAIT).await.unwrap();
+        let header = parse(&read, TOKEN).unwrap();
+        assert_eq!(header.peer.port(), 65535);
+        // A leading zero more on the port: one byte past the cap.
+        let over = line.replacen(":65535", ":065535", 1);
+        assert_eq!(over.len(), HEADER_MAX_BYTES + 1);
+        let (mut app, mut helper) = tokio::io::duplex(1024);
+        app.write_all(over.as_bytes()).await.unwrap();
+        assert_eq!(
+            read_line(&mut helper, WAIT).await,
+            Err(HeaderError::TooLong)
+        );
+    }
+
+    #[test]
+    fn drops_are_logged_at_most_once_per_period_with_their_count() {
+        let mut log = DropLog::new(Duration::from_secs(10));
+        let t0 = Instant::now();
+        let first = log.note(&HeaderError::Busy, t0).unwrap();
+        assert!(first.contains("dropped 1 "), "{first}");
+        for n in 1..100 {
+            let at = t0 + Duration::from_millis(n * 50);
+            assert_eq!(log.note(&HeaderError::Timeout, at), None);
+        }
+        let next = log
+            .note(&HeaderError::BadToken, t0 + Duration::from_secs(10))
+            .unwrap();
+        assert!(next.contains("dropped 100 "), "{next}");
+        assert!(next.ends_with("wrong token"), "{next}");
+        assert!(!next.contains(TOKEN));
+    }
+
+    /// The app reports another port: the serve loop is asked to keep it;
+    /// once it moved, what was bound on the old port closes and the app
+    /// hears the mDNS record's new port. A fixed port is never moved.
+    #[tokio::test]
+    async fn a_new_port_from_the_app_is_kept_unless_the_port_is_fixed() {
+        let listen = crate::serve::SharedListen::default();
+        let bound = json!({"bound": ["0.0.0.0"], "port": 7500});
+        let bound = bound.as_object().unwrap();
+
+        let (front, _events, mut ports) = front_with(&["0.0.0.0"], true);
+        let reply = bound_op(&front, &listen, &json!(1), bound).await;
+        assert_eq!(reply["error"], "bad_request", "{reply}");
+        assert!(ports.try_recv().is_err());
+        assert_eq!(front.listen_port(), 7443);
+
+        let (front, mut events, mut ports) = front_with(&["0.0.0.0"], false);
+        front.apply_bound(&[ip("0.0.0.0")], &[]);
+        let line = format!("{MAGIC} {TOKEN} 0.0.0.0 10.0.0.9:1 10.0.0.1:7443\n");
+        let (_, old) = front.check(line.as_bytes()).unwrap();
+        // The serve loop: keep the port, then move the front to it.
+        let mover = front.clone();
+        let serve = tokio::spawn(async move {
+            let (port, done) = ports.recv().await.unwrap();
+            mover.set_listen_port(port);
+            done.send(Ok(())).unwrap();
+            port
+        });
+        let reply = bound_op(&front, &listen, &json!(2), bound).await;
+        assert!(reply.get("error").is_none(), "{reply}");
+        assert_eq!(serve.await.unwrap(), 7500);
+        assert!(*old.borrow());
+        assert_eq!(front.listen_port(), 7500);
+        assert_eq!(front.hello()["listen_port"], 7500);
+        let name = front.mdns_name().unwrap();
+        assert_eq!(
+            events.try_recv().unwrap(),
+            json!({"ev": "front.mdns", "name": name, "port": 7500})
+        );
+        // Bound again, on the new port.
+        assert!(front.check(line.as_bytes()).is_ok());
+        // The same port again asks nothing.
+        let again = json!({"bound": ["0.0.0.0"], "port": 7500});
+        bound_op(&front, &listen, &json!(3), again.as_object().unwrap()).await;
+        let bad = json!({"port": 0});
+        let reply = bound_op(&front, &listen, &json!(4), bad.as_object().unwrap()).await;
+        assert_eq!(reply["error"], "bad_request");
     }
 
     #[tokio::test]
@@ -630,7 +915,7 @@ mod tests {
         assert!(*tailnet.borrow());
         assert_eq!(
             events.try_recv().unwrap(),
-            json!({"ev": "front.plan", "addrs": ["0.0.0.0"], "listen_port": 7443})
+            json!({"ev": "front.plan", "addrs": ["0.0.0.0"], "listen_port": 7443, "fixed": false})
         );
         assert_eq!(front.served(), (vec![ip("127.0.0.1")], vec![ip("0.0.0.0")]));
         // The same set again says nothing.
