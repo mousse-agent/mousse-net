@@ -217,7 +217,7 @@
           "send": {
             "t": "subscribe",
             "stream": "stm_fixture",
-            "from": {
+            "after": {
               "epoch": 1,
               "seq": 0
             }
@@ -274,7 +274,7 @@
           "send": {
             "t": "subscribe",
             "stream": "stm_fixture",
-            "from": {
+            "after": {
               "epoch": 0,
               "seq": 0
             }

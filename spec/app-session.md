@@ -66,7 +66,7 @@ record bodies. When the host lacks the lists stream, poll
 Polling supplies neither live activity nor chat status. A permission refusal
 is distinct from an unsupported stream.
 
-Open `mousse.sub` and send `{t:"subscribe",stream,from:{epoch,seq}}`
+Open `mousse.sub` and send `{t:"subscribe",stream,after:{epoch,seq}}`
 using the descriptor's stream ID and the last installed cursor. Only
 nonnegative safe integers are valid cursor components. The host sends
 `subscribed` with `head` and `replayThrough`, zero or more `records`, then
