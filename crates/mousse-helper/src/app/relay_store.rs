@@ -255,6 +255,15 @@ impl Files {
         write_atomic(&self.dir.join(name), &bytes).map_err(|e| e.to_string())
     }
 
+    /// Whether anything here was derived from the relay seed: once one of
+    /// the files was written, salts in it name keys and pair secrets that
+    /// only that seed gives.
+    pub fn derived_from_seed(&self) -> bool {
+        ["relays.json", "relay-grants.json", "relay-peers.json"]
+            .iter()
+            .any(|name| self.dir.join(name).exists())
+    }
+
     pub fn relays(&self) -> Result<RelaysFile, String> {
         self.read("relays.json")
     }

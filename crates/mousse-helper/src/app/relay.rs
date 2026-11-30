@@ -187,12 +187,7 @@ fn now() -> u64 {
 
 impl State {
     pub fn new(info: &AppInfo) -> Self {
-        let seed = mousse_net_io::keystore::relay_seed(
-            &info.state_dir,
-            &info.endpoint_id,
-            info.key_storage,
-        )
-        .map_err(|e| e.to_string());
+        let seed = info.relay_seed.clone();
         if let Err(e) = &seed {
             applog::line(format!("relays are off: the relay seed failed ({e})"));
         }

@@ -339,6 +339,17 @@ enum Command {
         /// `init` behind.
         #[arg(long)]
         app: bool,
+        /// With --app: after creating the endpoint, take the owner's
+        /// listener settings (`routes.json` and the fixed port) from this
+        /// endpoint folder, one that was set aside because its key was
+        /// lost. Nothing else is taken from it.
+        #[arg(
+            long,
+            value_name = "DIR",
+            requires = "app",
+            conflicts_with = "headless"
+        )]
+        settings_from: Option<PathBuf>,
         #[command(flatten)]
         headless: Headless,
     },
@@ -522,15 +533,63 @@ impl Headless {
     }
 }
 
+/// Why a command failed, and the exit status that says so. The app acts
+/// on the status alone (docs/phase1a-design.md §1, **Exit.**); the text is
+/// for people. A keystore failure the app acts on keeps its own status;
+/// anything else is the ordinary failure, 2.
+#[derive(Debug)]
+pub struct Fail {
+    text: String,
+    status: i32,
+}
+
+impl Fail {
+    /// The ordinary failure's status.
+    const ORDINARY: i32 = 2;
+
+    /// An error from the endpoint or its keystore, with its own status if
+    /// it has one.
+    pub fn net(e: mousse_net_io::NetError) -> Self {
+        Self {
+            status: e.exit_status().unwrap_or(Self::ORDINARY),
+            text: e.to_string(),
+        }
+    }
+
+    pub fn status(&self) -> i32 {
+        self.status
+    }
+}
+
+impl From<String> for Fail {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            status: Self::ORDINARY,
+        }
+    }
+}
+
+impl From<&str> for Fail {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+impl std::fmt::Display for Fail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
 /// Create the endpoint in `dir` for a headless run and say where its key
 /// went.
 fn create_headless(
     dir: &Path,
     profile: Option<&str>,
     headless: Headless,
-) -> Result<Endpoint, String> {
-    let (endpoint, key) =
-        Endpoint::create(dir, profile, headless.storage()).map_err(|e| e.to_string())?;
+) -> Result<Endpoint, Fail> {
+    let (endpoint, key) = Endpoint::create(dir, profile, headless.storage()).map_err(Fail::net)?;
     println!(
         "created endpoint {} in {}",
         short_id(&endpoint.identity()),
@@ -1034,7 +1093,7 @@ fn validity(secs: u64) -> String {
     }
 }
 
-async fn run(cli: Cli) -> Result<i32, String> {
+async fn run(cli: Cli) -> Result<i32, Fail> {
     let dir = cli.state.unwrap_or_else(serve::default_state_dir);
     // Absolute from here on: the control socket of a long state path is
     // reached after changing to the state directory (Phase 1b §3.3).
@@ -1044,6 +1103,7 @@ async fn run(cli: Cli) -> Result<i32, String> {
         Command::Init {
             profile,
             app,
+            settings_from,
             headless,
         } => {
             if app {
@@ -1057,8 +1117,13 @@ async fn run(cli: Cli) -> Result<i32, String> {
                 create_headless(&dir, profile.as_deref(), headless)?;
                 return Ok(0);
             }
-            let (endpoint, _) = Endpoint::create(&dir, profile.as_deref(), storage(insecure))
-                .map_err(|e| e.to_string())?;
+            let (mut endpoint, _) =
+                Endpoint::create(&dir, profile.as_deref(), storage(insecure)).map_err(Fail::net)?;
+            if let Some(aside) = settings_from {
+                for skipped in endpoint.take_settings_from(&aside).map_err(Fail::net)? {
+                    eprintln!("warning: a setting was not taken over: {skipped}");
+                }
+            }
             println!(
                 "created endpoint {} in {}",
                 short_id(&endpoint.identity()),
@@ -1227,6 +1292,13 @@ async fn run(cli: Cli) -> Result<i32, String> {
 
 fn main() {
     let cli = parse_cli();
+    // No Keychain dialog, ever, from any command: a read or write that
+    // would ask fails at once instead. Before anything else touches a
+    // secret; if dialogs can't be turned off, nothing runs.
+    if let Err(e) = mousse_net_io::keystore::never_ask() {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
     // Limits come from MOUSSE_NET_* once, before anything runs.
     if let Err(e) = limits::init_from_env() {
         eprintln!("error: {e}");
@@ -1250,7 +1322,7 @@ fn main() {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e}");
-            2
+            e.status()
         }
     };
     if !app_mode {
@@ -1262,7 +1334,33 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{printable, validity};
+    use super::{printable, validity, Fail};
+
+    /// The statuses the app acts on (docs/phase1a-design.md §1, **Exit.**):
+    /// a keystore failure reaches the exit status as its own; anything else
+    /// is the ordinary failure.
+    #[test]
+    fn a_keystore_failure_exits_with_its_own_status() {
+        use mousse_net_io::keystore::KeystoreFailure::*;
+        use mousse_net_io::NetError;
+        let rows = [
+            (IdentityLost, 20, "identity_lost"),
+            (Locked, 21, "keystore_locked"),
+            (OtherBuild, 22, "keystore_other_build"),
+            (StoreFailed, 23, "keystore_store_failed"),
+        ];
+        for (failure, status, name) in rows {
+            let e = NetError::Keystore {
+                failure,
+                detail: "x".into(),
+            };
+            assert_eq!(Fail::net(e).status(), status, "{name}");
+            assert_eq!(failure.name(), name);
+        }
+        assert_eq!(Fail::net(NetError::Store("x".into())).status(), 2);
+        assert_eq!(Fail::from("x").status(), 2);
+        assert_eq!(Fail::from(String::from("x")).status(), 2);
+    }
 
     #[test]
     fn the_ticket_validity_reads_in_minutes() {

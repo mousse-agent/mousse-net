@@ -337,6 +337,45 @@ impl Endpoint {
         IdentityStore::plus_key(&private_state_dir(&self.dir))
     }
 
+    /// Take the owner's listener settings from the folder of an endpoint
+    /// that was set aside (its key was lost): its `routes.json`, read as a
+    /// start reads it, and its fixed port. Nothing else is taken, so this
+    /// endpoint listens as the owner chose before its first bind. A setting
+    /// that can't be read is skipped; what was skipped is returned.
+    pub fn take_settings_from(&mut self, aside: &Path) -> Result<Vec<String>, NetError> {
+        if self.shared {
+            return Err(NetError::Refused(
+                "this endpoint is open for a caller command only".into(),
+            ));
+        }
+        let mut skipped = Vec::new();
+        match crate::routes::RoutesStore::in_dir(aside).load() {
+            Ok(Some(config)) => crate::routes::RoutesStore::in_dir(&self.dir).save(&config)?,
+            Ok(None) => {}
+            Err(e) => skipped.push(format!("routes: {e}")),
+        }
+        #[derive(Deserialize)]
+        struct Ports {
+            #[serde(default)]
+            fixed_port: Option<u16>,
+        }
+        let path = aside.join(ENDPOINT_FILE);
+        let ports = fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| serde_json::from_slice::<Ports>(&bytes).map_err(|e| e.to_string()));
+        match ports {
+            Ok(Ports {
+                fixed_port: Some(port),
+            }) if port != 0 => {
+                self.file.fixed_port = Some(port);
+                self.save()?;
+            }
+            Ok(_) => {}
+            Err(e) => skipped.push(format!("fixed port: {}: {e}", path.display())),
+        }
+        Ok(skipped)
+    }
+
     /// The kept port, if any.
     pub fn kept_port(&self) -> Option<u16> {
         self.file.port

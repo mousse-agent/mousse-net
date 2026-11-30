@@ -384,7 +384,7 @@ pub async fn run(
     insecure_file_key: bool,
     opts: ServeOptions,
     opened: Option<mousse_net_io::Endpoint>,
-) -> Result<(), String> {
+) -> Result<(), crate::Fail> {
     let mut endpoint = match opened {
         Some(endpoint) => endpoint,
         None => crate::open_endpoint(state_dir, false)?,
@@ -395,7 +395,7 @@ pub async fn run(
     }
     let key = endpoint
         .load_identity(insecure_file_key)
-        .map_err(|e| e.to_string())?;
+        .map_err(crate::Fail::net)?;
     if let Some(e) = key.move_failed() {
         crate::applog::line(format!(
             "the identity key could not be moved to where this build keeps it yet ({e}); it is tried again at the next start"
@@ -403,6 +403,16 @@ pub async fn run(
     }
     let real_identity = endpoint.identity();
     let key_storage = key.storage();
+    // The app's relays need the relay seed: one that is lost loses the
+    // endpoint, decided before anything listens.
+    let mut relay_seed = if opts.app {
+        Some(
+            crate::app::relay_seed(endpoint.dir(), endpoint.endpoint_id(), key_storage)
+                .map_err(crate::Fail::net)?,
+        )
+    } else {
+        None
+    };
     let (clock, manual_clock) = crate::app::clock();
     let mut config = HostConfig::for_endpoint(&endpoint, opts.name.clone(), clock.clone())
         .map_err(|e| e.to_string())?;
@@ -489,7 +499,7 @@ pub async fn run(
                 print_line(format!("could not listen on {ip}: {e}"));
                 unbound.push(*ip);
             }
-            Err(e) => return Err(format!("listen: {e}")),
+            Err(e) => return Err(format!("listen: {e}").into()),
         }
     }
     let port = bound_port
@@ -536,7 +546,7 @@ pub async fn run(
     let ws_listener = if opts.app || ws_required {
         match endpoint.bind_ws(opts.ws_port).await {
             Ok(listener) => Some(listener),
-            Err(error) if ws_required => return Err(format!("ws listen: {error}")),
+            Err(error) if ws_required => return Err(format!("ws listen: {error}").into()),
             Err(error) => {
                 eprintln!("optional local tunnel origin unavailable: {error}");
                 None
@@ -645,8 +655,9 @@ pub async fn run(
             lan_flaps,
             manual_clock,
             signer: signer.clone(),
-            endpoint_id: endpoint.endpoint_id().to_owned(),
-            key_storage,
+            relay_seed: relay_seed
+                .take()
+                .unwrap_or_else(|| Err("no relay seed was read".into())),
             ssh,
         };
         Some(crate::app::App::start(
@@ -788,7 +799,7 @@ pub async fn run(
     drop(endpoint);
     print_line("stopped");
     match ended.and_then(|end| end.error()) {
-        Some(e) => Err(e),
+        Some(e) => Err(e.into()),
         None => Ok(()),
     }
 }
