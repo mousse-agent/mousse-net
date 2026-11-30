@@ -94,7 +94,7 @@ A lists snapshot has `kind:"mousse.lists"`, `version:1`, and `projects`,
 `messages`, `queue`, `pendingQuestions`, `activeTurn` and optional
 `turnState` and `earlier`. The thread stream starts with the newest window
 (up to 200 messages). Use `routed.thread.messages` with `threadId`, `before`
-and `limit` to read older messages. Keep owner IDs and merge by message ID.
+and `limit` to read older messages. Return the `before` cursor exactly as supplied by the host. Keep owner IDs and merge by message ID.
 An `earlier` cursor indicates older history. A transcript sync with
 `partial:true` updates only its supplied rows. An oversized routed reply
 can return `{ok:true,paged:{id,bytes,pages,sha256}}`. Fetch zero-based
@@ -119,7 +119,7 @@ stable `clientRequestId`. The reply acknowledges admission. Turn progress and
 output arrive through the thread stream.
 
 For hosts advertising `send.open`, call `routed.send.open` with a stable
-`send` ID (`snd_…`), the method and ordered `items` describing each value's
+`send` ID (`snd_…`), the unprefixed routed method name (such as `orchestrator.send`) and ordered `items` describing each value's
 size (`size`) and blob ID (`blob`). The owner returns the send's state (`receiving`, `complete`
 or `accepted`) and staged IDs with received offsets. Changing the manifest
 for the same send is refused. On `mousse.put`, send
@@ -149,6 +149,6 @@ Provider-specific question and approval content is passed through that API.
 hand-authored exchanges at the application stream boundary. `steps` are
 ordered caller and host messages. `partsHex` contains binary parts in order.
 `publishDelta` is a fixture action that drives the host and is never sent
-on the wire. The RPC results use a stub domain service.
+on the wire. The RPC results use a stub domain service. They illustrate framing and dispatch without specifying the full domain response schemas.
 A `reset` case supplies a raw JSON header with a valid length prefix and
 expects a transport reset. Stubbed store records exercise framing only.
