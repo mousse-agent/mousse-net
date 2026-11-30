@@ -31,6 +31,13 @@ fn main() {
         .contains("mousse_control");
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
     println!("cargo:rustc-env=MOUSSE_BUILD_PROFILE={profile}");
+    // Test hooks (environment variables only tests set) are compiled in
+    // only outside the release profile, even when it turns on debug
+    // assertions.
+    println!("cargo:rustc-check-cfg=cfg(mousse_test_hooks)");
+    if profile != "release" && std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some() {
+        println!("cargo:rustc-cfg=mousse_test_hooks");
+    }
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_TEST_IN_PERSON");
     if profile == "release" && std::env::var_os("CARGO_FEATURE_TEST_IN_PERSON").is_some() {
         eprintln!(

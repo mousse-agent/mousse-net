@@ -505,8 +505,10 @@ fn under_the_egress_fence_a_dial_off_loopback_is_refused_and_logged() {
 /// key: Keychain dialogs are off before anything runs, and the keystore
 /// answer reaches the exit status (22 for a build without a team, which
 /// may not read a team build's item) rather than a generic 2. The keychain
-/// is a throwaway file, never added to the search list.
-#[cfg(target_os = "macos")]
+/// is a throwaway file, never added to the search list. It runs only where
+/// the helper has the hooks it needs for that (never the release profile),
+/// so it can't reach the user's keychains.
+#[cfg(all(target_os = "macos", mousse_test_hooks))]
 #[test]
 fn the_helper_never_asks_and_exits_with_the_keystore_status() {
     let endpoint = Endpoint::init("nask");

@@ -1300,8 +1300,9 @@ fn main() {
         eprintln!("error: {e}");
         std::process::exit(2);
     }
-    // Debug builds only: tests read here whether dialogs are off.
-    #[cfg(debug_assertions)]
+    // Builds with test hooks only (never the release profile): tests read
+    // here whether dialogs are off.
+    #[cfg(mousse_test_hooks)]
     if std::env::var_os("MOUSSE_HELPER_TEST_SAY_DIALOGS").is_some() {
         let state = match mousse_net_io::keystore::dialogs_allowed() {
             Some(false) => "off",
