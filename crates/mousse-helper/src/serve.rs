@@ -1720,12 +1720,16 @@ async fn invite_direct_session(state: &State, ch: &mut Channel, tailnet: bool) {
     // Shown only by the inviting command, never logged.
     let mut first = {
         let code = created.code.to_display();
-        json!({
+        let mut first = json!({
             "address": created.address.to_string(),
             "code": code.as_str(),
             "attempts_left": created.attempts_left,
             "expires_at": created.expires_at.secs(),
-        })
+        });
+        if let Some(name) = crate::direct::host_name() {
+            first["host_name"] = json!(name);
+        }
+        first
     };
     let sent = ch.send(&first).await;
     crate::direct::wipe_code(&mut first);

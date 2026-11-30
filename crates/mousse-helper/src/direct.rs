@@ -69,6 +69,16 @@ pub fn typed_address(policy: &AddrPolicy, text: &str) -> Result<DirectAddress, &
     }
 }
 
+/// This computer's name as the operating system has it, lowercased, when
+/// it is one a joiner can type (`<name>:<port>` by the route grammar);
+/// whether it resolves is up to the joiner's network.
+pub fn host_name() -> Option<String> {
+    let name = gethostname::gethostname().into_string().ok()?;
+    DirectAddress::parse(&format!("{name}:1"))?
+        .name()
+        .map(str::to_owned)
+}
+
 /// One completed Pair with IP join, kept until the app acknowledges it.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DirectCompletion {
