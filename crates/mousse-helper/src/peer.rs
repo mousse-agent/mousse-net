@@ -31,11 +31,11 @@ impl CallerSide {
     /// Open the endpoint in `dir` (taking its lock) and load its key.
     /// Pairing flow records (attempts left per ticket) live in the
     /// endpoint's owner-only state, so they survive a restart.
-    pub fn open(dir: &Path, insecure_file_key: bool) -> Result<Self, String> {
+    pub fn open(dir: &Path, insecure_file_key: bool) -> Result<Self, crate::Fail> {
         let endpoint = crate::open_endpoint(dir, true)?;
         let key = endpoint
             .load_identity(insecure_file_key)
-            .map_err(|e| e.to_string())?;
+            .map_err(crate::Fail::net)?;
         let mut caller = Caller::new(
             Arc::new(key),
             Arc::new(SystemClock::new()),
@@ -307,6 +307,12 @@ impl Failure {
 impl From<Failure> for String {
     fn from(f: Failure) -> Self {
         f.text
+    }
+}
+
+impl From<Failure> for crate::Fail {
+    fn from(f: Failure) -> Self {
+        f.text.into()
     }
 }
 

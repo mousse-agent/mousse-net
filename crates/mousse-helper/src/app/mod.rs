@@ -131,6 +131,32 @@ pub const LABELS: [&str; 9] = [
     mousse_net_io::BOT_LABELS[2],
 ];
 
+/// The relay seed of the endpoint in `dir`, kept where its identity is
+/// (`storage`). A seed that is lost, or that only another build may read,
+/// loses the endpoint: pair secrets and relay keys come from it. That is
+/// the error, for the helper's exit status. Anything else that keeps the
+/// seed from being read only turns relays off this run (the inner error),
+/// and no new seed is made while relay state derived from the old one is
+/// here.
+pub fn relay_seed(
+    dir: &std::path::Path,
+    endpoint_id: &str,
+    storage: mousse_net_io::keystore::KeyStorage,
+) -> Result<Result<zeroize::Zeroizing<[u8; 32]>, String>, mousse_net_io::NetError> {
+    use mousse_net_io::keystore::KeystoreFailure;
+    let derived = relay_store::Files::in_dir(dir).derived_from_seed();
+    match mousse_net_io::keystore::relay_seed_derived(dir, endpoint_id, storage, derived) {
+        Ok(seed) => Ok(Ok(seed)),
+        Err(
+            e @ mousse_net_io::NetError::Keystore {
+                failure: KeystoreFailure::IdentityLost | KeystoreFailure::OtherBuild,
+                ..
+            },
+        ) => Err(e),
+        Err(e) => Ok(Err(e.to_string())),
+    }
+}
+
 /// What the app learns in the `hello` reply.
 pub struct AppInfo {
     pub identity: IdentityPublicKey,
@@ -152,10 +178,9 @@ pub struct AppInfo {
     pub lan_flaps: Arc<LanFlaps>,
     /// The identity key, to sign this host's manifest.
     pub signer: mousse_net_io::SharedSigner,
-    /// The endpoint id and where its identity is kept: the relay seed is
-    /// kept the same way.
-    pub endpoint_id: String,
-    pub key_storage: mousse_net_io::keystore::KeyStorage,
+    /// The relay seed, read once at start ([`relay_seed`]), or why relays
+    /// are off this run.
+    pub relay_seed: Result<zeroize::Zeroizing<[u8; 32]>, String>,
     /// Debug builds with `MOUSSE_HELPER_MANUAL_CLOCK=1`: the clock
     /// `test.clock` moves.
     #[cfg_attr(not(debug_assertions), allow(dead_code))]

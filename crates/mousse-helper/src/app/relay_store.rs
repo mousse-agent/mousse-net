@@ -255,6 +255,21 @@ impl Files {
         write_atomic(&self.dir.join(name), &bytes).map_err(|e| e.to_string())
     }
 
+    /// Whether anything here was derived from the relay seed: salts in a
+    /// relay, grant key, recovery or peer name keys and pair secrets that
+    /// only that seed gives. Empty files hold none; a file that can't be
+    /// read counts as holding some.
+    pub fn derived_from_seed(&self) -> bool {
+        let relays = self
+            .relays()
+            .map_or(true, |f| !f.relays.is_empty() || f.manifest_sequence > 0);
+        let grants = self
+            .grants()
+            .map_or(true, |f| !f.keys.is_empty() || !f.recovery.is_empty());
+        let peers = self.peers().map_or(true, |f| !f.peers.is_empty());
+        relays || grants || peers
+    }
+
     pub fn relays(&self) -> Result<RelaysFile, String> {
         self.read("relays.json")
     }
@@ -286,4 +301,34 @@ impl Files {
 /// `N` bytes from hex, if it is that long.
 pub fn fixed<const N: usize>(text: &str) -> Option<[u8; N]> {
     unhex(text).ok()?.try_into().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Empty files (a device removal writes an empty peer list) hold
+    /// nothing derived from the seed; a file that can't be read might.
+    #[test]
+    fn only_files_with_something_in_them_are_derived_from_the_seed() {
+        let dir = std::env::temp_dir().join(format!("mousse-relay-store-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let files = Files::in_dir(&dir);
+        assert!(!files.derived_from_seed());
+        files.save_peers(PeersFile::default()).unwrap();
+        files.save_grants(GrantsFile::default()).unwrap();
+        files.save_relays(RelaysFile::default()).unwrap();
+        assert!(!files.derived_from_seed());
+        files
+            .save_relays(RelaysFile {
+                manifest_sequence: 1,
+                ..RelaysFile::default()
+            })
+            .unwrap();
+        assert!(files.derived_from_seed());
+        files.save_relays(RelaysFile::default()).unwrap();
+        fs::write(dir.join("relay-peers.json"), b"{").unwrap();
+        assert!(files.derived_from_seed());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
