@@ -77,6 +77,7 @@ Additions only. A 1.2 helper serves a 1.1 app unchanged.
   | `grant-add-connected` | `grant.add_connected` |
   | `managed-tunnel` | `routes.managed_tunnel`; `managed_tunnel` in `hello`; the managed tunnel as a `tunnel` candidate (§3.1) |
   | `version-refusals` | `unsupported_version {peer_minor}` on `dial`, `peer_minor` on `dial.failed`, the `peer.incompatible` event, `version_refusal` on `peers.list` and `grants.list` rows (below) |
+  | `confirmed-link` | `arrival: "link"` with `confirmed` on `join`, `join.probe` and `join.check`; `host_device` and `needs_confirm` in the `join.check` reply (§4, `spec/wire.md` 10.1) |
   | `pair-with-ip` | `invite.create {kind: "direct"}`, `join.direct`, `join.direct.cancel`, `join.progress`, `join.direct.ended`, kind 3 `approval` fields, `join.status {}` and `join.ack {invitation}` (`docs/pair-with-ip-design.md` §4). Not listed yet: until minor 4 ships, these answer `unsupported` unless the helper speaks wire minor 4 |
 
 - **Refusals for version** (`docs/pair-with-ip-design.md` §5). When a
@@ -247,10 +248,17 @@ that way alone would put in a ticket now.
 
 ## 4. Inspecting a link: `join.check`
 
-`join.check {ticket, arrival}` → `{kind, invitation, hints}`
+`join.check {ticket, arrival, confirmed?}` → `{kind, invitation, host_device, needs_confirm, hints}`
 
-`arrival` is required: `scan` or `link`. `hints` has one entry per ticket
-hint, in ticket order:
+`arrival` is required: `scan` or `link`. `confirmed`, with `link` only, is
+the host's short device id the person compared with the host's screen
+(`spec/wire.md` §10.1). `host_device` is that id as the ticket gives it (16
+lowercase hex digits), for the app to show before the person confirms.
+`needs_confirm` is true for an in-person ticket that came as a link with no
+`confirmed` yet: it is inspected as the scan it becomes once confirmed, and
+`join` and `join.probe` refuse it until then. A `confirmed` id that is not
+the host's is `pairing_failed`. `hints` has one entry per ticket hint, in
+ticket order:
 
 `{route, way, eligibility, destination, reason, local}`
 
@@ -289,7 +297,7 @@ hint, in ticket order:
 
 ## 5. Reachability: `join.probe`
 
-`join.probe {ticket, arrival, approved?}` → one reply:
+`join.probe {ticket, arrival, confirmed?, approved?}` → one reply:
 
 - `{reachable: true, route, ms}`: the inner TLS connection matched the
   ticket's host identity on that route.
@@ -789,6 +797,7 @@ which is the file's `phase`. The role checks are therefore in
 | | `invite-all-ways` | a selected ticket carries another way's hint |
 | `pairing.join-check` | `check-dials-destination` | inspection makes network traffic |
 | | `check-auto-approves-public` | a public hint is reported `automatic` |
+| `pairing-flow.confirmed-link` | `confirmed-link-any-id` | a link confirmed with another device's id pairs |
 | | `link-accepts-kind1` (existing) | a pasted in-person ticket is taken as scanned |
 | `pairing.join-probe` | `probe-accepts-outer-tls` | success without the inner identity |
 | | `probe-sends-join-proof` | the probe advances the invitation |

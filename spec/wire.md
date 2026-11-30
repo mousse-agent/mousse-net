@@ -935,6 +935,44 @@ a fake host nor end as "already paired"; nothing is pinned. A held pin does
 not change this. Kind 2 is accepted from either arrival. Vectors:
 `pairing-e2e.json` `swapped_in_person_link`.
 
+**A confirmed link counts as an in-app scan.** The short device id of a
+key is the first 8 bytes of its fingerprint, as 16 lowercase hex digits. A
+helper that lists the feature `confirmed-link` in its `hello` admits a kind 1
+link once the person has compared its host's id with the host's screen:
+
+1. The host shows its own name and its id (its `hello.device`), all 16
+   digits; an app may group them for reading (`0a1b 2c3d 4e5f 6071`) and
+   capitalize them.
+2. The joining app reads the pasted link with `join.check` and
+   `"arrival": "link"`. Its reply's `host_device` is the id of the ticket's
+   host key. The app shows it, all 16 digits, apart from the name: the name
+   is the link's unsigned `n`, which nothing checks, so the app labels it as
+   the name the link gives. The person compares the id with the host's
+   screen and says yes.
+3. Only then does the app send the join, with the id the person compared:
+
+   ```json
+   {"op": "join", "ticket": "<ticket>", "arrival": "link", "confirmed": "<the 16 hex digits>"}
+   ```
+
+   `join.probe` takes the same two fields. The helper compares `confirmed`
+   with the id it derives from the ticket's host key, ignoring spaces, dashes
+   and ASCII case. If they match, it admits the ticket as an in-app scan;
+   otherwise it ends the flow with `PAIRING_FAILED` before the joiner dials.
+   `confirmed` with `"arrival": "scan"` is `bad_request`.
+
+A link with no confirmed id stays a link and is refused. A swapped link names
+the attacker's key, whose id the person would have to accept against the
+real host's screen; matching a chosen 64-bit id is a second-preimage search
+of the fingerprint. The confirmation binds the host key, not one
+invitation: the same id admits another ticket from the same host, and an app
+drops a confirmation when the pasted link changes.
+
+A `join` with no `arrival` (or `null`) still counts as a scan, as before this
+feature. The helper cannot tell a paste from a scan, so the app must send
+`"arrival": "link"` for every link that did not come from its own scanner:
+pasted, typed, or opened from another app or the system camera.
+
 **A device never pairs with itself.** A joiner whose own identity key is the
 ticket's host identity ends the flow with `PAIRING_FAILED` before it dials
 (10.3 covers the host side). Vectors: `pairing-e2e.json` `own_ticket`.
