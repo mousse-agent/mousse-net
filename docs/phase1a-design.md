@@ -104,6 +104,33 @@ caller today.
   parent on Windows and macOS.
 - If the endpoint lock is still held at spawn, the daemon retries for 5 s,
   then reports "Another helper is still running".
+- The app decides on the helper's exit status alone; stderr is for
+  people. `0` is a clean exit, `2` an ordinary failure (retried with the
+  usual backoff) and `3` an `init --app` ended by its stdin. Every command
+  that creates or loads the identity (`init`, `serve`, headless, caller
+  commands) exits with its own status when the endpoint's secrets can't be
+  used:
+
+  | Status | Name | Meaning |
+  |---|---|---|
+  | 20 | `identity_lost` | The identity key, or the relay seed relay state was derived from, is gone for good: every place it could be said it is not there, or that this team-signed build may not read it while the Keychain is unlocked. A new identity is the only way on. |
+  | 21 | `keystore_locked` | The Keychain is locked. Nothing was decided; trying again once it is unlocked may work. |
+  | 22 | `keystore_other_build` | The key is in the signing team's Keychain item, and this build is not signed by the team (a development or ad hoc build run on the installed app's state). |
+  | 23 | `keystore_store_failed` | `init` could not store the new key in the Keychain. |
+
+  Only macOS decides these for now; elsewhere a keystore failure is an
+  ordinary failure. The helper never shows a Keychain dialog: it turns
+  them off first thing, for every command, and exits with `2` if it
+  can't. A read that would have asked fails at once and is told apart by
+  the Keychain's lock state.
+- `init --app --settings-from <dir>`: after making the endpoint, take the
+  owner's listener settings from `<dir>`, an endpoint folder set aside
+  after `identity_lost`: its `routes.json` and its fixed port, nothing
+  else. A setting that can't be read is skipped with a warning.
+- A Plus key that is lost while the identity is fine never fails a start:
+  its record is set aside (`plus-key.json.lost-<time>`), Plus reads as not
+  linked (`plus.link` `unlinked`), and the next Link makes a new key under
+  a new Keychain name.
 
 **Binary.**
 
