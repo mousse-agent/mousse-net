@@ -174,7 +174,9 @@ enum Answer {
     /// Nothing there.
     Gone,
     /// An item is there, and this build may not read it; the Keychain was
-    /// unlocked before and after a second read.
+    /// unlocked before and after a second read. Only the macOS Keychain
+    /// gives it.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     NotTrusted,
     /// The Keychain is locked.
     Locked,
