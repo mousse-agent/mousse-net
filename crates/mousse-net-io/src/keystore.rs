@@ -222,10 +222,11 @@ enum SeedMove {
 /// What a load that found no key decides from what each place answered
 /// (`misses`, one per place read), for a process that keeps secrets as
 /// `mode` says. A locked Keychain decides nothing; nor does any uncertain
-/// answer. Otherwise an item this build is not signed to read is the other
-/// build's; and if every place said gone, or not readable by this
-/// team-signed build, the key is lost. Other systems (`Mode::Shared`) fail
-/// as they always have.
+/// answer. Only a team-signed build decides a key is lost: if every place
+/// said gone, or not readable by it. Any other build is not the one the
+/// key is kept for, so for it the key is the other build's, even when every
+/// place said gone. Other systems (`Mode::Shared`) fail as they always
+/// have.
 fn verdict(mode: Mode, misses: &[Miss]) -> NetError {
     let detail = misses
         .iter()
@@ -239,7 +240,7 @@ fn verdict(mode: Mode, misses: &[Miss]) -> NetError {
         Some(KeystoreFailure::Locked)
     } else if any(Answer::Uncertain) {
         None
-    } else if any(Answer::NotTrusted) && mode != Mode::Own {
+    } else if mode != Mode::Own {
         Some(KeystoreFailure::OtherBuild)
     } else {
         Some(KeystoreFailure::IdentityLost)
@@ -615,7 +616,20 @@ impl IdentityStore {
             (Some(_), _) => Place::home(mode),
         };
         let (key, storage, move_failed) = if home == at {
-            (self.read_at(at, &file, &expected)?, at.storage(), None)
+            match self.read_at(at, &file, &expected) {
+                Ok(key) => (key, at.storage(), None),
+                // The build's own item gives no key, for good. The key may
+                // still be where it moved from (an earlier build's item, the
+                // owner-only file): looked at before it is called lost, and
+                // put back here if it is there.
+                Err(NetError::Keystore {
+                    failure: KeystoreFailure::IdentityLost,
+                    ..
+                }) if mode == Mode::Own && at == Place::Item(Service::Own) => {
+                    self.move_home(&file, &expected, Place::Item(Service::Shared), home)?
+                }
+                Err(e) => return Err(e),
+            }
         } else {
             self.move_home(&file, &expected, at, home)?
         };
@@ -1059,19 +1073,21 @@ fn relay_seed_in(
     let mode = keystore.mode();
     match (storage, Place::home(mode)) {
         (KeyStorage::OsKeystore | KeyStorage::KeystoreOrFile, Place::Item(service)) => {
-            match keystore.read(service, &user) {
+            let at_home = match keystore.read(service, &user) {
                 Ok(secret) => return parse_seed(&secret),
-                Err(miss) if miss.answer == Answer::Gone => {
-                    // Linux and Windows have kept the seed here from the
-                    // start.
-                    if mode == Mode::Own {
-                        if derived {
-                            return Err(verdict(mode, &[miss.at("relay seed")]));
-                        }
-                        new_seed_allowed(dir, Place::Item(service))?;
-                    }
+                Err(miss) => miss.at("relay seed"),
+            };
+            if mode == Mode::Own {
+                // Until the record says the secrets are kept here, the seed
+                // may still be where it was: it moves with the identity key
+                // at the next load, and nothing is decided now.
+                new_seed_allowed(dir, Place::Item(service))?;
+                if let Some(seed) = own_seed_elsewhere(dir, &user, keystore, at_home, derived)? {
+                    return Ok(seed);
                 }
-                Err(miss) => return Err(verdict(mode, &[miss.at("relay seed")])),
+            } else if at_home.answer != Answer::Gone {
+                // Linux and Windows have kept the seed here from the start.
+                return Err(verdict(mode, &[at_home]));
             }
             let seed = Zeroizing::new(random_bytes::<32>());
             keystore
@@ -1103,6 +1119,61 @@ fn relay_seed_in(
             }
         }
     }
+}
+
+/// A team-signed build's own seed item gave no seed (`at_home`) though the
+/// record says it is kept there: the seed may still be where it moved from
+/// (an earlier build's item, the owner-only file). If it is, it is put back
+/// (only if the own item answered that nothing is there) and returned.
+/// Otherwise the seed is lost if relay state was derived from it
+/// (`derived`), or the own item or another place answered something other
+/// than gone; what was answered decides ([`verdict`]). `None`: no seed
+/// anywhere and nothing derived from one, so a new one may be made.
+fn own_seed_elsewhere(
+    dir: &Path,
+    user: &str,
+    keystore: &Keystore,
+    at_home: Miss,
+    derived: bool,
+) -> Result<Option<Zeroizing<[u8; 32]>>, NetError> {
+    let home_empty = at_home.answer == Answer::Gone;
+    let mut misses = vec![at_home];
+    let earlier = format!(
+        "relay seed: {:?} item",
+        keystore.service_name(Service::Shared)
+    );
+    let found = match keystore.read(Service::Shared, user) {
+        Ok(secret) => Some(secret),
+        Err(miss) => {
+            misses.push(miss.at(&earlier));
+            match read_seed_file(&dir.join(RELAY_SEED_FILE)) {
+                Ok(Some(secret)) => Some(secret),
+                Ok(None) => {
+                    misses.push(Miss::new(Answer::Gone, "relay seed: no file"));
+                    None
+                }
+                Err(e) => {
+                    misses.push(Miss::new(Answer::Uncertain, format!("relay seed: {e}")));
+                    None
+                }
+            }
+        }
+    };
+    if let Some(secret) = found {
+        let seed = parse_seed(&secret)?;
+        if home_empty {
+            // Put back for the next start; this one has the seed either way.
+            let _ = keystore.set(Service::Own, user, seed.as_slice());
+        }
+        return Ok(Some(seed));
+    }
+    let unsure = misses
+        .iter()
+        .any(|m| matches!(m.answer, Answer::Locked | Answer::Uncertain));
+    if derived || unsure || !home_empty {
+        return Err(verdict(Mode::Own, &misses));
+    }
+    Ok(None)
 }
 
 /// The OS keystore as the stores reach it, and where this process keeps
@@ -2010,8 +2081,8 @@ mod tests {
         // Rows: the answers -> the status for a team-signed build, for one
         // without a team.
         let rows: [(&[Answer], Option<i32>, Option<i32>); 10] = [
-            (&[Gone], Some(20), Some(20)),
-            (&[Gone, Gone, Gone], Some(20), Some(20)),
+            (&[Gone], Some(20), Some(22)),
+            (&[Gone, Gone, Gone], Some(20), Some(22)),
             (&[NotTrusted], Some(20), Some(22)),
             (&[Gone, NotTrusted], Some(20), Some(22)),
             (&[Locked], Some(21), Some(21)),
@@ -2189,6 +2260,80 @@ mod tests {
         fake.update_to(Mode::Own);
         assert_eq!(start(&dir, &fake).unwrap().as_slice(), seed.as_slice());
         assert_eq!(load_identity(&dir, &fake).public_key(), public);
+        // Even with the team's item gone, a build without a team never
+        // decides the key is lost.
+        fake.remove(OWN, "endpoint-ep1");
+        let items = fake.names();
+        fake.update_to(Mode::Files);
+        assert_eq!(status(start(&dir, &fake)), Some(22));
+        assert_eq!(identity_bytes(&dir), before);
+        assert_eq!(fake.names(), items);
+        assert!(!dir.join(FILE_KEY_FILE).exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The seed has not moved yet (its old item answered locked or
+    /// uncertain while the key moved) and relay state was derived from it:
+    /// the seed read at start finds no seed in the build's own item, and
+    /// that decides nothing, since the record says the secrets are not kept
+    /// there yet. Relays are off this run; the next start moves the seed.
+    #[test]
+    fn a_seed_not_moved_yet_is_not_lost_with_derived_state() {
+        for answer in [Answer::Locked, Answer::Uncertain] {
+            let fake = FakeKeystore::new(Mode::Shared);
+            let dir = temp_dir("seedunmoved");
+            let (public, seed) = made_by(&dir, &fake, Mode::Shared);
+            fake.open_to_all();
+            fake.update_to(Mode::Own);
+            fake.answer(SHARED, SEED, Some(answer));
+            let loaded = load_identity(&dir, &fake);
+            assert_eq!(loaded.public_key(), public);
+            assert!(loaded.move_failed().is_some());
+            let now = relay_seed_in(&dir, "ep1", loaded.storage(), &fake.keystore(), true);
+            assert_eq!(status(now), None, "{answer:?}");
+            assert!(!fake.holds(OWN, SEED));
+            fake.answer(SHARED, SEED, None);
+            assert_eq!(start(&dir, &fake).unwrap().as_slice(), seed.as_slice());
+            let now = relay_seed_in(&dir, "ep1", KeyStorage::OsKeystore, &fake.keystore(), true);
+            assert_eq!(now.unwrap().as_slice(), seed.as_slice());
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// After a move, only the build's own item is gone (removed in Keychain
+    /// Access): the key and the seed are still in the earlier build's items
+    /// the move left in place, so they load and are put back, and nothing
+    /// is lost. Gone there too, they are lost.
+    #[test]
+    fn a_key_still_in_the_item_it_moved_from_is_not_lost() {
+        let fake = FakeKeystore::new(Mode::Shared);
+        let dir = temp_dir("idretained");
+        let (public, seed) = made_by(&dir, &fake, Mode::Shared);
+        fake.open_to_all();
+        fake.update_to(Mode::Own);
+        start(&dir, &fake).unwrap();
+        assert_eq!(record(&dir, IDENTITY_FILE).storage, OWN_KEYCHAIN);
+        fake.remove(OWN, "endpoint-ep1");
+        fake.remove(OWN, SEED);
+        fake.update_to(Mode::Own);
+        let loaded = load_identity(&dir, &fake);
+        assert_eq!(loaded.public_key(), public);
+        assert_eq!(loaded.move_failed(), None);
+        assert!(fake.holds(OWN, "endpoint-ep1"));
+        assert_eq!(own_seed(&fake).as_deref(), Some(seed.as_slice()));
+        // The seed alone gone from the own item.
+        fake.remove(OWN, SEED);
+        let now = relay_seed_in(&dir, "ep1", KeyStorage::OsKeystore, &fake.keystore(), true);
+        assert_eq!(now.unwrap().as_slice(), seed.as_slice());
+        assert_eq!(own_seed(&fake).as_deref(), Some(seed.as_slice()));
+        // Control: gone everywhere.
+        for name in ["endpoint-ep1", SEED] {
+            fake.remove(OWN, name);
+            fake.remove(SHARED, name);
+        }
+        let now = relay_seed_in(&dir, "ep1", KeyStorage::OsKeystore, &fake.keystore(), true);
+        assert_eq!(status(now), Some(20));
+        assert_eq!(status(start(&dir, &fake)), Some(20));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2315,8 +2460,10 @@ mod tests {
                     let loaded = loaded.unwrap();
                     assert_eq!(loaded.public_key(), public, "{row}");
                     assert!(loaded.move_failed().is_some(), "{row}");
-                    let now = relay_seed_in(&dir, "ep1", loaded.storage(), &fake.keystore(), false);
-                    assert!(now.is_err(), "{row}");
+                    // Relay state derived from the seed is here: still
+                    // nothing decided, relays are off this run.
+                    let now = relay_seed_in(&dir, "ep1", loaded.storage(), &fake.keystore(), true);
+                    assert_eq!(status(now), None, "{row}");
                 }
             }
             assert_eq!(identity_bytes(&dir), before, "{row}");
