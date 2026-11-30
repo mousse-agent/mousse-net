@@ -106,10 +106,15 @@ pub const FEATURES: &[&str] = &[
     // `confirmed` on `join`, `join.check` and `join.probe`, and `host_device`
     // and `needs_confirm` in the `join.check` reply (`pairing::admit`).
     "confirmed-link",
-    // Pair with IP: `invite.create {kind: "direct"}`, `join.direct`,
-    // `join.direct.cancel` and their events (`pairing/direct.rs`).
-    "pair-with-ip",
 ];
+
+/// Listed only while Pair with IP is on (`crate::direct::enabled`: this
+/// build speaks wire minor 4). `pair-with-ip`: `invite.create {kind:
+/// "direct"}`, `join.direct`, `join.direct.cancel` and their events
+/// (`pairing/direct.rs`). `pair-with-ip-names`: `join.direct` also takes a
+/// computer name (`<name>:<port>`, answering `not_found` when it does not
+/// resolve), and `invite.create` may give `host_name`.
+const DIRECT_FEATURES: [&str; 2] = ["pair-with-ip", "pair-with-ip-names"];
 
 /// `serve --front`: the app binds the front addresses and runs mDNS
 /// (`hello` `front`, `front.*`; Phase 1b §1.6). Listed only with `--front`.
@@ -1328,6 +1333,10 @@ impl Shared {
             let mut features = FEATURES.to_vec();
             if self.info.front.is_some() {
                 features.push(FRONT);
+            }
+            // Must-fail control (tests only): listed whatever the wire speaks.
+            if crate::direct::enabled() || cfg!(mousse_control = "direct-features-ungated") {
+                features.extend(DIRECT_FEATURES);
             }
             reply["features"] = json!(features);
         }

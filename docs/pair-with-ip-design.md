@@ -529,8 +529,12 @@ invitation, at most 600 s, is gone.
 
 ### Helper protocol as built (phase 2)
 
-What the helper serves; it lists `pair-with-ip` in its features since
-phase 4:
+What the helper serves; it lists `pair-with-ip` and
+`pair-with-ip-names` in its features since phase 4, both only while it
+speaks wire minor 4 (a helper lowered to minor 3 lists neither).
+`pair-with-ip-names` says `join.direct` also takes a computer name
+(`<name>:<port>`, `not_found` when it does not resolve) and
+`invite.create` may give `host_name`:
 
 - **Gate.** Every Pair with IP operation, and the new forms of shared
   ones (`invite.create {kind: "direct"}`, `join.status` without

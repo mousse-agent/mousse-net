@@ -221,7 +221,7 @@ fn pairs_from_the_ops_end_to_end() {
 /// answers, and keeps that address as the owner address, not the name.
 #[test]
 fn a_typed_name_pairs_and_keeps_the_address_it_reached() {
-    let mut r = rig("pip-name", MINOR4);
+    let mut r = rig("pip-name", &[]);
     let inv = invite(&mut r.a);
     let invitation = inv["invitation"].as_str().unwrap().to_owned();
     let address = inv["address"].as_str().unwrap().to_owned();
@@ -480,6 +480,27 @@ fn at_minor_3_every_pair_with_ip_op_is_unsupported() {
     ] {
         let reply = a.request(op, fields);
         assert_eq!(reply["error"], "unsupported", "{op}: {reply}");
+    }
+}
+
+/// A 1.2 app learns Pair with IP and its name dialling from `hello`: both
+/// features are listed at minor 4, and neither by a helper lowered to
+/// minor 3, which answers the ops `unsupported`.
+#[test]
+fn hello_lists_pair_with_ip_only_at_minor_4() {
+    let end = Endpoint::init("pip-feat");
+    for (env, listed) in [(&[][..], true), (MINOR3, false)] {
+        let mut a = end.app("hostA", env);
+        a.hello();
+        let hello = a.call("hello", json!({"proto": [1, 2]}));
+        let features = hello["features"].as_array().cloned().unwrap_or_default();
+        for feature in ["pair-with-ip", "pair-with-ip-names"] {
+            assert_eq!(
+                features.contains(&json!(feature)),
+                listed,
+                "{feature} with {env:?}: {hello}"
+            );
+        }
     }
 }
 

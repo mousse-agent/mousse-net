@@ -79,6 +79,7 @@ Additions only. A 1.2 helper serves a 1.1 app unchanged.
   | `version-refusals` | `unsupported_version {peer_minor}` on `dial`, `peer_minor` on `dial.failed`, the `peer.incompatible` event, `version_refusal` on `peers.list` and `grants.list` rows (below) |
   | `confirmed-link` | `arrival: "link"` with `confirmed` on `join`, `join.probe` and `join.check`; `host_device` and `needs_confirm` in the `join.check` reply (§4, `spec/wire.md` 10.1) |
   | `pair-with-ip` | `invite.create {kind: "direct"}`, `join.direct`, `join.direct.cancel`, `join.progress`, `join.direct.ended`, kind 3 `approval` fields, `join.status {}` and `join.ack {invitation}` (`docs/pair-with-ip-design.md` §4). Listed from wire minor 4; a helper that speaks less (an older build, or a debug build lowered with `MOUSSE_NET_TEST_HELLO_MINOR`) lists nothing and answers these `unsupported` |
+  | `pair-with-ip-names` | `join.direct` with a computer name (`<name>:<port>`) and its `not_found` error; `host_name` in the `invite.create {kind: "direct"}` reply (`docs/pair-with-ip-design.md` §4, `spec/wire.md` 10.9). Listed with `pair-with-ip`, from wire minor 4 only |
 
 - **Refusals for version** (`docs/pair-with-ip-design.md` §5). When a
   connection with a paired device closes with `UNSUPPORTED_VERSION`, the

@@ -65,6 +65,7 @@ control = [
   { name = "direct-cancelled-recovery-open", breaks = "a new join attaches to the recovery of a join cancelled while away", env = { RUSTFLAGS = '--cfg mousse_control="direct-cancelled-recovery-open"' } },
   { name = "direct-unrecorded-cancel-unblocked", breaks = "a join whose cancel could not be stored can be started again in the same process", env = { RUSTFLAGS = '--cfg mousse_control="direct-unrecorded-cancel-unblocked"' } },
   { name = "direct-fence-shared", breaks = "one forgotten host makes every other recovery report removed", env = { RUSTFLAGS = '--cfg mousse_control="direct-fence-shared"' } },
+  { name = "direct-features-ungated", breaks = "hello lists pair-with-ip and pair-with-ip-names whatever wire minor the helper speaks", env = { RUSTFLAGS = '--cfg mousse_control="direct-features-ungated"' } },
 ]
 
 [[check]]
