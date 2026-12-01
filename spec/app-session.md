@@ -192,9 +192,25 @@ prove that an in-flight send cannot still be admitted. A send can enter the
 queue while a turn is active. Observe queue and turn events for delivery state.
 
 For a thread send, the staged keys are `content` and `images`. A staged
-value contains the JSON encoding of the value it replaces. General file
-attachments are refused on this method. Bot file attachments use the separate
-flow below.
+value contains the JSON encoding of the value it replaces. Bot file attachments
+use the separate flow below.
+
+A host that takes other files on a thread send advertises `threadFiles` in
+`net.info`: `{v:1,maxFiles,maxBytes,extensions}`, where `maxBytes` bounds all of
+one message's files together before base64 and `extensions` lists the accepted
+lower-case extensions without the dot. It requires
+`routed["orchestrator.send"]` 11 or later (`routed["queue.enqueue"]` 4 or later
+for a queued message). Send them as `files:[{name,data}]`, with `data` as
+base64, either inline or as a third staged key `files` on the same send. The
+host checks each file's extension and first bytes, refuses the message as a
+whole with `file_unsupported` or `file_too_large`, and otherwise keeps the files
+on the host and names them in the message text as an
+`[Attached files: name (path), ...]` line. Without `threadFiles`, send images
+only: an older host refuses `files` with `bad_request`. Any other key, such as
+`attachments`, is still refused. A device without chat access cannot send
+files. With `routed["thread.attachedFile"]`, a device that can read the thread
+reads such a file back with `{threadId,path,offset?}` in pages of at most
+40 KiB, shaped like `bots.chat.file`.
 
 ### Bots
 
