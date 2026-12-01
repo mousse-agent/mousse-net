@@ -2,7 +2,9 @@
 //! dialled through the relay first; its own routes are tried in the
 //! background, and a direct path takes over (`path.reopen`) unless the
 //! relayed one is quicker by more than `RELAY_SWITCH_MARGIN_MS`. If the
-//! direct path drops, the relay carries the host again.
+//! direct path drops, the relay carries the host again. A relay that has
+//! not passed step 1 within `RELAY_HEAD_START_MS` races the host's own
+//! routes, and only the first to pass step 1 is let in.
 //!
 //! Host A is reached directly only through a loopback proxy this file
 //! runs, which can add delay or cut every connection. Loopback counts as
@@ -121,7 +123,44 @@ struct Fx {
 }
 
 /// `class`: what B counts the proxy's route as, when not the LAN.
-fn setup(tag: &str, delay: Duration, class: Option<&str>) -> Fx {
+fn setup(tag: &str, delay: Duration, class: Option<&'static str>) -> Fx {
+    setup_case(
+        tag,
+        Case {
+            delay,
+            class,
+            ..Case::default()
+        },
+    )
+}
+
+/// How a case differs from the plain one.
+#[derive(Default)]
+struct Case {
+    /// Added by the proxy to each chunk, both ways.
+    delay: Duration,
+    /// What B counts the proxy's route as, when not the LAN.
+    class: Option<&'static str>,
+    /// A's limits after its restart, on top of `FAST`.
+    a_env: Vec<(&'static str, &'static str)>,
+    /// B's limits after its restart, on top of `FAST`.
+    b_env: Vec<(&'static str, &'static str)>,
+    /// While B is down, the relay stops carrying anything: it takes B's
+    /// circuits and never answers.
+    relay_silent: bool,
+    /// While B is down, A removes B's grant.
+    remove_grant: bool,
+}
+
+fn setup_case(tag: &str, case: Case) -> Fx {
+    let Case {
+        delay,
+        class,
+        a_env,
+        b_env,
+        relay_silent,
+        remove_grant,
+    } = case;
     let relay = Relay::start();
     let a_end = Endpoint::init(&format!("{tag}a"));
     let b_end = Endpoint::init(&format!("{tag}b"));
@@ -149,7 +188,9 @@ fn setup(tag: &str, delay: Duration, class: Option<&str>) -> Fx {
     // A again, on a new port: the route in B's ticket stops answering, and
     // the proxy is B's only way to A directly.
     a.kill();
-    a = a_end.app("hostA", &FAST);
+    let mut env = FAST.to_vec();
+    env.extend_from_slice(&a_env);
+    a = a_end.app("hostA", &env);
     let port = a.hello()["port"].as_u64().unwrap();
     wait_until("A registered again", || {
         let list = a.call("relay.list", json!({}));
@@ -169,10 +210,26 @@ fn setup(tag: &str, delay: Duration, class: Option<&str>) -> Fx {
         let port = proxy.route.rsplit(':').next().unwrap();
         format!("{port}={class}")
     });
+    if remove_grant {
+        let list = a.call("grants.list", json!({}));
+        let grant = list["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["identity"] == b_id.as_str())
+            .map(|g| g["grant"].clone())
+            .unwrap();
+        let removed = a.call("grant.remove", json!({"grant": grant}));
+        assert!(removed.get("error").is_none(), "{removed}");
+    }
+    if relay_silent {
+        relay.cut();
+    }
     let mut env = FAST.to_vec();
     if let Some(map) = &map {
         env.push(("TEST_CLASS_MAP", map));
     }
+    env.extend_from_slice(&b_env);
     b = b_end.app("peerB", &env);
     b.hello();
     Fx {
@@ -316,6 +373,99 @@ fn the_relay_carries_the_host_again_when_the_direct_path_drops() {
         &mut fx.a,
         b"relayed again",
     );
+}
+
+// ---------------------------------------------------------------------------
+// The relay's head start
+
+/// B's relay dial limit, far past the test's wait: through the relay
+/// alone, a silent relay would hold B's first dial that long.
+const RELAY_STALLS: (&str, &str) = ("VIA_RELAY_DIAL_MS", "60000");
+
+/// The outbound `conn.up`s on `app` so far.
+fn outs(app: &App) -> Vec<Value> {
+    app.events("conn.up")
+        .into_iter()
+        .filter(|m| m["dir"] == "out")
+        .collect()
+}
+
+/// The relay takes B's circuit and never answers: once the relay's head
+/// start is over, B's working direct route races it and is the path that
+/// comes up, without waiting out the relay's dial limit. It is the only
+/// one.
+#[test]
+fn a_silent_relay_does_not_hold_back_a_working_direct_route() {
+    let mut fx = setup_case(
+        "rf6",
+        Case {
+            relay_silent: true,
+            b_env: vec![RELAY_STALLS],
+            ..Case::default()
+        },
+    );
+    let first = nth_up(&fx.b, 0);
+    assert_eq!(first["route"]["kind"], "tcp", "{first}");
+    let direct = first["conn"].as_u64().unwrap();
+    carry(&mut fx.b, direct, &mut fx.a, b"past a silent relay");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(outs(&fx.b).len(), 1, "{:?}", outs(&fx.b));
+    assert!(fx.b.events("conn.down").is_empty());
+}
+
+/// The host itself refuses B on the direct route while the relay is
+/// silent: that refusal is B's answer, without waiting for the relay,
+/// and B does not dial A again until something changes.
+#[test]
+fn the_hosts_refusal_on_the_direct_route_ends_the_dial_past_a_silent_relay() {
+    let fx = setup_case(
+        "rf7",
+        Case {
+            relay_silent: true,
+            remove_grant: true,
+            a_env: vec![("JOIN_PROOF_WAIT_MS", "1000")],
+            b_env: vec![RELAY_STALLS],
+            ..Case::default()
+        },
+    );
+    let a_id = fx.a.identity.clone();
+    let failed =
+        fx.b.event("dial.failed", |m| m["identity"] == a_id.as_str());
+    assert_eq!(failed["why"], "not_authorized", "{failed}");
+    assert!(failed["retry_ms"].is_null(), "parked: {failed}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        fx.b.events("dial.failed").len(),
+        1,
+        "parked after the refusal"
+    );
+    assert!(outs(&fx.b).is_empty(), "{:?}", outs(&fx.b));
+}
+
+/// With no head start, the relay passes step 1 while B's search on its
+/// slow direct route is still out: the relayed path is let in, the
+/// search's tries end there, and the direct route then takes over by the
+/// usual upgrade. Two paths in all: the raced search let none in.
+#[test]
+fn a_relay_that_passes_step_1_first_ends_the_search_it_raced() {
+    let mut fx = setup_case(
+        "rf8",
+        Case {
+            delay: Duration::from_millis(300),
+            b_env: vec![("RELAY_HEAD_START_MS", "0")],
+            ..Case::default()
+        },
+    );
+    let relayed = nth_up(&fx.b, 0);
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    let relayed = relayed["conn"].as_u64().unwrap();
+    let reopen = fx.b.event("path.reopen", |m| m["from"] == relayed);
+    let direct = reopen["conn"].as_u64().unwrap();
+    fx.b.call("path.reopened", json!({"conn": direct}));
+    let down = fx.b.event("conn.down", |m| m["conn"] == relayed);
+    assert_eq!(down["reason"], "path_replaced", "{down}");
+    carry(&mut fx.b, direct, &mut fx.a, b"moved after the race");
+    assert_eq!(outs(&fx.b).len(), 2, "{:?}", outs(&fx.b));
 }
 
 // ---------------------------------------------------------------------------

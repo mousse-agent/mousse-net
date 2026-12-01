@@ -53,8 +53,8 @@ pub use caller::DirectDialPause;
 pub use caller::{
     is_lan_route, route_rank, Caller, CandidateSource, CodeEntry, DirectCancel, DirectCancelFailed,
     DirectDialFailure, DirectJoin, DirectJoinEvent, DirectJoined, DirectPins, DirectResumed,
-    DirectSetup, JoinOutcome, LaterCandidates, NoCode, PathEvent, Reached, RouteClass, Search,
-    Step1Failures,
+    DirectSetup, Found, JoinOutcome, LaterCandidates, NoCode, PathEvent, Reached, RouteClass,
+    Search, Step1, Step1Failures,
 };
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use conn::{
