@@ -192,6 +192,21 @@ impl Resolver for Answers {
     }
 }
 
+/// A resolver that answers `answer` after `after`.
+struct Late {
+    after: Duration,
+    answer: Vec<SocketAddr>,
+}
+
+impl Resolver for Late {
+    fn resolve<'a>(&'a self, _name: &'a str, _port: u16) -> ResolveFuture<'a> {
+        Box::pin(async move {
+            tokio::time::sleep(self.after).await;
+            Ok(self.answer.clone())
+        })
+    }
+}
+
 async fn within<T>(what: &str, limit: Duration, fut: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(limit, fut)
         .await
@@ -807,6 +822,82 @@ async fn a_name_is_ranked_by_the_address_it_resolves_to() {
     caller.use_resolver(Arc::new(Answers {
         calls: AtomicUsize::new(0),
         answers: vec![vec![lan]],
+    }));
+    let named = route(&format!("tcp://desk.test:{}", lan.port()));
+    let (_conn, reached) = within(
+        "the search",
+        Duration::from_secs(15),
+        caller.search(
+            Search::of(vec![tcp(tail), named.clone()]),
+            e.host.identity(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reached.route, named);
+    assert_eq!(reached.class, RouteClass::Lan);
+    assert_eq!(
+        tail_taken.load(Ordering::SeqCst),
+        0,
+        "the tailnet was dialled"
+    );
+}
+
+/// A name that is still being resolved may be LAN, so it holds a ready
+/// tailnet candidate back for the LAN head start, and no longer: a slow
+/// lookup of an unrelated name does not delay the tailnet until it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_name_holds_the_tailnet_back_for_the_lan_head_start_only() {
+    let e = engine().await;
+    let (tail, _) = relay(e.addr).await;
+    let mut caller = granted(
+        &e,
+        Arc::new(ManualClock::new()),
+        &[("LAN_HEAD_START_MS", 1_000), ("DIAL_TIMEOUT_MS", 10_000)],
+    );
+    with_tailnet(&mut caller, &[tail]);
+    caller.use_resolver(Arc::new(Late {
+        after: Duration::from_secs(60),
+        answer: Vec::new(),
+    }));
+    let named = route("tcp://slow.test:31753");
+    let t0 = Instant::now();
+    let (_conn, reached) = within(
+        "the search",
+        Duration::from_secs(15),
+        caller.search(Search::of(vec![tcp(tail), named]), e.host.identity()),
+    )
+    .await
+    .unwrap();
+    let took = t0.elapsed();
+    assert_eq!(reached.route, tcp(tail));
+    assert_eq!(reached.class, RouteClass::Tailnet);
+    assert!(
+        took >= Duration::from_secs(1),
+        "no LAN head start: {took:?}"
+    );
+    assert!(
+        took < Duration::from_secs(5),
+        "waited for the name: {took:?}"
+    );
+}
+
+/// A name that resolves to the LAN within the head start still keeps the
+/// LAN's place: the faster tailnet candidate is never dialled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_resolved_to_the_lan_within_the_head_start_beats_the_tailnet() {
+    let e = engine().await;
+    let (lan, _) = slow_relay(e.addr, Duration::from_millis(300)).await;
+    let (tail, tail_taken) = relay(e.addr).await;
+    let mut caller = granted(
+        &e,
+        Arc::new(ManualClock::new()),
+        &[("LAN_HEAD_START_MS", 3_000)],
+    );
+    with_tailnet(&mut caller, &[tail]);
+    caller.use_resolver(Arc::new(Late {
+        after: Duration::from_millis(300),
+        answer: vec![lan],
     }));
     let named = route(&format!("tcp://desk.test:{}", lan.port()));
     let (_conn, reached) = within(

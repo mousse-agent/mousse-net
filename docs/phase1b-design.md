@@ -182,8 +182,9 @@ is an allowlist: an address in none of the first three rows is
   search, never from a remembered list (§1.5), and filtered through the
   approvals (§1.3). Each candidate gets the class of its address
   (`AddrPolicy::class_of`); a hostname gets the class of the best address
-  it resolves to, within the try's timeout, and the classes after LAN wait
-  while names resolve. The order is by class: LAN, tailnet, internet and
+  it resolves to, within the try's timeout. The tailnet waits for names
+  being resolved for `LAN_HEAD_START_MS` at most; the classes after it
+  wait while names resolve. The order is by class: LAN, tailnet, internet and
   tunnel, then SSH. Within a class the last working route comes first,
   then owner addresses, approved hints, then browse results. At most
   `DIAL_MAX_CANDIDATES` are dialled, and `DIAL_LAN_RESERVED` of those
@@ -198,9 +199,11 @@ is an allowlist: an address in none of the first three rows is
      results are candidates from the start.
   2. **Tailnet**, `LAN_HEAD_START_MS` after LAN when a LAN candidate was
      known at the start (stored, owner-entered, a fresh browse, or a name
-     that resolved to the LAN). With no known LAN candidate it starts at
-     once: a browse still running never holds the tailnet back. It starts
-     early once every LAN candidate failed.
+     that resolved to the LAN), or while a name is still being resolved
+     (it may be LAN). With no known LAN candidate and no name to resolve it
+     starts at once: a browse still running never holds the tailnet back.
+     It starts early once every name is resolved and every LAN candidate
+     failed.
   3. **Internet and tunnel**, `TIER_HEAD_START_MS` after the tailnet (at
      once if there is no LAN or tailnet candidate), or earlier once every
      class before it is done.
