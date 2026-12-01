@@ -207,6 +207,24 @@ impl Resolver for Late {
     }
 }
 
+/// A resolver that answers each name after its own wait.
+struct ByName(Vec<(&'static str, Duration, Vec<SocketAddr>)>);
+
+impl Resolver for ByName {
+    fn resolve<'a>(&'a self, name: &'a str, _port: u16) -> ResolveFuture<'a> {
+        let (after, answer) = self
+            .0
+            .iter()
+            .find(|(n, _, _)| *n == name)
+            .map(|(_, after, answer)| (*after, answer.clone()))
+            .unwrap_or((Duration::ZERO, Vec::new()));
+        Box::pin(async move {
+            tokio::time::sleep(after).await;
+            Ok(answer)
+        })
+    }
+}
+
 async fn within<T>(what: &str, limit: Duration, fut: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(limit, fut)
         .await
@@ -916,6 +934,54 @@ async fn a_name_resolved_to_the_lan_within_the_head_start_beats_the_tailnet() {
         tail_taken.load(Ordering::SeqCst),
         0,
         "the tailnet was dialled"
+    );
+}
+
+/// Only numeric tailnet candidates skip the wait for names being resolved.
+/// A name resolved to the tailnet may also hold public addresses, so it
+/// waits for every name: its public address is not dialled while an
+/// unrelated name is still being resolved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_resolved_to_the_tailnet_waits_for_the_other_names() {
+    let e = engine().await;
+    // A tailnet address that refuses, then a public one that answers.
+    let dead = {
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        gone.local_addr().unwrap()
+    };
+    let (public, public_taken) = relay(e.addr).await;
+    let mut caller = granted(
+        &e,
+        Arc::new(ManualClock::new()),
+        &[("LAN_HEAD_START_MS", 500), ("DIAL_TIMEOUT_MS", 10_000)],
+    );
+    caller.use_addr_policy(
+        AddrPolicy::debug()
+            .with_class_map(&format!("{}=tailnet,{}=public", dead.port(), public.port()))
+            .unwrap(),
+    );
+    caller.use_resolver(Arc::new(ByName(vec![
+        ("mixed.test", Duration::ZERO, vec![dead, public]),
+        ("slow.test", Duration::from_secs(4), Vec::new()),
+    ])));
+    let mixed = route(&format!("tcp://mixed.test:{}", public.port()));
+    let slow = route("tcp://slow.test:31753");
+    let t0 = Instant::now();
+    let (_conn, reached) = within(
+        "the search",
+        Duration::from_secs(15),
+        caller.search(Search::of(vec![mixed.clone(), slow]), e.host.identity()),
+    )
+    .await
+    .unwrap();
+    let took = t0.elapsed();
+    assert_eq!(reached.route, mixed);
+    assert_eq!(public_taken.load(Ordering::SeqCst), 1);
+    // The slow name resolves to nothing after 4 s; only then may the mixed
+    // name, and so its public address, be dialled.
+    assert!(
+        took >= Duration::from_millis(3_900),
+        "dialled before the other name was done: {took:?}"
     );
 }
 

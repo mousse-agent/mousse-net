@@ -182,14 +182,15 @@ is an allowlist: an address in none of the first three rows is
   search, never from a remembered list (§1.5), and filtered through the
   approvals (§1.3). Each candidate gets the class of its address
   (`AddrPolicy::class_of`); a hostname gets the class of the best address
-  it resolves to, within the try's timeout. The tailnet waits for names
-  being resolved for `LAN_HEAD_START_MS` at most; the classes after it
-  wait while names resolve. The order is by class: LAN, tailnet, internet and
-  tunnel, then SSH. Within a class the last working route comes first,
-  then owner addresses, approved hints, then browse results. At most
-  `DIAL_MAX_CANDIDATES` are dialled, and `DIAL_LAN_RESERVED` of those
-  places (at most half) are kept for LAN candidates, browse results
-  included.
+  it resolves to, within the try's timeout. Numeric tailnet candidates
+  wait for names being resolved for `LAN_HEAD_START_MS` at most; a name
+  resolved to the tailnet (it may also hold public addresses) and the
+  classes after the tailnet wait while names resolve. The order is by
+  class: LAN, tailnet, internet and tunnel, then SSH. Within a class the
+  last working route comes first, then owner addresses, approved hints,
+  then browse results. At most `DIAL_MAX_CANDIDATES` are dialled, and
+  `DIAL_LAN_RESERVED` of those places (at most half) are kept for LAN
+  candidates, browse results included.
 - **Concurrency.** Each class keeps 1a's race, `DIAL_PARALLEL` tries at
   once. A `tcp` try gets `DIAL_TIMEOUT_MS`, a `ws`/`wss` one
   `WS_DIAL_TIMEOUT_MS`, an `ssh` one `SSH_DIAL_TIMEOUT_MS`.
