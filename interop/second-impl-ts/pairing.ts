@@ -3,7 +3,8 @@ import { byteString, decode, encode, fields, hex, record, requireThat, uint, utf
 import { initiate, respond } from './cpace.ts';
 import { Gate, step2, Streams } from './session.ts';
 import type { Grant, Traffic } from './session.ts';
-import { attemptSession, bindingTranscript, checkJoinerExpiry, decodeTicket, encodeTicket, errorNumber, hello, joinProof } from './wire.ts';
+import { attemptSession, bindingTranscript, checkJoinerExpiry, decodeTicket, encodeTicket, errorNumber, fitsAgreedMinor, hello,
+  joinProof } from './wire.ts';
 import type { Control, ErrorName, Ticket } from './wire.ts';
 
 export interface RandomDraws {
@@ -270,6 +271,10 @@ export class PairingHost {
     if (!gate.state.startsWith('closed:') && gate.version === undefined && msg.type !== 'HELLO') {
       return [close(conn, gate, 'protocol_error')];
     }
+    if (!gate.state.startsWith('closed:') && gate.version !== undefined && !fitsAgreedMinor(msg, gate.version)) {
+      this.stopAttempts(connection);
+      return [close(conn, gate, 'protocol_error'), ...this.checkExhausted()];
+    }
     const rejected = checked(gate, conn, msg);
     if (rejected) {
       if (rejected.some(effect => 'close' in effect)) {
@@ -535,6 +540,10 @@ export class PairingJoiner {
   receive(msg: Control): Effect[] {
     const conn = this.connection!;
     if (conn.gate.state === 'awaiting_authorization' && conn.gate.version === undefined && msg.type !== 'HELLO') {
+      return [close(conn.id, conn.gate, 'protocol_error')];
+    }
+    if (conn.gate.version !== undefined && !fitsAgreedMinor(msg, conn.gate.version)) {
+      this.clearAttempt();
       return [close(conn.id, conn.gate, 'protocol_error')];
     }
     const proofAnswer = conn.gate.state === 'awaiting_proof_answer';

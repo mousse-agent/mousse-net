@@ -1,6 +1,10 @@
-//! Pair with IP's messages are defined only from minor 4. This build agrees
-//! minor 3, so a peer that sends one anyway is closed for a protocol error
-//! before its role sees it.
+//! Pair with IP's messages are defined only from minor 4. A host that
+//! speaks minor 3 (this build lowered with `MOUSSE_NET_TEST_HELLO_MINOR=3`,
+//! as an older peer) agrees minor 3, so a peer that sends one anyway is
+//! closed for a protocol error before its role sees it.
+//!
+//! The variable is process wide, so this binary holds this one test only.
+#![cfg(debug_assertions)]
 
 mod common;
 
@@ -12,14 +16,13 @@ use mousse_net_core::mux::{Mux, MuxEvent, MuxRole};
 use mousse_net_core::pairing::DirectLookup;
 use mousse_net_core::ErrorCode;
 use mousse_net_io::certs::CertManager;
+use mousse_net_io::conn::TEST_HELLO_MINOR_VAR;
 use mousse_net_io::{tls, Clock, ManualClock, TlsPolicy};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-// This build still speaks minor 3; raising the minor to 4 changes this test.
-const _: () = assert!(VersionSupport::LOCAL.minor < DIRECT_MINOR_VERSION);
-
 #[tokio::test(start_paused = true)]
 async fn a_join_direct_on_a_minor_3_connection_is_a_protocol_error() {
+    std::env::set_var(TEST_HELLO_MINOR_VAR, (DIRECT_MINOR_VERSION - 1).to_string());
     let host = TestHost::start(new_signer()).await;
     let clock = Arc::new(ManualClock::new());
     let cert = CertManager::new(new_signer(), clock.clone())

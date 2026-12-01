@@ -2,11 +2,11 @@
 //! §1.4 steps 8 and 9, §1.6). The check `pair-with-ip.helper` runs this
 //! file.
 //!
-//! Two helpers on loopback. Pair with IP needs wire minor 4, which a debug
-//! helper speaks with `MOUSSE_NET_TEST_HELLO_MINOR=4`; without it every
-//! Pair with IP operation answers `unsupported`. A debug helper takes
-//! loopback as a local network address, so the `lan` way offers
-//! `127.0.0.1:<port>` and the joiner may type it.
+//! Two helpers on loopback. Pair with IP needs wire minor 4, this build's;
+//! a helper lowered to minor 3 (`MOUSSE_NET_TEST_HELLO_MINOR=3`, as an
+//! older build) answers every Pair with IP operation `unsupported`. A debug
+//! helper takes loopback as a local network address, so the `lan` way
+//! offers `127.0.0.1:<port>` and the joiner may type it.
 
 mod common;
 
@@ -15,7 +15,10 @@ use std::time::{Duration, Instant};
 use common::*;
 use serde_json::{json, Value};
 
-const MINOR4: &[(&str, &str)] = &[("TEST_HELLO_MINOR", "4")];
+/// A helper at minor 3, as a build from before Pair with IP.
+const MINOR3: &[(&str, &str)] = &[("TEST_HELLO_MINOR", "3")];
+/// The same for a CLI command.
+const CLI_MINOR3: &[(&str, &str)] = &[("MOUSSE_NET_TEST_HELLO_MINOR", "3")];
 
 /// A host A and a joiner B at minor 4. Apps drop before their directories.
 struct Rig {
@@ -30,7 +33,7 @@ fn rig(tag: &str, a_env: &[(&str, &str)]) -> Rig {
     let b_end = Endpoint::init(&format!("{tag}b"));
     let mut a = a_end.app("hostA", a_env);
     a.hello();
-    let mut b = b_end.app("peerB", MINOR4);
+    let mut b = b_end.app("peerB", &[]);
     b.hello();
     Rig { a, b, a_end, b_end }
 }
@@ -38,7 +41,7 @@ fn rig(tag: &str, a_env: &[(&str, &str)]) -> Rig {
 /// B again, after it stopped: the same state directory.
 fn restart_b(r: &mut Rig) {
     r.b.kill();
-    let mut b = r.b_end.app("peerB", MINOR4);
+    let mut b = r.b_end.app("peerB", &[]);
     b.hello();
     r.b = b;
 }
@@ -110,7 +113,7 @@ fn none_within(app: &App, quiet: Duration, what: &str, f: impl Fn(&Value) -> boo
 /// and Remove ends it.
 #[test]
 fn pairs_from_the_ops_end_to_end() {
-    let mut r = rig("pip-e2e", MINOR4);
+    let mut r = rig("pip-e2e", &[]);
     let inv = invite(&mut r.a);
     assert_eq!(inv["kind"], "direct", "{inv}");
     assert_eq!(inv["ways"], json!(["lan"]), "{inv}");
@@ -218,7 +221,7 @@ fn pairs_from_the_ops_end_to_end() {
 /// answers, and keeps that address as the owner address, not the name.
 #[test]
 fn a_typed_name_pairs_and_keeps_the_address_it_reached() {
-    let mut r = rig("pip-name", MINOR4);
+    let mut r = rig("pip-name", &[]);
     let inv = invite(&mut r.a);
     let invitation = inv["invitation"].as_str().unwrap().to_owned();
     let address = inv["address"].as_str().unwrap().to_owned();
@@ -249,7 +252,7 @@ fn a_typed_name_pairs_and_keeps_the_address_it_reached() {
 /// whose startup recovery, with no request from the app, claims it.
 #[test]
 fn allow_while_away_is_claimed_by_the_startup_recovery() {
-    let mut r = rig("pip-away", MINOR4);
+    let mut r = rig("pip-away", &[]);
     let inv = invite(&mut r.a);
     let invitation = inv["invitation"].as_str().unwrap().to_owned();
     let code = inv["code"].as_str().unwrap().to_owned();
@@ -293,7 +296,7 @@ fn allow_while_away_is_claimed_by_the_startup_recovery() {
 /// the request, and no new code attempt.
 #[test]
 fn a_join_takes_the_recovery_started_at_startup() {
-    let mut r = rig("pip-take", MINOR4);
+    let mut r = rig("pip-take", &[]);
     let inv = invite(&mut r.a);
     let invitation = inv["invitation"].as_str().unwrap().to_owned();
     let code = inv["code"].as_str().unwrap().to_owned();
@@ -341,7 +344,7 @@ fn a_join_takes_the_recovery_started_at_startup() {
 /// first, no grant is left and the joiner stores nothing.
 #[test]
 fn a_joiner_cancel_wins_over_a_crossing_allow() {
-    let mut r = rig("pip-cross", MINOR4);
+    let mut r = rig("pip-cross", &[]);
     let inv = invite(&mut r.a);
     let invitation = inv["invitation"].as_str().unwrap().to_owned();
     let code = inv["code"].as_str().unwrap().to_owned();
@@ -389,7 +392,7 @@ fn a_joiner_cancel_wins_over_a_crossing_allow() {
 /// away.
 #[test]
 fn decline_ends_the_join() {
-    let mut r = rig("pip-decl", MINOR4);
+    let mut r = rig("pip-decl", &[]);
     let inv = invite(&mut r.a);
     let invitation = inv["invitation"].as_str().unwrap().to_owned();
     let id = join(&mut r.b, &inv, inv["code"].as_str().unwrap());
@@ -410,9 +413,7 @@ fn decline_ends_the_join() {
 /// afterwards finds none. Takes a minute: the lifetime cannot be shorter.
 #[test]
 fn an_expired_invitation_ends_and_finds_no_join() {
-    let mut env = MINOR4.to_vec();
-    env.push(("DIRECT_INVITE_LIFETIME_SECS", "60"));
-    let mut r = rig("pip-exp", &env);
+    let mut r = rig("pip-exp", &[("DIRECT_INVITE_LIFETIME_SECS", "60")]);
     let inv = invite(&mut r.a);
     let invitation = inv["invitation"].as_str().unwrap().to_owned();
     let ended = r.a.wait("invite.ended", Duration::from_secs(90), |st| {
@@ -432,7 +433,7 @@ fn an_expired_invitation_ends_and_finds_no_join() {
 /// until `join.ack {invitation}` drops it.
 #[test]
 fn join_status_lists_the_completion_until_acknowledged() {
-    let mut r = rig("pip-ack", MINOR4);
+    let mut r = rig("pip-ack", &[]);
     let inv = invite(&mut r.a);
     let invitation = inv["invitation"].as_str().unwrap().to_owned();
     let id = join(&mut r.b, &inv, inv["code"].as_str().unwrap());
@@ -463,9 +464,9 @@ fn join_status_lists_the_completion_until_acknowledged() {
 /// `unsupported`: the new ops, and the new forms of `invite.create`,
 /// `join.status` (no `ticket_hash`) and `join.ack` (by invitation).
 #[test]
-fn without_minor_4_every_pair_with_ip_op_is_unsupported() {
+fn at_minor_3_every_pair_with_ip_op_is_unsupported() {
     let end = Endpoint::init("pip-off");
-    let mut a = end.app("hostA", &[]);
+    let mut a = end.app("hostA", MINOR3);
     a.hello();
     for (op, fields) in [
         ("invite.create", json!({"kind": "direct", "way": "lan"})),
@@ -482,11 +483,32 @@ fn without_minor_4_every_pair_with_ip_op_is_unsupported() {
     }
 }
 
+/// A 1.2 app learns Pair with IP and its name dialling from `hello`: both
+/// features are listed at minor 4, and neither by a helper lowered to
+/// minor 3, which answers the ops `unsupported`.
+#[test]
+fn hello_lists_pair_with_ip_only_at_minor_4() {
+    let end = Endpoint::init("pip-feat");
+    for (env, listed) in [(&[][..], true), (MINOR3, false)] {
+        let mut a = end.app("hostA", env);
+        a.hello();
+        let hello = a.call("hello", json!({"proto": [1, 2]}));
+        let features = hello["features"].as_array().cloned().unwrap_or_default();
+        for feature in ["pair-with-ip", "pair-with-ip-names"] {
+            assert_eq!(
+                features.contains(&json!(feature)),
+                listed,
+                "{feature} with {env:?}: {hello}"
+            );
+        }
+    }
+}
+
 /// At minor 4 a ticket invitation's approval is the 1.1 one: no `kind`,
 /// `state` or `decision`, and one answer ends it.
 #[test]
 fn ticket_approvals_are_unchanged_at_minor_4() {
-    let mut r = rig("pip-tkt", MINOR4);
+    let mut r = rig("pip-tkt", &[]);
     let joined = pair_apps(&mut r.a, &mut r.b);
     for field in ["kind", "state", "decision", "answer_by"] {
         assert!(
@@ -510,15 +532,14 @@ fn ticket_approvals_are_unchanged_at_minor_4() {
 /// question names the device's short id, and both ends report the pairing.
 #[test]
 fn the_cli_pairs_with_the_code_typed_at_a_prompt() {
-    const HELLO: &[(&str, &str)] = &[("MOUSSE_NET_TEST_HELLO_MINOR", "4")];
     let a_end = Endpoint::init("pip-clia");
     let b_end = Endpoint::init("pip-clib");
     let serve = a_end.cli_env(
         &["serve", "--name", "hostA", "--no-mdns", "--port", "0"],
-        HELLO,
+        &[],
     );
     serve.wait_for("ready ");
-    let mut invite = a_end.cli_env(&["invite", "--direct"], HELLO);
+    let mut invite = a_end.cli_env(&["invite", "--direct"], &[]);
     let address = invite.wait_for("ADDRESS ")["ADDRESS ".len()..].to_owned();
     let code = invite.wait_for("CODE ")["CODE ".len()..]
         .split_whitespace()
@@ -526,7 +547,7 @@ fn the_cli_pairs_with_the_code_typed_at_a_prompt() {
         .unwrap()
         .to_owned();
 
-    let mut join = b_end.cli_env(&["join-direct", &address], HELLO);
+    let mut join = b_end.cli_env(&["join-direct", &address], &[]);
     join.wait_for("Type the code");
     join.type_line(&format!("{code}\n"));
     let waiting = join.wait_for("waiting for Allow on the host");
@@ -545,11 +566,9 @@ fn the_cli_pairs_with_the_code_typed_at_a_prompt() {
 fn rig_with(tag: &str, b_env: &[(&str, &str)]) -> Rig {
     let a_end = Endpoint::init(&format!("{tag}a"));
     let b_end = Endpoint::init(&format!("{tag}b"));
-    let mut a = a_end.app("hostA", MINOR4);
+    let mut a = a_end.app("hostA", &[]);
     a.hello();
-    let mut env = MINOR4.to_vec();
-    env.extend_from_slice(b_env);
-    let mut b = b_end.app("peerB", &env);
+    let mut b = b_end.app("peerB", b_env);
     b.hello();
     Rig { a, b, a_end, b_end }
 }
@@ -559,7 +578,7 @@ fn rig_with(tag: &str, b_env: &[(&str, &str)]) -> Rig {
 /// `removed`, lists no completion and keeps the host forgotten.
 #[test]
 fn a_forget_while_a_repair_waits_stores_nothing() {
-    let mut r = rig("pip-fgt", MINOR4);
+    let mut r = rig("pip-fgt", &[]);
     pair_apps(&mut r.a, &mut r.b);
     let inv = invite(&mut r.a);
     let invitation = inv["invitation"].as_str().unwrap().to_owned();
@@ -603,9 +622,7 @@ fn a_forget_drops_the_kept_record_of_a_join_to_that_host() {
     approval_for(&r.a, &invitation, |m| m["decision"] == "allowed");
     let asked = r.a.events("approval").len();
 
-    let mut env = MINOR4.to_vec();
-    env.extend_from_slice(&fast);
-    let mut b = r.b_end.app("peerB", &env);
+    let mut b = r.b_end.app("peerB", &fast);
     b.hello();
     r.b = b;
     std::thread::sleep(Duration::from_millis(1500));
@@ -632,9 +649,7 @@ fn a_helper_paused_at_startup_recovers_nothing_until_it_resumes() {
 
     let journal = r.b_end.dir.join("revoke.journal");
     std::fs::write(&journal, b"not a journal").unwrap();
-    let mut env = MINOR4.to_vec();
-    env.extend_from_slice(&b_env);
-    let mut b = r.b_end.app("peerB", &env);
+    let mut b = r.b_end.app("peerB", &b_env);
     let hello = b.hello();
     assert!(hello["paused"].is_string(), "{hello}");
     r.b = b;
@@ -659,7 +674,7 @@ fn a_helper_paused_at_startup_recovers_nothing_until_it_resumes() {
 /// `join.status` (with those whose names do not read) and left in place.
 #[test]
 fn join_status_counts_a_kept_record_that_does_not_read() {
-    let mut r = rig("pip-unread", MINOR4);
+    let mut r = rig("pip-unread", &[]);
     let inv = invite(&mut r.a);
     let invitation = inv["invitation"].as_str().unwrap().to_owned();
     join(&mut r.b, &inv, inv["code"].as_str().unwrap());
@@ -685,9 +700,9 @@ fn join_status_counts_a_kept_record_that_does_not_read() {
 /// role on both sides and takes the other request away.
 #[test]
 fn two_devices_get_their_own_requests_and_the_allowed_one_its_role() {
-    let mut r = rig("pip-two", MINOR4);
+    let mut r = rig("pip-two", &[]);
     let c_end = Endpoint::init("pip-twoc");
-    let mut c = c_end.app("peerC", MINOR4);
+    let mut c = c_end.app("peerC", &[]);
     c.hello();
     let inv = invite(&mut r.a);
     let invitation = inv["invitation"].as_str().unwrap().to_owned();
@@ -720,26 +735,24 @@ fn two_devices_get_their_own_requests_and_the_allowed_one_its_role() {
     drop(c);
 }
 
-const CLI_HELLO: &[(&str, &str)] = &[("MOUSSE_NET_TEST_HELLO_MINOR", "4")];
-
-/// Without wire minor 4 the CLI refuses before anything happens:
-/// `join-direct` asks for no code, and `invite --direct` asks the running
-/// host (which speaks minor 4) for nothing.
+/// A build at minor 3 refuses before anything happens: `join-direct` asks
+/// for no code, and `invite --direct` asks the running host (which speaks
+/// minor 4) for nothing.
 #[test]
-fn the_cli_refuses_pair_with_ip_without_minor_4() {
+fn the_cli_refuses_pair_with_ip_at_minor_3() {
     let a_end = Endpoint::init("pip-cliofa");
     let b_end = Endpoint::init("pip-cliofb");
     let serve = a_end.cli_env(
         &["serve", "--name", "hostA", "--no-mdns", "--port", "0"],
-        CLI_HELLO,
+        &[],
     );
     serve.wait_for("ready ");
-    let mut invite = a_end.cli_env(&["invite", "--direct"], &[]);
+    let mut invite = a_end.cli_env(&["invite", "--direct"], CLI_MINOR3);
     assert_ne!(invite.exit_within(WAIT), Some(0));
     assert!(invite.err().contains("wire minor 4"), "{}", invite.err());
     assert!(!invite.out().contains("CODE "), "{}", invite.out());
 
-    let mut join = b_end.cli_env(&["join-direct", "127.0.0.1:9"], &[]);
+    let mut join = b_end.cli_env(&["join-direct", "127.0.0.1:9"], CLI_MINOR3);
     assert_ne!(join.exit_within(WAIT), Some(0));
     assert!(join.err().contains("wire minor 4"), "{}", join.err());
     assert!(!join.out().contains("Type the code"), "{}", join.out());
@@ -753,7 +766,7 @@ fn the_cli_refuses_pair_with_ip_without_minor_4() {
 fn the_cli_join_stops_when_the_deny_list_does_not_read() {
     let b_end = Endpoint::init("pip-clideny");
     std::fs::write(b_end.dir.join("grants.json"), b"not a grant list").unwrap();
-    let mut join = b_end.cli_env(&["join-direct", "127.0.0.1:9"], CLI_HELLO);
+    let mut join = b_end.cli_env(&["join-direct", "127.0.0.1:9"], &[]);
     join.end_stdin();
     assert_ne!(join.exit_within(WAIT), Some(0));
     assert!(join.err().contains("grant list"), "{}", join.err());
@@ -765,7 +778,7 @@ fn the_cli_join_stops_when_the_deny_list_does_not_read() {
 #[test]
 fn the_cli_never_echoes_a_code_given_as_an_argument() {
     let b_end = Endpoint::init("pip-cliarg");
-    let mut join = b_end.cli_env(&["join-direct", "127.0.0.1:9", "QQQQ-RRRR-SSSS"], CLI_HELLO);
+    let mut join = b_end.cli_env(&["join-direct", "127.0.0.1:9", "QQQQ-RRRR-SSSS"], &[]);
     assert_eq!(join.exit_within(WAIT), Some(2));
     for text in [join.out(), join.err()] {
         assert!(!text.contains("QQQQ"), "{text}");
@@ -784,10 +797,7 @@ fn the_cli_invite_shows_no_address_that_is_not_local() {
         .port();
     let a_end = Endpoint::init("pip-clipub");
     let map = format!("{port}=public");
-    let env = [
-        ("MOUSSE_NET_TEST_HELLO_MINOR", "4"),
-        ("MOUSSE_NET_TEST_CLASS_MAP", map.as_str()),
-    ];
+    let env = [("MOUSSE_NET_TEST_CLASS_MAP", map.as_str())];
     let port = port.to_string();
     let serve = a_end.cli_env(
         &["serve", "--name", "hostA", "--no-mdns", "--port", &port],
@@ -861,7 +871,7 @@ fn held_relay(target: &str) -> HeldRelay {
 /// durable write is fenced like its pin, and it ends `removed`.
 #[test]
 fn a_join_reaching_the_code_after_a_forget_stores_no_record() {
-    let mut r = rig("pip-rcpt", MINOR4);
+    let mut r = rig("pip-rcpt", &[]);
     let inv = invite(&mut r.a);
     let relay = held_relay(inv["address"].as_str().unwrap());
     let address = format!("127.0.0.1:{}", relay.port);
@@ -893,7 +903,7 @@ fn a_join_reaching_the_code_after_a_forget_stores_no_record() {
 /// a later removal finishes the drop once the record is gone.
 #[test]
 fn a_removal_that_cannot_drop_a_record_is_not_reported_done() {
-    let mut r = rig("pip-rmfail", MINOR4);
+    let mut r = rig("pip-rmfail", &[]);
     std::fs::create_dir_all(r.b_end.dir.join("direct")).unwrap();
     let damaged = r.b_end.dir.join("direct").join("damaged.pending");
     std::fs::write(&damaged, b"damaged").unwrap();
@@ -953,9 +963,7 @@ fn a_recovered_cancel_takes_no_new_join() {
     assert_eq!(r.b.reply(id)["error"], "cancelled");
 
     r.b.kill();
-    let mut env = MINOR4.to_vec();
-    env.extend_from_slice(&fast);
-    let mut b = r.b_end.app("peerB", &env);
+    let mut b = r.b_end.app("peerB", &fast);
     b.hello();
     r.b = b;
     let again = join(&mut r.b, &inv, &code);
@@ -968,7 +976,7 @@ fn a_recovered_cancel_takes_no_new_join() {
 /// a `join.direct` with the same address and code is refused.
 #[test]
 fn a_cancel_that_cannot_be_stored_blocks_its_join() {
-    let mut r = rig("pip-cxblk", MINOR4);
+    let mut r = rig("pip-cxblk", &[]);
     let inv = invite(&mut r.a);
     let invitation = inv["invitation"].as_str().unwrap().to_owned();
     let code = inv["code"].as_str().unwrap().to_owned();
@@ -1003,9 +1011,9 @@ fn a_cancel_that_cannot_be_stored_blocks_its_join() {
 /// `removed`, and another one, declined, still ends `declined`.
 #[test]
 fn a_forgotten_host_changes_no_other_recovery() {
-    let mut r = rig("pip-fence", MINOR4);
+    let mut r = rig("pip-fence", &[]);
     let c_end = Endpoint::init("pip-fencec");
-    let mut c = c_end.app("hostC", MINOR4);
+    let mut c = c_end.app("hostC", &[]);
     c.hello();
     let inv_a = invite(&mut r.a);
     let inv_c = invite(&mut c);
@@ -1068,17 +1076,17 @@ fn the_cli_invite_retires_each_ended_question_at_once() {
     let b_end = Endpoint::init("pip-cliaskb");
     let serve = a_end.cli_env(
         &["serve", "--name", "hostA", "--no-mdns", "--port", "0"],
-        CLI_HELLO,
+        &[],
     );
     serve.wait_for("ready ");
-    let mut invite = a_end.cli_env(&["invite", "--direct"], CLI_HELLO);
+    let mut invite = a_end.cli_env(&["invite", "--direct"], &[]);
     let address = invite.wait_for("ADDRESS ")["ADDRESS ".len()..].to_owned();
     let code = invite.wait_for("CODE ")["CODE ".len()..]
         .split_whitespace()
         .next()
         .unwrap()
         .to_owned();
-    let mut b = b_end.app("peerB", MINOR4);
+    let mut b = b_end.app("peerB", &[]);
     b.hello();
     for round in 1..=2 {
         let seen = progress_count(&b);

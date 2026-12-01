@@ -28,7 +28,7 @@ export type Control =
   | { type: 'JOIN_DIRECT'; lookup: string; name: string; receipt?: Uint8Array; cancel?: true };
 
 export type Version = { major: UInt; minor: UInt };
-export const hello = { type: 'HELLO', major: 1, minor: 3 } as const;
+export const hello = { type: 'HELLO', major: 1, minor: 4 } as const;
 /** The minor version that adds JOIN_DIRECT and AUTHORIZED keys 2 and 3. */
 export const directMinor = 4;
 const lookupPattern = /^[0-9A-HJKMNP-TV-Z]{4}$/;
@@ -82,6 +82,18 @@ function decodeControlRecord(value: Value, minor: number): Control {
       return { type: 'PAIRED', name: first, role: second };
     default: return fail('protocol_error');
   }
+}
+
+/**
+ * Whether `message` may arrive on a connection that agreed minor version
+ * `agreed`: `JOIN_DIRECT` and `AUTHORIZED` keys 2 and 3 exist only from
+ * minor 4. On an older connection they are a protocol error, closed before
+ * the message is dispatched, as the Rust connection driver does.
+ */
+export function fitsAgreedMinor(message: Control, agreed: number | bigint): boolean {
+  const extended = message.type === 'JOIN_DIRECT' ||
+    (message.type === 'AUTHORIZED' && (message.invitation !== undefined || message.notReceived === true));
+  return !extended || BigInt(agreed) >= BigInt(directMinor);
 }
 
 /** Decode a control message on a connection that agreed minor version `minor`. */

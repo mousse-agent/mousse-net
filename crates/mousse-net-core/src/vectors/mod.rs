@@ -2119,6 +2119,8 @@ fn hello_vectors() -> J {
         "cases": [
             case("same_version", local, (1, local.minor)),
             case("peer_newer_minor", local, (1, 7)),
+            case("peer_previous_minor", local, (1, local.minor - 1)),
+            case("peer_two_minors_back", local, (1, local.minor - 2)),
             case("peer_major_2", local, (2, 0)),
             case("peer_major_0", local, (0, 0)),
             case("lower_minor_taken", later, (1, 9)),

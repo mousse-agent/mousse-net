@@ -1,10 +1,8 @@
 //! Pair with IP, the joiner's I/O (wire.md 10.9 "Joiner"), over loopback
 //! TCP and TLS against the core's host machine, `DirectHostPairing`, run
-//! here behind its gate (8.1) by a small host. Both sides speak minor 4.
-//!
-//! `MOUSSE_NET_TEST_HELLO_MINOR` is process wide: every test in this binary
-//! sets it to 4 for the joiner. The test host sends its own `HELLO`, so it
-//! can speak minor 3 where a test needs an older host.
+//! here behind its gate (8.1) by a small host. Both sides speak minor 4,
+//! this build's. The test host sends its own `HELLO`, so it can speak
+//! minor 3 where a test needs an older host.
 #![cfg(debug_assertions)]
 
 mod common;
@@ -32,7 +30,6 @@ use mousse_net_core::pairing::{
 };
 use mousse_net_core::{ConnectionId, ErrorCode, UnixTime};
 use mousse_net_io::certs::CertManager;
-use mousse_net_io::conn::TEST_HELLO_MINOR_VAR;
 use mousse_net_io::pipe::{ResolveFuture, Resolver};
 use mousse_net_io::tls::DeniedCheck;
 use mousse_net_io::{
@@ -46,10 +43,6 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 const HOST_NAME: &str = "Desk";
-
-fn minor_4() {
-    std::env::set_var(TEST_HELLO_MINOR_VAR, DIRECT_MINOR_VERSION.to_string());
-}
 
 /// Draws for `create`: the invitation id, then the code `forced` (12
 /// characters of the code alphabet), when one is given.
@@ -760,7 +753,6 @@ fn disk(tag: &str) -> (Arc<dyn DirectRecords>, PathBuf) {
 /// host's provisional grant.
 #[tokio::test]
 async fn a_connect_pairs_and_its_first_stream_commits() {
-    minor_4();
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
     let (records, dir) = disk("direct-ok");
     let joiner = Joiner::new(records.clone());
@@ -805,7 +797,6 @@ async fn a_connect_pairs_and_its_first_stream_commits() {
 /// a new Connect. A wrong lookup finds nothing and spends nothing.
 #[tokio::test]
 async fn a_wrong_secret_spends_an_attempt_and_a_wrong_lookup_none() {
-    minor_4();
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
     let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
     let joiner = Joiner::new(records.clone());
@@ -843,7 +834,6 @@ async fn a_wrong_secret_spends_an_attempt_and_a_wrong_lookup_none() {
 /// same ledger: the count is per typed lookup, not per key.
 #[tokio::test]
 async fn far_ends_that_change_keys_share_one_ledger() {
-    minor_4();
     let code = "K7QM-2XPA-9RTE";
     let a = TestHost::start(new_signer(), Some(code), DIRECT_MINOR_VERSION).await;
     let b = TestHost::start(new_signer(), Some(code), DIRECT_MINOR_VERSION).await;
@@ -866,7 +856,6 @@ async fn far_ends_that_change_keys_share_one_ledger() {
 /// device's certificate goes out.
 #[tokio::test]
 async fn its_own_device_is_refused_before_its_certificate_goes_out() {
-    minor_4();
     let signer = new_signer();
     let host = TestHost::start(signer.clone(), None, DIRECT_MINOR_VERSION).await;
     let joiner = Joiner::with_signer(signer, Arc::new(MemoryDirectRecords::default()));
@@ -880,7 +869,6 @@ async fn its_own_device_is_refused_before_its_certificate_goes_out() {
 /// host updated, and nothing is debited.
 #[tokio::test]
 async fn a_minor_3_host_needs_an_update() {
-    minor_4();
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION - 1).await;
     let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
     let joiner = Joiner::new(records.clone());
@@ -895,7 +883,6 @@ async fn a_minor_3_host_needs_an_update() {
 /// record is recovered with no code, and the host's answer pairs it.
 #[tokio::test]
 async fn a_lost_paired_is_learned_by_recovery_after_a_restart() {
-    minor_4();
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
     let (records, dir) = disk("direct-lost");
     let joiner = Joiner::new(records.clone());
@@ -937,7 +924,6 @@ async fn a_lost_paired_is_learned_by_recovery_after_a_restart() {
 /// the device is away, and its recovery is enrolled.
 #[tokio::test]
 async fn an_allow_while_away_is_claimed_by_the_recovery() {
-    minor_4();
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
     let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
     let joiner = Joiner::new(records.clone());
@@ -958,7 +944,6 @@ async fn an_allow_while_away_is_claimed_by_the_recovery() {
 /// ends the request; the record stays until a recovery hears the answer.
 #[tokio::test]
 async fn a_cancel_while_connected_ends_the_request() {
-    minor_4();
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
     let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
     let joiner = Joiner::new(records.clone());
@@ -998,7 +983,6 @@ async fn a_cancel_while_connected_ends_the_request() {
 /// A cancel while away is stored first, then delivered by the recovery.
 #[tokio::test]
 async fn a_cancel_while_away_reaches_the_host_with_the_recovery() {
-    minor_4();
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
     let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
     let joiner = Joiner::new(records.clone());
@@ -1019,7 +1003,6 @@ async fn a_cancel_while_away_reaches_the_host_with_the_recovery() {
 /// busy, and dials nothing.
 #[tokio::test]
 async fn the_hold_refuses_a_second_flow() {
-    minor_4();
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
     let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
     let joiner = Joiner::new(records.clone());
@@ -1111,7 +1094,6 @@ impl DirectRecords for CrashAfter {
 ///   the recovery pairs again from the host's grant.
 #[tokio::test]
 async fn crash_points_leave_what_a_restart_needs() {
-    minor_4();
     // After the debit.
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
     let (store, dir) = disk("direct-crash-1");
@@ -1201,7 +1183,6 @@ async fn crash_points_leave_what_a_restart_needs() {
 /// debited.
 #[tokio::test]
 async fn an_unanswered_join_direct_times_out() {
-    minor_4();
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
     host.state.lock().unwrap().silent = true;
     let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
@@ -1222,7 +1203,6 @@ async fn an_unanswered_join_direct_times_out() {
 /// other tries again with backoff, and both pair.
 #[tokio::test]
 async fn startup_recovers_every_kept_record_one_flow_at_a_time() {
-    minor_4();
     let code = "K7QM-2XPA-9RTE";
     let a = TestHost::start(new_signer(), Some(code), DIRECT_MINOR_VERSION).await;
     let b = TestHost::start(new_signer(), Some(code), DIRECT_MINOR_VERSION).await;
@@ -1261,7 +1241,6 @@ async fn startup_recovers_every_kept_record_one_flow_at_a_time() {
 /// not read is reported.
 #[tokio::test]
 async fn a_damaged_record_stops_only_its_own_recovery() {
-    minor_4();
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
     let (records, dir) = disk("direct-damaged");
     let joiner = Joiner::new(records.clone());
@@ -1320,7 +1299,6 @@ async fn a_damaged_record_stops_only_its_own_recovery() {
 /// it, and the pending record stays.
 #[tokio::test]
 async fn a_recovery_never_shows_its_certificate_to_another_key_at_the_address() {
-    minor_4();
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
     let (records, dir) = disk("direct-moved");
     let joiner = Joiner::new(records.clone());
@@ -1355,7 +1333,6 @@ async fn a_recovery_never_shows_its_certificate_to_another_key_at_the_address() 
 /// that fails leaves a path this device already has to that host alone.
 #[tokio::test]
 async fn a_first_contact_displaces_no_path_unless_it_pairs() {
-    minor_4();
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
     let joiner = Joiner::new(Arc::new(MemoryDirectRecords::default()));
     let pipe = tokio::net::TcpStream::connect(host.addr).await.unwrap();
@@ -1396,7 +1373,6 @@ async fn a_first_contact_displaces_no_path_unless_it_pairs() {
 /// record cancelled.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cancel_right_after_startup_is_taken() {
-    minor_4();
     let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
     let lookup = DirectLookup::from_canonical("K7QM").unwrap();
     // Nobody listens here: the recovery's dial fails, and it stays away.
@@ -1489,7 +1465,6 @@ impl DirectRecords for PanicsOnLoad {
 /// The event stream ends even when the flow's task panics.
 #[tokio::test]
 async fn the_events_end_when_the_flow_panics() {
-    minor_4();
     let joiner = Joiner::new(Arc::new(PanicsOnLoad::default()));
     let mut join = joiner
         .caller
@@ -1580,7 +1555,6 @@ impl DirectRecords for FailPending {
 /// join was cancelled when a crossing Allow could still pair it.
 #[tokio::test]
 async fn a_cancel_that_cannot_be_stored_is_not_confirmed() {
-    minor_4();
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
     let memory: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
     let records = FailPending::over(memory.clone());
@@ -1606,7 +1580,6 @@ async fn a_cancel_that_cannot_be_stored_is_not_confirmed() {
 /// stores the mark, and the host then hears it.
 #[tokio::test]
 async fn a_cancel_while_away_outlasts_a_busy_hold() {
-    minor_4();
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
     let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
     let joiner = Joiner::new(records.clone());
@@ -1738,7 +1711,6 @@ fn join_name(joiner: &Joiner, code: &str) -> DirectJoin {
 /// verified connection reached.
 #[tokio::test]
 async fn a_name_tries_its_addresses_in_order_and_spends_one_attempt() {
-    minor_4();
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
     let closed = closed_port().await;
     let junk = not_mousse().await;
@@ -1777,7 +1749,6 @@ async fn a_name_tries_its_addresses_in_order_and_spends_one_attempt() {
 /// name resolves to is never dialled.
 #[tokio::test]
 async fn a_name_whose_first_host_refuses_the_code_tries_no_other() {
-    minor_4();
     let code = "K7QM-2XPA-9RTE";
     let refuses = TestHost::start(
         new_signer(),
@@ -1802,7 +1773,6 @@ async fn a_name_whose_first_host_refuses_the_code_tries_no_other() {
 /// a host after more refused addresses than the cap is still dialled.
 #[tokio::test]
 async fn refused_addresses_do_not_use_up_a_names_tries() {
-    minor_4();
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
     let cap = limits().io().direct_name_addresses() as u8;
     let mut answer: Vec<SocketAddr> = (1..=cap + 1)
@@ -1821,7 +1791,6 @@ async fn refused_addresses_do_not_use_up_a_names_tries() {
 /// into "forbidden", and "not Mousse" tells more than "unreachable".
 #[tokio::test]
 async fn a_name_dial_reports_the_failure_of_an_address_it_tried() {
-    minor_4();
     let closed = closed_port().await;
     let junk = not_mousse().await;
     let refused: SocketAddr = "192.0.2.1:7443".parse().unwrap();
@@ -1852,7 +1821,6 @@ async fn a_name_dial_reports_the_failure_of_an_address_it_tried() {
 /// documentation range are refused either way.
 #[tokio::test]
 async fn a_name_dials_what_a_typed_address_dials() {
-    minor_4();
     let quick = Limits::DEFAULT
         .with_overrides(&[("CONNECT_TIMEOUT_MS", 300), ("DIRECT_NAME_DIAL_MS", 1_000)])
         .unwrap();
@@ -1889,7 +1857,6 @@ async fn a_name_dials_what_a_typed_address_dials() {
 /// away, with the first lookup still outstanding.
 #[tokio::test]
 async fn a_cancel_during_a_slow_lookup_frees_the_lookup_at_once() {
-    minor_4();
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
     let resolver = StubResolver::answering(&[host.addr]);
     resolver.parked.store(true, Ordering::SeqCst);
@@ -1912,7 +1879,6 @@ async fn a_cancel_during_a_slow_lookup_frees_the_lookup_at_once() {
 /// and the same name and code can be tried again right away.
 #[tokio::test]
 async fn a_cancel_landing_before_the_dial_starts_ends_the_flow_at_once() {
-    minor_4();
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
     let resolver = StubResolver::answering(&[host.addr]);
     resolver.parked.store(true, Ordering::SeqCst);
@@ -1939,7 +1905,6 @@ async fn a_cancel_landing_before_the_dial_starts_ends_the_flow_at_once() {
 /// flow ends with an error before any lookup, and nothing is spent.
 #[tokio::test]
 async fn a_name_is_not_resolved_while_paused() {
-    minor_4();
     let resolver = StubResolver::answering(&["192.168.1.20:47100".parse().unwrap()]);
     let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
     let mut joiner = Joiner::resolving(records.clone(), resolver.clone());
@@ -1954,7 +1919,6 @@ async fn a_name_is_not_resolved_while_paused() {
 /// spends nothing; a name that does not resolve is "not found".
 #[tokio::test]
 async fn a_name_that_resolves_to_nothing_dialable_sends_nothing() {
-    minor_4();
     let forbidden: Vec<SocketAddr> = vec![
         "192.0.2.1:7443".parse().unwrap(),
         "0.0.0.0:7443".parse().unwrap(),
@@ -1982,7 +1946,6 @@ async fn a_name_that_resolves_to_nothing_dialable_sends_nothing() {
 /// real host at the next address answers the recovery with no code.
 #[tokio::test]
 async fn a_recovery_at_a_name_resolves_again_and_takes_only_the_pinned_key() {
-    minor_4();
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
     let (records, dir) = disk("direct-name-recovery");
     let joiner = Joiner::resolving(records.clone(), StubResolver::answering(&[host.addr]));
@@ -2028,7 +1991,6 @@ async fn a_recovery_at_a_name_resolves_again_and_takes_only_the_pinned_key() {
 /// nothing sent, also when the helper's own check was skipped.
 #[tokio::test]
 async fn a_dial_the_policy_forbids_sends_nothing() {
-    minor_4();
     let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
     let joiner = Joiner::new(records);
     let join = joiner
@@ -2048,7 +2010,6 @@ async fn a_dial_the_policy_forbids_sends_nothing() {
 /// waiting: not recorded.
 #[tokio::test]
 async fn a_waiting_cancel_is_answered_when_its_flow_fails() {
-    minor_4();
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
     let memory: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
     let records = FailPending::over(memory.clone());
@@ -2091,7 +2052,6 @@ async fn a_waiting_cancel_is_answered_when_its_flow_fails() {
 /// made and the host hears of no request.
 #[tokio::test]
 async fn a_pause_after_the_first_check_stops_the_dial_before_any_attempt() {
-    minor_4();
     let host = TestHost::start(new_signer(), None, DIRECT_MINOR_VERSION).await;
     let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
     let mut joiner = Joiner::new(records);

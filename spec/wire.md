@@ -38,7 +38,7 @@ The code exchange used by "Send link" pairing (CPace) is specified in
 | Name | Value | Where |
 |---|---|---|
 | Major protocol version | `1` | Session certificate (record and extension), pairing ticket, `HELLO` |
-| Minor protocol version | `3` | `HELLO` |
+| Minor protocol version | `4` | `HELLO` |
 | TLS ALPN | `mousse/1` | TLS ClientHello and ServerHello |
 
 - A peer MUST reject a certificate or ticket whose major version it does not
@@ -92,12 +92,17 @@ never sees them. Minor `3` makes one connection carry calls both ways: on a
 connection whose `agreed` minor is at least `3`, the host may open
 application streams, and the caller serves them under its own grant for the
 host (8, step 5). Below minor `3` a host opens no application stream, and a
-caller resets any it receives with `REFUSED_STREAM`. Minor `4` (draft: this
-version still sends minor `3`) adds Pair with IP: `JOIN_DIRECT` and
+caller resets any it receives with `REFUSED_STREAM`. Minor `4` adds Pair
+with IP: `JOIN_DIRECT` and
 `AUTHORIZED` keys 2 and 3 (section 11). They are defined only on a
 connection whose `agreed` minor is at least `4`; a receiver closes with
 `PROTOCOL_ERROR` on one that arrives below it, as on any message its
-version does not define. Vectors: `control.json` `before_minor_4`.
+version does not define. Vectors: `control.json` `before_minor_4`. A
+minor `4` side speaks minors 3 and 4: it still connects to a minor `3`
+peer (agreed `3`, no Pair with IP), and refuses a minor `2` peer at
+`HELLO` with `UNSUPPORTED_VERSION`, whichever side dialled. The minor `2`
+build itself would agree `2`; the refusal comes from the minor `4` side
+(`hello.json` `peer_previous_minor` and `peer_two_minors_back`).
 
 **Only the first `HELLO` counts.** The peer's first `HELLO` on a connection
 fixes `agreed` or closes the connection. A later `HELLO` on the same

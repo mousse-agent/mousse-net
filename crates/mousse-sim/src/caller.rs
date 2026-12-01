@@ -601,8 +601,8 @@ impl CallerDev {
                     }
                     ControlMessage::CodeAbort { attempt, .. } => flow.on_code_abort(attempt),
                     ControlMessage::Paired { host_name, role } => flow.on_paired(host_name, role),
-                    // Caller-only; the others are not defined at the
-                    // simulation's minor and never decode (`decode_control`).
+                    // Caller-only, or Pair with IP's, which a ticket join
+                    // never expects.
                     ControlMessage::JoinProof { .. }
                     | ControlMessage::JoinDirect { .. }
                     | ControlMessage::AuthorizedDirect { .. } => {
