@@ -1318,7 +1318,7 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
             hosts.retain(|pin, r| r.dialling() || pins.contains(pin));
             for pin in pins {
                 let state = *hosts.entry(pin).or_insert(DialState::new(now, waits));
-                if !state.due().is_some_and(|due| now >= due) {
+                if state.due().is_none_or(|due| now < due) {
                     continue;
                 }
                 let has_path = !outbound(&shared, &pin).is_empty();
