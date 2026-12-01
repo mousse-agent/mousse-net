@@ -14,7 +14,7 @@ import { trafficOf } from './pairing.ts';
 import type { RandomDraws } from './pairing.ts';
 import { hostText } from './relay.ts';
 import { Gate } from './session.ts';
-import { directMinor, errorNumber, routeHint } from './wire.ts';
+import { directMinor, errorNumber, fitsAgreedMinor, routeHint } from './wire.ts';
 import type { Control, ErrorName } from './wire.ts';
 
 /** DIRECT_JOINER_ATTEMPTS, the attempts a start has when no ledger record counts. */
@@ -444,6 +444,7 @@ export class DirectJoiner {
     if (!connection || connection.id !== id || !connection.open || this.ended) return [];
     const { gate } = connection;
     if (gate.version === undefined && msg.type !== 'HELLO') return this.fail('protocol_error');
+    if (gate.version !== undefined && !fitsAgreedMinor(msg, gate.version)) return this.fail('protocol_error');
     const verdict = gate.check(trafficOf(msg));
     if (verdict === 'ignore') return [];
     if (verdict !== 'allow') return this.fail(verdict.slice(6) as ErrorName);

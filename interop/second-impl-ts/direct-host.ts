@@ -11,7 +11,7 @@ import { trafficOf } from './pairing.ts';
 import type { RandomDraws } from './pairing.ts';
 import { Gate } from './session.ts';
 import type { Grant } from './session.ts';
-import { directMinor, errorNumber } from './wire.ts';
+import { directMinor, errorNumber, fitsAgreedMinor } from './wire.ts';
 import type { Control, ErrorName } from './wire.ts';
 
 export interface DirectLimits {
@@ -612,6 +612,7 @@ export class DirectHost {
     if (!connection || connection.closed || connection.held) return [{ ignored: true }];
     const { gate } = connection;
     if (gate.version === undefined && msg.type !== 'HELLO') return this.close(conn, 'protocol_error');
+    if (gate.version !== undefined && !fitsAgreedMinor(msg, gate.version)) return this.close(conn, 'protocol_error');
     const verdict = this.gateCheck(connection, msg);
     if (verdict === 'ignore') return [{ gate: { conn, verdict } }];
     if (verdict === 'commit') return [];

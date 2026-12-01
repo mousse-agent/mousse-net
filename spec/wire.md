@@ -99,9 +99,10 @@ connection whose `agreed` minor is at least `4`; a receiver closes with
 `PROTOCOL_ERROR` on one that arrives below it, as on any message its
 version does not define. Vectors: `control.json` `before_minor_4`. A
 minor `4` side speaks minors 3 and 4: it still connects to a minor `3`
-peer (agreed `3`, no Pair with IP), and closes with `UNSUPPORTED_VERSION`
-on a minor `2` peer, which in turn closes on it (`hello.json`
-`peer_previous_minor` and `peer_two_minors_back`).
+peer (agreed `3`, no Pair with IP), and refuses a minor `2` peer at
+`HELLO` with `UNSUPPORTED_VERSION`, whichever side dialled. The minor `2`
+build itself would agree `2`; the refusal comes from the minor `4` side
+(`hello.json` `peer_previous_minor` and `peer_two_minors_back`).
 
 **Only the first `HELLO` counts.** The peer's first `HELLO` on a connection
 fixes `agreed` or closes the connection. A later `HELLO` on the same

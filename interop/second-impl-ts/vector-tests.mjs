@@ -497,6 +497,27 @@ function outcome(expected, fn) {
 {
   const [v, add] = file('pairing-e2e.json');
   for (const flow of v.flows) add(flow.name, () => replayEndToEnd(flow, v.conventions));
+  // Not a shared vector: a ticket joiner whose connection agreed minor 3
+  // closes for a protocol error on an AUTHORIZED carrying minor 4's
+  // invitation key, decoded as the replay decodes it (at this build's minor).
+  add('second implementation only: an extended AUTHORIZED at minor 3 closes the connection', () => {
+    const c = v.conventions;
+    const base = v.flows.find(flow => flow.name === 'joiner_cap_against_fake_host');
+    const [, start, connect] = base.steps;
+    const endpoint = { identity: publicKey(bytes(c.joiner.identity_secret)), computerName: c.joiner.computer,
+      profileName: c.joiner.profile };
+    const noDraws = new Proxy({}, { get: () => () => assert.fail('no random draw expected') });
+    const joiner = new PairingJoiner(endpoint, bytes(start.ticket), noDraws, c.time,
+      { arrival: start.arrival, store: memoryFlowStore() });
+    joiner.connect(1, { join: bytes(connect.exporters.join), pair: bytes(connect.exporters.pair) }, c.time);
+    const agreed = joiner.receive(wire.decodeControl(bytes('a3000101010203')));
+    assert.ok(!agreed.some(effect => 'close' in effect), JSON.stringify(agreed));
+    const extended = wire.decodeControl(bytes(`a3000201020250${'07'.repeat(16)}`));
+    assert.equal(extended.invitation?.length, 16);
+    const effects = joiner.receive(extended);
+    assert.ok(effects.some(effect => effect.close === 'protocol_error'), JSON.stringify(effects));
+    assert.ok(!effects.some(effect => 'paired' in effect || 'persist' in effect), JSON.stringify(effects));
+  });
 }
 
 {

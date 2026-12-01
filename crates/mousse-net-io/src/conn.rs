@@ -39,8 +39,6 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use mousse_net_core::authz::{Traffic, Verdict};
-#[allow(unused_imports)] // Used by the debug-only test hook and docs.
-use mousse_net_core::control::DIRECT_MINOR_VERSION;
 use mousse_net_core::control::{ControlMessage, HelloOutcome, HelloState, VersionSupport};
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::{
