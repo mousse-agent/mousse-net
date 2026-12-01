@@ -451,6 +451,26 @@ struct Dialing {
 /// A try that passed step 1: the stream, the handshake and the class.
 type Passed = (tokio_rustls::TlsStream<BoxPipe>, Handshake, RouteClass);
 
+/// A pipe that passed step 1 pinned to its host and was not admitted into
+/// the host's session: nothing was sent after the handshake. Dropping it
+/// closes the pipe, and the host announces nothing for it (it waits for
+/// `HELLO`). [`Caller::step1`] makes one; [`Caller::dial_passed`] admits it.
+pub struct Step1<P> {
+    stream: tokio_rustls::TlsStream<P>,
+    handshake: Handshake,
+    pin: IdentityPublicKey,
+}
+
+/// A search that found its host ([`Caller::search_step1`]): the candidate
+/// that passed step 1, not admitted, how it was reached, every candidate
+/// the search took, and the route generation it started at.
+pub struct Found {
+    passed: Step1<BoxPipe>,
+    reached: Reached,
+    taken: Vec<LocalRoute>,
+    gen: u64,
+}
+
 /// A finished try: its route and how it went.
 type Tried = (LocalRoute, Result<Passed, NetError>);
 
@@ -1032,11 +1052,49 @@ where
         pipe: P,
         pin: IdentityPublicKey,
     ) -> Result<(ConnectionId, tokio_rustls::TlsStream<P>, Handshake), NetError> {
+        let Step1 {
+            stream,
+            handshake,
+            pin,
+        } = self.step1(pipe, pin).await?;
+        let conn = self.admit(pin, &handshake)?;
+        Ok((conn, stream, handshake))
+    }
+
+    /// Step 1 pinned to `pin` on `pipe`, and nothing more: the session is
+    /// not touched and nothing is sent after the handshake. Dropping the
+    /// result closes the pipe; [`Caller::dial_passed`] goes on with it.
+    pub async fn step1<P: Pipe>(
+        &self,
+        pipe: P,
+        pin: IdentityPublicKey,
+    ) -> Result<Step1<P>, NetError> {
         let own = self.certs.current()?;
         let (stream, handshake) =
             tls::connect(pipe, &own, pin, self.clock.clone(), self.policy).await?;
-        let conn = self.admit(pin, &handshake)?;
-        Ok((conn, stream, handshake))
+        Ok(Step1 {
+            stream,
+            handshake,
+            pin,
+        })
+    }
+
+    /// Admit a pipe that passed step 1, send `HELLO` and wait for the
+    /// host's answer, as [`Caller::dial`] does after step 1; the path is
+    /// not made current.
+    async fn settle_passed<P: Pipe>(&self, passed: Step1<P>) -> Result<Connection, NetError> {
+        let Step1 {
+            stream,
+            handshake,
+            pin,
+        } = passed;
+        let id = self.admit(pin, &handshake)?;
+        let conn = self.start(id, stream, handshake, pin, None);
+        match conn.settled(false).await {
+            status if status.is_live() => Ok(conn),
+            ConnStatus::Closed(reason) => Err(conn.closed_error(reason)),
+            other => Err(NetError::Refused(format!("unexpected state {other:?}"))),
+        }
     }
 
     fn start<P: Pipe>(
@@ -1127,15 +1185,16 @@ where
         pipe: P,
         pin: IdentityPublicKey,
     ) -> Result<Connection, NetError> {
-        let conn = self.connect(pipe, pin).await?;
-        match conn.settled(false).await {
-            status if status.is_live() => {
-                self.promote_first(&conn);
-                Ok(conn)
-            }
-            ConnStatus::Closed(reason) => Err(conn.closed_error(reason)),
-            other => Err(NetError::Refused(format!("unexpected state {other:?}"))),
-        }
+        let passed = self.step1(pipe, pin).await?;
+        self.dial_passed(passed).await
+    }
+
+    /// [`Caller::dial`] after step 1 ([`Caller::step1`]): only here does
+    /// the pipe become a path of the host's session and send `HELLO`.
+    pub async fn dial_passed<P: Pipe>(&self, passed: Step1<P>) -> Result<Connection, NetError> {
+        let conn = self.settle_passed(passed).await?;
+        self.promote_first(&conn);
+        Ok(conn)
     }
 
     /// Dial the host pinned as `pin` at whichever of the wire `routes`
@@ -1178,10 +1237,44 @@ where
         search: Search,
         pin: IdentityPublicKey,
     ) -> Result<(Connection, Reached), NetError> {
+        let found = self.search_step1(search, pin).await?;
+        self.search_passed(found).await
+    }
+
+    /// [`Caller::search`] up to step 1: the first candidate to pass it,
+    /// with the session not touched and nothing sent after the handshake.
+    /// Dropping the result closes it; [`Caller::search_passed`] goes on
+    /// with it.
+    pub async fn search_step1(
+        &self,
+        search: Search,
+        pin: IdentityPublicKey,
+    ) -> Result<Found, NetError> {
         let gen = self.route_generation(&pin);
-        let (conn, reached, tried) = self.race(search, pin).await?;
+        let (passed, reached, taken) = self.race_step1(search, pin).await?;
+        Ok(Found {
+            passed,
+            reached,
+            taken,
+            gen,
+        })
+    }
+
+    /// [`Caller::search`] after step 1 ([`Caller::search_step1`]): admit
+    /// the candidate, send `HELLO`, wait for the host's answer and make the
+    /// path current as [`Caller::dial`] does. A refusal by the host is
+    /// returned, and no other candidate is tried.
+    pub async fn search_passed(&self, found: Found) -> Result<(Connection, Reached), NetError> {
+        let Found {
+            passed,
+            reached,
+            taken,
+            gen,
+        } = found;
+        let pin = passed.pin;
+        let conn = self.settle_passed(passed).await?;
         self.promote_first(&conn);
-        self.keep_order(pin, &reached, tried, gen);
+        self.keep_order(pin, &reached, taken, gen);
         Ok((conn, reached))
     }
 
@@ -1246,6 +1339,19 @@ where
         search: Search,
         pin: IdentityPublicKey,
     ) -> Result<(Connection, Reached, Vec<LocalRoute>), NetError> {
+        let (passed, reached, taken) = self.race_step1(search, pin).await?;
+        let conn = self.settle_passed(passed).await?;
+        Ok((conn, reached, taken))
+    }
+
+    /// The race of [`Caller::race`] up to step 1: the first candidate to
+    /// pass it, not admitted, how it was reached, and every candidate the
+    /// search took. The other tries end here.
+    async fn race_step1(
+        &self,
+        search: Search,
+        pin: IdentityPublicKey,
+    ) -> Result<(Step1<BoxPipe>, Reached, Vec<LocalRoute>), NetError> {
         let io = *self.limits.io();
         // The control build takes every candidate and searches for as long
         // as the tries take.
@@ -1516,13 +1622,12 @@ where
                     // tries end here.
                     tries.abort_all();
                     ranking.abort_all();
-                    let id = self.admit(pin, &handshake)?;
-                    let conn = self.start(id, stream, handshake, pin, None);
-                    return match conn.settled(false).await {
-                        status if status.is_live() => Ok((conn, Reached { route, class }, taken)),
-                        ConnStatus::Closed(reason) => Err(conn.closed_error(reason)),
-                        other => Err(NetError::Refused(format!("unexpected state {other:?}"))),
+                    let passed = Step1 {
+                        stream,
+                        handshake,
+                        pin,
                     };
+                    return Ok((passed, Reached { route, class }, taken));
                 }
                 // The control build stops at the first other identity.
                 Err(NetError::PeerCertificate(CertError::PinMismatch))

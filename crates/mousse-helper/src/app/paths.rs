@@ -464,33 +464,42 @@ enum Via {
 
 /// Reach `record`'s host. Relay first: a host with a relay route is
 /// reached through the relay, which comes up quickly and reliably, and
-/// [`upgrade`] then tries its own routes in the background. Without one,
-/// or if every relay route fails, its own routes and the browse, then its
-/// relay routes again once its directory slot was read (Phase 3 B.6,
-/// B.11). A refusal by the host itself ends it.
+/// [`upgrade`] then tries its own routes in the background. A relay that
+/// has not passed step 1 within `RELAY_HEAD_START_MS` races the host's
+/// own routes ([`relay_first`]). Without a relay route, or if every relay
+/// route fails, its own routes and the browse, then its relay routes again
+/// once its directory slot was read (Phase 3 B.6, B.11). A refusal by the
+/// host itself ends it.
 async fn reach(shared: &Shared, record: &PeerRecord) -> Result<(Connection, Via), NetError> {
     let pin = record.pin()?;
-    let relay_first = !super::relay::candidates(shared, &pin).is_empty();
-    if relay_first {
-        match super::relay::reach(shared, &pin).await {
-            Ok((conn, route)) => return Ok((conn, Via::Relay(route))),
-            Err(e @ (NetError::Closed(_) | NetError::Version { .. })) => return Err(e),
-            Err(_) => {}
+    let mut searched = None;
+    // Whether the relay routes were tried just now.
+    let mut skip_relay = false;
+    if !super::relay::candidates(shared, &pin).is_empty() {
+        match relay_first(shared, record, pin).await {
+            Raced::Up(up) => return Ok(*up),
+            Raced::Refused(e) => return Err(e),
+            Raced::Failed { local, relay_done } => {
+                searched = local;
+                skip_relay = relay_done;
+            }
         }
     }
-    let first = match reach_local(shared, record).await {
+    let local = match searched {
+        Some(e) => Err(e),
+        None => reach_local(shared, record).await,
+    };
+    let first = match local {
         Ok((conn, used)) => return Ok((conn, Via::Local(used))),
         Err(e @ (NetError::Closed(_) | NetError::Version { .. })) => return Err(e),
         Err(e) => e,
     };
     let mut read_slot = false;
-    // The relay routes were tried just now.
-    let mut skip_relay = relay_first;
     loop {
         if !std::mem::take(&mut skip_relay) && !super::relay::candidates(shared, &pin).is_empty() {
             match super::relay::reach(shared, &pin).await {
                 Ok((conn, route)) => return Ok((conn, Via::Relay(route))),
-                Err(e @ (NetError::Closed(_) | NetError::Version { .. })) => return Err(e),
+                Err(e) if super::relay::host_refused(&e) => return Err(e),
                 Err(_) => {}
             }
         }
@@ -511,17 +520,159 @@ async fn reach_local(
     record: &PeerRecord,
 ) -> Result<(Connection, Reached), NetError> {
     let pin = record.pin()?;
+    shared
+        .caller
+        .search(local_search(shared, record, &pin), pin)
+        .await
+}
+
+/// The search for `record`'s host on its own routes and the browse.
+fn local_search(shared: &Shared, record: &PeerRecord, pin: &IdentityPublicKey) -> Search {
     let policy = shared.caller.addr_policy();
-    let search = Search {
+    Search {
         // A LAN that keeps dropping is dialled after the tailnet.
-        lan_demoted: shared.info.lan_flaps.cooling(&pin),
+        lan_demoted: shared.info.lan_flaps.cooling(pin),
         ..with_browse(
             stored_search(policy, &shared.info.state_dir, record),
             policy,
             shared.info.browse.as_ref(),
         )
+    }
+}
+
+/// How the relay-first race ended.
+enum Raced {
+    Up(Box<(Connection, Via)>),
+    /// The host itself refused: nothing else is tried.
+    Refused(NetError),
+    /// No path came up. `local`: how the search on the host's own routes
+    /// ended, if it ran; `relay_done`: every relay route was tried.
+    Failed {
+        local: Option<NetError>,
+        relay_done: bool,
+    },
+}
+
+/// What woke the relay-first race. It lives for one turn of the race, on
+/// its stack.
+#[allow(clippy::large_enum_variant)]
+enum Woke {
+    Relay(
+        super::relay::RelayTries,
+        Result<super::relay::RelayPassed, NetError>,
+    ),
+    Start,
+    Local(Result<mousse_net_io::Found, NetError>),
+}
+
+/// Relay first, with a head start: the relay routes alone for
+/// `RELAY_HEAD_START_MS` (at once once they are done), then the host's own
+/// routes too, the usual search. Both go only up to step 1, pinned to the
+/// host, and the first to pass it is the one path let in (`HELLO`); the
+/// other's tries end there, closing what they opened, before it sends
+/// anything more. A relayed pipe that passes step 1 and is not let in
+/// lets the relay go on with its next address while the search starts
+/// again; one the search found that is not let in ends the race, and the
+/// relay routes are tried after it as before. A relay that refuses for
+/// the host ends it at once.
+async fn relay_first(shared: &Shared, record: &PeerRecord, pin: IdentityPublicKey) -> Raced {
+    let head = crate::limits::ms(shared.limits.relay_head_start_ms());
+    let next = move |mut tries: super::relay::RelayTries| async move {
+        let tried = tries.next(shared, &pin).await;
+        (tries, tried)
     };
-    shared.caller.search(search, pin).await
+    let search = || {
+        Box::pin(
+            shared
+                .caller
+                .search_step1(local_search(shared, record, &pin), pin),
+        )
+    };
+    let mut relay = Some(Box::pin(next(super::relay::RelayTries::new(shared, &pin))));
+    let mut local_at = Some(Instant::now() + head);
+    let mut local = None;
+    let mut searched = None;
+    loop {
+        // The relay is done: the host's own routes wait no longer.
+        if relay.is_none() && local_at.take().is_some() {
+            local = Some(search());
+        }
+        if relay.is_none() && local.is_none() {
+            return Raced::Failed {
+                local: searched,
+                relay_done: true,
+            };
+        }
+        let woke = tokio::select! {
+            // The relay, when both passed at once.
+            biased;
+            (tries, tried) = async {
+                match relay.as_mut() {
+                    Some(tries) => tries.await,
+                    None => std::future::pending().await,
+                }
+            }, if relay.is_some() => Woke::Relay(tries, tried),
+            found = async {
+                match local.as_mut() {
+                    Some(search) => search.await,
+                    None => std::future::pending().await,
+                }
+            }, if local.is_some() => Woke::Local(found),
+            () = async {
+                match local_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            }, if local_at.is_some() => Woke::Start,
+        };
+        match woke {
+            Woke::Start => {
+                local_at = None;
+                local = Some(search());
+            }
+            Woke::Local(Ok(found)) => {
+                // The relay's tries end here, before this path is let in.
+                drop(relay.take());
+                drop(local.take());
+                return match shared.caller.search_passed(found).await {
+                    Ok((conn, used)) => Raced::Up(Box::new((conn, Via::Local(used)))),
+                    Err(e @ (NetError::Closed(_) | NetError::Version { .. })) => Raced::Refused(e),
+                    Err(e) => Raced::Failed {
+                        local: Some(e),
+                        relay_done: false,
+                    },
+                };
+            }
+            Woke::Local(Err(e)) => {
+                local = None;
+                searched = Some(e);
+            }
+            Woke::Relay(mut tries, Ok(relayed)) => {
+                // The search's tries end here.
+                let restart = local.take().is_some() || local_at.take().is_some();
+                let route = relayed.route().clone();
+                match super::relay::admit(shared, relayed).await {
+                    Ok(conn) => return Raced::Up(Box::new((conn, Via::Relay(route)))),
+                    Err(e) => {
+                        if let Err(e) = tries.failed(e) {
+                            return Raced::Refused(e);
+                        }
+                    }
+                }
+                relay = Some(Box::pin(next(tries)));
+                // The relay had its head start.
+                if restart {
+                    local = Some(search());
+                }
+            }
+            Woke::Relay(_, Err(e)) => {
+                relay = None;
+                if super::relay::host_refused(&e) {
+                    return Raced::Refused(e);
+                }
+            }
+        }
+    }
 }
 
 /// `{kind, class}` for `conn.up`.

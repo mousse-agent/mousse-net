@@ -99,6 +99,8 @@ mousse_net_core::define_limits! {
         keep_retry_max_ms = "KEEP_RETRY_MAX_MS": 60_000, [10, 3_600_000];
         /// Relay first: a direct path takes over from a relayed one unless the relayed path's round trip is shorter by more than this (a LAN path always does).
         relay_switch_margin_ms = "RELAY_SWITCH_MARGIN_MS": 20, [0, 1_000];
+        /// Relay first: how long the relay routes alone are tried before the host's own routes race them to step 1; the first to pass it is the one let in.
+        relay_head_start_ms = "RELAY_HEAD_START_MS": 1_000, [0, 60_000];
         /// Moving to the LAN: wait after a host is reached another way before its LAN candidates are first probed; each next wait doubles (Phase 1b §1.4).
         lan_probe_first_ms = "LAN_PROBE_FIRST_MS": 5_000, [100, 600_000];
         /// Moving to the LAN: longest wait between probes of one host; not below the first.
