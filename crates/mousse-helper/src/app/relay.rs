@@ -80,7 +80,7 @@ use mousse_net_io::store::{
     hex, identity_from_hex, short_id, unhex, Approval, ApprovalStore, CompletionRecord,
     CompletionRelay, CompletionStore, PeerStore, PeersLock,
 };
-use mousse_net_io::{ConnStatus, Connection, MuxStream, NetError};
+use mousse_net_io::{CloseReason, ConnStatus, Connection, MuxStream, NetError};
 use serde_json::{json, Map, Value};
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
@@ -1995,6 +1995,20 @@ fn ends_route(e: &NetError) -> bool {
     matches!(e, NetError::Version { .. })
 }
 
+/// Whether `e`, from a relayed pipe that passed step 1, is the pinned
+/// host's own refusal of this device: a `GOAWAY` inside the peer TLS that
+/// says `NOT_AUTHORIZED`, `GRANT_REVOKED` or `UNSUPPORTED_VERSION`, or a
+/// version refusal. No other address or route changes it.
+pub fn host_refused(e: &NetError) -> bool {
+    matches!(
+        e,
+        NetError::Version { .. }
+            | NetError::Closed(CloseReason::Peer(
+                ErrorCode::NotAuthorized | ErrorCode::GrantRevoked | ErrorCode::UnsupportedVersion
+            ))
+    )
+}
+
 /// Dial one relay route to `pin` ([`RouteTries`]), each address in turn,
 /// and admit the first that passes step 1 and is let in.
 pub async fn dial_route(
@@ -2082,9 +2096,11 @@ impl RelayTries {
     }
 
     /// The pipe [`RelayTries::next`] gave was not let in, with `e`: the
-    /// error the tries end with at once, or `Ok` to go on.
+    /// error the tries end with at once, or `Ok` to go on. They end at once
+    /// on the pinned host's own refusal ([`host_refused`]); a pipe that
+    /// ended, a local close or a timeout moves on.
     pub fn failed(&mut self, e: NetError) -> Result<(), NetError> {
-        if ends_route(&e) {
+        if host_refused(&e) {
             self.current = None;
             self.candidates = Vec::new().into_iter();
             return Err(e);
@@ -2096,7 +2112,7 @@ impl RelayTries {
     /// A route was done with `e`. The host itself refused: no other route
     /// changes that.
     fn route_done(&mut self, e: NetError) -> Result<(), NetError> {
-        if matches!(e, NetError::Closed(_) | NetError::Version { .. }) {
+        if host_refused(&e) {
             self.candidates = Vec::new().into_iter();
             return Err(e);
         }
@@ -3027,6 +3043,55 @@ fn end_overlaps(shared: &Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A relayed pipe that passed step 1 and was not let in: the pinned
+    /// host's own refusal ends the relay tries at once, so no later address
+    /// or route replaces it; anything else moves on.
+    #[test]
+    fn only_the_hosts_own_refusal_ends_the_relay_tries() {
+        let peer = |code| NetError::Closed(CloseReason::Peer(code));
+        let rows = [
+            (peer(ErrorCode::NotAuthorized), true),
+            (peer(ErrorCode::GrantRevoked), true),
+            (peer(ErrorCode::UnsupportedVersion), true),
+            (
+                NetError::Version {
+                    reason: CloseReason::Peer(ErrorCode::UnsupportedVersion),
+                    peer_minor: 2,
+                },
+                true,
+            ),
+            (peer(ErrorCode::InternalError), false),
+            (NetError::Closed(CloseReason::PipeClosed), false),
+            (NetError::Closed(CloseReason::Io("reset".into())), false),
+            (NetError::Closed(CloseReason::Unresponsive), false),
+            (
+                NetError::Closed(CloseReason::Local(ErrorCode::NotAuthorized)),
+                false,
+            ),
+            (NetError::Timeout("peer TLS through the relay"), false),
+            (NetError::Relay(RelayError::Unreachable), false),
+        ];
+        for (e, ends) in rows {
+            let text = e.to_string();
+            let mut tries = RelayTries {
+                candidates: Vec::new().into_iter(),
+                current: None,
+                route_last: NetError::Relay(RelayError::Unreachable),
+                last: None,
+            };
+            match tries.failed(e) {
+                Err(back) => {
+                    assert!(ends, "{text} ended the tries");
+                    assert_eq!(back.to_string(), text);
+                }
+                Ok(()) => {
+                    assert!(!ends, "{text} did not end the tries");
+                    assert_eq!(tries.route_last.to_string(), text);
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_peer_s_relay_route_dials_only_public_or_tailnet_addresses() {

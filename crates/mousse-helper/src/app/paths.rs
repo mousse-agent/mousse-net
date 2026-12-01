@@ -499,7 +499,7 @@ async fn reach(shared: &Shared, record: &PeerRecord) -> Result<(Connection, Via)
         if !std::mem::take(&mut skip_relay) && !super::relay::candidates(shared, &pin).is_empty() {
             match super::relay::reach(shared, &pin).await {
                 Ok((conn, route)) => return Ok((conn, Via::Relay(route))),
-                Err(e @ (NetError::Closed(_) | NetError::Version { .. })) => return Err(e),
+                Err(e) if super::relay::host_refused(&e) => return Err(e),
                 Err(_) => {}
             }
         }
@@ -667,7 +667,7 @@ async fn relay_first(shared: &Shared, record: &PeerRecord, pin: IdentityPublicKe
             }
             Woke::Relay(_, Err(e)) => {
                 relay = None;
-                if matches!(e, NetError::Closed(_) | NetError::Version { .. }) {
+                if super::relay::host_refused(&e) {
                     return Raced::Refused(e);
                 }
             }
