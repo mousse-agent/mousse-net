@@ -58,9 +58,12 @@
 //!   join as they arrive) still fit. LAN starts at once, `DIAL_PARALLEL`
 //!   tries at a time per class, each `DIAL_TIMEOUT_MS`. Tailnet starts
 //!   `LAN_HEAD_START_MS` later when a LAN candidate was known at the start,
-//!   or a name resolved to a LAN address before it started (at once
-//!   otherwise: a browse still running never holds it back). Classes after
-//!   LAN wait while names are being resolved.
+//!   a name was still being resolved (it may be LAN), or a name resolved
+//!   to a LAN address before it started (at once otherwise: a browse still
+//!   running never holds it back). A name still being resolved after that
+//!   head start no longer holds numeric tailnet candidates back; a name
+//!   resolved to the tailnet (it may also hold public addresses), public,
+//!   tunnel and ssh wait while names are being resolved.
 //!   Public and tunnel candidates start `TIER_HEAD_START_MS` after
 //!   tailnet (at once with no LAN or tailnet candidate), each `ws` try
 //!   `WS_DIAL_TIMEOUT_MS`. `ssh` runs one try at a time, each
@@ -1352,7 +1355,14 @@ where
             || later.is_some();
         let mut at = [
             start,
-            tailnet_at,
+            // A name being resolved may be LAN: it holds numeric tailnet
+            // candidates back for the LAN's head start at most, or less once
+            // it is resolved and every LAN candidate is done.
+            if ranking.is_empty() {
+                tailnet_at
+            } else {
+                start + lan_head
+            },
             if nearer { tailnet_at + head } else { start },
             start + ms(io.dial_fast_tiers_ms()),
         ];
@@ -1380,8 +1390,15 @@ where
             }
             for t in 0..CLASSES {
                 let cap = if t == 3 { 1 } else { parallel };
-                // Names being resolved may be LAN: the others wait for them.
-                while now >= at[t] && running[t] < cap && (t == 0 || ranking.is_empty()) {
+                // Names being resolved may be LAN: the others wait for them,
+                // except numeric tailnet candidates after the start above. A
+                // name resolved to the tailnet may also hold public
+                // addresses, so it waits too.
+                while now >= at[t] && running[t] < cap {
+                    let numeric = matches!(queues[t].front(), Some((_, None)));
+                    if !(t == 0 || ranking.is_empty() || (t == 1 && numeric)) {
+                        break;
+                    }
                     let Some((route, targets)) = queues[t].pop_front() else {
                         break;
                     };
