@@ -47,7 +47,7 @@ pub mod store;
 pub mod tls;
 pub mod watch;
 
-pub use admission::{HelloSeen, Room, StreamAdmission, BOT_LABELS};
+pub use admission::{HelloSeen, Room, StreamAdmission, BOT_LABELS, VIEW_LABELS};
 #[cfg(mousse_test_hooks)]
 pub use caller::DirectDialPause;
 pub use caller::{

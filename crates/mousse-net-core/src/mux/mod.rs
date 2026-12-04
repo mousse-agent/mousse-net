@@ -402,6 +402,17 @@ impl Mux {
         self.streams.get(&stream.0).map(|s| s.out.len())
     }
 
+    /// Send this side's data on `stream` in `class` from now on, whatever
+    /// class its `OPEN` named. Priority is a sender rule (wire.md 9.4): a
+    /// peer's `OPEN` says how the peer sends, and the I/O layer may send
+    /// its own side of a stream with a label it knows in another class.
+    /// Nothing goes on the wire.
+    pub fn set_class(&mut self, stream: StreamId, class: PriorityClass) {
+        if let Some(s) = self.streams.get_mut(&stream.0) {
+            s.class = class;
+        }
+    }
+
     /// Queue a control message (encoded [`crate::control::ControlMessage`]).
     pub fn send_control(&mut self, payload: Vec<u8>) -> Result<(), StreamError> {
         if self.closing.is_some() {
@@ -856,6 +867,47 @@ mod tests {
                 payload: b"ls\n".to_vec()
             }
         );
+    }
+
+    /// A stream the peer opened interactive, which this side sends as bulk:
+    /// its data waits behind an interactive stream's, and is chunked like
+    /// bulk. The peer's own sends keep the class it opened with.
+    #[test]
+    fn set_class_moves_this_sides_data_to_bulk() {
+        let (mut c, mut h) = pair();
+        let view = c.open_stream(PriorityClass::Interactive, "view").unwrap();
+        let typing = c.open_stream(PriorityClass::Interactive, "term").unwrap();
+        pump(&mut c, &mut h, Millis(0));
+        h.set_class(view, PriorityClass::Bulk);
+        h.send(view, &vec![1u8; 2 * SEND_CHUNK]).unwrap();
+        h.send(typing, b"$ ").unwrap();
+        let frames: Vec<Frame> = std::iter::from_fn(|| h.poll_transmit(Millis(0)))
+            .map(|b| decode_frame(&b).unwrap().unwrap().0)
+            .collect();
+        let streams: Vec<StreamId> = frames
+            .iter()
+            .filter_map(|f| match f {
+                Frame::Data { stream, .. } => Some(*stream),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streams, [typing, view, view], "{frames:?}");
+        // The caller's side of the view stream is unchanged: still
+        // interactive, so it goes before its bulk stream.
+        let file = c.open_stream(PriorityClass::Bulk, "file").unwrap();
+        pump(&mut c, &mut h, Millis(0));
+        c.send(file, b"bulk").unwrap();
+        c.send(view, b"ask").unwrap();
+        let first = c.poll_transmit(Millis(0)).unwrap();
+        assert_eq!(
+            decode_frame(&first).unwrap().unwrap().0,
+            Frame::Data {
+                stream: view,
+                payload: b"ask".to_vec()
+            }
+        );
+        // An unknown or finished stream is left alone.
+        h.set_class(StreamId(99), PriorityClass::Bulk);
     }
 
     #[test]

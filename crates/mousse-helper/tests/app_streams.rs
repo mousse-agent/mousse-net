@@ -75,8 +75,8 @@ fn a_peer_opening_past_the_connection_cap_is_refused() {
 /// feed, chat, call or browser view: bot labels have places of their own,
 /// and past those a bot stream is refused rather than taking an app place.
 /// A's own cap on peer streams is set to one: the connection raises it to
-/// every place A's admission gives (32 app + 3 bot + 4 control + 4
-/// engine), so all 35 app and bot streams open.
+/// every place A's admission gives (32 app + 3 bot + 8 view + 4 control
+/// + 4 engine), so all 35 app and bot streams open.
 #[test]
 fn thread_streams_filling_their_places_never_block_a_bot_stream() {
     let mut p = pair_up(
@@ -118,6 +118,175 @@ fn thread_streams_filling_their_places_never_block_a_bot_stream() {
     assert_eq!(stats["bot_streams"], 3, "{stats}");
     assert_eq!(stats["refused_streams"], 3, "{stats}");
     assert_eq!(p.a.events("stream.incoming").len(), 35);
+    p.a.assert_clean();
+    p.b.assert_clean();
+}
+
+/// Wait until A's `stats` shows `n` view streams open.
+fn view_streams_settle(app: &mut App, n: u64) {
+    let start = Instant::now();
+    loop {
+        let stats = app.stats();
+        if u(&stats["view_streams"]) == n {
+            return;
+        }
+        assert!(start.elapsed() < WAIT, "{stats}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Thread and bot streams filling their places never refuse a view
+/// stream: `mousse.view` has places of its own, per connection and per
+/// endpoint, and past those a view is refused rather than taking a thread
+/// or bot place, which it never does either. A refusal ends only that
+/// stream, and a place freed comes back to views only.
+#[test]
+fn view_streams_have_places_of_their_own_per_connection_and_endpoint() {
+    let mut p = pair_up(
+        "viewroom",
+        &[
+            ("BOT_STREAMS_PER_CONNECTION", "2"),
+            ("VIEW_STREAMS_PER_CONNECTION", "2"),
+            ("VIEW_STREAMS_PER_ENDPOINT", "3"),
+            ("MAX_PEER_STREAMS", "1"),
+        ],
+        &ROOMY,
+    );
+    // Threads fill A's 32 app places; bots fill its 2 bot places.
+    let threads: Vec<u32> = (0..33)
+        .map(|_| p.b.open(p.b_conn, "mousse.sub", "interactive"))
+        .collect();
+    p.a.incoming(p.a_conn, 31);
+    let r = p.b.event("stream.reset", |_| true);
+    assert_eq!(
+        (u(&r["handle"]) as u32, r["code"].as_str().unwrap()),
+        (threads[32], "refused_stream")
+    );
+    for (n, label) in ["mousse.botsub", "mousse.botview"].into_iter().enumerate() {
+        p.b.open(p.b_conn, label, "interactive");
+        let h = p.a.incoming(p.a_conn, 32 + n);
+        assert_eq!(
+            p.a.event("stream.incoming", |m| m["handle"] == h)["label"],
+            label
+        );
+    }
+    let bot = p.b.open(p.b_conn, "mousse.botrpc", "interactive");
+    assert_eq!(
+        p.b.event("stream.reset", |m| m["handle"] == bot)["code"],
+        "refused_stream"
+    );
+    // Views still open, up to A's two places on this connection, as bulk
+    // however they were opened.
+    let mut views = Vec::new();
+    for (n, class) in ["interactive", "bulk"].into_iter().enumerate() {
+        views.push(p.b.open(p.b_conn, "mousse.view", class));
+        let h = p.a.incoming(p.a_conn, 34 + n);
+        let incoming = p.a.event("stream.incoming", |m| m["handle"] == h);
+        assert_eq!(incoming["label"], "mousse.view");
+        assert_eq!(incoming["class"], "bulk", "opened {class}");
+    }
+    // A third view is refused, and a thread or bot stream can't use a view
+    // place.
+    for label in ["mousse.view", "mousse.sub", "mousse.botsub"] {
+        let h = p.b.open(p.b_conn, label, "interactive");
+        assert_eq!(
+            p.b.event("stream.reset", |m| m["handle"] == h)["code"],
+            "refused_stream",
+            "{label}"
+        );
+    }
+    let stats = p.a.stats();
+    assert_eq!(stats["open_streams"], 32, "{stats}");
+    assert_eq!(stats["bot_streams"], 2, "{stats}");
+    assert_eq!(stats["view_streams"], 2, "{stats}");
+    assert_eq!(stats["refused_streams"], 5, "{stats}");
+
+    // Another peer, C: one view fits A's endpoint cap of three; the next is
+    // refused although C's connection has room. C's thread streams are
+    // untouched by the full view room.
+    let (_c_end, mut c, a_c, c_conn) = another_peer(&mut p.a, "viewroomc", &[]);
+    c.open(c_conn, "mousse.view", "interactive");
+    let h = p.a.incoming(a_c, 0);
+    assert_eq!(
+        p.a.event("stream.incoming", |m| m["handle"] == h)["label"],
+        "mousse.view"
+    );
+    let over = c.open(c_conn, "mousse.view", "bulk");
+    assert_eq!(
+        c.event("stream.reset", |m| m["handle"] == over)["code"],
+        "refused_stream",
+        "the endpoint cap"
+    );
+    c.open(c_conn, "mousse.sub", "interactive");
+    let h = p.a.incoming(a_c, 1);
+    assert_eq!(
+        p.a.event("stream.incoming", |m| m["handle"] == h)["label"],
+        "mousse.sub"
+    );
+    view_streams_settle(&mut p.a, 3);
+
+    // A view ends: its place comes back to views, not to threads.
+    let first = p.a.incoming(p.a_conn, 34);
+    p.a.call(
+        "stream.reset",
+        json!({"handle": first, "code": "cancelled"}),
+    );
+    p.b.event("stream.reset", |m| m["handle"] == views[0]);
+    view_streams_settle(&mut p.a, 2);
+    let thread = p.b.open(p.b_conn, "mousse.sub", "interactive");
+    assert_eq!(
+        p.b.event("stream.reset", |m| m["handle"] == thread)["code"],
+        "refused_stream"
+    );
+    let again = p.b.open(p.b_conn, "mousse.view", "interactive");
+    let h = p.a.incoming(p.a_conn, 36);
+    assert_eq!(
+        p.a.event("stream.incoming", |m| m["handle"] == h)["label"],
+        "mousse.view"
+    );
+    view_streams_settle(&mut p.a, 3);
+    assert!(p
+        .b
+        .events("stream.reset")
+        .iter()
+        .all(|m| m["handle"] != again));
+    assert!(p.a.events("conn.down").is_empty());
+    assert!(p.b.events("conn.down").is_empty());
+    p.a.assert_clean();
+    p.b.assert_clean();
+    c.assert_clean();
+}
+
+/// B's own opens past its view cap fail at once with `stream_limit`,
+/// while its thread and bot opens still work; a view that ends gives its
+/// place back.
+#[test]
+fn an_own_view_open_past_the_view_cap_fails_and_leaves_other_opens() {
+    let mut p = pair_up("viewown", &[], &[("VIEW_STREAMS_PER_CONNECTION", "1")]);
+    let view = p.b.open(p.b_conn, "mousse.view", "interactive");
+    let ha = p.a.incoming(p.a_conn, 0);
+    let refused = p.b.request(
+        "stream.open",
+        json!({"conn": p.b_conn, "label": "mousse.view", "class": "bulk"}),
+    );
+    assert_eq!(refused["error"], "stream_limit", "{refused}");
+    for (n, label) in ["mousse.sub", "mousse.botsub"].into_iter().enumerate() {
+        p.b.open(p.b_conn, label, "interactive");
+        let h = p.a.incoming(p.a_conn, 1 + n);
+        assert_eq!(
+            p.a.event("stream.incoming", |m| m["handle"] == h)["label"],
+            label
+        );
+    }
+    p.b.call("stream.reset", json!({"handle": view, "code": "cancelled"}));
+    p.a.event("stream.reset", |m| m["handle"] == ha);
+    view_streams_settle(&mut p.b, 0);
+    p.b.open(p.b_conn, "mousse.view", "bulk");
+    let h = p.a.incoming(p.a_conn, 3);
+    assert_eq!(
+        p.a.event("stream.incoming", |m| m["handle"] == h)["label"],
+        "mousse.view"
+    );
     p.a.assert_clean();
     p.b.assert_clean();
 }
@@ -466,6 +635,104 @@ fn threads_filling_the_credit_budget_never_stall_bot_chat() {
         assert_eq!(total(&p.b, v), 0, "the view got bot credit");
     }
     assert_eq!(u(&p.b.stats()["app_credit_out_bytes"]), 640 * KIB);
+    p.b.assert_clean();
+}
+
+/// View streams draw on a credit pool of their own, opened interactive or
+/// bulk: with threads and bots holding all of their credit, views get
+/// theirs at once; views holding all of theirs leave threads and bots
+/// nothing less; and credit a view or a thread gives back stays with its
+/// own kind.
+#[test]
+fn view_credit_is_a_pool_of_its_own() {
+    // 512 KiB shared, 256 KiB of it interactive only, 1 MiB for bots,
+    // 1 MiB for views, 256 KiB a stream: four bot streams fill the bot
+    // pool, four views the view pool.
+    let budget = [
+        ("APP_CREDIT_BUDGET_BYTES", "524288"),
+        ("APP_CREDIT_INTERACTIVE_RESERVE_BYTES", "262144"),
+        ("APP_CREDIT_BOT_RESERVE_BYTES", "1048576"),
+        ("APP_CREDIT_VIEW_RESERVE_BYTES", "1048576"),
+        ("APP_STREAM_CREDIT_BYTES", "262144"),
+    ];
+    let mut p = pair_up("viewcredit", &[], &budget);
+    let total = |app: &App, h: u32| app.st().tx.get(&h).map(|t| t.credit_total).unwrap_or(0);
+    let sum = |app: &App, hs: &[u32]| hs.iter().map(|h| total(app, *h)).sum::<u64>();
+    let full = |app: &App, hs: &[u32]| {
+        app.wait("full credit", WAIT, |st| {
+            hs.iter()
+                .all(|h| st.tx.get(h).is_some_and(|t| t.credit_total == 256 * KIB))
+                .then_some(())
+        })
+    };
+    // A thread download and a thread call hold the whole shared budget;
+    // four bot streams the whole bot pool.
+    let blob = p.b.open(p.b_conn, "mousse.blob", "bulk");
+    let sub = p.b.open(p.b_conn, "mousse.sub", "interactive");
+    full(&p.b, &[blob, sub]);
+    let bots: Vec<u32> = (0..4)
+        .map(|_| p.b.open(p.b_conn, "mousse.botsub", "interactive"))
+        .collect();
+    full(&p.b, &bots);
+    // Views still get full credit at once, however they were opened.
+    let views: Vec<u32> = ["interactive", "bulk", "interactive", "bulk"]
+        .into_iter()
+        .map(|class| p.b.open(p.b_conn, "mousse.view", class))
+        .collect();
+    full(&p.b, &views);
+    // Every pool is out: one more of each kind waits.
+    let extra_view = p.b.open(p.b_conn, "mousse.view", "interactive");
+    let extra_sub = p.b.open(p.b_conn, "mousse.sub", "interactive");
+    let extra_bot = p.b.open(p.b_conn, "mousse.botsub", "interactive");
+    std::thread::sleep(Duration::from_millis(300));
+    for (h, what) in [
+        (extra_view, "a view took thread or bot credit"),
+        (extra_sub, "a thread took view credit"),
+        (extra_bot, "a bot took view credit"),
+    ] {
+        assert_eq!(total(&p.b, h), 0, "{what}");
+    }
+    let stats = p.b.stats();
+    assert_eq!(u(&stats["app_credit_out_bytes"]), 2560 * KIB, "{stats}");
+    assert_eq!(
+        u(&stats["app_credit_view_out_bytes"]),
+        1024 * KIB,
+        "{stats}"
+    );
+
+    // A view's picture moves: once the engine takes it, its credit comes
+    // back to views, and to no thread or bot.
+    let mut all_views = views.clone();
+    all_views.push(extra_view);
+    p.b.send(views[0], &pattern(256 * KIB as usize, 5), false);
+    p.b.wait("view credit back to views", WAIT, |st| {
+        let out: u64 = all_views
+            .iter()
+            .filter_map(|h| st.tx.get(h).map(|t| t.credit_total))
+            .sum();
+        (out == 1280 * KIB).then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(total(&p.b, extra_sub), 0, "a thread got view credit");
+    assert_eq!(total(&p.b, extra_bot), 0, "a bot got view credit");
+
+    // A thread download moves: its credit goes back to threads, and to no
+    // view.
+    p.b.send(blob, &pattern(256 * KIB as usize, 6), false);
+    p.b.wait("thread credit back to threads", WAIT, |st| {
+        let out: u64 = [blob, sub, extra_sub]
+            .iter()
+            .filter_map(|h| st.tx.get(h).map(|t| t.credit_total))
+            .sum();
+        (out == 768 * KIB).then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        sum(&p.b, &all_views),
+        1280 * KIB,
+        "a view got thread credit"
+    );
+    assert_eq!(total(&p.b, extra_bot), 0);
     p.b.assert_clean();
 }
 

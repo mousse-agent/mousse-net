@@ -110,8 +110,21 @@ fn dial_up(from: &mut App, to: &str) -> Value {
 /// Send `bytes` from `from` on a new stream of `class` and read them on
 /// `to`: the inbound connection on `to` that carried it.
 fn carry(from: &mut App, conn: u64, to: &mut App, class: &str, bytes: &[u8]) -> u64 {
+    carry_as(from, conn, to, ("mousse.rpc", class), class, bytes)
+}
+
+/// [`carry`] on a stream with `label` asked for as `class`, which `to`
+/// sees as `seen`.
+fn carry_as(
+    from: &mut App,
+    conn: u64,
+    to: &mut App,
+    (label, class): (&str, &str),
+    seen: &str,
+    bytes: &[u8],
+) -> u64 {
     let before = to.events("stream.incoming").len();
-    let handle = from.open(conn, "mousse.rpc", class);
+    let handle = from.open(conn, label, class);
     from.send(handle, bytes, true);
     let incoming = to.wait("the incoming stream", WAIT, |st| {
         st.messages
@@ -124,7 +137,8 @@ fn carry(from: &mut App, conn: u64, to: &mut App, class: &str, bytes: &[u8]) -> 
     to.accept(h);
     to.credit(h, 1 << 20);
     assert_eq!(to.until_fin(h, WAIT), bytes);
-    assert_eq!(incoming["class"], class);
+    assert_eq!(incoming["label"], label);
+    assert_eq!(incoming["class"], seen);
     incoming["conn"].as_u64().unwrap()
 }
 
@@ -185,6 +199,18 @@ pub fn app_cases_run_over_a_relay_route_with_bulk_on_its_own_connection_and_remo
     assert_ne!(a_bulk, a_in);
     let bulk_up = a.event("conn.up", |m| m["conn"] == a_bulk);
     assert_eq!(bulk_up["route"]["class"], "relay_bulk");
+    assert_eq!(relay.connections(), calls + 2);
+    // A view stream asked for as interactive is bulk, so it rides that
+    // same bulk connection, with no further outer connection.
+    let a_view = carry_as(
+        &mut b,
+        b_conn,
+        &mut a,
+        ("mousse.view", "interactive"),
+        "bulk",
+        &pattern(100_000, 4),
+    );
+    assert_eq!(a_view, a_bulk);
     assert_eq!(relay.connections(), calls + 2);
 
     // Remove C: its relay circuit closes at once, B's stays.

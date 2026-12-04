@@ -792,12 +792,13 @@ An unknown error code in `RESET` or `GOAWAY` is not a frame error; treat it as
   implementation keeps 32 per connection and 128 per endpoint, to bound
   the initial credit it has granted. Its engine streams have 4 places per
   connection of their own, its application's control streams
-  (`mousse.hello`, open as long as the connection) 4 per connection, and
+  (`mousse.hello`, open as long as the connection) 4 per connection,
   its application's bot streams 16 per connection and 64 per endpoint,
-  each counted apart from the 32 and the 128 and from each other, so none
-  waits behind the rest or takes their places. Its limit on streams
-  opened by its peer, above, holds all of a connection's places: 56). It
-  answers an `OPEN` past its own
+  and its application's view streams (`mousse.view`) 8 per connection and
+  32 per endpoint, each counted apart from the 32 and the 128 and from
+  each other, so none waits behind the rest or takes their places. Its
+  limit on streams opened by its peer, above, holds all of a connection's
+  places: 64). It answers an `OPEN` past its own
   limit the same way: `RESET REFUSED_STREAM`, connection up. A sender that
   gets `REFUSED_STREAM` may open the stream again once one of its streams
   on that connection has ended.
@@ -820,6 +821,10 @@ An unknown error code in `RESET` or `GOAWAY` is not a frame error; treat it as
   `CREDIT` and `RESET`) go first, then interactive streams, then bulk,
   round-robin within a class. `mousse-net-core` sends `DATA` in chunks of at
   most 16 384 bytes so an interactive frame waits for at most one bulk chunk.
+  A side may send its own half of a stream in another class than the
+  stream's `OPEN` named; nothing on the wire changes. The reference
+  implementation opens and sends `mousse.view` streams as bulk, whatever
+  class its application asks for or the peer's `OPEN` names.
 - **Keepalive:** send `PING` after **15 s** without sending anything. Answer
   each `PING` with a `PONG` carrying the same 8 bytes.
 - **Idle timeout:** close with `IDLE_TIMEOUT` after **45 s** without

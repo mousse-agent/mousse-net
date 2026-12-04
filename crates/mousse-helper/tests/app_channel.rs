@@ -254,10 +254,55 @@ fn inbound_passes_only_app_labels_and_outbound_refuses_host_opened_streams() {
     let reset = p.b.event("stream.reset", |m| m["handle"] == near);
     assert_eq!(reset["code"], "refused_stream");
 
-    assert_eq!(p.a.events("stream.incoming").len(), 5);
+    // The view stream reaches the app with its label, as bulk, also when
+    // opened interactive.
+    for (n, class) in ["interactive", "bulk"].into_iter().enumerate() {
+        p.b.open(p.b_conn, "mousse.view", class);
+        let h = p.a.incoming(p.a_conn, 5 + n);
+        let incoming = p.a.event("stream.incoming", |m| m["handle"] == h);
+        assert_eq!(incoming["label"], "mousse.view");
+        assert_eq!(incoming["class"], "bulk", "opened {class}");
+    }
+    // Near misses are labels the helper does not pass, as `mousse.view`
+    // is to a helper without `view-stream`: each is refused alone, and the
+    // connection goes on carrying streams.
+    for label in ["mousse.viewer", "mousse.views", "Mousse.view", "mousse.vie"] {
+        let near = p.b.open(p.b_conn, label, "interactive");
+        let reset = p.b.event("stream.reset", |m| m["handle"] == near);
+        assert_eq!(reset["code"], "refused_stream", "{label}");
+    }
+    let sub = p.b.open(p.b_conn, "mousse.sub", "interactive");
+    let h = p.a.incoming(p.a_conn, 7);
+    let incoming = p.a.event("stream.incoming", |m| m["handle"] == h);
+    assert_eq!(incoming["label"], "mousse.sub");
+    p.b.send(sub, b"still up", false);
+    p.a.accept(h);
+    p.a.credit(h, 1 << 20);
+    p.a.wait("the data", WAIT, |st| {
+        st.rx.get(&h).filter(|r| r.bytes == b"still up").map(|_| ())
+    });
+    assert!(p.a.events("conn.down").is_empty());
+    assert!(p.b.events("conn.down").is_empty());
+
+    assert_eq!(p.a.events("stream.incoming").len(), 8);
     assert!(p.b.events("stream.incoming").is_empty());
     p.a.assert_clean();
     p.b.assert_clean();
+}
+
+/// A 1.2 app learns from the `hello` reply that its helper carries the
+/// view stream; a 1.0 or 1.1 app gets no feature list.
+#[test]
+fn the_helper_lists_the_view_stream_in_its_features() {
+    let end = Endpoint::init("viewfeat");
+    let mut app = end.app("hostA", &[]);
+    for minor in [0, 1] {
+        let hello = app.call("hello", json!({"proto": [1, minor]}));
+        assert!(hello.get("features").is_none(), "{hello}");
+    }
+    let hello = app.call("hello", json!({"proto": [1, 2]}));
+    let features = hello["features"].as_array().cloned().unwrap_or_default();
+    assert!(features.contains(&json!("view-stream")), "{hello}");
 }
 
 /// An app that stops reading stdout: replies pile up past

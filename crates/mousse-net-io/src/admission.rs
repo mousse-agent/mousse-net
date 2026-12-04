@@ -14,16 +14,20 @@
 //! reader is gone, so bytes still waiting in a finished stream's queue keep
 //! counting.
 //!
-//! Three kinds of stream have places of their own, apart from those caps,
+//! Four kinds of stream have places of their own, apart from those caps,
 //! so app streams filling theirs never refuse them ([`Room`]): engine
 //! streams (labels starting `mousse-`, `OWN_STREAMS_PER_CONNECTION`), the
 //! app's control streams ([`CONTROL_LABELS`],
-//! `CONTROL_STREAMS_PER_CONNECTION`) and bot streams ([`BOT_LABELS`],
-//! `BOT_STREAMS_PER_CONNECTION` and `BOT_STREAMS_PER_ENDPOINT`). Control
-//! and bot streams can't take the app's places either: one past its own
-//! caps is refused, never moved over. So a connection's `mousse.hello`,
-//! which stays open as long as the connection, never holds a place a call
-//! needs.
+//! `CONTROL_STREAMS_PER_CONNECTION`), bot streams ([`BOT_LABELS`],
+//! `BOT_STREAMS_PER_CONNECTION` and `BOT_STREAMS_PER_ENDPOINT`) and view
+//! streams ([`VIEW_LABELS`], `VIEW_STREAMS_PER_CONNECTION` and
+//! `VIEW_STREAMS_PER_ENDPOINT`). Control, bot and view streams can't take
+//! the app's places, nor each other's: one past its own caps is refused,
+//! never moved over. So a connection's `mousse.hello`, which stays open as
+//! long as the connection, never holds a place a call needs.
+//!
+//! A view stream is always sent as bulk, whatever class it was asked for
+//! or opened with ([`Room::class`]).
 //!
 //! Shared by every connection of the endpoint, it also carries each
 //! connection's version decision ([`HelloSeen`]) to whoever watches them.
@@ -32,6 +36,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mousse_net_core::identity::IdentityPublicKey;
+use mousse_net_core::mux::PriorityClass;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -44,6 +49,15 @@ use crate::limits::Limits;
 /// (`BOT_STREAMS_PER_CONNECTION`, `BOT_STREAMS_PER_ENDPOINT`), so thread
 /// traffic filling the app's caps never refuses a bot's chat, call or view.
 pub const BOT_LABELS: [&str; 3] = ["mousse.botsub", "mousse.botrpc", "mousse.botview"];
+
+/// Labels of view streams: an application's live view of something the
+/// other computer shows (`mousse.view`; first a thread's browser), a
+/// latest-wins picture stream. Matched exactly. They take places of their
+/// own (`VIEW_STREAMS_PER_CONNECTION`, `VIEW_STREAMS_PER_ENDPOINT`), apart
+/// from the app's and the bots', and are always sent as bulk
+/// ([`Room::class`]), so pictures never refuse or delay a thread's calls,
+/// a terminal or a bot.
+pub const VIEW_LABELS: [&str; 1] = ["mousse.view"];
 
 /// Labels of the app's control streams: `mousse.hello`, which carries the
 /// app hello, pairing back and the reverse-access exchange, and stays open
@@ -60,6 +74,9 @@ pub enum Room {
     /// Bot streams' ([`BOT_LABELS`]): `BOT_STREAMS_PER_CONNECTION` and
     /// `BOT_STREAMS_PER_ENDPOINT`.
     Bot,
+    /// View streams' ([`VIEW_LABELS`]): `VIEW_STREAMS_PER_CONNECTION` and
+    /// `VIEW_STREAMS_PER_ENDPOINT`.
+    View,
     /// The app's control streams' ([`CONTROL_LABELS`]):
     /// `CONTROL_STREAMS_PER_CONNECTION`.
     Control,
@@ -75,10 +92,22 @@ impl Room {
             Self::Engine
         } else if BOT_LABELS.contains(&label) {
             Self::Bot
+        } else if VIEW_LABELS.contains(&label) {
+            Self::View
         } else if CONTROL_LABELS.contains(&label) {
             Self::Control
         } else {
             Self::App
+        }
+    }
+
+    /// The class a stream in this room is sent with, given the class it was
+    /// asked for (an own open) or opened with (a peer's `OPEN`): a view
+    /// stream is always bulk; any other keeps it.
+    pub fn class(self, asked: PriorityClass) -> PriorityClass {
+        match self {
+            Self::View => PriorityClass::Bulk,
+            Self::App | Self::Bot | Self::Control | Self::Engine => asked,
         }
     }
 }
@@ -88,6 +117,7 @@ impl Room {
 struct Places {
     app: usize,
     bot: usize,
+    view: usize,
 }
 
 /// What one connection decided on its peer's first `HELLO`, whatever came
@@ -122,6 +152,10 @@ pub struct StreamAdmission {
     /// Bot streams per connection and per endpoint, apart from the app's.
     bot_per_connection: usize,
     bot_per_endpoint: usize,
+    /// View streams per connection and per endpoint, apart from the app's
+    /// and the bots'.
+    view_per_connection: usize,
+    view_per_endpoint: usize,
     open: Mutex<Places>,
     queued: AtomicU64,
     peak_queued: AtomicU64,
@@ -136,7 +170,8 @@ impl StreamAdmission {
     /// Places from `limits` (`STREAMS_PER_CONNECTION`,
     /// `STREAMS_PER_ENDPOINT`, `OWN_STREAMS_PER_CONNECTION`,
     /// `CONTROL_STREAMS_PER_CONNECTION`, `BOT_STREAMS_PER_CONNECTION`,
-    /// `BOT_STREAMS_PER_ENDPOINT`).
+    /// `BOT_STREAMS_PER_ENDPOINT`, `VIEW_STREAMS_PER_CONNECTION`,
+    /// `VIEW_STREAMS_PER_ENDPOINT`).
     pub fn new(limits: &Limits) -> Arc<Self> {
         let io = limits.io();
         let n = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
@@ -147,6 +182,8 @@ impl StreamAdmission {
             control_per_connection: n(io.control_streams_per_connection()),
             bot_per_connection: n(io.bot_streams_per_connection()),
             bot_per_endpoint: n(io.bot_streams_per_endpoint()),
+            view_per_connection: n(io.view_streams_per_connection()),
+            view_per_endpoint: n(io.view_streams_per_endpoint()),
             open: Mutex::new(Places::default()),
             queued: AtomicU64::new(0),
             peak_queued: AtomicU64::new(0),
@@ -158,12 +195,13 @@ impl StreamAdmission {
     }
 
     /// Places one connection has in every room together: the app's, the
-    /// bots', the app's control streams' and the engine's. A connection's
-    /// mux must keep at least this many peer streams, or it would refuse an
-    /// open before its room is looked at.
+    /// bots', the views', the app's control streams' and the engine's. A
+    /// connection's mux must keep at least this many peer streams, or it
+    /// would refuse an open before its room is looked at.
     pub fn places_per_connection(&self) -> usize {
         self.per_connection
             .saturating_add(self.bot_per_connection)
+            .saturating_add(self.view_per_connection)
             .saturating_add(self.control_per_connection)
             .saturating_add(self.engine_per_connection)
     }
@@ -182,8 +220,8 @@ impl StreamAdmission {
         }
     }
 
-    /// App streams open now on all connections (not bot, control or engine
-    /// streams).
+    /// App streams open now on all connections (not bot, view, control or
+    /// engine streams).
     pub fn open_streams(&self) -> usize {
         self.open.lock().unwrap_or_else(|e| e.into_inner()).app
     }
@@ -191,6 +229,11 @@ impl StreamAdmission {
     /// Bot streams ([`BOT_LABELS`]) open now on all connections.
     pub fn bot_streams(&self) -> usize {
         self.open.lock().unwrap_or_else(|e| e.into_inner()).bot
+    }
+
+    /// View streams ([`VIEW_LABELS`]) open now on all connections.
+    pub fn view_streams(&self) -> usize {
+        self.open.lock().unwrap_or_else(|e| e.into_inner()).view
     }
 
     /// Received stream bytes waiting in the engine's receive queues: arrived
@@ -230,6 +273,7 @@ impl StreamAdmission {
             engine_open: Arc::new(AtomicUsize::new(0)),
             control_open: Arc::new(AtomicUsize::new(0)),
             bot_open: Arc::new(AtomicUsize::new(0)),
+            view_open: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -271,6 +315,8 @@ pub(crate) struct ConnStreams {
     control_open: Arc<AtomicUsize>,
     /// Bot streams open on this connection.
     bot_open: Arc<AtomicUsize>,
+    /// View streams open on this connection.
+    view_open: Arc<AtomicUsize>,
 }
 
 impl ConnStreams {
@@ -279,6 +325,7 @@ impl ConnStreams {
         match room {
             Room::App => self.try_admit(),
             Room::Bot => self.try_admit_bot(),
+            Room::View => self.try_admit_view(),
             Room::Engine => self.try_admit_engine(),
             Room::Control => self.try_admit_control(),
         }
@@ -319,6 +366,28 @@ impl ConnStreams {
             admission: self.admission.clone(),
             conn: self.bot_open.clone(),
             room: Room::Bot,
+        }))
+    }
+
+    /// A place for a view stream ([`VIEW_LABELS`]), from the view caps
+    /// only.
+    pub(crate) fn try_admit_view(&self) -> Option<Arc<StreamPermit>> {
+        let mut open = self
+            .admission
+            .open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if open.view >= self.admission.view_per_endpoint
+            || self.view_open.load(Ordering::Relaxed) >= self.admission.view_per_connection
+        {
+            return None;
+        }
+        open.view += 1;
+        self.view_open.fetch_add(1, Ordering::Relaxed);
+        Some(Arc::new(StreamPermit {
+            admission: self.admission.clone(),
+            conn: self.view_open.clone(),
+            room: Room::View,
         }))
     }
 
@@ -411,6 +480,7 @@ impl Drop for StreamPermit {
         match self.room {
             Room::App => open.app = open.app.saturating_sub(1),
             Room::Bot => open.bot = open.bot.saturating_sub(1),
+            Room::View => open.view = open.view.saturating_sub(1),
             Room::Engine | Room::Control => {}
         }
         let _ = self
@@ -479,6 +549,93 @@ mod tests {
         assert_eq!(Room::of("mousse-grants"), Room::Engine);
         assert_eq!(Room::of("mousse.hello"), Room::Control);
         assert_eq!(Room::of("mousse.rpc"), Room::App);
+    }
+
+    /// Only the exact label `mousse.view` is a view stream; near misses are
+    /// app streams (which the helper does not pass, so it refuses them).
+    #[test]
+    fn the_view_label_takes_its_own_room_exactly() {
+        assert_eq!(Room::of("mousse.view"), Room::View);
+        for near in [
+            "mousse.viewer",
+            "mousse.views",
+            "mousse.vie",
+            "Mousse.view",
+            "mousse.view ",
+            " mousse.view",
+            "mousse.view\0",
+        ] {
+            assert_eq!(Room::of(near), Room::App, "{near:?}");
+        }
+        assert_eq!(Room::of("mousse-view"), Room::Engine);
+        assert_eq!(Room::of("mousse.botview"), Room::Bot);
+    }
+
+    /// A view stream is bulk whatever it was asked for or opened with;
+    /// every other room keeps the class.
+    #[test]
+    fn a_view_stream_is_always_bulk() {
+        use PriorityClass::{Bulk, Interactive};
+        for asked in [Interactive, Bulk] {
+            assert_eq!(Room::View.class(asked), Bulk);
+            for room in [Room::App, Room::Bot, Room::Control, Room::Engine] {
+                assert_eq!(room.class(asked), asked, "{room:?}");
+            }
+        }
+        assert_eq!(Room::of("mousse.botview").class(Interactive), Interactive);
+        assert_eq!(Room::of("mousse.view").class(Interactive), Bulk);
+    }
+
+    /// App and bot streams filling their rooms never refuse a view stream,
+    /// views filling theirs never take an app or bot place, and the view
+    /// caps hold per connection and per endpoint.
+    #[test]
+    fn view_streams_have_places_of_their_own() {
+        let admission = StreamAdmission::new(
+            &Limits::DEFAULT
+                .with_overrides(&[
+                    ("STREAMS_PER_CONNECTION", 1),
+                    ("STREAMS_PER_ENDPOINT", 1),
+                    ("BOT_STREAMS_PER_CONNECTION", 1),
+                    ("BOT_STREAMS_PER_ENDPOINT", 1),
+                    ("VIEW_STREAMS_PER_CONNECTION", 2),
+                    ("VIEW_STREAMS_PER_ENDPOINT", 3),
+                ])
+                .unwrap(),
+        );
+        let a = admission.connection();
+        let b = admission.connection();
+        let _app = a.try_admit_in(Room::of("mousse.sub")).unwrap();
+        let _bot = a.try_admit_in(Room::of("mousse.botview")).unwrap();
+        assert!(a.try_admit_in(Room::App).is_none());
+        assert!(a.try_admit_in(Room::Bot).is_none());
+        let v1 = a
+            .try_admit_in(Room::of("mousse.view"))
+            .expect("view room on a full connection");
+        let _v2 = a.try_admit_in(Room::View).unwrap();
+        assert!(a.try_admit_in(Room::View).is_none(), "view connection cap");
+        let _v3 = b.try_admit_in(Room::View).unwrap();
+        assert!(b.try_admit_in(Room::View).is_none(), "view endpoint cap");
+        assert_eq!(admission.view_streams(), 3);
+        assert_eq!(admission.open_streams(), 1, "views are not app streams");
+        assert_eq!(admission.bot_streams(), 1, "views are not bot streams");
+        // A full view room takes no app or bot place on the other
+        // connection either: those are the endpoint's, and full.
+        assert!(b.try_admit_in(Room::App).is_none());
+        assert!(b.try_admit_in(Room::Bot).is_none());
+        // A place freed comes back to views only.
+        let held = v1.clone();
+        drop(v1);
+        assert!(b.try_admit_in(Room::View).is_none(), "still held");
+        drop(held);
+        assert_eq!(admission.view_streams(), 2);
+        assert!(b.try_admit_in(Room::App).is_none());
+        assert!(b.try_admit_in(Room::View).is_some(), "the place came back");
+        assert_eq!(
+            admission.places_per_connection(),
+            1 + 1 + 2 + 4 + 4,
+            "app + bot + view + control + engine"
+        );
     }
 
     /// A connection's long-lived `mousse.hello` holds a control place, not

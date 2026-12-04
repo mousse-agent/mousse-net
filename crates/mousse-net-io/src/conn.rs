@@ -1379,6 +1379,9 @@ impl Driver {
                 label,
                 reply,
             } => {
+                let room = Room::of(&label);
+                // A view stream opens bulk, whatever was asked.
+                let class = room.class(class);
                 let result = if let Some(e) = self.refuse_if_expired() {
                     Err(e)
                 } else if self.mux.is_closing() {
@@ -1387,7 +1390,7 @@ impl Driver {
                     ))
                 } else if !self.role.may_open() {
                     Err(NetError::Refused("the connection is not authorized".into()))
-                } else if let Some(permit) = self.admit.try_admit_in(Room::of(&label)) {
+                } else if let Some(permit) = self.admit.try_admit_in(room) {
                     self.mux
                         .open_stream(class, &label)
                         .map(|id| self.new_stream(id, class, label, permit))
@@ -1692,7 +1695,8 @@ impl Driver {
             } => {
                 // Admission: a stream past either cap of its room is
                 // refused before anything is queued for it (Phase 1a §2.2).
-                let permit = match Room::of(&label) {
+                let room = Room::of(&label);
+                let permit = match room {
                     Room::App => self.admit_peer_stream(),
                     room => self.admit.try_admit_in(room),
                 };
@@ -1701,6 +1705,11 @@ impl Driver {
                     let _ = self.mux.reset(stream, ErrorCode::RefusedStream);
                     return;
                 };
+                // This side sends its half of a view stream as bulk, even
+                // when the peer opened it interactive (priority is a sender
+                // rule, wire.md 9.4).
+                let class = room.class(class);
+                self.mux.set_class(stream, class);
                 let s = self.new_stream(stream, class, label, permit);
                 if self.accept.send(s).is_err() {
                     self.streams.remove(&stream.0);
@@ -2579,73 +2588,179 @@ mod tests {
         }
     }
 
+    /// A view stream asked for as interactive opens bulk on the wire; one
+    /// the peer opens interactive is bulk here, and this side's data on it
+    /// waits behind an interactive stream's. A near miss keeps its class.
+    #[tokio::test]
+    async fn a_view_stream_is_bulk_on_the_wire_whatever_was_asked() {
+        let admission = StreamAdmission::new(&Limits::DEFAULT);
+        let (conn, mut peer, valve, _clock) = connected_with(3_600, admission.clone()).await;
+        let own = conn
+            .open_stream(PriorityClass::Interactive, "mousse.view")
+            .await
+            .unwrap();
+        assert_eq!(own.class(), PriorityClass::Bulk);
+        let near = conn
+            .open_stream(PriorityClass::Interactive, "mousse.viewer")
+            .await
+            .unwrap();
+        assert_eq!(near.class(), PriorityClass::Interactive);
+        assert!(
+            within(
+                "the OPENs",
+                peer.read_until(
+                    |f| matches!(f, Frame::Open { stream, .. } if *stream == near.id())
+                )
+            )
+            .await
+        );
+        let opens: Vec<(StreamId, PriorityClass, &str)> = peer
+            .frames
+            .iter()
+            .filter_map(|f| match f {
+                Frame::Open {
+                    stream,
+                    class,
+                    label,
+                } => Some((*stream, *class, label.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            opens,
+            [
+                (own.id(), PriorityClass::Bulk, "mousse.view"),
+                (near.id(), PriorityClass::Interactive, "mousse.viewer"),
+            ]
+        );
+        assert_eq!(admission.view_streams(), 1);
+        assert_eq!(admission.open_streams(), 1);
+
+        // The peer opens one interactive, next to an interactive terminal.
+        let theirs = peer
+            .mux
+            .open_stream(PriorityClass::Interactive, "mousse.view")
+            .unwrap();
+        let term = peer
+            .mux
+            .open_stream(PriorityClass::Interactive, "terminal")
+            .unwrap();
+        peer.flush().await;
+        let view = within("the view", conn.accept_stream()).await.unwrap();
+        let typing = within("the terminal", conn.accept_stream()).await.unwrap();
+        assert_eq!((view.id(), view.class()), (theirs, PriorityClass::Bulk));
+        assert_eq!(
+            (typing.id(), typing.class()),
+            (term, PriorityClass::Interactive)
+        );
+        assert_eq!(admission.view_streams(), 2);
+
+        // Our writer waits on the pipe with one frame; meanwhile a picture,
+        // then a keystroke's echo, queue up.
+        valve.close();
+        typing.writer.write(b"held").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        view.writer.write(&[7u8; 40_000]).await.unwrap();
+        typing.writer.write(b"$ ").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        valve.open();
+        let from = peer.frames.len();
+        let left = std::cell::Cell::new(40_000usize);
+        assert!(
+            within(
+                "the picture",
+                peer.read_until(|f| match f {
+                    Frame::Data { stream, payload } if *stream == theirs => {
+                        left.set(left.get().saturating_sub(payload.len()));
+                        left.get() == 0
+                    }
+                    _ => false,
+                })
+            )
+            .await
+        );
+        let order: Vec<StreamId> = peer.frames[from..]
+            .iter()
+            .filter_map(|f| match f {
+                Frame::Data { stream, .. } => Some(*stream),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            order[..3],
+            [term, term, theirs],
+            "the echo waited behind the picture: {order:?}"
+        );
+    }
+
     /// A connection whose stream admission comes from another configuration
     /// than its own limits (as `Caller::use_stream_admission` and
     /// `HostConfig::streams` allow): its mux keeps room for every place the
     /// admission gives, so a peer filling the app's places still opens bot
-    /// streams, and the admission's caps still refuse the rest.
+    /// and view streams, and the admission's caps still refuse the rest.
     #[tokio::test]
     async fn the_mux_keeps_room_for_every_place_of_a_shared_admission() {
         let own = |pairs: &[(&str, u64)]| Limits::DEFAULT.with_overrides(pairs).unwrap();
-        // The connection's own limits: 1 app + 1 bot + 1 engine place, and
-        // a mux that keeps 3 peer streams.
+        // The connection's own limits: 1 app + 1 bot + 1 view + 1 engine
+        // place, and a mux that keeps 3 peer streams.
         let limits = own(&[
             ("STREAMS_PER_CONNECTION", 1),
             ("BOT_STREAMS_PER_CONNECTION", 1),
+            ("VIEW_STREAMS_PER_CONNECTION", 1),
             ("OWN_STREAMS_PER_CONNECTION", 1),
             ("MAX_PEER_STREAMS", 3),
         ]);
-        // The admission it is given: 2 app + 2 bot + 1 engine place.
+        // The admission it is given: 2 app + 2 bot + 2 view + 1 engine place.
         let admission = StreamAdmission::new(&own(&[
             ("STREAMS_PER_CONNECTION", 2),
             ("BOT_STREAMS_PER_CONNECTION", 2),
+            ("VIEW_STREAMS_PER_CONNECTION", 2),
             ("OWN_STREAMS_PER_CONNECTION", 1),
         ]));
         let (conn, mut peer, _valve, _clock) =
             connected_limits(3_600, limits, admission.clone()).await;
-        for label in [
+        let labels = [
             "mousse.sub",
             "mousse.sub",
             "mousse.botsub",
             "mousse.botview",
-        ] {
+            "mousse.view",
+            "mousse.view",
+        ];
+        for label in labels {
             peer.mux
                 .open_stream(PriorityClass::Interactive, label)
                 .unwrap();
         }
         peer.flush().await;
-        for n in 0..4 {
+        for (n, label) in labels.into_iter().enumerate() {
             let s = within(&format!("stream {n}"), conn.accept_stream())
                 .await
                 .unwrap();
-            assert_eq!(
-                s.label(),
-                [
-                    "mousse.sub",
-                    "mousse.sub",
-                    "mousse.botsub",
-                    "mousse.botview"
-                ][n]
-            );
+            assert_eq!(s.label(), label);
         }
         assert_eq!(admission.open_streams(), 2);
         assert_eq!(admission.bot_streams(), 2);
+        assert_eq!(admission.view_streams(), 2);
         // Past the admission's own caps, opens are still refused.
-        let extra = peer
-            .mux
-            .open_stream(PriorityClass::Interactive, "mousse.botrpc")
-            .unwrap();
-        peer.flush().await;
-        assert!(
-            within(
-                "the refusal",
-                peer.read_until(|f| matches!(
-                    f,
-                    Frame::Reset { stream, code: ErrorCode::RefusedStream } if *stream == extra
-                ))
-            )
-            .await
-        );
+        for label in ["mousse.botrpc", "mousse.view"] {
+            let extra = peer
+                .mux
+                .open_stream(PriorityClass::Interactive, label)
+                .unwrap();
+            peer.flush().await;
+            assert!(
+                within(
+                    "the refusal",
+                    peer.read_until(|f| matches!(
+                        f,
+                        Frame::Reset { stream, code: ErrorCode::RefusedStream } if *stream == extra
+                    ))
+                )
+                .await,
+                "{label}"
+            );
+        }
     }
 
     /// A peer splitting its data into one-byte DATA frames while nobody

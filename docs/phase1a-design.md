@@ -222,13 +222,14 @@ and a final write stalled on credit with FIN queued behind it.
   - E2 therefore caps open streams at 32 per connection (both directions
     counted) and 128 per helper. Bot streams (`mousse.botsub`,
     `mousse.botrpc`, `mousse.botview`) have places of their own, 16 per
-    connection and 64 per helper, the app's control streams
+    connection and 64 per helper, view streams (`mousse.view`) 8 per
+    connection and 32 per helper, the app's control streams
     (`mousse.hello`, open as long as the connection) 4 per connection, and
     engine streams 4 per connection. That keeps initial credit at or below
-    14 MiB per connection (56 streams) and 48 MiB per helper for app and
-    bot streams (192 streams), plus 2 MiB per connection for control and
-    engine streams. Each connection raises its mux's `MAX_PEER_STREAMS`,
-    where lower, to all of the places its admission gives (56 by default),
+    16 MiB per connection (64 streams) and 56 MiB per helper for app, bot
+    and view streams (224 streams), plus 2 MiB per connection for control
+    and engine streams. Each connection raises its mux's `MAX_PEER_STREAMS`,
+    where lower, to all of the places its admission gives (64 by default),
     so the mux never refuses an open
     before its room's cap is looked at.
   - A peer's open beyond a cap is reset; E2 names the reset code in
@@ -244,7 +245,11 @@ and a final write stalled on credit with FIN queued behind it.
   instead, apart from the budget: threads can't use it and bots can't use
   the budget. One bot stream holds at most a quarter of that pool, so a
   stalled reader can't pin it. `mousse.botview` counts as bulk and uses
-  neither reserve nor the bot pool.
+  neither reserve nor the bot pool. A view stream (`mousse.view`) draws on
+  a 2 MiB pool of its own, whatever class it was opened with, and on
+  nothing else: threads, terminals and bots can't use it, and views can't
+  use the budget, its interactive reserve or the bot pool. One view
+  stream holds at most a quarter of that pool.
 - **Control.** 1 MiB of queue is reserved for control. `conn.*` events are
   coalesced per connection.
 - **Read-ahead.** The engine's `StreamReader::read` returns wire credit
@@ -340,12 +345,25 @@ import `NetSyncSession` or `link/mux`.
 | `mousse.botsub` | interactive | caller, one per bot subscription | as `mousse.sub`, for a bot's feed and chat |
 | `mousse.botrpc` | interactive | caller, one per bot call | as `mousse.rpc`, for bot methods |
 | `mousse.botview` | bulk | caller, one per watched bot browser | a bot's live browser pictures, newest only: the sender skips stale pictures when credit runs short; nothing is stored or retried |
+| `mousse.view` | bulk, always | caller, one per watched view | an application's live view of something the other computer shows (first a thread's browser), newest picture only |
 
 The three bot labels take places of their own in the receiver's stream
 admission (`BOT_STREAMS_PER_CONNECTION`, `BOT_STREAMS_PER_ENDPOINT`), apart
 from the caps of §2.2, so thread traffic never refuses a bot's chat, call or
 browser view. The helper passes them like the others; which methods and
 kinds each may carry is the app's to check.
+
+`mousse.view` takes places of its own (`VIEW_STREAMS_PER_CONNECTION`,
+`VIEW_STREAMS_PER_ENDPOINT`) and an app credit pool of its own
+(`APP_CREDIT_VIEW_RESERVE_BYTES`), apart from the app's and the bots'. It
+is opened and sent as bulk whatever class is asked for or named in the
+peer's `OPEN`, and a `stream.open` for it through a relay takes the bulk
+companion. A helper that carries it lists `view-stream` in its `hello`
+features (`docs/pairing-flow-design.md` §1). A helper without it refuses a
+peer's `mousse.view` with `REFUSED_STREAM`, as any label it does not pass,
+and the connection stays up. So an app opens one only when its own helper
+lists `view-stream` and the peer's app said so in its own hello. Who may
+watch what, and what the pictures are, is the app's to check.
 
 Each message is `u32 BE length | JSON header | binary parts`.
 

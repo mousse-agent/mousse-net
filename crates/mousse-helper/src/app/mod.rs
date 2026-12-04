@@ -106,7 +106,18 @@ pub const FEATURES: &[&str] = &[
     // `confirmed` on `join`, `join.check` and `join.probe`, and `host_device`
     // and `needs_confirm` in the `join.check` reply (`pairing::admit`).
     "confirmed-link",
+    VIEW_STREAM,
 ];
+
+/// The view stream (`mousse.view`, [`mousse_net_io::VIEW_LABELS`]): passed
+/// both ways like the app's labels (`stream.open`, `stream.incoming`), with
+/// stream places (`VIEW_STREAMS_PER_CONNECTION`,
+/// `VIEW_STREAMS_PER_ENDPOINT`) and a credit pool
+/// (`APP_CREDIT_VIEW_RESERVE_BYTES`) of its own, and always bulk, whatever
+/// class it is opened with. A helper without it refuses a peer's
+/// `mousse.view` with `REFUSED_STREAM` and keeps the connection, as for any
+/// label it does not pass.
+const VIEW_STREAM: &str = "view-stream";
 
 /// Listed only while Pair with IP is on (`crate::direct::enabled`: this
 /// build speaks wire minor 4). `pair-with-ip`: `invite.create {kind:
@@ -129,7 +140,7 @@ const GRANT_ROLES: &str = "grant-roles";
 const GRANT_ADD_CONNECTED: &str = "grant-add-connected";
 
 /// The stream labels an inbound connection passes on to the app (§3.2).
-pub const LABELS: [&str; 9] = [
+pub const LABELS: [&str; 10] = [
     "mousse.hello",
     "mousse.rpc",
     "mousse.sub",
@@ -145,6 +156,10 @@ pub const LABELS: [&str; 9] = [
     mousse_net_io::BOT_LABELS[0],
     mousse_net_io::BOT_LABELS[1],
     mousse_net_io::BOT_LABELS[2],
+    // The view stream, with places and credit of its own apart from the
+    // app's and the bots', always bulk (`VIEW_STREAM`): an application's
+    // latest-wins live view, first a thread's browser.
+    mousse_net_io::VIEW_LABELS[0],
 ];
 
 /// The relay seed of the endpoint in `dir`, kept where its identity is
@@ -342,7 +357,7 @@ struct Core {
     next_handle: u32,
     /// The last stream granted credit, per credit kind (streams take
     /// turns).
-    turn: [u32; 3],
+    turn: [u32; 4],
     dropped: u64,
     buffered: u64,
     peak_buffered: u64,
@@ -458,12 +473,13 @@ impl App {
                     limits.app_credit_budget_bytes(),
                     limits.app_credit_interactive_reserve_bytes(),
                     limits.app_credit_bot_reserve_bytes(),
+                    limits.app_credit_view_reserve_bytes(),
                 ),
                 conns: HashMap::new(),
                 streams: BTreeMap::new(),
                 next_conn: 1,
                 next_handle: 1,
-                turn: [0, 0, 0],
+                turn: [0; 4],
                 dropped: 0,
                 buffered: 0,
                 peak_buffered: 0,
@@ -1097,6 +1113,7 @@ impl Shared {
                     "re": id,
                     "open_streams": a.open_streams(),
                     "bot_streams": a.bot_streams(),
+                    "view_streams": a.view_streams(),
                     "queued_bytes": a.queued_bytes(),
                     "peak_queued_bytes": a.peak_queued_bytes(),
                     "held_bytes": a.held_bytes(),
@@ -1107,6 +1124,7 @@ impl Shared {
                     "app_buffered_bytes": core.buffered,
                     "peak_app_buffered_bytes": core.peak_buffered,
                     "app_credit_out_bytes": core.budget.used(),
+                    "app_credit_view_out_bytes": core.budget.view_used(),
                     "dropped_frames": core.dropped,
                     "mdns_daemons": mousse_net_io::discovery::daemons_started(),
                 });
@@ -1157,6 +1175,12 @@ impl Shared {
                     Some("bulk") => Some(PriorityClass::Bulk),
                     _ => None,
                 };
+                // A view stream is bulk whatever was asked, here too, so
+                // through a relay it takes the bulk companion.
+                let class = class.map(|c| match &label {
+                    Some(l) => mousse_net_io::Room::of(l).class(c),
+                    None => c,
+                });
                 let entry = conn.and_then(|c| {
                     core.conns
                         .get(&c)
@@ -1527,14 +1551,16 @@ impl Core {
     }
 
     /// Grant credit to streams that can take more: bot chat and calls,
-    /// then interactive, then bulk, streams taking turns within a kind.
+    /// then interactive, then bulk, then views, streams taking turns within
+    /// a kind. Bot and view credit come from pools of their own, so the
+    /// order only decides interactive before bulk.
     fn regrant(&mut self, limits: &HelperLimits) {
-        for (slot, credit) in [Credit::Bot, Credit::Interactive, Credit::Bulk]
+        for (slot, credit) in [Credit::Bot, Credit::Interactive, Credit::Bulk, Credit::View]
             .into_iter()
             .enumerate()
         {
-            // A bot stream holds at most a share of the bot pool, so one
-            // whose reader stalls can't pin all of it.
+            // A bot or view stream holds at most a share of its pool, so
+            // one whose reader stalls can't pin all of it.
             let max = self
                 .budget
                 .stream_max(credit, limits.app_stream_credit_bytes());

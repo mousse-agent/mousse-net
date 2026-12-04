@@ -66,6 +66,10 @@ mousse_net_core::define_limits! {
         bot_streams_per_connection = "BOT_STREAMS_PER_CONNECTION": 16, [1, 32];
         /// Bot streams all connections of one endpoint may have open together, apart from STREAMS_PER_ENDPOINT; a peer's open beyond it is refused with REFUSED_STREAM. At most STREAMS_PER_ENDPOINT's default.
         bot_streams_per_endpoint = "BOT_STREAMS_PER_ENDPOINT": 64, [1, 128];
+        /// View streams (label `mousse.view`, always sent as bulk) per connection, counted apart from the app's and the bots' caps so neither takes their places, and taking neither's; a peer's open beyond it is refused with REFUSED_STREAM. At most BOT_STREAMS_PER_CONNECTION's default.
+        view_streams_per_connection = "VIEW_STREAMS_PER_CONNECTION": 8, [1, 16];
+        /// View streams all connections of one endpoint may have open together, apart from STREAMS_PER_ENDPOINT and BOT_STREAMS_PER_ENDPOINT; a peer's open beyond it is refused with REFUSED_STREAM. At most BOT_STREAMS_PER_ENDPOINT's default.
+        view_streams_per_endpoint = "VIEW_STREAMS_PER_ENDPOINT": 32, [1, 64];
         /// Caller: candidate addresses for one host dialled at once (Phase 1a §6).
         dial_parallel = "DIAL_PARALLEL": 4, [1, 64];
         /// Caller: how long one candidate address may take to connect and pass step 1 before the next is tried (Phase 1a §6).
@@ -183,11 +187,13 @@ impl Limits {
             )));
         }
         // Each connection's mux keeps at least every place its admission
-        // gives (app + bot + control + engine; the driver raises MAX_PEER_STREAMS to
-        // that), so the places together must fit the spec's ceiling on
-        // peer streams, or the app's could take the mux's last ones.
+        // gives (app + bot + view + control + engine; the driver raises
+        // MAX_PEER_STREAMS to that), so the places together must fit the
+        // spec's ceiling on peer streams, or the app's could take the mux's
+        // last ones.
         let places = out.io.streams_per_connection()
             + out.io.bot_streams_per_connection()
+            + out.io.view_streams_per_connection()
             + out.io.control_streams_per_connection()
             + out.io.engine_streams_per_connection();
         let ceiling = CoreLimits::SPECS
@@ -197,10 +203,12 @@ impl Limits {
         if places > ceiling {
             return Err(LimitError::Conflict(format!(
                 "STREAMS_PER_CONNECTION ({}) + BOT_STREAMS_PER_CONNECTION ({}) + \
-                 CONTROL_STREAMS_PER_CONNECTION ({}) + OWN_STREAMS_PER_CONNECTION ({}) \
-                 is more than the {ceiling} streams a peer may have open on one connection",
+                 VIEW_STREAMS_PER_CONNECTION ({}) + CONTROL_STREAMS_PER_CONNECTION ({}) + \
+                 OWN_STREAMS_PER_CONNECTION ({}) is more than the {ceiling} streams a peer \
+                 may have open on one connection",
                 out.io.streams_per_connection(),
                 out.io.bot_streams_per_connection(),
+                out.io.view_streams_per_connection(),
                 out.io.control_streams_per_connection(),
                 out.io.engine_streams_per_connection()
             )));
@@ -314,15 +322,28 @@ mod tests {
         assert!(Limits::DEFAULT
             .with_overrides(&[("MAX_PEER_STREAMS", 1)])
             .is_ok());
-        // 1 024 app + 16 bot + 4 control + 4 engine places can't fit 1 024.
+        // 1 024 app + 16 bot + 8 view + 4 control + 4 engine places can't
+        // fit 1 024.
         assert!(matches!(
             Limits::DEFAULT.with_overrides(&[("STREAMS_PER_CONNECTION", 1_024)]),
             Err(LimitError::Conflict(_))
         ));
         assert!(Limits::DEFAULT
             .with_overrides(&[
-                ("STREAMS_PER_CONNECTION", 1_000),
+                ("STREAMS_PER_CONNECTION", 992),
                 ("BOT_STREAMS_PER_CONNECTION", 16),
+            ])
+            .is_ok());
+        // The view places count too: 993 + 16 + 8 + 4 + 4 is one too many,
+        // and fits again with one view place less.
+        assert!(matches!(
+            Limits::DEFAULT.with_overrides(&[("STREAMS_PER_CONNECTION", 993)]),
+            Err(LimitError::Conflict(_))
+        ));
+        assert!(Limits::DEFAULT
+            .with_overrides(&[
+                ("STREAMS_PER_CONNECTION", 993),
+                ("VIEW_STREAMS_PER_CONNECTION", 7),
             ])
             .is_ok());
     }
@@ -389,6 +410,44 @@ mod tests {
         assert_eq!(
             spec("BOT_STREAMS_PER_ENDPOINT").max,
             spec("STREAMS_PER_ENDPOINT").default
+        );
+    }
+
+    #[test]
+    fn view_stream_caps_are_bounded_and_never_off() {
+        let d = IoLimits::DEFAULT;
+        assert_eq!(d.view_streams_per_connection(), 8);
+        assert_eq!(d.view_streams_per_endpoint(), 32);
+        let l = Limits::DEFAULT
+            .with_overrides(&[
+                ("VIEW_STREAMS_PER_CONNECTION", 16),
+                ("VIEW_STREAMS_PER_ENDPOINT", 1),
+            ])
+            .unwrap();
+        assert_eq!(l.io().view_streams_per_connection(), 16);
+        assert_eq!(l.io().view_streams_per_endpoint(), 1);
+        for (name, bad) in [
+            ("VIEW_STREAMS_PER_CONNECTION", 17),
+            ("VIEW_STREAMS_PER_CONNECTION", 0),
+            ("VIEW_STREAMS_PER_ENDPOINT", 65),
+            ("VIEW_STREAMS_PER_ENDPOINT", 0),
+        ] {
+            assert!(
+                matches!(
+                    Limits::DEFAULT.with_overrides(&[(name, bad)]),
+                    Err(LimitError::OutOfRange { .. })
+                ),
+                "{name}={bad}"
+            );
+        }
+        let spec = |name: &str| IoLimits::SPECS.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(
+            spec("VIEW_STREAMS_PER_CONNECTION").max,
+            spec("BOT_STREAMS_PER_CONNECTION").default
+        );
+        assert_eq!(
+            spec("VIEW_STREAMS_PER_ENDPOINT").max,
+            spec("BOT_STREAMS_PER_ENDPOINT").default
         );
     }
 
