@@ -1,0 +1,28 @@
+# Direct QUIC (docs/phase7-quic-design.md). Format: checks/README.md.
+#
+# Each check runs one test command. Every control plants one bug and must
+# fail its own assertion while the normal build passes.
+
+phase = "phase7"
+title = "Phase 7: direct QUIC"
+plan = "docs/phase7-quic-design.md"
+
+[[check]]
+id = "phase7.punch-core"
+title = "The pure punch core at wire minor 4: mousse-punch offers and answers (canonical CBOR, at most 4096 bytes and 8 candidates, status fields), the candidate accept rules, punch keys and the 48-byte MAC'd packet with ping nonces, and the caller and host attempt machines (wave schedule, 8 x 7 budget, working tuples only by return routability, ping sources checked, 4 s deadline, no offer and a 1 s end without eligible LAN or global IPv6 candidates, deadlines checked on the event time, one attempt per tuple, at most 4 armed attempts for 5 s)"
+plan = "docs/phase7-quic-design.md §3, §4 and §8 (slice 3)"
+targets = ["windows-x64", "macos-arm64", "linux-x64"]
+min_tests = 32
+local = [
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-net-core", "punch", "--no-fail-fast"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-net-core", "punch", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-net-core", "punch", "--no-fail-fast"] },
+]
+control = [
+  { name = "punch-forbidden-candidates", breaks = "tailnet, forbidden, link-local and service-port candidates are pinged", env = { RUSTFLAGS = '--cfg mousse_control="punch-forbidden-candidates"' } },
+  { name = "punch-unbounded-candidates", breaks = "more than 8 candidates are taken", env = { RUSTFLAGS = '--cfg mousse_control="punch-unbounded-candidates"' } },
+  { name = "punch-unbounded-packets", breaks = "pings and acks have no per-candidate cap", env = { RUSTFLAGS = '--cfg mousse_control="punch-unbounded-packets"' } },
+  { name = "punch-skip-mac", breaks = "a punch packet with a bad MAC is accepted", env = { RUSTFLAGS = '--cfg mousse_control="punch-skip-mac"' } },
+  { name = "punch-replayed-pings", breaks = "a replayed ping is acked and pinged back again", env = { RUSTFLAGS = '--cfg mousse_control="punch-replayed-pings"' } },
+  { name = "punch-grant-unlimited", breaks = "one grant holds several armed attempts and re-arms at once", env = { RUSTFLAGS = '--cfg mousse_control="punch-grant-unlimited"' } },
+]

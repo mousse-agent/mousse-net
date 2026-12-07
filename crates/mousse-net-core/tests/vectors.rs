@@ -62,6 +62,7 @@ fn checked_in(name: &str) -> Option<String> {
         "join-proof.json",
         "mux.json",
         "pairing-attempts.json",
+        "punch.json",
         "relay-admission.json",
         "relay-observe.json",
         "session-cert.json",
@@ -1251,6 +1252,117 @@ fn relay_observe() {
             RelayMessage::decode_as(&unhex(&m["hex"]), u(&m["version"])).is_err(),
             "{}",
             s(&m["why"])
+        );
+    }
+}
+
+/// wire.md 9.5 and 14: punch keys, packets, messages and candidate rules.
+#[test]
+fn punch_vectors() {
+    use mousse_net_core::punch::{
+        filter_candidates, Answer, AttemptSecret, Candidate, LanInterface, LanScope, Offer,
+        PacketKind, PunchAttemptId, PunchKeys, PunchPacket, PunchRole,
+    };
+    let doc = load("punch.json");
+    let k = &doc["keys"];
+    let attempt = PunchAttemptId(fixed(&k["attempt_id"]));
+    let secret = AttemptSecret::from_bytes(fixed(&k["attempt_secret"]));
+    let keys = PunchKeys::derive(&attempt, &secret);
+    assert_eq!(
+        keys.key(PunchRole::Caller).to_vec(),
+        unhex(&k["caller_key"])
+    );
+    assert_eq!(keys.key(PunchRole::Host).to_vec(), unhex(&k["host_key"]));
+
+    for case in list(&doc["packets"]["valid"]) {
+        let name = s(&case["name"]);
+        let bytes = unhex(&case["hex"]);
+        let packet = PunchPacket {
+            kind: if s(&case["kind"]) == "ping" {
+                PacketKind::Ping
+            } else {
+                PacketKind::Ack
+            },
+            role: if s(&case["role"]) == "caller" {
+                PunchRole::Caller
+            } else {
+                PunchRole::Host
+            },
+            nonce: fixed(&case["nonce"]),
+            attempt,
+        };
+        assert_eq!(packet.seal(&keys).to_vec(), bytes, "{name} seal");
+        assert_eq!(PunchPacket::open(&bytes, &keys), Ok(packet), "{name} open");
+    }
+    for case in list(&doc["packets"]["rejected"]) {
+        let name = s(&case["name"]);
+        let got = PunchPacket::open(&unhex(&case["hex"]), &keys).map_err(|e| e.name());
+        assert_eq!(got, Err(s(&case["error"])), "{name}");
+    }
+
+    for case in list(&doc["messages"]["valid"]) {
+        let name = s(&case["name"]);
+        let bytes = unhex(&case["hex"]);
+        if s(&case["kind"]) == "offer" {
+            let offer = Offer::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(*offer.encode().expect("encodes"), bytes, "{name} re-encode");
+        } else {
+            let answer = Answer::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(answer.status.name(), s(&case["status"]), "{name} status");
+            assert_eq!(answer.encode().expect("encodes"), bytes, "{name} re-encode");
+        }
+    }
+    for case in list(&doc["messages"]["rejected"]) {
+        let name = s(&case["name"]);
+        let bytes = unhex(&case["hex"]);
+        let got = if s(&case["kind"]) == "offer" {
+            Offer::decode(&bytes).map(|_| ()).map_err(|e| e.name())
+        } else {
+            Answer::decode(&bytes).map(|_| ()).map_err(|e| e.name())
+        };
+        assert_eq!(got, Err(s(&case["error"]).to_string()), "{name}");
+    }
+
+    let scope = &doc["filter"]["lan"];
+    let lan = LanScope {
+        lan_way: scope["lan_way"].as_bool().expect("bool"),
+        interfaces: list(&scope["interfaces"])
+            .iter()
+            .map(|i| LanInterface {
+                addr: s(&i["addr"]).parse().expect("ip"),
+                prefix: u8::try_from(u(&i["prefix"])).expect("prefix"),
+            })
+            .collect(),
+    };
+    let lan_off = LanScope {
+        lan_way: false,
+        ..lan.clone()
+    };
+    for (group, lan) in [("cases", &lan), ("lan_way_off", &lan_off)] {
+        let cases = list(&doc["filter"][group]);
+        let input: Vec<Candidate> = cases
+            .iter()
+            .map(|c| Candidate {
+                ip: s(&c["ip"]).parse().expect("ip"),
+                port: u16::try_from(u(&c["port"])).expect("port"),
+            })
+            .collect();
+        let out = filter_candidates(&input, lan);
+        let mut accepted = out.accepted.iter();
+        let mut dropped = out.dropped.iter();
+        for c in cases {
+            let what = format!("{group} {}:{}", s(&c["ip"]), u(&c["port"]));
+            if c["drop"].is_null() {
+                let (_, class) = accepted.next().unwrap_or_else(|| panic!("{what} accepted"));
+                assert_eq!(class.name(), s(&c["class"]), "{what}");
+            } else {
+                let (_, why) = dropped.next().unwrap_or_else(|| panic!("{what} dropped"));
+                assert_eq!(why.name(), s(&c["drop"]), "{what}");
+            }
+        }
+        assert!(
+            accepted.next().is_none() && dropped.next().is_none(),
+            "{group}"
         );
     }
 }

@@ -159,17 +159,48 @@ fn write_head(out: &mut Vec<u8>, major: u8, n: u64) {
 
 /// Decode exactly one canonical item from `input`.
 pub fn decode(input: &[u8]) -> Result<Value, CborError> {
-    let mut decoder = Decoder { input, pos: 0 };
-    let value = decoder.item(0)?;
+    decode_with(input, false)
+}
+
+/// Like [`decode`], for input that carries a secret: on any error, every
+/// byte string decoded so far is zeroized before it is dropped. On success
+/// the caller owns the value and must scrub it ([`scrub`]).
+pub fn decode_secret(input: &[u8]) -> Result<Value, CborError> {
+    decode_with(input, true)
+}
+
+fn decode_with(input: &[u8], secret: bool) -> Result<Value, CborError> {
+    let mut decoder = Decoder {
+        input,
+        pos: 0,
+        secret,
+    };
+    let mut value = decoder.item(0)?;
     if decoder.pos != input.len() {
+        if secret {
+            scrub(&mut value);
+        }
         return Err(CborError::TrailingBytes);
     }
     Ok(value)
 }
 
+/// Zeroize every byte string in `value`.
+pub fn scrub(value: &mut Value) {
+    use zeroize::Zeroize;
+    match value {
+        Value::Bytes(b) => b.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(scrub),
+        Value::Map(entries) => entries.iter_mut().for_each(|(_, v)| scrub(v)),
+        Value::Uint(_) | Value::Text(_) => {}
+    }
+}
+
 struct Decoder<'a> {
     input: &'a [u8],
     pos: usize,
+    /// Zeroize partial values on error.
+    secret: bool,
 }
 
 impl Decoder<'_> {
@@ -262,7 +293,15 @@ impl Decoder<'_> {
                 }
                 let mut items = Vec::with_capacity(n as usize);
                 for _ in 0..n {
-                    items.push(self.item(depth + 1)?);
+                    match self.item(depth + 1) {
+                        Ok(v) => items.push(v),
+                        Err(e) => {
+                            if self.secret {
+                                items.iter_mut().for_each(scrub);
+                            }
+                            return Err(e);
+                        }
+                    }
                 }
                 Ok(Value::Array(items))
             }
@@ -271,6 +310,26 @@ impl Decoder<'_> {
                     return Err(CborError::Truncated);
                 }
                 let mut entries: Vec<(u64, Value)> = Vec::with_capacity(n as usize);
+                if let Err(e) = self.map_entries(n, depth, &mut entries) {
+                    if self.secret {
+                        entries.iter_mut().for_each(|(_, v)| scrub(v));
+                    }
+                    return Err(e);
+                }
+                Ok(Value::Map(entries))
+            }
+            _ => Err(CborError::Unsupported),
+        }
+    }
+
+    fn map_entries(
+        &mut self,
+        n: u64,
+        depth: usize,
+        entries: &mut Vec<(u64, Value)>,
+    ) -> Result<(), CborError> {
+        {
+            {
                 for _ in 0..n {
                     let key_first = *self.input.get(self.pos).ok_or(CborError::Truncated)?;
                     if key_first >> 5 != 0 {
@@ -285,9 +344,8 @@ impl Decoder<'_> {
                     let value = self.item(depth + 1)?;
                     entries.push((key, value));
                 }
-                Ok(Value::Map(entries))
+                Ok(())
             }
-            _ => Err(CborError::Unsupported),
         }
     }
 }
