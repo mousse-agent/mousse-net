@@ -702,7 +702,10 @@ never with more bytes than it got, and keeps no addresses.
 - A version 1 relay selects `mousse-relay.1`. A version 2 relay selects
   `mousse-relay.2` only when it was offered **and** UDP observation is on;
   otherwise `mousse-relay.1`. The selected value fixes the version of
-  every relay message on that connection.
+  every relay message on that connection. If observation is turned off
+  between selecting `mousse-relay.2` and the first message, the relay
+  closes the connection with 4006 instead of sending a version 1
+  `RELAY_HELLO`; the client reconnects.
 - The client checks that the relay selected exactly one value it offered
   and decodes with that version. Under version 1 every key below is
   rejected, as in section 4.2, and the relay's bytes are exactly version

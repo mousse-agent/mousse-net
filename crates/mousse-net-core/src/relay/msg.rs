@@ -718,7 +718,16 @@ impl RelayMessage {
                 observe: if v2 {
                     match f.optional(1) {
                         None => None,
-                        Some(v) => Some(ObserveSecret::from_bytes(fixed_value::<32>(&v, 1)?)),
+                        Some(v) => {
+                            // The decoder's heap copy of the secret is wiped
+                            // before it is freed, also on a length error.
+                            let mut v = v;
+                            let secret = fixed_value::<32>(&v, 1);
+                            if let Value::Bytes(b) = &mut v {
+                                zeroize::Zeroize::zeroize(b);
+                            }
+                            Some(ObserveSecret::from_bytes(secret?))
+                        }
                     }
                 } else {
                     None

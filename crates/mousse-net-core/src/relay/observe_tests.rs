@@ -600,3 +600,25 @@ fn the_spliced_send_hides_its_secret_in_debug() {
     assert!(!shown.contains("171"), "{shown}");
     assert!(!shown.to_lowercase().contains("ab, ab"), "{shown}");
 }
+
+#[test]
+fn a_v2_connection_is_closed_if_observation_went_off() {
+    let mut w = World::new();
+    assert_eq!(w.relay.select_version(true), RELAY_VERSION_2);
+    w.relay.set_udp_port(None);
+    let out = w.relay.open_as(
+        ConnId(9),
+        IpKey::of(src(9).ip()),
+        [0; 32],
+        RELAY_VERSION_2,
+        at(0),
+        &mut w.rng,
+    );
+    assert_eq!(
+        out,
+        vec![Output::Close {
+            conn: ConnId(9),
+            code: 4006
+        }]
+    );
+}

@@ -364,6 +364,8 @@ pub struct Relay {
     /// Probes per source address key; an entry is swept 10 s after its
     /// last use (a wait in [`Relay::next_wake`]).
     observe_sources: BTreeMap<IpKey, Window>,
+    /// No per-source entry expires before this (a lower bound).
+    observe_sources_sweep_at: Millis,
     /// Probes in the current second, all sources.
     observe_global: Window,
 }
@@ -418,6 +420,7 @@ impl Relay {
             udp_port: None,
             observe_tokens: BTreeMap::new(),
             observe_sources: BTreeMap::new(),
+            observe_sources_sweep_at: Millis(0),
             observe_global: Window::default(),
         }
     }
@@ -606,8 +609,9 @@ impl Relay {
     }
 
     /// As [`Relay::open`], on the `version` the upgrade selected
-    /// ([`Relay::select_version`]). Version 2 with observation off is
-    /// version 1.
+    /// ([`Relay::select_version`]). A connection that selected version 2
+    /// while observation has since been turned off is closed (4006) and
+    /// never gets a version 1 hello.
     pub fn open_as<R: CryptoRng + ?Sized>(
         &mut self,
         conn: ConnId,
@@ -617,12 +621,20 @@ impl Relay {
         now: Now,
         rng: &mut R,
     ) -> Vec<Output> {
+        let requested_v2 = version == RELAY_VERSION_2;
         // Must-fail control (phase7.relay `relay-v2-to-v1-client`): the relay
         // speaks version 2 to every client once observation is on.
         let v2 = (version == RELAY_VERSION_2 || cfg!(mousse_control = "relay-v2-to-v1-client"))
             && self.udp_port.is_some();
         let version = if v2 { RELAY_VERSION_2 } else { RELAY_VERSION };
         let mut out = self.fire(now, rng);
+        if requested_v2 && !v2 {
+            out.push(Output::Close {
+                conn,
+                code: close::LIMIT,
+            });
+            return out;
+        }
         let l = self.config.limits;
         let at_ip = self.per_ip.get(&ip).copied().unwrap_or(0);
         if self.stopped
@@ -1660,6 +1672,16 @@ impl Relay {
     fn sweep_observe_sources(&mut self, now: Millis) {
         self.observe_sources
             .retain(|_, w| now.0 < w.last.0.saturating_add(OBSERVE_SOURCE_EXPIRY_MS));
+        self.observe_sources_sweep_at = self.earliest_source_expiry();
+    }
+
+    /// When the oldest per-source entry expires (now, if none).
+    fn earliest_source_expiry(&self) -> Millis {
+        self.observe_sources
+            .values()
+            .map(|w| w.last.plus(OBSERVE_SOURCE_EXPIRY_MS))
+            .min()
+            .unwrap_or(Millis(0))
     }
 
     /// Per-source observe entries held (for tests and status).
@@ -1768,8 +1790,13 @@ impl Relay {
                 }
                 _ => {
                     let cap = l.observe_sources() as usize;
-                    if self.observe_sources.len() >= cap {
+                    // Sweep only once the earliest entry can have expired,
+                    // so a full table is not scanned per probe.
+                    if self.observe_sources.len() >= cap
+                        && now.mono >= self.observe_sources_sweep_at
+                    {
                         self.observe_sources.retain(|_, w| !expired(w));
+                        self.observe_sources_sweep_at = self.earliest_source_expiry();
                     }
                     if self.observe_sources.len() >= cap {
                         return None;
