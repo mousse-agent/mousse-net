@@ -287,8 +287,10 @@ key per sending role.
   working after its attempt is gone and across client migration.
 - **The pre-auth slot is taken before the handshake.** For each
   `Incoming`, the host reserves a `PREAUTH_QUIC` slot (default 16, its
-  own pool, `ListenerKind::Quic`) and at most one per armed attempt
-  before calling `accept`; without a slot it calls `ignore()`. Quinn's
+  own pool, `ListenerKind::Quic`) before calling `accept`; without a
+  slot it calls `ignore()`. An armed attempt may hold at most 3 slots
+  (the caller's parallel connects), one per working tuple, so a stalled
+  first handshake cannot block a healthy parallel candidate. Quinn's
   `max_incoming` and incoming buffer are capped to the same bound.
 - The outer handshake checks the attempt's caller outer pin, then the
   inner accept runs with the expected caller fingerprint from the
