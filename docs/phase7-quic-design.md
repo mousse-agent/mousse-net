@@ -33,9 +33,11 @@ passes: the Cargo feature `quic`, the runtime setting `MOUSSE_NET_QUIC`
    LAN routes. No second QUIC stream, no bulk companion on a direct path.
 6. **One UDP socket per endpoint process** carries relay observation,
    punch packets and QUIC. Byte 0 demultiplexes them (§4.4).
-7. **Wire minor 5** adds the `mousse-punch` engine stream. A minor 5
-   build refuses minor 3 peers (wire.md §2). Every shipped build is
-   already minor 4.
+7. **No new wire minor.** The `mousse-punch` engine stream joins minor 4,
+   which has not shipped yet (the latest release, `v1.3.0`, speaks minor
+   3). A build without punch support answers the stream with
+   `RESET REFUSED_STREAM`, as for any unknown engine stream, so the caller
+   stays on the relay. Minor 3 peers keep working.
 8. **Relay subprotocol `mousse-relay.2`** adds UDP observation. Old
    clients and old relays keep speaking byte-exact v1.
 
@@ -141,10 +143,14 @@ Rules:
 - Silent drop for any other size, bad magic, version or type, non-zero
   reserved bytes, unknown token id, bad MAC, or over a rate limit. The
   relay never answers anything it cannot authenticate.
-- Rate limits (new, in `core/relay/limits.rs`, tighten-only):
-  `RELAY_OBSERVE_PER_TOKEN` burst 3 then 1 per 2 s;
-  `RELAY_OBSERVE_PER_SOURCE` 10 per second per `IpKey`, checked before
-  lookup; `RELAY_OBSERVE_GLOBAL` 2000 per second.
+- Rate limits (new, in `core/relay/limits.rs`, tighten-only), checked in
+  this order: `RELAY_OBSERVE_GLOBAL` 2000 per second first;
+  then `RELAY_OBSERVE_PER_SOURCE` 10 per second per `IpKey`, before
+  lookup; then `RELAY_OBSERVE_PER_TOKEN` burst 3 then 1 per 2 s.
+- The per-source table is bounded (`RELAY_OBSERVE_SOURCES`, 4096
+  entries) and an entry expires 10 s after its last use. A new source is
+  inserted only after the global limit passes; when the table is full,
+  the probe is dropped.
 - The logic is pure: `Relay::observe(now, source, bytes) -> Option<[u8; 64]>`
   in `core/relay/machine.rs`, so vectors and the sim cover it. The relay
   never logs or stores the source address.
@@ -169,13 +175,13 @@ Rules:
   500 ms from the shared socket and returns the first response whose MAC
   and nonce check, or `None` by 1000 ms.
 
-## 3. Candidate exchange: the `mousse-punch` engine stream (wire minor 5)
+## 3. Candidate exchange: the `mousse-punch` engine stream (wire minor 4)
 
 - Engine stream label `mousse-punch`, framed like every engine stream
   (wire.md §9.5: `u32` big-endian length, canonical CBOR), at most
   4096 bytes per message.
 - Opened only by the session's caller, only on a connection whose agreed
-  minor is ≥ 5, one stream per attempt. The host answers only on a
+  minor is ≥ 4, one stream per attempt. The host answers only on a
   connection bound to a live grant and never on join-only. A host with
   punch disabled resets the stream with `REFUSED_STREAM` or answers
   status `disabled`.
@@ -202,7 +208,11 @@ re-exported):
   port 0, ports below 1024, and the UDP service ports 1900, 5353 and
   11211. IPv4-mapped IPv6 is normalized first. Duplicates are dropped.
   More than 8 candidates is a decode error.
-- LAN candidates are tried only when this device has a LAN interface.
+- A peer's LAN candidate is pinged only when this device's own `lan` way
+  is on and the candidate is on-link for one of this device's LAN
+  interfaces (same subnet). A peer cannot point pings at another subnet.
+- A tuple learned from a received ping (§4.2) passes the same rules
+  before anything is sent to it.
 - Observed tuples are never stored as routes or as the last route.
 
 Punch keys: HKDF-SHA256(salt = attempt id, IKM = attempt secret,
@@ -220,14 +230,21 @@ key per sending role.
 | 5 | 1 | kind (1 ping, 2 ack) |
 | 6 | 1 | sender role (1 caller, 2 host) |
 | 7 | 1 | zero |
-| 8 | 2 | sequence |
-| 10 | 6 | zero |
+| 8 | 8 | nonce: random per ping; an ack echoes the ping's nonce |
 | 16 | 16 | attempt id |
 | 32 | 16 | MAC = first 16 bytes of HMAC-SHA256(role key, `mousse-punch-v1 packet` ‖ bytes 0..32) |
 
-A valid ping from a source gets one ack to that source. A packet with the
-receiver's own role, an unknown attempt, a bad MAC or a stale attempt is
-dropped.
+- A valid ping from a source gets one ack to that source, echoing its
+  nonce.
+- **A tuple is working only after return routability:** this side sent a
+  ping with nonce N to tuple T, and a valid ack with nonce N arrived from
+  T. A ping alone never marks a tuple working, so a replayed ping or ack
+  cannot steer QUIC to another address. A side that receives a valid
+  ping from an unknown source (a symmetric NAT's real port) may ping that
+  source back, within the budget, to prove it.
+- A packet with the receiver's own role, an unknown attempt, a bad MAC, an
+  ack whose nonce was never sent to that source, or a stale attempt is
+  dropped.
 
 ### 4.2 Sequence and timing
 
@@ -238,8 +255,9 @@ dropped.
 3. On the answer, the caller pings every host candidate.
 4. Ping waves at 0, 100, 250, 500, 900, 1400 and 2000 ms, 20 ms apart
    across candidates; at most 8 candidates × 7 pings per side.
-5. A side that receives a valid ping or ack learns that source as a
-   working tuple (this is how a symmetric NAT's real port is learned).
+5. A side that receives a valid ping from a new source pings it back;
+   the source becomes a working tuple once its ack returns (§4.1). This
+   is how a symmetric NAT's real port is learned.
 6. The caller starts a QUIC connect to the first working tuple (and to
    later ones, in parallel, at most 3). The first to pass the outer
    handshake and inner step 1 wins; the rest close.
@@ -249,14 +267,23 @@ dropped.
 
 ### 4.3 Host admission
 
-- The host forwards a QUIC packet to `quinn` only from a source that
-  sent a valid ping for an armed attempt. Other QUIC packets are
-  dropped; with no attempt armed the port answers nothing.
-- An accepted connection is checked against the attempt's caller outer
-  pin, then counted in the `PREAUTH_QUIC` pool (default 16, its own
-  pool, `ListenerKind::Quic`), then runs the inner accept with the
-  expected caller fingerprint from the attempt. Pair with IP and join
-  proofs are refused on it.
+- **New connections only from proven sources.** A long-header QUIC packet
+  (byte 0 bit 7 set: Initial, Handshake, 0-RTT, Retry) is forwarded to
+  `quinn` only from a tuple that is working for an armed attempt (§4.1).
+  Other long-header packets are dropped; with no attempt armed the port
+  starts nothing.
+- **Established connections route by connection id.** Short-header
+  packets always go to `quinn`, which routes them by connection id and
+  validates a migrated client's new path itself. So a connection keeps
+  working after its attempt is gone and across client migration.
+- **The pre-auth slot is taken before the handshake.** For each
+  `Incoming`, the host reserves a `PREAUTH_QUIC` slot (default 16, its
+  own pool, `ListenerKind::Quic`) and at most one per armed attempt
+  before calling `accept`; without a slot it calls `ignore()`. Quinn's
+  `max_incoming` and incoming buffer are capped to the same bound.
+- The outer handshake checks the attempt's caller outer pin, then the
+  inner accept runs with the expected caller fingerprint from the
+  attempt. Pair with IP and join proofs are refused on it.
 - An armed attempt expires 5 s after the answer, or at once when the
   grant is removed, the relayed connection closes, or the attempt wins.
   At most 4 armed attempts per endpoint.
@@ -402,7 +429,7 @@ Existing `skip-pin-check` and `remove-keeps-sessions` get a QUIC case.
 |---|---|---|---|
 | 1 | Relay observe core: v2 messages, secret on `SPLICED`, `observe`, limits, vectors, spec relay.md | `core/relay/*`, `spec/relay.md` | — |
 | 2 | Relay observe I/O: subprotocol choice, UDP task, config; client offer `.2`, tokens, `Socket::observe` (plain UDP until slice 4 lands) | `mousse-relay`, `net-io/relay/*` | 1 |
-| 3 | Punch core: minor 5, `mousse-punch` codec, candidate rules (classifier to core), punch packet, attempt machine, vectors, spec wire.md §9.5 and §14 | `core/punch/`, `spec/wire.md` | — |
+| 3 | Punch core: `mousse-punch` codec (minor 4), candidate rules (classifier to core), punch packet, attempt machine, vectors, spec wire.md §9.5 and §14 | `core/punch/`, `spec/wire.md` | — |
 | 4 | QUIC transport: feature `quic`, socket demux, outer configs and pins, `QuicPipe`, `ListenerKind::Quic`; loopback test running step 1 over QUIC | `net-io/quic/` | — |
 | 5 | Upgrade policy refactor, no behaviour change | `net-io/upgrade.rs`, helper `app/{paths,lan}.rs` | — |
 | 6 | Sim datagram world and `Drill::Punch` | `mousse-sim` | 3 |
