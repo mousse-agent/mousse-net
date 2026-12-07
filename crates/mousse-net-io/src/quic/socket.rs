@@ -315,7 +315,23 @@ pub enum SocketError {
     NotRaw,
     /// The OS refused.
     Io(io::Error),
+    /// The fixed port is still held (by the old socket's last handles).
+    PortBusy(SocketAddr),
 }
+
+/// One family moved to a new socket by [`Socket::network_changed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rebound {
+    /// The new local address.
+    pub local: SocketAddr,
+    /// The fixed port was taken, so an ephemeral one is used.
+    pub fallback: bool,
+}
+
+/// Binds tried by [`Socket::resume`] on a fixed port, after the first.
+pub const RESUME_TRIES: u32 = 10;
+/// The pause between them.
+pub const RESUME_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl fmt::Display for SocketError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -323,6 +339,7 @@ impl fmt::Display for SocketError {
             Self::Suspended => f.write_str("the QUIC socket is suspended"),
             Self::NotRaw => f.write_str("only punch and observation datagrams are sent raw"),
             Self::Io(e) => write!(f, "QUIC socket: {e}"),
+            Self::PortBusy(a) => write!(f, "QUIC socket: {a} is still in use"),
         }
     }
 }
@@ -399,9 +416,19 @@ impl Socket {
         self.server.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn bind(&self, ipv6: bool) -> Result<Arc<Family>, SocketError> {
-        let addr = if ipv6 { self.config.v6 } else { self.config.v4 };
-        let std = bind_family(addr)?;
+    fn configured(&self, ipv6: bool) -> SocketAddr {
+        if ipv6 {
+            self.config.v6
+        } else {
+            self.config.v4
+        }
+    }
+
+    /// The demux and raw handle over a freshly bound socket.
+    fn wrap(
+        &self,
+        std: std::net::UdpSocket,
+    ) -> Result<(Arc<Demux>, tokio::net::UdpSocket, SocketAddr), SocketError> {
         let raw = tokio::net::UdpSocket::from_std(std.try_clone()?)?;
         let local = std.local_addr()?;
         let inner = TokioRuntime.wrap_udp_socket(std)?;
@@ -412,6 +439,15 @@ impl Socket {
             observe: self.observe.clone(),
             punch: self.punch.clone(),
         });
+        Ok((demux, raw, local))
+    }
+
+    fn bind(&self, ipv6: bool) -> Result<Arc<Family>, SocketError> {
+        self.family_on(bind_family(self.configured(ipv6))?)
+    }
+
+    fn family_on(&self, std: std::net::UdpSocket) -> Result<Arc<Family>, SocketError> {
+        let (demux, raw, local) = self.wrap(std)?;
         let endpoint = Endpoint::new_with_abstract_socket(
             endpoint_config(),
             self.server().clone(),
@@ -545,19 +581,59 @@ impl Socket {
         }
     }
 
-    /// The network changed (§5.4): close every QUIC connection, drop the
-    /// sockets, allowed sources and server config. The next use binds a
-    /// new socket; the caller draws a new outer key and re-arms.
+    /// The network changed (§5.4): drop the allowed sources and server
+    /// config (the caller draws a new outer key and re-arms) and move each
+    /// bound family to a new socket with [`Endpoint::rebind`]; open
+    /// connections migrate with it. The endpoint is kept, not closed:
+    /// quinn's close is final and quinn frees the old socket only once
+    /// every handle is gone.
     ///
-    /// quinn frees the old UDP socket only when every handle (endpoint,
-    /// connection, stream) is gone. With a fixed port in [`SocketConfig`]
-    /// the next bind fails with [`SocketError::Io`] (address in use) until
-    /// then; callers drop their handles on this event and retry.
-    pub fn network_changed(&self) {
-        self.drop_all(|state| match state {
-            State::Suspended => State::Suspended,
-            _ => State::Idle,
+    /// A fixed port is still held by the old socket while it is being
+    /// replaced, so a family on one falls back to an ephemeral port; the
+    /// report says so, and the next change tries the fixed port again.
+    pub fn network_changed(&self) -> Vec<Rebound> {
+        let mut state = self.state();
+        self.gate.lock().clear();
+        *self.server() = None;
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut report = Vec::new();
+        let State::Bound { v4, v6 } = &mut *state else {
+            return report;
+        };
+        for (ipv6, slot) in [(false, v4), (true, v6)] {
+            let Some(old) = slot.take() else { continue };
+            match self.rebind(&old, ipv6) {
+                Ok((family, rebound)) => {
+                    *slot = Some(family);
+                    report.push(rebound);
+                }
+                // No new socket at all: close this family; the next use
+                // binds lazily.
+                Err(_) => old.endpoint.close(0u32.into(), b""),
+            }
+        }
+        report
+    }
+
+    fn rebind(&self, old: &Family, ipv6: bool) -> Result<(Arc<Family>, Rebound), SocketError> {
+        let want = self.configured(ipv6);
+        let (std, fallback) = match bind_family(want) {
+            Ok(std) => (std, false),
+            Err(e) if want.port() != 0 && e.kind() == io::ErrorKind::AddrInUse => {
+                (bind_family(SocketAddr::new(want.ip(), 0))?, true)
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let (demux, raw, local) = self.wrap(std)?;
+        old.endpoint.rebind_abstract(demux)?;
+        old.endpoint.set_server_config(None);
+        let family = Arc::new(Family {
+            endpoint: old.endpoint.clone(),
+            raw,
+            local,
         });
+        Ok((family, Rebound { local, fallback }))
     }
 
     /// Set (or clear) the filter quinn's own sends must pass (§4.3), on
@@ -573,12 +649,50 @@ impl Socket {
         self.drop_all(|_| State::Suspended);
     }
 
-    /// Back in the foreground: the next use binds again.
-    pub fn resume(&self) {
-        let mut state = self.state();
-        if matches!(*state, State::Suspended) {
+    /// Back in the foreground. A family on a fixed port binds now, with
+    /// a short bounded retry while quinn lets go of the old socket; if it
+    /// is still taken this returns [`SocketError::PortBusy`] and the next
+    /// use tries again. Ephemeral families bind on next use.
+    pub async fn resume(&self) -> Result<(), SocketError> {
+        {
+            let mut state = self.state();
+            if !matches!(*state, State::Suspended) {
+                return Ok(());
+            }
             *state = State::Idle;
         }
+        for ipv6 in [false, true] {
+            let want = self.configured(ipv6);
+            if want.port() == 0 {
+                continue;
+            }
+            let mut tries = 0;
+            let std = loop {
+                match bind_family(want) {
+                    Ok(std) => break std,
+                    Err(e) if e.kind() == io::ErrorKind::AddrInUse && tries < RESUME_TRIES => {
+                        tries += 1;
+                        tokio::time::sleep(RESUME_RETRY).await;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                        return Err(SocketError::PortBusy(want));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            let family = self.family_on(std)?;
+            let mut state = self.state();
+            if matches!(*state, State::Idle) {
+                *state = State::Bound { v4: None, v6: None };
+            }
+            if let State::Bound { v4, v6 } = &mut *state {
+                let slot = if ipv6 { v6 } else { v4 };
+                if slot.is_none() {
+                    *slot = Some(family);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Whether a family is bound now (for tests and status).

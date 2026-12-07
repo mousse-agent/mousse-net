@@ -22,4 +22,4 @@ pub use admit::{Admission, Admitted, SourceHold};
 pub use outer::{OuterKey, OuterPin, OuterPins};
 pub use pipe::QuicPipe;
 pub use quinn;
-pub use socket::{Datagram, Inbound, Socket, SocketConfig, SocketError};
+pub use socket::{Datagram, Inbound, Rebound, Socket, SocketConfig, SocketError};

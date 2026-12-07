@@ -145,16 +145,22 @@ async fn step1_and_a_mux_stream_run_over_quic() {
     let mut stream = open_echo(&conn).await;
     assert_echo(&mut stream, &vec![0x5a; 200_000]).await;
 
-    // The network changes: the QUIC path closes and the socket rebinds
-    // lazily on another port.
+    // The network changes: the caller's endpoint moves to a new socket
+    // and the open connection migrates with it (short headers pass the
+    // host's gate).
     let before = socket.local_addr(false).unwrap();
-    socket.network_changed();
-    assert!(!socket.is_bound(false));
-    within("closed after network change", conn.closed()).await;
+    let rebound = socket.network_changed();
+    assert_eq!(rebound.len(), 1);
+    assert!(!rebound[0].fallback);
+    assert_ne!(socket.local_addr(false).unwrap(), before);
+    assert_echo(&mut stream, &vec![0x33; 50_000]).await;
+
+    // Suspend closes it; resume binds again on use.
     socket.suspend();
     assert!(socket.endpoint(false).is_err());
-    socket.resume();
-    assert_ne!(socket.local_addr(false).unwrap(), before);
+    within("closed after suspend", conn.closed()).await;
+    socket.resume().await.unwrap();
+    assert!(socket.local_addr(false).is_ok());
 
     qhost.task.abort();
     host.stop().await;
@@ -284,7 +290,9 @@ async fn a_refused_destination_gets_no_quic_send() {
 /// another attempt's caller key: each handshake pins only its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_source_is_bound_to_its_attempts_key() {
-    let host = TestHost::start(new_signer()).await;
+    let mut host = TestHost::start(new_signer()).await;
+    let caller = new_caller(new_signer());
+    drop(pair(&caller, &mut host, "laptop").await);
     let key_a = OuterKey::generate();
     let key_b = OuterKey::generate();
     let qhost = quic_host(&host, key_a.pin());
@@ -296,10 +304,17 @@ async fn a_source_is_bound_to_its_attempts_key() {
     if let Ok(conn) = quic_connect(&socket, &key_b, qhost.key.pin(), qhost.addr).await {
         let _ = within("host closes", conn.closed()).await;
     }
-    assert_eq!(host.accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert!(quic_connect(&socket, &key_a, qhost.key.pin(), qhost.addr)
+    // The right key gets through to the host: the inner step 1 completes,
+    // which needs the host to have accepted the outer handshake.
+    let quic = quic_connect(&socket, &key_a, qhost.key.pin(), qhost.addr)
         .await
-        .is_ok());
+        .unwrap();
+    let pipe = within("host stream", QuicPipe::open(quic)).await.unwrap();
+    let conn = within("dial over quic", caller.dial(pipe, host.identity()))
+        .await
+        .unwrap();
+    let mut stream = open_echo(&conn).await;
+    assert_echo(&mut stream, b"after key b").await;
     qhost.task.abort();
     host.stop().await;
 }
@@ -344,4 +359,41 @@ async fn bytes_before_shutdown_arrive() {
         .unwrap();
     assert_eq!(got, payload);
     server.await.unwrap();
+}
+
+fn free_port() -> SocketAddr {
+    std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+/// On a fixed port, a network change moves the endpoint to an ephemeral
+/// port (the old socket still holds the fixed one) and says so; once the
+/// endpoint is gone a resume gets the fixed port back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fixed_port_survives_a_network_change_and_a_suspend() {
+    let fixed = free_port();
+    let (socket, _inbound) = Socket::new(SocketConfig {
+        v4: fixed,
+        ..SocketConfig::default()
+    });
+    assert_eq!(socket.local_addr(false).unwrap(), fixed);
+    let endpoint = socket.endpoint(false).unwrap();
+
+    let rebound = socket.network_changed();
+    assert_eq!(rebound.len(), 1);
+    assert!(rebound[0].fallback, "{rebound:?}");
+    assert_ne!(rebound[0].local, fixed);
+    // Same endpoint, now on the new socket.
+    assert_eq!(endpoint.local_addr().unwrap(), rebound[0].local);
+    // A second change: the fixed port is free again (quinn dropped the
+    // first socket), so it is taken back.
+    let again = socket.network_changed();
+    assert_eq!(again[0].local.port() == fixed.port(), !again[0].fallback);
+
+    socket.suspend();
+    drop(endpoint);
+    socket.resume().await.unwrap();
+    assert_eq!(socket.local_addr(false).unwrap(), fixed);
 }
