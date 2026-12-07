@@ -56,6 +56,11 @@ impl World {
         Self::with(RelayLimits::DEFAULT)
     }
 
+    /// A probe on the UDP port; the timer outputs are dropped.
+    fn obs(&mut self, now: Now, source: SocketAddr, bytes: &[u8]) -> Option<[u8; 64]> {
+        self.relay.observe(now, source, bytes, &mut self.rng).1
+    }
+
     fn with(limits: RelayLimits) -> Self {
         let relay_key = soft(1);
         let target = RelayClientKey::new(soft(0x61));
@@ -261,7 +266,7 @@ fn each_leg_gets_its_own_secret_and_the_relay_reports_the_source() {
     let (a, b) = (a.unwrap().keys(), b.unwrap().keys());
     assert_ne!(a.token_id, b.token_id);
     for (keys, n) in [(&a, 1), (&b, 2)] {
-        let r = w.relay.observe(at(20), src(n), &probe(keys, n)).unwrap();
+        let r = w.obs(at(20), src(n), &probe(keys, n)).unwrap();
         assert_eq!(r.len(), 64);
         assert_eq!(observe::verify_response(keys, &[n; 16], &r), Ok(src(n)));
     }
@@ -282,14 +287,14 @@ fn unknown_tokens_and_bad_macs_get_nothing() {
     let keys = w.call_v2();
     // Fails under observe-unknown-token.
     let stranger = ObserveSecret::from_bytes([0x33; 32]).keys();
-    assert_eq!(w.relay.observe(at(20), src(1), &probe(&stranger, 1)), None);
+    assert_eq!(w.obs(at(20), src(1), &probe(&stranger, 1)), None);
     let mut bad = probe(&keys, 1);
     bad[63] ^= 1;
-    assert_eq!(w.relay.observe(at(20), src(1), &bad), None);
+    assert_eq!(w.obs(at(20), src(1), &bad), None);
     let mut reserved = probe(&keys, 1);
     reserved[41] = 1;
-    assert_eq!(w.relay.observe(at(20), src(1), &reserved), None);
-    assert!(w.relay.observe(at(20), src(1), &probe(&keys, 1)).is_some());
+    assert_eq!(w.obs(at(20), src(1), &reserved), None);
+    assert!(w.obs(at(20), src(1), &probe(&keys, 1)).is_some());
 }
 
 #[test]
@@ -302,10 +307,10 @@ fn never_answers_more_bytes_than_it_got() {
         let mut d = vec![0u8; len];
         let n = len.min(64);
         d[..n].copy_from_slice(&p[..n]);
-        let r = w.relay.observe(at(20), src(1), &d);
+        let r = w.obs(at(20), src(1), &d);
         assert!(r.is_none(), "{len} bytes answered");
     }
-    assert!(w.relay.observe(at(20), src(1), &p).is_some());
+    assert!(w.obs(at(20), src(1), &p).is_some());
 }
 
 #[test]
@@ -313,8 +318,7 @@ fn per_token_rate_is_a_burst_of_three_then_one_per_two_seconds() {
     let mut w = World::new();
     let keys = w.call_v2();
     // Distinct sources so only the token limit applies.
-    let ok =
-        |w: &mut World, t: u64, n: u8| w.relay.observe(at(t), src(n), &probe(&keys, n)).is_some();
+    let ok = |w: &mut World, t: u64, n: u8| w.obs(at(t), src(n), &probe(&keys, n)).is_some();
     assert!(ok(&mut w, 100, 1) && ok(&mut w, 100, 2) && ok(&mut w, 100, 3));
     // Fails under observe-no-rate-limit.
     assert!(!ok(&mut w, 100, 4));
@@ -341,17 +345,14 @@ fn per_source_rate_counts_only_checked_probes() {
     let stranger = ObserveSecret::from_bytes([0x33; 32]).keys();
     // Forged probes from the source do not count against it.
     for n in 0..10 {
-        assert_eq!(w.relay.observe(at(100), src(1), &probe(&stranger, n)), None);
+        assert_eq!(w.obs(at(100), src(1), &probe(&stranger, n)), None);
     }
-    assert!(w.relay.observe(at(100), src(1), &probe(&keys, 1)).is_some());
+    assert!(w.obs(at(100), src(1), &probe(&keys, 1)).is_some());
     // Same /32 on another port counts too.
     let same_ip = SocketAddr::from(([198, 51, 100, 1], 9));
-    assert!(w
-        .relay
-        .observe(at(100), same_ip, &probe(&keys, 2))
-        .is_some());
+    assert!(w.obs(at(100), same_ip, &probe(&keys, 2)).is_some());
     // Fails under observe-no-rate-limit.
-    assert_eq!(w.relay.observe(at(100), src(1), &probe(&keys, 3)), None);
+    assert_eq!(w.obs(at(100), src(1), &probe(&keys, 3)), None);
 }
 
 #[test]
@@ -360,12 +361,9 @@ fn forged_probes_never_enter_the_source_table() {
     let keys = w.call_v2();
     let stranger = ObserveSecret::from_bytes([0x33; 32]).keys();
     for n in 1..20 {
-        assert_eq!(w.relay.observe(at(100), src(n), &probe(&stranger, n)), None);
+        assert_eq!(w.obs(at(100), src(n), &probe(&stranger, n)), None);
     }
-    assert!(w
-        .relay
-        .observe(at(100), src(30), &probe(&keys, 1))
-        .is_some());
+    assert!(w.obs(at(100), src(30), &probe(&keys, 1)).is_some());
 }
 
 #[test]
@@ -373,11 +371,11 @@ fn a_replayed_nonce_is_dropped_for_ten_seconds() {
     let mut w = World::new();
     let keys = w.call_v2();
     let p = probe(&keys, 1);
-    assert!(w.relay.observe(at(100), src(1), &p).is_some());
+    assert!(w.obs(at(100), src(1), &p).is_some());
     // Fails under observe-accepts-replay (from another source too).
-    assert_eq!(w.relay.observe(at(2_100), src(2), &p), None);
-    assert_eq!(w.relay.observe(at(10_099), src(1), &p), None);
-    assert!(w.relay.observe(at(10_100), src(1), &p).is_some());
+    assert_eq!(w.obs(at(2_100), src(2), &p), None);
+    assert_eq!(w.obs(at(10_099), src(1), &p), None);
+    assert!(w.obs(at(10_100), src(1), &p).is_some());
 }
 
 #[test]
@@ -415,10 +413,10 @@ fn global_rate_caps_all_sources() {
     w.send(0, 1, &msg);
     let (a, b) = w.splice(10, (2, RELAY_VERSION_2), (3, RELAY_VERSION_2), false);
     let (a, b) = (a.unwrap().keys(), b.unwrap().keys());
-    assert!(w.relay.observe(at(100), src(1), &probe(&a, 1)).is_some());
-    assert!(w.relay.observe(at(100), src(2), &probe(&b, 2)).is_some());
+    assert!(w.obs(at(100), src(1), &probe(&a, 1)).is_some());
+    assert!(w.obs(at(100), src(2), &probe(&b, 2)).is_some());
     // Fails under observe-no-rate-limit.
-    assert!(w.relay.observe(at(100), src(3), &probe(&b, 3)).is_none());
+    assert!(w.obs(at(100), src(3), &probe(&b, 3)).is_none());
 }
 
 #[test]
@@ -429,7 +427,7 @@ fn tokens_end_with_their_circuit() {
     // The caller leg closes; the circuit and both tokens go.
     w.relay.closed(ConnId(2), at(200), &mut w.rng);
     // Fails under observe-token-outlives-circuit.
-    assert_eq!(w.relay.observe(at(300), src(1), &probe(&keys, 1)), None);
+    assert_eq!(w.obs(at(300), src(1), &probe(&keys, 1)), None);
     assert_eq!(w.relay.observe_tokens(), 0);
 }
 
@@ -438,7 +436,7 @@ fn observation_off_answers_nothing() {
     let mut w = World::new();
     let keys = w.call_v2();
     w.relay.set_udp_port(None);
-    assert_eq!(w.relay.observe(at(20), src(1), &probe(&keys, 1)), None);
+    assert_eq!(w.obs(at(20), src(1), &probe(&keys, 1)), None);
 }
 
 #[test]
@@ -489,34 +487,25 @@ fn v2_messages_are_rejected_under_v1() {
 fn a_full_source_table_drops_new_sources() {
     let mut w = tight("RELAY_OBSERVE_SOURCES", 2);
     let keys = w.call_v2();
-    assert!(w.relay.observe(at(100), src(1), &probe(&keys, 1)).is_some());
-    assert!(w.relay.observe(at(100), src(2), &probe(&keys, 2)).is_some());
+    assert!(w.obs(at(100), src(1), &probe(&keys, 1)).is_some());
+    assert!(w.obs(at(100), src(2), &probe(&keys, 2)).is_some());
     // Fails under observe-no-rate-limit: a third source is dropped even
     // with a valid probe, while a known source still gets through.
-    assert_eq!(w.relay.observe(at(200), src(3), &probe(&keys, 3)), None);
-    assert!(w
-        .relay
-        .observe(at(2_100), src(1), &probe(&keys, 4))
-        .is_some());
+    assert_eq!(w.obs(at(200), src(3), &probe(&keys, 3)), None);
+    assert!(w.obs(at(2_100), src(1), &probe(&keys, 4)).is_some());
 }
 
 #[test]
 fn source_entries_expire_ten_seconds_after_last_use() {
     let mut w = tight("RELAY_OBSERVE_SOURCES", 2);
     let keys = w.call_v2();
-    assert!(w.relay.observe(at(100), src(1), &probe(&keys, 1)).is_some());
-    assert!(w
-        .relay
-        .observe(at(5_000), src(2), &probe(&keys, 2))
-        .is_some());
+    assert!(w.obs(at(100), src(1), &probe(&keys, 1)).is_some());
+    assert!(w.obs(at(5_000), src(2), &probe(&keys, 2)).is_some());
     // Source 1 last used at 100: still held at 10 099, gone at 10 100.
-    assert_eq!(w.relay.observe(at(10_099), src(3), &probe(&keys, 3)), None);
-    assert!(w
-        .relay
-        .observe(at(10_100), src(3), &probe(&keys, 4))
-        .is_some());
+    assert_eq!(w.obs(at(10_099), src(3), &probe(&keys, 3)), None);
+    assert!(w.obs(at(10_100), src(3), &probe(&keys, 4)).is_some());
     // Source 2 is still in the table, so source 4 finds it full.
-    assert_eq!(w.relay.observe(at(10_200), src(4), &probe(&keys, 5)), None);
+    assert_eq!(w.obs(at(10_200), src(4), &probe(&keys, 5)), None);
 }
 
 #[test]
@@ -544,11 +533,44 @@ fn tokens_go_at_revoke_before_any_probe() {
 fn source_entries_are_swept_on_the_timer() {
     let mut w = World::new();
     let keys = w.call_v2();
-    assert!(w.relay.observe(at(100), src(1), &probe(&keys, 1)).is_some());
+    assert!(w.obs(at(100), src(1), &probe(&keys, 1)).is_some());
     assert_eq!(w.relay.observe_sources(), 1);
     assert!(w.relay.next_wake().is_some_and(|t| t <= Millis(10_100)));
     w.relay.tick(at(10_099), &mut w.rng);
     assert_eq!(w.relay.observe_sources(), 1);
     w.relay.tick(at(10_100), &mut w.rng);
     assert_eq!(w.relay.observe_sources(), 0);
+}
+
+#[test]
+fn a_probe_at_the_idle_deadline_finds_the_circuit_gone() {
+    let mut w = World::new();
+    let keys = w.call_v2();
+    // Spliced at 10 ms; no data since.
+    let deadline = 10 + RelayLimits::DEFAULT.circuit_idle_ms();
+    assert!(w.obs(at(deadline - 1), src(1), &probe(&keys, 1)).is_some());
+    let (out, answer) = w
+        .relay
+        .observe(at(deadline), src(1), &probe(&keys, 2), &mut w.rng);
+    assert_eq!(answer, None);
+    assert!(!out.is_empty());
+    assert_eq!(w.relay.observe_tokens(), 0);
+}
+
+#[test]
+fn a_forged_flood_costs_valid_probes_nothing() {
+    let mut w = World::new();
+    let keys = w.call_v2();
+    let stranger = ObserveSecret::from_bytes([0x33; 32]).keys();
+    for i in 0..2_500u32 {
+        let n = (i % 250) as u8;
+        let mut p = observe::build_probe(&stranger, &[n; 16]);
+        if i % 2 == 1 {
+            // Right token id, wrong MAC.
+            p = probe(&keys, n);
+            p[63] ^= 1;
+        }
+        assert_eq!(w.obs(at(100), src(n), &p), None);
+    }
+    assert!(w.obs(at(100), src(1), &probe(&keys, 1)).is_some());
 }

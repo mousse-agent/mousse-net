@@ -321,6 +321,11 @@ struct Window {
 const OBSERVE_SOURCE_EXPIRY_MS: u64 = 10_000;
 
 impl Window {
+    /// Whether one more fits in the window of `now` under `limit`.
+    fn fits(&self, now: Millis, limit: u64) -> bool {
+        now.0 >= self.start.0.saturating_add(1_000) || self.count == 0 || self.count < limit
+    }
+
     /// Count one more in the window of `now`; false when over `limit`.
     fn take(&mut self, now: Millis, limit: u64) -> bool {
         if now.0 >= self.start.0.saturating_add(1_000) || self.count == 0 {
@@ -1670,7 +1675,21 @@ impl Relay {
     /// `source`, or `None` to drop it silently. The source's address key is
     /// kept in memory until 10 s after its last use (swept at
     /// [`Relay::next_wake`]) and never logged.
-    pub fn observe(
+    pub fn observe<R: CryptoRng + ?Sized>(
+        &mut self,
+        now: Now,
+        source: SocketAddr,
+        bytes: &[u8],
+        rng: &mut R,
+    ) -> (Vec<Output>, Option<[u8; OBSERVE_DATAGRAM_LEN]>) {
+        // Due waits fire first (section 6): a circuit at its idle deadline
+        // is gone before the probe is looked at.
+        let out = self.fire(now, rng);
+        let answer = self.observe_inner(now, source, bytes);
+        (out, answer)
+    }
+
+    fn observe_inner(
         &mut self,
         now: Now,
         source: SocketAddr,
@@ -1694,9 +1713,6 @@ impl Relay {
         let l = self.config.limits;
         // Must-fail control (phase7.relay `observe-no-rate-limit`).
         let limited = !cfg!(mousse_control = "observe-no-rate-limit");
-        if limited && !self.observe_global.take(now.mono, l.observe_global()) {
-            return None;
-        }
         let Some(leg) = self.observe_tokens.get_mut(&header.token_id) else {
             // Must-fail control (phase7.relay `observe-unknown-token`): an
             // unknown token is answered under an all-zero key.
@@ -1715,8 +1731,8 @@ impl Relay {
         if !amplify && !observe::probe_mac_ok(&leg.mac_key, full) {
             return None;
         }
-        // Replay: a nonce this token saw in the last OBSERVE_REPLAY_MS is
-        // dropped. Must-fail control (phase7.relay `observe-accepts-replay`).
+        // Replay: a nonce this token answered in the last OBSERVE_REPLAY_MS
+        // is dropped. Must-fail control (phase7.relay `observe-accepts-replay`).
         leg.seen
             .retain(|(_, t)| now.mono.0 < t.0.saturating_add(OBSERVE_REPLAY_MS));
         if !cfg!(mousse_control = "observe-accepts-replay")
@@ -1724,15 +1740,53 @@ impl Relay {
         {
             return None;
         }
+        // Rate limits, in order: per token, per source, global. Each is only
+        // checked here; nothing is counted unless the probe is answered, so
+        // a dropped probe costs no budget.
+        let cap = l.observe_per_token();
+        let gained = now.mono.0.saturating_sub(leg.refilled.0) / OBSERVE_TOKEN_REFILL_MS;
+        let budget = if gained > 0 {
+            cap.min(leg.budget.saturating_add(gained))
+        } else {
+            leg.budget
+        };
+        let key = IpKey::of(source.ip());
         if limited {
-            let cap = l.observe_per_token();
-            let gained = now.mono.0.saturating_sub(leg.refilled.0) / OBSERVE_TOKEN_REFILL_MS;
-            if gained > 0 {
-                leg.budget = cap.min(leg.budget.saturating_add(gained));
-                leg.refilled = Millis(leg.refilled.0 + gained * OBSERVE_TOKEN_REFILL_MS);
-            }
-            if leg.budget == 0 {
+            if budget == 0 {
                 return None;
+            }
+            // The per-source table is bounded and only holds sources of
+            // answered probes: an entry expires OBSERVE_SOURCE_EXPIRY_MS
+            // after its last use, and a new source finding the table full
+            // (after expiry) is dropped.
+            let expired =
+                |w: &Window| now.mono.0 >= w.last.0.saturating_add(OBSERVE_SOURCE_EXPIRY_MS);
+            match self.observe_sources.get(&key) {
+                Some(w) if !expired(w) => {
+                    if !w.fits(now.mono, l.observe_per_source()) {
+                        return None;
+                    }
+                }
+                _ => {
+                    let cap = l.observe_sources() as usize;
+                    if self.observe_sources.len() >= cap {
+                        self.observe_sources.retain(|_, w| !expired(w));
+                    }
+                    if self.observe_sources.len() >= cap {
+                        return None;
+                    }
+                }
+            }
+            if !self.observe_global.fits(now.mono, l.observe_global()) {
+                return None;
+            }
+        }
+        // Answered: count it everywhere.
+        let leg = self.observe_tokens.get_mut(&header.token_id)?;
+        if limited {
+            if gained > 0 {
+                leg.budget = budget;
+                leg.refilled = Millis(leg.refilled.0 + gained * OBSERVE_TOKEN_REFILL_MS);
             }
             if leg.budget == cap {
                 leg.refilled = now.mono;
@@ -1745,30 +1799,13 @@ impl Relay {
         leg.seen.push((header.nonce, now.mono));
         let mac_key = leg.mac_key.clone();
         if limited {
-            // The per-source table is bounded and only holds sources whose
-            // probe passed the MAC, replay and per-token checks: an entry
-            // expires OBSERVE_SOURCE_EXPIRY_MS after its last use, and a new
-            // source finding the table full (after expiry) is dropped.
-            let key = IpKey::of(source.ip());
-            let expired =
-                |w: &Window| now.mono.0 >= w.last.0.saturating_add(OBSERVE_SOURCE_EXPIRY_MS);
-            if self.observe_sources.get(&key).is_some_and(expired) {
-                self.observe_sources.remove(&key);
-            }
-            if !self.observe_sources.contains_key(&key) {
-                let cap = l.observe_sources() as usize;
-                if self.observe_sources.len() >= cap {
-                    self.observe_sources.retain(|_, w| !expired(w));
-                }
-                if self.observe_sources.len() >= cap {
-                    return None;
-                }
-            }
             let w = self.observe_sources.entry(key).or_default();
-            w.last = now.mono;
-            if !w.take(now.mono, l.observe_per_source()) {
-                return None;
+            if w.count > 0 && now.mono.0 >= w.last.0.saturating_add(OBSERVE_SOURCE_EXPIRY_MS) {
+                *w = Window::default();
             }
+            w.last = now.mono;
+            w.take(now.mono, l.observe_per_source());
+            self.observe_global.take(now.mono, l.observe_global());
         }
         Some(observe::build_response(&mac_key, &header.nonce, source))
     }

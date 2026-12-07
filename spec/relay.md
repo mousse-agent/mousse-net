@@ -605,8 +605,8 @@ otherwise:
 | `RELAY_CONTROL_QUEUE_MESSAGES` | 64 | relay messages queued toward one connection; one more closes it with 4006 |
 | `RELAY_CLOSE_LINGER_MS` | 2000 | sending what is queued and the close frame when the relay closes a connection |
 | `RELAY_OBSERVE_PER_TOKEN` | 3 | version 2: probes one observe token may have answered at once; then one per 2 s |
-| `RELAY_OBSERVE_PER_SOURCE` | 10 | version 2: probes per second per address key, counted after the token, replay and budget checks |
-| `RELAY_OBSERVE_GLOBAL` | 2000 | version 2: probes per second from all sources |
+| `RELAY_OBSERVE_PER_SOURCE` | 10 | version 2: answered probes per second per address key |
+| `RELAY_OBSERVE_GLOBAL` | 2000 | version 2: answered probes per second from all sources |
 | `RELAY_OBSERVE_SOURCES` | 4096 | version 2: entries of the per-source table |
 
 **Address key.** Connections count against the **address key** of their
@@ -767,27 +767,37 @@ so bits 7 and 6 are clear and no QUIC version 1 packet matches.
 | 43 | 5 | zero |
 | 48 | 16 | MAC: the first 16 bytes of HMAC-SHA256(MAC key, `mousse-relay-observe-v1 response` ‖ bytes 0 to 47) |
 
-The relay, for each datagram, in order:
+The relay, for each datagram, first fires every wait due at that time
+(section 6), so a probe at a circuit's idle deadline finds the circuit
+and its tokens gone. Then, in order:
 
 1. Drops it unless it is exactly 64 bytes with the probe's magic, version,
    type and zero bytes.
-2. Drops it when `RELAY_OBSERVE_GLOBAL` probes were already counted in
-   the current second.
-3. Drops it when the token id is unknown or its circuit has closed, or
+2. Drops it when the token id is unknown or its circuit has closed, or
    when the MAC does not check (compared in constant time).
-4. Drops it when this token already saw its nonce in the last 10 s
-   (fixed); the relay keeps the last 8 nonces per token.
-5. Drops it when the token's budget is empty. A token starts with
+3. Drops it when this token answered the same nonce in the last 10 s
+   (fixed). Only an answered probe records its nonce; the relay keeps the
+   last 8 per token. Eight is enough: a token answers at most
+   `RELAY_OBSERVE_PER_TOKEN` (at most 3) at once and then one per 2 s, so
+   at most 3 + 5 = 8 answers fall in any 10 s, and every nonce answered
+   in the window is still held.
+4. Drops it when the token's budget is empty. A token starts with
    `RELAY_OBSERVE_PER_TOKEN` and gains one every 2 s (fixed), up to that.
-6. Drops it when `RELAY_OBSERVE_PER_SOURCE` probes were already counted
-   in the current second from the source's address key (section 13).
-   Only a probe that passed steps 3 to 5 is counted, so forged or
-   replayed probes from spoofed sources cannot fill the table. The table
-   holds at most `RELAY_OBSERVE_SOURCES` address keys; an entry expires
-   10 s (fixed) after its last use, and when the table is still full
-   after expiry a new source's datagram is dropped.
+5. Drops it when `RELAY_OBSERVE_PER_SOURCE` probes were already answered
+   in the current second for the source's address key (section 13). The
+   table holds at most `RELAY_OBSERVE_SOURCES` address keys; an entry
+   expires 10 s (fixed) after its last use, and when the table is still
+   full after expiry a new source's datagram is dropped.
+6. Drops it when `RELAY_OBSERVE_GLOBAL` probes were already answered in
+   the current second.
 7. Sends exactly one response, to the datagram's source, reporting that
    source.
+
+Steps 4 to 6 only check; the token budget, the per-source entry, the
+global count and the nonce are recorded only when the probe is answered
+(step 7). An unauthenticated, replayed or dropped probe costs no budget,
+so a flood of forged probes, from any sources, cannot keep valid probes
+from being answered or fill the per-source table.
 
 A drop is silent: the relay never answers what it cannot authenticate.
 It holds a source's address key in memory until 10 s after its last use:
