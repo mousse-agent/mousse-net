@@ -15,7 +15,7 @@ use mousse_net_core::relay::machine::AuthorizedKey;
 use mousse_net_core::relay::{Class, RelayClientKey, RelayId, RelayLimits};
 use mousse_net_core::time::UnixTime;
 use mousse_net_io::relay::{
-    dial_call_as, observe, AllowSet, Proof, RelayAddr, RelayLink, TargetEvent, TargetLink,
+    dial_call_as, AllowSet, Observer, Proof, RelayAddr, RelayLink, TargetEvent, TargetLink,
 };
 use mousse_net_io::rng::os_rng;
 use mousse_relay::server::{self, Running, ServerConfig};
@@ -197,26 +197,47 @@ async fn both_call_legs_observe_their_address() {
         }
     };
     let udp = relay.running().udp_addr.unwrap();
-    for token in [
+    let tokens = [
         pipe.take_observe_token().expect("caller token"),
         accepted.take_observe_token().expect("accept leg token"),
-    ] {
+    ];
+    for token in &tokens {
         assert_eq!(token.relay_udp(), udp);
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let seen = observe(&token, &socket).await;
-        assert_eq!(seen, Some(socket.local_addr().unwrap()));
+        let socket = Observer::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let seen = socket.observe(token).await;
+        assert_eq!(seen, Some(socket.socket().local_addr().unwrap()));
     }
+    // Two observations at once on one socket do not drop each other's
+    // replies.
+    let socket = Observer::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let me = Some(socket.socket().local_addr().unwrap());
+    let (a, b) = tokio::join!(socket.observe(&tokens[0]), socket.observe(&tokens[1]));
+    assert_eq!((a, b), (me, me));
 }
 
-/// A probe under a made-up token gets no answer.
+/// A probe under a made-up token gets no datagram back at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forged_token_gets_no_answer() {
     let relay = TestRelay::start(any_udp_port().await).await;
     let udp = relay.running().udp_addr.unwrap();
-    let forged = mousse_net_io::relay::ObserveToken::new(
-        mousse_net_core::relay::ObserveSecret::from_bytes([7; 32]),
-        udp,
-    );
+    let keys = mousse_net_core::relay::ObserveSecret::from_bytes([7; 32]).keys();
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    assert_eq!(observe(&forged, &socket).await, None);
+    for n in 0..3u8 {
+        let probe = mousse_net_core::relay::observe::build_probe(&keys, &[n; 16]);
+        socket.send_to(&probe, udp).await.unwrap();
+    }
+    let mut buf = [0u8; 1500];
+    let got = tokio::time::timeout(Duration::from_millis(700), socket.recv_from(&mut buf)).await;
+    assert!(got.is_err(), "the relay answered: {got:?}");
+}
+
+/// A relay stopped and started again at once gets its UDP port back.
+#[tokio::test]
+async fn a_restart_binds_the_same_udp_port() {
+    let port = any_udp_port().await;
+    let mut first = TestRelay::start(port).await;
+    assert!(first.running().udp_addr.is_some());
+    first.running.take().unwrap().stop().await.unwrap();
+    let second = TestRelay::start(port).await;
+    assert_eq!(second.running().udp_addr.map(|a| a.port()), Some(port));
 }

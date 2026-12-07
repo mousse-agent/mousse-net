@@ -60,14 +60,54 @@ impl Datagram for tokio::net::UdpSocket {
     }
 }
 
-/// Send probes for `token` from `socket` at 0, 200 and 500 ms and return
-/// the address the relay saw in the first response whose MAC and nonce
-/// check, or `None` by 1000 ms. Datagrams from anywhere but the relay's
-/// UDP address, and responses that do not check, are ignored.
-pub async fn observe<D: Datagram>(token: &ObserveToken, socket: &D) -> Option<SocketAddr> {
+/// A datagram socket used for observation. Observations on one
+/// `Observer` run one at a time, so one observation never reads and drops
+/// the replies another is waiting for.
+#[derive(Debug)]
+pub struct Observer<D> {
+    socket: D,
+    turn: tokio::sync::Mutex<()>,
+}
+
+impl<D: Datagram> Observer<D> {
+    /// Observe through `socket`.
+    pub fn new(socket: D) -> Self {
+        Self {
+            socket,
+            turn: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// The socket.
+    pub fn socket(&self) -> &D {
+        &self.socket
+    }
+
+    /// Send probes for `token` at 0, 200 and 500 ms and return the address
+    /// the relay saw in the first response whose MAC and nonce check, or
+    /// `None` at 1000 ms. The 1000 ms count from when this observation's
+    /// turn on the socket starts; sends and receives are both bounded by
+    /// it, and nothing is accepted at or after it. Datagrams from anywhere
+    /// but the relay's UDP address, and responses that do not check, are
+    /// ignored.
+    pub async fn observe(&self, token: &ObserveToken) -> Option<SocketAddr> {
+        let _turn = self.turn.lock().await;
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_millis(OBSERVE_TIMEOUT_MS);
+        tokio::time::timeout_at(deadline, run(token, &self.socket, start, deadline))
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+async fn run<D: Datagram>(
+    token: &ObserveToken,
+    socket: &D,
+    start: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+) -> Option<SocketAddr> {
     let keys = token.secret.keys();
-    let start = tokio::time::Instant::now();
-    let deadline = start + Duration::from_millis(OBSERVE_TIMEOUT_MS);
     let mut sent: Vec<[u8; 16]> = Vec::with_capacity(PROBE_AT_MS.len());
     let mut buf = [0u8; 2 * OBSERVE_DATAGRAM_LEN];
     loop {
@@ -84,20 +124,21 @@ pub async fn observe<D: Datagram>(token: &ObserveToken, socket: &D) -> Option<So
         }
         let wake = next.unwrap_or(deadline).min(deadline);
         tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(wake) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return None;
+                }
+            }
             got = socket.recv_from(&mut buf) => {
                 let Ok((n, from)) = got else { continue };
-                if from != token.relay_udp {
+                if from != token.relay_udp || tokio::time::Instant::now() >= deadline {
                     continue;
                 }
                 for nonce in &sent {
                     if let Ok(addr) = verify_response(&keys, nonce, &buf[..n]) {
                         return Some(addr);
                     }
-                }
-            }
-            () = tokio::time::sleep_until(wake) => {
-                if tokio::time::Instant::now() >= deadline {
-                    return None;
                 }
             }
         }

@@ -34,7 +34,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::http::{self, HeaderValue};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
@@ -252,19 +252,10 @@ impl RelayLink<ClientTls> {
             tokio_tungstenite::client_async_with_config(request, tls, Some(ws_config()))
                 .await
                 .map_err(|e| RelayError::Upgrade(e.to_string()))?;
-        let chosen = response
-            .headers()
-            .get("Sec-WebSocket-Protocol")
-            .and_then(|v| v.to_str().ok());
-        // Exactly one value we offered.
-        let version = match chosen {
-            Some(RELAY_SUBPROTOCOL) => RELAY_VERSION,
-            Some(RELAY_SUBPROTOCOL_2) if observe => RELAY_VERSION_2,
-            _ => {
-                return Err(RelayError::Upgrade(
-                    "the relay did not select a subprotocol we offered".into(),
-                ))
-            }
+        let Some(version) = selected_version(response.headers(), observe) else {
+            return Err(RelayError::Upgrade(
+                "the relay did not select exactly one subprotocol we offered".into(),
+            ));
         };
         let mut link = RelayLink {
             ws,
@@ -367,8 +358,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RelayLink<S> {
                     if b.len() > RELAY_MESSAGE_MAX {
                         return Err(RelayError::Protocol("relay message too large".into()));
                     }
-                    return RelayMessage::decode_as(&b, self.version)
+                    // Before the splice a message may carry the leg's
+                    // observe secret (`SPLICED`): our copy is wiped once
+                    // decoded. Bytes inside the WebSocket library's read
+                    // buffer are its own and not wiped; nothing here logs
+                    // a payload, and no logger is installed for it.
+                    let mut bytes: Vec<u8> = b.into();
+                    let msg = RelayMessage::decode_as(&bytes, self.version)
                         .map_err(|e| RelayError::Protocol(e.to_string()));
+                    zeroize::Zeroize::zeroize(&mut bytes);
+                    return msg;
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
                 Some(Ok(Message::Text(_))) => {
@@ -530,5 +529,61 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsPipe<S> {
         Pin::new(&mut self.ws)
             .poll_close(cx)
             .map_err(io::Error::other)
+    }
+}
+
+/// The relay version the upgrade response selected: exactly one
+/// `Sec-WebSocket-Protocol` header whose whole value is one we offered
+/// (`mousse-relay.2` only when `observe`), compared exactly.
+fn selected_version(headers: &http::HeaderMap, observe: bool) -> Option<u64> {
+    let mut all = headers.get_all("Sec-WebSocket-Protocol").iter();
+    let one = all.next()?;
+    if all.next().is_some() {
+        return None;
+    }
+    match one.to_str().ok()? {
+        RELAY_SUBPROTOCOL => Some(RELAY_VERSION),
+        RELAY_SUBPROTOCOL_2 if observe => Some(RELAY_VERSION_2),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod selected_tests {
+    use super::*;
+
+    fn headers(values: &[&str]) -> http::HeaderMap {
+        let mut h = http::HeaderMap::new();
+        for v in values {
+            h.append("Sec-WebSocket-Protocol", v.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn exactly_one_offered_value_is_accepted() {
+        assert_eq!(
+            selected_version(&headers(&["mousse-relay.1"]), true),
+            Some(1)
+        );
+        assert_eq!(
+            selected_version(&headers(&["mousse-relay.2"]), true),
+            Some(2)
+        );
+        assert_eq!(selected_version(&headers(&["mousse-relay.2"]), false), None);
+        assert_eq!(selected_version(&headers(&[]), true), None);
+        assert_eq!(selected_version(&headers(&["Mousse-Relay.2"]), true), None);
+        assert_eq!(
+            selected_version(&headers(&["mousse-relay.2, mousse-relay.1"]), true),
+            None
+        );
+        assert_eq!(
+            selected_version(&headers(&["mousse-relay.1", "mousse-relay.2"]), true),
+            None
+        );
+        assert_eq!(
+            selected_version(&headers(&["mousse-relay.2", "mousse-relay.2"]), true),
+            None
+        );
     }
 }

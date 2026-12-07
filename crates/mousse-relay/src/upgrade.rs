@@ -146,7 +146,9 @@ where
 /// offering it.
 fn offers_v2(req: &httparse::Request<'_, '_>) -> bool {
     cfg!(mousse_control = "relay-selects-v2-unoffered")
-        || has_token(req, "Sec-WebSocket-Protocol", SUBPROTOCOL_2)
+        || header(req, "Sec-WebSocket-Protocol")
+            .iter()
+            .any(|v| v.split(',').any(|t| t.trim() == SUBPROTOCOL_2))
 }
 
 async fn respond<S: AsyncWrite + Unpin>(
@@ -246,6 +248,11 @@ mod tests {
         assert!(answer.contains(v1), "{answer}");
         let (r, _, _) = run_as(&only2, 8192, true).await;
         assert_eq!(r, Ok(2));
+        // Tokens compare exactly: a case variant of `.2` is not an offer.
+        let upper = GOOD.replace("other, mousse-relay.1", "Mousse-Relay.2, mousse-relay.1");
+        let (r, answer, _) = run_as(&upper, 8192, true).await;
+        assert_eq!(r, Ok(1));
+        assert!(answer.contains(v1), "{answer}");
         let (r, answer, _) = run_as(&only2, 8192, false).await;
         assert!(r.is_err());
         assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");

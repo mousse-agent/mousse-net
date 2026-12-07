@@ -574,13 +574,9 @@ async fn start_inner(
         Duration::from_millis(l.final_report_wait_ms() + l.plus_timeout_ms())
     });
     let udp_task = udp.map(|(socket, _)| tokio::spawn(observe_udp(shared.clone(), socket)));
-    let task = tokio::spawn(async move {
-        let r = serve(shared, listener, acceptor, stop_rx, lock, plus, final_wait).await;
-        if let Some(t) = udp_task {
-            t.abort();
-        }
-        r
-    });
+    let task = tokio::spawn(serve(
+        shared, listener, acceptor, stop_rx, lock, plus, final_wait, udp_task,
+    ));
     Ok(Running {
         local_addr,
         udp_addr,
@@ -610,6 +606,7 @@ async fn observe_udp(shared: Arc<Shared>, socket: tokio::net::UdpSocket) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     shared: Arc<Shared>,
     listener: TcpListener,
@@ -618,6 +615,7 @@ async fn serve(
     lock: crate::state::ProcessLock,
     plus: Option<PlusLink>,
     final_wait: Option<Duration>,
+    udp_task: Option<JoinHandle<()>>,
 ) -> Result<(), String> {
     let timer = tokio::spawn(timer(shared.clone()));
     let poll = tokio::spawn(poll_state(shared.clone()));
@@ -666,6 +664,12 @@ async fn serve(
     }
     // Give the writers a moment to send their close frames.
     tokio::time::sleep(Duration::from_millis(100)).await;
+    // The UDP socket is closed before the process lock is released, so a
+    // relay started at once after this one can bind the same port.
+    if let Some(t) = udp_task {
+        t.abort();
+        let _ = t.await;
+    }
     drop(lock);
     Ok(())
 }
@@ -982,7 +986,12 @@ async fn write_one(
         control.fetch_sub(1, Ordering::Relaxed);
     }
     shared.egress.take(cmd.bytes.len(), cmd.class).await;
-    match tokio::time::timeout(wait, sink.send(Message::Binary(cmd.bytes.to_vec().into()))).await {
+    // The one copy we hand over: the WebSocket library needs its own
+    // buffer, which it does not wipe (a `SPLICED` observe secret lives
+    // there until it is freed). `cmd.bytes` itself is wiped on drop, and
+    // nothing here logs a payload.
+    let payload = cmd.bytes.to_vec();
+    match tokio::time::timeout(wait, sink.send(Message::Binary(payload.into()))).await {
         Ok(Ok(())) => Sent::Done,
         Ok(Err(_)) => Sent::Broken,
         Err(_) => Sent::Stuck,
