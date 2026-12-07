@@ -259,14 +259,18 @@ key per sending role.
    and outer key, and sends the offer.
 2. The host keeps a fresh observation from the moment its relayed
    session is live (refreshed after 20 s), so it never observes on the
-   offer's path. It arms the attempt, answers, and at once pings every
+   offer's path. If that first observation is still pending when the
+   offer arrives, the host waits for it up to 500 ms, then answers with
+   what it has. It arms the attempt, answers, and at once pings every
    caller candidate.
 3. On the answer, the caller pings every host candidate.
 4. Ping waves at 0, 100, 250, 500, 900, 1400 and 2000 ms, 20 ms apart
    across candidates; at most 8 candidates × 7 pings per side.
 5. A side that receives a valid ping from a new source pings it back;
    the source becomes a working tuple once its ack returns (§4.1). This
-   is how a symmetric NAT's real port is learned.
+   is how a symmetric NAT's real port is learned. A learned tuple joins
+   the ping waves like an advertised candidate, so a lost ping-back is
+   retried until the tuple is proven or the attempt ends.
 6. The caller starts a QUIC connect to the first working tuple (and to
    later ones, in parallel, at most 3). The first to pass the outer
    handshake and inner step 1 wins; the rest close.
