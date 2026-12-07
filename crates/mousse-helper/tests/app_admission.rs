@@ -641,7 +641,10 @@ fn tcp_connections_waiting_for_authorization_are_capped_per_source_and_in_all() 
     assert!(b_end.log().contains("PREAUTH_TCP"), "{}", b_end.log());
     // `stats` counts them per kind.
     let stats = b.stats();
-    assert_eq!(stats["preauth_open"], json!({"tcp": 2, "ws": 0, "pipe": 0, "quic": 0}));
+    assert_eq!(
+        stats["preauth_open"],
+        json!({"tcp": 2, "ws": 0, "pipe": 0, "quic": 0})
+    );
     assert_eq!(stats["preauth_refused"]["tcp"], 1);
     drop(first);
     // The helper sees the end of the first one's handshake and frees its
