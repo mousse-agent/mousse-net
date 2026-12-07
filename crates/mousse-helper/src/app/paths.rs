@@ -64,6 +64,7 @@ use mousse_net_io::store::{
     hex, identity_from_hex, short_id, Approval, ApprovalStore, PeerRecord, PeerStore,
     APPROVAL_SOURCE_OWNER,
 };
+use mousse_net_io::upgrade::{direct_wins, round_trip};
 use mousse_net_io::{CandidateSource, Connection, NetError, Reached, Search};
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
@@ -1024,8 +1025,9 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
                     switch_to(&shared, pin, relay, (gen, None), conn, &used, &record);
                     return;
                 }
-                let direct = round_trip(&conn).await;
-                let through = round_trip(&relayed).await;
+                let within = crate::limits::ms(crate::limits::get().net.io().wake_ping_ms());
+                let direct = round_trip(&conn, within).await;
+                let through = round_trip(&relayed, within).await;
                 if direct_wins(direct, through, margin) {
                     switch_to(&shared, pin, relay, (gen, None), conn, &used, &record);
                     return;
@@ -1044,32 +1046,6 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(longest);
     }
-}
-
-/// Whether the direct path takes over: unless the relayed one is quicker
-/// by more than `margin`. A path that did not answer is never quicker.
-fn direct_wins(direct: Option<Duration>, relayed: Option<Duration>, margin: Duration) -> bool {
-    match (direct, relayed) {
-        (None, _) => false,
-        (Some(_), None) => true,
-        (Some(d), Some(r)) => r + margin >= d,
-    }
-}
-
-/// The best of three `PING` round trips on `conn`, or `None` if it did
-/// not answer.
-async fn round_trip(conn: &Connection) -> Option<Duration> {
-    let within = crate::limits::ms(crate::limits::get().net.io().wake_ping_ms());
-    let mut best: Option<Duration> = None;
-    for _ in 0..3 {
-        let start = Instant::now();
-        if !conn.ping(within).await {
-            return None;
-        }
-        let took = start.elapsed();
-        best = Some(best.map_or(took, |b| b.min(took)));
-    }
-    best
 }
 
 /// Announce the path `conn` and ask the app to move its streams to it from

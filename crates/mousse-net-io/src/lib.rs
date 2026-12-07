@@ -45,6 +45,7 @@ pub mod rng;
 pub mod routes;
 pub mod store;
 pub mod tls;
+pub mod upgrade;
 pub mod watch;
 
 pub use admission::{HelloSeen, Room, StreamAdmission, BOT_LABELS};
