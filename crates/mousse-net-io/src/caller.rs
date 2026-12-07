@@ -344,6 +344,8 @@ impl Opener {
             RouteKind::Tcp => self.io.dial_timeout_ms(),
             RouteKind::Ws => self.io.ws_dial_timeout_ms(),
             RouteKind::Ssh => self.io.ssh_dial_timeout_ms(),
+            // Never a route kind; a QUIC path is reached through a punch.
+            RouteKind::Quic => self.io.dial_timeout_ms(),
         })
     }
 
@@ -415,6 +417,7 @@ impl Opener {
                 }
             },
             RouteKind::Ssh => self.ssh.as_ref(),
+            RouteKind::Quic => None,
         };
         let dialer = dialer.ok_or_else(|| {
             NetError::Refused(format!(
@@ -530,6 +533,7 @@ pub fn route_rank(policy: &AddrPolicy, route: &LocalRoute) -> Option<usize> {
             ))),
             _ => None,
         },
+        RouteKind::Quic => None,
     }
 }
 

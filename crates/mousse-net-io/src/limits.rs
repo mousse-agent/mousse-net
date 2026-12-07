@@ -102,6 +102,8 @@ mousse_net_core::define_limits! {
         preauth_ws = "PREAUTH_WS": 16, [1, 16];
         /// Host: pipe connections (an SSH login's `mousse-helper pipe`) not yet live, per endpoint (Phase 1b §6.2; tighten only).
         preauth_pipe = "PREAUTH_PIPE": 4, [1, 4];
+        /// Host: direct QUIC connections not yet live, per endpoint (Phase 7 §4.3; tighten only).
+        preauth_quic = "PREAUTH_QUIC": 16, [1, 16];
         /// Host: of the TCP ones, connections from one IPv4 address or one IPv6 /64 (Phase 1b §6.2; tighten only).
         preauth_per_source = "PREAUTH_PER_SOURCE": 8, [1, 8];
         /// Host: time a `ws` connection has for its whole upgrade request (Phase 1b §4.1; tighten only).

@@ -1,0 +1,183 @@
+//! Direct QUIC on loopback (Phase 7 slice 4): the pinned outer handshake,
+//! then the inner step 1 and a mux stream over one QUIC stream.
+#![cfg(feature = "quic")]
+
+mod common;
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::*;
+use mousse_net_io::quic::outer::{client_config, server_config, QUIC_SERVER_NAME};
+use mousse_net_io::quic::{OuterKey, OuterPin, OuterPins, QuicPipe, Socket, SocketConfig};
+use mousse_net_io::ListenerKind;
+use tokio::task::JoinHandle;
+
+fn loopback_socket() -> Arc<Socket> {
+    let (socket, _inbound) = Socket::new(SocketConfig {
+        v4: (Ipv4Addr::LOCALHOST, 0).into(),
+        ..SocketConfig::default()
+    });
+    socket
+}
+
+struct QuicHost {
+    socket: Arc<Socket>,
+    key: OuterKey,
+    addr: SocketAddr,
+    task: JoinHandle<()>,
+}
+
+/// A QUIC listener in front of `host`: each accepted connection takes a
+/// `PREAUTH_QUIC` place, then its stream goes to the inner accept.
+fn quic_host(host: &TestHost, caller_pin: OuterPin) -> QuicHost {
+    let socket = loopback_socket();
+    let key = OuterKey::generate();
+    let pins = OuterPins::new();
+    pins.insert(caller_pin);
+    socket.set_server(Some(server_config(&key, pins).unwrap()));
+    let endpoint = socket.endpoint(false).unwrap();
+    let addr = socket.local_addr(false).unwrap();
+    let inner = host.host.clone();
+    let task = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let inner = inner.clone();
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                let Ok(slot) = inner.admit(ListenerKind::Quic, None) else {
+                    return;
+                };
+                let Ok(pipe) = QuicPipe::accept(conn).await else {
+                    return;
+                };
+                if let Ok(conn) = inner.accept_admitted(pipe, slot).await {
+                    serve_echo(conn, Arc::new(AtomicUsize::new(0))).await;
+                }
+            });
+        }
+    });
+    QuicHost {
+        socket,
+        key,
+        addr,
+        task,
+    }
+}
+
+async fn quic_connect(
+    socket: &Socket,
+    own: &OuterKey,
+    host_pin: OuterPin,
+    to: SocketAddr,
+) -> Result<mousse_net_io::quic::quinn::Connection, String> {
+    let endpoint = socket.endpoint_for(to).map_err(|e| e.to_string())?;
+    let connecting = endpoint
+        .connect_with(client_config(own, host_pin).unwrap(), to, QUIC_SERVER_NAME)
+        .map_err(|e| e.to_string())?;
+    match tokio::time::timeout(Duration::from_millis(1_500), connecting).await {
+        Ok(r) => r.map_err(|e| e.to_string()),
+        Err(_) => Err("timed out".into()),
+    }
+}
+
+fn punch_both(caller: &Socket, host: &QuicHost) {
+    let until = Instant::now() + Duration::from_secs(10);
+    let caller_addr = caller.local_addr(false).unwrap();
+    host.socket.allow_source(caller_addr, until);
+    caller.allow_source(host.addr, until);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step1_and_a_mux_stream_run_over_quic() {
+    let mut host = TestHost::start(new_signer()).await;
+    let caller = new_caller(new_signer());
+    drop(pair(&caller, &mut host, "laptop").await);
+
+    let caller_key = OuterKey::generate();
+    let qhost = quic_host(&host, caller_key.pin());
+    let socket = loopback_socket();
+    punch_both(&socket, &qhost);
+
+    let quic = quic_connect(&socket, &caller_key, qhost.key.pin(), qhost.addr)
+        .await
+        .unwrap();
+    let pipe = QuicPipe::open(quic).await.unwrap();
+    let conn = within("dial over quic", caller.dial(pipe, host.identity()))
+        .await
+        .unwrap();
+    assert_eq!(conn.kx_group(), "X25519MLKEM768");
+    let mut stream = open_echo(&conn).await;
+    assert_echo(&mut stream, &vec![0x5a; 200_000]).await;
+
+    // The network changes: the QUIC path closes and the socket rebinds
+    // lazily on another port.
+    let before = socket.local_addr(false).unwrap();
+    socket.network_changed();
+    assert!(!socket.is_bound(false));
+    within("closed after network change", conn.closed()).await;
+    socket.suspend();
+    assert!(socket.endpoint(false).is_err());
+    socket.resume();
+    assert_ne!(socket.local_addr(false).unwrap(), before);
+
+    qhost.task.abort();
+    host.stop().await;
+}
+
+/// A caller that pinned another host key fails the outer handshake; so
+/// does a caller key the host never armed. Fails under
+/// `quic-skip-outer-pin`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrong_outer_pin_is_refused() {
+    let host = TestHost::start(new_signer()).await;
+    let caller_key = OuterKey::generate();
+    let qhost = quic_host(&host, caller_key.pin());
+    let socket = loopback_socket();
+    punch_both(&socket, &qhost);
+
+    let wrong = OuterKey::generate().pin();
+    assert!(quic_connect(&socket, &caller_key, wrong, qhost.addr)
+        .await
+        .is_err());
+    // The client finishes its side before the host checks its key: the
+    // host then closes the connection, and nothing reaches the inner
+    // accept.
+    let stranger = OuterKey::generate();
+    if let Ok(conn) = quic_connect(&socket, &stranger, qhost.key.pin(), qhost.addr).await {
+        let reason = within("host closes", conn.closed()).await;
+        assert!(
+            matches!(
+                reason,
+                mousse_net_io::quic::quinn::ConnectionError::ConnectionClosed(_)
+                    | mousse_net_io::quic::quinn::ConnectionError::TransportError(_)
+            ),
+            "{reason:?}"
+        );
+    }
+    assert_eq!(host.accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(host.host.preauth_stats().open(ListenerKind::Quic), 0);
+    qhost.task.abort();
+    host.stop().await;
+}
+
+/// Without a punch from the caller's address the host's port answers
+/// nothing. Fails under `quic-accept-unpunched`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unpunched_source_gets_no_answer() {
+    let host = TestHost::start(new_signer()).await;
+    let caller_key = OuterKey::generate();
+    let qhost = quic_host(&host, caller_key.pin());
+    let socket = loopback_socket();
+    // Only the caller lets the host in.
+    socket.allow_source(qhost.addr, Instant::now() + Duration::from_secs(10));
+
+    let err = quic_connect(&socket, &caller_key, qhost.key.pin(), qhost.addr)
+        .await
+        .unwrap_err();
+    assert_eq!(err, "timed out");
+    assert_eq!(host.host.preauth_stats().refused(ListenerKind::Quic), 0);
+    qhost.task.abort();
+    host.stop().await;
+}

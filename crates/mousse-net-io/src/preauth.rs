@@ -2,7 +2,7 @@
 //! yet (Phase 1b §6.2).
 //!
 //! Each listener kind has its own pool per endpoint (`PREAUTH_TCP`,
-//! `PREAUTH_WS`, `PREAUTH_PIPE`), so a flood through one kind cannot take
+//! `PREAUTH_WS`, `PREAUTH_PIPE`, `PREAUTH_QUIC`), so a flood through one kind cannot take
 //! the places of another. TCP connections also count against
 //! `PREAUTH_PER_SOURCE` per IPv4 address or IPv6 /64; `ws` and pipe
 //! connections all come from loopback.
@@ -28,6 +28,8 @@ pub enum ListenerKind {
     Ws,
     /// The local IPC pipe an SSH login reaches.
     Pipe,
+    /// A direct QUIC path to an armed punch attempt (Phase 7 §4.3).
+    Quic,
     /// A circuit spliced by a relay ([`crate::Host::accept_relay`]). It has
     /// no pool here: the relay admits it before it reaches this host, so a
     /// place of this kind is never given.
@@ -36,7 +38,7 @@ pub enum ListenerKind {
 
 impl ListenerKind {
     /// Every kind with a pool, in the order [`PreAuthStats`] lists them.
-    pub const ALL: [ListenerKind; 3] = [Self::Tcp, Self::Ws, Self::Pipe];
+    pub const ALL: [ListenerKind; 4] = [Self::Tcp, Self::Ws, Self::Pipe, Self::Quic];
 
     /// The name used in `stats` and logs.
     pub fn name(self) -> &'static str {
@@ -44,6 +46,7 @@ impl ListenerKind {
             Self::Tcp => "tcp",
             Self::Ws => "ws",
             Self::Pipe => "pipe",
+            Self::Quic => "quic",
             Self::Relay => "relay",
         }
     }
@@ -54,6 +57,7 @@ impl ListenerKind {
             Self::Tcp => "PREAUTH_TCP",
             Self::Ws => "PREAUTH_WS",
             Self::Pipe => "PREAUTH_PIPE",
+            Self::Quic => "PREAUTH_QUIC",
             Self::Relay => "none",
         }
     }
@@ -63,6 +67,7 @@ impl ListenerKind {
             Self::Tcp => Some(0),
             Self::Ws => Some(1),
             Self::Pipe => Some(2),
+            Self::Quic => Some(3),
             Self::Relay => None,
         }
     }
@@ -121,9 +126,9 @@ impl fmt::Display for PreAuthFull {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PreAuthStats {
     /// Places held now, by [`ListenerKind::ALL`] order.
-    pub open: [u64; 3],
+    pub open: [u64; 4],
     /// Connections refused a place since start, by the same order.
-    pub refused: [u64; 3],
+    pub refused: [u64; 4],
 }
 
 impl PreAuthStats {
@@ -140,15 +145,15 @@ impl PreAuthStats {
 
 /// The pools of one endpoint.
 pub struct PreAuth {
-    caps: [usize; 3],
+    caps: [usize; 4],
     per_source: usize,
     state: Mutex<State>,
 }
 
 #[derive(Default)]
 struct State {
-    open: [usize; 3],
-    refused: [u64; 3],
+    open: [usize; 4],
+    refused: [u64; 4],
     by_source: HashMap<SourceKey, usize>,
 }
 
@@ -180,13 +185,14 @@ impl PreAuth {
                 limits.preauth_tcp(),
                 limits.preauth_ws(),
                 limits.preauth_pipe(),
+                limits.preauth_quic(),
             ],
             limits.preauth_per_source(),
         )
     }
 
-    /// Pools of these sizes (tcp, ws, pipe) and per-source cap.
-    pub fn with_caps(caps: [u64; 3], per_source: u64) -> Arc<Self> {
+    /// Pools of these sizes (tcp, ws, pipe, quic) and per-source cap.
+    pub fn with_caps(caps: [u64; 4], per_source: u64) -> Arc<Self> {
         Arc::new(Self {
             caps: caps.map(count),
             per_source: count(per_source),
@@ -218,6 +224,13 @@ impl PreAuth {
             return Err(PreAuthFull::Pool(kind));
         };
         let mut st = self.lock();
+        // Control (tests only, `quic-preauth-shared`): QUIC connections
+        // draw on the TCP pool.
+        let i = if cfg!(mousse_control = "quic-preauth-shared") && kind == ListenerKind::Quic {
+            0
+        } else {
+            i
+        };
         let in_pool = if cfg!(mousse_control = "shared-preauth-pool") {
             // Control (tests only): every kind draws on one pool.
             st.open.iter().sum()
@@ -282,6 +295,11 @@ impl Drop for PreAuthSlot {
         let Some(i) = self.kind.index() else {
             return;
         };
+        let i = if cfg!(mousse_control = "quic-preauth-shared") && self.kind == ListenerKind::Quic {
+            0
+        } else {
+            i
+        };
         st.open[i] = st.open[i].saturating_sub(1);
         if let Some(key) = self.source {
             if let Some(n) = st.by_source.get_mut(&key) {
@@ -316,7 +334,7 @@ mod tests {
 
     #[test]
     fn places_free_on_drop() {
-        let pool = PreAuth::with_caps([2, 1, 1], 2);
+        let pool = PreAuth::with_caps([2, 1, 1, 1], 2);
         let a = pool.try_take(ListenerKind::Tcp, v4(1)).unwrap();
         let _b = pool.try_take(ListenerKind::Tcp, v4(2)).unwrap();
         assert_eq!(
@@ -328,5 +346,21 @@ mod tests {
         let stats = pool.stats();
         assert_eq!(stats.open(ListenerKind::Tcp), 2);
         assert_eq!(stats.refused(ListenerKind::Tcp), 1);
+    }
+
+    /// QUIC has its own pool: a full TCP pool leaves QUIC places, and a
+    /// full QUIC pool leaves TCP places. Fails under `quic-preauth-shared`.
+    #[test]
+    fn quic_has_its_own_pool() {
+        let pool = PreAuth::with_caps([1, 1, 1, 1], 2);
+        let _tcp = pool.try_take(ListenerKind::Tcp, v4(1)).unwrap();
+        let quic = pool.try_take(ListenerKind::Quic, None).unwrap();
+        assert_eq!(
+            pool.try_take(ListenerKind::Quic, None).unwrap_err(),
+            PreAuthFull::Pool(ListenerKind::Quic)
+        );
+        assert_eq!(pool.stats().open(ListenerKind::Quic), 1);
+        drop(quic);
+        assert_eq!(pool.stats().open(ListenerKind::Quic), 0);
     }
 }

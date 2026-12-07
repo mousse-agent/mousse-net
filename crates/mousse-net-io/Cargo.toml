@@ -29,6 +29,10 @@ rustls-platform-verifier = "=0.7.1"
 futures-core = { version = "=0.3.34", default-features = false }
 futures-sink = { version = "=0.3.34", default-features = false }
 httparse = "=1.10.1"
+# QUIC transport (Phase 7), behind the `quic` feature.
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
+# One UDP socket per family, IPv6 with `IPV6_V6ONLY` (Phase 7 §4.4).
+socket2 = { version = "=0.6.5", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "=0.22.4"
@@ -55,6 +59,8 @@ keyring = { version = "=3.6.3", features = ["sync-secret-service", "crypto-rust"
 # keeps no endpoint identity, and its static Linux build cannot link the
 # Secret Service client.
 default = ["os-keystore"]
+# Direct QUIC transport (Phase 7). Off by default; the relay never enables it.
+quic = ["dep:quinn", "dep:socket2"]
 os-keystore = ["dep:keyring", "dep:security-framework", "dep:core-foundation"]
 
 [[test]]

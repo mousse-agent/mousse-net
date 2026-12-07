@@ -40,6 +40,8 @@ pub mod limits;
 pub mod pipe;
 pub mod preauth;
 pub mod private;
+#[cfg(feature = "quic")]
+pub mod quic;
 pub mod relay;
 pub mod rng;
 pub mod routes;
@@ -345,6 +347,14 @@ pub const CONTROL: Option<&str> = if cfg!(mousse_control = "skip-pin-check") {
     Some("no-lan-head-start")
 } else if cfg!(mousse_control = "bind-all-lan-off") {
     Some("bind-all-lan-off")
+} else if cfg!(mousse_control = "quic-accept-unpunched") {
+    Some("quic-accept-unpunched")
+} else if cfg!(mousse_control = "quic-skip-outer-pin") {
+    Some("quic-skip-outer-pin")
+} else if cfg!(mousse_control = "quic-resumption-on") {
+    Some("quic-resumption-on")
+} else if cfg!(mousse_control = "quic-preauth-shared") {
+    Some("quic-preauth-shared")
 } else {
     None
 };

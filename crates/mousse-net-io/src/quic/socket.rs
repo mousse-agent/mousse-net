@@ -1,0 +1,599 @@
+//! The shared UDP socket (Phase 7 §4.4).
+//!
+//! One UDP socket per address family (IPv6 with `IPV6_V6ONLY`) carries
+//! relay observation, punch packets and QUIC. Byte 0 of each received
+//! datagram (and of each GRO segment) picks where it goes:
+//!
+//! - `0x01` → the observation channel
+//! - `0x02` → the punch channel
+//! - bit 6 set → quinn, but only from a source allowed by
+//!   [`Socket::allow_source`] (a punched tuple, §4.3)
+//! - anything else → dropped
+//!
+//! QUIC never greases its fixed bit ([`super::outer::endpoint_config`]), so
+//! every QUIC packet has bit 6 set and neither punch nor observation byte
+//! does. Raw sends (probes, pings) go out on the same socket, so the NAT
+//! mapping they open is the one QUIC uses.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io::{self, IoSliceMut};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{ready, Context, Poll};
+use std::time::Instant;
+
+use quinn::udp::{RecvMeta, Transmit};
+use quinn::{AsyncUdpSocket, Endpoint, Runtime, ServerConfig, TokioRuntime, UdpPoller};
+use tokio::sync::mpsc;
+
+use super::outer::endpoint_config;
+
+/// Byte 0 of a relay observation datagram.
+pub const OBSERVE_BYTE: u8 = 0x01;
+/// Byte 0 of a punch packet.
+pub const PUNCH_BYTE: u8 = 0x02;
+/// The bit every QUIC packet sets in byte 0.
+pub const QUIC_BIT: u8 = 0x40;
+/// Datagrams queued per side channel before more are dropped.
+pub const CHANNEL_DEPTH: usize = 64;
+/// Most allowed sources kept at once (punched tuples; 3 per attempt, 4
+/// attempts, with room for the other family).
+pub const MAX_ALLOWED: usize = 32;
+
+/// Where byte 0 sends a datagram.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    /// Relay observation.
+    Observe,
+    /// Punch packet.
+    Punch,
+    /// QUIC.
+    Quic,
+    /// Nothing of ours.
+    Drop,
+}
+
+/// The lane of a datagram that starts with `first`.
+pub fn lane(first: Option<u8>) -> Lane {
+    match first {
+        Some(OBSERVE_BYTE) => Lane::Observe,
+        Some(PUNCH_BYTE) => Lane::Punch,
+        Some(b) if b & QUIC_BIT != 0 => Lane::Quic,
+        _ => Lane::Drop,
+    }
+}
+
+/// A non-QUIC datagram handed to a side channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Datagram {
+    /// Its source.
+    pub from: SocketAddr,
+    /// Its bytes, byte 0 included.
+    pub bytes: Vec<u8>,
+}
+
+/// The side channels' receiving ends, taken once by their owners.
+#[derive(Debug)]
+pub struct Inbound {
+    /// Observation responses (`0x01`).
+    pub observe: mpsc::Receiver<Datagram>,
+    /// Punch packets (`0x02`).
+    pub punch: mpsc::Receiver<Datagram>,
+}
+
+/// Sources QUIC packets are accepted from, each until its deadline.
+#[derive(Debug, Default)]
+struct Gate(Mutex<HashMap<SocketAddr, Instant>>);
+
+impl Gate {
+    fn lock(&self) -> MutexGuard<'_, HashMap<SocketAddr, Instant>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn allows(&self, from: SocketAddr) -> bool {
+        // Must-fail control (`quic-accept-unpunched`): every source passes.
+        if cfg!(mousse_control = "quic-accept-unpunched") {
+            return true;
+        }
+        let now = Instant::now();
+        let mut map = self.lock();
+        match map.get(&from) {
+            Some(until) if *until > now => true,
+            Some(_) => {
+                map.remove(&from);
+                false
+            }
+            None => false,
+        }
+    }
+}
+
+/// The quinn side of one family's socket: demultiplexes on receive.
+struct Demux {
+    inner: Arc<dyn AsyncUdpSocket>,
+    gate: Arc<Gate>,
+    observe: mpsc::Sender<Datagram>,
+    punch: mpsc::Sender<Datagram>,
+}
+
+impl fmt::Debug for Demux {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Demux").finish_non_exhaustive()
+    }
+}
+
+impl Demux {
+    /// Keep in `buf` only the segments (of `stride` bytes, the last may be
+    /// shorter) bound for quinn, moved to the front. Others go to their
+    /// channel or are dropped. Returns the bytes kept.
+    fn sort_segments(&self, from: SocketAddr, buf: &mut [u8], stride: usize) -> usize {
+        let len = buf.len();
+        let stride = if stride == 0 { len } else { stride };
+        let mut read = 0;
+        let mut write = 0;
+        while read < len {
+            let end = len.min(read.saturating_add(stride));
+            let seg_len = end - read;
+            match lane(buf.get(read).copied()) {
+                Lane::Quic if self.gate.allows(from) => {
+                    buf.copy_within(read..end, write);
+                    write += seg_len;
+                }
+                Lane::Observe => {
+                    let _ = self.observe.try_send(Datagram {
+                        from,
+                        bytes: buf[read..end].to_vec(),
+                    });
+                }
+                Lane::Punch => {
+                    let _ = self.punch.try_send(Datagram {
+                        from,
+                        bytes: buf[read..end].to_vec(),
+                    });
+                }
+                Lane::Quic | Lane::Drop => {}
+            }
+            read = end;
+        }
+        write
+    }
+
+    /// Filter the `n` received entries in place; returns how many are left,
+    /// packed at the front.
+    fn filter(&self, n: usize, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> usize {
+        let mut out = 0;
+        for i in 0..n.min(bufs.len()).min(meta.len()) {
+            let m = meta[i];
+            let len = m.len.min(bufs[i].len());
+            let kept = self.sort_segments(m.addr, &mut bufs[i][..len], m.stride);
+            if kept == 0 {
+                continue;
+            }
+            if out != i {
+                let (front, back) = bufs.split_at_mut(i);
+                let Some(dst) = front[out].get_mut(..kept) else {
+                    continue;
+                };
+                dst.copy_from_slice(&back[0][..kept]);
+            }
+            meta[out] = RecvMeta { len: kept, ..m };
+            out += 1;
+        }
+        out
+    }
+}
+
+impl AsyncUdpSocket for Demux {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        self.inner.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        loop {
+            let n = ready!(self.inner.poll_recv(cx, bufs, meta))?;
+            let kept = self.filter(n, bufs, meta);
+            if kept > 0 {
+                return Poll::Ready(Ok(kept));
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
+/// One bound family.
+struct Family {
+    endpoint: Endpoint,
+    raw: tokio::net::UdpSocket,
+    local: SocketAddr,
+}
+
+enum State {
+    /// Bind on first use.
+    Idle,
+    Bound {
+        v4: Option<Arc<Family>>,
+        v6: Option<Arc<Family>>,
+    },
+    /// Suspended: nothing binds until [`Socket::resume`].
+    Suspended,
+}
+
+/// Where each family binds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SocketConfig {
+    /// The IPv4 address and port (port 0 picks one).
+    pub v4: SocketAddr,
+    /// The IPv6 address and port.
+    pub v6: SocketAddr,
+}
+
+impl Default for SocketConfig {
+    fn default() -> Self {
+        Self {
+            v4: (Ipv4Addr::UNSPECIFIED, 0).into(),
+            v6: (Ipv6Addr::UNSPECIFIED, 0).into(),
+        }
+    }
+}
+
+/// Why the socket could not be used.
+#[derive(Debug)]
+pub enum SocketError {
+    /// Suspended ([`Socket::suspend`]).
+    Suspended,
+    /// Only punch (`0x02`) and observation (`0x01`) datagrams are sent raw.
+    NotRaw,
+    /// The OS refused.
+    Io(io::Error),
+}
+
+impl fmt::Display for SocketError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Suspended => f.write_str("the QUIC socket is suspended"),
+            Self::NotRaw => f.write_str("only punch and observation datagrams are sent raw"),
+            Self::Io(e) => write!(f, "QUIC socket: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SocketError {}
+
+impl From<io::Error> for SocketError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// The endpoint's UDP socket, one per family, bound lazily.
+pub struct Socket {
+    config: SocketConfig,
+    gate: Arc<Gate>,
+    observe: mpsc::Sender<Datagram>,
+    punch: mpsc::Sender<Datagram>,
+    state: Mutex<State>,
+    server: Mutex<Option<ServerConfig>>,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl fmt::Debug for Socket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Socket")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+fn bind_family(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Type};
+    let socket = socket2::Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
+}
+
+impl Socket {
+    /// A socket that binds on first use, and the receiving ends of its
+    /// side channels.
+    pub fn new(config: SocketConfig) -> (Arc<Self>, Inbound) {
+        let (observe, observe_rx) = mpsc::channel(CHANNEL_DEPTH);
+        let (punch, punch_rx) = mpsc::channel(CHANNEL_DEPTH);
+        let socket = Arc::new(Self {
+            config,
+            gate: Arc::default(),
+            observe,
+            punch,
+            state: Mutex::new(State::Idle),
+            server: Mutex::new(None),
+            generation: Default::default(),
+        });
+        (
+            socket,
+            Inbound {
+                observe: observe_rx,
+                punch: punch_rx,
+            },
+        )
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn server(&self) -> MutexGuard<'_, Option<ServerConfig>> {
+        self.server.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn bind(&self, ipv6: bool) -> Result<Arc<Family>, SocketError> {
+        let addr = if ipv6 { self.config.v6 } else { self.config.v4 };
+        let std = bind_family(addr)?;
+        let raw = tokio::net::UdpSocket::from_std(std.try_clone()?)?;
+        let local = std.local_addr()?;
+        let inner = TokioRuntime.wrap_udp_socket(std)?;
+        let demux = Arc::new(Demux {
+            inner,
+            gate: self.gate.clone(),
+            observe: self.observe.clone(),
+            punch: self.punch.clone(),
+        });
+        let endpoint = Endpoint::new_with_abstract_socket(
+            endpoint_config(),
+            self.server().clone(),
+            demux,
+            Arc::new(TokioRuntime),
+        )?;
+        Ok(Arc::new(Family {
+            endpoint,
+            raw,
+            local,
+        }))
+    }
+
+    fn family(&self, ipv6: bool) -> Result<Arc<Family>, SocketError> {
+        let mut state = self.state();
+        if matches!(*state, State::Suspended) {
+            return Err(SocketError::Suspended);
+        }
+        if matches!(*state, State::Idle) {
+            *state = State::Bound { v4: None, v6: None };
+        }
+        let State::Bound { v4, v6 } = &mut *state else {
+            return Err(SocketError::Suspended);
+        };
+        let slot = if ipv6 { v6 } else { v4 };
+        if let Some(family) = slot {
+            return Ok(family.clone());
+        }
+        let family = self.bind(ipv6)?;
+        *slot = Some(family.clone());
+        Ok(family)
+    }
+
+    /// The QUIC endpoint of a family, bound now if it was not. Needs a
+    /// tokio runtime.
+    pub fn endpoint(&self, ipv6: bool) -> Result<Endpoint, SocketError> {
+        Ok(self.family(ipv6)?.endpoint.clone())
+    }
+
+    /// The endpoint for reaching `peer`.
+    pub fn endpoint_for(&self, peer: SocketAddr) -> Result<Endpoint, SocketError> {
+        self.endpoint(peer.is_ipv6())
+    }
+
+    /// The bound address of a family, binding it if needed.
+    pub fn local_addr(&self, ipv6: bool) -> Result<SocketAddr, SocketError> {
+        Ok(self.family(ipv6)?.local)
+    }
+
+    /// Send a punch or observation datagram to `to` from the family's
+    /// socket. QUIC packets go through quinn only.
+    pub async fn send_raw(&self, bytes: &[u8], to: SocketAddr) -> Result<(), SocketError> {
+        if !matches!(lane(bytes.first().copied()), Lane::Observe | Lane::Punch) {
+            return Err(SocketError::NotRaw);
+        }
+        let family = self.family(to.is_ipv6())?;
+        family.raw.send_to(bytes, to).await?;
+        Ok(())
+    }
+
+    /// Let QUIC packets from `from` through until `until` (a punched
+    /// tuple). Allowing a source again moves its deadline. Past
+    /// [`MAX_ALLOWED`] the entry closest to expiry is dropped.
+    pub fn allow_source(&self, from: SocketAddr, until: Instant) {
+        let mut map = self.gate.lock();
+        let now = Instant::now();
+        map.retain(|_, t| *t > now);
+        if map.len() >= MAX_ALLOWED && !map.contains_key(&from) {
+            if let Some(oldest) = map.iter().min_by_key(|(_, t)| **t).map(|(a, _)| *a) {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(from, until);
+    }
+
+    /// Stop letting QUIC packets from `from` through. Connections already
+    /// open to it stall and time out unless it is allowed again.
+    pub fn revoke(&self, from: SocketAddr) {
+        self.gate.lock().remove(&from);
+    }
+
+    /// Forget every allowed source.
+    pub fn revoke_all(&self) {
+        self.gate.lock().clear();
+    }
+
+    /// Whether QUIC packets from `from` get through now.
+    pub fn is_allowed(&self, from: SocketAddr) -> bool {
+        self.gate.allows(from)
+    }
+
+    /// Accept QUIC connections (host side) with `config`, or none. Applies
+    /// to bound endpoints now and to later binds.
+    pub fn set_server(&self, config: Option<ServerConfig>) {
+        *self.server() = config.clone();
+        if let State::Bound { v4, v6 } = &*self.state() {
+            for family in [v4, v6].into_iter().flatten() {
+                family.endpoint.set_server_config(config.clone());
+            }
+        }
+    }
+
+    /// How many times the socket was dropped for a network change or a
+    /// suspend. Attempts from an older generation are stale.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn drop_all(&self, next: State) {
+        let old = std::mem::replace(&mut *self.state(), next);
+        self.gate.lock().clear();
+        *self.server() = None;
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let State::Bound { v4, v6 } = old {
+            for family in [v4, v6].into_iter().flatten() {
+                family.endpoint.close(0u32.into(), b"");
+            }
+        }
+    }
+
+    /// The network changed (§5.4): close every QUIC connection, drop the
+    /// sockets, allowed sources and server config. The next use binds a
+    /// new socket; the caller draws a new outer key and re-arms.
+    pub fn network_changed(&self) {
+        let suspended = matches!(*self.state(), State::Suspended);
+        self.drop_all(if suspended {
+            State::Suspended
+        } else {
+            State::Idle
+        });
+    }
+
+    /// Going to the background (§5.4): close every QUIC connection and
+    /// drop the sockets; nothing binds until [`Socket::resume`].
+    pub fn suspend(&self) {
+        self.drop_all(State::Suspended);
+    }
+
+    /// Back in the foreground: the next use binds again.
+    pub fn resume(&self) {
+        let mut state = self.state();
+        if matches!(*state, State::Suspended) {
+            *state = State::Idle;
+        }
+    }
+
+    /// Whether a family is bound now (for tests and status).
+    pub fn is_bound(&self, ipv6: bool) -> bool {
+        match &*self.state() {
+            State::Bound { v4, v6 } => if ipv6 { v6 } else { v4 }.is_some(),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn demux() -> (Demux, Inbound) {
+        let std = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        std.set_nonblocking(true).unwrap();
+        let inner = TokioRuntime.wrap_udp_socket(std).unwrap();
+        let (observe, observe_rx) = mpsc::channel(8);
+        let (punch, punch_rx) = mpsc::channel(8);
+        (
+            Demux {
+                inner,
+                gate: Arc::default(),
+                observe,
+                punch,
+            },
+            Inbound {
+                observe: observe_rx,
+                punch: punch_rx,
+            },
+        )
+    }
+
+    #[test]
+    fn byte_zero_picks_the_lane() {
+        assert_eq!(lane(Some(0x01)), Lane::Observe);
+        assert_eq!(lane(Some(0x02)), Lane::Punch);
+        assert_eq!(lane(Some(0xc3)), Lane::Quic);
+        assert_eq!(lane(Some(0x41)), Lane::Quic);
+        assert_eq!(lane(Some(0x00)), Lane::Drop);
+        assert_eq!(lane(Some(0x80)), Lane::Drop);
+        assert_eq!(lane(None), Lane::Drop);
+    }
+
+    /// A GRO batch with mixed segments: punch and observation go to their
+    /// channels, QUIC from an unpunched source is dropped, and once the
+    /// source is allowed its QUIC segments are kept in order (the short
+    /// last one included). The first half fails under
+    /// `quic-accept-unpunched`.
+    #[tokio::test]
+    async fn gro_segments_are_sorted_and_quic_needs_a_punched_source() {
+        let (d, mut inbound) = demux();
+        let from: SocketAddr = "192.0.2.7:4000".parse().unwrap();
+        let batch = || {
+            let mut b = Vec::new();
+            b.extend_from_slice(&[0x02, 1, 1, 1]);
+            b.extend_from_slice(&[0xc0, 2, 2, 2]);
+            b.extend_from_slice(&[0x01, 3, 3, 3]);
+            b.extend_from_slice(&[0x00, 4, 4, 4]);
+            b.extend_from_slice(&[0x40, 5]);
+            b
+        };
+        let mut buf = batch();
+        assert_eq!(d.sort_segments(from, &mut buf, 4), 0, "unpunched QUIC kept");
+        assert_eq!(inbound.punch.try_recv().unwrap().bytes, [0x02, 1, 1, 1]);
+        assert_eq!(inbound.observe.try_recv().unwrap().bytes, [0x01, 3, 3, 3]);
+
+        d.gate
+            .lock()
+            .insert(from, Instant::now() + std::time::Duration::from_secs(5));
+        let mut buf = batch();
+        let kept = d.sort_segments(from, &mut buf, 4);
+        assert_eq!(&buf[..kept], &[0xc0, 2, 2, 2, 0x40, 5]);
+    }
+
+    #[tokio::test]
+    async fn an_expired_source_is_refused() {
+        let (d, _inbound) = demux();
+        let from: SocketAddr = "192.0.2.7:4000".parse().unwrap();
+        d.gate.lock().insert(from, Instant::now());
+        if !cfg!(mousse_control = "quic-accept-unpunched") {
+            assert!(!d.gate.allows(from));
+        }
+    }
+}
