@@ -238,6 +238,7 @@ tightened. `RELAY_REFUSE_MS` must be below `RELAY_ACCEPT_WAIT_MS`
 | `MOUSSE_NET_RELAY_OBSERVE_PER_TOKEN` | 3 | 1 to 3 | Version 2: probes one observe token may have answered at once; then one per 2 s (tighten only). |
 | `MOUSSE_NET_RELAY_OBSERVE_PER_SOURCE` | 10 | 1 to 10 | Version 2: probes per second from one address key, counted before the token lookup (tighten only). |
 | `MOUSSE_NET_RELAY_OBSERVE_GLOBAL` | 2000 | 1 to 2000 | Version 2: probes per second from all sources (tighten only). |
+| `MOUSSE_NET_RELAY_OBSERVE_SOURCES` | 4096 | 1 to 4096 | Version 2: source address keys the per-source table holds; an entry expires 10 s after its last use, and a new source finding the table full is dropped (tighten only). |
 
 Fixed on purpose in the relay protocol: the 16 384-byte relay message, the
 65 536-byte WebSocket message, 256 caller fingerprints and 8 invitations per

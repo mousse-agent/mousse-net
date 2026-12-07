@@ -63,6 +63,8 @@ crate::define_limits! {
         observe_per_source = "RELAY_OBSERVE_PER_SOURCE": 10, [1, 10];
         /// Version 2: probes per second from all sources (tighten only).
         observe_global = "RELAY_OBSERVE_GLOBAL": 2_000, [1, 2_000];
+        /// Version 2: source address keys the per-source table holds; a new source finding it full is dropped (tighten only).
+        observe_sources = "RELAY_OBSERVE_SOURCES": 4_096, [1, 4_096];
     }
     agree(l) {
         if l.refuse_ms >= l.accept_wait_ms {
@@ -108,6 +110,7 @@ mod tests {
             "RELAY_OBSERVE_PER_TOKEN",
             "RELAY_OBSERVE_PER_SOURCE",
             "RELAY_OBSERVE_GLOBAL",
+            "RELAY_OBSERVE_SOURCES",
         ] {
             let spec = RelayLimits::SPECS.iter().find(|s| s.name == name).unwrap();
             assert_eq!(spec.max, spec.default, "{name} must only tighten");

@@ -53,6 +53,10 @@ impl World {
     /// A self-mode relay with observation on, `target` registered on
     /// connection 1 and `caller` on its allow-set.
     fn new() -> Self {
+        Self::with(RelayLimits::DEFAULT)
+    }
+
+    fn with(limits: RelayLimits) -> Self {
         let relay_key = soft(1);
         let target = RelayClientKey::new(soft(0x61));
         let caller = RelayClientKey::new(soft(0x71));
@@ -60,7 +64,7 @@ impl World {
             RelayConfig {
                 relay_key: relay_key.public_key(),
                 boot_id: [0x22; 16],
-                limits: RelayLimits::DEFAULT,
+                limits,
             },
             &[AuthorizedKey::listed(target.fingerprint())],
             &[],
@@ -446,4 +450,46 @@ fn v2_messages_are_rejected_under_v1() {
     };
     assert!(RelayMessage::decode_as(&v2_no_port.encode(), RELAY_VERSION_2).is_err());
     assert!(format!("{secret:?}").contains(".."));
+}
+
+fn two_sources() -> World {
+    World::with(
+        RelayLimits::DEFAULT
+            .with_overrides(&[("RELAY_OBSERVE_SOURCES", 2)])
+            .unwrap(),
+    )
+}
+
+#[test]
+fn a_full_source_table_drops_new_sources() {
+    let mut w = two_sources();
+    let keys = w.call_v2();
+    let stranger = ObserveSecret::from_bytes([0x33; 32]).keys();
+    // Two unauthenticated sources fill the table.
+    assert_eq!(w.relay.observe(at(100), src(1), &probe(&stranger, 1)), None);
+    assert_eq!(w.relay.observe(at(100), src(2), &probe(&stranger, 2)), None);
+    // Fails under observe-no-rate-limit: a third source is dropped even
+    // with a valid probe, while a known source still gets through.
+    assert_eq!(w.relay.observe(at(200), src(3), &probe(&keys, 3)), None);
+    assert!(w.relay.observe(at(200), src(1), &probe(&keys, 4)).is_some());
+}
+
+#[test]
+fn source_entries_expire_ten_seconds_after_last_use() {
+    let mut w = two_sources();
+    let keys = w.call_v2();
+    let stranger = ObserveSecret::from_bytes([0x33; 32]).keys();
+    assert_eq!(w.relay.observe(at(100), src(1), &probe(&stranger, 1)), None);
+    assert_eq!(
+        w.relay.observe(at(5_000), src(2), &probe(&stranger, 2)),
+        None
+    );
+    // Source 1 last used at 100: still held at 10 099, gone at 10 100.
+    assert_eq!(w.relay.observe(at(10_099), src(3), &probe(&keys, 3)), None);
+    assert!(w
+        .relay
+        .observe(at(10_100), src(3), &probe(&keys, 4))
+        .is_some());
+    // Source 2 is still in the table, so source 4 finds it full.
+    assert_eq!(w.relay.observe(at(10_200), src(4), &probe(&keys, 5)), None);
 }

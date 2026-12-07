@@ -306,7 +306,12 @@ struct ObserveLeg {
 struct Window {
     start: Millis,
     count: u64,
+    /// Last probe counted against it (per-source entries expire from it).
+    last: Millis,
 }
+
+/// A per-source entry expires this long after its last use (fixed).
+const OBSERVE_SOURCE_EXPIRY_MS: u64 = 10_000;
 
 impl Window {
     /// Count one more in the window of `now`; false when over `limit`.
@@ -1666,12 +1671,26 @@ impl Relay {
             if !self.observe_global.take(now.mono, l.observe_global()) {
                 return None;
             }
-            let window_end = now.mono.0.saturating_sub(1_000);
-            self.observe_sources.retain(|_, w| w.start.0 > window_end);
-            let w = self
-                .observe_sources
-                .entry(IpKey::of(source.ip()))
-                .or_default();
+            // The per-source table is bounded: an entry expires
+            // OBSERVE_SOURCE_EXPIRY_MS after its last use, and a new source
+            // finding the table full (after expiry) is dropped.
+            let key = IpKey::of(source.ip());
+            let expired =
+                |w: &Window| now.mono.0 >= w.last.0.saturating_add(OBSERVE_SOURCE_EXPIRY_MS);
+            if self.observe_sources.get(&key).is_some_and(expired) {
+                self.observe_sources.remove(&key);
+            }
+            if !self.observe_sources.contains_key(&key) {
+                let cap = l.observe_sources() as usize;
+                if self.observe_sources.len() >= cap {
+                    self.observe_sources.retain(|_, w| !expired(w));
+                }
+                if self.observe_sources.len() >= cap {
+                    return None;
+                }
+            }
+            let w = self.observe_sources.entry(key).or_default();
+            w.last = now.mono;
             if !w.take(now.mono, l.observe_per_source()) {
                 return None;
             }

@@ -607,6 +607,7 @@ otherwise:
 | `RELAY_OBSERVE_PER_TOKEN` | 3 | version 2: probes one observe token may have answered at once; then one per 2 s |
 | `RELAY_OBSERVE_PER_SOURCE` | 10 | version 2: probes per second per address key, counted before the token lookup |
 | `RELAY_OBSERVE_GLOBAL` | 2000 | version 2: probes per second from all sources |
+| `RELAY_OBSERVE_SOURCES` | 4096 | version 2: entries of the per-source table |
 
 **Address key.** Connections count against the **address key** of their
 peer: 16 bytes, an IPv4 address in bytes 0 to 3 with byte 15 set to 4 (an
@@ -773,7 +774,11 @@ The relay, for each datagram, in order:
 2. Drops it when `RELAY_OBSERVE_GLOBAL` probes were already counted in
    the current second, then when `RELAY_OBSERVE_PER_SOURCE` were counted
    from the source's address key (section 13). Both count before the
-   token is looked up.
+   token is looked up. The per-source table holds at most
+   `RELAY_OBSERVE_SOURCES` address keys; an entry expires 10 s (fixed)
+   after its last use. A new source is added only after the global limit
+   passed, and when the table is still full after expiry the datagram is
+   dropped.
 3. Drops it when the token id is unknown or its circuit has closed, or
    when the MAC does not check (compared in constant time).
 4. Drops it when the token's budget is empty. A token starts with
