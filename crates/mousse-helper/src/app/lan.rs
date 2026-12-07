@@ -34,13 +34,13 @@
 //!   LAN first too.
 
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_io::pipe::LocalRoute;
 use mousse_net_io::store::{short_id, PeerRecord, PeerStore};
+use mousse_net_io::upgrade::{self, jitter, FlapLimits, PathFlaps, PathKind};
 use mousse_net_io::{is_lan_route, RouteClass, Search};
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -55,15 +55,6 @@ struct Host {
     running: bool,
 }
 
-/// One host's LAN flaps.
-#[derive(Clone, Copy)]
-struct Flaps {
-    /// No probe before this.
-    until: Instant,
-    /// The hold-off the next flap sets.
-    next: Duration,
-}
-
 /// The probes' state, shared with the keeper.
 #[derive(Default)]
 pub struct Lan {
@@ -75,21 +66,11 @@ pub struct Lan {
 /// host (the keeper's dials and the caller's renewals).
 #[derive(Default)]
 pub struct LanFlaps {
-    map: Mutex<HashMap<IdentityPublicKey, Flaps>>,
+    flaps: PathFlaps,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// `wait`, within a fifth either way.
-fn jitter(wait: Duration) -> Duration {
-    let random = std::collections::hash_map::RandomState::new()
-        .build_hasher()
-        .finish();
-    // 80 % to 120 %.
-    let percent = 80 + random % 41;
-    wait * u32::try_from(percent).unwrap_or(100) / 100
 }
 
 impl Lan {
@@ -104,7 +85,7 @@ impl Lan {
         let now = Instant::now();
         for host in lock(&self.hosts).values_mut() {
             host.wait = first;
-            host.due = now + jitter(first.min(Duration::from_millis(500)));
+            host.due = now + upgrade::rearm_delay(first);
         }
         self.wake();
     }
@@ -118,32 +99,24 @@ impl LanFlaps {
         lasted: Duration,
         limits: &crate::limits::HelperLimits,
     ) {
-        let stable = crate::limits::ms(limits.lan_stable_ms());
-        let first = crate::limits::ms(limits.lan_flap_cooldown_ms());
-        let longest = crate::limits::ms(limits.lan_flap_cooldown_max_ms());
-        let mut flaps = lock(&self.map);
-        if lasted >= stable {
-            flaps.remove(&pin);
-            return;
+        let limits = FlapLimits {
+            stable: crate::limits::ms(limits.lan_stable_ms()),
+            first: crate::limits::ms(limits.lan_flap_cooldown_ms()),
+            longest: crate::limits::ms(limits.lan_flap_cooldown_max_ms()),
+        };
+        if let Some(hold) = self
+            .flaps
+            .down(pin, PathKind::Lan, lasted, limits, Instant::now())
+        {
+            applog::line(format!(
+                "LAN path to {} ended after {lasted:?}: no LAN probe for {hold:?}",
+                short_id(&pin),
+            ));
         }
-        let entry = flaps.entry(pin).or_insert(Flaps {
-            until: Instant::now(),
-            next: first,
-        });
-        entry.until = Instant::now() + entry.next;
-        applog::line(format!(
-            "LAN path to {} ended after {lasted:?}: no LAN probe for {:?}",
-            short_id(&pin),
-            entry.next
-        ));
-        entry.next = (entry.next * 2).min(longest);
     }
 
     fn held_off(&self, pin: &IdentityPublicKey, now: Instant) -> Option<Instant> {
-        lock(&self.map)
-            .get(pin)
-            .map(|f| f.until)
-            .filter(|until| *until > now)
+        self.flaps.held_off(pin, PathKind::Lan, now)
     }
 
     /// Whether `pin`'s LAN is held off now: its searches dial it late.
@@ -343,7 +316,7 @@ pub async fn run(shared: Arc<Shared>) {
                             hosts.remove(&pin);
                         }
                         Probed::Nothing => {
-                            host.wait = (host.wait * 2).min(longest);
+                            host.wait = upgrade::next_wait(host.wait, longest);
                             host.due = Instant::now() + jitter(host.wait);
                         }
                         Probed::Busy => host.due = Instant::now() + jitter(first),
