@@ -62,7 +62,7 @@ fn quic_host_with(host: &TestHost, caller_pin: OuterPin, hold: bool) -> QuicHost
             }
             let inner = inner.clone();
             tokio::spawn(async move {
-                let Ok((conn, slot)) = admitted.accept().await else {
+                let Ok((conn, slot, _hold)) = admitted.accept().await else {
                     return;
                 };
                 let Ok(pipe) = QuicPipe::accept(conn).await else {
@@ -200,8 +200,8 @@ async fn an_unpunched_source_gets_no_answer() {
 
 /// A flood of Initials from punched sources never holds more than the
 /// `PREAUTH_QUIC` pool of 16 (24 sources, 3 tries each; one place per
-/// source, and loopback is one IP, so the per-IP cap also applies). The
-/// rest are ignored before any handshake.
+/// tuple). The rest are ignored before any handshake. Fails under
+/// `quic-preauth-shared`, where QUIC draws on the larger TCP pool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_initial_flood_cannot_exceed_the_pool() {
     let host = TestHost::start(new_signer()).await;
@@ -227,9 +227,35 @@ async fn an_initial_flood_cannot_exceed_the_pool() {
         let _ = t.await;
     }
     let stats = host.host.preauth_stats();
-    let open = stats.open(ListenerKind::Quic);
-    assert!((1..=16).contains(&open), "{open} places held");
-    assert!(stats.refused(ListenerKind::Quic) > 0);
+    assert_eq!(stats.open(ListenerKind::Quic), 16);
+    // The rest never reach the pool: quinn's `max_incoming` (the same
+    // bound) turns them away first.
+    qhost.task.abort();
+    host.stop().await;
+}
+
+/// quinn's sends pass the socket's destination filter: with the host's
+/// address refused, the caller's Initial never leaves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_destination_gets_no_quic_send() {
+    let host = TestHost::start(new_signer()).await;
+    let caller_key = OuterKey::generate();
+    let qhost = quic_host(&host, caller_key.pin());
+    let socket = loopback_socket();
+    punch_both(&socket, &qhost);
+    let refused = qhost.addr;
+    socket.set_send_filter(Some(Arc::new(move |to| to != refused)));
+    let err = quic_connect(&socket, &caller_key, qhost.key.pin(), qhost.addr)
+        .await
+        .unwrap_err();
+    assert_eq!(err, "timed out");
+
+    socket.set_send_filter(None);
+    assert!(
+        quic_connect(&socket, &caller_key, qhost.key.pin(), qhost.addr)
+            .await
+            .is_ok()
+    );
     qhost.task.abort();
     host.stop().await;
 }

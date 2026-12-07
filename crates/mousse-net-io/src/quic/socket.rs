@@ -20,7 +20,7 @@ use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::task::{ready, Context, Poll};
 use std::time::Instant;
 
@@ -70,6 +70,10 @@ pub fn is_long_header(first: u8) -> bool {
     first & 0x80 != 0
 }
 
+/// Decides whether quinn may send to a destination (§3 candidate rules,
+/// supplied by the punch layer).
+pub type SendFilter = Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>;
+
 /// A non-QUIC datagram handed to a side channel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Datagram {
@@ -118,6 +122,7 @@ impl Gate {
 /// The quinn side of one family's socket: demultiplexes on receive.
 struct Demux {
     inner: Arc<dyn AsyncUdpSocket>,
+    send_filter: Arc<RwLock<Option<SendFilter>>>,
     gate: Arc<Gate>,
     observe: mpsc::Sender<Datagram>,
     punch: mpsc::Sender<Datagram>,
@@ -200,6 +205,17 @@ impl AsyncUdpSocket for Demux {
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        // A destination the punch layer's candidate rules (§3) refuse is
+        // dropped as if lost.
+        let refused = self
+            .send_filter
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|f| !f(transmit.destination));
+        if refused {
+            return Ok(());
+        }
         self.inner.try_send(transmit)
     }
 
@@ -308,6 +324,7 @@ pub struct Socket {
     punch: mpsc::Sender<Datagram>,
     state: Mutex<State>,
     server: Mutex<Option<ServerConfig>>,
+    send_filter: Arc<RwLock<Option<SendFilter>>>,
     generation: std::sync::atomic::AtomicU64,
 }
 
@@ -343,6 +360,7 @@ impl Socket {
             punch,
             state: Mutex::new(State::Idle),
             server: Mutex::new(None),
+            send_filter: Arc::default(),
             generation: Default::default(),
         });
         (
@@ -370,6 +388,7 @@ impl Socket {
         let inner = TokioRuntime.wrap_udp_socket(std)?;
         let demux = Arc::new(Demux {
             inner,
+            send_filter: self.send_filter.clone(),
             gate: self.gate.clone(),
             observe: self.observe.clone(),
             punch: self.punch.clone(),
@@ -449,8 +468,9 @@ impl Socket {
         map.insert(from, until);
     }
 
-    /// Stop letting QUIC packets from `from` through. Connections already
-    /// open to it stall and time out unless it is allowed again.
+    /// Stop starting new QUIC connections from `from`: its long-header
+    /// packets are dropped again. Connections already open keep working
+    /// (short headers always reach quinn); close them on the connection.
     pub fn revoke(&self, from: SocketAddr) {
         self.gate.lock().remove(&from);
     }
@@ -460,7 +480,8 @@ impl Socket {
         self.gate.lock().clear();
     }
 
-    /// Whether QUIC packets from `from` get through now.
+    /// Whether long-header QUIC packets (new connections) from `from` get
+    /// through now. Short headers always do.
     pub fn is_allowed(&self, from: SocketAddr) -> bool {
         self.gate.allows(from)
     }
@@ -468,8 +489,10 @@ impl Socket {
     /// Accept QUIC connections (host side) with `config`, or none. Applies
     /// to bound endpoints now and to later binds.
     pub fn set_server(&self, config: Option<ServerConfig>) {
+        // State lock first, as in `family`, so stored and live agree.
+        let state = self.state();
         *self.server() = config.clone();
-        if let State::Bound { v4, v6 } = &*self.state() {
+        if let State::Bound { v4, v6 } = &*state {
             for family in [v4, v6].into_iter().flatten() {
                 family.endpoint.set_server_config(config.clone());
             }
@@ -482,12 +505,20 @@ impl Socket {
         self.generation.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn drop_all(&self, next: State) {
-        let old = std::mem::replace(&mut *self.state(), next);
-        self.gate.lock().clear();
-        *self.server() = None;
-        self.generation
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    /// Replace the state with `next(current)` and clear the gate, server
+    /// config and generation, all under the state lock so no bind slips
+    /// in with the old config.
+    fn drop_all(&self, next: impl FnOnce(&State) -> State) {
+        let old = {
+            let mut state = self.state();
+            let replacement = next(&state);
+            let old = std::mem::replace(&mut *state, replacement);
+            self.gate.lock().clear();
+            *self.server() = None;
+            self.generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            old
+        };
         if let State::Bound { v4, v6 } = old {
             for family in [v4, v6].into_iter().flatten() {
                 family.endpoint.close(0u32.into(), b"");
@@ -498,19 +529,28 @@ impl Socket {
     /// The network changed (§5.4): close every QUIC connection, drop the
     /// sockets, allowed sources and server config. The next use binds a
     /// new socket; the caller draws a new outer key and re-arms.
+    ///
+    /// quinn frees the old UDP socket only when every handle (endpoint,
+    /// connection, stream) is gone. With a fixed port in [`SocketConfig`]
+    /// the next bind fails with [`SocketError::Io`] (address in use) until
+    /// then; callers drop their handles on this event and retry.
     pub fn network_changed(&self) {
-        let suspended = matches!(*self.state(), State::Suspended);
-        self.drop_all(if suspended {
-            State::Suspended
-        } else {
-            State::Idle
+        self.drop_all(|state| match state {
+            State::Suspended => State::Suspended,
+            _ => State::Idle,
         });
+    }
+
+    /// Set (or clear) the filter quinn's own sends must pass (§4.3): a
+    /// refused destination is dropped as if lost.
+    pub fn set_send_filter(&self, filter: Option<SendFilter>) {
+        *self.send_filter.write().unwrap_or_else(|e| e.into_inner()) = filter;
     }
 
     /// Going to the background (§5.4): close every QUIC connection and
     /// drop the sockets; nothing binds until [`Socket::resume`].
     pub fn suspend(&self) {
-        self.drop_all(State::Suspended);
+        self.drop_all(|_| State::Suspended);
     }
 
     /// Back in the foreground: the next use binds again.
@@ -543,6 +583,7 @@ mod tests {
         (
             Demux {
                 inner,
+                send_filter: Arc::default(),
                 gate: Arc::default(),
                 observe,
                 punch,

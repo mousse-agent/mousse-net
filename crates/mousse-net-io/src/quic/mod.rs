@@ -18,7 +18,7 @@ pub mod outer;
 mod pipe;
 pub mod socket;
 
-pub use admit::{Admission, Admitted};
+pub use admit::{Admission, Admitted, SourceHold};
 pub use outer::{OuterKey, OuterPin, OuterPins};
 pub use pipe::QuicPipe;
 pub use quinn;

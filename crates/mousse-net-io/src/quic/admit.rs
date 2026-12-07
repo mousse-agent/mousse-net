@@ -1,7 +1,9 @@
 //! Host admission of a QUIC `Incoming` before its handshake (§4.3).
 //!
 //! Each `Incoming` takes a `PREAUTH_QUIC` place and, while it holds it,
-//! its source is marked busy so one source holds at most one place. With
+//! its source tuple is marked busy so one tuple holds at most one place
+//! (an attempt's parallel candidates each get their own). QUIC does not
+//! draw on TCP's per-IP count: its sources are punched tuples already. With
 //! no place, or a busy source, the `Incoming` is ignored (no answer).
 
 use std::collections::HashSet;
@@ -22,16 +24,17 @@ pub struct Admission(Arc<Mutex<HashSet<SocketAddr>>>);
 pub struct Admitted {
     incoming: Incoming,
     slot: PreAuthSlot,
-    _busy: Busy,
+    busy: SourceHold,
 }
 
+/// Keeps a source tuple busy; drop it once the connection is live or gone.
 #[derive(Debug)]
-struct Busy {
+pub struct SourceHold {
     set: Admission,
     source: SocketAddr,
 }
 
-impl Drop for Busy {
+impl Drop for SourceHold {
     fn drop(&mut self) {
         self.set.lock().remove(&self.source);
     }
@@ -54,15 +57,15 @@ impl Admission {
             incoming.ignore();
             return None;
         }
-        let busy = Busy {
+        let busy = SourceHold {
             set: self.clone(),
             source,
         };
-        match host.admit(ListenerKind::Quic, Some(source.ip())) {
+        match host.admit(ListenerKind::Quic, None) {
             Ok(slot) => Some(Admitted {
                 incoming,
                 slot,
-                _busy: busy,
+                busy,
             }),
             Err(_) => {
                 incoming.ignore();
@@ -78,10 +81,11 @@ impl Admission {
 }
 
 impl Admitted {
-    /// Run the outer handshake. The source stays busy until it ends; the
-    /// place is returned for [`Host::accept_admitted`].
-    pub async fn accept(self) -> Result<(Connection, PreAuthSlot), ConnectionError> {
+    /// Run the outer handshake. The place goes to
+    /// [`Host::accept_admitted`]; keep the [`SourceHold`] until that ends.
+    /// On error or drop both are released.
+    pub async fn accept(self) -> Result<(Connection, PreAuthSlot, SourceHold), ConnectionError> {
         let conn = self.incoming.await?;
-        Ok((conn, self.slot))
+        Ok((conn, self.slot, self.busy))
     }
 }
