@@ -76,6 +76,13 @@
         mousse_control = "direct-allow-beats-cancel",
         mousse_control = "direct-attempt-not-debited",
         mousse_control = "direct-ledger-by-key",
+        mousse_control = "observe-unknown-token",
+        mousse_control = "observe-amplifies",
+        mousse_control = "observe-no-rate-limit",
+        mousse_control = "observe-token-outlives-circuit",
+        mousse_control = "observe-token-for-join",
+        mousse_control = "relay-v2-to-v1-client",
+        mousse_control = "observe-skip-mac",
         mousse_control = "direct-pin-before-paired"
     ),
     not(debug_assertions)
@@ -123,6 +130,13 @@ compile_error!("mousse_control plants a bug for tests; it is not allowed in rele
     mousse_control = "direct-allow-beats-cancel",
     mousse_control = "direct-attempt-not-debited",
     mousse_control = "direct-ledger-by-key",
+    mousse_control = "observe-unknown-token",
+    mousse_control = "observe-amplifies",
+    mousse_control = "observe-no-rate-limit",
+    mousse_control = "observe-token-outlives-circuit",
+    mousse_control = "observe-token-for-join",
+    mousse_control = "relay-v2-to-v1-client",
+    mousse_control = "observe-skip-mac",
     mousse_control = "direct-pin-before-paired"
 ))]
 const _: () = {

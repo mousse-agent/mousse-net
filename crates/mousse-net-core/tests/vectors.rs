@@ -63,6 +63,7 @@ fn checked_in(name: &str) -> Option<String> {
         "mux.json",
         "pairing-attempts.json",
         "relay-admission.json",
+        "relay-observe.json",
         "session-cert.json",
         "session-lifecycle.json",
         "ticket.json",
@@ -1168,5 +1169,88 @@ fn relay_admission() {
             assert_eq!(&J::Array(got), &ev["out"], "{name} event {i}");
         }
         assert!(rng.0.is_empty(), "{name}: unused draws");
+    }
+}
+
+#[test]
+fn relay_observe() {
+    use mousse_net_core::relay::observe::{self, ObserveError, ObserveSecret};
+    use mousse_net_core::relay::RelayMessage;
+    let doc = load("relay-observe.json");
+    let d = &doc["derivation"];
+    let keys = ObserveSecret::from_bytes(fixed(&d["observe_secret"])).keys();
+    assert_eq!(keys.token_id.to_vec(), unhex(&d["token_id"]));
+    assert_eq!(keys.mac_key.expose().to_vec(), unhex(&d["mac_key"]));
+
+    let nonce: [u8; 16] = fixed(&doc["probe"]["nonce"]);
+    let probe = unhex(&doc["probe"]["hex"]);
+    assert_eq!(observe::build_probe(&keys, &nonce).to_vec(), probe);
+    let header = observe::parse_probe(&probe).expect("valid probe");
+    assert_eq!(header.token_id, keys.token_id);
+    assert_eq!(header.nonce, nonce);
+
+    for r in list(&doc["responses"]) {
+        let source: std::net::SocketAddr = s(&r["source"]).parse().expect("addr");
+        let bytes = unhex(&r["hex"]);
+        assert_eq!(
+            observe::build_response(&keys.mac_key, &nonce, source).to_vec(),
+            bytes,
+            "{}",
+            s(&r["name"])
+        );
+        assert_eq!(
+            observe::verify_response(&keys, &nonce, &bytes).map(|a| a.to_string()),
+            Ok(s(&r["reported"]).to_string())
+        );
+    }
+
+    // What the relay answers: a valid layout, our token and a good MAC.
+    for p in list(&doc["dropped_probes"]) {
+        let bytes = unhex(&p["hex"]);
+        let answered = observe::parse_probe(&bytes).is_some_and(|h| {
+            h.token_id == keys.token_id
+                && <&[u8; 64]>::try_from(bytes.as_slice())
+                    .is_ok_and(|b| observe::probe_mac_ok(&keys.mac_key, b))
+        });
+        assert!(!answered, "{}", s(&p["why"]));
+    }
+
+    for r in list(&doc["rejected_responses"]) {
+        let want = match s(&r["error"]) {
+            "malformed" => ObserveError::Malformed,
+            "bad_mac" => ObserveError::BadMac,
+            "wrong_nonce" => ObserveError::WrongNonce,
+            other => panic!("unknown error {other}"),
+        };
+        assert_eq!(
+            observe::verify_response(&keys, &nonce, &unhex(&r["hex"])),
+            Err(want),
+            "{}",
+            s(&r["why"])
+        );
+    }
+
+    for m in list(&doc["messages"]["valid"]) {
+        let bytes = unhex(&m["hex"]);
+        let msg = RelayMessage::decode_as(&bytes, u(&m["version"])).expect("valid");
+        assert_eq!(msg.name(), s(&m["name"]));
+        assert_eq!(msg.encode(), bytes);
+        match &msg {
+            RelayMessage::Hello { udp_port, .. } => {
+                assert_eq!(udp_port.map(u64::from), Some(u(&m["udp_port"])));
+            }
+            RelayMessage::Spliced { observe } => match observe {
+                Some(sec) => assert_eq!(sec.expose().to_vec(), unhex(&m["observe_secret"])),
+                None => assert!(m["observe_secret"].is_null()),
+            },
+            _ => panic!("unexpected {}", msg.name()),
+        }
+    }
+    for m in list(&doc["messages"]["malformed"]) {
+        assert!(
+            RelayMessage::decode_as(&unhex(&m["hex"]), u(&m["version"])).is_err(),
+            "{}",
+            s(&m["why"])
+        );
     }
 }

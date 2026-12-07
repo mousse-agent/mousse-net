@@ -57,6 +57,12 @@ crate::define_limits! {
         control_queue_messages = "RELAY_CONTROL_QUEUE_MESSAGES": 64, [8, 64];
         /// Wait for the close frame and the TCP shutdown when the relay closes a connection (tighten only).
         close_linger_ms = "RELAY_CLOSE_LINGER_MS": 2_000, [100, 2_000];
+        /// Version 2: probes one observe token may have answered at once; then one per 2 s (tighten only).
+        observe_per_token = "RELAY_OBSERVE_PER_TOKEN": 3, [1, 3];
+        /// Version 2: probes per second from one address key, counted before the token lookup (tighten only).
+        observe_per_source = "RELAY_OBSERVE_PER_SOURCE": 10, [1, 10];
+        /// Version 2: probes per second from all sources (tighten only).
+        observe_global = "RELAY_OBSERVE_GLOBAL": 2_000, [1, 2_000];
     }
     agree(l) {
         if l.refuse_ms >= l.accept_wait_ms {
@@ -99,6 +105,9 @@ mod tests {
             "RELAY_SEND_WAIT_MS",
             "RELAY_CONTROL_QUEUE_MESSAGES",
             "RELAY_CLOSE_LINGER_MS",
+            "RELAY_OBSERVE_PER_TOKEN",
+            "RELAY_OBSERVE_PER_SOURCE",
+            "RELAY_OBSERVE_GLOBAL",
         ] {
             let spec = RelayLimits::SPECS.iter().find(|s| s.name == name).unwrap();
             assert_eq!(spec.max, spec.default, "{name} must only tighten");

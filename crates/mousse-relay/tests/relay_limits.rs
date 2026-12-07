@@ -24,8 +24,11 @@ async fn connections_per_address_do_not_count_accepted_legs() {
     let mut a = f.call(&caller, h, Class::Interactive).await; // 2
     let c1 = incoming(&mut reg).await;
     let mut acc = f.accept(&target, c1).await; // 3, then not counted
-    assert_eq!(relay(&mut a).await, RelayMessage::Spliced);
-    assert_eq!(relay(&mut acc).await, RelayMessage::Spliced);
+    assert_eq!(relay(&mut a).await, RelayMessage::Spliced { observe: None });
+    assert_eq!(
+        relay(&mut acc).await,
+        RelayMessage::Spliced { observe: None }
+    );
     let _third = f.dial().await; // 3
     match f.try_dial().await {
         Err(DialError::ClosedBeforeHello(Some(4006)))
@@ -61,8 +64,11 @@ async fn accept_legs_per_handle_and_circuits_per_caller() {
         Received::Relay(RelayMessage::Unreachable)
     );
     let mut acc = f.accept(&target, c1).await;
-    assert_eq!(relay(&mut a).await, RelayMessage::Spliced);
-    assert_eq!(relay(&mut acc).await, RelayMessage::Spliced);
+    assert_eq!(relay(&mut a).await, RelayMessage::Spliced { observe: None });
+    assert_eq!(
+        relay(&mut acc).await,
+        RelayMessage::Spliced { observe: None }
+    );
     // A second accept leg for the handle: REFUSED(limit).
     let mut acc2 = f.accept(&target, c2).await;
     assert_eq!(
@@ -277,8 +283,14 @@ async fn a_join_circuit_closes_over_its_preaccept_budget() {
         .unwrap();
     let circuit = incoming(&mut reg).await;
     let mut acc = f.accept(&target, circuit).await;
-    assert_eq!(relay(&mut joiner).await, RelayMessage::Spliced);
-    assert_eq!(relay(&mut acc).await, RelayMessage::Spliced);
+    assert_eq!(
+        relay(&mut joiner).await,
+        RelayMessage::Spliced { observe: None }
+    );
+    assert_eq!(
+        relay(&mut acc).await,
+        RelayMessage::Spliced { observe: None }
+    );
     joiner.send_raw(vec![5; 16_384]).await.unwrap();
     assert_eq!(next(&mut acc).await, Received::Peer(vec![5; 16_384]));
     joiner.send_raw(vec![5; 1]).await.unwrap();

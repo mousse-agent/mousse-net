@@ -160,8 +160,14 @@ impl Fixture {
         let mut leg = self.call(caller, self.handle(target), class).await;
         let circuit = incoming(reg).await;
         let mut acc = self.accept(target, circuit).await;
-        assert_eq!(relay(&mut leg).await, RelayMessage::Spliced);
-        assert_eq!(relay(&mut acc).await, RelayMessage::Spliced);
+        assert_eq!(
+            relay(&mut leg).await,
+            RelayMessage::Spliced { observe: None }
+        );
+        assert_eq!(
+            relay(&mut acc).await,
+            RelayMessage::Spliced { observe: None }
+        );
         (leg, acc)
     }
 }

@@ -137,9 +137,15 @@ impl Bench {
         })
         .await
         .unwrap();
-        assert_eq!(relay_msg(&mut leg).await, RelayMessage::Spliced);
+        assert_eq!(
+            relay_msg(&mut leg).await,
+            RelayMessage::Spliced { observe: None }
+        );
         let setup = start.elapsed();
-        assert_eq!(relay_msg(&mut acc).await, RelayMessage::Spliced);
+        assert_eq!(
+            relay_msg(&mut acc).await,
+            RelayMessage::Spliced { observe: None }
+        );
         (leg, acc, setup, accept_dial)
     }
 }

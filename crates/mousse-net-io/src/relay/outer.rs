@@ -248,6 +248,7 @@ impl RelayLink<ClientTls> {
                 nonce,
                 boot_id,
                 mode,
+                ..
             } if version == RELAY_VERSION => {
                 link.binding.nonce = nonce;
                 link.mode = mode;

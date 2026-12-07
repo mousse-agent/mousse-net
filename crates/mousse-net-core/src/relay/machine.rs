@@ -4,6 +4,7 @@
 //! clocks and the randomness, and carries out the [`Output`]s in order.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, SocketAddr};
 
 use rand_core::CryptoRng;
 
@@ -12,7 +13,10 @@ use crate::relay_hosted::{self, Direction, Hosted};
 use crate::time::{Millis, UnixTime};
 
 use super::limits::RelayLimits;
-use super::msg::{Class, InvitationEntry, Mode, RefuseReason, RelayMessage, RELAY_VERSION};
+use super::msg::{
+    Class, InvitationEntry, Mode, RefuseReason, RelayMessage, RELAY_VERSION, RELAY_VERSION_2,
+};
+use super::observe::{self, MacKey, ObserveSecret, OBSERVE_DATAGRAM_LEN, OBSERVE_TOKEN_REFILL_MS};
 use super::proof::{self, Binding, RelayId};
 
 /// WebSocket close codes the relay uses (`relay.md` 4.4).
@@ -46,6 +50,28 @@ pub struct ConnId(pub u64);
 /// /64 prefix of an IPv6 address. Memory only; never logged.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct IpKey(pub [u8; 16]);
+
+impl IpKey {
+    /// The address key of `addr` (`relay.md` 13): an IPv4 address (an
+    /// IPv4-mapped IPv6 one counts as IPv4), or the /64 of an IPv6 address.
+    pub fn of(addr: IpAddr) -> Self {
+        let mut k = [0u8; 16];
+        match addr {
+            IpAddr::V4(v4) => {
+                k[..4].copy_from_slice(&v4.octets());
+                k[15] = 4;
+            }
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => return Self::of(IpAddr::V4(v4)),
+                None => {
+                    k[..8].copy_from_slice(&v6.octets()[..8]);
+                    k[15] = 6;
+                }
+            },
+        }
+        Self(k)
+    }
+}
 
 impl core::fmt::Debug for IpKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -208,6 +234,8 @@ enum Role {
 #[derive(Clone, Debug)]
 struct Conn {
     ip: IpKey,
+    /// The negotiated relay protocol version (1 or 2).
+    version: u64,
     binding: Binding,
     role: Role,
     /// Counted against its address (everything but accept legs).
@@ -263,6 +291,38 @@ struct Circuit {
     state: CircuitState,
 }
 
+/// One leg's observe token (`relay.md` 15.3). Lives as long as its circuit.
+struct ObserveLeg {
+    circuit: [u8; 16],
+    mac_key: MacKey,
+    /// Probes the token may still answer now.
+    budget: u64,
+    /// When `budget` last gained one (or the token was made).
+    refilled: Millis,
+}
+
+/// A fixed one-second window counter.
+#[derive(Clone, Copy, Default)]
+struct Window {
+    start: Millis,
+    count: u64,
+}
+
+impl Window {
+    /// Count one more in the window of `now`; false when over `limit`.
+    fn take(&mut self, now: Millis, limit: u64) -> bool {
+        if now.0 >= self.start.0.saturating_add(1_000) || self.count == 0 {
+            self.start = now;
+            self.count = 0;
+        }
+        if self.count >= limit {
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+}
+
 /// The relay's admission state machine.
 pub struct Relay {
     config: RelayConfig,
@@ -278,6 +338,14 @@ pub struct Relay {
     stopped: bool,
     /// Hosted mode's admission tokens, leases and reports.
     hosted: Option<Hosted>,
+    /// The UDP observation port, when observation is on (version 2).
+    udp_port: Option<u16>,
+    /// Observe tokens by token id; bounded by circuits.
+    observe_tokens: BTreeMap<[u8; 16], ObserveLeg>,
+    /// Probes per source address key in the current second.
+    observe_sources: BTreeMap<IpKey, Window>,
+    /// Probes in the current second, all sources.
+    observe_global: Window,
 }
 
 impl core::fmt::Debug for Relay {
@@ -327,6 +395,10 @@ impl Relay {
             circuits: BTreeMap::new(),
             stopped: false,
             hosted: None,
+            udp_port: None,
+            observe_tokens: BTreeMap::new(),
+            observe_sources: BTreeMap::new(),
+            observe_global: Window::default(),
         }
     }
 
@@ -474,8 +546,29 @@ impl Relay {
     // Events
     // -----------------------------------------------------------------------
 
+    /// Turn UDP observation on with the relay's UDP `port` (`relay.md` 15),
+    /// or off with `None`. Connections opened from now on may use version 2.
+    pub fn set_udp_port(&mut self, port: Option<u16>) {
+        self.udp_port = port.filter(|p| *p != 0);
+    }
+
+    /// The UDP observation port, when observation is on.
+    pub fn udp_port(&self) -> Option<u16> {
+        self.udp_port
+    }
+
+    /// The version to select in the upgrade (`relay.md` 15.1): 2 when the
+    /// client offered `mousse-relay.2` and observation is on, else 1.
+    pub fn select_version(&self, offered_v2: bool) -> u64 {
+        if offered_v2 && self.udp_port.is_some() {
+            RELAY_VERSION_2
+        } else {
+            RELAY_VERSION
+        }
+    }
+
     /// A client finished its WebSocket upgrade on `conn`, from `ip`, with
-    /// this outer exporter.
+    /// this outer exporter, on version 1.
     pub fn open<R: CryptoRng + ?Sized>(
         &mut self,
         conn: ConnId,
@@ -484,6 +577,26 @@ impl Relay {
         now: Now,
         rng: &mut R,
     ) -> Vec<Output> {
+        self.open_as(conn, ip, exporter, RELAY_VERSION, now, rng)
+    }
+
+    /// As [`Relay::open`], on the `version` the upgrade selected
+    /// ([`Relay::select_version`]). Version 2 with observation off is
+    /// version 1.
+    pub fn open_as<R: CryptoRng + ?Sized>(
+        &mut self,
+        conn: ConnId,
+        ip: IpKey,
+        exporter: [u8; 32],
+        version: u64,
+        now: Now,
+        rng: &mut R,
+    ) -> Vec<Output> {
+        // Must-fail control (phase7.relay `relay-v2-to-v1-client`): the relay
+        // speaks version 2 to every client once observation is on.
+        let v2 = (version == RELAY_VERSION_2 || cfg!(mousse_control = "relay-v2-to-v1-client"))
+            && self.udp_port.is_some();
+        let version = if v2 { RELAY_VERSION_2 } else { RELAY_VERSION };
         let mut out = self.fire(now, rng);
         let l = self.config.limits;
         let at_ip = self.per_ip.get(&ip).copied().unwrap_or(0);
@@ -503,6 +616,7 @@ impl Relay {
             conn,
             Conn {
                 ip,
+                version,
                 binding: Binding { nonce, exporter },
                 role: Role::Fresh {
                     hello_deadline: now.mono.plus(l.hello_wait_ms()),
@@ -514,10 +628,11 @@ impl Relay {
         out.push(Output::Send {
             conn,
             message: RelayMessage::Hello {
-                version: RELAY_VERSION,
+                version,
                 nonce,
                 boot_id: self.config.boot_id,
                 mode: self.mode(),
+                udp_port: if v2 { self.udp_port } else { None },
             }
             .encode(),
         });
@@ -542,7 +657,8 @@ impl Relay {
             self.fire_hosted(now, &mut out);
             return out;
         }
-        let msg = match RelayMessage::decode(bytes) {
+        let version = self.conns.get(&conn).map_or(RELAY_VERSION, |c| c.version);
+        let msg = match RelayMessage::decode_as(bytes, version) {
             Ok(m) if !m.from_relay() => m,
             _ => {
                 self.protocol_error(conn, &mut out);
@@ -580,7 +696,7 @@ impl Relay {
                     handle,
                     circuit,
                     proof,
-                } => self.accept(conn, handle, circuit, proof, now, &mut out),
+                } => self.accept(conn, handle, circuit, proof, now, rng, &mut out),
                 _ => self.protocol_error(conn, &mut out),
             },
             Role::Registration { handle } => {
@@ -780,6 +896,7 @@ impl Relay {
         }
         self.fire_wall(now, &mut out);
         self.fire_hosted(now, &mut out);
+        self.prune_observe();
         out
     }
 
@@ -1406,13 +1523,15 @@ impl Relay {
     // Accept legs and splicing (relay.md 10)
     // -----------------------------------------------------------------------
 
-    fn accept(
+    #[allow(clippy::too_many_arguments)]
+    fn accept<R: CryptoRng + ?Sized>(
         &mut self,
         conn: ConnId,
         handle: [u8; 32],
         circuit: [u8; 16],
         proof: crate::identity::RawSignature,
         now: Now,
+        rng: &mut R,
         out: &mut Vec<Output>,
     ) {
         let binding = self.conns[&conn].binding;
@@ -1436,6 +1555,10 @@ impl Relay {
         }
         let caller = c.caller_conn;
         let class = c.class;
+        // Must-fail control (phase7.relay `observe-token-for-join`): join
+        // circuits get observe secrets too.
+        let call =
+            matches!(c.kind, Kind::Call { .. }) || cfg!(mousse_control = "observe-token-for-join");
         if let Some(c) = self.circuits.get_mut(&circuit) {
             c.state = CircuitState::Spliced {
                 accept: conn,
@@ -1446,21 +1569,142 @@ impl Relay {
         if let Some(c) = self.conns.get_mut(&conn) {
             c.role = Role::AcceptLeg { circuit };
         }
-        let spliced = RelayMessage::Spliced.encode();
-        out.push(Output::Send {
-            conn: caller,
-            message: spliced.clone(),
-        });
-        out.push(Output::Send {
-            conn,
-            message: spliced,
-        });
+        // Secrets are drawn here, after admission: the caller's leg first.
+        for leg in [caller, conn] {
+            let observe = self.observe_secret(leg, circuit, call, now, rng);
+            out.push(Output::Send {
+                conn: leg,
+                message: RelayMessage::Spliced { observe }.encode(),
+            });
+        }
         out.push(Output::Splice {
             circuit,
             caller,
             target: conn,
             class,
         });
+    }
+
+    /// Draw and record an observe secret for `leg` of `circuit` when it is a
+    /// call circuit and the leg speaks version 2 (`relay.md` 15.2).
+    fn observe_secret<R: CryptoRng + ?Sized>(
+        &mut self,
+        leg: ConnId,
+        circuit: [u8; 16],
+        call: bool,
+        now: Now,
+        rng: &mut R,
+    ) -> Option<ObserveSecret> {
+        let v2 = self.conns.get(&leg)?.version == RELAY_VERSION_2;
+        if !call || !v2 || self.udp_port.is_none() {
+            return None;
+        }
+        let mut bytes = [0u8; 32];
+        rng.fill_bytes(&mut bytes);
+        let secret = ObserveSecret::from_bytes(bytes);
+        zeroize::Zeroize::zeroize(&mut bytes);
+        let keys = secret.keys();
+        self.observe_tokens.insert(
+            keys.token_id,
+            ObserveLeg {
+                circuit,
+                mac_key: keys.mac_key.clone(),
+                budget: self.config.limits.observe_per_token(),
+                refilled: now.mono,
+            },
+        );
+        Some(secret)
+    }
+
+    /// Forget observe tokens whose circuit is gone.
+    fn prune_observe(&mut self) {
+        // Must-fail control (phase7.relay `observe-token-outlives-circuit`):
+        // tokens stay after their circuit closes.
+        if cfg!(mousse_control = "observe-token-outlives-circuit") {
+            return;
+        }
+        let circuits = &self.circuits;
+        self.observe_tokens
+            .retain(|_, leg| circuits.contains_key(&leg.circuit));
+    }
+
+    /// Open observe tokens (for tests and status; bounded by circuits).
+    pub fn observe_tokens(&self) -> usize {
+        self.observe_tokens.len()
+    }
+
+    /// A UDP datagram `bytes` arrived from `source` on the observation port
+    /// (`relay.md` 15.3). Returns the one response to send back to
+    /// `source`, or `None` to drop it silently. The source is neither kept
+    /// past the current second's rate count nor logged.
+    pub fn observe(
+        &mut self,
+        now: Now,
+        source: SocketAddr,
+        bytes: &[u8],
+    ) -> Option<[u8; OBSERVE_DATAGRAM_LEN]> {
+        if self.udp_port.is_none() || self.stopped {
+            return None;
+        }
+        self.prune_observe();
+        // Must-fail control (phase7.relay `observe-amplifies`): a truncated
+        // probe (no MAC) is padded and answered.
+        let amplify = cfg!(mousse_control = "observe-amplifies")
+            && (40..OBSERVE_DATAGRAM_LEN).contains(&bytes.len());
+        let mut padded = [0u8; OBSERVE_DATAGRAM_LEN];
+        let probe: &[u8] = if amplify {
+            padded[..bytes.len()].copy_from_slice(bytes);
+            &padded
+        } else {
+            bytes
+        };
+        let header = observe::parse_probe(probe)?;
+        let l = self.config.limits;
+        // Must-fail control (phase7.relay `observe-no-rate-limit`).
+        let limited = !cfg!(mousse_control = "observe-no-rate-limit");
+        if limited {
+            if !self.observe_global.take(now.mono, l.observe_global()) {
+                return None;
+            }
+            let window_end = now.mono.0.saturating_sub(1_000);
+            self.observe_sources.retain(|_, w| w.start.0 > window_end);
+            let w = self
+                .observe_sources
+                .entry(IpKey::of(source.ip()))
+                .or_default();
+            if !w.take(now.mono, l.observe_per_source()) {
+                return None;
+            }
+        }
+        let Some(leg) = self.observe_tokens.get_mut(&header.token_id) else {
+            // Must-fail control (phase7.relay `observe-unknown-token`): an
+            // unknown token is answered under an all-zero key.
+            if cfg!(mousse_control = "observe-unknown-token") {
+                let key = ObserveSecret::from_bytes([0; 32]).keys().mac_key;
+                return Some(observe::build_response(&key, &header.nonce, source));
+            }
+            return None;
+        };
+        let full: &[u8; OBSERVE_DATAGRAM_LEN] = probe.try_into().ok()?;
+        if !amplify && !observe::probe_mac_ok(&leg.mac_key, full) {
+            return None;
+        }
+        if limited {
+            let cap = l.observe_per_token();
+            let gained = now.mono.0.saturating_sub(leg.refilled.0) / OBSERVE_TOKEN_REFILL_MS;
+            if gained > 0 {
+                leg.budget = cap.min(leg.budget.saturating_add(gained));
+                leg.refilled = Millis(leg.refilled.0 + gained * OBSERVE_TOKEN_REFILL_MS);
+            }
+            if leg.budget == 0 {
+                return None;
+            }
+            if leg.budget == cap {
+                leg.refilled = now.mono;
+            }
+            leg.budget -= 1;
+        }
+        Some(observe::build_response(&leg.mac_key, &header.nonce, source))
     }
 
     /// `Some(true)` for a leg of a spliced circuit, `Some(false)` for a known

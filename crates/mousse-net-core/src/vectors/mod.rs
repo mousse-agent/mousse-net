@@ -12,6 +12,7 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 mod direct;
 mod direct_joiner;
 mod relay;
+mod relay_observe;
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -117,6 +118,7 @@ fn checked_in(name: &str) -> Option<String> {
         "mux.json",
         "pairing-attempts.json",
         "relay-admission.json",
+        "relay-observe.json",
         "session-cert.json",
         "session-lifecycle.json",
         "ticket.json",
@@ -2993,6 +2995,7 @@ fn all_vectors() -> Vec<(&'static str, J)> {
         ("direct-host.json", direct::direct_host_vectors()),
         ("direct-joiner.json", direct_joiner::direct_joiner_vectors()),
         ("relay-admission.json", relay::relay_admission_vectors()),
+        ("relay-observe.json", relay_observe::relay_observe_vectors()),
     ]
 }
 

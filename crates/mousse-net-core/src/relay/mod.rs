@@ -10,10 +10,13 @@ pub mod limits;
 pub mod link;
 pub mod machine;
 pub mod msg;
+pub mod observe;
 pub mod proof;
 
 #[cfg(test)]
 mod hosted_tests;
+#[cfg(test)]
+mod observe_tests;
 
 pub use cert::{check_pin, relay_certificate, RelayCertError};
 pub use limits::RelayLimits;
@@ -21,5 +24,6 @@ pub use link::{EnrollmentLink, LinkError};
 pub use machine::{
     close, AuthorizedKey, ConnId, EnrollCode, IpKey, Now, Output, Relay, RelayConfig, RelayCounts,
 };
-pub use msg::{Class, Mode, RefuseReason, RelayMessage};
+pub use msg::{Class, Mode, RefuseReason, RelayMessage, RELAY_VERSION_2};
+pub use observe::{ObserveError, ObserveKeys, ObserveSecret};
 pub use proof::{Binding, RelayClientKey, RelayId};

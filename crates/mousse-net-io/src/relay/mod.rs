@@ -146,7 +146,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     match link.recv().await? {
-        RelayMessage::Spliced => Ok(()),
+        RelayMessage::Spliced { .. } => Ok(()),
         RelayMessage::Unreachable => Err(RelayError::Unreachable),
         RelayMessage::Refused { reason } => Err(RelayError::Refused(reason)),
         other => Err(RelayError::Protocol(format!(

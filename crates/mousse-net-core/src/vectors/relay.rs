@@ -1463,6 +1463,7 @@ fn protocol_errors() -> J {
         nonce: [1; 32],
         boot_id: BOOT,
         mode: crate::relay::Mode::SelfHosted,
+        udp_port: None,
     };
     expect(&s.send(20, 3, &hello), &["close 3 1002"]);
     s.hello(30, 4, 1);
@@ -1709,6 +1710,7 @@ fn messages() -> J {
             nonce: [1; 32],
             boot_id: BOOT,
             mode: crate::relay::Mode::SelfHosted,
+            udp_port: None,
         },
         RelayMessage::Register {
             key: pk,
@@ -1768,7 +1770,7 @@ fn messages() -> J {
             circuit: [7; 16],
             proof: sig,
         },
-        RelayMessage::Spliced,
+        RelayMessage::Spliced { observe: None },
         RelayMessage::Unreachable,
         RelayMessage::Promote {
             circuit: [7; 16],

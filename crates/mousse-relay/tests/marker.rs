@@ -229,8 +229,14 @@ async fn the_marker_never_shows_at_the_relay() {
     })
     .await
     .unwrap();
-    assert_eq!(relay(&mut leg).await, RelayMessage::Spliced);
-    assert_eq!(relay(&mut acc).await, RelayMessage::Spliced);
+    assert_eq!(
+        relay(&mut leg).await,
+        RelayMessage::Spliced { observe: None }
+    );
+    assert_eq!(
+        relay(&mut acc).await,
+        RelayMessage::Spliced { observe: None }
+    );
 
     // The peer session inside, pinned to the host's identity.
     let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());

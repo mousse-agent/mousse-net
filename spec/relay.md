@@ -1,4 +1,4 @@
-# mousse-net relay protocol, version 1
+# mousse-net relay protocol, versions 1 and 2
 
 Status: Phase 3 draft. Normative.
 
@@ -50,8 +50,9 @@ numbers and fields are fixed; a `self` relay treats them as protocol errors
   it sends the upgrade request. The `CertificateVerify` scheme is
   `ecdsa_secp256r1_sha256`.
 - **Upgrade:** `GET /mousse-relay/1` with `Sec-WebSocket-Protocol:
-  mousse-relay.1`. The relay refuses any other path or subprotocol, and
-  never negotiates an extension (no `permessage-deflate`).
+  mousse-relay.1`, or `mousse-relay.2, mousse-relay.1` from a client that
+  supports version 2 (section 15.1). The relay refuses any other path or
+  subprotocol, and never negotiates an extension (no `permessage-deflate`).
 - **Messages:** binary only, at most **65 536 bytes** each. A text message
   or a larger one closes the connection (WebSocket close 1003 or 1009).
 - **Relay identity is its TLS key** (2.1). A native client pins the relay
@@ -603,6 +604,9 @@ otherwise:
 | `RELAY_SEND_WAIT_MS` | 20000 | one write to a connection; one that does not finish closes it with 4006 |
 | `RELAY_CONTROL_QUEUE_MESSAGES` | 64 | relay messages queued toward one connection; one more closes it with 4006 |
 | `RELAY_CLOSE_LINGER_MS` | 2000 | sending what is queued and the close frame when the relay closes a connection |
+| `RELAY_OBSERVE_PER_TOKEN` | 3 | version 2: probes one observe token may have answered at once; then one per 2 s |
+| `RELAY_OBSERVE_PER_SOURCE` | 10 | version 2: probes per second per address key, counted before the token lookup |
+| `RELAY_OBSERVE_GLOBAL` | 2000 | version 2: probes per second from all sources |
 
 **Address key.** Connections count against the **address key** of their
 peer: 16 bytes, an IPv4 address in bytes 0 to 3 with byte 15 set to 4 (an
@@ -677,3 +681,113 @@ events on it are ignored.
 Random values are drawn in this order: one nonce (32 bytes) per `open`
 that is not refused, one circuit id (16) per admitted `CALL` or `JOIN`, and
 8 bytes per `PING`.
+
+[`vectors/relay-observe.json`](vectors/relay-observe.json) covers version
+2 (section 15): the key derivation, probes and responses byte for byte,
+datagrams that must be dropped or rejected, and the version 2 messages.
+The scenarios above all run on version 1 and do not change with version 2.
+
+## 15. Version 2: UDP observation
+
+Version 2 lets a client learn the public UDP address and port its own
+socket has, as the relay sees it, for direct connections (wire.md 14). The
+relay answers only authenticated probes from callers it already admitted,
+never with more bytes than it got, and keeps no addresses.
+
+### 15.1 Negotiation
+
+- The path stays `GET /mousse-relay/1`. A client that supports version 2
+  offers `Sec-WebSocket-Protocol: mousse-relay.2, mousse-relay.1`.
+- A version 1 relay selects `mousse-relay.1`. A version 2 relay selects
+  `mousse-relay.2` only when it was offered **and** UDP observation is on;
+  otherwise `mousse-relay.1`. The selected value fixes the version of
+  every relay message on that connection.
+- The client checks that the relay selected exactly one value it offered
+  and decodes with that version. Under version 1 every key below is
+  rejected, as in section 4.2, and the relay's bytes are exactly version
+  1's: a version 2 relay talking to a version 1 client draws, sends and
+  stores nothing more.
+
+### 15.2 Message changes
+
+| Message | Version 2 |
+|---|---|
+| `RELAY_HELLO` | key 1 (version) is `2`; key 5, required: the relay's UDP port, uint 1 to 65 535. The UDP address is the IP the client dialled with this port. |
+| `SPLICED` | key 1, optional: the **observe secret**, 32 bytes. Present only on a leg of a `CALL` circuit (either class) whose connection is on version 2; never on a join circuit. |
+
+Everything else is unchanged. A refused `CALL` takes the `UNREACHABLE`
+path of section 9.1 at its deadline, and the relay draws nothing before
+it, so refusals are the same in bytes and timing as on version 1. Only an
+admitted call circuit yields a secret, so only listed callers and
+registered targets ever hold one.
+
+Each leg's secret is drawn when the circuit is spliced, the caller's leg
+first, 32 bytes each, after the circuit id (section 14's draw order gains
+these two draws on version 2 legs only). The relay keeps `token id → MAC
+key, rate state` in the circuit and forgets it when the circuit closes;
+the table is bounded by circuits.
+
+Keys (HKDF-SHA256, empty salt, IKM the observe secret):
+
+- token id, 16 bytes: info `mousse-relay-observe-v1 id`
+- MAC key, 32 bytes: info `mousse-relay-observe-v1 mac`
+
+### 15.3 Datagrams
+
+The relay listens on its UDP port at the IP it serves WebSocket on. Probes
+and responses are 64 bytes each, integers big-endian. Byte 0 is `0x01`,
+so bits 7 and 6 are clear and no QUIC version 1 packet matches.
+
+**Probe** (client → relay UDP port):
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `01 4D 4E 4F` (`\x01MNO`) |
+| 4 | 1 | version `1` |
+| 5 | 1 | type `1` |
+| 6 | 2 | zero |
+| 8 | 16 | token id |
+| 24 | 16 | nonce, random per probe |
+| 40 | 8 | zero |
+| 48 | 16 | MAC: the first 16 bytes of HMAC-SHA256(MAC key, `mousse-relay-observe-v1 probe` ‖ bytes 0 to 47) |
+
+**Response** (relay → the probe's source only):
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `01 4D 4E 52` (`\x01MNR`) |
+| 4 | 1 | version `1` |
+| 5 | 1 | type `2` |
+| 6 | 2 | zero |
+| 8 | 16 | the probe's nonce |
+| 24 | 1 | family: `4` or `6`. An IPv4-mapped IPv6 source is reported as `4`. |
+| 25 | 16 | address: IPv4 in the first 4 bytes and the rest zero, or IPv6 |
+| 41 | 2 | port |
+| 43 | 5 | zero |
+| 48 | 16 | MAC: the first 16 bytes of HMAC-SHA256(MAC key, `mousse-relay-observe-v1 response` ‖ bytes 0 to 47) |
+
+The relay, for each datagram, in order:
+
+1. Drops it unless it is exactly 64 bytes with the probe's magic, version,
+   type and zero bytes.
+2. Drops it when `RELAY_OBSERVE_GLOBAL` probes were already counted in
+   the current second, then when `RELAY_OBSERVE_PER_SOURCE` were counted
+   from the source's address key (section 13). Both count before the
+   token is looked up.
+3. Drops it when the token id is unknown or its circuit has closed, or
+   when the MAC does not check (compared in constant time).
+4. Drops it when the token's budget is empty. A token starts with
+   `RELAY_OBSERVE_PER_TOKEN` and gains one every 2 s (fixed), up to that.
+5. Sends exactly one response, to the datagram's source, reporting that
+   source.
+
+A drop is silent: the relay never answers what it cannot authenticate.
+It keeps a source's address key only for the current second's count and
+never logs or stores a source address.
+
+The client sends probes from the socket it will use for QUIC and accepts
+a response only when it has the response layout above (an IPv4 family
+with a non-zero tail, or an IPv4-mapped address under family `6`, is
+malformed), its MAC checks under the leg's key, and it echoes the nonce
+of a probe it sent. The secret and the MAC key are zeroized when the leg
+ends and are never logged.

@@ -235,6 +235,9 @@ tightened. `RELAY_REFUSE_MS` must be below `RELAY_ACCEPT_WAIT_MS`
 | `MOUSSE_NET_RELAY_SEND_WAIT_MS` | 20000 | 1000 to 20000 | A write to one connection that makes no progress this long closes that connection (tighten only). |
 | `MOUSSE_NET_RELAY_CONTROL_QUEUE_MESSAGES` | 64 | 8 to 64 | Control messages (PONG, REFUSED and the like) queued to one connection; more closes it (tighten only). |
 | `MOUSSE_NET_RELAY_CLOSE_LINGER_MS` | 2000 | 100 to 2000 | Wait for the close frame and the TCP shutdown when the relay closes a connection (tighten only). |
+| `MOUSSE_NET_RELAY_OBSERVE_PER_TOKEN` | 3 | 1 to 3 | Version 2: probes one observe token may have answered at once; then one per 2 s (tighten only). |
+| `MOUSSE_NET_RELAY_OBSERVE_PER_SOURCE` | 10 | 1 to 10 | Version 2: probes per second from one address key, counted before the token lookup (tighten only). |
+| `MOUSSE_NET_RELAY_OBSERVE_GLOBAL` | 2000 | 1 to 2000 | Version 2: probes per second from all sources (tighten only). |
 
 Fixed on purpose in the relay protocol: the 16 384-byte relay message, the
 65 536-byte WebSocket message, 256 caller fingerprints and 8 invitations per
