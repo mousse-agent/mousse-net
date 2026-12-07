@@ -605,7 +605,7 @@ otherwise:
 | `RELAY_CONTROL_QUEUE_MESSAGES` | 64 | relay messages queued toward one connection; one more closes it with 4006 |
 | `RELAY_CLOSE_LINGER_MS` | 2000 | sending what is queued and the close frame when the relay closes a connection |
 | `RELAY_OBSERVE_PER_TOKEN` | 3 | version 2: probes one observe token may have answered at once; then one per 2 s |
-| `RELAY_OBSERVE_PER_SOURCE` | 10 | version 2: probes per second per address key, counted before the token lookup |
+| `RELAY_OBSERVE_PER_SOURCE` | 10 | version 2: probes per second per address key, counted after the token, replay and budget checks |
 | `RELAY_OBSERVE_GLOBAL` | 2000 | version 2: probes per second from all sources |
 | `RELAY_OBSERVE_SOURCES` | 4096 | version 2: entries of the per-source table |
 
@@ -772,23 +772,26 @@ The relay, for each datagram, in order:
 1. Drops it unless it is exactly 64 bytes with the probe's magic, version,
    type and zero bytes.
 2. Drops it when `RELAY_OBSERVE_GLOBAL` probes were already counted in
-   the current second, then when `RELAY_OBSERVE_PER_SOURCE` were counted
-   from the source's address key (section 13). Both count before the
-   token is looked up. The per-source table holds at most
-   `RELAY_OBSERVE_SOURCES` address keys; an entry expires 10 s (fixed)
-   after its last use. A new source is added only after the global limit
-   passed, and when the table is still full after expiry the datagram is
-   dropped.
+   the current second.
 3. Drops it when the token id is unknown or its circuit has closed, or
    when the MAC does not check (compared in constant time).
-4. Drops it when the token's budget is empty. A token starts with
+4. Drops it when this token already saw its nonce in the last 10 s
+   (fixed); the relay keeps the last 8 nonces per token.
+5. Drops it when the token's budget is empty. A token starts with
    `RELAY_OBSERVE_PER_TOKEN` and gains one every 2 s (fixed), up to that.
-5. Sends exactly one response, to the datagram's source, reporting that
+6. Drops it when `RELAY_OBSERVE_PER_SOURCE` probes were already counted
+   in the current second from the source's address key (section 13).
+   Only a probe that passed steps 3 to 5 is counted, so forged or
+   replayed probes from spoofed sources cannot fill the table. The table
+   holds at most `RELAY_OBSERVE_SOURCES` address keys; an entry expires
+   10 s (fixed) after its last use, and when the table is still full
+   after expiry a new source's datagram is dropped.
+7. Sends exactly one response, to the datagram's source, reporting that
    source.
 
 A drop is silent: the relay never answers what it cannot authenticate.
-It keeps a source's address key only for the current second's count and
-never logs or stores a source address.
+It holds a source's address key in memory for at most 10 s after its
+last use, and never logs or writes it, or any source address.
 
 The client sends probes from the socket it will use for QUIC and accepts
 a response only when it has the response layout above (an IPv4 family

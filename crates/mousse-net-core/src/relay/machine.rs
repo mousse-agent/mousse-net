@@ -299,7 +299,14 @@ struct ObserveLeg {
     budget: u64,
     /// When `budget` last gained one (or the token was made).
     refilled: Millis,
+    /// Nonces answered in the last OBSERVE_REPLAY_MS, oldest first.
+    seen: Vec<([u8; 16], Millis)>,
 }
+
+/// A token's nonce is refused again for this long (fixed).
+const OBSERVE_REPLAY_MS: u64 = 10_000;
+/// Nonces kept per token for the replay check (fixed).
+const OBSERVE_REPLAY_NONCES: usize = 8;
 
 /// A fixed one-second window counter.
 #[derive(Clone, Copy, Default)]
@@ -1616,6 +1623,7 @@ impl Relay {
                 mac_key: keys.mac_key.clone(),
                 budget: self.config.limits.observe_per_token(),
                 refilled: now.mono,
+                seen: Vec::new(),
             },
         );
         Some(secret)
@@ -1667,13 +1675,56 @@ impl Relay {
         let l = self.config.limits;
         // Must-fail control (phase7.relay `observe-no-rate-limit`).
         let limited = !cfg!(mousse_control = "observe-no-rate-limit");
+        if limited && !self.observe_global.take(now.mono, l.observe_global()) {
+            return None;
+        }
+        let Some(leg) = self.observe_tokens.get_mut(&header.token_id) else {
+            // Must-fail control (phase7.relay `observe-unknown-token`): an
+            // unknown token is answered under an all-zero key.
+            if cfg!(mousse_control = "observe-unknown-token") {
+                let key = ObserveSecret::from_bytes([0; 32]).keys().mac_key;
+                return Some(observe::build_response(&key, &header.nonce, source));
+            }
+            return None;
+        };
+        let full: &[u8; OBSERVE_DATAGRAM_LEN] = probe.try_into().ok()?;
+        if !amplify && !observe::probe_mac_ok(&leg.mac_key, full) {
+            return None;
+        }
+        // Replay: a nonce this token saw in the last OBSERVE_REPLAY_MS is
+        // dropped. Must-fail control (phase7.relay `observe-accepts-replay`).
+        leg.seen
+            .retain(|(_, t)| now.mono.0 < t.0.saturating_add(OBSERVE_REPLAY_MS));
+        if !cfg!(mousse_control = "observe-accepts-replay")
+            && leg.seen.iter().any(|(n, _)| *n == header.nonce)
+        {
+            return None;
+        }
         if limited {
-            if !self.observe_global.take(now.mono, l.observe_global()) {
+            let cap = l.observe_per_token();
+            let gained = now.mono.0.saturating_sub(leg.refilled.0) / OBSERVE_TOKEN_REFILL_MS;
+            if gained > 0 {
+                leg.budget = cap.min(leg.budget.saturating_add(gained));
+                leg.refilled = Millis(leg.refilled.0 + gained * OBSERVE_TOKEN_REFILL_MS);
+            }
+            if leg.budget == 0 {
                 return None;
             }
-            // The per-source table is bounded: an entry expires
-            // OBSERVE_SOURCE_EXPIRY_MS after its last use, and a new source
-            // finding the table full (after expiry) is dropped.
+            if leg.budget == cap {
+                leg.refilled = now.mono;
+            }
+            leg.budget -= 1;
+        }
+        if leg.seen.len() >= OBSERVE_REPLAY_NONCES {
+            leg.seen.remove(0);
+        }
+        leg.seen.push((header.nonce, now.mono));
+        let mac_key = leg.mac_key.clone();
+        if limited {
+            // The per-source table is bounded and only holds sources whose
+            // probe passed the MAC, replay and per-token checks: an entry
+            // expires OBSERVE_SOURCE_EXPIRY_MS after its last use, and a new
+            // source finding the table full (after expiry) is dropped.
             let key = IpKey::of(source.ip());
             let expired =
                 |w: &Window| now.mono.0 >= w.last.0.saturating_add(OBSERVE_SOURCE_EXPIRY_MS);
@@ -1695,35 +1746,7 @@ impl Relay {
                 return None;
             }
         }
-        let Some(leg) = self.observe_tokens.get_mut(&header.token_id) else {
-            // Must-fail control (phase7.relay `observe-unknown-token`): an
-            // unknown token is answered under an all-zero key.
-            if cfg!(mousse_control = "observe-unknown-token") {
-                let key = ObserveSecret::from_bytes([0; 32]).keys().mac_key;
-                return Some(observe::build_response(&key, &header.nonce, source));
-            }
-            return None;
-        };
-        let full: &[u8; OBSERVE_DATAGRAM_LEN] = probe.try_into().ok()?;
-        if !amplify && !observe::probe_mac_ok(&leg.mac_key, full) {
-            return None;
-        }
-        if limited {
-            let cap = l.observe_per_token();
-            let gained = now.mono.0.saturating_sub(leg.refilled.0) / OBSERVE_TOKEN_REFILL_MS;
-            if gained > 0 {
-                leg.budget = cap.min(leg.budget.saturating_add(gained));
-                leg.refilled = Millis(leg.refilled.0 + gained * OBSERVE_TOKEN_REFILL_MS);
-            }
-            if leg.budget == 0 {
-                return None;
-            }
-            if leg.budget == cap {
-                leg.refilled = now.mono;
-            }
-            leg.budget -= 1;
-        }
-        Some(observe::build_response(&leg.mac_key, &header.nonce, source))
+        Some(observe::build_response(&mac_key, &header.nonce, source))
     }
 
     /// `Some(true)` for a leg of a spliced circuit, `Some(false)` for a known

@@ -236,7 +236,7 @@ tightened. `RELAY_REFUSE_MS` must be below `RELAY_ACCEPT_WAIT_MS`
 | `MOUSSE_NET_RELAY_CONTROL_QUEUE_MESSAGES` | 64 | 8 to 64 | Control messages (PONG, REFUSED and the like) queued to one connection; more closes it (tighten only). |
 | `MOUSSE_NET_RELAY_CLOSE_LINGER_MS` | 2000 | 100 to 2000 | Wait for the close frame and the TCP shutdown when the relay closes a connection (tighten only). |
 | `MOUSSE_NET_RELAY_OBSERVE_PER_TOKEN` | 3 | 1 to 3 | Version 2: probes one observe token may have answered at once; then one per 2 s (tighten only). |
-| `MOUSSE_NET_RELAY_OBSERVE_PER_SOURCE` | 10 | 1 to 10 | Version 2: probes per second from one address key, counted before the token lookup (tighten only). |
+| `MOUSSE_NET_RELAY_OBSERVE_PER_SOURCE` | 10 | 1 to 10 | Version 2: probes per second from one address key, counted only for probes that passed the token, replay and budget checks (tighten only). |
 | `MOUSSE_NET_RELAY_OBSERVE_GLOBAL` | 2000 | 1 to 2000 | Version 2: probes per second from all sources (tighten only). |
 | `MOUSSE_NET_RELAY_OBSERVE_SOURCES` | 4096 | 1 to 4096 | Version 2: source address keys the per-source table holds; an entry expires 10 s after its last use, and a new source finding the table full is dropped (tighten only). |
 

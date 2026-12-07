@@ -326,25 +326,58 @@ fn per_token_rate_is_a_burst_of_three_then_one_per_two_seconds() {
     assert!(!ok(&mut w, 60_000, 11));
 }
 
+fn tight(name: &str, value: u64) -> World {
+    World::with(
+        RelayLimits::DEFAULT
+            .with_overrides(&[(name, value)])
+            .unwrap(),
+    )
+}
+
 #[test]
-fn per_source_rate_is_checked_before_the_lookup() {
-    let mut w = World::new();
+fn per_source_rate_counts_only_checked_probes() {
+    let mut w = tight("RELAY_OBSERVE_PER_SOURCE", 2);
     let keys = w.call_v2();
     let stranger = ObserveSecret::from_bytes([0x33; 32]).keys();
-    // Ten unauthenticated probes from one source use up its second.
+    // Forged probes from the source do not count against it.
     for n in 0..10 {
         assert_eq!(w.relay.observe(at(100), src(1), &probe(&stranger, n)), None);
     }
-    // Fails under observe-no-rate-limit.
-    assert_eq!(w.relay.observe(at(100), src(1), &probe(&keys, 1)), None);
-    // Same /32 on another port counts too; another address does not.
+    assert!(w.relay.observe(at(100), src(1), &probe(&keys, 1)).is_some());
+    // Same /32 on another port counts too.
     let same_ip = SocketAddr::from(([198, 51, 100, 1], 9));
-    assert_eq!(w.relay.observe(at(100), same_ip, &probe(&keys, 1)), None);
-    assert!(w.relay.observe(at(100), src(2), &probe(&keys, 2)).is_some());
     assert!(w
         .relay
-        .observe(at(1_100), src(1), &probe(&keys, 3))
+        .observe(at(100), same_ip, &probe(&keys, 2))
         .is_some());
+    // Fails under observe-no-rate-limit.
+    assert_eq!(w.relay.observe(at(100), src(1), &probe(&keys, 3)), None);
+}
+
+#[test]
+fn forged_probes_never_enter_the_source_table() {
+    let mut w = tight("RELAY_OBSERVE_SOURCES", 1);
+    let keys = w.call_v2();
+    let stranger = ObserveSecret::from_bytes([0x33; 32]).keys();
+    for n in 1..20 {
+        assert_eq!(w.relay.observe(at(100), src(n), &probe(&stranger, n)), None);
+    }
+    assert!(w
+        .relay
+        .observe(at(100), src(30), &probe(&keys, 1))
+        .is_some());
+}
+
+#[test]
+fn a_replayed_nonce_is_dropped_for_ten_seconds() {
+    let mut w = World::new();
+    let keys = w.call_v2();
+    let p = probe(&keys, 1);
+    assert!(w.relay.observe(at(100), src(1), &p).is_some());
+    // Fails under observe-accepts-replay (from another source too).
+    assert_eq!(w.relay.observe(at(2_100), src(2), &p), None);
+    assert_eq!(w.relay.observe(at(10_099), src(1), &p), None);
+    assert!(w.relay.observe(at(10_100), src(1), &p).is_some());
 }
 
 #[test]
@@ -452,38 +485,30 @@ fn v2_messages_are_rejected_under_v1() {
     assert!(format!("{secret:?}").contains(".."));
 }
 
-fn two_sources() -> World {
-    World::with(
-        RelayLimits::DEFAULT
-            .with_overrides(&[("RELAY_OBSERVE_SOURCES", 2)])
-            .unwrap(),
-    )
-}
-
 #[test]
 fn a_full_source_table_drops_new_sources() {
-    let mut w = two_sources();
+    let mut w = tight("RELAY_OBSERVE_SOURCES", 2);
     let keys = w.call_v2();
-    let stranger = ObserveSecret::from_bytes([0x33; 32]).keys();
-    // Two unauthenticated sources fill the table.
-    assert_eq!(w.relay.observe(at(100), src(1), &probe(&stranger, 1)), None);
-    assert_eq!(w.relay.observe(at(100), src(2), &probe(&stranger, 2)), None);
+    assert!(w.relay.observe(at(100), src(1), &probe(&keys, 1)).is_some());
+    assert!(w.relay.observe(at(100), src(2), &probe(&keys, 2)).is_some());
     // Fails under observe-no-rate-limit: a third source is dropped even
     // with a valid probe, while a known source still gets through.
     assert_eq!(w.relay.observe(at(200), src(3), &probe(&keys, 3)), None);
-    assert!(w.relay.observe(at(200), src(1), &probe(&keys, 4)).is_some());
+    assert!(w
+        .relay
+        .observe(at(2_100), src(1), &probe(&keys, 4))
+        .is_some());
 }
 
 #[test]
 fn source_entries_expire_ten_seconds_after_last_use() {
-    let mut w = two_sources();
+    let mut w = tight("RELAY_OBSERVE_SOURCES", 2);
     let keys = w.call_v2();
-    let stranger = ObserveSecret::from_bytes([0x33; 32]).keys();
-    assert_eq!(w.relay.observe(at(100), src(1), &probe(&stranger, 1)), None);
-    assert_eq!(
-        w.relay.observe(at(5_000), src(2), &probe(&stranger, 2)),
-        None
-    );
+    assert!(w.relay.observe(at(100), src(1), &probe(&keys, 1)).is_some());
+    assert!(w
+        .relay
+        .observe(at(5_000), src(2), &probe(&keys, 2))
+        .is_some());
     // Source 1 last used at 100: still held at 10 099, gone at 10 100.
     assert_eq!(w.relay.observe(at(10_099), src(3), &probe(&keys, 3)), None);
     assert!(w

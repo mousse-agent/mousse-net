@@ -71,6 +71,7 @@ RUSTFLAGS='--cfg mousse_control="break-authz"' cargo test -p mousse-net-core
 | `observe-token-for-join` | Join circuits get observe secrets too. | `join_circuits_get_no_secret` |
 | `relay-v2-to-v1-client` | Once observation is on, the relay speaks version 2 to version 1 clients. | `version_is_negotiated_and_v1_is_unchanged`, `v1_legs_and_mixed_circuits_get_secrets_only_where_v2` |
 | `observe-skip-mac` | The client believes a well-formed response without checking its MAC. | `relay_observe` (`bad_mac`), `a_response_under_another_key_is_refused` |
+| `observe-accepts-replay` | The relay answers a nonce its token already saw in the last 10 s. | `a_replayed_nonce_is_dropped_for_ten_seconds` |
 | `no-pin-relay` | The relay pin check passes any relay key. | `relay_admission`, `the_certificate_carries_the_identity_and_only_its_pin_passes` |
 | `direct-skip-allow` | Pair with IP enrolls as soon as the code passes, with no Allow. | `direct_host_sequences_hold`, the direct host tests and `mousse-net-io` `direct_host` |
 | `direct-enroll-without-connection` | Allow while the device is away makes the grant at once, with no connection of that device. | `direct_host_sequences_hold` (`allow_while_away_then_recovery`), `allow_while_away_enrolls_on_the_recovery_connection` |

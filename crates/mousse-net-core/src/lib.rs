@@ -83,6 +83,7 @@
         mousse_control = "observe-token-for-join",
         mousse_control = "relay-v2-to-v1-client",
         mousse_control = "observe-skip-mac",
+        mousse_control = "observe-accepts-replay",
         mousse_control = "direct-pin-before-paired"
     ),
     not(debug_assertions)
@@ -137,6 +138,7 @@ compile_error!("mousse_control plants a bug for tests; it is not allowed in rele
     mousse_control = "observe-token-for-join",
     mousse_control = "relay-v2-to-v1-client",
     mousse_control = "observe-skip-mac",
+    mousse_control = "observe-accepts-replay",
     mousse_control = "direct-pin-before-paired"
 ))]
 const _: () = {
