@@ -222,6 +222,8 @@ impl JoinRoute {
                 RouteKind::Tcp => 0,
                 RouteKind::Ws => 1,
                 RouteKind::Ssh => 2,
+                // No local route is of this kind.
+                RouteKind::Quic => 3,
             },
             JoinRoute::Relay { .. } => 3,
         }

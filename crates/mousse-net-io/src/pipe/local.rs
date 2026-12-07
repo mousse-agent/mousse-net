@@ -25,6 +25,10 @@ pub enum RouteKind {
     Ws,
     /// `ssh` stdio.
     Ssh,
+    /// A direct QUIC path a relayed session upgraded to (Phase 7). For
+    /// status only: no [`LocalRoute`] has this kind, and it is never
+    /// stored or dialled from a route.
+    Quic,
 }
 
 impl RouteKind {
@@ -34,6 +38,7 @@ impl RouteKind {
             Self::Tcp => "tcp",
             Self::Ws => "ws",
             Self::Ssh => "ssh",
+            Self::Quic => "quic",
         }
     }
 }

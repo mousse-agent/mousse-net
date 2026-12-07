@@ -40,6 +40,8 @@ pub mod limits;
 pub mod pipe;
 pub mod preauth;
 pub mod private;
+#[cfg(feature = "quic")]
+pub mod quic;
 pub mod relay;
 pub mod rng;
 pub mod routes;
@@ -126,6 +128,10 @@ pub type SharedSigner = Arc<dyn IdentitySigner + Send + Sync>;
         mousse_control = "prompt-on-key-change",
         mousse_control = "disallow-keeps-paths",
         mousse_control = "remove-keeps-sessions",
+        mousse_control = "quic-accept-unpunched",
+        mousse_control = "quic-skip-outer-pin",
+        mousse_control = "quic-resumption-on",
+        mousse_control = "quic-preauth-shared",
         mousse_control = "accept-legs-unbounded",
         mousse_control = "ws-allow-origin",
         mousse_control = "plain-ws-off-loopback",
@@ -202,6 +208,10 @@ compile_error!("a mousse_control build has a deliberate defect and is for tests 
     mousse_control = "prompt-on-key-change",
     mousse_control = "disallow-keeps-paths",
     mousse_control = "remove-keeps-sessions",
+    mousse_control = "quic-accept-unpunched",
+    mousse_control = "quic-skip-outer-pin",
+    mousse_control = "quic-resumption-on",
+    mousse_control = "quic-preauth-shared",
     mousse_control = "accept-legs-unbounded",
     mousse_control = "ws-allow-origin",
     mousse_control = "plain-ws-off-loopback",
@@ -345,6 +355,14 @@ pub const CONTROL: Option<&str> = if cfg!(mousse_control = "skip-pin-check") {
     Some("no-lan-head-start")
 } else if cfg!(mousse_control = "bind-all-lan-off") {
     Some("bind-all-lan-off")
+} else if cfg!(mousse_control = "quic-accept-unpunched") {
+    Some("quic-accept-unpunched")
+} else if cfg!(mousse_control = "quic-skip-outer-pin") {
+    Some("quic-skip-outer-pin")
+} else if cfg!(mousse_control = "quic-resumption-on") {
+    Some("quic-resumption-on")
+} else if cfg!(mousse_control = "quic-preauth-shared") {
+    Some("quic-preauth-shared")
 } else {
     None
 };

@@ -95,6 +95,7 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_PREAUTH_TCP` | 48 | 1 to 48 | Host: TCP connections not yet live, per endpoint. The place is taken at accept, before anything is read, and held until the connection is live or closed (join-only: until enrollment, a close or the end of the invitation). One more is closed at accept (Phase 1b §6.2). |
 | `MOUSSE_NET_PREAUTH_WS` | 16 | 1 to 16 | Host: `ws` connections not yet live, per endpoint; its own pool, so a flood through a tunnel takes no TCP or pipe place. |
 | `MOUSSE_NET_PREAUTH_PIPE` | 4 | 1 to 4 | Host: pipe connections (an SSH login's `mousse-helper pipe`) not yet live, per endpoint; its own pool. |
+| `MOUSSE_NET_PREAUTH_QUIC` | 16 | 1 to 16 | Host: direct QUIC connections (Phase 7) not yet live, per endpoint; its own pool. |
 | `MOUSSE_NET_PREAUTH_PER_SOURCE` | 8 | 1 to 8 | Host: of the TCP ones, connections from one IPv4 address or one IPv6 /64. |
 | `MOUSSE_NET_WS_UPGRADE_WAIT_MS` | 5000 | 100 to 5000 | Host: time a `ws` connection has for its whole upgrade request; past it the socket is closed unanswered (Phase 1b §4.1). |
 | `MOUSSE_NET_WS_HEADER_MAX_BYTES` | 8192 | 1024 to 8192 | Host: size of a `ws` upgrade request; past it the socket is closed unanswered. |
