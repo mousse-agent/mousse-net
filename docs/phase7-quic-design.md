@@ -1,0 +1,427 @@
+# Phase 7 design: Direct QUIC
+
+Status: **draft for implementation.** Scope: PLAN "Phase 7". Base:
+`main` at `50936f5` (wire minor 4, relay v1).
+
+**Goal:** once a listed caller and its host have a live relayed session,
+they find each other over UDP, open a direct QUIC path, run the existing
+peer TLS session inside it, and move their streams onto it. The relay
+stays the fallback. A blocked or slow UDP attempt never delays the first
+working connection.
+
+The feature ships off. Three switches keep it off until the gate (§9)
+passes: the Cargo feature `quic`, the runtime setting `MOUSSE_NET_QUIC`
+(default `0`), and the relay's UDP port (default off).
+
+## Decisions
+
+1. **Peer TLS inside.** QUIC is only a carrier, like the relay's outer
+   TLS. One bidirectional QUIC stream carries the existing `mousse/1` TLS
+   session and mux byte for byte (`QuicPipe: Pipe`). `tls.rs`, `conn.rs`,
+   step 1, step 2, exporters and every grant check are unchanged. The
+   alternative (peer TLS as the QUIC handshake) saves one round trip per
+   upgrade, paid in the background, and would need a second
+   security-critical session form. Rejected for Phase 7.
+2. **Names.** "direct" already means Pair with IP. Phase 7 uses `punch`
+   (candidate exchange and hole punching) and `quic` (the transport).
+3. **Only relayed sessions upgrade.** No cold `quic://` route, no stored
+   QUIC route, no port prediction for symmetric NAT. IPv6 global
+   candidates are in.
+4. **The session's caller is the QUIC client.** No tie-break. Two
+   endpoints that each call the other run two independent attempts.
+5. **Bulk rides the direct session** as the low-priority mux class, as on
+   LAN routes. No second QUIC stream, no bulk companion on a direct path.
+6. **One UDP socket per endpoint process** carries relay observation,
+   punch packets and QUIC. Byte 0 demultiplexes them (§4.4).
+7. **Wire minor 5** adds the `mousse-punch` engine stream. A minor 5
+   build refuses minor 3 peers (wire.md §2). Every shipped build is
+   already minor 4.
+8. **Relay subprotocol `mousse-relay.2`** adds UDP observation. Old
+   clients and old relays keep speaking byte-exact v1.
+
+## 1. Outer QUIC profile (wire.md §14)
+
+- QUIC v1 (RFC 9000) through `quinn` 0.11, pinned with `=`, default
+  features off, `runtime-tokio` and `rustls-aws-lc-rs`, sharing the
+  workspace `rustls =0.23.46`. No HTTP/3, no `ring`.
+- ALPN `mousse-quic/1`. Server name `mousse-quic` (constant, not
+  identifying). TLS 1.3 only. No session tickets, no resumption, no PSK,
+  no 0-RTT.
+- Outer key exchange: X25519 only, so the ClientHello fits one 1200-byte
+  Initial. The inner TLS still enforces `X25519MLKEM768`.
+- Certificates: each side draws a fresh P-256 key per attempt and builds
+  a minimal self-signed certificate (like `core/relay/cert.rs`). Each
+  side sends `SHA-256(SubjectPublicKeyInfo DER)` of its outer key in the
+  punch exchange (§3). Both sides require client and server certificates
+  and check the peer's against that pin. Anything else fails the outer
+  handshake. The inner step 1 is still the authority for the peer.
+- Transport config: `grease_quic_bit` off (needed for byte-0 demux),
+  keep-alive off (the mux `PING` every 15 s keeps NAT mappings), 
+  `max_idle_timeout` 30 s, `initial_rtt` 100 ms, uni streams 0, datagrams
+  off, `max_concurrent_bidi_streams` 1, stream and connection receive
+  windows 1 MiB, send window 1 MiB.
+- The caller opens bidi stream 0 and writes its inner ClientHello at once.
+  That stream, wrapped as `QuicPipe`, goes to `Caller::step1`; the host
+  hands its side to the accept path (§5.2).
+
+## 2. Relay UDP observation (relay.md v2)
+
+### 2.1 Negotiation
+
+- Path stays `GET /mousse-relay/1`. A client built with `quic` offers
+  `Sec-WebSocket-Protocol: mousse-relay.2, mousse-relay.1`.
+- A v1 relay selects `mousse-relay.1`: nothing changes.
+- A v2 relay selects `mousse-relay.2` only when it is offered **and** UDP
+  observation is on; otherwise `mousse-relay.1`, and from then on it
+  speaks byte-exact v1 on that connection.
+- The client checks that the relay selected exactly one offered value and
+  decodes with that version. Under `.1` it rejects every v2 key, as today.
+
+### 2.2 v2 message changes
+
+| Message | v2 change |
+|---|---|
+| `RELAY_HELLO` | 1: version `2`; new key 5: UDP port (uint 1–65535). The UDP address is the IP the client already dialled plus this port. |
+| `SPLICED` | new key 1: observe secret (32 bytes), present only on a leg of a `CALL` circuit (kind call, either class) whose connection negotiated `.2`. Never on a join circuit. |
+
+Everything else is unchanged. A refused `CALL` takes today's
+`UNREACHABLE` path at `RELAY_REFUSE_MS`, and the relay draws nothing
+before the deadline, so refusal bytes and timing match v1. Only an
+admitted call circuit yields a secret, so only listed callers and
+registered targets ever hold one.
+
+Each leg gets its own secret, drawn at splice time. The relay keeps
+`(token id → mac key, leg, rate state)` in the circuit and drops it when
+the circuit closes. The table is bounded by circuits.
+
+Key derivation (HKDF-SHA256, salt empty, IKM = observe secret):
+- token id (16) = HKDF info `mousse-relay-observe-v1 id`
+- mac key (32) = HKDF info `mousse-relay-observe-v1 mac`
+
+### 2.3 Datagrams
+
+Both are 64 bytes. All integers big-endian. Byte 0 is `0x01`, so bits 7
+and 6 are clear and no QUIC v1 packet can match.
+
+**Probe (client → relay UDP port):**
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `01 4D 4E 4F` (`\x01MNO`) |
+| 4 | 1 | version `1` |
+| 5 | 1 | type `1` |
+| 6 | 2 | zero |
+| 8 | 16 | token id |
+| 24 | 16 | nonce (random per probe) |
+| 40 | 8 | zero |
+| 48 | 16 | MAC |
+
+MAC = first 16 bytes of HMAC-SHA256(mac key, `mousse-relay-observe-v1 probe` ‖ bytes 0..48).
+
+**Response (relay → the probe's source only):**
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `01 4D 4E 52` (`\x01MNR`) |
+| 4 | 1 | version `1` |
+| 5 | 1 | type `2` |
+| 6 | 2 | zero |
+| 8 | 16 | nonce (echoed) |
+| 24 | 1 | family (`4` or `6`; an IPv4-mapped IPv6 source is reported as `4`) |
+| 25 | 16 | address (IPv4 in the first 4 bytes, rest zero) |
+| 41 | 2 | port |
+| 43 | 5 | zero |
+| 48 | 16 | MAC |
+
+MAC = first 16 bytes of HMAC-SHA256(mac key, `mousse-relay-observe-v1 response` ‖ bytes 0..48).
+
+Rules:
+- Exactly one response per valid probe, the same size, sent only to the
+  datagram's source and reporting only that source.
+- Silent drop for any other size, bad magic, version or type, non-zero
+  reserved bytes, unknown token id, bad MAC, or over a rate limit. The
+  relay never answers anything it cannot authenticate.
+- Rate limits (new, in `core/relay/limits.rs`, tighten-only):
+  `RELAY_OBSERVE_PER_TOKEN` burst 3 then 1 per 2 s;
+  `RELAY_OBSERVE_PER_SOURCE` 10 per second per `IpKey`, checked before
+  lookup; `RELAY_OBSERVE_GLOBAL` 2000 per second.
+- The logic is pure: `Relay::observe(now, source, bytes) -> Option<[u8; 64]>`
+  in `core/relay/machine.rs`, so vectors and the sim cover it. The relay
+  never logs or stores the source address.
+
+### 2.4 Relay configuration
+
+- `mousse-relay run --udp-port N` / `MOUSSE_NET_RELAY_UDP_PORT` (0 = off,
+  the default). The UDP socket binds the same IP as `--listen`.
+- A bind failure turns the capability off (the relay selects `.1` only)
+  and is shown in `status --json`; WSS service is unaffected.
+- Self-host templates document opening the UDP port with no proxy in
+  front.
+
+### 2.5 Client side (net-io)
+
+- `RelayLink::connect` offers `.2` when `quic` is built and the runtime
+  setting is on. The negotiated version and UDP port travel with the
+  link.
+- `relay::dial_call` and the accept leg expose the leg's observe secret
+  (zeroized on drop) as an `ObserveToken`.
+- `quic::Socket::observe(token, relay_addr)` sends probes at 0, 200 and
+  500 ms from the shared socket and returns the first response whose MAC
+  and nonce check, or `None` by 1000 ms.
+
+## 3. Candidate exchange: the `mousse-punch` engine stream (wire minor 5)
+
+- Engine stream label `mousse-punch`, framed like every engine stream
+  (wire.md §9.5: `u32` big-endian length, canonical CBOR), at most
+  4096 bytes per message.
+- Opened only by the session's caller, only on a connection whose agreed
+  minor is ≥ 5, one stream per attempt. The host answers only on a
+  connection bound to a live grant and never on join-only. A host with
+  punch disabled resets the stream with `REFUSED_STREAM` or answers
+  status `disabled`.
+
+**Offer (caller → host):** `{1: attempt id (16), 2: attempt secret (32),
+3: caller outer pin (32), 4: candidates}`
+
+**Answer (host → caller):** `{1: attempt id (16), 2: status (uint),
+3: host outer pin (32), 4: candidates, 5: retry after (uint seconds)}`.
+Status: 0 go, 1 busy, 2 disabled, 3 no UDP. Keys 3 and 4 only with
+status 0; key 5 only with status 1.
+
+**Candidate:** `{1: address (4 or 16 bytes), 2: port (uint)}`, 0–8 per
+message. The receiver classifies each one itself and never trusts a
+kind from the sender.
+
+Candidate rules (pure, in `core/punch/candidate.rs`; the address
+classifier moves from `net-io/pipe/classify.rs` into core and is
+re-exported):
+- Gathered: LAN interface addresses (only when the `lan` way is on),
+  global IPv6 interface addresses, and the relay-observed address.
+- Accepted from a peer: class `lan` or `public` only. Dropped: `tailnet`,
+  `forbidden`, IPv4 link-local `169.254.0.0/16` (covers cloud metadata),
+  port 0, ports below 1024, and the UDP service ports 1900, 5353 and
+  11211. IPv4-mapped IPv6 is normalized first. Duplicates are dropped.
+  More than 8 candidates is a decode error.
+- LAN candidates are tried only when this device has a LAN interface.
+- Observed tuples are never stored as routes or as the last route.
+
+Punch keys: HKDF-SHA256(salt = attempt id, IKM = attempt secret,
+info = `mousse-punch-v1 caller` / `mousse-punch-v1 host`) → 32-byte MAC
+key per sending role.
+
+## 4. Simultaneous open
+
+### 4.1 Punch packet (48 bytes)
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `02 4D 4E 50` (`\x02MNP`) |
+| 4 | 1 | version `1` |
+| 5 | 1 | kind (1 ping, 2 ack) |
+| 6 | 1 | sender role (1 caller, 2 host) |
+| 7 | 1 | zero |
+| 8 | 2 | sequence |
+| 10 | 6 | zero |
+| 16 | 16 | attempt id |
+| 32 | 16 | MAC = first 16 bytes of HMAC-SHA256(role key, `mousse-punch-v1 packet` ‖ bytes 0..32) |
+
+A valid ping from a source gets one ack to that source. A packet with the
+receiver's own role, an unknown attempt, a bad MAC or a stale attempt is
+dropped.
+
+### 4.2 Sequence and timing
+
+1. The caller observes its address (§2.5), draws the attempt id, secret
+   and outer key, and sends the offer.
+2. The host observes (cached up to 20 s), arms the attempt, answers, and
+   at once pings every caller candidate.
+3. On the answer, the caller pings every host candidate.
+4. Ping waves at 0, 100, 250, 500, 900, 1400 and 2000 ms, 20 ms apart
+   across candidates; at most 8 candidates × 7 pings per side.
+5. A side that receives a valid ping or ack learns that source as a
+   working tuple (this is how a symmetric NAT's real port is learned).
+6. The caller starts a QUIC connect to the first working tuple (and to
+   later ones, in parallel, at most 3). The first to pass the outer
+   handshake and inner step 1 wins; the rest close.
+7. Hard deadline 4 s per attempt from the offer. If observation fails
+   and neither side has a LAN candidate, the attempt ends at 1 s with
+   no pings.
+
+### 4.3 Host admission
+
+- The host forwards a QUIC packet to `quinn` only from a source that
+  sent a valid ping for an armed attempt. Other QUIC packets are
+  dropped; with no attempt armed the port answers nothing.
+- An accepted connection is checked against the attempt's caller outer
+  pin, then counted in the `PREAUTH_QUIC` pool (default 16, its own
+  pool, `ListenerKind::Quic`), then runs the inner accept with the
+  expected caller fingerprint from the attempt. Pair with IP and join
+  proofs are refused on it.
+- An armed attempt expires 5 s after the answer, or at once when the
+  grant is removed, the relayed connection closes, or the attempt wins.
+  At most 4 armed attempts per endpoint.
+
+### 4.4 Shared socket
+
+`net-io/src/quic/socket.rs` (feature `quic`): one UDP socket per address
+family (IPv6 with `IPV6_V6ONLY`), wrapped in a type implementing quinn's
+`AsyncUdpSocket` and given to `Endpoint::new_with_abstract_socket`.
+Receive demux on byte 0 of each datagram (and each GRO segment):
+- `0x01` → observation channel
+- `0x02` → punch channel
+- bit 6 set → quinn (host: only from punched sources, §4.3)
+- anything else → dropped
+
+No `unsafe`. Raw sends for probes and pings go through the same socket.
+
+### 4.5 NAT outcomes
+
+| Caller | Host | Result |
+|---|---|---|
+| cone or public | cone or public | works |
+| symmetric | public or address-restricted | works (host learns the real port from the ping) |
+| cone | symmetric | works (caller learns the host's port from its ping) |
+| symmetric | port-restricted or symmetric | fails cleanly, stays on relay |
+| same LAN | same LAN | LAN candidate wins |
+| UDP blocked | any | verdict in 1 s, stays on relay |
+
+## 5. net-io API and switching
+
+### 5.1 QUIC transport (`net-io/src/quic/`, feature `quic`)
+
+- `quic::Socket` — bind, `observe`, `network_changed()`, `suspend()`,
+  `resume()` (lazy rebind).
+- `QuicPipe` — a quinn `(SendStream, RecvStream)` as a `Pipe`.
+- `quic::outer` — client and server rustls configs for §1 with the
+  pin verifiers.
+- `ListenerKind::Quic` and `PREAUTH_QUIC` in `preauth.rs`.
+- `RouteKind::Quic`, reported in status; never persisted.
+
+### 5.2 Punch driver
+
+- `Caller::punch(&relayed: &Connection, pin) -> Result<(Connection, Reached), PunchError>`:
+  runs §4 and returns an authenticated candidate connection. It is not
+  current until `Caller::reopened`, as today.
+- `Host::serve_punch(conn, stream)`: the host side of the engine stream,
+  living in net-io so the phone shares it.
+
+### 5.3 Upgrade policy (shared)
+
+A no-behaviour-change refactor first: `direct_wins`, `round_trip`, the
+jittered probe schedule and flap hold-off move from helper
+`app/paths.rs` and `app/lan.rs` into `net-io/src/upgrade.rs`. The helper
+adopts it; existing `app_paths` and `app_relay_first` tests pin
+behaviour. The phone adopts it later from the pinned dependency.
+
+Then Phase 7 adds:
+- An attempt starts only once the relayed session is live. First try at
+  once, then doubling backoff with jitter (30 s → 5 min, at most 5 per
+  network generation). A network change or return to foreground rearms
+  it.
+- LAN still wins outright. A QUIC path takes over unless the relay's
+  round trip is shorter by more than `PUNCH_SWITCH_MARGIN_MS` (30).
+- A QUIC path that dies within the 60 s stable window gets the same
+  doubling hold-off as LAN flaps (60 s up to 30 min), tracked separately
+  from LAN.
+- Switching uses the existing rule: authenticate, `path.reopen`, the app
+  reopens from cursors, then the old path closes with `PATH_REPLACED`.
+  Bulk moves onto the direct session at reopen and the relay bulk
+  companion ends. When the direct path dies, the keeper redials
+  relay-first and bulk returns to the companion.
+
+### 5.4 Mobile lifecycle
+
+- `network_changed()`: new socket, new outer key, observation cache
+  dropped, armed attempts cancelled, then the existing wake ping. QUIC
+  client migration is tried for 1.5 s, never relied on; on failure the
+  connection closes `Unresponsive` and the keeper redials relay-first.
+- `suspend()`: close QUIC connections, drop the endpoint and sockets,
+  cancel tasks, clear tokens and candidates. `resume()` recreates lazily.
+- The phone wires these to its existing `on_network_change`,
+  `on_background` and `on_foreground` (mousse-client, out of this repo).
+
+## 6. Security and privacy
+
+| Threat | Answer |
+|---|---|
+| Relay amplification | token required; response = probe size; rate limits; unauthenticated datagrams get nothing |
+| Spoofed observation | MAC under a key only the leg holds; response reports the datagram source only |
+| Refusal oracle | tokens only on admitted call circuits; refusal path unchanged |
+| Punch hijack | MAC'd pings; host forwards QUIC only from punched sources; outer pin; inner step 1 |
+| LAN / SSRF scanning | candidate class and port rules, 8 × 7 cap, live grant only, no feedback to the peer about what a ping hit |
+| State exhaustion | bounded armed set with expiry, `PREAUTH_QUIC`, relay token state bounded by circuits |
+| Revocation | removing a grant cancels armed attempts and closes QUIC paths |
+
+Privacy (`spec/privacy.md`, `spec/threat-model.md`): peers now learn each
+other's LAN and public addresses, which a relayed session hid. A
+per-peer "connect directly" setting (on for the owner's own devices, off
+by default for Teams grants) controls disclosure. The relay sees each
+side's UDP source and which circuit probed; it never sees candidates and
+stores and logs no addresses. On-path observers see a QUIC flow with ALPN
+`mousse-quic/1`.
+
+### Must-fail controls
+
+| Area | Controls |
+|---|---|
+| Relay | `observe-unknown-token`, `observe-amplifies`, `observe-no-rate-limit`, `observe-token-outlives-circuit`, `observe-token-for-join`, `relay-v2-to-v1-client` |
+| Client observe | `observe-skip-mac` |
+| Candidates | `punch-forbidden-candidates`, `punch-unbounded-candidates`, `punch-unbounded-packets` |
+| Authorization | `punch-on-join-only`, `punch-survives-removal` |
+| QUIC | `quic-accept-unpunched`, `quic-skip-outer-pin`, `quic-trusts-outer`, `punch-skip-mac`, `quic-resumption-on`, `quic-preauth-shared` |
+| Policy | `punch-switch-before-reopen`, `punch-no-flap-holdoff`, `punch-races-dial`, `punch-ignores-kill-switch`, `punch-bulk-stays-on-relay` |
+
+Existing `skip-pin-check` and `remove-keeps-sessions` get a QUIC case.
+
+## 7. Verification
+
+- **Vectors:** `spec/vectors/relay-observe.json` (key derivation, probe and
+  response bytes, rejections); `spec/vectors/punch.json` (offer/answer
+  CBOR, candidate rules, punch packet bytes, rejections).
+- **mousse-sim:** a seeded datagram world with NAT boxes (mapping ×
+  filtering, timeouts, hairpin), UDP blocked, loss, reorder and delay;
+  QUIC modelled as an authenticated pipe once a datagram gets through
+  both ways. `Drill::Punch` covers each row of §4.5, forged or replayed
+  observation, stale token, v1 relay, minor 4 peer, candidate flood,
+  revoke mid-attempt, network change, flap. Invariants: no datagram to a
+  disallowed address; per-attempt budget held; relay never answers
+  without a live token or with more bytes; current path changes only
+  after reopen.
+- **NAT lab (`tools/natlab/`):** Linux netns + nftables + netem with the
+  real binaries: cone pairs, cone ↔ symmetric, symmetric pair, UDP
+  dropped, same NAT with and without hairpin, IPv6, MTU 1280, loss,
+  10 scripted network switches, and the 1 GB owner copy.
+- **`checks/phase7.toml`:** `phase7.relay-observe`, `phase7.punch-vectors`,
+  `phase7.sim-punch`, `phase7.quic-session`, `phase7.upgrade-policy`,
+  `phase7.natlab`, `phase7.mobile-lifecycle` (device results), owner
+  check `phase7.copy-1gb` (control `punch-bulk-stays-on-relay`).
+
+## 8. Slices
+
+| # | Slice | Where | Depends on |
+|---|---|---|---|
+| 1 | Relay observe core: v2 messages, secret on `SPLICED`, `observe`, limits, vectors, spec relay.md | `core/relay/*`, `spec/relay.md` | — |
+| 2 | Relay observe I/O: subprotocol choice, UDP task, config; client offer `.2`, tokens, `Socket::observe` (plain UDP until slice 4 lands) | `mousse-relay`, `net-io/relay/*` | 1 |
+| 3 | Punch core: minor 5, `mousse-punch` codec, candidate rules (classifier to core), punch packet, attempt machine, vectors, spec wire.md §9.5 and §14 | `core/punch/`, `spec/wire.md` | — |
+| 4 | QUIC transport: feature `quic`, socket demux, outer configs and pins, `QuicPipe`, `ListenerKind::Quic`; loopback test running step 1 over QUIC | `net-io/quic/` | — |
+| 5 | Upgrade policy refactor, no behaviour change | `net-io/upgrade.rs`, helper `app/{paths,lan}.rs` | — |
+| 6 | Sim datagram world and `Drill::Punch` | `mousse-sim` | 3 |
+| 7 | Integration: `Caller::punch`, `Host::serve_punch`, helper wiring, kill switch, bulk transition, `checks/phase7.toml`, privacy and threat model | net-io, helper, `checks/`, `spec/` | 2–5 |
+| 8 | NAT lab and owner check | `tools/natlab/`, `checks/` | 7 |
+| 9 | Phone adoption, size and battery runs | mousse-client | 7 |
+
+## 9. Gate
+
+Fleet-weighted, including failures, UDP blocked and restrictive NAT:
+relay bytes fall by at least 50%; 9 of 10 network switches recover
+within 5 s; no repeated commands; battery within the Phase 2 limit plus
+1% per hour; the phone `.so` grows by under 1 MB. Owner check: a 1 GB
+copy with a direct path sends under 5 MB through the relay. Otherwise
+`MOUSSE_NET_QUIC` stays `0`.
+
+## Open questions
+
+1. Default for "connect directly" on Teams grants (proposed: off).
+2. Hosted relay UDP port and whether hosted turns it on.
+3. Whether IPv4 and IPv6 share one dual-stack socket on Windows and
+   Android, or stay separate (proposed: separate).
