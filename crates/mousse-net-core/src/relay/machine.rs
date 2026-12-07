@@ -14,7 +14,8 @@ use crate::time::{Millis, UnixTime};
 
 use super::limits::RelayLimits;
 use super::msg::{
-    Class, InvitationEntry, Mode, RefuseReason, RelayMessage, RELAY_VERSION, RELAY_VERSION_2,
+    Class, InvitationEntry, Mode, RefuseReason, RelayMessage, WireBytes, RELAY_VERSION,
+    RELAY_VERSION_2,
 };
 use super::observe::{self, MacKey, ObserveSecret, OBSERVE_DATAGRAM_LEN, OBSERVE_TOKEN_REFILL_MS};
 use super::proof::{self, Binding, RelayId};
@@ -128,8 +129,9 @@ pub enum Output {
     Send {
         /// Connection.
         conn: ConnId,
-        /// Canonical CBOR bytes.
-        message: Vec<u8>,
+        /// Canonical CBOR bytes (zeroized on drop; redacted in `Debug`
+        /// when they carry a secret).
+        message: WireBytes,
     },
     /// Close `conn` with a WebSocket close code. The machine forgets it.
     Close {
@@ -657,7 +659,7 @@ impl Relay {
                 mode: self.mode(),
                 udp_port: if v2 { self.udp_port } else { None },
             }
-            .encode(),
+            .encode_wire(),
         });
         out
     }
@@ -1599,7 +1601,7 @@ impl Relay {
             let observe = self.observe_secret(leg, circuit, call, now, rng);
             out.push(Output::Send {
                 conn: leg,
-                message: RelayMessage::Spliced { observe }.encode(),
+                message: RelayMessage::Spliced { observe }.encode_wire(),
             });
         }
         out.push(Output::Splice {
@@ -1675,21 +1677,7 @@ impl Relay {
     /// `source`, or `None` to drop it silently. The source's address key is
     /// kept in memory until 10 s after its last use (swept at
     /// [`Relay::next_wake`]) and never logged.
-    pub fn observe<R: CryptoRng + ?Sized>(
-        &mut self,
-        now: Now,
-        source: SocketAddr,
-        bytes: &[u8],
-        rng: &mut R,
-    ) -> (Vec<Output>, Option<[u8; OBSERVE_DATAGRAM_LEN]>) {
-        // Due waits fire first (section 6): a circuit at its idle deadline
-        // is gone before the probe is looked at.
-        let out = self.fire(now, rng);
-        let answer = self.observe_inner(now, source, bytes);
-        (out, answer)
-    }
-
-    fn observe_inner(
+    pub fn observe(
         &mut self,
         now: Now,
         source: SocketAddr,
@@ -1722,10 +1710,21 @@ impl Relay {
             }
             return None;
         };
-        if !cfg!(mousse_control = "observe-token-outlives-circuit")
-            && !self.circuits.contains_key(&leg.circuit)
-        {
-            return None;
+        // Only this token's own circuit is looked at (relay-wide waits are
+        // not run per datagram): gone, or at or past its idle or accept
+        // deadline, means the token is dead.
+        if !cfg!(mousse_control = "observe-token-outlives-circuit") {
+            let idle = l.circuit_idle_ms();
+            let live = self.circuits.get(&leg.circuit).is_some_and(|c| {
+                let deadline = match c.state {
+                    CircuitState::Waiting { accept_deadline } => accept_deadline,
+                    CircuitState::Spliced { last_activity, .. } => last_activity.plus(idle),
+                };
+                now.mono < deadline
+            });
+            if !live {
+                return None;
+            }
         }
         let full: &[u8; OBSERVE_DATAGRAM_LEN] = probe.try_into().ok()?;
         if !amplify && !observe::probe_mac_ok(&leg.mac_key, full) {
@@ -1914,7 +1913,7 @@ impl Relay {
             reg.last_sent = now.mono;
             out.push(Output::Send {
                 conn: reg.conn,
-                message: message.encode(),
+                message: message.encode_wire(),
             });
         }
     }
@@ -1922,7 +1921,7 @@ impl Relay {
     fn refuse(&mut self, conn: ConnId, reason: RefuseReason, out: &mut Vec<Output>) {
         out.push(Output::Send {
             conn,
-            message: RelayMessage::Refused { reason }.encode(),
+            message: RelayMessage::Refused { reason }.encode_wire(),
         });
         self.close_conn(conn, close::NORMAL, out);
     }
@@ -1933,7 +1932,7 @@ impl Relay {
         }
         out.push(Output::Send {
             conn,
-            message: RelayMessage::Unreachable.encode(),
+            message: RelayMessage::Unreachable.encode_wire(),
         });
         self.close_conn(conn, close::NORMAL, out);
     }

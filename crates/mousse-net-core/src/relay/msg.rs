@@ -408,6 +408,30 @@ impl RelayMessage {
         )
     }
 
+    /// Canonical CBOR bytes in a [`WireBytes`]: a `SPLICED` carrying an
+    /// observe secret is encoded straight into a zeroizing buffer marked
+    /// secret (no other copy of the secret is made); anything else is
+    /// [`RelayMessage::encode`].
+    pub fn encode_wire(&self) -> WireBytes {
+        if let Self::Spliced {
+            observe: Some(secret),
+        } = self
+        {
+            let mut v = zeroize::Zeroizing::new(Vec::with_capacity(64));
+            v.push(0xa2);
+            v.extend(cbor::encode(&Value::Uint(0)));
+            v.extend(cbor::encode(&Value::Uint(self.kind())));
+            v.extend(cbor::encode(&Value::Uint(1)));
+            v.extend([0x58, 0x20]);
+            v.extend_from_slice(secret.expose());
+            return WireBytes {
+                bytes: v,
+                secret: true,
+            };
+        }
+        WireBytes::from(self.encode())
+    }
+
     /// Canonical CBOR bytes.
     pub fn encode(&self) -> Vec<u8> {
         let b = |bytes: &[u8]| Value::Bytes(bytes.to_vec());
@@ -920,5 +944,61 @@ mod tests {
             RelayMessage::decode(&vec![0u8; RELAY_MESSAGE_MAX + 1]),
             Err(MessageError::TooLarge)
         );
+    }
+}
+
+/// An encoded relay message on its way to a connection. Always zeroized on
+/// drop; one that carries a secret (`SPLICED` with an observe secret) shows
+/// only its length in `Debug`.
+#[derive(Clone)]
+pub struct WireBytes {
+    bytes: zeroize::Zeroizing<Vec<u8>>,
+    secret: bool,
+}
+
+impl WireBytes {
+    /// Whether these bytes carry a secret.
+    pub fn is_secret(&self) -> bool {
+        self.secret
+    }
+}
+
+impl From<Vec<u8>> for WireBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes: zeroize::Zeroizing::new(bytes),
+            secret: false,
+        }
+    }
+}
+
+impl std::ops::Deref for WireBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl AsRef<[u8]> for WireBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl PartialEq for WireBytes {
+    fn eq(&self, other: &Self) -> bool {
+        *self.bytes == *other.bytes
+    }
+}
+
+impl Eq for WireBytes {}
+
+impl fmt::Debug for WireBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.secret {
+            write!(f, "WireBytes(<secret, {} bytes>)", self.bytes.len())
+        } else {
+            f.debug_tuple("WireBytes").field(&*self.bytes).finish()
+        }
     }
 }

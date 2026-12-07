@@ -767,14 +767,17 @@ so bits 7 and 6 are clear and no QUIC version 1 packet matches.
 | 43 | 5 | zero |
 | 48 | 16 | MAC: the first 16 bytes of HMAC-SHA256(MAC key, `mousse-relay-observe-v1 response` ‖ bytes 0 to 47) |
 
-The relay, for each datagram, first fires every wait due at that time
-(section 6), so a probe at a circuit's idle deadline finds the circuit
-and its tokens gone. Then, in order:
+The relay does not run its relay-wide waits (section 6) for a datagram;
+its own timer runs them, as between WebSocket events. For each datagram,
+in order:
 
 1. Drops it unless it is exactly 64 bytes with the probe's magic, version,
    type and zero bytes.
-2. Drops it when the token id is unknown or its circuit has closed, or
-   when the MAC does not check (compared in constant time).
+2. Drops it when the token id is unknown; when the token's circuit has
+   closed or is at or past its own idle or accept deadline (only that
+   circuit is looked at, so a due wait of this token's circuit is
+   honoured even before the timer fires); or when the MAC does not check
+   (compared in constant time).
 3. Drops it when this token answered the same nonce in the last 10 s
    (fixed). Only an answered probe records its nonce; the relay keeps the
    last 8 per token. Eight is enough: a token answers at most
@@ -811,4 +814,6 @@ a response only when it has the response layout above (an IPv4 family
 with a non-zero tail, or an IPv4-mapped address under family `6`, is
 malformed), its MAC checks under the leg's key, and it echoes the nonce
 of a probe it sent. The secret and the MAC key are zeroized when the leg
-ends and are never logged.
+ends and are never logged. On the relay the encoded `SPLICED` that
+carries it is held in a zeroizing buffer up to the WebSocket send and is
+shown only by its length in debug output.

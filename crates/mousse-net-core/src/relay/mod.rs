@@ -24,6 +24,6 @@ pub use link::{EnrollmentLink, LinkError};
 pub use machine::{
     close, AuthorizedKey, ConnId, EnrollCode, IpKey, Now, Output, Relay, RelayConfig, RelayCounts,
 };
-pub use msg::{Class, Mode, RefuseReason, RelayMessage, RELAY_VERSION_2};
+pub use msg::{Class, Mode, RefuseReason, RelayMessage, WireBytes, RELAY_VERSION_2};
 pub use observe::{ObserveError, ObserveKeys, ObserveSecret};
 pub use proof::{Binding, RelayClientKey, RelayId};

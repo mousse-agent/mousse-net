@@ -56,9 +56,9 @@ impl World {
         Self::with(RelayLimits::DEFAULT)
     }
 
-    /// A probe on the UDP port; the timer outputs are dropped.
+    /// A probe on the UDP port.
     fn obs(&mut self, now: Now, source: SocketAddr, bytes: &[u8]) -> Option<[u8; 64]> {
-        self.relay.observe(now, source, bytes, &mut self.rng).1
+        self.relay.observe(now, source, bytes)
     }
 
     fn with(limits: RelayLimits) -> Self {
@@ -549,11 +549,11 @@ fn a_probe_at_the_idle_deadline_finds_the_circuit_gone() {
     // Spliced at 10 ms; no data since.
     let deadline = 10 + RelayLimits::DEFAULT.circuit_idle_ms();
     assert!(w.obs(at(deadline - 1), src(1), &probe(&keys, 1)).is_some());
-    let (out, answer) = w
-        .relay
-        .observe(at(deadline), src(1), &probe(&keys, 2), &mut w.rng);
-    assert_eq!(answer, None);
-    assert!(!out.is_empty());
+    // No timer has run: the probe alone sees its circuit is past its
+    // deadline. Fails under observe-token-outlives-circuit.
+    assert_eq!(w.obs(at(deadline), src(1), &probe(&keys, 2)), None);
+    // The tokens go when the I/O layer's timer fires.
+    w.relay.tick(at(deadline), &mut w.rng);
     assert_eq!(w.relay.observe_tokens(), 0);
 }
 
@@ -573,4 +573,30 @@ fn a_forged_flood_costs_valid_probes_nothing() {
         assert_eq!(w.obs(at(100), src(n), &p), None);
     }
     assert!(w.obs(at(100), src(1), &probe(&keys, 1)).is_some());
+}
+
+#[test]
+fn the_spliced_send_hides_its_secret_in_debug() {
+    let secret = ObserveSecret::from_bytes([0xab; 32]);
+    let wire = RelayMessage::Spliced {
+        observe: Some(secret.clone()),
+    }
+    .encode_wire();
+    assert!(wire.is_secret());
+    // Byte-exact with the general encoder.
+    assert_eq!(
+        &*wire,
+        &RelayMessage::Spliced {
+            observe: Some(secret)
+        }
+        .encode()[..]
+    );
+    let out = Output::Send {
+        conn: ConnId(1),
+        message: wire,
+    };
+    let shown = format!("{out:?}");
+    assert!(shown.contains("secret, 38 bytes"), "{shown}");
+    assert!(!shown.contains("171"), "{shown}");
+    assert!(!shown.to_lowercase().contains("ab, ab"), "{shown}");
 }
