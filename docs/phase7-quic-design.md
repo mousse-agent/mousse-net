@@ -234,8 +234,9 @@ key per sending role.
 | 16 | 16 | attempt id |
 | 32 | 16 | MAC = first 16 bytes of HMAC-SHA256(role key, `mousse-punch-v1 packet` ‖ bytes 0..32) |
 
-- A valid ping from a source gets one ack to that source, echoing its
-  nonce.
+- A valid ping from a source that passes the §3 candidate rules gets one
+  ack to that source, echoing its nonce. A ping from a source that fails
+  them is dropped, and that source is never learned or dialled.
 - **A tuple is working only after return routability:** this side sent a
   ping with nonce N to tuple T, and a valid ack with nonce N arrived from
   T. A ping alone never marks a tuple working, so a replayed ping or ack
@@ -250,8 +251,10 @@ key per sending role.
 
 1. The caller observes its address (§2.5), draws the attempt id, secret
    and outer key, and sends the offer.
-2. The host observes (cached up to 20 s), arms the attempt, answers, and
-   at once pings every caller candidate.
+2. The host keeps a fresh observation from the moment its relayed
+   session is live (refreshed after 20 s), so it never observes on the
+   offer's path. It arms the attempt, answers, and at once pings every
+   caller candidate.
 3. On the answer, the caller pings every host candidate.
 4. Ping waves at 0, 100, 250, 500, 900, 1400 and 2000 ms, 20 ms apart
    across candidates; at most 8 candidates × 7 pings per side.
@@ -310,7 +313,7 @@ No `unsafe`. Raw sends for probes and pings go through the same socket.
 | cone | symmetric | works (caller learns the host's port from its ping) |
 | symmetric | port-restricted or symmetric | fails cleanly, stays on relay |
 | same LAN | same LAN | LAN candidate wins |
-| UDP blocked | any | verdict in 1 s, stays on relay |
+| UDP blocked | any | verdict 1 s after the caller starts observing, stays on relay |
 
 ## 5. net-io API and switching
 
