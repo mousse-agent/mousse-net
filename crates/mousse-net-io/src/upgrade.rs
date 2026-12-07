@@ -60,8 +60,10 @@ pub fn next_wait(wait: Duration, longest: Duration) -> Duration {
     wait.saturating_mul(2).min(longest)
 }
 
-/// When a host's probes start over after a network change or a wake: soon,
-/// within the first wait and at most half a second.
+/// When a host's probes start over after a network change or a wake: the
+/// first wait capped at half a second, then jittered, so 80 % to 120 % of
+/// the capped wait (up to 600 ms). This matches the helper's behaviour
+/// before the policy moved here.
 pub fn rearm_delay(first: Duration) -> Duration {
     jitter(first.min(Duration::from_millis(500)))
 }
@@ -128,6 +130,7 @@ impl PathFlaps {
             until: now,
             next: limits.first.min(limits.longest),
         });
+        entry.next = entry.next.min(limits.longest);
         let set = entry.next;
         entry.until = now + set;
         entry.next = next_wait(entry.next, limits.longest);
@@ -190,6 +193,32 @@ mod tests {
         assert_eq!(next_wait(5 * MS, 300 * MS), 10 * MS);
         assert_eq!(next_wait(200 * MS, 300 * MS), 300 * MS);
         assert_eq!(next_wait(Duration::MAX, 300 * MS), 300 * MS);
+    }
+
+    #[test]
+    fn hold_off_shrinks_with_lowered_longest() {
+        let flaps = PathFlaps::default();
+        let mut limits = FlapLimits {
+            stable: 60_000 * MS,
+            first: 2_000 * MS,
+            longest: 8_000 * MS,
+        };
+        let now = Instant::now();
+        let a = pin();
+        let short = 10 * MS;
+        assert_eq!(
+            flaps.down(a, PathKind::Lan, short, limits, || now),
+            Some(2_000 * MS)
+        );
+        assert_eq!(
+            flaps.down(a, PathKind::Lan, short, limits, || now),
+            Some(4_000 * MS)
+        );
+        limits.longest = 3_000 * MS;
+        assert_eq!(
+            flaps.down(a, PathKind::Lan, short, limits, || now),
+            Some(3_000 * MS)
+        );
     }
 
     #[test]
