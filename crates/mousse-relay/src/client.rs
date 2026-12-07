@@ -177,7 +177,7 @@ impl RelayConn {
                     }
                     return match RelayMessage::decode(&bytes) {
                         Ok(m) => {
-                            if m == RelayMessage::Spliced {
+                            if matches!(m, RelayMessage::Spliced { .. }) {
                                 self.spliced = true;
                             }
                             Received::Relay(m)

@@ -51,7 +51,7 @@ type Ws = WebSocketStream<BufReader<Box<dyn crate::Io>>>;
 /// connection's queue once written (forwarded peer bytes); `control` marks
 /// a relay message, counted against `RELAY_CONTROL_QUEUE_MESSAGES`.
 struct Cmd {
-    bytes: Vec<u8>,
+    bytes: mousse_net_core::relay::WireBytes,
     class: Class,
     permits: usize,
     control: bool,
@@ -265,7 +265,7 @@ impl Shared {
                     {
                         let class = h.peer.map(|(_, c)| c).unwrap_or(Class::Interactive);
                         let _ = h.tx.send(Cmd {
-                            bytes,
+                            bytes: bytes.into(),
                             class,
                             permits,
                             control: false,
@@ -917,7 +917,7 @@ async fn write_one(
         control.fetch_sub(1, Ordering::Relaxed);
     }
     shared.egress.take(cmd.bytes.len(), cmd.class).await;
-    match tokio::time::timeout(wait, sink.send(Message::Binary(cmd.bytes.into()))).await {
+    match tokio::time::timeout(wait, sink.send(Message::Binary(cmd.bytes.to_vec().into()))).await {
         Ok(Ok(())) => Sent::Done,
         Ok(Err(_)) => Sent::Broken,
         Err(_) => Sent::Stuck,

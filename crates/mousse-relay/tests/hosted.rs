@@ -204,8 +204,14 @@ impl Hosted {
             proof: target.accept_proof(&self.id, &circuit, &acc.binding),
         };
         acc.send(&msg).await.unwrap();
-        assert_eq!(relay(&mut leg).await, RelayMessage::Spliced);
-        assert_eq!(relay(&mut acc).await, RelayMessage::Spliced);
+        assert_eq!(
+            relay(&mut leg).await,
+            RelayMessage::Spliced { observe: None }
+        );
+        assert_eq!(
+            relay(&mut acc).await,
+            RelayMessage::Spliced { observe: None }
+        );
         (leg, acc)
     }
 

@@ -1,0 +1,178 @@
+{
+  "derivation": {
+    "mac_key": "03b69f5385da2369c24c5e6f3747b4d5ba8b4dd20bd0ab32db50ebacb3b93642",
+    "observe_secret": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "token_id": "236cceddf50f2677583534e4b9e1e671"
+  },
+  "dropped_probes": [
+    {
+      "hex": "014d4e4f01010000236cceddf50f2677583534e4b9e1e671b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b200000000000000001b88ac9ab7dc40d66f54dbdf634503",
+      "why": "short"
+    },
+    {
+      "hex": "014d4e4f01010000236cceddf50f2677583534e4b9e1e671b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20000000000000000",
+      "why": "truncated_no_mac"
+    },
+    {
+      "hex": "014d4e4f01010000236cceddf50f2677583534e4b9e1e671b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b200000000000000001b88ac9ab7dc40d66f54dbdf6345032700",
+      "why": "long"
+    },
+    {
+      "hex": "014c4e4f01010000236cceddf50f2677583534e4b9e1e671b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b200000000000000001b88ac9ab7dc40d66f54dbdf63450327",
+      "why": "magic"
+    },
+    {
+      "hex": "014d4e4f00010000236cceddf50f2677583534e4b9e1e671b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b200000000000000001b88ac9ab7dc40d66f54dbdf63450327",
+      "why": "version"
+    },
+    {
+      "hex": "014d4e4f01000000236cceddf50f2677583534e4b9e1e671b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b200000000000000001b88ac9ab7dc40d66f54dbdf63450327",
+      "why": "type"
+    },
+    {
+      "hex": "014d4e4f01010100236cceddf50f2677583534e4b9e1e671b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b200000000000000001b88ac9ab7dc40d66f54dbdf63450327",
+      "why": "reserved_6"
+    },
+    {
+      "hex": "014d4e4f01010000236cceddf50f2677583534e4b9e1e671b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b201000000000000001b88ac9ab7dc40d66f54dbdf63450327",
+      "why": "reserved_40"
+    },
+    {
+      "hex": "014d4e4f01010000236cceddf50f2677583534e4b9e1e671b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b200000000000000001b88ac9ab7dc40d66f54dbdf63450326",
+      "why": "bad_mac"
+    },
+    {
+      "hex": "014d4e4f01010000236cceddf50f2677583534e4b9e1e671b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b200000000000000002b53150d73a36e6348862279dd062eb5",
+      "why": "mac_under_other_key"
+    },
+    {
+      "hex": "014d4e4f01010000f8b59716f6bbcb1c627148b7d908f335b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2000000000000000065f1aaaf1b1781dc89c625449d4e6fdd",
+      "why": "unknown_token"
+    }
+  ],
+  "messages": {
+    "malformed": [
+      {
+        "hex": "a600010102025820010101010101010101010101010101010101010101010101010101010101010103505b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b040005190d96",
+        "version": 1,
+        "why": "v2 RELAY_HELLO under version 1"
+      },
+      {
+        "hex": "a2000b015820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "version": 1,
+        "why": "SPLICED key 1 under version 1"
+      },
+      {
+        "hex": "a500010101025820010101010101010101010101010101010101010101010101010101010101010103505b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b0400",
+        "version": 2,
+        "why": "version 1 RELAY_HELLO under version 2"
+      },
+      {
+        "hex": "a600010102025820010101010101010101010101010101010101010101010101010101010101010103505b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b04000500",
+        "version": 2,
+        "why": "UDP port 0"
+      },
+      {
+        "hex": "a2000b01581fa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "version": 2,
+        "why": "observe secret of 31 bytes"
+      }
+    ],
+    "valid": [
+      {
+        "hex": "a600010102025820010101010101010101010101010101010101010101010101010101010101010103505b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b040005190d96",
+        "name": "RELAY_HELLO",
+        "udp_port": 3478,
+        "version": 2
+      },
+      {
+        "hex": "a2000b015820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "name": "SPLICED",
+        "observe_secret": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "version": 2
+      },
+      {
+        "hex": "a1000b",
+        "name": "SPLICED",
+        "observe_secret": null,
+        "version": 2
+      }
+    ]
+  },
+  "probe": {
+    "hex": "014d4e4f01010000236cceddf50f2677583534e4b9e1e671b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b200000000000000001b88ac9ab7dc40d66f54dbdf63450327",
+    "nonce": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+  },
+  "rejected_responses": [
+    {
+      "error": "malformed",
+      "hex": "014d4e5201020000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b204cb007109000000000000000000000000ca6c0000000000f71facfa0ac95c84b19f072c629e25",
+      "why": "short"
+    },
+    {
+      "error": "malformed",
+      "hex": "014d4e4f01020000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b204cb007109000000000000000000000000ca6c00000000006b8c15159174e9d72ea5997a19a4414d",
+      "why": "magic"
+    },
+    {
+      "error": "malformed",
+      "hex": "014d4e5202020000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b204cb007109000000000000000000000000ca6c00000000006917c131668b128dba1b7e041f40534b",
+      "why": "version"
+    },
+    {
+      "error": "malformed",
+      "hex": "014d4e5201010000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b204cb007109000000000000000000000000ca6c00000000007c2dba84bc3b41bb090f0f6645a62100",
+      "why": "type"
+    },
+    {
+      "error": "malformed",
+      "hex": "014d4e5201020000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b205cb007109000000000000000000000000ca6c00000000006f4bd4c7626d4706efe96d09bc545fb3",
+      "why": "family"
+    },
+    {
+      "error": "malformed",
+      "hex": "014d4e5201020000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b204cb007109000100000000000000000000ca6c000000000016bd53ac3f5645eca7fadef9b6ce7b80",
+      "why": "ipv4_tail_not_zero"
+    },
+    {
+      "error": "malformed",
+      "hex": "014d4e5201020000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b204cb007109000000000000000000000000ca6c01000000009f97d6283b252c19e0823d19f873ba98",
+      "why": "reserved_43"
+    },
+    {
+      "error": "malformed",
+      "hex": "014d4e5201020000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20600000000000000000000ffffcb007109ca6c000000000006f932c2f454af87a9da208a0d5d9716",
+      "why": "ipv4_mapped_as_ipv6"
+    },
+    {
+      "error": "bad_mac",
+      "hex": "014d4e5201020000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b204cb007109000000000000000000000000ca6c0000000000f71fadfa0ac95c84b19f072c629e25ec",
+      "why": "bad_mac"
+    },
+    {
+      "error": "wrong_nonce",
+      "hex": "014d4e5201020000b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b304cb007109000000000000000000000000ca6c00000000005ac2246ddfa0de09dd1893b7ce44eec0",
+      "why": "other_nonce"
+    }
+  ],
+  "responses": [
+    {
+      "hex": "014d4e5201020000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b204cb007109000000000000000000000000ca6c0000000000f71facfa0ac95c84b19f072c629e25ec",
+      "name": "ipv4",
+      "reported": "203.0.113.9:51820",
+      "source": "203.0.113.9:51820"
+    },
+    {
+      "hex": "014d4e5201020000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20620010db800010002000000000000007701bb000000000001d2fbddb4b6afbf058438a929141e2c",
+      "name": "ipv6",
+      "reported": "[2001:db8:1:2::77]:443",
+      "source": "[2001:db8:1:2::77]:443"
+    },
+    {
+      "hex": "014d4e5201020000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b204cb007109000000000000000000000000ca6c0000000000f71facfa0ac95c84b19f072c629e25ec",
+      "name": "ipv4_mapped",
+      "reported": "203.0.113.9:51820",
+      "source": "[::ffff:203.0.113.9]:51820"
+    }
+  ]
+}

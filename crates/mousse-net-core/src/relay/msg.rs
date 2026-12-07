@@ -6,6 +6,8 @@ use std::fmt;
 use crate::cbor::{self, FieldError, Fields, Value};
 use crate::identity::{PublicKey, RawSignature};
 
+use super::observe::ObserveSecret;
+
 /// Largest relay message before splicing, in bytes (fixed).
 pub const RELAY_MESSAGE_MAX: usize = 16_384;
 
@@ -21,8 +23,12 @@ pub const ALLOW_INVITATIONS_MAX: usize = 8;
 /// Most lease ids in one `RELEASE` (fixed).
 pub const RELEASE_MAX: usize = 4;
 
-/// The relay protocol version in `RELAY_HELLO`.
+/// The relay protocol version in `RELAY_HELLO` (subprotocol `mousse-relay.1`).
 pub const RELAY_VERSION: u64 = 1;
+
+/// Relay protocol version 2 (subprotocol `mousse-relay.2`): UDP
+/// observation (section 15).
+pub const RELAY_VERSION_2: u64 = 2;
 
 /// Mode in `RELAY_HELLO`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -130,6 +136,8 @@ pub enum RelayMessage {
         boot_id: [u8; 16],
         /// The relay's mode.
         mode: Mode,
+        /// Version 2 only: the relay's UDP observation port.
+        udp_port: Option<u16>,
     },
     /// 2, target → relay.
     Register {
@@ -208,7 +216,10 @@ pub enum RelayMessage {
         proof: RawSignature,
     },
     /// 11, relay → both legs.
-    Spliced,
+    Spliced {
+        /// Version 2 only: this leg's observe secret, on call circuits.
+        observe: Option<ObserveSecret>,
+    },
     /// 12, relay → caller or joiner.
     Unreachable,
     /// 13, target → relay.
@@ -341,7 +352,7 @@ impl RelayMessage {
             Self::Join { .. } => 8,
             Self::Incoming { .. } => 9,
             Self::Accept { .. } => 10,
-            Self::Spliced => 11,
+            Self::Spliced { .. } => 11,
             Self::Unreachable => 12,
             Self::Promote { .. } => 13,
             Self::Lease { .. } => 14,
@@ -368,7 +379,7 @@ impl RelayMessage {
             Self::Join { .. } => "JOIN",
             Self::Incoming { .. } => "INCOMING",
             Self::Accept { .. } => "ACCEPT",
-            Self::Spliced => "SPLICED",
+            Self::Spliced { .. } => "SPLICED",
             Self::Unreachable => "UNREACHABLE",
             Self::Promote { .. } => "PROMOTE",
             Self::Lease { .. } => "LEASE",
@@ -390,11 +401,35 @@ impl RelayMessage {
                 | Self::Registered { .. }
                 | Self::AllowSetOk { .. }
                 | Self::Incoming { .. }
-                | Self::Spliced
+                | Self::Spliced { .. }
                 | Self::Unreachable
                 | Self::LeaseStatus { .. }
                 | Self::Refused { .. }
         )
+    }
+
+    /// Canonical CBOR bytes in a [`WireBytes`]: a `SPLICED` carrying an
+    /// observe secret is encoded straight into a zeroizing buffer marked
+    /// secret (no other copy of the secret is made); anything else is
+    /// [`RelayMessage::encode`].
+    pub fn encode_wire(&self) -> WireBytes {
+        if let Self::Spliced {
+            observe: Some(secret),
+        } = self
+        {
+            let mut v = zeroize::Zeroizing::new(Vec::with_capacity(64));
+            v.push(0xa2);
+            v.extend(cbor::encode(&Value::Uint(0)));
+            v.extend(cbor::encode(&Value::Uint(self.kind())));
+            v.extend(cbor::encode(&Value::Uint(1)));
+            v.extend([0x58, 0x20]);
+            v.extend_from_slice(secret.expose());
+            return WireBytes {
+                bytes: v,
+                secret: true,
+            };
+        }
+        WireBytes::from(self.encode())
     }
 
     /// Canonical CBOR bytes.
@@ -408,12 +443,18 @@ impl RelayMessage {
                 nonce,
                 boot_id,
                 mode,
-            } => entries.extend([
-                (1, u(*version)),
-                (2, b(nonce)),
-                (3, b(boot_id)),
-                (4, u(*mode as u64)),
-            ]),
+                udp_port,
+            } => {
+                entries.extend([
+                    (1, u(*version)),
+                    (2, b(nonce)),
+                    (3, b(boot_id)),
+                    (4, u(*mode as u64)),
+                ]);
+                if let Some(port) = udp_port {
+                    entries.push((5, u(u64::from(*port))));
+                }
+            }
             Self::Register { key, proof, hosted } => {
                 entries.extend([(1, b(key.as_bytes())), (2, b(proof.as_bytes()))]);
                 if let Some((token, threshold)) = hosted {
@@ -483,7 +524,12 @@ impl RelayMessage {
                 circuit,
                 proof,
             } => entries.extend([(1, b(handle)), (2, b(circuit)), (3, b(proof.as_bytes()))]),
-            Self::Spliced | Self::Unreachable => {}
+            Self::Spliced { observe } => {
+                if let Some(secret) = observe {
+                    entries.push((1, b(secret.expose())));
+                }
+            }
+            Self::Unreachable => {}
             Self::Promote { circuit, caller } => entries.extend([(1, b(circuit)), (2, b(caller))]),
             Self::Lease { block } => entries.push((1, b(block))),
             Self::LeaseStatus { entries: list } => entries.push((
@@ -521,8 +567,16 @@ impl RelayMessage {
         cbor::encode(&Value::Map(entries))
     }
 
-    /// Decode and check every field rule of `relay.md` 4.2.
+    /// Decode a version 1 message and check every field rule of `relay.md`
+    /// 4.2. Every version 2 key is rejected.
     pub fn decode(bytes: &[u8]) -> Result<Self, MessageError> {
+        Self::decode_as(bytes, RELAY_VERSION)
+    }
+
+    /// Decode a message on a connection that negotiated `version` (1 or 2,
+    /// `relay.md` 15.1). Under version 1 this is byte-exact version 1.
+    pub fn decode_as(bytes: &[u8], version: u64) -> Result<Self, MessageError> {
+        let v2 = version == RELAY_VERSION_2;
         if bytes.len() > RELAY_MESSAGE_MAX {
             return Err(MessageError::TooLarge);
         }
@@ -530,12 +584,22 @@ impl RelayMessage {
         let kind = f.uint(0)?;
         let msg = match kind {
             1 => {
-                let version = f.uint(1)?;
-                if version != RELAY_VERSION {
+                let hello_version = f.uint(1)?;
+                if hello_version != version || !(1..=2).contains(&version) {
                     return Err(FieldError::Invalid(1).into());
                 }
+                let udp_port = if v2 {
+                    let port = f.uint(5)?;
+                    if !(1..=65_535).contains(&port) {
+                        return Err(FieldError::Invalid(5).into());
+                    }
+                    Some(port as u16)
+                } else {
+                    None
+                };
                 Self::Hello {
                     version,
+                    udp_port,
                     nonce: f.fixed(2)?,
                     boot_id: f.fixed(3)?,
                     mode: match f.uint(4)? {
@@ -649,7 +713,26 @@ impl RelayMessage {
                 circuit: f.fixed(2)?,
                 proof: proof_field(&mut f, 3)?,
             },
-            11 => Self::Spliced,
+            11 => Self::Spliced {
+                // Under version 1 key 1 is left in place and `finish` rejects it.
+                observe: if v2 {
+                    match f.optional(1) {
+                        None => None,
+                        Some(v) => {
+                            // The decoder's heap copy of the secret is wiped
+                            // before it is freed, also on a length error.
+                            let mut v = v;
+                            let secret = fixed_value::<32>(&v, 1);
+                            if let Value::Bytes(b) = &mut v {
+                                zeroize::Zeroize::zeroize(b);
+                            }
+                            Some(ObserveSecret::from_bytes(secret?))
+                        }
+                    }
+                } else {
+                    None
+                },
+            },
             12 => Self::Unreachable,
             13 => Self::Promote {
                 circuit: f.fixed(1)?,
@@ -731,6 +814,7 @@ mod tests {
                 nonce: [1; 32],
                 boot_id: [2; 16],
                 mode: Mode::SelfHosted,
+                udp_port: None,
             },
             RelayMessage::Register {
                 key: k.public_key(),
@@ -789,7 +873,7 @@ mod tests {
                 circuit: [9; 16],
                 proof: sig,
             },
-            RelayMessage::Spliced,
+            RelayMessage::Spliced { observe: None },
             RelayMessage::Unreachable,
             RelayMessage::Promote {
                 circuit: [9; 16],
@@ -869,5 +953,61 @@ mod tests {
             RelayMessage::decode(&vec![0u8; RELAY_MESSAGE_MAX + 1]),
             Err(MessageError::TooLarge)
         );
+    }
+}
+
+/// An encoded relay message on its way to a connection. Always zeroized on
+/// drop; one that carries a secret (`SPLICED` with an observe secret) shows
+/// only its length in `Debug`.
+#[derive(Clone)]
+pub struct WireBytes {
+    bytes: zeroize::Zeroizing<Vec<u8>>,
+    secret: bool,
+}
+
+impl WireBytes {
+    /// Whether these bytes carry a secret.
+    pub fn is_secret(&self) -> bool {
+        self.secret
+    }
+}
+
+impl From<Vec<u8>> for WireBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes: zeroize::Zeroizing::new(bytes),
+            secret: false,
+        }
+    }
+}
+
+impl std::ops::Deref for WireBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl AsRef<[u8]> for WireBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl PartialEq for WireBytes {
+    fn eq(&self, other: &Self) -> bool {
+        *self.bytes == *other.bytes
+    }
+}
+
+impl Eq for WireBytes {}
+
+impl fmt::Debug for WireBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.secret {
+            write!(f, "WireBytes(<secret, {} bytes>)", self.bytes.len())
+        } else {
+            f.debug_tuple("WireBytes").field(&*self.bytes).finish()
+        }
     }
 }
