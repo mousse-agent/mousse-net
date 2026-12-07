@@ -143,14 +143,23 @@ Rules:
 - Silent drop for any other size, bad magic, version or type, non-zero
   reserved bytes, unknown token id, bad MAC, or over a rate limit. The
   relay never answers anything it cannot authenticate.
-- Checks, in this order: layout; `RELAY_OBSERVE_GLOBAL` (2000 per
-  second); token lookup and MAC; replay; `RELAY_OBSERVE_PER_TOKEN` (burst
-  3, then 1 per 2 s); `RELAY_OBSERVE_PER_SOURCE` (10 per second per
-  `IpKey`). All limits are new, in `core/relay/limits.rs`, tighten-only.
-  HMAC over 48 bytes is cheap, so nothing costly runs before the global
-  limit.
-- **Replay:** a probe whose nonce this token has already seen in the
-  last 10 s is dropped. The relay keeps the last 8 nonces per token.
+- Checks, in this order: layout; token lookup and MAC; replay;
+  `RELAY_OBSERVE_PER_TOKEN` (burst 3, then 1 per 2 s);
+  `RELAY_OBSERVE_PER_SOURCE` (10 per second per `IpKey`);
+  `RELAY_OBSERVE_GLOBAL` (2000 responses per second). All limits are new,
+  in `core/relay/limits.rs`, tighten-only.
+- **Unauthenticated work costs no budget.** A probe that fails layout,
+  lookup or MAC is dropped after one table lookup and one HMAC over 48
+  bytes, and counts against no limit, so a flood of forged probes from
+  spoofed sources cannot use up the budget valid probes need. The
+  global limit counts only probes that will be answered.
+- **Replay:** a probe whose nonce this token has already answered in the
+  last 10 s is dropped. Only answered probes record their nonce. The
+  per-token limit answers at most 8 probes per 10 s, so a store of the
+  last 8 answered nonces per token covers the whole window.
+- The relay processes due timers before it checks a probe, so a token
+  whose circuit has hit its idle deadline gets no answer at that
+  instant.
 - The per-source table is bounded (`RELAY_OBSERVE_SOURCES`, 4096
   entries) and an entry expires 10 s after its last use. A source is
   inserted only after its probe passes the MAC, replay and per-token
@@ -260,8 +269,9 @@ key per sending role.
 2. The host keeps a fresh observation from the moment its relayed
    session is live (refreshed after 20 s), so it never observes on the
    offer's path. If that first observation is still pending when the
-   offer arrives, the host waits for it up to 500 ms, then answers with
-   what it has. It arms the attempt, answers, and at once pings every
+   offer arrives, the host holds its answer until the observation ends
+   (at most the 1000 ms observation timeout), so the answer carries the
+   host's public tuple whenever there is one. It arms the attempt, answers, and at once pings every
    caller candidate.
 3. On the answer, the caller pings every host candidate.
 4. Ping waves at 0, 100, 250, 500, 900, 1400 and 2000 ms, 20 ms apart
@@ -274,9 +284,12 @@ key per sending role.
 6. The caller starts a QUIC connect to the first working tuple (and to
    later ones, in parallel, at most 3). The first to pass the outer
    handshake and inner step 1 wins; the rest close.
-7. Hard deadline 4 s per attempt from the offer. If observation fails
-   and neither side has a LAN or global IPv6 candidate, the attempt ends
-   at 1 s with no pings.
+7. Hard deadline 4 s per attempt from the offer. If the caller's
+   observation fails and neither side has an eligible (§3) LAN or global
+   IPv6 candidate, the caller sends no offer and the attempt ends when
+   its observation times out, 1 s after it started. Deadlines are checked
+   against the event's time before any state change, so a late answer or
+   a handshake that completes after the deadline does not win.
 
 ### 4.3 Host admission
 
@@ -306,6 +319,15 @@ key per sending role.
   the expected caller fingerprint.
 - An armed attempt expires 5 s after the answer, or at once when the
   grant is removed, the relayed connection closes, or the attempt wins.
+- **No path after removal.** A QUIC connection still in admission
+  (outer handshake or inner step 1 running) when its grant is removed is
+  closed. The live grant is checked again, under the same lock that
+  removal takes, when the connection is registered as a path, so a
+  revoked caller never gains a direct path.
+- **Quinn's own sends obey the rules.** Every datagram quinn sends goes
+  through the shared socket, which drops it when its destination fails
+  the §3 rules. This covers path validation after a client migrates
+  (bounded anyway by QUIC's 3× anti-amplification limit).
   At most 4 armed attempts per endpoint.
 
 ### 4.4 Shared socket
@@ -332,7 +354,8 @@ No `unsafe`. Raw sends for probes and pings go through the same socket.
 | cone | symmetric | works (caller learns the host's port from its ping) |
 | symmetric | port-restricted or symmetric | fails cleanly, stays on relay |
 | same LAN | same LAN | LAN candidate wins |
-| UDP blocked | any | verdict 1 s after the caller starts observing, stays on relay |
+| UDP blocked, no LAN or IPv6 candidate | any | verdict 1 s after the caller starts observing, stays on relay |
+| UDP blocked, LAN or IPv6 candidates | any | verdict at the 4 s attempt deadline, stays on relay |
 
 ## 5. net-io API and switching
 
