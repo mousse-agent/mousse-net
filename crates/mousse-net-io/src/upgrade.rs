@@ -126,7 +126,7 @@ impl PathFlaps {
         }
         let entry = flaps.entry((pin, kind)).or_insert(Flaps {
             until: now,
-            next: limits.first,
+            next: limits.first.min(limits.longest),
         });
         let set = entry.next;
         entry.until = now + set;
@@ -190,6 +190,26 @@ mod tests {
         assert_eq!(next_wait(5 * MS, 300 * MS), 10 * MS);
         assert_eq!(next_wait(200 * MS, 300 * MS), 300 * MS);
         assert_eq!(next_wait(Duration::MAX, 300 * MS), 300 * MS);
+    }
+
+    #[test]
+    fn first_hold_off_is_capped_at_longest() {
+        let flaps = PathFlaps::default();
+        let limits = FlapLimits {
+            stable: 60_000 * MS,
+            first: 5_000 * MS,
+            longest: 3_000 * MS,
+        };
+        let now = Instant::now();
+        let a = pin();
+        assert_eq!(
+            flaps.down(a, PathKind::Lan, 10 * MS, limits, || now),
+            Some(3_000 * MS)
+        );
+        assert_eq!(
+            flaps.down(a, PathKind::Lan, 10 * MS, limits, || now),
+            Some(3_000 * MS)
+        );
     }
 
     #[test]
