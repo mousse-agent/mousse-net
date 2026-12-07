@@ -2,7 +2,7 @@
 
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 
 use quinn::{Connection, RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -15,12 +15,22 @@ pub struct QuicPipe {
     conn: Connection,
     send: SendStream,
     recv: RecvStream,
+    finished: bool,
 }
+
+/// How long a cleanly shut down pipe keeps its connection open so queued
+/// bytes (the inner GOAWAY included) reach the peer.
+pub const DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl QuicPipe {
     /// Wrap a stream of `conn`.
     pub fn new(conn: Connection, send: SendStream, recv: RecvStream) -> Self {
-        Self { conn, send, recv }
+        Self {
+            conn,
+            send,
+            recv,
+            finished: false,
+        }
     }
 
     /// Open the caller's stream 0 on `conn`.
@@ -43,6 +53,19 @@ impl QuicPipe {
 
 impl Drop for QuicPipe {
     fn drop(&mut self) {
+        // After a clean shutdown the FIN and the bytes before it may still
+        // be queued: keep the connection until the peer closes it, or
+        // `DRAIN`. An abort (no shutdown) closes at once.
+        if self.finished {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let conn = self.conn.clone();
+                rt.spawn(async move {
+                    let _ = tokio::time::timeout(DRAIN, conn.closed()).await;
+                    conn.close(0u32.into(), b"");
+                });
+                return;
+            }
+        }
         self.conn.close(0u32.into(), b"");
     }
 }
@@ -73,6 +96,10 @@ impl AsyncWrite for QuicPipe {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.send).poll_shutdown(cx)
+        let r = ready!(Pin::new(&mut self.send).poll_shutdown(cx));
+        if r.is_ok() {
+            self.finished = true;
+        }
+        Poll::Ready(r)
     }
 }

@@ -70,6 +70,19 @@ pub fn is_long_header(first: u8) -> bool {
     first & 0x80 != 0
 }
 
+/// Receive batches handled in one `poll_recv` before it yields.
+pub const MAX_BATCHES_PER_POLL: usize = 32;
+
+/// The rule every quinn send passes before any punch-layer filter: never
+/// to an unspecified, multicast or broadcast address, or port 0.
+pub fn default_destination_ok(to: SocketAddr) -> bool {
+    let ip = to.ip().to_canonical();
+    let bad = ip.is_unspecified()
+        || ip.is_multicast()
+        || matches!(ip, std::net::IpAddr::V4(v4) if v4.is_broadcast());
+    to.port() != 0 && !bad
+}
+
 /// Decides whether quinn may send to a destination (§3 candidate rules,
 /// supplied by the punch layer).
 pub type SendFilter = Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>;
@@ -207,12 +220,14 @@ impl AsyncUdpSocket for Demux {
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
         // A destination the punch layer's candidate rules (§3) refuse is
         // dropped as if lost.
-        let refused = self
-            .send_filter
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|f| !f(transmit.destination));
+        let to = transmit.destination;
+        let refused = !default_destination_ok(to)
+            || self
+                .send_filter
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|f| !f(to));
         if refused {
             return Ok(());
         }
@@ -225,13 +240,17 @@ impl AsyncUdpSocket for Demux {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        loop {
+        // Bounded work per poll: a stream of datagrams that are all
+        // dropped or diverted must not hold the worker.
+        for _ in 0..MAX_BATCHES_PER_POLL {
             let n = ready!(self.inner.poll_recv(cx, bufs, meta))?;
             let kept = self.filter(n, bufs, meta);
             if kept > 0 {
                 return Poll::Ready(Ok(kept));
             }
         }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -541,8 +560,9 @@ impl Socket {
         });
     }
 
-    /// Set (or clear) the filter quinn's own sends must pass (§4.3): a
-    /// refused destination is dropped as if lost.
+    /// Set (or clear) the filter quinn's own sends must pass (§4.3), on
+    /// top of [`default_destination_ok`]: a refused destination is dropped
+    /// as if lost. The punch layer supplies the §3 candidate rules here.
     pub fn set_send_filter(&self, filter: Option<SendFilter>) {
         *self.send_filter.write().unwrap_or_else(|e| e.into_inner()) = filter;
     }
@@ -604,6 +624,23 @@ mod tests {
         assert_eq!(lane(Some(0x00)), Lane::Drop);
         assert_eq!(lane(Some(0x80)), Lane::Drop);
         assert_eq!(lane(None), Lane::Drop);
+    }
+
+    #[test]
+    fn the_default_send_rule_drops_unroutable_destinations() {
+        for bad in [
+            "0.0.0.0:443",
+            "224.0.0.1:443",
+            "255.255.255.255:443",
+            "[ff02::1]:443",
+            "[::]:443",
+            "192.0.2.1:0",
+        ] {
+            assert!(!default_destination_ok(bad.parse().unwrap()), "{bad}");
+        }
+        for ok in ["127.0.0.1:443", "192.0.2.1:443", "[2001:db8::1]:443"] {
+            assert!(default_destination_ok(ok.parse().unwrap()), "{ok}");
+        }
     }
 
     /// A GRO batch with mixed segments: punch and observation go to their

@@ -29,7 +29,19 @@ struct QuicHost {
     socket: Arc<Socket>,
     key: OuterKey,
     addr: SocketAddr,
+    admission: Admission<u32>,
+    caller_pin: OuterPin,
     task: JoinHandle<()>,
+}
+
+impl QuicHost {
+    /// Arm `source` for an attempt whose caller key is `pin`.
+    fn arm(&self, source: SocketAddr, pin: OuterPin, tag: u32) {
+        let pins = OuterPins::new();
+        pins.insert(pin);
+        self.admission
+            .arm(source, server_config(&self.key, pins, 16).unwrap(), tag);
+    }
 }
 
 /// A QUIC listener in front of `host`: each accepted connection takes a
@@ -43,41 +55,46 @@ fn quic_host(host: &TestHost, caller_pin: OuterPin) -> QuicHost {
 fn quic_host_with(host: &TestHost, caller_pin: OuterPin, hold: bool) -> QuicHost {
     let socket = loopback_socket();
     let key = OuterKey::generate();
-    let pins = OuterPins::new();
-    pins.insert(caller_pin);
-    socket.set_server(Some(server_config(&key, pins, 16).unwrap()));
+    // The endpoint's own config pins nothing: every handshake runs with
+    // its attempt's config (`Admission::arm`).
+    socket.set_server(Some(server_config(&key, OuterPins::new(), 16).unwrap()));
     let endpoint = socket.endpoint(false).unwrap();
     let addr = socket.local_addr(false).unwrap();
     let inner = host.host.clone();
-    let task = tokio::spawn(async move {
-        let admission = Admission::new();
-        let mut held = Vec::new();
-        while let Some(incoming) = endpoint.accept().await {
-            let Some(admitted) = admission.admit(&inner, incoming) else {
-                continue;
-            };
-            if hold {
-                held.push(admitted);
-                continue;
-            }
-            let inner = inner.clone();
-            tokio::spawn(async move {
-                let Ok((conn, slot, _hold)) = admitted.accept().await else {
-                    return;
+    let admission = Admission::new();
+    let task = tokio::spawn({
+        let admission = admission.clone();
+        async move {
+            let mut held = Vec::new();
+            while let Some(incoming) = endpoint.accept().await {
+                let Some(admitted) = admission.admit(&inner, incoming) else {
+                    continue;
                 };
-                let Ok(pipe) = QuicPipe::accept(conn).await else {
-                    return;
-                };
-                if let Ok(conn) = inner.accept_admitted(pipe, slot).await {
-                    serve_echo(conn, Arc::new(AtomicUsize::new(0))).await;
+                if hold {
+                    held.push(admitted);
+                    continue;
                 }
-            });
+                let inner = inner.clone();
+                tokio::spawn(async move {
+                    let Ok((conn, _tag, slot, _hold)) = admitted.accept().await else {
+                        return;
+                    };
+                    let Ok(pipe) = QuicPipe::accept(conn).await else {
+                        return;
+                    };
+                    if let Ok(conn) = inner.accept_admitted(pipe, slot).await {
+                        serve_echo(conn, Arc::new(AtomicUsize::new(0))).await;
+                    }
+                });
+            }
         }
     });
     QuicHost {
         socket,
         key,
         addr,
+        admission,
+        caller_pin,
         task,
     }
 }
@@ -102,6 +119,7 @@ fn punch_both(caller: &Socket, host: &QuicHost) {
     let until = Instant::now() + Duration::from_secs(10);
     let caller_addr = caller.local_addr(false).unwrap();
     host.socket.allow_source(caller_addr, until);
+    host.arm(caller_addr, host.caller_pin, 0);
     caller.allow_source(host.addr, until);
 }
 
@@ -186,7 +204,9 @@ async fn an_unpunched_source_gets_no_answer() {
     let caller_key = OuterKey::generate();
     let qhost = quic_host(&host, caller_key.pin());
     let socket = loopback_socket();
-    // Only the caller lets the host in.
+    // The attempt is armed but the host's socket never saw a punch from
+    // the caller; only the caller lets the host in.
+    qhost.arm(socket.local_addr(false).unwrap(), caller_key.pin(), 0);
     socket.allow_source(qhost.addr, Instant::now() + Duration::from_secs(10));
 
     let err = quic_connect(&socket, &caller_key, qhost.key.pin(), qhost.addr)
@@ -258,4 +278,70 @@ async fn a_refused_destination_gets_no_quic_send() {
     );
     qhost.task.abort();
     host.stop().await;
+}
+
+/// A tuple armed for one attempt cannot finish the outer handshake with
+/// another attempt's caller key: each handshake pins only its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_is_bound_to_its_attempts_key() {
+    let host = TestHost::start(new_signer()).await;
+    let key_a = OuterKey::generate();
+    let key_b = OuterKey::generate();
+    let qhost = quic_host(&host, key_a.pin());
+    let socket = loopback_socket();
+    punch_both(&socket, &qhost);
+    // Another tuple is armed for attempt B.
+    qhost.arm("127.0.0.1:9".parse().unwrap(), key_b.pin(), 1);
+
+    if let Ok(conn) = quic_connect(&socket, &key_b, qhost.key.pin(), qhost.addr).await {
+        let _ = within("host closes", conn.closed()).await;
+    }
+    assert_eq!(host.accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(quic_connect(&socket, &key_a, qhost.key.pin(), qhost.addr)
+        .await
+        .is_ok());
+    qhost.task.abort();
+    host.stop().await;
+}
+
+/// Bytes written just before a clean shutdown reach the peer although
+/// the pipe is dropped at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bytes_before_shutdown_arrive() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let caller_key = OuterKey::generate();
+    let host_key = OuterKey::generate();
+    let host = loopback_socket();
+    let pins = OuterPins::new();
+    pins.insert(caller_key.pin());
+    host.set_server(Some(server_config(&host_key, pins, 16).unwrap()));
+    let endpoint = host.endpoint(false).unwrap();
+    let host_addr = host.local_addr(false).unwrap();
+    let caller = loopback_socket();
+    let until = Instant::now() + Duration::from_secs(10);
+    host.allow_source(caller.local_addr(false).unwrap(), until);
+    caller.allow_source(host_addr, until);
+
+    let payload = vec![7u8; 256 * 1024];
+    let server = tokio::spawn({
+        let payload = payload.clone();
+        async move {
+            let conn = endpoint.accept().await.unwrap().await.unwrap();
+            let mut pipe = QuicPipe::accept(conn).await.unwrap();
+            pipe.write_all(&payload).await.unwrap();
+            pipe.shutdown().await.unwrap();
+            drop(pipe);
+        }
+    });
+    let conn = quic_connect(&caller, &caller_key, host_key.pin(), host_addr)
+        .await
+        .unwrap();
+    let mut pipe = QuicPipe::open(conn).await.unwrap();
+    pipe.write_all(b"x").await.unwrap();
+    let mut got = Vec::new();
+    within("read to end", pipe.read_to_end(&mut got))
+        .await
+        .unwrap();
+    assert_eq!(got, payload);
+    server.await.unwrap();
 }
