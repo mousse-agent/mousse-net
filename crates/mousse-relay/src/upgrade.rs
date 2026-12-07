@@ -10,6 +10,8 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 pub const PATH: &str = "/mousse-relay/1";
 /// WebSocket subprotocol.
 pub const SUBPROTOCOL: &str = "mousse-relay.1";
+/// The version 2 subprotocol (UDP observation, `relay.md` 15.1).
+pub const SUBPROTOCOL_2: &str = "mousse-relay.2";
 /// Largest WebSocket message, either way (fixed).
 pub const WS_MESSAGE_MAX: usize = mousse_net_core::relay::msg::WS_MESSAGE_MAX;
 
@@ -56,7 +58,9 @@ fn has_token(req: &httparse::Request<'_, '_>, name: &str, token: &str) -> bool {
 
 /// Read the upgrade request from `stream`, check it, and answer `101`, or
 /// answer an error status and fail. Reads nothing past the request.
-pub async fn accept<S>(stream: &mut S, max_bytes: usize) -> Result<(), UpgradeError>
+/// Selects `mousse-relay.2` only when it was offered and `observe` is on,
+/// otherwise `mousse-relay.1`; returns the selected relay version.
+pub async fn accept<S>(stream: &mut S, max_bytes: usize, observe: bool) -> Result<u64, UpgradeError>
 where
     S: AsyncBufRead + AsyncWrite + Unpin,
 {
@@ -103,7 +107,9 @@ where
                     .any(|v| v.trim() == "13")
             {
                 Some(("400 Bad Request", "not a WebSocket upgrade"))
-            } else if !has_token(&req, "Sec-WebSocket-Protocol", SUBPROTOCOL) {
+            } else if !(has_token(&req, "Sec-WebSocket-Protocol", SUBPROTOCOL)
+                || observe && offers_v2(&req))
+            {
                 Some(("400 Bad Request", "wrong subprotocol"))
             } else {
                 None
@@ -119,13 +125,28 @@ where
         let _ = respond(stream, "400 Bad Request", "").await;
         return Err(refuse("no key"));
     };
+    let v2 = observe && offers_v2(&req);
+    let (version, chosen) = if v2 {
+        (2, SUBPROTOCOL_2)
+    } else {
+        (1, SUBPROTOCOL)
+    };
     let accept = derive_accept_key(key.trim().as_bytes());
     let extra = format!(
-        "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: {SUBPROTOCOL}\r\n"
+        "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: {chosen}\r\n"
     );
     respond(stream, "101 Switching Protocols", &extra)
         .await
-        .map_err(|_| UpgradeError::Closed)
+        .map_err(|_| UpgradeError::Closed)?;
+    Ok(version)
+}
+
+/// Whether the client offered `mousse-relay.2`. Must-fail control
+/// (phase7.relay `relay-selects-v2-unoffered`): any client counts as
+/// offering it.
+fn offers_v2(req: &httparse::Request<'_, '_>) -> bool {
+    cfg!(mousse_control = "relay-selects-v2-unoffered")
+        || has_token(req, "Sec-WebSocket-Protocol", SUBPROTOCOL_2)
 }
 
 async fn respond<S: AsyncWrite + Unpin>(
@@ -149,13 +170,21 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, BufReader};
 
-    async fn run(request: &str, max: usize) -> (Result<(), UpgradeError>, String, Vec<u8>) {
+    async fn run(request: &str, max: usize) -> (Result<u64, UpgradeError>, String, Vec<u8>) {
+        run_as(request, max, false).await
+    }
+
+    async fn run_as(
+        request: &str,
+        max: usize,
+        observe: bool,
+    ) -> (Result<u64, UpgradeError>, String, Vec<u8>) {
         let (client, server) = tokio::io::duplex(64 * 1024);
         let mut server = BufReader::new(server);
         let (mut cr, mut cw) = tokio::io::split(client);
         cw.write_all(request.as_bytes()).await.unwrap();
         cw.write_all(b"after").await.unwrap();
-        let result = accept(&mut server, max).await;
+        let result = accept(&mut server, max, observe).await;
         drop(cw);
         let mut leftover = vec![0u8; 5];
         let _ = server.read_exact(&mut leftover).await;
@@ -170,7 +199,7 @@ mod tests {
     #[tokio::test]
     async fn accepts_only_our_path_and_subprotocol_and_reads_nothing_more() {
         let (r, answer, leftover) = run(GOOD, 8192).await;
-        assert_eq!(r, Ok(()));
+        assert_eq!(r, Ok(1));
         assert!(answer.starts_with("HTTP/1.1 101"), "{answer}");
         assert!(answer.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
         assert!(answer.contains("Sec-WebSocket-Protocol: mousse-relay.1\r\n"));
@@ -195,5 +224,30 @@ mod tests {
         let (r, answer, _) = run(GOOD, 100).await;
         assert_eq!(r, Err(UpgradeError::TooLarge));
         assert!(answer.starts_with("HTTP/1.1 431"));
+    }
+
+    #[tokio::test]
+    async fn selects_v2_only_when_offered_and_observing() {
+        let both = GOOD.replace("other, mousse-relay.1", "mousse-relay.2, mousse-relay.1");
+        let only2 = GOOD.replace("other, mousse-relay.1", "mousse-relay.2");
+        let v1 = "Sec-WebSocket-Protocol: mousse-relay.1\r\n";
+        let v2 = "Sec-WebSocket-Protocol: mousse-relay.2\r\n";
+        let (r, answer, _) = run_as(&both, 8192, true).await;
+        assert_eq!(r, Ok(2));
+        assert!(answer.contains(v2), "{answer}");
+        // Observation off: version 1, byte for byte as before.
+        let (r, answer, _) = run_as(&both, 8192, false).await;
+        assert_eq!(r, Ok(1));
+        assert!(answer.contains(v1), "{answer}");
+        assert_eq!(answer, run(&both, 8192).await.1);
+        // Fails under relay-selects-v2-unoffered.
+        let (r, answer, _) = run_as(GOOD, 8192, true).await;
+        assert_eq!(r, Ok(1));
+        assert!(answer.contains(v1), "{answer}");
+        let (r, _, _) = run_as(&only2, 8192, true).await;
+        assert_eq!(r, Ok(2));
+        let (r, answer, _) = run_as(&only2, 8192, false).await;
+        assert!(r.is_err());
+        assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
     }
 }

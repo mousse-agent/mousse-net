@@ -13,6 +13,10 @@
 # If the server has no public address on its own network interface (it sits
 # behind the provider's NAT), change "auto" below to its public IP.
 #
+# Optional, direct connections: set MOUSSE_NET_RELAY_UDP_PORT=443 in the
+# mousse-relay service (systemctl edit mousse-relay) and allow UDP port 443 in
+# the firewall, with no proxy in front of it. Off by default.
+#
 # Upgrade later, keeping the relay identity and its authorized list:
 #        sudo mousse-relay-install --version <new version>
 #

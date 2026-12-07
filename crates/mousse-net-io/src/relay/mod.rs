@@ -12,6 +12,7 @@
 //! - [`target`]: one registration connection: `REGISTER` or `ENROLL`,
 //!   allow-set pushes, keepalive, `INCOMING` and accept legs.
 
+pub mod observe;
 pub mod outer;
 pub mod target;
 
@@ -21,6 +22,7 @@ use std::time::Duration;
 
 use mousse_net_core::relay::{close, Class, RefuseReason, RelayClientKey, RelayId, RelayMessage};
 
+pub use observe::{observe, Datagram, ObserveToken};
 pub use outer::{CloseWatch, RelayAddr, RelayLink, WsPipe};
 pub use target::{AllowSet, Proof, TargetCommand, TargetEvent, TargetLink};
 
@@ -102,8 +104,23 @@ pub async fn dial_call(
     class: Class,
     within: Duration,
 ) -> Result<WsPipe, RelayError> {
+    dial_call_as(addr, relay, handle, key, class, within, false).await
+}
+
+/// As [`dial_call`]; with `observe` the link offers relay version 2, and
+/// on a version 2 relay with observation on the pipe carries the leg's
+/// [`ObserveToken`] ([`WsPipe::take_observe_token`]).
+pub async fn dial_call_as(
+    addr: &RelayAddr,
+    relay: RelayId,
+    handle: [u8; 32],
+    key: &RelayClientKey,
+    class: Class,
+    within: Duration,
+    observe: bool,
+) -> Result<WsPipe, RelayError> {
     let started = tokio::time::Instant::now();
-    let mut link = RelayLink::connect(addr, relay, within).await?;
+    let mut link = RelayLink::connect_as(addr, relay, within, observe).await?;
     let msg = RelayMessage::Call {
         handle,
         key: key.public_key(),
@@ -111,13 +128,14 @@ pub async fn dial_call(
         class,
     };
     let left = within.saturating_sub(started.elapsed());
-    tokio::time::timeout(left, async {
+    let secret = tokio::time::timeout(left, async {
         link.send(&msg).await?;
         wait_spliced(&mut link).await
     })
     .await
     .map_err(|_| RelayError::Timeout)??;
-    Ok(link.into_pipe())
+    let token = link.observe_token(secret);
+    Ok(link.into_pipe().with_observe_token(token))
 }
 
 /// Join through the relay with an invitation tag (§B.7). On success the
@@ -134,19 +152,21 @@ pub async fn dial_join(
     let left = within.saturating_sub(started.elapsed());
     tokio::time::timeout(left, async {
         link.send(&RelayMessage::Join { handle, tag }).await?;
-        wait_spliced(&mut link).await
+        wait_spliced(&mut link).await.map(drop)
     })
     .await
     .map_err(|_| RelayError::Timeout)??;
     Ok(link.into_pipe())
 }
 
-async fn wait_spliced<S>(link: &mut RelayLink<S>) -> Result<(), RelayError>
+async fn wait_spliced<S>(
+    link: &mut RelayLink<S>,
+) -> Result<Option<mousse_net_core::relay::ObserveSecret>, RelayError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     match link.recv().await? {
-        RelayMessage::Spliced { .. } => Ok(()),
+        RelayMessage::Spliced { observe } => Ok(observe),
         RelayMessage::Unreachable => Err(RelayError::Unreachable),
         RelayMessage::Refused { reason } => Err(RelayError::Refused(reason)),
         other => Err(RelayError::Protocol(format!(

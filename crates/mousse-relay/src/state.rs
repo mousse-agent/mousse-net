@@ -150,6 +150,9 @@ impl Drop for ShortLock {
     }
 }
 
+/// The UDP observation status file.
+const OBSERVE_STATUS: &str = "observe-status";
+
 impl StateDir {
     /// The directory at `path`, which must hold an identity.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, StateError> {
@@ -372,6 +375,20 @@ impl StateDir {
             .collect();
         self.write_atomic(AUTHORIZED, &json(&authorized))?;
         self.write_atomic(CODES, &json(&codes))
+    }
+
+    /// The running relay's UDP observation status (`relay.md` 15), for
+    /// `status --json`: `on <port>`, `off`, or `failed: <why>`. Never
+    /// holds a client address.
+    pub fn write_observe_status(&self, text: &str) -> Result<(), StateError> {
+        self.write_atomic(OBSERVE_STATUS, text.as_bytes())
+    }
+
+    /// The last [`StateDir::write_observe_status`], if any.
+    pub fn observe_status(&self) -> Option<String> {
+        fs::read_to_string(self.file(OBSERVE_STATUS))
+            .ok()
+            .map(|t| t.trim().to_owned())
     }
 
     /// Owner-only from creation, then renamed over `name`.

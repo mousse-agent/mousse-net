@@ -116,6 +116,17 @@ so dumps stay off without a shell to run `ulimit -c 0` (design §B.16).
 
 Upgrades change the digest and keep the volume.
 
+### UDP observation (optional)
+
+`mousse-relay run --udp-port N` (or `MOUSSE_NET_RELAY_UDP_PORT=N`) turns on
+relay protocol version 2: clients learn their public UDP address from the
+relay, for direct connections (`spec/relay.md` 15). It binds the IP of
+`--listen`; 0, the default, is off. Open UDP port N in the firewall with no
+proxy or load balancer in front of it: the relay answers each datagram's
+real source. If the port cannot be bound the relay runs without
+observation (version 1 only); `mousse-relay status --json` shows it under
+`observe` (`on <port>`, `off`, or `failed: <why>`).
+
 ### The template
 
 `cloud-init.yaml` is plain user data for any VPS that takes cloud-init

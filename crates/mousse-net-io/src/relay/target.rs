@@ -125,6 +125,8 @@ pub struct TargetLink {
     handle: [u8; 32],
     within: Duration,
     successor_overlap: Option<u64>,
+    /// Accept legs offer relay version 2 (observation).
+    observe: bool,
 }
 
 impl std::fmt::Debug for TargetLink {
@@ -195,12 +197,20 @@ impl TargetLink {
             handle: expected,
             within,
             successor_overlap,
+            observe: false,
         })
     }
 
     /// This registration's handle.
     pub fn handle(&self) -> [u8; 32] {
         self.handle
+    }
+
+    /// Accept legs offer relay version 2, so each spliced pipe carries its
+    /// leg's [`super::ObserveToken`] when the relay has observation on.
+    pub fn with_observe(mut self, on: bool) -> Self {
+        self.observe = on;
+        self
     }
 
     /// The relay's `RELAY_SUCCESSOR_OVERLAP_SECS`, from `REGISTERED` (self
@@ -325,6 +335,7 @@ impl TargetLink {
                                 }
                             };
                             tokio::spawn(accept_leg(
+                                self.observe,
                                 permit,
                                 self.addr.clone(),
                                 self.relay,
@@ -369,6 +380,7 @@ impl TargetLink {
 
 #[allow(clippy::too_many_arguments)]
 async fn accept_leg(
+    observe: bool,
     // Held until the leg is spliced or has failed.
     _permit: Option<OwnedSemaphorePermit>,
     addr: RelayAddr,
@@ -382,20 +394,21 @@ async fn accept_leg(
 ) {
     let leg = async {
         let started = Instant::now();
-        let mut link = RelayLink::connect(&addr, relay, within).await?;
+        let mut link = RelayLink::connect_as(&addr, relay, within, observe).await?;
         let msg = RelayMessage::Accept {
             handle: key.handle(&relay),
             circuit,
             proof: key.accept_proof(&relay, &circuit, &link.binding()),
         };
         let left = within.saturating_sub(started.elapsed());
-        tokio::time::timeout(left, async {
+        let secret = tokio::time::timeout(left, async {
             link.send(&msg).await?;
             wait_spliced(&mut link).await
         })
         .await
         .map_err(|_| RelayError::Timeout)??;
-        Ok::<_, RelayError>(link.into_pipe())
+        let token = link.observe_token(secret);
+        Ok::<_, RelayError>(link.into_pipe().with_observe_token(token))
     };
     let event = match leg.await {
         Ok(pipe) => TargetEvent::Incoming {

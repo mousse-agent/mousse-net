@@ -72,6 +72,7 @@ impl Hosted {
             ServerConfig {
                 state: dir,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                udp_port: 0,
                 limits: common::limits(&[]),
                 hosted: Some(HostedConfig {
                     settings: HostedSettings {

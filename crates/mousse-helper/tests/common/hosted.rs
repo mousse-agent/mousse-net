@@ -201,6 +201,7 @@ fn start_relay(
             limits: RelayLimits::DEFAULT
                 .with_overrides(&[("RELAY_STATE_POLL_MS", 100)])
                 .unwrap(),
+            udp_port: 0,
             hosted: Some(HostedConfig {
                 settings: HostedSettings {
                     plus_url: PlusUrl::parse(&issuer.url()).unwrap(),

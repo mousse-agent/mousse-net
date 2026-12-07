@@ -102,6 +102,8 @@ struct Core {
 
 struct Shared {
     core: Mutex<Core>,
+    /// UDP observation is on: upgrades may select `mousse-relay.2`.
+    observe: bool,
     limits: RelayLimits,
     /// Where the relay's time comes from. Its monotonic time keeps counting
     /// while the machine sleeps, so lease windows judged on the Plus clock
@@ -132,6 +134,9 @@ pub struct ServerConfig {
     pub limits: RelayLimits,
     /// Hosted mode, or `None` for a self-hosted relay. One mode per process.
     pub hosted: Option<HostedConfig>,
+    /// UDP observation port on the IP of `listen` (`relay.md` 15); 0 is
+    /// off. A bind failure turns observation off and shows in `status`.
+    pub udp_port: u16,
 }
 
 /// Hosted mode's settings.
@@ -151,6 +156,8 @@ pub const ISSUER_KEYS_FILE: &str = "issuer-keys";
 pub struct Running {
     /// The address it listens on.
     pub local_addr: SocketAddr,
+    /// The UDP observation address, when observation is on.
+    pub udp_addr: Option<SocketAddr>,
     /// Its relay id.
     pub relay_id: RelayId,
     stop: Option<oneshot::Sender<()>>,
@@ -514,7 +521,33 @@ async fn start_inner(
         .await
         .map_err(|e| format!("cannot listen on {}: {e}", config.listen))?;
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let mut relay = relay;
+    let udp = if config.udp_port == 0 {
+        let _ = config.state.write_observe_status("off");
+        None
+    } else {
+        let at = SocketAddr::new(config.listen.ip(), config.udp_port);
+        match tokio::net::UdpSocket::bind(at).await {
+            Ok(socket) => {
+                let addr = socket.local_addr().map_err(|e| e.to_string())?;
+                relay.set_udp_port(Some(addr.port()));
+                let _ = config
+                    .state
+                    .write_observe_status(&format!("on {}", addr.port()));
+                Some((socket, addr))
+            }
+            Err(e) => {
+                eprintln!("mousse-relay: UDP observation off: cannot bind {at}: {e}");
+                let _ = config
+                    .state
+                    .write_observe_status(&format!("failed: cannot bind {at}: {e}"));
+                None
+            }
+        }
+    };
+    let udp_addr = udp.as_ref().map(|(_, a)| *a);
     let shared = Arc::new(Shared {
+        observe: udp.is_some(),
         core: Mutex::new(Core {
             relay,
             conns: HashMap::new(),
@@ -540,15 +573,41 @@ async fn start_inner(
         let l = h.settings.limits;
         Duration::from_millis(l.final_report_wait_ms() + l.plus_timeout_ms())
     });
-    let task = tokio::spawn(serve(
-        shared, listener, acceptor, stop_rx, lock, plus, final_wait,
-    ));
+    let udp_task = udp.map(|(socket, _)| tokio::spawn(observe_udp(shared.clone(), socket)));
+    let task = tokio::spawn(async move {
+        let r = serve(shared, listener, acceptor, stop_rx, lock, plus, final_wait).await;
+        if let Some(t) = udp_task {
+            t.abort();
+        }
+        r
+    });
     Ok(Running {
         local_addr,
+        udp_addr,
         relay_id,
         stop: Some(stop_tx),
         task,
     })
+}
+
+/// UDP observation (`relay.md` 15.3): each datagram goes to the machine,
+/// and its one answer, if any, back to the source. Sources are neither
+/// logged nor stored here.
+async fn observe_udp(shared: Arc<Shared>, socket: tokio::net::UdpSocket) {
+    let mut buf = [0u8; 1500];
+    loop {
+        let Ok((n, source)) = socket.recv_from(&mut buf).await else {
+            continue;
+        };
+        let answer = {
+            let mut core = shared.core.lock().expect("core");
+            let now = shared.now();
+            core.relay.observe(now, source, &buf[..n])
+        };
+        if let Some(answer) = answer {
+            let _ = socket.send_to(&answer, source).await;
+        }
+    }
 }
 
 async fn serve(
@@ -641,23 +700,27 @@ async fn handshake(
     shared: &Shared,
     acceptor: TlsAcceptor,
     tcp: TcpStream,
-) -> Result<(Ws, [u8; 32]), String> {
+) -> Result<(Ws, [u8; 32], u64), String> {
     let (io, exporter) = outer_tls(acceptor, tcp).await?;
     let mut stream = BufReader::new(io);
-    if let Err(e) = upgrade::accept(&mut stream, shared.limits.header_max_bytes() as usize).await {
-        let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
-        return Err(format!("{e:?}"));
-    }
+    let max = shared.limits.header_max_bytes() as usize;
+    let version = match upgrade::accept(&mut stream, max, shared.observe).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+            return Err(format!("{e:?}"));
+        }
+    };
     let ws =
         WebSocketStream::from_raw_socket(stream, Role::Server, Some(upgrade::ws_config())).await;
-    Ok((ws, exporter))
+    Ok((ws, exporter, version))
 }
 
 async fn connection(shared: Arc<Shared>, acceptor: TlsAcceptor, tcp: TcpStream, ip: IpKey) {
     let wait = Duration::from_millis(shared.limits.upgrade_wait_ms());
     let upgraded = tokio::time::timeout(wait, handshake(&shared, acceptor, tcp)).await;
     upgrade_done(&shared, ip);
-    let Ok(Ok((ws, exporter))) = upgraded else {
+    let Ok(Ok((ws, exporter, version))) = upgraded else {
         return;
     };
     let (sink, stream) = ws.split();
@@ -685,7 +748,9 @@ async fn connection(shared: Arc<Shared>, acceptor: TlsAcceptor, tcp: TcpStream, 
             },
         );
         let now = shared.now();
-        let outs = core.relay.open(conn, ip, exporter, now, &mut core.rng);
+        let outs = core
+            .relay
+            .open_as(conn, ip, exporter, version, now, &mut core.rng);
         shared.execute(core, outs, None);
         conn
     };

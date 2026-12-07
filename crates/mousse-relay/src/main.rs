@@ -39,6 +39,11 @@ enum Command {
         /// directory) instead of the authorized list.
         #[arg(long)]
         hosted: bool,
+        /// UDP port for address observation (relay protocol version 2) on
+        /// the IP of `--listen`; 0 is off. Open it in the firewall with no
+        /// proxy in front: the relay must see each datagram's real source.
+        #[arg(long, env = "MOUSSE_NET_RELAY_UDP_PORT", default_value_t = 0)]
+        udp_port: u16,
     },
     /// Check the `issuer-keys` file; a running hosted relay reads it again
     /// within `MOUSSE_NET_RELAY_STATE_POLL_MS`, or at once on `SIGHUP`.
@@ -156,6 +161,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     },
                     "log": { "destination": "stderr" },
                     "process": process_hardening(),
+                    "observe": dir.observe_status(),
                     "state": state_listing(dir.path())?,
                 });
                 println!("{status:#}");
@@ -177,7 +183,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 limits.state_poll_ms()
             );
         }
-        Command::Run { listen, hosted } => {
+        Command::Run {
+            listen,
+            hosted,
+            udp_port,
+        } => {
             let hosted = if hosted {
                 Some(server::HostedConfig {
                     settings: mousse_relay_plus::settings::from_vars(|k: &str| {
@@ -198,6 +208,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     listen,
                     limits,
                     hosted,
+                    udp_port,
                 })
                 .await?;
                 eprintln!(
