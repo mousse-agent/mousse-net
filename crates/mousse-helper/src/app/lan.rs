@@ -106,7 +106,7 @@ impl LanFlaps {
         };
         if let Some(hold) = self
             .flaps
-            .down(pin, PathKind::Lan, lasted, limits, Instant::now())
+            .down(pin, PathKind::Lan, lasted, limits, Instant::now)
         {
             applog::line(format!(
                 "LAN path to {} ended after {lasted:?}: no LAN probe for {hold:?}",

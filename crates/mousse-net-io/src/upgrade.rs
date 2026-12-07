@@ -57,7 +57,7 @@ pub fn jitter(wait: Duration) -> Duration {
 
 /// The wait after a probe found nothing: doubled, at most `longest`.
 pub fn next_wait(wait: Duration, longest: Duration) -> Duration {
-    (wait * 2).min(longest)
+    wait.saturating_mul(2).min(longest)
 }
 
 /// When a host's probes start over after a network change or a wake: soon,
@@ -106,7 +106,8 @@ impl PathFlaps {
         self.map.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A `kind` path to `pin` ended at `now` after `lasted`. Returns the
+    /// A `kind` path to `pin` ended after `lasted`. `now` is read under the
+    /// lock, so a late update cannot shorten a newer hold-off. Returns the
     /// hold-off it set, or `None` if the path was stable (its flaps are
     /// forgotten).
     pub fn down(
@@ -115,9 +116,10 @@ impl PathFlaps {
         kind: PathKind,
         lasted: Duration,
         limits: FlapLimits,
-        now: Instant,
+        now: impl FnOnce() -> Instant,
     ) -> Option<Duration> {
         let mut flaps = self.lock();
+        let now = now();
         if lasted >= limits.stable {
             flaps.remove(&(pin, kind));
             return None;
@@ -128,7 +130,7 @@ impl PathFlaps {
         });
         let set = entry.next;
         entry.until = now + set;
-        entry.next = (entry.next * 2).min(limits.longest);
+        entry.next = next_wait(entry.next, limits.longest);
         Some(set)
     }
 
@@ -187,6 +189,7 @@ mod tests {
     fn waits_double_up_to_longest() {
         assert_eq!(next_wait(5 * MS, 300 * MS), 10 * MS);
         assert_eq!(next_wait(200 * MS, 300 * MS), 300 * MS);
+        assert_eq!(next_wait(Duration::MAX, 300 * MS), 300 * MS);
     }
 
     #[test]
@@ -201,7 +204,7 @@ mod tests {
         let short = 10 * MS;
         let (a, b) = (pin(), pin());
         assert_eq!(
-            flaps.down(a, PathKind::Lan, short, limits, now),
+            flaps.down(a, PathKind::Lan, short, limits, || now),
             Some(1_000 * MS)
         );
         assert_eq!(
@@ -214,25 +217,25 @@ mod tests {
         // Over once its time is up.
         assert_eq!(flaps.held_off(&a, PathKind::Lan, now + 1_000 * MS), None);
         assert_eq!(
-            flaps.down(a, PathKind::Lan, short, limits, now),
+            flaps.down(a, PathKind::Lan, short, limits, || now),
             Some(2_000 * MS)
         );
         assert_eq!(
-            flaps.down(a, PathKind::Lan, short, limits, now),
+            flaps.down(a, PathKind::Lan, short, limits, || now),
             Some(3_000 * MS)
         );
         assert_eq!(
-            flaps.down(a, PathKind::Lan, short, limits, now),
+            flaps.down(a, PathKind::Lan, short, limits, || now),
             Some(3_000 * MS)
         );
         // A stable path forgets the flaps.
         assert_eq!(
-            flaps.down(a, PathKind::Lan, limits.stable, limits, now),
+            flaps.down(a, PathKind::Lan, limits.stable, limits, || now),
             None
         );
         assert_eq!(flaps.held_off(&a, PathKind::Lan, now), None);
         assert_eq!(
-            flaps.down(a, PathKind::Lan, short, limits, now),
+            flaps.down(a, PathKind::Lan, short, limits, || now),
             Some(1_000 * MS)
         );
     }
