@@ -143,17 +143,23 @@ Rules:
 - Silent drop for any other size, bad magic, version or type, non-zero
   reserved bytes, unknown token id, bad MAC, or over a rate limit. The
   relay never answers anything it cannot authenticate.
-- Rate limits (new, in `core/relay/limits.rs`, tighten-only), checked in
-  this order: `RELAY_OBSERVE_GLOBAL` 2000 per second first;
-  then `RELAY_OBSERVE_PER_SOURCE` 10 per second per `IpKey`, before
-  lookup; then `RELAY_OBSERVE_PER_TOKEN` burst 3 then 1 per 2 s.
+- Checks, in this order: layout; `RELAY_OBSERVE_GLOBAL` (2000 per
+  second); token lookup and MAC; replay; `RELAY_OBSERVE_PER_TOKEN` (burst
+  3, then 1 per 2 s); `RELAY_OBSERVE_PER_SOURCE` (10 per second per
+  `IpKey`). All limits are new, in `core/relay/limits.rs`, tighten-only.
+  HMAC over 48 bytes is cheap, so nothing costly runs before the global
+  limit.
+- **Replay:** a probe whose nonce this token has already seen in the
+  last 10 s is dropped. The relay keeps the last 8 nonces per token.
 - The per-source table is bounded (`RELAY_OBSERVE_SOURCES`, 4096
-  entries) and an entry expires 10 s after its last use. A new source is
-  inserted only after the global limit passes; when the table is full,
-  the probe is dropped.
+  entries) and an entry expires 10 s after its last use. A source is
+  inserted only after its probe passes the MAC, replay and per-token
+  checks, so replayed or forged probes cannot fill it. When the table is
+  full, the probe is dropped.
 - The logic is pure: `Relay::observe(now, source, bytes) -> Option<[u8; 64]>`
   in `core/relay/machine.rs`, so vectors and the sim cover it. The relay
-  never logs or stores the source address.
+  never logs the source address or writes it to disk; it holds the
+  per-source key in memory for at most 10 s.
 
 ### 2.4 Relay configuration
 
@@ -265,8 +271,8 @@ key per sending role.
    later ones, in parallel, at most 3). The first to pass the outer
    handshake and inner step 1 wins; the rest close.
 7. Hard deadline 4 s per attempt from the offer. If observation fails
-   and neither side has a LAN candidate, the attempt ends at 1 s with
-   no pings.
+   and neither side has a LAN or global IPv6 candidate, the attempt ends
+   at 1 s with no pings.
 
 ### 4.3 Host admission
 
@@ -287,6 +293,11 @@ key per sending role.
 - The outer handshake checks the attempt's caller outer pin, then the
   inner accept runs with the expected caller fingerprint from the
   attempt. Pair with IP and join proofs are refused on it.
+- **One attempt per tuple.** A working source tuple belongs to exactly
+  one armed attempt. A ping for a second attempt from a tuple already
+  bound to another live attempt is dropped. So an Initial's source
+  picks its attempt, and with it the pre-auth slot, the outer pin and
+  the expected caller fingerprint.
 - An armed attempt expires 5 s after the answer, or at once when the
   grant is removed, the relayed connection closes, or the attempt wins.
   At most 4 armed attempts per endpoint.
@@ -299,7 +310,9 @@ family (IPv6 with `IPV6_V6ONLY`), wrapped in a type implementing quinn's
 Receive demux on byte 0 of each datagram (and each GRO segment):
 - `0x01` → observation channel
 - `0x02` → punch channel
-- bit 6 set → quinn (host: only from punched sources, §4.3)
+- bit 6 set → quinn; on the host a long-header packet (bit 7 set) only
+  from a working tuple of an armed attempt, a short-header packet always
+  (§4.3)
 - anything else → dropped
 
 No `unsafe`. Raw sends for probes and pings go through the same socket.
