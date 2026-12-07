@@ -518,3 +518,37 @@ fn source_entries_expire_ten_seconds_after_last_use() {
     // Source 2 is still in the table, so source 4 finds it full.
     assert_eq!(w.relay.observe(at(10_200), src(4), &probe(&keys, 5)), None);
 }
+
+#[test]
+fn tokens_go_at_close_before_any_probe() {
+    let mut w = World::new();
+    let _ = w.call_v2();
+    assert_eq!(w.relay.observe_tokens(), 2);
+    w.relay.closed(ConnId(2), at(200), &mut w.rng);
+    // Fails under observe-token-outlives-circuit.
+    assert_eq!(w.relay.observe_tokens(), 0);
+}
+
+#[test]
+fn tokens_go_at_revoke_before_any_probe() {
+    let mut w = World::new();
+    let _ = w.call_v2();
+    assert_eq!(w.relay.observe_tokens(), 2);
+    let fp = w.target.fingerprint();
+    w.relay.revoke(&fp, at(200), &mut w.rng);
+    // Fails under observe-token-outlives-circuit.
+    assert_eq!(w.relay.observe_tokens(), 0);
+}
+
+#[test]
+fn source_entries_are_swept_on_the_timer() {
+    let mut w = World::new();
+    let keys = w.call_v2();
+    assert!(w.relay.observe(at(100), src(1), &probe(&keys, 1)).is_some());
+    assert_eq!(w.relay.observe_sources(), 1);
+    assert!(w.relay.next_wake().is_some_and(|t| t <= Millis(10_100)));
+    w.relay.tick(at(10_099), &mut w.rng);
+    assert_eq!(w.relay.observe_sources(), 1);
+    w.relay.tick(at(10_100), &mut w.rng);
+    assert_eq!(w.relay.observe_sources(), 0);
+}

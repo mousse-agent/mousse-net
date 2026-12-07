@@ -790,8 +790,11 @@ The relay, for each datagram, in order:
    source.
 
 A drop is silent: the relay never answers what it cannot authenticate.
-It holds a source's address key in memory for at most 10 s after its
-last use, and never logs or writes it, or any source address.
+It holds a source's address key in memory until 10 s after its last use:
+that expiry is one of the relay's timer waits (section 6), so the entry
+is removed at the first timer tick at or after it. The relay never logs
+or writes a source's address key, or any source address. An observe
+token is removed when its circuit is removed, at the same event.
 
 The client sends probes from the socket it will use for QUIC and accepts
 a response only when it has the response layout above (an IPv4 family

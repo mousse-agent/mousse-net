@@ -354,7 +354,8 @@ pub struct Relay {
     udp_port: Option<u16>,
     /// Observe tokens by token id; bounded by circuits.
     observe_tokens: BTreeMap<[u8; 16], ObserveLeg>,
-    /// Probes per source address key in the current second.
+    /// Probes per source address key; an entry is swept 10 s after its
+    /// last use (a wait in [`Relay::next_wake`]).
     observe_sources: BTreeMap<IpKey, Window>,
     /// Probes in the current second, all sources.
     observe_global: Window,
@@ -551,7 +552,12 @@ impl Relay {
             CircuitState::Waiting { accept_deadline } => accept_deadline,
             CircuitState::Spliced { last_activity, .. } => last_activity.plus(l.circuit_idle_ms()),
         });
-        conns.chain(regs).chain(circuits).min()
+        // Per-source observe entries expire 10 s after their last use.
+        let sources = self
+            .observe_sources
+            .values()
+            .map(|w| w.last.plus(OBSERVE_SOURCE_EXPIRY_MS));
+        conns.chain(regs).chain(circuits).chain(sources).min()
     }
 
     // -----------------------------------------------------------------------
@@ -905,10 +911,11 @@ impl Relay {
                 rng,
                 &mut out,
             );
+            self.sweep_observe_sources(at);
         }
         self.fire_wall(now, &mut out);
         self.fire_hosted(now, &mut out);
-        self.prune_observe();
+        self.sweep_observe_sources(now.mono);
         out
     }
 
@@ -946,6 +953,7 @@ impl Relay {
             .collect();
         for id in due {
             if let Some(c) = self.circuits.remove(&id) {
+                self.drop_observe_tokens(&id);
                 self.unreachable(c.caller_conn, out);
             }
         }
@@ -1630,15 +1638,26 @@ impl Relay {
     }
 
     /// Forget observe tokens whose circuit is gone.
-    fn prune_observe(&mut self) {
+    /// Drop the observe tokens of circuit `id`, which is gone (`relay.md`
+    /// 15): called at every place a circuit is removed.
+    fn drop_observe_tokens(&mut self, id: &[u8; 16]) {
         // Must-fail control (phase7.relay `observe-token-outlives-circuit`):
         // tokens stay after their circuit closes.
         if cfg!(mousse_control = "observe-token-outlives-circuit") {
             return;
         }
-        let circuits = &self.circuits;
-        self.observe_tokens
-            .retain(|_, leg| circuits.contains_key(&leg.circuit));
+        self.observe_tokens.retain(|_, leg| leg.circuit != *id);
+    }
+
+    /// Forget per-source entries unused for OBSERVE_SOURCE_EXPIRY_MS.
+    fn sweep_observe_sources(&mut self, now: Millis) {
+        self.observe_sources
+            .retain(|_, w| now.0 < w.last.0.saturating_add(OBSERVE_SOURCE_EXPIRY_MS));
+    }
+
+    /// Per-source observe entries held (for tests and status).
+    pub fn observe_sources(&self) -> usize {
+        self.observe_sources.len()
     }
 
     /// Open observe tokens (for tests and status; bounded by circuits).
@@ -1648,8 +1667,9 @@ impl Relay {
 
     /// A UDP datagram `bytes` arrived from `source` on the observation port
     /// (`relay.md` 15.3). Returns the one response to send back to
-    /// `source`, or `None` to drop it silently. The source is neither kept
-    /// past the current second's rate count nor logged.
+    /// `source`, or `None` to drop it silently. The source's address key is
+    /// kept in memory until 10 s after its last use (swept at
+    /// [`Relay::next_wake`]) and never logged.
     pub fn observe(
         &mut self,
         now: Now,
@@ -1659,7 +1679,6 @@ impl Relay {
         if self.udp_port.is_none() || self.stopped {
             return None;
         }
-        self.prune_observe();
         // Must-fail control (phase7.relay `observe-amplifies`): a truncated
         // probe (no MAC) is padded and answered.
         let amplify = cfg!(mousse_control = "observe-amplifies")
@@ -1687,6 +1706,11 @@ impl Relay {
             }
             return None;
         };
+        if !cfg!(mousse_control = "observe-token-outlives-circuit")
+            && !self.circuits.contains_key(&leg.circuit)
+        {
+            return None;
+        }
         let full: &[u8; OBSERVE_DATAGRAM_LEN] = probe.try_into().ok()?;
         if !amplify && !observe::probe_mac_ok(&leg.mac_key, full) {
             return None;
@@ -1908,6 +1932,7 @@ impl Relay {
         let Some(c) = self.circuits.remove(id) else {
             return;
         };
+        self.drop_observe_tokens(id);
         self.close_conn(c.caller_conn, code, out);
         if let CircuitState::Spliced { accept, .. } = c.state {
             self.close_conn(accept, code, out);
@@ -1949,6 +1974,7 @@ impl Relay {
             }
             Role::Leg { circuit } | Role::AcceptLeg { circuit } => {
                 if let Some(c) = self.circuits.remove(&circuit) {
+                    self.drop_observe_tokens(&circuit);
                     self.close_conn(c.caller_conn, close::NORMAL, out);
                     if let CircuitState::Spliced { accept, .. } = c.state {
                         self.close_conn(accept, close::NORMAL, out);
