@@ -7,16 +7,18 @@
 //! finds a path, and the host's armed attempts that feed
 //! [`Socket::allow_source`] and [`outer::OuterPins`], live elsewhere.
 //!
-//! Host side: an accepted connection takes a [`ListenerKind::Quic`]
-//! place (`PREAUTH_QUIC`) with [`crate::Host::admit`] before its stream
-//! goes to [`crate::Host::accept_admitted`].
+//! Host side: each `Incoming` takes a [`ListenerKind::Quic`] place
+//! (`PREAUTH_QUIC`) through [`Admission::admit`] before its handshake, or
+//! is ignored; the place then goes to [`crate::Host::accept_admitted`].
 //!
 //! [`ListenerKind::Quic`]: crate::preauth::ListenerKind::Quic
 
+mod admit;
 pub mod outer;
 mod pipe;
 pub mod socket;
 
+pub use admit::{Admission, Admitted};
 pub use outer::{OuterKey, OuterPin, OuterPins};
 pub use pipe::QuicPipe;
 pub use quinn;

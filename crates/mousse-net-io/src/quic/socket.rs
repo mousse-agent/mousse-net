@@ -65,6 +65,11 @@ pub fn lane(first: Option<u8>) -> Lane {
     }
 }
 
+/// Whether a QUIC packet starting with `first` has a long header.
+pub fn is_long_header(first: u8) -> bool {
+    first & 0x80 != 0
+}
+
 /// A non-QUIC datagram handed to a side channel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Datagram {
@@ -137,7 +142,11 @@ impl Demux {
             let end = len.min(read.saturating_add(stride));
             let seg_len = end - read;
             match lane(buf.get(read).copied()) {
-                Lane::Quic if self.gate.allows(from) => {
+                // Only long headers (bit 7: Initial, Handshake, 0-RTT,
+                // Retry) need a punched source; short headers go to quinn,
+                // which routes them by connection id and validates
+                // migration itself (§4.3).
+                Lane::Quic if !is_long_header(buf[read]) || self.gate.allows(from) => {
                     buf.copy_within(read..end, write);
                     write += seg_len;
                 }
@@ -557,9 +566,10 @@ mod tests {
     }
 
     /// A GRO batch with mixed segments: punch and observation go to their
-    /// channels, QUIC from an unpunched source is dropped, and once the
-    /// source is allowed its QUIC segments are kept in order (the short
-    /// last one included). The first half fails under
+    /// channels, a long-header QUIC packet from an unpunched source is
+    /// dropped while a short-header one passes (quinn routes it by
+    /// connection id), and once the source is allowed both are kept in
+    /// order (the short last one included). The first half fails under
     /// `quic-accept-unpunched`.
     #[tokio::test]
     async fn gro_segments_are_sorted_and_quic_needs_a_punched_source() {
@@ -575,7 +585,8 @@ mod tests {
             b
         };
         let mut buf = batch();
-        assert_eq!(d.sort_segments(from, &mut buf, 4), 0, "unpunched QUIC kept");
+        let kept = d.sort_segments(from, &mut buf, 4);
+        assert_eq!(&buf[..kept], &[0x40, 5], "unpunched long header kept");
         assert_eq!(inbound.punch.try_recv().unwrap().bytes, [0x02, 1, 1, 1]);
         assert_eq!(inbound.observe.try_recv().unwrap().bytes, [0x01, 3, 3, 3]);
 

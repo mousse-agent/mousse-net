@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use mousse_net_io::quic::outer::{client_config, server_config, QUIC_SERVER_NAME};
-use mousse_net_io::quic::{OuterKey, OuterPin, OuterPins, QuicPipe, Socket, SocketConfig};
+use mousse_net_io::quic::{
+    Admission, OuterKey, OuterPin, OuterPins, QuicPipe, Socket, SocketConfig,
+};
 use mousse_net_io::ListenerKind;
 use tokio::task::JoinHandle;
 
@@ -33,20 +35,34 @@ struct QuicHost {
 /// A QUIC listener in front of `host`: each accepted connection takes a
 /// `PREAUTH_QUIC` place, then its stream goes to the inner accept.
 fn quic_host(host: &TestHost, caller_pin: OuterPin) -> QuicHost {
+    quic_host_with(host, caller_pin, false)
+}
+
+/// As [`quic_host`]; with `hold`, admitted `Incoming`s are kept and never
+/// answered, so their places stay taken.
+fn quic_host_with(host: &TestHost, caller_pin: OuterPin, hold: bool) -> QuicHost {
     let socket = loopback_socket();
     let key = OuterKey::generate();
     let pins = OuterPins::new();
     pins.insert(caller_pin);
-    socket.set_server(Some(server_config(&key, pins).unwrap()));
+    socket.set_server(Some(server_config(&key, pins, 16).unwrap()));
     let endpoint = socket.endpoint(false).unwrap();
     let addr = socket.local_addr(false).unwrap();
     let inner = host.host.clone();
     let task = tokio::spawn(async move {
+        let admission = Admission::new();
+        let mut held = Vec::new();
         while let Some(incoming) = endpoint.accept().await {
+            let Some(admitted) = admission.admit(&inner, incoming) else {
+                continue;
+            };
+            if hold {
+                held.push(admitted);
+                continue;
+            }
             let inner = inner.clone();
             tokio::spawn(async move {
-                let Ok(conn) = incoming.await else { return };
-                let Ok(slot) = inner.admit(ListenerKind::Quic, None) else {
+                let Ok((conn, slot)) = admitted.accept().await else {
                     return;
                 };
                 let Ok(pipe) = QuicPipe::accept(conn).await else {
@@ -178,6 +194,42 @@ async fn an_unpunched_source_gets_no_answer() {
         .unwrap_err();
     assert_eq!(err, "timed out");
     assert_eq!(host.host.preauth_stats().refused(ListenerKind::Quic), 0);
+    qhost.task.abort();
+    host.stop().await;
+}
+
+/// A flood of Initials from punched sources never holds more than the
+/// `PREAUTH_QUIC` pool of 16 (24 sources, 3 tries each; one place per
+/// source, and loopback is one IP, so the per-IP cap also applies). The
+/// rest are ignored before any handshake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_initial_flood_cannot_exceed_the_pool() {
+    let host = TestHost::start(new_signer()).await;
+    let caller_key = OuterKey::generate();
+    let qhost = quic_host_with(&host, caller_key.pin(), true);
+
+    let mut tries = Vec::new();
+    let mut sockets = Vec::new();
+    for _ in 0..24 {
+        let socket = loopback_socket();
+        punch_both(&socket, &qhost);
+        for _ in 0..3 {
+            let socket = socket.clone();
+            let key = caller_key.clone();
+            let (pin, to) = (qhost.key.pin(), qhost.addr);
+            tries.push(tokio::spawn(async move {
+                let _ = quic_connect(&socket, &key, pin, to).await;
+            }));
+        }
+        sockets.push(socket);
+    }
+    for t in tries {
+        let _ = t.await;
+    }
+    let stats = host.host.preauth_stats();
+    let open = stats.open(ListenerKind::Quic);
+    assert!((1..=16).contains(&open), "{open} places held");
+    assert!(stats.refused(ListenerKind::Quic) > 0);
     qhost.task.abort();
     host.stop().await;
 }

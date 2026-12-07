@@ -443,15 +443,26 @@ pub fn client_config(own: &OuterKey, host: OuterPin) -> Result<quinn::ClientConf
     Ok(config)
 }
 
+/// Bytes quinn buffers for one `Incoming` before it is accepted.
+pub const INCOMING_BUFFER: u64 = 16 * 1024;
+
 /// The QUIC server config for a host endpoint.
+///
+/// `max_incoming` is the `PREAUTH_QUIC` bound: quinn holds at most that
+/// many unanswered `Incoming`s, with a small buffer each (§4.3).
 pub fn server_config(
     own: &OuterKey,
     pins: Arc<OuterPins>,
+    max_incoming: usize,
 ) -> Result<quinn::ServerConfig, OuterError> {
     let tls = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls(own, pins)?)
         .map_err(|e| OuterError(e.to_string()))?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(tls));
     config.transport_config(Arc::new(transport()));
+    let max_incoming = max_incoming.max(1);
+    config.max_incoming(max_incoming);
+    config.incoming_buffer_size(INCOMING_BUFFER);
+    config.incoming_buffer_size_total(INCOMING_BUFFER.saturating_mul(max_incoming as u64));
     Ok(config)
 }
 
