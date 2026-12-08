@@ -1018,7 +1018,17 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
             // One dial at a time per host, the keeper's and `dial`'s too.
             let lock = shared.keep.lock_for(pin);
             let _turn = lock.lock().await;
-            reach_local(&shared, &record).await
+            // A candidate path (a QUIC or LAN move) waits for
+            // `path.reopened`: a new search would replace and close it.
+            if candidate_waiting(&shared, &pin) {
+                None
+            } else {
+                Some(reach_local(&shared, &record).await)
+            }
+        };
+        let Some(tried) = tried else {
+            tokio::time::sleep(wait).await;
+            continue;
         };
         match tried {
             Ok((conn, used)) => {
@@ -1048,6 +1058,14 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(longest);
     }
+}
+
+/// Whether an outbound path to `pin` waits for `path.reopened`.
+fn candidate_waiting(shared: &Shared, pin: &IdentityPublicKey) -> bool {
+    super::lock(&shared.core)
+        .conns
+        .values()
+        .any(|e| !e.inbound && e.identity == *pin && e.reopen)
 }
 
 /// Announce the path `conn` and ask the app to move its streams to it from
