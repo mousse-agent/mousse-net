@@ -517,6 +517,8 @@ struct Drive<'a> {
     admitting: BTreeMap<(usize, PunchAttemptId), SocketAddr>,
     /// The mapping-timeout check ran.
     expiry_checked: bool,
+    /// The observed mapping the mapping-timeout check found expired.
+    expired_mapping: Option<SocketAddr>,
     /// The host's candidates beyond its real ones (candidate flood).
     flood: Vec<Candidate>,
     end: u64,
@@ -1202,15 +1204,21 @@ impl<'a> Drive<'a> {
             Action::Expired { node } => {
                 // Nothing went out on this mapping since observation; a
                 // datagram to it now must not get in.
-                if let Some(old) = self.obs[node].result {
+                let old = self.obs[node].result.take();
+                if let Some(old) = old {
                     self.sim.note(
                         "net",
                         format_args!("relay sends to {old}, idle past the mapping timeout"),
                     );
                     self.enqueue(Dest::Public(old), relay_addr(), vec![0xee]);
                 }
+                self.expired_mapping = old;
                 self.expiry_checked = true;
-                self.observe_start(node);
+                // Observe again only once that datagram has surely arrived
+                // (the longest link delay is 90 ms), so a fresh outbound
+                // mapping cannot let it in.
+                let at = self.sim.now + 200;
+                self.at(at, Action::ObserveStart(node));
             }
         }
     }
@@ -1641,6 +1649,7 @@ pub(crate) fn run(sim: &mut Sim) -> &'static str {
         admitting: BTreeMap::new(),
         flood: Vec::new(),
         expiry_checked: false,
+        expired_mapping: None,
         end: 0,
     };
     let calling = |peer| Calling {
@@ -1709,10 +1718,16 @@ pub(crate) fn run(sim: &mut Sim) -> &'static str {
     }
     if !d.failed() && variant == "mapping-timeout" {
         // A new outbound datagram made a new mapping: observation works.
-        if !d.expiry_checked || d.obs[0].result.is_none() {
+        let (old, new) = (d.expired_mapping, d.obs[0].result);
+        if !d.expiry_checked || old.is_none() || new.is_none() {
             d.sim.fail(
                 Invariant::NatMappingExpiry,
                 "after the mapping timed out, a new probe did not get an answer".into(),
+            );
+        } else if new == old {
+            d.sim.fail(
+                Invariant::NatMappingExpiry,
+                format!("the expired mapping {old:?} was reused instead of a new one"),
             );
         }
     }
