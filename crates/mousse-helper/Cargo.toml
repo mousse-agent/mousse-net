@@ -47,7 +47,7 @@ mousse-relay = { path = "../mousse-relay" }
 mousse-relay-plus = { path = "../mousse-relay-plus" }
 rand_chacha = "=0.10.0"
 httparse = "=1.10.1"
-tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "macros", "sync", "time"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "test-util"] }
 # The TLS-terminating tunnel stand-in in tests/app_ws.rs.
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "logging", "aws_lc_rs"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["logging", "aws_lc_rs"] }
