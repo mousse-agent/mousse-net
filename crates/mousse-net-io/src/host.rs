@@ -37,7 +37,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use mousse_net_core::authz::{ConnectionGate, GateState, Traffic, Verdict};
@@ -1730,9 +1730,10 @@ where
         slot: PreAuthSlot,
         peer: IdentityPublicKey,
         grant: GrantId,
+        attempt_live: &AtomicBool,
     ) -> Result<Connection, NetError> {
         let kind = slot.kind();
-        self.register(pipe, kind, Some(slot), Some((peer, grant)))
+        self.register(pipe, kind, Some(slot), Some((peer, grant, attempt_live)))
             .await
     }
 
@@ -1741,7 +1742,7 @@ where
         pipe: P,
         kind: ListenerKind,
         slot: Option<PreAuthSlot>,
-        expect: Option<(IdentityPublicKey, GrantId)>,
+        expect: Option<(IdentityPublicKey, GrantId, &AtomicBool)>,
     ) -> Result<Connection, NetError> {
         let own = self.shared.certs.current()?;
         let (stream, handshake) =
@@ -1775,8 +1776,17 @@ where
             // A direct QUIC path: the attempt's peer, live under the
             // attempt's grant, now. Must-fail control (`quic-trusts-outer`):
             // the outer handshake is taken as enough.
-            if let Some((want, grant)) = expect {
-                let live = matches!(gate.state(), GateState::Live { grant: g } if *g == grant);
+            // Checked here, under the lock removals and role edits take:
+            // the grant is still `owner` (direct QUIC is owner-only until
+            // the per-peer setting exists) and the attempt is still armed
+            // (not expired, won, disarmed or cancelled).
+            if let Some((want, grant, attempt_live)) = expect {
+                let live = matches!(gate.state(), GateState::Live { grant: g } if *g == grant)
+                    && inner
+                        .grants
+                        .get(grant)
+                        .is_some_and(|g| g.role == mousse_net_core::grants::Role::owner())
+                    && attempt_live.load(Ordering::SeqCst);
                 if !cfg!(mousse_control = "quic-trusts-outer") && (peer != want || !live) {
                     gate.close(ErrorCode::NotAuthorized);
                     return Err(NetError::Refused(

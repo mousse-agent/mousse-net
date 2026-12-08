@@ -107,6 +107,9 @@ impl From<NetError> for PunchError {
 struct Expect {
     info: ArmedInfo,
     peer: IdentityPublicKey,
+    /// Cleared when the attempt ends (expiry, win, disarm, cancel); the
+    /// host checks it under its own lock when it registers the path.
+    live: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct HostState {
@@ -566,6 +569,7 @@ impl Puncher {
                             Expect {
                                 info,
                                 peer: *conn.peer(),
+                                live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                             },
                         ),
                     );
@@ -574,9 +578,18 @@ impl Puncher {
             answer
         };
         self.host_wake.notify_one();
+        let go = matches!(answer.status, AnswerStatus::Go { .. });
         if let Ok(bytes) = answer.encode() {
             if write_message(&writer, &bytes).await.is_ok() {
                 writer.finish();
+            }
+        }
+        // The relay leg closing ends the attempt (§4.3): watch it for the
+        // attempt's armed lifetime.
+        if go {
+            let wait = Duration::from_millis(ARMED_EXPIRY_MS);
+            if tokio::time::timeout(wait, conn.closed()).await.is_ok() {
+                self.disarm_conn(conn.id());
             }
         }
     }
@@ -612,12 +625,8 @@ impl Puncher {
                 .filter(|(_, until)| now >= **until)
                 .map(|(id, _)| *id)
                 .collect();
-            for id in &expired {
-                st.expires.remove(id);
-                st.attempts.remove(id);
-            }
+            self.retire(&mut st, &expired);
             drop(st);
-            self.retire(&expired);
             sends
         };
         for t in sends {
@@ -681,7 +690,17 @@ impl Puncher {
     /// End the admission and the socket's long-header allowance of the
     /// sources of `attempts` (expired, won or disarmed). A tuple a newer
     /// attempt took over carries that attempt's tag, so it stays.
-    fn retire(&self, attempts: &[PunchAttemptId]) {
+    ///
+    /// Called with the host state locked: [`Puncher::host_datagram`] arms
+    /// tuples under the same lock, so a tuple a newer attempt re-arms
+    /// cannot be revoked here by mistake.
+    fn retire(&self, st: &mut HostState, attempts: &[PunchAttemptId]) {
+        for id in attempts {
+            st.expires.remove(id);
+            if let Some((_, e)) = st.attempts.remove(id) {
+                e.live.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         if attempts.is_empty() {
             return;
         }
@@ -730,12 +749,20 @@ impl Puncher {
             .filter(|(_, (_, e))| gone.contains(&e.info.grant))
             .map(|(id, _)| *id)
             .collect();
-        for id in &ended {
-            st.attempts.remove(id);
-            st.expires.remove(id);
-        }
-        drop(st);
-        self.retire(&ended);
+        self.retire(&mut st, &ended);
+    }
+
+    /// The relayed connection `conn` closed: its armed attempts end.
+    fn disarm_conn(&self, conn: ConnectionId) {
+        let mut st = lock(&self.host);
+        let ended: Vec<PunchAttemptId> = st
+            .attempts
+            .iter()
+            .filter(|(_, (_, e))| e.info.conn == conn)
+            .map(|(id, _)| *id)
+            .collect();
+        st.punch.connection_closed(conn);
+        self.retire(&mut st, &ended);
     }
 
     async fn run_accept(me: std::sync::Weak<Self>, host: Host, on_connection: OnConnection) {
@@ -781,17 +808,13 @@ impl Puncher {
                         return;
                     }
                     if let Ok(conn) = host
-                        .accept_quic(pipe, slot, expect.peer, expect.info.grant)
+                        .accept_quic(pipe, slot, expect.peer, expect.info.grant, &expect.live)
                         .await
                     {
                         if let Some(this) = me.upgrade() {
-                            {
-                                let mut st = lock(&this.host);
-                                st.punch.won(expect.info.attempt);
-                                st.attempts.remove(&expect.info.attempt);
-                                st.expires.remove(&expect.info.attempt);
-                            }
-                            this.retire(&[expect.info.attempt]);
+                            let mut st = lock(&this.host);
+                            st.punch.won(expect.info.attempt);
+                            this.retire(&mut st, &[expect.info.attempt]);
                         }
                         on_connection(conn);
                     }

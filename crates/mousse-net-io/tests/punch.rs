@@ -272,9 +272,15 @@ async fn the_inner_accept_checks_the_attempts_peer() {
     let accept = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
         let slot = host.admit(mousse_net_io::ListenerKind::Quic, None).unwrap();
-        host.accept_quic(tcp, slot, caller_identity, grant)
-            .await
-            .map(|_| ())
+        host.accept_quic(
+            tcp,
+            slot,
+            caller_identity,
+            grant,
+            &std::sync::atomic::AtomicBool::new(true),
+        )
+        .await
+        .map(|_| ())
     });
     // The right attempt, the wrong peer.
     let pipe = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -401,7 +407,13 @@ async fn a_quic_path_refuses_ticket_pairing() {
         let slot = host.admit(mousse_net_io::ListenerKind::Quic, None).unwrap();
         // Held open; the stand-in for a QUIC pipe.
         let conn = host
-            .accept_quic(tcp, slot, grant.identity, grant.id)
+            .accept_quic(
+                tcp,
+                slot,
+                grant.identity,
+                grant.id,
+                &std::sync::atomic::AtomicBool::new(true),
+            )
             .await
             .unwrap();
         conn.closed().await;
