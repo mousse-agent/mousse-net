@@ -1009,3 +1009,32 @@ fn rand_byte() -> u8 {
     STATE.store(x, Ordering::Relaxed);
     (x >> 24) as u8
 }
+
+/// A healthy QUIC path that goes idle after a one-way exchange (a PING
+/// answered by a PONG, and a stream finished with no reply) stays open:
+/// the watchdog must not close it for the silence after its last send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_path_after_a_one_way_send_stays_open() {
+    let s = setup().await;
+    let (conn, _reached) = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await
+    .unwrap();
+    s.caller.reopened(&conn).unwrap();
+    assert!(conn.ping(std::time::Duration::from_secs(2)).await);
+    let stream = conn
+        .open_stream(mousse_net_core::mux::PriorityClass::Bulk, "oneway")
+        .await
+        .unwrap();
+    stream.writer.write(b"one way").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(4_500)).await;
+    assert!(
+        !matches!(conn.status(), mousse_net_io::ConnStatus::Closed(_)),
+        "{:?}",
+        conn.status()
+    );
+    s.host.stop().await;
+}

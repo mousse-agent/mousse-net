@@ -122,6 +122,10 @@ struct Watchdog {
     /// When it last sent a PING to draw acknowledgements, while a write
     /// waits.
     pinged: Option<Instant>,
+    /// An acknowledgement came while armed.
+    saw_ack: bool,
+    /// Something was sent after the last acknowledgement.
+    sent_since_ack: bool,
 }
 
 /// The variable that makes a debug build speak an older newest minor
@@ -1401,7 +1405,8 @@ impl Driver {
         if cfg!(mousse_control = "quic-no-dead-path") {
             return;
         }
-        if self.watchdog.is_some() {
+        if let Some(dog) = self.watchdog.as_mut() {
+            dog.sent_since_ack = true;
             return;
         }
         let Some(probe) = &self.probe else { return };
@@ -1411,6 +1416,8 @@ impl Driver {
             progress: now,
             check: now + self.watchdog_tick(),
             pinged: None,
+            saw_ack: false,
+            sent_since_ack: true,
         });
     }
 
@@ -1449,12 +1456,19 @@ impl Driver {
         // A write waits (the peer's credit, or a full queue): the path is
         // not idle even when nothing goes out.
         let waiting = self.send_waiting();
+        // The counters are read before the writer hands a frame to quinn,
+        // so a send can show up after the ACKs that answer it: what was
+        // sent since the last ACK is tracked apart.
         if stats.acks > dog.base.acks {
             if stats.sent == dog.base.sent && !waiting {
                 self.watchdog = None;
                 return;
             }
             dog.progress = now;
+            dog.saw_ack = true;
+            dog.sent_since_ack = false;
+        } else if stats.sent > dog.base.sent {
+            dog.sent_since_ack = true;
         }
         dog.base = stats;
         // While a write waits and nothing is in flight, a PING draws the
@@ -1466,10 +1480,16 @@ impl Driver {
         {
             self.mux.ping();
             dog.pinged = Some(now);
+            dog.sent_since_ack = true;
         }
         let dead_at = dog.progress + self.limits.dead_path;
         if now >= dead_at {
             self.watchdog = None;
+            // Everything sent was acknowledged and nothing waits: the
+            // path went quiet, not dead.
+            if dog.saw_ack && !dog.sent_since_ack && !waiting {
+                return;
+            }
             self.reason.get_or_insert(CloseReason::Unresponsive);
             self.close(ErrorCode::IdleTimeout);
             return;

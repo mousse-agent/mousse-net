@@ -140,6 +140,7 @@ struct Demux {
     observe: mpsc::Sender<Datagram>,
     punch: mpsc::Sender<Datagram>,
     /// Tests: every send is dropped, as through a UDP black hole.
+    #[cfg(debug_assertions)]
     cut: Arc<std::sync::atomic::AtomicBool>,
     /// Tests: the last QUIC datagrams sent, for replay.
     #[cfg(debug_assertions)]
@@ -226,6 +227,7 @@ impl AsyncUdpSocket for Demux {
         // A destination the punch layer's candidate rules (§3) refuse is
         // dropped as if lost.
         let to = transmit.destination;
+        #[cfg(debug_assertions)]
         if self.cut.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(());
         }
@@ -384,6 +386,7 @@ pub struct Socket {
     server: Mutex<Option<ServerConfig>>,
     send_filter: Arc<RwLock<Option<SendFilter>>>,
     generation: std::sync::atomic::AtomicU64,
+    #[cfg(debug_assertions)]
     cut: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(debug_assertions)]
     sent: Arc<Mutex<std::collections::VecDeque<Vec<u8>>>>,
@@ -423,6 +426,7 @@ impl Socket {
             server: Mutex::new(None),
             send_filter: Arc::default(),
             generation: Default::default(),
+            #[cfg(debug_assertions)]
             cut: Arc::default(),
             #[cfg(debug_assertions)]
             sent: Arc::default(),
@@ -466,6 +470,7 @@ impl Socket {
             gate: self.gate.clone(),
             observe: self.observe.clone(),
             punch: self.punch.clone(),
+            #[cfg(debug_assertions)]
             cut: self.cut.clone(),
             #[cfg(debug_assertions)]
             sent: self.sent.clone(),
@@ -535,6 +540,7 @@ impl Socket {
             return Err(SocketError::NotRaw);
         }
         let family = self.family(to.is_ipv6())?;
+        #[cfg(debug_assertions)]
         if self.cut.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(());
         }
@@ -786,6 +792,7 @@ mod tests {
                 gate: Arc::default(),
                 observe,
                 punch,
+                #[cfg(debug_assertions)]
                 cut: Arc::default(),
                 #[cfg(debug_assertions)]
                 sent: Arc::default(),
