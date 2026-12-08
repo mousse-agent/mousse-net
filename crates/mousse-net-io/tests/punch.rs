@@ -392,6 +392,25 @@ async fn switching_off_closes_the_socket() {
     s.host.stop().await;
 }
 
+/// A quick on-then-off leaves the socket closed: the resume the "on"
+/// queued does not reopen it after the "off".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_resume_does_not_outlive_the_switch() {
+    let s = setup().await;
+    s.caller_punch.socket().local_addr(false).unwrap();
+    for _ in 0..20 {
+        s.caller_punch.set_enabled(false);
+        s.caller_punch.set_enabled(true);
+        s.caller_punch.set_enabled(false);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        s.caller_punch.socket().endpoint(false).is_err(),
+        "a queued resume reopened the socket after the switch went off"
+    );
+    s.host.stop().await;
+}
+
 /// No ticket pairing on a direct QUIC path, not even a re-pair from live.
 /// Fails under `quic-repair-allowed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

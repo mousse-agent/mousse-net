@@ -130,6 +130,12 @@ pub struct Puncher {
     view: ViewFn,
     lan: Arc<RwLock<LanScope>>,
     enabled: std::sync::atomic::AtomicBool,
+    /// The switch as last set, with a count bumped on every change; a
+    /// queued resume runs only for its own change and leaves the socket
+    /// closed if the switch is off by the time it bound.
+    switch: Arc<Mutex<(u64, bool)>>,
+    /// Serves the host side (an accept loop runs).
+    serving: std::sync::atomic::AtomicBool,
     host: Mutex<HostState>,
     host_wake: Arc<Notify>,
     admission: Admission<Expect>,
@@ -285,6 +291,8 @@ impl Puncher {
             view,
             lan,
             enabled: std::sync::atomic::AtomicBool::new(true),
+            switch: Arc::new(Mutex::new((0, true))),
+            serving: std::sync::atomic::AtomicBool::new(false),
             host: Mutex::new(HostState {
                 punch: HostPunch::new(),
                 attempts: HashMap::new(),
@@ -305,6 +313,8 @@ impl Puncher {
     /// Serve the host side for `host`: accept QUIC from armed sources,
     /// disarm on removal, and hand each won connection to `on_connection`.
     pub fn serve_host(self: &Arc<Self>, host: Host, on_connection: OnConnection) {
+        self.serving
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         tokio::spawn(Self::run_removals(Arc::downgrade(self), host.clone()));
         tokio::spawn(Self::run_accept(Arc::downgrade(self), host, on_connection));
     }
@@ -399,16 +409,29 @@ impl Puncher {
     /// Turn punching on or off (the kill switch). Off: offers are
     /// answered disabled and no attempt starts.
     pub fn set_enabled(&self, on: bool) {
-        let was = self.enabled.swap(on, std::sync::atomic::Ordering::Relaxed);
+        let mut switch = lock(&self.switch);
+        switch.0 += 1;
+        switch.1 = on;
+        let mine = switch.0;
+        let was = self.enabled.swap(on, std::sync::atomic::Ordering::SeqCst);
         if !on && was {
             // Off: attempts stop (each caller loop checks the switch),
             // armed state goes, and the socket closes until it is on again.
             self.cancel_all();
             self.socket.suspend();
         } else if on && !was {
-            let socket = self.socket.clone();
+            let (socket, switch) = (self.socket.clone(), self.switch.clone());
             tokio::spawn(async move {
+                if lock(&switch).0 != mine {
+                    return;
+                }
                 let _ = socket.resume().await;
+                // Switched off while binding: the "off" already suspended,
+                // so close what this bound.
+                let now = lock(&switch);
+                if !now.1 {
+                    socket.suspend();
+                }
             });
         }
     }
@@ -446,6 +469,10 @@ impl Puncher {
     }
 
     fn install_listener(&self) {
+        // A caller-only puncher has no accept loop and takes no handshakes.
+        if !self.serving.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         if let Ok(config) = server_config(&OuterKey::generate(), OuterPins::new(), 16) {
             self.socket.set_server(Some(config));
         }
@@ -953,7 +980,13 @@ impl Puncher {
                         attempt.won(self.now());
                         if attempt.status() == AttemptStatus::Won {
                             connects.abort_all();
-                            let conn = caller.dial_passed(passed).await?;
+                            // Authorization counts against the attempt's
+                            // hard deadline too.
+                            let spent = self.now().ms().saturating_sub(since.ms());
+                            let left = Duration::from_millis(ATTEMPT_DEADLINE_MS.saturating_sub(spent));
+                            let conn = tokio::time::timeout(left, caller.dial_passed(passed))
+                                .await
+                                .map_err(|_| PunchError::Failed(PunchFailure::Deadline))??;
                             return Ok((conn, reached));
                         }
                     }

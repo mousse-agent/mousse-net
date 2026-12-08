@@ -376,6 +376,11 @@ mod tests {
         let c = Candidate::new("127.0.0.1:5000".parse().unwrap());
         assert!(check_target(c, &lan).is_err());
         lan.loopback = true;
+        // Debug builds only: a release build never takes loopback.
+        if !cfg!(debug_assertions) {
+            assert!(check_target(c, &lan).is_err());
+            return;
+        }
         assert_eq!(check_target(c, &lan).unwrap().1, AddrClass::Lan);
         assert!(check_target(Candidate::new("127.0.0.1:80".parse().unwrap()), &lan).is_err());
         lan.lan_way = false;
