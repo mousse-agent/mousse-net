@@ -958,6 +958,8 @@ pub async fn dial(
     if let Some(route) = via {
         shared.set_via(no, route);
         tokio::spawn(upgrade(shared.clone(), pin, no, gen));
+        // Direct QUIC, if it is on (Phase 7 §5.3).
+        tokio::spawn(super::quic::upgrade(shared.clone(), pin, no, gen));
     }
     Ok(Dialled {
         conn: no,
@@ -1057,27 +1059,49 @@ pub(super) fn switch_to(
     shared: &Arc<Shared>,
     pin: IdentityPublicKey,
     from: u64,
-    (gen, routes): (u64, Option<u64>),
+    fence: (u64, Option<u64>),
     conn: Connection,
     used: &Reached,
     record: &PeerRecord,
 ) {
     let _ = PeerStore::in_dir(&shared.info.state_dir).note_route(&pin, used.route.uri());
+    announce(
+        shared,
+        pin,
+        from,
+        fence,
+        conn,
+        route_json(used),
+        &used.route.to_string(),
+        record,
+    );
+}
+
+/// [`switch_to`] for a path with the route `route` (`conn.up`'s), shown in
+/// the log as `shown`. Returns its number, if it was published.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn announce(
+    shared: &Arc<Shared>,
+    pin: IdentityPublicKey,
+    from: u64,
+    (gen, routes): (u64, Option<u64>),
+    conn: Connection,
+    route: Value,
+    shown: &str,
+    record: &PeerRecord,
+) -> Option<u64> {
     let role = super::pairing::role_text(&record.role);
-    let fields = json!({"dir": "out", "role": role, "route": route_json(used)});
+    let fields = json!({"dir": "out", "role": role, "route": route});
     // Checks the pause and the generation, as every new outbound path,
     // and the route generation the search started at, if given.
     let added = match routes {
         Some(routes) => shared.add_outbound_routed(conn, gen, routes, fields),
         None => shared.add_outbound(conn, gen, fields),
     };
-    let Ok(no) = added else {
-        return;
-    };
+    let no = added.ok()?;
     applog::line(format!(
-        "moving {} from conn {from} to {} (conn {no})",
+        "moving {} from conn {from} to {shown} (conn {no})",
         short_id(&pin),
-        used.route
     ));
     let mut core = super::lock(&shared.core);
     // Published as the caller's candidate: the app reopens on it.
@@ -1090,6 +1114,7 @@ pub(super) fn switch_to(
         }));
         shared.queued(&core);
     }
+    Some(no)
 }
 
 /// `dial {identity}`.

@@ -169,6 +169,7 @@ pub async fn on_change(shared: Arc<Shared>, change: NetChange) {
         });
     }
     while pings.join_next().await.is_some() {}
+    shared.quic.on_change(change).await;
     shared
         .keep
         .lan

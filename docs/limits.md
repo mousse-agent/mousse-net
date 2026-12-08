@@ -146,6 +146,11 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_LAN_STABLE_MS` | 60000 | 1000 to 3600000 | App mode: a LAN path that ends sooner than this after coming up counts as a flap. |
 | `MOUSSE_NET_LAN_FLAP_COOLDOWN_MS` | 60000 | 1000 to 3600000 | App mode: no LAN probe for this long after a flap, and redials and renewals try the LAN after the tailnet; it doubles with each flap. A LAN path that lasts resets it. |
 | `MOUSSE_NET_LAN_FLAP_COOLDOWN_MAX_MS` | 1800000 | 1000 to 86400000 | App mode: longest of those hold-offs; not below the first. |
+| `MOUSSE_NET_QUIC` | 0 | 0 to 1 | App mode: direct QUIC (Phase 7). 0 is the kill switch: no UDP socket, `mousse-punch` streams refused, no attempts. |
+| `MOUSSE_NET_PUNCH_SWITCH_MARGIN_MS` | 30 | 0 to 1000 | App mode: a punched QUIC path takes over from a relayed one unless the relay's round trip is shorter by more than this. |
+| `MOUSSE_NET_PUNCH_RETRY_FIRST_MS` | 30000 | 100 to 600000 | App mode: wait after a failed punch before the next (the first goes at once); each next wait doubles. |
+| `MOUSSE_NET_PUNCH_RETRY_MAX_MS` | 300000 | 100 to 3600000 | App mode: longest wait between punches; not below the first. |
+| `MOUSSE_NET_PUNCH_ATTEMPTS_PER_NETWORK` | 5 | 1 to 5 | App mode: punches per host per network; a network change or a wake allows more. |
 | `MOUSSE_NET_REMOVAL_MAX_AGE_SECS` | 2592000 | 86400 to 2592000 | "Remove on all my hosts" (Phase 4 Part D): the oldest removal a host accepts and an admin device keeps queued, and how long a host keeps removal ids. Tighten only. |
 | `MOUSSE_NET_REMOVAL_ANSWER_WAIT_MS` | 10000 | 1000 to 120000 | How long one side of `mousse-removal` waits for the other's message (the signed removal, or the host's answer). |
 | `MOUSSE_NET_PLUS_TIMEOUT_MS` | 10000 | 1000 to 60000 | One Plus request. |

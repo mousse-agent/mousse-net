@@ -147,7 +147,10 @@ fn off_lan(shared: &Shared, pin: &IdentityPublicKey) -> Option<u64> {
     if out.is_empty()
         || out
             .iter()
-            .any(|(_, e)| e.reopen || e.class.as_deref() == Some(RouteClass::Lan.name()))
+            // A QUIC path is off the LAN: the LAN still wins over it.
+            .any(|(_, e)| {
+                e.reopen || (!e.quic && e.class.as_deref() == Some(RouteClass::Lan.name()))
+            })
     {
         return None;
     }
