@@ -45,6 +45,7 @@ use crate::error::NetError;
 use crate::host::Host;
 use crate::quic::outer::{client_config, server_config, QUIC_SERVER_NAME};
 use crate::quic::{Admission, Datagram, OuterKey, OuterPin, OuterPins, QuicPipe, Socket};
+use crate::relay::{ObserveToken, Observer};
 use crate::rng::os_rng;
 use mousse_net_core::mux::PriorityClass;
 use mousse_net_core::ConnectionId;
@@ -130,6 +131,59 @@ pub struct Puncher {
     host_wake: Arc<Notify>,
     admission: Admission<Expect>,
     callers: Mutex<HashMap<PunchAttemptId, mpsc::Sender<Datagram>>>,
+    observer: std::sync::OnceLock<Observer<ObserveChannel>>,
+    /// Each relayed connection's observe token, and its last observation.
+    tokens: Mutex<HashMap<ConnectionId, TokenEntry>>,
+}
+
+/// A relayed connection's observe token and its last observation.
+type TokenEntry = (ObserveToken, Option<(SocketAddr, Instant)>);
+
+/// Most observe tokens kept (relayed connections with one).
+pub const MAX_TOKENS: usize = 64;
+
+/// An observation is used for this long (§4.2: refreshed after 20 s).
+pub const OBSERVATION_FRESH: Duration = Duration::from_secs(20);
+
+/// The shared socket's observation channel (`0x01` datagrams) as a
+/// [`crate::relay::Datagram`]: probes go out through the socket's raw
+/// send, responses come from its demultiplexer.
+pub struct ObserveChannel {
+    socket: Arc<Socket>,
+    rx: tokio::sync::Mutex<mpsc::Receiver<Datagram>>,
+}
+
+impl ObserveChannel {
+    /// The channel over `socket`, whose `inbound.observe` is `rx`.
+    pub fn new(socket: Arc<Socket>, rx: mpsc::Receiver<Datagram>) -> Self {
+        Self {
+            socket,
+            rx: tokio::sync::Mutex::new(rx),
+        }
+    }
+}
+
+impl crate::relay::Datagram for ObserveChannel {
+    async fn send_to(&self, buf: &[u8], to: SocketAddr) -> std::io::Result<usize> {
+        self.socket
+            .send_raw(buf, to)
+            .await
+            .map(|()| buf.len())
+            .map_err(|e| std::io::Error::other(e.to_string()))
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        let d = self
+            .rx
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or_else(|| std::io::Error::other("the observation channel closed"))?;
+        let n = d.bytes.len().min(buf.len());
+        buf[..n].copy_from_slice(&d.bytes[..n]);
+        Ok((n, d.from))
+    }
 }
 
 impl fmt::Debug for Puncher {
@@ -219,6 +273,8 @@ impl Puncher {
             host_wake: Arc::new(Notify::new()),
             admission: Admission::new(),
             callers: Mutex::new(HashMap::new()),
+            observer: std::sync::OnceLock::new(),
+            tokens: Mutex::new(HashMap::new()),
         });
         tokio::spawn(Self::run_datagrams(Arc::downgrade(&me), punch));
         tokio::spawn(Self::run_host_timer(Arc::downgrade(&me)));
@@ -230,6 +286,63 @@ impl Puncher {
     pub fn serve_host(self: &Arc<Self>, host: Host, on_connection: OnConnection) {
         tokio::spawn(Self::run_removals(Arc::downgrade(self), host.clone()));
         tokio::spawn(Self::run_accept(Arc::downgrade(self), host, on_connection));
+    }
+
+    /// Observe this device's public address through relays (§2.5), with
+    /// the socket's observation channel `observe` (`inbound.observe`).
+    pub fn attach_observe(&self, observe: mpsc::Receiver<Datagram>) {
+        let _ = self.observer.set(Observer::new(ObserveChannel::new(
+            self.socket.clone(),
+            observe,
+        )));
+    }
+
+    /// The relayed connection `conn` came with an observe token (its relay
+    /// leg's, `WsPipe::take_observe_token`). A host observes at once, so
+    /// it rarely waits on the offer's path.
+    pub fn set_token(self: &Arc<Self>, conn: ConnectionId, token: ObserveToken) {
+        {
+            let mut tokens = lock(&self.tokens);
+            // Bounded: one per live relayed connection; a closed one's
+            // entry goes first in practice, any one if need be.
+            if tokens.len() >= MAX_TOKENS && !tokens.contains_key(&conn) {
+                if let Some(old) = tokens.keys().min().copied() {
+                    tokens.remove(&old);
+                }
+            }
+            tokens.insert(conn, (token, None));
+        }
+        let me = Arc::downgrade(self);
+        tokio::spawn(async move {
+            if let Some(me) = me.upgrade() {
+                me.observed(conn).await;
+            }
+        });
+    }
+
+    /// `conn` closed: forget its token.
+    pub fn forget_token(&self, conn: ConnectionId) {
+        lock(&self.tokens).remove(&conn);
+    }
+
+    /// This device's public address as the relay of `conn` saw it: a
+    /// fresh cached one, or a new observation (at most 1 s).
+    async fn observed(&self, conn: ConnectionId) -> Option<SocketAddr> {
+        let token = {
+            let tokens = lock(&self.tokens);
+            let (token, last) = tokens.get(&conn)?;
+            if let Some((addr, at)) = last {
+                if at.elapsed() < OBSERVATION_FRESH {
+                    return Some(*addr);
+                }
+            }
+            token.clone()
+        };
+        let addr = self.observer.get()?.observe(&token).await?;
+        if let Some(entry) = lock(&self.tokens).get_mut(&conn) {
+            entry.1 = Some((addr, Instant::now()));
+        }
+        Some(addr)
     }
 
     /// The shared socket.
@@ -285,15 +398,21 @@ impl Puncher {
         self.socket.resume().await
     }
 
-    fn local_view(&self, ipv6: bool) -> (Vec<Candidate>, LocalView) {
+    /// This device's candidates and view for an attempt on the relayed
+    /// connection `conn`: its own addresses, plus the public address its
+    /// relay observed (first), when it has a token.
+    async fn local_view(&self, ipv6: bool, conn: ConnectionId) -> (Vec<Candidate>, LocalView) {
         let port = self.socket.local_addr(ipv6).map(|a| a.port()).unwrap_or(0);
-        let (candidates, lan) = (self.view)(port);
+        let (mut candidates, lan) = (self.view)(port);
         *self.lan.write().unwrap_or_else(|e| e.into_inner()) = lan.clone();
+        let public = self.observed(conn).await;
+        if let Some(addr) = public {
+            candidates.insert(0, Candidate::new(addr));
+        }
         (
             candidates,
             LocalView {
-                // Relay observation is wired with the relay UDP client.
-                observed: false,
+                observed: public.is_some(),
                 lan,
             },
         )
@@ -338,7 +457,7 @@ impl Puncher {
             }
         };
         let ipv6 = false;
-        let (candidates, view) = self.local_view(ipv6);
+        let (candidates, view) = self.local_view(ipv6, conn.id()).await;
         let key = OuterKey::generate();
         let now = self.now();
         let answer = {
@@ -583,7 +702,7 @@ impl Puncher {
             return Err(PunchError::Unsupported);
         }
         let ipv6 = false;
-        let (candidates, view) = self.local_view(ipv6);
+        let (candidates, view) = self.local_view(ipv6, relayed.id()).await;
         let key = OuterKey::generate();
         let since = self.now();
         let (mut attempt, offer) = CallerAttempt::start(

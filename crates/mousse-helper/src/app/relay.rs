@@ -70,8 +70,8 @@ use mousse_net_core::relay_endpoint::{
 use mousse_net_core::{ConnectionId, ErrorCode};
 use mousse_net_io::pipe::{test_egress, AddrClass, AddrPolicy};
 use mousse_net_io::relay::{
-    dial_call, dial_join, AllowSet, Proof, RelayAddr, RelayError, TargetCommand, TargetEvent,
-    TargetLink, WsPipe,
+    dial_join, AllowSet, Proof, RelayAddr, RelayError, TargetCommand, TargetEvent, TargetLink,
+    WsPipe,
 };
 use mousse_net_io::rng::random_bytes;
 
@@ -636,7 +636,7 @@ async fn register(
     let mut last = RelayError::Unreachable;
     for addr in addrs {
         match TargetLink::register(&addr, id, key.clone(), Proof::Register, dial_within()).await {
-            Ok(link) => return Ok(link),
+            Ok(link) => return Ok(link.with_observe(shared.quic.puncher().is_some())),
             Err(e) => last = e,
         }
     }
@@ -758,8 +758,9 @@ async fn accept_incoming(
     circuit: [u8; 16],
     join: bool,
     class: Class,
-    pipe: Box<WsPipe>,
+    mut pipe: Box<WsPipe>,
 ) {
+    let token = pipe.take_observe_token();
     let conn = match shared.host.accept_relay(pipe).await {
         Ok(conn) => conn,
         Err(e) => {
@@ -780,6 +781,11 @@ async fn accept_incoming(
             conn.close(ErrorCode::InvitationInvalid);
             guard(&shared.relay.join_circuits).remove(&conn.id());
             return;
+        }
+    }
+    if let (Some(puncher), Some(token)) = (shared.quic.puncher(), token) {
+        if !join {
+            puncher.set_token(conn.id(), token);
         }
     }
     let destination = destination_of(&shared, &relay);
@@ -1923,13 +1929,16 @@ impl RouteTries {
     ) -> Option<Result<RelayPassed, NetError>> {
         let addr = self.addrs.next()?;
         let route = &self.route;
-        let called = dial_call(
+        // With direct QUIC on, offer relay v2 so the leg gets an observe
+        // token for the punch (§2).
+        let called = mousse_net_io::relay::dial_call_as(
             &addr,
             route.relay,
             route.handle,
             &self.key,
             self.class,
             dial_within(),
+            shared.quic.puncher().is_some(),
         )
         .await;
         let pipe = match (called, &self.join_tag) {
@@ -1942,10 +1951,11 @@ impl RouteTries {
             }
             (called, _) => called,
         };
-        let pipe = match pipe {
+        let mut pipe = match pipe {
             Ok(p) => p,
             Err(e) => return Some(Err(NetError::Relay(e))),
         };
+        let token = pipe.take_observe_token();
         // Step 1, `HELLO` and the host's answer share one dial limit.
         let started = tokio::time::Instant::now();
         let passed =
@@ -1956,6 +1966,7 @@ impl RouteTries {
             };
         Some(Ok(RelayPassed {
             passed,
+            token,
             started,
             route: self.route.clone(),
         }))
@@ -1967,6 +1978,8 @@ impl RouteTries {
 /// announces nothing for it. [`admit`] goes on with it.
 pub struct RelayPassed {
     passed: mousse_net_io::Step1<WsPipe>,
+    /// The leg's observe token, for the punch.
+    token: Option<mousse_net_io::relay::ObserveToken>,
     started: tokio::time::Instant,
     route: RelayRoute,
 }
@@ -1983,7 +1996,13 @@ impl RelayPassed {
 pub async fn admit(shared: &Shared, relayed: RelayPassed) -> Result<Connection, NetError> {
     let left = dial_within().saturating_sub(relayed.started.elapsed());
     match tokio::time::timeout(left, shared.caller.dial_passed(relayed.passed)).await {
-        Ok(done) => done,
+        Ok(Ok(conn)) => {
+            if let (Some(puncher), Some(token)) = (shared.quic.puncher(), relayed.token) {
+                puncher.set_token(conn.id(), token);
+            }
+            Ok(conn)
+        }
+        Ok(Err(e)) => Err(e),
         Err(_) => Err(NetError::Timeout("peer TLS through the relay")),
     }
 }

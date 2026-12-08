@@ -213,6 +213,20 @@ async fn both_call_legs_observe_their_address() {
     let me = Some(socket.socket().local_addr().unwrap());
     let (a, b) = tokio::join!(socket.observe(&tokens[0]), socket.observe(&tokens[1]));
     assert_eq!((a, b), (me, me));
+
+    // The shared QUIC socket observes through its own `0x01` channel.
+    #[cfg(feature = "quic")]
+    {
+        use mousse_net_io::punch::ObserveChannel;
+        use mousse_net_io::quic::{Socket, SocketConfig};
+        let (shared, inbound) = Socket::new(SocketConfig {
+            v4: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+            ..SocketConfig::default()
+        });
+        let me = shared.local_addr(false).unwrap();
+        let observer = Observer::new(ObserveChannel::new(shared, inbound.observe));
+        assert_eq!(observer.observe(&tokens[0]).await, Some(me));
+    }
 }
 
 /// A probe under a made-up token gets no datagram back at all.

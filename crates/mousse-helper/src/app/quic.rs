@@ -75,12 +75,14 @@ impl Quic {
     pub fn new(limits: &HelperLimits, loopback: bool, lan_way: bool) -> Self {
         let puncher = switched_on(limits).then(|| {
             let (socket, inbound) = Socket::new(SocketConfig::default());
-            Puncher::start(
+            let puncher = Puncher::start(
                 socket,
                 inbound.punch,
                 Arc::new(mousse_net_io::SystemClock::new()),
                 view(loopback && cfg!(debug_assertions), lan_way),
-            )
+            );
+            puncher.attach_observe(inbound.observe);
+            puncher
         });
         Self {
             puncher,
