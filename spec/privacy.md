@@ -201,8 +201,8 @@ A session that starts through a relay may move to a direct QUIC path
 - **Pings on a colliding subnet.** A peer's LAN candidate is pinged when
   it is on the subnet of one of this device's interfaces. On a network
   that reuses the same private range (a café on `192.168.1.0/24` while the
-  peer's home is too), up to 7 pings of 48 bytes go to that address on the
-  local network. They carry a random attempt id and a MAC, no identity
+  peer's home is too), up to 7 pings of 48 bytes per candidate per
+  attempt go to that address on the local network. They carry a random attempt id and a MAC, no identity
   key or name; no other host answers them, and no QUIC follows without
   a valid ack.
 - **Only peers with a live grant.** Offers are answered only on a

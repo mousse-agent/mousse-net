@@ -40,16 +40,23 @@ fn setup(tag: &str, quic: &'static str) -> Fx {
 
 /// [`setup`], B paired with `role` (default: owner).
 fn setup_as(tag: &str, quic: &'static str, role: Option<&str>) -> Fx {
-    setup_with(tag, quic, role, false)
+    setup_with(tag, quic, role, false, &[])
 }
 
 /// [`setup_as`]; with `enroll_late`, A pairs, restarts, and only then
 /// enrolls the relay while running, so its accept leg is the one
 /// `relay.enroll` made (not one re-registered at start-up).
-fn setup_with(tag: &str, quic: &'static str, role: Option<&str>, enroll_late: bool) -> Fx {
+fn setup_with(
+    tag: &str,
+    quic: &'static str,
+    role: Option<&str>,
+    enroll_late: bool,
+    extra: &[(&'static str, &'static str)],
+) -> Fx {
     let restart_a = !enroll_late;
     let mut env = FAST.to_vec();
     env.push(("QUIC", quic));
+    env.extend_from_slice(extra);
     let relay = if enroll_late {
         Relay::start_udp()
     } else {
@@ -251,7 +258,7 @@ fn a_relayed_session_moves_to_quic_with_streams_intact() {
 /// host has no public address to offer and answers punches `NoUdp`.
 #[test]
 fn a_relay_enrolled_at_runtime_gives_observe_tokens() {
-    let fx = setup_with("q7", "1", None, true);
+    let fx = setup_with("q7", "1", None, true, &[]);
     let relayed = nth_up(&fx.b, 0);
     assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
     wait_until("A's relay leg holds an observe token", || {
@@ -373,4 +380,36 @@ fn a_non_owner_grant_gets_no_quic_path() {
     // No attempt was made: the host never saw an offer.
     let log = std::fs::read_to_string(fx.b.dir.join("helper.log")).unwrap_or_default();
     assert!(!log.contains("QUIC"), "B tried to punch: {log}");
+}
+
+/// With `MOUSSE_NET_QUIC_LAN=0` on both sides and a relay that observes
+/// nothing (a v1 relay: no UDP port), there is no path to punch: the
+/// loopback stand-in for the LAN is off too, so no QUIC path comes up and
+/// the session stays relayed. Fails when the switch is ignored in debug
+/// builds.
+#[test]
+fn with_the_local_network_off_and_no_observation_the_session_stays_relayed() {
+    let mut fx = setup_with("q8", "1", None, false, &[("QUIC_LAN", "0")]);
+    let relayed = nth_up(&fx.b, 0);
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    let relayed = relayed["conn"].as_u64().unwrap();
+    std::thread::sleep(Duration::from_millis(3_000));
+    assert!(
+        fx.b.events("path.reopen").is_empty(),
+        "{:?}",
+        fx.b.events("path.reopen")
+    );
+    assert!(fx
+        .a
+        .events("conn.up")
+        .iter()
+        .all(|m| m["route"]["kind"] != "quic"));
+    carry(
+        &mut fx.b,
+        relayed,
+        &mut fx.a,
+        "mousse.rpc",
+        "interactive",
+        b"still relayed",
+    );
 }

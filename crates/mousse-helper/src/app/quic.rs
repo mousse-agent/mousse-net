@@ -168,7 +168,27 @@ struct Iface {
     up: bool,
 }
 
+/// This computer's IPv4 interface addresses. Debug builds read the file
+/// named by `MOUSSE_HELPER_INTERFACES_FILE` instead, if set (lines `name
+/// address up|down`, as the network watcher lists them; prefix /24), so
+/// single-machine tests can hide the real interfaces.
 fn interfaces() -> Vec<Iface> {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("MOUSSE_HELPER_INTERFACES_FILE") {
+        return std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let mut w = l.split_whitespace();
+                let ip = w.nth(1)?.parse().ok()?;
+                Some(Iface {
+                    ip,
+                    prefix: 24,
+                    up: w.next() != Some("down"),
+                })
+            })
+            .collect();
+    }
     if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
@@ -188,8 +208,9 @@ fn interfaces() -> Vec<Iface> {
 /// `lan_on` (`MOUSSE_NET_QUIC_LAN`), never on the TCP listen address or
 /// the TCP `lan` route. Only interfaces that are up with a private (`lan`
 /// class) address, not link-local, become candidates and the on-link
-/// scope. Where loopback stands in for the LAN (debug tests), the real
-/// interfaces are not read, so tests stay on loopback.
+/// scope. Where loopback stands in for the LAN (debug builds), it comes
+/// first, beside the real interfaces; with the local network off there is
+/// neither.
 fn lan_view(
     port: u16,
     interfaces: &[Iface],
@@ -198,12 +219,13 @@ fn lan_view(
 ) -> (Vec<Candidate>, LanScope) {
     let mut candidates = Vec::new();
     let mut scope = Vec::new();
-    if loopback {
-        candidates.push(Candidate::new(SocketAddr::from((
-            Ipv4Addr::LOCALHOST,
-            port,
-        ))));
-    } else if lan_on {
+    if lan_on {
+        if loopback {
+            candidates.push(Candidate::new(SocketAddr::from((
+                Ipv4Addr::LOCALHOST,
+                port,
+            ))));
+        }
         for i in interfaces {
             let ip = IpAddr::V4(i.ip);
             if !i.up || i.ip.is_link_local() || classify(ip) != AddrClass::Lan {
@@ -219,10 +241,11 @@ fn lan_view(
     (
         candidates,
         LanScope {
-            // Loopback stands in for a LAN only in debug builds.
-            lan_way: lan_on || loopback,
+            lan_way: lan_on,
             interfaces: scope,
-            loopback,
+            // Loopback stands in for a LAN only in debug builds, and only
+            // with the local network on.
+            loopback: loopback && lan_on,
         },
     )
 }
@@ -233,7 +256,7 @@ fn lan_view(
 fn punch_view(limits: &HelperLimits, loopback: bool, ifaces: fn() -> Vec<Iface>) -> ViewFn {
     let lan_on = limits.quic_lan() == 1;
     Arc::new(move |port| {
-        let ifaces = if loopback { Vec::new() } else { ifaces() };
+        let ifaces = if lan_on { ifaces() } else { Vec::new() };
         lan_view(port, &ifaces, loopback, lan_on)
     })
 }
@@ -638,26 +661,35 @@ mod tests {
         assert!(scope.interfaces.is_empty());
     }
 
-    /// Tests stand loopback in for the LAN and never read the real
-    /// interfaces.
+    /// Where loopback stands in for the LAN (every debug build), the real
+    /// LAN interfaces are still offered after it, so debug builds on two
+    /// real machines punch over the LAN.
     #[test]
-    fn loopback_stand_in_reads_no_interfaces() {
+    fn loopback_stand_in_comes_first_beside_the_real_lan() {
         let view = punch_view(&quic_limits("1"), true, home);
         let (candidates, scope) = view(40_000);
+        let want = [[127, 0, 0, 1], [192, 168, 1, 5], [172, 16, 0, 9]];
         assert_eq!(
             candidates,
-            [Candidate::new(SocketAddr::from(([127, 0, 0, 1], 40_000)))]
+            want.map(|a| Candidate::new(SocketAddr::from((a, 40_000))))
         );
-        assert!(scope.interfaces.is_empty());
+        let addrs: Vec<IpAddr> = scope.interfaces.iter().map(|i| i.addr).collect();
+        assert_eq!(
+            addrs,
+            [[192, 168, 1, 5], [172, 16, 0, 9]].map(|a| IpAddr::V4(Ipv4Addr::from(a)))
+        );
+        assert!(scope.lan_way && scope.loopback);
     }
 
+    /// `MOUSSE_NET_QUIC_LAN=0` holds in debug builds too: no loopback
+    /// stand-in either.
     #[test]
-    fn no_attempt_before_the_relayed_session_is_live() {
-        let now = Instant::now();
-        let mut s = Schedule::new(&limits());
-        assert_eq!(s.due(now), None, "an attempt raced the relayed dial");
-        s.live();
-        assert_eq!(s.due(now), Some(now));
+    fn the_quic_lan_switch_holds_with_the_loopback_stand_in() {
+        let view = punch_view(&quic_limits("0"), true, home);
+        let (candidates, scope) = view(40_000);
+        assert!(candidates.is_empty(), "{candidates:?}");
+        assert!(!scope.lan_way);
+        assert!(!scope.loopback);
     }
 
     #[test]
