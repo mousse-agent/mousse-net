@@ -207,6 +207,22 @@ pub fn takes_punch(shared: &Shared, conn: &Connection) -> bool {
     shared.quic.puncher().is_some() && conn.minor().unwrap_or(0) >= PUNCH_MIN_MINOR
 }
 
+/// The longest a host's busy answer holds the next attempt off.
+pub(super) const BUSY_WAIT_MAX: Duration = Duration::from_secs(300);
+
+/// A busy answer's `retry_after`, at least a second and at most
+/// [`BUSY_WAIT_MAX`].
+fn busy_wait(retry_after: u64) -> Duration {
+    Duration::from_secs(retry_after.clamp(1, BUSY_WAIT_MAX.as_secs()))
+}
+
+/// Whether this device punches to a host where its grant has `role` (as
+/// stored). Until the per-peer "connect directly" setting exists, only
+/// the owner's own devices do: addresses go to no one else.
+pub(super) fn punches_for(role: &str) -> bool {
+    super::pairing::role_text(role) == "owner"
+}
+
 /// When the next attempt for one host may go.
 #[derive(Debug)]
 pub(super) struct Schedule {
@@ -261,9 +277,17 @@ impl Schedule {
         self.wait = upgrade::next_wait(self.wait, self.longest);
     }
 
-    /// The host was busy: the next attempt waits `wait`, not counted.
+    /// Something else held the host's path turn: no offer went, so this
+    /// is not counted; look again after `wait`.
     pub(super) fn later(&mut self, now: Instant, wait: Duration) {
         self.next = Some(now + wait);
+    }
+
+    /// The host answered busy, asking for `retry_after` seconds (from the
+    /// wire: capped at [`BUSY_WAIT_MAX`]). The offer went, so it counts.
+    pub(super) fn busy(&mut self, now: Instant, retry_after: u64) {
+        self.tries += 1;
+        self.next = Some(now + busy_wait(retry_after));
     }
 
     /// A network change or a wake: start over.
@@ -280,8 +304,10 @@ enum Tried {
     Moved,
     /// No path: try again on the schedule.
     Failed,
-    /// Busy: try again after this.
+    /// Something else was changing the path: look again after this.
     Later(Duration),
+    /// The host answered busy, with its `retry_after` in seconds.
+    Busy(u64),
     /// Nothing to punch for (the host has it off, or is too old).
     Stop,
 }
@@ -365,6 +391,7 @@ pub async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, ge
             Tried::Moved | Tried::Stop => return,
             Tried::Failed => schedule.failed(Instant::now()),
             Tried::Later(wait) => schedule.later(Instant::now(), jitter(wait)),
+            Tried::Busy(secs) => schedule.busy(Instant::now(), secs),
         }
     }
 }
@@ -390,9 +417,12 @@ async fn attempt(
     let Ok(record) = paths::find_peer(shared, &pin) else {
         return Tried::Stop;
     };
+    if !punches_for(&record.role) {
+        return Tried::Stop;
+    }
     let (conn, reached) = match puncher.punch(&shared.caller, relayed, pin).await {
         Ok(won) => won,
-        Err(PunchError::Busy(secs)) => return Tried::Later(Duration::from_secs(secs.max(1))),
+        Err(PunchError::Busy(secs)) => return Tried::Busy(secs),
         Err(e @ (PunchError::Disabled | PunchError::HostDisabled | PunchError::Unsupported)) => {
             applog::line(format!("no direct QUIC to {}: {e}", short_id(&pin)));
             return Tried::Stop;
@@ -547,6 +577,33 @@ mod tests {
         // A stable path forgets it.
         quic.down(pin, ms(l.lan_stable_ms()), &l);
         assert_eq!(quic.held_off(&pin, now), None);
+    }
+
+    /// A busy answer's wait is capped (a huge `retry_after` from the wire
+    /// cannot overflow) and counts against the network's attempts.
+    #[test]
+    fn busy_answers_are_capped_and_counted() {
+        let l = limits();
+        let now = Instant::now();
+        let mut s = Schedule::new(&l);
+        s.live();
+        s.busy(now, u64::MAX);
+        let due = s.due(now).unwrap();
+        assert!(due <= now + BUSY_WAIT_MAX && due > now);
+        s.busy(now, 0);
+        assert_eq!(s.due(now), Some(now + Duration::from_secs(1)));
+        for _ in 2..l.punch_attempts_per_network() {
+            s.busy(now, 1);
+        }
+        assert_eq!(s.due(now), None, "busy answers were not counted");
+    }
+
+    #[test]
+    fn only_owner_grants_punch() {
+        assert!(punches_for("owner"));
+        assert!(punches_for("Role(\"owner\")"));
+        assert!(!punches_for("member"));
+        assert!(!punches_for("viewer"));
     }
 
     #[test]
