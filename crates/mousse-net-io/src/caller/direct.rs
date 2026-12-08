@@ -1367,6 +1367,7 @@ where
                 clock: self.clock.clone(),
                 limits: self.limits,
                 streams: self.streams.clone(),
+                probe: None,
             },
             Box::new(role),
             cmd_tx,

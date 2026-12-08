@@ -30,6 +30,8 @@ struct Fx {
     _b_end: Endpoint,
     a: App,
     b: App,
+    /// While this file exists, B's QUIC socket drops every send.
+    cut: std::path::PathBuf,
 }
 
 /// Paired A (host, on a relay) and B (caller, the relay route approved),
@@ -70,7 +72,9 @@ fn setup_with(
         let enrolled = a.call("relay.enroll", json!({"link": relay.link()}));
         assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
     }
-    let mut b = b_end.app("peerB", &env);
+    let cut = b_end.dir.join("udp-cut");
+    let raw = [("MOUSSE_HELPER_TEST_UDP_CUT_FILE", cut.as_path())];
+    let mut b = b_end.app_raw("peerB", &env, 0, &raw);
     b.hello();
     pair_as(&mut a, &mut b, role);
     if enroll_late {
@@ -126,9 +130,10 @@ fn setup_with(
         json!({"identity": a.identity, "routes": [route]}),
     );
     b.kill();
-    b = b_end.app("peerB", &env);
+    b = b_end.app_raw("peerB", &env, 0, &raw);
     b.hello();
     Fx {
+        cut,
         relay,
         a_end,
         _b_end: b_end,
@@ -411,5 +416,75 @@ fn with_the_local_network_off_and_no_observation_the_session_stays_relayed() {
         "mousse.rpc",
         "interactive",
         b"still relayed",
+    );
+}
+
+/// UDP cut mid-transfer: B's QUIC path is declared dead in about 3 s
+/// (the dead-path watchdog, not the mux's 5 s liveness plus its
+/// stretchers) and the session is back on the relay well under 5 s.
+/// Fails under `quic-no-dead-path`.
+#[test]
+fn a_quic_path_cut_mid_transfer_falls_back_to_the_relay_quickly() {
+    let mut fx = setup("q7", "1");
+    let (relayed, quic) = move_to_quic(&mut fx);
+    let reply = fx.b.call("path.reopened", json!({"conn": quic}));
+    assert!(reply.get("error").is_none(), "{reply}");
+    fx.b.event("conn.down", |m| m["conn"] == relayed);
+    // A transfer in flight on the QUIC path.
+    let before = fx.a.events("stream.incoming").len();
+    let h = fx.b.open(quic, "mousse.blob", "bulk");
+    fx.b.send(h, &pattern(256 << 10, 7), false);
+    let incoming = fx.a.wait("the incoming stream", WAIT, |st| {
+        st.messages
+            .iter()
+            .filter(|m| m["ev"] == "stream.incoming")
+            .nth(before)
+            .cloned()
+    });
+    let ah = incoming["handle"].as_u64().unwrap() as u32;
+    fx.a.accept(ah);
+    fx.a.credit(ah, 1 << 24);
+    // Cut, while more is sent.
+    let cut_at = Instant::now();
+    std::fs::write(&fx.cut, b"").unwrap();
+    let log = fx.b.dir.join("helper.log");
+    wait_until("B's UDP cut", || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("test: UDP cut on")
+    });
+    fx.b.send(h, &pattern(1 << 20, 8), false);
+    let down = fx.b.event("conn.down", |m| m["conn"] == quic);
+    let detected = cut_at.elapsed();
+    let again = nth_up(&fx.b, 2);
+    let back = cut_at.elapsed();
+    eprintln!(
+        "QUIC cut: down after {detected:?} ({}), relay up after {back:?}",
+        down["reason"]
+    );
+    // Both ends' watchdogs fire; when A's fires first, B learns it from
+    // A's GOAWAY (IDLE_TIMEOUT) or the QUIC close (an I/O error), so each
+    // word is a dead-path verdict.
+    assert!(
+        ["unresponsive", "idle_timeout", "io_error"]
+            .contains(&down["reason"].as_str().unwrap_or("")),
+        "{down}"
+    );
+    assert_eq!(again["route"]["kind"], "relay", "{again}");
+    assert!(
+        detected < Duration::from_millis(3_800),
+        "dead after {detected:?}"
+    );
+    assert!(
+        back < Duration::from_millis(4_500),
+        "relay back after {back:?}"
+    );
+    carry(
+        &mut fx.b,
+        again["conn"].as_u64().unwrap(),
+        &mut fx.a,
+        "mousse.rpc",
+        "interactive",
+        b"relayed again",
     );
 }

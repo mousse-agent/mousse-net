@@ -274,7 +274,7 @@ async fn the_inner_accept_checks_the_attempts_peer() {
     let accept = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
         let slot = host.admit(mousse_net_io::ListenerKind::Quic, None).unwrap();
-        host.accept_quic(tcp, slot, caller_identity, grant, &|| true)
+        host.accept_quic(tcp, slot, caller_identity, grant, &|| true, None)
             .await
             .map(|_| ())
     });
@@ -422,7 +422,7 @@ async fn a_quic_path_refuses_ticket_pairing() {
         let slot = host.admit(mousse_net_io::ListenerKind::Quic, None).unwrap();
         // Held open; the stand-in for a QUIC pipe.
         let conn = host
-            .accept_quic(tcp, slot, grant.identity, grant.id, &|| true)
+            .accept_quic(tcp, slot, grant.identity, grant.id, &|| true, None)
             .await
             .unwrap();
         conn.closed().await;
@@ -591,7 +591,7 @@ async fn a_refused_quic_path_leaves_no_binding() {
         let (tcp, _) = listener.accept().await.unwrap();
         let slot = host.admit(mousse_net_io::ListenerKind::Quic, None).unwrap();
         // The attempt ended (expired or cancelled) before registration.
-        host.accept_quic(tcp, slot, identity, grant, &|| false)
+        host.accept_quic(tcp, slot, identity, grant, &|| false, None)
             .await
             .map(|_| ())
     });
@@ -924,6 +924,119 @@ async fn a_cancel_waits_for_a_claimed_registration() {
     assert!(
         !in_window.load(Ordering::SeqCst),
         "a cancel ran between the claim and the gate"
+    );
+    s.host.stop().await;
+}
+
+/// A QUIC path whose UDP goes into a black hole mid-transfer closes as
+/// unresponsive within about `QUIC_DEAD_PATH_MS` (3 s), well inside the
+/// 5 s fallback target, though the mux's own liveness would take longer.
+/// Unauthenticated packets sprayed at the caller meanwhile (QUIC short
+/// headers that quinn drops) do not hold the close back: the watchdog
+/// counts only acknowledgements that decrypted. Fails under
+/// `quic-no-dead-path`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quic_path_cut_mid_transfer_closes_in_about_three_seconds() {
+    let s = setup().await;
+    let (conn, _reached) = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await
+    .unwrap();
+    s.caller.reopened(&conn).unwrap();
+    let stream = open_echo(&conn).await;
+    let (mut rd, wr) = stream.split();
+    tokio::spawn(async move { while let Ok(Some(_)) = rd.read().await {} });
+    let sending = tokio::spawn(async move {
+        loop {
+            if wr.write(&[0x55; 4096]).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    // Spoofed traffic toward the caller's socket, from another socket:
+    // random short headers (quinn finds no connection for them) and
+    // replays of the host's own earlier packets (they reach the
+    // connection, but are duplicates and acknowledge nothing new).
+    let target = s.caller_punch.socket().local_addr(false).unwrap();
+    let replays = s.host_punch.socket().test_sent();
+    assert!(!replays.is_empty());
+    let spoof = tokio::spawn(async move {
+        let sock = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let mut packet = vec![0u8; 1200];
+        for i in 0usize.. {
+            for b in packet.iter_mut() {
+                *b = rand_byte();
+            }
+            packet[0] = 0x40 | (packet[0] & 0x3f);
+            let _ = sock.send_to(&packet, target).await;
+            let _ = sock.send_to(&replays[i % replays.len()], target).await;
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    });
+
+    let cut_at = std::time::Instant::now();
+    s.host_punch.socket().test_cut(true);
+    let reason = tokio::time::timeout(std::time::Duration::from_secs(8), conn.closed())
+        .await
+        .expect("the cut path stayed open");
+    let took = cut_at.elapsed();
+    spoof.abort();
+    sending.abort();
+    eprintln!("dead path detected after {took:?} ({reason:?})");
+    assert_eq!(reason, mousse_net_io::CloseReason::Unresponsive);
+    assert!(
+        took < std::time::Duration::from_millis(3_800),
+        "closed after {took:?}"
+    );
+    s.host.stop().await;
+}
+
+fn rand_byte() -> u8 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static STATE: AtomicU32 = AtomicU32::new(0x9e37_79b9);
+    let mut x = STATE.load(Ordering::Relaxed);
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    STATE.store(x, Ordering::Relaxed);
+    (x >> 24) as u8
+}
+
+/// A healthy QUIC path that goes idle after a one-way exchange (a PING
+/// answered by a PONG, and a stream finished with no reply) stays open:
+/// the watchdog must not close it for the silence after its last send.
+/// The host reads `oneway` and never answers, so only QUIC ACKs come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_path_after_a_one_way_send_stays_open() {
+    let s = setup().await;
+    let (conn, _reached) = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await
+    .unwrap();
+    s.caller.reopened(&conn).unwrap();
+    assert!(conn.ping(std::time::Duration::from_secs(2)).await);
+    let stream = conn
+        .open_stream(mousse_net_core::mux::PriorityClass::Bulk, "oneway")
+        .await
+        .unwrap();
+    stream.writer.write(b"one way").await.unwrap();
+    stream.writer.finish();
+    tokio::time::sleep(std::time::Duration::from_millis(4_500)).await;
+    assert!(
+        !matches!(conn.status(), mousse_net_io::ConnStatus::Closed(_)),
+        "{:?}",
+        conn.status()
     );
     s.host.stop().await;
 }

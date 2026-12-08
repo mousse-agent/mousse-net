@@ -233,7 +233,13 @@ pub async fn serve_echo(conn: Connection, streams: Arc<AtomicUsize>) {
     while let Some(stream) = conn.accept_stream().await {
         streams.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
+            // `oneway`: read and drop, never answer.
+            let oneway = stream.label() == "oneway";
             let (mut rd, wr) = stream.split();
+            if oneway {
+                while let Ok(Some(_)) = rd.read().await {}
+                return;
+            }
             while let Ok(Some(bytes)) = rd.read().await {
                 if wr.write(&bytes).await.is_err() {
                     return;

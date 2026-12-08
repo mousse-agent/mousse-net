@@ -462,6 +462,17 @@ pub struct Step1<P> {
     stream: tokio_rustls::TlsStream<P>,
     handshake: Handshake,
     pin: IdentityPublicKey,
+    probe: Option<crate::conn::PathProbe>,
+}
+
+impl<P> Step1<P> {
+    /// Watch this path with `probe` once admitted: a direct QUIC path's
+    /// transport counters, for its dead-path watchdog (Phase 7 §5.3).
+    #[must_use]
+    pub fn with_probe(mut self, probe: crate::conn::PathProbe) -> Self {
+        self.probe = Some(probe);
+        self
+    }
 }
 
 /// A search that found its host ([`Caller::search_step1`]): the candidate
@@ -1060,6 +1071,7 @@ where
             stream,
             handshake,
             pin,
+            ..
         } = self.step1(pipe, pin).await?;
         let conn = self.admit(pin, &handshake)?;
         Ok((conn, stream, handshake))
@@ -1080,6 +1092,7 @@ where
             stream,
             handshake,
             pin,
+            probe: None,
         })
     }
 
@@ -1091,9 +1104,10 @@ where
             stream,
             handshake,
             pin,
+            probe,
         } = passed;
         let id = self.admit(pin, &handshake)?;
-        let conn = self.start(id, stream, handshake, pin, None);
+        let conn = self.start_probed(id, stream, handshake, pin, None, probe);
         match conn.settled(false).await {
             status if status.is_live() => Ok(conn),
             ConnStatus::Closed(reason) => Err(conn.closed_error(reason)),
@@ -1108,6 +1122,18 @@ where
         handshake: Handshake,
         pin: IdentityPublicKey,
         joiner: Option<(SharedJoiner<F>, ControlMessage)>,
+    ) -> Connection {
+        self.start_probed(conn, stream, handshake, pin, joiner, None)
+    }
+
+    fn start_probed<P: Pipe>(
+        &self,
+        conn: ConnectionId,
+        stream: tokio_rustls::TlsStream<P>,
+        handshake: Handshake,
+        pin: IdentityPublicKey,
+        joiner: Option<(SharedJoiner<F>, ControlMessage)>,
+        probe: Option<crate::conn::PathProbe>,
     ) -> Connection {
         let (cmd_tx, cmd_rx) = conn::channel();
         lock(&self.paths).conns.insert(conn, cmd_tx.clone());
@@ -1142,6 +1168,7 @@ where
                 clock: self.clock.clone(),
                 limits: self.limits,
                 streams: self.streams.clone(),
+                probe,
             },
             Box::new(role),
             cmd_tx,
@@ -1630,6 +1657,7 @@ where
                         stream,
                         handshake,
                         pin,
+                        probe: None,
                     };
                     return Ok((passed, Reached { route, class }, taken));
                 }

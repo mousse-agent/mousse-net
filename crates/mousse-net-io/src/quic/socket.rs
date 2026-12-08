@@ -139,6 +139,12 @@ struct Demux {
     gate: Arc<Gate>,
     observe: mpsc::Sender<Datagram>,
     punch: mpsc::Sender<Datagram>,
+    /// Tests: every send is dropped, as through a UDP black hole.
+    #[cfg(debug_assertions)]
+    cut: Arc<std::sync::atomic::AtomicBool>,
+    /// Tests: the last QUIC datagrams sent, for replay.
+    #[cfg(debug_assertions)]
+    sent: Arc<Mutex<std::collections::VecDeque<Vec<u8>>>>,
 }
 
 impl fmt::Debug for Demux {
@@ -221,6 +227,10 @@ impl AsyncUdpSocket for Demux {
         // A destination the punch layer's candidate rules (§3) refuse is
         // dropped as if lost.
         let to = transmit.destination;
+        #[cfg(debug_assertions)]
+        if self.cut.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
         let refused = !default_destination_ok(to)
             || self
                 .send_filter
@@ -230,6 +240,20 @@ impl AsyncUdpSocket for Demux {
                 .is_some_and(|f| !f(to));
         if refused {
             return Ok(());
+        }
+        #[cfg(debug_assertions)]
+        {
+            let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+            let stride = transmit
+                .segment_size
+                .unwrap_or(transmit.contents.len())
+                .max(1);
+            for seg in transmit.contents.chunks(stride) {
+                if sent.len() == 256 {
+                    sent.pop_front();
+                }
+                sent.push_back(seg.to_vec());
+            }
         }
         self.inner.try_send(transmit)
     }
@@ -362,6 +386,10 @@ pub struct Socket {
     server: Mutex<Option<ServerConfig>>,
     send_filter: Arc<RwLock<Option<SendFilter>>>,
     generation: std::sync::atomic::AtomicU64,
+    #[cfg(debug_assertions)]
+    cut: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(debug_assertions)]
+    sent: Arc<Mutex<std::collections::VecDeque<Vec<u8>>>>,
 }
 
 impl fmt::Debug for Socket {
@@ -398,6 +426,10 @@ impl Socket {
             server: Mutex::new(None),
             send_filter: Arc::default(),
             generation: Default::default(),
+            #[cfg(debug_assertions)]
+            cut: Arc::default(),
+            #[cfg(debug_assertions)]
+            sent: Arc::default(),
         });
         (
             socket,
@@ -438,6 +470,10 @@ impl Socket {
             gate: self.gate.clone(),
             observe: self.observe.clone(),
             punch: self.punch.clone(),
+            #[cfg(debug_assertions)]
+            cut: self.cut.clone(),
+            #[cfg(debug_assertions)]
+            sent: self.sent.clone(),
         });
         Ok((demux, raw, local))
     }
@@ -504,6 +540,10 @@ impl Socket {
             return Err(SocketError::NotRaw);
         }
         let family = self.family(to.is_ipv6())?;
+        #[cfg(debug_assertions)]
+        if self.cut.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
         family.raw.send_to(bytes, to).await?;
         Ok(())
     }
@@ -643,6 +683,21 @@ impl Socket {
         *self.send_filter.write().unwrap_or_else(|e| e.into_inner()) = filter;
     }
 
+    /// Tests (debug builds only): drop every send (QUIC and raw) while `on`, as a
+    /// UDP black hole between the peers would.
+    #[cfg(debug_assertions)]
+    pub fn test_cut(&self, on: bool) {
+        self.cut.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Tests (debug builds only): the last QUIC datagrams this socket
+    /// sent (up to 256), oldest first.
+    #[cfg(debug_assertions)]
+    pub fn test_sent(&self) -> Vec<Vec<u8>> {
+        let sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        sent.iter().cloned().collect()
+    }
+
     /// Going to the background (§5.4): close every QUIC connection and
     /// drop the sockets; nothing binds until [`Socket::resume`].
     pub fn suspend(&self) {
@@ -737,6 +792,10 @@ mod tests {
                 gate: Arc::default(),
                 observe,
                 punch,
+                #[cfg(debug_assertions)]
+                cut: Arc::default(),
+                #[cfg(debug_assertions)]
+                sent: Arc::default(),
             },
             Inbound {
                 observe: observe_rx,
