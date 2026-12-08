@@ -13,6 +13,12 @@
 //! for blocks, presents them with `LEASE`, and follows `LEASE_STATUS`. The
 //! token is renewed with `ADMIT` halfway through its window.
 //!
+//! **First pick (N4).** With no home yet, the helper times TCP connects
+//! (three tries each) to up to eight fleet candidates, all at once, and the
+//! lowest median wins; when none connects it takes Plus's order. The
+//! samples are kept for the path report. A home never changes because a
+//! nearer relay appears.
+//!
 //! **Handle rotation (§B.4).** Every `MOUSSE_NET_HANDLE_ROTATE_SECS` a new
 //! key registers with its own token; the old one stays registered and in
 //! the manifest for `MOUSSE_NET_MANIFEST_OVERLAP_SECS`, keeping what it
@@ -238,6 +244,108 @@ pub struct Runtime {
     funding_waited: bool,
     /// When each host's slot was last read (caller side).
     slot_reads: HashMap<String, u64>,
+    /// TCP connect times of the first home pick (N4), until a path report
+    /// carries them.
+    rtt: Vec<RttSample>,
+}
+
+/// Fleet candidates the first home pick measures (N4).
+const PICK_CANDIDATES: usize = 8;
+/// TCP connects per candidate.
+const PICK_TRIES: usize = 3;
+/// Longest wait for one connect.
+const PICK_CONNECT_TIMEOUT: Duration = Duration::from_millis(2_000);
+
+/// One relay's measured TCP connect time (N4), for the path report (N5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RttSample {
+    /// The relay id.
+    pub relay: [u8; 32],
+    /// Median connect time, milliseconds.
+    pub median_ms: u64,
+    /// Connects that succeeded.
+    pub samples: u64,
+}
+
+/// The lower median of `times`.
+fn median(mut times: Vec<u64>) -> Option<u64> {
+    times.sort_unstable();
+    times.get(times.len().checked_sub(1)? / 2).copied()
+}
+
+/// The candidate with the lowest median (the earlier one on a tie), or
+/// the first when none was measured.
+fn pick_index(medians: &[Option<u64>]) -> usize {
+    medians
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| m.map(|m| (m, i)))
+        .min()
+        .map_or(0, |(_, i)| i)
+}
+
+/// Time up to [`PICK_TRIES`] TCP connects to `addr`; a failed connect ends
+/// the tries (an unreachable relay costs one timeout, not three).
+async fn connect_times(addr: std::net::SocketAddr) -> Vec<u64> {
+    let mut out = Vec::new();
+    for _ in 0..PICK_TRIES {
+        let start = std::time::Instant::now();
+        match tokio::time::timeout(PICK_CONNECT_TIMEOUT, tokio::net::TcpStream::connect(addr)).await
+        {
+            Ok(Ok(_stream)) => {
+                out.push(u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX));
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// N4: measure the first candidates of `fleet` and return the index of
+/// the one to take as home. The samples are kept for the path report.
+async fn pick_home(shared: &Shared, fleet: &[FleetRelay]) -> usize {
+    let candidates = &fleet[..fleet.len().min(PICK_CANDIDATES)];
+    let mut tasks = tokio::task::JoinSet::new();
+    for (i, f) in candidates.iter().enumerate() {
+        // The same address rules as registering there (§B.4).
+        let mut addr = None;
+        for e in f.endpoints.iter().filter_map(|e| RelayEndpoint::parse(e)) {
+            if let Ok(a) = resolve(shared.caller.addr_policy(), &e, false).await {
+                if let Some(first) = a.first() {
+                    addr = Some(first.addr);
+                    break;
+                }
+            }
+        }
+        if let Some(addr) = addr {
+            tasks.spawn(async move { (i, connect_times(addr).await) });
+        }
+    }
+    let mut medians = vec![None; candidates.len()];
+    let mut samples = Vec::new();
+    while let Some(done) = tasks.join_next().await {
+        let Ok((i, times)) = done else { continue };
+        let n = times.len() as u64;
+        if let Some(m) = median(times) {
+            medians[i] = Some(m);
+            if let Some(relay) = fixed::<32>(&candidates[i].relay) {
+                samples.push(RttSample {
+                    relay,
+                    median_ms: m,
+                    samples: n,
+                });
+            }
+        }
+    }
+    let i = pick_index(&medians);
+    applog::line(format!(
+        "hosted relays: first home pick measured {} of {} candidates; took {}",
+        samples.len(),
+        candidates.len(),
+        candidates.get(i).map_or("none", |f| f.relay.as_str())
+    ));
+    guard(&shared.relay.hosted).rtt = samples;
+    i
 }
 
 fn file_path(shared: &Shared) -> std::path::PathBuf {
@@ -418,13 +526,21 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
     let t = now();
     let h = limits();
     let mut file = load(shared);
+    // N4: no home yet, so measure the candidates (outside the lock).
+    let first_pick = match file.home {
+        None if !fleet.is_empty() => Some(pick_home(shared, &fleet).await),
+        _ => None,
+    };
     let before = file.clone_parts();
     let mut events = Vec::new();
     let mut cut_over = false;
     {
         let mut rt = guard(&shared.relay.hosted);
         if file.home.is_none() {
-            file.home = fleet.first().map(|f| new_relay(f, t));
+            file.home = first_pick
+                .and_then(|i| fleet.get(i))
+                .or(fleet.first())
+                .map(|f| new_relay(f, t));
         }
         // A move staged before a restart carries on where it was.
         if rt.moving.is_none() {
@@ -1076,5 +1192,37 @@ pub async fn from_slot(shared: &Shared, pin: &IdentityPublicKey) -> bool {
             applog::line(format!("no manifest from the directory slot: {e}"));
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod pick_tests {
+    use super::*;
+
+    #[test]
+    fn the_lowest_median_wins_and_ties_and_no_samples_keep_plus_order() {
+        assert_eq!(median(vec![30, 10, 20]), Some(20));
+        assert_eq!(median(vec![40, 10]), Some(10));
+        assert_eq!(median(Vec::new()), None);
+        assert_eq!(pick_index(&[Some(50), None, Some(12), Some(40)]), 2);
+        assert_eq!(pick_index(&[Some(12), Some(12)]), 0);
+        assert_eq!(pick_index(&[None, None]), 0);
+        assert_eq!(pick_index(&[]), 0);
+    }
+
+    #[tokio::test]
+    async fn connects_are_timed_and_a_refused_one_ends_the_tries() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            for _ in 0..PICK_TRIES {
+                let _ = listener.accept().await;
+            }
+        });
+        let times = connect_times(addr).await;
+        assert_eq!(times.len(), PICK_TRIES);
+        accept.await.unwrap();
+        // Nothing listens there now.
+        assert!(connect_times(addr).await.len() < PICK_TRIES);
     }
 }
