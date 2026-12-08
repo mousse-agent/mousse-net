@@ -60,3 +60,36 @@ args = ["--bug", "nat-keeps-expired-mappings"]
 name = "quic-completes-after-revoke"
 breaks = "the simulated caller completes QUIC after the host removed its grant"
 args = ["--bug", "quic-completes-after-revoke"]
+
+[[check]]
+id = "phase7.quic-session"
+title = "Two helpers and a relay on loopback with MOUSSE_NET_QUIC=1: the session starts relayed, a punch gives a QUIC path that takes over through path.reopen (the relayed path closes with PATH_REPLACED only after path.reopened), app streams work across the switch, and bulk on the QUIC path no longer goes through the relay; with MOUSSE_NET_QUIC=0 the session stays relayed and no QUIC path comes up"
+plan = "docs/phase7-quic-design.md §5.3 and §6"
+targets = ["windows-x64", "macos-arm64", "linux-x64"]
+min_tests = 2
+local = [
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_quic", "--no-fail-fast"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_quic", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_quic", "--no-fail-fast"] },
+]
+control = [
+  { name = "punch-switch-before-reopen", breaks = "the QUIC path is made current, closing the relayed path, before the app reopened on it", env = { RUSTFLAGS = '--cfg mousse_control="punch-switch-before-reopen"' } },
+  { name = "punch-bulk-stays-on-relay", breaks = "bulk on the QUIC path still goes through a relay bulk companion", env = { RUSTFLAGS = '--cfg mousse_control="punch-bulk-stays-on-relay"' } },
+  { name = "punch-ignores-kill-switch", breaks = "with MOUSSE_NET_QUIC=0 the helper still punches", env = { RUSTFLAGS = '--cfg mousse_control="punch-ignores-kill-switch"' } },
+]
+
+[[check]]
+id = "phase7.upgrade-policy"
+title = "The helper's punch schedule and hold-off: no attempt before the relayed session is live, the first at once, then doubling waits with jitter from 30 s to 5 min, at most 5 per network and a network change starts over; a QUIC path that ends within 60 s holds attempts off (60 s doubling to 30 min), apart from the LAN; the switch is off by default"
+plan = "docs/phase7-quic-design.md §5.3"
+targets = ["windows-x64", "macos-arm64", "linux-x64"]
+min_tests = 5
+local = [
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--bin", "mousse-helper", "app::quic", "--no-fail-fast"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--bin", "mousse-helper", "app::quic", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--bin", "mousse-helper", "app::quic", "--no-fail-fast"] },
+]
+control = [
+  { name = "punch-races-dial", breaks = "an attempt may start before the relayed session is live", env = { RUSTFLAGS = '--cfg mousse_control="punch-races-dial"' } },
+  { name = "punch-no-flap-holdoff", breaks = "a QUIC path that flaps is punched again at once", env = { RUSTFLAGS = '--cfg mousse_control="punch-no-flap-holdoff"' } },
+]
