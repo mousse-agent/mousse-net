@@ -206,9 +206,6 @@ pub struct AppInfo {
     /// `--front`: the app binds the front addresses and runs mDNS
     /// (Phase 1b §1.6).
     pub front: Option<Arc<crate::front::Front>>,
-    /// This device's LAN way is on: its LAN addresses may be punch
-    /// candidates (Phase 7).
-    pub lan_way: bool,
 }
 
 /// Why the channel ended.
@@ -494,7 +491,7 @@ impl App {
             relay: relay::State::new(&info),
             ssh: info.ssh.clone(),
             direct_denied,
-            quic: quic::Quic::new(&limits, loopback, info.lan_way),
+            quic: quic::Quic::new(&limits, loopback),
             info,
             limits,
             engine,

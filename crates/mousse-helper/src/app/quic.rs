@@ -29,7 +29,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use mousse_net_core::identity::IdentityPublicKey;
-use mousse_net_core::punch::{Candidate, LanInterface, LanScope, PUNCH_MIN_MINOR};
+use mousse_net_core::punch::{
+    classify, AddrClass, Candidate, LanInterface, LanScope, PUNCH_MIN_MINOR,
+};
 use mousse_net_core::ErrorCode;
 use mousse_net_io::punch::{PunchError, Puncher, ViewFn};
 use mousse_net_io::quic::{Socket, SocketConfig};
@@ -71,15 +73,16 @@ impl Quic {
     /// The state for `limits`: with the switch on, a [`Puncher`] on a UDP
     /// socket bound on first use. `loopback`: the route policy dials
     /// loopback (debug builds only), which then stands in for the LAN.
-    /// `lan_way`: this device's LAN is on. Needs a tokio runtime when on.
-    pub fn new(limits: &HelperLimits, loopback: bool, lan_way: bool) -> Self {
+    /// Local-network punching follows `MOUSSE_NET_QUIC_LAN`, not the TCP
+    /// `lan` route. Needs a tokio runtime when on.
+    pub fn new(limits: &HelperLimits, loopback: bool) -> Self {
         let puncher = switched_on(limits).then(|| {
             let (socket, inbound) = Socket::new(SocketConfig::default());
             let puncher = Puncher::start(
                 socket,
                 inbound.punch,
                 Arc::new(mousse_net_io::SystemClock::new()),
-                view(loopback && cfg!(debug_assertions), lan_way),
+                punch_view(limits, loopback && cfg!(debug_assertions), interfaces),
             );
             puncher.attach_observe(inbound.observe);
             puncher
@@ -157,41 +160,81 @@ impl Quic {
     }
 }
 
-/// This device's punch view: its LAN interfaces' IPv4 addresses on the
-/// bound port, and loopback first where it stands in for the LAN.
-fn view(loopback: bool, lan_way: bool) -> ViewFn {
-    Arc::new(move |port| {
-        let mut candidates = Vec::new();
-        let mut interfaces = Vec::new();
-        if loopback {
-            candidates.push(Candidate::new(SocketAddr::from((
-                Ipv4Addr::LOCALHOST,
-                port,
-            ))));
-        }
-        if lan_way {
-            for i in if_addrs::get_if_addrs().unwrap_or_default() {
-                if let if_addrs::IfAddr::V4(v4) = &i.addr {
-                    if v4.ip.is_loopback() {
-                        continue;
-                    }
-                    interfaces.push(LanInterface {
-                        addr: IpAddr::V4(v4.ip),
-                        prefix: v4.prefixlen,
-                    });
-                    candidates.push(Candidate::new(SocketAddr::from((v4.ip, port))));
-                }
+/// One local IPv4 interface address, as the punch view reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Iface {
+    ip: Ipv4Addr,
+    prefix: u8,
+    up: bool,
+}
+
+fn interfaces() -> Vec<Iface> {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|i| match &i.addr {
+            if_addrs::IfAddr::V4(v4) => Some(Iface {
+                ip: v4.ip,
+                prefix: v4.prefixlen,
+                up: i.is_oper_up(),
+            }),
+            if_addrs::IfAddr::V6(_) => None,
+        })
+        .collect()
+}
+
+/// The punch view on `port` from `interfaces` (design §3). The UDP socket
+/// is bound on all interfaces, so local-network punching depends only on
+/// `lan_on` (`MOUSSE_NET_QUIC_LAN`), never on the TCP listen address or
+/// the TCP `lan` route. Only interfaces that are up with a private (`lan`
+/// class) address, not link-local, become candidates and the on-link
+/// scope. Where loopback stands in for the LAN (debug tests), the real
+/// interfaces are not read, so tests stay on loopback.
+fn lan_view(
+    port: u16,
+    interfaces: &[Iface],
+    loopback: bool,
+    lan_on: bool,
+) -> (Vec<Candidate>, LanScope) {
+    let mut candidates = Vec::new();
+    let mut scope = Vec::new();
+    if loopback {
+        candidates.push(Candidate::new(SocketAddr::from((
+            Ipv4Addr::LOCALHOST,
+            port,
+        ))));
+    } else if lan_on {
+        for i in interfaces {
+            let ip = IpAddr::V4(i.ip);
+            if !i.up || i.ip.is_link_local() || classify(ip) != AddrClass::Lan {
+                continue;
             }
+            scope.push(LanInterface {
+                addr: ip,
+                prefix: i.prefix,
+            });
+            candidates.push(Candidate::new(SocketAddr::new(ip, port)));
         }
-        (
-            candidates,
-            LanScope {
-                // Loopback stands in for a LAN only in debug builds.
-                lan_way: lan_way || loopback,
-                interfaces,
-                loopback,
-            },
-        )
+    }
+    (
+        candidates,
+        LanScope {
+            // Loopback stands in for a LAN only in debug builds.
+            lan_way: lan_on || loopback,
+            interfaces: scope,
+            loopback,
+        },
+    )
+}
+
+/// This device's punch view: its LAN interfaces' IPv4 addresses on the
+/// bound port, and loopback first where it stands in for the LAN. Only the
+/// QUIC settings decide it; the TCP listener plays no part.
+fn punch_view(limits: &HelperLimits, loopback: bool, ifaces: fn() -> Vec<Iface>) -> ViewFn {
+    let lan_on = limits.quic_lan() == 1;
+    Arc::new(move |port| {
+        let ifaces = if loopback { Vec::new() } else { ifaces() };
+        lan_view(port, &ifaces, loopback, lan_on)
     })
 }
 
@@ -524,6 +567,90 @@ mod tests {
 
     /// No attempt before the relayed session is live. Fails under
     /// `punch-races-dial`.
+    fn home() -> Vec<Iface> {
+        let i = |a: [u8; 4], prefix, up| Iface {
+            ip: Ipv4Addr::from(a),
+            prefix,
+            up,
+        };
+        vec![
+            i([127, 0, 0, 1], 8, true),
+            i([192, 168, 1, 5], 24, true),
+            i([10, 0, 0, 2], 8, false),
+            i([100, 100, 1, 1], 10, true),
+            i([169, 254, 3, 4], 16, true),
+            i([8, 8, 8, 8], 24, true),
+            i([172, 16, 0, 9], 12, true),
+        ]
+    }
+
+    fn quic_limits(lan: &str) -> HelperLimits {
+        let vars = [("MOUSSE_NET_QUIC", "1"), ("MOUSSE_NET_QUIC_LAN", lan)];
+        crate::limits::Limits::from_vars(|k| {
+            vars.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| std::ffi::OsString::from(v))
+        })
+        .expect("limits")
+        .helper
+    }
+
+    /// A helper whose TCP listener is loopback only (the default, no
+    /// `routes.json`) still offers its LAN addresses for direct QUIC:
+    /// nothing about the TCP listener reaches the punch view.
+    #[test]
+    fn a_loopback_only_tcp_listener_still_offers_lan_udp_candidates() {
+        let view = punch_view(&quic_limits("1"), false, home);
+        let (candidates, scope) = view(40_000);
+        assert!(scope.lan_way, "the LAN way is off for QUIC");
+        assert!(
+            candidates.contains(&Candidate::new(SocketAddr::from((
+                [192, 168, 1, 5],
+                40_000
+            )))),
+            "no LAN candidate: {candidates:?}"
+        );
+    }
+
+    /// Only interfaces that are up with a private address, not link-local,
+    /// loopback, tailnet or public, become candidates and the on-link
+    /// scope.
+    #[test]
+    fn only_up_private_interfaces_are_lan_candidates() {
+        let (candidates, scope) = lan_view(40_000, &home(), false, true);
+        let want = [[192, 168, 1, 5], [172, 16, 0, 9]];
+        assert_eq!(
+            candidates,
+            want.map(|a| Candidate::new(SocketAddr::from((a, 40_000))))
+        );
+        let addrs: Vec<IpAddr> = scope.interfaces.iter().map(|i| i.addr).collect();
+        assert_eq!(addrs, want.map(|a| IpAddr::V4(Ipv4Addr::from(a))));
+    }
+
+    /// `MOUSSE_NET_QUIC_LAN=0` turns the local network off for punching:
+    /// no LAN candidate is offered and the peer's are not pinged.
+    #[test]
+    fn the_quic_lan_switch_turns_the_local_network_off() {
+        let view = punch_view(&quic_limits("0"), false, home);
+        let (candidates, scope) = view(40_000);
+        assert!(candidates.is_empty(), "{candidates:?}");
+        assert!(!scope.lan_way);
+        assert!(scope.interfaces.is_empty());
+    }
+
+    /// Tests stand loopback in for the LAN and never read the real
+    /// interfaces.
+    #[test]
+    fn loopback_stand_in_reads_no_interfaces() {
+        let view = punch_view(&quic_limits("1"), true, home);
+        let (candidates, scope) = view(40_000);
+        assert_eq!(
+            candidates,
+            [Candidate::new(SocketAddr::from(([127, 0, 0, 1], 40_000)))]
+        );
+        assert!(scope.interfaces.is_empty());
+    }
+
     #[test]
     fn no_attempt_before_the_relayed_session_is_live() {
         let now = Instant::now();

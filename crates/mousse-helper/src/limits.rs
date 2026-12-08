@@ -115,6 +115,8 @@ mousse_net_core::define_limits! {
         lan_flap_cooldown_max_ms = "LAN_FLAP_COOLDOWN_MAX_MS": 1_800_000, [1_000, 86_400_000];
         /// Direct QUIC (Phase 7): 1 turns it on, 0 (the default) is the kill switch: no UDP socket, `mousse-punch` refused, no attempts.
         quic = "QUIC": 0, [0, 1];
+        /// Direct QUIC over the local network: 1 (the default) offers this device's LAN addresses to owner peers and pings their on-link LAN candidates; 0 turns the local network off for punching (public and IPv6 paths only). Independent of the TCP `lan` route.
+        quic_lan = "QUIC_LAN": 1, [0, 1];
         /// Direct QUIC: a punched path takes over from a relayed one unless the relayed path's round trip is shorter by more than this (a LAN path always wins).
         punch_switch_margin_ms = "PUNCH_SWITCH_MARGIN_MS": 30, [0, 1_000];
         /// Direct QUIC: wait after a failed attempt before the next; each next wait doubles (the first attempt goes at once).

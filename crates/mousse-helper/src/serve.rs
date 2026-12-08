@@ -803,7 +803,6 @@ pub async fn run(
                 .unwrap_or_else(|| Err("no relay seed was read".into())),
             ssh,
             front: front.as_ref().map(|(front, _)| front.clone()),
-            lan_way: lan_on,
         };
         Some(crate::app::App::start(
             host.clone(),
