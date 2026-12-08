@@ -30,7 +30,7 @@ use super::http::{Origin, Transport, TransportError};
 use crate::applog;
 use crate::limits::{helper, ms};
 use mousse_net_core::plus::{
-    self as wire, map, AdmissionToken, Answer, BadAnswer, Block, Class, PlusError,
+    self as wire, map, AdmissionToken, Answer, BadAnswer, Block, Class, PathReport, PlusError,
 };
 
 /// The client's file, in the endpoint's folder.
@@ -676,6 +676,14 @@ impl Plus {
             f.admission_requests.clear();
         })?;
         self.event(json!({"ev": "plus.link", "state": "unlinked"}));
+        Ok(())
+    }
+
+    /// A path report (`POST /v1/paths/report`, API minor 1). Retried with
+    /// the same request id until it lands.
+    pub async fn paths_report(&self, report: &PathReport) -> Result<(), Failure> {
+        self.bearer("/v1/paths/report", Some(&report.encode()))
+            .await?;
         Ok(())
     }
 

@@ -161,6 +161,7 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_PLUS_RETRY_FIRST_MS` | 1000 | 100 to 60000 | First wait before retrying a Plus request; each next wait doubles. |
 | `MOUSSE_NET_PLUS_RETRY_MAX_MS` | 300000 | 1000 to 3600000 | Longest wait before retrying a Plus request; not below the first. |
 | `MOUSSE_NET_PLUS_PREFETCH_PERCENT` | 50 | 10 to 90 | Use of the current relay lease, in percent, at which the next block is asked for; also the status threshold the helper gives a hosted relay. |
+| `MOUSSE_NET_PLUS_PATH_REPORT_SECS` | 86400 | 60 to 86400 | How often a helper linked to Plus sends its path report (`POST /v1/paths/report`): sessions, bytes, end causes and connect times per path kind, and the connect times of its first home relay pick. Aggregates only. |
 | `MOUSSE_NET_PLUS_PREFETCH_LIFETIME_PERCENT` | 25 | 5 to 90 | Lifetime of the current relay lease, in percent, left at which the next block is asked for however little of it is used, so an idle host has its next block before the current one expires. |
 | `MOUSSE_NET_PLUS_NOT_BEFORE_RETRY_MS` | 1000 | 1000 to 10000 | Wait before presenting a block or admission token again that a relay refused for `not before`, or for having no Plus clock yet. |
 | `MOUSSE_NET_PLUS_REFILL_DEADLINE_MS` | 5000 | 1000 to 9000 | After this long without a new block, relayed bulk shows paused; below the relay's default refill wait. |

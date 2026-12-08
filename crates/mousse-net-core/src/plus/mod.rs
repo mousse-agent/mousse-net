@@ -54,7 +54,7 @@ pub const NODE_SYNC_DOMAIN: &str = "mousse-plus-node-sync-v1";
 /// The HTTP header that carries the API version.
 pub const API_HEADER: &str = "Mousse-Plus-Api";
 /// The API version this build speaks.
-pub const API_VERSION: &str = "1.0";
+pub const API_VERSION: &str = "1.1";
 /// Largest directory ciphertext (fixed, A.5).
 pub const DIR_ENTRY_MAX: usize = 4096;
 /// Largest mailbox envelope (fixed, A.6).

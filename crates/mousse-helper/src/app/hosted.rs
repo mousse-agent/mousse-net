@@ -19,6 +19,12 @@
 //! samples are kept for the path report. A home never changes because a
 //! nearer relay appears.
 //!
+//! **Path reports (N5).** While linked, outbound paths that end are counted
+//! by kind ([`crate::app::path_report`]); once per
+//! `MOUSSE_NET_PLUS_PATH_REPORT_SECS` the counters and the first pick's
+//! connect times go to `POST /v1/paths/report`, retried with the same
+//! request id until Plus takes them (a Plus without minor 1 drops them).
+//!
 //! **Handle rotation (§B.4).** Every `MOUSSE_NET_HANDLE_ROTATE_SECS` a new
 //! key registers with its own token; the old one stays registered and in
 //! the manifest for `MOUSSE_NET_MANIFEST_OVERLAP_SECS`, keeping what it
@@ -55,11 +61,12 @@ use tokio::sync::{mpsc, watch};
 
 use super::super::relay_store::{fixed, OldKey};
 use super::{guard, limits, now, resolve, Run, Shared};
+use crate::app::path_report::PathStats;
 use crate::applog;
 use crate::plus::lease::{self, Registration, RelayCommand, RelayEvent, StatusEntry};
 use crate::plus::relay_move::{MoveAction, RelayMove};
 use crate::plus::{Failure, Plus};
-use mousse_net_core::plus::{AdmissionToken, Block, Class};
+use mousse_net_core::plus::{AdmissionToken, Block, Class, PathKind, PathReport, RelayRtt};
 
 /// The hosted relay state, in the endpoint's folder.
 pub const HOSTED_FILE: &str = "hosted.json";
@@ -247,6 +254,104 @@ pub struct Runtime {
     /// TCP connect times of the first home pick (N4), until a path report
     /// carries them.
     rtt: Vec<RttSample>,
+    /// Path counters of the current report window (N5).
+    paths: PathStats,
+    /// A report not yet taken by Plus, and when to try again.
+    report: Option<(PathReport, u64)>,
+}
+
+/// How long a path report waits after a failed send.
+const REPORT_RETRY_SECS: u64 = 300;
+
+/// An outbound path ended (N5): count it while linked to Plus. A relayed
+/// path counts as hosted when its relay is in this helper's Plus fleet.
+pub fn path_ended(
+    shared: &Shared,
+    via: Option<&mousse_net_core::relay_endpoint::RelayRoute>,
+    quic: bool,
+    class: Option<&str>,
+    (up, down): (u64, u64),
+    cause: &str,
+) {
+    if !shared.engine.plus().is_some_and(|p| p.is_linked()) {
+        return;
+    }
+    let mut rt = guard(&shared.relay.hosted);
+    let kind = if quic {
+        PathKind::DirectQuic
+    } else if let Some(route) = via {
+        let relay = hex(&route.relay.0);
+        let hosted = rt
+            .fleet
+            .as_ref()
+            .is_some_and(|f| f.iter().any(|r| r.relay == relay));
+        if hosted {
+            PathKind::HostedRelay
+        } else {
+            PathKind::OwnRelay
+        }
+    } else {
+        match class {
+            Some("lan") => PathKind::Lan,
+            Some("tailnet") => PathKind::Tailnet,
+            _ => PathKind::UserRoute,
+        }
+    };
+    // Connect times are not measured per path yet; the report sends 0.
+    rt.paths.record(now(), kind, up, down, cause, None);
+}
+
+/// Send the path report when one is due (N5).
+async fn report_paths(shared: &Shared, plus: &Plus) {
+    let t = now();
+    let report = {
+        let mut rt = guard(&shared.relay.hosted);
+        if rt.report.is_none() {
+            let relays = rt
+                .rtt
+                .iter()
+                .map(|s| RelayRtt {
+                    relay_id: s.relay,
+                    rtt_ms_median: s.median_ms,
+                    samples: s.samples,
+                })
+                .collect();
+            let due = rt.paths.take_due(
+                t,
+                limits().plus_path_report_secs(),
+                relays,
+                random_bytes::<32>(),
+            );
+            if let Some(r) = due {
+                rt.rtt.clear();
+                rt.report = Some((r, t));
+            }
+        }
+        match &rt.report {
+            Some((r, at)) if t >= *at => r.clone(),
+            _ => return,
+        }
+    };
+    let keep = match plus.paths_report(&report).await {
+        Ok(()) => false,
+        // An older Plus (minor 0) or a refusal: not worth sending again.
+        Err(Failure::Plus(e)) if !e.is_transient() => {
+            applog::line(format!("path report dropped: {e}"));
+            false
+        }
+        Err(e) => {
+            applog::line(format!("path report not sent yet: {e}"));
+            true
+        }
+    };
+    let mut rt = guard(&shared.relay.hosted);
+    if rt
+        .report
+        .as_ref()
+        .is_some_and(|(r, _)| r.request_id == report.request_id)
+    {
+        rt.report = keep.then(|| (report, t.saturating_add(REPORT_RETRY_SECS)));
+    }
 }
 
 /// Fleet candidates the first home pick measures (N4).
@@ -344,7 +449,11 @@ async fn pick_home(shared: &Shared, fleet: &[FleetRelay]) -> usize {
         candidates.len(),
         candidates.get(i).map_or("none", |f| f.relay.as_str())
     ));
-    guard(&shared.relay.hosted).rtt = samples;
+    let mut rt = guard(&shared.relay.hosted);
+    if !samples.is_empty() {
+        rt.paths.touch(now());
+    }
+    rt.rtt = samples;
     i
 }
 
@@ -457,6 +566,7 @@ pub async fn run(shared: Arc<Shared>) {
             continue;
         }
         step(&shared, &plus).await;
+        report_paths(&shared, &plus).await;
     }
 }
 
