@@ -1698,14 +1698,14 @@ where
     /// [`Host::accept_admitted`]. No listener accepted it, so it is not
     /// answered Pair with IP.
     pub async fn accept<P: Pipe>(&self, pipe: P) -> Result<Connection, NetError> {
-        self.register(pipe, ListenerKind::Tcp, None).await
+        self.register(pipe, ListenerKind::Tcp, None, None).await
     }
 
     /// [`Host::accept`] for a circuit a relay spliced: it is of kind
     /// [`ListenerKind::Relay`] and holds no pre-auth place here (the relay
     /// admitted it). Pair with IP is never answered on it.
     pub async fn accept_relay<P: Pipe>(&self, pipe: P) -> Result<Connection, NetError> {
-        self.register(pipe, ListenerKind::Relay, None).await
+        self.register(pipe, ListenerKind::Relay, None, None).await
     }
 
     /// [`Host::accept`] for a connection that holds `slot`, taken by
@@ -1717,7 +1717,23 @@ where
         slot: PreAuthSlot,
     ) -> Result<Connection, NetError> {
         let kind = slot.kind();
-        self.register(pipe, kind, Some(slot)).await
+        self.register(pipe, kind, Some(slot), None).await
+    }
+
+    /// [`Host::accept_admitted`] for a direct QUIC path (Phase 7): the
+    /// inner peer must be `peer` and live under `grant`, checked under the
+    /// lock removals take, so a grant removed during the handshake gets no
+    /// path. A join-only or unpaired peer is refused (no pairing on it).
+    pub async fn accept_quic<P: Pipe>(
+        &self,
+        pipe: P,
+        slot: PreAuthSlot,
+        peer: IdentityPublicKey,
+        grant: GrantId,
+    ) -> Result<Connection, NetError> {
+        let kind = slot.kind();
+        self.register(pipe, kind, Some(slot), Some((peer, grant)))
+            .await
     }
 
     async fn register<P: Pipe>(
@@ -1725,6 +1741,7 @@ where
         pipe: P,
         kind: ListenerKind,
         slot: Option<PreAuthSlot>,
+        expect: Option<(IdentityPublicKey, GrantId)>,
     ) -> Result<Connection, NetError> {
         let own = self.shared.certs.current()?;
         let (stream, handshake) =
@@ -1754,6 +1771,18 @@ where
                 matches!(gate.state(), GateState::Live { grant } if inner.is_suspended(*grant));
             if !inner.serving() || fenced || suspended {
                 gate.close(ErrorCode::InternalError);
+            }
+            // A direct QUIC path: the attempt's peer, live under the
+            // attempt's grant, now. Must-fail control (`quic-trusts-outer`):
+            // the outer handshake is taken as enough.
+            if let Some((want, grant)) = expect {
+                let live = matches!(gate.state(), GateState::Live { grant: g } if *g == grant);
+                if !cfg!(mousse_control = "quic-trusts-outer") && (peer != want || !live) {
+                    gate.close(ErrorCode::NotAuthorized);
+                    return Err(NetError::Refused(
+                        "the direct path's peer has no live grant for the attempt".into(),
+                    ));
+                }
             }
             // A live connection's place is free at once; any other holds
             // it until it is live or closed.

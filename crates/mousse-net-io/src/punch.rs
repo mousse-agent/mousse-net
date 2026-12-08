@@ -1,0 +1,708 @@
+//! Direct QUIC punch driver (Phase 7 §4, §5.2; wire.md 9.5 and 14).
+//!
+//! One [`Puncher`] per endpoint owns the shared [`quic::Socket`]'s punch
+//! channel and QUIC endpoint, and drives both sides:
+//! - the caller ([`Puncher::punch`]): opens `mousse-punch` on a live
+//!   relayed connection, sends the offer, pings the host's candidates,
+//!   connects QUIC to up to [`MAX_PARALLEL_CONNECTS`] working tuples, and
+//!   runs inner step 1 over [`QuicPipe`]. The winner is a candidate path,
+//!   current only after [`Caller::reopened`].
+//! - the host ([`Puncher::serve_punch`]): answers an offer only on a
+//!   connection bound to a live grant, arms the attempt, pings, lets QUIC
+//!   in only from proven tuples with the attempt's own outer config, and
+//!   rechecks the grant under the removal lock before registering
+//!   ([`Host::accept_quic`]).
+//!
+//! Removing a grant disarms its attempts; its QUIC connections are host
+//! connections like any other and close with the grant.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant};
+
+use mousse_net_core::grants::GrantId;
+use mousse_net_core::identity::IdentityPublicKey;
+use mousse_net_core::punch::attempt::{
+    ARMED_EXPIRY_MS, ATTEMPT_DEADLINE_MS, MAX_PARALLEL_CONNECTS,
+};
+use mousse_net_core::punch::{
+    check_target, peek_attempt, Answer, AnswerStatus, ArmRequest, ArmedInfo, AttemptStatus,
+    CallerAttempt, Candidate, HostPunch, LanScope, LocalView, Offer, OuterPin as CorePin,
+    PacketOutcome, PunchAttemptId, PunchFailure, Transmit, MAX_PUNCH_MESSAGE, PUNCH_LABEL,
+    PUNCH_MIN_MINOR,
+};
+use mousse_net_core::time::Millis;
+use mousse_net_core::ErrorCode;
+use tokio::sync::{mpsc, Notify};
+use tokio::task::JoinSet;
+
+use crate::caller::Caller;
+use crate::clock::Clock;
+use crate::conn::{Connection, MuxStream, StreamReader, StreamWriter};
+use crate::error::NetError;
+use crate::host::Host;
+use crate::quic::outer::{client_config, server_config, QUIC_SERVER_NAME};
+use crate::quic::{Admission, Datagram, OuterKey, OuterPin, OuterPins, QuicPipe, Socket};
+use crate::rng::os_rng;
+use mousse_net_core::mux::PriorityClass;
+use mousse_net_core::ConnectionId;
+
+/// How long the host waits for the offer, and the caller for the answer.
+pub const PUNCH_MESSAGE_WAIT: Duration = Duration::from_millis(ATTEMPT_DEADLINE_MS);
+
+/// This device's own punch view: its candidates (for the bound port) and
+/// its LAN scope.
+pub type ViewFn = Arc<dyn Fn(u16) -> (Vec<Candidate>, LanScope) + Send + Sync>;
+
+/// Where a won attempt's QUIC path goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reached {
+    /// The host tuple the QUIC path runs to.
+    pub addr: SocketAddr,
+}
+
+/// Why a punch did not give a direct path.
+#[derive(Debug)]
+pub enum PunchError {
+    /// Punch is off on this side.
+    Disabled,
+    /// The relayed connection's minor is below 4.
+    Unsupported,
+    /// The host refused the stream or answered disabled.
+    HostDisabled,
+    /// The host is busy; try again after this many seconds.
+    Busy(u64),
+    /// The attempt ended without a path.
+    Failed(PunchFailure),
+    /// The engine stream or the inner connection failed.
+    Net(NetError),
+}
+
+impl fmt::Display for PunchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disabled => f.write_str("direct QUIC is off here"),
+            Self::Unsupported => f.write_str("the host does not speak direct QUIC"),
+            Self::HostDisabled => f.write_str("the host has direct QUIC off"),
+            Self::Busy(s) => write!(f, "the host is busy; retry in {s} s"),
+            Self::Failed(why) => write!(f, "no direct path: {why:?}"),
+            Self::Net(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for PunchError {}
+
+impl From<NetError> for PunchError {
+    fn from(e: NetError) -> Self {
+        Self::Net(e)
+    }
+}
+
+/// The host's tag on an armed source: who must come through it.
+#[derive(Clone, Debug)]
+struct Expect {
+    info: ArmedInfo,
+    peer: IdentityPublicKey,
+}
+
+struct HostState {
+    punch: HostPunch,
+    /// Per armed attempt: its outer server config and expected peer, until
+    /// it expires (the machine's own expiry).
+    attempts: HashMap<PunchAttemptId, (quinn::ServerConfig, Expect)>,
+    expires: HashMap<PunchAttemptId, Millis>,
+}
+
+/// Hands a won host-side connection to the host's normal serving.
+pub type OnConnection = Arc<dyn Fn(Connection) + Send + Sync>;
+
+/// The punch driver of one endpoint. See the module docs.
+pub struct Puncher {
+    socket: Arc<Socket>,
+    clock: Arc<dyn Clock>,
+    view: ViewFn,
+    lan: Arc<RwLock<LanScope>>,
+    enabled: std::sync::atomic::AtomicBool,
+    host: Mutex<HostState>,
+    host_wake: Arc<Notify>,
+    admission: Admission<Expect>,
+    callers: Mutex<HashMap<PunchAttemptId, mpsc::Sender<Datagram>>>,
+}
+
+impl fmt::Debug for Puncher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Puncher").finish_non_exhaustive()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn to_core(pin: OuterPin) -> CorePin {
+    CorePin(pin.0)
+}
+
+fn from_core(pin: CorePin) -> OuterPin {
+    OuterPin(pin.0)
+}
+
+async fn read_message(reader: &mut StreamReader, wait: Duration) -> Result<Vec<u8>, NetError> {
+    let mut buf = Vec::new();
+    let read = async {
+        loop {
+            if buf.len() >= 4 {
+                let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                if len > MAX_PUNCH_MESSAGE {
+                    return Err(NetError::Refused("punch message too large".into()));
+                }
+                if buf.len() >= 4 + len {
+                    return Ok(buf[4..4 + len].to_vec());
+                }
+            }
+            match reader.read().await? {
+                Some(chunk) if buf.len() + chunk.len() <= 4 + MAX_PUNCH_MESSAGE => {
+                    buf.extend_from_slice(&chunk)
+                }
+                Some(_) => return Err(NetError::Refused("punch message too large".into())),
+                None => return Err(NetError::Refused("punch stream ended".into())),
+            }
+        }
+    };
+    tokio::time::timeout(wait, read)
+        .await
+        .map_err(|_| NetError::Refused("no punch message in time".into()))?
+}
+
+async fn write_message(writer: &StreamWriter, message: &[u8]) -> Result<(), NetError> {
+    let mut framed = Vec::with_capacity(4 + message.len());
+    framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
+    framed.extend_from_slice(message);
+    writer.write(&framed).await
+}
+
+impl Puncher {
+    /// A driver over `socket` (whose `inbound.punch` is `punch`), with this
+    /// device's view. Installs the candidate rules as the socket's send
+    /// filter. Call [`Puncher::serve_host`] to answer offers too. Needs a
+    /// tokio runtime.
+    pub fn start(
+        socket: Arc<Socket>,
+        punch: mpsc::Receiver<Datagram>,
+        clock: Arc<dyn Clock>,
+        view: ViewFn,
+    ) -> Arc<Self> {
+        let lan = Arc::new(RwLock::new(LanScope::default()));
+        // Every QUIC send passes the §3 candidate rules for this device's
+        // LAN scope (wire.md 14.1).
+        socket.set_send_filter(Some(Arc::new({
+            let lan = lan.clone();
+            move |to| {
+                let lan = lan.read().unwrap_or_else(|e| e.into_inner());
+                check_target(Candidate::new(to), &lan).is_ok()
+            }
+        })));
+        let me = Arc::new(Self {
+            socket,
+            clock,
+            view,
+            lan,
+            enabled: std::sync::atomic::AtomicBool::new(true),
+            host: Mutex::new(HostState {
+                punch: HostPunch::new(),
+                attempts: HashMap::new(),
+                expires: HashMap::new(),
+            }),
+            host_wake: Arc::new(Notify::new()),
+            admission: Admission::new(),
+            callers: Mutex::new(HashMap::new()),
+        });
+        tokio::spawn(Self::run_datagrams(Arc::downgrade(&me), punch));
+        tokio::spawn(Self::run_host_timer(Arc::downgrade(&me)));
+        me
+    }
+
+    /// Serve the host side for `host`: accept QUIC from armed sources,
+    /// disarm on removal, and hand each won connection to `on_connection`.
+    pub fn serve_host(self: &Arc<Self>, host: Host, on_connection: OnConnection) {
+        tokio::spawn(Self::run_removals(Arc::downgrade(self), host.clone()));
+        tokio::spawn(Self::run_accept(Arc::downgrade(self), host, on_connection));
+    }
+
+    /// The shared socket.
+    pub fn socket(&self) -> &Arc<Socket> {
+        &self.socket
+    }
+
+    /// Turn punching on or off (the kill switch). Off: offers are
+    /// answered disabled and no attempt starts.
+    pub fn set_enabled(&self, on: bool) {
+        self.enabled.store(on, std::sync::atomic::Ordering::Relaxed);
+        if !on {
+            self.cancel_all();
+        }
+    }
+
+    /// Whether punching is on.
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn now(&self) -> Millis {
+        self.clock.mono()
+    }
+
+    /// Cancel every armed attempt and allowed source (network change,
+    /// suspend, kill switch).
+    pub fn cancel_all(&self) {
+        let mut host = lock(&self.host);
+        host.punch = HostPunch::new();
+        host.attempts.clear();
+        host.expires.clear();
+        drop(host);
+        self.admission.disarm_all();
+        self.socket.revoke_all();
+        lock(&self.callers).clear();
+    }
+
+    /// The network changed (§5.4): new socket, attempts cancelled.
+    pub fn network_changed(&self) {
+        self.cancel_all();
+        self.socket.network_changed();
+    }
+
+    /// Going to the background (§5.4).
+    pub fn suspend(&self) {
+        self.cancel_all();
+        self.socket.suspend();
+    }
+
+    /// Back in the foreground.
+    pub async fn resume(&self) -> Result<(), crate::quic::SocketError> {
+        self.socket.resume().await
+    }
+
+    fn local_view(&self, ipv6: bool) -> (Vec<Candidate>, LocalView) {
+        let port = self.socket.local_addr(ipv6).map(|a| a.port()).unwrap_or(0);
+        let (candidates, lan) = (self.view)(port);
+        *self.lan.write().unwrap_or_else(|e| e.into_inner()) = lan.clone();
+        (
+            candidates,
+            LocalView {
+                // Relay observation is wired with the relay UDP client.
+                observed: false,
+                lan,
+            },
+        )
+    }
+
+    async fn send(&self, t: Transmit) {
+        let _ = self.socket.send_raw(&t.packet, t.to).await;
+    }
+
+    async fn send_outcome(&self, out: PacketOutcome) {
+        for t in [out.reply, out.ping_back].into_iter().flatten() {
+            self.send(t).await;
+        }
+    }
+
+    // ---- host side ----
+
+    /// Serve one `mousse-punch` stream the caller of `conn` opened.
+    pub async fn serve_punch(&self, host: &Host, conn: &Connection, stream: MuxStream) {
+        let (mut reader, writer) = stream.split();
+        // Must-fail control (`punch-ignores-kill-switch`): an off switch
+        // still answers.
+        if !self.enabled() && !cfg!(mousse_control = "punch-ignores-kill-switch") {
+            writer.reset(ErrorCode::RefusedStream);
+            return;
+        }
+        let Some(grant) = Self::grant_for(host, conn.id()) else {
+            writer.reset(ErrorCode::RefusedStream);
+            return;
+        };
+        let offer = match read_message(&mut reader, PUNCH_MESSAGE_WAIT).await {
+            Ok(bytes) => match Offer::decode(&bytes) {
+                Ok(offer) => offer,
+                Err(_) => {
+                    writer.reset(ErrorCode::ProtocolError);
+                    return;
+                }
+            },
+            Err(_) => {
+                writer.reset(ErrorCode::ProtocolError);
+                return;
+            }
+        };
+        let ipv6 = false;
+        let (candidates, view) = self.local_view(ipv6);
+        let key = OuterKey::generate();
+        let now = self.now();
+        let answer = {
+            let mut st = lock(&self.host);
+            let answer = st.punch.arm(
+                ArmRequest {
+                    offer: &offer,
+                    conn: conn.id(),
+                    grant,
+                    host_pin: to_core(key.pin()),
+                    candidates: &candidates,
+                    view,
+                },
+                now,
+            );
+            if matches!(answer.status, AnswerStatus::Go { .. }) {
+                let pins = OuterPins::new();
+                pins.insert(from_core(offer.caller_pin));
+                if let Ok(config) = server_config(&key, pins, 16) {
+                    let info = ArmedInfo {
+                        attempt: offer.attempt,
+                        caller_pin: offer.caller_pin,
+                        conn: conn.id(),
+                        grant,
+                    };
+                    st.expires.insert(offer.attempt, now.plus(ARMED_EXPIRY_MS));
+                    st.attempts.insert(
+                        offer.attempt,
+                        (
+                            config,
+                            Expect {
+                                info,
+                                peer: *conn.peer(),
+                            },
+                        ),
+                    );
+                }
+            }
+            answer
+        };
+        self.host_wake.notify_one();
+        if let Ok(bytes) = answer.encode() {
+            if write_message(&writer, &bytes).await.is_ok() {
+                writer.finish();
+            }
+        }
+    }
+
+    /// The live grant an offer on `conn` may arm under: only a connection
+    /// bound to a live grant, never a join-only or unpaired one. Must-fail
+    /// control (`punch-on-join-only`): any connection gets one.
+    pub fn grant_for(host: &Host, conn: ConnectionId) -> Option<GrantId> {
+        match host.grant_of(conn) {
+            Some(g) => Some(g.id),
+            None if cfg!(mousse_control = "punch-on-join-only") => Some(GrantId(0)),
+            None => None,
+        }
+    }
+
+    /// Attempts armed on the host side now.
+    pub fn armed(&self) -> usize {
+        lock(&self.host).attempts.len()
+    }
+
+    async fn host_poll(&self) -> Option<Millis> {
+        let sends = {
+            let mut st = lock(&self.host);
+            let now = self.now();
+            let sends = st.punch.poll(&mut os_rng(), now);
+            // Forget the configs of expired attempts, as the machine does.
+            let expired: Vec<_> = st
+                .expires
+                .iter()
+                .filter(|(_, until)| now >= **until)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in expired {
+                st.expires.remove(&id);
+                st.attempts.remove(&id);
+            }
+            sends
+        };
+        for t in sends {
+            self.send(t).await;
+        }
+        lock(&self.host).punch.next_wake()
+    }
+
+    async fn run_host_timer(me: std::sync::Weak<Self>) {
+        loop {
+            let Some(this) = me.upgrade() else { return };
+            let wake = this.host_poll().await;
+            let notify = this.host_wake.clone();
+            let notified = notify.notified();
+            let now = this.now();
+            let sleep = wake.map_or(Duration::from_secs(3600), |w| {
+                Duration::from_millis(w.ms().saturating_sub(now.ms()).max(1))
+            });
+            drop(this);
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(sleep) => {}
+            }
+        }
+    }
+
+    fn host_datagram(&self, d: &Datagram) -> PacketOutcome {
+        let now = self.now();
+        let mut st = lock(&self.host);
+        let out = st.punch.on_datagram(&mut os_rng(), d.from, &d.bytes, now);
+        if let Some(learned) = out.learned {
+            if let Some(info) = st.punch.punched(learned, now) {
+                if let Some((config, expect)) = st.attempts.get(&info.attempt) {
+                    let until = Instant::now() + Duration::from_millis(ARMED_EXPIRY_MS);
+                    self.socket.allow_source(learned, until);
+                    self.admission.arm(learned, config.clone(), expect.clone());
+                }
+            }
+        }
+        out
+    }
+
+    async fn run_datagrams(me: std::sync::Weak<Self>, mut rx: mpsc::Receiver<Datagram>) {
+        while let Some(d) = rx.recv().await {
+            let Some(this) = me.upgrade() else { return };
+            let to_caller =
+                peek_attempt(&d.bytes).and_then(|id| lock(&this.callers).get(&id).cloned());
+            match to_caller {
+                Some(tx) => {
+                    let _ = tx.try_send(d);
+                }
+                None => {
+                    let out = this.host_datagram(&d);
+                    this.send_outcome(out).await;
+                    this.host_wake.notify_one();
+                }
+            }
+        }
+    }
+
+    /// Disarm attempts whose grant is gone.
+    async fn run_removals(me: std::sync::Weak<Self>, host: Host) {
+        let mut changes = host.grants_changed();
+        while changes.changed().await.is_ok() {
+            let Some(this) = me.upgrade() else { return };
+            this.disarm_removed(&host);
+        }
+    }
+
+    /// Disarm every attempt whose grant is no longer live. Must-fail
+    /// control (`punch-survives-removal`): attempts stay armed.
+    pub fn disarm_removed(&self, host: &Host) {
+        if cfg!(mousse_control = "punch-survives-removal") {
+            return;
+        }
+        let live: Vec<GrantId> = host.grants().iter().map(|g| g.id).collect();
+        let mut st = lock(&self.host);
+        let gone: Vec<GrantId> = st
+            .attempts
+            .values()
+            .map(|(_, e)| e.info.grant)
+            .filter(|g| !live.contains(g))
+            .collect();
+        for g in &gone {
+            st.punch.grant_removed(*g);
+        }
+        st.attempts
+            .retain(|_, (_, e)| !gone.contains(&e.info.grant));
+        let kept: Vec<_> = st.attempts.keys().copied().collect();
+        st.expires.retain(|id, _| kept.contains(id));
+        drop(st);
+        self.admission
+            .disarm_where(|e: &Expect| gone.contains(&e.info.grant));
+    }
+
+    async fn run_accept(me: std::sync::Weak<Self>, host: Host, on_connection: OnConnection) {
+        loop {
+            let endpoint = {
+                let Some(this) = me.upgrade() else { return };
+                // The endpoint's own config pins nothing: each handshake
+                // runs with its attempt's config.
+                if let Ok(config) = server_config(&OuterKey::generate(), OuterPins::new(), 16) {
+                    this.socket.set_server(Some(config));
+                }
+                match this.socket.endpoint(false) {
+                    Ok(e) => e,
+                    Err(_) => {
+                        drop(this);
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                }
+            };
+            while let Some(incoming) = endpoint.accept().await {
+                let Some(this) = me.upgrade() else { return };
+                let Some(admitted) = this.admission.admit(&host, incoming) else {
+                    continue;
+                };
+                let (host, on_connection, me) = (host.clone(), on_connection.clone(), me.clone());
+                tokio::spawn(async move {
+                    let Ok((quic, expect, slot, _hold)) = admitted.accept().await else {
+                        return;
+                    };
+                    let Ok(pipe) = QuicPipe::accept(quic).await else {
+                        return;
+                    };
+                    if let Ok(conn) = host
+                        .accept_quic(pipe, slot, expect.peer, expect.info.grant)
+                        .await
+                    {
+                        if let Some(this) = me.upgrade() {
+                            let mut st = lock(&this.host);
+                            st.punch.won(expect.info.attempt);
+                            st.attempts.remove(&expect.info.attempt);
+                            st.expires.remove(&expect.info.attempt);
+                        }
+                        on_connection(conn);
+                    }
+                });
+            }
+            // The endpoint closed (suspend): bind again on next use.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    // ---- caller side ----
+
+    /// Run one attempt over the live relayed connection `relayed` to the
+    /// host pinned as `pin`. The returned connection passed the pinned
+    /// outer handshake and inner step 1; it is a candidate path, current
+    /// only after [`Caller::reopened`].
+    pub async fn punch(
+        &self,
+        caller: &Arc<Caller>,
+        relayed: &Connection,
+        pin: IdentityPublicKey,
+    ) -> Result<(Connection, Reached), PunchError> {
+        if !self.enabled() && !cfg!(mousse_control = "punch-ignores-kill-switch") {
+            return Err(PunchError::Disabled);
+        }
+        if relayed.minor().unwrap_or(0) < PUNCH_MIN_MINOR {
+            return Err(PunchError::Unsupported);
+        }
+        let ipv6 = false;
+        let (candidates, view) = self.local_view(ipv6);
+        let key = OuterKey::generate();
+        let since = self.now();
+        let (mut attempt, offer) = CallerAttempt::start(
+            &mut os_rng(),
+            since,
+            self.now(),
+            to_core(key.pin()),
+            &candidates,
+            view,
+        );
+        let Some(offer) = offer else {
+            return Err(PunchError::Failed(PunchFailure::NoPath));
+        };
+        let id = attempt.id();
+        let (tx, mut rx) = mpsc::channel(64);
+        lock(&self.callers).insert(id, tx);
+        let _forget = Forget(self, id);
+
+        let stream = relayed
+            .open_stream(PriorityClass::Interactive, PUNCH_LABEL)
+            .await?;
+        let (mut reader, writer) = stream.split();
+        let encoded = offer
+            .encode()
+            .map_err(|e| NetError::Refused(e.to_string()))?;
+        write_message(&writer, &encoded).await?;
+        writer.finish();
+        let answer = match read_message(&mut reader, PUNCH_MESSAGE_WAIT).await {
+            Ok(bytes) => Answer::decode(&bytes).map_err(|e| NetError::Refused(e.to_string()))?,
+            Err(NetError::StreamReset(ErrorCode::RefusedStream)) => {
+                return Err(PunchError::HostDisabled)
+            }
+            Err(e) => return Err(e.into()),
+        };
+        match answer.status {
+            AnswerStatus::Disabled => return Err(PunchError::HostDisabled),
+            AnswerStatus::Busy { retry_after } => return Err(PunchError::Busy(retry_after)),
+            _ => {}
+        }
+        attempt.on_answer(&answer, self.now());
+        let host_pin = match (attempt.status(), attempt.host_pin()) {
+            (AttemptStatus::Failed(why), _) => return Err(PunchError::Failed(why)),
+            (_, Some(p)) => from_core(*p),
+            (_, None) => return Err(PunchError::Failed(PunchFailure::Refused(1))),
+        };
+
+        let mut connects: JoinSet<Option<(Connection, Reached)>> = JoinSet::new();
+        let mut tried: Vec<SocketAddr> = Vec::new();
+        loop {
+            // Start QUIC to working tuples, at most 3 at a time.
+            for &to in attempt.working() {
+                if connects.len() >= MAX_PARALLEL_CONNECTS {
+                    break;
+                }
+                if tried.contains(&to) {
+                    continue;
+                }
+                tried.push(to);
+                let Ok(endpoint) = self.socket.endpoint_for(to) else {
+                    continue;
+                };
+                // The host's handshake packets have long headers.
+                self.socket.allow_source(
+                    to,
+                    Instant::now() + Duration::from_millis(ATTEMPT_DEADLINE_MS),
+                );
+                let Ok(config) = client_config(&key, host_pin) else {
+                    continue;
+                };
+                let caller = caller.clone();
+                connects.spawn(async move {
+                    let quic = endpoint
+                        .connect_with(config, to, QUIC_SERVER_NAME)
+                        .ok()?
+                        .await
+                        .ok()?;
+                    let pipe = QuicPipe::open(quic).await.ok()?;
+                    let passed = caller.step1(pipe, pin).await.ok()?;
+                    let conn = caller.dial_passed(passed).await.ok()?;
+                    Some((conn, Reached { addr: to }))
+                });
+            }
+            let sends = attempt.poll(&mut os_rng(), self.now());
+            for t in sends {
+                self.send(t).await;
+            }
+            if let AttemptStatus::Failed(why) = attempt.status() {
+                return Err(PunchError::Failed(why));
+            }
+            let now = self.now();
+            let sleep = attempt.next_wake().map_or(Duration::from_millis(50), |w| {
+                Duration::from_millis(w.ms().saturating_sub(now.ms()).max(1))
+            });
+            tokio::select! {
+                Some(d) = rx.recv() => {
+                    let out = attempt.on_datagram(&mut os_rng(), d.from, &d.bytes, self.now());
+                    self.send_outcome(out).await;
+                }
+                Some(done) = connects.join_next(), if !connects.is_empty() => {
+                    if let Ok(Some((conn, reached))) = done {
+                        attempt.won(self.now());
+                        if attempt.status() == AttemptStatus::Won {
+                            connects.abort_all();
+                            return Ok((conn, reached));
+                        }
+                        conn.close(ErrorCode::NoError);
+                    }
+                }
+                _ = tokio::time::sleep(sleep) => {}
+            }
+        }
+    }
+}
+
+/// Removes a caller attempt's datagram route when the attempt ends.
+struct Forget<'a>(&'a Puncher, PunchAttemptId);
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.callers).remove(&self.1);
+    }
+}

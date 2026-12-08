@@ -112,6 +112,16 @@ impl<A: Clone + Send + 'static> Admission<A> {
         self.lock().armed.remove(&source);
     }
 
+    /// Disarm every source.
+    pub fn disarm_all(&self) {
+        self.lock().armed.clear();
+    }
+
+    /// Disarm the sources whose attempt tag matches `gone`.
+    pub fn disarm_where(&self, gone: impl Fn(&A) -> bool) {
+        self.lock().armed.retain(|_, a| !gone(&a.tag));
+    }
+
     /// Reserve a place for `incoming`, or ignore it and return `None`.
     pub fn admit(&self, host: &Host, incoming: Incoming) -> Option<Admitted<A>> {
         let source = incoming.remote_address();

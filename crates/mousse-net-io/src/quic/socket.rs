@@ -667,29 +667,37 @@ impl Socket {
                 continue;
             }
             let mut tries = 0;
-            let std = loop {
-                match bind_family(want) {
-                    Ok(std) => break std,
-                    Err(e) if e.kind() == io::ErrorKind::AddrInUse && tries < RESUME_TRIES => {
-                        tries += 1;
-                        tokio::time::sleep(RESUME_RETRY).await;
+            loop {
+                // Re-check under the lock before each try: another call may
+                // have bound this family, or suspended again. The family is
+                // built and installed under the same lock, so a concurrent
+                // `set_server` is applied to it or sees it.
+                {
+                    let mut state = self.state();
+                    match &mut *state {
+                        State::Suspended => return Err(SocketError::Suspended),
+                        State::Bound { v4, v6 } if (if ipv6 { &*v6 } else { &*v4 }).is_some() => {
+                            break
+                        }
+                        _ => {}
                     }
-                    Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
-                        return Err(SocketError::PortBusy(want));
+                    match bind_family(want) {
+                        Ok(std) => {
+                            let family = self.family_on(std)?;
+                            if matches!(*state, State::Idle) {
+                                *state = State::Bound { v4: None, v6: None };
+                            }
+                            if let State::Bound { v4, v6 } = &mut *state {
+                                *(if ipv6 { v6 } else { v4 }) = Some(family);
+                            }
+                            break;
+                        }
+                        Err(e) if e.kind() != io::ErrorKind::AddrInUse => return Err(e.into()),
+                        Err(_) if tries >= RESUME_TRIES => return Err(SocketError::PortBusy(want)),
+                        Err(_) => tries += 1,
                     }
-                    Err(e) => return Err(e.into()),
                 }
-            };
-            let family = self.family_on(std)?;
-            let mut state = self.state();
-            if matches!(*state, State::Idle) {
-                *state = State::Bound { v4: None, v6: None };
-            }
-            if let State::Bound { v4, v6 } = &mut *state {
-                let slot = if ipv6 { v6 } else { v4 };
-                if slot.is_none() {
-                    *slot = Some(family);
-                }
+                tokio::time::sleep(RESUME_RETRY).await;
             }
         }
         Ok(())
