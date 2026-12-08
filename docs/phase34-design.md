@@ -1577,18 +1577,35 @@ no measurement.
 | `MOUSSE_NET_VIA_RELAY_RETRY_FIRST_MS` | 1000 | 100 to 60000 | First wait before re-registering |
 | `MOUSSE_NET_VIA_RELAY_RETRY_MAX_MS` | 60000 | 1000 to 600000 | Longest such wait; not below the first |
 | `MOUSSE_NET_HANDLE_ROTATE_SECS` | 1209600 | 172800 to 7776000 | Handle rotation on hosted relays; at least twice the overlap |
-| `MOUSSE_NET_MANIFEST_OVERLAP_SECS` | 604800 | 86400 to 2592000 | How long an old route or key stays |
+| `MOUSSE_NET_MANIFEST_OVERLAP_SECS` | 604800 | 86400 to 604800 (tighten) | How long an old route or key stays; at most the relay's `RELAY_SUCCESSOR_OVERLAP_SECS`, so the route leaves before the relay drops the key |
 | `MOUSSE_NET_VIA_RELAY_MOVE_STAGE_SECS` | 86400 | 0 to 604800 | How long a hosted relay move stages the new route before cutting over |
 | `MOUSSE_NET_MANIFEST_LIFETIME_SECS` | 2592000 | 604800 to 7776000 | When a manifest becomes stale; above the overlap |
 | `MOUSSE_NET_PLUS_TIMEOUT_MS` | 10000 | 1000 to 60000 | One Plus request |
 | `MOUSSE_NET_PLUS_RETRY_FIRST_MS` | 1000 | 100 to 60000 | First wait before retrying Plus |
 | `MOUSSE_NET_PLUS_RETRY_MAX_MS` | 300000 | 1000 to 3600000 | Longest such wait |
 | `MOUSSE_NET_PLUS_PREFETCH_PERCENT` | 50 | 10 to 90 | Lease use that triggers the next request |
+| `MOUSSE_NET_PLUS_PREFETCH_LIFETIME_PERCENT` | 25 | 5 to 90 | Lease lifetime left that also triggers the next request, used or not (idle hosts) |
 | `MOUSSE_NET_PLUS_NOT_BEFORE_RETRY_MS` | 1000 | 1000 to 10000 | Wait before presenting a block or token again that a relay refused for `not before` or for having no Plus clock yet |
 | `MOUSSE_NET_VIA_RELAY_REJOIN_SECS` | 86400 | 600 to 86400 (tighten) | How long a consumed invitation's tag stays listed for relay-only pairing recovery (§B.7) |
 | `MOUSSE_NET_PLUS_REFILL_DEADLINE_MS` | 5000 | 1000 to 9000 | After this without a new block, relayed bulk shows paused; below the relay's default refill wait |
 | `MOUSSE_NET_PLUS_MAIL_POLL_SECS` | 300 | 30 to 86400 | Inbox poll interval |
+| `MOUSSE_NET_PLUS_MAIL_PAGES_MAX` | 100 | 1 to 10000 | Most inbox pages one mail round fetches |
+| `MOUSSE_NET_PLUS_ANSWER_MAX_BYTES` | 4194304 | 65536 to 67108864 | Largest answer from Plus the helper reads |
+| `MOUSSE_NET_PLUS_FLEET_REFRESH_SECS` | 3600 | 60 to 86400 | How often the helper reads the relay fleet (also at once when its relay cannot be reached) |
+| `MOUSSE_NET_PLUS_SLOT_READ_SECS` | 300 | 10 to 86400 | Caller: least time between two reads of one host's directory slot (§B.12) |
+| `MOUSSE_NET_PLUS_PATH_REPORT_SECS` | 86400 | 60 to 86400 | How often a linked helper sends its aggregate path report (API minor 1) |
 | `MOUSSE_NET_REMOVAL_MAX_AGE_SECS` | 2592000 | 86400 to 2592000 (tighten) | Oldest removal accepted or kept queued; how long removal ids are kept |
+
+`crates/mousse-helper/src/limits.rs` is the source of truth; `docs/limits.md`
+lists every helper limit and a unit test keeps it in step. This table
+names the ones Phases 3 and 4 add.
+
+**Test only: the live Plus harness.** The Phase 4 stand-ins (`PlusStandIn`,
+`TestIssuerStandIn`) drive a real `plus-server` built with its `testkit`
+feature when `MOUSSE_NET_TEST_PLUS_URL` is set (`checks/phase4-live.toml`;
+contract in [`phase4-live-test-api.md`](phase4-live-test-api.md)). It
+reads no `MOUSSE_NET_*` limit, is never set in a shipped build, and never
+points at production.
 
 Fixed on purpose: `RELAY_MESSAGE_MAX` 16 384, `ALLOW_CALLERS_MAX` 256,
 `ALLOW_INVITATIONS_MAX` 8, `MANIFEST_ROUTES_MAX` 4, the 65 536-byte
