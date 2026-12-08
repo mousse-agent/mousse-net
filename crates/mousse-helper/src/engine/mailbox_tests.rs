@@ -163,7 +163,7 @@ fn phone_secret() -> PairSecret {
     PairSecret::from_bytes([2; 32])
 }
 
-async fn dir_get(plus: &Plus, slot: [u8; 32]) -> Result<crate::plus::proto::Answer, Failure> {
+async fn dir_get(plus: &Plus, slot: [u8; 32]) -> Result<mousse_net_core::plus::Answer, Failure> {
     plus.post_anonymous("/v1/dir/get", &map(vec![(1, Value::Bytes(slot.to_vec()))]))
         .await
 }
@@ -425,7 +425,7 @@ async fn mailbox_a_removal_the_host_cannot_decide_is_not_acknowledged() {
 
 #[test]
 fn mailbox_only_an_expired_or_unknown_message_is_deposited_again() {
-    use crate::plus::proto::PlusError;
+    use mousse_net_core::plus::PlusError;
     let plus_error = |status: u16, code: &str| {
         Err(Failure::Plus(PlusError {
             status,

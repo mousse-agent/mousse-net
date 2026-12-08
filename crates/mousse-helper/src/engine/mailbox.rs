@@ -34,8 +34,8 @@ use serde::{Deserialize, Serialize};
 use super::removals::ApplyError;
 use super::Engine;
 use crate::applog;
-use crate::plus::proto::{map, DEPOSIT_TOKENS_MAX, DIR_ENTRY_MAX, MAIL_ENVELOPE_MAX};
 use crate::plus::{Failure, Plus};
+use mousse_net_core::plus::{map, DEPOSIT_TOKENS_MAX, DIR_ENTRY_MAX, MAIL_ENVELOPE_MAX};
 
 /// The host's mailbox state, in the endpoint's folder.
 pub const MAILBOX_FILE: &str = "mailbox.json";

@@ -12,8 +12,8 @@ use serde_json::{json, Value as Json};
 use tokio::sync::mpsc;
 
 use super::client::{Backoff, Failure, Plus};
-use super::proto::{Block, Class};
 use crate::limits::{helper, ms};
+use mousse_net_core::plus::{Block, Class};
 
 /// A `LEASE_STATUS` entry from the relay (B.3 type 15).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -603,20 +603,25 @@ pub async fn run_funded(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mousse_net_core::relay_hosted::LeaseBlock;
 
     fn block(class: Class, id: u8, bytes: u64, expires_at: u64) -> Block {
         Block {
             envelope: vec![id],
-            lease_id: [id; 16],
-            relay_id: [1; 32],
-            boot_id: [2; 16],
-            handle: [3; 32],
-            class,
-            sequence: u64::from(id),
-            rate_cap: 65_536,
-            bytes,
-            not_before: 0,
-            expires_at,
+            record: LeaseBlock {
+                issuer_key_id: [0; 8],
+                lease_id: [id; 16],
+                relay_id: [1; 32],
+                boot_id: [2; 16],
+                handle: [3; 32],
+                class,
+                sequence: u64::from(id),
+                rate_cap: 65_536,
+                bytes,
+                not_before: 0,
+                expires_at,
+                rate_group: [4; 16],
+            },
         }
     }
 

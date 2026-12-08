@@ -385,7 +385,11 @@ impl HandleProof {
     }
 
     /// Check a proof under the registration key.
-    pub fn verify(&self, registration: &PublicKey, proof: &RawSignature) -> Result<(), RecordError> {
+    pub fn verify(
+        &self,
+        registration: &PublicKey,
+        proof: &RawSignature,
+    ) -> Result<(), RecordError> {
         registration.verify(&self.encode(), proof)?;
         Ok(())
     }
@@ -1045,7 +1049,12 @@ impl SyncAnswer {
         map(vec![
             (
                 1,
-                Value::Array(self.issuer_keys.iter().map(|k| Value::Bytes(k.to_vec())).collect()),
+                Value::Array(
+                    self.issuer_keys
+                        .iter()
+                        .map(|k| Value::Bytes(k.to_vec()))
+                        .collect(),
+                ),
             ),
             (2, Value::Text(self.desired_state.clone())),
             (3, Value::Uint(self.plus_time_ms)),

@@ -16,8 +16,8 @@ use tokio::sync::mpsc;
 
 use super::lease::{self, Registration, RelayCommand, RelayEvent, StatusEntry};
 use super::plus_standin::PlusStandIn;
-use super::proto::{self, Block, Class};
 use super::Plus;
+use mousse_net_core::plus::{self as wire, Block, Class};
 
 pub fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -81,7 +81,7 @@ async fn relay(standin: &PlusStandIn, plus: &Plus) -> Relay {
     let boot_id = [8u8; 16];
     let key = SoftwareKey::generate(&mut os_rng());
     let token = plus.admission(&relay_id, &key).await.unwrap();
-    let handle = proto::handle(&relay_id, &key.public_key());
+    let handle = wire::handle(&relay_id, &key.public_key());
     assert_eq!(token.handle, handle);
     standin.register_boot(relay_id, boot_id);
     Relay {

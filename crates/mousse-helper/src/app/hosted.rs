@@ -51,9 +51,9 @@ use super::super::relay_store::{fixed, OldKey};
 use super::{guard, limits, now, resolve, Run, Shared};
 use crate::applog;
 use crate::plus::lease::{self, Registration, RelayCommand, RelayEvent, StatusEntry};
-use crate::plus::proto::{AdmissionToken, Block, Class};
 use crate::plus::relay_move::{MoveAction, RelayMove};
 use crate::plus::{Failure, Plus};
+use mousse_net_core::plus::{AdmissionToken, Block, Class};
 
 /// The hosted relay state, in the endpoint's folder.
 pub const HOSTED_FILE: &str = "hosted.json";

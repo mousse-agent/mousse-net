@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use super::proto::{API_VERSION, REQUEST_MAX};
+use mousse_net_core::plus::{API_VERSION, REQUEST_MAX};
 
 /// A Plus origin, parsed.
 #[derive(Clone, Debug)]

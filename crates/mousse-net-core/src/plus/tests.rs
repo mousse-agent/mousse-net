@@ -82,8 +82,7 @@ fn answers_ignore_unknown_keys_and_errors_keep_the_status() {
     let unknown = PlusError::from_body(503, b"not cbor");
     assert!(unknown.code.is_empty() && unknown.is_transient());
     assert!(
-        !PlusError::from_body(402, &map(vec![(1, Value::Text("not_plus".into()))]))
-            .is_transient()
+        !PlusError::from_body(402, &map(vec![(1, Value::Text("not_plus".into()))])).is_transient()
     );
 }
 

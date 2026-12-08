@@ -27,9 +27,11 @@ use serde_json::{json, Value as Json};
 use tokio::sync::mpsc;
 
 use super::http::{Origin, Transport, TransportError};
-use super::proto::{self, map, AdmissionToken, Answer, BadAnswer, Block, Class, PlusError};
 use crate::applog;
 use crate::limits::{helper, ms};
+use mousse_net_core::plus::{
+    self as wire, map, AdmissionToken, Answer, BadAnswer, Block, Class, PlusError,
+};
 
 /// The client's file, in the endpoint's folder.
 pub const PLUS_FILE: &str = "plus.json";
@@ -428,8 +430,7 @@ impl Plus {
         let key = self.key()?;
         let endpoint = self.linked_id()?;
         let nonce = random_bytes::<16>();
-        let body =
-            proto::token_request(&key, &endpoint, &self.transport.origin().text, now, &nonce);
+        let body = wire::token_request(&key, &endpoint, &self.transport.origin().text, now, &nonce);
         let answer = self.call("/v1/token", Some(&body), None).await?;
         let token = answer.text(1)?;
         let expires = answer.uint(2)?;
@@ -546,7 +547,7 @@ impl Plus {
             if self.load().link.is_none() {
                 return;
             }
-            let body = proto::link_poll(&key, &id, self.now());
+            let body = wire::link_poll(&key, &id, self.now());
             let wait = match self.call("/v1/link/poll", Some(&body), None).await {
                 Ok(answer) => {
                     backoff.reset();
@@ -713,7 +714,7 @@ impl Plus {
             hex(registration.public_key().as_bytes())
         );
         let request_id = self.stored_request_id(&key, false)?;
-        let proof = proto::handle_proof(registration, relay_id, &endpoint);
+        let proof = wire::handle_proof(registration, relay_id, &endpoint);
         let body = map(vec![
             (1, Value::Bytes(request_id.to_vec())),
             (2, Value::Bytes(relay_id.to_vec())),
@@ -726,7 +727,7 @@ impl Plus {
         let answer = self.bearer("/v1/relay-admission", Some(&body)).await?;
         let token = AdmissionToken::parse(&answer.bytes(1)?)?;
         if &token.relay_id != relay_id
-            || token.handle != proto::handle(relay_id, &registration.public_key())
+            || token.handle != wire::handle(relay_id, &registration.public_key())
         {
             return Err(Failure::Bad(
                 "admission token for another relay or handle".into(),
