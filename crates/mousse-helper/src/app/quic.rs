@@ -492,12 +492,22 @@ async fn work<E: Env>(
             let Some(conn) = env.relayed(&pin, relay, gen) else {
                 break 'path;
             };
-            let live = tokio::select! {
-                live = env.live(&conn) => live,
-                () = env.closed(&conn) => break 'path,
-                _ = rx.changed() => continue 'relay,
+            // Under `punch-races-dial` nothing waits for the `HELLO`.
+            let live = if may_attempt(false) {
+                false
+            } else {
+                tokio::select! {
+                    live = env.live(&conn) => live,
+                    () = env.closed(&conn) => break 'path,
+                    _ = rx.changed() => continue 'relay,
+                }
             };
             loop {
+                // The relayed leg may have gone, or a direct path come up,
+                // while we waited.
+                if env.relayed(&pin, relay, gen).is_none() {
+                    break 'path;
+                }
                 let now = Instant::now();
                 let net = *network.borrow_and_update();
                 let due = if may_attempt(live) {
@@ -525,9 +535,6 @@ async fn work<E: Env>(
                         () = env.closed(&conn) => break 'path,
                         _ = rx.changed() => continue 'relay,
                     }
-                    if env.relayed(&pin, relay, gen).is_none() {
-                        break 'path;
-                    }
                     continue;
                 }
                 let tried = env.attempt(pin, relay, gen, &conn).await;
@@ -541,7 +548,8 @@ async fn work<E: Env>(
                 });
                 match tried {
                     Tried::Moved | Tried::Stop => break 'path,
-                    _ if env.relayed(&pin, relay, gen).is_none() => break 'path,
+                    // A newer relayed path came during the attempt.
+                    _ if rx.has_changed().unwrap_or(false) => continue 'relay,
                     _ => {}
                 }
             }
@@ -663,8 +671,6 @@ mod tests {
         crate::limits::Limits::default().helper
     }
 
-    /// No attempt before the relayed session is live. Fails under
-    /// `punch-races-dial`.
     fn home() -> Vec<Iface> {
         let i = |a: [u8; 4], prefix, up| Iface {
             ip: Ipv4Addr::from(a),
@@ -836,6 +842,11 @@ mod tests {
         limits: PunchLimits,
         paths: Mutex<HashMap<u64, watch::Sender<bool>>>,
         attempts: Mutex<Vec<(Instant, u64)>>,
+        /// Calls to `relayed`: the worker looks once per wakeup.
+        looks: std::sync::atomic::AtomicU64,
+        /// The worker looked far more often than a schedule allows: it
+        /// spun, and was stopped.
+        spun: std::sync::atomic::AtomicBool,
     }
 
     const HELLO: Duration = Duration::from_secs(2);
@@ -854,6 +865,8 @@ mod tests {
                 limits,
                 paths: Mutex::default(),
                 attempts: Mutex::default(),
+                looks: Default::default(),
+                spun: Default::default(),
             }))
         }
 
@@ -865,6 +878,10 @@ mod tests {
             if let Some(tx) = lock(&self.0.paths).remove(&relay) {
                 tx.send_replace(false);
             }
+        }
+
+        fn spun(&self) -> bool {
+            self.0.spun.load(std::sync::atomic::Ordering::Relaxed)
         }
 
         fn attempts(&self) -> Vec<(Instant, u64)> {
@@ -884,6 +901,13 @@ mod tests {
         }
 
         fn relayed(&self, _: &IdentityPublicKey, relay: u64, _: u64) -> Option<Self::Relay> {
+            use std::sync::atomic::Ordering;
+            // A worker that never waits would spin forever under the paused
+            // clock: past the bound, end it (a panic here would be lost).
+            if self.0.looks.fetch_add(1, Ordering::Relaxed) >= 100 {
+                self.0.spun.store(true, Ordering::Relaxed);
+                return None;
+            }
             lock(&self.0.paths)
                 .get(&relay)
                 .map(watch::Sender::subscribe)
@@ -906,16 +930,7 @@ mod tests {
             _: u64,
             _: &Self::Relay,
         ) -> Tried {
-            let count = {
-                let mut attempts = lock(&self.0.attempts);
-                attempts.push((Instant::now(), relay));
-                attempts.len()
-            };
-            // A schedule that never waits would spin here: stall instead,
-            // so the test fails on the count rather than hanging.
-            if count >= 50 {
-                std::future::pending::<()>().await;
-            }
+            lock(&self.0.attempts).push((Instant::now(), relay));
             Tried::Failed
         }
     }
@@ -953,6 +968,7 @@ mod tests {
         stub.up(1);
         on_relayed(&stub, pin, 1, 0);
         tokio::time::sleep(HOUR).await;
+        assert!(!stub.spun(), "the worker spun without waiting");
         let attempts = stub.attempts();
         assert_eq!(attempts[0].0, start + HELLO, "not at once once live");
         assert_gaps(&attempts, &[30, 60, 120, 240]);
@@ -963,6 +979,7 @@ mod tests {
         stub.up(2);
         on_relayed(&stub, pin, 2, 0);
         tokio::time::sleep(HOUR).await;
+        assert!(!stub.spun(), "the worker spun without waiting");
         assert_eq!(stub.attempts().len(), 5, "a reconnect reset the budget");
         // A network change starts over at once.
         let changed = Instant::now();
@@ -984,6 +1001,7 @@ mod tests {
         stub.up(1);
         on_relayed(&stub, pin(), 1, 0);
         tokio::time::sleep(HOUR).await;
+        assert!(!stub.spun(), "the worker spun without waiting");
         assert_gaps(&stub.attempts(), &[120, 240, 300, 300]);
     }
 
@@ -1001,6 +1019,7 @@ mod tests {
         stub.up(2);
         on_relayed(&stub, pin, 2, 0);
         tokio::time::sleep(HOUR).await;
+        assert!(!stub.spun(), "the worker spun without waiting");
         let attempts = stub.attempts();
         assert_eq!(attempts.len(), 5, "{attempts:?}");
         assert!(attempts[1..].iter().all(|(_, relay)| *relay == 2));
