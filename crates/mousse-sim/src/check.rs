@@ -70,11 +70,33 @@ pub enum Invariant {
     /// once the host has handled it on the enrolled connection or by
     /// recovery, and once the joiner's flow has ended.
     CancelWins,
+    /// Punch: no punch or QUIC datagram goes to an address the sender's
+    /// candidate rules drop.
+    PunchCandidateRules,
+    /// Punch: each side's pings and acks per attempt stay within the
+    /// attempt's budget.
+    PunchBudget,
+    /// The relay answers an observe probe only for a live token, at most
+    /// once per nonce, and never with more bytes than the probe.
+    RelayObserveLive,
+    /// Punch: no punch datagram outside its attempt's offer/answer
+    /// exchange (before it, or after a grant removal disarmed it).
+    PunchInExchange,
+    /// Punch: every attempt has its verdict by its deadline.
+    PunchVerdictByDeadline,
+    /// Punch: on a loss-free run the verdict is the one the NAT table of
+    /// the design (§4.5) predicts.
+    PunchNatOutcome,
+    /// Punch: a caller never completes QUIC after its grant was removed.
+    PunchNoConnectAfterRevoke,
+    /// NAT model: a mapping idle past its timeout admits nothing, and a new
+    /// outbound datagram makes a new one.
+    NatMappingExpiry,
 }
 
 impl Invariant {
     /// Every invariant.
-    pub const ALL: [Invariant; 20] = [
+    pub const ALL: [Invariant; 28] = [
         Invariant::SingleEnrollment,
         Invariant::DebitBeforeWork,
         Invariant::AttemptCap,
@@ -95,6 +117,14 @@ impl Invariant {
         Invariant::NoGrantWithoutAllow,
         Invariant::EnrollOnLiveConnection,
         Invariant::CancelWins,
+        Invariant::PunchCandidateRules,
+        Invariant::PunchBudget,
+        Invariant::RelayObserveLive,
+        Invariant::PunchInExchange,
+        Invariant::PunchVerdictByDeadline,
+        Invariant::PunchNatOutcome,
+        Invariant::PunchNoConnectAfterRevoke,
+        Invariant::NatMappingExpiry,
     ];
 
     /// Short kebab-case name.
@@ -120,6 +150,14 @@ impl Invariant {
             Invariant::NoGrantWithoutAllow => "no-grant-without-allow",
             Invariant::EnrollOnLiveConnection => "enroll-on-live-connection",
             Invariant::CancelWins => "cancel-wins",
+            Invariant::PunchCandidateRules => "punch-candidate-rules",
+            Invariant::PunchBudget => "punch-budget",
+            Invariant::RelayObserveLive => "relay-observe-live",
+            Invariant::PunchInExchange => "punch-in-exchange",
+            Invariant::PunchVerdictByDeadline => "punch-verdict-by-deadline",
+            Invariant::PunchNatOutcome => "punch-nat-outcome",
+            Invariant::PunchNoConnectAfterRevoke => "punch-no-connect-after-revoke",
+            Invariant::NatMappingExpiry => "nat-mapping-expiry",
         }
     }
 }

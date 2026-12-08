@@ -61,6 +61,7 @@ pub(crate) fn run(config: &RunConfig) -> RunOutcome {
         Drill::SharedEndpoints => shared_endpoints(&mut world),
         Drill::RelayAdmission => crate::relay::run(&mut world.sim),
         Drill::PairingDirect => crate::direct::run(&mut world.sim),
+        Drill::Punch => crate::punch::run(&mut world.sim),
     };
     world.run();
     let World { sim, .. } = world;

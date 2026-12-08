@@ -142,6 +142,11 @@ fn pairing_direct_smoke() {
     smoke(Drill::PairingDirect, 0..300);
 }
 
+#[test]
+fn punch_smoke() {
+    smoke(Drill::Punch, 0..600);
+}
+
 /// Each planted bug is reported as its invariant within 100 seeds, and the
 /// same seed without the bug does not report it.
 #[test]

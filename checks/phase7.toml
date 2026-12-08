@@ -26,3 +26,37 @@ control = [
   { name = "punch-replayed-pings", breaks = "a replayed ping is acked and pinged back again", env = { RUSTFLAGS = '--cfg mousse_control="punch-replayed-pings"' } },
   { name = "punch-grant-unlimited", breaks = "one grant holds several armed attempts and re-arms at once", env = { RUSTFLAGS = '--cfg mousse_control="punch-grant-unlimited"' } },
 ]
+
+[[check]]
+id = "phase7.sim-punch"
+title = "Simulator: direct QUIC punching in a seeded datagram world with NAT boxes (mapping and filtering endpoint-independent, address-dependent or address-and-port-dependent, mapping timeouts, hairpin), UDP blocked, loss, delay and reorder; every row of the NAT table, forged and replayed observe probes, a stale token, a v1 relay, a peer without punch, a candidate flood, revocation and network change mid-attempt, both directions at once"
+plan = "docs/phase7-quic-design.md §4.5, §7 and §8 (slice 6)"
+targets = ["linux-x64"]
+judge = "marker"
+pass_marker = "PASS sim punch"
+fail_marker = "FAIL sim punch"
+
+[[check.local]]
+target = "linux-x64"
+host = "linux-x86_64"
+command = ["cargo", "run", "--release", "-p", "mousse-sim", "--", "run", "punch", "--seeds", "5000"]
+
+[[check.control]]
+name = "punch-raw-candidates"
+breaks = "the simulated device pings every raw candidate of the host's answer, without the candidate rules"
+args = ["--bug", "punch-raw-candidates"]
+
+[[check.control]]
+name = "relay-answers-dead-token"
+breaks = "the simulated relay answers an observe probe for a token whose circuit is closed"
+args = ["--bug", "relay-answers-dead-token"]
+
+[[check.control]]
+name = "nat-keeps-expired-mappings"
+breaks = "the simulated NAT boxes keep mappings past their timeout"
+args = ["--bug", "nat-keeps-expired-mappings"]
+
+[[check.control]]
+name = "quic-completes-after-revoke"
+breaks = "the simulated caller completes QUIC after the host removed its grant"
+args = ["--bug", "quic-completes-after-revoke"]
