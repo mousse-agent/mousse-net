@@ -299,6 +299,9 @@ struct ConnEntry {
     quic: bool,
     /// When it was published.
     since: tokio::time::Instant,
+    /// The QUIC network generation when it was published: a path that ends
+    /// after a local network change is not counted as a flap.
+    net_gen: u64,
     /// How often `peer.forget` had removed the peer when this was published
     /// ([`Core::peer_gen`]): once it differs, the path is closing.
     gen: u64,
@@ -872,6 +875,7 @@ impl Shared {
                     quic: fields.pointer("/route/kind").and_then(Value::as_str)
                         == Some(RouteKind::Quic.name()),
                     since: tokio::time::Instant::now(),
+                    net_gen: self.quic.network_gen(),
                     gen,
                 },
             );
@@ -944,6 +948,7 @@ impl Shared {
                     entry.identity,
                     entry.since.elapsed(),
                     reason.code() == Some(ErrorCode::PathReplaced),
+                    entry.net_gen,
                     &self.limits,
                 );
             } else if entry.class.as_deref() == Some(mousse_net_io::RouteClass::Lan.name()) {

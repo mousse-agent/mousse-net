@@ -150,6 +150,10 @@ pub async fn on_change(shared: Arc<Shared>, change: NetChange) {
     if let Some(browse) = &shared.info.browse {
         browse.forget().await;
     }
+    // QUIC first (Phase 7 §5.4): its socket is rebound before the wake
+    // pings, so a direct path can migrate while they wait, and a path the
+    // change ends is not counted as a flap.
+    shared.quic.on_change(change).await;
     let conns: Vec<_> = super::lock(&shared.core)
         .conns
         .values()
@@ -169,7 +173,6 @@ pub async fn on_change(shared: Arc<Shared>, change: NetChange) {
         });
     }
     while pings.join_next().await.is_some() {}
-    shared.quic.on_change(change).await;
     shared
         .keep
         .lan

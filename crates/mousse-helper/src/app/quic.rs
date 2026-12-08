@@ -113,6 +113,9 @@ impl Quic {
     /// A network change or a wake (§5.4): new socket, attempts cancelled,
     /// and every host's attempts start over.
     pub async fn on_change(&self, change: NetChange) {
+        // The generation moves first: a path that ends from here on ended
+        // with the old network, not as a flap.
+        self.network.send_modify(|g| *g += 1);
         if let Some(puncher) = &self.puncher {
             match change {
                 NetChange::Interfaces => puncher.network_changed(),
@@ -124,7 +127,11 @@ impl Quic {
                 }
             }
         }
-        self.network.send_modify(|g| *g += 1);
+    }
+
+    /// The network generation: a change or a wake bumps it.
+    pub fn network_gen(&self) -> u64 {
+        *self.network.borrow()
     }
 
     /// A QUIC path to `pin` ended after `lasted`.
@@ -133,6 +140,7 @@ impl Quic {
         pin: IdentityPublicKey,
         lasted: Duration,
         replaced: bool,
+        net_gen: u64,
         limits: &HelperLimits,
     ) {
         // Replaced by a newer path (a LAN path wins over QUIC): not a
@@ -140,6 +148,16 @@ impl Quic {
         if replaced {
             applog::line(format!(
                 "QUIC path to {} ended after {lasted:?}: replaced by a newer path",
+                short_id(&pin),
+            ));
+            return;
+        }
+        // Published before a local network change or wake: the change
+        // ended it, not the path, so no hold-off on the new network.
+        // Control (tests only): it counts as a flap.
+        if net_gen != self.network_gen() && !cfg!(mousse_control = "punch-flap-on-net-change") {
+            applog::line(format!(
+                "QUIC path to {} ended after {lasted:?}: the network changed",
                 short_id(&pin),
             ));
             return;
@@ -806,14 +824,52 @@ mod tests {
         let pin =
             mousse_net_core::identity::SoftwareKey::generate(&mut mousse_net_io::rng::os_rng())
                 .public_key();
-        quic.down(pin, Duration::from_millis(10), false, &l);
+        quic.down(pin, Duration::from_millis(10), false, 0, &l);
         let now = Instant::now();
         let held = quic.held_off(&pin, now).expect("no hold-off after a flap");
         assert!(held >= now + ms(l.lan_flap_cooldown_ms()) - Duration::from_secs(1));
         assert_eq!(quic.flaps.held_off(&pin, PathKind::Lan, now), None);
         // A stable path forgets it.
-        quic.down(pin, ms(l.lan_stable_ms()), false, &l);
+        quic.down(pin, ms(l.lan_stable_ms()), false, 0, &l);
         assert_eq!(quic.held_off(&pin, now), None);
+    }
+
+    /// A QUIC path that ends because of a local network change (or a
+    /// wake) is not a flap: no hold-off on the new network. One that ends
+    /// on the same network still is. Fails under
+    /// `punch-flap-on-net-change`.
+    #[tokio::test]
+    async fn a_network_change_drop_records_no_flap() {
+        let l = limits();
+        let quic = Quic {
+            puncher: None,
+            flaps: PathFlaps::default(),
+            network: watch::channel(0).0,
+            budgets: PunchBudgets::default(),
+            workers: Mutex::default(),
+            next_worker: Default::default(),
+        };
+        let pin =
+            mousse_net_core::identity::SoftwareKey::generate(&mut mousse_net_io::rng::os_rng())
+                .public_key();
+        let published = quic.network_gen();
+        quic.on_change(NetChange::Interfaces).await;
+        quic.down(pin, Duration::from_millis(10), false, published, &l);
+        let now = Instant::now();
+        assert_eq!(
+            quic.held_off(&pin, now),
+            None,
+            "a network change counted as a flap"
+        );
+        // A path published on the new network that flaps is held off.
+        quic.down(
+            pin,
+            Duration::from_millis(10),
+            false,
+            quic.network_gen(),
+            &l,
+        );
+        assert!(quic.held_off(&pin, now).is_some());
     }
 
     #[test]
