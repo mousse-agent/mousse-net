@@ -959,7 +959,7 @@ pub async fn dial(
         shared.set_via(no, route);
         tokio::spawn(upgrade(shared.clone(), pin, no, gen));
         // Direct QUIC, if it is on (Phase 7 §5.3).
-        tokio::spawn(super::quic::upgrade(shared.clone(), pin, no, gen));
+        super::quic::upgrade(shared, pin, no, gen);
     }
     Ok(Dialled {
         conn: no,

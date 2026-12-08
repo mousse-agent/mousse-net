@@ -151,6 +151,143 @@ impl PathFlaps {
     }
 }
 
+/// The longest a host's busy answer holds the next punch attempt off.
+pub const BUSY_WAIT_MAX: Duration = Duration::from_secs(300);
+
+/// A busy answer's `retry_after`, at least a second and at most
+/// [`BUSY_WAIT_MAX`].
+pub fn busy_wait(retry_after: u64) -> Duration {
+    Duration::from_secs(retry_after.clamp(1, BUSY_WAIT_MAX.as_secs()))
+}
+
+/// How punch attempts to one host are spaced and capped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PunchLimits {
+    /// The wait after the first failed attempt.
+    pub first: Duration,
+    /// The longest wait (never below `first`).
+    pub longest: Duration,
+    /// Attempts per network: a network change or a wake starts over.
+    pub per_network: u64,
+}
+
+/// When the next punch attempt to one host may go. The first goes at once,
+/// then waits double from `first` to `longest`, each within a fifth either
+/// way, at most `per_network` attempts on one network.
+#[derive(Clone, Debug)]
+pub struct PunchSchedule {
+    limits: PunchLimits,
+    /// The network generation this budget is for.
+    network: u64,
+    wait: Duration,
+    /// No attempt before this; `None`: at once.
+    next: Option<Instant>,
+    tries: u64,
+}
+
+impl PunchSchedule {
+    /// A fresh schedule on network generation `network`.
+    pub fn new(limits: PunchLimits, network: u64) -> Self {
+        let limits = PunchLimits {
+            longest: limits.longest.max(limits.first),
+            ..limits
+        };
+        Self {
+            limits,
+            network,
+            wait: limits.first,
+            next: None,
+            tries: 0,
+        }
+    }
+
+    /// When the next attempt may go, or `None` once this network's
+    /// attempts are used up.
+    pub fn due(&self, now: Instant) -> Option<Instant> {
+        if self.tries >= self.limits.per_network {
+            return None;
+        }
+        Some(self.next.unwrap_or(now))
+    }
+
+    /// Attempts made on this network.
+    pub fn tries(&self) -> u64 {
+        self.tries
+    }
+
+    /// An attempt ended without a path at `now`.
+    pub fn failed(&mut self, now: Instant) {
+        self.tries += 1;
+        self.next = Some(now + jitter(self.wait));
+        self.wait = next_wait(self.wait, self.limits.longest);
+    }
+
+    /// Something else held the host's path turn: no offer went, so this is
+    /// not counted; look again after `wait`.
+    pub fn later(&mut self, now: Instant, wait: Duration) {
+        self.next = Some(now + wait);
+    }
+
+    /// The host answered busy, asking for `retry_after` seconds (from the
+    /// wire: capped at [`BUSY_WAIT_MAX`]). The offer went, so it counts.
+    pub fn busy(&mut self, now: Instant, retry_after: u64) {
+        self.tries += 1;
+        self.next = Some(now + busy_wait(retry_after));
+    }
+
+    /// The host moved to a direct path: once it falls back, the next
+    /// attempt may go at once, still within this network's budget.
+    pub fn moved(&mut self) {
+        self.next = None;
+    }
+
+    /// Start over on network generation `network`.
+    pub fn rearm(&mut self, network: u64) {
+        *self = Self::new(self.limits, network);
+    }
+}
+
+/// Every host's [`PunchSchedule`], kept across relay reconnects: a host's
+/// budget starts over only on a newer network generation.
+#[derive(Default)]
+pub struct PunchBudgets {
+    map: Mutex<HashMap<IdentityPublicKey, PunchSchedule>>,
+}
+
+impl PunchBudgets {
+    /// Run `f` on `pin`'s schedule for network generation `network`: a new
+    /// host or a newer network starts a fresh schedule. A caller still on an
+    /// older generation is ignored (`None`): its result belongs to a network
+    /// that is gone.
+    pub fn with<R>(
+        &self,
+        pin: IdentityPublicKey,
+        network: u64,
+        limits: PunchLimits,
+        f: impl FnOnce(&mut PunchSchedule) -> R,
+    ) -> Option<R> {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let schedule = map
+            .entry(pin)
+            .or_insert_with(|| PunchSchedule::new(limits, network));
+        if network < schedule.network {
+            return None;
+        }
+        if network > schedule.network {
+            schedule.rearm(network);
+        }
+        Some(f(schedule))
+    }
+
+    /// Forget `pin` (it was unpaired).
+    pub fn forget(&self, pin: &IdentityPublicKey) {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(pin);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,5 +424,88 @@ mod tests {
             flaps.down(a, PathKind::Lan, short, limits, || now),
             Some(1_000 * MS)
         );
+    }
+
+    fn punch_limits() -> PunchLimits {
+        PunchLimits {
+            first: 30_000 * MS,
+            longest: 300_000 * MS,
+            per_network: 5,
+        }
+    }
+
+    #[test]
+    fn punch_waits_double_within_jitter_up_to_longest() {
+        let now = Instant::now();
+        let mut s = PunchSchedule::new(punch_limits(), 0);
+        assert_eq!(s.due(now), Some(now), "the first attempt waits");
+        for base in [30_000, 60_000, 120_000, 240_000] {
+            s.failed(now);
+            let due = s.due(now).unwrap() - now;
+            assert!(
+                due >= base * MS * 4 / 5 && due <= base * MS * 6 / 5,
+                "{due:?} for {base} ms"
+            );
+        }
+        let mut s = PunchSchedule::new(
+            PunchLimits {
+                per_network: u64::MAX,
+                ..punch_limits()
+            },
+            0,
+        );
+        for _ in 0..40 {
+            s.failed(now);
+        }
+        let due = s.due(now).unwrap() - now;
+        assert!(due >= 240_000 * MS && due <= 360_000 * MS, "{due:?}");
+    }
+
+    #[test]
+    fn busy_answers_are_capped_and_counted() {
+        let now = Instant::now();
+        let mut s = PunchSchedule::new(punch_limits(), 0);
+        s.busy(now, u64::MAX);
+        assert_eq!(s.due(now), Some(now + BUSY_WAIT_MAX));
+        s.busy(now, 0);
+        assert_eq!(s.due(now), Some(now + Duration::from_secs(1)));
+        s.later(now, 5 * MS);
+        assert_eq!(s.tries(), 2, "a held turn was counted");
+    }
+
+    /// A host's budget outlives its workers: only a newer network starts
+    /// it over, and each host has its own.
+    #[test]
+    fn budgets_are_per_host_and_per_network() {
+        let budgets = PunchBudgets::default();
+        let l = punch_limits();
+        let now = Instant::now();
+        let (a, b) = (pin(), pin());
+        for _ in 0..3 {
+            budgets.with(a, 0, l, |s| s.failed(now));
+        }
+        // A reconnect reads the same budget: 2 tries left.
+        assert_eq!(budgets.with(a, 0, l, |s| s.tries()), Some(3));
+        for _ in 0..2 {
+            budgets.with(a, 0, l, |s| s.failed(now));
+        }
+        assert_eq!(budgets.with(a, 0, l, |s| s.due(now)), Some(None));
+        assert_eq!(budgets.with(b, 0, l, |s| s.due(now)), Some(Some(now)));
+        // A result from an older network is dropped.
+        budgets.with(a, 1, l, |s| s.failed(now));
+        assert_eq!(budgets.with(a, 0, l, |s| s.failed(now)), None);
+        assert_eq!(budgets.with(a, 1, l, |s| s.tries()), Some(1));
+        // A newer network starts over.
+        assert_eq!(budgets.with(a, 2, l, |s| s.due(now)), Some(Some(now)));
+        budgets.with(a, 2, l, |s| {
+            s.failed(now);
+            s.moved();
+        });
+        assert_eq!(
+            budgets.with(a, 2, l, |s| (s.due(now), s.tries())),
+            Some((Some(now), 1))
+        );
+        budgets.forget(&a);
+        assert_eq!(budgets.with(a, 2, l, |s| s.tries()), Some(0));
     }
 }

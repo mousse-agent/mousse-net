@@ -23,7 +23,8 @@
 //!   attempts off as LAN flaps do (`LAN_FLAP_COOLDOWN_MS` doubling up to
 //!   `LAN_FLAP_COOLDOWN_MAX_MS`), tracked apart from the LAN.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -37,7 +38,7 @@ use mousse_net_io::punch::{PunchError, Puncher, ViewFn};
 use mousse_net_io::quic::{Socket, SocketConfig};
 use mousse_net_io::store::short_id;
 use mousse_net_io::upgrade::{
-    self, direct_wins, jitter, round_trip, FlapLimits, PathFlaps, PathKind,
+    direct_wins, jitter, round_trip, FlapLimits, PathFlaps, PathKind, PunchBudgets, PunchLimits,
 };
 use mousse_net_io::watch::NetChange;
 use mousse_net_io::{Connection, RouteClass};
@@ -55,14 +56,21 @@ pub fn switched_on(limits: &HelperLimits) -> bool {
     limits.quic() == 1 || cfg!(mousse_control = "punch-ignores-kill-switch")
 }
 
+/// Hands a worker the newest relayed path: `(conn, peer generation)`.
+type Handoff = watch::Sender<(u64, u64)>;
+
 /// The helper's direct QUIC state.
 pub struct Quic {
     puncher: Option<Arc<Puncher>>,
     flaps: PathFlaps,
     /// The network generation: a change or a wake bumps it.
     network: watch::Sender<u64>,
-    /// Hosts an attempt loop runs for.
-    running: Mutex<HashSet<IdentityPublicKey>>,
+    /// Each host's punch budget, kept across relay reconnects.
+    budgets: PunchBudgets,
+    /// Each host's punch worker: the newest relayed path `(conn, peer
+    /// generation)` goes to it, tagged with the worker's id.
+    workers: Mutex<HashMap<IdentityPublicKey, (u64, Handoff)>>,
+    next_worker: std::sync::atomic::AtomicU64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -91,7 +99,9 @@ impl Quic {
             puncher,
             flaps: PathFlaps::default(),
             network: watch::channel(0).0,
-            running: Mutex::default(),
+            budgets: PunchBudgets::default(),
+            workers: Mutex::default(),
+            next_worker: Default::default(),
         }
     }
 
@@ -288,15 +298,6 @@ pub fn takes_punch(shared: &Shared, conn: &Connection) -> bool {
     shared.quic.puncher().is_some() && conn.minor().unwrap_or(0) >= PUNCH_MIN_MINOR
 }
 
-/// The longest a host's busy answer holds the next attempt off.
-pub(super) const BUSY_WAIT_MAX: Duration = Duration::from_secs(300);
-
-/// A busy answer's `retry_after`, at least a second and at most
-/// [`BUSY_WAIT_MAX`].
-fn busy_wait(retry_after: u64) -> Duration {
-    Duration::from_secs(retry_after.clamp(1, BUSY_WAIT_MAX.as_secs()))
-}
-
 /// Whether this device punches to a host where its grant has `role` (as
 /// stored). Until the per-peer "connect directly" setting exists, only
 /// the owner's own devices do: addresses go to no one else.
@@ -304,83 +305,25 @@ pub(super) fn punches_for(role: &str) -> bool {
     super::pairing::role_text(role) == "owner"
 }
 
-/// When the next attempt for one host may go.
-#[derive(Debug)]
-pub(super) struct Schedule {
-    first: Duration,
-    longest: Duration,
-    per_network: u64,
-    wait: Duration,
-    /// No attempt before this; `None`: at once.
-    next: Option<Instant>,
-    tries: u64,
-    /// The relayed session is live.
-    live: bool,
+/// The punch schedule's limits.
+fn punch_limits(limits: &HelperLimits) -> PunchLimits {
+    PunchLimits {
+        first: ms(limits.punch_retry_first_ms()),
+        longest: ms(limits.punch_retry_max_ms()),
+        per_network: limits.punch_attempts_per_network(),
+    }
 }
 
-impl Schedule {
-    pub(super) fn new(limits: &HelperLimits) -> Self {
-        let first = ms(limits.punch_retry_first_ms());
-        Self {
-            first,
-            longest: ms(limits.punch_retry_max_ms()).max(first),
-            per_network: limits.punch_attempts_per_network(),
-            wait: first,
-            next: None,
-            tries: 0,
-            live: false,
-        }
-    }
-
-    /// The relayed session is live.
-    pub(super) fn live(&mut self) {
-        self.live = true;
-    }
-
-    /// When the next attempt may go, or `None` while none may: the relayed
-    /// session is not live yet, or this network's attempts are used up.
-    /// Must-fail control (`punch-races-dial`): an attempt may go before the
-    /// relayed session is live.
-    pub(super) fn due(&self, now: Instant) -> Option<Instant> {
-        if !self.live && !cfg!(mousse_control = "punch-races-dial") {
-            return None;
-        }
-        if self.tries >= self.per_network {
-            return None;
-        }
-        Some(self.next.unwrap_or(now))
-    }
-
-    /// An attempt ended without a path at `now`.
-    pub(super) fn failed(&mut self, now: Instant) {
-        self.tries += 1;
-        self.next = Some(now + jitter(self.wait));
-        self.wait = upgrade::next_wait(self.wait, self.longest);
-    }
-
-    /// Something else held the host's path turn: no offer went, so this
-    /// is not counted; look again after `wait`.
-    pub(super) fn later(&mut self, now: Instant, wait: Duration) {
-        self.next = Some(now + wait);
-    }
-
-    /// The host answered busy, asking for `retry_after` seconds (from the
-    /// wire: capped at [`BUSY_WAIT_MAX`]). The offer went, so it counts.
-    pub(super) fn busy(&mut self, now: Instant, retry_after: u64) {
-        self.tries += 1;
-        self.next = Some(now + busy_wait(retry_after));
-    }
-
-    /// A network change or a wake: start over.
-    pub(super) fn rearm(&mut self) {
-        self.tries = 0;
-        self.wait = self.first;
-        self.next = None;
-    }
+/// Whether an attempt may go on a relayed session: only once it is live.
+/// Must-fail control (`punch-races-dial`): an attempt may go before the
+/// relayed session is live.
+fn may_attempt(live: bool) -> bool {
+    live || cfg!(mousse_control = "punch-races-dial")
 }
 
 /// How one attempt ended.
-enum Tried {
+#[derive(Debug)]
+pub(super) enum Tried {
     /// The host is moving to the QUIC path.
     Moved,
     /// No path: try again on the schedule.
@@ -407,72 +350,204 @@ fn relayed(shared: &Shared, pin: &IdentityPublicKey, relay: u64) -> Option<Arc<C
     core.conns.get(&relay).map(|e| e.conn.clone())
 }
 
+/// What a host's punch worker needs from the helper; tests stand in for it.
+pub(super) trait Env: Clone + Send + Sync + 'static {
+    /// A relayed path.
+    type Relay: Send + Sync + 'static;
+    /// The direct QUIC state.
+    fn quic(&self) -> &Quic;
+    /// The punch schedule's limits.
+    fn limits(&self) -> PunchLimits;
+    /// The relayed path `relay` to `pin`, while it carries the host at peer
+    /// generation `gen` and punching may go (not paused).
+    fn relayed(&self, pin: &IdentityPublicKey, relay: u64, gen: u64) -> Option<Self::Relay>;
+    /// Whether the relayed session came live (the host's `HELLO`).
+    fn live(&self, relay: &Self::Relay) -> impl Future<Output = bool> + Send;
+    /// Ends when the relayed path closes.
+    fn closed(&self, relay: &Self::Relay) -> impl Future<Output = ()> + Send;
+    /// One attempt over `conn`, the relayed path `relay`.
+    fn attempt(
+        &self,
+        pin: IdentityPublicKey,
+        relay: u64,
+        gen: u64,
+        conn: &Self::Relay,
+    ) -> impl Future<Output = Tried> + Send;
+}
+
+impl Env for Arc<Shared> {
+    type Relay = Arc<Connection>;
+
+    fn quic(&self) -> &Quic {
+        &self.quic
+    }
+
+    fn limits(&self) -> PunchLimits {
+        punch_limits(&self.limits)
+    }
+
+    fn relayed(&self, pin: &IdentityPublicKey, relay: u64, gen: u64) -> Option<Arc<Connection>> {
+        if self.peer_gen(pin) != gen || self.removal.is_paused() {
+            return None;
+        }
+        relayed(self, pin, relay)
+    }
+
+    async fn live(&self, relay: &Arc<Connection>) -> bool {
+        relay.hello_minor().await.is_some()
+    }
+
+    async fn closed(&self, relay: &Arc<Connection>) {
+        relay.closed().await;
+    }
+
+    async fn attempt(
+        &self,
+        pin: IdentityPublicKey,
+        relay: u64,
+        gen: u64,
+        conn: &Arc<Connection>,
+    ) -> Tried {
+        let Some(puncher) = self.quic.puncher().cloned() else {
+            return Tried::Stop;
+        };
+        attempt(self, &puncher, pin, relay, conn, gen).await
+    }
+}
+
 /// Punch to `pin` while the relayed path `relay` carries it (published at
-/// peer generation `gen`), on the [`Schedule`].
-pub async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u64) {
-    let Some(puncher) = shared.quic.puncher().cloned() else {
-        return;
-    };
-    if !lock(&shared.quic.running).insert(pin) {
+/// peer generation `gen`). One worker runs per host: a newer relayed path
+/// is handed to the running one, which moves to it.
+pub fn upgrade(shared: &Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u64) {
+    if shared.quic.puncher().is_some() {
+        on_relayed(shared, pin, relay, gen);
+    }
+}
+
+/// Hand the relayed path `(relay, gen)` to `pin`'s worker, starting one if
+/// none runs.
+pub(super) fn on_relayed<E: Env>(env: &E, pin: IdentityPublicKey, relay: u64, gen: u64) {
+    let quic = env.quic();
+    let mut workers = lock(&quic.workers);
+    if let Some((_, tx)) = workers.get(&pin) {
+        tx.send_replace((relay, gen));
         return;
     }
-    struct Done<'a>(&'a Quic, IdentityPublicKey);
+    let id = quic
+        .next_worker
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (tx, rx) = watch::channel((relay, gen));
+    workers.insert(pin, (id, tx));
+    drop(workers);
+    tokio::spawn(work(env.clone(), pin, id, rx));
+}
+
+/// The worker `id` for `pin` ends, unless a newer relayed path was handed
+/// to it meanwhile: checked under the registry lock, so a handoff is never
+/// lost between the check and the exit.
+fn may_end(
+    quic: &Quic,
+    pin: &IdentityPublicKey,
+    id: u64,
+    rx: &watch::Receiver<(u64, u64)>,
+) -> bool {
+    let mut workers = lock(&quic.workers);
+    if rx.has_changed().unwrap_or(false) {
+        return false;
+    }
+    if workers.get(pin).is_some_and(|(i, _)| *i == id) {
+        workers.remove(pin);
+    }
+    true
+}
+
+/// One host's punch worker, on the [`PunchSchedule`] kept in
+/// [`Quic::budgets`].
+///
+/// [`PunchSchedule`]: mousse_net_io::upgrade::PunchSchedule
+async fn work<E: Env>(
+    env: E,
+    pin: IdentityPublicKey,
+    id: u64,
+    mut rx: watch::Receiver<(u64, u64)>,
+) {
+    // Whatever way the worker ends (even a panic), its entry goes.
+    struct Done<'a>(&'a Quic, IdentityPublicKey, u64);
     impl Drop for Done<'_> {
         fn drop(&mut self) {
-            lock(&self.0.running).remove(&self.1);
-        }
-    }
-    let _done = Done(&shared.quic, pin);
-    let mut schedule = Schedule::new(&shared.limits);
-    let Some(conn) = relayed(&shared, &pin, relay) else {
-        return;
-    };
-    // Live: the host's `HELLO` came back on the relayed session.
-    if cfg!(mousse_control = "punch-races-dial") || conn.hello_minor().await.is_some() {
-        schedule.live();
-    }
-    drop(conn);
-    let mut network = shared.quic.network.subscribe();
-    network.borrow_and_update();
-    loop {
-        if shared.peer_gen(&pin) != gen || shared.removal.is_paused() {
-            return;
-        }
-        let Some(conn) = relayed(&shared, &pin, relay) else {
-            return;
-        };
-        let now = Instant::now();
-        let held = shared.quic.held_off(&pin, now);
-        let at = match (schedule.due(now), held) {
-            (Some(due), Some(held)) => Some(due.max(held)),
-            (due, _) => due,
-        };
-        if at.is_none_or(|at| at > now) {
-            drop(conn);
-            let sleep = async {
-                match at {
-                    Some(at) => tokio::time::sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                changed = network.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                    schedule.rearm();
-                }
-                () = sleep => {}
-                // Look again now and then: the relayed path may be gone.
-                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            let mut workers = lock(&self.0.workers);
+            if workers.get(&self.1).is_some_and(|(i, _)| *i == self.2) {
+                workers.remove(&self.1);
             }
-            continue;
         }
-        match attempt(&shared, &puncher, pin, relay, &conn, gen).await {
-            Tried::Moved | Tried::Stop => return,
-            Tried::Failed => schedule.failed(Instant::now()),
-            Tried::Later(wait) => schedule.later(Instant::now(), jitter(wait)),
-            Tried::Busy(secs) => schedule.busy(Instant::now(), secs),
+    }
+    let quic = env.quic();
+    let _done = Done(quic, pin, id);
+    let limits = env.limits();
+    let mut network = quic.network.subscribe();
+    'relay: loop {
+        let (relay, gen) = *rx.borrow_and_update();
+        // Waits on this relayed path until it ends, then may hand over.
+        'path: {
+            let Some(conn) = env.relayed(&pin, relay, gen) else {
+                break 'path;
+            };
+            let live = tokio::select! {
+                live = env.live(&conn) => live,
+                () = env.closed(&conn) => break 'path,
+                _ = rx.changed() => continue 'relay,
+            };
+            loop {
+                let now = Instant::now();
+                let net = *network.borrow_and_update();
+                let due = if may_attempt(live) {
+                    quic.budgets
+                        .with(pin, net, limits, |s| s.due(now))
+                        .flatten()
+                } else {
+                    None
+                };
+                let at = match (due, quic.held_off(&pin, now)) {
+                    (Some(due), Some(held)) => Some(due.max(held)),
+                    (due, _) => due,
+                };
+                if at.is_none_or(|at| at > now) {
+                    let sleep = async {
+                        match at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::select! {
+                        // A newer network: its budget starts over.
+                        _ = network.changed() => {}
+                        () = sleep => {}
+                        () = env.closed(&conn) => break 'path,
+                        _ = rx.changed() => continue 'relay,
+                    }
+                    if env.relayed(&pin, relay, gen).is_none() {
+                        break 'path;
+                    }
+                    continue;
+                }
+                let tried = env.attempt(pin, relay, gen, &conn).await;
+                let now = Instant::now();
+                quic.budgets.with(pin, net, limits, |s| match tried {
+                    Tried::Moved => s.moved(),
+                    Tried::Failed => s.failed(now),
+                    Tried::Later(wait) => s.later(now, jitter(wait)),
+                    Tried::Busy(secs) => s.busy(now, secs),
+                    Tried::Stop => {}
+                });
+                match tried {
+                    Tried::Moved | Tried::Stop => break 'path,
+                    _ if env.relayed(&pin, relay, gen).is_none() => break 'path,
+                    _ => {}
+                }
+            }
+        }
+        if may_end(quic, &pin, id, &rx) {
+            return;
         }
     }
 }
@@ -692,41 +767,21 @@ mod tests {
         assert!(!scope.loopback);
     }
 
+    /// No attempt before the relayed session is live. Fails under
+    /// `punch-races-dial`.
     #[test]
-    fn attempts_back_off_and_stop_per_network() {
-        let l = limits();
-        let now = Instant::now();
-        let mut s = Schedule::new(&l);
-        s.live();
-        let first = ms(l.punch_retry_first_ms());
-        s.failed(now);
-        let due = s.due(now).unwrap();
-        assert!(due >= now + first * 4 / 5 && due <= now + first * 6 / 5);
-        s.failed(now);
-        let due = s.due(now).unwrap();
-        assert!(due >= now + first * 2 * 4 / 5 && due <= now + first * 2 * 6 / 5);
-        for _ in 2..l.punch_attempts_per_network() {
-            s.failed(now);
-        }
-        assert_eq!(s.due(now), None, "more than the network's attempts");
-        s.rearm();
-        assert_eq!(s.due(now), Some(now));
+    fn no_attempt_before_the_relayed_session_is_live() {
+        assert!(!may_attempt(false), "an attempt raced the relayed dial");
+        assert!(may_attempt(true));
     }
 
     #[test]
-    fn waits_stop_doubling_at_the_longest() {
+    fn punch_limits_follow_the_helper_limits() {
         let l = limits();
-        let now = Instant::now();
-        let mut s = Schedule::new(&l);
-        s.live();
-        for _ in 0..20 {
-            s.failed(now);
-            s.rearm_tries_only();
-        }
-        let due = s.due(now).unwrap();
-        let longest = ms(l.punch_retry_max_ms());
-        assert!(due <= now + longest * 6 / 5);
-        assert!(due >= now + longest * 4 / 5);
+        let p = punch_limits(&l);
+        assert_eq!(p.first, ms(l.punch_retry_first_ms()));
+        assert_eq!(p.longest, ms(l.punch_retry_max_ms()));
+        assert_eq!(p.per_network, l.punch_attempts_per_network());
     }
 
     /// A QUIC path that flaps holds attempts off, apart from the LAN.
@@ -738,7 +793,9 @@ mod tests {
             puncher: None,
             flaps: PathFlaps::default(),
             network: watch::channel(0).0,
-            running: Mutex::default(),
+            budgets: PunchBudgets::default(),
+            workers: Mutex::default(),
+            next_worker: Default::default(),
         };
         let pin =
             mousse_net_core::identity::SoftwareKey::generate(&mut mousse_net_io::rng::os_rng())
@@ -751,25 +808,6 @@ mod tests {
         // A stable path forgets it.
         quic.down(pin, ms(l.lan_stable_ms()), false, &l);
         assert_eq!(quic.held_off(&pin, now), None);
-    }
-
-    /// A busy answer's wait is capped (a huge `retry_after` from the wire
-    /// cannot overflow) and counts against the network's attempts.
-    #[test]
-    fn busy_answers_are_capped_and_counted() {
-        let l = limits();
-        let now = Instant::now();
-        let mut s = Schedule::new(&l);
-        s.live();
-        s.busy(now, u64::MAX);
-        let due = s.due(now).unwrap();
-        assert!(due <= now + BUSY_WAIT_MAX && due > now);
-        s.busy(now, 0);
-        assert_eq!(s.due(now), Some(now + Duration::from_secs(1)));
-        for _ in 2..l.punch_attempts_per_network() {
-            s.busy(now, 1);
-        }
-        assert_eq!(s.due(now), None, "busy answers were not counted");
     }
 
     #[test]
@@ -787,9 +825,186 @@ mod tests {
         }
     }
 
-    impl Schedule {
-        fn rearm_tries_only(&mut self) {
-            self.tries = 0;
+    /// Stands in for the helper: relayed paths that can be opened and
+    /// closed, a `HELLO` that takes 2 s, and attempts that fail and are
+    /// logged.
+    #[derive(Clone)]
+    struct Stub(Arc<StubState>);
+
+    struct StubState {
+        quic: Quic,
+        limits: PunchLimits,
+        paths: Mutex<HashMap<u64, watch::Sender<bool>>>,
+        attempts: Mutex<Vec<(Instant, u64)>>,
+    }
+
+    const HELLO: Duration = Duration::from_secs(2);
+
+    impl Stub {
+        fn new(limits: PunchLimits) -> Self {
+            Self(Arc::new(StubState {
+                quic: Quic {
+                    puncher: None,
+                    flaps: PathFlaps::default(),
+                    network: watch::channel(0).0,
+                    budgets: PunchBudgets::default(),
+                    workers: Mutex::default(),
+                    next_worker: Default::default(),
+                },
+                limits,
+                paths: Mutex::default(),
+                attempts: Mutex::default(),
+            }))
         }
+
+        fn up(&self, relay: u64) {
+            lock(&self.0.paths).insert(relay, watch::channel(true).0);
+        }
+
+        fn down(&self, relay: u64) {
+            if let Some(tx) = lock(&self.0.paths).remove(&relay) {
+                tx.send_replace(false);
+            }
+        }
+
+        fn attempts(&self) -> Vec<(Instant, u64)> {
+            lock(&self.0.attempts).clone()
+        }
+    }
+
+    impl Env for Stub {
+        type Relay = watch::Receiver<bool>;
+
+        fn quic(&self) -> &Quic {
+            &self.0.quic
+        }
+
+        fn limits(&self) -> PunchLimits {
+            self.0.limits
+        }
+
+        fn relayed(&self, _: &IdentityPublicKey, relay: u64, _: u64) -> Option<Self::Relay> {
+            lock(&self.0.paths)
+                .get(&relay)
+                .map(watch::Sender::subscribe)
+        }
+
+        async fn live(&self, _: &Self::Relay) -> bool {
+            tokio::time::sleep(HELLO).await;
+            true
+        }
+
+        async fn closed(&self, relay: &Self::Relay) {
+            let mut relay = relay.clone();
+            let _ = relay.wait_for(|up| !*up).await;
+        }
+
+        async fn attempt(
+            &self,
+            _: IdentityPublicKey,
+            relay: u64,
+            _: u64,
+            _: &Self::Relay,
+        ) -> Tried {
+            let count = {
+                let mut attempts = lock(&self.0.attempts);
+                attempts.push((Instant::now(), relay));
+                attempts.len()
+            };
+            // A schedule that never waits would spin here: stall instead,
+            // so the test fails on the count rather than hanging.
+            if count >= 50 {
+                std::future::pending::<()>().await;
+            }
+            Tried::Failed
+        }
+    }
+
+    fn pin() -> IdentityPublicKey {
+        mousse_net_core::identity::SoftwareKey::generate(&mut mousse_net_io::rng::os_rng())
+            .public_key()
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// The gaps between `attempts` are the doubling waits `expected`
+    /// (seconds), each within a fifth either way.
+    fn assert_gaps(attempts: &[(Instant, u64)], expected: &[u64]) {
+        assert_eq!(attempts.len(), expected.len() + 1, "{attempts:?}");
+        for (pair, secs) in attempts.windows(2).zip(expected) {
+            let gap = pair[1].0 - pair[0].0;
+            let want = Duration::from_secs(*secs);
+            assert!(
+                gap >= want * 4 / 5 && gap <= want * 6 / 5,
+                "gap {gap:?}, expected {want:?} within a fifth"
+            );
+        }
+    }
+
+    /// With the default limits: the first attempt once the relayed session
+    /// is live, then 30 s doubling, at most 5 per network, also across a
+    /// relay reconnect; a network change starts over at once.
+    #[tokio::test(start_paused = true)]
+    async fn retries_back_off_and_stop_at_the_cap() {
+        let l = limits();
+        let stub = Stub::new(punch_limits(&l));
+        let pin = pin();
+        let start = Instant::now();
+        stub.up(1);
+        on_relayed(&stub, pin, 1, 0);
+        tokio::time::sleep(HOUR).await;
+        let attempts = stub.attempts();
+        assert_eq!(attempts[0].0, start + HELLO, "not at once once live");
+        assert_gaps(&attempts, &[30, 60, 120, 240]);
+        // The relay reconnects: a new worker, the same budget.
+        stub.down(1);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(lock(&stub.0.quic.workers).is_empty(), "the worker stayed");
+        stub.up(2);
+        on_relayed(&stub, pin, 2, 0);
+        tokio::time::sleep(HOUR).await;
+        assert_eq!(stub.attempts().len(), 5, "a reconnect reset the budget");
+        // A network change starts over at once.
+        let changed = Instant::now();
+        stub.0.quic.on_change(NetChange::Interfaces).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let attempts = stub.attempts();
+        assert_eq!(attempts.len(), 6);
+        assert_eq!(attempts[5], (changed, 2));
+    }
+
+    /// Waits stop doubling at `PUNCH_RETRY_MAX_MS`.
+    #[tokio::test(start_paused = true)]
+    async fn retries_wait_at_most_the_longest() {
+        let stub = Stub::new(PunchLimits {
+            first: Duration::from_secs(120),
+            longest: Duration::from_secs(300),
+            per_network: 5,
+        });
+        stub.up(1);
+        on_relayed(&stub, pin(), 1, 0);
+        tokio::time::sleep(HOUR).await;
+        assert_gaps(&stub.attempts(), &[120, 240, 300, 300]);
+    }
+
+    /// A relay that reconnects at once, before the old worker noticed,
+    /// hands over to the running worker, which keeps the backoff.
+    #[tokio::test(start_paused = true)]
+    async fn a_rapid_reconnect_moves_the_worker_to_the_new_relay() {
+        let stub = Stub::new(punch_limits(&limits()));
+        let pin = pin();
+        stub.up(1);
+        on_relayed(&stub, pin, 1, 0);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(stub.attempts().len(), 1);
+        stub.down(1);
+        stub.up(2);
+        on_relayed(&stub, pin, 2, 0);
+        tokio::time::sleep(HOUR).await;
+        let attempts = stub.attempts();
+        assert_eq!(attempts.len(), 5, "{attempts:?}");
+        assert!(attempts[1..].iter().all(|(_, relay)| *relay == 2));
+        // The backoff carried on: the second attempt waited ~30 s, not 0.
+        assert!(attempts[1].0 - attempts[0].0 >= Duration::from_secs(24));
     }
 }
