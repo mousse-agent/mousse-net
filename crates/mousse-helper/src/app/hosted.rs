@@ -260,6 +260,34 @@ pub struct Runtime {
     report: Option<(PathReport, u64)>,
 }
 
+/// Whether this helper is linked to Plus and its cached fleet lists the
+/// relay with identity key `relay_key` at `destination` (`relay://…`), for
+/// N6's approval of a host's new hosted relay. Read-only.
+pub fn fleet_lists(
+    shared: &Shared,
+    relay_key: &mousse_net_core::identity::PublicKey,
+    destination: &str,
+) -> bool {
+    if !shared.engine.plus().is_some_and(|p| p.is_linked()) {
+        return false;
+    }
+    let rt = guard(&shared.relay.hosted);
+    rt.fleet
+        .as_deref()
+        .is_some_and(|f| fleet_has(f, &hex(relay_key.as_bytes()), destination))
+}
+
+/// Whether `fleet` lists the relay `relay_key` (hex) at `destination`.
+fn fleet_has(fleet: &[FleetRelay], relay_key: &str, destination: &str) -> bool {
+    fleet.iter().any(|f| {
+        f.relay_key == relay_key
+            && f.endpoints
+                .iter()
+                .filter_map(|e| RelayEndpoint::parse(e))
+                .any(|e| e.destination() == destination)
+    })
+}
+
 /// How long a path report waits after a failed send.
 const REPORT_RETRY_SECS: u64 = 300;
 
@@ -1308,6 +1336,21 @@ pub async fn from_slot(shared: &Shared, pin: &IdentityPublicKey) -> bool {
 #[cfg(test)]
 mod pick_tests {
     use super::*;
+
+    #[test]
+    fn only_a_listed_key_at_a_listed_endpoint_is_in_the_fleet() {
+        let fleet = vec![FleetRelay {
+            relay: "00".repeat(32),
+            relay_key: "04ab".into(),
+            region: "eu".into(),
+            endpoints: vec!["relay-1.example:443".into()],
+        }];
+        assert!(fleet_has(&fleet, "04ab", "relay://relay-1.example:443"));
+        // Another key at that endpoint, or that key elsewhere: no.
+        assert!(!fleet_has(&fleet, "04cd", "relay://relay-1.example:443"));
+        assert!(!fleet_has(&fleet, "04ab", "relay://relay-2.example:443"));
+        assert!(!fleet_has(&[], "04ab", "relay://relay-1.example:443"));
+    }
 
     #[test]
     fn the_lowest_median_wins_and_ties_and_no_samples_keep_plus_order() {

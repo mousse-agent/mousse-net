@@ -303,6 +303,9 @@ async fn resolve(
 /// Where an approval came from, beside Phase 1b's `ticket` and `owner`: a
 /// relay route in a host's manifest the owner approved (Phase 3 §B.11).
 pub const APPROVAL_SOURCE_MANIFEST: &str = "manifest";
+/// An approval given because the relay is in this helper's own Plus fleet
+/// (N6): the host's signed manifest names it, and Plus lists it to us.
+pub const APPROVAL_SOURCE_PLUS_FLEET: &str = "plus_fleet";
 
 /// Every approval in `approvals.json` (Phase 1b §1.3), the relay ones
 /// included.
@@ -1804,9 +1807,29 @@ fn take_manifest(shared: &Shared, pin: &IdentityPublicKey, bytes: &[u8]) -> bool
     for r in &manifest.routes {
         for e in &r.endpoints {
             let destination = e.destination();
-            if !approved(shared, &pin, &destination) && !offered.contains(&destination) {
-                offered.push(destination);
+            if approved(shared, &pin, &destination) || offered.contains(&destination) {
+                continue;
             }
+            // N6: a relay of the Plus fleet this helper is linked to (a
+            // host's new address after a failover or a drain) needs no
+            // owner approval. The manifest is the host's own, signed; Plus
+            // only vouches that the relay is in its fleet.
+            if hosted::fleet_lists(shared, &r.relay_key, &destination)
+                && add_approval(
+                    shared,
+                    &hex(pin.as_bytes()),
+                    &destination,
+                    APPROVAL_SOURCE_PLUS_FLEET,
+                )
+                .is_ok()
+            {
+                applog::line(format!(
+                    "approved {destination} for {}: in this computer's Plus relay fleet",
+                    short_id(&pin)
+                ));
+                continue;
+            }
+            offered.push(destination);
         }
     }
     shared.event(json!({
