@@ -1325,6 +1325,7 @@ fn punch_vectors() {
 
     let scope = &doc["filter"]["lan"];
     let lan = LanScope {
+        loopback: false,
         lan_way: scope["lan_way"].as_bool().expect("bool"),
         interfaces: list(&scope["interfaces"])
             .iter()

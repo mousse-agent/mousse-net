@@ -476,6 +476,9 @@ struct Inner<F: CodeExchangeFactory> {
     events: mpsc::UnboundedSender<HostEvent>,
     /// Bumped on every change to the grant table ([`Host::grants_changed`]).
     grants_gen: watch::Sender<u64>,
+    /// Run under this lock whenever the grant table changes (Phase 7: the
+    /// puncher disarms attempts whose grant is gone or no longer owner).
+    grant_hook: Option<GrantHook>,
     clock: Arc<dyn Clock>,
 }
 
@@ -505,6 +508,8 @@ struct Shared<F: CodeExchangeFactory> {
 
 #[cfg(any(test, debug_assertions))]
 type PairingHook = Box<dyn FnMut() -> bool + Send>;
+/// Run under the host lock on every grant-table change.
+pub type GrantHook = Arc<dyn Fn(&GrantTable) + Send + Sync>;
 
 /// Run the hook in `slot`, if any; it stays until it returns true.
 #[cfg(any(test, debug_assertions))]
@@ -575,7 +580,7 @@ where
     /// Save the grant table. On failure the change stays in effect in
     /// memory, the host reports [`HostEvent::StoreFailed`] and retries.
     fn persist(&mut self) -> Result<(), NetError> {
-        self.grants_gen.send_modify(|g| *g += 1);
+        self.bump_grants();
         let Some(store) = &self.store else {
             return Ok(());
         };
@@ -617,7 +622,7 @@ where
                 });
             }
         }
-        self.grants_gen.send_modify(|g| *g += 1);
+        self.bump_grants();
     }
 
     /// For suspended grants: read the stored table back. Where it holds
@@ -724,6 +729,15 @@ where
         live
     }
 
+    /// The grant table changed: tell watchers, and run the grant hook
+    /// under this lock.
+    fn bump_grants(&mut self) {
+        self.grants_gen.send_modify(|g| *g += 1);
+        if let Some(hook) = &self.grant_hook {
+            hook(&self.grants);
+        }
+    }
+
     fn apply_grant_events(&mut self, events: Vec<GrantEvent>) {
         for event in events {
             let GrantEvent::CloseChannels {
@@ -785,15 +799,20 @@ where
         let Some(store) = self.store.clone() else {
             return actions;
         };
-        self.grants_gen.send_modify(|g| *g += 1);
+        // The grant hook runs once the tentative table is in effect: after
+        // a save, or when it stays unsettled; a rollback needs none.
         let failure = match store.save_enrollment(&before, &self.grants, &pending) {
-            Ok(()) => return actions,
+            Ok(()) => {
+                self.bump_grants();
+                return actions;
+            }
             Err(f) => f,
         };
         let _ = self
             .events
             .send(HostEvent::StoreFailed(failure.error().to_string()));
         if let EnrollmentSaveError::Unsettled(_) = failure {
+            self.bump_grants();
             self.unsaved = true;
             self.reconcile = true;
             let conns: Vec<ConnectionId> = self.conns.keys().copied().collect();
@@ -1106,13 +1125,18 @@ where
     /// Save the grant table now, and say whether it worked. On failure
     /// [`HostEvent::StoreFailed`] goes out; `in_place` tells whether the
     /// new table may be on disk anyway.
+    ///
+    /// The grant hook hears of the new table only once it is in effect: on
+    /// a save here, or from the caller when it keeps the table after a
+    /// failure (a rollback needs none).
     fn save_strict(&mut self) -> Result<(), crate::store::WriteFailure> {
-        self.grants_gen.send_modify(|g| *g += 1);
         let Some(store) = self.store.clone() else {
+            self.bump_grants();
             return Ok(());
         };
         match store.save_checked(&self.grants) {
             Ok(()) => {
+                self.bump_grants();
                 self.unsaved = false;
                 self.reconcile = false;
                 self.settle_roles();
@@ -1277,9 +1301,11 @@ where
         let Some(store) = self.store.clone() else {
             return (actions, Ok(()));
         };
-        self.grants_gen.send_modify(|g| *g += 1);
+        // The grant hook runs once the tentative table is in effect: after
+        // a save, or when it stays unsettled; a rollback needs none.
         let failure = match store.save_enrollment(&before.grants, &self.grants, &pending) {
             Ok(()) => {
+                self.bump_grants();
                 self.unsaved = false;
                 return (actions, Ok(()));
             }
@@ -1299,6 +1325,7 @@ where
             )
         };
         if let EnrollmentSaveError::Unsettled(_) = failure {
+            self.bump_grants();
             // In force but not durable: kept as a restart would keep it;
             // the device learns the outcome by recovery.
             self.unsaved = true;
@@ -1419,6 +1446,7 @@ where
                 Err(_) => {
                     // Committed in memory, maybe not on disk: serve nothing
                     // until a save works, as for an unsettled enrollment.
+                    self.bump_grants();
                     self.unsaved = true;
                     self.reconcile = true;
                     self.apply_direct(actions, false);
@@ -1642,6 +1670,7 @@ where
                 kinds: HashMap::new(),
                 events,
                 grants_gen: watch::channel(0).0,
+                grant_hook: None,
             }),
             certs: CertManager::with_limits(signer, config.clock.clone(), &config.limits),
             clock: config.clock,
@@ -1698,14 +1727,14 @@ where
     /// [`Host::accept_admitted`]. No listener accepted it, so it is not
     /// answered Pair with IP.
     pub async fn accept<P: Pipe>(&self, pipe: P) -> Result<Connection, NetError> {
-        self.register(pipe, ListenerKind::Tcp, None).await
+        self.register(pipe, ListenerKind::Tcp, None, None).await
     }
 
     /// [`Host::accept`] for a circuit a relay spliced: it is of kind
     /// [`ListenerKind::Relay`] and holds no pre-auth place here (the relay
     /// admitted it). Pair with IP is never answered on it.
     pub async fn accept_relay<P: Pipe>(&self, pipe: P) -> Result<Connection, NetError> {
-        self.register(pipe, ListenerKind::Relay, None).await
+        self.register(pipe, ListenerKind::Relay, None, None).await
     }
 
     /// [`Host::accept`] for a connection that holds `slot`, taken by
@@ -1717,7 +1746,24 @@ where
         slot: PreAuthSlot,
     ) -> Result<Connection, NetError> {
         let kind = slot.kind();
-        self.register(pipe, kind, Some(slot)).await
+        self.register(pipe, kind, Some(slot), None).await
+    }
+
+    /// [`Host::accept_admitted`] for a direct QUIC path (Phase 7): the
+    /// inner peer must be `peer` and live under `grant`, checked under the
+    /// lock removals take, so a grant removed during the handshake gets no
+    /// path. A join-only or unpaired peer is refused (no pairing on it).
+    pub async fn accept_quic<P: Pipe>(
+        &self,
+        pipe: P,
+        slot: PreAuthSlot,
+        peer: IdentityPublicKey,
+        grant: GrantId,
+        attempt_live: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Connection, NetError> {
+        let kind = slot.kind();
+        self.register(pipe, kind, Some(slot), Some((peer, grant, attempt_live)))
+            .await
     }
 
     async fn register<P: Pipe>(
@@ -1725,6 +1771,7 @@ where
         pipe: P,
         kind: ListenerKind,
         slot: Option<PreAuthSlot>,
+        expect: Option<(IdentityPublicKey, GrantId, &(dyn Fn() -> bool + Sync))>,
     ) -> Result<Connection, NetError> {
         let own = self.shared.certs.current()?;
         let (stream, handshake) =
@@ -1754,6 +1801,30 @@ where
                 matches!(gate.state(), GateState::Live { grant } if inner.is_suspended(*grant));
             if !inner.serving() || fenced || suspended {
                 gate.close(ErrorCode::InternalError);
+            }
+            // A direct QUIC path: the attempt's peer, live under the
+            // attempt's grant, now. Must-fail control (`quic-trusts-outer`):
+            // the outer handshake is taken as enough.
+            // Checked here, under the lock removals and role edits take:
+            // the grant is still `owner` (direct QUIC is owner-only until
+            // the per-peer setting exists) and the attempt is still armed
+            // (not expired, won, disarmed or cancelled).
+            if let Some((want, grant, attempt_live)) = expect {
+                let live = matches!(gate.state(), GateState::Live { grant: g } if *g == grant)
+                    && inner
+                        .grants
+                        .get(grant)
+                        .is_some_and(|g| g.role == mousse_net_core::grants::Role::owner())
+                    && attempt_live();
+                if !cfg!(mousse_control = "quic-trusts-outer") && (peer != want || !live) {
+                    gate.close(ErrorCode::NotAuthorized);
+                    // The gate bound the connection to its grant when it
+                    // opened; nothing registers it, so nothing would unbind.
+                    inner.grants.unbind(conn);
+                    return Err(NetError::Refused(
+                        "the direct path's peer has no live grant for the attempt".into(),
+                    ));
+                }
             }
             // A live connection's place is free at once; any other holds
             // it until it is live or closed.
@@ -2064,8 +2135,11 @@ where
     /// served: the host serves grants (no enrollment waits for a save to
     /// settle) and this one is not waiting for a role edit to settle.
     pub fn grant_of(&self, conn: ConnectionId) -> Option<Grant> {
+        let inner = lock(&self.shared);
+        // Read under the lock: a grant that expired while this waited is
+        // not live.
         let now = self.shared.clock.now();
-        lock(&self.shared).grant_of(conn, now).cloned()
+        inner.grant_of(conn, now).cloned()
     }
 
     /// Grant `identity`, the authenticated peer of `conn`, access to this
@@ -2250,6 +2324,58 @@ where
     /// All local denials.
     pub fn denials(&self) -> Vec<Denial> {
         lock(&self.shared).grants.denials().collect()
+    }
+
+    /// Run `hook` under the host lock on every grant-table change (a
+    /// removal, a role edit, a denial), before the change is visible to
+    /// anyone else. The hook must not call back into this host.
+    pub fn set_grant_hook(&self, hook: GrantHook) {
+        lock(&self.shared).grant_hook = Some(hook);
+    }
+
+    /// Run `f` under the host lock if `conn` is bound to `grant`, the grant
+    /// is live and its role is `owner`; `None` otherwise. A removal or role
+    /// edit waits for `f`, so whatever `f` sets up is seen by the grant
+    /// hook. Must-fail control (`punch-on-join-only`): any connection
+    /// passes.
+    pub fn with_owner_grant<R>(
+        &self,
+        conn: ConnectionId,
+        grant: GrantId,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let inner = lock(&self.shared);
+        // The clock is read under the lock: a grant that expired while this
+        // waited for it is not live.
+        let now = self.shared.clock.now();
+        let ok = cfg!(mousse_control = "punch-on-join-only")
+            || inner
+                .grant_of(conn, now)
+                .is_some_and(|g| g.id == grant && g.role == Role::owner());
+        ok.then(f)
+    }
+
+    /// Run `f` under the host lock (the lock registration takes), so it is
+    /// ordered with every registration's checks and gate insertion.
+    pub fn with_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _inner = lock(&self.shared);
+        f()
+    }
+
+    /// Run `f` on the ids of every grant, under the host lock (the lock
+    /// grant edits take), so nothing changes the table while it runs.
+    pub fn with_grant_ids<R>(&self, f: impl FnOnce(&[GrantId]) -> R) -> R {
+        let inner = lock(&self.shared);
+        let ids: Vec<GrantId> = inner.grants.grants().map(|g| g.id).collect();
+        f(&ids)
+    }
+
+    /// Tests: how many connections the grant table binds to `grant`, live
+    /// or not. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn bindings_for_tests(&self, grant: GrantId) -> usize {
+        lock(&self.shared).grants.channels(grant).len()
     }
 
     /// How many live connections are bound to `grant`.
@@ -2518,7 +2644,7 @@ where
                 inner.unsaved = false;
                 inner.apply_grant_events(events);
                 inner.fence_conns(&closed, fences);
-                inner.grants_gen.send_modify(|g| *g += 1);
+                inner.bump_grants();
                 // The whole table is on disk: earlier unsettled edits too.
                 inner.settle_roles();
                 let event = HostEvent::RoleChanged {
@@ -2557,7 +2683,7 @@ where
                 }
                 inner.fence_conns(&closed, fences);
                 inner.fence_conns(&bound, fences);
-                inner.grants_gen.send_modify(|g| *g += 1);
+                inner.bump_grants();
                 Err(RoleEditError::Unsettled(failure.error))
             }
         }
@@ -2868,6 +2994,15 @@ where
                     _ => Vec::new(),
                 };
             let _ = inner.settle_direct(before, actions);
+            return;
+        }
+        // A direct QUIC path carries a live session only: no ticket
+        // pairing on it, not even a re-pair from live (Phase 7 §4.3).
+        // Must-fail control (`quic-repair-allowed`).
+        if kind == ListenerKind::Quic
+            && matches!(message, ControlMessage::JoinProof { .. })
+            && !cfg!(mousse_control = "quic-repair-allowed")
+        {
             return;
         }
         let mut repair_slot = None;

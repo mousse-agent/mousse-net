@@ -39,6 +39,7 @@ mod lan;
 mod out;
 mod pairing;
 mod paths;
+mod quic;
 mod refusals;
 mod relay;
 mod relay_store;
@@ -205,6 +206,9 @@ pub struct AppInfo {
     /// `--front`: the app binds the front addresses and runs mDNS
     /// (Phase 1b §1.6).
     pub front: Option<Arc<crate::front::Front>>,
+    /// This device's LAN way is on: its LAN addresses may be punch
+    /// candidates (Phase 7).
+    pub lan_way: bool,
 }
 
 /// Why the channel ended.
@@ -260,6 +264,8 @@ struct Shared {
     info: AppInfo,
     limits: HelperLimits,
     engine: Arc<Engine>,
+    /// Direct QUIC (Phase 7).
+    quic: quic::Quic,
 }
 
 /// One chunk from the app for the engine.
@@ -292,6 +298,8 @@ struct ConnEntry {
     via: Option<mousse_net_core::relay_endpoint::RelayRoute>,
     /// The class of its route as `conn.up` named it (`lan`, `tailnet`, ...).
     class: Option<String>,
+    /// A direct QUIC path (`conn.up`'s route kind `quic`).
+    quic: bool,
     /// When it was published.
     since: tokio::time::Instant,
     /// How often `peer.forget` had removed the peer when this was published
@@ -444,6 +452,7 @@ impl App {
         mut engine_events: mpsc::UnboundedReceiver<Value>,
     ) -> Self {
         let limits = *crate::limits::helper();
+        let loopback = caller.addr_policy().dials_loopback();
         let (ended, _) = watch::channel(None);
         let (keep, kicks) = paths::Keep::new();
         let denied_by = host.clone();
@@ -485,10 +494,12 @@ impl App {
             relay: relay::State::new(&info),
             ssh: info.ssh.clone(),
             direct_denied,
+            quic: quic::Quic::new(&limits, loopback, info.lan_way),
             info,
             limits,
             engine,
         });
+        quic::serve_host(&shared);
         tokio::spawn(watch_hellos(
             shared.clone(),
             shared.admission.watch_hellos(),
@@ -861,6 +872,8 @@ impl Shared {
                         .pointer("/route/class")
                         .and_then(Value::as_str)
                         .map(str::to_owned),
+                    quic: fields.pointer("/route/kind").and_then(Value::as_str)
+                        == Some(RouteKind::Quic.name()),
                     since: tokio::time::Instant::now(),
                     gen,
                 },
@@ -929,7 +942,14 @@ impl Shared {
         drop(core);
         relay::conn_gone(self, no);
         if !entry.inbound {
-            if entry.class.as_deref() == Some(mousse_net_io::RouteClass::Lan.name()) {
+            if entry.quic {
+                self.quic.down(
+                    entry.identity,
+                    entry.since.elapsed(),
+                    reason.code() == Some(ErrorCode::PathReplaced),
+                    &self.limits,
+                );
+            } else if entry.class.as_deref() == Some(mousse_net_io::RouteClass::Lan.name()) {
                 self.info
                     .lan_flaps
                     .lan_down(entry.identity, entry.since.elapsed(), &self.limits);
@@ -1892,6 +1912,18 @@ async fn conn_task(shared: Arc<Shared>, no: u64, conn: Arc<Connection>, inbound:
                     }
                     relay::KEYS_LABEL if keys && inbound => {
                         tokio::spawn(relay::serve_keys(shared.clone(), conn.clone(), stream));
+                    }
+                    // Direct QUIC (Phase 7): with the switch off the engine
+                    // refuses it.
+                    mousse_net_core::punch::PUNCH_LABEL
+                        if inbound && quic::takes_punch(&shared, &conn) =>
+                    {
+                        let (shared, conn) = (shared.clone(), conn.clone());
+                        tokio::spawn(async move {
+                            if let Some(puncher) = shared.quic.puncher() {
+                                puncher.serve_punch(&shared.host, &conn, stream).await;
+                            }
+                        });
                     }
                     _ => shared.engine.on_stream(conn.clone(), inbound, stream),
                 }

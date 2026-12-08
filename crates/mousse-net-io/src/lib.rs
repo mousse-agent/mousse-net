@@ -41,6 +41,8 @@ pub mod pipe;
 pub mod preauth;
 pub mod private;
 #[cfg(feature = "quic")]
+pub mod punch;
+#[cfg(feature = "quic")]
 pub mod quic;
 pub mod relay;
 pub mod rng;
@@ -132,6 +134,15 @@ pub type SharedSigner = Arc<dyn IdentitySigner + Send + Sync>;
         mousse_control = "quic-skip-outer-pin",
         mousse_control = "quic-resumption-on",
         mousse_control = "quic-preauth-shared",
+        mousse_control = "quic-trusts-outer",
+        mousse_control = "quic-repair-allowed",
+        mousse_control = "punch-on-join-only",
+        mousse_control = "punch-survives-removal",
+        mousse_control = "punch-switch-before-reopen",
+        mousse_control = "punch-no-flap-holdoff",
+        mousse_control = "punch-races-dial",
+        mousse_control = "punch-ignores-kill-switch",
+        mousse_control = "punch-bulk-stays-on-relay",
         mousse_control = "accept-legs-unbounded",
         mousse_control = "ws-allow-origin",
         mousse_control = "plain-ws-off-loopback",
@@ -363,6 +374,24 @@ pub const CONTROL: Option<&str> = if cfg!(mousse_control = "skip-pin-check") {
     Some("quic-resumption-on")
 } else if cfg!(mousse_control = "quic-preauth-shared") {
     Some("quic-preauth-shared")
+} else if cfg!(mousse_control = "quic-trusts-outer") {
+    Some("quic-trusts-outer")
+} else if cfg!(mousse_control = "quic-repair-allowed") {
+    Some("quic-repair-allowed")
+} else if cfg!(mousse_control = "punch-on-join-only") {
+    Some("punch-on-join-only")
+} else if cfg!(mousse_control = "punch-survives-removal") {
+    Some("punch-survives-removal")
+} else if cfg!(mousse_control = "punch-switch-before-reopen") {
+    Some("punch-switch-before-reopen")
+} else if cfg!(mousse_control = "punch-no-flap-holdoff") {
+    Some("punch-no-flap-holdoff")
+} else if cfg!(mousse_control = "punch-races-dial") {
+    Some("punch-races-dial")
+} else if cfg!(mousse_control = "punch-ignores-kill-switch") {
+    Some("punch-ignores-kill-switch")
+} else if cfg!(mousse_control = "punch-bulk-stays-on-relay") {
+    Some("punch-bulk-stays-on-relay")
 } else {
     None
 };

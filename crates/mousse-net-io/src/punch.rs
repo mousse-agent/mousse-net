@@ -1,0 +1,1455 @@
+//! Direct QUIC punch driver (Phase 7 §4, §5.2; wire.md 9.5 and 14).
+//!
+//! One [`Puncher`] per endpoint owns the shared [`quic::Socket`]'s punch
+//! channel and QUIC endpoint, and drives both sides:
+//! - the caller ([`Puncher::punch`]): opens `mousse-punch` on a live
+//!   relayed connection, sends the offer, pings the host's candidates,
+//!   connects QUIC to up to [`MAX_PARALLEL_CONNECTS`] working tuples, and
+//!   runs inner step 1 over [`QuicPipe`]. The winner is a candidate path,
+//!   current only after [`Caller::reopened`].
+//! - the host ([`Puncher::serve_punch`]): answers an offer only on a
+//!   connection bound to a live grant, arms the attempt, pings, lets QUIC
+//!   in only from proven tuples with the attempt's own outer config, and
+//!   rechecks the grant under the removal lock before registering
+//!   ([`Host::accept_quic`]).
+//!
+//! Removing a grant disarms its attempts; its QUIC connections are host
+//! connections like any other and close with the grant.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant};
+
+use mousse_net_core::grants::GrantId;
+use mousse_net_core::identity::IdentityPublicKey;
+use mousse_net_core::mux::StreamError;
+use mousse_net_core::punch::attempt::{
+    ARMED_EXPIRY_MS, ATTEMPT_DEADLINE_MS, MAX_PARALLEL_CONNECTS,
+};
+use mousse_net_core::punch::{
+    check_target, peek_attempt, Answer, AnswerStatus, ArmRequest, ArmedInfo, AttemptStatus,
+    CallerAttempt, Candidate, HostPunch, LanScope, LocalView, Offer, OuterPin as CorePin,
+    PacketOutcome, PunchAttemptId, PunchFailure, Transmit, MAX_PUNCH_MESSAGE, PUNCH_LABEL,
+    PUNCH_MIN_MINOR,
+};
+use mousse_net_core::time::Millis;
+use mousse_net_core::ErrorCode;
+use tokio::sync::{mpsc, watch, Notify};
+use tokio::task::JoinSet;
+
+use crate::caller::{Caller, Step1};
+use crate::clock::Clock;
+use crate::conn::{Connection, MuxStream, StreamReader, StreamWriter};
+use crate::error::NetError;
+use crate::host::Host;
+use crate::quic::outer::{client_config, server_config, QUIC_SERVER_NAME};
+use crate::quic::{Admission, Datagram, OuterKey, OuterPin, OuterPins, QuicPipe, Socket};
+use crate::relay::{ObserveToken, Observer};
+use crate::rng::os_rng;
+use mousse_net_core::mux::PriorityClass;
+use mousse_net_core::ConnectionId;
+
+/// How long the host waits for the offer, and the caller for the answer.
+pub const PUNCH_MESSAGE_WAIT: Duration = Duration::from_millis(ATTEMPT_DEADLINE_MS);
+
+/// This device's own punch view: its candidates (for the bound port) and
+/// its LAN scope.
+pub type ViewFn = Arc<dyn Fn(u16) -> (Vec<Candidate>, LanScope) + Send + Sync>;
+
+/// Where a won attempt's QUIC path goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reached {
+    /// The host tuple the QUIC path runs to.
+    pub addr: SocketAddr,
+}
+
+/// Why a punch did not give a direct path.
+#[derive(Debug)]
+pub enum PunchError {
+    /// Punch is off on this side.
+    Disabled,
+    /// The relayed connection's minor is below 4.
+    Unsupported,
+    /// The host refused the stream or answered disabled.
+    HostDisabled,
+    /// The host is busy; try again after this many seconds.
+    Busy(u64),
+    /// The attempt ended without a path.
+    Failed(PunchFailure),
+    /// The engine stream or the inner connection failed.
+    Net(NetError),
+}
+
+impl fmt::Display for PunchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disabled => f.write_str("direct QUIC is off here"),
+            Self::Unsupported => f.write_str("the host does not speak direct QUIC"),
+            Self::HostDisabled => f.write_str("the host has direct QUIC off"),
+            Self::Busy(s) => write!(f, "the host is busy; retry in {s} s"),
+            Self::Failed(why) => write!(f, "no direct path: {why:?}"),
+            Self::Net(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for PunchError {}
+
+impl From<NetError> for PunchError {
+    fn from(e: NetError) -> Self {
+        Self::Net(e)
+    }
+}
+
+/// The host's tag on an armed source: who must come through it.
+#[derive(Clone, Debug)]
+struct Expect {
+    info: ArmedInfo,
+    peer: IdentityPublicKey,
+    /// Cleared when the attempt ends (expiry, win, disarm, cancel); the
+    /// host checks it under its own lock when it registers the path.
+    live: Arc<std::sync::atomic::AtomicBool>,
+    /// The attempt's absolute deadline: the outer handshake, stream 0 and
+    /// the inner accept all finish by then or not at all.
+    deadline: Instant,
+    /// The same deadline on the puncher's clock: the check at
+    /// registration, under the host lock, uses it.
+    deadline_mono: Millis,
+}
+
+/// Test hooks (debug builds only set them).
+#[derive(Default)]
+struct Hooks {
+    /// Runs inside the critical section that checks the grant and arms.
+    in_arm: Option<Box<dyn FnMut() + Send>>,
+    /// Runs after the caller's authorization returned, before it is used.
+    after_authorize: Option<Box<dyn FnMut() + Send>>,
+    /// Runs under the host lock right before the attempt is checked at
+    /// registration.
+    before_register: Option<Box<dyn FnMut() + Send>>,
+    /// Runs after a won path registered, before its attempt retires.
+    before_retire: Option<Box<dyn FnMut() + Send>>,
+    /// Runs in the resume task before it tries to leave "suspended".
+    before_resume: Option<Box<dyn FnMut() + Send>>,
+    /// Caller: the QUIC connects to make to a tuple, each held back by
+    /// its delay (normally one, at once).
+    before_connect: Option<Box<dyn FnMut(SocketAddr) -> Vec<Duration> + Send>>,
+    /// Caller: how long the next tuple's authorization is held back.
+    stall_authorization: Option<Box<dyn FnMut() -> Option<Duration> + Send>>,
+    /// Host: runs under the host lock right after a tuple claimed its
+    /// attempt, before its gate goes in.
+    after_claim: Option<Box<dyn FnMut() + Send>>,
+
+    /// Host: whether to refuse the next QUIC path at registration without
+    /// taking its attempt.
+    refuse_register: Option<Box<dyn FnMut() -> bool + Send>>,
+}
+
+struct HostState {
+    punch: HostPunch,
+    /// Per armed attempt: its outer server config and expected peer, until
+    /// it expires (the machine's own expiry).
+    attempts: HashMap<PunchAttemptId, (quinn::ServerConfig, Expect)>,
+    expires: HashMap<PunchAttemptId, Millis>,
+}
+
+/// Hands a won host-side connection to the host's normal serving.
+pub type OnConnection = Arc<dyn Fn(Connection) + Send + Sync>;
+
+/// The punch driver of one endpoint. See the module docs.
+pub struct Puncher {
+    socket: Arc<Socket>,
+    clock: Arc<dyn Clock>,
+    view: ViewFn,
+    lan: Arc<RwLock<LanScope>>,
+    enabled: Arc<std::sync::atomic::AtomicBool>,
+    /// The switch as last set. Every transition (on, off, the end of a
+    /// resume) happens under this lock; a repeated "on" is a no-op.
+    switch: Arc<Mutex<bool>>,
+    /// Wakes the one task that resumes the socket after an "on".
+    resume_tx: watch::Sender<u64>,
+    hooks: Arc<Mutex<Hooks>>,
+    /// Serves the host side (an accept loop runs).
+    serving: std::sync::atomic::AtomicBool,
+    /// The host this puncher serves, once [`Puncher::serve_host`] ran.
+    served: Mutex<Option<Host>>,
+    host: Mutex<HostState>,
+    host_wake: Arc<Notify>,
+    admission: Admission<Expect>,
+    callers: Mutex<HashMap<PunchAttemptId, mpsc::Sender<Datagram>>>,
+    observer: std::sync::OnceLock<Observer<ObserveChannel>>,
+    /// Each relayed connection's observe token, and its last observation.
+    tokens: Mutex<HashMap<(Leg, ConnectionId), TokenEntry>>,
+    serials: std::sync::atomic::AtomicU64,
+}
+
+/// Which side's relayed connection a token belongs to: caller and host
+/// number their connections apart, so the key carries both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Leg {
+    /// A connection this device dialled (it is the caller).
+    Caller,
+    /// A connection this device accepted (it is the host).
+    Host,
+}
+
+/// A relayed connection's observe token, a serial telling replacements
+/// apart, and its last observation with the socket generation it was made
+/// on.
+struct TokenEntry {
+    token: ObserveToken,
+    serial: u64,
+    last: Option<(SocketAddr, Instant, u64)>,
+}
+
+/// Most observe tokens kept (relayed connections with one).
+pub const MAX_TOKENS: usize = 64;
+
+/// An observation is used for this long (§4.2: refreshed after 20 s).
+pub const OBSERVATION_FRESH: Duration = Duration::from_secs(20);
+
+/// The shared socket's observation channel (`0x01` datagrams) as a
+/// [`crate::relay::Datagram`]: probes go out through the socket's raw
+/// send, responses come from its demultiplexer.
+pub struct ObserveChannel {
+    socket: Arc<Socket>,
+    rx: tokio::sync::Mutex<mpsc::Receiver<Datagram>>,
+}
+
+impl ObserveChannel {
+    /// The channel over `socket`, whose `inbound.observe` is `rx`.
+    pub fn new(socket: Arc<Socket>, rx: mpsc::Receiver<Datagram>) -> Self {
+        Self {
+            socket,
+            rx: tokio::sync::Mutex::new(rx),
+        }
+    }
+}
+
+impl crate::relay::Datagram for ObserveChannel {
+    async fn send_to(&self, buf: &[u8], to: SocketAddr) -> std::io::Result<usize> {
+        self.socket
+            .send_raw(buf, to)
+            .await
+            .map(|()| buf.len())
+            .map_err(|e| std::io::Error::other(e.to_string()))
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        let d = self
+            .rx
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or_else(|| std::io::Error::other("the observation channel closed"))?;
+        let n = d.bytes.len().min(buf.len());
+        buf[..n].copy_from_slice(&d.bytes[..n]);
+        Ok((n, d.from))
+    }
+}
+
+impl fmt::Debug for Puncher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Puncher").finish_non_exhaustive()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn to_core(pin: OuterPin) -> CorePin {
+    CorePin(pin.0)
+}
+
+fn from_core(pin: CorePin) -> OuterPin {
+    OuterPin(pin.0)
+}
+
+async fn read_message(reader: &mut StreamReader, wait: Duration) -> Result<Vec<u8>, NetError> {
+    let mut buf = Vec::new();
+    let read = async {
+        loop {
+            if buf.len() >= 4 {
+                let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                if len > MAX_PUNCH_MESSAGE {
+                    return Err(NetError::Refused("punch message too large".into()));
+                }
+                if buf.len() >= 4 + len {
+                    return Ok(buf[4..4 + len].to_vec());
+                }
+            }
+            match reader.read().await? {
+                Some(chunk) if buf.len() + chunk.len() <= 4 + MAX_PUNCH_MESSAGE => {
+                    buf.extend_from_slice(&chunk)
+                }
+                Some(_) => return Err(NetError::Refused("punch message too large".into())),
+                None => return Err(NetError::Refused("punch stream ended".into())),
+            }
+        }
+    };
+    tokio::time::timeout(wait, read)
+        .await
+        .map_err(|_| NetError::Refused("no punch message in time".into()))?
+}
+
+/// The registration check of one tuple of an attempt, run under the host
+/// lock as the last condition: the attempt is live and within its deadline,
+/// and this call takes it. Only the first tuple to get here registers; a
+/// second proven tuple of the same attempt is refused.
+fn claim(live: &std::sync::atomic::AtomicBool, now: Millis, until: Millis) -> bool {
+    now < until && live.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A failed offer write is the host's refusal only when the write failed
+/// because the stream is gone ("no such stream") and the peer reset it
+/// with REFUSED_STREAM. Any other error passes through as it is.
+fn write_refusal(e: NetError, reset: Option<ErrorCode>) -> PunchError {
+    let gone = matches!(&e, NetError::StreamReset(ErrorCode::RefusedStream))
+        || matches!(&e, NetError::Refused(m) if *m == StreamError::UnknownStream.to_string());
+    if gone && reset == Some(ErrorCode::RefusedStream) {
+        PunchError::HostDisabled
+    } else {
+        e.into()
+    }
+}
+
+/// The code the peer reset the stream with, if a reset has already
+/// arrived (checked without waiting).
+async fn peer_reset(reader: &StreamReader) -> Option<ErrorCode> {
+    tokio::time::timeout(Duration::ZERO, reader.reset_by_peer())
+        .await
+        .ok()
+}
+
+async fn write_message(writer: &StreamWriter, message: &[u8]) -> Result<(), NetError> {
+    let mut framed = Vec::with_capacity(4 + message.len());
+    framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
+    framed.extend_from_slice(message);
+    writer.write(&framed).await
+}
+
+impl Puncher {
+    /// A driver over `socket` (whose `inbound.punch` is `punch`), with this
+    /// device's view. Installs the candidate rules as the socket's send
+    /// filter. Call [`Puncher::serve_host`] to answer offers too. Needs a
+    /// tokio runtime.
+    pub fn start(
+        socket: Arc<Socket>,
+        punch: mpsc::Receiver<Datagram>,
+        clock: Arc<dyn Clock>,
+        view: ViewFn,
+    ) -> Arc<Self> {
+        let lan = Arc::new(RwLock::new(LanScope::default()));
+        // Every QUIC send passes the §3 candidate rules for this device's
+        // LAN scope (wire.md 14.1).
+        socket.set_send_filter(Some(Arc::new({
+            let lan = lan.clone();
+            move |to| {
+                let lan = lan.read().unwrap_or_else(|e| e.into_inner());
+                check_target(Candidate::new(to), &lan).is_ok()
+            }
+        })));
+        let switch = Arc::new(Mutex::new(true));
+        let (resume_tx, resume_rx) = watch::channel(0u64);
+        let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let hooks = Arc::new(Mutex::new(Hooks::default()));
+        tokio::spawn(Self::run_resume(
+            socket.clone(),
+            enabled.clone(),
+            hooks.clone(),
+            resume_rx,
+        ));
+        let me = Arc::new(Self {
+            socket,
+            clock,
+            view,
+            lan,
+            enabled,
+            switch: switch.clone(),
+            resume_tx,
+            hooks,
+            serving: std::sync::atomic::AtomicBool::new(false),
+            served: Mutex::new(None),
+            host: Mutex::new(HostState {
+                punch: HostPunch::new(),
+                attempts: HashMap::new(),
+                expires: HashMap::new(),
+            }),
+            host_wake: Arc::new(Notify::new()),
+            admission: Admission::new(),
+            callers: Mutex::new(HashMap::new()),
+            observer: std::sync::OnceLock::new(),
+            tokens: Mutex::new(HashMap::new()),
+            serials: std::sync::atomic::AtomicU64::new(0),
+        });
+        tokio::spawn(Self::run_datagrams(Arc::downgrade(&me), punch));
+        tokio::spawn(Self::run_host_timer(Arc::downgrade(&me)));
+        me
+    }
+
+    /// Serve the host side for `host`: accept QUIC from armed sources,
+    /// disarm on removal, and hand each won connection to `on_connection`.
+    pub fn serve_host(self: &Arc<Self>, host: Host, on_connection: OnConnection) {
+        *lock(&self.served) = Some(host.clone());
+        self.serving
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Removals and role edits disarm under the host's lock, before
+        // they return (§4.3 "No path after removal").
+        let me = Arc::downgrade(self);
+        host.set_grant_hook(Arc::new(move |table| {
+            if cfg!(mousse_control = "punch-survives-removal") {
+                return;
+            }
+            if let Some(this) = me.upgrade() {
+                this.disarm_where_grant(|g| {
+                    table
+                        .get(g)
+                        .is_some_and(|g| g.role == mousse_net_core::grants::Role::owner())
+                });
+            }
+        }));
+        tokio::spawn(Self::run_removals(Arc::downgrade(self), host.clone()));
+        tokio::spawn(Self::run_accept(Arc::downgrade(self), host, on_connection));
+    }
+
+    /// Observe this device's public address through relays (§2.5), with
+    /// the socket's observation channel `observe` (`inbound.observe`).
+    pub fn attach_observe(&self, observe: mpsc::Receiver<Datagram>) {
+        let _ = self.observer.set(Observer::new(ObserveChannel::new(
+            self.socket.clone(),
+            observe,
+        )));
+    }
+
+    /// The relayed connection `conn` came with an observe token (its relay
+    /// leg's, `WsPipe::take_observe_token`). A host observes at once, so
+    /// it rarely waits on the offer's path.
+    pub fn set_token(self: &Arc<Self>, leg: Leg, conn: ConnectionId, token: ObserveToken) {
+        let key = (leg, conn);
+        {
+            let mut tokens = lock(&self.tokens);
+            // Bounded: one per live relayed connection; the oldest goes
+            // first if need be.
+            if tokens.len() >= MAX_TOKENS && !tokens.contains_key(&key) {
+                if let Some(old) = tokens.iter().min_by_key(|(_, e)| e.serial).map(|(k, _)| *k) {
+                    tokens.remove(&old);
+                }
+            }
+            let serial = self
+                .serials
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tokens.insert(
+                key,
+                TokenEntry {
+                    token,
+                    serial,
+                    last: None,
+                },
+            );
+        }
+        let me = Arc::downgrade(self);
+        tokio::spawn(async move {
+            if let Some(me) = me.upgrade() {
+                me.observed(leg, conn).await;
+            }
+        });
+    }
+
+    /// `conn` closed: forget its token.
+    pub fn forget_token(&self, leg: Leg, conn: ConnectionId) {
+        lock(&self.tokens).remove(&(leg, conn));
+    }
+
+    /// This device's public address as the relay of `conn` saw it: a
+    /// fresh one cached on this socket generation, or a new observation.
+    /// The whole wait, queueing for the socket's turn included, is at most
+    /// the 1 s observation timeout. A result is kept only if the token and
+    /// the socket are still the ones it was made with.
+    async fn observed(&self, leg: Leg, conn: ConnectionId) -> Option<SocketAddr> {
+        let generation = self.socket.generation();
+        let (token, serial) = {
+            let tokens = lock(&self.tokens);
+            let entry = tokens.get(&(leg, conn))?;
+            if let Some((addr, at, gen)) = entry.last {
+                if gen == generation && at.elapsed() < OBSERVATION_FRESH {
+                    return Some(addr);
+                }
+            }
+            (entry.token.clone(), entry.serial)
+        };
+        let observer = self.observer.get()?;
+        let wait = Duration::from_millis(crate::relay::observe::OBSERVE_TIMEOUT_MS);
+        let addr = tokio::time::timeout(wait, observer.observe(&token))
+            .await
+            .ok()
+            .flatten()?;
+        if self.socket.generation() != generation {
+            return None;
+        }
+        // A token replaced while this probe ran: its result is not ours.
+        let mut tokens = lock(&self.tokens);
+        let entry = tokens
+            .get_mut(&(leg, conn))
+            .filter(|e| e.serial == serial)?;
+        entry.last = Some((addr, Instant::now(), generation));
+        Some(addr)
+    }
+
+    /// The shared socket.
+    pub fn socket(&self) -> &Arc<Socket> {
+        &self.socket
+    }
+
+    /// Turn punching on or off (the kill switch). Off: offers are
+    /// answered disabled and no attempt starts.
+    pub fn set_enabled(&self, on: bool) {
+        let mut switch = lock(&self.switch);
+        if *switch == on {
+            // No change: a pending resume stays pending.
+            return;
+        }
+        *switch = on;
+        self.enabled.store(on, std::sync::atomic::Ordering::SeqCst);
+        if on {
+            self.resume_tx.send_modify(|n| *n += 1);
+        } else {
+            // Off: attempts stop (each caller loop checks the switch),
+            // armed state goes, and the socket closes until it is on again.
+            self.cancel_all();
+            self.socket.suspend();
+        }
+    }
+
+    /// The one task that reopens the socket after an "on". It finishes
+    /// each resume only if the switch is still on, read under the socket's
+    /// bound, it closes what it bound before anyone sees it.
+    async fn run_resume(
+        socket: Arc<Socket>,
+        enabled: Arc<std::sync::atomic::AtomicBool>,
+        hooks: Arc<Mutex<Hooks>>,
+        mut rx: watch::Receiver<u64>,
+    ) {
+        while rx.changed().await.is_ok() {
+            if let Some(hook) = lock(&hooks).before_resume.as_mut() {
+                hook();
+            }
+            // The switch is read inside the socket's own critical section
+            // that leaves "suspended", and an "off" stores the switch before
+            // it suspends under that same lock: whichever comes second wins,
+            // and an "off" is never undone by an older resume.
+            let _ = socket
+                .resume_if(|| enabled.load(std::sync::atomic::Ordering::SeqCst))
+                .await;
+        }
+    }
+
+    /// Tests: run `hook` inside the critical section that checks an
+    /// offer's grant and arms it. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn set_in_arm_hook(&self, hook: impl FnMut() + Send + 'static) {
+        lock(&self.hooks).in_arm = Some(Box::new(hook));
+    }
+
+    /// Tests: run `hook` after a caller's authorization returned and
+    /// before its result is used. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn set_after_authorize_hook(&self, hook: impl FnMut() + Send + 'static) {
+        lock(&self.hooks).after_authorize = Some(Box::new(hook));
+    }
+
+    /// Tests: caller hooks to hold back the connect to a tuple, stall a
+    /// tuple's authorization, and (host) refuse a registration without
+    /// taking its attempt. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn set_race_hooks(
+        &self,
+        before_connect: impl FnMut(SocketAddr) -> Vec<Duration> + Send + 'static,
+        stall_authorization: impl FnMut() -> Option<Duration> + Send + 'static,
+        refuse_register: impl FnMut() -> bool + Send + 'static,
+    ) {
+        let mut hooks = lock(&self.hooks);
+        hooks.before_connect = Some(Box::new(before_connect));
+        hooks.stall_authorization = Some(Box::new(stall_authorization));
+        hooks.refuse_register = Some(Box::new(refuse_register));
+    }
+
+    /// Tests: run `hook` under the host lock right after a tuple claimed
+    /// its attempt, before its gate goes in. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn set_after_claim_hook(&self, hook: impl FnMut() + Send + 'static) {
+        lock(&self.hooks).after_claim = Some(Box::new(hook));
+    }
+
+    /// Tests: run `hook` in the resume task before it reopens the socket.
+    /// Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn set_before_resume_hook(&self, hook: impl FnMut() + Send + 'static) {
+        lock(&self.hooks).before_resume = Some(Box::new(hook));
+    }
+
+    /// Tests: run `hook` under the host lock right before a QUIC path's
+    /// attempt is checked at registration. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn set_before_register_hook(&self, hook: impl FnMut() + Send + 'static) {
+        lock(&self.hooks).before_register = Some(Box::new(hook));
+    }
+
+    /// Tests: run `hook` after a won QUIC path registered, before its
+    /// attempt retires. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn set_before_retire_hook(&self, hook: impl FnMut() + Send + 'static) {
+        lock(&self.hooks).before_retire = Some(Box::new(hook));
+    }
+
+    /// Tests: tuples holding a QUIC admission place now. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn admission_busy_for_tests(&self) -> usize {
+        self.admission.busy()
+    }
+
+    /// Tests: whether each armed attempt's live flag is still set. Debug
+    /// builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn live_flags_for_tests(&self) -> Vec<Arc<std::sync::atomic::AtomicBool>> {
+        lock(&self.host)
+            .attempts
+            .values()
+            .map(|(_, e)| e.live.clone())
+            .collect()
+    }
+
+    /// Whether punching is on.
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn now(&self) -> Millis {
+        self.clock.mono()
+    }
+
+    /// Cancel every armed attempt and allowed source (network change,
+    /// suspend, kill switch).
+    pub fn cancel_all(&self) {
+        // Under the host's lock (host, then punch, the arm's order): a
+        // registration that claimed its attempt has its gate in before this
+        // runs, and one that has not yet claimed sees the flag cleared.
+        let served = lock(&self.served).clone();
+        match served {
+            Some(h) => h.with_lock(|| self.cancel_attempts()),
+            None => self.cancel_attempts(),
+        }
+        self.admission.disarm_all();
+        self.socket.revoke_all();
+        lock(&self.callers).clear();
+    }
+
+    fn cancel_attempts(&self) {
+        let mut host = lock(&self.host);
+        host.punch = HostPunch::new();
+        // A handshake already admitted must not register after this.
+        for (_, e) in host.attempts.values() {
+            e.live.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        host.attempts.clear();
+        host.expires.clear();
+    }
+
+    /// The network changed (§5.4): new socket, attempts cancelled.
+    pub fn network_changed(&self) {
+        self.cancel_all();
+        self.socket.network_changed();
+        // The rebound endpoint keeps no server config; without one it
+        // refuses every handshake. Handshakes run with their attempt's
+        // config; this one pins nothing.
+        self.install_listener();
+    }
+
+    fn install_listener(&self) {
+        // A caller-only puncher has no accept loop and takes no handshakes.
+        if !self.serving.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(config) = server_config(&OuterKey::generate(), OuterPins::new(), 16) {
+            self.socket.set_server(Some(config));
+        }
+    }
+
+    /// Going to the background (§5.4).
+    pub fn suspend(&self) {
+        self.cancel_all();
+        self.socket.suspend();
+    }
+
+    /// Back in the foreground.
+    pub async fn resume(&self) -> Result<(), crate::quic::SocketError> {
+        // Gated like the switch's own resume: off stays closed.
+        let enabled = self.enabled.clone();
+        self.socket
+            .resume_if(|| enabled.load(std::sync::atomic::Ordering::SeqCst))
+            .await
+    }
+
+    /// This device's candidates and view for an attempt on the relayed
+    /// connection `conn`: its own addresses, plus the public address its
+    /// relay observed (first), when it has a token.
+    async fn local_view(
+        &self,
+        ipv6: bool,
+        leg: Leg,
+        conn: ConnectionId,
+    ) -> (Vec<Candidate>, LocalView) {
+        // The port and the observation come from one socket generation: a
+        // rebind in between drops the observation (its port is gone).
+        let generation = self.socket.generation();
+        let port = self.socket.local_addr(ipv6).map(|a| a.port()).unwrap_or(0);
+        let (mut candidates, lan) = (self.view)(port);
+        *self.lan.write().unwrap_or_else(|e| e.into_inner()) = lan.clone();
+        let public = self
+            .observed(leg, conn)
+            .await
+            .filter(|_| self.socket.generation() == generation);
+        if let Some(addr) = public {
+            candidates.insert(0, Candidate::new(addr));
+        }
+        (
+            candidates,
+            LocalView {
+                observed: public.is_some(),
+                lan,
+            },
+        )
+    }
+
+    async fn send(&self, t: Transmit) {
+        let _ = self.socket.send_raw(&t.packet, t.to).await;
+    }
+
+    async fn send_outcome(&self, out: PacketOutcome) {
+        for t in [out.reply, out.ping_back].into_iter().flatten() {
+            self.send(t).await;
+        }
+    }
+
+    // ---- host side ----
+
+    /// Serve one `mousse-punch` stream the caller of `conn` opened.
+    pub async fn serve_punch(&self, host: &Host, conn: &Connection, stream: MuxStream) {
+        let (mut reader, writer) = stream.split();
+        // Must-fail control (`punch-ignores-kill-switch`): an off switch
+        // still answers.
+        if !self.enabled() && !cfg!(mousse_control = "punch-ignores-kill-switch") {
+            writer.reset(ErrorCode::RefusedStream);
+            return;
+        }
+        // Offers come only over a relay leg (§4.3): a direct TCP or other
+        // connection never arms.
+        if host.listener_kind(conn.id()) != Some(crate::ListenerKind::Relay) {
+            writer.reset(ErrorCode::RefusedStream);
+            return;
+        }
+        let Some(grant) = Self::grant_for(host, conn.id()) else {
+            writer.reset(ErrorCode::RefusedStream);
+            return;
+        };
+        let offer = match read_message(&mut reader, PUNCH_MESSAGE_WAIT).await {
+            Ok(bytes) => match Offer::decode(&bytes) {
+                Ok(offer) => offer,
+                Err(_) => {
+                    writer.reset(ErrorCode::ProtocolError);
+                    return;
+                }
+            },
+            Err(_) => {
+                writer.reset(ErrorCode::ProtocolError);
+                return;
+            }
+        };
+        let ipv6 = false;
+        let (candidates, view) = self.local_view(ipv6, Leg::Host, conn.id()).await;
+        let key = OuterKey::generate();
+        let now = self.now();
+        // The grant check and the arm are one critical section under the
+        // host's lock, the one removals and role edits take: a removal
+        // either comes first (no arm) or after, and then its grant hook
+        // (run under that same lock) disarms what this armed.
+        let armed = host
+            .with_owner_grant(conn.id(), grant, || {
+                if let Some(hook) = lock(&self.hooks).in_arm.as_mut() {
+                    hook();
+                }
+                let mut st = lock(&self.host);
+                // The switch, read under the lock `cancel_all` takes: an "off"
+                // either lands first (no arm) or after (it clears this arm).
+                if !self.enabled() && !cfg!(mousse_control = "punch-ignores-kill-switch") {
+                    return None;
+                }
+                let answer = st.punch.arm(
+                    ArmRequest {
+                        offer: &offer,
+                        conn: conn.id(),
+                        grant,
+                        host_pin: to_core(key.pin()),
+                        candidates: &candidates,
+                        view,
+                    },
+                    now,
+                );
+                if matches!(answer.status, AnswerStatus::Go { .. }) {
+                    let pins = OuterPins::new();
+                    pins.insert(from_core(offer.caller_pin));
+                    if let Ok(config) = server_config(&key, pins, 16) {
+                        let info = ArmedInfo {
+                            attempt: offer.attempt,
+                            caller_pin: offer.caller_pin,
+                            conn: conn.id(),
+                            grant,
+                        };
+                        st.expires.insert(offer.attempt, now.plus(ARMED_EXPIRY_MS));
+                        st.attempts.insert(
+                            offer.attempt,
+                            (
+                                config,
+                                Expect {
+                                    info,
+                                    peer: *conn.peer(),
+                                    live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                                    deadline: Instant::now()
+                                        + Duration::from_millis(ARMED_EXPIRY_MS),
+                                    deadline_mono: now.plus(ARMED_EXPIRY_MS),
+                                },
+                            ),
+                        );
+                    }
+                }
+                Some(answer)
+            })
+            .flatten();
+        let Some(answer) = armed else {
+            writer.reset(ErrorCode::RefusedStream);
+            return;
+        };
+        self.host_wake.notify_one();
+        let go = matches!(answer.status, AnswerStatus::Go { .. });
+        if let Ok(bytes) = answer.encode() {
+            if write_message(&writer, &bytes).await.is_ok() {
+                writer.finish();
+            }
+        }
+        // The relay leg closing ends the attempt (§4.3): watch it for the
+        // attempt's armed lifetime.
+        if go {
+            let wait = Duration::from_millis(ARMED_EXPIRY_MS);
+            if tokio::time::timeout(wait, conn.closed()).await.is_ok() {
+                self.disarm_conn(conn.id());
+            }
+        }
+    }
+
+    /// The live grant an offer on `conn` may arm under: only a connection
+    /// bound to a live grant, never a join-only or unpaired one, and (until
+    /// the per-peer "connect directly" setting exists, privacy.md) only a
+    /// grant with role `owner`. Must-fail control (`punch-on-join-only`):
+    /// any connection gets one.
+    pub fn grant_for(host: &Host, conn: ConnectionId) -> Option<GrantId> {
+        if cfg!(mousse_control = "punch-on-join-only") {
+            return Some(host.grant_of(conn).map_or(GrantId(0), |g| g.id));
+        }
+        host.grant_of(conn)
+            .filter(|g| g.role == mousse_net_core::grants::Role::owner())
+            .map(|g| g.id)
+    }
+
+    /// Attempts armed on the host side now.
+    pub fn armed(&self) -> usize {
+        lock(&self.host).attempts.len()
+    }
+
+    async fn host_poll(&self) -> Option<Millis> {
+        let sends = {
+            let mut st = lock(&self.host);
+            let now = self.now();
+            let sends = st.punch.poll(&mut os_rng(), now);
+            // Forget the configs of expired attempts, as the machine does.
+            let expired: Vec<_> = st
+                .expires
+                .iter()
+                .filter(|(_, until)| now >= **until)
+                .map(|(id, _)| *id)
+                .collect();
+            self.retire(&mut st, &expired);
+            drop(st);
+            sends
+        };
+        for t in sends {
+            self.send(t).await;
+        }
+        lock(&self.host).punch.next_wake()
+    }
+
+    async fn run_host_timer(me: std::sync::Weak<Self>) {
+        loop {
+            let Some(this) = me.upgrade() else { return };
+            let wake = this.host_poll().await;
+            let notify = this.host_wake.clone();
+            let notified = notify.notified();
+            let now = this.now();
+            let sleep = wake.map_or(Duration::from_secs(3600), |w| {
+                Duration::from_millis(w.ms().saturating_sub(now.ms()).max(1))
+            });
+            drop(this);
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(sleep) => {}
+            }
+        }
+    }
+
+    fn host_datagram(&self, d: &Datagram) -> PacketOutcome {
+        let now = self.now();
+        let mut st = lock(&self.host);
+        let out = st.punch.on_datagram(&mut os_rng(), d.from, &d.bytes, now);
+        if let Some(learned) = out.learned {
+            if let Some(info) = st.punch.punched(learned, now) {
+                if let Some((config, expect)) = st.attempts.get(&info.attempt) {
+                    let until = Instant::now() + Duration::from_millis(ARMED_EXPIRY_MS);
+                    self.socket.allow_source(learned, until);
+                    self.admission.arm(learned, config.clone(), expect.clone());
+                }
+            }
+        }
+        out
+    }
+
+    async fn run_datagrams(me: std::sync::Weak<Self>, mut rx: mpsc::Receiver<Datagram>) {
+        while let Some(d) = rx.recv().await {
+            let Some(this) = me.upgrade() else { return };
+            let to_caller =
+                peek_attempt(&d.bytes).and_then(|id| lock(&this.callers).get(&id).cloned());
+            match to_caller {
+                Some(tx) => {
+                    let _ = tx.try_send(d);
+                }
+                None => {
+                    let out = this.host_datagram(&d);
+                    this.send_outcome(out).await;
+                    this.host_wake.notify_one();
+                }
+            }
+        }
+    }
+
+    /// End the admission and the socket's long-header allowance of the
+    /// sources of `attempts` (expired, won or disarmed). A tuple a newer
+    /// attempt took over carries that attempt's tag, so it stays.
+    ///
+    /// Called with the host state locked: [`Puncher::host_datagram`] arms
+    /// tuples under the same lock, so a tuple a newer attempt re-arms
+    /// cannot be revoked here by mistake.
+    fn retire(&self, st: &mut HostState, attempts: &[PunchAttemptId]) {
+        for id in attempts {
+            st.expires.remove(id);
+            if let Some((_, e)) = st.attempts.remove(id) {
+                e.live.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        if attempts.is_empty() {
+            return;
+        }
+        for addr in self
+            .admission
+            .disarm_where(|e: &Expect| attempts.contains(&e.info.attempt))
+        {
+            self.socket.revoke(addr);
+        }
+    }
+
+    /// Sources armed for QUIC admission now.
+    pub fn armed_sources(&self) -> usize {
+        self.admission.armed()
+    }
+
+    /// Disarm attempts whose grant is gone.
+    async fn run_removals(me: std::sync::Weak<Self>, host: Host) {
+        let mut changes = host.grants_changed();
+        while changes.changed().await.is_ok() {
+            let Some(this) = me.upgrade() else { return };
+            this.disarm_removed(&host);
+        }
+    }
+
+    /// Disarm every attempt whose grant is no longer live. Must-fail
+    /// control (`punch-survives-removal`): attempts stay armed.
+    pub fn disarm_removed(&self, host: &Host) {
+        if cfg!(mousse_control = "punch-survives-removal") {
+            return;
+        }
+        // Grants read under the host lock and punch state taken inside it
+        // (the arm's lock order): no grant added in between looks removed.
+        host.with_grant_ids(|live| self.disarm_not_in(live));
+    }
+
+    fn disarm_not_in(&self, live: &[GrantId]) {
+        let mut st = lock(&self.host);
+        let gone: Vec<GrantId> = st
+            .attempts
+            .values()
+            .map(|(_, e)| e.info.grant)
+            .filter(|g| !live.contains(g))
+            .collect();
+        for g in &gone {
+            st.punch.grant_removed(*g);
+        }
+        let ended: Vec<PunchAttemptId> = st
+            .attempts
+            .iter()
+            .filter(|(_, (_, e))| gone.contains(&e.info.grant))
+            .map(|(id, _)| *id)
+            .collect();
+        self.retire(&mut st, &ended);
+    }
+
+    /// Disarm every attempt whose grant fails `keep`.
+    fn disarm_where_grant(&self, keep: impl Fn(GrantId) -> bool) {
+        let mut st = lock(&self.host);
+        let gone: Vec<GrantId> = st
+            .attempts
+            .values()
+            .map(|(_, e)| e.info.grant)
+            .filter(|g| !keep(*g))
+            .collect();
+        for g in &gone {
+            st.punch.grant_removed(*g);
+        }
+        let ended: Vec<PunchAttemptId> = st
+            .attempts
+            .iter()
+            .filter(|(_, (_, e))| gone.contains(&e.info.grant))
+            .map(|(id, _)| *id)
+            .collect();
+        self.retire(&mut st, &ended);
+    }
+
+    /// The relayed connection `conn` closed: its armed attempts end.
+    fn disarm_conn(&self, conn: ConnectionId) {
+        let mut st = lock(&self.host);
+        let ended: Vec<PunchAttemptId> = st
+            .attempts
+            .iter()
+            .filter(|(_, (_, e))| e.info.conn == conn)
+            .map(|(id, _)| *id)
+            .collect();
+        st.punch.connection_closed(conn);
+        self.retire(&mut st, &ended);
+    }
+
+    async fn run_accept(me: std::sync::Weak<Self>, host: Host, on_connection: OnConnection) {
+        loop {
+            let endpoint = {
+                let Some(this) = me.upgrade() else { return };
+                // The endpoint's own config pins nothing: each handshake
+                // runs with its attempt's config.
+                this.install_listener();
+                match this.socket.endpoint(false) {
+                    Ok(e) => e,
+                    Err(_) => {
+                        drop(this);
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                }
+            };
+            while let Some(incoming) = endpoint.accept().await {
+                let Some(this) = me.upgrade() else { return };
+                let Some(admitted) = this.admission.admit(&host, incoming) else {
+                    continue;
+                };
+                let (host, on_connection, me) = (host.clone(), on_connection.clone(), me.clone());
+                tokio::spawn(async move {
+                    // The outer handshake, stream 0 and the inner accept
+                    // (TLS and registration) all run under the attempt's
+                    // absolute deadline.
+                    let deadline = admitted.tag().deadline;
+                    let registered = tokio::time::timeout_at(deadline.into(), async {
+                        let (quic, expect, slot, hold) = admitted.accept().await.ok()?;
+                        let pipe = QuicPipe::accept(quic).await.ok()?;
+                        // Still armed: not expired, won, disarmed or cancelled.
+                        let live = me.upgrade().is_some_and(|this| {
+                            lock(&this.host).attempts.contains_key(&expect.info.attempt)
+                        });
+                        if !live {
+                            return None;
+                        }
+                        // Checked by the host under its lock: the attempt is
+                        // still armed and its deadline has not passed on the
+                        // clock (a timer that fires late does not decide).
+                        let check = {
+                            let (me, live, until) =
+                                (me.clone(), expect.live.clone(), expect.deadline_mono);
+                            move || {
+                                let Some(this) = me.upgrade() else {
+                                    return false;
+                                };
+                                if let Some(hook) = lock(&this.hooks).before_register.as_mut() {
+                                    hook();
+                                }
+                                if lock(&this.hooks)
+                                    .refuse_register
+                                    .as_mut()
+                                    .is_some_and(|hook| hook())
+                                {
+                                    return false;
+                                }
+                                let claimed = claim(&live, this.now(), until);
+                                if claimed {
+                                    if let Some(hook) = lock(&this.hooks).after_claim.as_mut() {
+                                        hook();
+                                    }
+                                }
+                                claimed
+                            }
+                        };
+                        let conn = host
+                            .accept_quic(pipe, slot, expect.peer, expect.info.grant, &check)
+                            .await
+                            .ok()?;
+                        Some((conn, expect, hold))
+                    })
+                    .await;
+                    if let Ok(Some((conn, expect, hold))) = registered {
+                        if let Some(this) = me.upgrade() {
+                            if let Some(hook) = lock(&this.hooks).before_retire.as_mut() {
+                                hook();
+                            }
+                            let mut st = lock(&this.host);
+                            st.punch.won(expect.info.attempt);
+                            this.retire(&mut st, &[expect.info.attempt]);
+                        }
+                        // The tuple's place is held until its attempt retired,
+                        // so no second handshake from it gets in between.
+                        drop(hold);
+                        on_connection(conn);
+                    }
+                });
+            }
+            // The endpoint closed (suspend): bind again on next use.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    // ---- caller side ----
+
+    /// Run one attempt over the live relayed connection `relayed` to the
+    /// host pinned as `pin`. The returned connection passed the pinned
+    /// outer handshake and inner step 1; it is a candidate path, current
+    /// only after [`Caller::reopened`].
+    pub async fn punch(
+        &self,
+        caller: &Arc<Caller>,
+        relayed: &Connection,
+        pin: IdentityPublicKey,
+    ) -> Result<(Connection, Reached), PunchError> {
+        if !self.enabled() && !cfg!(mousse_control = "punch-ignores-kill-switch") {
+            return Err(PunchError::Disabled);
+        }
+        if relayed.minor().unwrap_or(0) < PUNCH_MIN_MINOR {
+            return Err(PunchError::Unsupported);
+        }
+        let ipv6 = false;
+        let (candidates, view) = self.local_view(ipv6, Leg::Caller, relayed.id()).await;
+        let key = OuterKey::generate();
+        let since = self.now();
+        let (mut attempt, offer) = CallerAttempt::start(
+            &mut os_rng(),
+            since,
+            self.now(),
+            to_core(key.pin()),
+            &candidates,
+            view,
+        );
+        let Some(offer) = offer else {
+            return Err(PunchError::Failed(PunchFailure::NoPath));
+        };
+        let id = attempt.id();
+        let (tx, mut rx) = mpsc::channel(64);
+        lock(&self.callers).insert(id, tx);
+        let _forget = Forget(self, id);
+
+        let stream = relayed
+            .open_stream(PriorityClass::Interactive, PUNCH_LABEL)
+            .await?;
+        let (mut reader, writer) = stream.split();
+        let encoded = offer
+            .encode()
+            .map_err(|e| NetError::Refused(e.to_string()))?;
+        if let Err(e) = write_message(&writer, &encoded).await {
+            // A host with punch off resets the stream at once; when that
+            // reset lands before our offer is sent the write fails with
+            // "no such stream". The reset code is the answer.
+            return Err(write_refusal(e, peer_reset(&reader).await));
+        }
+        writer.finish();
+        let answer = match read_message(&mut reader, PUNCH_MESSAGE_WAIT).await {
+            Ok(bytes) => Answer::decode(&bytes).map_err(|e| NetError::Refused(e.to_string()))?,
+            Err(NetError::StreamReset(ErrorCode::RefusedStream)) => {
+                return Err(PunchError::HostDisabled)
+            }
+            Err(e) => return Err(e.into()),
+        };
+        match answer.status {
+            AnswerStatus::Disabled => return Err(PunchError::HostDisabled),
+            AnswerStatus::Busy { retry_after } => return Err(PunchError::Busy(retry_after)),
+            _ => {}
+        }
+        attempt.on_answer(&answer, self.now());
+        let host_pin = match (attempt.status(), attempt.host_pin()) {
+            (AttemptStatus::Failed(why), _) => return Err(PunchError::Failed(why)),
+            (_, Some(p)) => from_core(*p),
+            (_, None) => return Err(PunchError::Failed(PunchFailure::Refused(1))),
+        };
+
+        // The tuples race through the outer handshake and inner step 1
+        // only; the winner alone is registered with the caller.
+        let mut connects: JoinSet<Option<(Step1<QuicPipe>, Reached)>> = JoinSet::new();
+        // Tuples past step 1, authorized one at a time (the session keeps
+        // one candidate path), each within its own short wait so a stalled
+        // loser cannot hold up the next.
+        let mut passed_queue: std::collections::VecDeque<(Step1<QuicPipe>, Reached)> =
+            std::collections::VecDeque::new();
+        let mut authorizing: Option<(Authorizing, Reached, tokio::time::Instant)> = None;
+        let mut tried: Vec<SocketAddr> = Vec::new();
+        loop {
+            // Start QUIC to working tuples, at most 3 at a time.
+            for &to in attempt.working() {
+                if connects.len() >= MAX_PARALLEL_CONNECTS {
+                    break;
+                }
+                if tried.contains(&to) {
+                    continue;
+                }
+                tried.push(to);
+                let Ok(endpoint) = self.socket.endpoint_for(to) else {
+                    continue;
+                };
+                // The host's handshake packets have long headers.
+                self.socket.allow_source(
+                    to,
+                    Instant::now() + Duration::from_millis(ATTEMPT_DEADLINE_MS),
+                );
+                let Ok(config) = client_config(&key, host_pin) else {
+                    continue;
+                };
+                let delays = lock(&self.hooks)
+                    .before_connect
+                    .as_mut()
+                    .map_or_else(|| vec![Duration::ZERO], |hook| hook(to));
+                for delay in delays {
+                    let (caller, endpoint, config) =
+                        (caller.clone(), endpoint.clone(), config.clone());
+                    connects.spawn(async move {
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let quic = endpoint
+                            .connect_with(config, to, QUIC_SERVER_NAME)
+                            .ok()?
+                            .await
+                            .ok()?;
+                        let pipe = QuicPipe::open(quic).await.ok()?;
+                        let passed = caller.step1(pipe, pin).await.ok()?;
+                        Some((passed, Reached { addr: to }))
+                    });
+                }
+            }
+            let sends = attempt.poll(&mut os_rng(), self.now());
+            for t in sends {
+                self.send(t).await;
+            }
+            if let AttemptStatus::Failed(why) = attempt.status() {
+                return Err(PunchError::Failed(why));
+            }
+            // Switched off meanwhile: stop (the connects end with the set).
+            if !self.enabled() && !cfg!(mousse_control = "punch-ignores-kill-switch") {
+                return Err(PunchError::Disabled);
+            }
+            if authorizing.is_none() {
+                if let Some((passed, reached)) = passed_queue.pop_front() {
+                    // Authorization counts against the attempt's hard
+                    // deadline too, and each tuple gets its own share.
+                    let spent = self.now().ms().saturating_sub(since.ms());
+                    let left = ATTEMPT_DEADLINE_MS.saturating_sub(spent);
+                    if left == 0 {
+                        return Err(PunchError::Failed(PunchFailure::Deadline));
+                    }
+                    // The whole deadline: the host may have claimed this
+                    // tuple, and it has no other. It is cut short only
+                    // when another tuple is waiting (see the select).
+                    let wait = Duration::from_millis(left);
+                    let stall = lock(&self.hooks)
+                        .stall_authorization
+                        .as_mut()
+                        .and_then(|hook| hook());
+                    let caller = caller.clone();
+                    let f: Authorizing = Box::pin(async move {
+                        tokio::time::timeout(wait, async move {
+                            if let Some(stall) = stall {
+                                tokio::time::sleep(stall).await;
+                            }
+                            caller.dial_passed(passed).await
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err(NetError::Refused(AUTHORIZE_STALLED.into())))
+                    });
+                    authorizing = Some((f, reached, tokio::time::Instant::now()));
+                }
+            }
+            let cut_at = authorizing
+                .as_ref()
+                .filter(|_| !passed_queue.is_empty())
+                .map(|(_, _, started)| *started + Duration::from_millis(AUTHORIZE_TUPLE_WAIT_MS));
+            let now = self.now();
+            let sleep = attempt.next_wake().map_or(Duration::from_millis(50), |w| {
+                Duration::from_millis(w.ms().saturating_sub(now.ms()).max(1))
+            });
+            tokio::select! {
+                Some(d) = rx.recv() => {
+                    let out = attempt.on_datagram(&mut os_rng(), d.from, &d.bytes, self.now());
+                    self.send_outcome(out).await;
+                }
+                Some(done) = connects.join_next(), if !connects.is_empty() => {
+                    if let Ok(Some(won)) = done {
+                        passed_queue.push_back(won);
+                    }
+                }
+                // Another tuple waits: one authorizing past its share has
+                // stalled; let the next go.
+                _ = tokio::time::sleep_until(cut_at.unwrap_or_else(tokio::time::Instant::now)),
+                    if cut_at.is_some() => {
+                    authorizing = None;
+                }
+                result = async {
+                    match authorizing.as_mut() {
+                        Some((f, _, _)) => f.as_mut().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some((_, reached, _)) = authorizing.take() else { continue };
+                    let conn = match result {
+                        Ok(conn) => conn,
+                        // The host took another tuple, or this one stalled:
+                        // a lost race; the next tuple goes.
+                        Err(e) if lost_race(&e) => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    attempt.won(self.now());
+                    if attempt.status() == AttemptStatus::Won {
+                        connects.abort_all();
+                        if let Some(hook) = lock(&self.hooks).after_authorize.as_mut() {
+                            hook();
+                        }
+                        // Ready just past the deadline still counts as
+                        // late: the clock decides, not the timer.
+                        if self.now().ms().saturating_sub(since.ms()) >= ATTEMPT_DEADLINE_MS {
+                            drop(conn);
+                            return Err(PunchError::Failed(PunchFailure::Deadline));
+                        }
+                        return Ok((conn, reached));
+                    }
+                }
+                _ = tokio::time::sleep(sleep) => {}
+            }
+        }
+    }
+}
+
+/// One tuple's authorization in flight.
+type Authorizing =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Connection, NetError>> + Send>>;
+
+/// How long one tuple's authorization may take before the next goes, when
+/// another tuple waits; alone it has the attempt's deadline.
+const AUTHORIZE_TUPLE_WAIT_MS: u64 = 1000;
+
+/// A tuple whose authorization ran out of its wait.
+const AUTHORIZE_STALLED: &str = "the tuple's authorization stalled";
+
+/// Whether a tuple's authorization failed as a lost race: the host
+/// refused it (it took another tuple of the attempt) or it stalled.
+/// Anything else (a certificate, a version) ends the attempt.
+fn lost_race(e: &NetError) -> bool {
+    match e {
+        // The path closed under it, for whatever reason: that tuple is
+        // gone, others may still win.
+        NetError::Closed(_) => true,
+        NetError::Refused(m) => m == AUTHORIZE_STALLED,
+        _ => false,
+    }
+}
+
+/// Removes a caller attempt's datagram route when the attempt ends.
+struct Forget<'a>(&'a Puncher, PunchAttemptId);
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.callers).remove(&self.1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_closed_or_stalled_tuple_is_a_lost_race() {
+        assert!(lost_race(&NetError::Closed(crate::CloseReason::Peer(
+            ErrorCode::NotAuthorized
+        ))));
+        assert!(lost_race(&NetError::Refused(AUTHORIZE_STALLED.into())));
+        // Anything else ends the attempt with its own error.
+        assert!(!lost_race(&NetError::Store("disk full".into())));
+        assert!(!lost_race(&NetError::Refused("certificate expired".into())));
+    }
+
+    #[test]
+    fn only_the_first_tuple_claims_an_attempt() {
+        let live = std::sync::atomic::AtomicBool::new(true);
+        let (now, until) = (Millis(1), Millis(10));
+        assert!(claim(&live, now, until));
+        assert!(!claim(&live, now, until), "a second tuple registered");
+        let fresh = std::sync::atomic::AtomicBool::new(true);
+        assert!(!claim(&fresh, until, until), "claimed past the deadline");
+    }
+
+    #[test]
+    fn only_the_stream_gone_error_becomes_the_hosts_refusal() {
+        let gone = NetError::Refused(StreamError::UnknownStream.to_string());
+        assert!(matches!(
+            write_refusal(gone, Some(ErrorCode::RefusedStream)),
+            PunchError::HostDisabled
+        ));
+        // Another write error passes through, even with a recorded reset.
+        let other = NetError::Closed(crate::CloseReason::PipeClosed);
+        assert!(!matches!(
+            write_refusal(other, Some(ErrorCode::RefusedStream)),
+            PunchError::HostDisabled
+        ));
+        // Gone, but not refused: not the host's refusal.
+        let gone = NetError::Refused(StreamError::UnknownStream.to_string());
+        assert!(!matches!(
+            write_refusal(gone, None),
+            PunchError::HostDisabled
+        ));
+    }
+}

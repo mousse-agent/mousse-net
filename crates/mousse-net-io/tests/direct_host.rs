@@ -976,10 +976,25 @@ async fn a_cancel_whose_removal_cannot_be_saved_is_not_answered_cancelled() {
     let peer = enrolled(&mut host, &joiner, &invite).await;
     peer.goaway(ErrorCode::NoError).await;
 
+    // The grant hook (direct QUIC's disarm) never hears of the table the
+    // failed save rolls back: the grant stays, and so would its attempt.
+    let saw_removal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let (saw, id) = (saw_removal.clone(), joiner.identity);
+        host.host.set_grant_hook(Arc::new(move |table| {
+            if !table.grants().any(|g| g.identity == id) {
+                saw.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
+    }
     host.fail_table_writes(1);
     let mut peer = ordinary(&host, &joiner).await;
     peer.recover(&invite, true).await;
     assert_eq!(peer.closed_with().await, ErrorCode::InternalError);
+    assert!(
+        !saw_removal.load(std::sync::atomic::Ordering::SeqCst),
+        "the grant hook saw a removal that was rolled back"
+    );
     assert!(
         host.provisional_of(&joiner.identity),
         "the grant is still there"

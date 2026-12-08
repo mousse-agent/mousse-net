@@ -6,7 +6,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,8 @@ pub struct TestRelay {
     front: SocketAddr,
     connections: Arc<AtomicUsize>,
     live: Arc<AtomicUsize>,
+    /// Bytes carried both ways.
+    bytes: Arc<AtomicU64>,
     forwarder: JoinHandle<()>,
     /// While true the forwarder carries nothing: open connections stay
     /// open but silent, new ones are taken and held.
@@ -63,8 +65,21 @@ impl TestRelay {
         Self::start_with(&[])
     }
 
+    /// A relay with its UDP observation port on (Phase 7 §2.5).
+    #[allow(dead_code)]
+    pub fn start_udp() -> Self {
+        let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        Self::start_full(&[], port)
+    }
+
     /// A relay with these `RELAY_*` limits overridden.
     pub fn start_with(overrides: &[(&'static str, u64)]) -> Self {
+        Self::start_full(overrides, 0)
+    }
+
+    fn start_full(overrides: &[(&'static str, u64)], udp_port: u16) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -82,25 +97,28 @@ impl TestRelay {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 limits,
                 hosted: None,
-                udp_port: 0,
+                udp_port,
             }))
             .unwrap();
         let target = running.local_addr;
         let relay_id = running.relay_id;
         let connections = Arc::new(AtomicUsize::new(0));
         let live = Arc::new(AtomicUsize::new(0));
+        let bytes = Arc::new(AtomicU64::new(0));
         let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
         let front = listener.local_addr().unwrap();
         let (cut, cut_rx) = tokio::sync::watch::channel(false);
         let forwarder = rt.spawn({
             let connections = connections.clone();
             let live = live.clone();
+            let bytes = bytes.clone();
             async move {
                 while let Ok((mut inbound, _)) = listener.accept().await {
                     connections.fetch_add(1, Ordering::SeqCst);
                     live.fetch_add(1, Ordering::SeqCst);
                     let held = Live(live.clone());
                     let mut cut = cut_rx.clone();
+                    let bytes = bytes.clone();
                     tokio::spawn(async move {
                         let _held = held;
                         let taken_while_cut = *cut.borrow_and_update();
@@ -109,11 +127,11 @@ impl TestRelay {
                             let _ = cut.wait_for(|c| !*c).await;
                             return;
                         }
-                        let Ok(mut out) = TcpStream::connect(target).await else {
+                        let Ok(out) = TcpStream::connect(target).await else {
                             return;
                         };
                         let was_cut = tokio::select! {
-                            _ = tokio::io::copy_bidirectional(&mut inbound, &mut out) => false,
+                            () = counted(&mut inbound, out, &bytes) => false,
                             r = cut.wait_for(|c| *c) => r.is_ok(),
                         };
                         if was_cut {
@@ -133,6 +151,7 @@ impl TestRelay {
             front,
             connections,
             live,
+            bytes,
             forwarder,
             cut,
         }
@@ -166,6 +185,11 @@ impl TestRelay {
     /// The destination helpers approve: `relay://127.0.0.1:<forwarder>`.
     pub fn destination(&self) -> String {
         format!("relay://{}", self.front)
+    }
+
+    /// Bytes the relay carried so far, both ways.
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::SeqCst)
     }
 
     /// Connections made to this relay so far.
@@ -261,4 +285,34 @@ pub fn caller_key_of(caller_dir: &Path, host_identity: &str) -> RelayClientKey {
         .unwrap()
         .to_owned();
     key_from(caller_dir, CALLER_KEY_INFO, &salt)
+}
+
+/// Copy both ways between `a` and `b` until either ends, counting bytes.
+async fn counted(a: &mut TcpStream, mut b: TcpStream, bytes: &AtomicU64) {
+    let (mut ar, mut aw) = a.split();
+    let (mut br, mut bw) = b.split();
+    tokio::join!(
+        one_way(&mut ar, &mut bw, bytes),
+        one_way(&mut br, &mut aw, bytes)
+    );
+}
+
+async fn one_way<R, W>(r: &mut R, w: &mut W, bytes: &AtomicU64)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let n = match r.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        bytes.fetch_add(n as u64, Ordering::SeqCst);
+        if w.write_all(&buf[..n]).await.is_err() {
+            break;
+        }
+    }
+    let _ = w.shutdown().await;
 }

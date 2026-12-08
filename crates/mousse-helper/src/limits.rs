@@ -113,6 +113,16 @@ mousse_net_core::define_limits! {
         lan_flap_cooldown_ms = "LAN_FLAP_COOLDOWN_MS": 60_000, [1_000, 3_600_000];
         /// Moving to the LAN: longest hold-off after flaps; not below the first.
         lan_flap_cooldown_max_ms = "LAN_FLAP_COOLDOWN_MAX_MS": 1_800_000, [1_000, 86_400_000];
+        /// Direct QUIC (Phase 7): 1 turns it on, 0 (the default) is the kill switch: no UDP socket, `mousse-punch` refused, no attempts.
+        quic = "QUIC": 0, [0, 1];
+        /// Direct QUIC: a punched path takes over from a relayed one unless the relayed path's round trip is shorter by more than this (a LAN path always wins).
+        punch_switch_margin_ms = "PUNCH_SWITCH_MARGIN_MS": 30, [0, 1_000];
+        /// Direct QUIC: wait after a failed attempt before the next; each next wait doubles (the first attempt goes at once).
+        punch_retry_first_ms = "PUNCH_RETRY_FIRST_MS": 30_000, [100, 600_000];
+        /// Direct QUIC: longest wait between attempts; not below the first.
+        punch_retry_max_ms = "PUNCH_RETRY_MAX_MS": 300_000, [100, 3_600_000];
+        /// Direct QUIC: attempts per host per network (a network change or a wake allows more).
+        punch_attempts_per_network = "PUNCH_ATTEMPTS_PER_NETWORK": 5, [1, 5];
         /// Oldest removal ("remove on all my hosts") a host accepts or an admin device keeps queued; also how long a host keeps removal ids (tighten only).
         removal_max_age_secs = "REMOVAL_MAX_AGE_SECS": 2_592_000, [86_400, 2_592_000];
         /// How long one side of `mousse-removal` waits for the other's message (the removal, or the host's answer).
@@ -272,6 +282,12 @@ mousse_net_core::define_limits! {
             return Err(LimitError::Conflict(format!(
                 "LAN_FLAP_COOLDOWN_MAX_MS ({}) is below LAN_FLAP_COOLDOWN_MS ({})",
                 h.lan_flap_cooldown_max_ms, h.lan_flap_cooldown_ms
+            )));
+        }
+        if h.punch_retry_max_ms < h.punch_retry_first_ms {
+            return Err(LimitError::Conflict(format!(
+                "PUNCH_RETRY_MAX_MS ({}) is below PUNCH_RETRY_FIRST_MS ({})",
+                h.punch_retry_max_ms, h.punch_retry_first_ms
             )));
         }
     }

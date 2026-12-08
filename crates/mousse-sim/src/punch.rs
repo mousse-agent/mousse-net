@@ -233,6 +233,7 @@ impl Node {
     fn lan(&self) -> LanScope {
         LanScope {
             lan_way: self.lan_way,
+            loopback: false,
             interfaces: if self.nat.is_some() {
                 vec![LanInterface {
                     addr: self.v4.ip(),
