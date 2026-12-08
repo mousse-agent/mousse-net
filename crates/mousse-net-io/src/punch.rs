@@ -271,6 +271,14 @@ async fn read_message(reader: &mut StreamReader, wait: Duration) -> Result<Vec<u
         .map_err(|_| NetError::Refused("no punch message in time".into()))?
 }
 
+/// The code the peer reset the stream with, if a reset has already
+/// arrived (checked without waiting).
+async fn peer_reset(reader: &StreamReader) -> Option<ErrorCode> {
+    tokio::time::timeout(Duration::ZERO, reader.reset_by_peer())
+        .await
+        .ok()
+}
+
 async fn write_message(writer: &StreamWriter, message: &[u8]) -> Result<(), NetError> {
     let mut framed = Vec::with_capacity(4 + message.len());
     framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
@@ -997,7 +1005,15 @@ impl Puncher {
         let encoded = offer
             .encode()
             .map_err(|e| NetError::Refused(e.to_string()))?;
-        write_message(&writer, &encoded).await?;
+        if let Err(e) = write_message(&writer, &encoded).await {
+            // A host with punch off resets the stream at once; when that
+            // reset lands before our offer is sent the write fails with
+            // "no such stream". The reset code is the answer.
+            return Err(match peer_reset(&reader).await {
+                Some(ErrorCode::RefusedStream) => PunchError::HostDisabled,
+                _ => e.into(),
+            });
+        }
         writer.finish();
         let answer = match read_message(&mut reader, PUNCH_MESSAGE_WAIT).await {
             Ok(bytes) => Answer::decode(&bytes).map_err(|e| NetError::Refused(e.to_string()))?,
