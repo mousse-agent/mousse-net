@@ -364,7 +364,7 @@ impl State {
         let version = req.header("mousse-plus-api").unwrap_or("");
         let served = version
             .split_once('.')
-            .is_some_and(|(major, minor)| major == "1" && minor == "0");
+            .is_some_and(|(major, minor)| major == "1" && matches!(minor, "0" | "1"));
         if !served {
             return Err(fail("version"));
         }
