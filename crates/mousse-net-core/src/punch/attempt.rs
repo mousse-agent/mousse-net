@@ -28,7 +28,8 @@ use std::net::SocketAddr;
 use rand_core::CryptoRng;
 
 use super::candidate::{
-    check_candidate, check_target, filter_candidates, Candidate, LanScope, MAX_CANDIDATES,
+    check_candidate, check_target, filter_candidates, loopback_lan, Candidate, LanScope,
+    MAX_CANDIDATES,
 };
 use super::classify::AddrClass;
 use super::message::{Answer, AnswerStatus, AttemptSecret, Offer, OuterPin, PunchAttemptId};
@@ -140,7 +141,10 @@ pub enum AttemptStatus {
 
 /// A candidate that may work with no relay observation: an eligible
 /// (candidate rules of wire.md 14.1) LAN address or global IPv6 address.
-fn path_without_observation(c: Candidate) -> bool {
+fn path_without_observation(c: Candidate, lan: &LanScope) -> bool {
+    if loopback_lan(c, lan).is_some() {
+        return true;
+    }
     match check_candidate(c) {
         Ok((_, AddrClass::Lan)) => true,
         Ok((c, AddrClass::Public)) => c.ip.is_ipv6(),
@@ -151,13 +155,13 @@ fn path_without_observation(c: Candidate) -> bool {
 /// This side's own candidates, capped at [`MAX_CANDIDATES`]. Without an
 /// observation, an eligible LAN or global IPv6 candidate past the cap takes
 /// the last place, so the cap never removes the only usable path.
-fn cap_own(candidates: &[Candidate], observed: bool) -> Vec<Candidate> {
+fn cap_own(candidates: &[Candidate], observed: bool, lan: &LanScope) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = candidates.iter().take(MAX_CANDIDATES).copied().collect();
-    if !observed && !out.iter().any(|c| path_without_observation(*c)) {
+    if !observed && !out.iter().any(|c| path_without_observation(*c, lan)) {
         let later = candidates
             .iter()
             .skip(MAX_CANDIDATES)
-            .find(|c| path_without_observation(**c));
+            .find(|c| path_without_observation(**c, lan));
         if let (Some(&c), Some(last)) = (later, out.last_mut()) {
             *last = c;
         }
@@ -501,8 +505,10 @@ impl CallerAttempt {
         let attempt = PunchAttemptId::generate(rng);
         let secret = AttemptSecret::generate(rng);
         let keys = PunchKeys::derive(&attempt, &secret);
-        let candidates = cap_own(candidates, view.observed);
-        let own_path = candidates.iter().any(|c| path_without_observation(*c));
+        let candidates = cap_own(candidates, view.observed, &view.lan);
+        let own_path = candidates
+            .iter()
+            .any(|c| path_without_observation(*c, &view.lan));
         let no_path = !view.observed && !own_path;
         let mut me = Self {
             pinger: Pinger::new(
@@ -739,10 +745,14 @@ impl HostPunch {
                 retry_after: BUSY_RETRY_AFTER_SECS,
             });
         }
-        let own = cap_own(req.candidates, req.view.observed);
+        let own = cap_own(req.candidates, req.view.observed, &req.view.lan);
         let accepted = filter_candidates(&req.offer.candidates, &req.view.lan).accepted;
-        let own_lan = own.iter().any(|c| path_without_observation(*c));
-        let peer_lan = accepted.iter().any(|(c, _)| path_without_observation(*c));
+        let own_lan = own
+            .iter()
+            .any(|c| path_without_observation(*c, &req.view.lan));
+        let peer_lan = accepted
+            .iter()
+            .any(|(c, _)| path_without_observation(*c, &req.view.lan));
         if !req.view.observed && !own_lan && !peer_lan {
             return answer(AnswerStatus::NoUdp);
         }
@@ -866,6 +876,7 @@ mod tests {
         LocalView {
             observed: true,
             lan: LanScope {
+                loopback: false,
                 lan_way: true,
                 interfaces: vec![LanInterface {
                     addr: "192.168.1.2".parse().expect("ip"),

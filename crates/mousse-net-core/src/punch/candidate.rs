@@ -172,6 +172,10 @@ pub struct LanScope {
     pub lan_way: bool,
     /// This device's LAN interfaces.
     pub interfaces: Vec<LanInterface>,
+    /// Loopback counts as an on-link `lan` address. Only a build whose
+    /// route policy dials loopback (debug builds, for tests on one
+    /// machine) sets it; release builds never do.
+    pub loopback: bool,
 }
 
 impl LanScope {
@@ -199,11 +203,26 @@ pub fn check_target(
     candidate: Candidate,
     lan: &LanScope,
 ) -> Result<(Candidate, AddrClass), CandidateDrop> {
+    if let Some(c) = loopback_lan(candidate, lan) {
+        return Ok((c, AddrClass::Lan));
+    }
     let (c, class) = check_candidate(candidate)?;
     if class == AddrClass::Lan && !cfg!(mousse_control = "punch-forbidden-candidates") {
         lan.admits(c.ip)?;
     }
     Ok((c, class))
+}
+
+/// A loopback candidate with an allowed port, normalized, when `lan`
+/// lets loopback stand in for a LAN address.
+pub(crate) fn loopback_lan(candidate: Candidate, lan: &LanScope) -> Option<Candidate> {
+    let c = candidate.normalized();
+    let ok = lan.loopback
+        && lan.lan_way
+        && c.ip.is_loopback()
+        && c.port >= 1024
+        && !BLOCKED_PORTS.contains(&c.port);
+    ok.then_some(c)
 }
 
 /// The result of filtering one candidate list.
@@ -291,6 +310,7 @@ mod tests {
 
     fn home() -> LanScope {
         LanScope {
+            loopback: false,
             lan_way: true,
             interfaces: vec![LanInterface {
                 addr: "192.168.1.2".parse().unwrap(),
@@ -319,6 +339,7 @@ mod tests {
         assert_eq!(f.accepted.len(), 1);
         assert_eq!(f.dropped[0].1, CandidateDrop::LanOff);
         let none = LanScope {
+            loopback: false,
             lan_way: true,
             interfaces: vec![],
         };
@@ -340,5 +361,21 @@ mod tests {
         };
         assert!(plain.on_link("::ffff:10.1.200.1".parse().unwrap()));
         assert!(!plain.on_link("10.2.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn loopback_counts_as_lan_only_when_the_scope_says_so() {
+        let mut lan = LanScope {
+            lan_way: true,
+            interfaces: vec![],
+            loopback: false,
+        };
+        let c = Candidate::new("127.0.0.1:5000".parse().unwrap());
+        assert!(check_target(c, &lan).is_err());
+        lan.loopback = true;
+        assert_eq!(check_target(c, &lan).unwrap().1, AddrClass::Lan);
+        assert!(check_target(Candidate::new("127.0.0.1:80".parse().unwrap()), &lan).is_err());
+        lan.lan_way = false;
+        assert!(check_target(c, &lan).is_err());
     }
 }
