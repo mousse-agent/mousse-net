@@ -1296,9 +1296,11 @@ where
         let Some(store) = self.store.clone() else {
             return (actions, Ok(()));
         };
-        self.bump_grants();
+        // The grant hook runs once the tentative table is in effect: after
+        // a save, or when it stays unsettled; a rollback needs none.
         let failure = match store.save_enrollment(&before.grants, &self.grants, &pending) {
             Ok(()) => {
+                self.bump_grants();
                 self.unsaved = false;
                 return (actions, Ok(()));
             }
@@ -1318,6 +1320,7 @@ where
             )
         };
         if let EnrollmentSaveError::Unsettled(_) = failure {
+            self.bump_grants();
             // In force but not durable: kept as a restart would keep it;
             // the device learns the outcome by recovery.
             self.unsaved = true;
@@ -2126,8 +2129,11 @@ where
     /// served: the host serves grants (no enrollment waits for a save to
     /// settle) and this one is not waiting for a role edit to settle.
     pub fn grant_of(&self, conn: ConnectionId) -> Option<Grant> {
+        let inner = lock(&self.shared);
+        // Read under the lock: a grant that expired while this waited is
+        // not live.
         let now = self.shared.clock.now();
-        lock(&self.shared).grant_of(conn, now).cloned()
+        inner.grant_of(conn, now).cloned()
     }
 
     /// Grant `identity`, the authenticated peer of `conn`, access to this

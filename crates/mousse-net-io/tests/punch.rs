@@ -819,3 +819,40 @@ async fn an_explicit_resume_keeps_an_off_socket_closed() {
     );
     s.host.stop().await;
 }
+
+/// Two connects race on one tuple; the first past step 1 stalls in
+/// authorization (the host refused it), the second is the host's. The
+/// stalled one gets only its own short wait, so the second still wins
+/// within the deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_loser_does_not_block_the_winner() {
+    let s = setup().await;
+    let first = Arc::new(AtomicUsize::new(0));
+    let host_first = Arc::new(AtomicUsize::new(0));
+    s.caller_punch.set_race_hooks(
+        |_| {
+            vec![
+                std::time::Duration::ZERO,
+                std::time::Duration::from_millis(300),
+            ]
+        },
+        move || first.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0,
+        || false,
+    );
+    s.host_punch.set_race_hooks(
+        |_| vec![std::time::Duration::ZERO],
+        || false,
+        move || host_first.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0,
+    );
+    let r = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await;
+    let (conn, _) = r.unwrap();
+    s.caller.reopened(&conn).unwrap();
+    let mut stream = open_echo(&conn).await;
+    assert_echo(&mut stream, b"after a stalled loser").await;
+    s.host.stop().await;
+}

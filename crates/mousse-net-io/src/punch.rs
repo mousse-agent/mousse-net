@@ -133,6 +133,14 @@ struct Hooks {
     before_retire: Option<Box<dyn FnMut() + Send>>,
     /// Runs in the resume task before it tries to leave "suspended".
     before_resume: Option<Box<dyn FnMut() + Send>>,
+    /// Caller: the QUIC connects to make to a tuple, each held back by
+    /// its delay (normally one, at once).
+    before_connect: Option<Box<dyn FnMut(SocketAddr) -> Vec<Duration> + Send>>,
+    /// Caller: whether the next tuple's authorization stalls for good.
+    stall_authorization: Option<Box<dyn FnMut() -> bool + Send>>,
+    /// Host: whether to refuse the next QUIC path at registration without
+    /// taking its attempt.
+    refuse_register: Option<Box<dyn FnMut() -> bool + Send>>,
 }
 
 struct HostState {
@@ -545,6 +553,23 @@ impl Puncher {
     #[doc(hidden)]
     pub fn set_after_authorize_hook(&self, hook: impl FnMut() + Send + 'static) {
         lock(&self.hooks).after_authorize = Some(Box::new(hook));
+    }
+
+    /// Tests: caller hooks to hold back the connect to a tuple, stall a
+    /// tuple's authorization, and (host) refuse a registration without
+    /// taking its attempt. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn set_race_hooks(
+        &self,
+        before_connect: impl FnMut(SocketAddr) -> Vec<Duration> + Send + 'static,
+        stall_authorization: impl FnMut() -> bool + Send + 'static,
+        refuse_register: impl FnMut() -> bool + Send + 'static,
+    ) {
+        let mut hooks = lock(&self.hooks);
+        hooks.before_connect = Some(Box::new(before_connect));
+        hooks.stall_authorization = Some(Box::new(stall_authorization));
+        hooks.refuse_register = Some(Box::new(refuse_register));
     }
 
     /// Tests: run `hook` in the resume task before it reopens the socket.
@@ -1054,6 +1079,13 @@ impl Puncher {
                                 if let Some(hook) = lock(&this.hooks).before_register.as_mut() {
                                     hook();
                                 }
+                                if lock(&this.hooks)
+                                    .refuse_register
+                                    .as_mut()
+                                    .is_some_and(|hook| hook())
+                                {
+                                    return false;
+                                }
                                 claim(&live, this.now(), until)
                             }
                         };
@@ -1159,6 +1191,12 @@ impl Puncher {
         // The tuples race through the outer handshake and inner step 1
         // only; the winner alone is registered with the caller.
         let mut connects: JoinSet<Option<(Step1<QuicPipe>, Reached)>> = JoinSet::new();
+        // Tuples past step 1, authorized one at a time (the session keeps
+        // one candidate path), each within its own short wait so a stalled
+        // loser cannot hold up the next.
+        let mut passed_queue: std::collections::VecDeque<(Step1<QuicPipe>, Reached)> =
+            std::collections::VecDeque::new();
+        let mut authorizing: Option<(Authorizing, Reached)> = None;
         let mut tried: Vec<SocketAddr> = Vec::new();
         loop {
             // Start QUIC to working tuples, at most 3 at a time.
@@ -1181,17 +1219,27 @@ impl Puncher {
                 let Ok(config) = client_config(&key, host_pin) else {
                     continue;
                 };
-                let caller = caller.clone();
-                connects.spawn(async move {
-                    let quic = endpoint
-                        .connect_with(config, to, QUIC_SERVER_NAME)
-                        .ok()?
-                        .await
-                        .ok()?;
-                    let pipe = QuicPipe::open(quic).await.ok()?;
-                    let passed = caller.step1(pipe, pin).await.ok()?;
-                    Some((passed, Reached { addr: to }))
-                });
+                let delays = lock(&self.hooks)
+                    .before_connect
+                    .as_mut()
+                    .map_or_else(|| vec![Duration::ZERO], |hook| hook(to));
+                for delay in delays {
+                    let (caller, endpoint, config) =
+                        (caller.clone(), endpoint.clone(), config.clone());
+                    connects.spawn(async move {
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let quic = endpoint
+                            .connect_with(config, to, QUIC_SERVER_NAME)
+                            .ok()?
+                            .await
+                            .ok()?;
+                        let pipe = QuicPipe::open(quic).await.ok()?;
+                        let passed = caller.step1(pipe, pin).await.ok()?;
+                        Some((passed, Reached { addr: to }))
+                    });
+                }
             }
             let sends = attempt.poll(&mut os_rng(), self.now());
             for t in sends {
@@ -1204,6 +1252,34 @@ impl Puncher {
             if !self.enabled() && !cfg!(mousse_control = "punch-ignores-kill-switch") {
                 return Err(PunchError::Disabled);
             }
+            if authorizing.is_none() {
+                if let Some((passed, reached)) = passed_queue.pop_front() {
+                    // Authorization counts against the attempt's hard
+                    // deadline too, and each tuple gets its own share.
+                    let spent = self.now().ms().saturating_sub(since.ms());
+                    let left = ATTEMPT_DEADLINE_MS.saturating_sub(spent);
+                    if left == 0 {
+                        return Err(PunchError::Failed(PunchFailure::Deadline));
+                    }
+                    let wait = Duration::from_millis(left.min(AUTHORIZE_TUPLE_WAIT_MS));
+                    let stall = lock(&self.hooks)
+                        .stall_authorization
+                        .as_mut()
+                        .is_some_and(|hook| hook());
+                    let caller = caller.clone();
+                    let f: Authorizing = Box::pin(async move {
+                        tokio::time::timeout(wait, async move {
+                            if stall {
+                                std::future::pending::<()>().await;
+                            }
+                            caller.dial_passed(passed).await
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err(NetError::Refused(AUTHORIZE_STALLED.into())))
+                    });
+                    authorizing = Some((f, reached));
+                }
+            }
             let now = self.now();
             let sleep = attempt.next_wake().map_or(Duration::from_millis(50), |w| {
                 Duration::from_millis(w.ms().saturating_sub(now.ms()).max(1))
@@ -1214,38 +1290,65 @@ impl Puncher {
                     self.send_outcome(out).await;
                 }
                 Some(done) = connects.join_next(), if !connects.is_empty() => {
-                    if let Ok(Some((passed, reached))) = done {
-                        // Authorization counts against the attempt's
-                        // hard deadline too. The other tuples keep
-                        // running until this one is live: the host may
-                        // have taken another tuple and refuse this one,
-                        // which is a lost race, not the attempt's end.
-                        let spent = self.now().ms().saturating_sub(since.ms());
-                        let left = Duration::from_millis(ATTEMPT_DEADLINE_MS.saturating_sub(spent));
-                        let conn = match tokio::time::timeout(left, caller.dial_passed(passed)).await {
-                            Err(_) => return Err(PunchError::Failed(PunchFailure::Deadline)),
-                            Ok(Err(_)) => continue,
-                            Ok(Ok(conn)) => conn,
-                        };
-                        attempt.won(self.now());
-                        if attempt.status() == AttemptStatus::Won {
-                            connects.abort_all();
-                            if let Some(hook) = lock(&self.hooks).after_authorize.as_mut() {
-                                hook();
-                            }
-                            // Ready just past the deadline still counts as
-                            // late: the clock decides, not the timer.
-                            if self.now().ms().saturating_sub(since.ms()) >= ATTEMPT_DEADLINE_MS {
-                                drop(conn);
-                                return Err(PunchError::Failed(PunchFailure::Deadline));
-                            }
-                            return Ok((conn, reached));
+                    if let Ok(Some(won)) = done {
+                        passed_queue.push_back(won);
+                    }
+                }
+                result = async {
+                    match authorizing.as_mut() {
+                        Some((f, _)) => f.as_mut().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some((_, reached)) = authorizing.take() else { continue };
+                    let conn = match result {
+                        Ok(conn) => conn,
+                        // The host took another tuple, or this one stalled:
+                        // a lost race; the next tuple goes.
+                        Err(e) if lost_race(&e) => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    attempt.won(self.now());
+                    if attempt.status() == AttemptStatus::Won {
+                        connects.abort_all();
+                        if let Some(hook) = lock(&self.hooks).after_authorize.as_mut() {
+                            hook();
                         }
+                        // Ready just past the deadline still counts as
+                        // late: the clock decides, not the timer.
+                        if self.now().ms().saturating_sub(since.ms()) >= ATTEMPT_DEADLINE_MS {
+                            drop(conn);
+                            return Err(PunchError::Failed(PunchFailure::Deadline));
+                        }
+                        return Ok((conn, reached));
                     }
                 }
                 _ = tokio::time::sleep(sleep) => {}
             }
         }
+    }
+}
+
+/// One tuple's authorization in flight.
+type Authorizing =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Connection, NetError>> + Send>>;
+
+/// How long one tuple's authorization may take before the next goes.
+const AUTHORIZE_TUPLE_WAIT_MS: u64 = 1000;
+
+/// A tuple whose authorization ran out of its wait.
+const AUTHORIZE_STALLED: &str = "the tuple's authorization stalled";
+
+/// Whether a tuple's authorization failed as a lost race: the host
+/// refused it (it took another tuple of the attempt) or it stalled.
+/// Anything else (a certificate, a version) ends the attempt.
+fn lost_race(e: &NetError) -> bool {
+    match e {
+        // The path closed under it, for whatever reason: that tuple is
+        // gone, others may still win.
+        NetError::Closed(_) => true,
+        NetError::Refused(m) => m == AUTHORIZE_STALLED,
+        _ => false,
     }
 }
 
@@ -1261,6 +1364,17 @@ impl Drop for Forget<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_closed_or_stalled_tuple_is_a_lost_race() {
+        assert!(lost_race(&NetError::Closed(crate::CloseReason::Peer(
+            ErrorCode::NotAuthorized
+        ))));
+        assert!(lost_race(&NetError::Refused(AUTHORIZE_STALLED.into())));
+        // Anything else ends the attempt with its own error.
+        assert!(!lost_race(&NetError::Store("disk full".into())));
+        assert!(!lost_race(&NetError::Refused("certificate expired".into())));
+    }
 
     #[test]
     fn only_the_first_tuple_claims_an_attempt() {
