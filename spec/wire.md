@@ -103,6 +103,11 @@ peer (agreed `3`, no Pair with IP), and refuses a minor `2` peer at
 `HELLO` with `UNSUPPORTED_VERSION`, whichever side dialled. The minor `2`
 build itself would agree `2`; the refusal comes from the minor `4` side
 (`hello.json` `peer_previous_minor` and `peer_two_minors_back`).
+Minor `4` also adds Direct QUIC: the `mousse-punch` engine stream (9.5)
+and the outer QUIC transport of section 14. A caller opens `mousse-punch`
+only on a connection whose `agreed` minor is at least `4`. A minor `4`
+build without punch support answers it with `RESET REFUSED_STREAM`, as for
+any unknown engine stream, and the caller stays where it is.
 
 **Only the first `HELLO` counts.** The peer's first `HELLO` on a connection
 fixes `agreed` or closes the connection. A later `HELLO` on the same
@@ -846,6 +851,7 @@ stream (`RESET PROTOCOL_ERROR`).
 | `mousse-manifest` | 1 | host, once the caller has opened a stream, and again on every change | one signed manifest envelope (below); then the host finishes |
 | `mousse-grants` | 2 | host, to a caller whose live grant has role `owner` | `{1: [{1: identity key (65), 2: grant id (uint), 3: role (text), 4: name (text)}]}`: every grant on the host, at the stream's start and again on every change |
 | `mousse-removal` | 2 | caller | caller → host: one signed removal envelope; host → caller: `{1: removal id (16), 2: result (0 applied, 1 stale, 2 refused)}`; then both finish |
+| `mousse-punch` | 4 | caller, one stream per direct QUIC attempt (section 14) | caller → host: one offer; host → caller: one answer; then both finish. Each message is at most 4096 bytes. The host answers only on a connection bound to a live grant, never on a join-only one |
 
 **The caller key** is one P-256 key per caller and host; a relay admits a
 call by its fingerprint (`relay.md`). The pair secret is one 32-byte
@@ -1998,3 +2004,139 @@ sections. `pairing-e2e.json` replays whole pairings, in person and by "Send
 link", from fixed random draws: every message, frame and decision, byte for
 byte, including wrong codes, the joiner's own attempt limit, tampered tickets
 and a proof made on another TLS session.
+
+## 14. Direct QUIC
+
+Minor `4` lets two paired devices move a session onto a direct UDP path.
+The caller and host swap address candidates on the `mousse-punch` engine
+stream, send short punch packets to open their NATs, and then run QUIC.
+The inner TLS session, step 1 and everything after it are unchanged and
+run inside QUIC stream 0, so the inner session is still the only authority
+for who the peer is.
+
+### 14.1 The `mousse-punch` messages
+
+**Offer** (caller → host): `{1: attempt id (16), 2: attempt secret (32),
+3: caller outer pin (32), 4: candidates}`.
+
+**Answer** (host → caller): `{1: attempt id (16), 2: status (uint), 3: host
+outer pin (32), 4: candidates, 5: retry after (uint seconds)}`. Status `0`
+go, `1` busy, `2` disabled, `3` no UDP. Status `0` requires keys 3 and 4
+(key 4 may be an empty array); status `1` requires key 5; keys 3 and 4 are
+forbidden with any other status, and key 5 with any status but `1`. A
+missing required key, a forbidden key, an unknown key, a
+wrong length or an answer whose attempt id is not the offer's is a decode
+error. A host with punch disabled MAY instead reset the stream with
+`REFUSED_STREAM`.
+
+**Candidate**: `{1: address (4 or 16 bytes), 2: port (uint, at most 65535)}`,
+0 to 8 per message; more than 8 is a decode error. The receiver classifies
+each candidate itself and never trusts a kind from the sender. Classes:
+`tailnet` is `100.64.0.0/10` and `fd7a:115c:a1e0::/48`; `lan` is
+`10/8`, `172.16/12`, `192.168/16`, `169.254/16` and `fc00::/7`; `public` is
+any other IPv4 address outside the special-use ranges (`0/8`, `127/8`,
+`192.0.0/24`, `192.0.2/24`, `192.88.99/24`, `198.18/15`, `198.51.100/24`,
+`203.0.113/24`, `224/4`, `240/4`) and any IPv6 address in `2000::/3`
+outside `2001:db8::/32` and `2002::/16`; everything else is `forbidden`. It keeps a candidate only if, after normalizing an IPv4-mapped
+IPv6 address to IPv4, it is class `lan` or `public`, is not in
+`169.254.0.0/16`, its port is not 0, not below 1024 and not 1900, 5353 or
+11211, and it is not a duplicate. A `lan` candidate is pinged only when the receiver's own `lan` way is on
+(`lan_off` otherwise) and the address is on the subnet of one of the
+receiver's LAN interfaces (`off_link` otherwise), so a peer cannot aim
+pings at another subnet. Candidates and the addresses learned from punch
+packets are never stored as routes.
+
+The attempt secret is kept only in buffers that are zeroized when
+dropped, including the encoded offer and every decode path.
+
+**Outer pin**: SHA-256 of the DER SubjectPublicKeyInfo of the side's
+outer QUIC certificate key (14.3).
+
+### 14.2 Punch packet
+
+Punch keys: HKDF-SHA256(salt = attempt id, IKM = attempt secret, info =
+`mousse-punch-v1 caller` or `mousse-punch-v1 host`), 32 bytes each; a
+side MACs with the key of its own role.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `02 4D 4E 50` |
+| 4 | 1 | version `1` |
+| 5 | 1 | kind (`1` ping, `2` ack) |
+| 6 | 1 | sender role (`1` caller, `2` host) |
+| 7 | 1 | zero |
+| 8 | 8 | nonce: random per ping; an ack echoes the nonce of the ping it answers |
+| 16 | 16 | attempt id |
+| 32 | 16 | first 16 bytes of HMAC-SHA256(sender role key, `mousse-punch-v1 packet` ‖ bytes 0..32) |
+
+A receiver drops a packet that is not 48 bytes, has another magic,
+version, kind or role, a non-zero byte 7, the receiver's own role, an
+unknown or expired attempt, or a bad MAC (compared in constant time).
+
+- **Ping.** The source of a valid ping must pass the candidate rules of
+  14.1 (with the receiver's `lan` way and interfaces); otherwise the ping
+  is dropped and nothing is ever sent to that source. A passing source
+  gets one ack, echoing the ping's nonce. A ping whose nonce this side
+  already received in the attempt is a replay and is dropped before
+  anything is sent. If the source is neither a candidate nor a working
+  tuple yet (a symmetric NAT's real port), it takes one of at most 2
+  learned slots, kept even before the answer, and is pinged back. When
+  both learned slots are taken, a new source gets its ack only: no
+  ping-back and no waves, and it replaces nothing already scheduled.
+- **Ack.** An ack is kept only if its nonce is one this side sent in a
+  ping to the ack's source; otherwise it is dropped.
+- **Working tuple.** A tuple is working only after return routability:
+  this side sent a ping with nonce N to tuple T, and a valid ack with
+  nonce N arrived from T. A ping alone never makes a tuple working, so a
+  replayed ping or ack cannot steer QUIC to another address. The caller
+  dials only working tuples (at most 3 handshakes at a time, the next
+  working tuple taking a failed one's place). The host lets a packet that
+  starts a new QUIC connection (long header) through only from a working
+  tuple of an armed attempt; short-header packets of established
+  connections always reach QUIC, which routes them by connection id and
+  validates a migrated path itself (RFC 9000).
+
+Byte 0 (`0x02`) never has the QUIC fixed bit set, so punch packets and
+QUIC share one UDP socket.
+
+**Timing.** Each side pings every candidate in waves at 0, 100, 250, 500,
+900, 1400 and 2000 ms, 20 ms apart across candidates: at most 8 candidates
+× 7 pings, plus at most 2 learned tuples × 7 pings (ping-backs included),
+70 pings in all, and at most 70 acks. An attempt ends 4 s after the offer.
+If the caller's observation fails and none of its own candidates is an
+eligible (14.1) LAN or global IPv6 address, it sends no offer and the
+attempt ends when observation times out, 1 s after observation began.
+Deadlines are checked against an event's time before it changes any
+state, so an answer or a QUIC handshake that completes at or after the
+deadline does not win. A source learned from a ping joins the remaining
+ping waves like a candidate, so a lost ping-back is retried; a learned
+tuple gets at most 7 pings, its ping-back included. Without an observation,
+a side capping its own candidates at 8 keeps an eligible LAN or global
+IPv6 candidate in the last place if the first 8 have none. A host keeps at most 4 armed attempts, each for at most
+5 s, and drops one when its grant is removed or its connection closes.
+It keeps at most one armed attempt per grant, and after arming one it
+answers `busy` to the next offer for the same grant until 10 s after the
+earlier one was armed (its 5 s lifetime plus 5 s backoff), with `retry
+after` set to the seconds left. Cancelling or closing does not shorten
+this.
+A source tuple belongs to at most one armed attempt: once it is working
+for one, a packet from it for another live attempt is dropped.
+
+### 14.3 Outer QUIC profile
+
+- QUIC version 1 (RFC 9000). ALPN `mousse-quic/1`, server name
+  `mousse-quic`. TLS 1.3 only; no session tickets, resumption, PSK or
+  0-RTT. Outer key exchange X25519 only.
+- Each side draws a fresh P-256 key per attempt and sends a minimal
+  self-signed certificate for it. Both sides require a certificate from
+  the peer and fail the handshake unless its key matches the peer's outer
+  pin from 14.1.
+- The QUIC bit is not greased. No keep-alive (the mux `PING` keeps the
+  path), idle timeout 30 s, initial RTT 100 ms, no unidirectional streams,
+  no datagrams, at most 1 bidirectional stream, 1 MiB stream and
+  connection windows.
+- The caller opens bidirectional stream 0 and writes its inner TLS
+  ClientHello at once; that stream carries the whole inner connection
+  (section 8 on).
+
+Vectors: `punch.json`.

@@ -1,6 +1,7 @@
-//! Address classes (Phase 1b §1.2): the one classifier every dial and every
-//! advertised address goes through. It is an allowlist: an address in no
-//! class is `forbidden`.
+//! Address classes (Phase 1b §1.2): the one classifier every dial, every
+//! advertised address and every punch candidate goes through. It is an
+//! allowlist: an address in no class is `forbidden`. It lives in core so the
+//! punch candidate rules can use it; `mousse-net-io` re-exports it.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 

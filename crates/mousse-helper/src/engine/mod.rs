@@ -47,6 +47,8 @@ pub struct Engine {
     mail_wake: Notify,
     /// The Plus client, when `MOUSSE_NET_PLUS_URL` is set.
     plus: OnceLock<Arc<Plus>>,
+    /// Set once the Plus client's background work started.
+    plus_started: OnceLock<()>,
     /// Pair secrets and the manifest, from the relay client.
     pairs: OnceLock<Arc<dyn mailbox::PairSource>>,
 }
@@ -90,6 +92,7 @@ impl Engine {
             outbound: Mutex::new(Vec::new()),
             mail_wake: Notify::new(),
             plus: OnceLock::new(),
+            plus_started: OnceLock::new(),
             pairs: OnceLock::new(),
         });
         (engine, rx)
@@ -106,10 +109,27 @@ impl Engine {
         let _ = self.pairs.set(pairs);
     }
 
+    /// Attach the Plus client without starting it, so `plus.*` requests
+    /// see it from the app channel's first message on. Call
+    /// [`Engine::start_plus`] once the pair source is set.
+    pub fn attach_plus(&self, plus: Arc<Plus>) {
+        let _ = self.plus.set(plus);
+    }
+
     /// Attach the Plus client and start its background work: the link and
     /// account refresh, and the mailbox.
+    #[cfg(test)]
     pub fn set_plus(self: &Arc<Self>, plus: Arc<Plus>) {
-        if self.plus.set(plus.clone()).is_ok() {
+        self.attach_plus(plus);
+        self.start_plus();
+    }
+
+    /// Start the attached Plus client's background work, once.
+    pub fn start_plus(self: &Arc<Self>) {
+        let Some(plus) = self.plus.get().cloned() else {
+            return;
+        };
+        if self.plus_started.set(()).is_ok() {
             plus.start();
             let pairs = self
                 .pairs

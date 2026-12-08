@@ -258,6 +258,12 @@ key per sending role.
   cannot steer QUIC to another address. A side that receives a valid
   ping from an unknown source (a symmetric NAT's real port) may ping that
   source back, within the budget, to prove it.
+- A ping whose nonce was already received in the attempt is a replay and
+  is dropped before any ack or ping-back, so replays spend no budget.
+- Learned tuples have slots of their own: at most 2 beyond the 8
+  candidates, 7 pings each (ping-backs included), 70 pings and 70 acks
+  per side in all. A tuple learned before the answer keeps its slot and
+  joins the waves when pinging starts.
 - A packet with the receiver's own role, an unknown attempt, a bad MAC, an
   ack whose nonce was never sent to that source, or a stale attempt is
   dropped.
@@ -285,8 +291,9 @@ key per sending role.
    later ones, in parallel, at most 3). The first to pass the outer
    handshake and inner step 1 wins; the rest close.
 7. Hard deadline 4 s per attempt from the offer. If the caller's
-   observation fails and neither side has an eligible (§3) LAN or global
-   IPv6 candidate, the caller sends no offer and the attempt ends when
+   observation fails and none of its own candidates is an eligible (§3)
+   LAN or global IPv6 address (it cannot know the host's before the
+   offer), the caller sends no offer and the attempt ends when
    its observation times out, 1 s after it started. Deadlines are checked
    against the event's time before any state change, so a late answer or
    a handshake that completes after the deadline does not win.
@@ -328,7 +335,11 @@ key per sending role.
   through the shared socket, which drops it when its destination fails
   the §3 rules. This covers path validation after a client migrates
   (bounded anyway by QUIC's 3× anti-amplification limit).
-  At most 4 armed attempts per endpoint.
+  At most 4 armed attempts per endpoint, and at most 1 per grant. After
+  an attempt is armed for a grant, the next offer for that grant is
+  answered `busy` until 10 s after the earlier one was armed (5 s
+  lifetime plus 5 s backoff), with `retry after` the seconds left;
+  cancel and re-arm does not reset it.
 
 ### 4.4 Shared socket
 

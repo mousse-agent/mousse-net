@@ -20,15 +20,14 @@
 //! [`BoxPipe`]. TLS and step 1 run on top as for TCP. A `wss` dialer keeps
 //! the name for SNI and `Host` only and connects to the address given.
 
-mod classify;
 mod local;
 mod policy;
 pub mod ssh;
 pub mod test_egress;
 pub mod ws;
 
-pub use classify::{classify, AddrClass};
 pub use local::{LocalRoute, RouteKind, MAX_SSH_TARGET_LEN, MAX_SSH_USER_LEN};
+pub use mousse_net_core::punch::{classify, AddrClass};
 pub use policy::{
     resolve, AddrPolicy, ResolveFuture, Resolver, SystemResolver, TEST_CLASS_MAP_VAR,
 };

@@ -28,6 +28,8 @@
 //! - [`manifest`]: the host-signed list of relay routes.
 //! - [`relay_endpoint`]: relay endpoints, the `relay` route hint, the
 //!   `mousse-keys` records and an endpoint's relay key derivation.
+//! - [`punch`]: direct QUIC candidate exchange, punch packets and attempt
+//!   state machines.
 //! - [`limits`]: every tunable limit, its default and allowed range.
 #![forbid(unsafe_code)]
 
@@ -84,7 +86,13 @@
         mousse_control = "relay-v2-to-v1-client",
         mousse_control = "observe-skip-mac",
         mousse_control = "observe-accepts-replay",
-        mousse_control = "direct-pin-before-paired"
+        mousse_control = "direct-pin-before-paired",
+        mousse_control = "punch-forbidden-candidates",
+        mousse_control = "punch-unbounded-candidates",
+        mousse_control = "punch-unbounded-packets",
+        mousse_control = "punch-skip-mac",
+        mousse_control = "punch-replayed-pings",
+        mousse_control = "punch-grant-unlimited"
     ),
     not(debug_assertions)
 ))]
@@ -139,7 +147,13 @@ compile_error!("mousse_control plants a bug for tests; it is not allowed in rele
     mousse_control = "relay-v2-to-v1-client",
     mousse_control = "observe-skip-mac",
     mousse_control = "observe-accepts-replay",
-    mousse_control = "direct-pin-before-paired"
+    mousse_control = "direct-pin-before-paired",
+    mousse_control = "punch-forbidden-candidates",
+    mousse_control = "punch-unbounded-candidates",
+    mousse_control = "punch-unbounded-packets",
+    mousse_control = "punch-skip-mac",
+    mousse_control = "punch-replayed-pings",
+    mousse_control = "punch-grant-unlimited"
 ))]
 const _: () = {
     let profile = env!("MOUSSE_BUILD_PROFILE").as_bytes();
@@ -171,6 +185,7 @@ pub mod manifest;
 pub mod mux;
 pub mod pairing;
 pub mod pairmail;
+pub mod punch;
 pub mod relay;
 pub mod relay_endpoint;
 pub mod relay_hosted;
@@ -200,6 +215,10 @@ pub const PROTOCOL_MINOR_VERSION: u64 = 4;
 /// grant for the host (wire.md 2 and 8, step 5): one connection carries
 /// calls both ways.
 pub const BOTH_WAYS_MIN_MINOR: u64 = 3;
+
+/// The minor version from which a caller may open the `mousse-punch` engine
+/// stream to upgrade a relayed session to direct QUIC (wire.md 9.5 and 14).
+pub const PUNCH_MIN_MINOR: u64 = 4;
 
 /// TLS ALPN protocol identifier for peer sessions. It carries the major
 /// version only.

@@ -743,6 +743,13 @@ pub async fn run(
         crate::limits::get().net.io(),
     );
 
+    // Plus is attached before the app channel serves its first message, so
+    // a `plus.*` request right after `hello` never reads "not set up". Its
+    // background work starts below, once the relay client's pairings are
+    // there.
+    if let Some(plus) = &plus {
+        engine.attach_plus(plus.clone());
+    }
     let app = if opts.app {
         // Outbound connections for the app: the same key, flow records and
         // stream places as the host.
@@ -828,8 +835,8 @@ pub async fn run(
     }
     let front = front.map(|(front, _)| front);
     // After the app, so the relay client's pairings are there (Phase 4).
-    if let Some(plus) = plus {
-        engine.set_plus(plus);
+    if plus.is_some() {
+        engine.start_plus();
     }
     let app_end = async {
         match &app {
