@@ -217,7 +217,10 @@ pub fn check_target(
 /// lets loopback stand in for a LAN address.
 pub(crate) fn loopback_lan(candidate: Candidate, lan: &LanScope) -> Option<Candidate> {
     let c = candidate.normalized();
-    let ok = lan.loopback
+    // Debug builds only, whatever the caller sets: a release build never
+    // treats loopback as a LAN address.
+    let ok = cfg!(debug_assertions)
+        && lan.loopback
         && lan.lan_way
         && c.ip.is_loopback()
         && c.port >= 1024

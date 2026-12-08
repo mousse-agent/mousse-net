@@ -785,7 +785,7 @@ async fn accept_incoming(
     }
     if let (Some(puncher), Some(token)) = (shared.quic.puncher(), token) {
         if !join {
-            puncher.set_token(conn.id(), token);
+            puncher.set_token(mousse_net_io::punch::Leg::Host, conn.id(), token);
         }
     }
     let destination = destination_of(&shared, &relay);
@@ -1998,7 +1998,7 @@ pub async fn admit(shared: &Shared, relayed: RelayPassed) -> Result<Connection, 
     match tokio::time::timeout(left, shared.caller.dial_passed(relayed.passed)).await {
         Ok(Ok(conn)) => {
             if let (Some(puncher), Some(token)) = (shared.quic.puncher(), relayed.token) {
-                puncher.set_token(conn.id(), token);
+                puncher.set_token(mousse_net_io::punch::Leg::Caller, conn.id(), token);
             }
             Ok(conn)
         }

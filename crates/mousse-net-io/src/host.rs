@@ -2899,6 +2899,15 @@ where
             let _ = inner.settle_direct(before, actions);
             return;
         }
+        // A direct QUIC path carries a live session only: no ticket
+        // pairing on it, not even a re-pair from live (Phase 7 §4.3).
+        // Must-fail control (`quic-repair-allowed`).
+        if kind == ListenerKind::Quic
+            && matches!(message, ControlMessage::JoinProof { .. })
+            && !cfg!(mousse_control = "quic-repair-allowed")
+        {
+            return;
+        }
         let mut repair_slot = None;
         match &message {
             // A re-pair from live (§6.2): the fence, then a new place from

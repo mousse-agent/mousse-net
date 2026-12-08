@@ -117,9 +117,22 @@ impl<A: Clone + Send + 'static> Admission<A> {
         self.lock().armed.clear();
     }
 
-    /// Disarm the sources whose attempt tag matches `gone`.
-    pub fn disarm_where(&self, gone: impl Fn(&A) -> bool) {
-        self.lock().armed.retain(|_, a| !gone(&a.tag));
+    /// Disarm the sources whose attempt tag matches `gone`; returns them.
+    pub fn disarm_where(&self, gone: impl Fn(&A) -> bool) -> Vec<SocketAddr> {
+        let mut removed = Vec::new();
+        self.lock().armed.retain(|addr, a| {
+            let drop_it = gone(&a.tag);
+            if drop_it {
+                removed.push(*addr);
+            }
+            !drop_it
+        });
+        removed
+    }
+
+    /// How many sources are armed.
+    pub fn armed(&self) -> usize {
+        self.lock().armed.len()
     }
 
     /// Reserve a place for `incoming`, or ignore it and return `None`.

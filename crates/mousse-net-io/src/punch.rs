@@ -38,7 +38,7 @@ use mousse_net_core::ErrorCode;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinSet;
 
-use crate::caller::Caller;
+use crate::caller::{Caller, Step1};
 use crate::clock::Clock;
 use crate::conn::{Connection, MuxStream, StreamReader, StreamWriter};
 use crate::error::NetError;
@@ -133,11 +133,28 @@ pub struct Puncher {
     callers: Mutex<HashMap<PunchAttemptId, mpsc::Sender<Datagram>>>,
     observer: std::sync::OnceLock<Observer<ObserveChannel>>,
     /// Each relayed connection's observe token, and its last observation.
-    tokens: Mutex<HashMap<ConnectionId, TokenEntry>>,
+    tokens: Mutex<HashMap<(Leg, ConnectionId), TokenEntry>>,
+    serials: std::sync::atomic::AtomicU64,
 }
 
-/// A relayed connection's observe token and its last observation.
-type TokenEntry = (ObserveToken, Option<(SocketAddr, Instant)>);
+/// Which side's relayed connection a token belongs to: caller and host
+/// number their connections apart, so the key carries both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Leg {
+    /// A connection this device dialled (it is the caller).
+    Caller,
+    /// A connection this device accepted (it is the host).
+    Host,
+}
+
+/// A relayed connection's observe token, a serial telling replacements
+/// apart, and its last observation with the socket generation it was made
+/// on.
+struct TokenEntry {
+    token: ObserveToken,
+    serial: u64,
+    last: Option<(SocketAddr, Instant, u64)>,
+}
 
 /// Most observe tokens kept (relayed connections with one).
 pub const MAX_TOKENS: usize = 64;
@@ -275,6 +292,7 @@ impl Puncher {
             callers: Mutex::new(HashMap::new()),
             observer: std::sync::OnceLock::new(),
             tokens: Mutex::new(HashMap::new()),
+            serials: std::sync::atomic::AtomicU64::new(0),
         });
         tokio::spawn(Self::run_datagrams(Arc::downgrade(&me), punch));
         tokio::spawn(Self::run_host_timer(Arc::downgrade(&me)));
@@ -300,47 +318,72 @@ impl Puncher {
     /// The relayed connection `conn` came with an observe token (its relay
     /// leg's, `WsPipe::take_observe_token`). A host observes at once, so
     /// it rarely waits on the offer's path.
-    pub fn set_token(self: &Arc<Self>, conn: ConnectionId, token: ObserveToken) {
+    pub fn set_token(self: &Arc<Self>, leg: Leg, conn: ConnectionId, token: ObserveToken) {
+        let key = (leg, conn);
         {
             let mut tokens = lock(&self.tokens);
-            // Bounded: one per live relayed connection; a closed one's
-            // entry goes first in practice, any one if need be.
-            if tokens.len() >= MAX_TOKENS && !tokens.contains_key(&conn) {
+            // Bounded: one per live relayed connection; the oldest goes
+            // first if need be.
+            if tokens.len() >= MAX_TOKENS && !tokens.contains_key(&key) {
                 if let Some(old) = tokens.keys().min().copied() {
                     tokens.remove(&old);
                 }
             }
-            tokens.insert(conn, (token, None));
+            let serial = self
+                .serials
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tokens.insert(
+                key,
+                TokenEntry {
+                    token,
+                    serial,
+                    last: None,
+                },
+            );
         }
         let me = Arc::downgrade(self);
         tokio::spawn(async move {
             if let Some(me) = me.upgrade() {
-                me.observed(conn).await;
+                me.observed(leg, conn).await;
             }
         });
     }
 
     /// `conn` closed: forget its token.
-    pub fn forget_token(&self, conn: ConnectionId) {
-        lock(&self.tokens).remove(&conn);
+    pub fn forget_token(&self, leg: Leg, conn: ConnectionId) {
+        lock(&self.tokens).remove(&(leg, conn));
     }
 
     /// This device's public address as the relay of `conn` saw it: a
-    /// fresh cached one, or a new observation (at most 1 s).
-    async fn observed(&self, conn: ConnectionId) -> Option<SocketAddr> {
-        let token = {
+    /// fresh one cached on this socket generation, or a new observation.
+    /// The whole wait, queueing for the socket's turn included, is at most
+    /// the 1 s observation timeout. A result is kept only if the token and
+    /// the socket are still the ones it was made with.
+    async fn observed(&self, leg: Leg, conn: ConnectionId) -> Option<SocketAddr> {
+        let generation = self.socket.generation();
+        let (token, serial) = {
             let tokens = lock(&self.tokens);
-            let (token, last) = tokens.get(&conn)?;
-            if let Some((addr, at)) = last {
-                if at.elapsed() < OBSERVATION_FRESH {
-                    return Some(*addr);
+            let entry = tokens.get(&(leg, conn))?;
+            if let Some((addr, at, gen)) = entry.last {
+                if gen == generation && at.elapsed() < OBSERVATION_FRESH {
+                    return Some(addr);
                 }
             }
-            token.clone()
+            (entry.token.clone(), entry.serial)
         };
-        let addr = self.observer.get()?.observe(&token).await?;
-        if let Some(entry) = lock(&self.tokens).get_mut(&conn) {
-            entry.1 = Some((addr, Instant::now()));
+        let observer = self.observer.get()?;
+        let wait = Duration::from_millis(crate::relay::observe::OBSERVE_TIMEOUT_MS);
+        let addr = tokio::time::timeout(wait, observer.observe(&token))
+            .await
+            .ok()
+            .flatten()?;
+        if self.socket.generation() != generation {
+            return None;
+        }
+        if let Some(entry) = lock(&self.tokens).get_mut(&(leg, conn)) {
+            if entry.serial == serial {
+                entry.last = Some((addr, Instant::now(), generation));
+            }
         }
         Some(addr)
     }
@@ -353,9 +396,17 @@ impl Puncher {
     /// Turn punching on or off (the kill switch). Off: offers are
     /// answered disabled and no attempt starts.
     pub fn set_enabled(&self, on: bool) {
-        self.enabled.store(on, std::sync::atomic::Ordering::Relaxed);
-        if !on {
+        let was = self.enabled.swap(on, std::sync::atomic::Ordering::Relaxed);
+        if !on && was {
+            // Off: attempts stop (each caller loop checks the switch),
+            // armed state goes, and the socket closes until it is on again.
             self.cancel_all();
+            self.socket.suspend();
+        } else if on && !was {
+            let socket = self.socket.clone();
+            tokio::spawn(async move {
+                let _ = socket.resume().await;
+            });
         }
     }
 
@@ -385,6 +436,16 @@ impl Puncher {
     pub fn network_changed(&self) {
         self.cancel_all();
         self.socket.network_changed();
+        // The rebound endpoint keeps no server config; without one it
+        // refuses every handshake. Handshakes run with their attempt's
+        // config; this one pins nothing.
+        self.install_listener();
+    }
+
+    fn install_listener(&self) {
+        if let Ok(config) = server_config(&OuterKey::generate(), OuterPins::new(), 16) {
+            self.socket.set_server(Some(config));
+        }
     }
 
     /// Going to the background (§5.4).
@@ -401,11 +462,16 @@ impl Puncher {
     /// This device's candidates and view for an attempt on the relayed
     /// connection `conn`: its own addresses, plus the public address its
     /// relay observed (first), when it has a token.
-    async fn local_view(&self, ipv6: bool, conn: ConnectionId) -> (Vec<Candidate>, LocalView) {
+    async fn local_view(
+        &self,
+        ipv6: bool,
+        leg: Leg,
+        conn: ConnectionId,
+    ) -> (Vec<Candidate>, LocalView) {
         let port = self.socket.local_addr(ipv6).map(|a| a.port()).unwrap_or(0);
         let (mut candidates, lan) = (self.view)(port);
         *self.lan.write().unwrap_or_else(|e| e.into_inner()) = lan.clone();
-        let public = self.observed(conn).await;
+        let public = self.observed(leg, conn).await;
         if let Some(addr) = public {
             candidates.insert(0, Candidate::new(addr));
         }
@@ -457,11 +523,20 @@ impl Puncher {
             }
         };
         let ipv6 = false;
-        let (candidates, view) = self.local_view(ipv6, conn.id()).await;
+        let (candidates, view) = self.local_view(ipv6, Leg::Host, conn.id()).await;
         let key = OuterKey::generate();
         let now = self.now();
         let answer = {
             let mut st = lock(&self.host);
+            // The grant again, now: a removal during the offer or the
+            // observation found nothing to disarm. A removal after this
+            // point finds the attempt ([`Puncher::run_removals`] takes this
+            // lock after the grant table changed).
+            if Self::grant_for(host, conn.id()) != Some(grant) {
+                drop(st);
+                writer.reset(ErrorCode::RefusedStream);
+                return;
+            }
             let answer = st.punch.arm(
                 ArmRequest {
                     offer: &offer,
@@ -507,14 +582,17 @@ impl Puncher {
     }
 
     /// The live grant an offer on `conn` may arm under: only a connection
-    /// bound to a live grant, never a join-only or unpaired one. Must-fail
-    /// control (`punch-on-join-only`): any connection gets one.
+    /// bound to a live grant, never a join-only or unpaired one, and (until
+    /// the per-peer "connect directly" setting exists, privacy.md) only a
+    /// grant with role `owner`. Must-fail control (`punch-on-join-only`):
+    /// any connection gets one.
     pub fn grant_for(host: &Host, conn: ConnectionId) -> Option<GrantId> {
-        match host.grant_of(conn) {
-            Some(g) => Some(g.id),
-            None if cfg!(mousse_control = "punch-on-join-only") => Some(GrantId(0)),
-            None => None,
+        if cfg!(mousse_control = "punch-on-join-only") {
+            return Some(host.grant_of(conn).map_or(GrantId(0), |g| g.id));
         }
+        host.grant_of(conn)
+            .filter(|g| g.role == mousse_net_core::grants::Role::owner())
+            .map(|g| g.id)
     }
 
     /// Attempts armed on the host side now.
@@ -534,10 +612,12 @@ impl Puncher {
                 .filter(|(_, until)| now >= **until)
                 .map(|(id, _)| *id)
                 .collect();
-            for id in expired {
-                st.expires.remove(&id);
-                st.attempts.remove(&id);
+            for id in &expired {
+                st.expires.remove(id);
+                st.attempts.remove(id);
             }
+            drop(st);
+            self.retire(&expired);
             sends
         };
         for t in sends {
@@ -598,6 +678,26 @@ impl Puncher {
         }
     }
 
+    /// End the admission and the socket's long-header allowance of the
+    /// sources of `attempts` (expired, won or disarmed). A tuple a newer
+    /// attempt took over carries that attempt's tag, so it stays.
+    fn retire(&self, attempts: &[PunchAttemptId]) {
+        if attempts.is_empty() {
+            return;
+        }
+        for addr in self
+            .admission
+            .disarm_where(|e: &Expect| attempts.contains(&e.info.attempt))
+        {
+            self.socket.revoke(addr);
+        }
+    }
+
+    /// Sources armed for QUIC admission now.
+    pub fn armed_sources(&self) -> usize {
+        self.admission.armed()
+    }
+
     /// Disarm attempts whose grant is gone.
     async fn run_removals(me: std::sync::Weak<Self>, host: Host) {
         let mut changes = host.grants_changed();
@@ -624,13 +724,18 @@ impl Puncher {
         for g in &gone {
             st.punch.grant_removed(*g);
         }
-        st.attempts
-            .retain(|_, (_, e)| !gone.contains(&e.info.grant));
-        let kept: Vec<_> = st.attempts.keys().copied().collect();
-        st.expires.retain(|id, _| kept.contains(id));
+        let ended: Vec<PunchAttemptId> = st
+            .attempts
+            .iter()
+            .filter(|(_, (_, e))| gone.contains(&e.info.grant))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &ended {
+            st.attempts.remove(id);
+            st.expires.remove(id);
+        }
         drop(st);
-        self.admission
-            .disarm_where(|e: &Expect| gone.contains(&e.info.grant));
+        self.retire(&ended);
     }
 
     async fn run_accept(me: std::sync::Weak<Self>, host: Host, on_connection: OnConnection) {
@@ -639,9 +744,7 @@ impl Puncher {
                 let Some(this) = me.upgrade() else { return };
                 // The endpoint's own config pins nothing: each handshake
                 // runs with its attempt's config.
-                if let Ok(config) = server_config(&OuterKey::generate(), OuterPins::new(), 16) {
-                    this.socket.set_server(Some(config));
-                }
+                this.install_listener();
                 match this.socket.endpoint(false) {
                     Ok(e) => e,
                     Err(_) => {
@@ -658,21 +761,37 @@ impl Puncher {
                 };
                 let (host, on_connection, me) = (host.clone(), on_connection.clone(), me.clone());
                 tokio::spawn(async move {
-                    let Ok((quic, expect, slot, _hold)) = admitted.accept().await else {
+                    // The outer handshake and stream 0 must come within the
+                    // attempt's armed lifetime.
+                    let opened =
+                        tokio::time::timeout(Duration::from_millis(ARMED_EXPIRY_MS), async {
+                            let (quic, expect, slot, hold) = admitted.accept().await.ok()?;
+                            let pipe = QuicPipe::accept(quic).await.ok()?;
+                            Some((pipe, expect, slot, hold))
+                        })
+                        .await;
+                    let Ok(Some((pipe, expect, slot, _hold))) = opened else {
                         return;
                     };
-                    let Ok(pipe) = QuicPipe::accept(quic).await else {
+                    // Still armed: not expired, won, disarmed or cancelled.
+                    let live = me.upgrade().is_some_and(|this| {
+                        lock(&this.host).attempts.contains_key(&expect.info.attempt)
+                    });
+                    if !live {
                         return;
-                    };
+                    }
                     if let Ok(conn) = host
                         .accept_quic(pipe, slot, expect.peer, expect.info.grant)
                         .await
                     {
                         if let Some(this) = me.upgrade() {
-                            let mut st = lock(&this.host);
-                            st.punch.won(expect.info.attempt);
-                            st.attempts.remove(&expect.info.attempt);
-                            st.expires.remove(&expect.info.attempt);
+                            {
+                                let mut st = lock(&this.host);
+                                st.punch.won(expect.info.attempt);
+                                st.attempts.remove(&expect.info.attempt);
+                                st.expires.remove(&expect.info.attempt);
+                            }
+                            this.retire(&[expect.info.attempt]);
                         }
                         on_connection(conn);
                     }
@@ -702,7 +821,7 @@ impl Puncher {
             return Err(PunchError::Unsupported);
         }
         let ipv6 = false;
-        let (candidates, view) = self.local_view(ipv6, relayed.id()).await;
+        let (candidates, view) = self.local_view(ipv6, Leg::Caller, relayed.id()).await;
         let key = OuterKey::generate();
         let since = self.now();
         let (mut attempt, offer) = CallerAttempt::start(
@@ -749,7 +868,9 @@ impl Puncher {
             (_, None) => return Err(PunchError::Failed(PunchFailure::Refused(1))),
         };
 
-        let mut connects: JoinSet<Option<(Connection, Reached)>> = JoinSet::new();
+        // The tuples race through the outer handshake and inner step 1
+        // only; the winner alone is registered with the caller.
+        let mut connects: JoinSet<Option<(Step1<QuicPipe>, Reached)>> = JoinSet::new();
         let mut tried: Vec<SocketAddr> = Vec::new();
         loop {
             // Start QUIC to working tuples, at most 3 at a time.
@@ -781,8 +902,7 @@ impl Puncher {
                         .ok()?;
                     let pipe = QuicPipe::open(quic).await.ok()?;
                     let passed = caller.step1(pipe, pin).await.ok()?;
-                    let conn = caller.dial_passed(passed).await.ok()?;
-                    Some((conn, Reached { addr: to }))
+                    Some((passed, Reached { addr: to }))
                 });
             }
             let sends = attempt.poll(&mut os_rng(), self.now());
@@ -791,6 +911,10 @@ impl Puncher {
             }
             if let AttemptStatus::Failed(why) = attempt.status() {
                 return Err(PunchError::Failed(why));
+            }
+            // Switched off meanwhile: stop (the connects end with the set).
+            if !self.enabled() && !cfg!(mousse_control = "punch-ignores-kill-switch") {
+                return Err(PunchError::Disabled);
             }
             let now = self.now();
             let sleep = attempt.next_wake().map_or(Duration::from_millis(50), |w| {
@@ -802,13 +926,13 @@ impl Puncher {
                     self.send_outcome(out).await;
                 }
                 Some(done) = connects.join_next(), if !connects.is_empty() => {
-                    if let Ok(Some((conn, reached))) = done {
+                    if let Ok(Some((passed, reached))) = done {
                         attempt.won(self.now());
                         if attempt.status() == AttemptStatus::Won {
                             connects.abort_all();
+                            let conn = caller.dial_passed(passed).await?;
                             return Ok((conn, reached));
                         }
-                        conn.close(ErrorCode::NoError);
                     }
                 }
                 _ = tokio::time::sleep(sleep) => {}

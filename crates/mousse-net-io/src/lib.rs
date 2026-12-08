@@ -135,14 +135,7 @@ pub type SharedSigner = Arc<dyn IdentitySigner + Send + Sync>;
         mousse_control = "quic-resumption-on",
         mousse_control = "quic-preauth-shared",
         mousse_control = "quic-trusts-outer",
-        mousse_control = "punch-on-join-only",
-        mousse_control = "punch-survives-removal",
-        mousse_control = "punch-switch-before-reopen",
-        mousse_control = "punch-no-flap-holdoff",
-        mousse_control = "punch-races-dial",
-        mousse_control = "punch-ignores-kill-switch",
-        mousse_control = "punch-bulk-stays-on-relay",
-        mousse_control = "quic-trusts-outer",
+        mousse_control = "quic-repair-allowed",
         mousse_control = "punch-on-join-only",
         mousse_control = "punch-survives-removal",
         mousse_control = "punch-switch-before-reopen",
@@ -383,6 +376,8 @@ pub const CONTROL: Option<&str> = if cfg!(mousse_control = "skip-pin-check") {
     Some("quic-preauth-shared")
 } else if cfg!(mousse_control = "quic-trusts-outer") {
     Some("quic-trusts-outer")
+} else if cfg!(mousse_control = "quic-repair-allowed") {
+    Some("quic-repair-allowed")
 } else if cfg!(mousse_control = "punch-on-join-only") {
     Some("punch-on-join-only")
 } else if cfg!(mousse_control = "punch-survives-removal") {

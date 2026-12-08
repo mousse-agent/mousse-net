@@ -70,6 +70,19 @@ struct Setup {
     relayed: Connection,
     host_punch: Arc<Puncher>,
     caller_punch: Arc<Puncher>,
+    addr: SocketAddr,
+}
+
+impl Setup {
+    /// A new "relayed" connection to the host.
+    async fn redial(&self) -> Connection {
+        let pipe = tokio::net::TcpStream::connect(self.addr).await.unwrap();
+        let conn = within("relayed dial", self.caller.dial(pipe, self.host.identity()))
+            .await
+            .unwrap();
+        conn.hello_minor().await;
+        conn
+    }
 }
 
 async fn setup() -> Setup {
@@ -109,6 +122,7 @@ async fn setup() -> Setup {
         relayed,
         host_punch,
         caller_punch,
+        addr,
     }
 }
 
@@ -242,5 +256,148 @@ async fn the_inner_accept_checks_the_attempts_peer() {
         result.is_err(),
         "a QUIC path from another peer was registered"
     );
+    s.host.stop().await;
+}
+
+/// Until the per-peer setting exists only an owner grant punches: a
+/// `client` grant's offer is refused and no attempt is armed. Fails under
+/// `punch-on-join-only` (which lets any connection arm).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_non_owner_grant_gets_no_punch() {
+    let s = setup().await;
+    let grant = s.host.host.grants()[0].clone();
+    let role = mousse_net_core::grants::Role::new(mousse_net_core::grants::Role::CLIENT).unwrap();
+    s.host
+        .host
+        .set_role(grant.id, grant.revision, role)
+        .await
+        .unwrap();
+    let relayed = s.redial().await;
+    let err = within(
+        "punch",
+        s.caller_punch.punch(&s.caller, &relayed, s.host.identity()),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, PunchError::HostDisabled), "{err}");
+    assert_eq!(s.host_punch.armed(), 0);
+    s.host.stop().await;
+}
+
+/// A won attempt leaves nothing armed: its sources leave QUIC admission
+/// and the socket's allow-list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_won_attempt_disarms_its_sources() {
+    let s = setup().await;
+    let (conn, _) = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await
+    .unwrap();
+    for _ in 0..100 {
+        if s.host_punch.armed() == 0 && s.host_punch.armed_sources() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(s.host_punch.armed(), 0);
+    assert_eq!(s.host_punch.armed_sources(), 0);
+    drop(conn);
+    s.host.stop().await;
+}
+
+/// After a network change the host still accepts direct QUIC: the
+/// rebound endpoint gets its listener config back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_accepts_after_a_network_change() {
+    let s = setup().await;
+    s.host_punch.socket().local_addr(false).unwrap();
+    s.host_punch.network_changed();
+    let (conn, _) = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await
+    .unwrap();
+    s.caller.reopened(&conn).unwrap();
+    let mut stream = open_echo(&conn).await;
+    assert_echo(&mut stream, b"after a network change").await;
+    s.host.stop().await;
+}
+
+/// Switching punch off closes the socket; on again, it binds again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switching_off_closes_the_socket() {
+    let s = setup().await;
+    s.caller_punch.socket().local_addr(false).unwrap();
+    s.caller_punch.set_enabled(false);
+    assert!(!s.caller_punch.socket().is_bound(false));
+    let err = s
+        .caller_punch
+        .punch(&s.caller, &s.relayed, s.host.identity())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, PunchError::Disabled), "{err}");
+    s.caller_punch.set_enabled(true);
+    within("punch", async {
+        loop {
+            if let Ok(r) = s
+                .caller_punch
+                .punch(&s.caller, &s.relayed, s.host.identity())
+                .await
+            {
+                break r;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    s.host.stop().await;
+}
+
+/// No ticket pairing on a direct QUIC path, not even a re-pair from live.
+/// Fails under `quic-repair-allowed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quic_path_refuses_ticket_pairing() {
+    let mut s = setup().await;
+    let grant = s.host.host.grants()[0].clone();
+    let ticket = s.host.invite();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let host = s.host.host.clone();
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let slot = host.admit(mousse_net_io::ListenerKind::Quic, None).unwrap();
+        // Held open; the stand-in for a QUIC pipe.
+        let conn = host
+            .accept_quic(tcp, slot, grant.identity, grant.id)
+            .await
+            .unwrap();
+        conn.closed().await;
+    });
+    let pipe = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let caller = s.caller.clone();
+    let join = tokio::spawn(async move {
+        caller
+            .join(
+                pipe,
+                &ticket,
+                mousse_net_core::pairing::Arrival::InAppScan,
+                "again",
+            )
+            .await
+            .map(|_| ())
+    });
+    // Nothing asks the owner to approve: the proof was dropped.
+    let asked = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        s.host.approve_next_request(),
+    )
+    .await;
+    assert!(asked.is_err(), "a re-pair ran on a QUIC path");
+    join.abort();
     s.host.stop().await;
 }
