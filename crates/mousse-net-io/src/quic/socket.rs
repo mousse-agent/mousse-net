@@ -139,6 +139,8 @@ struct Demux {
     gate: Arc<Gate>,
     observe: mpsc::Sender<Datagram>,
     punch: mpsc::Sender<Datagram>,
+    /// Tests: every send is dropped, as through a UDP black hole.
+    cut: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl fmt::Debug for Demux {
@@ -221,6 +223,9 @@ impl AsyncUdpSocket for Demux {
         // A destination the punch layer's candidate rules (§3) refuse is
         // dropped as if lost.
         let to = transmit.destination;
+        if self.cut.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
         let refused = !default_destination_ok(to)
             || self
                 .send_filter
@@ -362,6 +367,7 @@ pub struct Socket {
     server: Mutex<Option<ServerConfig>>,
     send_filter: Arc<RwLock<Option<SendFilter>>>,
     generation: std::sync::atomic::AtomicU64,
+    cut: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl fmt::Debug for Socket {
@@ -398,6 +404,7 @@ impl Socket {
             server: Mutex::new(None),
             send_filter: Arc::default(),
             generation: Default::default(),
+            cut: Arc::default(),
         });
         (
             socket,
@@ -438,6 +445,7 @@ impl Socket {
             gate: self.gate.clone(),
             observe: self.observe.clone(),
             punch: self.punch.clone(),
+            cut: self.cut.clone(),
         });
         Ok((demux, raw, local))
     }
@@ -504,6 +512,9 @@ impl Socket {
             return Err(SocketError::NotRaw);
         }
         let family = self.family(to.is_ipv6())?;
+        if self.cut.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
         family.raw.send_to(bytes, to).await?;
         Ok(())
     }
@@ -643,6 +654,13 @@ impl Socket {
         *self.send_filter.write().unwrap_or_else(|e| e.into_inner()) = filter;
     }
 
+    /// Tests (debug builds only): drop every send (QUIC and raw) while `on`, as a
+    /// UDP black hole between the peers would.
+    #[cfg(debug_assertions)]
+    pub fn test_cut(&self, on: bool) {
+        self.cut.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Going to the background (§5.4): close every QUIC connection and
     /// drop the sockets; nothing binds until [`Socket::resume`].
     pub fn suspend(&self) {
@@ -737,6 +755,7 @@ mod tests {
                 gate: Arc::default(),
                 observe,
                 punch,
+                cut: Arc::default(),
             },
             Inbound {
                 observe: observe_rx,

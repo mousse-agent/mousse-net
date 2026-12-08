@@ -143,6 +143,8 @@ pub type SharedSigner = Arc<dyn IdentitySigner + Send + Sync>;
         mousse_control = "punch-races-dial",
         mousse_control = "punch-ignores-kill-switch",
         mousse_control = "punch-bulk-stays-on-relay",
+        mousse_control = "quic-no-dead-path",
+        mousse_control = "quic-dead-path-lingers",
         mousse_control = "accept-legs-unbounded",
         mousse_control = "ws-allow-origin",
         mousse_control = "plain-ws-off-loopback",
@@ -392,6 +394,10 @@ pub const CONTROL: Option<&str> = if cfg!(mousse_control = "skip-pin-check") {
     Some("punch-ignores-kill-switch")
 } else if cfg!(mousse_control = "punch-bulk-stays-on-relay") {
     Some("punch-bulk-stays-on-relay")
+} else if cfg!(mousse_control = "quic-no-dead-path") {
+    Some("quic-no-dead-path")
+} else if cfg!(mousse_control = "quic-dead-path-lingers") {
+    Some("quic-dead-path-lingers")
 } else {
     None
 };

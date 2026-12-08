@@ -1084,6 +1084,7 @@ impl Puncher {
                     let deadline = admitted.tag().deadline;
                     let registered = tokio::time::timeout_at(deadline.into(), async {
                         let (quic, expect, slot, hold) = admitted.accept().await.ok()?;
+                        let probe = crate::conn::quic_probe(&quic);
                         let pipe = QuicPipe::accept(quic).await.ok()?;
                         // Still armed: not expired, won, disarmed or cancelled.
                         let live = me.upgrade().is_some_and(|this| {
@@ -1122,7 +1123,14 @@ impl Puncher {
                             }
                         };
                         let conn = host
-                            .accept_quic(pipe, slot, expect.peer, expect.info.grant, &check)
+                            .accept_quic(
+                                pipe,
+                                slot,
+                                expect.peer,
+                                expect.info.grant,
+                                &check,
+                                Some(probe),
+                            )
                             .await
                             .ok()?;
                         Some((conn, expect, hold))
@@ -1267,8 +1275,9 @@ impl Puncher {
                             .ok()?
                             .await
                             .ok()?;
+                        let probe = crate::conn::quic_probe(&quic);
                         let pipe = QuicPipe::open(quic).await.ok()?;
-                        let passed = caller.step1(pipe, pin).await.ok()?;
+                        let passed = caller.step1(pipe, pin).await.ok()?.with_probe(probe);
                         Some((passed, Reached { addr: to }))
                     });
                 }

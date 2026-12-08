@@ -1727,14 +1727,16 @@ where
     /// [`Host::accept_admitted`]. No listener accepted it, so it is not
     /// answered Pair with IP.
     pub async fn accept<P: Pipe>(&self, pipe: P) -> Result<Connection, NetError> {
-        self.register(pipe, ListenerKind::Tcp, None, None).await
+        self.register(pipe, ListenerKind::Tcp, None, None, None)
+            .await
     }
 
     /// [`Host::accept`] for a circuit a relay spliced: it is of kind
     /// [`ListenerKind::Relay`] and holds no pre-auth place here (the relay
     /// admitted it). Pair with IP is never answered on it.
     pub async fn accept_relay<P: Pipe>(&self, pipe: P) -> Result<Connection, NetError> {
-        self.register(pipe, ListenerKind::Relay, None, None).await
+        self.register(pipe, ListenerKind::Relay, None, None, None)
+            .await
     }
 
     /// [`Host::accept`] for a connection that holds `slot`, taken by
@@ -1746,7 +1748,7 @@ where
         slot: PreAuthSlot,
     ) -> Result<Connection, NetError> {
         let kind = slot.kind();
-        self.register(pipe, kind, Some(slot), None).await
+        self.register(pipe, kind, Some(slot), None, None).await
     }
 
     /// [`Host::accept_admitted`] for a direct QUIC path (Phase 7): the
@@ -1760,10 +1762,17 @@ where
         peer: IdentityPublicKey,
         grant: GrantId,
         attempt_live: &(dyn Fn() -> bool + Sync),
+        probe: Option<crate::conn::PathProbe>,
     ) -> Result<Connection, NetError> {
         let kind = slot.kind();
-        self.register(pipe, kind, Some(slot), Some((peer, grant, attempt_live)))
-            .await
+        self.register(
+            pipe,
+            kind,
+            Some(slot),
+            Some((peer, grant, attempt_live)),
+            probe,
+        )
+        .await
     }
 
     async fn register<P: Pipe>(
@@ -1772,6 +1781,7 @@ where
         kind: ListenerKind,
         slot: Option<PreAuthSlot>,
         expect: Option<(IdentityPublicKey, GrantId, &(dyn Fn() -> bool + Sync))>,
+        probe: Option<crate::conn::PathProbe>,
     ) -> Result<Connection, NetError> {
         let own = self.shared.certs.current()?;
         let (stream, handshake) =
@@ -1861,6 +1871,7 @@ where
                 clock: self.shared.clock.clone(),
                 limits: self.shared.limits,
                 streams: self.shared.streams.clone(),
+                probe,
             },
             Box::new(role),
             cmd_tx,
