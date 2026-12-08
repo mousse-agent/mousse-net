@@ -282,6 +282,14 @@ async fn read_message(reader: &mut StreamReader, wait: Duration) -> Result<Vec<u
         .map_err(|_| NetError::Refused("no punch message in time".into()))?
 }
 
+/// The registration check of one tuple of an attempt, run under the host
+/// lock as the last condition: the attempt is live and within its deadline,
+/// and this call takes it. Only the first tuple to get here registers; a
+/// second proven tuple of the same attempt is refused.
+fn claim(live: &std::sync::atomic::AtomicBool, now: Millis, until: Millis) -> bool {
+    now < until && live.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
 /// A failed offer write is the host's refusal only when the write failed
 /// because the stream is gone ("no such stream") and the peer reset it
 /// with REFUSED_STREAM. Any other error passes through as it is.
@@ -411,7 +419,7 @@ impl Puncher {
             // Bounded: one per live relayed connection; the oldest goes
             // first if need be.
             if tokens.len() >= MAX_TOKENS && !tokens.contains_key(&key) {
-                if let Some(old) = tokens.keys().min().copied() {
+                if let Some(old) = tokens.iter().min_by_key(|(_, e)| e.serial).map(|(k, _)| *k) {
                     tokens.remove(&old);
                 }
             }
@@ -466,11 +474,12 @@ impl Puncher {
         if self.socket.generation() != generation {
             return None;
         }
-        if let Some(entry) = lock(&self.tokens).get_mut(&(leg, conn)) {
-            if entry.serial == serial {
-                entry.last = Some((addr, Instant::now(), generation));
-            }
-        }
+        // A token replaced while this probe ran: its result is not ours.
+        let mut tokens = lock(&self.tokens);
+        let entry = tokens
+            .get_mut(&(leg, conn))
+            .filter(|e| e.serial == serial)?;
+        entry.last = Some((addr, Instant::now(), generation));
         Some(addr)
     }
 
@@ -635,7 +644,11 @@ impl Puncher {
 
     /// Back in the foreground.
     pub async fn resume(&self) -> Result<(), crate::quic::SocketError> {
-        self.socket.resume().await
+        // Gated like the switch's own resume: off stays closed.
+        let enabled = self.enabled.clone();
+        self.socket
+            .resume_if(|| enabled.load(std::sync::atomic::Ordering::SeqCst))
+            .await
     }
 
     /// This device's candidates and view for an attempt on the relayed
@@ -647,10 +660,16 @@ impl Puncher {
         leg: Leg,
         conn: ConnectionId,
     ) -> (Vec<Candidate>, LocalView) {
+        // The port and the observation come from one socket generation: a
+        // rebind in between drops the observation (its port is gone).
+        let generation = self.socket.generation();
         let port = self.socket.local_addr(ipv6).map(|a| a.port()).unwrap_or(0);
         let (mut candidates, lan) = (self.view)(port);
         *self.lan.write().unwrap_or_else(|e| e.into_inner()) = lan.clone();
-        let public = self.observed(leg, conn).await;
+        let public = self
+            .observed(leg, conn)
+            .await
+            .filter(|_| self.socket.generation() == generation);
         if let Some(addr) = public {
             candidates.insert(0, Candidate::new(addr));
         }
@@ -684,6 +703,12 @@ impl Puncher {
             writer.reset(ErrorCode::RefusedStream);
             return;
         }
+        // Offers come only over a relay leg (§4.3): a direct TCP or other
+        // connection never arms.
+        if host.listener_kind(conn.id()) != Some(crate::ListenerKind::Relay) {
+            writer.reset(ErrorCode::RefusedStream);
+            return;
+        }
         let Some(grant) = Self::grant_for(host, conn.id()) else {
             writer.reset(ErrorCode::RefusedStream);
             return;
@@ -709,50 +734,58 @@ impl Puncher {
         // host's lock, the one removals and role edits take: a removal
         // either comes first (no arm) or after, and then its grant hook
         // (run under that same lock) disarms what this armed.
-        let armed = host.with_owner_grant(conn.id(), grant, || {
-            if let Some(hook) = lock(&self.hooks).in_arm.as_mut() {
-                hook();
-            }
-            let mut st = lock(&self.host);
-            let answer = st.punch.arm(
-                ArmRequest {
-                    offer: &offer,
-                    conn: conn.id(),
-                    grant,
-                    host_pin: to_core(key.pin()),
-                    candidates: &candidates,
-                    view,
-                },
-                now,
-            );
-            if matches!(answer.status, AnswerStatus::Go { .. }) {
-                let pins = OuterPins::new();
-                pins.insert(from_core(offer.caller_pin));
-                if let Ok(config) = server_config(&key, pins, 16) {
-                    let info = ArmedInfo {
-                        attempt: offer.attempt,
-                        caller_pin: offer.caller_pin,
+        let armed = host
+            .with_owner_grant(conn.id(), grant, || {
+                if let Some(hook) = lock(&self.hooks).in_arm.as_mut() {
+                    hook();
+                }
+                let mut st = lock(&self.host);
+                // The switch, read under the lock `cancel_all` takes: an "off"
+                // either lands first (no arm) or after (it clears this arm).
+                if !self.enabled() && !cfg!(mousse_control = "punch-ignores-kill-switch") {
+                    return None;
+                }
+                let answer = st.punch.arm(
+                    ArmRequest {
+                        offer: &offer,
                         conn: conn.id(),
                         grant,
-                    };
-                    st.expires.insert(offer.attempt, now.plus(ARMED_EXPIRY_MS));
-                    st.attempts.insert(
-                        offer.attempt,
-                        (
-                            config,
-                            Expect {
-                                info,
-                                peer: *conn.peer(),
-                                live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                                deadline: Instant::now() + Duration::from_millis(ARMED_EXPIRY_MS),
-                                deadline_mono: now.plus(ARMED_EXPIRY_MS),
-                            },
-                        ),
-                    );
+                        host_pin: to_core(key.pin()),
+                        candidates: &candidates,
+                        view,
+                    },
+                    now,
+                );
+                if matches!(answer.status, AnswerStatus::Go { .. }) {
+                    let pins = OuterPins::new();
+                    pins.insert(from_core(offer.caller_pin));
+                    if let Ok(config) = server_config(&key, pins, 16) {
+                        let info = ArmedInfo {
+                            attempt: offer.attempt,
+                            caller_pin: offer.caller_pin,
+                            conn: conn.id(),
+                            grant,
+                        };
+                        st.expires.insert(offer.attempt, now.plus(ARMED_EXPIRY_MS));
+                        st.attempts.insert(
+                            offer.attempt,
+                            (
+                                config,
+                                Expect {
+                                    info,
+                                    peer: *conn.peer(),
+                                    live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                                    deadline: Instant::now()
+                                        + Duration::from_millis(ARMED_EXPIRY_MS),
+                                    deadline_mono: now.plus(ARMED_EXPIRY_MS),
+                                },
+                            ),
+                        );
+                    }
                 }
-            }
-            answer
-        });
+                Some(answer)
+            })
+            .flatten();
         let Some(answer) = armed else {
             writer.reset(ErrorCode::RefusedStream);
             return;
@@ -912,7 +945,12 @@ impl Puncher {
         if cfg!(mousse_control = "punch-survives-removal") {
             return;
         }
-        let live: Vec<GrantId> = host.grants().iter().map(|g| g.id).collect();
+        // Grants read under the host lock and punch state taken inside it
+        // (the arm's lock order): no grant added in between looks removed.
+        host.with_grant_ids(|live| self.disarm_not_in(live));
+    }
+
+    fn disarm_not_in(&self, live: &[GrantId]) {
         let mut st = lock(&self.host);
         let gone: Vec<GrantId> = st
             .attempts
@@ -1016,7 +1054,7 @@ impl Puncher {
                                 if let Some(hook) = lock(&this.hooks).before_register.as_mut() {
                                     hook();
                                 }
-                                live.load(std::sync::atomic::Ordering::SeqCst) && this.now() < until
+                                claim(&live, this.now(), until)
                             }
                         };
                         let conn = host
@@ -1177,16 +1215,21 @@ impl Puncher {
                 }
                 Some(done) = connects.join_next(), if !connects.is_empty() => {
                     if let Ok(Some((passed, reached))) = done {
+                        // Authorization counts against the attempt's
+                        // hard deadline too. The other tuples keep
+                        // running until this one is live: the host may
+                        // have taken another tuple and refuse this one,
+                        // which is a lost race, not the attempt's end.
+                        let spent = self.now().ms().saturating_sub(since.ms());
+                        let left = Duration::from_millis(ATTEMPT_DEADLINE_MS.saturating_sub(spent));
+                        let conn = match tokio::time::timeout(left, caller.dial_passed(passed)).await {
+                            Err(_) => return Err(PunchError::Failed(PunchFailure::Deadline)),
+                            Ok(Err(_)) => continue,
+                            Ok(Ok(conn)) => conn,
+                        };
                         attempt.won(self.now());
                         if attempt.status() == AttemptStatus::Won {
                             connects.abort_all();
-                            // Authorization counts against the attempt's
-                            // hard deadline too.
-                            let spent = self.now().ms().saturating_sub(since.ms());
-                            let left = Duration::from_millis(ATTEMPT_DEADLINE_MS.saturating_sub(spent));
-                            let conn = tokio::time::timeout(left, caller.dial_passed(passed))
-                                .await
-                                .map_err(|_| PunchError::Failed(PunchFailure::Deadline))??;
                             if let Some(hook) = lock(&self.hooks).after_authorize.as_mut() {
                                 hook();
                             }
@@ -1218,6 +1261,16 @@ impl Drop for Forget<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_first_tuple_claims_an_attempt() {
+        let live = std::sync::atomic::AtomicBool::new(true);
+        let (now, until) = (Millis(1), Millis(10));
+        assert!(claim(&live, now, until));
+        assert!(!claim(&live, now, until), "a second tuple registered");
+        let fresh = std::sync::atomic::AtomicBool::new(true);
+        assert!(!claim(&fresh, until, until), "claimed past the deadline");
+    }
 
     #[test]
     fn only_the_stream_gone_error_becomes_the_hosts_refusal() {

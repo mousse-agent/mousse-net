@@ -1,7 +1,9 @@
 //! Direct QUIC punch on loopback (Phase 7 §5.2): a caller with a live
 //! connection to its host punches, and the QUIC path carries the inner
 //! session. Loopback stands in for a LAN address (debug builds only).
-#![cfg(feature = "quic")]
+// The tests drive debug-only hooks, and loopback counts as a LAN address
+// only in debug builds.
+#![cfg(all(feature = "quic", debug_assertions))]
 
 mod common;
 
@@ -104,7 +106,7 @@ async fn setup() -> Setup {
         let (h, p) = (host.host.clone(), host_punch.clone());
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
-                if let Ok(conn) = h.accept(tcp).await {
+                if let Ok(conn) = h.accept_relay(tcp).await {
                     serve(h.clone(), p.clone(), conn);
                 }
             }
@@ -717,6 +719,103 @@ async fn an_off_during_a_resume_wins() {
     assert!(
         p.socket().endpoint(false).is_err(),
         "an older resume reopened the socket after an off"
+    );
+    s.host.stop().await;
+}
+
+/// The host took another tuple of the attempt and refuses this one: the
+/// caller sees a lost race and ends cleanly, not with the refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_tuple_is_a_lost_race() {
+    let s = setup().await;
+    let p = Arc::downgrade(&s.host_punch);
+    s.host_punch.set_before_register_hook(move || {
+        // Another tuple won meanwhile.
+        if let Some(p) = p.upgrade() {
+            for f in p.live_flags_for_tests() {
+                f.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    });
+    let result = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await;
+    match result {
+        Err(PunchError::Failed(_)) => {}
+        Err(e) => panic!("a lost race ended the punch with {e}"),
+        Ok(_) => panic!("a refused tuple became a path"),
+    }
+    s.host.stop().await;
+}
+
+/// Offers come only over a relay leg: one on a direct TCP connection is
+/// refused and arms nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_offer_off_a_relay_leg_is_refused() {
+    let s = setup().await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    {
+        let (h, p) = (s.host.host.clone(), s.host_punch.clone());
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                if let Ok(conn) = h.accept(tcp).await {
+                    serve(h.clone(), p.clone(), conn);
+                }
+            }
+        });
+    }
+    let pipe = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let tcp = within("tcp dial", s.caller.dial(pipe, s.host.identity()))
+        .await
+        .unwrap();
+    tcp.hello_minor().await;
+    let err = within(
+        "punch",
+        s.caller_punch.punch(&s.caller, &tcp, s.host.identity()),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, PunchError::HostDisabled), "{err}");
+    assert_eq!(s.host_punch.armed(), 0);
+    s.host.stop().await;
+}
+
+/// An "off" that lands while an offer is on its way to arm wins: nothing
+/// stays armed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_off_before_the_arm_wins() {
+    let s = setup().await;
+    let p = Arc::downgrade(&s.host_punch);
+    s.host_punch.set_in_arm_hook(move || {
+        if let Some(p) = p.upgrade() {
+            p.set_enabled(false);
+        }
+    });
+    let _ = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await;
+    assert_eq!(s.host_punch.armed(), 0, "an attempt armed after the off");
+    s.host.stop().await;
+}
+
+/// The explicit wake-up resume obeys the switch too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explicit_resume_keeps_an_off_socket_closed() {
+    let s = setup().await;
+    let p = s.caller_punch.clone();
+    p.socket().local_addr(false).unwrap();
+    p.set_enabled(false);
+    let _ = p.resume().await;
+    assert!(
+        p.socket().endpoint(false).is_err(),
+        "resume reopened a switched-off socket"
     );
     s.host.stop().await;
 }

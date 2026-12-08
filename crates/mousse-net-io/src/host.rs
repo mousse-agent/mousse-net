@@ -799,15 +799,20 @@ where
         let Some(store) = self.store.clone() else {
             return actions;
         };
-        self.bump_grants();
+        // The grant hook runs once the tentative table is in effect: after
+        // a save, or when it stays unsettled; a rollback needs none.
         let failure = match store.save_enrollment(&before, &self.grants, &pending) {
-            Ok(()) => return actions,
+            Ok(()) => {
+                self.bump_grants();
+                return actions;
+            }
             Err(f) => f,
         };
         let _ = self
             .events
             .send(HostEvent::StoreFailed(failure.error().to_string()));
         if let EnrollmentSaveError::Unsettled(_) = failure {
+            self.bump_grants();
             self.unsaved = true;
             self.reconcile = true;
             let conns: Vec<ConnectionId> = self.conns.keys().copied().collect();
@@ -2327,13 +2332,23 @@ where
         grant: GrantId,
         f: impl FnOnce() -> R,
     ) -> Option<R> {
-        let now = self.shared.clock.now();
         let inner = lock(&self.shared);
+        // The clock is read under the lock: a grant that expired while this
+        // waited for it is not live.
+        let now = self.shared.clock.now();
         let ok = cfg!(mousse_control = "punch-on-join-only")
             || inner
                 .grant_of(conn, now)
                 .is_some_and(|g| g.id == grant && g.role == Role::owner());
         ok.then(f)
+    }
+
+    /// Run `f` on the ids of every grant, under the host lock (the lock
+    /// grant edits take), so nothing changes the table while it runs.
+    pub fn with_grant_ids<R>(&self, f: impl FnOnce(&[GrantId]) -> R) -> R {
+        let inner = lock(&self.shared);
+        let ids: Vec<GrantId> = inner.grants.grants().map(|g| g.id).collect();
+        f(&ids)
     }
 
     /// Tests: how many connections the grant table binds to `grant`, live
