@@ -476,6 +476,9 @@ struct Inner<F: CodeExchangeFactory> {
     events: mpsc::UnboundedSender<HostEvent>,
     /// Bumped on every change to the grant table ([`Host::grants_changed`]).
     grants_gen: watch::Sender<u64>,
+    /// Run under this lock whenever the grant table changes (Phase 7: the
+    /// puncher disarms attempts whose grant is gone or no longer owner).
+    grant_hook: Option<GrantHook>,
     clock: Arc<dyn Clock>,
 }
 
@@ -505,6 +508,8 @@ struct Shared<F: CodeExchangeFactory> {
 
 #[cfg(any(test, debug_assertions))]
 type PairingHook = Box<dyn FnMut() -> bool + Send>;
+/// Run under the host lock on every grant-table change.
+pub type GrantHook = Arc<dyn Fn(&GrantTable) + Send + Sync>;
 
 /// Run the hook in `slot`, if any; it stays until it returns true.
 #[cfg(any(test, debug_assertions))]
@@ -575,7 +580,7 @@ where
     /// Save the grant table. On failure the change stays in effect in
     /// memory, the host reports [`HostEvent::StoreFailed`] and retries.
     fn persist(&mut self) -> Result<(), NetError> {
-        self.grants_gen.send_modify(|g| *g += 1);
+        self.bump_grants();
         let Some(store) = &self.store else {
             return Ok(());
         };
@@ -617,7 +622,7 @@ where
                 });
             }
         }
-        self.grants_gen.send_modify(|g| *g += 1);
+        self.bump_grants();
     }
 
     /// For suspended grants: read the stored table back. Where it holds
@@ -724,6 +729,15 @@ where
         live
     }
 
+    /// The grant table changed: tell watchers, and run the grant hook
+    /// under this lock.
+    fn bump_grants(&mut self) {
+        self.grants_gen.send_modify(|g| *g += 1);
+        if let Some(hook) = &self.grant_hook {
+            hook(&self.grants);
+        }
+    }
+
     fn apply_grant_events(&mut self, events: Vec<GrantEvent>) {
         for event in events {
             let GrantEvent::CloseChannels {
@@ -785,7 +799,7 @@ where
         let Some(store) = self.store.clone() else {
             return actions;
         };
-        self.grants_gen.send_modify(|g| *g += 1);
+        self.bump_grants();
         let failure = match store.save_enrollment(&before, &self.grants, &pending) {
             Ok(()) => return actions,
             Err(f) => f,
@@ -1107,7 +1121,7 @@ where
     /// [`HostEvent::StoreFailed`] goes out; `in_place` tells whether the
     /// new table may be on disk anyway.
     fn save_strict(&mut self) -> Result<(), crate::store::WriteFailure> {
-        self.grants_gen.send_modify(|g| *g += 1);
+        self.bump_grants();
         let Some(store) = self.store.clone() else {
             return Ok(());
         };
@@ -1277,7 +1291,7 @@ where
         let Some(store) = self.store.clone() else {
             return (actions, Ok(()));
         };
-        self.grants_gen.send_modify(|g| *g += 1);
+        self.bump_grants();
         let failure = match store.save_enrollment(&before.grants, &self.grants, &pending) {
             Ok(()) => {
                 self.unsaved = false;
@@ -1642,6 +1656,7 @@ where
                 kinds: HashMap::new(),
                 events,
                 grants_gen: watch::channel(0).0,
+                grant_hook: None,
             }),
             certs: CertManager::with_limits(signer, config.clock.clone(), &config.limits),
             clock: config.clock,
@@ -1789,6 +1804,9 @@ where
                     && attempt_live.load(Ordering::SeqCst);
                 if !cfg!(mousse_control = "quic-trusts-outer") && (peer != want || !live) {
                     gate.close(ErrorCode::NotAuthorized);
+                    // The gate bound the connection to its grant when it
+                    // opened; nothing registers it, so nothing would unbind.
+                    inner.grants.unbind(conn);
                     return Err(NetError::Refused(
                         "the direct path's peer has no live grant for the attempt".into(),
                     ));
@@ -2291,6 +2309,41 @@ where
         lock(&self.shared).grants.denials().collect()
     }
 
+    /// Run `hook` under the host lock on every grant-table change (a
+    /// removal, a role edit, a denial), before the change is visible to
+    /// anyone else. The hook must not call back into this host.
+    pub fn set_grant_hook(&self, hook: GrantHook) {
+        lock(&self.shared).grant_hook = Some(hook);
+    }
+
+    /// Run `f` under the host lock if `conn` is bound to `grant`, the grant
+    /// is live and its role is `owner`; `None` otherwise. A removal or role
+    /// edit waits for `f`, so whatever `f` sets up is seen by the grant
+    /// hook. Must-fail control (`punch-on-join-only`): any connection
+    /// passes.
+    pub fn with_owner_grant<R>(
+        &self,
+        conn: ConnectionId,
+        grant: GrantId,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let now = self.shared.clock.now();
+        let inner = lock(&self.shared);
+        let ok = cfg!(mousse_control = "punch-on-join-only")
+            || inner
+                .grant_of(conn, now)
+                .is_some_and(|g| g.id == grant && g.role == Role::owner());
+        ok.then(f)
+    }
+
+    /// Tests: how many connections the grant table binds to `grant`, live
+    /// or not. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn bindings_for_tests(&self, grant: GrantId) -> usize {
+        lock(&self.shared).grants.channels(grant).len()
+    }
+
     /// How many live connections are bound to `grant`.
     pub fn connections_for(&self, grant: GrantId) -> usize {
         let inner = lock(&self.shared);
@@ -2557,7 +2610,7 @@ where
                 inner.unsaved = false;
                 inner.apply_grant_events(events);
                 inner.fence_conns(&closed, fences);
-                inner.grants_gen.send_modify(|g| *g += 1);
+                inner.bump_grants();
                 // The whole table is on disk: earlier unsettled edits too.
                 inner.settle_roles();
                 let event = HostEvent::RoleChanged {
@@ -2596,7 +2649,7 @@ where
                 }
                 inner.fence_conns(&closed, fences);
                 inner.fence_conns(&bound, fences);
-                inner.grants_gen.send_modify(|g| *g += 1);
+                inner.bump_grants();
                 Err(RoleEditError::Unsettled(failure.error))
             }
         }
