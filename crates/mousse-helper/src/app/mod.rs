@@ -949,6 +949,7 @@ impl Shared {
                     entry.since.elapsed(),
                     reason.code() == Some(ErrorCode::PathReplaced),
                     entry.net_gen,
+                    &close_word(reason),
                     &self.limits,
                 );
             } else if entry.class.as_deref() == Some(mousse_net_io::RouteClass::Lan.name()) {
