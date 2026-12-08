@@ -1125,13 +1125,18 @@ where
     /// Save the grant table now, and say whether it worked. On failure
     /// [`HostEvent::StoreFailed`] goes out; `in_place` tells whether the
     /// new table may be on disk anyway.
+    ///
+    /// The grant hook hears of the new table only once it is in effect: on
+    /// a save here, or from the caller when it keeps the table after a
+    /// failure (a rollback needs none).
     fn save_strict(&mut self) -> Result<(), crate::store::WriteFailure> {
-        self.bump_grants();
         let Some(store) = self.store.clone() else {
+            self.bump_grants();
             return Ok(());
         };
         match store.save_checked(&self.grants) {
             Ok(()) => {
+                self.bump_grants();
                 self.unsaved = false;
                 self.reconcile = false;
                 self.settle_roles();
@@ -1441,6 +1446,7 @@ where
                 Err(_) => {
                     // Committed in memory, maybe not on disk: serve nothing
                     // until a save works, as for an unsettled enrollment.
+                    self.bump_grants();
                     self.unsaved = true;
                     self.reconcile = true;
                     self.apply_direct(actions, false);
@@ -2347,6 +2353,13 @@ where
                 .grant_of(conn, now)
                 .is_some_and(|g| g.id == grant && g.role == Role::owner());
         ok.then(f)
+    }
+
+    /// Run `f` under the host lock (the lock registration takes), so it is
+    /// ordered with every registration's checks and gate insertion.
+    pub fn with_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _inner = lock(&self.shared);
+        f()
     }
 
     /// Run `f` on the ids of every grant, under the host lock (the lock

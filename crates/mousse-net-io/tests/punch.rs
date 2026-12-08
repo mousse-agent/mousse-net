@@ -791,8 +791,17 @@ async fn an_off_before_the_arm_wins() {
     let s = setup().await;
     let p = Arc::downgrade(&s.host_punch);
     s.host_punch.set_in_arm_hook(move || {
+        // The arm holds the host lock: the "off" lands from another thread
+        // (its switch is set at once, its cancel waits for the lock).
         if let Some(p) = p.upgrade() {
-            p.set_enabled(false);
+            let off = p.clone();
+            std::thread::spawn(move || off.set_enabled(false));
+            for _ in 0..100 {
+                if !p.enabled() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
         }
     });
     let _ = within(
@@ -836,12 +845,15 @@ async fn a_stalled_loser_does_not_block_the_winner() {
                 std::time::Duration::from_millis(300),
             ]
         },
-        move || first.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0,
+        move || {
+            (first.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0)
+                .then_some(std::time::Duration::from_secs(3600))
+        },
         || false,
     );
     s.host_punch.set_race_hooks(
         |_| vec![std::time::Duration::ZERO],
-        || false,
+        || None,
         move || host_first.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0,
     );
     let r = within(
@@ -854,5 +866,64 @@ async fn a_stalled_loser_does_not_block_the_winner() {
     s.caller.reopened(&conn).unwrap();
     let mut stream = open_echo(&conn).await;
     assert_echo(&mut stream, b"after a stalled loser").await;
+    s.host.stop().await;
+}
+
+/// One tuple whose authorization takes over the 1 s per-tuple share (but
+/// under the 4 s deadline) still wins: with no other tuple waiting it
+/// keeps the whole deadline (the host has claimed it already).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lone_slow_authorization_still_wins() {
+    let s = setup().await;
+    let once = Arc::new(AtomicUsize::new(0));
+    s.caller_punch.set_race_hooks(
+        |_| vec![std::time::Duration::ZERO],
+        move || {
+            (once.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0)
+                .then_some(std::time::Duration::from_millis(1_500))
+        },
+        || false,
+    );
+    let (conn, _) = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await
+    .unwrap();
+    s.caller.reopened(&conn).unwrap();
+    let mut stream = open_echo(&conn).await;
+    assert_echo(&mut stream, b"slow but alone").await;
+    s.host.stop().await;
+}
+
+/// A cancel never lands between a tuple's claim and its gate going in:
+/// it waits for the host lock the registration holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_waits_for_a_claimed_registration() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let s = setup().await;
+    let in_window = Arc::new(AtomicBool::new(false));
+    let p = Arc::downgrade(&s.host_punch);
+    let w = in_window.clone();
+    s.host_punch.set_after_claim_hook(move || {
+        let Some(p) = p.upgrade() else { return };
+        let cancel = p.clone();
+        std::thread::spawn(move || cancel.cancel_all());
+        // Give the cancel time to run if nothing holds it back: it clears
+        // every armed attempt.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        w.store(p.armed() == 0, Ordering::SeqCst);
+    });
+    let _ = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await;
+    assert!(
+        !in_window.load(Ordering::SeqCst),
+        "a cancel ran between the claim and the gate"
+    );
     s.host.stop().await;
 }
