@@ -115,7 +115,22 @@ impl Quic {
     }
 
     /// A QUIC path to `pin` ended after `lasted`.
-    pub fn down(&self, pin: IdentityPublicKey, lasted: Duration, limits: &HelperLimits) {
+    pub fn down(
+        &self,
+        pin: IdentityPublicKey,
+        lasted: Duration,
+        replaced: bool,
+        limits: &HelperLimits,
+    ) {
+        // Replaced by a newer path (a LAN path wins over QUIC): not a
+        // flap, so no hold-off, and the log says what happened.
+        if replaced {
+            applog::line(format!(
+                "QUIC path to {} ended after {lasted:?}: replaced by a newer path",
+                short_id(&pin),
+            ));
+            return;
+        }
         // Must-fail control (`punch-no-flap-holdoff`): a flapping QUIC path
         // is punched again at once.
         if cfg!(mousse_control = "punch-no-flap-holdoff") {
@@ -569,13 +584,13 @@ mod tests {
         let pin =
             mousse_net_core::identity::SoftwareKey::generate(&mut mousse_net_io::rng::os_rng())
                 .public_key();
-        quic.down(pin, Duration::from_millis(10), &l);
+        quic.down(pin, Duration::from_millis(10), false, &l);
         let now = Instant::now();
         let held = quic.held_off(&pin, now).expect("no hold-off after a flap");
         assert!(held >= now + ms(l.lan_flap_cooldown_ms()) - Duration::from_secs(1));
         assert_eq!(quic.flaps.held_off(&pin, PathKind::Lan, now), None);
         // A stable path forgets it.
-        quic.down(pin, ms(l.lan_stable_ms()), &l);
+        quic.down(pin, ms(l.lan_stable_ms()), false, &l);
         assert_eq!(quic.held_off(&pin, now), None);
     }
 

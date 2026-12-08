@@ -830,7 +830,7 @@ async fn register(
                 token: token.clone(),
                 threshold,
             };
-            match TargetLink::register(&addr, id, key.clone(), proof, super::dial_within()).await {
+            match super::register_target(shared, &addr, id, key.clone(), proof).await {
                 Ok(link) => return Ok(link),
                 Err(e) => last = e,
             }

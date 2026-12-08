@@ -943,8 +943,12 @@ impl Shared {
         relay::conn_gone(self, no);
         if !entry.inbound {
             if entry.quic {
-                self.quic
-                    .down(entry.identity, entry.since.elapsed(), &self.limits);
+                self.quic.down(
+                    entry.identity,
+                    entry.since.elapsed(),
+                    reason.code() == Some(ErrorCode::PathReplaced),
+                    &self.limits,
+                );
             } else if entry.class.as_deref() == Some(mousse_net_io::RouteClass::Lan.name()) {
                 self.info
                     .lan_flaps

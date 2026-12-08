@@ -40,18 +40,48 @@ fn setup(tag: &str, quic: &'static str) -> Fx {
 
 /// [`setup`], B paired with `role` (default: owner).
 fn setup_as(tag: &str, quic: &'static str, role: Option<&str>) -> Fx {
+    setup_with(tag, quic, role, false)
+}
+
+/// [`setup_as`]; with `enroll_late`, A pairs, restarts, and only then
+/// enrolls the relay while running, so its accept leg is the one
+/// `relay.enroll` made (not one re-registered at start-up).
+fn setup_with(tag: &str, quic: &'static str, role: Option<&str>, enroll_late: bool) -> Fx {
+    let restart_a = !enroll_late;
     let mut env = FAST.to_vec();
     env.push(("QUIC", quic));
-    let relay = Relay::start();
+    let relay = if enroll_late {
+        Relay::start_udp()
+    } else {
+        Relay::start()
+    };
     let a_end = Endpoint::init(&format!("{tag}a"));
     let b_end = Endpoint::init(&format!("{tag}b"));
     let mut a = a_end.app("hostA", &env);
     a.hello();
-    let enrolled = a.call("relay.enroll", json!({"link": relay.link()}));
-    assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
+    if !enroll_late {
+        let enrolled = a.call("relay.enroll", json!({"link": relay.link()}));
+        assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
+    }
     let mut b = b_end.app("peerB", &env);
     b.hello();
     pair_as(&mut a, &mut b, role);
+    if enroll_late {
+        // A again, on a new port (B's stored route stops answering), then
+        // the relay enrolled into the running helper.
+        a.kill();
+        a = a_end.app("hostA", &env);
+        a.hello();
+        let enrolled = a.call("relay.enroll", json!({"link": relay.link()}));
+        assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
+        // B finds A at its new route, so A lists B's caller key at the
+        // relay and B learns the relay from A's manifest.
+        let route = route_of(&mut a);
+        b.call(
+            "peer.addresses.set",
+            json!({"identity": a.identity, "routes": [route]}),
+        );
+    }
     let b_id = b.identity.clone();
     wait_until("A lists B's caller key", || {
         let list = a.call("grants.list", json!({}));
@@ -67,9 +97,11 @@ fn setup_as(tag: &str, quic: &'static str, role: Option<&str>) -> Fx {
         json!({"identity": a.identity, "destination": relay.destination()}),
     );
     // A again, on a new port: B's stored route stops answering.
-    a.kill();
-    a = a_end.app("hostA", &env);
-    a.hello();
+    if restart_a {
+        a.kill();
+        a = a_end.app("hostA", &env);
+        a.hello();
+    }
     wait_until("A registered again", || {
         let list = a.call("relay.list", json!({}));
         list["relays"]
@@ -212,6 +244,19 @@ fn a_relayed_session_moves_to_quic_with_streams_intact() {
         grew < 256 * 1024,
         "bulk went through the relay: it carried {grew} bytes"
     );
+}
+
+/// A relay enrolled into a running helper asks for observe tokens on its
+/// accept legs, as a relay registered at start-up does: without one the
+/// host has no public address to offer and answers punches `NoUdp`.
+#[test]
+fn a_relay_enrolled_at_runtime_gives_observe_tokens() {
+    let fx = setup_with("q7", "1", None, true);
+    let relayed = nth_up(&fx.b, 0);
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    wait_until("A's relay leg holds an observe token", || {
+        fx.a_end.log().contains("came with an observe token")
+    });
 }
 
 /// With the switch off nothing changes: the session stays on the relay.

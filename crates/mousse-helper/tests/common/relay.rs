@@ -65,8 +65,21 @@ impl TestRelay {
         Self::start_with(&[])
     }
 
+    /// A relay with its UDP observation port on (Phase 7 §2.5).
+    #[allow(dead_code)]
+    pub fn start_udp() -> Self {
+        let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        Self::start_full(&[], port)
+    }
+
     /// A relay with these `RELAY_*` limits overridden.
     pub fn start_with(overrides: &[(&'static str, u64)]) -> Self {
+        Self::start_full(overrides, 0)
+    }
+
+    fn start_full(overrides: &[(&'static str, u64)], udp_port: u16) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -84,7 +97,7 @@ impl TestRelay {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 limits,
                 hosted: None,
-                udp_port: 0,
+                udp_port,
             }))
             .unwrap();
         let target = running.local_addr;

@@ -625,6 +625,20 @@ async fn registration(
     }
 }
 
+/// Register this helper's accept leg at a relay. Every path that registers
+/// goes through here, so each leg asks for an observe token when direct
+/// QUIC is on (the host's public address comes from it, §4.2).
+pub(crate) async fn register_target(
+    shared: &Shared,
+    addr: &RelayAddr,
+    id: RelayId,
+    key: Arc<RelayClientKey>,
+    proof: Proof,
+) -> Result<TargetLink, RelayError> {
+    let link = TargetLink::register(addr, id, key, proof, dial_within()).await?;
+    Ok(link.with_observe(shared.quic.puncher().is_some()))
+}
+
 async fn register(
     shared: &Shared,
     endpoint: &RelayEndpoint,
@@ -635,8 +649,8 @@ async fn register(
     let addrs = resolve(shared.caller.addr_policy(), endpoint, true).await?;
     let mut last = RelayError::Unreachable;
     for addr in addrs {
-        match TargetLink::register(&addr, id, key.clone(), Proof::Register, dial_within()).await {
-            Ok(link) => return Ok(link.with_observe(shared.quic.puncher().is_some())),
+        match register_target(shared, &addr, id, key.clone(), Proof::Register).await {
+            Ok(link) => return Ok(link),
             Err(e) => last = e,
         }
     }
@@ -786,6 +800,10 @@ async fn accept_incoming(
     if let (Some(puncher), Some(token)) = (shared.quic.puncher(), token) {
         if !join {
             puncher.set_token(mousse_net_io::punch::Leg::Host, conn.id(), token);
+            applog::line(format!(
+                "relay leg from {} came with an observe token",
+                short_id(conn.peer())
+            ));
         }
     }
     let destination = destination_of(&shared, &relay);
@@ -2693,12 +2711,12 @@ async fn enroll_inner(
     let mut last = RelayError::Unreachable;
     let mut registered = None;
     for addr in addrs {
-        match TargetLink::register(
+        match register_target(
+            shared,
             &addr,
             link.relay,
             key.clone(),
             Proof::Enroll(link.code),
-            dial_within(),
         )
         .await
         {
