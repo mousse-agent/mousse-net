@@ -155,6 +155,10 @@ fn run(cli: Cli) -> Result<(), String> {
             if json {
                 let status = serde_json::json!({
                     "relay_id": hex(&dir.relay_id().map_err(s)?.0),
+                    "identity_public_key": hex(dir.identity().map_err(s)?.public_key().as_bytes()),
+                    "report_public_key": mousse_relay_plus::state::existing_report_public(dir.path())
+                        .map_err(|e| e.to_string())?
+                        .map(|k| mousse_relay_plus::state::report_public_hex(&k)),
                     "public": public,
                     "authorized": lists.authorized.len(),
                     "codes": lists.codes.len(),

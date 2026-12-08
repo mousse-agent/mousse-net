@@ -45,6 +45,13 @@ fn initialized(tag: &str) -> PathBuf {
 fn the_relay_has_core_dumps_off_and_is_not_dumpable() {
     let state = initialized("off");
     let status = relay(&state, &["status", "--json"], false);
+    // Enrolment reads both keys here; no report key is made by `status`.
+    let identity = status["identity_public_key"].as_str().unwrap_or_default();
+    assert!(
+        identity.len() == 130 && identity.starts_with("04"),
+        "{status:#}"
+    );
+    assert!(status["report_public_key"].is_null(), "{status:#}");
     let p = &status["process"];
     assert_eq!(p["core_limit"], 0, "{status:#}");
     assert_eq!(p["core_limit_max"], 0, "{status:#}");
