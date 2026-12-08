@@ -50,3 +50,13 @@ args = ["--bug", "punch-raw-candidates"]
 name = "relay-answers-dead-token"
 breaks = "the simulated relay answers an observe probe for a token whose circuit is closed"
 args = ["--bug", "relay-answers-dead-token"]
+
+[[check.control]]
+name = "nat-keeps-expired-mappings"
+breaks = "the simulated NAT boxes keep mappings past their timeout"
+args = ["--bug", "nat-keeps-expired-mappings"]
+
+[[check.control]]
+name = "quic-completes-after-revoke"
+breaks = "the simulated caller completes QUIC after the host removed its grant"
+args = ["--bug", "quic-completes-after-revoke"]

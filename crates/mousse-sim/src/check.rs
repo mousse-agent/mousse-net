@@ -87,11 +87,16 @@ pub enum Invariant {
     /// Punch: on a loss-free run the verdict is the one the NAT table of
     /// the design (§4.5) predicts.
     PunchNatOutcome,
+    /// Punch: a caller never completes QUIC after its grant was removed.
+    PunchNoConnectAfterRevoke,
+    /// NAT model: a mapping idle past its timeout admits nothing, and a new
+    /// outbound datagram makes a new one.
+    NatMappingExpiry,
 }
 
 impl Invariant {
     /// Every invariant.
-    pub const ALL: [Invariant; 26] = [
+    pub const ALL: [Invariant; 28] = [
         Invariant::SingleEnrollment,
         Invariant::DebitBeforeWork,
         Invariant::AttemptCap,
@@ -118,6 +123,8 @@ impl Invariant {
         Invariant::PunchInExchange,
         Invariant::PunchVerdictByDeadline,
         Invariant::PunchNatOutcome,
+        Invariant::PunchNoConnectAfterRevoke,
+        Invariant::NatMappingExpiry,
     ];
 
     /// Short kebab-case name.
@@ -149,6 +156,8 @@ impl Invariant {
             Invariant::PunchInExchange => "punch-in-exchange",
             Invariant::PunchVerdictByDeadline => "punch-verdict-by-deadline",
             Invariant::PunchNatOutcome => "punch-nat-outcome",
+            Invariant::PunchNoConnectAfterRevoke => "punch-no-connect-after-revoke",
+            Invariant::NatMappingExpiry => "nat-mapping-expiry",
         }
     }
 }

@@ -190,11 +190,16 @@ pub enum Bug {
     /// The relay's I/O layer answers an observe probe itself, under the
     /// token's cached key, when the relay machine drops it.
     RelayAnswersDeadToken,
+    /// The simulated NAT boxes keep mappings past their timeout.
+    NatKeepsExpiredMappings,
+    /// The simulated caller completes QUIC on a reply that arrives after
+    /// the host removed its grant.
+    QuicCompletesAfterRevoke,
 }
 
 impl Bug {
     /// Every planted bug.
-    pub const ALL: [Bug; 19] = [
+    pub const ALL: [Bug; 21] = [
         Bug::KeepChannelAfterRemoval,
         Bug::HostWorkBeforeDebit,
         Bug::JoinerWorkBeforeDebit,
@@ -214,6 +219,8 @@ impl Bug {
         Bug::DirectDebitAfterSend,
         Bug::PunchRawCandidates,
         Bug::RelayAnswersDeadToken,
+        Bug::NatKeepsExpiredMappings,
+        Bug::QuicCompletesAfterRevoke,
     ];
 
     /// The CLI name.
@@ -238,6 +245,8 @@ impl Bug {
             Bug::DirectDebitAfterSend => "direct-debit-after-send",
             Bug::PunchRawCandidates => "punch-raw-candidates",
             Bug::RelayAnswersDeadToken => "relay-answers-dead-token",
+            Bug::NatKeepsExpiredMappings => "nat-keeps-expired-mappings",
+            Bug::QuicCompletesAfterRevoke => "quic-completes-after-revoke",
         }
     }
 
@@ -260,7 +269,10 @@ impl Bug {
             | Bug::DirectPinOnCodePassed
             | Bug::DirectLedgerIgnored
             | Bug::DirectDebitAfterSend => Drill::PairingDirect,
-            Bug::PunchRawCandidates | Bug::RelayAnswersDeadToken => Drill::Punch,
+            Bug::PunchRawCandidates
+            | Bug::RelayAnswersDeadToken
+            | Bug::NatKeepsExpiredMappings
+            | Bug::QuicCompletesAfterRevoke => Drill::Punch,
         }
     }
 
@@ -285,6 +297,8 @@ impl Bug {
             Bug::DirectDebitAfterSend => Invariant::DebitBeforeWork,
             Bug::PunchRawCandidates => Invariant::PunchCandidateRules,
             Bug::RelayAnswersDeadToken => Invariant::RelayObserveLive,
+            Bug::NatKeepsExpiredMappings => Invariant::NatMappingExpiry,
+            Bug::QuicCompletesAfterRevoke => Invariant::PunchNoConnectAfterRevoke,
         }
     }
 }

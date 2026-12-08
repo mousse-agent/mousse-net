@@ -65,6 +65,8 @@ pub(crate) const PUNCH_VARIANTS: &[&str] = &[
     "symmetric-symmetric",
     "symmetric-port-restricted",
     "same-lan",
+    "same-lan-hairpin",
+    "mapping-timeout",
     "blocked-no-path",
     "blocked-with-v6",
     "forged-probe",
@@ -149,10 +151,18 @@ impl Nat {
     }
 
     /// Translate an outgoing datagram; returns the public source.
-    fn outbound(&mut self, internal: SocketAddr, remote: SocketAddr, now: u64) -> SocketAddr {
+    fn outbound(
+        &mut self,
+        internal: SocketAddr,
+        remote: SocketAddr,
+        now: u64,
+        keep_expired: bool,
+    ) -> SocketAddr {
         let key = self.mapping.key(remote);
         let timeout = self.timeout;
-        self.maps.retain(|m| now < m.last.saturating_add(timeout));
+        if !keep_expired {
+            self.maps.retain(|m| now < m.last.saturating_add(timeout));
+        }
         let i = match self
             .maps
             .iter()
@@ -182,10 +192,16 @@ impl Nat {
 
     /// Let an incoming datagram to `port` from `remote` in; returns the
     /// internal address.
-    fn inbound(&mut self, port: u16, remote: SocketAddr, now: u64) -> Option<SocketAddr> {
+    fn inbound(
+        &mut self,
+        port: u16,
+        remote: SocketAddr,
+        now: u64,
+        keep_expired: bool,
+    ) -> Option<SocketAddr> {
         let filtering = self.filtering;
         let i = self.maps.iter().position(|m| m.port == port)?;
-        if !self.live(&self.maps[i], now) {
+        if !keep_expired && !self.live(&self.maps[i], now) {
             return None;
         }
         let m = &mut self.maps[i];
@@ -234,6 +250,9 @@ impl Node {
 enum Dest {
     Node(usize),
     Relay,
+    /// A public address: the receiving NAT (or the relay) is applied when
+    /// the datagram arrives, not when it is sent.
+    Public(SocketAddr),
 }
 
 struct Dgram {
@@ -291,12 +310,32 @@ enum Action {
     ObserveStart(usize),
     ObserveResend(usize),
     ObserveTimeout(usize),
-    Offer { host: usize, bytes: Vec<u8> },
-    Answer { caller: usize, bytes: Vec<u8> },
-    Refused { caller: usize },
-    Revoke { host: usize },
-    NetChange { node: usize },
+    Offer {
+        host: usize,
+        bytes: Vec<u8>,
+    },
+    Answer {
+        caller: usize,
+        bytes: Vec<u8>,
+    },
+    Refused {
+        caller: usize,
+    },
+    Revoke {
+        host: usize,
+    },
+    NetChange {
+        node: usize,
+    },
     Forge,
+    /// The drill's own check of an attempt's verdict at its deadline.
+    Deadline {
+        caller: usize,
+    },
+    /// Mapping timeout: a datagram to a mapping idle past its timeout.
+    Expired {
+        node: usize,
+    },
 }
 
 /// The relay box: a real [`Relay`] with one circuit spliced between the two
@@ -469,6 +508,14 @@ struct Drive<'a> {
     /// Attempt → the host that armed it and its caller's pin.
     armed_by: BTreeMap<PunchAttemptId, usize>,
     connected: Vec<bool>,
+    /// Per host: whether the caller's grant was removed, and when.
+    revoked: Vec<Option<u64>>,
+    /// Per caller: the tuple its QUIC connection completed on, and when.
+    won_via: Vec<Option<(SocketAddr, u64)>>,
+    /// (host, attempt) → tuple: Initials answered, handshake not done.
+    admitting: BTreeMap<(usize, PunchAttemptId), SocketAddr>,
+    /// The mapping-timeout check ran.
+    expiry_checked: bool,
     /// The host's candidates beyond its real ones (candidate flood).
     flood: Vec<Candidate>,
     end: u64,
@@ -526,17 +573,19 @@ impl<'a> Drive<'a> {
                 return (!self.nodes[dst].blocked).then_some((Dest::Node(dst), local));
             }
         }
+        // Planted bug: the NAT box keeps mappings past their timeout.
+        let keep = self.sim.bug(Bug::NatKeepsExpiredMappings);
         let src = match self.nodes[node].nat {
             Some(n) => {
                 if IpAddr::V4(self.nats[n].public) == to.ip() && !self.nats[n].hairpin {
-                    let _ = self.nats[n].outbound(local, to, now);
+                    let _ = self.nats[n].outbound(local, to, now, keep);
                     return None;
                 }
-                self.nats[n].outbound(local, to, now)
+                self.nats[n].outbound(local, to, now, keep)
             }
             None => local,
         };
-        self.deliver_in(src, to)
+        Some((Dest::Public(to), src))
     }
 
     /// An incoming datagram from `src` to public address `to`.
@@ -556,7 +605,8 @@ impl<'a> Drive<'a> {
             .nats
             .iter()
             .position(|n| IpAddr::V4(n.public) == to.ip())?;
-        let internal = self.nats[n].inbound(to.port(), src, now)?;
+        let keep = self.sim.bug(Bug::NatKeepsExpiredMappings);
+        let internal = self.nats[n].inbound(to.port(), src, now, keep)?;
         let dst = self
             .nodes
             .iter()
@@ -592,6 +642,18 @@ impl<'a> Drive<'a> {
                         "{} sent a datagram to {to}, which its candidate rules drop ({})",
                         self.nodes[node].name,
                         why.name()
+                    ),
+                );
+                return;
+            }
+        }
+        if matches!(kind, SendKind::Punch | SendKind::Quic) {
+            if let Some(why) = independently_forbidden(&self.nodes[node], to) {
+                self.sim.fail(
+                    Invariant::PunchCandidateRules,
+                    format!(
+                        "{} sent a datagram to {to}, which the drill's own rules forbid ({why})",
+                        self.nodes[node].name
                     ),
                 );
                 return;
@@ -650,6 +712,9 @@ impl<'a> Drive<'a> {
 
     fn observe_start(&mut self, node: usize) {
         let now = self.sim.now;
+        self.obs[node].done = false;
+        self.obs[node].result = None;
+        self.obs[node].nonces.clear();
         self.obs[node].started = now;
         self.sim.note(
             self.nodes[node].name,
@@ -748,9 +813,7 @@ impl<'a> Drive<'a> {
             );
             return;
         }
-        if let Some((dest, src)) = self.deliver_in(relay_addr(), from) {
-            self.enqueue(dest, src, resp.to_vec());
-        }
+        self.enqueue(Dest::Public(from), relay_addr(), resp.to_vec());
     }
 
     // ---- attempts ---------------------------------------------------------
@@ -823,7 +886,9 @@ impl<'a> Drive<'a> {
                 }
             }
         }
-        let end = self.calls[caller].as_ref().map_or(now, |c| c.deadline) + TAIL_MS;
+        let deadline = self.calls[caller].as_ref().map_or(now, |c| c.deadline);
+        self.at(deadline, Action::Deadline { caller });
+        let end = deadline + TAIL_MS;
         self.end = self.end.max(end);
     }
 
@@ -839,6 +904,17 @@ impl<'a> Drive<'a> {
             return;
         };
         let caller = 1 - host;
+        // A queued offer for a grant removed meanwhile is not armed: the
+        // stream is reset, like on any connection whose grant is gone.
+        if self.revoked[host].is_some() {
+            let name = self.nodes[host].name;
+            self.sim.note(
+                name,
+                format_args!("offer for a removed grant: stream reset"),
+            );
+            self.at(now + 1, Action::Refused { caller });
+            return;
+        }
         let mut own = self.candidates(host);
         own.extend(self.flood.iter().copied());
         let view = self.view(host);
@@ -929,6 +1005,13 @@ impl<'a> Drive<'a> {
                     }
                 }
             }
+            Some(0xee) => {
+                let name = self.nodes[node].name;
+                self.sim.fail(
+                    Invariant::NatMappingExpiry,
+                    format!("{name} got a datagram through a NAT mapping idle past its timeout"),
+                );
+            }
             Some(0x02) => {
                 let Some(id) = peek_attempt(&bytes) else {
                     return;
@@ -958,14 +1041,28 @@ impl<'a> Drive<'a> {
             Some(&QUIC_INITIAL) if bytes.len() == QUIC_LEN => {
                 // A new connection: only from a working tuple of an armed
                 // attempt.
+                // The attempt stays armed until the handshake completes, so
+                // a retransmitted Initial after a lost reply is answered.
                 if let Some(info) = self.hosts[node].punched(from, Millis(now)) {
-                    let name = self.nodes[node].name;
-                    self.sim
-                        .note(name, format_args!("quic accepted from {from}"));
-                    self.hosts[node].won(info.attempt);
+                    if self.admitting.insert((node, info.attempt), from).is_none() {
+                        let name = self.nodes[node].name;
+                        self.sim
+                            .note(name, format_args!("quic admitting from {from}"));
+                    }
                     let mut reply = vec![QUIC_INITIAL, b'R'];
                     reply.extend_from_slice(&info.attempt.0);
                     self.send(node, from, reply, SendKind::Quic);
+                }
+            }
+            Some(&QUIC_INITIAL) if bytes.get(1) == Some(&b'C') => {
+                // The caller finished the handshake: the attempt is won.
+                let Some(id) = bytes.get(2..18).and_then(|b| <[u8; 16]>::try_from(b).ok()) else {
+                    return;
+                };
+                let id = PunchAttemptId(id);
+                if self.admitting.get(&(node, id)) == Some(&from) {
+                    self.admitting.remove(&(node, id));
+                    self.hosts[node].won(id);
                 }
             }
             Some(&QUIC_INITIAL) => {
@@ -975,15 +1072,29 @@ impl<'a> Drive<'a> {
                 if !call.dialed.contains(&from) {
                     return;
                 }
-                if let Some(a) = call.attempt.as_mut() {
-                    a.won(Millis(now));
-                    if a.status() == AttemptStatus::Won {
-                        self.connected[node] = true;
-                        let name = self.nodes[node].name;
-                        self.sim
-                            .note(name, format_args!("quic connected via {from}"));
-                    }
+                let peer = call.peer;
+                // A removed grant closes the connection still in admission
+                // (design §4.3): the reply leads nowhere.
+                // Planted bug: the caller completes regardless.
+                if self.revoked[peer].is_some() && !self.sim.bug(Bug::QuicCompletesAfterRevoke) {
+                    return;
                 }
+                let Some(a) = call.attempt.as_mut() else {
+                    return;
+                };
+                a.won(Millis(now));
+                if a.status() != AttemptStatus::Won || self.connected[node] {
+                    return;
+                }
+                let id = a.id();
+                self.connected[node] = true;
+                self.won_via[node] = Some((from, now));
+                let name = self.nodes[node].name;
+                self.sim
+                    .note(name, format_args!("quic connected via {from}"));
+                let mut done = vec![QUIC_INITIAL, b'C'];
+                done.extend_from_slice(&id.0);
+                self.send(node, from, done, SendKind::Quic);
             }
             _ => {}
         }
@@ -1044,6 +1155,8 @@ impl<'a> Drive<'a> {
                 let caller = 1 - host;
                 self.hosts[host].grant_removed(grant_of(caller));
                 self.exchange.retain(|(n, _)| *n != host);
+                self.admitting.retain(|(n, _), _| *n != host);
+                self.revoked[host] = Some(self.sim.now);
                 let name = self.nodes[host].name;
                 self.sim
                     .note(name, format_args!("grant of the caller removed"));
@@ -1062,6 +1175,42 @@ impl<'a> Drive<'a> {
                 }
             }
             Action::Forge => self.forge(),
+            Action::Deadline { caller } => {
+                let now = self.sim.now;
+                let out = match self.calls[caller].as_mut().and_then(|c| c.attempt.as_mut()) {
+                    Some(a) => a.poll(&mut self.sim.rng, Millis(now)),
+                    None => Vec::new(),
+                };
+                self.send_all(caller, out);
+                let running = self.calls[caller].as_ref().is_some_and(|c| {
+                    !c.refused
+                        && c.attempt
+                            .as_ref()
+                            .is_some_and(|a| a.status() == AttemptStatus::Running)
+                });
+                if running {
+                    self.sim.fail(
+                        Invariant::PunchVerdictByDeadline,
+                        format!(
+                            "{}'s attempt has no verdict at its deadline",
+                            self.nodes[caller].name
+                        ),
+                    );
+                }
+            }
+            Action::Expired { node } => {
+                // Nothing went out on this mapping since observation; a
+                // datagram to it now must not get in.
+                if let Some(old) = self.obs[node].result {
+                    self.sim.note(
+                        "net",
+                        format_args!("relay sends to {old}, idle past the mapping timeout"),
+                    );
+                    self.enqueue(Dest::Public(old), relay_addr(), vec![0xee]);
+                }
+                self.expiry_checked = true;
+                self.observe_start(node);
+            }
         }
     }
 
@@ -1189,9 +1338,14 @@ impl<'a> Drive<'a> {
                 self.act(a);
             } else if next_dgram == Some(t) {
                 let (_, d) = self.queue.pop_first().expect("datagram");
-                match d.to {
-                    Dest::Relay => self.at_relay(d.from, d.bytes),
-                    Dest::Node(n) => self.at_node(n, d.from, d.bytes),
+                let to = match d.to {
+                    Dest::Public(addr) => self.deliver_in(d.from, addr).map(|(to, _)| to),
+                    other => Some(other),
+                };
+                match to {
+                    Some(Dest::Relay) => self.at_relay(d.from, d.bytes),
+                    Some(Dest::Node(n)) => self.at_node(n, d.from, d.bytes),
+                    Some(Dest::Public(_)) | None => {}
                 }
             }
             self.poll_all();
@@ -1219,6 +1373,30 @@ impl<'a> Drive<'a> {
             };
             self.sim
                 .note(name, format_args!("verdict {got:?} (expected {expect:?})"));
+            if self.variant == "same-lan" && got == Expect::Works {
+                let lan = self.won_via[node].is_some_and(|(t, _)| match t.ip() {
+                    IpAddr::V4(v4) => v4.is_private(),
+                    IpAddr::V6(_) => false,
+                });
+                if !lan {
+                    self.sim.fail(
+                        Invariant::PunchNatOutcome,
+                        format!(
+                            "{name}: same-lan connected off the LAN: {:?}",
+                            self.won_via[node]
+                        ),
+                    );
+                }
+            }
+            if let (Some((via, at)), Some(removed)) = (self.won_via[node], self.revoked[call.peer])
+            {
+                if at > removed {
+                    self.sim.fail(
+                        Invariant::PunchNoConnectAfterRevoke,
+                        format!("{name} connected via {via} at {at} ms, after its grant was removed at {removed} ms"),
+                    );
+                }
+            }
             if expect != Expect::Any && self.loss == 0 && got != expect {
                 self.sim.fail(
                     Invariant::PunchNatOutcome,
@@ -1228,6 +1406,53 @@ impl<'a> Drive<'a> {
                     ),
                 );
             }
+        }
+    }
+}
+
+/// The drill's own view of where a device may never send punch or QUIC
+/// datagrams, written independently of core's classifier so a bug shared
+/// by core's filter and its checks still shows: loopback, unspecified,
+/// carrier-grade NAT and tailnet, link-local, multicast and reserved
+/// addresses, ports below 1024 and the UDP service ports, and a private
+/// address off this device's own subnet (or with its LAN way off).
+fn independently_forbidden(node: &Node, to: SocketAddr) -> Option<&'static str> {
+    if to.port() < 1024 || [1900, 5353, 11211].contains(&to.port()) {
+        return Some("port");
+    }
+    match to.ip() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if o[0] == 127 || o[0] == 0 || o[0] >= 224 {
+                return Some("loopback, unspecified, multicast or reserved");
+            }
+            if o[0] == 100 && (64..128).contains(&o[1]) {
+                return Some("carrier-grade NAT or tailnet");
+            }
+            if o[0] == 169 && o[1] == 254 {
+                return Some("link-local");
+            }
+            let private = o[0] == 10
+                || (o[0] == 172 && (16..32).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 168);
+            if private {
+                let IpAddr::V4(own) = node.v4.ip() else {
+                    return Some("private, no LAN");
+                };
+                let same = own.octets()[..3] == o[..3];
+                if !(node.lan_way && node.nat.is_some() && same) {
+                    return Some("private address off this device's LAN");
+                }
+            }
+            None
+        }
+        IpAddr::V6(v6) => {
+            let mapped = v6.to_ipv4_mapped();
+            if let Some(v4) = mapped {
+                return independently_forbidden(node, SocketAddr::new(IpAddr::V4(v4), to.port()));
+            }
+            // Global unicast only: 2000::/3.
+            (v6.segments()[0] & 0xe000 != 0x2000).then_some("not global IPv6")
         }
     }
 }
@@ -1324,9 +1549,11 @@ pub(crate) fn run(sim: &mut Sim) -> &'static str {
             behind(&mut nodes, &mut nats, sim, 1, (Kind::Ei, Kind::Apd));
             Expect::Fails
         }
-        "same-lan" => {
+        "same-lan" | "same-lan-hairpin" => {
             let c = cone(sim);
             behind(&mut nodes, &mut nats, sim, 0, c);
+            // Without hairpin only the LAN path can work.
+            nats[0].hairpin = variant == "same-lan-hairpin";
             nodes[1].nat = Some(0);
             nodes[1].v4 = SocketAddr::from(([192, 168, 10, 20], 41_000));
             nodes[0].lan_way = true;
@@ -1344,6 +1571,11 @@ pub(crate) fn run(sim: &mut Sim) -> &'static str {
                 40_006,
             ));
             Expect::Fails
+        }
+        "mapping-timeout" => {
+            behind(&mut nodes, &mut nats, sim, 0, (Kind::Ei, Kind::Ei));
+            nats[0].timeout = sim.range(1_000, 2_500);
+            Expect::Any
         }
         "stale-token" | "v1-relay" => Expect::NoOffer,
         "no-punch-peer" => Expect::Refused,
@@ -1403,7 +1635,11 @@ pub(crate) fn run(sim: &mut Sim) -> &'static str {
         budget: BTreeMap::new(),
         armed_by: BTreeMap::new(),
         connected: vec![false, false],
+        revoked: vec![None, None],
+        won_via: vec![None, None],
+        admitting: BTreeMap::new(),
         flood: Vec::new(),
+        expiry_checked: false,
         end: 0,
     };
     let calling = |peer| Calling {
@@ -1415,7 +1651,9 @@ pub(crate) fn run(sim: &mut Sim) -> &'static str {
         refused: false,
         raw: Vec::new(),
     };
-    d.calls[0] = Some(calling(1));
+    if variant != "mapping-timeout" {
+        d.calls[0] = Some(calling(1));
+    }
     if variant == "both-directions" {
         d.calls[1] = Some(calling(0));
     }
@@ -1452,6 +1690,11 @@ pub(crate) fn run(sim: &mut Sim) -> &'static str {
             let t = start + d.sim.range(50, 700);
             d.at(t, Action::Revoke { host: 1 });
         }
+        "mapping-timeout" => {
+            let idle = d.nats[0].timeout;
+            let t = start + OBSERVE_TIMEOUT_MS + idle + d.sim.range(100, 500);
+            d.at(t, Action::Expired { node: 0 });
+        }
         "network-change" => {
             let t = start + d.sim.range(50, 1_500);
             d.at(t, Action::NetChange { node: 0 });
@@ -1462,6 +1705,15 @@ pub(crate) fn run(sim: &mut Sim) -> &'static str {
     d.run();
     if !d.failed() {
         d.verdicts(expect);
+    }
+    if !d.failed() && variant == "mapping-timeout" {
+        // A new outbound datagram made a new mapping: observation works.
+        if !d.expiry_checked || d.obs[0].result.is_none() {
+            d.sim.fail(
+                Invariant::NatMappingExpiry,
+                "after the mapping timed out, a new probe did not get an answer".into(),
+            );
+        }
     }
     let pings: usize = d.budget.values().map(|(p, _)| p).sum();
     d.sim.note(
