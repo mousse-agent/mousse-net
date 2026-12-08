@@ -18,7 +18,8 @@
         mousse_control = "marker-in-relay-memory",
         mousse_control = "fifo-egress",
         mousse_control = "relay-clock-pauses-in-sleep",
-        mousse_control = "relay-dumpable"
+        mousse_control = "relay-dumpable",
+        mousse_control = "relay-selects-v2-unoffered"
     ),
     not(debug_assertions)
 ))]
@@ -30,7 +31,8 @@ compile_error!("mousse_control plants a bug for tests; it is not allowed in rele
     mousse_control = "marker-in-relay-memory",
     mousse_control = "fifo-egress",
     mousse_control = "relay-clock-pauses-in-sleep",
-    mousse_control = "relay-dumpable"
+    mousse_control = "relay-dumpable",
+    mousse_control = "relay-selects-v2-unoffered"
 ))]
 const _: () = {
     let profile = env!("MOUSSE_BUILD_PROFILE").as_bytes();

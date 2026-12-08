@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 pub const RELAY_PATH: &str = "/mousse-relay/1";
 /// The WebSocket subprotocol.
 pub const RELAY_SUBPROTOCOL: &str = "mousse-relay.1";
+/// The version 2 subprotocol (UDP observation, `relay.md` 15).
+pub const RELAY_SUBPROTOCOL_2: &str = "mousse-relay.2";
 /// The outer TLS ALPN.
 pub const RELAY_ALPN: &[u8] = b"http/1.1";
 use std::task::{ready, Context, Poll};
@@ -19,7 +21,9 @@ use std::time::Duration;
 
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use mousse_net_core::identity::{PublicKey, RawSignature};
-use mousse_net_core::relay::msg::{RELAY_MESSAGE_MAX, RELAY_VERSION, WS_MESSAGE_MAX};
+use mousse_net_core::relay::msg::{
+    RELAY_MESSAGE_MAX, RELAY_VERSION, RELAY_VERSION_2, WS_MESSAGE_MAX,
+};
 use mousse_net_core::relay::proof::OUTER_EXPORTER_LABEL;
 use mousse_net_core::relay::{check_pin, Binding, Mode, RelayCertError, RelayId, RelayMessage};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -30,7 +34,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::http::{self, HeaderValue};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
@@ -146,6 +150,12 @@ pub struct RelayLink<S = ClientTls> {
     boot_id: [u8; 16],
     /// The relay's identity key, from its pinned certificate.
     relay_key: Option<PublicKey>,
+    /// The relay protocol version the upgrade selected.
+    version: u64,
+    /// The relay's UDP observation port (version 2 only).
+    udp_port: Option<u16>,
+    /// The relay's address (its UDP port is on the same IP).
+    peer: SocketAddr,
 }
 
 impl<S> fmt::Debug for RelayLink<S> {
@@ -163,12 +173,28 @@ impl RelayLink<ClientTls> {
         relay: RelayId,
         within: Duration,
     ) -> Result<Self, RelayError> {
-        tokio::time::timeout(within, Self::connect_inner(addr, relay))
+        Self::connect_as(addr, relay, within, false).await
+    }
+
+    /// As [`RelayLink::connect`]; with `observe` it offers
+    /// `mousse-relay.2, mousse-relay.1` and speaks the version the relay
+    /// selected.
+    pub async fn connect_as(
+        addr: &RelayAddr,
+        relay: RelayId,
+        within: Duration,
+        observe: bool,
+    ) -> Result<Self, RelayError> {
+        tokio::time::timeout(within, Self::connect_inner(addr, relay, observe))
             .await
             .map_err(|_| RelayError::Timeout)?
     }
 
-    async fn connect_inner(addr: &RelayAddr, relay: RelayId) -> Result<Self, RelayError> {
+    async fn connect_inner(
+        addr: &RelayAddr,
+        relay: RelayId,
+        observe: bool,
+    ) -> Result<Self, RelayError> {
         let tcp = TcpStream::connect(addr.addr)
             .await
             .map_err(RelayError::Io)?;
@@ -214,23 +240,23 @@ impl RelayLink<ClientTls> {
         let mut request = format!("wss://{host}{RELAY_PATH}")
             .into_client_request()
             .map_err(|e| RelayError::Upgrade(e.to_string()))?;
-        request.headers_mut().insert(
-            "Sec-WebSocket-Protocol",
-            HeaderValue::from_static(RELAY_SUBPROTOCOL),
-        );
+        let offer = if observe {
+            "mousse-relay.2, mousse-relay.1"
+        } else {
+            RELAY_SUBPROTOCOL
+        };
+        request
+            .headers_mut()
+            .insert("Sec-WebSocket-Protocol", HeaderValue::from_static(offer));
         let (ws, response) =
             tokio_tungstenite::client_async_with_config(request, tls, Some(ws_config()))
                 .await
                 .map_err(|e| RelayError::Upgrade(e.to_string()))?;
-        let chosen = response
-            .headers()
-            .get("Sec-WebSocket-Protocol")
-            .and_then(|v| v.to_str().ok());
-        if chosen != Some(RELAY_SUBPROTOCOL) {
+        let Some(version) = selected_version(response.headers(), observe) else {
             return Err(RelayError::Upgrade(
-                "the relay did not select mousse-relay.1".into(),
+                "the relay did not select exactly one subprotocol we offered".into(),
             ));
-        }
+        };
         let mut link = RelayLink {
             ws,
             relay,
@@ -241,18 +267,22 @@ impl RelayLink<ClientTls> {
             mode: Mode::SelfHosted,
             boot_id: [0; 16],
             relay_key,
+            version,
+            udp_port: None,
+            peer: addr.addr,
         };
         match link.recv().await? {
             RelayMessage::Hello {
-                version,
+                version: got,
                 nonce,
                 boot_id,
                 mode,
-                ..
-            } if version == RELAY_VERSION => {
+                udp_port,
+            } if got == version => {
                 link.binding.nonce = nonce;
                 link.mode = mode;
                 link.boot_id = boot_id;
+                link.udp_port = udp_port;
                 Ok(link)
             }
             RelayMessage::Hello { version, .. } => {
@@ -292,6 +322,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RelayLink<S> {
         self.boot_id
     }
 
+    /// The relay protocol version in use (1, or 2 with observation).
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// The relay's UDP observation address (version 2 only).
+    pub fn udp_addr(&self) -> Option<SocketAddr> {
+        self.udp_port
+            .map(|port| SocketAddr::new(self.peer.ip(), port))
+    }
+
+    /// The leg's observe token from a `SPLICED` observe `secret`.
+    pub fn observe_token(
+        &self,
+        secret: Option<mousse_net_core::relay::ObserveSecret>,
+    ) -> Option<super::ObserveToken> {
+        Some(super::ObserveToken::new(secret?, self.udp_addr()?))
+    }
+
     /// Send one relay message.
     pub async fn send(&mut self, msg: &RelayMessage) -> Result<(), RelayError> {
         self.ws
@@ -309,8 +358,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RelayLink<S> {
                     if b.len() > RELAY_MESSAGE_MAX {
                         return Err(RelayError::Protocol("relay message too large".into()));
                     }
-                    return RelayMessage::decode(&b)
+                    // Before the splice a message may carry the leg's
+                    // observe secret (`SPLICED`): our copy is wiped once
+                    // decoded. Bytes inside the WebSocket library's read
+                    // buffer are its own and not wiped; nothing here logs
+                    // a payload, and no logger is installed for it.
+                    let mut bytes: Vec<u8> = b.into();
+                    let msg = RelayMessage::decode_as(&bytes, self.version)
                         .map_err(|e| RelayError::Protocol(e.to_string()));
+                    zeroize::Zeroize::zeroize(&mut bytes);
+                    return msg;
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
                 Some(Ok(Message::Text(_))) => {
@@ -367,6 +424,7 @@ pub struct WsPipe<S = ClientTls> {
     at: usize,
     eof: bool,
     closed: CloseWatch,
+    observe: Option<super::ObserveToken>,
 }
 
 impl<S> fmt::Debug for WsPipe<S> {
@@ -383,7 +441,19 @@ impl<S> WsPipe<S> {
             at: 0,
             eof: false,
             closed: CloseWatch::default(),
+            observe: None,
         }
+    }
+
+    /// Attach the leg's observe token.
+    pub fn with_observe_token(mut self, token: Option<super::ObserveToken>) -> Self {
+        self.observe = token;
+        self
+    }
+
+    /// Take the leg's observe token (version 2 call legs only).
+    pub fn take_observe_token(&mut self) -> Option<super::ObserveToken> {
+        self.observe.take()
     }
 
     /// Where the relay's close code appears.
@@ -459,5 +529,61 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsPipe<S> {
         Pin::new(&mut self.ws)
             .poll_close(cx)
             .map_err(io::Error::other)
+    }
+}
+
+/// The relay version the upgrade response selected: exactly one
+/// `Sec-WebSocket-Protocol` header whose whole value is one we offered
+/// (`mousse-relay.2` only when `observe`), compared exactly.
+fn selected_version(headers: &http::HeaderMap, observe: bool) -> Option<u64> {
+    let mut all = headers.get_all("Sec-WebSocket-Protocol").iter();
+    let one = all.next()?;
+    if all.next().is_some() {
+        return None;
+    }
+    match one.to_str().ok()? {
+        RELAY_SUBPROTOCOL => Some(RELAY_VERSION),
+        RELAY_SUBPROTOCOL_2 if observe => Some(RELAY_VERSION_2),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod selected_tests {
+    use super::*;
+
+    fn headers(values: &[&str]) -> http::HeaderMap {
+        let mut h = http::HeaderMap::new();
+        for v in values {
+            h.append("Sec-WebSocket-Protocol", v.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn exactly_one_offered_value_is_accepted() {
+        assert_eq!(
+            selected_version(&headers(&["mousse-relay.1"]), true),
+            Some(1)
+        );
+        assert_eq!(
+            selected_version(&headers(&["mousse-relay.2"]), true),
+            Some(2)
+        );
+        assert_eq!(selected_version(&headers(&["mousse-relay.2"]), false), None);
+        assert_eq!(selected_version(&headers(&[]), true), None);
+        assert_eq!(selected_version(&headers(&["Mousse-Relay.2"]), true), None);
+        assert_eq!(
+            selected_version(&headers(&["mousse-relay.2, mousse-relay.1"]), true),
+            None
+        );
+        assert_eq!(
+            selected_version(&headers(&["mousse-relay.1", "mousse-relay.2"]), true),
+            None
+        );
+        assert_eq!(
+            selected_version(&headers(&["mousse-relay.2", "mousse-relay.2"]), true),
+            None
+        );
     }
 }

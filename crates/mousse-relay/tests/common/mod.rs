@@ -49,6 +49,10 @@ pub struct Fixture {
     pub relay: Option<Running>,
     pub addr: SocketAddr,
     pub id: RelayId,
+    /// UDP observation port asked for at start (0 = off).
+    pub udp_port: u16,
+    /// The bound UDP observation address, when on.
+    pub udp_addr: Option<std::net::SocketAddr>,
 }
 
 impl Fixture {
@@ -68,6 +72,8 @@ impl Fixture {
             relay: None,
             addr: "127.0.0.1:0".parse().unwrap(),
             id: RelayId([0; 32]),
+            udp_port: 0,
+            udp_addr: None,
         };
         f.start().await;
         f
@@ -79,10 +85,12 @@ impl Fixture {
             listen: "127.0.0.1:0".parse().unwrap(),
             limits: self.limits,
             hosted: None,
+            udp_port: self.udp_port,
         })
         .await
         .unwrap();
         self.addr = running.local_addr;
+        self.udp_addr = running.udp_addr;
         self.id = running.relay_id;
         self.relay = Some(running);
     }

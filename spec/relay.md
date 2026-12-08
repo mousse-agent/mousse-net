@@ -712,6 +712,11 @@ never with more bytes than it got, and keeps no addresses.
   1's: a version 2 relay talking to a version 1 client draws, sends and
   stores nothing more.
 
+- The relay's UDP socket binds the IP it listens on, at the operator's
+  port (`--udp-port`, `MOUSSE_NET_RELAY_UDP_PORT`; 0 is off). If it
+  cannot be bound, observation is off: the relay selects
+  `mousse-relay.1` only, and WebSocket service is unaffected.
+
 ### 15.2 Message changes
 
 | Message | Version 2 |

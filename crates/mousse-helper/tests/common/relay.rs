@@ -82,6 +82,7 @@ impl TestRelay {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 limits,
                 hosted: None,
+                udp_port: 0,
             }))
             .unwrap();
         let target = running.local_addr;
