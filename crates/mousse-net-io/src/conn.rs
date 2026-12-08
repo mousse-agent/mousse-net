@@ -1073,6 +1073,7 @@ pub(crate) fn spawn<P: Pipe>(
         fences: Vec::new(),
         probe: start.probe,
         watchdog: None,
+        writer_busy: false,
     };
     tokio::spawn(driver.run(start.tls, cmd_rx));
     connection
@@ -1126,6 +1127,8 @@ struct Driver {
     probe: Option<PathProbe>,
     /// Its dead-path watchdog, when armed.
     watchdog: Option<Watchdog>,
+    /// The writer holds a frame it has not finished writing.
+    writer_busy: bool,
 }
 
 fn classify(frame: &Frame) -> Result<(Traffic, Option<ControlMessage>), ErrorCode> {
@@ -1193,6 +1196,7 @@ impl Driver {
                 if let Some(frame) = self.next_frame() {
                     if let Some(tx) = slot.take() {
                         let _ = tx.send(frame);
+                        self.writer_busy = true;
                         self.arm_watchdog();
                     }
                 }
@@ -1213,7 +1217,10 @@ impl Driver {
             let wake = self.next_wake();
             tokio::select! {
                 ask = ask_rx.recv(), if slot.is_none() => match ask {
-                    Some(tx) => slot = Some(tx),
+                    Some(tx) => {
+                        slot = Some(tx);
+                        self.writer_busy = false;
+                    }
                     // The writer stopped: the pipe failed, or a write was
                     // still pending at the deadline.
                     None => {
@@ -1421,10 +1428,12 @@ impl Driver {
         });
     }
 
-    /// Stream data waits to go out: a writer is held back, or the mux
-    /// queues bytes (for the peer's credit).
+    /// Stream data waits to go out: a writer is held back, the mux queues
+    /// bytes (for the peer's credit), or the writer is still writing a
+    /// frame.
     fn send_waiting(&self) -> bool {
-        !self.blocked.is_empty()
+        self.writer_busy
+            || !self.blocked.is_empty()
             || self
                 .streams
                 .keys()
@@ -1596,7 +1605,12 @@ impl Driver {
                     return;
                 }
                 match self.mux.send(stream, &bytes) {
-                    Ok(()) => self.blocked.push((stream, reply)),
+                    Ok(()) => {
+                        self.blocked.push((stream, reply));
+                        // Data queued, even with no credit to send it:
+                        // the path is watched until it goes out.
+                        self.arm_watchdog();
+                    }
                     Err(e) => {
                         let _ = reply.send(Err(stream_err(e)));
                     }

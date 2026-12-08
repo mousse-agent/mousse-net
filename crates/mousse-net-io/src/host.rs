@@ -1024,7 +1024,11 @@ where
                     }
                     // The hold owns its pre-auth place from here: it is
                     // freed when the hold ends, not when the peer leaves.
-                    let until = self.mono_now().plus(hold_ms);
+                    // The monotonic clock reads whole milliseconds: count
+                    // from the next one, so the hold lasts at least
+                    // `hold_ms` (a reading truncated by up to 1 ms would
+                    // end it early).
+                    let until = self.mono_now().plus(hold_ms.saturating_add(1));
                     if let Some(slot) = self.slots.remove(&conn) {
                         self.held_places.push((until, slot));
                     }
