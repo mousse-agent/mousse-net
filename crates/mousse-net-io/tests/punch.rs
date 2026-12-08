@@ -460,3 +460,164 @@ async fn a_quic_path_refuses_ticket_pairing() {
     join.abort();
     s.host.stop().await;
 }
+
+/// Send a bare offer on `relayed` and read the host's answer.
+async fn bare_offer(relayed: &Connection, id: u8) {
+    use mousse_net_core::mux::PriorityClass;
+    use mousse_net_core::punch::{AttemptSecret, Offer, OuterPin, PunchAttemptId};
+    let offer = Offer {
+        attempt: PunchAttemptId([id; 16]),
+        secret: AttemptSecret::from_bytes([9; 32]),
+        caller_pin: OuterPin([1; 32]),
+        candidates: vec![Candidate::new((Ipv4Addr::LOCALHOST, 40_000).into())],
+    };
+    let stream = relayed
+        .open_stream(PriorityClass::Interactive, PUNCH_LABEL)
+        .await
+        .unwrap();
+    let (mut rd, wr) = stream.split();
+    let bytes = offer.encode().unwrap();
+    let mut framed = (bytes.len() as u32).to_be_bytes().to_vec();
+    framed.extend_from_slice(&bytes);
+    wr.write(&framed).await.unwrap();
+    wr.finish();
+    let _ = within("answer", rd.read()).await;
+}
+
+/// The grant check and the arm are one critical section under the lock
+/// removals take: a removal started inside it waits, and once it returns
+/// nothing is armed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_waits_for_the_arm_and_disarms_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    let s = setup().await;
+    let grant = s.host.host.grants()[0].id;
+    let blocked = Arc::new(AtomicBool::new(false));
+    let removal: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    {
+        let (host, blocked, removal) = (s.host.host.clone(), blocked.clone(), removal.clone());
+        s.host_punch.set_in_arm_hook(move || {
+            let mut slot = removal.lock().unwrap();
+            if slot.is_some() {
+                return;
+            }
+            let h = host.clone();
+            let t = std::thread::spawn(move || {
+                let _ = h.remove_grant(grant);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            blocked.store(!t.is_finished(), Ordering::SeqCst);
+            *slot = Some(t);
+        });
+    }
+    bare_offer(&s.relayed, 11).await;
+    let t = removal.lock().unwrap().take().expect("the arm section ran");
+    t.join().unwrap();
+    assert!(
+        blocked.load(Ordering::SeqCst),
+        "a removal ran inside the grant check and arm"
+    );
+    assert_eq!(
+        s.host_punch.armed(),
+        0,
+        "an attempt stayed armed after the removal returned"
+    );
+    s.host.stop().await;
+}
+
+/// Cancelling every attempt clears their live flags, so a handshake
+/// already admitted cannot register.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_all_clears_the_live_flags() {
+    use std::sync::atomic::Ordering;
+    let s = setup().await;
+    bare_offer(&s.relayed, 12).await;
+    let flags = s.host_punch.live_flags_for_tests();
+    assert_eq!(flags.len(), 1);
+    assert!(flags[0].load(Ordering::SeqCst));
+    s.host_punch.cancel_all();
+    assert!(
+        flags.iter().all(|f| !f.load(Ordering::SeqCst)),
+        "a cancelled attempt is still live"
+    );
+    s.host.stop().await;
+}
+
+/// A repeated "on" is a no-op: the resume the first one queued still runs.
+#[tokio::test(flavor = "current_thread")]
+async fn a_repeated_enable_keeps_the_pending_resume() {
+    let s = setup().await;
+    s.caller_punch.socket().local_addr(false).unwrap();
+    s.caller_punch.set_enabled(false);
+    assert!(!s.caller_punch.socket().is_bound(false));
+    s.caller_punch.set_enabled(true);
+    s.caller_punch.set_enabled(true);
+    let mut bound = false;
+    for _ in 0..100 {
+        // Port 0 binds lazily: usable again means not left suspended.
+        if s.caller_punch.socket().endpoint(false).is_ok() {
+            bound = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(bound, "a repeated enable left the socket closed");
+    s.host.stop().await;
+}
+
+/// An authorization that becomes ready after the attempt's deadline is
+/// refused, whatever the timer said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_authorization_is_refused() {
+    let s = setup().await;
+    let clock = Arc::new(mousse_net_io::ManualClock::new());
+    let p = puncher(clock.clone());
+    p.set_after_authorize_hook(move || clock.advance_mono(5_000));
+    let err = within("punch", p.punch(&s.caller, &s.relayed, s.host.identity()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PunchError::Failed(mousse_net_core::punch::PunchFailure::Deadline)
+        ),
+        "{err}"
+    );
+    s.host.stop().await;
+}
+
+/// A QUIC path refused at registration leaves no grant binding behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_quic_path_leaves_no_binding() {
+    let s = setup().await;
+    let grant = s.host.host.grants()[0].id;
+    let before = s.host.host.bindings_for_tests(grant);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let host = s.host.host.clone();
+    let identity = s.host.host.grants()[0].identity;
+    let accept = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let slot = host.admit(mousse_net_io::ListenerKind::Quic, None).unwrap();
+        // The attempt ended (expired or cancelled) before registration.
+        host.accept_quic(
+            tcp,
+            slot,
+            identity,
+            grant,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .await
+        .map(|_| ())
+    });
+    let pipe = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let _ = s.caller.connect(pipe, s.host.identity()).await;
+    assert!(within("accept", accept).await.unwrap().is_err());
+    assert_eq!(
+        s.host.host.bindings_for_tests(grant),
+        before,
+        "a refused QUIC path left its grant binding"
+    );
+    s.host.stop().await;
+}
