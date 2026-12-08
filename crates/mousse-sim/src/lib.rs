@@ -33,6 +33,7 @@ mod drills;
 mod exchange;
 mod host;
 mod log;
+mod punch;
 mod relay;
 mod sim;
 mod world;
@@ -64,16 +65,22 @@ pub enum Drill {
     /// connected or away, a cancel crossing Allow, decline, invitation and
     /// Allow-window expiry, broken connections, host restarts, two joiners.
     PairingDirect,
+    /// Direct QUIC hole punching in a seeded datagram world: every row of
+    /// the NAT table, UDP blocked, relay observation abuse, a peer without
+    /// punch, candidate floods, revocation and network change mid-attempt,
+    /// both directions at once.
+    Punch,
 }
 
 impl Drill {
     /// Every drill.
-    pub const ALL: [Drill; 5] = [
+    pub const ALL: [Drill; 6] = [
         Drill::Handshake,
         Drill::PairingLimits,
         Drill::SharedEndpoints,
         Drill::RelayAdmission,
         Drill::PairingDirect,
+        Drill::Punch,
     ];
 
     /// The CLI name.
@@ -84,6 +91,7 @@ impl Drill {
             Drill::SharedEndpoints => "shared-endpoints",
             Drill::RelayAdmission => "relay-admission",
             Drill::PairingDirect => "pairing-direct",
+            Drill::Punch => "punch",
         }
     }
 
@@ -95,6 +103,7 @@ impl Drill {
             Drill::SharedEndpoints => drills::SHARED_VARIANTS,
             Drill::RelayAdmission => relay::RELAY_VARIANTS,
             Drill::PairingDirect => direct::DIRECT_VARIANTS,
+            Drill::Punch => punch::PUNCH_VARIANTS,
         }
     }
 }
@@ -175,11 +184,17 @@ pub enum Bug {
     /// The Pair with IP joiner's I/O layer acknowledges a debit at once and
     /// stores it only after the attempt's first share went out.
     DirectDebitAfterSend,
+    /// The punch I/O layer also pings every raw candidate of the host's
+    /// answer once, without the candidate rules.
+    PunchRawCandidates,
+    /// The relay's I/O layer answers an observe probe itself, under the
+    /// token's cached key, when the relay machine drops it.
+    RelayAnswersDeadToken,
 }
 
 impl Bug {
     /// Every planted bug.
-    pub const ALL: [Bug; 17] = [
+    pub const ALL: [Bug; 19] = [
         Bug::KeepChannelAfterRemoval,
         Bug::HostWorkBeforeDebit,
         Bug::JoinerWorkBeforeDebit,
@@ -197,6 +212,8 @@ impl Bug {
         Bug::DirectPinOnCodePassed,
         Bug::DirectLedgerIgnored,
         Bug::DirectDebitAfterSend,
+        Bug::PunchRawCandidates,
+        Bug::RelayAnswersDeadToken,
     ];
 
     /// The CLI name.
@@ -219,6 +236,8 @@ impl Bug {
             Bug::DirectPinOnCodePassed => "direct-pin-on-code-passed",
             Bug::DirectLedgerIgnored => "direct-ledger-ignored",
             Bug::DirectDebitAfterSend => "direct-debit-after-send",
+            Bug::PunchRawCandidates => "punch-raw-candidates",
+            Bug::RelayAnswersDeadToken => "relay-answers-dead-token",
         }
     }
 
@@ -241,6 +260,7 @@ impl Bug {
             | Bug::DirectPinOnCodePassed
             | Bug::DirectLedgerIgnored
             | Bug::DirectDebitAfterSend => Drill::PairingDirect,
+            Bug::PunchRawCandidates | Bug::RelayAnswersDeadToken => Drill::Punch,
         }
     }
 
@@ -263,6 +283,8 @@ impl Bug {
             Bug::DirectPinOnCodePassed => Invariant::PairingAgreement,
             Bug::DirectLedgerIgnored => Invariant::AttemptCap,
             Bug::DirectDebitAfterSend => Invariant::DebitBeforeWork,
+            Bug::PunchRawCandidates => Invariant::PunchCandidateRules,
+            Bug::RelayAnswersDeadToken => Invariant::RelayObserveLive,
         }
     }
 }
