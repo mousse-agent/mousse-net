@@ -1,0 +1,217 @@
+# Phase 4 against a live Plus: the Phase 4 checks (checks/phase4.toml) run
+# against a real `plus-server` built with its `testkit` feature, instead of
+# the in-memory test stand-ins. Format: checks/README.md.
+#
+# Before running, start the testkit server on this machine and export
+#   MOUSSE_NET_TEST_PLUS_URL   = its control URL, http://127.0.0.1:<port>
+#   MOUSSE_NET_TEST_PLUS_TOKEN = its testkit token, if it has one
+# The kit passes its environment through to every command, so both reach
+# the tests. Every local command also sets MOUSSE_NET_TEST_PLUS_REQUIRED=1:
+# a stand-in then panics when MOUSSE_NET_TEST_PLUS_URL is missing, so this
+# phase can never pass against the mocks. The testkit API, the namespace
+# model and what is unsupported: docs/phase4-live-test-api.md.
+#
+# Not mirrored:
+# - phase4.relay-move-clock: a placeholder in phase4.toml, and its tests do
+#   not use the stand-ins.
+# Controls skipped (each named again at its check):
+# - phase4.remove-everywhere "no-tag-quota": it plants its defect in the
+#   in-memory stand-in, which a live run does not use.
+# Every other control plants its defect in the helper or the relay, not in
+# Plus, so it is kept: the live run must still fail with it.
+
+phase = "phase4-live"
+title = "Hosted relay, Plus client and remove on all my hosts, against a live Plus testkit"
+plan = "docs/phase4-live-test-api.md"
+
+[defer]
+
+# ---------------------------------------------------------------------------
+# Hosted relay (E-L1), its issuer side on the live testkit.
+
+[[check]]
+id = "phase4-live.relay-leases"
+title = "Hosted relay against a live Plus: leases, sequences, aggregate rates, splitting, pause, release, finals on stop and admission expiry"
+plan = "docs/phase34-design.md G.2 phase4.relay-leases; A.9 duties; B.10; docs/phase4-live-test-api.md"
+targets = ["linux-x64", "macos-arm64"]
+judge = "cargo-test"
+min_tests = 280
+device_steps = "on that machine, with the testkit running and MOUSSE_NET_TEST_PLUS_URL set: mousse-check run phase4-live.relay-leases --sign-with <key>, then the same with --control"
+
+[[check.local]]
+target = "linux-x64"
+host = "linux-x86_64"
+command = ["cargo", "test", "-p", "mousse-net-core", "-p", "mousse-relay-plus", "-p", "mousse-relay", "--no-fail-fast"]
+env = { MOUSSE_NET_TEST_PLUS_REQUIRED = "1" }
+
+[[check.local]]
+target = "macos-arm64"
+host = "macos-aarch64"
+command = ["cargo", "test", "-p", "mousse-net-core", "-p", "mousse-relay-plus", "-p", "mousse-relay", "--no-fail-fast"]
+env = { MOUSSE_NET_TEST_PLUS_REQUIRED = "1" }
+
+[[check.control]]
+name = "per-socket-rate"
+breaks = "the rate bucket is kept per socket instead of per rate group and class, so parallel sockets multiply the cap"
+env = { RUSTFLAGS = '--cfg mousse_control="per-socket-rate"' }
+
+[[check.control]]
+name = "fifo-egress"
+breaks = "the relay's shared egress writes in arrival order instead of interactive before bulk"
+env = { RUSTFLAGS = '--cfg mousse_control="fifo-egress"' }
+
+[[check.control]]
+name = "relay-clock-pauses-in-sleep"
+breaks = "the relay's monotonic time stops while the machine sleeps, so a lease outlives its expiry on the Plus clock after a suspend"
+env = { RUSTFLAGS = '--cfg mousse_control="relay-clock-pauses-in-sleep"' }
+
+[[check.control]]
+name = "accept-replayed-lease"
+breaks = "the block sequence check is skipped, so a settled or older block is accepted again"
+env = { RUSTFLAGS = '--cfg mousse_control="accept-replayed-lease"' }
+
+[[check.control]]
+name = "ignore-admission-expiry"
+breaks = "the admission token's not after is ignored: an unfunded registration stays and takes new leases"
+env = { RUSTFLAGS = '--cfg mousse_control="ignore-admission-expiry"' }
+
+[[check.control]]
+name = "close-funded-at-expiry"
+breaks = "a registration closes with 4004 at its token's not after even while its handle holds a usable block"
+env = { RUSTFLAGS = '--cfg mousse_control="close-funded-at-expiry"' }
+
+[[check.control]]
+name = "refuse-expired-reregister"
+breaks = "a REGISTER with an expired but otherwise valid token is refused even while the handle holds a usable block"
+env = { RUSTFLAGS = '--cfg mousse_control="refuse-expired-reregister"' }
+
+# ---------------------------------------------------------------------------
+# The helper's Plus client, directory and inbox (E-L2, E-L3) and "remove on
+# all my hosts" (E-L4), the endpoint side on the live testkit.
+
+[[check]]
+id = "phase4-live.remove-everywhere"
+title = "Against a live Plus: grant lists to owners only; one removal per confirmed host and grant id; a stale grant id leaves the newer pairing; a grant learned later needs a second confirmation; a resend returns the journaled result; non-owner signers, wrong-owner grants and reused ids with other bytes are refused; nine removals by mail reach an offline host while a device fills its own share of the inbox; the other profile on a shared computer is untouched; an undecided removal is never acknowledged"
+plan = "docs/phase34-design.md Part D and F.1 (E-L4); docs/phase4-live-test-api.md"
+targets = ["windows-x64", "linux-x64"]
+min_tests = 32
+
+[[check.local]]
+target = "windows-x64"
+host = "windows-x86_64"
+command = ["cargo", "test", "-p", "mousse-net-core", "-p", "mousse-helper", "--no-fail-fast", "removal"]
+env = { MOUSSE_NET_TEST_PLUS_REQUIRED = "1" }
+
+[[check.local]]
+target = "linux-x64"
+host = "linux-x86_64"
+command = ["cargo", "test", "-p", "mousse-net-core", "-p", "mousse-helper", "--no-fail-fast", "removal"]
+env = { MOUSSE_NET_TEST_PLUS_REQUIRED = "1" }
+
+[[check.control]]
+name = "accept-any-signer"
+breaks = "a removal signed by a device without an owner grant is applied"
+env = { RUSTFLAGS = '--cfg mousse_control="accept-any-signer"' }
+
+[[check.control]]
+name = "ignore-owner"
+breaks = "a grant another owner authorized is removed"
+env = { RUSTFLAGS = '--cfg mousse_control="ignore-owner"' }
+
+[[check.control]]
+name = "ignore-grant-id"
+breaks = "a removal for an older grant id removes the newer pairing"
+env = { RUSTFLAGS = '--cfg mousse_control="ignore-grant-id"' }
+
+[[check.control]]
+name = "auto-send-unknown"
+breaks = "a grant the host lists after the user acted is removed without asking again"
+env = { RUSTFLAGS = '--cfg mousse_control="auto-send-unknown"' }
+
+# Skipped: "no-tag-quota". It removes the per-pairing inbox quota from the
+# in-memory Plus stand-in (plus_standin.rs), not from the helper; a live run
+# never uses that stand-in, so the control could not fail. The live server
+# enforces its own tag quota.
+
+[[check.control]]
+name = "resend-refused"
+breaks = "a resend after a lost answer is refused instead of getting its journaled result"
+env = { RUSTFLAGS = '--cfg mousse_control="resend-refused"' }
+
+[[check.control]]
+name = "removal-unsigned"
+breaks = "the removal record's signature is not checked"
+env = { RUSTFLAGS = '--cfg mousse_control="removal-unsigned"' }
+
+[[check]]
+id = "phase4-live.helper-plus"
+title = "Against a live Plus: sign-in with a typed code survives a lost answer; account and usage shown from disk while Plus is down; lease request ids stored and reused across a restart; prefetch at the threshold with one current and one pending; bulk pauses alone on a failed refill; a refused block is presented again, or a new one asked for once it expired; a relay move releases before it funds the new relay; end to end on real hosted relays: admission, funded calls with prefetch on LEASE_STATUS, handle rotation releasing the old handle, and a move to another relay"
+plan = "docs/phase34-design.md A.3 to A.8, B.10, B.11 and F.1 (E-L2); docs/phase4-live-test-api.md"
+targets = ["windows-x64", "macos-arm64"]
+min_tests = 28
+
+[[check.local]]
+target = "windows-x64"
+host = "windows-x86_64"
+command = ["cargo", "test", "-p", "mousse-helper", "--no-fail-fast", "plus"]
+env = { MOUSSE_NET_TEST_PLUS_REQUIRED = "1" }
+
+[[check.local]]
+target = "macos-arm64"
+host = "macos-aarch64"
+command = ["cargo", "test", "-p", "mousse-helper", "--no-fail-fast", "plus"]
+env = { MOUSSE_NET_TEST_PLUS_REQUIRED = "1" }
+
+[[check.control]]
+name = "no-prefetch"
+breaks = "the next block is asked for only when the current one is gone"
+env = { RUSTFLAGS = '--cfg mousse_control="no-prefetch"' }
+
+[[check.control]]
+name = "new-request-id-on-retry"
+breaks = "a retried lease request gets a new request id, so a lost answer reserves a second block"
+env = { RUSTFLAGS = '--cfg mousse_control="new-request-id-on-retry"' }
+
+[[check.control]]
+name = "fund-two-relays"
+breaks = "a relay move asks Plus to fund the new relay while the old one still holds blocks"
+env = { RUSTFLAGS = '--cfg mousse_control="fund-two-relays"' }
+
+[[check.control]]
+name = "pause-all-classes"
+breaks = "a failed bulk refill pauses interactive too"
+env = { RUSTFLAGS = '--cfg mousse_control="pause-all-classes"' }
+
+[[check]]
+id = "phase4-live.directory"
+title = "Against a live Plus: slots per pairing from the pair secret; a removed pairing's slot and token go, also at the slot quota and at once, and its slot id stays unreadable; a lost slot write is written again; mail reaches an offline host; a swapped slot, a manifest another key signed (Manifest::open) and a removal Plus deposited itself are refused; a Plus that repeats its pages cannot hold the fetch; an offline caller finds a rotated route in its slot"
+plan = "docs/phase34-design.md A.5, A.6, A.13, B.12 and F.1 (E-L3); docs/phase4-live-test-api.md"
+targets = ["windows-x64", "linux-x64"]
+min_tests = 16
+
+[[check.local]]
+target = "windows-x64"
+host = "windows-x86_64"
+command = ["cargo", "test", "-p", "mousse-net-core", "-p", "mousse-helper", "--no-fail-fast", "--", "pairmail", "mailbox"]
+env = { MOUSSE_NET_TEST_PLUS_REQUIRED = "1" }
+
+[[check.local]]
+target = "linux-x64"
+host = "linux-x86_64"
+command = ["cargo", "test", "-p", "mousse-net-core", "-p", "mousse-helper", "--no-fail-fast", "--", "pairmail", "mailbox"]
+env = { MOUSSE_NET_TEST_PLUS_REQUIRED = "1" }
+
+[[check.control]]
+name = "keep-removed-slot"
+breaks = "a removed pairing's directory slot is not deleted"
+env = { RUSTFLAGS = '--cfg mousse_control="keep-removed-slot"' }
+
+[[check.control]]
+name = "unpinned-manifest"
+breaks = "a slot's manifest counts without the pinned host's signature"
+env = { RUSTFLAGS = '--cfg mousse_control="unpinned-manifest"' }
+
+[[check.control]]
+name = "trust-from-plus"
+breaks = "mail is acted on without opening it with a pairing's mail key"
+env = { RUSTFLAGS = '--cfg mousse_control="trust-from-plus"' }
