@@ -139,6 +139,8 @@ mousse_net_core::define_limits! {
         plus_retry_max_ms = "PLUS_RETRY_MAX_MS": 300_000, [1_000, 3_600_000];
         /// Use of the current lease, in percent, at which the next block is asked for (and the threshold the relay reports at).
         plus_prefetch_percent = "PLUS_PREFETCH_PERCENT": 50, [10, 90];
+        /// Lifetime of the current lease, in percent, left at which the next block is asked for even when little of it is used (an idle host's blocks run out by time, not bytes).
+        plus_prefetch_lifetime_percent = "PLUS_PREFETCH_LIFETIME_PERCENT": 25, [5, 90];
         /// Wait before presenting a block or admission token again that a relay refused for `not before`, or for having no Plus clock yet.
         plus_not_before_retry_ms = "PLUS_NOT_BEFORE_RETRY_MS": 1_000, [1_000, 10_000];
         /// After this long without a new block, relayed bulk shows paused; below the relay's default refill wait.
