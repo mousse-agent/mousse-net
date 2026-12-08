@@ -143,6 +143,7 @@ impl Quic {
         lasted: Duration,
         replaced: bool,
         net_gen: u64,
+        why: &str,
         limits: &HelperLimits,
     ) {
         // Replaced by a newer path (a LAN path wins over QUIC): not a
@@ -159,7 +160,7 @@ impl Quic {
         // Control (tests only): it counts as a flap.
         if net_gen != self.network_gen() && !cfg!(mousse_control = "punch-flap-on-net-change") {
             applog::line(format!(
-                "QUIC path to {} ended after {lasted:?}: the network changed",
+                "QUIC path to {} ended after {lasted:?} ({why}): the network changed, no hold-off",
                 short_id(&pin),
             ));
             return;
@@ -174,14 +175,18 @@ impl Quic {
             first: ms(limits.lan_flap_cooldown_ms()),
             longest: ms(limits.lan_flap_cooldown_max_ms()),
         };
-        if let Some(hold) = self
+        match self
             .flaps
             .down(pin, PathKind::Quic, lasted, limits, Instant::now)
         {
-            applog::line(format!(
-                "QUIC path to {} ended after {lasted:?}: no punch for {hold:?}",
+            Some(hold) => applog::line(format!(
+                "QUIC path to {} ended after {lasted:?} ({why}): no punch for {hold:?}",
                 short_id(&pin),
-            ));
+            )),
+            None => applog::line(format!(
+                "QUIC path to {} ended after {lasted:?} ({why}): no hold-off",
+                short_id(&pin),
+            )),
         }
     }
 
@@ -849,13 +854,13 @@ mod tests {
         let pin =
             mousse_net_core::identity::SoftwareKey::generate(&mut mousse_net_io::rng::os_rng())
                 .public_key();
-        quic.down(pin, Duration::from_millis(10), false, 0, &l);
+        quic.down(pin, Duration::from_millis(10), false, 0, "unresponsive", &l);
         let now = Instant::now();
         let held = quic.held_off(&pin, now).expect("no hold-off after a flap");
         assert!(held >= now + ms(l.lan_flap_cooldown_ms()) - Duration::from_secs(1));
         assert_eq!(quic.flaps.held_off(&pin, PathKind::Lan, now), None);
         // A stable path forgets it.
-        quic.down(pin, ms(l.lan_stable_ms()), false, 0, &l);
+        quic.down(pin, ms(l.lan_stable_ms()), false, 0, "unresponsive", &l);
         assert_eq!(quic.held_off(&pin, now), None);
     }
 
@@ -879,7 +884,14 @@ mod tests {
                 .public_key();
         let published = quic.network_gen();
         quic.on_change(NetChange::Interfaces).await;
-        quic.down(pin, Duration::from_millis(10), false, published, &l);
+        quic.down(
+            pin,
+            Duration::from_millis(10),
+            false,
+            published,
+            "unresponsive",
+            &l,
+        );
         let now = Instant::now();
         assert_eq!(
             quic.held_off(&pin, now),
@@ -892,6 +904,7 @@ mod tests {
             Duration::from_millis(10),
             false,
             quic.network_gen(),
+            "unresponsive",
             &l,
         );
         assert!(quic.held_off(&pin, now).is_some());

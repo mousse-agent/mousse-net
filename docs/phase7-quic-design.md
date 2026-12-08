@@ -428,14 +428,20 @@ Then Phase 7 adds:
   everything settled, and it sleeps again. ACKs that moved while more
   went out count as progress. It tracks whether anything was sent after
   the last ACK (a frame handed to the path, more packets with no new ACK,
-  or its own PING). At `QUIC_DEAD_PATH_MS` without an ACK it closes the
+  or its own PING). The dead-path time counts from the first send left
+  unanswered: when this side sends or queues data after a quiet spell
+  (nothing unanswered), the count starts again then, never from an older
+  ACK. Quinn's own retransmits and probes do not restart it. At
+  `QUIC_DEAD_PATH_MS` without an ACK it closes the
   path `Unresponsive` only if something was sent after the last ACK or
   data waits; otherwise the path just went quiet (a write that only
   waited, its stream since reset, counts as nothing sent) and it sleeps
   again. While stream data waits to go out (the peer's
   credit or a full queue), it stays armed and sends one mux `PING` per
   `QUIC_DEAD_PATH_MS / 2` to draw ACKs. Anything the peer sends on the
-  mux clears it. Quinn's own idle timeout (30 s, no keep-alive) is
+  mux clears it only when nothing of this side's is unanswered: the
+  peer's frames show it is alive, not that this side's sends get
+  through (a path can fail one way only). Quinn's own idle timeout (30 s, no keep-alive) is
   unchanged.
 - An `Unresponsive` path closes at once: no `GOAWAY`, no
   `CLOSE_LINGER_MS`, and the QUIC connection closes without its drain.

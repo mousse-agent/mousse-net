@@ -87,7 +87,8 @@ pub(crate) struct DriverLimits {
 pub struct PathStats {
     /// ACK frames received, after authentication.
     pub acks: u64,
-    /// UDP packets the transport sent.
+    /// Ack-eliciting frames the transport sent (an ACK-only packet does
+    /// not count: the peer never acknowledges it).
     pub sent: u64,
 }
 
@@ -102,9 +103,43 @@ pub fn quic_probe(conn: &quinn::Connection) -> PathProbe {
         let stats = conn.stats();
         PathStats {
             acks: stats.frame_rx.acks,
-            sent: stats.path.sent_packets,
+            sent: ack_eliciting_sent(&stats.frame_tx),
         }
     })
+}
+
+/// Ack-eliciting frames quinn sent (RFC 9002 §2): every frame but ACK,
+/// PADDING (not counted) and CONNECTION_CLOSE. An ACK-only packet, which
+/// the peer never acknowledges, leaves it unchanged; retransmitted STREAM
+/// frames and probe PINGs count.
+#[cfg(feature = "quic")]
+fn ack_eliciting_sent(f: &quinn::FrameStats) -> u64 {
+    [
+        f.ack_frequency,
+        f.crypto,
+        f.data_blocked,
+        f.datagram,
+        u64::from(f.handshake_done),
+        f.immediate_ack,
+        f.max_data,
+        f.max_stream_data,
+        f.max_streams_bidi,
+        f.max_streams_uni,
+        f.new_connection_id,
+        f.new_token,
+        f.path_challenge,
+        f.path_response,
+        f.ping,
+        f.reset_stream,
+        f.retire_connection_id,
+        f.stream_data_blocked,
+        f.streams_blocked_bidi,
+        f.streams_blocked_uni,
+        f.stop_sending,
+        f.stream,
+    ]
+    .iter()
+    .fold(0u64, |a, b| a.saturating_add(*b))
 }
 
 /// The dead-path watchdog of a direct QUIC path: armed when this side
@@ -124,6 +159,24 @@ struct Watchdog {
     pinged: Option<Instant>,
     /// Something was sent after the last acknowledgement.
     sent_since_ack: bool,
+    /// Data waited to go out when last looked at.
+    waiting: bool,
+}
+
+impl Watchdog {
+    /// Something is unanswered: sent since the last acknowledgement, or
+    /// waiting to go out.
+    fn pending(&self) -> bool {
+        self.sent_since_ack || self.waiting
+    }
+
+    /// Something becomes unanswered at `now`. After a quiet spell the
+    /// dead-path time counts from here, not from an older acknowledgement.
+    fn begin(&mut self, now: Instant) {
+        if !self.pending() {
+            self.progress = now;
+        }
+    }
 }
 
 /// The variable that makes a debug build speak an older newest minor
@@ -1244,12 +1297,15 @@ impl Driver {
                         }
                         Ok(n) => {
                             inbuf.extend_from_slice(&buf[..n]);
-                            // The peer answered: the path is alive. With
-                            // a write waiting it stays watched.
-                            if !self.send_waiting() {
+                            // The peer spoke, but only ACKs show that what
+                            // this side sent got through (the path may work
+                            // one way only): with nothing of ours
+                            // unanswered the watchdog sleeps, otherwise it
+                            // stays as it is.
+                            let unanswered = self.send_waiting()
+                                || self.watchdog.is_some_and(|dog| dog.sent_since_ack);
+                            if !unanswered {
                                 self.watchdog = None;
-                            } else if let Some(dog) = self.watchdog.as_mut() {
-                                dog.progress = Instant::now();
                             }
                             // A read can win the race with a timer that is
                             // already due: the deadlines bound what is read.
@@ -1411,7 +1467,12 @@ impl Driver {
             return;
         }
         if let Some(dog) = self.watchdog.as_mut() {
-            dog.sent_since_ack |= sent;
+            dog.begin(Instant::now());
+            if sent {
+                dog.sent_since_ack = true;
+            } else {
+                dog.waiting = true;
+            }
             return;
         }
         let Some(probe) = &self.probe else { return };
@@ -1422,6 +1483,7 @@ impl Driver {
             check: now + self.watchdog_tick(),
             pinged: None,
             sent_since_ack: sent,
+            waiting: !sent,
         });
     }
 
@@ -1473,8 +1535,13 @@ impl Driver {
             dog.progress = now;
             dog.sent_since_ack = false;
         } else if stats.sent > dog.base.sent {
+            // Quinn's own packets (retransmits, probes) answer nothing new
+            // on its side: the window keeps counting from the last ACK.
+            // Only a send this side starts after a quiet spell restarts it
+            // (`arm_watchdog`).
             dog.sent_since_ack = true;
         }
+        dog.waiting = waiting;
         dog.base = stats;
         // While a write waits and nothing is in flight, a PING draws the
         // acknowledgements that show the path still works.
@@ -2975,7 +3042,12 @@ mod tests {
             )
             .unwrap();
         peer.flush().await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // The transport acknowledges what our side sent meanwhile (its
+        // HELLO and PONG), as quinn would.
+        path.send();
+        path.ack();
+        tokio::time::sleep(Duration::from_millis(30)).await;
         (conn, peer, valve)
     }
 
@@ -3170,6 +3242,82 @@ mod tests {
             !matches!(conn.status(), ConnStatus::Closed(_)),
             "{:?}",
             conn.status()
+        );
+    }
+
+    /// A path that went quiet after its ACKs, then sends again just before
+    /// the old progress time plus the dead-path time: the window counts
+    /// from the new send, so the path is not closed before that send could
+    /// be acknowledged.
+    #[tokio::test]
+    async fn dead_path_window_counts_from_the_first_unanswered_send() {
+        let path = FakePath::default();
+        let (conn, _peer, _valve) = quic_path(&path).await;
+        let stream = within(
+            "open",
+            conn.open_stream(PriorityClass::Interactive, "terminal"),
+        )
+        .await
+        .unwrap();
+        // A send, and its ACK: progress, then quiet.
+        stream.writer.write(&[1; 512]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        path.send();
+        path.ack();
+        // Quiet until just before that progress plus the dead-path time.
+        tokio::time::sleep(Duration::from_millis(DEAD_PATH_MS - 80)).await;
+        // A new send whose ACK has not come yet.
+        stream.writer.write(&[2; 512]).await.unwrap();
+        path.send();
+        tokio::time::sleep(Duration::from_millis(DEAD_PATH_MS / 2)).await;
+        assert!(
+            !matches!(conn.status(), ConnStatus::Closed(_)),
+            "closed {:?} before the new send could be acknowledged",
+            conn.status()
+        );
+        path.ack();
+        tokio::time::sleep(Duration::from_millis(DEAD_PATH_MS)).await;
+        assert!(!matches!(conn.status(), ConnStatus::Closed(_)));
+    }
+
+    /// A path that works one way only: our sends get no ACK while the peer
+    /// keeps sending frames. The peer's frames do not hold back the close.
+    #[tokio::test]
+    async fn dead_path_peer_frames_do_not_hide_a_one_way_cut() {
+        let path = FakePath::default();
+        let (conn, mut peer, _valve) = quic_path(&path).await;
+        let stream = within(
+            "open",
+            conn.open_stream(PriorityClass::Interactive, "terminal"),
+        )
+        .await
+        .unwrap();
+        stream.writer.write(&[1; 512]).await.unwrap();
+        let sent_at = Instant::now();
+        path.send();
+        // The peer keeps talking; nothing we sent is acknowledged.
+        let talking = tokio::spawn(async move {
+            loop {
+                peer.mux
+                    .send_control(
+                        ControlMessage::Hello {
+                            major_version: VersionSupport::LOCAL.major,
+                            minor_version: VersionSupport::LOCAL.minor,
+                        }
+                        .encode(),
+                    )
+                    .unwrap();
+                peer.flush().await;
+                tokio::time::sleep(Duration::from_millis(DEAD_PATH_MS / 10)).await;
+            }
+        });
+        let reason = within("closed", conn.closed()).await;
+        let took = sent_at.elapsed();
+        talking.abort();
+        assert_eq!(reason, CloseReason::Unresponsive);
+        assert!(
+            took < Duration::from_millis(DEAD_PATH_MS + 250),
+            "closed {took:?} after the send"
         );
     }
 }
