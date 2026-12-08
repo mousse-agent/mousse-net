@@ -225,8 +225,36 @@ async fn removing_the_grant_disarms_its_attempt() {
 /// `punch-on-join-only`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ungranted_connection_cannot_arm() {
-    let s = setup().await;
-    assert!(Puncher::grant_for(&s.host.host, mousse_net_core::ConnectionId(u64::MAX)).is_none());
+    let mut s = setup().await;
+    // A live join-only connection: a new device waiting for approval.
+    let joiner = Arc::new(new_caller(new_signer()));
+    let ticket = s.host.invite();
+    let pipe = mousse_net_io::pipe::connect_tcp(&s.host.route())
+        .await
+        .unwrap();
+    let join = tokio::spawn(async move {
+        joiner
+            .join(
+                pipe,
+                &ticket,
+                mousse_net_core::pairing::Arrival::InAppScan,
+                "new",
+            )
+            .await
+            .map(|_| ())
+    });
+    let request = loop {
+        match within("approval request", s.host.events.recv()).await {
+            Some(mousse_net_io::HostEvent::ApprovalRequested(r)) => break r,
+            Some(_) => continue,
+            None => panic!("host events ended"),
+        }
+    };
+    assert!(
+        Puncher::grant_for(&s.host.host, request.conn).is_none(),
+        "a join-only connection got a grant to punch under"
+    );
+    join.abort();
     s.host.stop().await;
 }
 

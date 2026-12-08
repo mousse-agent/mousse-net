@@ -52,7 +52,7 @@ pub struct TestHost {
     pub accepted: Arc<AtomicUsize>,
     pub rejected: Arc<Mutex<Vec<String>>>,
     pub streams: Arc<AtomicUsize>,
-    events: mpsc::UnboundedReceiver<HostEvent>,
+    pub events: mpsc::UnboundedReceiver<HostEvent>,
     accept: JoinHandle<()>,
 }
 
