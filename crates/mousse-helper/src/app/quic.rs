@@ -93,6 +93,8 @@ impl Quic {
                 punch_view(limits, loopback && cfg!(debug_assertions), interfaces),
             );
             puncher.attach_observe(inbound.observe);
+            #[cfg(debug_assertions)]
+            test_cut_file(puncher.socket().clone());
             puncher
         });
         Self {
@@ -186,6 +188,29 @@ impl Quic {
     fn held_off(&self, pin: &IdentityPublicKey, now: Instant) -> Option<Instant> {
         self.flaps.held_off(pin, PathKind::Quic, now)
     }
+}
+
+/// Tests (debug builds only): while the file `MOUSSE_HELPER_TEST_UDP_CUT_FILE`
+/// names exists, every UDP send of the QUIC socket is dropped, as through
+/// a black hole.
+#[cfg(debug_assertions)]
+fn test_cut_file(socket: Arc<Socket>) {
+    let Some(path) = std::env::var_os("MOUSSE_HELPER_TEST_UDP_CUT_FILE") else {
+        return;
+    };
+    let path = std::path::PathBuf::from(path);
+    tokio::spawn(async move {
+        let mut cut = false;
+        loop {
+            let now = path.exists();
+            if now != cut {
+                cut = now;
+                socket.test_cut(cut);
+                applog::line(format!("test: UDP cut {}", if cut { "on" } else { "off" }));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
 }
 
 /// One local IPv4 interface address, as the punch view reads it.

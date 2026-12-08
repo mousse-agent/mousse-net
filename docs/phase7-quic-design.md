@@ -415,7 +415,27 @@ Then Phase 7 adds:
   round trip is shorter by more than `PUNCH_SWITCH_MARGIN_MS` (30).
 - A QUIC path that dies within the 60 s stable window gets the same
   doubling hold-off as LAN flaps (60 s up to 30 min), tracked separately
-  from LAN.
+  from LAN. A path that ends after a local network change or wake is not
+  a flap: each path is stamped with the network generation when it comes
+  up, and one that ends on an older generation records no hold-off.
+- Dead-path detection on a QUIC path (`QUIC_DEAD_PATH_MS`, 3 s, range
+  0.5 to 15 s). The connection driver reads quinn's counters: ACK frames
+  received (counted only after decryption, so spoofed or replayed UDP
+  never counts) and packets sent. The watchdog arms when the driver hands
+  a frame to the path and is dormant otherwise, so an idle path keeps no
+  timer and sends nothing new. While armed it checks every
+  `QUIC_DEAD_PATH_MS / 12`. ACKs that moved with nothing new sent mean
+  everything settled, and it sleeps again. ACKs that moved while more
+  went out count as progress. No ACK for `QUIC_DEAD_PATH_MS` closes the
+  path `Unresponsive`. While stream data waits to go out (the peer's
+  credit or a full queue), it stays armed and sends one mux `PING` per
+  `QUIC_DEAD_PATH_MS / 2` to draw ACKs. Anything the peer sends on the
+  mux clears it. Quinn's own idle timeout (30 s, no keep-alive) is
+  unchanged.
+- An `Unresponsive` path closes at once: no `GOAWAY`, no
+  `CLOSE_LINGER_MS`, and the QUIC connection closes without its drain.
+  Measured on loopback with UDP cut mid-transfer: detected at about
+  3.0 s, back on the relay at about 3.3 s.
 - Switching uses the existing rule: authenticate, `path.reopen`, the app
   reopens from cursors, then the old path closes with `PATH_REPLACED`.
   Bulk moves onto the direct session at reopen and the relay bulk
@@ -425,9 +445,12 @@ Then Phase 7 adds:
 ### 5.4 Mobile lifecycle
 
 - `network_changed()`: new socket, new outer key, observation cache
-  dropped, armed attempts cancelled, then the existing wake ping. QUIC
-  client migration is tried for 1.5 s, never relied on; on failure the
-  connection closes `Unresponsive` and the keeper redials relay-first.
+  dropped, armed attempts cancelled. The helper calls it before the
+  existing wake ping (and bumps the network generation first), so QUIC
+  can migrate to the new socket while the ping waits, and a path the
+  change ends counts as no flap. Migration is never relied on; on failure
+  the connection closes `Unresponsive` (the wake ping or the dead-path
+  watchdog) and the keeper redials relay-first.
 - `suspend()`: close QUIC connections, drop the endpoint and sockets,
   cancel tasks, clear tokens and candidates. `resume()` recreates lazily.
 - The phone wires these to its existing `on_network_change`,

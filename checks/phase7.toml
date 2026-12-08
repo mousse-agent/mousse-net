@@ -76,6 +76,7 @@ control = [
   { name = "punch-switch-before-reopen", breaks = "the QUIC path is made current, closing the relayed path, before the app reopened on it", env = { RUSTFLAGS = '--cfg mousse_control="punch-switch-before-reopen"' } },
   { name = "punch-bulk-stays-on-relay", breaks = "bulk on the QUIC path still goes through a relay bulk companion", env = { RUSTFLAGS = '--cfg mousse_control="punch-bulk-stays-on-relay"' } },
   { name = "punch-ignores-kill-switch", breaks = "with MOUSSE_NET_QUIC=0 the helper still punches", env = { RUSTFLAGS = '--cfg mousse_control="punch-ignores-kill-switch"' } },
+  { name = "quic-no-dead-path", breaks = "a QUIC path whose UDP is cut is found dead only by the mux's slower liveness, so the relay takes over after more than 5 s", env = { RUSTFLAGS = '--cfg mousse_control="quic-no-dead-path"' } },
 ]
 
 [[check]]
@@ -92,4 +93,21 @@ local = [
 control = [
   { name = "punch-races-dial", breaks = "an attempt may start before the relayed session is live", env = { RUSTFLAGS = '--cfg mousse_control="punch-races-dial"' } },
   { name = "punch-no-flap-holdoff", breaks = "a QUIC path that flaps is punched again at once", env = { RUSTFLAGS = '--cfg mousse_control="punch-no-flap-holdoff"' } },
+  { name = "punch-flap-on-net-change", breaks = "a QUIC path ended by a local network change records a flap hold-off on the new network", env = { RUSTFLAGS = '--cfg mousse_control="punch-flap-on-net-change"' } },
+]
+
+[[check]]
+id = "phase7.quic-dead-path"
+title = "A direct QUIC path that sent data and gets no QUIC acknowledgement for QUIC_DEAD_PATH_MS closes as unresponsive at once (no linger), also after earlier progress; acknowledgements keep a slow path open; an idle path arms no watchdog; spoofed and replayed UDP do not delay the close"
+plan = "docs/phase7-quic-design.md §5.3"
+targets = ["windows-x64", "macos-arm64", "linux-x64"]
+min_tests = 5
+local = [
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "--features", "quic", "--lib", "conn::tests::dead_path_", "--no-fail-fast"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-net-io", "--features", "quic", "--lib", "conn::tests::dead_path_", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "--features", "quic", "--lib", "conn::tests::dead_path_", "--no-fail-fast"] },
+]
+control = [
+  { name = "quic-no-dead-path", breaks = "no dead-path watchdog: a cut QUIC path waits for the mux's liveness", env = { RUSTFLAGS = '--cfg mousse_control="quic-no-dead-path"' } },
+  { name = "quic-dead-path-lingers", breaks = "an unresponsive path still waits CLOSE_LINGER_MS for its GOAWAY", env = { RUSTFLAGS = '--cfg mousse_control="quic-dead-path-lingers"' } },
 ]

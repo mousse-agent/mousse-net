@@ -82,13 +82,13 @@ pub(crate) struct DriverLimits {
 
 /// Counters a direct QUIC path reads from its transport (Phase 7 §5.3):
 /// acknowledgements received, which count only after decryption, and
-/// packets declared lost.
+/// packets sent (retransmissions and probes included).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PathStats {
     /// ACK frames received, after authentication.
     pub acks: u64,
-    /// Packets the transport declared lost.
-    pub lost: u64,
+    /// UDP packets the transport sent.
+    pub sent: u64,
 }
 
 /// Reads a path's [`PathStats`]. Only direct QUIC paths have one.
@@ -102,20 +102,26 @@ pub fn quic_probe(conn: &quinn::Connection) -> PathProbe {
         let stats = conn.stats();
         PathStats {
             acks: stats.frame_rx.acks,
-            lost: stats.path.lost_packets,
+            sent: stats.path.sent_packets,
         }
     })
 }
 
 /// The dead-path watchdog of a direct QUIC path: armed when this side
-/// sends while nothing came back, cleared by anything the peer sends.
-/// Dormant (no timer) while the path is idle.
+/// sends while nothing came back, cleared by anything the peer sends, and
+/// by acknowledgements that settle all it sent. Dormant (no timer) while
+/// the path is idle.
 #[derive(Clone, Copy, Debug)]
 struct Watchdog {
-    deadline: Instant,
+    /// The counters at the last check.
     base: PathStats,
-    /// Re-armed once already after a late loss.
-    rearmed: bool,
+    /// When acknowledgements last moved (or it was armed).
+    progress: Instant,
+    /// The next check.
+    check: Instant,
+    /// When it last sent a PING to draw acknowledgements, while a write
+    /// waits.
+    pinged: Option<Instant>,
 }
 
 /// The variable that makes a debug build speak an older newest minor
@@ -1229,8 +1235,13 @@ impl Driver {
                         }
                         Ok(n) => {
                             inbuf.extend_from_slice(&buf[..n]);
-                            // The peer answered: the path is alive.
-                            self.watchdog = None;
+                            // The peer answered: the path is alive. With
+                            // a write waiting it stays watched.
+                            if !self.send_waiting() {
+                                self.watchdog = None;
+                            } else if let Some(dog) = self.watchdog.as_mut() {
+                                dog.progress = Instant::now();
+                            }
                             // A read can win the race with a timer that is
                             // already due: the deadlines bound what is read.
                             self.enforce_deadlines();
@@ -1329,7 +1340,7 @@ impl Driver {
             wake = wake.min(now + Duration::from_millis(t.since(mono)));
         }
         if let Some(dog) = self.watchdog {
-            wake = wake.min(dog.deadline);
+            wake = wake.min(dog.check);
         }
         let wall = self.clock.now();
         let until_deadline = self
@@ -1384,38 +1395,50 @@ impl Driver {
     }
 
     /// A frame went to the writer: arm the watchdog of a direct QUIC path
-    /// if it sleeps, or move its deadline on if acknowledgements came in
-    /// since it was armed.
+    /// if it sleeps.
     fn arm_watchdog(&mut self) {
         // Control (tests only): no watchdog, only the mux's liveness.
         if cfg!(mousse_control = "quic-no-dead-path") {
             return;
         }
-        let Some(probe) = &self.probe else { return };
-        let stats = probe();
-        let deadline = Instant::now() + self.limits.dead_path;
-        match &mut self.watchdog {
-            Some(dog) if stats.acks == dog.base.acks => {}
-            Some(dog) => {
-                dog.deadline = deadline;
-                dog.base = stats;
-            }
-            None => {
-                self.watchdog = Some(Watchdog {
-                    deadline,
-                    base: stats,
-                    rearmed: false,
-                });
-            }
+        if self.watchdog.is_some() {
+            return;
         }
+        let Some(probe) = &self.probe else { return };
+        let now = Instant::now();
+        self.watchdog = Some(Watchdog {
+            base: probe(),
+            progress: now,
+            check: now + self.watchdog_tick(),
+            pinged: None,
+        });
     }
 
-    /// At the watchdog's deadline: no acknowledgement since it was armed
-    /// closes the path as unresponsive. One that came, with a loss after
-    /// it (the last packets went into a hole), re-arms once.
+    /// Stream data waits to go out: a writer is held back, or the mux
+    /// queues bytes (for the peer's credit).
+    fn send_waiting(&self) -> bool {
+        !self.blocked.is_empty()
+            || self
+                .streams
+                .keys()
+                .any(|id| self.mux.queued(StreamId(*id)).is_some_and(|n| n > 0))
+    }
+
+    /// How often an armed watchdog reads the counters.
+    fn watchdog_tick(&self) -> Duration {
+        (self.limits.dead_path / 12).max(Duration::from_millis(25))
+    }
+
+    /// An armed watchdog's check. Acknowledgements that moved while
+    /// nothing more was sent settled everything: it sleeps again.
+    /// Acknowledgements that moved while more went out mark progress. No
+    /// acknowledgement for the dead-path time closes the path as
+    /// unresponsive, whatever else arrived on the socket (spoofed or
+    /// replayed packets acknowledge nothing).
     fn check_watchdog(&mut self) {
-        let Some(dog) = self.watchdog else { return };
-        if Instant::now() < dog.deadline {
+        let Some(mut dog) = self.watchdog else { return };
+        let now = Instant::now();
+        if now < dog.check {
             return;
         }
         let Some(probe) = &self.probe else {
@@ -1423,19 +1446,36 @@ impl Driver {
             return;
         };
         let stats = probe();
-        if stats.acks == dog.base.acks {
+        // A write waits (the peer's credit, or a full queue): the path is
+        // not idle even when nothing goes out.
+        let waiting = self.send_waiting();
+        if stats.acks > dog.base.acks {
+            if stats.sent == dog.base.sent && !waiting {
+                self.watchdog = None;
+                return;
+            }
+            dog.progress = now;
+        }
+        dog.base = stats;
+        // While a write waits and nothing is in flight, a PING draws the
+        // acknowledgements that show the path still works.
+        if waiting
+            && dog
+                .pinged
+                .is_none_or(|t| now >= t + self.limits.dead_path / 2)
+        {
+            self.mux.ping();
+            dog.pinged = Some(now);
+        }
+        let dead_at = dog.progress + self.limits.dead_path;
+        if now >= dead_at {
             self.watchdog = None;
             self.reason.get_or_insert(CloseReason::Unresponsive);
             self.close(ErrorCode::IdleTimeout);
-        } else if stats.lost > dog.base.lost && !dog.rearmed {
-            self.watchdog = Some(Watchdog {
-                deadline: Instant::now() + self.limits.dead_path,
-                base: stats,
-                rearmed: true,
-            });
-        } else {
-            self.watchdog = None;
+            return;
         }
+        dog.check = (now + self.watchdog_tick()).min(dead_at);
+        self.watchdog = Some(dog);
     }
 
     /// Past the effective deadline: the connection may run through that
@@ -2862,12 +2902,16 @@ mod tests {
             let me = self.clone();
             Arc::new(move || PathStats {
                 acks: me.0.load(std::sync::atomic::Ordering::SeqCst),
-                lost: me.1.load(std::sync::atomic::Ordering::SeqCst),
+                sent: me.1.load(std::sync::atomic::Ordering::SeqCst),
             })
         }
 
         fn ack(&self) {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn send(&self) {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -2910,7 +2954,7 @@ mod tests {
     /// the writer is stuck on a pipe that takes nothing. Fails under
     /// `quic-no-dead-path` and `quic-dead-path-lingers`.
     #[tokio::test]
-    async fn a_quic_path_with_no_acks_closes_within_the_dead_path_time() {
+    async fn dead_path_no_acks_closes_within_the_dead_path_time() {
         let path = FakePath::default();
         let (conn, _peer, valve) = quic_path(&path).await;
         // The path is a black hole: nothing leaves, nothing is acknowledged.
@@ -2939,7 +2983,7 @@ mod tests {
     /// past the dead-path time, though the peer sends nothing back on the
     /// mux. Fails if the watchdog ignores acknowledgements.
     #[tokio::test]
-    async fn acknowledgements_keep_a_quiet_quic_path_open() {
+    async fn dead_path_acknowledgements_keep_a_quiet_path_open() {
         let path = FakePath::default();
         let (conn, _peer, _valve) = quic_path(&path).await;
         let stream = within(
@@ -2951,6 +2995,7 @@ mod tests {
         let until = Instant::now() + Duration::from_millis(3 * DEAD_PATH_MS);
         while Instant::now() < until {
             path.ack();
+            path.send();
             stream.writer.write(&[1; 512]).await.unwrap();
             tokio::time::sleep(Duration::from_millis(DEAD_PATH_MS / 5)).await;
         }
@@ -2964,7 +3009,7 @@ mod tests {
     /// An idle QUIC path arms no watchdog: with no acknowledgements at all
     /// it stays open past several dead-path times.
     #[tokio::test]
-    async fn an_idle_quic_path_arms_no_watchdog() {
+    async fn dead_path_idle_path_arms_no_watchdog() {
         let path = FakePath::default();
         let (conn, _peer, _valve) = quic_path(&path).await;
         tokio::time::sleep(Duration::from_millis(3 * DEAD_PATH_MS)).await;
@@ -2972,6 +3017,82 @@ mod tests {
             !matches!(conn.status(), ConnStatus::Closed(_)),
             "{:?}",
             conn.status()
+        );
+    }
+
+    /// A path that made progress until it was cut closes within the
+    /// dead-path time of the cut, not of an earlier arm: acknowledgements
+    /// from before the cut do not hold the close back, also while the
+    /// writer is stuck and hands no new frame.
+    #[tokio::test]
+    async fn dead_path_cut_after_progress_closes_in_time() {
+        let path = FakePath::default();
+        let (conn, _peer, valve) = quic_path(&path).await;
+        let stream = within(
+            "open",
+            conn.open_stream(PriorityClass::Interactive, "terminal"),
+        )
+        .await
+        .unwrap();
+        // Progress for a while: sends acknowledged.
+        let until = Instant::now() + Duration::from_millis(DEAD_PATH_MS * 7 / 10);
+        while Instant::now() < until {
+            path.send();
+            path.ack();
+            stream.writer.write(&[1; 512]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The cut: nothing leaves the pipe and nothing is acknowledged,
+        // while the transport keeps sending probes.
+        valve.close();
+        let cut_at = Instant::now();
+        let probing = {
+            let path = path.clone();
+            tokio::spawn(async move {
+                loop {
+                    path.send();
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+        };
+        let reason = within("closed", conn.closed()).await;
+        let took = cut_at.elapsed();
+        probing.abort();
+        assert_eq!(reason, CloseReason::Unresponsive);
+        assert!(
+            took < Duration::from_millis(DEAD_PATH_MS + 250),
+            "closed {took:?} after the cut"
+        );
+    }
+
+    /// A path cut right after everything it sent was acknowledged (the
+    /// watchdog already slept again) closes once the mux's call probe
+    /// (1 s) sends its PING, plus the dead-path time: not after the mux's
+    /// own 1 s + 4 s.
+    #[tokio::test]
+    async fn dead_path_cut_after_all_was_acknowledged_closes_after_the_probe() {
+        let path = FakePath::default();
+        let (conn, _peer, valve) = quic_path(&path).await;
+        let stream = within(
+            "open",
+            conn.open_stream(PriorityClass::Interactive, "terminal"),
+        )
+        .await
+        .unwrap();
+        path.send();
+        stream.writer.write(&[1; 512]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        path.ack();
+        // The next check sees it settled.
+        tokio::time::sleep(Duration::from_millis(DEAD_PATH_MS / 6)).await;
+        valve.close();
+        let cut_at = Instant::now();
+        let reason = within("closed", conn.closed()).await;
+        let took = cut_at.elapsed();
+        assert_eq!(reason, CloseReason::Unresponsive);
+        assert!(
+            took < Duration::from_millis(1_000 + DEAD_PATH_MS + 300),
+            "closed {took:?} after the cut"
         );
     }
 }
