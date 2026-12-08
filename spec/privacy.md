@@ -189,6 +189,22 @@ A session that starts through a relay may move to a direct QUIC path
   relayed. The global control is the helper's `MOUSSE_NET_QUIC` switch
   (off by default): off, no UDP socket is opened and `mousse-punch`
   streams are refused for every peer.
+- **LAN addresses without a LAN listener.** A device offers its LAN
+  addresses to owner peers even when its TCP listener is on loopback only
+  or the `routes.json` `lan` route is off: those settings decide what TCP
+  listens on and what mDNS advertises, not punching. Only interfaces that
+  are up with a private, non-link-local address are offered. The setting
+  that turns the local network off for direct QUIC is the helper's
+  `MOUSSE_NET_QUIC_LAN` (1 by default; 0 offers no LAN address and pings
+  no peer LAN candidate); with `MOUSSE_NET_QUIC=0` nothing is offered at
+  all.
+- **Pings on a colliding subnet.** A peer's LAN candidate is pinged when
+  it is on the subnet of one of this device's interfaces. On a network
+  that reuses the same private range (a café on `192.168.1.0/24` while the
+  peer's home is too), up to 7 pings of 48 bytes per candidate per
+  attempt go to that address on the local network. They carry a random attempt id and a MAC, no identity
+  key or name; no other host answers them, and no QUIC follows without
+  a valid ack.
 - **Only peers with a live grant.** Offers are answered only on a
   connection bound to a live grant; removing the grant cancels armed
   attempts. A peer never learns which of its candidates were reached

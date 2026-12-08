@@ -2046,6 +2046,16 @@ receiver's LAN interfaces (`off_link` otherwise), so a peer cannot aim
 pings at another subnet. Candidates and the addresses learned from punch
 packets are never stored as routes.
 
+A device's own `lan` way, for punching, means local-network punching is
+permitted on this device: its punch UDP socket is bound off loopback, the
+local network is not turned off for direct QUIC (by the device's setting
+or, where the OS asks, its local-network permission), and the device
+offers and accepts `lan` candidates. It does not depend on any TCP
+listener or on the TCP `lan` route. A device offers as `lan` candidates
+only the addresses of its interfaces that are up and whose address is
+class `lan` and not link-local; those interfaces are also the subnets of
+the rule above.
+
 The attempt secret is kept only in buffers that are zeroized when
 dropped, including the encoded offer and every decode path.
 

@@ -218,6 +218,16 @@ classifier moves from `net-io/pipe/classify.rs` into core and is
 re-exported):
 - Gathered: LAN interface addresses (only when the `lan` way is on),
   global IPv6 interface addresses, and the relay-observed address.
+- The `lan` way for punching is local-network punching being permitted on
+  this device: the UDP socket is bound off loopback and the local network
+  is not turned off for direct QUIC (helper `MOUSSE_NET_QUIC_LAN=0`, or a
+  denied OS local-network permission on phones). It is independent of
+  the TCP `--listen-ip` and the `routes.json` `lan` route, which only say
+  what TCP listens on (Phase 1b §1.5): a caller-only laptop, a relay-only
+  host and a phone with no TCP listener still punch over a home LAN whose
+  router does not hairpin. LAN candidates and the on-link scope come from
+  the interfaces that are up with a `lan`-class address that is not
+  link-local (no tailnet, loopback or public interface).
 - Accepted from a peer: class `lan` or `public` only. Dropped: `tailnet`,
   `forbidden`, IPv4 link-local `169.254.0.0/16` (covers cloud metadata),
   port 0, ports below 1024, and the UDP service ports 1900, 5353 and
