@@ -1040,3 +1040,31 @@ async fn an_idle_path_after_a_one_way_send_stays_open() {
     );
     s.host.stop().await;
 }
+
+/// One request and its final response, then nothing: our quinn ACKs the
+/// response with an ACK-only packet the peer never acknowledges. That
+/// packet is not an unanswered send, so the settled path stays open past
+/// the dead-path time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settled_request_and_response_stays_open() {
+    let s = setup().await;
+    let (conn, _reached) = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await
+    .unwrap();
+    s.caller.reopened(&conn).unwrap();
+    // Let the switch settle, then one exchange.
+    tokio::time::sleep(std::time::Duration::from_millis(4_000)).await;
+    let mut stream = open_echo(&conn).await;
+    assert_echo(&mut stream, b"request").await;
+    tokio::time::sleep(std::time::Duration::from_millis(4_500)).await;
+    assert!(
+        !matches!(conn.status(), mousse_net_io::ConnStatus::Closed(_)),
+        "{:?}",
+        conn.status()
+    );
+    s.host.stop().await;
+}

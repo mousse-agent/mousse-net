@@ -87,7 +87,8 @@ pub(crate) struct DriverLimits {
 pub struct PathStats {
     /// ACK frames received, after authentication.
     pub acks: u64,
-    /// UDP packets the transport sent.
+    /// Ack-eliciting frames the transport sent (an ACK-only packet does
+    /// not count: the peer never acknowledges it).
     pub sent: u64,
 }
 
@@ -102,9 +103,43 @@ pub fn quic_probe(conn: &quinn::Connection) -> PathProbe {
         let stats = conn.stats();
         PathStats {
             acks: stats.frame_rx.acks,
-            sent: stats.path.sent_packets,
+            sent: ack_eliciting_sent(&stats.frame_tx),
         }
     })
+}
+
+/// Ack-eliciting frames quinn sent (RFC 9002 §2): every frame but ACK,
+/// PADDING (not counted) and CONNECTION_CLOSE. An ACK-only packet, which
+/// the peer never acknowledges, leaves it unchanged; retransmitted STREAM
+/// frames and probe PINGs count.
+#[cfg(feature = "quic")]
+fn ack_eliciting_sent(f: &quinn::FrameStats) -> u64 {
+    [
+        f.ack_frequency,
+        f.crypto,
+        f.data_blocked,
+        f.datagram,
+        u64::from(f.handshake_done),
+        f.immediate_ack,
+        f.max_data,
+        f.max_stream_data,
+        f.max_streams_bidi,
+        f.max_streams_uni,
+        f.new_connection_id,
+        f.new_token,
+        f.path_challenge,
+        f.path_response,
+        f.ping,
+        f.reset_stream,
+        f.retire_connection_id,
+        f.stream_data_blocked,
+        f.streams_blocked_bidi,
+        f.streams_blocked_uni,
+        f.stop_sending,
+        f.stream,
+    ]
+    .iter()
+    .fold(0u64, |a, b| a.saturating_add(*b))
 }
 
 /// The dead-path watchdog of a direct QUIC path: armed when this side
