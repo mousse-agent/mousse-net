@@ -22,6 +22,8 @@
 //!   secret, sealing, and the manifest pin check.
 //! - [`removal`]: "remove on all my hosts": grant lists, signed removals
 //!   and the host's checks.
+//! - [`plus`]: the Plus HTTP API's requests, answers and signed records,
+//!   shared by the helper and a Plus server.
 //! - [`relay`]: the relay protocol and the relay's admission state machine.
 //! - [`relay_hosted`]: the relay's hosted mode: admission tokens, leases,
 //!   the Plus clock and reports.
@@ -185,6 +187,7 @@ pub mod manifest;
 pub mod mux;
 pub mod pairing;
 pub mod pairmail;
+pub mod plus;
 pub mod punch;
 pub mod relay;
 pub mod relay_endpoint;
