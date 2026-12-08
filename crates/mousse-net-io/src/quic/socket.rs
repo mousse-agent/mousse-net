@@ -654,9 +654,17 @@ impl Socket {
     /// is still taken this returns [`SocketError::PortBusy`] and the next
     /// use tries again. Ephemeral families bind on next use.
     pub async fn resume(&self) -> Result<(), SocketError> {
+        self.resume_if(|| true).await
+    }
+
+    /// [`Socket::resume`], only if `allowed()` holds when it is read under
+    /// the state lock, in the same critical section that leaves
+    /// "suspended". A caller that sets what `allowed` reads before it
+    /// calls [`Socket::suspend`] can never be undone by this resume.
+    pub async fn resume_if(&self, allowed: impl Fn() -> bool) -> Result<(), SocketError> {
         {
             let mut state = self.state();
-            if !matches!(*state, State::Suspended) {
+            if !matches!(*state, State::Suspended) || !allowed() {
                 return Ok(());
             }
             *state = State::Idle;

@@ -37,7 +37,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use mousse_net_core::authz::{ConnectionGate, GateState, Traffic, Verdict};
@@ -1745,7 +1745,7 @@ where
         slot: PreAuthSlot,
         peer: IdentityPublicKey,
         grant: GrantId,
-        attempt_live: &AtomicBool,
+        attempt_live: &(dyn Fn() -> bool + Sync),
     ) -> Result<Connection, NetError> {
         let kind = slot.kind();
         self.register(pipe, kind, Some(slot), Some((peer, grant, attempt_live)))
@@ -1757,7 +1757,7 @@ where
         pipe: P,
         kind: ListenerKind,
         slot: Option<PreAuthSlot>,
-        expect: Option<(IdentityPublicKey, GrantId, &AtomicBool)>,
+        expect: Option<(IdentityPublicKey, GrantId, &(dyn Fn() -> bool + Sync))>,
     ) -> Result<Connection, NetError> {
         let own = self.shared.certs.current()?;
         let (stream, handshake) =
@@ -1801,7 +1801,7 @@ where
                         .grants
                         .get(grant)
                         .is_some_and(|g| g.role == mousse_net_core::grants::Role::owner())
-                    && attempt_live.load(Ordering::SeqCst);
+                    && attempt_live();
                 if !cfg!(mousse_control = "quic-trusts-outer") && (peer != want || !live) {
                     gate.close(ErrorCode::NotAuthorized);
                     // The gate bound the connection to its grant when it

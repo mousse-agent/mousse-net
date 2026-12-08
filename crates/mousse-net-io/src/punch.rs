@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use mousse_net_core::grants::GrantId;
 use mousse_net_core::identity::IdentityPublicKey;
+use mousse_net_core::mux::StreamError;
 use mousse_net_core::punch::attempt::{
     ARMED_EXPIRY_MS, ATTEMPT_DEADLINE_MS, MAX_PARALLEL_CONNECTS,
 };
@@ -113,6 +114,9 @@ struct Expect {
     /// The attempt's absolute deadline: the outer handshake, stream 0 and
     /// the inner accept all finish by then or not at all.
     deadline: Instant,
+    /// The same deadline on the puncher's clock: the check at
+    /// registration, under the host lock, uses it.
+    deadline_mono: Millis,
 }
 
 /// Test hooks (debug builds only set them).
@@ -122,6 +126,13 @@ struct Hooks {
     in_arm: Option<Box<dyn FnMut() + Send>>,
     /// Runs after the caller's authorization returned, before it is used.
     after_authorize: Option<Box<dyn FnMut() + Send>>,
+    /// Runs under the host lock right before the attempt is checked at
+    /// registration.
+    before_register: Option<Box<dyn FnMut() + Send>>,
+    /// Runs after a won path registered, before its attempt retires.
+    before_retire: Option<Box<dyn FnMut() + Send>>,
+    /// Runs in the resume task before it tries to leave "suspended".
+    before_resume: Option<Box<dyn FnMut() + Send>>,
 }
 
 struct HostState {
@@ -141,13 +152,13 @@ pub struct Puncher {
     clock: Arc<dyn Clock>,
     view: ViewFn,
     lan: Arc<RwLock<LanScope>>,
-    enabled: std::sync::atomic::AtomicBool,
+    enabled: Arc<std::sync::atomic::AtomicBool>,
     /// The switch as last set. Every transition (on, off, the end of a
     /// resume) happens under this lock; a repeated "on" is a no-op.
     switch: Arc<Mutex<bool>>,
     /// Wakes the one task that resumes the socket after an "on".
     resume_tx: watch::Sender<u64>,
-    hooks: Mutex<Hooks>,
+    hooks: Arc<Mutex<Hooks>>,
     /// Serves the host side (an accept loop runs).
     serving: std::sync::atomic::AtomicBool,
     host: Mutex<HostState>,
@@ -271,6 +282,19 @@ async fn read_message(reader: &mut StreamReader, wait: Duration) -> Result<Vec<u
         .map_err(|_| NetError::Refused("no punch message in time".into()))?
 }
 
+/// A failed offer write is the host's refusal only when the write failed
+/// because the stream is gone ("no such stream") and the peer reset it
+/// with REFUSED_STREAM. Any other error passes through as it is.
+fn write_refusal(e: NetError, reset: Option<ErrorCode>) -> PunchError {
+    let gone = matches!(&e, NetError::StreamReset(ErrorCode::RefusedStream))
+        || matches!(&e, NetError::Refused(m) if *m == StreamError::UnknownStream.to_string());
+    if gone && reset == Some(ErrorCode::RefusedStream) {
+        PunchError::HostDisabled
+    } else {
+        e.into()
+    }
+}
+
 /// The code the peer reset the stream with, if a reset has already
 /// arrived (checked without waiting).
 async fn peer_reset(reader: &StreamReader) -> Option<ErrorCode> {
@@ -309,16 +333,23 @@ impl Puncher {
         })));
         let switch = Arc::new(Mutex::new(true));
         let (resume_tx, resume_rx) = watch::channel(0u64);
-        tokio::spawn(Self::run_resume(socket.clone(), switch.clone(), resume_rx));
+        let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let hooks = Arc::new(Mutex::new(Hooks::default()));
+        tokio::spawn(Self::run_resume(
+            socket.clone(),
+            enabled.clone(),
+            hooks.clone(),
+            resume_rx,
+        ));
         let me = Arc::new(Self {
             socket,
             clock,
             view,
             lan,
-            enabled: std::sync::atomic::AtomicBool::new(true),
+            enabled,
             switch: switch.clone(),
             resume_tx,
-            hooks: Mutex::new(Hooks::default()),
+            hooks,
             serving: std::sync::atomic::AtomicBool::new(false),
             host: Mutex::new(HostState {
                 punch: HostPunch::new(),
@@ -469,22 +500,25 @@ impl Puncher {
     }
 
     /// The one task that reopens the socket after an "on". It finishes
-    /// each resume under the switch lock: if the switch went off while it
+    /// each resume only if the switch is still on, read under the socket's
     /// bound, it closes what it bound before anyone sees it.
     async fn run_resume(
         socket: Arc<Socket>,
-        switch: Arc<Mutex<bool>>,
+        enabled: Arc<std::sync::atomic::AtomicBool>,
+        hooks: Arc<Mutex<Hooks>>,
         mut rx: watch::Receiver<u64>,
     ) {
         while rx.changed().await.is_ok() {
-            if !*lock(&switch) {
-                continue;
+            if let Some(hook) = lock(&hooks).before_resume.as_mut() {
+                hook();
             }
-            let _ = socket.resume().await;
-            let on = lock(&switch);
-            if !*on {
-                socket.suspend();
-            }
+            // The switch is read inside the socket's own critical section
+            // that leaves "suspended", and an "off" stores the switch before
+            // it suspends under that same lock: whichever comes second wins,
+            // and an "off" is never undone by an older resume.
+            let _ = socket
+                .resume_if(|| enabled.load(std::sync::atomic::Ordering::SeqCst))
+                .await;
         }
     }
 
@@ -502,6 +536,37 @@ impl Puncher {
     #[doc(hidden)]
     pub fn set_after_authorize_hook(&self, hook: impl FnMut() + Send + 'static) {
         lock(&self.hooks).after_authorize = Some(Box::new(hook));
+    }
+
+    /// Tests: run `hook` in the resume task before it reopens the socket.
+    /// Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn set_before_resume_hook(&self, hook: impl FnMut() + Send + 'static) {
+        lock(&self.hooks).before_resume = Some(Box::new(hook));
+    }
+
+    /// Tests: run `hook` under the host lock right before a QUIC path's
+    /// attempt is checked at registration. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn set_before_register_hook(&self, hook: impl FnMut() + Send + 'static) {
+        lock(&self.hooks).before_register = Some(Box::new(hook));
+    }
+
+    /// Tests: run `hook` after a won QUIC path registered, before its
+    /// attempt retires. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn set_before_retire_hook(&self, hook: impl FnMut() + Send + 'static) {
+        lock(&self.hooks).before_retire = Some(Box::new(hook));
+    }
+
+    /// Tests: tuples holding a QUIC admission place now. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn admission_busy_for_tests(&self) -> usize {
+        self.admission.busy()
     }
 
     /// Tests: whether each armed attempt's live flag is still set. Debug
@@ -680,6 +745,7 @@ impl Puncher {
                                 peer: *conn.peer(),
                                 live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                                 deadline: Instant::now() + Duration::from_millis(ARMED_EXPIRY_MS),
+                                deadline_mono: now.plus(ARMED_EXPIRY_MS),
                             },
                         ),
                     );
@@ -937,20 +1003,41 @@ impl Puncher {
                         if !live {
                             return None;
                         }
+                        // Checked by the host under its lock: the attempt is
+                        // still armed and its deadline has not passed on the
+                        // clock (a timer that fires late does not decide).
+                        let check = {
+                            let (me, live, until) =
+                                (me.clone(), expect.live.clone(), expect.deadline_mono);
+                            move || {
+                                let Some(this) = me.upgrade() else {
+                                    return false;
+                                };
+                                if let Some(hook) = lock(&this.hooks).before_register.as_mut() {
+                                    hook();
+                                }
+                                live.load(std::sync::atomic::Ordering::SeqCst) && this.now() < until
+                            }
+                        };
                         let conn = host
-                            .accept_quic(pipe, slot, expect.peer, expect.info.grant, &expect.live)
+                            .accept_quic(pipe, slot, expect.peer, expect.info.grant, &check)
                             .await
                             .ok()?;
-                        drop(hold);
-                        Some((conn, expect))
+                        Some((conn, expect, hold))
                     })
                     .await;
-                    if let Ok(Some((conn, expect))) = registered {
+                    if let Ok(Some((conn, expect, hold))) = registered {
                         if let Some(this) = me.upgrade() {
+                            if let Some(hook) = lock(&this.hooks).before_retire.as_mut() {
+                                hook();
+                            }
                             let mut st = lock(&this.host);
                             st.punch.won(expect.info.attempt);
                             this.retire(&mut st, &[expect.info.attempt]);
                         }
+                        // The tuple's place is held until its attempt retired,
+                        // so no second handshake from it gets in between.
+                        drop(hold);
                         on_connection(conn);
                     }
                 });
@@ -1009,10 +1096,7 @@ impl Puncher {
             // A host with punch off resets the stream at once; when that
             // reset lands before our offer is sent the write fails with
             // "no such stream". The reset code is the answer.
-            return Err(match peer_reset(&reader).await {
-                Some(ErrorCode::RefusedStream) => PunchError::HostDisabled,
-                _ => e.into(),
-            });
+            return Err(write_refusal(e, peer_reset(&reader).await));
         }
         writer.finish();
         let answer = match read_message(&mut reader, PUNCH_MESSAGE_WAIT).await {
@@ -1128,5 +1212,31 @@ struct Forget<'a>(&'a Puncher, PunchAttemptId);
 impl Drop for Forget<'_> {
     fn drop(&mut self) {
         lock(&self.0.callers).remove(&self.1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_stream_gone_error_becomes_the_hosts_refusal() {
+        let gone = NetError::Refused(StreamError::UnknownStream.to_string());
+        assert!(matches!(
+            write_refusal(gone, Some(ErrorCode::RefusedStream)),
+            PunchError::HostDisabled
+        ));
+        // Another write error passes through, even with a recorded reset.
+        let other = NetError::Closed(crate::CloseReason::PipeClosed);
+        assert!(!matches!(
+            write_refusal(other, Some(ErrorCode::RefusedStream)),
+            PunchError::HostDisabled
+        ));
+        // Gone, but not refused: not the host's refusal.
+        let gone = NetError::Refused(StreamError::UnknownStream.to_string());
+        assert!(!matches!(
+            write_refusal(gone, None),
+            PunchError::HostDisabled
+        ));
     }
 }

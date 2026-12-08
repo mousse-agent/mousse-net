@@ -272,15 +272,9 @@ async fn the_inner_accept_checks_the_attempts_peer() {
     let accept = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
         let slot = host.admit(mousse_net_io::ListenerKind::Quic, None).unwrap();
-        host.accept_quic(
-            tcp,
-            slot,
-            caller_identity,
-            grant,
-            &std::sync::atomic::AtomicBool::new(true),
-        )
-        .await
-        .map(|_| ())
+        host.accept_quic(tcp, slot, caller_identity, grant, &|| true)
+            .await
+            .map(|_| ())
     });
     // The right attempt, the wrong peer.
     let pipe = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -426,13 +420,7 @@ async fn a_quic_path_refuses_ticket_pairing() {
         let slot = host.admit(mousse_net_io::ListenerKind::Quic, None).unwrap();
         // Held open; the stand-in for a QUIC pipe.
         let conn = host
-            .accept_quic(
-                tcp,
-                slot,
-                grant.identity,
-                grant.id,
-                &std::sync::atomic::AtomicBool::new(true),
-            )
+            .accept_quic(tcp, slot, grant.identity, grant.id, &|| true)
             .await
             .unwrap();
         conn.closed().await;
@@ -601,15 +589,9 @@ async fn a_refused_quic_path_leaves_no_binding() {
         let (tcp, _) = listener.accept().await.unwrap();
         let slot = host.admit(mousse_net_io::ListenerKind::Quic, None).unwrap();
         // The attempt ended (expired or cancelled) before registration.
-        host.accept_quic(
-            tcp,
-            slot,
-            identity,
-            grant,
-            &std::sync::atomic::AtomicBool::new(false),
-        )
-        .await
-        .map(|_| ())
+        host.accept_quic(tcp, slot, identity, grant, &|| false)
+            .await
+            .map(|_| ())
     });
     let pipe = tokio::net::TcpStream::connect(addr).await.unwrap();
     let _ = s.caller.connect(pipe, s.host.identity()).await;
@@ -618,6 +600,123 @@ async fn a_refused_quic_path_leaves_no_binding() {
         s.host.host.bindings_for_tests(grant),
         before,
         "a refused QUIC path left its grant binding"
+    );
+    s.host.stop().await;
+}
+
+/// A handshake that is ready only after the attempt's deadline (on the
+/// clock, checked under the host lock) is not registered, whatever the
+/// timer did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_path_ready_after_the_deadline_is_not_registered() {
+    let s = setup().await;
+    let clock = s.host.clock.clone();
+    let fired = Arc::new(AtomicUsize::new(0));
+    let f = fired.clone();
+    s.host_punch.set_before_register_hook(move || {
+        f.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        clock.advance_mono(5_001);
+    });
+    let result = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await;
+    assert!(
+        fired.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "no registration was tried"
+    );
+    if let Ok((conn, _)) = result {
+        // The host refused it: nothing on the path answers.
+        let echoed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let stream = conn
+                .open_stream(mousse_net_core::mux::PriorityClass::Interactive, "echo")
+                .await
+                .ok()?;
+            let (mut rd, wr) = stream.split();
+            wr.write(b"ping").await.ok()?;
+            rd.read().await.ok()?
+        })
+        .await;
+        assert!(
+            !matches!(echoed, Ok(Some(_))),
+            "a path registered after its attempt's deadline"
+        );
+    }
+    s.host.stop().await;
+}
+
+/// The won tuple keeps its admission place until its attempt retired, so
+/// no second handshake from it can be admitted in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_source_stays_reserved_until_the_attempt_retires() {
+    let s = setup().await;
+    let seen = Arc::new(AtomicUsize::new(usize::MAX));
+    let (p, k) = (Arc::downgrade(&s.host_punch), seen.clone());
+    s.host_punch.set_before_retire_hook(move || {
+        if let Some(p) = p.upgrade() {
+            k.store(
+                p.admission_busy_for_tests(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
+    });
+    within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await
+    .unwrap();
+    for _ in 0..100 {
+        if seen.load(std::sync::atomic::Ordering::SeqCst) != usize::MAX {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let busy = seen.load(std::sync::atomic::Ordering::SeqCst);
+    assert_ne!(busy, usize::MAX, "the won path never retired");
+    assert!(
+        busy >= 1,
+        "the source was released before its attempt retired"
+    );
+    s.host.stop().await;
+}
+
+/// An "off" that lands after the resume task saw "on" but before it
+/// reopened the socket still wins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_off_during_a_resume_wins() {
+    let s = setup().await;
+    let p = s.caller_punch.clone();
+    p.socket().local_addr(false).unwrap();
+    p.set_enabled(false);
+    let weak = Arc::downgrade(&p);
+    let fired = Arc::new(AtomicUsize::new(0));
+    let f = fired.clone();
+    p.set_before_resume_hook(move || {
+        f.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(p) = weak.upgrade() {
+            p.set_enabled(false);
+        }
+    });
+    p.set_enabled(true);
+    for _ in 0..100 {
+        if fired.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        fired.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "no resume ran"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!p.enabled());
+    assert!(
+        p.socket().endpoint(false).is_err(),
+        "an older resume reopened the socket after an off"
     );
     s.host.stop().await;
 }
