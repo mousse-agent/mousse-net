@@ -429,9 +429,10 @@ Then Phase 7 adds:
   went out count as progress. It tracks whether anything was sent after
   the last ACK (a frame handed to the path, more packets with no new ACK,
   or its own PING). At `QUIC_DEAD_PATH_MS` without an ACK it closes the
-  path `Unresponsive` only if no ACK came at all, something was sent
-  after the last one, or data waits; otherwise the path just went quiet
-  and it sleeps again. While stream data waits to go out (the peer's
+  path `Unresponsive` only if something was sent after the last ACK or
+  data waits; otherwise the path just went quiet (a write that only
+  waited, its stream since reset, counts as nothing sent) and it sleeps
+  again. While stream data waits to go out (the peer's
   credit or a full queue), it stays armed and sends one mux `PING` per
   `QUIC_DEAD_PATH_MS / 2` to draw ACKs. Anything the peer sends on the
   mux clears it. Quinn's own idle timeout (30 s, no keep-alive) is

@@ -122,8 +122,6 @@ struct Watchdog {
     /// When it last sent a PING to draw acknowledgements, while a write
     /// waits.
     pinged: Option<Instant>,
-    /// An acknowledgement came while armed.
-    saw_ack: bool,
     /// Something was sent after the last acknowledgement.
     sent_since_ack: bool,
 }
@@ -1197,7 +1195,7 @@ impl Driver {
                     if let Some(tx) = slot.take() {
                         let _ = tx.send(frame);
                         self.writer_busy = true;
-                        self.arm_watchdog();
+                        self.arm_watchdog(true);
                     }
                 }
             }
@@ -1407,13 +1405,13 @@ impl Driver {
 
     /// A frame went to the writer: arm the watchdog of a direct QUIC path
     /// if it sleeps.
-    fn arm_watchdog(&mut self) {
+    fn arm_watchdog(&mut self, sent: bool) {
         // Control (tests only): no watchdog, only the mux's liveness.
         if cfg!(mousse_control = "quic-no-dead-path") {
             return;
         }
         if let Some(dog) = self.watchdog.as_mut() {
-            dog.sent_since_ack = true;
+            dog.sent_since_ack |= sent;
             return;
         }
         let Some(probe) = &self.probe else { return };
@@ -1423,8 +1421,7 @@ impl Driver {
             progress: now,
             check: now + self.watchdog_tick(),
             pinged: None,
-            saw_ack: false,
-            sent_since_ack: true,
+            sent_since_ack: sent,
         });
     }
 
@@ -1474,7 +1471,6 @@ impl Driver {
                 return;
             }
             dog.progress = now;
-            dog.saw_ack = true;
             dog.sent_since_ack = false;
         } else if stats.sent > dog.base.sent {
             dog.sent_since_ack = true;
@@ -1494,9 +1490,10 @@ impl Driver {
         let dead_at = dog.progress + self.limits.dead_path;
         if now >= dead_at {
             self.watchdog = None;
-            // Everything sent was acknowledged and nothing waits: the
-            // path went quiet, not dead.
-            if dog.saw_ack && !dog.sent_since_ack && !waiting {
+            // Nothing sent since the last acknowledgement (or at all: a
+            // write that only waited, its stream since reset) and nothing
+            // waits: the path went quiet, not dead.
+            if !dog.sent_since_ack && !waiting {
                 return;
             }
             self.reason.get_or_insert(CloseReason::Unresponsive);
@@ -1609,7 +1606,7 @@ impl Driver {
                         self.blocked.push((stream, reply));
                         // Data queued, even with no credit to send it:
                         // the path is watched until it goes out.
-                        self.arm_watchdog();
+                        self.arm_watchdog(false);
                     }
                     Err(e) => {
                         let _ = reply.send(Err(stream_err(e)));
@@ -3127,6 +3124,52 @@ mod tests {
         assert!(
             took < Duration::from_millis(1_000 + DEAD_PATH_MS + 300),
             "closed {took:?} after the cut"
+        );
+    }
+
+    /// A write queued on a stream with no credit arms the watchdog with
+    /// nothing sent. A peer RESET of that stream then leaves nothing to
+    /// wait for: with no more traffic the healthy path stays open.
+    #[tokio::test]
+    async fn dead_path_reset_of_a_credit_blocked_stream_leaves_the_path_open() {
+        let path = FakePath::default();
+        let (conn, mut peer, _valve) = quic_path(&path).await;
+        let stream = within(
+            "open",
+            conn.open_stream(PriorityClass::Interactive, "terminal"),
+        )
+        .await
+        .unwrap();
+        let id = stream.id();
+        // Use up the stream's credit; the peer reads it all and returns
+        // none, and every packet is acknowledged.
+        let credit = mousse_net_core::mux::INITIAL_CREDIT as usize;
+        stream.writer.write(&vec![3; credit]).await.unwrap();
+        let mut got = 0;
+        while got < credit {
+            let from = peer.frames.len();
+            assert!(within("data", peer.read_until(|f| matches!(f, Frame::Data { .. }))).await);
+            got += data_of(&peer.frames[from..])
+                .iter()
+                .map(|d| d.len())
+                .sum::<usize>();
+        }
+        path.send();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        path.ack();
+        // The watchdog settles and sleeps.
+        tokio::time::sleep(Duration::from_millis(DEAD_PATH_MS + 200)).await;
+        assert!(!matches!(conn.status(), ConnStatus::Closed(_)));
+        // One more byte waits for credit: armed, nothing sent.
+        stream.writer.write(&[4]).await.unwrap();
+        // The peer resets the stream at once and says nothing more.
+        peer.mux.reset(id, ErrorCode::Cancelled).unwrap();
+        peer.flush().await;
+        tokio::time::sleep(Duration::from_millis(3 * DEAD_PATH_MS)).await;
+        assert!(
+            !matches!(conn.status(), ConnStatus::Closed(_)),
+            "{:?}",
+            conn.status()
         );
     }
 }
