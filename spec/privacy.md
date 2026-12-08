@@ -180,13 +180,15 @@ A session that starts through a relay may move to a direct QUIC path
   the other its candidates: its LAN addresses and, once relay observation
   is on, the public address the relay saw. A relayed session hid these. A
   successful punch also shows each side the other's UDP source.
-- **Who may learn them.** A per-peer "connect directly" setting decides
-  whether this device offers or answers a punch with that peer. It is on
-  for the owner's own devices and off by default for Teams grants. With
-  it off, no candidate goes to that peer and the session stays relayed.
-  The helper's `MOUSSE_NET_QUIC` switch (off by default) turns direct QUIC
-  off for every peer: no UDP socket is opened and `mousse-punch` streams
-  are refused.
+- **Who may learn them.** A per-peer "connect directly" setting (on for
+  the owner's own devices, off by default for Teams grants) is planned
+  but deferred. Until it exists, only grants with role `owner` punch, on
+  both sides: a caller offers only to hosts where its grant is `owner`,
+  and a host refuses `mousse-punch` (`REFUSED_STREAM`) on any other
+  grant, so no candidate reaches a non-owner peer and its session stays
+  relayed. The global control is the helper's `MOUSSE_NET_QUIC` switch
+  (off by default): off, no UDP socket is opened and `mousse-punch`
+  streams are refused for every peer.
 - **Only peers with a live grant.** Offers are answered only on a
   connection bound to a live grant; removing the grant cancels armed
   attempts. A peer never learns which of its candidates were reached
