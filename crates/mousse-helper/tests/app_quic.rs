@@ -26,7 +26,7 @@ const FAST: [(&str, &str); 3] = [
 
 struct Fx {
     relay: Relay,
-    _a_end: Endpoint,
+    a_end: Endpoint,
     _b_end: Endpoint,
     a: App,
     b: App,
@@ -35,6 +35,11 @@ struct Fx {
 /// Paired A (host, on a relay) and B (caller, the relay route approved),
 /// with B's own route to A dead. Both run with `MOUSSE_NET_QUIC=quic`.
 fn setup(tag: &str, quic: &'static str) -> Fx {
+    setup_as(tag, quic, None)
+}
+
+/// [`setup`], B paired with `role` (default: owner).
+fn setup_as(tag: &str, quic: &'static str, role: Option<&str>) -> Fx {
     let mut env = FAST.to_vec();
     env.push(("QUIC", quic));
     let relay = Relay::start();
@@ -46,7 +51,7 @@ fn setup(tag: &str, quic: &'static str) -> Fx {
     assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
     let mut b = b_end.app("peerB", &env);
     b.hello();
-    pair_apps(&mut a, &mut b);
+    pair_as(&mut a, &mut b, role);
     let b_id = b.identity.clone();
     wait_until("A lists B's caller key", || {
         let list = a.call("grants.list", json!({}));
@@ -86,10 +91,28 @@ fn setup(tag: &str, quic: &'static str) -> Fx {
     b.hello();
     Fx {
         relay,
-        _a_end: a_end,
+        a_end,
         _b_end: b_end,
         a,
         b,
+    }
+}
+
+/// Pair B with A, granted `role` if given.
+fn pair_as(a: &mut App, b: &mut App, role: Option<&str>) {
+    let fields = role.map_or(json!({}), |role| json!({"role": role}));
+    let invite = a.call("invite.create", fields);
+    let invitation = invite["invitation"].as_str().unwrap().to_owned();
+    let join_id = b.start("join", json!({"ticket": invite["uri"], "pinned": true}));
+    let approval = a.event("approval", |m| m["invitation"] == invitation.as_str());
+    a.call(
+        "approval.answer",
+        json!({"request": approval["request"], "yes": true}),
+    );
+    let join = b.reply(join_id);
+    assert!(join.get("error").is_none(), "join: {join}");
+    if let Some(role) = role {
+        assert_eq!(join["role"], role, "{join}");
     }
 }
 
@@ -224,4 +247,85 @@ fn with_quic_off_the_session_stays_relayed() {
         .events("conn.up")
         .iter()
         .all(|m| m["route"]["kind"] != "quic"));
+}
+
+/// Moved to QUIC: returns (relayed, quic) after `path.reopened`.
+fn move_to_quic(fx: &mut Fx) -> (u64, u64) {
+    let relayed = nth_up(&fx.b, 0)["conn"].as_u64().unwrap();
+    let reopen = fx.b.event("path.reopen", |m| m["from"] == relayed);
+    let quic = reopen["conn"].as_u64().unwrap();
+    (relayed, quic)
+}
+
+/// A bulk transfer opened on the QUIC path before the app reopened on it
+/// keeps going across the switch and arrives whole.
+#[test]
+fn a_transfer_in_flight_crosses_the_handoff() {
+    let mut fx = setup("q3", "1");
+    let (relayed, quic) = move_to_quic(&mut fx);
+    let blob = pattern(1 << 20, 3);
+    let (head, tail) = blob.split_at(blob.len() / 2);
+    let before = fx.a.events("stream.incoming").len();
+    let h = fx.b.open(quic, "mousse.blob", "bulk");
+    fx.b.send(h, head, false);
+    let incoming = fx.a.wait("the incoming stream", WAIT, |st| {
+        st.messages
+            .iter()
+            .filter(|m| m["ev"] == "stream.incoming")
+            .nth(before)
+            .cloned()
+    });
+    let ah = incoming["handle"].as_u64().unwrap() as u32;
+    fx.a.accept(ah);
+    fx.a.credit(ah, 1 << 24);
+    let reply = fx.b.call("path.reopened", json!({"conn": quic}));
+    assert!(reply.get("error").is_none(), "{reply}");
+    fx.b.event("conn.down", |m| m["conn"] == relayed);
+    fx.b.send(h, tail, true);
+    assert_eq!(fx.a.until_fin(ah, WAIT), blob);
+}
+
+/// When the QUIC path dies the keeper redials relay first, and streams
+/// work again.
+#[test]
+fn the_relay_carries_the_host_again_when_the_quic_path_dies() {
+    let mut fx = setup("q4", "1");
+    let (_relayed, quic) = move_to_quic(&mut fx);
+    fx.b.call("path.reopened", json!({"conn": quic}));
+    // A goes away and comes back: the QUIC path dies with it.
+    fx.a.kill();
+    let mut env = FAST.to_vec();
+    env.push(("QUIC", "1"));
+    fx.a = fx.a_end.app("hostA", &env);
+    fx.a.hello();
+    fx.b.event("conn.down", |m| m["conn"] == quic);
+    let again = nth_up(&fx.b, 2);
+    assert_eq!(again["route"]["kind"], "relay", "{again}");
+    carry(
+        &mut fx.b,
+        again["conn"].as_u64().unwrap(),
+        &mut fx.a,
+        "mousse.rpc",
+        "interactive",
+        b"relayed again",
+    );
+}
+
+/// A grant that is not the owner's gets no QUIC path: B sends no offer
+/// (so no candidates) and the session stays relayed.
+#[test]
+fn a_non_owner_grant_gets_no_quic_path() {
+    let fx = setup_as("q5", "1", Some("member"));
+    let relayed = nth_up(&fx.b, 0);
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    std::thread::sleep(Duration::from_millis(3_000));
+    assert!(fx.b.events("path.reopen").is_empty());
+    assert!(fx
+        .a
+        .events("conn.up")
+        .iter()
+        .all(|m| m["route"]["kind"] != "quic"));
+    // No attempt was made: the host never saw an offer.
+    let log = std::fs::read_to_string(fx.b.dir.join("helper.log")).unwrap_or_default();
+    assert!(!log.contains("QUIC"), "B tried to punch: {log}");
 }
