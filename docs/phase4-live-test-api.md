@@ -258,7 +258,7 @@ with the hooks below applied.
   ciphertext). A slot at its first version disappears, not as a deletion
   (it may be created again).
 
-**`GET /internal/test/paths_reports`** (no stand-in method yet)
+**`GET /internal/test/paths_reports`** → `live_paths_reports()` (live mode only; the in-memory stand-in records no path reports)
 - Response:
   ```json
   {"reports": [{
