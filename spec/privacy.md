@@ -171,6 +171,33 @@ one new handle per device and relay per day by default.
   loopback recorder, and refuse and log any other connection out of the
   test cell.
 
+## Direct QUIC (Phase 7)
+
+A session that starts through a relay may move to a direct QUIC path
+([`docs/phase7-quic-design.md`](../docs/phase7-quic-design.md)).
+
+- **The two peers learn each other's addresses.** To punch, each side sends
+  the other its candidates: its LAN addresses and, once relay observation
+  is on, the public address the relay saw. A relayed session hid these. A
+  successful punch also shows each side the other's UDP source.
+- **Who may learn them.** A per-peer "connect directly" setting decides
+  whether this device offers or answers a punch with that peer. It is on
+  for the owner's own devices and off by default for Teams grants. With
+  it off, no candidate goes to that peer and the session stays relayed.
+  The helper's `MOUSSE_NET_QUIC` switch (off by default) turns direct QUIC
+  off for every peer: no UDP socket is opened and `mousse-punch` streams
+  are refused.
+- **Only peers with a live grant.** Offers are answered only on a
+  connection bound to a live grant; removing the grant cancels armed
+  attempts. A peer never learns which of its candidates were reached
+  beyond the one path that won.
+- **The relay** sees each side's UDP source when it observes an address,
+  and which circuit asked. It never sees the candidates (they travel
+  inside the end-to-end session) and stores and logs no addresses.
+- **On-path observers** see a QUIC flow between the two addresses, with
+  ALPN `mousse-quic/1` in the clear, its timing and sizes. Content is
+  under the outer QUIC keys and the pinned inner session.
+
 ## To be filled in by later phases
 
 These headings come from the plan. Each must say what each party can see and

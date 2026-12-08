@@ -345,6 +345,34 @@ The kit's route probe (`mousse-check probe`) sends the traffic each layer
 must stop, on every route, and checks both the close on the wire and that
 nothing reached the app.
 
+## Direct QUIC (Phase 7)
+
+Phase 7 lets a relayed session move to a direct QUIC path after a UDP
+punch ([`docs/phase7-quic-design.md`](../docs/phase7-quic-design.md) §6).
+The inner session is the same pinned TLS session as on every other route
+([`wire.md`](wire.md) 8, 9.5 and 14): QUIC adds a path, not a way in.
+
+| Threat | Defence |
+|---|---|
+| Relay amplification | Observation needs a token; the answer is no larger than the probe; rate limits; datagrams without a valid token get nothing. |
+| Spoofed observation | The answer is MAC'd under a key only the relay leg holds, and reports the datagram's source only. |
+| Refusal oracle | Tokens only on admitted call circuits; the relay's refusal path is unchanged. |
+| Punch hijack | Pings are MAC'd under the attempt's keys; the host lets QUIC in only from tuples that proved return routability; the outer certificate is pinned per attempt; inner step 1 pins the host as on any route. |
+| LAN or SSRF scanning | Candidate class and port rules, at most 8 candidates × 7 packets, only for a live grant, and no feedback to the peer about what a ping reached. |
+| State exhaustion | A bounded set of armed attempts that expire, their own pre-auth budget (`PREAUTH_QUIC`), relay token state bounded by circuits. |
+| Revocation | Removing a grant cancels its armed attempts and closes its QUIC paths with its other connections. |
+| Path flapping | A QUIC path that dies within 60 s holds attempts off (60 s doubling to 30 min), tracked apart from the LAN; at most 5 attempts per network. |
+| Unwanted disclosure | Direct QUIC is off unless switched on (`MOUSSE_NET_QUIC`), and per peer under "connect directly" ([`privacy.md`](privacy.md)). |
+
+- **Switching is the existing renewal rule.** The QUIC path is a candidate
+  until the app reopens its channels on it (`path.reopened`); only then
+  does the relayed path close with `PATH_REPLACED`. A LAN path still wins
+  outright; a QUIC path takes over unless the relay is quicker by more
+  than 30 ms. When the QUIC path dies, the caller redials relay first.
+- **Bulk follows the path.** On a QUIC path bulk rides the direct
+  session; the relay's bulk companion ends with the relayed path.
+- Every row has a must-fail control in `checks/phase7.toml`.
+
 ## Residual risks in Phase 0
 
 - In-person approval relies on the owner checking that the device is next to
