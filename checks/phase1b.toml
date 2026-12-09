@@ -137,12 +137,15 @@ id = "phase1b.send-link"
 title = "Pair by link and code; every tampered field fails as §5.5; three wrong codes end the invitation and the flow, and reopening fails on both sides; fresh and expired swapped links never end already-paired; completion records; crashes after confirmation, after the completion record and with a pre-existing pin recover correctly"
 plan = "docs/phase1b-design.md §5 and §15 (E11)"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
-min_tests = 22
+min_tests = 23
 waits = [{ slice = "E11", paths = ["crates/mousse-helper/tests/app_link.rs"] }]
 local = [
   { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_link", "--no-fail-fast"] },
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "--test", "loopback", "a_cancelled_join_with_a_queued_code_does_nothing_more", "--no-fail-fast"] },
   { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_link", "--no-fail-fast"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-net-io", "--test", "loopback", "a_cancelled_join_with_a_queued_code_does_nothing_more", "--no-fail-fast"] },
   { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_link", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "--test", "loopback", "a_cancelled_join_with_a_queued_code_does_nothing_more", "--no-fail-fast"] },
 ]
 control = [
   { name = "journal-pins-link", breaks = "a consented send-link join counts the ticket's host as pinned", env = { RUSTFLAGS = '--cfg mousse_control="journal-pins-link"' } },
@@ -158,6 +161,7 @@ control = [
   { name = "same-code-after-failure", breaks = "the host keeps showing the failed attempt's code", env = { RUSTFLAGS = '--cfg mousse_control="same-code-after-failure"' } },
   { name = "done-pin-only", breaks = "completion recovery saves the pin but not the peer's routes and approvals, so a replay has neither", env = { RUSTFLAGS = '--cfg mousse_control="done-pin-only"' } },
   { name = "pin-stored-memory-only", breaks = "replay after a restart settles only the in-memory flow, so the pending mark on disk stays", env = { RUSTFLAGS = '--cfg mousse_control="pin-stored-memory-only"' } },
+  { name = "cancelled-join-acts", breaks = "a cancelled join's connection still acts after its hold is released, so a queued code spends an attempt and writes the flow record", env = { RUSTFLAGS = '--cfg mousse_control="cancelled-join-acts"' } },
 ]
 
 # ---------------------------------------------------------------------------
