@@ -122,7 +122,11 @@ impl PathStats {
             return None;
         }
         let var = self.rtt.saturating_sub(self.min_rtt).max(self.rtt / 4);
-        Some(self.rtt + (var * 4).max(GRANULARITY) + MAX_ACK_DELAY)
+        Some(
+            self.rtt
+                .saturating_add(var.saturating_mul(4).max(GRANULARITY))
+                .saturating_add(MAX_ACK_DELAY),
+        )
     }
 
     /// How long a send may go unanswered on this path:
@@ -131,8 +135,9 @@ impl PathStats {
     /// buffers) gets up to `cap` (`QUIC_DEAD_PATH_MAX_MS`).
     pub fn dead_window(&self, floor: Duration, cap: Duration) -> Duration {
         let cap = cap.max(floor);
-        self.pto()
-            .map_or(floor, |pto| (pto * DEAD_PATH_PTOS).clamp(floor, cap))
+        self.pto().map_or(floor, |pto| {
+            pto.saturating_mul(DEAD_PATH_PTOS).clamp(floor, cap)
+        })
     }
 }
 
@@ -1159,6 +1164,25 @@ fn mux_limits(limits: &Limits, streams: &StreamAdmission) -> CoreLimits {
         .unwrap_or(core)
 }
 
+/// How much longer than the longest dead-path window the mux waits for a
+/// `PONG` on a direct QUIC path: the watchdog checks every 250 ms and its
+/// window starts at the first unanswered send, never after the probe.
+pub const QUIC_PONG_MARGIN_MS: u64 = 1_000;
+
+/// The mux's `PONG` wait on a direct QUIC path:
+/// `max(LIVENESS_PONG_WAIT_MS, QUIC_DEAD_PATH_MAX_MS + QUIC_PONG_MARGIN_MS)`.
+/// The dead-path window never exceeds `QUIC_DEAD_PATH_MAX_MS`, so the
+/// watchdog always decides a transport cut first; the mux check still
+/// closes a peer whose transport acknowledges but whose mux never answers.
+fn quic_pong_wait_ms(limits: &Limits) -> u64 {
+    limits.core().liveness_pong_wait_ms().max(
+        limits
+            .io()
+            .quic_dead_path_max_ms()
+            .saturating_add(QUIC_PONG_MARGIN_MS),
+    )
+}
+
 /// Start the driver task for one connection.
 pub(crate) fn spawn<P: Pipe>(
     start: Start<P>,
@@ -1184,12 +1208,16 @@ pub(crate) fn spawn<P: Pipe>(
         peer_hello: peer_hello.clone(),
         shutting: shutting.clone(),
     };
+    let mut mux = Mux::with_limits(
+        start.side,
+        start.clock.mono(),
+        &mux_limits(&start.limits, &start.streams),
+    );
+    if start.probe.is_some() {
+        mux.set_pong_wait_ms(quic_pong_wait_ms(&start.limits));
+    }
     let driver = Driver {
-        mux: Mux::with_limits(
-            start.side,
-            start.clock.mono(),
-            &mux_limits(&start.limits, &start.streams),
-        ),
+        mux,
         limits: DriverLimits::new(&start.limits),
         admit: start.streams.connection(),
         permits: HashMap::new(),
@@ -3120,7 +3148,16 @@ mod tests {
         let limits = Limits::DEFAULT
             .with_overrides(&[("QUIC_DEAD_PATH_MS", DEAD_PATH_MS)])
             .unwrap();
-        let (conn, mut peer, valve, _clock) = connected_probed(
+        let (conn, peer, valve, _clock) = quic_path_limits(path, limits).await;
+        (conn, peer, valve)
+    }
+
+    /// [`quic_path`] with the connection's own `limits`, and its clock.
+    async fn quic_path_limits(
+        path: &FakePath,
+        limits: Limits,
+    ) -> (Connection, Peer, Valve, Arc<ManualClock>) {
+        let (conn, mut peer, valve, clock) = connected_probed(
             3_600,
             limits,
             StreamAdmission::new(&limits),
@@ -3149,7 +3186,7 @@ mod tests {
         path.send();
         path.ack();
         tokio::time::sleep(Duration::from_millis(30)).await;
-        (conn, peer, valve)
+        (conn, peer, valve, clock)
     }
 
     /// Data sent on a QUIC path that gets no acknowledgement closes it as
@@ -3557,6 +3594,133 @@ mod tests {
         assert!(
             took < Duration::from_millis(DEAD_PATH_MS + 250),
             "closed {took:?} after the send"
+        );
+    }
+
+    /// The limits of the mux-liveness tests below: the mux's own timers
+    /// run on the manual clock, rechecked every 20 ms of real time.
+    fn liveness_limits() -> Limits {
+        Limits::DEFAULT
+            .with_overrides(&[
+                ("QUIC_DEAD_PATH_MS", DEAD_PATH_MS),
+                ("KEEPALIVE_MS", 1_000),
+                ("CLOCK_RECHECK_MS", 20),
+            ])
+            .unwrap()
+    }
+
+    /// A slow direct QUIC path (srtt 1.5 s: a dead-path window of 10 s)
+    /// whose transport keeps acknowledging, so its watchdog never fires.
+    async fn slow_quic_path() -> (
+        Connection,
+        Peer,
+        Arc<ManualClock>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let path = FakePath::default();
+        path.set_rtt(Duration::from_millis(1_500), Duration::from_millis(100));
+        let (conn, peer, _valve, clock) = quic_path_limits(&path, liveness_limits()).await;
+        let acks = tokio::spawn(async move {
+            loop {
+                path.ack();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        (conn, peer, clock, acks)
+    }
+
+    /// Move the mux's (frozen) clock on by `ms` and let the driver see it.
+    async fn after_mono(clock: &ManualClock, ms: u64) {
+        clock.advance_mono(ms);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    /// Send a small interactive call the peer never answers, and wait for
+    /// the mux's liveness probe that follows it after 1 s.
+    async fn unanswered_call(conn: &Connection, peer: &mut Peer, clock: &ManualClock) {
+        clock.freeze_mono();
+        let stream = within(
+            "open",
+            conn.open_stream(PriorityClass::Interactive, "terminal"),
+        )
+        .await
+        .unwrap();
+        stream.writer.write(b"ls\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        after_mono(clock, Limits::DEFAULT.core().liveness_call_probe_ms()).await;
+        assert!(within("PING", peer.read_until(|f| matches!(f, Frame::Ping { .. }))).await);
+        std::mem::forget(stream);
+    }
+
+    fn is_open(conn: &Connection) -> bool {
+        !matches!(conn.status(), ConnStatus::Closed(_))
+    }
+
+    /// On a slow QUIC path the mux waits longer than the dead-path window
+    /// for its `PONG`: an interactive call whose `PONG` would take 6 s
+    /// leaves the connection open (TCP's 1 s + 4 s would have closed it).
+    /// Fails if QUIC paths keep the 4 s `PONG` wait.
+    #[tokio::test]
+    async fn mux_liveness_slow_quic_call_outlasts_the_tcp_wait() {
+        let (conn, mut peer, clock, acks) = slow_quic_path().await;
+        unanswered_call(&conn, &mut peer, &clock).await;
+        after_mono(&clock, 6_000).await;
+        assert!(is_open(&conn), "{:?}", conn.status());
+        acks.abort();
+    }
+
+    /// A quiet QUIC path's keepalive whose `PONG` would take 5 s leaves the
+    /// connection open. Fails if QUIC paths keep the 4 s `PONG` wait.
+    #[tokio::test]
+    async fn mux_liveness_quiet_quic_keepalive_outlasts_the_tcp_wait() {
+        let (conn, mut peer, clock, acks) = slow_quic_path().await;
+        clock.freeze_mono();
+        after_mono(&clock, 1_000).await;
+        assert!(within("PING", peer.read_until(|f| matches!(f, Frame::Ping { .. }))).await);
+        after_mono(&clock, 5_000).await;
+        assert!(is_open(&conn), "{:?}", conn.status());
+        acks.abort();
+    }
+
+    /// A wedged peer, whose transport acknowledges but whose mux never
+    /// answers, still closes as unresponsive once the QUIC `PONG` wait
+    /// (`QUIC_DEAD_PATH_MAX_MS` + 1 s) runs out. Fails if the mux's
+    /// liveness check is dropped on QUIC paths.
+    #[tokio::test]
+    async fn mux_liveness_wedged_quic_peer_still_closes() {
+        let (conn, mut peer, clock, acks) = slow_quic_path().await;
+        unanswered_call(&conn, &mut peer, &clock).await;
+        let wait = quic_pong_wait_ms(&liveness_limits());
+        assert_eq!(wait, 11_000);
+        after_mono(&clock, wait - 200).await;
+        assert!(is_open(&conn), "{:?}", conn.status());
+        after_mono(&clock, 400).await;
+        assert_eq!(
+            within("closed", conn.closed()).await,
+            CloseReason::Unresponsive
+        );
+        acks.abort();
+    }
+
+    /// TCP and relay paths keep the 1 s + 4 s timing: an unanswered call
+    /// closes once the 4 s `PONG` wait runs out. Fails if the longer QUIC
+    /// wait reaches connections without a path probe.
+    #[tokio::test]
+    async fn mux_liveness_tcp_keeps_the_four_second_wait() {
+        let (conn, mut peer, _valve, clock) = connected_limits(
+            3_600,
+            liveness_limits(),
+            StreamAdmission::new(&liveness_limits()),
+        )
+        .await;
+        unanswered_call(&conn, &mut peer, &clock).await;
+        let wait = Limits::DEFAULT.core().liveness_pong_wait_ms();
+        after_mono(&clock, wait - 200).await;
+        assert!(is_open(&conn), "{:?}", conn.status());
+        after_mono(&clock, 400).await;
+        assert_eq!(
+            within("closed", conn.closed()).await,
+            CloseReason::Unresponsive
         );
     }
 }
