@@ -86,7 +86,7 @@ impl Quic {
     /// `lan` route. Needs a tokio runtime when on.
     pub fn new(limits: &HelperLimits, loopback: bool) -> Self {
         let puncher = switched_on(limits).then(|| {
-            let (socket, inbound) = Socket::new(SocketConfig::default());
+            let (socket, inbound) = Socket::new(socket_config(test_loopback()));
             let puncher = Puncher::start(
                 socket,
                 inbound.punch,
@@ -197,6 +197,26 @@ impl Quic {
     fn held_off(&self, pin: &IdentityPublicKey, now: Instant) -> Option<Instant> {
         self.flaps.held_off(pin, PathKind::Quic, now)
     }
+}
+
+/// Where the QUIC socket binds: every interface, or with the debug test
+/// hook `MOUSSE_HELPER_TEST_LOOPBACK=1` loopback only (as the TCP
+/// listener), so nothing a test starts listens beyond this computer.
+fn socket_config(loopback_only: bool) -> SocketConfig {
+    if loopback_only {
+        SocketConfig {
+            v4: (Ipv4Addr::LOCALHOST, 0).into(),
+            v6: (std::net::Ipv6Addr::LOCALHOST, 0).into(),
+        }
+    } else {
+        SocketConfig::default()
+    }
+}
+
+/// The debug test hook `MOUSSE_HELPER_TEST_LOOPBACK=1`; never in release
+/// builds.
+fn test_loopback() -> bool {
+    cfg!(debug_assertions) && std::env::var("MOUSSE_HELPER_TEST_LOOPBACK").as_deref() == Ok("1")
 }
 
 /// Tests (debug builds only): while the file `MOUSSE_HELPER_TEST_UDP_CUT_FILE`
@@ -1083,6 +1103,16 @@ mod tests {
         assert!(punches_for("Role(\"owner\")"));
         assert!(!punches_for("member"));
         assert!(!punches_for("viewer"));
+    }
+
+    /// Under the test hook the QUIC socket binds loopback only; otherwise
+    /// every interface.
+    #[test]
+    fn the_test_hook_binds_the_quic_socket_on_loopback() {
+        let test = socket_config(true);
+        assert!(test.v4.ip().is_loopback() && test.v6.ip().is_loopback());
+        let prod = socket_config(false);
+        assert!(prod.v4.ip().is_unspecified() && prod.v6.ip().is_unspecified());
     }
 
     /// On by default; 0 is the kill switch. Fails under

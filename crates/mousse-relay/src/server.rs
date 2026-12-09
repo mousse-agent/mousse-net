@@ -134,9 +134,11 @@ pub struct ServerConfig {
     pub limits: RelayLimits,
     /// Hosted mode, or `None` for a self-hosted relay. One mode per process.
     pub hosted: Option<HostedConfig>,
-    /// UDP observation port on the IP of `listen` (`relay.md` 15); 0 is
-    /// off. A bind failure turns observation off and shows in `status`.
-    pub udp_port: u16,
+    /// UDP observation port on the IP of `listen` (`relay.md` 15): `None`
+    /// is the TCP listener's bound port number (also when `listen` asks
+    /// for an ephemeral port), `Some(0)` is off. A bind failure turns
+    /// observation off and shows in `status`.
+    pub udp_port: Option<u16>,
 }
 
 /// Hosted mode's settings.
@@ -522,11 +524,13 @@ async fn start_inner(
         .map_err(|e| format!("cannot listen on {}: {e}", config.listen))?;
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
     let mut relay = relay;
-    let udp = if config.udp_port == 0 {
+    // The default follows the port TCP actually bound.
+    let udp_port = config.udp_port.unwrap_or(local_addr.port());
+    let udp = if udp_port == 0 {
         let _ = config.state.write_observe_status("off");
         None
     } else {
-        let at = SocketAddr::new(config.listen.ip(), config.udp_port);
+        let at = SocketAddr::new(config.listen.ip(), udp_port);
         match tokio::net::UdpSocket::bind(at).await {
             Ok(socket) => {
                 let addr = socket.local_addr().map_err(|e| e.to_string())?;

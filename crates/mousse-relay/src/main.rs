@@ -205,9 +205,8 @@ fn run(cli: Cli) -> Result<(), String> {
             let dir = StateDir::open(&cli.state).map_err(s)?;
             let (_, port, _) = dir.public().map_err(s)?;
             let listen = listen.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], port)));
-            // Observation is on by default, on the TCP listener's port
-            // number.
-            let udp_port = udp_port.unwrap_or(listen.port());
+            // Observation is on by default (`None`), on the port number
+            // TCP binds.
             let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
             rt.block_on(async move {
                 let running = server::start(ServerConfig {

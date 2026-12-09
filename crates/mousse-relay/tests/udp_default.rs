@@ -50,6 +50,11 @@ impl Drop for Running {
 /// Init a relay on `port` and run it with `extra` args, until its status
 /// names the observation state.
 fn run(tag: &str, port: u16, extra: &[&str]) -> (Running, serde_json::Value) {
+    run_on(tag, port, port, extra)
+}
+
+/// [`run`], listening on `listen_port` (0: an ephemeral port).
+fn run_on(tag: &str, port: u16, listen_port: u16, extra: &[&str]) -> (Running, serde_json::Value) {
     let state = temp_dir(tag);
     let out = relay(&state)
         .args(["init", "--public", &format!("127.0.0.1:{port}")])
@@ -60,7 +65,7 @@ fn run(tag: &str, port: u16, extra: &[&str]) -> (Running, serde_json::Value) {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let listen = format!("127.0.0.1:{port}");
+    let listen = format!("127.0.0.1:{listen_port}");
     let child = relay(&state)
         .args(["run", "--listen", &listen])
         .args(extra)
@@ -77,9 +82,9 @@ fn run(tag: &str, port: u16, extra: &[&str]) -> (Running, serde_json::Value) {
             .unwrap();
         let status: serde_json::Value =
             serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
-        if !status["observe"].is_null()
-            && TcpStream::connect(listen.parse::<SocketAddr>().unwrap()).is_ok()
-        {
+        let tcp_up =
+            listen_port == 0 || TcpStream::connect(listen.parse::<SocketAddr>().unwrap()).is_ok();
+        if !status["observe"].is_null() && tcp_up {
             return (running, status);
         }
         assert!(start.elapsed() < Duration::from_secs(20), "{status:#}");
@@ -109,4 +114,22 @@ fn a_udp_port_that_cannot_bind_leaves_the_relay_on_version_1() {
     let (_relay, status) = run("taken", port, &[]);
     let observe = status["observe"].as_str().unwrap_or_default();
     assert!(observe.starts_with("failed: cannot bind"), "{status:#}");
+}
+
+/// `--listen` on an ephemeral port with no `--udp-port`: observation is
+/// on, at the port TCP bound (not port 0, which would turn it off).
+#[test]
+fn an_ephemeral_listener_observes_on_the_port_it_bound() {
+    let (_relay, status) = run_on("ephemeral", 443, 0, &[]);
+    let observe = status["observe"].as_str().unwrap_or_default();
+    let port: u16 = observe
+        .strip_prefix("on ")
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("observation is not on: {status:#}"));
+    assert_ne!(port, 0);
+    // The same number TCP bound: the relay accepts there.
+    assert!(
+        TcpStream::connect(("127.0.0.1", port)).is_ok(),
+        "{status:#}"
+    );
 }

@@ -107,6 +107,9 @@ impl Endpoint {
     pub fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(bin());
         loopback_only(&mut cmd);
+        // A test gets the default direct QUIC unless it sets `QUIC`
+        // itself: the runner's own `MOUSSE_NET_QUIC` never leaks in.
+        cmd.env_remove("MOUSSE_NET_QUIC");
         cmd.arg("--state")
             .arg(&self.dir)
             .arg("--insecure-file-key")
