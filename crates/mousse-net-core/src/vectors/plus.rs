@@ -321,9 +321,9 @@ fn node() -> J {
         stats: NodeStats {
             conns_443: 17,
             udp_observe_on: true,
-            nic_tx_bps: 1_000_000,
-            nic_rx_bps: 2_000_000,
-            cpu_permille: 125,
+            nic_tx_bps: Some(1_000_000),
+            nic_rx_bps: Some(2_000_000),
+            cpu_permille: Some(125),
             mem_used_bytes: 64 << 20,
             fd_used: 90,
             build_sha: "0123abcd".into(),
@@ -334,14 +334,41 @@ fn node() -> J {
         NodeSync::open(&sync_env, &report.public_key()),
         Ok(sync.clone())
     );
+    // A node that has not measured its rates (its first sample) omits
+    // keys 3-5 of the stats.
+    let unmeasured = NodeSync {
+        relay_id: relay_id(),
+        issued_at: T + 60,
+        stats: NodeStats {
+            nic_tx_bps: None,
+            nic_rx_bps: None,
+            cpu_permille: None,
+            ..sync.stats.clone()
+        },
+    };
+    let unmeasured_env = unmeasured.sign(&report);
+    assert_eq!(
+        NodeSync::open(&unmeasured_env, &report.public_key()),
+        Ok(unmeasured.clone())
+    );
+    // An older Plus sends no issuer generation (key 4).
     let sync_answer = SyncAnswer {
         issuer_keys: vec![*issuer_key().public_key().as_bytes()],
         desired_state: "active".into(),
         plus_time_ms: T * 1000,
+        issuer_generation: None,
     };
     assert_eq!(
         SyncAnswer::decode(&sync_answer.encode()),
         Ok(sync_answer.clone())
+    );
+    let sync_answer_gen = SyncAnswer {
+        issuer_generation: Some(7),
+        ..sync_answer.clone()
+    };
+    assert_eq!(
+        SyncAnswer::decode(&sync_answer_gen.encode()),
+        Ok(sync_answer_gen.clone())
     );
     json!({
         "enroll": signed("node_enroll", enroll_env, json!({
@@ -373,11 +400,29 @@ fn node() -> J {
                 "build_sha": sync.stats.build_sha,
             },
         })),
+        "sync_unmeasured": signed("node_sync", unmeasured_env, json!({
+            "relay_id": hex(&unmeasured.relay_id),
+            "issued_at": unmeasured.issued_at,
+            "stats": {
+                "conns_443": unmeasured.stats.conns_443,
+                "udp_observe_on": unmeasured.stats.udp_observe_on,
+                "mem_used_bytes": unmeasured.stats.mem_used_bytes,
+                "fd_used": unmeasured.stats.fd_used,
+                "build_sha": unmeasured.stats.build_sha,
+            },
+        })),
         "sync_answer": {
             "issuer_keys": sync_answer.issuer_keys.iter().map(|k| hex(k)).collect::<Vec<_>>(),
             "desired_state": sync_answer.desired_state,
             "plus_time_ms": sync_answer.plus_time_ms,
             "body": hex(&sync_answer.encode()),
+        },
+        "sync_answer_generation": {
+            "issuer_keys": sync_answer_gen.issuer_keys.iter().map(|k| hex(k)).collect::<Vec<_>>(),
+            "desired_state": sync_answer_gen.desired_state,
+            "plus_time_ms": sync_answer_gen.plus_time_ms,
+            "issuer_generation": sync_answer_gen.issuer_generation,
+            "body": hex(&sync_answer_gen.encode()),
         },
     })
 }
