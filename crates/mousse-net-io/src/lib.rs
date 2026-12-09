@@ -143,6 +143,7 @@ pub type SharedSigner = Arc<dyn IdentitySigner + Send + Sync>;
         mousse_control = "observe-over-ipv6",
         mousse_control = "resume-stops-at-first-family",
         mousse_control = "resume-no-signal",
+        mousse_control = "cancelled-join-acts",
         mousse_control = "punch-switch-before-reopen",
         mousse_control = "punch-no-flap-holdoff",
         mousse_control = "punch-races-dial",
@@ -399,6 +400,8 @@ pub const CONTROL: Option<&str> = if cfg!(mousse_control = "skip-pin-check") {
     Some("resume-stops-at-first-family")
 } else if cfg!(mousse_control = "resume-no-signal") {
     Some("resume-no-signal")
+} else if cfg!(mousse_control = "cancelled-join-acts") {
+    Some("cancelled-join-acts")
 } else if cfg!(mousse_control = "punch-switch-before-reopen") {
     Some("punch-switch-before-reopen")
 } else if cfg!(mousse_control = "punch-no-flap-holdoff") {

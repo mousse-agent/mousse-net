@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::future::Future;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,8 +24,8 @@ use mousse_net_io::keystore::KeyStorage;
 use mousse_net_io::pipe::{connect_tcp, route_from_addr};
 use mousse_net_io::store::GrantStore;
 use mousse_net_io::{
-    tls, Caller, Clock, Endpoint, JoinOutcome, Limits, ManualClock, NetError, NoCode, PathEvent,
-    PortChoice, TlsPolicy,
+    tls, Caller, Clock, CodeEntry, Endpoint, JoinOutcome, Limits, ManualClock, NetError, NoCode,
+    PathEvent, PortChoice, TlsPolicy,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -1120,5 +1121,94 @@ async fn a_dial_while_a_path_is_current_switches_only_after_reopening() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(fourth.status().is_live());
     assert!(fifth.status().is_live());
+    host.stop().await;
+}
+
+/// Code entry that records the attempts left on every ask.
+struct CountedCodes {
+    asks: mpsc::UnboundedSender<u8>,
+    typed: mpsc::UnboundedReceiver<String>,
+}
+
+impl CodeEntry for CountedCodes {
+    async fn code(&mut self, _retry: Option<u8>) -> Option<String> {
+        self.typed.recv().await
+    }
+
+    async fn ask(&mut self, attempts_left: u8, _retry: bool) -> Option<String> {
+        let _ = self.asks.send(attempts_left);
+        self.typed.recv().await
+    }
+}
+
+fn start_counted_join(
+    caller: Arc<Caller>,
+    host: &TestHost,
+    ticket: Ticket,
+) -> (
+    mpsc::UnboundedSender<String>,
+    mpsc::UnboundedReceiver<u8>,
+    JoinTask,
+) {
+    let (type_tx, typed) = mpsc::unbounded_channel();
+    let (asks, asks_rx) = mpsc::unbounded_channel();
+    let route = host.route();
+    let join = tokio::spawn(async move {
+        let pipe = connect_tcp(&route).await?;
+        let mut codes = CountedCodes { asks, typed };
+        caller
+            .join_with_code(pipe, &ticket, Arrival::Link, "phone", &mut codes)
+            .await
+    });
+    (type_tx, asks_rx, join)
+}
+
+/// A join cancelled with its code already queued for the connection does
+/// nothing more: the old connection spends no attempt, writes no record and
+/// sends no code exchange, and a new join of the same link starts afresh
+/// and pairs. The test polls the join itself, so the order is exact: one
+/// poll queues the code, then the join is dropped before the old
+/// connection's driver can take it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_cancelled_join_with_a_queued_code_does_nothing_more() {
+    let mut host = TestHost::start(new_signer()).await;
+    let caller = Arc::new(new_caller(new_signer()));
+    let ticket = host.invite_kind(InvitationKind::SendLink);
+
+    let (type_code, typed) = mpsc::unbounded_channel();
+    let (asks_tx, mut asks) = mpsc::unbounded_channel();
+    let pipe = connect_tcp(&host.route()).await.unwrap();
+    let mut codes = CountedCodes {
+        asks: asks_tx,
+        typed,
+    };
+    let join = caller.join_with_code(pipe, &ticket, Arrival::Link, "phone", &mut codes);
+    let mut join = Box::pin(join);
+    let code = tokio::select! {
+        r = &mut join => panic!("the join ended before asking: {:?}", r.err()),
+        got = async {
+            let code = host.next_code().await;
+            assert_eq!(within("ask", asks.recv()).await, Some(3));
+            code
+        } => got,
+    };
+    type_code.send(code).unwrap();
+    // One poll: the join takes the code, queues it, and waits.
+    std::future::poll_fn(|cx| {
+        assert!(join.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    drop(join);
+    drop(codes);
+
+    let (type_code, mut asks, join) = start_counted_join(caller.clone(), &host, ticket.clone());
+    let code = host.next_code().await;
+    // No attempt was spent and no record written by the cancelled join.
+    assert_eq!(within("ask", asks.recv()).await, Some(3));
+    type_code.send(code).unwrap();
+    let (_conn, outcome) = within("join", join).await.unwrap().unwrap();
+    assert!(matches!(outcome, JoinOutcome::Paired(_)), "{outcome:?}");
+    assert!(host.grant_of(&caller.identity()).is_some());
     host.stop().await;
 }

@@ -580,6 +580,11 @@ struct Flow<F: CodeExchangeFactory> {
     /// stored the pin ([`Caller::pin_stored`]). The live connection keeps
     /// the flow, but not the hold.
     hold: Option<FlowHold>,
+    /// The join was dropped (cancelled) before it ended. Its connection
+    /// may still run for a moment, but the flow does nothing more: no
+    /// record write, no message, no enrollment. Set under the same lock as
+    /// the hold's release, so a newer join of the ticket never overlaps it.
+    cancelled: bool,
 }
 
 impl<F: CodeExchangeFactory> Flow<F> {
@@ -612,6 +617,28 @@ impl<F: CodeExchangeFactory> Flow<F> {
 
 /// One join's flow, shared by every connection the join uses.
 type SharedJoiner<F> = Arc<Mutex<Flow<F>>>;
+
+/// Drops a join's hold on its ticket when the join itself is dropped
+/// before it ends (see `join`).
+struct ReleaseHold<F: CodeExchangeFactory>(Option<SharedJoiner<F>>);
+
+impl<F: CodeExchangeFactory> ReleaseHold<F> {
+    /// The join ended: what happens to the hold is its decision.
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: CodeExchangeFactory> Drop for ReleaseHold<F> {
+    fn drop(&mut self) {
+        if let Some(joiner) = self.0.take() {
+            let mut flow = lock_joiner(&joiner);
+            // `cancelled` first: once the hold is gone a new join may start.
+            flow.cancelled = !cfg!(mousse_control = "cancelled-join-acts");
+            flow.hold = None;
+        }
+    }
+}
 
 fn lock_joiner<F: CodeExchangeFactory>(joiner: &Mutex<Flow<F>>) -> MutexGuard<'_, Flow<F>> {
     joiner.lock().unwrap_or_else(|e| e.into_inner())
@@ -1857,10 +1884,16 @@ where
             records: self.records.clone(),
             save_failed: None,
             hold: Some(hold),
+            cancelled: false,
         }));
+        // A cancel drops this future while the connection task may still
+        // keep `joiner` for a moment: the hold goes with the future, so a
+        // new join of the ticket is not refused as still in progress.
+        let release = ReleaseHold(Some(joiner.clone()));
         let result = self
             .join_redialling(pipe, ticket, &joiner, codes, redial)
             .await;
+        release.disarm();
         let mut flow = lock_joiner(&joiner);
         if result.is_ok() && flow.pairing.outcome_pending() {
             // Held until the app stores the pin.
@@ -2170,12 +2203,26 @@ impl<F: CodeExchangeFactory> CallerRole<F> {
     }
 }
 
+impl<F: CodeExchangeFactory> CallerRole<F> {
+    /// The join was cancelled: close without a word, and touch nothing.
+    fn end_cancelled(&mut self, out: &mut Outbox) {
+        self.gate.close(ErrorCode::Cancelled);
+        out.close = Some(ErrorCode::Cancelled);
+    }
+}
+
 impl<F> ConnRole for CallerRole<F>
 where
     F: CodeExchangeFactory + Send + 'static,
     F::Exchange: Send,
 {
     fn on_start(&mut self, out: &mut Outbox) {
+        let joiner = self.joiner.clone();
+        let flow = joiner.as_deref().map(lock_joiner);
+        if flow.as_ref().is_some_and(|f| f.cancelled) {
+            self.end_cancelled(out);
+            return;
+        }
         if let Some(proof) = self.proof.take() {
             out.control.push(proof);
             self.gate.sent_join_proof();
@@ -2193,6 +2240,11 @@ where
             // the join does not reconnect (wire.md 10.6 rule 7).
             if let Some(joiner) = self.joiner.clone() {
                 let mut flow = lock_joiner(&joiner);
+                if flow.cancelled {
+                    drop(flow);
+                    self.end_cancelled(out);
+                    return;
+                }
                 let actions = flow.pairing.on_proof_timeout();
                 let actions = flow.run(actions);
                 drop(flow);
@@ -2229,6 +2281,11 @@ where
             return;
         };
         let mut flow = lock_joiner(&joiner);
+        if flow.cancelled {
+            drop(flow);
+            self.end_cancelled(out);
+            return;
+        }
         let joiner = &mut flow.pairing;
         let actions = match message {
             ControlMessage::Authorized { state } => {
@@ -2261,6 +2318,11 @@ where
         let actions = match &self.joiner {
             Some(joiner) => {
                 let mut flow = lock_joiner(joiner);
+                if flow.cancelled {
+                    drop(flow);
+                    self.end_cancelled(out);
+                    return;
+                }
                 match flow.pairing.submit_code(&code, &mut os_rng()) {
                     // The debit is saved before the attempt's first message
                     // goes out; without that save the message never does.
@@ -2282,8 +2344,10 @@ where
     fn on_closed(&mut self, reason: &CloseReason) {
         if let Some(joiner) = &self.joiner {
             let mut flow = lock_joiner(joiner);
-            let actions = flow.pairing.on_closed(reason.code());
-            flow.run(actions);
+            if !flow.cancelled {
+                let actions = flow.pairing.on_closed(reason.code());
+                flow.run(actions);
+            }
         }
         self.gate.close(reason.code().unwrap_or(ErrorCode::NoError));
         let mut paths = lock(&self.paths);

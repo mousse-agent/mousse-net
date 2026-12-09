@@ -658,9 +658,22 @@ pub(crate) fn crash_point(point: &str) {
             if let Some(file) = hold.strip_prefix(point).and_then(|r| r.strip_prefix('=')) {
                 let file = Path::new(file);
                 if std::fs::write(file, point).is_ok() {
-                    let until = std::time::Instant::now() + Duration::from_secs(60);
-                    while file.exists() && std::time::Instant::now() < until {
-                        std::thread::sleep(Duration::from_millis(20));
+                    let wait = || {
+                        let until = std::time::Instant::now() + Duration::from_secs(60);
+                        while file.exists() && std::time::Instant::now() < until {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    };
+                    // On a runtime worker, hand its queued tasks to another
+                    // worker first: only the held task may stop, not the
+                    // ones that happened to queue behind it.
+                    let worker = tokio::runtime::Handle::try_current().is_ok_and(|h| {
+                        h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+                    });
+                    if worker {
+                        tokio::task::block_in_place(wait);
+                    } else {
+                        wait();
                     }
                 }
             }
