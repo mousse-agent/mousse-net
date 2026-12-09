@@ -15,9 +15,21 @@
 //!
 //! **First pick (N4).** With no home yet, the helper times TCP connects
 //! (three tries each) to up to eight fleet candidates, all at once, and the
-//! lowest median wins; when none connects it takes Plus's order. The
-//! samples are kept for the path report. A home never changes because a
-//! nearer relay appears.
+//! lowest median wins, except that a candidate Plus lists earlier whose
+//! median is within max(15 ms, 20 %) of it wins instead (Plus orders about
+//! as near relays by headroom). Relays Plus marks full are not candidates,
+//! and busy ones only when no normal one connects; when none connects it
+//! takes Plus's order. The samples are kept for the path report.
+//!
+//! **Re-homing.** About every `MOUSSE_NET_PLUS_REHOME_CHECK_SECS`
+//! (jittered), and at least `MOUSSE_NET_PLUS_REHOME_COOLDOWN_SECS` after
+//! the last home change, a helper with no app stream open measures its
+//! home and the other candidates the same way and moves (the staged move
+//! below) when Plus asks it to move off its home (the `/v1/relays` hint:
+//! the home is busy or full, Plus asks only a share of its hosts) and a
+//! normal relay connects, or when a normal relay is nearer than the home
+//! by more than max(20 ms, 30 %) on two checks in a row. An older Plus
+//! sends no hints, so only the second applies.
 //!
 //! **Path reports (N5).** While linked, outbound paths that end are counted
 //! by kind ([`crate::app::path_report`]); once per
@@ -66,7 +78,9 @@ use crate::applog;
 use crate::plus::lease::{self, Registration, RelayCommand, RelayEvent, StatusEntry};
 use crate::plus::relay_move::{MoveAction, RelayMove};
 use crate::plus::{Failure, Plus};
-use mousse_net_core::plus::{AdmissionToken, Block, Class, PathKind, PathReport, RelayRtt};
+use mousse_net_core::plus::{
+    AdmissionToken, Block, Class, FleetLoad, PathKind, PathReport, RelayRtt,
+};
 
 /// The hosted relay state, in the endpoint's folder.
 pub const HOSTED_FILE: &str = "hosted.json";
@@ -105,6 +119,11 @@ struct HostedFile {
     /// restart within the stage window still cuts over.
     #[serde(default)]
     moving: Option<MoveRecord>,
+    /// When the home relay last changed (a first pick, a move staged by a
+    /// drain or a re-home): re-homes keep `PLUS_REHOME_COOLDOWN_SECS` from
+    /// it. Absent in an older file: no change on record.
+    #[serde(default)]
+    rehomed_at: Option<u64>,
 }
 
 /// A staged relay move, as kept on disk.
@@ -229,6 +248,10 @@ struct FleetRelay {
     relay_key: String,
     region: String,
     endpoints: Vec<String>,
+    /// Plus's load hint (normal from an older Plus).
+    load: FleetLoad,
+    /// Plus asks this helper to move off this relay if it is its home.
+    rehome: bool,
 }
 
 /// The hosted client's memory, in the relay state.
@@ -258,6 +281,11 @@ pub struct Runtime {
     paths: PathStats,
     /// A report not yet taken by Plus, and when to try again.
     report: Option<(PathReport, u64)>,
+    /// When the next re-home check is due (unset until the first fleet).
+    rehome_next: Option<u64>,
+    /// A nearer relay seen at the last re-home check, and on how many
+    /// checks in a row.
+    nearer: Option<(String, u32)>,
 }
 
 /// Whether this helper is linked to Plus now and its fleet, read within
@@ -410,20 +438,119 @@ fn median(mut times: Vec<u64>) -> Option<u64> {
     times.get(times.len().checked_sub(1)? / 2).copied()
 }
 
-/// The candidate with the lowest median (the earlier one on a tie), or
-/// the first when none was measured.
-fn pick_index(medians: &[Option<u64>]) -> usize {
-    medians
-        .iter()
-        .enumerate()
-        .filter_map(|(i, m)| m.map(|m| (m, i)))
-        .min()
-        .map_or(0, |(_, i)| i)
+/// Relays about as near as the nearest: within the larger of this and
+/// [`NEAR_BAND_PERCENT`] of its median, in ms. Plus lists such relays by
+/// headroom, so the earliest listed of them wins.
+const NEAR_BAND_MS: u64 = 15;
+/// See [`NEAR_BAND_MS`].
+const NEAR_BAND_PERCENT: u64 = 20;
+/// A relay is clearly nearer than the home when lower by more than the
+/// larger of this and [`NEARER_PERCENT`] of the home's median, in ms.
+const NEARER_MS: u64 = 20;
+/// See [`NEARER_MS`].
+const NEARER_PERCENT: u64 = 30;
+/// Checks in a row that must find the same clearly nearer relay.
+const NEARER_CHECKS: u32 = 2;
+/// A re-home check put off for open app streams is tried again after this.
+const REHOME_BUSY_RETRY_SECS: u64 = 600;
+
+/// Within the near band of `best` (ms).
+fn near(m: u64, best: u64) -> bool {
+    m <= best.saturating_add(NEAR_BAND_MS.max(best.saturating_mul(NEAR_BAND_PERCENT) / 100))
+}
+
+/// The candidate to take, in Plus's order with its medians and load
+/// hints: never a full one; busy ones only when no normal one was
+/// measured; among those the lowest median, unless one listed earlier is
+/// within the near band of it. With none measured, the first that is not
+/// full (else the first).
+fn pick_index(medians: &[Option<u64>], loads: &[FleetLoad]) -> usize {
+    let load = |i: usize| loads.get(i).copied().unwrap_or_default();
+    let measured = |want: FleetLoad| {
+        medians
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| m.map(|m| (i, m)))
+            .filter(|(i, _)| load(*i) == want)
+            .collect::<Vec<_>>()
+    };
+    let normal = measured(FleetLoad::Normal);
+    let pool = if normal.is_empty() {
+        measured(FleetLoad::Busy)
+    } else {
+        normal
+    };
+    if let Some(best) = pool.iter().map(|(_, m)| *m).min() {
+        if let Some((i, _)) = pool.iter().find(|(_, m)| near(*m, best)) {
+            return *i;
+        }
+    }
+    (0..medians.len())
+        .find(|i| load(*i) != FleetLoad::Full)
+        .unwrap_or(0)
+}
+
+/// Whether `other` (ms) is clearly nearer than the home's `home` (ms).
+fn clearly_nearer(other: u64, home: u64) -> bool {
+    other < home && home - other > NEARER_MS.max(home.saturating_mul(NEARER_PERCENT) / 100)
+}
+
+/// Why a helper moves its home on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rehome {
+    /// Plus asked it to move off its busy or full home.
+    Overload,
+    /// Another relay is clearly nearer.
+    Nearer,
+}
+
+impl Rehome {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Overload => "overload",
+            Self::Nearer => "nearer",
+        }
+    }
+}
+
+/// What a re-home check found: move for this reason (`target` is the best
+/// normal candidate, if one connected), or not. The home's own median is
+/// `home_ms`, `target_ms` the target's.
+fn rehome_reason(asked: bool, home_ms: Option<u64>, target_ms: Option<u64>) -> Option<Rehome> {
+    let target = target_ms?;
+    if asked {
+        return Some(Rehome::Overload);
+    }
+    home_ms
+        .is_some_and(|h| clearly_nearer(target, h))
+        .then_some(Rehome::Nearer)
+}
+
+/// The next re-home check after `t`: between half and all of `period`.
+fn rehome_after(t: u64, period: u64) -> u64 {
+    let half = period.div_ceil(2);
+    let r = u64::from_le_bytes(random_bytes::<8>());
+    t.saturating_add(half + r % (period - half + 1))
+}
+
+/// Debug-build test hook: connect times from the JSON file
+/// `MOUSSE_HELPER_TEST_RTT_FILE` names (`{"host:port": ms}`), read on every
+/// measure, so a test can make one relay nearer than another on loopback.
+fn test_rtt(addr: std::net::SocketAddr) -> Option<u64> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let path = std::env::var_os("MOUSSE_HELPER_TEST_RTT_FILE")?;
+    let map: HashMap<String, u64> = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    map.get(&addr.to_string()).copied()
 }
 
 /// Time up to [`PICK_TRIES`] TCP connects to `addr`; a failed connect ends
 /// the tries (an unreachable relay costs one timeout, not three).
 async fn connect_times(addr: std::net::SocketAddr) -> Vec<u64> {
+    if let Some(ms) = test_rtt(addr) {
+        return vec![ms; PICK_TRIES];
+    }
     let mut out = Vec::new();
     for _ in 0..PICK_TRIES {
         let start = std::time::Instant::now();
@@ -438,10 +565,33 @@ async fn connect_times(addr: std::net::SocketAddr) -> Vec<u64> {
     out
 }
 
-/// N4: measure the first candidates of `fleet` and return the index of
-/// the one to take as home. The samples are kept for the path report.
+/// N4: measure the first candidates of `fleet` that are not full and
+/// return the index (in `fleet`) of the one to take as home. The samples
+/// are kept for the path report.
 async fn pick_home(shared: &Shared, fleet: &[FleetRelay]) -> usize {
-    let candidates = &fleet[..fleet.len().min(PICK_CANDIDATES)];
+    let mut idx: Vec<usize> = (0..fleet.len())
+        .filter(|i| fleet[*i].load != FleetLoad::Full)
+        .take(PICK_CANDIDATES)
+        .collect();
+    if idx.is_empty() {
+        idx = (0..fleet.len().min(PICK_CANDIDATES)).collect();
+    }
+    let candidates: Vec<&FleetRelay> = idx.iter().map(|i| &fleet[*i]).collect();
+    let medians = measure(shared, &candidates).await;
+    let loads: Vec<FleetLoad> = candidates.iter().map(|f| f.load).collect();
+    let i = pick_index(&medians, &loads);
+    applog::line(format!(
+        "hosted relays: first home pick measured {} of {} candidates; took {}",
+        medians.iter().filter(|m| m.is_some()).count(),
+        candidates.len(),
+        candidates.get(i).map_or("none", |f| f.relay.as_str())
+    ));
+    idx.get(i).copied().unwrap_or(0)
+}
+
+/// Time connects to each of `candidates` at once: their medians, in
+/// order. The samples replace those kept for the path report.
+async fn measure(shared: &Shared, candidates: &[&FleetRelay]) -> Vec<Option<u64>> {
     let mut tasks = tokio::task::JoinSet::new();
     for (i, f) in candidates.iter().enumerate() {
         // The same address rules as registering there (§B.4).
@@ -474,19 +624,110 @@ async fn pick_home(shared: &Shared, fleet: &[FleetRelay]) -> usize {
             }
         }
     }
-    let i = pick_index(&medians);
-    applog::line(format!(
-        "hosted relays: first home pick measured {} of {} candidates; took {}",
-        samples.len(),
-        candidates.len(),
-        candidates.get(i).map_or("none", |f| f.relay.as_str())
-    ));
     let mut rt = guard(&shared.relay.hosted);
     if !samples.is_empty() {
         rt.paths.touch(now());
     }
     rt.rtt = samples;
-    i
+    medians
+}
+
+/// A re-home check, when one is due (outside the lock: it measures): the
+/// fleet index to move to and why. Not while a move is staged, within the
+/// cooldown since the last home change, or while app streams are open
+/// (then tried again shortly). A home missing from the fleet is the drain
+/// path's.
+async fn rehome_check(
+    shared: &Shared,
+    fleet: &[FleetRelay],
+    file: &HostedFile,
+    t: u64,
+) -> Option<(usize, Rehome)> {
+    let h = limits();
+    let period = h.plus_rehome_check_secs();
+    let home = file.home.as_ref()?;
+    if period == 0 || file.staged.is_some() || file.moving.is_some() {
+        return None;
+    }
+    let home_i = fleet.iter().position(|f| f.relay == home.relay)?;
+    {
+        let mut rt = guard(&shared.relay.hosted);
+        if rt.moving.is_some() {
+            return None;
+        }
+        match rt.rehome_next {
+            // The first check after a start comes a jittered period later.
+            None => {
+                rt.rehome_next = Some(rehome_after(t, period));
+                return None;
+            }
+            Some(next) if t < next => return None,
+            Some(_) => {}
+        }
+        rt.rehome_next = Some(rehome_after(t, period));
+        if file
+            .rehomed_at
+            .is_some_and(|at| t < at.saturating_add(h.plus_rehome_cooldown_secs()))
+        {
+            return None;
+        }
+        if shared.admission.open_streams() > 0 {
+            rt.rehome_next = Some(t.saturating_add(REHOME_BUSY_RETRY_SECS));
+            return None;
+        }
+    }
+    // The home, then the first other candidates that are not full.
+    let mut idx = vec![home_i];
+    idx.extend(
+        (0..fleet.len())
+            .filter(|i| *i != home_i && fleet[*i].load != FleetLoad::Full)
+            .take(PICK_CANDIDATES - 1),
+    );
+    if idx.len() < 2 {
+        return None;
+    }
+    let candidates: Vec<&FleetRelay> = idx.iter().map(|i| &fleet[*i]).collect();
+    let medians = measure(shared, &candidates).await;
+    // The best normal other candidate, as a first pick would choose.
+    let others: Vec<Option<u64>> = medians[1..]
+        .iter()
+        .zip(&candidates[1..])
+        .map(|(m, f)| m.filter(|_| f.load == FleetLoad::Normal))
+        .collect();
+    let normal = vec![FleetLoad::Normal; others.len()];
+    let target = others.iter().any(Option::is_some).then(|| {
+        let j = pick_index(&others, &normal);
+        (idx[j + 1], others[j])
+    });
+    let reason = rehome_reason(
+        fleet[home_i].rehome,
+        medians[0],
+        target.and_then(|(_, m)| m),
+    );
+    let mut rt = guard(&shared.relay.hosted);
+    match (reason, target) {
+        (Some(Rehome::Nearer), Some((to, _))) => {
+            let relay = fleet[to].relay.clone();
+            let seen = match &rt.nearer {
+                Some((r, n)) if *r == relay => n + 1,
+                _ => 1,
+            };
+            if seen < NEARER_CHECKS {
+                rt.nearer = Some((relay, seen));
+                return None;
+            }
+            rt.nearer = None;
+            Some((to, Rehome::Nearer))
+        }
+        (Some(r), Some((to, _))) => {
+            rt.nearer = None;
+            Some((to, r))
+        }
+        _ => {
+            rt.nearer = None;
+            None
+        }
+    }
 }
 
 fn file_path(shared: &Shared) -> std::path::PathBuf {
@@ -627,13 +868,15 @@ async fn read_fleet(shared: &Shared, plus: &Plus) {
         Ok(list) => {
             let fleet = list
                 .into_iter()
-                .filter_map(|(key, region, endpoints)| {
-                    let key = identity_from_hex(&hex(&key)).ok()?;
+                .filter_map(|e| {
+                    let key = identity_from_hex(&hex(&e.identity_key)).ok()?;
                     Some(FleetRelay {
                         relay: hex(&RelayId::of(&key).0),
                         relay_key: hex(key.as_bytes()),
-                        region,
-                        endpoints,
+                        region: e.region,
+                        endpoints: e.endpoints,
+                        load: e.load,
+                        rehome: e.rehome,
                     })
                 })
                 .collect();
@@ -658,6 +901,27 @@ fn new_relay(f: &FleetRelay, t: u64) -> HostedRelay {
     }
 }
 
+/// Stage a move of the home relay to `next` (§B.11): registered, no
+/// blocks, in the manifest; funded only after the cutover, once the old
+/// relay released what it holds. The home change is on record for the
+/// re-home cooldown.
+fn stage_move(file: &mut HostedFile, rt: &mut Runtime, next: &FleetRelay, t: u64, stage_secs: u64) {
+    let staged = new_relay(next, t);
+    let mut mv = RelayMove::new(stage_secs);
+    let to = fixed::<32>(&staged.relay).unwrap_or_default();
+    // Staging funds nothing (only the fund-two-relays control's unit test
+    // asks otherwise): the home relay is funded only once no other relay
+    // holds blocks.
+    let _ = mv.staged(to, t);
+    rt.moving = Some(mv);
+    file.moving = Some(MoveRecord {
+        to: staged.relay.clone(),
+        since: t,
+    });
+    file.staged = Some(staged);
+    file.rehomed_at = Some(t);
+}
+
 /// One pass: the fleet, the home relay, a move, rotation and overlaps,
 /// then the registrations that should run.
 async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
@@ -673,6 +937,8 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
         None if !fleet.is_empty() => Some(pick_home(shared, &fleet).await),
         _ => None,
     };
+    // Re-homing, when a check is due (it measures too).
+    let rehome = rehome_check(shared, &fleet, &file, t).await;
     let before = file.clone_parts();
     let mut events = Vec::new();
     let mut cut_over = false;
@@ -683,6 +949,9 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
                 .and_then(|i| fleet.get(i))
                 .or(fleet.first())
                 .map(|f| new_relay(f, t));
+            if file.home.is_some() {
+                file.rehomed_at = Some(t);
+            }
         }
         // A move staged before a restart carries on where it was.
         if rt.moving.is_none() {
@@ -696,24 +965,37 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
                 }
             }
         }
-        // The home relay left the fleet: stage the first other one.
-        if let Some(home) = &file.home {
+        // The home relay left the fleet: stage the first other one that
+        // is not full (else the first other one).
+        if let Some(home) = file.home.clone() {
             let listed = fleet.iter().any(|f| f.relay == home.relay);
             if !listed && file.staged.is_none() {
-                if let Some(next) = fleet.iter().find(|f| f.relay != home.relay) {
-                    let staged = new_relay(next, t);
-                    let mut mv = RelayMove::new(h.via_relay_move_stage_secs());
-                    let to = fixed::<32>(&staged.relay).unwrap_or_default();
-                    // Staging funds nothing (only the fund-two-relays
-                    // control's unit test asks otherwise): the home relay
-                    // is funded only once no other relay holds blocks.
-                    let _ = mv.staged(to, t);
-                    rt.moving = Some(mv);
-                    file.moving = Some(MoveRecord {
-                        to: staged.relay.clone(),
-                        since: t,
-                    });
-                    file.staged = Some(staged);
+                let others = || fleet.iter().filter(|f| f.relay != home.relay);
+                if let Some(next) = others()
+                    .find(|f| f.load != FleetLoad::Full)
+                    .or_else(|| others().next())
+                {
+                    stage_move(&mut file, &mut rt, next, t, h.via_relay_move_stage_secs());
+                }
+            }
+            // A re-home: the same staged move, with the old relay still
+            // listed (it keeps its registrations until the cutover).
+            if let Some((i, why)) = rehome {
+                let next = fleet.get(i).filter(|f| f.relay != home.relay);
+                if let (Some(next), true) = (next, listed && file.staged.is_none()) {
+                    applog::line(format!(
+                        "hosted relays: re-homing from {} to {} ({})",
+                        home.relay,
+                        next.relay,
+                        why.name()
+                    ));
+                    events.push(json!({
+                        "ev": "plus.relay.rehoming",
+                        "from": home.relay,
+                        "to": next.relay,
+                        "reason": why.name(),
+                    }));
+                    stage_move(&mut file, &mut rt, next, t, h.via_relay_move_stage_secs());
                 }
             }
         }
@@ -786,9 +1068,21 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
     super::rebuild_manifest(shared);
 }
 
+type FileParts = (
+    Option<HostedRelay>,
+    Option<HostedRelay>,
+    Option<MoveRecord>,
+    Option<u64>,
+);
+
 impl HostedFile {
-    fn clone_parts(&self) -> (Option<HostedRelay>, Option<HostedRelay>, Option<MoveRecord>) {
-        (self.home.clone(), self.staged.clone(), self.moving.clone())
+    fn clone_parts(&self) -> FileParts {
+        (
+            self.home.clone(),
+            self.staged.clone(),
+            self.moving.clone(),
+            self.rehomed_at,
+        )
     }
 }
 
@@ -1348,6 +1642,8 @@ mod pick_tests {
             relay_key: "04ab".into(),
             region: "eu".into(),
             endpoints: vec!["relay-1.example:443".into()],
+            load: FleetLoad::Normal,
+            rehome: false,
         }];
         assert!(fleet_has(&fleet, "ab", "relay://relay-1.example:443"));
         // Another relay at that endpoint, or that relay elsewhere: no.
@@ -1361,10 +1657,66 @@ mod pick_tests {
         assert_eq!(median(vec![30, 10, 20]), Some(20));
         assert_eq!(median(vec![40, 10]), Some(10));
         assert_eq!(median(Vec::new()), None);
-        assert_eq!(pick_index(&[Some(50), None, Some(12), Some(40)]), 2);
-        assert_eq!(pick_index(&[Some(12), Some(12)]), 0);
-        assert_eq!(pick_index(&[None, None]), 0);
-        assert_eq!(pick_index(&[]), 0);
+        let n = [FleetLoad::Normal; 4];
+        assert_eq!(pick_index(&[Some(50), None, Some(12), Some(40)], &n), 2);
+        assert_eq!(pick_index(&[Some(12), Some(12)], &n), 0);
+        assert_eq!(pick_index(&[None, None], &n), 0);
+        assert_eq!(pick_index(&[], &n), 0);
+    }
+
+    #[test]
+    fn an_earlier_listed_relay_about_as_near_wins_and_full_ones_never() {
+        use FleetLoad::*;
+        let n = [Normal; 4];
+        // Within max(15 ms, 20 %) of the lowest: Plus's order decides.
+        assert_eq!(pick_index(&[Some(25), Some(12), Some(40)], &n), 0);
+        assert_eq!(pick_index(&[Some(28), Some(12)], &n), 1);
+        assert_eq!(pick_index(&[Some(115), Some(100)], &n), 0);
+        assert_eq!(pick_index(&[Some(121), Some(100)], &n), 1);
+        // A full relay is never taken; a busy one only without a normal one.
+        assert_eq!(pick_index(&[Some(1), Some(90)], &[Full, Normal]), 1);
+        assert_eq!(pick_index(&[Some(1), Some(90)], &[Busy, Normal]), 1);
+        assert_eq!(pick_index(&[Some(1), None], &[Busy, Normal]), 0);
+        assert_eq!(pick_index(&[None, None], &[Full, Busy]), 1);
+        // An older Plus: no hints, so all normal (the plain N4 rule plus
+        // the band).
+        assert_eq!(pick_index(&[Some(9), Some(3)], &[]), 0);
+    }
+
+    #[test]
+    fn a_re_home_needs_a_target_and_either_plus_s_ask_or_a_clear_gain() {
+        assert_eq!(
+            rehome_reason(true, Some(5), Some(80)),
+            Some(Rehome::Overload)
+        );
+        assert_eq!(rehome_reason(true, Some(5), None), None, "nowhere to go");
+        // Lower by more than max(20 ms, 30 %).
+        assert_eq!(
+            rehome_reason(false, Some(100), Some(69)),
+            Some(Rehome::Nearer)
+        );
+        assert_eq!(rehome_reason(false, Some(100), Some(70)), None);
+        assert_eq!(
+            rehome_reason(false, Some(50), Some(29)),
+            Some(Rehome::Nearer)
+        );
+        assert_eq!(
+            rehome_reason(false, Some(50), Some(30)),
+            None,
+            "20 ms is marginal"
+        );
+        assert_eq!(rehome_reason(false, Some(10), Some(1)), None);
+        // The home did not connect: the drain path, not a re-home.
+        assert_eq!(rehome_reason(false, None, Some(1)), None);
+    }
+
+    #[test]
+    fn re_home_checks_are_jittered_within_the_period() {
+        for _ in 0..200 {
+            let at = rehome_after(1_000, 21_600);
+            assert!((1_000 + 10_800..=1_000 + 21_600).contains(&at), "{at}");
+        }
+        assert_eq!(rehome_after(5, 1), 6);
     }
 
     #[tokio::test]

@@ -697,22 +697,11 @@ impl Plus {
 
     // ----- Relay admission and leases (A.7, A.8) ----------------------------
 
-    /// The fleet (`GET /v1/relays`): `(identity key, region, endpoints)`.
-    pub async fn relays(&self) -> Result<Vec<(Vec<u8>, String, Vec<String>)>, Failure> {
+    /// The fleet (`GET /v1/relays`), with Plus's load hints when it sends
+    /// them (an older Plus: every entry normal).
+    pub async fn relays(&self) -> Result<Vec<mousse_net_core::plus::FleetEntry>, Failure> {
         let answer = self.bearer("/v1/relays", None).await?;
-        let mut out = Vec::new();
-        for r in answer.maps(1)? {
-            let endpoints = r
-                .array(3)?
-                .into_iter()
-                .filter_map(|v| match v {
-                    Value::Text(t) => Some(t),
-                    _ => None,
-                })
-                .collect();
-            out.push((r.bytes(1)?, r.text(2).unwrap_or_default(), endpoints));
-        }
-        Ok(out)
+        Ok(mousse_net_core::plus::FleetAnswer::from_answer(&answer)?.relays)
     }
 
     /// An admission token for `registration`'s handle on `relay_id`. The
