@@ -127,7 +127,7 @@ struct Fail {
 fn fail(code: &str) -> Fail {
     let status = match code {
         "invalid" | "version" => 400,
-        "unauthorized" => 401,
+        "unauthorized" | "unlinked" => 401,
         "not_plus" | "allowance_used" | "balance_empty" => 402,
         "forbidden" => 403,
         "not_found" => 404,
@@ -534,11 +534,16 @@ impl State {
         let issued_at = f.uint(4)?;
         let nonce: [u8; 16] = f.fixed(5)?;
         f.finish()?;
-        let key = match self.endpoints.get(&ep) {
-            Some(e) if e.linked => e.key,
-            _ => return Err(fail("unauthorized")),
+        let (key, linked) = match self.endpoints.get(&ep) {
+            Some(e) => (e.key, e.linked),
+            None => return Err(fail("unauthorized")),
         };
         verify(&key, &record, &sig)?;
+        // Its own key asks: say it was unlinked, so a lost unlink answer
+        // can finish.
+        if !linked {
+            return Err(fail("unlinked"));
+        }
         if audience != self.origin || issued_at.abs_diff(now()) > SKEW {
             return Err(fail("unauthorized"));
         }

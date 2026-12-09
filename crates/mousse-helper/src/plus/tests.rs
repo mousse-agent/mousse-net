@@ -93,6 +93,39 @@ async fn relay(standin: &PlusStandIn, plus: &Plus) -> Relay {
     }
 }
 
+/// Plus unlinked the endpoint but its answer was lost: the retry finds
+/// the endpoint unlinked (no token is issued for it any more) and takes
+/// that as the unlink done, so the link here is cleared too.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unlink_whose_answer_was_lost_is_finished_by_the_retry() {
+    let standin = PlusStandIn::start();
+    let dir = temp_dir("unlinklost");
+    let (plus, mut rx) = linked(&standin, &dir).await;
+    while rx.recv().await.is_some_and(|ev| ev["ev"] != "plus.status") {}
+    standin.lose_next_answer("/v1/endpoint/unlink");
+    assert!(plus.unlink().await.is_err(), "the answer was lost");
+    assert!(plus.is_linked());
+    plus.unlink().await.expect("the retry finishes the unlink");
+    assert!(!plus.is_linked());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Another refusal of the token (here a clock or audience mismatch) is no
+/// proof the endpoint is unlinked: the link stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unlink_refused_for_another_reason_keeps_the_link() {
+    let standin = PlusStandIn::start();
+    let dir = temp_dir("unlinkkept");
+    let (plus, mut rx) = linked(&standin, &dir).await;
+    // The account refresh after the link is done (it takes a token too).
+    while rx.recv().await.is_some_and(|ev| ev["ev"] != "plus.status") {}
+    standin.fail_next("/v1/endpoint/unlink", "unauthorized", 401, None);
+    standin.fail_next("/v1/token", "unauthorized", 401, None);
+    assert!(plus.unlink().await.is_err());
+    assert!(plus.is_linked());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lease_retry_after_a_lost_answer_uses_the_same_request_id_across_a_restart() {
     let standin = PlusStandIn::start();

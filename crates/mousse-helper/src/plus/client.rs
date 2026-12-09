@@ -662,10 +662,18 @@ impl Plus {
     }
 
     /// `plus.unlink`: Plus stops serving this endpoint. Its slots and inbox
-    /// go at Plus; grants and pins here are untouched.
+    /// go at Plus; grants and pins here are untouched. When Plus says the
+    /// endpoint is already unlinked (`unlinked`, to a token request signed
+    /// with its key: an earlier try's answer was lost), the unlink is done.
     pub async fn unlink(&self) -> Result<(), Failure> {
         let body = map(vec![(1, Value::Bytes(random_bytes::<16>().to_vec()))]);
-        self.bearer("/v1/endpoint/unlink", Some(&body)).await?;
+        match self.bearer("/v1/endpoint/unlink", Some(&body)).await {
+            Ok(_) => {}
+            Err(Failure::Plus(e)) if e.code == UNLINKED => {
+                applog::line("Plus had already unlinked this computer; the link here is cleared");
+            }
+            Err(e) => return Err(e),
+        }
         *self.token.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.update(|f| {
             f.endpoint_id = None;
@@ -834,6 +842,10 @@ impl Plus {
         self.call(path, Some(body), Some(&auth)).await
     }
 }
+
+/// The code Plus answers a token request with, signed by an endpoint it
+/// unlinked.
+const UNLINKED: &str = "unlinked";
 
 /// base64url without padding.
 pub fn base64url(bytes: &[u8]) -> String {
