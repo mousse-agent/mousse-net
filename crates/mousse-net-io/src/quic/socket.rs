@@ -28,6 +28,7 @@ use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Endpoint, Runtime, ServerConfig, TokioRuntime, UdpPoller};
 use tokio::sync::{mpsc, watch};
 
+use super::front::{FrontLink, FrontUdp};
 use super::outer::endpoint_config;
 
 /// Byte 0 of a relay observation datagram.
@@ -297,8 +298,25 @@ impl AsyncUdpSocket for Demux {
 /// One bound family.
 struct Family {
     endpoint: Endpoint,
-    raw: tokio::net::UdpSocket,
+    raw: Raw,
     local: SocketAddr,
+}
+
+/// Where a family's raw (punch and observation) datagrams go out.
+enum Raw {
+    /// Its own socket.
+    Direct(tokio::net::UdpSocket),
+    /// Through the desktop service (`--front`).
+    Front(Arc<FrontUdp>),
+}
+
+impl Raw {
+    async fn send_to(&self, bytes: &[u8], to: SocketAddr) -> io::Result<()> {
+        match self {
+            Self::Direct(s) => s.send_to(bytes, to).await.map(|_| ()),
+            Self::Front(f) => f.send_to(bytes, to).await,
+        }
+    }
 }
 
 enum State {
@@ -341,6 +359,9 @@ pub enum SocketError {
     Io(io::Error),
     /// The fixed port is still held (by the old socket's last handles).
     PortBusy(SocketAddr),
+    /// Front mode: the desktop service has not bound UDP for this family
+    /// (`front.udp.bound`). The helper never binds one itself.
+    FrontUnbound,
 }
 
 /// One family moved to a new socket by [`Socket::network_changed`].
@@ -364,6 +385,9 @@ impl fmt::Display for SocketError {
             Self::NotRaw => f.write_str("only punch and observation datagrams are sent raw"),
             Self::Io(e) => write!(f, "QUIC socket: {e}"),
             Self::PortBusy(a) => write!(f, "QUIC socket: {a} is still in use"),
+            Self::FrontUnbound => {
+                f.write_str("QUIC socket: the desktop service has not bound UDP for this family")
+            }
         }
     }
 }
@@ -379,6 +403,8 @@ impl From<io::Error> for SocketError {
 /// The endpoint's UDP socket, one per family, bound lazily.
 pub struct Socket {
     config: SocketConfig,
+    /// Front mode: every family goes through the desktop service.
+    front: Option<Arc<FrontLink>>,
     gate: Arc<Gate>,
     observe: mpsc::Sender<Datagram>,
     punch: mpsc::Sender<Datagram>,
@@ -418,10 +444,23 @@ impl Socket {
     /// A socket that binds on first use, and the receiving ends of its
     /// side channels.
     pub fn new(config: SocketConfig) -> (Arc<Self>, Inbound) {
+        Self::with_front(config, None)
+    }
+
+    /// A socket in front mode (`serve --app --front`): a family exists
+    /// only once the desktop service bound it ([`FrontLink::set_peers`],
+    /// then [`Socket::network_changed`]); this process binds no network
+    /// UDP socket.
+    pub fn new_front(link: Arc<FrontLink>) -> (Arc<Self>, Inbound) {
+        Self::with_front(SocketConfig::default(), Some(link))
+    }
+
+    fn with_front(config: SocketConfig, front: Option<Arc<FrontLink>>) -> (Arc<Self>, Inbound) {
         let (observe, observe_rx) = mpsc::channel(CHANNEL_DEPTH);
         let (punch, punch_rx) = mpsc::channel(CHANNEL_DEPTH);
         let socket = Arc::new(Self {
             config,
+            front,
             gate: Arc::default(),
             observe,
             punch,
@@ -461,14 +500,49 @@ impl Socket {
     }
 
     /// The demux and raw handle over a freshly bound socket.
-    fn wrap(
-        &self,
-        std: std::net::UdpSocket,
-    ) -> Result<(Arc<Demux>, tokio::net::UdpSocket, SocketAddr), SocketError> {
+    fn wrap(&self, std: std::net::UdpSocket) -> Result<(Arc<Demux>, Raw, SocketAddr), SocketError> {
         let raw = tokio::net::UdpSocket::from_std(std.try_clone()?)?;
         let local = std.local_addr()?;
         let inner = TokioRuntime.wrap_udp_socket(std)?;
-        let demux = Arc::new(Demux {
+        Ok((self.demux(inner), Raw::Direct(raw), local))
+    }
+
+    /// The demux, raw handle and local address over the front's socket of
+    /// a family.
+    fn wrap_front(
+        &self,
+        link: &FrontLink,
+        ipv6: bool,
+    ) -> Result<(Arc<Demux>, Raw, SocketAddr), SocketError> {
+        let front = link.socket(ipv6).map_err(|e| match e.kind() {
+            io::ErrorKind::NotConnected => SocketError::FrontUnbound,
+            _ => SocketError::Io(e),
+        })?;
+        let local = front.local_addr()?;
+        let inner: Arc<dyn AsyncUdpSocket> = front.clone();
+        Ok((self.demux(inner), Raw::Front(front), local))
+    }
+
+    /// The new family's socket: its own, or the front's.
+    fn open(
+        &self,
+        ipv6: bool,
+        own: SocketAddr,
+    ) -> Result<(Arc<Demux>, Raw, SocketAddr), SocketError> {
+        match &self.front {
+            // Must-fail control (`front-binds-udp`): with nothing from the
+            // service, the helper binds the network itself.
+            Some(link)
+                if !(cfg!(mousse_control = "front-binds-udp") && link.peer(ipv6).is_none()) =>
+            {
+                self.wrap_front(link, ipv6)
+            }
+            _ => self.wrap(bind_family(own)?),
+        }
+    }
+
+    fn demux(&self, inner: Arc<dyn AsyncUdpSocket>) -> Arc<Demux> {
+        Arc::new(Demux {
             inner,
             send_filter: self.send_filter.clone(),
             gate: self.gate.clone(),
@@ -478,16 +552,21 @@ impl Socket {
             cut: self.cut.clone(),
             #[cfg(debug_assertions)]
             sent: self.sent.clone(),
-        });
-        Ok((demux, raw, local))
+        })
     }
 
     fn bind(&self, ipv6: bool) -> Result<Arc<Family>, SocketError> {
-        self.family_on(bind_family(self.configured(ipv6))?)
+        self.family_from(self.open(ipv6, self.configured(ipv6))?)
     }
 
     fn family_on(&self, std: std::net::UdpSocket) -> Result<Arc<Family>, SocketError> {
-        let (demux, raw, local) = self.wrap(std)?;
+        self.family_from(self.wrap(std)?)
+    }
+
+    fn family_from(
+        &self,
+        (demux, raw, local): (Arc<Demux>, Raw, SocketAddr),
+    ) -> Result<Arc<Family>, SocketError> {
         let endpoint = Endpoint::new_with_abstract_socket(
             endpoint_config(),
             self.server().clone(),
@@ -654,6 +733,10 @@ impl Socket {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut report = Vec::new();
         let State::Bound { v4, v6 } = &mut *state else {
+            // Nothing bound: the next use binds (in front mode, on what the
+            // service bound now); parked accept loops must hear it.
+            drop(state);
+            self.signal();
             return report;
         };
         for (ipv6, slot) in [(false, v4), (true, v6)] {
@@ -675,14 +758,18 @@ impl Socket {
 
     fn rebind(&self, old: &Family, ipv6: bool) -> Result<(Arc<Family>, Rebound), SocketError> {
         let want = self.configured(ipv6);
-        let (std, fallback) = match bind_family(want) {
-            Ok(std) => (std, false),
-            Err(e) if want.port() != 0 && e.kind() == io::ErrorKind::AddrInUse => {
-                (bind_family(SocketAddr::new(want.ip(), 0))?, true)
-            }
-            Err(e) => return Err(e.into()),
+        let ((demux, raw, local), fallback) = match &self.front {
+            // Front mode: onto what the service bound now.
+            Some(_) => (self.open(ipv6, want)?, false),
+            None => match bind_family(want) {
+                Ok(std) => (self.wrap(std)?, false),
+                Err(e) if want.port() != 0 && e.kind() == io::ErrorKind::AddrInUse => (
+                    self.wrap(bind_family(SocketAddr::new(want.ip(), 0))?)?,
+                    true,
+                ),
+                Err(e) => return Err(e.into()),
+            },
         };
-        let (demux, raw, local) = self.wrap(std)?;
         old.endpoint.rebind_abstract(demux)?;
         old.endpoint.set_server_config(None);
         let family = Arc::new(Family {

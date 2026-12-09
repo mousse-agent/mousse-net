@@ -148,6 +148,10 @@ pub type SharedSigner = Arc<dyn IdentitySigner + Send + Sync>;
         mousse_control = "punch-races-dial",
         mousse_control = "punch-ignores-kill-switch",
         mousse_control = "punch-bulk-stays-on-relay",
+        mousse_control = "front-binds-udp",
+        mousse_control = "front-udp-skip-token",
+        mousse_control = "front-udp-any-peer",
+        mousse_control = "front-udp-reflect",
         mousse_control = "quic-no-dead-path",
         mousse_control = "quic-dead-path-lingers",
         mousse_control = "accept-legs-unbounded",
@@ -409,6 +413,14 @@ pub const CONTROL: Option<&str> = if cfg!(mousse_control = "skip-pin-check") {
     Some("punch-ignores-kill-switch")
 } else if cfg!(mousse_control = "punch-bulk-stays-on-relay") {
     Some("punch-bulk-stays-on-relay")
+} else if cfg!(mousse_control = "front-binds-udp") {
+    Some("front-binds-udp")
+} else if cfg!(mousse_control = "front-udp-skip-token") {
+    Some("front-udp-skip-token")
+} else if cfg!(mousse_control = "front-udp-any-peer") {
+    Some("front-udp-any-peer")
+} else if cfg!(mousse_control = "front-udp-reflect") {
+    Some("front-udp-reflect")
 } else if cfg!(mousse_control = "quic-no-dead-path") {
     Some("quic-no-dead-path")
 } else if cfg!(mousse_control = "quic-dead-path-lingers") {

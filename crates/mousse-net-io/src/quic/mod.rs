@@ -14,11 +14,13 @@
 //! [`ListenerKind::Quic`]: crate::preauth::ListenerKind::Quic
 
 mod admit;
+pub mod front;
 pub mod outer;
 mod pipe;
 pub mod socket;
 
 pub use admit::{Admission, Admitted, SourceHold};
+pub use front::{FrontLink, FrontPeer, FrontToken};
 pub use outer::{OuterKey, OuterPin, OuterPins};
 pub use pipe::QuicPipe;
 pub use quinn;
