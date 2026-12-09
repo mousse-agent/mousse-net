@@ -260,27 +260,31 @@ pub struct Runtime {
     report: Option<(PathReport, u64)>,
 }
 
-/// Whether this helper is linked to Plus and its cached fleet lists the
-/// relay with identity key `relay_key` at `destination` (`relay://…`), for
-/// N6's approval of a host's new hosted relay. Read-only.
-pub fn fleet_lists(
-    shared: &Shared,
-    relay_key: &mousse_net_core::identity::PublicKey,
-    destination: &str,
-) -> bool {
+/// Whether this helper is linked to Plus now and its fleet, read within
+/// two refresh periods, lists the relay `relay` at `destination`
+/// (`relay://…`): N6's approval of a host's hosted relay, checked when the
+/// manifest comes and again on every dial, so it ends with the link, with
+/// the relay leaving the fleet, and with another relay key at that
+/// address. Read-only.
+pub fn fleet_lists(shared: &Shared, relay: &RelayId, destination: &str) -> bool {
     if !shared.engine.plus().is_some_and(|p| p.is_linked()) {
         return false;
     }
     let rt = guard(&shared.relay.hosted);
-    rt.fleet
-        .as_deref()
-        .is_some_and(|f| fleet_has(f, &hex(relay_key.as_bytes()), destination))
+    let fresh = rt.fleet_at.is_some_and(|at| {
+        now() <= at.saturating_add(limits().plus_fleet_refresh_secs().saturating_mul(2))
+    });
+    fresh
+        && rt
+            .fleet
+            .as_deref()
+            .is_some_and(|f| fleet_has(f, &hex(&relay.0), destination))
 }
 
-/// Whether `fleet` lists the relay `relay_key` (hex) at `destination`.
-fn fleet_has(fleet: &[FleetRelay], relay_key: &str, destination: &str) -> bool {
+/// Whether `fleet` lists the relay `relay` (its id, hex) at `destination`.
+fn fleet_has(fleet: &[FleetRelay], relay: &str, destination: &str) -> bool {
     fleet.iter().any(|f| {
-        f.relay_key == relay_key
+        f.relay == relay
             && f.endpoints
                 .iter()
                 .filter_map(|e| RelayEndpoint::parse(e))
@@ -1340,16 +1344,16 @@ mod pick_tests {
     #[test]
     fn only_a_listed_key_at_a_listed_endpoint_is_in_the_fleet() {
         let fleet = vec![FleetRelay {
-            relay: "00".repeat(32),
+            relay: "ab".into(),
             relay_key: "04ab".into(),
             region: "eu".into(),
             endpoints: vec!["relay-1.example:443".into()],
         }];
-        assert!(fleet_has(&fleet, "04ab", "relay://relay-1.example:443"));
-        // Another key at that endpoint, or that key elsewhere: no.
-        assert!(!fleet_has(&fleet, "04cd", "relay://relay-1.example:443"));
-        assert!(!fleet_has(&fleet, "04ab", "relay://relay-2.example:443"));
-        assert!(!fleet_has(&[], "04ab", "relay://relay-1.example:443"));
+        assert!(fleet_has(&fleet, "ab", "relay://relay-1.example:443"));
+        // Another relay at that endpoint, or that relay elsewhere: no.
+        assert!(!fleet_has(&fleet, "cd", "relay://relay-1.example:443"));
+        assert!(!fleet_has(&fleet, "ab", "relay://relay-2.example:443"));
+        assert!(!fleet_has(&[], "ab", "relay://relay-1.example:443"));
     }
 
     #[test]

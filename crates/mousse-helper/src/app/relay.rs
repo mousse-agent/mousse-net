@@ -315,15 +315,19 @@ fn approvals(shared: &Shared) -> Vec<Approval> {
         .unwrap_or_default()
 }
 
-/// Whether `destination` is approved for the host `pin`: an entry for that
-/// host, or the owner's own relay (approved by pasting its link).
-fn approved(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> bool {
+/// Whether `destination`, served by the relay `relay`, is approved for
+/// the host `pin`: an entry for that host, or the owner's own relay
+/// (approved by pasting its link). An N6 entry counts only while this
+/// helper's Plus fleet lists that relay at that destination.
+fn approved(shared: &Shared, pin: &IdentityPublicKey, relay: &RelayId, destination: &str) -> bool {
     let list = approvals(shared);
     let pin = hex(pin.as_bytes());
     let me = hex(shared.info.identity.as_bytes());
     let exact = list.iter().any(|a| {
         a.destination == destination
             && (a.identity == pin || (a.identity == me && a.source == "owner"))
+            && (a.source != APPROVAL_SOURCE_PLUS_FLEET
+                || hosted::fleet_lists(shared, relay, destination))
     });
     if exact {
         return true;
@@ -359,11 +363,39 @@ fn add_approval(
         .map_err(|e| e.to_string())
 }
 
-/// `peer.relay.disallow`: drop the approval of `destination` for
-/// `identity`, and take it out of that host's link completion records, so
-/// no replay of one approves it again until the owner does. Under the
-/// peers lock. Whether there was an approval.
-fn disallow(shared: &Shared, identity: &str, destination: &str) -> Result<bool, String> {
+/// Record (or lift) the owner's denial of `destination` for the host
+/// `pin`, which N6 never overrides.
+fn set_denied(
+    shared: &Shared,
+    pin: &IdentityPublicKey,
+    destination: &str,
+    denied: bool,
+) -> Result<(), String> {
+    update_peer(shared, pin, |p| {
+        p.denied.retain(|d| d != destination);
+        if denied {
+            p.denied.push(destination.to_owned());
+        }
+    })
+}
+
+/// Whether the owner disallowed `destination` for the host `pin`.
+fn denied(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> bool {
+    peer_entry(shared, pin).is_ok_and(|p| p.denied.iter().any(|d| d == destination))
+}
+
+/// `peer.relay.disallow`: record the denial, drop the approval of
+/// `destination` for `identity`, and take it out of that host's link
+/// completion records, so neither a replay nor N6 approves it again until
+/// the owner does. Under the peers lock. Whether there was an approval.
+fn disallow(
+    shared: &Shared,
+    pin: &IdentityPublicKey,
+    identity: &str,
+    destination: &str,
+) -> Result<bool, String> {
+    // The denial first: a manifest taken meanwhile finds it.
+    set_denied(shared, pin, destination, true)?;
     let peers = PeerStore::in_dir(&shared.info.state_dir);
     let held = peers.lock().map_err(|e| e.to_string())?;
     CompletionStore::in_dir(&shared.info.state_dir)
@@ -1807,14 +1839,16 @@ fn take_manifest(shared: &Shared, pin: &IdentityPublicKey, bytes: &[u8]) -> bool
     for r in &manifest.routes {
         for e in &r.endpoints {
             let destination = e.destination();
-            if approved(shared, &pin, &destination) || offered.contains(&destination) {
+            if approved(shared, &pin, &r.relay(), &destination) || offered.contains(&destination) {
                 continue;
             }
             // N6: a relay of the Plus fleet this helper is linked to (a
             // host's new address after a failover or a drain) needs no
             // owner approval. The manifest is the host's own, signed; Plus
             // only vouches that the relay is in its fleet.
-            if hosted::fleet_lists(shared, &r.relay_key, &destination)
+            // An owner's denial wins.
+            if !denied(shared, &pin, &destination)
+                && hosted::fleet_lists(shared, &r.relay(), &destination)
                 && add_approval(
                     shared,
                     &hex(pin.as_bytes()),
@@ -1885,7 +1919,7 @@ pub fn candidates(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
         for r in &m.routes {
             for route in r.routes() {
                 let ok = cfg!(mousse_control = "manifest-unapproved")
-                    || approved(shared, pin, &route.endpoint.destination());
+                    || approved(shared, pin, &route.relay, &route.endpoint.destination());
                 if !ok {
                     continue;
                 }
@@ -1901,7 +1935,7 @@ pub fn candidates(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
     }
     for hint in &entry.ticket_routes {
         if let Some(route) = RelayRoute::parse_hint(hint) {
-            if approved(shared, pin, &route.endpoint.destination())
+            if approved(shared, pin, &route.relay, &route.endpoint.destination())
                 && !fresh.iter().any(|c| c.route == route)
             {
                 fresh.push(Candidate { route });
@@ -1937,7 +1971,9 @@ impl RouteTries {
     ) -> Result<Self, NetError> {
         // Every dial, a bulk companion's too, needs the approval as it is now.
         let destination = route.endpoint.destination();
-        if !cfg!(mousse_control = "manifest-unapproved") && !approved(shared, pin, &destination) {
+        if !cfg!(mousse_control = "manifest-unapproved")
+            && !approved(shared, pin, &route.relay, &destination)
+        {
             return Err(NetError::Forbidden(format!(
                 "{destination} is not approved for this host"
             )));
@@ -2600,7 +2636,7 @@ pub fn peer_json(shared: &Shared, pin: &IdentityPublicKey) -> Value {
             "destination": destination,
             "relay": hex(&relay.0),
             "from": from,
-            "approved": approved(shared, pin, &destination),
+            "approved": approved(shared, pin, relay, &destination),
             "source": source,
         }));
     };
@@ -2666,10 +2702,13 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
                 (Some(Ok(pin)), Some(destination)) => {
                     let key = hex(pin.as_bytes());
                     let done = if op == "peer.relay.allow" {
-                        add_approval(shared, &key, &destination, APPROVAL_SOURCE_MANIFEST)
+                        set_denied(shared, &pin, &destination, false)
+                            .and_then(|()| {
+                                add_approval(shared, &key, &destination, APPROVAL_SOURCE_MANIFEST)
+                            })
                             .map(|()| true)
                     } else {
-                        disallow(shared, &key, &destination)
+                        disallow(shared, &pin, &key, &destination)
                     };
                     match done {
                         Ok(changed) => {

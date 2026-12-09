@@ -191,6 +191,10 @@ pub struct PeerRelay {
     /// here: their completion records restore no relay writes.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub ended: u64,
+    /// Destinations (`relay://…`) the owner disallowed for this host: N6
+    /// never approves them again; only the owner's allow lifts it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied: Vec<String>,
 }
 
 fn is_zero(n: &u64) -> bool {

@@ -496,7 +496,10 @@ fn plus_fleet_a_disallowed_relay_stays_disallowed_through_a_newer_manifest() {
     ];
     let (_ends, mut a, mut b, host, seq) = fleet_pair(&fleet, "n6d", &overlap);
     let d = fleet.destination(0);
-    b.call("peer.relay.disallow", json!({"identity": host, "destination": d}));
+    b.call(
+        "peer.relay.disallow",
+        json!({"identity": host, "destination": d}),
+    );
     assert!(!route_approval(&mut b, &host, &d).0);
     // The host republishes the same relay (a rotated handle) at a newer
     // sequence: the owner's denial still wins.
@@ -509,7 +512,10 @@ fn plus_fleet_a_disallowed_relay_stays_disallowed_through_a_newer_manifest() {
     let (ok, source) = route_approval(&mut b, &host, &d);
     assert!(!ok, "re-approved from {source}");
     // An explicit allow lifts the denial.
-    b.call("peer.relay.allow", json!({"identity": host, "destination": d}));
+    b.call(
+        "peer.relay.allow",
+        json!({"identity": host, "destination": d}),
+    );
     assert!(route_approval(&mut b, &host, &d).0);
 }
 
