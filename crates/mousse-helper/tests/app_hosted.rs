@@ -445,3 +445,314 @@ fn plus_hosted_after_a_restart_the_overlap_end_releases_the_old_handle_s_blocks(
     });
     assert!(fleet.leases_on(0).iter().any(|l| l.1 == new && !l.3));
 }
+
+/// Whether `app` takes `destination` as approved for `host`, and the
+/// approval's source.
+fn route_approval(app: &mut App, host: &str, destination: &str) -> (bool, Value) {
+    let peer = peer_of(app, host);
+    let route = peer["relay"]["routes"]
+        .as_array()
+        .and_then(|r| r.iter().find(|r| r["destination"] == destination).cloned())
+        .unwrap_or_else(|| panic!("no route to {destination}: {peer}"));
+    (route["approved"] == true, route["source"].clone())
+}
+
+/// A host funded on relay 0 and a caller linked to the same Plus, paired
+/// after the caller read the fleet: N6 approves the host's hosted relay.
+fn fleet_pair(
+    fleet: &Fleet,
+    tag: &str,
+    extra: &[(&str, &str)],
+) -> ([Endpoint; 2], App, App, String, u64) {
+    let a_end = Endpoint::init(&format!("{tag}a"));
+    let b_end = Endpoint::init(&format!("{tag}b"));
+    let mut a = funded_host(fleet, &a_end, &manual_clock(), extra);
+    let mut b = app(&b_end, "peerB", &fleet.plus.url(), false, &[]);
+    link(&mut b, fleet);
+    // B registered on relay 0 too, so it has read the fleet.
+    fleet.until("B admitted on relay 0", |f| f.handles_on(0).len() == 2);
+    let seq = pair_and_allow(&mut a, &mut b, &[]);
+    let host = a.identity.clone();
+    let d = fleet.destination(0);
+    // The sequence is kept just before N6's approval is written.
+    let start = Instant::now();
+    loop {
+        let (ok, source) = route_approval(&mut b, &host, &d);
+        if ok && source == "plus_fleet" {
+            break;
+        }
+        assert!(start.elapsed() < WAIT, "N6 never approved it: {source}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    ([a_end, b_end], a, b, host, seq)
+}
+
+#[test]
+fn plus_fleet_a_disallowed_relay_stays_disallowed_through_a_newer_manifest() {
+    let fleet = Fleet::start(1);
+    let overlap = [
+        ("HANDLE_ROTATE_SECS", "172800"),
+        ("MANIFEST_OVERLAP_SECS", "86400"),
+    ];
+    let (_ends, mut a, mut b, host, seq) = fleet_pair(&fleet, "n6d", &overlap);
+    let d = fleet.destination(0);
+    b.call(
+        "peer.relay.disallow",
+        json!({"identity": host, "destination": d}),
+    );
+    assert!(!route_approval(&mut b, &host, &d).0);
+    // The host republishes the same relay (a rotated handle) at a newer
+    // sequence: the owner's denial still wins.
+    a.call("test.clock", json!({"advance_secs": 172_800}));
+    let newer = wait_sequence_above(&mut b, &host, seq);
+    // Its approvals are settled once the manifest's event is out.
+    b.event("peer.manifest", |m| {
+        m["identity"] == host.as_str() && m["manifest"]["sequence"] == newer
+    });
+    let (ok, source) = route_approval(&mut b, &host, &d);
+    assert!(!ok, "re-approved from {source}");
+    // An explicit allow lifts the denial.
+    b.call(
+        "peer.relay.allow",
+        json!({"identity": host, "destination": d}),
+    );
+    assert!(route_approval(&mut b, &host, &d).0);
+}
+
+#[test]
+fn plus_fleet_an_approval_from_the_fleet_ends_with_the_plus_link() {
+    let fleet = Fleet::start(1);
+    let (_ends, _a, mut b, host, _) = fleet_pair(&fleet, "n6u", &[]);
+    let d = fleet.destination(0);
+    b.call("plus.unlink", json!({}));
+    let (ok, source) = route_approval(&mut b, &host, &d);
+    assert!(!ok, "still approved from {source} after the unlink");
+}
+
+// ---------------------------------------------------------------- re-homing
+
+/// A re-home check and a fleet read every minute (checks jittered to 30
+/// to 60 s), the shortest cooldown, and the cutover at once.
+const REHOME: [(&str, &str); 4] = [
+    ("PLUS_REHOME_CHECK_SECS", "60"),
+    ("PLUS_FLEET_REFRESH_SECS", "60"),
+    ("PLUS_REHOME_COOLDOWN_SECS", "3600"),
+    ("VIA_RELAY_MOVE_STAGE_SECS", "0"),
+];
+
+/// Move the helper's clock on by `secs` and give it a moment to act.
+fn advance(a: &mut App, secs: u64) {
+    a.call("test.clock", json!({"advance_secs": secs}));
+    std::thread::sleep(Duration::from_millis(700));
+}
+
+/// No handle is admitted on relay `i` for a while.
+fn stays_unstaged(fleet: &Fleet, i: usize, what: &str) {
+    let until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < until {
+        assert!(fleet.handles_on(i).is_empty(), "{what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The new relay is funded only after every block of the old one is final.
+fn cut_over_releasing_first(fleet: &Fleet, from: usize, to: usize) {
+    fleet.until("blocks on the new relay", |f| {
+        let funded = !f.leases_on(to).is_empty();
+        if funded {
+            assert!(
+                f.leases_on(from).iter().all(|l| l.3),
+                "the new relay was funded while the old one held blocks"
+            );
+        }
+        funded
+    });
+}
+
+/// A connect-time file for the test hook: `{"host:port": ms}`.
+fn rtt_file(name: &str, fleet: &Fleet, ms: &[u64]) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("mousse-rtt-{name}-{}.json", std::process::id()));
+    write_rtts(&path, fleet, ms);
+    path
+}
+
+fn write_rtts(path: &Path, fleet: &Fleet, ms: &[u64]) {
+    let map: serde_json::Map<String, Value> = ms
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (fleet.addr(i), json!(m)))
+        .collect();
+    std::fs::write(path, serde_json::to_vec(&Value::Object(map)).unwrap()).unwrap();
+}
+
+#[test]
+fn plus_hosted_an_overloaded_home_re_homes_through_the_staged_move() {
+    let fleet = Fleet::start(2);
+    fleet.list(&[0, 1]);
+    let a_end = Endpoint::init("hrho");
+    let mut a = funded_host(&fleet, &a_end, &manual_clock(), &REHOME);
+    // Plus says relay 0 is full and asks this host to move off it.
+    fleet.list_hinted(&[(1, 0, false), (0, 2, true)]);
+    // Within the cooldown since the first pick (and before the fleet is
+    // read again): nothing moves.
+    advance(&mut a, 120);
+    stays_unstaged(&fleet, 1, "re-homed within the cooldown");
+    // Past the cooldown, with the fleet read again: the staged move.
+    advance(&mut a, 3_600);
+    let ev = a.event("plus.relay.rehoming", |m| m["reason"] == "overload");
+    assert_eq!(
+        ev["to"],
+        mousse_net_io::store::hex(&fleet.relays[1].id.0),
+        "{ev}"
+    );
+    fleet.until("a handle admitted on relay 1", |f| {
+        f.handles_on(1).len() == 1
+    });
+    cut_over_releasing_first(&fleet, 0, 1);
+    // The new home is flagged too, but the cooldown starts again.
+    fleet.list_hinted(&[(0, 0, false), (1, 2, true)]);
+    advance(&mut a, 3_000);
+    let until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < until {
+        assert_eq!(
+            fleet.handles_on(0).len(),
+            1,
+            "moved again within the cooldown"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn plus_hosted_a_clearly_nearer_relay_takes_the_home_but_a_marginal_one_does_not() {
+    let fleet = Fleet::start(2);
+    fleet.list(&[0, 1]);
+    // Relay 1 is 15 ms nearer: within the first pick's band (25 + 15), so
+    // Plus's order wins (relay 0), and later not a clear gain (> 20 ms).
+    let rtt = rtt_file("hrhn", &fleet, &[40, 25]);
+    let raw = [
+        ("MOUSSE_HELPER_MANUAL_CLOCK", Path::new("1")),
+        ("MOUSSE_HELPER_TEST_RTT_FILE", rtt.as_path()),
+    ];
+    let a_end = Endpoint::init("hrhn");
+    let mut a = funded_host(&fleet, &a_end, &raw, &REHOME);
+    // An older Plus: no hints at all. Past the cooldown, many checks.
+    advance(&mut a, 3_700);
+    for _ in 0..4 {
+        advance(&mut a, 61);
+    }
+    stays_unstaged(&fleet, 1, "re-homed for a 15 ms gain");
+    assert!(a.events("plus.relay.rehoming").is_empty());
+    // Relay 1 now 35 ms nearer: more than max(20 ms, 30 %). The first
+    // check sees it, the next one in a row moves.
+    write_rtts(&rtt, &fleet, &[40, 5]);
+    advance(&mut a, 61);
+    advance(&mut a, 61);
+    let ev = a.event("plus.relay.rehoming", |m| m["reason"] == "nearer");
+    assert_eq!(
+        ev["to"],
+        mousse_net_io::store::hex(&fleet.relays[1].id.0),
+        "{ev}"
+    );
+    fleet.until("a handle admitted on relay 1", |f| {
+        f.handles_on(1).len() == 1
+    });
+    cut_over_releasing_first(&fleet, 0, 1);
+    let _ = std::fs::remove_file(&rtt);
+}
+
+#[test]
+fn plus_hosted_a_first_pick_skips_a_full_relay() {
+    let fleet = Fleet::start(2);
+    // Relay 0 first, but full: a new home goes to relay 1. Relay 0 stays
+    // listed (it is not drained).
+    fleet.list_hinted(&[(0, 2, false), (1, 0, false)]);
+    let a_end = Endpoint::init("hrhf");
+    let mut a = app_raw(&a_end, "hostA", &fleet.plus.url(), &manual_clock(), &[]);
+    link(&mut a, &fleet);
+    fleet.until("a handle admitted on relay 1", |f| {
+        f.handles_on(1).len() == 1
+    });
+    assert!(fleet.handles_on(0).is_empty());
+}
+
+/// [`REHOME`] with the default day-long stage.
+const REHOME_STAGED: [(&str, &str); 4] = [
+    ("PLUS_REHOME_CHECK_SECS", "60"),
+    ("PLUS_FLEET_REFRESH_SECS", "60"),
+    ("PLUS_REHOME_COOLDOWN_SECS", "3600"),
+    ("VIA_RELAY_MOVE_STAGE_SECS", "86400"),
+];
+
+/// For a while: relay `home` still holds a block it has not released, and
+/// relay `other` got none.
+fn home_kept(fleet: &Fleet, home: usize, other: usize, what: &str) {
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        assert!(
+            fleet.leases_on(home).iter().any(|l| !l.3),
+            "{what}: the home relay was released"
+        );
+        assert!(
+            fleet.leases_on(other).is_empty(),
+            "{what}: the failed target was funded"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn plus_hosted_a_re_home_target_that_leaves_the_fleet_is_not_cut_over_to() {
+    let fleet = Fleet::start(3);
+    fleet.list(&[0, 1]);
+    let a_end = Endpoint::init("hrhx");
+    let mut a = funded_host(&fleet, &a_end, &manual_clock(), &REHOME_STAGED);
+    // Relay 0 full and asking this host to move: relay 1 is staged.
+    fleet.list_hinted(&[(1, 0, false), (0, 2, true)]);
+    advance(&mut a, 3_700);
+    a.event("plus.relay.rehoming", |m| m["reason"] == "overload");
+    fleet.until("relay 1 staged", |f| f.handles_on(1).len() == 1);
+    // Relay 1 leaves the fleet within the stage; the stage then ends.
+    fleet.list_hinted(&[(0, 2, true)]);
+    advance(&mut a, 120);
+    advance(&mut a, 86_400);
+    home_kept(&fleet, 0, 1, "a target gone from the fleet");
+    a.event("plus.relay.move_cancelled", |m| {
+        m["to"] == mousse_net_io::store::hex(&fleet.relays[1].id.0)
+    });
+    // A good relay appears: the next check stages it, and the cutover
+    // releases relay 0 first.
+    fleet.list_hinted(&[(2, 0, false), (0, 2, true)]);
+    advance(&mut a, 120);
+    fleet.until("relay 2 staged", |f| f.handles_on(2).len() == 1);
+    advance(&mut a, 86_400);
+    cut_over_releasing_first(&fleet, 0, 2);
+    assert!(fleet.leases_on(1).is_empty(), "relay 1 was funded");
+}
+
+#[test]
+fn plus_hosted_a_drain_target_that_goes_down_is_replaced_before_the_cutover() {
+    let mut fleet = Fleet::start(3);
+    let stage = [("VIA_RELAY_MOVE_STAGE_SECS", "86400")];
+    let a_end = Endpoint::init("hrhd");
+    let mut a = funded_host(&fleet, &a_end, &manual_clock(), &stage);
+    // Relay 0 is drained: relay 1 is staged.
+    fleet.list(&[1]);
+    a.call("test.clock", json!({"advance_secs": 3_600}));
+    fleet.until("relay 1 staged", |f| f.handles_on(1).len() == 1);
+    // Relay 1 goes down, still listed: its registration is not live, so
+    // the end of the stage does not cut over to it.
+    fleet.stop_relay(1);
+    std::thread::sleep(Duration::from_millis(500));
+    a.call("test.clock", json!({"advance_secs": 86_400}));
+    std::thread::sleep(Duration::from_millis(700));
+    home_kept(&fleet, 0, 1, "a target that is down");
+    // Plus drops it and lists relay 2: the move goes there instead.
+    fleet.list(&[2]);
+    a.call("test.clock", json!({"advance_secs": 3_600}));
+    fleet.until("relay 2 staged", |f| f.handles_on(2).len() == 1);
+    a.call("test.clock", json!({"advance_secs": 86_400}));
+    cut_over_releasing_first(&fleet, 0, 2);
+    assert!(fleet.leases_on(1).is_empty(), "relay 1 was funded");
+}

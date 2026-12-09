@@ -161,6 +161,8 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_PLUS_RETRY_FIRST_MS` | 1000 | 100 to 60000 | First wait before retrying a Plus request; each next wait doubles. |
 | `MOUSSE_NET_PLUS_RETRY_MAX_MS` | 300000 | 1000 to 3600000 | Longest wait before retrying a Plus request; not below the first. |
 | `MOUSSE_NET_PLUS_PREFETCH_PERCENT` | 50 | 10 to 90 | Use of the current relay lease, in percent, at which the next block is asked for; also the status threshold the helper gives a hosted relay. |
+| `MOUSSE_NET_PLUS_PATH_REPORT_SECS` | 86400 | 60 to 86400 | How often a helper linked to Plus sends its path report (`POST /v1/paths/report`): sessions, bytes, end causes and connect times per path kind, and the connect times of its first home relay pick. Aggregates only. |
+| `MOUSSE_NET_PLUS_PREFETCH_LIFETIME_PERCENT` | 25 | 5 to 90 | Lifetime of the current relay lease, in percent, left at which the next block is asked for however little of it is used, so an idle host has its next block before the current one expires. |
 | `MOUSSE_NET_PLUS_NOT_BEFORE_RETRY_MS` | 1000 | 1000 to 10000 | Wait before presenting a block or admission token again that a relay refused for `not before`, or for having no Plus clock yet. |
 | `MOUSSE_NET_PLUS_REFILL_DEADLINE_MS` | 5000 | 1000 to 9000 | After this long without a new block, relayed bulk shows paused; below the relay's default refill wait. |
 | `MOUSSE_NET_PLUS_MAIL_POLL_SECS` | 300 | 30 to 86400 | How often a host fetches its Plus inbox (also after a network change). |
@@ -168,6 +170,8 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_PLUS_MAIL_PAGES_MAX` | 100 | 1 to 10000 | Most inbox pages one mail round fetches, so a Plus that pages without end cannot hold the round. |
 | `MOUSSE_NET_HANDLE_ROTATE_SECS` | 1209600 | 172800 to 7776000 | Hosted relays: a new registration key (handle) this often. At least twice `MANIFEST_OVERLAP_SECS`, so at most two handles per relay are live; startup refuses otherwise. |
 | `MOUSSE_NET_PLUS_FLEET_REFRESH_SECS` | 3600 | 60 to 86400 | Hosted relays: how often the relay fleet is read from Plus; also at once when this host's relay cannot be reached. |
+| `MOUSSE_NET_PLUS_REHOME_CHECK_SECS` | 21600 | 0 to 604800 | Hosted relays: about how often a linked helper checks whether to move its home relay, with a fresh fleet: when Plus asks it to (its home is overloaded and another relay is not) or when another relay is clearly nearer on two checks in a row (lower by more than 20 ms and 30 %). Each wait is jittered to between half and all of this. Postponed while app streams are open. `0` turns these moves off. |
+| `MOUSSE_NET_PLUS_REHOME_COOLDOWN_SECS` | 86400 | 3600 to 2592000 | Hosted relays: the least time between two home relay changes (a first pick, a move, a re-home) before the helper re-homes on its own. |
 | `MOUSSE_NET_PLUS_SLOT_READ_SECS` | 300 | 10 to 86400 | Caller: the least time between two reads of one host's directory slot when no route reaches it (the slot's manifest brings rotated or moved routes). |
 | `MOUSSE_NET_IPC_LINE_MAX_BYTES` | 65536 | 1024 to 65536 | Local control channel: longest line a client may send; a longer one closes the channel (Phase 1b §6.2). |
 | `MOUSSE_NET_IPC_FIRST_LINE_WAIT_MS` | 2000 | 100 to 2000 | Local control channel: time a client has to send its first line before the channel is closed. |

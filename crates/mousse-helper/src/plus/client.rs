@@ -27,9 +27,11 @@ use serde_json::{json, Value as Json};
 use tokio::sync::mpsc;
 
 use super::http::{Origin, Transport, TransportError};
-use super::proto::{self, map, AdmissionToken, Answer, BadAnswer, Block, Class, PlusError};
 use crate::applog;
 use crate::limits::{helper, ms};
+use mousse_net_core::plus::{
+    self as wire, map, AdmissionToken, Answer, BadAnswer, Block, Class, PathReport, PlusError,
+};
 
 /// The client's file, in the endpoint's folder.
 pub const PLUS_FILE: &str = "plus.json";
@@ -428,8 +430,7 @@ impl Plus {
         let key = self.key()?;
         let endpoint = self.linked_id()?;
         let nonce = random_bytes::<16>();
-        let body =
-            proto::token_request(&key, &endpoint, &self.transport.origin().text, now, &nonce);
+        let body = wire::token_request(&key, &endpoint, &self.transport.origin().text, now, &nonce);
         let answer = self.call("/v1/token", Some(&body), None).await?;
         let token = answer.text(1)?;
         let expires = answer.uint(2)?;
@@ -546,7 +547,7 @@ impl Plus {
             if self.load().link.is_none() {
                 return;
             }
-            let body = proto::link_poll(&key, &id, self.now());
+            let body = wire::link_poll(&key, &id, self.now());
             let wait = match self.call("/v1/link/poll", Some(&body), None).await {
                 Ok(answer) => {
                     backoff.reset();
@@ -661,10 +662,18 @@ impl Plus {
     }
 
     /// `plus.unlink`: Plus stops serving this endpoint. Its slots and inbox
-    /// go at Plus; grants and pins here are untouched.
+    /// go at Plus; grants and pins here are untouched. When Plus says the
+    /// endpoint is already unlinked (`unlinked`, to a token request signed
+    /// with its key: an earlier try's answer was lost), the unlink is done.
     pub async fn unlink(&self) -> Result<(), Failure> {
         let body = map(vec![(1, Value::Bytes(random_bytes::<16>().to_vec()))]);
-        self.bearer("/v1/endpoint/unlink", Some(&body)).await?;
+        match self.bearer("/v1/endpoint/unlink", Some(&body)).await {
+            Ok(_) => {}
+            Err(Failure::Plus(e)) if e.code == UNLINKED => {
+                applog::line("Plus had already unlinked this computer; the link here is cleared");
+            }
+            Err(e) => return Err(e),
+        }
         *self.token.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.update(|f| {
             f.endpoint_id = None;
@@ -678,24 +687,21 @@ impl Plus {
         Ok(())
     }
 
+    /// A path report (`POST /v1/paths/report`, API minor 1). Retried with
+    /// the same request id until it lands.
+    pub async fn paths_report(&self, report: &PathReport) -> Result<(), Failure> {
+        self.bearer("/v1/paths/report", Some(&report.encode()))
+            .await?;
+        Ok(())
+    }
+
     // ----- Relay admission and leases (A.7, A.8) ----------------------------
 
-    /// The fleet (`GET /v1/relays`): `(identity key, region, endpoints)`.
-    pub async fn relays(&self) -> Result<Vec<(Vec<u8>, String, Vec<String>)>, Failure> {
+    /// The fleet (`GET /v1/relays`), with Plus's load hints when it sends
+    /// them (an older Plus: every entry normal).
+    pub async fn relays(&self) -> Result<Vec<mousse_net_core::plus::FleetEntry>, Failure> {
         let answer = self.bearer("/v1/relays", None).await?;
-        let mut out = Vec::new();
-        for r in answer.maps(1)? {
-            let endpoints = r
-                .array(3)?
-                .into_iter()
-                .filter_map(|v| match v {
-                    Value::Text(t) => Some(t),
-                    _ => None,
-                })
-                .collect();
-            out.push((r.bytes(1)?, r.text(2).unwrap_or_default(), endpoints));
-        }
-        Ok(out)
+        Ok(mousse_net_core::plus::FleetAnswer::from_answer(&answer)?.relays)
     }
 
     /// An admission token for `registration`'s handle on `relay_id`. The
@@ -713,7 +719,7 @@ impl Plus {
             hex(registration.public_key().as_bytes())
         );
         let request_id = self.stored_request_id(&key, false)?;
-        let proof = proto::handle_proof(registration, relay_id, &endpoint);
+        let proof = wire::handle_proof(registration, relay_id, &endpoint);
         let body = map(vec![
             (1, Value::Bytes(request_id.to_vec())),
             (2, Value::Bytes(relay_id.to_vec())),
@@ -726,7 +732,7 @@ impl Plus {
         let answer = self.bearer("/v1/relay-admission", Some(&body)).await?;
         let token = AdmissionToken::parse(&answer.bytes(1)?)?;
         if &token.relay_id != relay_id
-            || token.handle != proto::handle(relay_id, &registration.public_key())
+            || token.handle != wire::handle(relay_id, &registration.public_key())
         {
             return Err(Failure::Bad(
                 "admission token for another relay or handle".into(),
@@ -825,6 +831,10 @@ impl Plus {
         self.call(path, Some(body), Some(&auth)).await
     }
 }
+
+/// The code Plus answers a token request with, signed by an endpoint it
+/// unlinked.
+const UNLINKED: &str = "unlinked";
 
 /// base64url without padding.
 pub fn base64url(bytes: &[u8]) -> String {

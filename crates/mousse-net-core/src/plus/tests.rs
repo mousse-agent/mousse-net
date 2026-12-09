@@ -1,0 +1,430 @@
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
+use super::*;
+use crate::cbor::Fields;
+use rand_chacha::ChaCha20Rng;
+use rand_core::SeedableRng;
+
+fn key(seed: u8) -> SoftwareKey {
+    SoftwareKey::generate(&mut ChaCha20Rng::from_seed([seed; 32]))
+}
+
+#[test]
+fn signed_records_carry_their_domain_and_verify_under_the_plus_key() {
+    let plus = key(1);
+    let env = link_poll(&plus, &[3; 16], 1_800_000_000);
+    let mut f = Fields::decode(&env).unwrap();
+    let record = f.bytes(1).unwrap();
+    let sig = RawSignature::from_slice(&f.bytes(2).unwrap()).unwrap();
+    f.finish().unwrap();
+    plus.public_key().verify(&record, &sig).unwrap();
+    let mut r = Fields::decode(&record).unwrap();
+    assert_eq!(r.text(1).unwrap(), LINK_DOMAIN);
+    assert_eq!(r.fixed::<16>(2).unwrap(), [3; 16]);
+    assert_eq!(r.uint(3).unwrap(), 1_800_000_000);
+    r.finish().unwrap();
+    let link = LinkRecord::open(&env, &plus.public_key()).unwrap();
+    assert_eq!(link.link_id, [3; 16]);
+    assert!(LinkRecord::open(&env, &key(2).public_key()).is_err());
+
+    let env = token_request(&plus, &[4; 16], "https://plus.example", 7, &[5; 16]);
+    let mut f = Fields::decode(&env).unwrap();
+    let mut r = Fields::decode(&f.bytes(1).unwrap()).unwrap();
+    assert_eq!(r.text(1).unwrap(), TOKEN_DOMAIN);
+    assert_eq!(r.text(3).unwrap(), "https://plus.example");
+    assert_eq!(r.fixed::<16>(5).unwrap(), [5; 16]);
+    let t = TokenRecord::open(&env, &plus.public_key()).unwrap();
+    assert_eq!(t.audience, "https://plus.example");
+    assert_eq!(t.issued_at, 7);
+    // A link record is not a token record.
+    assert_eq!(
+        TokenRecord::open(&link_poll(&plus, &[3; 16], 1), &plus.public_key()),
+        Err(RecordError::Domain)
+    );
+}
+
+#[test]
+fn handle_proofs_verify_only_for_their_relay_and_endpoint() {
+    let reg = key(3);
+    let proof = handle_proof(&reg, &[1; 32], &[2; 16]);
+    let p = HandleProof {
+        relay_id: [1; 32],
+        endpoint_id: [2; 16],
+    };
+    p.verify(&reg.public_key(), &proof).unwrap();
+    let other = HandleProof {
+        relay_id: [1; 32],
+        endpoint_id: [9; 16],
+    };
+    assert!(other.verify(&reg.public_key(), &proof).is_err());
+    assert_eq!(
+        handle(&[1; 32], &reg.public_key()),
+        crate::relay_hosted::records::handle(&[1; 32], &reg.public_key())
+    );
+}
+
+#[test]
+fn answers_ignore_unknown_keys_and_errors_keep_the_status() {
+    let body = map(vec![(1, Value::Uint(2)), (99, Value::Text("later".into()))]);
+    let a = Answer::decode(&body).unwrap();
+    assert_eq!(a.uint(1).unwrap(), 2);
+    let e = PlusError::from_body(
+        429,
+        &map(vec![
+            (1, Value::Text("rate_limited".into())),
+            (2, Value::Uint(3)),
+        ]),
+    );
+    assert_eq!(e.retry_after, Some(3));
+    assert!(e.is_transient());
+    assert_eq!(PlusError::from_body(429, &e.body()), e);
+    let unknown = PlusError::from_body(503, b"not cbor");
+    assert!(unknown.code.is_empty() && unknown.is_transient());
+    assert!(
+        !PlusError::from_body(402, &map(vec![(1, Value::Text("not_plus".into()))])).is_transient()
+    );
+}
+
+fn block_record(rate: u64, bytes: u64, nb: u64, exp: u64) -> Vec<u8> {
+    let record = map(vec![
+        (1, Value::Text(LEASE_DOMAIN.into())),
+        (2, Value::Bytes(vec![1; 8])),
+        (3, Value::Bytes(vec![2; 16])),
+        (4, Value::Bytes(vec![3; 32])),
+        (5, Value::Bytes(vec![4; 16])),
+        (6, Value::Bytes(vec![5; 32])),
+        (7, Value::Uint(1)),
+        (8, Value::Uint(1)),
+        (9, Value::Uint(rate)),
+        (10, Value::Uint(bytes)),
+        (11, Value::Uint(nb)),
+        (12, Value::Uint(exp)),
+        (13, Value::Bytes(vec![6; 16])),
+    ]);
+    envelope(&record, &key(4))
+}
+
+#[test]
+fn blocks_outside_the_fixed_bounds_are_refused() {
+    let env = block_record(65_536, 1 << 20, 10, 10 + 3600);
+    let ok = Block::parse(&env).unwrap();
+    assert_eq!(ok.class, Class::Bulk);
+    assert_eq!(ok.bytes, 1 << 20);
+    assert_eq!(ok.envelope, env);
+    assert!(Block::parse(&block_record(65_535, 1 << 20, 10, 3610)).is_err());
+    assert!(Block::parse(&block_record(
+        65_536,
+        1 << 20,
+        10,
+        10 + BLOCK_MAX_LIFETIME + 1
+    ))
+    .is_err());
+}
+
+#[test]
+fn classes_keep_their_wire_values_and_names() {
+    for c in crate::relay_hosted::records::CLASSES {
+        assert_eq!(Class::from_code(c.code()), Some(c));
+    }
+    assert_eq!(Class::Interactive.code(), 0);
+    assert_eq!(Class::Bulk.name(), "bulk");
+    assert_eq!(Class::from_code(2), None);
+}
+
+pub(crate) fn sample_report() -> PathReport {
+    PathReport {
+        request_id: [7; 32],
+        day: "20261209".into(),
+        paths: vec![
+            PathStat {
+                kind: PathKind::HostedRelay.name().into(),
+                sessions: 3,
+                bytes_up: 1000,
+                bytes_down: 2000,
+                causes: vec![("timeout".into(), 2), ("refused".into(), 1)],
+                connect_p50_ms: 40,
+                connect_p95_ms: 90,
+            },
+            PathStat {
+                kind: PathKind::Lan.name().into(),
+                sessions: 1,
+                ..PathStat::default()
+            },
+        ],
+        relays: vec![RelayRtt {
+            relay_id: [8; 32],
+            rtt_ms_median: 23,
+            samples: 3,
+        }],
+    }
+}
+
+#[test]
+fn path_reports_round_trip_with_sorted_causes_and_reject_extras() {
+    let r = sample_report();
+    let body = r.encode();
+    let back = PathReport::decode(&body).unwrap();
+    assert_eq!(back.paths[0].causes[0].0, "refused");
+    assert_eq!(back.encode(), body);
+    let mut bad = r.clone();
+    bad.day = "2026-12-9".into();
+    assert_eq!(
+        PathReport::decode(&bad.encode()),
+        Err(FieldError::Invalid(2))
+    );
+    let mut dup = r.clone();
+    dup.paths[0].causes = vec![("x".into(), 1), ("x".into(), 2)];
+    assert!(PathReport::decode(&dup.encode()).is_err());
+    for k in PathKind::ALL {
+        assert_eq!(PathKind::from_name(k.name()), Some(k));
+    }
+}
+
+pub(crate) fn sample_enroll(report: &SoftwareKey) -> NodeEnroll {
+    NodeEnroll {
+        code: "ENROL-1234".into(),
+        identity_key: *key(5).public_key().as_bytes(),
+        report_key: *report.public_key().as_bytes(),
+        endpoints: vec!["relay1.example:443".into()],
+        build_id: "mousse-relay 0.1".into(),
+        issued_at: 1_800_000_000,
+        region: Some("eu-west".into()),
+        name: None,
+    }
+}
+
+#[test]
+fn node_records_verify_under_the_report_key() {
+    let report = key(6);
+    let enroll = sample_enroll(&report);
+    let body = enroll.sign(&report);
+    assert_eq!(NodeEnroll::open(&body).unwrap(), enroll);
+    // Signed by another key than the one it names.
+    assert!(NodeEnroll::open(&enroll.sign(&key(7))).is_err());
+
+    let sync = NodeSync {
+        relay_id: [9; 32],
+        issued_at: 5,
+        stats: NodeStats {
+            conns_443: 12,
+            udp_observe_on: true,
+            build_sha: "abc".into(),
+            ..NodeStats::default()
+        },
+    };
+    let body = sync.sign(&report);
+    assert_eq!(NodeSync::peek_relay_id(&body), Some([9; 32]));
+    assert_eq!(NodeSync::open(&body, &report.public_key()).unwrap(), sync);
+    assert!(NodeSync::open(&body, &key(7).public_key()).is_err());
+
+    let a = SyncAnswer {
+        issuer_keys: vec![*key(8).public_key().as_bytes()],
+        desired_state: "active".into(),
+        plus_time_ms: 1,
+        issuer_generation: None,
+    };
+    assert_eq!(SyncAnswer::decode(&a.encode()).unwrap(), a);
+    let e = EnrollAnswer {
+        relay_id: [1; 32],
+        plus_time_ms: 2,
+    };
+    assert_eq!(EnrollAnswer::decode(&e.encode()).unwrap(), e);
+}
+
+fn fleet_entry(byte: u8, load: FleetLoad, rehome: bool) -> FleetEntry {
+    FleetEntry {
+        identity_key: *key(byte).public_key().as_bytes(),
+        region: "eu-west".into(),
+        endpoints: vec![format!("relay-{byte}.example:443")],
+        load,
+        rehome,
+    }
+}
+
+#[test]
+fn fleet_answers_carry_load_hints_only_when_set() {
+    let a = FleetAnswer {
+        relays: vec![
+            fleet_entry(1, FleetLoad::Normal, false),
+            fleet_entry(2, FleetLoad::Busy, false),
+            fleet_entry(3, FleetLoad::Full, true),
+        ],
+    };
+    let body = a.encode();
+    assert_eq!(FleetAnswer::decode(&body).unwrap(), a);
+    let raw = Answer::decode(&body).unwrap().maps(1).unwrap();
+    // A normal node's entry is the pre-hint shape: keys 1 to 3 only.
+    assert_eq!(raw[0].opt_uint(4), None);
+    assert_eq!(raw[0].opt_uint(5), None);
+    assert_eq!(raw[1].opt_uint(4), Some(1));
+    assert_eq!(raw[1].opt_uint(5), None);
+    assert_eq!((raw[2].opt_uint(4), raw[2].opt_uint(5)), (Some(2), Some(1)));
+    // "Move off" is never sent for a normal node.
+    let quiet = FleetAnswer {
+        relays: vec![fleet_entry(4, FleetLoad::Normal, true)],
+    };
+    assert!(!FleetAnswer::decode(&quiet.encode()).unwrap().relays[0].rehome);
+}
+
+#[test]
+fn fleet_answers_from_an_older_or_newer_plus_still_read() {
+    let k = *key(5).public_key().as_bytes();
+    // An older Plus: no keys 4 and 5.
+    let old = map(vec![(
+        1,
+        Value::Array(vec![Value::Map(vec![
+            (1, Value::Bytes(k.to_vec())),
+            (2, Value::Text("us-east".into())),
+            (3, Value::Array(vec![Value::Text("r.example:443".into())])),
+        ])]),
+    )]);
+    let a = FleetAnswer::decode(&old).unwrap();
+    assert_eq!(a.relays[0].load, FleetLoad::Normal);
+    assert!(!a.relays[0].rehome);
+    // A newer Plus: an unknown load value, a "move off" on it, an unknown
+    // key and an entry with a short key (skipped).
+    let new = map(vec![(
+        1,
+        Value::Array(vec![
+            Value::Map(vec![
+                (1, Value::Bytes(k.to_vec())),
+                (2, Value::Text("us-east".into())),
+                (3, Value::Array(vec![])),
+                (4, Value::Uint(9)),
+                (5, Value::Uint(1)),
+                (6, Value::Text("future".into())),
+            ]),
+            Value::Map(vec![
+                (1, Value::Bytes(vec![4; 33])),
+                (2, Value::Text("x".into())),
+                (3, Value::Array(vec![])),
+            ]),
+        ]),
+    )]);
+    let a = FleetAnswer::decode(&new).unwrap();
+    assert_eq!(a.relays.len(), 1);
+    assert_eq!(a.relays[0].load, FleetLoad::Normal);
+    assert!(!a.relays[0].rehome);
+}
+
+fn stats(tx: Option<u64>, rx: Option<u64>, cpu: Option<u64>) -> NodeStats {
+    NodeStats {
+        conns_443: 3,
+        udp_observe_on: true,
+        nic_tx_bps: tx,
+        nic_rx_bps: rx,
+        cpu_permille: cpu,
+        mem_used_bytes: 1 << 20,
+        fd_used: 40,
+        build_sha: "abc".into(),
+    }
+}
+
+/// The record of a sync with these stats, as bytes.
+fn sync_record(stats: NodeStats) -> Vec<u8> {
+    NodeSync {
+        relay_id: [9; 32],
+        issued_at: 5,
+        stats,
+    }
+    .encode()
+}
+
+#[test]
+fn node_stats_rates_round_trip_with_and_without_their_keys() {
+    for s in [
+        stats(Some(1_000), Some(2_000), Some(125)),
+        stats(None, None, None),
+        stats(Some(0), None, Some(990)),
+    ] {
+        let rec = sync_record(s.clone());
+        assert_eq!(NodeSync::decode(&rec).unwrap().stats, s);
+    }
+    // None omits the key; Some(0) is a measured zero and is sent.
+    assert!(
+        sync_record(stats(None, None, None)).len()
+            < sync_record(stats(Some(0), Some(0), Some(0))).len()
+    );
+}
+
+#[test]
+fn an_old_node_s_stats_still_decode() {
+    // Every key present, as nodes before the optional rates send them.
+    let old = map(vec![
+        (1, Value::Text(NODE_SYNC_DOMAIN.into())),
+        (2, bytes(&[9; 32])),
+        (3, Value::Uint(5)),
+        (
+            4,
+            Value::Map(vec![
+                (1, Value::Uint(3)),
+                (2, Value::Uint(1)),
+                (3, Value::Uint(1_000)),
+                (4, Value::Uint(2_000)),
+                (5, Value::Uint(125)),
+                (6, Value::Uint(1 << 20)),
+                (7, Value::Uint(40)),
+                (8, Value::Text("abc".into())),
+            ]),
+        ),
+    ]);
+    assert_eq!(
+        NodeSync::decode(&old).unwrap().stats,
+        stats(Some(1_000), Some(2_000), Some(125))
+    );
+    assert_eq!(
+        old,
+        sync_record(stats(Some(1_000), Some(2_000), Some(125))),
+        "same bytes"
+    );
+    // A rate of the wrong type is refused, not read as missing.
+    let bad = map(vec![
+        (1, Value::Text(NODE_SYNC_DOMAIN.into())),
+        (2, bytes(&[9; 32])),
+        (3, Value::Uint(5)),
+        (
+            4,
+            Value::Map(vec![
+                (1, Value::Uint(3)),
+                (2, Value::Uint(1)),
+                (3, Value::Text("fast".into())),
+                (6, Value::Uint(1 << 20)),
+                (7, Value::Uint(40)),
+                (8, Value::Text("abc".into())),
+            ]),
+        ),
+    ]);
+    assert!(NodeSync::decode(&bad).is_err());
+}
+
+#[test]
+fn sync_answer_issuer_generation_is_optional() {
+    let base = SyncAnswer {
+        issuer_keys: vec![[4; 65]],
+        desired_state: "active".into(),
+        plus_time_ms: 1_790_000_000_000,
+        issuer_generation: None,
+    };
+    let with = SyncAnswer {
+        issuer_generation: Some(42),
+        ..base.clone()
+    };
+    assert_eq!(SyncAnswer::decode(&base.encode()).unwrap(), base);
+    assert_eq!(SyncAnswer::decode(&with.encode()).unwrap(), with);
+    // An older Plus: keys 1-3 only, the same bytes as `base`.
+    let old = map(vec![
+        (1, Value::Array(vec![Value::Bytes(vec![4; 65])])),
+        (2, Value::Text("active".into())),
+        (3, Value::Uint(1_790_000_000_000)),
+    ]);
+    assert_eq!(old, base.encode());
+    assert_eq!(SyncAnswer::decode(&old).unwrap().issuer_generation, None);
+    let bad = map(vec![
+        (1, Value::Array(vec![Value::Bytes(vec![4; 65])])),
+        (2, Value::Text("active".into())),
+        (3, Value::Uint(1)),
+        (4, Value::Text("seven".into())),
+    ]);
+    assert!(SyncAnswer::decode(&bad).is_err());
+}

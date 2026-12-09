@@ -93,13 +93,16 @@ mod imp {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod imp {
-    use windows_sys::Win32::System::WindowsProgramming::QueryInterruptTime;
+    use windows_sys::Win32::System::WindowsProgramming::QueryInterruptTimePrecise;
 
     pub fn now_ms() -> u64 {
         let mut t = 0u64;
         // SAFETY: `t` is a valid place for the result. The interrupt time
-        // counts sleep and hibernation (the unbiased variant would not).
-        unsafe { QueryInterruptTime(&mut t) };
+        // counts sleep and hibernation (the unbiased variant would not). The
+        // precise variant reads the performance counter: the plain one only
+        // moves on each timer tick (15.6 ms by default), so a deadline
+        // computed from it could fire up to a tick early.
+        unsafe { QueryInterruptTimePrecise(&mut t) };
         // 100 ns units.
         t / 10_000
     }
@@ -248,6 +251,21 @@ mod tests {
         let after = clock.now();
         assert!(after.secs() >= before.secs() + 3_600);
         assert!(after.secs() <= before.secs() + 3_602);
+    }
+
+    /// The monotonic clock is read to the millisecond, not per timer tick:
+    /// a deadline computed from a reading up to a tick old fires early.
+    #[test]
+    fn the_system_monotonic_clock_is_finer_than_a_timer_tick() {
+        for _ in 0..5 {
+            let start = awake_or_asleep_ms();
+            let real = std::time::Instant::now();
+            while real.elapsed() < std::time::Duration::from_millis(3) {
+                std::hint::spin_loop();
+            }
+            let moved = awake_or_asleep_ms() - start;
+            assert!(moved >= 2, "moved {moved} ms in 3 ms of real time");
+        }
     }
 
     /// The monotonic clock moves with real time and never back.

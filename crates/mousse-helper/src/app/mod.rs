@@ -38,6 +38,7 @@ mod frame;
 mod lan;
 mod out;
 mod pairing;
+mod path_report;
 mod paths;
 mod quic;
 mod refusals;
@@ -299,6 +300,10 @@ struct ConnEntry {
     quic: bool,
     /// When it was published.
     since: tokio::time::Instant,
+    /// Stream bytes sent on it (for the path report).
+    up: u64,
+    /// Stream bytes received on it.
+    down: u64,
     /// The QUIC network generation when it was published: a path that ends
     /// after a local network change is not counted as a flap.
     net_gen: u64,
@@ -875,6 +880,8 @@ impl Shared {
                     quic: fields.pointer("/route/kind").and_then(Value::as_str)
                         == Some(RouteKind::Quic.name()),
                     since: tokio::time::Instant::now(),
+                    up: 0,
+                    down: 0,
                     net_gen: self.quic.network_gen(),
                     gen,
                 },
@@ -941,6 +948,16 @@ impl Shared {
         core.out.conn_event(no, &event);
         self.queued(&core);
         drop(core);
+        if !entry.inbound {
+            relay::hosted::path_ended(
+                self,
+                entry.via.as_ref(),
+                entry.quic,
+                entry.class.as_deref(),
+                (entry.up, entry.down),
+                &close_word(reason),
+            );
+        }
         relay::conn_gone(self, no);
         if !entry.inbound {
             if entry.quic {
@@ -1398,6 +1415,9 @@ impl Shared {
         let n = bytes.len() as u64;
         s.rx_buffered += n;
         let class = s.class;
+        if let Some(c) = core.conns.get_mut(&s.conn) {
+            c.down = c.down.saturating_add(n);
+        }
         core.buffered += n;
         core.peak_buffered = core.peak_buffered.max(core.buffered);
         for chunk in bytes.chunks(frame::MAX_DATA) {
@@ -1448,6 +1468,9 @@ impl Shared {
         let n = n.min(s.tx_window);
         s.tx_window -= n;
         let credit = s.credit;
+        if let Some(c) = core.conns.get_mut(&s.conn) {
+            c.up = c.up.saturating_add(n);
+        }
         core.budget.give_back(credit, n);
         core.regrant(&self.limits);
         self.wake_writer.notify_one();

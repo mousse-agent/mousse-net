@@ -79,6 +79,15 @@ pub fn report_key(dir: &Path) -> io::Result<SoftwareKey> {
     }
 }
 
+/// The report public key in `dir` if the relay has made one, without
+/// making it (for `mousse-relay status`).
+pub fn existing_report_public(dir: &Path) -> io::Result<Option<PublicKey>> {
+    if !dir.join(REPORT_KEY_FILE).try_exists()? {
+        return Ok(None);
+    }
+    report_key(dir).map(|k| Some(k.public_key()))
+}
+
 /// The report public key as hex, for adding the relay to Plus's fleet.
 pub fn report_public_hex(key: &PublicKey) -> String {
     hex(key.as_bytes())

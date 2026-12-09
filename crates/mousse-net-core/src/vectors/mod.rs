@@ -11,6 +11,7 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 
 mod direct;
 mod direct_joiner;
+mod plus;
 mod relay;
 mod relay_observe;
 
@@ -117,6 +118,7 @@ fn checked_in(name: &str) -> Option<String> {
         "join-proof.json",
         "mux.json",
         "pairing-attempts.json",
+        "plus.json",
         "relay-admission.json",
         "relay-observe.json",
         "session-cert.json",
@@ -2996,6 +2998,7 @@ fn all_vectors() -> Vec<(&'static str, J)> {
         ("direct-joiner.json", direct_joiner::direct_joiner_vectors()),
         ("relay-admission.json", relay::relay_admission_vectors()),
         ("relay-observe.json", relay_observe::relay_observe_vectors()),
+        ("plus.json", plus::plus_vectors()),
     ]
 }
 

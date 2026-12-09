@@ -1,0 +1,79 @@
+# Phase 7 on hosted relays against a live Plus: direct QUIC
+# (checks/phase7.toml) with the host linked to a real `plus-server` built
+# with its `testkit` feature and registered on a hosted `mousse-relay`
+# (`--hosted`, UDP observation on with `--udp-port`) with an admission
+# token and lease blocks from it, and both helpers on MOUSSE_NET_QUIC=1.
+# Format: checks/README.md.
+#
+# Before running, start the testkit server on this machine and export
+#   MOUSSE_NET_TEST_PLUS_URL   = its control URL, http://127.0.0.1:<port>
+#   MOUSSE_NET_TEST_PLUS_TOKEN = its testkit token, if it has one
+# The kit passes its environment through to every command, so both reach
+# the tests. Every local command also sets MOUSSE_NET_TEST_PLUS_REQUIRED=1:
+# the Plus stand-ins then panic when MOUSSE_NET_TEST_PLUS_URL is missing,
+# so this phase can never pass against the mocks. The testkit API:
+# docs/phase4-live-test-api.md (Phase 7 needs nothing more from it).
+#
+# Not mirrored (no Plus and no relay process in them, so a live Plus
+# changes nothing they run):
+# - phase7.punch-core: the pure punch core in mousse-net-core.
+# - phase7.sim-punch: the seeded simulator (simulated relay and NATs).
+# - phase7.upgrade-policy: unit tests of the helper's punch schedule.
+# - phase7.quic-dead-path: unit tests of mousse-net-io's QUIC connection.
+# Every control of phase7.quic-session plants its defect in the helper,
+# not in Plus or the relay, so all are kept: the live run must still fail
+# with each. No control is skipped.
+# The owner-only rule is tested (a member grant never punches) but has no
+# must-fail control in phase7.toml either; none is invented here.
+
+phase = "phase7-live"
+title = "Direct QUIC over hosted relays, against a live Plus testkit"
+plan = "docs/phase4-live-test-api.md"
+
+[defer]
+
+[[check]]
+id = "phase7-live.quic-session"
+title = "Against a live Plus, a host linked and funded on a hosted relay with UDP observation on, MOUSSE_NET_QUIC=1: the session starts on the hosted relay and the host's leg there holds an observe token; a punch gives a QUIC path that takes over through path.reopen (the relayed path closes with PATH_REPLACED only after path.reopened), app streams work across the switch, and bulk on the QUIC path no longer goes through the hosted relay; a UDP cut falls back to the hosted relay in under 5 s; a grant that is not the owner's never punches; with MOUSSE_NET_QUIC=0 the session stays relayed"
+plan = "docs/phase7-quic-design.md §5.3 and §6; docs/phase34-design.md A.7 and B.10 (hosted); docs/phase4-live-test-api.md"
+targets = ["windows-x64", "macos-arm64", "linux-x64"]
+min_tests = 4
+device_steps = "on that machine, with the testkit running and MOUSSE_NET_TEST_PLUS_URL set: mousse-check run phase7-live.quic-session --sign-with <key>, then the same with --control"
+
+[[check.local]]
+target = "windows-x64"
+host = "windows-x86_64"
+command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_quic_hosted", "--no-fail-fast"]
+env = { MOUSSE_NET_TEST_PLUS_REQUIRED = "1" }
+
+[[check.local]]
+target = "macos-arm64"
+host = "macos-aarch64"
+command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_quic_hosted", "--no-fail-fast"]
+env = { MOUSSE_NET_TEST_PLUS_REQUIRED = "1" }
+
+[[check.local]]
+target = "linux-x64"
+host = "linux-x86_64"
+command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_quic_hosted", "--no-fail-fast"]
+env = { MOUSSE_NET_TEST_PLUS_REQUIRED = "1" }
+
+[[check.control]]
+name = "punch-switch-before-reopen"
+breaks = "the QUIC path is made current, closing the hosted relayed path, before the app reopened on it"
+env = { RUSTFLAGS = '--cfg mousse_control="punch-switch-before-reopen"' }
+
+[[check.control]]
+name = "punch-bulk-stays-on-relay"
+breaks = "bulk on the QUIC path still goes through a bulk companion on the hosted relay"
+env = { RUSTFLAGS = '--cfg mousse_control="punch-bulk-stays-on-relay"' }
+
+[[check.control]]
+name = "punch-ignores-kill-switch"
+breaks = "with MOUSSE_NET_QUIC=0 the helper still punches over the hosted relay"
+env = { RUSTFLAGS = '--cfg mousse_control="punch-ignores-kill-switch"' }
+
+[[check.control]]
+name = "quic-no-dead-path"
+breaks = "a QUIC path whose UDP is cut is found dead only by the mux's slower liveness, so the hosted relay takes over after more than 5 s"
+env = { RUSTFLAGS = '--cfg mousse_control="quic-no-dead-path"' }

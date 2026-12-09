@@ -19,6 +19,10 @@ use mousse_net_core::cbor::{decode, encode, FieldError, Fields, Value};
 use mousse_net_core::identity::{PublicKey, RawSignature, SoftwareKey};
 use mousse_net_io::rng::{os_rng, random_bytes};
 use sha2::{Digest, Sha256};
+
+/// One `GET /v1/relays` entry: identity key, region, endpoints, load hint
+/// (0 normal, 1 busy, 2 full) and "move off".
+pub type FleetRow = ([u8; 65], String, Vec<String>, u64, bool);
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -127,7 +131,7 @@ struct Fail {
 fn fail(code: &str) -> Fail {
     let status = match code {
         "invalid" | "version" => 400,
-        "unauthorized" => 401,
+        "unauthorized" | "unlinked" => 401,
         "not_plus" | "allowance_used" | "balance_empty" => 402,
         "forbidden" => 403,
         "not_found" => 404,
@@ -250,7 +254,7 @@ struct State {
     /// Hostile: every fetch answers from the oldest message, whatever
     /// `after` says, and acknowledgements delete nothing.
     fetch_repeats: bool,
-    relays: Vec<([u8; 65], String, Vec<String>)>,
+    relays: Vec<FleetRow>,
 
     links: HashMap<[u8; 16], Link>,
     endpoints: HashMap<[u8; 16], Endpoint>,
@@ -364,7 +368,7 @@ impl State {
         let version = req.header("mousse-plus-api").unwrap_or("");
         let served = version
             .split_once('.')
-            .is_some_and(|(major, minor)| major == "1" && minor == "0");
+            .is_some_and(|(major, minor)| major == "1" && matches!(minor, "0" | "1"));
         if !served {
             return Err(fail("version"));
         }
@@ -534,11 +538,16 @@ impl State {
         let issued_at = f.uint(4)?;
         let nonce: [u8; 16] = f.fixed(5)?;
         f.finish()?;
-        let key = match self.endpoints.get(&ep) {
-            Some(e) if e.linked => e.key,
-            _ => return Err(fail("unauthorized")),
+        let (key, linked) = match self.endpoints.get(&ep) {
+            Some(e) => (e.key, e.linked),
+            None => return Err(fail("unauthorized")),
         };
         verify(&key, &record, &sig)?;
+        // Its own key asks: say it was unlinked, so a lost unlink answer
+        // can finish.
+        if !linked {
+            return Err(fail("unlinked"));
+        }
         if audience != self.origin || issued_at.abs_diff(now()) > SKEW {
             return Err(fail("unauthorized"));
         }
@@ -622,15 +631,23 @@ impl State {
         let list = self
             .relays
             .iter()
-            .map(|(key, region, endpoints)| {
-                Value::Map(vec![
+            .map(|(key, region, endpoints, load, rehome)| {
+                let mut m = vec![
                     (1, bytes(key)),
                     (2, Value::Text(region.clone())),
                     (
                         3,
                         Value::Array(endpoints.iter().cloned().map(Value::Text).collect()),
                     ),
-                ])
+                ];
+                // The optional load hints, as a newer Plus sends them.
+                if *load != 0 {
+                    m.push((4, Value::Uint(*load)));
+                    if *rehome {
+                        m.push((5, Value::Uint(1)));
+                    }
+                }
+                Value::Map(m)
             })
             .collect();
         map(vec![(1, Value::Array(list))])
@@ -1199,6 +1216,494 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 }
 
 // ---------------------------------------------------------------------------
+// Live mode: a real plus-server built with its `testkit` feature, driven
+// through `/internal/test/*` (docs/phase4-live-test-api.md). Chosen when
+// `MOUSSE_NET_TEST_PLUS_URL` is set; the in-memory stand-in is then not
+// started at all.
+
+const LIVE_URL_ENV: &str = "MOUSSE_NET_TEST_PLUS_URL";
+const LIVE_TOKEN_ENV: &str = "MOUSSE_NET_TEST_PLUS_TOKEN";
+const LIVE_REQUIRED_ENV: &str = "MOUSSE_NET_TEST_PLUS_REQUIRED";
+const LIVE_IO_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// One namespace on a live testkit server.
+struct Live {
+    /// Control host (no brackets), port and `host[:port]` for `Host:`.
+    host: String,
+    port: u16,
+    authority: String,
+    /// Path prefix of the control URL, without a trailing slash.
+    prefix: String,
+    /// 32 lowercase hex characters, sent as `X-Test-Namespace`.
+    namespace: String,
+    token: Option<String>,
+    /// The namespace's own Plus origin, from `reset`.
+    url: String,
+    issuer: [u8; 65],
+    stopped: bool,
+}
+
+fn live_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn live_not_hex(text: &str) -> ! {
+    panic!("external-plus: not hex: {text:?}")
+}
+
+fn live_unhex(text: &str) -> Vec<u8> {
+    if !text.is_ascii() || !text.len().is_multiple_of(2) {
+        live_not_hex(text);
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap_or_else(|_| live_not_hex(text)))
+        .collect()
+}
+
+fn live_bytes(v: &serde_json::Value) -> Vec<u8> {
+    let text = v
+        .as_str()
+        .unwrap_or_else(|| panic!("external-plus: expected a hex string, got {v}"));
+    live_unhex(text)
+}
+
+fn live_array<const N: usize>(v: &serde_json::Value) -> [u8; N] {
+    live_bytes(v)
+        .try_into()
+        .unwrap_or_else(|_| panic!("external-plus: expected {N} bytes of hex, got {v}"))
+}
+
+fn live_u64(v: &serde_json::Value) -> u64 {
+    v.as_u64()
+        .unwrap_or_else(|| panic!("external-plus: expected an integer, got {v}"))
+}
+
+fn live_list<'a>(v: &'a serde_json::Value, key: &str) -> &'a Vec<serde_json::Value> {
+    v[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("external-plus: expected a list in {key:?}, got {v}"))
+}
+
+/// One HTTP/1.1 answer in `buf`: `None` while it is incomplete. With
+/// `eof` (nothing more will arrive) it is complete or an error.
+fn live_answer(buf: &[u8], eof: bool) -> std::io::Result<Option<(u16, Vec<u8>)>> {
+    let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_owned());
+    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return if eof {
+            Err(bad("no HTTP answer"))
+        } else {
+            Ok(None)
+        };
+    };
+    let head = std::str::from_utf8(&buf[..end]).map_err(|_| bad("answer head is not UTF-8"))?;
+    let mut lines = head.split("\r\n");
+    let status: u16 = lines
+        .next()
+        .and_then(|l| l.split(' ').nth(1))
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| bad("bad status line"))?;
+    let mut length = None;
+    let mut chunked = false;
+    for line in lines {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let (k, v) = (k.trim(), v.trim());
+        if k.eq_ignore_ascii_case("content-length") {
+            length = Some(v.parse::<usize>().map_err(|_| bad("bad Content-Length"))?);
+        } else if k.eq_ignore_ascii_case("transfer-encoding")
+            && v.to_ascii_lowercase().contains("chunked")
+        {
+            chunked = true;
+        }
+    }
+    let rest = &buf[end + 4..];
+    if chunked {
+        return match live_dechunk(rest) {
+            Some(body) => Ok(Some((status, body))),
+            None if eof => Err(bad("truncated chunked answer")),
+            None => Ok(None),
+        };
+    }
+    match length {
+        Some(n) if rest.len() >= n => Ok(Some((status, rest[..n].to_vec()))),
+        Some(_) if eof => Err(bad("truncated answer")),
+        None if eof => Ok(Some((status, rest.to_vec()))),
+        _ => Ok(None),
+    }
+}
+
+/// A whole chunked body, or `None` while incomplete.
+fn live_dechunk(mut rest: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size_text = std::str::from_utf8(&rest[..line_end]).ok()?;
+        let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        if rest.len() < size + 2 {
+            return None;
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
+    }
+}
+
+impl Live {
+    /// The live namespace when `MOUSSE_NET_TEST_PLUS_URL` is set: a fresh
+    /// namespace id, then `POST /internal/test/reset`.
+    fn from_env() -> Option<Self> {
+        let base = match std::env::var(LIVE_URL_ENV) {
+            Ok(v) if !v.trim().is_empty() => v.trim().trim_end_matches('/').to_owned(),
+            _ => {
+                assert!(
+                    std::env::var(LIVE_REQUIRED_ENV).as_deref() != Ok("1"),
+                    "{LIVE_REQUIRED_ENV}=1 but {LIVE_URL_ENV} is not set: a live check must not run against the in-memory stand-in"
+                );
+                return None;
+            }
+        };
+        let rest = base.strip_prefix("http://").unwrap_or_else(|| {
+            panic!("external-plus: unsupported {LIVE_URL_ENV} {base:?}: only http:// control URLs")
+        });
+        let (authority, prefix) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        };
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) if !authority.ends_with(']') => (
+                h,
+                p.parse::<u16>().unwrap_or_else(|_| {
+                    panic!("external-plus: bad port in {LIVE_URL_ENV} {base:?}")
+                }),
+            ),
+            _ => (authority, 80),
+        };
+        let mut live = Self {
+            host: host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_owned(),
+            port,
+            authority: authority.to_owned(),
+            prefix: prefix.to_owned(),
+            namespace: live_hex(&random_bytes::<16>()),
+            token: std::env::var(LIVE_TOKEN_ENV).ok().filter(|t| !t.is_empty()),
+            url: String::new(),
+            issuer: [0; 65],
+            stopped: false,
+        };
+        let answer = live.post("reset", serde_json::json!({}));
+        live.url = answer["url"]
+            .as_str()
+            .unwrap_or_else(|| panic!("external-plus: reset answered no url: {answer}"))
+            .trim_end_matches('/')
+            .to_owned();
+        live.issuer = live_array(&answer["issuer_public_key"]);
+        Some(live)
+    }
+
+    /// Send one request to `/internal/test/<path>`.
+    fn exchange(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> std::io::Result<(u16, Vec<u8>)> {
+        use std::io::{Read, Write};
+        let body = body.map(|b| serde_json::to_vec(b).expect("JSON encodes"));
+        let mut sock = std::net::TcpStream::connect((self.host.as_str(), self.port))?;
+        sock.set_read_timeout(Some(LIVE_IO_TIMEOUT))?;
+        sock.set_write_timeout(Some(LIVE_IO_TIMEOUT))?;
+        let mut head = format!(
+            "{method} {}/internal/test/{path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\nX-Test-Namespace: {}\r\n",
+            self.prefix, self.authority, self.namespace
+        );
+        if let Some(t) = &self.token {
+            head.push_str(&format!("X-Testkit-Token: {t}\r\n"));
+        }
+        match &body {
+            Some(b) => head.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                b.len()
+            )),
+            None if method != "GET" => head.push_str("Content-Length: 0\r\n"),
+            None => {}
+        }
+        head.push_str("\r\n");
+        let mut out = head.into_bytes();
+        if let Some(b) = &body {
+            out.extend_from_slice(b);
+        }
+        sock.write_all(&out)?;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = sock.read(&mut chunk)?;
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(answer) = live_answer(&buf, n == 0)? {
+                return Ok(answer);
+            }
+        }
+    }
+
+    /// One call; panics on anything but 200 (doc: status codes).
+    fn call(&self, method: &str, path: &str, body: Option<serde_json::Value>) -> serde_json::Value {
+        let full = format!("/internal/test/{path}");
+        match self.exchange(method, path, body.as_ref()) {
+            Ok((200, answer)) if answer.iter().all(u8::is_ascii_whitespace) => {
+                serde_json::json!({})
+            }
+            Ok((200, answer)) => serde_json::from_slice(&answer).unwrap_or_else(|e| {
+                panic!(
+                    "external-plus: {method} {full} answered JSON that does not parse ({e}): {}",
+                    String::from_utf8_lossy(&answer)
+                )
+            }),
+            Ok((404, _)) => panic!("testkit endpoint missing: {full}"),
+            Ok((501, answer)) => {
+                let detail = serde_json::from_slice::<serde_json::Value>(&answer)
+                    .ok()
+                    .and_then(|v| v["detail"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| String::from_utf8_lossy(&answer).into_owned());
+                panic!("external-plus: unsupported {full}: {detail}")
+            }
+            Ok((status, answer)) => panic!(
+                "external-plus: {method} {full} (namespace {}) answered {status}: {}",
+                self.namespace,
+                String::from_utf8_lossy(&answer)
+            ),
+            Err(e) => panic!("external-plus: {method} {full} at {}: {e}", self.authority),
+        }
+    }
+
+    fn get(&self, path: &str) -> serde_json::Value {
+        self.call("GET", path, None)
+    }
+
+    fn post(&self, path: &str, body: serde_json::Value) -> serde_json::Value {
+        self.call("POST", path, Some(body))
+    }
+
+    fn settings(&self, body: serde_json::Value) {
+        self.post("settings", body);
+    }
+
+    fn approve(&self, user_code: &str) -> Option<[u8; 16]> {
+        let answer = self.post(
+            "link/approve",
+            serde_json::json!({ "user_code": user_code }),
+        );
+        let id = &answer["endpoint_id"];
+        (!id.is_null()).then(|| live_array(id))
+    }
+
+    fn deny(&self, user_code: &str) {
+        self.post("link/deny", serde_json::json!({ "user_code": user_code }));
+    }
+
+    fn pending_codes(&self) -> Vec<String> {
+        let answer = self.get("link/pending");
+        live_list(&answer, "codes")
+            .iter()
+            .map(|c| {
+                c.as_str()
+                    .unwrap_or_else(|| panic!("external-plus: expected a code, got {c}"))
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    fn set_balance(&self, bulk: u64, interactive: u64) {
+        self.post(
+            "balance",
+            serde_json::json!({ "bulk": bulk, "interactive": interactive }),
+        );
+    }
+
+    fn register_boot(&self, relay_id: [u8; 32], boot_id: [u8; 16]) {
+        self.post(
+            "boots",
+            serde_json::json!({ "relay_id": live_hex(&relay_id), "boot_id": live_hex(&boot_id) }),
+        );
+    }
+
+    fn finalize_lease(&self, lease_id: [u8; 16]) {
+        self.post(
+            "leases/finalize",
+            serde_json::json!({ "lease_id": live_hex(&lease_id) }),
+        );
+    }
+
+    fn finalize_relay(&self, relay_id: [u8; 32]) {
+        self.post(
+            "relays/finalize",
+            serde_json::json!({ "relay_id": live_hex(&relay_id) }),
+        );
+    }
+
+    fn set_relays(&self, relays: &[FleetRow]) {
+        let list: Vec<serde_json::Value> = relays
+            .iter()
+            .map(|(key, region, endpoints, load, rehome)| {
+                serde_json::json!({
+                    "key": live_hex(key),
+                    "region": region,
+                    "endpoints": endpoints,
+                    "load": load,
+                    "rehome": rehome,
+                })
+            })
+            .collect();
+        self.post("relays", serde_json::json!({ "relays": list }));
+    }
+
+    fn fail_next(&self, path: &str, code: &str, status: u16, retry_after: Option<u64>) {
+        self.post(
+            "fail_next",
+            serde_json::json!({
+                "path": path,
+                "code": code,
+                "status": status,
+                "retry_after": retry_after,
+            }),
+        );
+    }
+
+    fn lose_next_answer(&self, path: &str) {
+        self.post("lose_next", serde_json::json!({ "path": path }));
+    }
+
+    fn request_count(&self, path: &str) -> usize {
+        let answer = self.get("requests");
+        let n = &answer["counts"][path];
+        if n.is_null() {
+            0
+        } else {
+            live_u64(n) as usize
+        }
+    }
+
+    fn lease_request_ids(&self) -> Vec<[u8; 16]> {
+        let answer = self.get("lease_request_ids");
+        live_list(&answer, "ids").iter().map(live_array).collect()
+    }
+
+    fn inbox_messages(&self, inbox_id: [u8; 32]) -> Vec<([u8; 16], [u8; 16], Vec<u8>)> {
+        let answer = self.post(
+            "inbox/messages",
+            serde_json::json!({ "inbox_id": live_hex(&inbox_id) }),
+        );
+        live_list(&answer, "messages")
+            .iter()
+            .map(|m| {
+                (
+                    live_array(&m["id"]),
+                    live_array(&m["tag"]),
+                    live_bytes(&m["envelope"]),
+                )
+            })
+            .collect()
+    }
+
+    fn leases(&self) -> Vec<IssuedLease> {
+        let answer = self.get("leases");
+        live_list(&answer, "leases")
+            .iter()
+            .map(|l| {
+                (
+                    live_array(&l["lease_id"]),
+                    live_array(&l["relay_id"]),
+                    live_array(&l["handle"]),
+                    live_u64(&l["class"]),
+                    l["done"]
+                        .as_bool()
+                        .unwrap_or_else(|| panic!("external-plus: expected done, got {l}")),
+                )
+            })
+            .collect()
+    }
+
+    fn admitted(&self) -> Vec<([u8; 32], [u8; 32])> {
+        let answer = self.get("admitted");
+        live_list(&answer, "admitted")
+            .iter()
+            .map(|a| (live_array(&a["handle"]), live_array(&a["relay_id"])))
+            .collect()
+    }
+
+    fn deposit(
+        &self,
+        inbox_id: [u8; 32],
+        tag: Option<[u8; 16]>,
+        envelope: &[u8],
+    ) -> Option<[u8; 16]> {
+        let answer = self.post(
+            "inbox/deposit",
+            serde_json::json!({
+                "inbox_id": live_hex(&inbox_id),
+                "tag": tag.map(|t| live_hex(&t)),
+                "envelope": live_hex(envelope),
+            }),
+        );
+        let id = &answer["message_id"];
+        (!id.is_null()).then(|| live_array(id))
+    }
+
+    fn swap_slots(&self, a: [u8; 32], b: [u8; 32]) {
+        self.post(
+            "slots/swap",
+            serde_json::json!({ "a": live_hex(&a), "b": live_hex(&b) }),
+        );
+    }
+
+    fn overwrite_slot(&self, slot: [u8; 32], version: u64, ciphertext: &[u8]) {
+        self.post(
+            "slots/overwrite",
+            serde_json::json!({
+                "slot": live_hex(&slot),
+                "version": version,
+                "ciphertext": live_hex(ciphertext),
+            }),
+        );
+    }
+
+    fn restore_lose_slot_write(&self, slot: [u8; 32]) {
+        self.post(
+            "slots/restore_lose_write",
+            serde_json::json!({ "slot": live_hex(&slot) }),
+        );
+    }
+
+    fn restart_sequences(&self) {
+        self.post("inbox/restart_sequences", serde_json::json!({}));
+    }
+
+    /// Path reports received (`GET /internal/test/paths_reports`), as JSON.
+    fn paths_reports(&self) -> Vec<serde_json::Value> {
+        let answer = self.get("paths_reports");
+        live_list(&answer, "reports").clone()
+    }
+
+    /// Close the namespace. Once; while unwinding, errors are ignored.
+    fn stop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        if std::thread::panicking() {
+            let _ = self.exchange("POST", "stop", Some(&serde_json::json!({})));
+        } else {
+            self.post("stop", serde_json::json!({}));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The stand-in and its test hooks
 
 /// A block the stand-in issued: `(lease id, relay id, handle, class,
@@ -1206,16 +1711,32 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 pub type IssuedLease = ([u8; 16], [u8; 32], [u8; 32], u64, bool);
 
 /// A Plus stand-in on loopback. Stops when dropped.
+///
+/// With `MOUSSE_NET_TEST_PLUS_URL` set it is instead one namespace on a
+/// live `plus-server` testkit (docs/phase4-live-test-api.md): `url()` is
+/// that namespace's origin and every hook is a `/internal/test/*` call.
 pub struct PlusStandIn {
     addr: SocketAddr,
     state: Arc<Mutex<State>>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
+    live: Option<Live>,
 }
 
 impl PlusStandIn {
-    /// Listen on 127.0.0.1 on a free port and serve on a new thread.
+    /// Listen on 127.0.0.1 on a free port and serve on a new thread; or,
+    /// with `MOUSSE_NET_TEST_PLUS_URL` set, open a fresh namespace on that
+    /// live testkit server instead (nothing is served here then).
     pub fn start() -> Self {
+        if let Some(live) = Live::from_env() {
+            return Self {
+                addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                state: Arc::new(Mutex::new(State::new(live.url.clone()))),
+                stop: None,
+                thread: None,
+                live: Some(live),
+            };
+        }
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1249,6 +1770,7 @@ impl PlusStandIn {
             state,
             stop: Some(stop),
             thread: Some(thread),
+            live: None,
         }
     }
 
@@ -1258,17 +1780,26 @@ impl PlusStandIn {
 
     /// The origin, `http://127.0.0.1:<port>`; also the token audience.
     pub fn url(&self) -> String {
+        if let Some(l) = &self.live {
+            return l.url.clone();
+        }
         format!("http://{}", self.addr)
     }
 
     /// The issuer key that signs admission tokens and blocks (SEC1).
     pub fn issuer_public_key(&self) -> [u8; 65] {
+        if let Some(l) = &self.live {
+            return l.issuer;
+        }
         *self.s().issuer.public_key().as_bytes()
     }
 
     /// Approve a pending link by its user code (with or without the dash).
     /// A Plus key that is already linked gets its existing endpoint id.
     pub fn approve(&self, user_code: &str) -> Option<[u8; 16]> {
+        if let Some(l) = &self.live {
+            return l.approve(user_code);
+        }
         let code: String = user_code.chars().filter(|c| *c != '-').collect();
         let mut s = self.s();
         let t = now();
@@ -1297,6 +1828,9 @@ impl PlusStandIn {
 
     /// Deny a pending link by its user code.
     pub fn deny(&self, user_code: &str) {
+        if let Some(l) = &self.live {
+            return l.deny(user_code);
+        }
         let code: String = user_code.chars().filter(|c| *c != '-').collect();
         for link in self.s().links.values_mut() {
             if link.code == code && link.state == 0 {
@@ -1307,6 +1841,9 @@ impl PlusStandIn {
 
     /// User codes of links still waiting for approval.
     pub fn pending_codes(&self) -> Vec<String> {
+        if let Some(l) = &self.live {
+            return l.pending_codes();
+        }
         let t = now();
         self.s()
             .links
@@ -1318,11 +1855,17 @@ impl PlusStandIn {
 
     /// Plan state: 0 none, 1 active, 2 past due, 3 cancelled.
     pub fn set_plan(&self, state: u64) {
+        if let Some(l) = &self.live {
+            return l.settings(serde_json::json!({ "plan": state }));
+        }
         self.s().plan = state;
     }
 
     /// Bytes available for new blocks, per class. Clears reservations.
     pub fn set_balance(&self, bulk: u64, interactive: u64) {
+        if let Some(l) = &self.live {
+            return l.set_balance(bulk, interactive);
+        }
         let mut s = self.s();
         s.bulk = Pool {
             balance: bulk,
@@ -1336,26 +1879,41 @@ impl PlusStandIn {
 
     /// The default block size (never below 65 536).
     pub fn set_block_bytes(&self, n: u64) {
+        if let Some(l) = &self.live {
+            return l.settings(serde_json::json!({ "block_bytes": n }));
+        }
         self.s().block_bytes = n.max(BLOCK_MIN);
     }
 
     /// Admission token lifetime in seconds.
     pub fn set_admission_secs(&self, n: u64) {
+        if let Some(l) = &self.live {
+            return l.settings(serde_json::json!({ "admission_secs": n }));
+        }
         self.s().admission_secs = n;
     }
 
     /// The link poll interval handed out by `link/start`, in ms.
     pub fn set_link_poll_ms(&self, n: u64) {
+        if let Some(l) = &self.live {
+            return l.settings(serde_json::json!({ "link_poll_ms": n }));
+        }
         self.s().link_poll_ms = n;
     }
 
     /// Plus heard a boot record for this relay boot.
     pub fn register_boot(&self, relay_id: [u8; 32], boot_id: [u8; 16]) {
+        if let Some(l) = &self.live {
+            return l.register_boot(relay_id, boot_id);
+        }
         self.s().boots.insert((relay_id, boot_id));
     }
 
     /// Plus has finished with this lease.
     pub fn finalize_lease(&self, lease_id: [u8; 16]) {
+        if let Some(l) = &self.live {
+            return l.finalize_lease(lease_id);
+        }
         if let Some(l) = self.s().leases.get_mut(&lease_id) {
             l.done = true;
         }
@@ -1363,6 +1921,9 @@ impl PlusStandIn {
 
     /// Plus has finished with every lease on this relay.
     pub fn finalize_relay(&self, relay_id: [u8; 32]) {
+        if let Some(l) = &self.live {
+            return l.finalize_relay(relay_id);
+        }
         for l in self.s().leases.values_mut() {
             if l.relay == relay_id {
                 l.done = true;
@@ -1370,13 +1931,31 @@ impl PlusStandIn {
         }
     }
 
-    /// The fleet `GET /v1/relays` lists: (identity key, region, endpoints).
+    /// The fleet `GET /v1/relays` lists: (identity key, region, endpoints),
+    /// all without load hints (as an older Plus answers).
     pub fn set_relays(&self, relays: Vec<([u8; 65], String, Vec<String>)>) {
+        self.set_fleet(
+            relays
+                .into_iter()
+                .map(|(k, r, e)| (k, r, e, 0, false))
+                .collect(),
+        );
+    }
+
+    /// The fleet with load hints: (identity key, region, endpoints, load
+    /// (0 normal, 1 busy, 2 full), move off).
+    pub fn set_fleet(&self, relays: Vec<FleetRow>) {
+        if let Some(l) = &self.live {
+            return l.set_relays(&relays);
+        }
         self.s().relays = relays;
     }
 
     /// The next request to `path` gets this error instead of an answer.
     pub fn fail_next(&self, path: &str, code: &str, status: u16, retry_after: Option<u64>) {
+        if let Some(l) = &self.live {
+            return l.fail_next(path, code, status, retry_after);
+        }
         let f = Fail {
             code: code.into(),
             status,
@@ -1388,21 +1967,33 @@ impl PlusStandIn {
     /// Process the next request to `path` fully, then close the connection
     /// without answering.
     pub fn lose_next_answer(&self, path: &str) {
+        if let Some(l) = &self.live {
+            return l.lose_next_answer(path);
+        }
         self.s().lose_next.insert(path.into());
     }
 
     /// Requests seen on `path`, failed ones included.
     pub fn request_count(&self, path: &str) -> usize {
+        if let Some(l) = &self.live {
+            return l.request_count(path);
+        }
         self.s().counts.get(path).copied().unwrap_or(0)
     }
 
     /// Lease request ids seen, in order, repeats included.
     pub fn lease_request_ids(&self) -> Vec<[u8; 16]> {
+        if let Some(l) = &self.live {
+            return l.lease_request_ids();
+        }
         self.s().lease_ids.clone()
     }
 
     /// Waiting messages: (message id, tag, envelope), by sequence.
     pub fn inbox_messages(&self, inbox_id: [u8; 32]) -> Vec<([u8; 16], [u8; 16], Vec<u8>)> {
+        if let Some(l) = &self.live {
+            return l.inbox_messages(inbox_id);
+        }
         let s = self.s();
         let Some(inbox) = s.inboxes.get(&inbox_id) else {
             return Vec::new();
@@ -1416,26 +2007,41 @@ impl PlusStandIn {
 
     /// Most messages waiting under one tag.
     pub fn set_tag_quota(&self, n: usize) {
+        if let Some(l) = &self.live {
+            return l.settings(serde_json::json!({ "tag_quota": n }));
+        }
         self.s().tag_quota = n;
     }
 
     /// Most messages waiting in one inbox.
     pub fn set_inbox_quota(&self, n: usize) {
+        if let Some(l) = &self.live {
+            return l.settings(serde_json::json!({ "inbox_quota": n }));
+        }
         self.s().inbox_quota = n;
     }
 
     /// Most messages in one fetch answer.
     pub fn set_page(&self, n: usize) {
+        if let Some(l) = &self.live {
+            return l.settings(serde_json::json!({ "page": n }));
+        }
         self.s().page = n;
     }
 
     /// Most directory slots per endpoint.
     pub fn set_slot_quota(&self, n: usize) {
+        if let Some(l) = &self.live {
+            return l.settings(serde_json::json!({ "slot_quota": n }));
+        }
         self.s().slot_quota = n;
     }
 
     /// Every block issued: `(lease id, relay id, handle, class, done)`.
     pub fn leases(&self) -> Vec<IssuedLease> {
+        if let Some(l) = &self.live {
+            return l.leases();
+        }
         self.s()
             .leases
             .iter()
@@ -1445,6 +2051,9 @@ impl PlusStandIn {
 
     /// Every handle given an admission token: `(handle, relay id)`.
     pub fn admitted(&self) -> Vec<([u8; 32], [u8; 32])> {
+        if let Some(l) = &self.live {
+            return l.admitted();
+        }
         self.s()
             .handles
             .iter()
@@ -1456,6 +2065,9 @@ impl PlusStandIn {
     /// `after`, and keep acknowledged messages, so a client that pages
     /// until an empty page never stops.
     pub fn set_fetch_repeats(&self, on: bool) {
+        if let Some(l) = &self.live {
+            return l.settings(serde_json::json!({ "fetch_repeats": on }));
+        }
         self.s().fetch_repeats = on;
     }
 
@@ -1464,6 +2076,9 @@ impl PlusStandIn {
     /// Plus itself inserts a message, without a token, under the inbox's
     /// first tag (or a zero tag when it has none).
     pub fn plus_deposits(&self, inbox_id: [u8; 32], envelope: Vec<u8>) -> Option<[u8; 16]> {
+        if let Some(l) = &self.live {
+            return l.deposit(inbox_id, None, &envelope);
+        }
         let tag = {
             let s = self.s();
             let inbox = s.inboxes.get(&inbox_id)?;
@@ -1479,6 +2094,9 @@ impl PlusStandIn {
         tag: [u8; 16],
         envelope: Vec<u8>,
     ) -> Option<[u8; 16]> {
+        if let Some(l) = &self.live {
+            return l.deposit(inbox_id, Some(tag), &envelope);
+        }
         let mut s = self.s();
         let inbox = s.inboxes.get_mut(&inbox_id)?;
         Some(insert_message(inbox, tag, envelope))
@@ -1486,6 +2104,9 @@ impl PlusStandIn {
 
     /// Serve slot `a`'s version and ciphertext under `b` and the other way.
     pub fn swap_slots(&self, a: [u8; 32], b: [u8; 32]) {
+        if let Some(l) = &self.live {
+            return l.swap_slots(a, b);
+        }
         let mut s = self.s();
         let (Some(mut x), Some(mut y)) = (s.slots.remove(&a), s.slots.remove(&b)) else {
             return;
@@ -1498,6 +2119,9 @@ impl PlusStandIn {
 
     /// Store any version and ciphertext in a slot, bypassing every check.
     pub fn overwrite_slot(&self, slot: [u8; 32], version: u64, ciphertext: Vec<u8>) {
+        if let Some(l) = &self.live {
+            return l.overwrite_slot(slot, version, &ciphertext);
+        }
         let mut s = self.s();
         let entry = s.slots.entry(slot).or_insert(Slot {
             owner: [0; 16],
@@ -1513,6 +2137,9 @@ impl PlusStandIn {
     /// at its first version disappears (not as a deletion: it may be
     /// created again).
     pub fn restore_lose_slot_write(&self, slot: [u8; 32]) {
+        if let Some(l) = &self.live {
+            return l.restore_lose_slot_write(slot);
+        }
         let mut s = self.s();
         let Some(entry) = s.slots.get_mut(&slot) else {
             return;
@@ -1531,6 +2158,9 @@ impl PlusStandIn {
     /// Inbox sequences restart, as after a restore: waiting messages are
     /// numbered again from 1 and new ones follow.
     pub fn restart_sequences(&self) {
+        if let Some(l) = &self.live {
+            return l.restart_sequences();
+        }
         for inbox in self.s().inboxes.values_mut() {
             inbox.messages.sort_by_key(|m| m.seq);
             for (i, m) in inbox.messages.iter_mut().enumerate() {
@@ -1540,14 +2170,34 @@ impl PlusStandIn {
         }
     }
 
-    /// Stop serving and join the server thread.
+    /// Stop serving and join the server thread (live: close the
+    /// namespace; its origin then refuses connections).
     pub fn stop(&mut self) {
+        if let Some(l) = &mut self.live {
+            return l.stop();
+        }
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+
+    /// Path reports Plus received (`POST /v1/paths/report`), as the JSON
+    /// objects of `GET /internal/test/paths_reports`. Live mode only.
+    pub fn live_paths_reports(&self) -> Vec<serde_json::Value> {
+        match &self.live {
+            Some(l) => l.paths_reports(),
+            None => {
+                panic!("live_paths_reports: only with MOUSSE_NET_TEST_PLUS_URL (a live testkit)")
+            }
+        }
+    }
+
+    /// Whether this stand-in drives a live testkit server.
+    pub fn is_live(&self) -> bool {
+        self.live.is_some()
     }
 }
 

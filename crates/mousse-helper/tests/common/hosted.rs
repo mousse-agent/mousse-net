@@ -16,7 +16,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,9 +36,19 @@ const WAIT: Duration = Duration::from_secs(20);
 pub struct HostedRelay {
     pub id: RelayId,
     pub key: [u8; 65],
+    /// The address Plus lists and callers dial: the relay itself, or the
+    /// counting front of a relay started with UDP observation.
     pub addr: SocketAddr,
     path: PathBuf,
     running: Option<Running>,
+    front: Option<Front>,
+}
+
+/// A forwarder in front of a relay that counts the bytes it carries both
+/// ways (Phase 7: bulk on a QUIC path must not go through the relay).
+struct Front {
+    bytes: Arc<AtomicU64>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 /// Plus (both stand-ins) and its relay fleet.
@@ -54,6 +64,17 @@ pub struct Fleet {
 impl Fleet {
     /// Plus and `n` hosted relays; the fleet Plus lists is the first one.
     pub fn start(n: usize) -> Self {
+        Self::start_full(n, false)
+    }
+
+    /// [`Fleet::start`], every relay with its UDP observation port on
+    /// (`mousse-relay --hosted --udp-port`, Phase 7 §2.5) and behind a
+    /// front that counts the bytes it carries ([`Fleet::bytes`]).
+    pub fn start_udp(n: usize) -> Self {
+        Self::start_full(n, true)
+    }
+
+    fn start_full(n: usize, udp: bool) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -63,7 +84,7 @@ impl Fleet {
         let issuer = Arc::new(rt.block_on(TestIssuerStandIn::start(77)));
         let mut relays = Vec::new();
         for i in 0..n {
-            relays.push(start_relay(&rt, &plus, &issuer, i));
+            relays.push(start_relay(&rt, &plus, &issuer, i, udp));
         }
         let stop = Arc::new(AtomicBool::new(false));
         let bridge = std::thread::spawn({
@@ -106,13 +127,50 @@ impl Fleet {
         );
     }
 
+    /// The fleet Plus lists with load hints: `(relay, load (0 normal, 1
+    /// busy, 2 full), move off)`, in this order.
+    pub fn list_hinted(&self, which: &[(usize, u64, bool)]) {
+        self.plus.set_fleet(
+            which
+                .iter()
+                .map(|&(i, load, rehome)| {
+                    let r = &self.relays[i];
+                    (
+                        r.key,
+                        "test".to_owned(),
+                        vec![r.addr.to_string()],
+                        load,
+                        rehome,
+                    )
+                })
+                .collect(),
+        );
+    }
+
+    /// The `host:port` relay `i` is listed at.
+    pub fn addr(&self, i: usize) -> String {
+        self.relays[i].addr.to_string()
+    }
+
     /// The destination a caller approves for relay `i`.
     pub fn destination(&self, i: usize) -> String {
         format!("relay://{}", self.relays[i].addr)
     }
 
+    /// Bytes relay `i`'s front carried so far, both ways (0 for a relay
+    /// started without one).
+    pub fn bytes(&self, i: usize) -> u64 {
+        self.relays[i]
+            .front
+            .as_ref()
+            .map_or(0, |f| f.bytes.load(Ordering::SeqCst))
+    }
+
     /// Stop relay `i`: it reports every lease final and closes.
     pub fn stop_relay(&mut self, i: usize) {
+        if let Some(f) = self.relays[i].front.take() {
+            f.task.abort();
+        }
         if let Some(r) = self.relays[i].running.take() {
             let _ = self.rt.block_on(r.stop());
         }
@@ -168,6 +226,7 @@ fn start_relay(
     plus: &PlusStandIn,
     issuer: &TestIssuerStandIn,
     i: usize,
+    udp: bool,
 ) -> HostedRelay {
     let tag = mousse_net_io::rng::random_bytes::<6>();
     let path = std::env::temp_dir().join(format!("mousse-helper-hosted-{i}-{}", hex(&tag)));
@@ -194,6 +253,14 @@ fn start_relay(
             ("RELAY_PLUS_TIMEOUT_MS", 2_000),
         ])
         .unwrap();
+    let udp_port = if udp {
+        let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        port
+    } else {
+        0
+    };
     let running = rt
         .block_on(server::start(ServerConfig {
             state: dir,
@@ -201,7 +268,7 @@ fn start_relay(
             limits: RelayLimits::DEFAULT
                 .with_overrides(&[("RELAY_STATE_POLL_MS", 100)])
                 .unwrap(),
-            udp_port: Some(0),
+            udp_port: Some(udp_port),
             hosted: Some(HostedConfig {
                 settings: HostedSettings {
                     plus_url: PlusUrl::parse(&issuer.url()).unwrap(),
@@ -228,11 +295,66 @@ fn start_relay(
         assert!(start.elapsed() < WAIT, "no boot record");
         std::thread::sleep(Duration::from_millis(10));
     }
+    let (addr, front) = if udp {
+        let front = start_front(rt, addr);
+        (front.0, Some(front.1))
+    } else {
+        (addr, None)
+    };
     HostedRelay {
         id,
         key,
         addr,
         path,
         running: Some(running),
+        front,
     }
+}
+
+/// A counting forwarder on loopback to `target`, in `rt`.
+fn start_front(rt: &tokio::runtime::Runtime, target: SocketAddr) -> (SocketAddr, Front) {
+    use tokio::net::{TcpListener, TcpStream};
+    let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let at = listener.local_addr().unwrap();
+    let bytes = Arc::new(AtomicU64::new(0));
+    let task = rt.spawn({
+        let bytes = bytes.clone();
+        async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                let bytes = bytes.clone();
+                tokio::spawn(async move {
+                    let Ok(mut out) = TcpStream::connect(target).await else {
+                        return;
+                    };
+                    let (mut ir, mut iw) = inbound.split();
+                    let (mut or, mut ow) = out.split();
+                    tokio::join!(
+                        one_way(&mut ir, &mut ow, &bytes),
+                        one_way(&mut or, &mut iw, &bytes)
+                    );
+                });
+            }
+        }
+    });
+    (at, Front { bytes, task })
+}
+
+async fn one_way<R, W>(r: &mut R, w: &mut W, bytes: &AtomicU64)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let n = match r.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        bytes.fetch_add(n as u64, Ordering::SeqCst);
+        if w.write_all(&buf[..n]).await.is_err() {
+            break;
+        }
+    }
+    let _ = w.shutdown().await;
 }

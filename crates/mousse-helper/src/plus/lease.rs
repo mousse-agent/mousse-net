@@ -12,8 +12,8 @@ use serde_json::{json, Value as Json};
 use tokio::sync::mpsc;
 
 use super::client::{Backoff, Failure, Plus};
-use super::proto::{Block, Class};
 use crate::limits::{helper, ms};
+use mousse_net_core::plus::{Block, Class};
 
 /// A `LEASE_STATUS` entry from the relay (B.3 type 15).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,10 +67,15 @@ pub enum Action {
     Paused(Class, bool),
 }
 
+/// `MOUSSE_NET_PLUS_PREFETCH_LIFETIME_PERCENT`'s default, for books made
+/// with explicit numbers.
+pub const DEFAULT_LIFETIME_PERCENT: u64 = 25;
+
 /// The blocks of one handle on one relay boot.
 #[derive(Clone, Debug)]
 pub struct Book {
     percent: u64,
+    lifetime_percent: u64,
     refill_deadline_ms: u64,
     not_before_retry_ms: u64,
     classes: [ClassBook; 2],
@@ -96,17 +101,26 @@ impl Book {
             h.plus_refill_deadline_ms(),
             h.plus_not_before_retry_ms(),
         )
+        .with_lifetime_percent(h.plus_prefetch_lifetime_percent())
     }
 
     /// A book with explicit numbers.
     pub fn with(percent: u64, refill_deadline_ms: u64, not_before_retry_ms: u64) -> Self {
         Self {
             percent,
+            lifetime_percent: DEFAULT_LIFETIME_PERCENT,
             refill_deadline_ms,
             not_before_retry_ms,
             classes: Default::default(),
             funded: true,
         }
+    }
+
+    /// Ask for the next block once this share of the current block's
+    /// lifetime (`expires at − not before`), in percent, is left.
+    pub fn with_lifetime_percent(mut self, percent: u64) -> Self {
+        self.lifetime_percent = percent;
+        self
     }
 
     /// Whether this handle asks Plus for blocks.
@@ -146,8 +160,9 @@ impl Book {
     }
 
     /// Whether `class` needs another block from Plus now: none is current,
-    /// or the current one passed the threshold and none is pending.
-    pub fn wants(&self, class: Class) -> bool {
+    /// or the current one passed the use threshold, or has at most the
+    /// lifetime share left at `now_secs`, and none is pending.
+    pub fn wants(&self, class: Class, now_secs: u64) -> bool {
         let c = &self.classes[idx(class)];
         if !self.funded || c.requesting_since.is_some() || c.retry.is_some() {
             return false;
@@ -156,11 +171,20 @@ impl Book {
             (None, None) => true,
             (Some(cur), None) => {
                 cfg!(not(mousse_control = "no-prefetch"))
-                    && cur.used.saturating_mul(100) >= cur.block.bytes.saturating_mul(self.percent)
+                    && (cur.used.saturating_mul(100)
+                        >= cur.block.bytes.saturating_mul(self.percent)
+                        || self.late_in_life(&cur.block, now_secs))
             }
             // A pending block becomes current when the current one ends.
             _ => false,
         }
+    }
+
+    /// Whether `block` has at most `lifetime_percent` of its lifetime left.
+    fn late_in_life(&self, block: &Block, now_secs: u64) -> bool {
+        let life = block.expires_at.saturating_sub(block.not_before);
+        let left = block.expires_at.saturating_sub(now_secs);
+        life > 0 && left.saturating_mul(100) <= life.saturating_mul(self.lifetime_percent)
     }
 
     /// A request to Plus for `class` started.
@@ -201,7 +225,12 @@ impl Book {
     }
 
     /// A `LEASE_STATUS` from the relay.
-    pub fn on_status(&mut self, entries: &[StatusEntry], now_ms: u64) -> Vec<Action> {
+    pub fn on_status(
+        &mut self,
+        entries: &[StatusEntry],
+        now_ms: u64,
+        now_secs: u64,
+    ) -> Vec<Action> {
         let mut out = Vec::new();
         for e in entries {
             let retry_ms = self.not_before_retry_ms;
@@ -257,7 +286,7 @@ impl Book {
             }
         }
         for class in [Class::Interactive, Class::Bulk] {
-            if self.wants(class) {
+            if self.wants(class, now_secs) {
                 out.push(Action::Request(class));
             }
         }
@@ -311,9 +340,10 @@ impl Book {
             }
         }
         // A refused block that expired before it could be presented again
-        // leaves its class wanting one: ask Plus.
+        // leaves its class wanting one, and an idle block late in its life
+        // wants its successor: ask Plus.
         for class in [Class::Interactive, Class::Bulk] {
-            if self.wants(class) && !out.contains(&Action::Request(class)) {
+            if self.wants(class, now_secs) && !out.contains(&Action::Request(class)) {
                 out.push(Action::Request(class));
             }
         }
@@ -505,7 +535,7 @@ pub async fn run_funded(
     let mut backoff = [Backoff::new(), Backoff::new()];
     let mut actions: Vec<Action> = [Class::Interactive, Class::Bulk]
         .into_iter()
-        .filter(|c| book.wants(*c))
+        .filter(|c| book.wants(*c, clock.now().secs()))
         .map(Action::Request)
         .collect();
     loop {
@@ -542,12 +572,14 @@ pub async fn run_funded(
         let now_ms = clock.mono().ms();
         tokio::select! {
             ev = relay.recv() => match ev {
-                Some(RelayEvent::Status(entries)) => actions = book.on_status(&entries, now_ms),
+                Some(RelayEvent::Status(entries)) => {
+                    actions = book.on_status(&entries, now_ms, clock.now().secs())
+                }
                 Some(RelayEvent::Funded(funded)) => {
                     book.set_funded(funded);
                     actions = [Class::Interactive, Class::Bulk]
                         .into_iter()
-                        .filter(|c| book.wants(*c))
+                        .filter(|c| book.wants(*c, clock.now().secs()))
                         .map(Action::Request)
                         .collect();
                 }
@@ -603,20 +635,25 @@ pub async fn run_funded(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mousse_net_core::relay_hosted::LeaseBlock;
 
     fn block(class: Class, id: u8, bytes: u64, expires_at: u64) -> Block {
         Block {
             envelope: vec![id],
-            lease_id: [id; 16],
-            relay_id: [1; 32],
-            boot_id: [2; 16],
-            handle: [3; 32],
-            class,
-            sequence: u64::from(id),
-            rate_cap: 65_536,
-            bytes,
-            not_before: 0,
-            expires_at,
+            record: LeaseBlock {
+                issuer_key_id: [0; 8],
+                lease_id: [id; 16],
+                relay_id: [1; 32],
+                boot_id: [2; 16],
+                handle: [3; 32],
+                class,
+                sequence: u64::from(id),
+                rate_cap: 65_536,
+                bytes,
+                not_before: 0,
+                expires_at,
+                rate_group: [4; 16],
+            },
         }
     }
 
@@ -633,30 +670,30 @@ mod tests {
     #[test]
     fn the_next_block_is_asked_for_at_the_threshold_and_one_is_pending() {
         let mut b = Book::with(50, 5_000, 1_000);
-        assert!(b.wants(Class::Bulk));
+        assert!(b.wants(Class::Bulk, 0));
         b.requested(Class::Bulk, 0);
-        assert!(!b.wants(Class::Bulk), "one request at a time");
+        assert!(!b.wants(Class::Bulk, 0), "one request at a time");
         let out = b.on_block(block(Class::Bulk, 1, 1000, 10_000), 0);
         assert_eq!(
             out,
             vec![Action::Present(block(Class::Bulk, 1, 1000, 10_000))]
         );
-        assert!(!b.wants(Class::Bulk));
+        assert!(!b.wants(Class::Bulk, 0));
         // Below the threshold: nothing.
-        let out = b.on_status(&[status(Class::Bulk, 1, 499, 1000, 1)], 10);
+        let out = b.on_status(&[status(Class::Bulk, 1, 499, 1000, 1)], 10, 0);
         assert!(!out.contains(&Action::Request(Class::Bulk)));
         // At it: the next block.
-        let out = b.on_status(&[status(Class::Bulk, 1, 500, 1000, 1)], 20);
+        let out = b.on_status(&[status(Class::Bulk, 1, 500, 1000, 1)], 20, 0);
         assert!(out.contains(&Action::Request(Class::Bulk)));
         b.requested(Class::Bulk, 20);
         b.on_block(block(Class::Bulk, 2, 1000, 10_000), 30);
         // Current and pending held: no third.
-        let out = b.on_status(&[status(Class::Bulk, 1, 900, 1000, 1)], 40);
+        let out = b.on_status(&[status(Class::Bulk, 1, 900, 1000, 1)], 40, 0);
         assert!(!out.contains(&Action::Request(Class::Bulk)));
         // The current one is final: the pending one is current, and at its
         // threshold the next is asked for.
-        b.on_status(&[status(Class::Bulk, 1, 1000, 1000, 2)], 50);
-        let out = b.on_status(&[status(Class::Bulk, 2, 600, 1000, 1)], 60);
+        b.on_status(&[status(Class::Bulk, 1, 1000, 1000, 2)], 50, 0);
+        let out = b.on_status(&[status(Class::Bulk, 2, 600, 1000, 1)], 60, 0);
         assert!(out.contains(&Action::Request(Class::Bulk)));
         assert_eq!(b.held_ids(), vec![[2; 16]]);
     }
@@ -666,7 +703,7 @@ mod tests {
         let mut b = Book::with(50, 5_000, 1_000);
         b.on_block(block(Class::Interactive, 1, 1000, 10_000), 0);
         b.on_block(block(Class::Bulk, 2, 1000, 10_000), 0);
-        b.on_status(&[status(Class::Bulk, 2, 1000, 1000, 2)], 10);
+        b.on_status(&[status(Class::Bulk, 2, 1000, 1000, 2)], 10, 0);
         b.requested(Class::Bulk, 10);
         // The refill is slow: paused only once the deadline passes.
         assert!(b.tick(4_000, 100).is_empty());
@@ -674,7 +711,7 @@ mod tests {
         assert!(out.contains(&Action::Paused(Class::Bulk, true)));
         assert!(!b.is_paused(Class::Interactive));
         // Interactive running out with its refill late does not pause it.
-        b.on_status(&[status(Class::Interactive, 1, 1000, 1000, 2)], 5_200);
+        b.on_status(&[status(Class::Interactive, 1, 1000, 1000, 2)], 5_200, 0);
         b.requested(Class::Interactive, 5_200);
         b.tick(20_000, 100);
         assert!(!b.is_paused(Class::Interactive));
@@ -682,7 +719,7 @@ mod tests {
         let out = b.on_block(block(Class::Bulk, 3, 1000, 10_000), 6_000);
         assert!(out.contains(&Action::Paused(Class::Bulk, false)));
         // A refill Plus refuses (the allowance is spent) pauses at once.
-        b.on_status(&[status(Class::Bulk, 3, 1000, 1000, 2)], 6_100);
+        b.on_status(&[status(Class::Bulk, 3, 1000, 1000, 2)], 6_100, 0);
         b.requested(Class::Bulk, 6_100);
         b.request_failed(Class::Bulk, "allowance_used");
         assert!(b
@@ -694,8 +731,11 @@ mod tests {
     fn a_refused_block_is_presented_again_after_the_retry_wait() {
         let mut b = Book::with(50, 5_000, 1_000);
         b.on_block(block(Class::Interactive, 1, 1000, 10_000), 0);
-        b.on_status(&[status(Class::Interactive, 1, 0, 1000, 3)], 100);
-        assert!(!b.wants(Class::Interactive), "the refused block comes back");
+        b.on_status(&[status(Class::Interactive, 1, 0, 1000, 3)], 100, 0);
+        assert!(
+            !b.wants(Class::Interactive, 0),
+            "the refused block comes back"
+        );
         let early = b.tick(900, 50);
         assert!(!early
             .iter()
@@ -705,7 +745,7 @@ mod tests {
         assert!(!out.contains(&Action::Request(Class::Interactive)));
         // An expired one is not presented again; the class asks Plus for
         // a new block instead of staying unfunded.
-        b.on_status(&[status(Class::Interactive, 1, 0, 1000, 3)], 1_200);
+        b.on_status(&[status(Class::Interactive, 1, 0, 1000, 3)], 1_200, 0);
         let out = b.tick(5_000, 10_001);
         assert!(!out.iter().any(|a| matches!(a, Action::Present(_))));
         assert!(
@@ -718,7 +758,7 @@ mod tests {
     fn remaining_time_is_the_sooner_of_bytes_at_the_rate_and_expiry() {
         let mut b = Book::with(50, 5_000, 1_000);
         b.on_block(block(Class::Bulk, 1, 100_000, 1_000), 0);
-        b.on_status(&[status(Class::Bulk, 1, 10_000, 100_000, 1)], 10_000);
+        b.on_status(&[status(Class::Bulk, 1, 10_000, 100_000, 1)], 10_000, 0);
         // 1000 bytes/s, 90 000 left: 90 s; expiry is 900 s away.
         let v = b.view(Class::Bulk, 100);
         assert_eq!(v["bytes_left"], 90_000);
@@ -728,5 +768,34 @@ mod tests {
         let mut idle = Book::with(50, 5_000, 1_000);
         idle.on_block(block(Class::Bulk, 1, 100_000, 1_000), 0);
         assert_eq!(idle.view(Class::Bulk, 100)["lasts_secs"], 900);
+    }
+
+    #[test]
+    fn an_idle_block_asks_for_its_successor_late_in_its_life() {
+        // Lifetime 0..1000 s, nothing used: 25% left is at 750 s.
+        let mut b = Book::with(50, 5_000, 1_000).with_lifetime_percent(25);
+        b.on_block(block(Class::Interactive, 1, 1000, 1_000), 0);
+        b.on_block(block(Class::Bulk, 2, 1000, 1_000), 0);
+        assert!(!b.wants(Class::Bulk, 0));
+        assert!(!b.wants(Class::Bulk, 749), "26% left is too early");
+        assert!(b
+            .tick(10, 749)
+            .iter()
+            .all(|a| !matches!(a, Action::Request(_))));
+        let out = b.on_status(&[status(Class::Bulk, 2, 0, 1000, 1)], 20, 700);
+        assert!(!out.contains(&Action::Request(Class::Bulk)));
+        // At 25% left, both idle classes ask for their next block.
+        assert!(b.wants(Class::Bulk, 750));
+        let out = b.tick(30, 750);
+        assert!(out.contains(&Action::Request(Class::Bulk)), "{out:?}");
+        assert!(
+            out.contains(&Action::Request(Class::Interactive)),
+            "{out:?}"
+        );
+        b.requested(Class::Bulk, 30);
+        assert!(!b.wants(Class::Bulk, 800), "one request at a time");
+        // With the successor pending, nothing more.
+        b.on_block(block(Class::Bulk, 3, 1000, 2_000), 40);
+        assert!(!b.wants(Class::Bulk, 900));
     }
 }

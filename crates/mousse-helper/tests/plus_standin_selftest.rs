@@ -174,7 +174,7 @@ fn a_link_is_pending_until_approved_then_names_its_endpoint() {
     let (_, again) = start_link(&plus, &key);
     assert_eq!(plus.approve(&again), Some(ep));
 
-    let (status, answer) = call_as(&plus, "1.1", "/v1/link/poll", None, Some(&[0xa0]));
+    let (status, answer) = call_as(&plus, "1.2", "/v1/link/poll", None, Some(&[0xa0]));
     assert_eq!((status, error_code(&answer).as_str()), (400, "version"));
 }
 
