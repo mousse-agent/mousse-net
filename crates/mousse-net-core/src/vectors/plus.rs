@@ -12,8 +12,9 @@ use super::hex;
 use crate::cbor::{FieldError, Value};
 use crate::identity::SoftwareKey;
 use crate::plus::{
-    self, AdmissionToken, Block, EnrollAnswer, HandleProof, LinkRecord, NodeEnroll, NodeStats,
-    NodeSync, PathKind, PathReport, PathStat, PlusError, RelayRtt, SyncAnswer, TokenRecord,
+    self, AdmissionToken, Block, EnrollAnswer, FleetAnswer, FleetEntry, FleetLoad, HandleProof,
+    LinkRecord, NodeEnroll, NodeStats, NodeSync, PathKind, PathReport, PathStat, PlusError,
+    RelayRtt, SyncAnswer, TokenRecord,
 };
 use crate::relay_hosted::records::{
     self as rh, issuer_key_id, Class, LeaseBlock, RecordError, SignedEnvelope,
@@ -261,6 +262,37 @@ fn path_report() -> J {
     })
 }
 
+/// `GET /v1/relays`: one entry per load level, the full one with "move
+/// off" for this caller. A normal entry has keys 1 to 3 only.
+fn fleet() -> J {
+    let entry = |byte: u8, load: FleetLoad, rehome: bool| FleetEntry {
+        identity_key: *key(byte).public_key().as_bytes(),
+        region: "eu-west".into(),
+        endpoints: vec![format!("relay-{byte:02x}.example:443")],
+        load,
+        rehome,
+    };
+    let a = FleetAnswer {
+        relays: vec![
+            entry(0x65, FleetLoad::Normal, false),
+            entry(0x66, FleetLoad::Busy, false),
+            entry(0x67, FleetLoad::Full, true),
+        ],
+    };
+    let body = a.encode();
+    assert_eq!(FleetAnswer::decode(&body), Ok(a.clone()));
+    json!({
+        "relays": a.relays.iter().map(|e| json!({
+            "identity_key": hex(&e.identity_key),
+            "region": e.region,
+            "endpoints": e.endpoints,
+            "load": e.load.code(),
+            "rehome": e.rehome,
+        })).collect::<Vec<_>>(),
+        "body": hex(&body),
+    })
+}
+
 fn node() -> J {
     let report = report_key();
     let enroll = NodeEnroll {
@@ -461,6 +493,7 @@ pub(super) fn plus_vectors() -> J {
         "lease_block": lease_block(),
         "admission_token": admission(),
         "path_report": path_report(),
+        "fleet": fleet(),
         "node": node(),
         "rejections": rejections(),
     })

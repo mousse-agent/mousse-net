@@ -326,8 +326,18 @@ admission token (signed envelope, A.12)}`.
   4004 (§B.4). So a Plus outage never stops forwarding sooner than the
   blocks the host already holds.
 - `GET /v1/relays` (bearer) → `{1: [{1: relay identity key (65), 2:
-  region (text), 3: endpoints (array of text `host:port`)}]}`: the fleet,
-  for building manifests (§B.11).
+  region (text), 3: endpoints (array of text `host:port`), 4: load?, 5:
+  move off?}]}`: the whole active fleet, the candidates for a new home
+  first in Plus's order, for building manifests (§B.11). Keys 4 and 5 are
+  optional (load-aware homes; an older Plus sends neither and an older
+  helper ignores them): 4 is the node's load as Plus sees it, `1` busy
+  (above its high-water mark: a new home avoids it when another candidate
+  is about as near) or `2` full (above its hard mark: no new homes; still
+  listed, so it is not a drain), omitted when normal, and an unknown value
+  reads as normal; 5 is `1` when this caller, if homed there, should move
+  off it (Plus asks a share of a busy or full node's hosts only), never
+  sent without 4. `mousse_net_core::plus::FleetAnswer`; vectors in
+  `plus.json` (`fleet`).
 
 ## A.8 Issuer: leases (prefetch)
 

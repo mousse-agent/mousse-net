@@ -28,6 +28,38 @@
       "transient": true
     }
   ],
+  "fleet": {
+    "body": "a10183a301584104203948060efd681edaf7f1ab49d5f631f1122d2e0cb452a2ce5490497b32df225372b80b86e5a710a64e8b4d92318414a179479b96827f3379de247163949084026765752d7765737403817472656c61792d36352e6578616d706c653a343433a4015841040bbbc5e8bc84bd33d1d3ce03ffac9a747f4c1993fddb2ec93a4116a86f022a77c3c17191559a4c2a1aa57e79b8d1977da2c959172f478e341e27028d69fffb7b026765752d7765737403817472656c61792d36362e6578616d706c653a3434330401a5015841042394b456984b83ea7859f7a0fb6475d53b4fd55236ecf4f33183c1d719ee10683a6b689b463a823665a40b63735647c2930f3c4b1d8787d4199bfc2db8499e61026765752d7765737403817472656c61792d36372e6578616d706c653a34343304020501",
+    "relays": [
+      {
+        "endpoints": [
+          "relay-65.example:443"
+        ],
+        "identity_key": "04203948060efd681edaf7f1ab49d5f631f1122d2e0cb452a2ce5490497b32df225372b80b86e5a710a64e8b4d92318414a179479b96827f3379de247163949084",
+        "load": 0,
+        "region": "eu-west",
+        "rehome": false
+      },
+      {
+        "endpoints": [
+          "relay-66.example:443"
+        ],
+        "identity_key": "040bbbc5e8bc84bd33d1d3ce03ffac9a747f4c1993fddb2ec93a4116a86f022a77c3c17191559a4c2a1aa57e79b8d1977da2c959172f478e341e27028d69fffb7b",
+        "load": 1,
+        "region": "eu-west",
+        "rehome": false
+      },
+      {
+        "endpoints": [
+          "relay-67.example:443"
+        ],
+        "identity_key": "042394b456984b83ea7859f7a0fb6475d53b4fd55236ecf4f33183c1d719ee10683a6b689b463a823665a40b63735647c2930f3c4b1d8787d4199bfc2db8499e61",
+        "load": 2,
+        "region": "eu-west",
+        "rehome": true
+      }
+    ]
+  },
   "handle_proof": {
     "endpoint_id": "12121212121212121212121212121212",
     "handle": "05e2dcb2387b61202f45a73fa2f412309f7c52434ff3aff508c31cedd52683ba",
