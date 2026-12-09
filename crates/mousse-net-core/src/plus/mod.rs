@@ -1096,6 +1096,141 @@ impl SyncAnswer {
     }
 }
 
+/// How loaded Plus sees a fleet node (`GET /v1/relays` entry key 4).
+/// Optional on the wire: a Plus that does not send it, and a value this
+/// build does not know, read as [`FleetLoad::Normal`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FleetLoad {
+    /// Headroom left (the key is omitted).
+    #[default]
+    Normal,
+    /// Above the high-water mark: a new home avoids it when another
+    /// candidate is about as near.
+    Busy,
+    /// Above the hard mark: takes no new homes. Still listed, so a host
+    /// homed there does not read it as drained.
+    Full,
+}
+
+impl FleetLoad {
+    /// The wire value (0 is never sent).
+    pub fn code(self) -> u64 {
+        match self {
+            Self::Normal => 0,
+            Self::Busy => 1,
+            Self::Full => 2,
+        }
+    }
+
+    /// From the wire; unknown values are [`FleetLoad::Normal`].
+    pub fn from_code(code: u64) -> Self {
+        match code {
+            1 => Self::Busy,
+            2 => Self::Full,
+            _ => Self::Normal,
+        }
+    }
+}
+
+/// One `GET /v1/relays` entry: `{1: identity key[65], 2: region, 3:
+/// ["host:port"], 4: load?, 5: 1?}`. Keys 4 and 5 are optional and new
+/// (load-aware homes): an older helper ignores them, and an older Plus
+/// sends neither.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FleetEntry {
+    /// Key 1, SEC1 uncompressed.
+    pub identity_key: [u8; PUBLIC_KEY_LEN],
+    /// Key 2.
+    pub region: String,
+    /// Key 3.
+    pub endpoints: Vec<String>,
+    /// Key 4, omitted when [`FleetLoad::Normal`].
+    pub load: FleetLoad,
+    /// Key 5 (`1`, omitted when false): this caller, if homed on this
+    /// node, should move off it. Plus sets it for a share of the node's
+    /// hosts only (enough to bring it back under its mark), never on a
+    /// [`FleetLoad::Normal`] node.
+    pub rehome: bool,
+}
+
+impl FleetEntry {
+    fn value(&self) -> Value {
+        let mut m = vec![
+            (1, bytes(&self.identity_key)),
+            (2, Value::Text(self.region.clone())),
+            (
+                3,
+                Value::Array(self.endpoints.iter().cloned().map(Value::Text).collect()),
+            ),
+        ];
+        if self.load != FleetLoad::Normal {
+            m.push((4, Value::Uint(self.load.code())));
+        }
+        if self.rehome && self.load != FleetLoad::Normal {
+            m.push((5, Value::Uint(1)));
+        }
+        Value::Map(m)
+    }
+
+    fn read(a: &Answer) -> Result<Option<Self>, BadAnswer> {
+        let key = a.bytes(1)?;
+        let Ok(identity_key) = <[u8; PUBLIC_KEY_LEN]>::try_from(key.as_slice()) else {
+            return Ok(None);
+        };
+        let endpoints = a
+            .array(3)?
+            .into_iter()
+            .filter_map(|v| match v {
+                Value::Text(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        let load = FleetLoad::from_code(a.opt_uint(4).unwrap_or(0));
+        Ok(Some(Self {
+            identity_key,
+            region: a.text(2).unwrap_or_default(),
+            endpoints,
+            load,
+            rehome: load != FleetLoad::Normal && a.opt_uint(5) == Some(1),
+        }))
+    }
+}
+
+/// The `GET /v1/relays` answer, `{1: [fleet entry]}`: the whole active
+/// fleet, the candidates for a new home first in Plus's order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FleetAnswer {
+    /// Key 1.
+    pub relays: Vec<FleetEntry>,
+}
+
+impl FleetAnswer {
+    /// The answer body.
+    pub fn encode(&self) -> Vec<u8> {
+        map(vec![(
+            1,
+            Value::Array(self.relays.iter().map(FleetEntry::value).collect()),
+        )])
+    }
+
+    /// Read an answer (open: unknown keys ignored; an entry whose key is
+    /// not 65 bytes is skipped).
+    pub fn decode(body: &[u8]) -> Result<Self, BadAnswer> {
+        Self::from_answer(&Answer::decode(body)?)
+    }
+
+    /// [`FleetAnswer::decode`] of an already decoded answer.
+    pub fn from_answer(a: &Answer) -> Result<Self, BadAnswer> {
+        let mut relays = Vec::new();
+        for r in a.maps(1)? {
+            if let Some(e) = FleetEntry::read(&r)? {
+                relays.push(e);
+            }
+        }
+        Ok(Self { relays })
+    }
+}
+
 /// The relay id of a relay identity key (SHA-256 of the key), as in a
 /// `GET /v1/relays` entry and every relay record.
 pub fn relay_id(identity_key: &PublicKey) -> [u8; 32] {

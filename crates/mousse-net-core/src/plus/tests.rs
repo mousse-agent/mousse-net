@@ -230,3 +230,79 @@ fn node_records_verify_under_the_report_key() {
     };
     assert_eq!(EnrollAnswer::decode(&e.encode()).unwrap(), e);
 }
+
+fn fleet_entry(byte: u8, load: FleetLoad, rehome: bool) -> FleetEntry {
+    FleetEntry {
+        identity_key: *key(byte).public_key().as_bytes(),
+        region: "eu-west".into(),
+        endpoints: vec![format!("relay-{byte}.example:443")],
+        load,
+        rehome,
+    }
+}
+
+#[test]
+fn fleet_answers_carry_load_hints_only_when_set() {
+    let a = FleetAnswer {
+        relays: vec![
+            fleet_entry(1, FleetLoad::Normal, false),
+            fleet_entry(2, FleetLoad::Busy, false),
+            fleet_entry(3, FleetLoad::Full, true),
+        ],
+    };
+    let body = a.encode();
+    assert_eq!(FleetAnswer::decode(&body).unwrap(), a);
+    let raw = Answer::decode(&body).unwrap().maps(1).unwrap();
+    // A normal node's entry is the pre-hint shape: keys 1 to 3 only.
+    assert_eq!(raw[0].opt_uint(4), None);
+    assert_eq!(raw[0].opt_uint(5), None);
+    assert_eq!(raw[1].opt_uint(4), Some(1));
+    assert_eq!(raw[1].opt_uint(5), None);
+    assert_eq!((raw[2].opt_uint(4), raw[2].opt_uint(5)), (Some(2), Some(1)));
+    // "Move off" is never sent for a normal node.
+    let quiet = FleetAnswer {
+        relays: vec![fleet_entry(4, FleetLoad::Normal, true)],
+    };
+    assert!(!FleetAnswer::decode(&quiet.encode()).unwrap().relays[0].rehome);
+}
+
+#[test]
+fn fleet_answers_from_an_older_or_newer_plus_still_read() {
+    let k = *key(5).public_key().as_bytes();
+    // An older Plus: no keys 4 and 5.
+    let old = map(vec![(
+        1,
+        Value::Array(vec![Value::Map(vec![
+            (1, Value::Bytes(k.to_vec())),
+            (2, Value::Text("us-east".into())),
+            (3, Value::Array(vec![Value::Text("r.example:443".into())])),
+        ])]),
+    )]);
+    let a = FleetAnswer::decode(&old).unwrap();
+    assert_eq!(a.relays[0].load, FleetLoad::Normal);
+    assert!(!a.relays[0].rehome);
+    // A newer Plus: an unknown load value, a "move off" on it, an unknown
+    // key and an entry with a short key (skipped).
+    let new = map(vec![(
+        1,
+        Value::Array(vec![
+            Value::Map(vec![
+                (1, Value::Bytes(k.to_vec())),
+                (2, Value::Text("us-east".into())),
+                (3, Value::Array(vec![])),
+                (4, Value::Uint(9)),
+                (5, Value::Uint(1)),
+                (6, Value::Text("future".into())),
+            ]),
+            Value::Map(vec![
+                (1, Value::Bytes(vec![4; 33])),
+                (2, Value::Text("x".into())),
+                (3, Value::Array(vec![])),
+            ]),
+        ]),
+    )]);
+    let a = FleetAnswer::decode(&new).unwrap();
+    assert_eq!(a.relays.len(), 1);
+    assert_eq!(a.relays[0].load, FleetLoad::Normal);
+    assert!(!a.relays[0].rehome);
+}
