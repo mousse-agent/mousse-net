@@ -17,8 +17,8 @@ tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "io-util", 
 # SSH host key fingerprints (Phase 1b §3.2).
 sha2 = { version = "=0.11.1", default-features = false }
 clap = { version = "=4.6.7", features = ["derive", "env"] }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 portable-pty = "=0.9.0"
 qrcode = { version = "=0.14.1", default-features = false }
 crossterm = { version = "=0.29.0", default-features = false, features = ["windows"] }
@@ -37,7 +37,7 @@ zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 test-in-person = []
 
 [dev-dependencies]
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 # Reads the terminal QR code in tests/headless.rs, as a phone's scanner would.
 rqrr = { version = "=0.11.0", default-features = false }
 # The relay tests run the real relay in the test process.
