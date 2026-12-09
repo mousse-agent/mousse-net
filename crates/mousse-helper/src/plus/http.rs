@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use mousse_net_core::plus::{API_VERSION, REQUEST_MAX};
+use mousse_net_core::plus::{request_version, REQUEST_MAX};
 
 /// A Plus origin, parsed.
 #[derive(Clone, Debug)]
@@ -186,8 +186,9 @@ impl Transport {
     fn head(&self, path: &str, body: Option<&[u8]>, authorization: Option<&str>) -> String {
         let method = if body.is_some() { "POST" } else { "GET" };
         let mut head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\nMousse-Plus-Api: {API_VERSION}\r\nAccept: application/cbor\r\nConnection: close\r\n",
-            self.origin.authority()
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nMousse-Plus-Api: {}\r\nAccept: application/cbor\r\nConnection: close\r\n",
+            self.origin.authority(),
+            request_version(path),
         );
         if let Some(auth) = authorization {
             head.push_str(&format!("Authorization: {auth}\r\n"));
@@ -335,6 +336,32 @@ fn dechunk(mut rest: &[u8], answer_max: usize) -> Result<Option<Vec<u8>>, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every request but the minor-1 path report asks for API 1.0, so a
+    /// Plus that serves only minor 0 still links, leases and relays.
+    #[test]
+    fn only_the_path_report_asks_for_minor_1() {
+        let t = Transport::new(Origin::parse("http://127.0.0.1:9").unwrap()).unwrap();
+        let version = |path: &str| {
+            let head = t.head(path, None, None);
+            head.lines()
+                .find_map(|l| l.strip_prefix("Mousse-Plus-Api: "))
+                .unwrap()
+                .to_owned()
+        };
+        for path in [
+            "/v1/link/start",
+            "/v1/token",
+            "/v1/relays",
+            "/v1/relay-admission",
+            "/v1/lease",
+            "/v1/endpoint/unlink",
+            "/v1/dir/put",
+        ] {
+            assert_eq!(version(path), "1.0", "{path}");
+        }
+        assert_eq!(version("/v1/paths/report"), "1.1");
+    }
 
     #[test]
     fn answers_with_a_length_or_chunks_parse_and_wait_for_more() {

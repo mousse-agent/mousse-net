@@ -53,8 +53,23 @@ pub const NODE_ENROLL_DOMAIN: &str = "mousse-plus-node-enroll-v1";
 pub const NODE_SYNC_DOMAIN: &str = "mousse-plus-node-sync-v1";
 /// The HTTP header that carries the API version.
 pub const API_HEADER: &str = "Mousse-Plus-Api";
-/// The API version this build speaks.
+/// The newest API version this build speaks (what a server built with it
+/// serves and advertises).
 pub const API_VERSION: &str = "1.1";
+/// API minor 0: what every client request asks for unless its route came
+/// with a later minor, so a Plus that serves only minor 0 still links,
+/// leases and relays.
+pub const API_VERSION_BASE: &str = "1.0";
+
+/// The API version a client request to `path` asks for: minor 1 only for
+/// the routes minor 1 added (`/v1/paths/report`, `/v1/node/*`).
+pub fn request_version(path: &str) -> &'static str {
+    if path == "/v1/paths/report" || path.starts_with("/v1/node/") {
+        API_VERSION
+    } else {
+        API_VERSION_BASE
+    }
+}
 /// Largest directory ciphertext (fixed, A.5).
 pub const DIR_ENTRY_MAX: usize = 4096;
 /// Largest mailbox envelope (fixed, A.6).
