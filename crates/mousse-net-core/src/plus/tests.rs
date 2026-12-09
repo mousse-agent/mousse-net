@@ -222,6 +222,7 @@ fn node_records_verify_under_the_report_key() {
         issuer_keys: vec![*key(8).public_key().as_bytes()],
         desired_state: "active".into(),
         plus_time_ms: 1,
+        issuer_generation: None,
     };
     assert_eq!(SyncAnswer::decode(&a.encode()).unwrap(), a);
     let e = EnrollAnswer {
@@ -305,4 +306,125 @@ fn fleet_answers_from_an_older_or_newer_plus_still_read() {
     assert_eq!(a.relays.len(), 1);
     assert_eq!(a.relays[0].load, FleetLoad::Normal);
     assert!(!a.relays[0].rehome);
+}
+
+fn stats(tx: Option<u64>, rx: Option<u64>, cpu: Option<u64>) -> NodeStats {
+    NodeStats {
+        conns_443: 3,
+        udp_observe_on: true,
+        nic_tx_bps: tx,
+        nic_rx_bps: rx,
+        cpu_permille: cpu,
+        mem_used_bytes: 1 << 20,
+        fd_used: 40,
+        build_sha: "abc".into(),
+    }
+}
+
+/// The record of a sync with these stats, as bytes.
+fn sync_record(stats: NodeStats) -> Vec<u8> {
+    NodeSync {
+        relay_id: [9; 32],
+        issued_at: 5,
+        stats,
+    }
+    .encode()
+}
+
+#[test]
+fn node_stats_rates_round_trip_with_and_without_their_keys() {
+    for s in [
+        stats(Some(1_000), Some(2_000), Some(125)),
+        stats(None, None, None),
+        stats(Some(0), None, Some(990)),
+    ] {
+        let rec = sync_record(s.clone());
+        assert_eq!(NodeSync::decode(&rec).unwrap().stats, s);
+    }
+    // None omits the key; Some(0) is a measured zero and is sent.
+    assert!(
+        sync_record(stats(None, None, None)).len()
+            < sync_record(stats(Some(0), Some(0), Some(0))).len()
+    );
+}
+
+#[test]
+fn an_old_node_s_stats_still_decode() {
+    // Every key present, as nodes before the optional rates send them.
+    let old = map(vec![
+        (1, Value::Text(NODE_SYNC_DOMAIN.into())),
+        (2, bytes(&[9; 32])),
+        (3, Value::Uint(5)),
+        (
+            4,
+            Value::Map(vec![
+                (1, Value::Uint(3)),
+                (2, Value::Uint(1)),
+                (3, Value::Uint(1_000)),
+                (4, Value::Uint(2_000)),
+                (5, Value::Uint(125)),
+                (6, Value::Uint(1 << 20)),
+                (7, Value::Uint(40)),
+                (8, Value::Text("abc".into())),
+            ]),
+        ),
+    ]);
+    assert_eq!(
+        NodeSync::decode(&old).unwrap().stats,
+        stats(Some(1_000), Some(2_000), Some(125))
+    );
+    assert_eq!(
+        old,
+        sync_record(stats(Some(1_000), Some(2_000), Some(125))),
+        "same bytes"
+    );
+    // A rate of the wrong type is refused, not read as missing.
+    let bad = map(vec![
+        (1, Value::Text(NODE_SYNC_DOMAIN.into())),
+        (2, bytes(&[9; 32])),
+        (3, Value::Uint(5)),
+        (
+            4,
+            Value::Map(vec![
+                (1, Value::Uint(3)),
+                (2, Value::Uint(1)),
+                (3, Value::Text("fast".into())),
+                (6, Value::Uint(1 << 20)),
+                (7, Value::Uint(40)),
+                (8, Value::Text("abc".into())),
+            ]),
+        ),
+    ]);
+    assert!(NodeSync::decode(&bad).is_err());
+}
+
+#[test]
+fn sync_answer_issuer_generation_is_optional() {
+    let base = SyncAnswer {
+        issuer_keys: vec![[4; 65]],
+        desired_state: "active".into(),
+        plus_time_ms: 1_790_000_000_000,
+        issuer_generation: None,
+    };
+    let with = SyncAnswer {
+        issuer_generation: Some(42),
+        ..base.clone()
+    };
+    assert_eq!(SyncAnswer::decode(&base.encode()).unwrap(), base);
+    assert_eq!(SyncAnswer::decode(&with.encode()).unwrap(), with);
+    // An older Plus: keys 1-3 only, the same bytes as `base`.
+    let old = map(vec![
+        (1, Value::Array(vec![Value::Bytes(vec![4; 65])])),
+        (2, Value::Text("active".into())),
+        (3, Value::Uint(1_790_000_000_000)),
+    ]);
+    assert_eq!(old, base.encode());
+    assert_eq!(SyncAnswer::decode(&old).unwrap().issuer_generation, None);
+    let bad = map(vec![
+        (1, Value::Array(vec![Value::Bytes(vec![4; 65])])),
+        (2, Value::Text("active".into())),
+        (3, Value::Uint(1)),
+        (4, Value::Text("seven".into())),
+    ]);
+    assert!(SyncAnswer::decode(&bad).is_err());
 }
