@@ -20,6 +20,13 @@ fn relay(state: &PathBuf) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_mousse-relay"));
     cmd.arg("--state").arg(state);
     cmd.env_remove("MOUSSE_NET_RELAY_UDP_PORT");
+    // The live checks export MOUSSE_NET_TEST_* to every test; the relay
+    // refuses MOUSSE_NET_* names it does not know, so keep them away from it.
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("MOUSSE_NET_TEST_") {
+            cmd.env_remove(key);
+        }
+    }
     cmd
 }
 
