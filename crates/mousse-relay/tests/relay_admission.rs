@@ -84,8 +84,10 @@ async fn every_refusal_is_answered_at_the_same_deadline() {
         times.push((what, took));
     }
     for (what, took) in &times {
+        // The relay's clock reads whole milliseconds (rounded down), so its
+        // deadline can fall up to 1 ms before the real one.
         assert!(
-            *took >= refuse,
+            *took + Duration::from_millis(1) >= refuse,
             "{what} answered after {took:?}, before the deadline"
         );
         assert!(

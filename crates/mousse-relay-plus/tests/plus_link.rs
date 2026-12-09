@@ -317,8 +317,10 @@ async fn a_stop_waits_no_longer_than_the_final_report_wait_when_plus_is_down() {
         .unwrap()
         .unwrap();
     let took = asked.elapsed();
+    // The relay's clock reads whole milliseconds (rounded down), so a
+    // deadline it sets can fall up to 1 ms before the real 300 ms.
     assert!(
-        took >= Duration::from_millis(300) && took < Duration::from_millis(2_500),
+        took >= Duration::from_millis(299) && took < Duration::from_millis(2_500),
         "{took:?}"
     );
     assert!(!r.rt.with(|h, _| h.stop_reported()));
