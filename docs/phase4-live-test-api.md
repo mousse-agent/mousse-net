@@ -359,3 +359,37 @@ with the hooks below applied.
   Plus, so they must still make the live run fail.
 - `phase4.relay-move-clock` is not mirrored (a placeholder in
   `phase4.toml`, and its tests do not use the stand-ins).
+
+## Phase 7 on hosted relays (`checks/phase7-live.toml`)
+
+`phase7-live.quic-session` runs direct QUIC over a hosted relay against
+the same testkit, with **no new endpoint**: it uses only `reset`, `stop`,
+the link, fleet, boot, lease and admission hooks above, as
+`phase4-live.helper-plus` does.
+
+- Test: `crates/mousse-helper/tests/app_quic_hosted.rs`. The host links
+  to Plus (`plus.link.start`, approved through `link/approve`), registers
+  on a hosted relay with an admission token and holds a block of each
+  class; the caller reaches it only through that relay. Both helpers run
+  with `MOUSSE_NET_QUIC=1` (one test with `0`), and one test pairs the
+  caller as `member` for the owner-only rule.
+- Relays: `Fleet::start_udp` (`crates/mousse-helper/tests/common/hosted.rs`)
+  starts each hosted relay in the test process exactly as
+  `mousse-relay --hosted --udp-port <port>` would run it (the relay
+  library's `server::start` with a `HostedConfig` and a UDP port), against
+  the namespace listener, behind a loopback forwarder that counts the
+  bytes the relay carries (`Fleet::bytes`), so a test can show bulk left
+  the relay. `Fleet::start` is unchanged.
+- `MOUSSE_NET_TEST_PLUS_REQUIRED=1` works as in Phase 4: the stand-ins the
+  fleet starts panic without `MOUSSE_NET_TEST_PLUS_URL`.
+- On loopback the address a relay observes is `127.0.0.1`, which is never a
+  global punch candidate, so the QUIC path comes from the loopback stand-in
+  for the LAN (debug builds). The hosted relay carries the relayed
+  session, the punch offer and answer, and gives the host's leg its
+  observe token (the test asserts the token). Punching to observed
+  addresses through real NATs is covered by `phase7.sim-punch` and, on
+  Plus, by `plus-prober`.
+- Not mirrored: `phase7.punch-core`, `phase7.sim-punch`,
+  `phase7.upgrade-policy` and `phase7.quic-dead-path` start no Plus and no
+  relay process. Every `phase7.quic-session` control is kept. The
+  owner-only rule has no must-fail control (none exists in `phase7.toml`).
