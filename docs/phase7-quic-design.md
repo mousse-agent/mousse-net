@@ -231,7 +231,8 @@ re-exported):
 - IPv6: a second UDP socket with `IPV6_V6ONLY` behind the same demux;
   a failed IPv6 bind only means no IPv6 candidates (the view gets
   `Ports { v4, v6: None }`), and the host runs a second accept loop on it
-  that retries only after a socket change. At most 2 global unicast IPv6
+  that, like the IPv4 one, waits on the socket's change signal (a bind, a
+  network change or a resume) rather than a timer. At most 2 global unicast IPv6
   candidates (`2000::/3`, class `public`, interface up, not deprecated or
   tentative, temporary first where the OS says so) come after the IPv4
   ones, so they never push an IPv4 candidate past the 8-candidate cap.
@@ -502,7 +503,7 @@ stores and logs no addresses. On-path observers see a QUIC flow with ALPN
 |---|---|
 | Relay | `observe-unknown-token`, `observe-amplifies`, `observe-no-rate-limit`, `observe-token-outlives-circuit`, `observe-token-for-join`, `relay-v2-to-v1-client` |
 | Client observe | `observe-skip-mac` |
-| Candidates | `punch-forbidden-candidates`, `punch-unbounded-candidates`, `punch-unbounded-packets`, `punch-any-ipv6`, `punch-no-ipv6-accept` |
+| Candidates | `punch-forbidden-candidates`, `punch-unbounded-candidates`, `punch-unbounded-packets`, `punch-any-ipv6`, `punch-no-ipv6-accept`, `punch-accept-polls`, `resume-no-signal`, `resume-stops-at-first-family`, `observe-over-ipv6` |
 | Authorization | `punch-on-join-only`, `punch-survives-removal` |
 | QUIC | `quic-accept-unpunched`, `quic-skip-outer-pin`, `quic-trusts-outer`, `punch-skip-mac`, `quic-resumption-on`, `quic-preauth-shared` |
 | Policy | `punch-switch-before-reopen`, `punch-no-flap-holdoff`, `punch-races-dial`, `punch-ignores-kill-switch`, `punch-bulk-stays-on-relay` |

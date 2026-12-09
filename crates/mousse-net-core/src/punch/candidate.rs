@@ -266,6 +266,24 @@ mod tests {
         Candidate::new(text.parse().expect("socket address"))
     }
 
+    /// Teredo (`2001::/32`) and benchmarking (`2001:2::/48`) addresses
+    /// are dropped on receipt; the rest of `2001::/16` is public.
+    #[test]
+    fn teredo_and_benchmarking_candidates_are_dropped() {
+        for bad in [
+            "[2001::1]:5000",
+            "[2001:0:4136:e378::1]:5000",
+            "[2001:2::9]:5000",
+        ] {
+            assert_eq!(
+                check_candidate(c(bad)).map(|_| ()).map_err(|e| e.name()),
+                Err("forbidden"),
+                "{bad}"
+            );
+        }
+        assert!(check_candidate(c("[2001:4860::8888]:5000")).is_ok());
+    }
+
     #[test]
     fn only_lan_and_public_on_ordinary_ports_pass() {
         let list = [

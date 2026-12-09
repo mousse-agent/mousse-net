@@ -118,6 +118,8 @@ filters = {
         ["203.0.113.9", 40000, None, "forbidden"],
         ["fe80::1", 40000, None, "forbidden"],
         ["::1", 40000, None, "forbidden"],
+        ["2001:0:4136:e378::1", 40000, None, "forbidden"],
+        ["2001:2::9", 40000, None, "forbidden"],
         ["224.0.0.251", 40000, None, "forbidden"],
         ["169.254.169.254", 40000, None, "link_local"],
         ["8.8.8.8", 1023, None, "low_port"],

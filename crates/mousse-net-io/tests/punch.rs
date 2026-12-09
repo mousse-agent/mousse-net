@@ -1178,3 +1178,115 @@ async fn an_ipv6_bind_failure_leaves_ipv4_punching() {
     );
     s.host.stop().await;
 }
+
+/// An IPv6-only host (its IPv4 address is not this machine's): both
+/// accept loops serve on `[::1]` only.
+fn v6_only_host(clock: Arc<dyn mousse_net_io::Clock>) -> Arc<Puncher> {
+    puncher_on(
+        clock,
+        SocketConfig {
+            v4: ("192.0.2.1".parse::<Ipv4Addr>().unwrap(), 0).into(),
+            v6: (Ipv6Addr::LOCALHOST, 0).into(),
+        },
+        loopback_view(),
+    )
+}
+
+fn has_v6_loopback() -> bool {
+    std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_ok()
+}
+
+/// A host whose IPv4 socket cannot bind does no periodic accept-loop work
+/// while idle. Fails under `punch-accept-polls`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_host_does_no_periodic_accept_work() {
+    if !has_v6_loopback() {
+        eprintln!("skipped: no IPv6 loopback here");
+        return;
+    }
+    let host = TestHost::start(new_signer()).await;
+    let p = v6_only_host(host.clock.clone());
+    p.serve_host(host.host.clone(), Arc::new(|_| {}));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let settled = p.accept_turns_for_tests();
+    tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+    assert_eq!(
+        p.accept_turns_for_tests(),
+        settled,
+        "the accept loops kept polling"
+    );
+    host.stop().await;
+}
+
+/// After suspend and resume the accept loops come back at once, even with
+/// no attempt to bind a family for them. Fails under `resume-no-signal`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accept_resumes_right_after_a_resume() {
+    if !has_v6_loopback() {
+        eprintln!("skipped: no IPv6 loopback here");
+        return;
+    }
+    let host = TestHost::start(new_signer()).await;
+    let p = v6_only_host(host.clock.clone());
+    p.serve_host(host.host.clone(), Arc::new(|_| {}));
+    within("first bind", async {
+        while !p.socket().is_bound(true) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    p.suspend();
+    // Past the accept loops' old 200 ms pause after a closed endpoint.
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(!p.socket().is_bound(true));
+    p.socket().resume().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        p.socket().is_bound(true),
+        "the IPv6 accept loop stayed parked"
+    );
+    host.stop().await;
+}
+
+/// Relay observation is IPv4 only: a token for an IPv6 relay address is
+/// never probed. Fails under `observe-over-ipv6`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ipv6_relay_address_is_not_probed() {
+    if !has_v6_loopback() {
+        eprintln!("skipped: no IPv6 loopback here");
+        return;
+    }
+    let relay = tokio::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let s = setup_with(|clock| {
+        let (socket, inbound) = Socket::new(SocketConfig {
+            v4: (Ipv4Addr::LOCALHOST, 0).into(),
+            v6: (Ipv6Addr::LOCALHOST, 0).into(),
+        });
+        let p = Puncher::start(socket, inbound.punch, clock, loopback_view());
+        p.attach_observe(inbound.observe);
+        p
+    })
+    .await;
+    let token = mousse_net_io::relay::ObserveToken::new(
+        mousse_net_core::relay::ObserveSecret::from_bytes([7; 32]),
+        relay.local_addr().unwrap(),
+    );
+    s.caller_punch
+        .set_token(mousse_net_io::punch::Leg::Caller, s.relayed.id(), token);
+    let _ = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await;
+    let mut buf = [0u8; 256];
+    let got = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        relay.recv_from(&mut buf),
+    )
+    .await;
+    assert!(got.is_err(), "an observation probe went to an IPv6 relay");
+    s.host.stop().await;
+}

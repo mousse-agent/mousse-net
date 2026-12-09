@@ -26,7 +26,7 @@ use std::time::Instant;
 
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Endpoint, Runtime, ServerConfig, TokioRuntime, UdpPoller};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::outer::endpoint_config;
 
@@ -386,6 +386,9 @@ pub struct Socket {
     server: Mutex<Option<ServerConfig>>,
     send_filter: Arc<RwLock<Option<SendFilter>>>,
     generation: std::sync::atomic::AtomicU64,
+    /// Bumped when a family may have become usable: a bind, a network
+    /// change, a resume. Accept loops wait on it instead of polling.
+    changed: watch::Sender<u64>,
     #[cfg(debug_assertions)]
     cut: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(debug_assertions)]
@@ -426,6 +429,7 @@ impl Socket {
             server: Mutex::new(None),
             send_filter: Arc::default(),
             generation: Default::default(),
+            changed: watch::channel(0).0,
             #[cfg(debug_assertions)]
             cut: Arc::default(),
             #[cfg(debug_assertions)]
@@ -514,7 +518,18 @@ impl Socket {
         }
         let family = self.bind(ipv6)?;
         *slot = Some(family.clone());
+        self.signal();
         Ok(family)
+    }
+
+    fn signal(&self) {
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// A receiver that sees every later bind, network change and resume
+    /// (see [`Socket::changed`]).
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
     }
 
     /// The QUIC endpoint of a family, bound now if it was not. Needs a
@@ -653,6 +668,8 @@ impl Socket {
                 Err(_) => old.endpoint.close(0u32.into(), b""),
             }
         }
+        drop(state);
+        self.signal();
         report
     }
 
@@ -724,11 +741,40 @@ impl Socket {
             }
             *state = State::Idle;
         }
+        // Must-fail control (`resume-no-signal`): accept loops stay parked.
+        if !cfg!(mousse_control = "resume-no-signal") {
+            self.signal();
+        }
+        // Each family on its own, as in `network_changed`: one that cannot
+        // bind does not keep the other from binding.
+        let mut first_err = None;
+        let mut bound_any = false;
+        let mut fixed = 0;
         for ipv6 in [false, true] {
             let want = self.configured(ipv6);
             if want.port() == 0 {
                 continue;
             }
+            fixed += 1;
+            match self.resume_family(ipv6, want).await {
+                Ok(()) => bound_any = true,
+                Err(SocketError::Suspended) => return Err(SocketError::Suspended),
+                // Must-fail control (`resume-stops-at-first-family`).
+                Err(e) if cfg!(mousse_control = "resume-stops-at-first-family") => return Err(e),
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        // An error only when no fixed-port family came back.
+        match first_err {
+            Some(e) if !bound_any && fixed > 0 => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    async fn resume_family(&self, ipv6: bool, want: SocketAddr) -> Result<(), SocketError> {
+        {
             let mut tries = 0;
             loop {
                 // Re-check under the lock before each try: another call may
@@ -753,6 +799,8 @@ impl Socket {
                             if let State::Bound { v4, v6 } = &mut *state {
                                 *(if ipv6 { v6 } else { v4 }) = Some(family);
                             }
+                            drop(state);
+                            self.signal();
                             break;
                         }
                         Err(e) if e.kind() != io::ErrorKind::AddrInUse => return Err(e.into()),
@@ -873,5 +921,48 @@ mod tests {
         if !cfg!(mousse_control = "quic-accept-unpunched") {
             assert!(!d.gate.allows(from));
         }
+    }
+
+    fn free_port(ip: std::net::IpAddr) -> Option<u16> {
+        Some(
+            std::net::UdpSocket::bind((ip, 0))
+                .ok()?
+                .local_addr()
+                .ok()?
+                .port(),
+        )
+    }
+
+    /// A fixed-port resume brings back each family on its own: an IPv4
+    /// bind failure does not keep IPv6 down, and an IPv6 bind failure does
+    /// not fail the resume. Fails under `resume-stops-at-first-family`.
+    #[tokio::test]
+    async fn a_fixed_port_resume_treats_each_family_on_its_own() {
+        let Some(v6_port) = free_port(Ipv6Addr::LOCALHOST.into()) else {
+            eprintln!("skipped: no IPv6 loopback here");
+            return;
+        };
+        let nowhere4: Ipv4Addr = "192.0.2.1".parse().unwrap();
+        let nowhere6: Ipv6Addr = "2001:db8::7".parse().unwrap();
+        // IPv6 only: the IPv4 address is not this machine's.
+        let (socket, _inbound) = Socket::new(SocketConfig {
+            v4: (nowhere4, 40_999).into(),
+            v6: (Ipv6Addr::LOCALHOST, v6_port).into(),
+        });
+        socket.suspend();
+        assert!(socket.resume().await.is_ok());
+        assert!(socket.is_bound(true), "IPv6 stayed down");
+        // IPv4 only: the IPv6 address is not this machine's.
+        let v4_port = free_port(Ipv4Addr::LOCALHOST.into()).unwrap();
+        let (socket, _inbound) = Socket::new(SocketConfig {
+            v4: (Ipv4Addr::LOCALHOST, v4_port).into(),
+            v6: (nowhere6, 40_999).into(),
+        });
+        socket.suspend();
+        assert!(
+            socket.resume().await.is_ok(),
+            "an IPv6 failure failed the resume"
+        );
+        assert!(socket.is_bound(false));
     }
 }

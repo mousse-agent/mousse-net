@@ -193,6 +193,7 @@ pub struct Puncher {
     /// Each relayed connection's observe token, and its last observation.
     tokens: Mutex<HashMap<(Leg, ConnectionId), TokenEntry>>,
     serials: std::sync::atomic::AtomicU64,
+    accept_turns: std::sync::atomic::AtomicUsize,
 }
 
 /// Which side's relayed connection a token belongs to: caller and host
@@ -395,6 +396,7 @@ impl Puncher {
             observer: std::sync::OnceLock::new(),
             tokens: Mutex::new(HashMap::new()),
             serials: std::sync::atomic::AtomicU64::new(0),
+            accept_turns: std::sync::atomic::AtomicUsize::new(0),
         });
         tokio::spawn(Self::run_datagrams(Arc::downgrade(&me), punch));
         tokio::spawn(Self::run_host_timer(Arc::downgrade(&me)));
@@ -506,12 +508,19 @@ impl Puncher {
             }
             (entry.token.clone(), entry.serial)
         };
+        // Observation is IPv4 only (wire.md 14.1): no probe to an IPv6
+        // relay address, and no IPv6 result (a NAT64 path would report an
+        // address the peer cannot use).
+        if !token.relay_udp().is_ipv4() && !cfg!(mousse_control = "observe-over-ipv6") {
+            return None;
+        }
         let observer = self.observer.get()?;
         let wait = Duration::from_millis(crate::relay::observe::OBSERVE_TIMEOUT_MS);
         let addr = tokio::time::timeout(wait, observer.observe(&token))
             .await
             .ok()
-            .flatten()?;
+            .flatten()
+            .filter(|a| a.is_ipv4() || cfg!(mousse_control = "observe-over-ipv6"))?;
         if self.socket.generation() != generation {
             return None;
         }
@@ -1081,38 +1090,44 @@ impl Puncher {
     /// Accept QUIC on one family's endpoint. The IPv6 loop does not retry
     /// a failed bind on a timer: it waits until the socket changes (a
     /// network change, a resume) or an attempt bound the family.
+    /// How many times an accept loop has tried its endpoint (tests).
+    pub fn accept_turns_for_tests(&self) -> usize {
+        self.accept_turns.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     async fn run_accept(
         me: std::sync::Weak<Self>,
         host: Host,
         on_connection: OnConnection,
         ipv6: bool,
     ) {
-        let mut failed_gen = None;
+        // Subscribed before the first try, so a change between a failed
+        // try and the wait is not missed.
+        let Some(mut changed) = me.upgrade().map(|this| this.socket.subscribe()) else {
+            return;
+        };
         loop {
-            if ipv6 {
-                if let Some(gen) = failed_gen {
-                    let Some(this) = me.upgrade() else { return };
-                    if this.socket.generation() == gen && !this.socket.is_bound(true) {
-                        drop(this);
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        continue;
-                    }
-                }
-            }
+            changed.borrow_and_update();
             let endpoint = {
                 let Some(this) = me.upgrade() else { return };
-                // The endpoint's own config pins nothing: each handshake
-                // runs with its attempt's config.
-                this.install_listener();
+                this.accept_turns
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 match this.socket.endpoint(ipv6) {
                     Ok(e) => {
-                        failed_gen = None;
+                        // The endpoint's own config pins nothing: each
+                        // handshake runs with its attempt's config.
+                        this.install_listener();
                         e
                     }
                     Err(_) => {
-                        failed_gen = Some(this.socket.generation());
                         drop(this);
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        // No timer: the next bind, network change or
+                        // resume wakes this loop.
+                        if cfg!(mousse_control = "punch-accept-polls") {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        } else if changed.changed().await.is_err() {
+                            return;
+                        }
                         continue;
                     }
                 }
