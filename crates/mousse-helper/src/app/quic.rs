@@ -34,7 +34,7 @@ use mousse_net_core::punch::{
     classify, AddrClass, Candidate, LanInterface, LanScope, PUNCH_MIN_MINOR,
 };
 use mousse_net_core::ErrorCode;
-use mousse_net_io::punch::{PunchError, Puncher, ViewFn};
+use mousse_net_io::punch::{Ports, PunchError, Puncher, ViewFn};
 use mousse_net_io::quic::{Socket, SocketConfig};
 use mousse_net_io::store::short_id;
 use mousse_net_io::upgrade::{
@@ -218,18 +218,22 @@ fn test_cut_file(socket: Arc<Socket>) {
     });
 }
 
-/// One local IPv4 interface address, as the punch view reads it.
+/// One local interface address, as the punch view reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Iface {
-    ip: Ipv4Addr,
+    ip: IpAddr,
     prefix: u8,
     up: bool,
+    /// An IPv6 temporary (privacy) address, where the OS says so.
+    temporary: bool,
 }
 
-/// This computer's IPv4 interface addresses. Debug builds read the file
-/// named by `MOUSSE_HELPER_INTERFACES_FILE` instead, if set (lines `name
-/// address up|down`, as the network watcher lists them; prefix /24), so
-/// single-machine tests can hide the real interfaces.
+/// This computer's interface addresses. IPv6 addresses the OS marks
+/// deprecated, tentative or failed are left out (Linux). Debug builds read
+/// the file named by `MOUSSE_HELPER_INTERFACES_FILE` instead, if set
+/// (lines `name address up|down`, as the network watcher lists them;
+/// prefix /24, or /64 for IPv6), so single-machine tests can hide the
+/// real interfaces.
 fn interfaces() -> Vec<Iface> {
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("MOUSSE_HELPER_INTERFACES_FILE") {
@@ -238,46 +242,102 @@ fn interfaces() -> Vec<Iface> {
             .lines()
             .filter_map(|l| {
                 let mut w = l.split_whitespace();
-                let ip = w.nth(1)?.parse().ok()?;
+                let ip: IpAddr = w.nth(1)?.parse().ok()?;
                 Some(Iface {
                     ip,
-                    prefix: 24,
+                    prefix: if ip.is_ipv6() { 64 } else { 24 },
                     up: w.next() != Some("down"),
+                    temporary: false,
                 })
             })
             .collect();
     }
+    let flags = v6_flags();
     if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|i| match &i.addr {
             if_addrs::IfAddr::V4(v4) => Some(Iface {
-                ip: v4.ip,
+                ip: IpAddr::V4(v4.ip),
                 prefix: v4.prefixlen,
                 up: i.is_oper_up(),
+                temporary: false,
             }),
-            if_addrs::IfAddr::V6(_) => None,
+            if_addrs::IfAddr::V6(v6) => {
+                let f = flags.get(&v6.ip).copied().unwrap_or(0);
+                // IFA_F_DADFAILED | IFA_F_DEPRECATED | IFA_F_TENTATIVE
+                if f & (0x08 | 0x20 | 0x40) != 0 {
+                    return None;
+                }
+                Some(Iface {
+                    ip: IpAddr::V6(v6.ip),
+                    prefix: v6.prefixlen,
+                    up: i.is_oper_up(),
+                    // IFA_F_TEMPORARY
+                    temporary: f & 0x01 != 0,
+                })
+            }
         })
         .collect()
 }
 
-/// The punch view on `port` from `interfaces` (design §3). The UDP socket
-/// is bound on all interfaces, so local-network punching depends only on
-/// `lan_on` (`MOUSSE_NET_QUIC_LAN`), never on the TCP listen address or
-/// the TCP `lan` route. Only interfaces that are up with a private (`lan`
-/// class) address, not link-local, become candidates and the on-link
-/// scope. Where loopback stands in for the LAN (debug builds), it comes
-/// first, beside the real interfaces; with the local network off there is
-/// neither.
+/// The kernel's flags of each IPv6 address (Linux `/proc/net/if_inet6`);
+/// empty elsewhere, where no address is known to be temporary.
+fn v6_flags() -> std::collections::HashMap<std::net::Ipv6Addr, u32> {
+    let mut map = std::collections::HashMap::new();
+    #[cfg(target_os = "linux")]
+    for line in std::fs::read_to_string("/proc/net/if_inet6")
+        .unwrap_or_default()
+        .lines()
+    {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        let (Some(hex), Some(flags)) = (w.first(), w.get(4)) else {
+            continue;
+        };
+        let (Ok(bits), Ok(flags)) = (
+            u128::from_str_radix(hex, 16),
+            u32::from_str_radix(flags, 16),
+        ) else {
+            continue;
+        };
+        map.insert(std::net::Ipv6Addr::from(bits), flags);
+    }
+    map
+}
+
+/// At most this many IPv6 candidates, after the IPv4 ones (design §3).
+const MAX_V6_CANDIDATES: usize = 2;
+
+/// Whether `ip` may be offered as an IPv6 candidate: global unicast
+/// (`2000::/3`) that the §3 rules class as public. Link-local, ULA,
+/// loopback, multicast, tailnet and documentation addresses never are.
+fn global_v6(ip: IpAddr) -> bool {
+    let IpAddr::V6(v6) = ip else { return false };
+    // Must-fail control (`punch-any-ipv6`): every IPv6 address is offered.
+    if cfg!(mousse_control = "punch-any-ipv6") {
+        return true;
+    }
+    v6.segments()[0] & 0xe000 == 0x2000 && classify(ip) == AddrClass::Public
+}
+
+/// The punch view on `ports` from `interfaces` (design §3). The UDP
+/// sockets are bound on all interfaces, so local-network punching depends
+/// only on `lan_on` (`MOUSSE_NET_QUIC_LAN`), never on the TCP listen
+/// address or the TCP `lan` route. Only IPv4 interfaces that are up with a
+/// private (`lan` class) address, not link-local, become LAN candidates
+/// and the on-link scope. Where loopback stands in for the LAN (debug
+/// builds), it comes first, beside the real interfaces; with the local
+/// network off there is neither. After them, with an IPv6 socket, come at
+/// most [`MAX_V6_CANDIDATES`] global IPv6 addresses, temporary ones first.
 fn lan_view(
-    port: u16,
+    ports: Ports,
     interfaces: &[Iface],
     loopback: bool,
     lan_on: bool,
 ) -> (Vec<Candidate>, LanScope) {
     let mut candidates = Vec::new();
     let mut scope = Vec::new();
-    if lan_on {
+    if let (true, Some(port)) = (lan_on, ports.v4) {
         if loopback {
             candidates.push(Candidate::new(SocketAddr::from((
                 Ipv4Addr::LOCALHOST,
@@ -285,15 +345,33 @@ fn lan_view(
             ))));
         }
         for i in interfaces {
-            let ip = IpAddr::V4(i.ip);
-            if !i.up || i.ip.is_link_local() || classify(ip) != AddrClass::Lan {
+            let IpAddr::V4(v4) = i.ip else { continue };
+            if !i.up || v4.is_link_local() || classify(i.ip) != AddrClass::Lan {
                 continue;
             }
             scope.push(LanInterface {
-                addr: ip,
+                addr: i.ip,
                 prefix: i.prefix,
             });
-            candidates.push(Candidate::new(SocketAddr::new(ip, port)));
+            candidates.push(Candidate::new(SocketAddr::new(i.ip, port)));
+        }
+    }
+    if let Some(port) = ports.v6 {
+        let mut v6: Vec<&Iface> = interfaces
+            .iter()
+            .filter(|i| i.up && global_v6(i.ip))
+            .collect();
+        // Temporary (privacy) addresses first; stable order otherwise.
+        v6.sort_by_key(|i| !i.temporary);
+        let mut seen = Vec::new();
+        for i in v6 {
+            if seen.len() == MAX_V6_CANDIDATES {
+                break;
+            }
+            if !seen.contains(&i.ip) {
+                seen.push(i.ip);
+                candidates.push(Candidate::new(SocketAddr::new(i.ip, port)));
+            }
         }
     }
     (
@@ -309,13 +387,18 @@ fn lan_view(
 }
 
 /// This device's punch view: its LAN interfaces' IPv4 addresses on the
-/// bound port, and loopback first where it stands in for the LAN. Only the
-/// QUIC settings decide it; the TCP listener plays no part.
+/// IPv4 port, loopback first where it stands in for the LAN, then its
+/// global IPv6 addresses on the IPv6 port. Only the QUIC settings decide
+/// it; the TCP listener plays no part.
 fn punch_view(limits: &HelperLimits, loopback: bool, ifaces: fn() -> Vec<Iface>) -> ViewFn {
     let lan_on = limits.quic_lan() == 1;
-    Arc::new(move |port| {
-        let ifaces = if lan_on { ifaces() } else { Vec::new() };
-        lan_view(port, &ifaces, loopback, lan_on)
+    Arc::new(move |ports: Ports| {
+        let ifaces = if lan_on || ports.v6.is_some() {
+            ifaces()
+        } else {
+            Vec::new()
+        };
+        lan_view(ports, &ifaces, loopback, lan_on)
     })
 }
 
@@ -721,9 +804,10 @@ mod tests {
 
     fn home() -> Vec<Iface> {
         let i = |a: [u8; 4], prefix, up| Iface {
-            ip: Ipv4Addr::from(a),
+            ip: IpAddr::V4(Ipv4Addr::from(a)),
             prefix,
             up,
+            temporary: false,
         };
         vec![
             i([127, 0, 0, 1], 8, true),
@@ -735,6 +819,12 @@ mod tests {
             i([172, 16, 0, 9], 12, true),
         ]
     }
+
+    /// An IPv4 socket on 40000, no IPv6 socket.
+    const V4: Ports = Ports {
+        v4: Some(40_000),
+        v6: None,
+    };
 
     fn quic_limits(lan: &str) -> HelperLimits {
         let vars = [("MOUSSE_NET_QUIC", "1"), ("MOUSSE_NET_QUIC_LAN", lan)];
@@ -753,7 +843,7 @@ mod tests {
     #[test]
     fn a_loopback_only_tcp_listener_still_offers_lan_udp_candidates() {
         let view = punch_view(&quic_limits("1"), false, home);
-        let (candidates, scope) = view(40_000);
+        let (candidates, scope) = view(V4);
         assert!(scope.lan_way, "the LAN way is off for QUIC");
         assert!(
             candidates.contains(&Candidate::new(SocketAddr::from((
@@ -769,7 +859,7 @@ mod tests {
     /// scope.
     #[test]
     fn only_up_private_interfaces_are_lan_candidates() {
-        let (candidates, scope) = lan_view(40_000, &home(), false, true);
+        let (candidates, scope) = lan_view(V4, &home(), false, true);
         let want = [[192, 168, 1, 5], [172, 16, 0, 9]];
         assert_eq!(
             candidates,
@@ -784,7 +874,7 @@ mod tests {
     #[test]
     fn the_quic_lan_switch_turns_the_local_network_off() {
         let view = punch_view(&quic_limits("0"), false, home);
-        let (candidates, scope) = view(40_000);
+        let (candidates, scope) = view(V4);
         assert!(candidates.is_empty(), "{candidates:?}");
         assert!(!scope.lan_way);
         assert!(scope.interfaces.is_empty());
@@ -796,7 +886,7 @@ mod tests {
     #[test]
     fn loopback_stand_in_comes_first_beside_the_real_lan() {
         let view = punch_view(&quic_limits("1"), true, home);
-        let (candidates, scope) = view(40_000);
+        let (candidates, scope) = view(V4);
         let want = [[127, 0, 0, 1], [192, 168, 1, 5], [172, 16, 0, 9]];
         assert_eq!(
             candidates,
@@ -815,10 +905,83 @@ mod tests {
     #[test]
     fn the_quic_lan_switch_holds_with_the_loopback_stand_in() {
         let view = punch_view(&quic_limits("0"), true, home);
-        let (candidates, scope) = view(40_000);
+        let (candidates, scope) = view(V4);
         assert!(candidates.is_empty(), "{candidates:?}");
         assert!(!scope.lan_way);
         assert!(!scope.loopback);
+    }
+
+    fn v6(ip: &str, up: bool, temporary: bool) -> Iface {
+        Iface {
+            ip: ip.parse().unwrap(),
+            prefix: 64,
+            up,
+            temporary,
+        }
+    }
+
+    /// Both sockets bound: IPv4 on 40000, IPv6 on 40001.
+    const BOTH: Ports = Ports {
+        v4: Some(40_000),
+        v6: Some(40_001),
+    };
+
+    /// Only up global unicast IPv6 addresses are offered, at most two,
+    /// temporary ones first, all after the IPv4 candidates. Link-local,
+    /// ULA, loopback, multicast, tailnet and documentation addresses never
+    /// are. Fails under `punch-any-ipv6` or without the IPv6 candidates.
+    #[test]
+    fn only_global_ipv6_follows_the_ipv4_candidates() {
+        let mut ifaces = home();
+        ifaces.extend([
+            v6("fe80::1", true, false),
+            v6("fd12:3456::9", true, false),
+            v6("::1", true, false),
+            v6("ff02::1", true, false),
+            v6("fd7a:115c:a1e0::1", true, false),
+            v6("2001:db8::1", true, false),
+            v6("2606:4700::99", false, true),
+            v6("2606:4700::1", true, false),
+            v6("2606:4700::2", true, true),
+            v6("2606:4700::3", true, false),
+        ]);
+        let (candidates, _) = lan_view(BOTH, &ifaces, false, true);
+        let got: Vec<SocketAddr> = candidates
+            .iter()
+            .map(|c| SocketAddr::new(c.ip, c.port))
+            .collect();
+        let want: Vec<SocketAddr> = [
+            "192.168.1.5:40000",
+            "172.16.0.9:40000",
+            "[2606:4700::2]:40001",
+            "[2606:4700::1]:40001",
+        ]
+        .map(|a| a.parse().unwrap())
+        .to_vec();
+        assert_eq!(got, want);
+    }
+
+    /// No IPv6 socket (its bind failed): no IPv6 candidate, and the IPv4
+    /// ones are as before.
+    #[test]
+    fn no_ipv6_socket_offers_only_ipv4() {
+        let mut ifaces = home();
+        ifaces.push(v6("2606:4700::1", true, false));
+        let (candidates, _) = lan_view(V4, &ifaces, false, true);
+        assert!(candidates.iter().all(|c| c.ip.is_ipv4()), "{candidates:?}");
+        assert_eq!(candidates.len(), 2);
+    }
+
+    /// Global IPv6 is not a local-network address: it is offered with
+    /// `MOUSSE_NET_QUIC_LAN=0` too.
+    #[test]
+    fn global_ipv6_does_not_need_the_local_network() {
+        let (candidates, scope) = lan_view(BOTH, &[v6("2606:4700::1", true, false)], false, false);
+        assert!(!scope.lan_way);
+        assert_eq!(
+            candidates,
+            vec![Candidate::new("[2606:4700::1]:40001".parse().unwrap())]
+        );
     }
 
     /// No attempt before the relayed session is live. Fails under

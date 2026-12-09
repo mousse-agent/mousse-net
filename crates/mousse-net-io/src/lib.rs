@@ -138,6 +138,11 @@ pub type SharedSigner = Arc<dyn IdentitySigner + Send + Sync>;
         mousse_control = "quic-repair-allowed",
         mousse_control = "punch-on-join-only",
         mousse_control = "punch-survives-removal",
+        mousse_control = "punch-no-ipv6-accept",
+        mousse_control = "punch-accept-polls",
+        mousse_control = "observe-over-ipv6",
+        mousse_control = "resume-stops-at-first-family",
+        mousse_control = "resume-no-signal",
         mousse_control = "punch-switch-before-reopen",
         mousse_control = "punch-no-flap-holdoff",
         mousse_control = "punch-races-dial",
@@ -384,6 +389,16 @@ pub const CONTROL: Option<&str> = if cfg!(mousse_control = "skip-pin-check") {
     Some("punch-on-join-only")
 } else if cfg!(mousse_control = "punch-survives-removal") {
     Some("punch-survives-removal")
+} else if cfg!(mousse_control = "punch-no-ipv6-accept") {
+    Some("punch-no-ipv6-accept")
+} else if cfg!(mousse_control = "punch-accept-polls") {
+    Some("punch-accept-polls")
+} else if cfg!(mousse_control = "observe-over-ipv6") {
+    Some("observe-over-ipv6")
+} else if cfg!(mousse_control = "resume-stops-at-first-family") {
+    Some("resume-stops-at-first-family")
+} else if cfg!(mousse_control = "resume-no-signal") {
+    Some("resume-no-signal")
 } else if cfg!(mousse_control = "punch-switch-before-reopen") {
     Some("punch-switch-before-reopen")
 } else if cfg!(mousse_control = "punch-no-flap-holdoff") {

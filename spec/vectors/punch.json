@@ -329,6 +329,18 @@
         "drop": "forbidden"
       },
       {
+        "ip": "2001:0:4136:e378::1",
+        "port": 40000,
+        "class": null,
+        "drop": "forbidden"
+      },
+      {
+        "ip": "2001:2::9",
+        "port": 40000,
+        "class": null,
+        "drop": "forbidden"
+      },
+      {
         "ip": "224.0.0.251",
         "port": 40000,
         "class": null,

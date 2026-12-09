@@ -16,7 +16,7 @@ pub enum AddrClass {
     /// Global unicast outside every special-purpose range.
     Public,
     /// Everything else: loopback, unspecified, multicast, reserved,
-    /// documentation, benchmarking, NAT64, 6to4, IPv6 link-local and
+    /// documentation, benchmarking, NAT64, 6to4, Teredo, IPv6 link-local and
     /// IPv4-compatible addresses.
     Forbidden,
 }
@@ -97,6 +97,9 @@ fn classify_v6(ip: Ipv6Addr) -> AddrClass {
     } else if in_v6(ip, v6("2000::"), 3)
         && !in_v6(ip, v6("2001:db8::"), 32)
         && !in_v6(ip, v6("2002::"), 16)
+        // Teredo and benchmarking.
+        && !in_v6(ip, v6("2001::"), 32)
+        && !in_v6(ip, v6("2001:2::"), 48)
     {
         AddrClass::Public
     } else {
@@ -155,6 +158,12 @@ mod tests {
             ("198.18.0.1", AddrClass::Forbidden),
             ("192.0.0.1", AddrClass::Forbidden),
             ("::", AddrClass::Forbidden),
+            ("2001::1", AddrClass::Forbidden),
+            ("2001:0:4136:e378::1", AddrClass::Forbidden),
+            ("2001:2::1", AddrClass::Forbidden),
+            ("2001:2:0:ffff::1", AddrClass::Forbidden),
+            ("2001:3::1", AddrClass::Public),
+            ("2001:4860::8888", AddrClass::Public),
             ("::1", AddrClass::Forbidden),
             ("fe80::1", AddrClass::Forbidden),
             ("ff02::fb", AddrClass::Forbidden),

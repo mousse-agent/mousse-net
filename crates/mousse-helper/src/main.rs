@@ -133,7 +133,8 @@
         mousse_control = "punch-races-dial",
         mousse_control = "punch-ignores-kill-switch",
         mousse_control = "punch-bulk-stays-on-relay",
-        mousse_control = "punch-flap-on-net-change"
+        mousse_control = "punch-flap-on-net-change",
+        mousse_control = "punch-any-ipv6"
     )
 ))]
 compile_error!("a mousse_control build has a deliberate defect and is for tests only; build it without --release");
@@ -274,6 +275,7 @@ compile_error!("test-in-person lets a typed ticket count as scanned from the hos
     mousse_control = "punch-ignores-kill-switch",
     mousse_control = "punch-bulk-stays-on-relay",
     mousse_control = "punch-flap-on-net-change",
+    mousse_control = "punch-any-ipv6",
     feature = "test-in-person"
 ))]
 const _: () = {

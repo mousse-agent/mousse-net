@@ -7,24 +7,25 @@
 
 mod common;
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
 use common::*;
 use mousse_net_core::punch::{Candidate, LanScope, PUNCH_LABEL};
-use mousse_net_io::punch::{PunchError, Puncher, ViewFn};
+use mousse_net_io::punch::{Ports, PunchError, Puncher, ViewFn};
 use mousse_net_io::quic::{Socket, SocketConfig};
 use mousse_net_io::{Caller, Connection, Host};
 use tokio::net::TcpListener;
 
 fn loopback_view() -> ViewFn {
-    Arc::new(|port| {
+    Arc::new(|ports: Ports| {
         (
-            vec![Candidate::new(SocketAddr::from((
-                Ipv4Addr::LOCALHOST,
-                port,
-            )))],
+            ports
+                .v4
+                .map(|port| Candidate::new(SocketAddr::from((Ipv4Addr::LOCALHOST, port))))
+                .into_iter()
+                .collect(),
             LanScope {
                 lan_way: true,
                 interfaces: vec![],
@@ -35,11 +36,23 @@ fn loopback_view() -> ViewFn {
 }
 
 fn puncher(clock: Arc<dyn mousse_net_io::Clock>) -> Arc<Puncher> {
-    let (socket, inbound) = Socket::new(SocketConfig {
-        v4: (Ipv4Addr::LOCALHOST, 0).into(),
-        ..SocketConfig::default()
-    });
-    Puncher::start(socket, inbound.punch, clock, loopback_view())
+    puncher_on(
+        clock,
+        SocketConfig {
+            v4: (Ipv4Addr::LOCALHOST, 0).into(),
+            ..SocketConfig::default()
+        },
+        loopback_view(),
+    )
+}
+
+fn puncher_on(
+    clock: Arc<dyn mousse_net_io::Clock>,
+    config: SocketConfig,
+    view: ViewFn,
+) -> Arc<Puncher> {
+    let (socket, inbound) = Socket::new(config);
+    Puncher::start(socket, inbound.punch, clock, view)
 }
 
 /// Serve `conn` on the host: `mousse-punch` goes to the puncher, the rest
@@ -88,11 +101,15 @@ impl Setup {
 }
 
 async fn setup() -> Setup {
+    setup_with(puncher).await
+}
+
+async fn setup_with(make: impl Fn(Arc<dyn mousse_net_io::Clock>) -> Arc<Puncher>) -> Setup {
     let mut host = TestHost::start(new_signer()).await;
     let caller = Arc::new(new_caller(new_signer()));
     drop(pair(&caller, &mut host, "laptop").await);
 
-    let host_punch = puncher(host.clock.clone());
+    let host_punch = make(host.clock.clone());
     host_punch.serve_host(
         host.host.clone(),
         Arc::new(|conn| {
@@ -117,7 +134,7 @@ async fn setup() -> Setup {
         .await
         .unwrap();
     relayed.hello_minor().await;
-    let caller_punch = puncher(Arc::new(mousse_net_io::ManualClock::new()));
+    let caller_punch = make(Arc::new(mousse_net_io::ManualClock::new()));
     Setup {
         host,
         caller,
@@ -1066,5 +1083,210 @@ async fn a_settled_request_and_response_stays_open() {
         "{:?}",
         conn.status()
     );
+    s.host.stop().await;
+}
+
+/// Both families on loopback; the view offers only `[::1]` on the IPv6
+/// port, so the punch must go over the IPv6 socket.
+fn v6_puncher(clock: Arc<dyn mousse_net_io::Clock>) -> Arc<Puncher> {
+    puncher_on(
+        clock,
+        SocketConfig {
+            v4: (Ipv4Addr::LOCALHOST, 0).into(),
+            v6: (Ipv6Addr::LOCALHOST, 0).into(),
+        },
+        Arc::new(|ports: Ports| {
+            (
+                ports
+                    .v6
+                    .map(|port| Candidate::new(SocketAddr::from((Ipv6Addr::LOCALHOST, port))))
+                    .into_iter()
+                    .collect(),
+                LanScope {
+                    lan_way: true,
+                    interfaces: vec![],
+                    loopback: true,
+                },
+            )
+        }),
+    )
+}
+
+/// An IPv6 punch on `::1`: the host accepts QUIC on its IPv6 socket and
+/// the path carries the session. Skipped where `::1` cannot be bound.
+/// Fails under `punch-no-ipv6-accept`, or without IPv6 candidates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ipv6_punch_on_loopback_carries_the_session() {
+    if std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
+        eprintln!("skipped: no IPv6 loopback here");
+        return;
+    }
+    let s = setup_with(v6_puncher).await;
+    let (conn, reached) = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reached.addr.ip(), Ipv6Addr::LOCALHOST);
+    s.caller.reopened(&conn).unwrap();
+    let mut stream = open_echo(&conn).await;
+    assert_echo(&mut stream, &vec![0x42; 10_000]).await;
+    s.host.stop().await;
+}
+
+/// An IPv6 socket that cannot bind (an address this machine does not
+/// have) leaves IPv4 alone: the view sees no IPv6 port and the punch
+/// goes over IPv4.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ipv6_bind_failure_leaves_ipv4_punching() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let make = {
+        let seen = seen.clone();
+        move |clock| {
+            let seen = seen.clone();
+            puncher_on(
+                clock,
+                SocketConfig {
+                    v4: (Ipv4Addr::LOCALHOST, 0).into(),
+                    // Documentation range: never local, so the bind fails.
+                    v6: ("2001:db8::7".parse::<Ipv6Addr>().unwrap(), 0).into(),
+                },
+                Arc::new(move |ports: Ports| {
+                    seen.lock().unwrap().push(ports);
+                    loopback_view()(ports)
+                }),
+            )
+        }
+    };
+    let s = setup_with(make).await;
+    let (conn, reached) = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reached.addr.ip(), Ipv4Addr::LOCALHOST);
+    s.caller.reopened(&conn).unwrap();
+    let seen = seen.lock().unwrap().clone();
+    assert!(!seen.is_empty());
+    assert!(
+        seen.iter().all(|p| p.v4.is_some() && p.v6.is_none()),
+        "{seen:?}"
+    );
+    s.host.stop().await;
+}
+
+/// An IPv6-only host (its IPv4 address is not this machine's): both
+/// accept loops serve on `[::1]` only.
+fn v6_only_host(clock: Arc<dyn mousse_net_io::Clock>) -> Arc<Puncher> {
+    puncher_on(
+        clock,
+        SocketConfig {
+            v4: ("192.0.2.1".parse::<Ipv4Addr>().unwrap(), 0).into(),
+            v6: (Ipv6Addr::LOCALHOST, 0).into(),
+        },
+        loopback_view(),
+    )
+}
+
+fn has_v6_loopback() -> bool {
+    std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_ok()
+}
+
+/// A host whose IPv4 socket cannot bind does no periodic accept-loop work
+/// while idle. Fails under `punch-accept-polls`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_host_does_no_periodic_accept_work() {
+    if !has_v6_loopback() {
+        eprintln!("skipped: no IPv6 loopback here");
+        return;
+    }
+    let host = TestHost::start(new_signer()).await;
+    let p = v6_only_host(host.clock.clone());
+    p.serve_host(host.host.clone(), Arc::new(|_| {}));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let settled = p.accept_turns_for_tests();
+    tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+    assert_eq!(
+        p.accept_turns_for_tests(),
+        settled,
+        "the accept loops kept polling"
+    );
+    host.stop().await;
+}
+
+/// After suspend and resume the accept loops come back at once, even with
+/// no attempt to bind a family for them. Fails under `resume-no-signal`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accept_resumes_right_after_a_resume() {
+    if !has_v6_loopback() {
+        eprintln!("skipped: no IPv6 loopback here");
+        return;
+    }
+    let host = TestHost::start(new_signer()).await;
+    let p = v6_only_host(host.clock.clone());
+    p.serve_host(host.host.clone(), Arc::new(|_| {}));
+    within("first bind", async {
+        while !p.socket().is_bound(true) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    p.suspend();
+    // Past the accept loops' old 200 ms pause after a closed endpoint.
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(!p.socket().is_bound(true));
+    p.socket().resume().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        p.socket().is_bound(true),
+        "the IPv6 accept loop stayed parked"
+    );
+    host.stop().await;
+}
+
+/// Relay observation is IPv4 only: a token for an IPv6 relay address is
+/// never probed. Fails under `observe-over-ipv6`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ipv6_relay_address_is_not_probed() {
+    if !has_v6_loopback() {
+        eprintln!("skipped: no IPv6 loopback here");
+        return;
+    }
+    let relay = tokio::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let s = setup_with(|clock| {
+        let (socket, inbound) = Socket::new(SocketConfig {
+            v4: (Ipv4Addr::LOCALHOST, 0).into(),
+            v6: (Ipv6Addr::LOCALHOST, 0).into(),
+        });
+        let p = Puncher::start(socket, inbound.punch, clock, loopback_view());
+        p.attach_observe(inbound.observe);
+        p
+    })
+    .await;
+    let token = mousse_net_io::relay::ObserveToken::new(
+        mousse_net_core::relay::ObserveSecret::from_bytes([7; 32]),
+        relay.local_addr().unwrap(),
+    );
+    s.caller_punch
+        .set_token(mousse_net_io::punch::Leg::Caller, s.relayed.id(), token);
+    let _ = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await;
+    let mut buf = [0u8; 256];
+    let got = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        relay.recv_from(&mut buf),
+    )
+    .await;
+    assert!(got.is_err(), "an observation probe went to an IPv6 relay");
     s.host.stop().await;
 }

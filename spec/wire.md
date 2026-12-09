@@ -2037,7 +2037,8 @@ each candidate itself and never trusts a kind from the sender. Classes:
 any other IPv4 address outside the special-use ranges (`0/8`, `127/8`,
 `192.0.0/24`, `192.0.2/24`, `192.88.99/24`, `198.18/15`, `198.51.100/24`,
 `203.0.113/24`, `224/4`, `240/4`) and any IPv6 address in `2000::/3`
-outside `2001:db8::/32` and `2002::/16`; everything else is `forbidden`. It keeps a candidate only if, after normalizing an IPv4-mapped
+outside `2001::/32` (Teredo), `2001:2::/48`, `2001:db8::/32` and
+`2002::/16`; everything else is `forbidden`. It keeps a candidate only if, after normalizing an IPv4-mapped
 IPv6 address to IPv4, it is class `lan` or `public`, is not in
 `169.254.0.0/16`, its port is not 0, not below 1024 and not 1900, 5353 or
 11211, and it is not a duplicate. A `lan` candidate is pinged only when the receiver's own `lan` way is on
@@ -2055,6 +2056,24 @@ listener or on the TCP `lan` route. A device offers as `lan` candidates
 only the addresses of its interfaces that are up and whose address is
 class `lan` and not link-local; those interfaces are also the subnets of
 the rule above.
+
+A device punches from two UDP sockets: one IPv4 and one IPv6 socket with
+`IPV6_V6ONLY`, behind the same demultiplexer, each on its own port. An
+IPv6 socket that fails to bind is not an error: the device then offers no
+IPv6 candidate, and IPv4 punching and the relay path are unaffected. With
+an IPv6 socket, after its IPv4 candidates, a device offers at most 2 of
+its own IPv6 addresses on that socket's port: only addresses of
+interfaces that are up, in `2000::/3` and class `public` (never
+link-local, ULA, loopback, multicast, tailnet or documentation
+addresses), skipping addresses the OS marks deprecated or tentative, with
+temporary (privacy) addresses first where the OS says which they are.
+These are not `lan` candidates: they need no relay observation and do not
+depend on the `lan` way, but they follow the same grant and switch rules
+as every candidate. The receiver classifies them like any other. Relay
+observation ([relay.md §15](relay.md)) is IPv4 only: a device probes only
+an IPv4 relay UDP address and keeps only an IPv4 result, so it learns no
+IPv6 address from a relay (and a NAT64 path reports nothing). It offers
+no ULA (`fc00::/7`) candidate of its own.
 
 The attempt secret is kept only in buffers that are zeroized when
 dropped, including the encoded offer and every decode path.
