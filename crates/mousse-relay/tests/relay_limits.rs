@@ -82,8 +82,10 @@ async fn accept_legs_per_handle_and_circuits_per_caller() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_silent_connection_closes_at_the_first_message_wait() {
     let f = Fixture::new("hello", &[("RELAY_HELLO_WAIT_MS", 500)], &[]).await;
-    let mut c = f.dial().await;
+    // The wait runs from the relay's accept, which comes before `dial`
+    // returns: start counting before dialing, so the lower bound holds.
     let start = Instant::now();
+    let mut c = f.dial().await;
     assert_eq!(closed(&mut c).await, Some(4002));
     let took = start.elapsed();
     assert!(
@@ -204,10 +206,20 @@ async fn a_close_does_not_wait_behind_a_blocked_write() {
     let (mut leg, mut acc) = f.connect(&mut reg, &target, &caller, Class::Bulk).await;
     let mut sent = 0usize;
     loop {
-        match tokio::time::timeout(Duration::from_millis(500), leg.send_raw(vec![1; 60_000])).await
-        {
-            Ok(Ok(())) => sent += 60_000,
-            Ok(Err(_)) | Err(_) => break,
+        // A send slower than 500 ms may only be starved for CPU; the relay
+        // stopped reading this leg (its writer toward `acc` is blocked) only
+        // if the same send then makes no progress for another 2 s.
+        let send = leg.send_raw(vec![1; 60_000]);
+        tokio::pin!(send);
+        let done = match tokio::time::timeout(Duration::from_millis(500), &mut send).await {
+            Ok(r) => Some(r),
+            Err(_) => tokio::time::timeout(Duration::from_secs(2), &mut send)
+                .await
+                .ok(),
+        };
+        match done {
+            Some(Ok(())) => sent += 60_000,
+            Some(Err(_)) | None => break,
         }
         assert!(sent < 256 * 1024 * 1024, "the leg never filled");
     }
