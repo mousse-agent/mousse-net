@@ -119,9 +119,10 @@ struct HostedFile {
     /// restart within the stage window still cuts over.
     #[serde(default)]
     moving: Option<MoveRecord>,
-    /// When the home relay last changed (a first pick, a move staged by a
-    /// drain or a re-home): re-homes keep `PLUS_REHOME_COOLDOWN_SECS` from
-    /// it. Absent in an older file: no change on record.
+    /// When the home relay last changed (a first pick, or the cutover of a
+    /// drain's move or a re-home; a cancelled move does not count):
+    /// re-homes keep `PLUS_REHOME_COOLDOWN_SECS` from it. Absent in an
+    /// older file: no change on record.
     #[serde(default)]
     rehomed_at: Option<u64>,
 }
@@ -903,8 +904,8 @@ fn new_relay(f: &FleetRelay, t: u64) -> HostedRelay {
 
 /// Stage a move of the home relay to `next` (§B.11): registered, no
 /// blocks, in the manifest; funded only after the cutover, once the old
-/// relay released what it holds. The home change is on record for the
-/// re-home cooldown.
+/// relay released what it holds. The re-home cooldown starts at the
+/// cutover, not here: a cancelled move does not count.
 fn stage_move(file: &mut HostedFile, rt: &mut Runtime, next: &FleetRelay, t: u64, stage_secs: u64) {
     let staged = new_relay(next, t);
     let mut mv = RelayMove::new(stage_secs);
@@ -919,7 +920,28 @@ fn stage_move(file: &mut HostedFile, rt: &mut Runtime, next: &FleetRelay, t: u64
         since: t,
     });
     file.staged = Some(staged);
-    file.rehomed_at = Some(t);
+}
+
+/// Whether the staged move's target is no longer good: not in the fleet,
+/// or full. A full target stays only for a drain (the home is not listed)
+/// with no other relay that is not full to go to.
+fn staged_target_failed(
+    fleet: &[FleetRelay],
+    home: Option<&HostedRelay>,
+    staged: &HostedRelay,
+) -> bool {
+    let Some(entry) = fleet.iter().find(|f| f.relay == staged.relay) else {
+        return true;
+    };
+    if entry.load != FleetLoad::Full {
+        return false;
+    }
+    let home = home.map(|h| h.relay.as_str());
+    let home_listed = fleet.iter().any(|f| Some(f.relay.as_str()) == home);
+    home_listed
+        || fleet.iter().any(|f| {
+            f.relay != staged.relay && Some(f.relay.as_str()) != home && f.load != FleetLoad::Full
+        })
 }
 
 /// One pass: the fleet, the home relay, a move, rotation and overlaps,
@@ -965,6 +987,23 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
                 }
             }
         }
+        // A staged target no longer good is not moved to: gone from the
+        // fleet, or full (for a drain, only while a relay that is not full
+        // could take its place). The move is cancelled (its registration
+        // holds no blocks; it ends) and the old relay stays home; the
+        // drain below or the next re-home check picks again.
+        if let Some(staged) = file.staged.clone() {
+            if staged_target_failed(&fleet, file.home.as_ref(), &staged) {
+                applog::line(format!(
+                    "hosted relays: the move to {} is cancelled (no longer in the fleet, or full)",
+                    staged.relay
+                ));
+                events.push(json!({"ev": "plus.relay.move_cancelled", "to": staged.relay}));
+                file.staged = None;
+                file.moving = None;
+                rt.moving = None;
+            }
+        }
         // The home relay left the fleet: stage the first other one that
         // is not full (else the first other one).
         if let Some(home) = file.home.clone() {
@@ -1006,7 +1045,15 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
             let salts = || std::iter::once(&home.salt).chain(home.old.iter().map(|o| &o.salt));
             !salts().any(|s| rt.live.contains(s)) && salts().any(|s| rt.tried.contains(s))
         });
-        if let (Some(home), Some(mv)) = (file.home.clone(), rt.moving.as_mut()) {
+        // While the old relay is up, the timer cuts over only to a target
+        // whose registration is live: a target that is down keeps the old
+        // relay home (and funded) until it is back or Plus drops it.
+        let target_ready = file
+            .staged
+            .as_ref()
+            .is_some_and(|s| rt.live.contains(&s.salt));
+        let may_tick = home_gone || target_ready;
+        if let (Some(home), Some(mv), true) = (file.home.clone(), rt.moving.as_mut(), may_tick) {
             for action in mv.tick(t, home_gone) {
                 match action {
                     // The old relay's handles are no longer wanted: their
@@ -1017,6 +1064,8 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
                         if let Some(mut staged) = file.staged.take() {
                             staged.since = t;
                             file.home = Some(staged);
+                            // The re-home cooldown runs from a done move.
+                            file.rehomed_at = Some(t);
                         }
                         file.moving = None;
                         cut_over = true;
@@ -1708,6 +1757,50 @@ mod pick_tests {
         assert_eq!(rehome_reason(false, Some(10), Some(1)), None);
         // The home did not connect: the drain path, not a re-home.
         assert_eq!(rehome_reason(false, None, Some(1)), None);
+    }
+
+    #[test]
+    fn a_staged_target_fails_when_unlisted_or_full_with_somewhere_better() {
+        let r = |id: &str, load: FleetLoad| FleetRelay {
+            relay: id.into(),
+            relay_key: String::new(),
+            region: String::new(),
+            endpoints: Vec::new(),
+            load,
+            rehome: false,
+        };
+        let hr = |id: &str| HostedRelay {
+            relay: id.into(),
+            relay_key: String::new(),
+            endpoints: Vec::new(),
+            region: String::new(),
+            salt: String::new(),
+            since: 0,
+            old: Vec::new(),
+        };
+        use FleetLoad::*;
+        let (a, b) = (hr("a"), hr("b"));
+        // A re-home (home listed): unlisted or full fails, busy does not.
+        assert!(staged_target_failed(&[r("a", Full)], Some(&a), &b));
+        assert!(staged_target_failed(
+            &[r("a", Full), r("b", Full)],
+            Some(&a),
+            &b
+        ));
+        assert!(!staged_target_failed(
+            &[r("a", Full), r("b", Busy)],
+            Some(&a),
+            &b
+        ));
+        // A drain (home unlisted): a full target stays unless another
+        // relay that is not full is there.
+        assert!(!staged_target_failed(&[r("b", Full)], Some(&a), &b));
+        assert!(staged_target_failed(
+            &[r("b", Full), r("c", Normal)],
+            Some(&a),
+            &b
+        ));
+        assert!(staged_target_failed(&[r("c", Normal)], Some(&a), &b));
     }
 
     #[test]
