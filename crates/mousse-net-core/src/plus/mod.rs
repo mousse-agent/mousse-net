@@ -929,20 +929,25 @@ impl EnrollAnswer {
 }
 
 /// A node's stats in a sync (`{1: conns_443, 2: udp_observe_on 0/1, 3:
-/// nic_tx_bps, 4: nic_rx_bps, 5: cpu permille, 6: memory used bytes, 7:
-/// file descriptors used, 8: build sha}`).
+/// nic_tx_bps?, 4: nic_rx_bps?, 5: cpu permille?, 6: memory used bytes, 7:
+/// file descriptors used, 8: build sha}`). Keys 3-5 are rates over the
+/// interval since the node's previous sample: a node that has not measured
+/// one (no previous sample, or the counter could not be read) omits the
+/// key, and Plus reads it as unknown, never as zero. Older nodes always
+/// send all three.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NodeStats {
     /// Key 1, open connections on the TLS port.
     pub conns_443: u64,
     /// Key 2, whether the UDP observe port is on.
     pub udp_observe_on: bool,
-    /// Key 3, bits per second.
-    pub nic_tx_bps: u64,
-    /// Key 4, bits per second.
-    pub nic_rx_bps: u64,
-    /// Key 5, CPU use in permille of all cores.
-    pub cpu_permille: u64,
+    /// Key 3, bits per second; `None`: not measured (key omitted).
+    pub nic_tx_bps: Option<u64>,
+    /// Key 4, bits per second; `None`: not measured (key omitted).
+    pub nic_rx_bps: Option<u64>,
+    /// Key 5, CPU use in permille of all cores; `None`: not measured (key
+    /// omitted).
+    pub cpu_permille: Option<u64>,
     /// Key 6.
     pub mem_used_bytes: u64,
     /// Key 7.
@@ -951,18 +956,37 @@ pub struct NodeStats {
     pub build_sha: String,
 }
 
+/// An optional unsigned integer of a strict record: absent is `None`,
+/// another type is an error.
+fn opt_uint(f: &mut Fields, key: u64) -> Result<Option<u64>, FieldError> {
+    match f.optional(key) {
+        None => Ok(None),
+        Some(Value::Uint(n)) => Ok(Some(n)),
+        Some(_) => Err(FieldError::WrongType(key)),
+    }
+}
+
 impl NodeStats {
     fn value(&self) -> Value {
-        Value::Map(vec![
+        let mut m = vec![
             (1, Value::Uint(self.conns_443)),
             (2, Value::Uint(u64::from(self.udp_observe_on))),
-            (3, Value::Uint(self.nic_tx_bps)),
-            (4, Value::Uint(self.nic_rx_bps)),
-            (5, Value::Uint(self.cpu_permille)),
+        ];
+        for (k, v) in [
+            (3, self.nic_tx_bps),
+            (4, self.nic_rx_bps),
+            (5, self.cpu_permille),
+        ] {
+            if let Some(v) = v {
+                m.push((k, Value::Uint(v)));
+            }
+        }
+        m.extend([
             (6, Value::Uint(self.mem_used_bytes)),
             (7, Value::Uint(self.fd_used)),
             (8, Value::Text(self.build_sha.clone())),
-        ])
+        ]);
+        Value::Map(m)
     }
 
     fn from_value(v: Value) -> Result<Self, FieldError> {
@@ -974,9 +998,9 @@ impl NodeStats {
                 1 => true,
                 _ => return Err(FieldError::Invalid(2)),
             },
-            nic_tx_bps: f.uint(3)?,
-            nic_rx_bps: f.uint(4)?,
-            cpu_permille: f.uint(5)?,
+            nic_tx_bps: opt_uint(&mut f, 3)?,
+            nic_rx_bps: opt_uint(&mut f, 4)?,
+            cpu_permille: opt_uint(&mut f, 5)?,
             mem_used_bytes: f.uint(6)?,
             fd_used: f.uint(7)?,
             build_sha: f.text(8)?,
@@ -1047,7 +1071,14 @@ impl NodeSync {
 }
 
 /// The answer to `POST /v1/node/sync`: `{1: [issuer key[65]], 2: desired
-/// state ("active" or "draining"), 3: Plus time ms}`. Open.
+/// state ("active" or "draining"), 3: Plus time ms, 4: issuer ring
+/// generation?}`. Open.
+///
+/// Key 4 numbers the issuer key set: Plus raises it on every change of its
+/// issuer keys. A node keeps the highest generation it has written and
+/// never replaces its issuer keys with a set of a lower one (or, once it
+/// has seen one, with a set without one), so an answer from a lagging Plus
+/// instance cannot bring back a revoked key. Older Plus builds omit it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncAnswer {
     /// Key 1, SEC1 uncompressed issuer keys.
@@ -1056,12 +1087,14 @@ pub struct SyncAnswer {
     pub desired_state: String,
     /// Key 3, Unix milliseconds.
     pub plus_time_ms: u64,
+    /// Key 4, the issuer ring generation (omitted when `None`).
+    pub issuer_generation: Option<u64>,
 }
 
 impl SyncAnswer {
     /// The canonical bytes.
     pub fn encode(&self) -> Vec<u8> {
-        map(vec![
+        let mut entries = vec![
             (
                 1,
                 Value::Array(
@@ -1073,7 +1106,11 @@ impl SyncAnswer {
             ),
             (2, Value::Text(self.desired_state.clone())),
             (3, Value::Uint(self.plus_time_ms)),
-        ])
+        ];
+        if let Some(g) = self.issuer_generation {
+            entries.push((4, Value::Uint(g)));
+        }
+        map(entries)
     }
 
     /// Decode, ignoring unknown keys.
@@ -1092,6 +1129,11 @@ impl SyncAnswer {
             issuer_keys,
             desired_state: a.text(2)?,
             plus_time_ms: a.uint(3)?,
+            issuer_generation: match a.get(4) {
+                None => None,
+                Some(Value::Uint(g)) => Some(*g),
+                Some(_) => return Err(BadAnswer("key 4 is not a number".into())),
+            },
         })
     }
 }
