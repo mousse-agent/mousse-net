@@ -155,6 +155,10 @@ mousse_net_core::define_limits! {
         handle_rotate_secs = "HANDLE_ROTATE_SECS": 1_209_600, [172_800, 7_776_000];
         /// Hosted relays: how often the helper reads the relay fleet from Plus (also at once when its relay cannot be reached).
         plus_fleet_refresh_secs = "PLUS_FLEET_REFRESH_SECS": 3_600, [60, 86_400];
+        /// Hosted relays: about how often a linked helper checks whether to move its home relay (Plus says it is overloaded, or another relay is clearly nearer); each wait is jittered to between half and all of it. 0: never move for these reasons.
+        plus_rehome_check_secs = "PLUS_REHOME_CHECK_SECS": 21_600, [0, 604_800];
+        /// Hosted relays: the least time between two home relay changes (a first pick, a move or a re-home) before the helper re-homes on its own.
+        plus_rehome_cooldown_secs = "PLUS_REHOME_COOLDOWN_SECS": 86_400, [3_600, 2_592_000];
         /// How often a linked helper sends its path report (aggregate path counters and relay connect times) to Plus.
         plus_path_report_secs = "PLUS_PATH_REPORT_SECS": 86_400, [60, 86_400];
         /// Caller: the least time between two reads of one host's directory slot when no route reaches it (§B.12).
