@@ -445,3 +445,80 @@ fn plus_hosted_after_a_restart_the_overlap_end_releases_the_old_handle_s_blocks(
     });
     assert!(fleet.leases_on(0).iter().any(|l| l.1 == new && !l.3));
 }
+
+/// Whether `app` takes `destination` as approved for `host`, and the
+/// approval's source.
+fn route_approval(app: &mut App, host: &str, destination: &str) -> (bool, Value) {
+    let peer = peer_of(app, host);
+    let route = peer["relay"]["routes"]
+        .as_array()
+        .and_then(|r| r.iter().find(|r| r["destination"] == destination).cloned())
+        .unwrap_or_else(|| panic!("no route to {destination}: {peer}"));
+    (route["approved"] == true, route["source"].clone())
+}
+
+/// A host funded on relay 0 and a caller linked to the same Plus, paired
+/// after the caller read the fleet: N6 approves the host's hosted relay.
+fn fleet_pair(
+    fleet: &Fleet,
+    tag: &str,
+    extra: &[(&str, &str)],
+) -> ([Endpoint; 2], App, App, String, u64) {
+    let a_end = Endpoint::init(&format!("{tag}a"));
+    let b_end = Endpoint::init(&format!("{tag}b"));
+    let mut a = funded_host(fleet, &a_end, &manual_clock(), extra);
+    let mut b = app(&b_end, "peerB", &fleet.plus.url(), false, &[]);
+    link(&mut b, fleet);
+    // B registered on relay 0 too, so it has read the fleet.
+    fleet.until("B admitted on relay 0", |f| f.handles_on(0).len() == 2);
+    let seq = pair_and_allow(&mut a, &mut b, &[]);
+    let host = a.identity.clone();
+    let d = fleet.destination(0);
+    // The sequence is kept just before N6's approval is written.
+    let start = Instant::now();
+    loop {
+        let (ok, source) = route_approval(&mut b, &host, &d);
+        if ok && source == "plus_fleet" {
+            break;
+        }
+        assert!(start.elapsed() < WAIT, "N6 never approved it: {source}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    ([a_end, b_end], a, b, host, seq)
+}
+
+#[test]
+fn plus_fleet_a_disallowed_relay_stays_disallowed_through_a_newer_manifest() {
+    let fleet = Fleet::start(1);
+    let overlap = [
+        ("HANDLE_ROTATE_SECS", "172800"),
+        ("MANIFEST_OVERLAP_SECS", "86400"),
+    ];
+    let (_ends, mut a, mut b, host, seq) = fleet_pair(&fleet, "n6d", &overlap);
+    let d = fleet.destination(0);
+    b.call("peer.relay.disallow", json!({"identity": host, "destination": d}));
+    assert!(!route_approval(&mut b, &host, &d).0);
+    // The host republishes the same relay (a rotated handle) at a newer
+    // sequence: the owner's denial still wins.
+    a.call("test.clock", json!({"advance_secs": 172_800}));
+    let newer = wait_sequence_above(&mut b, &host, seq);
+    // Its approvals are settled once the manifest's event is out.
+    b.event("peer.manifest", |m| {
+        m["identity"] == host.as_str() && m["manifest"]["sequence"] == newer
+    });
+    let (ok, source) = route_approval(&mut b, &host, &d);
+    assert!(!ok, "re-approved from {source}");
+    // An explicit allow lifts the denial.
+    b.call("peer.relay.allow", json!({"identity": host, "destination": d}));
+    assert!(route_approval(&mut b, &host, &d).0);
+}
+
+#[test]
+fn plus_fleet_an_approval_from_the_fleet_ends_with_the_plus_link() {
+    let fleet = Fleet::start(1);
+    let (_ends, _a, mut b, host, _) = fleet_pair(&fleet, "n6u", &[]);
+    let d = fleet.destination(0);
+    b.call("plus.unlink", json!({}));
+    let (ok, source) = route_approval(&mut b, &host, &d);
+    assert!(!ok, "still approved from {source} after the unlink");
+}
