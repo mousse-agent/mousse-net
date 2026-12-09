@@ -2056,6 +2056,22 @@ only the addresses of its interfaces that are up and whose address is
 class `lan` and not link-local; those interfaces are also the subnets of
 the rule above.
 
+A device punches from two UDP sockets: one IPv4 and one IPv6 socket with
+`IPV6_V6ONLY`, behind the same demultiplexer, each on its own port. An
+IPv6 socket that fails to bind is not an error: the device then offers no
+IPv6 candidate, and IPv4 punching and the relay path are unaffected. With
+an IPv6 socket, after its IPv4 candidates, a device offers at most 2 of
+its own IPv6 addresses on that socket's port: only addresses of
+interfaces that are up, in `2000::/3` and class `public` (never
+link-local, ULA, loopback, multicast, tailnet or documentation
+addresses), skipping addresses the OS marks deprecated or tentative, with
+temporary (privacy) addresses first where the OS says which they are.
+These are not `lan` candidates: they need no relay observation and do not
+depend on the `lan` way, but they follow the same grant and switch rules
+as every candidate. The receiver classifies them like any other. Relay
+observation (§13) is IPv4 only: a device learns no IPv6 address from a
+relay, and offers no ULA (`fc00::/7`) candidate of its own.
+
 The attempt secret is kept only in buffers that are zeroized when
 dropped, including the encoded offer and every decode path.
 

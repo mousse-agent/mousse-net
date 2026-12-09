@@ -111,3 +111,18 @@ control = [
   { name = "quic-no-dead-path", breaks = "no dead-path watchdog: a cut QUIC path waits for the mux's liveness", env = { RUSTFLAGS = '--cfg mousse_control="quic-no-dead-path"' } },
   { name = "quic-dead-path-lingers", breaks = "an unresponsive path still waits CLOSE_LINGER_MS for its GOAWAY", env = { RUSTFLAGS = '--cfg mousse_control="quic-dead-path-lingers"' } },
 ]
+
+[[check]]
+id = "phase7.ipv6-punch"
+title = "IPv6 punch candidates: at most 2 global unicast IPv6 addresses after the IPv4 ones, temporary first, never link-local, ULA, loopback or multicast; the host accepts QUIC on its IPv6 socket; an IPv6 bind failure leaves IPv4 punching alone"
+plan = "docs/phase7-quic-design.md §3"
+targets = ["linux-x64"]
+min_tests = 6
+local = [
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "--all-features", "--test", "punch", "ipv6", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--bin", "mousse-helper", "app::quic", "--no-fail-fast"] },
+]
+control = [
+  { name = "punch-any-ipv6", breaks = "every IPv6 interface address is offered, link-local and ULA included", env = { RUSTFLAGS = '--cfg mousse_control="punch-any-ipv6"' } },
+  { name = "punch-no-ipv6-accept", breaks = "the host accepts QUIC only on its IPv4 socket", env = { RUSTFLAGS = '--cfg mousse_control="punch-no-ipv6-accept"' } },
+]

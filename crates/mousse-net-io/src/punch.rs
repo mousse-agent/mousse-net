@@ -54,9 +54,19 @@ use mousse_net_core::ConnectionId;
 /// How long the host waits for the offer, and the caller for the answer.
 pub const PUNCH_MESSAGE_WAIT: Duration = Duration::from_millis(ATTEMPT_DEADLINE_MS);
 
-/// This device's own punch view: its candidates (for the bound port) and
+/// The bound port of each socket family; `None` where that family could
+/// not be bound (an IPv6 bind failure is not fatal, wire.md 14.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ports {
+    /// The IPv4 socket's port.
+    pub v4: Option<u16>,
+    /// The IPv6 (`IPV6_V6ONLY`) socket's port.
+    pub v6: Option<u16>,
+}
+
+/// This device's own punch view: its candidates (for the bound ports) and
 /// its LAN scope.
-pub type ViewFn = Arc<dyn Fn(u16) -> (Vec<Candidate>, LanScope) + Send + Sync>;
+pub type ViewFn = Arc<dyn Fn(Ports) -> (Vec<Candidate>, LanScope) + Send + Sync>;
 
 /// Where a won attempt's QUIC path goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -413,7 +423,22 @@ impl Puncher {
             }
         }));
         tokio::spawn(Self::run_removals(Arc::downgrade(self), host.clone()));
-        tokio::spawn(Self::run_accept(Arc::downgrade(self), host, on_connection));
+        tokio::spawn(Self::run_accept(
+            Arc::downgrade(self),
+            host.clone(),
+            on_connection.clone(),
+            false,
+        ));
+        // Must-fail control (`punch-no-ipv6-accept`): nothing accepts on
+        // the IPv6 socket.
+        if !cfg!(mousse_control = "punch-no-ipv6-accept") {
+            tokio::spawn(Self::run_accept(
+                Arc::downgrade(self),
+                host,
+                on_connection,
+                true,
+            ));
+        }
     }
 
     /// Observe this device's public address through relays (§2.5), with
@@ -705,17 +730,16 @@ impl Puncher {
     /// This device's candidates and view for an attempt on the relayed
     /// connection `conn`: its own addresses, plus the public address its
     /// relay observed (first), when it has a token.
-    async fn local_view(
-        &self,
-        ipv6: bool,
-        leg: Leg,
-        conn: ConnectionId,
-    ) -> (Vec<Candidate>, LocalView) {
+    async fn local_view(&self, leg: Leg, conn: ConnectionId) -> (Vec<Candidate>, LocalView) {
         // The port and the observation come from one socket generation: a
         // rebind in between drops the observation (its port is gone).
         let generation = self.socket.generation();
-        let port = self.socket.local_addr(ipv6).map(|a| a.port()).unwrap_or(0);
-        let (mut candidates, lan) = (self.view)(port);
+        // Each family on its own: an IPv6 bind failure leaves IPv4 as is.
+        let ports = Ports {
+            v4: self.socket.local_addr(false).ok().map(|a| a.port()),
+            v6: self.socket.local_addr(true).ok().map(|a| a.port()),
+        };
+        let (mut candidates, lan) = (self.view)(ports);
         *self.lan.write().unwrap_or_else(|e| e.into_inner()) = lan.clone();
         let public = self
             .observed(leg, conn)
@@ -777,8 +801,7 @@ impl Puncher {
                 return;
             }
         };
-        let ipv6 = false;
-        let (candidates, view) = self.local_view(ipv6, Leg::Host, conn.id()).await;
+        let (candidates, view) = self.local_view(Leg::Host, conn.id()).await;
         let key = OuterKey::generate();
         let now = self.now();
         // The grant check and the arm are one critical section under the
@@ -1055,16 +1078,39 @@ impl Puncher {
         self.retire(&mut st, &ended);
     }
 
-    async fn run_accept(me: std::sync::Weak<Self>, host: Host, on_connection: OnConnection) {
+    /// Accept QUIC on one family's endpoint. The IPv6 loop does not retry
+    /// a failed bind on a timer: it waits until the socket changes (a
+    /// network change, a resume) or an attempt bound the family.
+    async fn run_accept(
+        me: std::sync::Weak<Self>,
+        host: Host,
+        on_connection: OnConnection,
+        ipv6: bool,
+    ) {
+        let mut failed_gen = None;
         loop {
+            if ipv6 {
+                if let Some(gen) = failed_gen {
+                    let Some(this) = me.upgrade() else { return };
+                    if this.socket.generation() == gen && !this.socket.is_bound(true) {
+                        drop(this);
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                }
+            }
             let endpoint = {
                 let Some(this) = me.upgrade() else { return };
                 // The endpoint's own config pins nothing: each handshake
                 // runs with its attempt's config.
                 this.install_listener();
-                match this.socket.endpoint(false) {
-                    Ok(e) => e,
+                match this.socket.endpoint(ipv6) {
+                    Ok(e) => {
+                        failed_gen = None;
+                        e
+                    }
                     Err(_) => {
+                        failed_gen = Some(this.socket.generation());
                         drop(this);
                         tokio::time::sleep(Duration::from_secs(1)).await;
                         continue;
@@ -1175,8 +1221,7 @@ impl Puncher {
         if relayed.minor().unwrap_or(0) < PUNCH_MIN_MINOR {
             return Err(PunchError::Unsupported);
         }
-        let ipv6 = false;
-        let (candidates, view) = self.local_view(ipv6, Leg::Caller, relayed.id()).await;
+        let (candidates, view) = self.local_view(Leg::Caller, relayed.id()).await;
         let key = OuterKey::generate();
         let since = self.now();
         let (mut attempt, offer) = CallerAttempt::start(

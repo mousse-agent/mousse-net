@@ -198,6 +198,15 @@ A session that starts through a relay may move to a direct QUIC path
   `MOUSSE_NET_QUIC_LAN` (1 by default; 0 offers no LAN address and pings
   no peer LAN candidate); with `MOUSSE_NET_QUIC=0` nothing is offered at
   all.
+- **Global IPv6 addresses.** With an IPv6 socket, a device also offers
+  owner peers up to 2 of its global IPv6 addresses, temporary (privacy)
+  ones first where the OS says which they are, so a stable address that
+  can identify the device over time is offered only when no temporary one
+  is up (on systems that don't mark temporary addresses, it may be
+  offered). Link-local, ULA, loopback and multicast addresses are never
+  offered. These need no relay observation and don't follow
+  `MOUSSE_NET_QUIC_LAN`; `MOUSSE_NET_QUIC=0` and the owner-only rule
+  apply to them as to every candidate.
 - **Pings on a colliding subnet.** A peer's LAN candidate is pinged when
   it is on the subnet of one of this device's interfaces. On a network
   that reuses the same private range (a café on `192.168.1.0/24` while the

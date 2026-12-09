@@ -138,6 +138,7 @@ pub type SharedSigner = Arc<dyn IdentitySigner + Send + Sync>;
         mousse_control = "quic-repair-allowed",
         mousse_control = "punch-on-join-only",
         mousse_control = "punch-survives-removal",
+        mousse_control = "punch-no-ipv6-accept",
         mousse_control = "punch-switch-before-reopen",
         mousse_control = "punch-no-flap-holdoff",
         mousse_control = "punch-races-dial",
@@ -384,6 +385,8 @@ pub const CONTROL: Option<&str> = if cfg!(mousse_control = "skip-pin-check") {
     Some("punch-on-join-only")
 } else if cfg!(mousse_control = "punch-survives-removal") {
     Some("punch-survives-removal")
+} else if cfg!(mousse_control = "punch-no-ipv6-accept") {
+    Some("punch-no-ipv6-accept")
 } else if cfg!(mousse_control = "punch-switch-before-reopen") {
     Some("punch-switch-before-reopen")
 } else if cfg!(mousse_control = "punch-no-flap-holdoff") {
