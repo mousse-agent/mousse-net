@@ -654,14 +654,15 @@ fn a_grant_removal_lets_an_in_flight_outbound_dial_finish() {
 
 #[test]
 fn a_grant_removal_lets_a_relayed_connection_upgrade_to_direct() {
+    let env = relay_link::FAST;
     let relay = Relay::start();
     let a_end = Endpoint::init("rc-rm-upg-a");
     let b_end = Endpoint::init("rc-rm-upg-b");
-    let mut b = b_end.app("hostB", &relay_link::FAST);
+    let mut b = b_end.app("hostB", &env);
     relay_link::greet(&mut b);
     let enrolled = b.call("relay.enroll", json!({"link": relay.link()}));
     assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
-    let mut a = a_end.app("peerA", &relay_link::FAST);
+    let mut a = a_end.app("peerA", &env);
     relay_link::greet(&mut a);
     pair_apps(&mut b, &mut a);
     let (a_id, b_id) = (a.identity.clone(), b.identity.clone());
@@ -682,7 +683,7 @@ fn a_grant_removal_lets_a_relayed_connection_upgrade_to_direct() {
 
     // Restart B on a new port behind HoldProxy (initially holding).
     b.kill();
-    b = b_end.app("hostB", &relay_link::FAST);
+    b = b_end.app("hostB", &env);
     let b_port = relay_link::greet(&mut b)["port"].as_u64().unwrap() as u16;
     wait_until("B registered again", || {
         let list = b.call("relay.list", json!({}));
@@ -698,7 +699,7 @@ fn a_grant_removal_lets_a_relayed_connection_upgrade_to_direct() {
         json!({"identity": b_id, "routes": [proxy.route]}),
     );
     a.kill();
-    a = a_end.app("peerA", &relay_link::FAST);
+    a = a_end.app("peerA", &env);
     relay_link::greet(&mut a);
 
     // A dials B through the relay first, and its upgrade task starts

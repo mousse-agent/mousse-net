@@ -41,7 +41,7 @@ async fn admission_resets_on_reboot_and_removal_survives_it() {
     let second = server::start(ServerConfig {
         state: f.dir.clone(),
         listen: "127.0.0.1:0".parse().unwrap(),
-        udp_port: 0,
+        udp_port: Some(0),
         limits: f.limits,
         hosted: None,
     })

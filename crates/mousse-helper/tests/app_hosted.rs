@@ -23,13 +23,18 @@ use common::*;
 use hosted::Fleet;
 use serde_json::{json, Value};
 
-const FAST: [(&str, &str); 6] = [
+/// These tests pin relay-route behaviour (which route a session uses, its
+/// bulk companion, what closes on removal or rotation). Direct QUIC is on
+/// by default and on loopback would move the session off the relay, so
+/// its kill switch is set here; QUIC paths are tested in `app_quic`.
+const FAST: [(&str, &str); 7] = [
     ("VIA_RELAY_RETRY_FIRST_MS", "100"),
     ("VIA_RELAY_CHECK_MS", "100"),
     ("KEEP_RETRY_FIRST_MS", "100"),
     ("KEEP_RETRY_MAX_MS", "500"),
     ("PLUS_RETRY_FIRST_MS", "100"),
     ("PLUS_SLOT_READ_SECS", "10"),
+    ("QUIC", "0"),
 ];
 
 const INTERACTIVE: u64 = 0;

@@ -85,7 +85,7 @@ impl Fixture {
             listen: "127.0.0.1:0".parse().unwrap(),
             limits: self.limits,
             hosted: None,
-            udp_port: self.udp_port,
+            udp_port: Some(self.udp_port),
         })
         .await
         .unwrap();

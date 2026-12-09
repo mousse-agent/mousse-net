@@ -34,11 +34,15 @@ use common::*;
 use relay_fixture::TestRelay as Relay;
 use serde_json::{json, Value};
 
-/// Fast re-registration and redials.
-const FAST: [(&str, &str); 3] = [
+/// Fast re-registration and redials. These tests pin the TCP upgrade
+/// from a relayed session; direct QUIC (on by default, and on loopback
+/// it would win first) is switched off with its kill switch here and
+/// tested in `app_quic`.
+const FAST: [(&str, &str); 4] = [
     ("VIA_RELAY_RETRY_FIRST_MS", "100"),
     ("KEEP_RETRY_FIRST_MS", "100"),
     ("KEEP_RETRY_MAX_MS", "500"),
+    ("QUIC", "0"),
 ];
 
 /// A loopback proxy to `127.0.0.1:<port>` that delays each chunk by

@@ -891,9 +891,9 @@ impl Puncher {
     }
 
     /// The live grant an offer on `conn` may arm under: only a connection
-    /// bound to a live grant, never a join-only or unpaired one, and (until
-    /// the per-peer "connect directly" setting exists, privacy.md) only a
-    /// grant with role `owner`. Must-fail control (`punch-on-join-only`):
+    /// bound to a live grant, never a join-only or unpaired one, and only a
+    /// grant with role `owner` (the owner's own devices; there is no
+    /// per-peer setting, privacy.md). Must-fail control (`punch-on-join-only`):
     /// any connection gets one.
     pub fn grant_for(host: &Host, conn: ConnectionId) -> Option<GrantId> {
         if cfg!(mousse_control = "punch-on-join-only") {
@@ -1087,14 +1087,17 @@ impl Puncher {
         self.retire(&mut st, &ended);
     }
 
-    /// Accept QUIC on one family's endpoint. The IPv6 loop does not retry
-    /// a failed bind on a timer: it waits until the socket changes (a
-    /// network change, a resume) or an attempt bound the family.
-    /// How many times an accept loop has tried its endpoint (tests).
+    /// Tests: how many times an accept loop has tried its endpoint. Debug
+    /// builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
     pub fn accept_turns_for_tests(&self) -> usize {
         self.accept_turns.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Accept QUIC on one family's endpoint. The IPv6 loop does not retry
+    /// a failed bind on a timer: it waits until the socket changes (a
+    /// network change, a resume) or an attempt bound the family.
     async fn run_accept(
         me: std::sync::Weak<Self>,
         host: Host,

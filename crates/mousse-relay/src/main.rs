@@ -40,10 +40,14 @@ enum Command {
         #[arg(long)]
         hosted: bool,
         /// UDP port for address observation (relay protocol version 2) on
-        /// the IP of `--listen`; 0 is off. Open it in the firewall with no
-        /// proxy in front: the relay must see each datagram's real source.
-        #[arg(long, env = "MOUSSE_NET_RELAY_UDP_PORT", default_value_t = 0)]
-        udp_port: u16,
+        /// the IP of `--listen`. By default the same port number as the TCP
+        /// listener (UDP and TCP ports are separate, so one number covers
+        /// both in the firewall); 0 turns it off. Open it in the firewall
+        /// with no proxy in front: the relay must see each datagram's real
+        /// source. If it cannot bind, the relay runs on protocol version 1
+        /// and `status --json` says why.
+        #[arg(long, env = "MOUSSE_NET_RELAY_UDP_PORT")]
+        udp_port: Option<u16>,
     },
     /// Check the `issuer-keys` file; a running hosted relay reads it again
     /// within `MOUSSE_NET_RELAY_STATE_POLL_MS`, or at once on `SIGHUP`.
@@ -201,6 +205,8 @@ fn run(cli: Cli) -> Result<(), String> {
             let dir = StateDir::open(&cli.state).map_err(s)?;
             let (_, port, _) = dir.public().map_err(s)?;
             let listen = listen.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], port)));
+            // Observation is on by default (`None`), on the port number
+            // TCP binds.
             let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
             rt.block_on(async move {
                 let running = server::start(ServerConfig {

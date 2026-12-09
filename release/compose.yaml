@@ -7,11 +7,14 @@
 # `init` prints the enrollment link. The state volume holds the relay identity;
 # keep it across upgrades (change the digest, then `docker compose up -d`).
 #
-# Optional, direct connections (relay version 2): add
-#   command: ["run", "--state", "/state", "--udp-port", "443"]
-# and the "443:443/udp" port below, and allow UDP 443 in the firewall. Put no
-# proxy or load balancer in front of the UDP port: the relay must see each
-# datagram's real source address. Off (port 0) by default.
+# Direct connections (relay version 2) are on by default: the relay also
+# listens on UDP 443 (the same port number as TCP). Allow TCP and UDP 443 in
+# the firewall. Put no proxy or load balancer in front of the UDP port: the
+# relay must see each datagram's real source address. To turn it off, add
+#   command: ["run", "--state", "/state", "--udp-port", "0"]
+# and remove the "443:443/udp" mapping below: Docker will not start the
+# container while something else on the host holds UDP 443 (an HTTP/3 proxy,
+# for example).
 services:
   relay:
     image: ghcr.io/mousse-agent/mousse-relay@sha256:<digest from mousse-relay-image.digest>
@@ -23,6 +26,7 @@ services:
       core: 0
     ports:
       - "443:443"
+      - "443:443/udp"
     volumes:
       - relay-state:/state
 volumes:
