@@ -106,6 +106,9 @@ impl Endpoint {
     /// It listens on loopback only, whatever it is told (see [`loopback_only`]).
     pub fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(bin());
+        cmd.env_remove("MOUSSE_NET_TEST_PLUS_URL")
+            .env_remove("MOUSSE_NET_TEST_PLUS_TOKEN")
+            .env_remove("MOUSSE_NET_TEST_PLUS_REQUIRED");
         loopback_only(&mut cmd);
         // A test gets the default direct QUIC unless it sets `QUIC`
         // itself: the runner's own `MOUSSE_NET_QUIC` never leaks in.

@@ -33,10 +33,16 @@ plan = "docs/phase4-live-test-api.md"
 id = "phase4-live.relay-leases"
 title = "Hosted relay against a live Plus: leases, sequences, aggregate rates, splitting, pause, release, finals on stop and admission expiry"
 plan = "docs/phase34-design.md G.2 phase4.relay-leases; A.9 duties; B.10; docs/phase4-live-test-api.md"
-targets = ["linux-x64", "macos-arm64"]
+targets = ["windows-x64", "linux-x64", "macos-arm64"]
 judge = "cargo-test"
 min_tests = 280
 device_steps = "on that machine, with the testkit running and MOUSSE_NET_TEST_PLUS_URL set: mousse-check run phase4-live.relay-leases --sign-with <key>, then the same with --control"
+
+[[check.local]]
+target = "windows-x64"
+host = "windows-x86_64"
+command = ["cargo", "test", "-p", "mousse-net-core", "-p", "mousse-relay-plus", "-p", "mousse-relay", "--no-fail-fast"]
+env = { MOUSSE_NET_TEST_PLUS_REQUIRED = "1" }
 
 [[check.local]]
 target = "linux-x64"
