@@ -1175,12 +1175,16 @@ pub const QUIC_PONG_MARGIN_MS: u64 = 1_000;
 /// watchdog always decides a transport cut first; the mux check still
 /// closes a peer whose transport acknowledges but whose mux never answers.
 fn quic_pong_wait_ms(limits: &Limits) -> u64 {
-    limits.core().liveness_pong_wait_ms().max(
-        limits
-            .io()
-            .quic_dead_path_max_ms()
-            .saturating_add(QUIC_PONG_MARGIN_MS),
-    )
+    // The dead window clamps with `cap.max(floor)`, so a floor set
+    // above the cap is the real bound.
+    let cap = limits
+        .io()
+        .quic_dead_path_max_ms()
+        .max(limits.io().quic_dead_path_ms());
+    limits
+        .core()
+        .liveness_pong_wait_ms()
+        .max(cap.saturating_add(QUIC_PONG_MARGIN_MS))
 }
 
 /// Start the driver task for one connection.
@@ -3686,6 +3690,19 @@ mod tests {
     /// answers, still closes as unresponsive once the QUIC `PONG` wait
     /// (`QUIC_DEAD_PATH_MAX_MS` + 1 s) runs out. Fails if the mux's
     /// liveness check is dropped on QUIC paths.
+    #[test]
+    fn mux_liveness_quic_wait_covers_a_floor_above_the_cap() {
+        // A floor configured above the cap is the real dead window
+        // (`cap.max(floor)`), so the mux wait must outlast it too.
+        let limits = Limits::DEFAULT
+            .with_overrides(&[
+                ("QUIC_DEAD_PATH_MS", 15_000),
+                ("QUIC_DEAD_PATH_MAX_MS", 10_000),
+            ])
+            .unwrap();
+        assert_eq!(quic_pong_wait_ms(&limits), 15_000 + QUIC_PONG_MARGIN_MS);
+    }
+
     #[tokio::test]
     async fn mux_liveness_wedged_quic_peer_still_closes() {
         let (conn, mut peer, clock, acks) = slow_quic_path().await;

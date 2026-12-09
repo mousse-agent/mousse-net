@@ -474,7 +474,8 @@ Then Phase 7 adds:
   through (a path can fail one way only). Quinn's own idle timeout (30 s, no keep-alive) is
   unchanged.
   On a direct QUIC path the mux's own liveness check waits
-  `max(LIVENESS_PONG_WAIT_MS, QUIC_DEAD_PATH_MAX_MS + 1 s)` (11 s) for
+  `max(LIVENESS_PONG_WAIT_MS, max(QUIC_DEAD_PATH_MS, QUIC_DEAD_PATH_MAX_MS) + 1 s)`
+  (11 s by default; a floor set above the cap is the real window) for
   its `PONG` instead of 4 s, so it never fires before the watchdog on a
   slow path: the watchdog decides transport cuts, and the mux check is
   left to catch a peer whose transport acknowledges but whose mux never
