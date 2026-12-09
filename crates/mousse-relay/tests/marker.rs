@@ -176,6 +176,13 @@ async fn the_marker_never_shows_at_the_relay() {
         .env("MOUSSE_NET_RELAY_TEST_KEEP_DUMPABLE", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    // The live checks export MOUSSE_NET_TEST_* to every test; the relay
+    // refuses MOUSSE_NET_* names it does not know, so keep them away from it.
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("MOUSSE_NET_TEST_") {
+            cmd.env_remove(key);
+        }
+    }
     if cfg!(mousse_control = "marker-in-relay-memory") {
         let f = path.join("control-marker");
         std::fs::write(&f, &marker).unwrap();

@@ -23,6 +23,13 @@ fn relay(state: &PathBuf, args: &[&str], keep_dumpable: bool) -> serde_json::Val
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_mousse-relay"));
     cmd.arg("--state").arg(state).args(args);
     cmd.env_remove("MOUSSE_NET_RELAY_TEST_KEEP_DUMPABLE");
+    // The live checks export MOUSSE_NET_TEST_* to every test; the relay
+    // refuses MOUSSE_NET_* names it does not know, so keep them away from it.
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("MOUSSE_NET_TEST_") {
+            cmd.env_remove(key);
+        }
+    }
     if keep_dumpable {
         cmd.env("MOUSSE_NET_RELAY_TEST_KEEP_DUMPABLE", "1");
     }
