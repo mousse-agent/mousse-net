@@ -20,6 +20,6 @@ pub mod socket;
 
 pub use admit::{Admission, Admitted, SourceHold};
 pub use outer::{OuterKey, OuterPin, OuterPins};
-pub use pipe::QuicPipe;
+pub use pipe::{describe_lost, QuicPipe};
 pub use quinn;
 pub use socket::{Datagram, Inbound, Rebound, Socket, SocketConfig, SocketError};

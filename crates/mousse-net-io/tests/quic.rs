@@ -361,6 +361,55 @@ async fn bytes_before_shutdown_arrive() {
     server.await.unwrap();
 }
 
+/// A peer that closes the QUIC connection with a code and reason: the
+/// pipe's read and write errors carry that reason, not quinn's bare
+/// "connection lost", so the log says why the path ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peers_close_reason_reaches_the_pipe_error() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let caller_key = OuterKey::generate();
+    let host_key = OuterKey::generate();
+    let host = loopback_socket();
+    let pins = OuterPins::new();
+    pins.insert(caller_key.pin());
+    host.set_server(Some(server_config(&host_key, pins, 16).unwrap()));
+    let endpoint = host.endpoint(false).unwrap();
+    let host_addr = host.local_addr(false).unwrap();
+    let caller = loopback_socket();
+    let until = Instant::now() + Duration::from_secs(10);
+    host.allow_source(caller.local_addr(false).unwrap(), until);
+    caller.allow_source(host_addr, until);
+
+    let server = tokio::spawn(async move {
+        let conn = endpoint.accept().await.unwrap().await.unwrap();
+        let mut pipe = QuicPipe::accept(conn.clone()).await.unwrap();
+        let mut one = [0u8; 1];
+        pipe.read_exact(&mut one).await.unwrap();
+        conn.close(6u32.into(), b"unresponsive");
+        // Hold the pipe until the close went out.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+    let conn = quic_connect(&caller, &caller_key, host_key.pin(), host_addr)
+        .await
+        .unwrap();
+    let mut pipe = QuicPipe::open(conn).await.unwrap();
+    pipe.write_all(b"x").await.unwrap();
+    let mut got = Vec::new();
+    let read = within("read", pipe.read_to_end(&mut got))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        read.to_string(),
+        "the peer closed the QUIC connection (unresponsive)"
+    );
+    let write = pipe.write_all(b"y").await.unwrap_err();
+    assert_eq!(
+        write.to_string(),
+        "the peer closed the QUIC connection (unresponsive)"
+    );
+    server.await.unwrap();
+}
+
 fn free_port() -> SocketAddr {
     std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()

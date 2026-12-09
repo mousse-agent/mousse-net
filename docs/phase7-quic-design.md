@@ -449,20 +449,37 @@ Then Phase 7 adds:
   or its own PING). The dead-path time counts from the first send left
   unanswered: when this side sends or queues data after a quiet spell
   (nothing unanswered), the count starts again then, never from an older
-  ACK. Quinn's own retransmits and probes do not restart it. At
-  `QUIC_DEAD_PATH_MS` without an ACK it closes the
+  ACK. Quinn's own retransmits and probes do not restart it. The window
+  scales with the path's round trip: `clamp(3 × PTO, QUIC_DEAD_PATH_MS,
+  QUIC_DEAD_PATH_MAX_MS)` (10 s, range 0.5 to 25 s), where
+  `PTO = srtt + max(4 × rttvar, 1 ms) + 25 ms` (RFC 9002 §6.2.1, with
+  quinn's default `max_ack_delay`), read from quinn's live stats at each
+  check. Quinn does not expose `rttvar`, so it is taken as
+  `max(srtt − min_rtt, srtt / 4)`: queueing or radio delay lifts `srtt`
+  above `min_rtt`, which is the variance a cellular link shows. Three
+  PTOs without an ACK is what RFC 9002 §7.6 calls persistent congestion,
+  the point where QUIC itself treats the path as collapsed. Loopback, LAN
+  and good public paths (srtt under about 250 ms) keep the 3 s floor; a
+  loaded cellular link (srtt 1.5 s) gets the 10 s cap, which stays well
+  under quinn's 30 s idle timeout so the watchdog still decides first.
+  At the window without an ACK it closes the
   path `Unresponsive` only if something was sent after the last ACK or
   data waits; otherwise the path just went quiet (a write that only
   waited, its stream since reset, counts as nothing sent) and it sleeps
   again. While stream data waits to go out (the peer's
   credit or a full queue), it stays armed and sends one mux `PING` per
-  `QUIC_DEAD_PATH_MS / 2` to draw ACKs. Anything the peer sends on the
+  window / 2 to draw ACKs. Anything the peer sends on the
   mux clears it only when nothing of this side's is unanswered: the
   peer's frames show it is alive, not that this side's sends get
   through (a path can fail one way only). Quinn's own idle timeout (30 s, no keep-alive) is
   unchanged.
 - An `Unresponsive` path closes at once: no `GOAWAY`, no
-  `CLOSE_LINGER_MS`, and the QUIC connection closes without its drain.
+  `CLOSE_LINGER_MS`, and the QUIC connection closes without its drain,
+  with QUIC application code 5 (the mux's `IDLE_TIMEOUT`) and reason
+  `unresponsive`, so a peer that still hears it logs why. A pipe error
+  from a lost QUIC connection names the cause (the peer's close code or
+  reason, a transport error, the idle timeout, a reset, a local close)
+  instead of "connection lost".
   Measured on loopback with UDP cut mid-transfer: detected at about
   3.0 s, back on the relay at about 3.3 s.
 - Switching uses the existing rule: authenticate, `path.reopen`, the app

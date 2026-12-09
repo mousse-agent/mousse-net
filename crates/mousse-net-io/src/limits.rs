@@ -40,6 +40,8 @@ mousse_net_core::define_limits! {
         close_linger_ms = "CLOSE_LINGER_MS": 2_000, [100, 30_000];
         /// Direct QUIC path: how long data sent on it may go without a QUIC acknowledgement before the path is closed as unresponsive (Phase 7 §5.3). Only armed while something was sent and nothing came back; an idle path keeps no timer.
         quic_dead_path_ms = "QUIC_DEAD_PATH_MS": 3_000, [500, 15_000];
+        /// Direct QUIC path: the longest the RTT-scaled dead-path window grows (Phase 7 §5.3); never below QUIC_DEAD_PATH_MS.
+        quic_dead_path_max_ms = "QUIC_DEAD_PATH_MAX_MS": 10_000, [500, 25_000];
         /// Queued bytes per stream above which a write waits.
         write_high_water_bytes = "WRITE_HIGH_WATER_BYTES": 262_144, [16_384, 67_108_864];
         /// Bytes read from the pipe at a time.
