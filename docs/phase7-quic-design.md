@@ -9,9 +9,13 @@ peer TLS session inside it, and move their streams onto it. The relay
 stays the fallback. A blocked or slow UDP attempt never delays the first
 working connection.
 
-The feature ships off. Three switches keep it off until the gate (§9)
-passes: the Cargo feature `quic`, the runtime setting `MOUSSE_NET_QUIC`
-(default `0`), and the relay's UDP port (default off).
+Direct QUIC ships on by default and is used optimistically: whenever a
+punch works the session moves to it, and the relay stays the fallback.
+It is not a user setting. Two emergency kill switches remain: the
+helper's `MOUSSE_NET_QUIC=0` (no UDP socket, `mousse-punch` refused, no
+attempts) and the relay's `--udp-port 0` (no observation, relay
+protocol v1 only). The numbers in §9 are measured and watched after
+release, not a precondition for it.
 
 ## Decisions
 
@@ -172,8 +176,11 @@ Rules:
 
 ### 2.4 Relay configuration
 
-- `mousse-relay run --udp-port N` / `MOUSSE_NET_RELAY_UDP_PORT` (0 = off,
-  the default). The UDP socket binds the same IP as `--listen`.
+- `mousse-relay run --udp-port N` / `MOUSSE_NET_RELAY_UDP_PORT`. On by
+  default, on the same port number as the TCP/WSS listener: UDP and TCP
+  ports are separate, so one number is one firewall rule to remember and
+  needs no new setting. `0` turns it off. The UDP socket binds the same
+  IP as `--listen`.
 - A bind failure turns the capability off (the relay selects `.1` only)
   and is shown in `status --json`; WSS service is unaffected.
 - Self-host templates document opening the UDP port with no proxy in
@@ -431,7 +438,8 @@ Then Phase 7 adds:
 - Dead-path detection on a QUIC path (`QUIC_DEAD_PATH_MS`, 3 s, range
   0.5 to 15 s). The connection driver reads quinn's counters: ACK frames
   received (counted only after decryption, so spoofed or replayed UDP
-  never counts) and packets sent. The watchdog arms when the driver hands
+  never counts) and ack-eliciting frames sent (an ACK-only packet, which
+  the peer never acknowledges, does not count). The watchdog arms when the driver hands
   a frame to the path and is dormant otherwise, so an idle path keeps no
   timer and sends nothing new. While armed it checks every
   `QUIC_DEAD_PATH_MS / 12`. ACKs that moved with nothing new sent mean
@@ -490,9 +498,10 @@ Then Phase 7 adds:
 | Revocation | removing a grant cancels armed attempts and closes QUIC paths |
 
 Privacy (`spec/privacy.md`, `spec/threat-model.md`): peers now learn each
-other's LAN and public addresses, which a relayed session hid. A
-per-peer "connect directly" setting (on for the owner's own devices, off
-by default for Teams grants) controls disclosure. The relay sees each
+other's LAN and public addresses, which a relayed session hid. Only the
+owner's own devices punch (grants with role `owner`, enforced on both
+sides), so these addresses are shared only between devices of one
+person; there is no per-peer setting. The relay sees each
 side's UDP source and which circuit probed; it never sees candidates and
 stores and logs no addresses. On-path observers see a QUIC flow with ALPN
 `mousse-quic/1`.
@@ -553,12 +562,12 @@ Fleet-weighted, including failures, UDP blocked and restrictive NAT:
 relay bytes fall by at least 50%; 9 of 10 network switches recover
 within 5 s; no repeated commands; battery within the Phase 2 limit plus
 1% per hour; the phone `.so` grows by under 1 MB. Owner check: a 1 GB
-copy with a direct path sends under 5 MB through the relay. Otherwise
-`MOUSSE_NET_QUIC` stays `0`.
+copy with a direct path sends under 5 MB through the relay. These are
+measured and watched after release; direct QUIC ships on by default and
+`MOUSSE_NET_QUIC=0` is the emergency kill switch if one regresses.
 
 ## Open questions
 
-1. Default for "connect directly" on Teams grants (proposed: off).
-2. Hosted relay UDP port and whether hosted turns it on.
-3. Whether IPv4 and IPv6 share one dual-stack socket on Windows and
+1. Hosted relay UDP port and whether hosted turns it on.
+2. Whether IPv4 and IPv6 share one dual-stack socket on Windows and
    Android, or stay separate (proposed: separate).

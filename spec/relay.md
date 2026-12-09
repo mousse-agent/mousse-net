@@ -713,7 +713,8 @@ never with more bytes than it got, and keeps no addresses.
   stores nothing more.
 
 - The relay's UDP socket binds the IP it listens on, at the operator's
-  port (`--udp-port`, `MOUSSE_NET_RELAY_UDP_PORT`; 0 is off). If it
+  port (`--udp-port`, `MOUSSE_NET_RELAY_UDP_PORT`; by default the same
+  port number as its TCP listener, 0 is off). If it
   cannot be bound, observation is off: the relay selects
   `mousse-relay.1` only, and WebSocket service is unaffected.
 

@@ -97,6 +97,9 @@ impl Quic {
             test_cut_file(puncher.socket().clone());
             puncher
         });
+        if puncher.is_none() {
+            applog::line("direct QUIC off: MOUSSE_NET_QUIC=0 (kill switch), no UDP socket");
+        }
         Self {
             puncher,
             flaps: PathFlaps::default(),
@@ -1081,11 +1084,13 @@ mod tests {
         assert!(!punches_for("viewer"));
     }
 
+    /// On by default; 0 is the kill switch. Fails under
+    /// `punch-ignores-kill-switch` (the 0 is ignored).
     #[test]
-    fn the_switch_is_off_by_default() {
-        if !cfg!(mousse_control = "punch-ignores-kill-switch") {
-            assert!(!switched_on(&limits()));
-        }
+    fn the_switch_is_on_by_default_and_zero_turns_it_off() {
+        assert!(switched_on(&limits()));
+        let off = limits().with_overrides(&[("QUIC", 0)]).unwrap();
+        assert!(!switched_on(&off));
     }
 
     /// Stands in for the helper: relayed paths that can be opened and

@@ -147,7 +147,7 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_LAN_STABLE_MS` | 60000 | 1000 to 3600000 | App mode: a LAN path that ends sooner than this after coming up counts as a flap. |
 | `MOUSSE_NET_LAN_FLAP_COOLDOWN_MS` | 60000 | 1000 to 3600000 | App mode: no LAN probe for this long after a flap, and redials and renewals try the LAN after the tailnet; it doubles with each flap. A LAN path that lasts resets it. |
 | `MOUSSE_NET_LAN_FLAP_COOLDOWN_MAX_MS` | 1800000 | 1000 to 86400000 | App mode: longest of those hold-offs; not below the first. |
-| `MOUSSE_NET_QUIC` | 0 | 0 to 1 | App mode: direct QUIC (Phase 7). 0 is the kill switch: no UDP socket, `mousse-punch` streams refused, no attempts. |
+| `MOUSSE_NET_QUIC` | 1 | 0 to 1 | App mode: direct QUIC (Phase 7), on by default and used whenever it works. 0 is an emergency kill switch, not a user setting: no UDP socket, `mousse-punch` streams refused, no attempts. |
 | `MOUSSE_NET_QUIC_LAN` | 1 | 0 to 1 | App mode: direct QUIC over the local network. 1 offers this device's LAN addresses (interfaces that are up, private, not link-local) to owner peers and pings their on-link LAN candidates; 0 turns the local network off for punching. Independent of the TCP `lan` route (`routes.json`). |
 | `MOUSSE_NET_PUNCH_SWITCH_MARGIN_MS` | 30 | 0 to 1000 | App mode: a punched QUIC path takes over from a relayed one unless the relay's round trip is shorter by more than this. |
 | `MOUSSE_NET_PUNCH_RETRY_FIRST_MS` | 30000 | 100 to 600000 | App mode: wait after a failed punch before the next (the first goes at once); each next wait doubles. |

@@ -81,7 +81,7 @@ control = [
 
 [[check]]
 id = "phase7.upgrade-policy"
-title = "The helper's punch schedule and hold-off: no attempt before the relayed session is live, the first at once, then doubling waits with jitter from 30 s to 5 min, at most 5 per network and a network change starts over; a QUIC path that ends within 60 s holds attempts off (60 s doubling to 30 min), apart from the LAN; the switch is off by default"
+title = "The helper's punch schedule and hold-off: no attempt before the relayed session is live, the first at once, then doubling waits with jitter from 30 s to 5 min, at most 5 per network and a network change starts over; a QUIC path that ends within 60 s holds attempts off (60 s doubling to 30 min), apart from the LAN; the switch is on by default and 0 turns it off"
 plan = "docs/phase7-quic-design.md §5.3"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
 min_tests = 5

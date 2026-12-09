@@ -116,16 +116,22 @@ so dumps stay off without a shell to run `ulimit -c 0` (design §B.16).
 
 Upgrades change the digest and keep the volume.
 
-### UDP observation (optional)
+### UDP observation (on by default)
 
-`mousse-relay run --udp-port N` (or `MOUSSE_NET_RELAY_UDP_PORT=N`) turns on
-relay protocol version 2: clients learn their public UDP address from the
-relay, for direct connections (`spec/relay.md` 15). It binds the IP of
-`--listen`; 0, the default, is off. Open UDP port N in the firewall with no
-proxy or load balancer in front of it: the relay answers each datagram's
-real source. If the port cannot be bound the relay runs without
-observation (version 1 only); `mousse-relay status --json` shows it under
-`observe` (`on <port>`, `off`, or `failed: <why>`).
+The relay observes addresses over UDP (relay protocol version 2):
+clients learn their public UDP address from it, so the owner's devices
+can connect directly (`spec/relay.md` 15). It listens on UDP on the same
+port number as its TCP/WSS listener, on the IP of `--listen` (UDP 443
+with the default public port 443). One port number covers both
+protocols, so self-hosters open one number for TCP and UDP and need no
+new setting. Allow UDP on that port in the firewall, with no proxy or
+load balancer in front of it: the relay answers each datagram's real
+source. `--udp-port N` (or `MOUSSE_NET_RELAY_UDP_PORT=N`) picks another
+port; `--udp-port 0` turns observation off (an emergency switch: clients
+then stay relayed unless they reach each other another way). If the port
+cannot be bound the relay keeps serving on version 1;
+`mousse-relay status --json` shows it under `observe` (`on <port>`,
+`off`, or `failed: <why>`).
 
 ### The template
 

@@ -361,7 +361,7 @@ Each phase ships something usable on its own. Phases 0–3 are the minimum produ
   - A live grant that exists only on one fork branch is suspended in both arrival orders.
 - **Owner check:** revoke a phone with the writer offline and reconnect in both orders. The phone is denied wherever that owner authorized it.
 
-### Phase 7: Direct QUIC (gated)
+### Phase 7: Direct QUIC (on by default)
 - **Scope:**
   - quinn on native devices (no H3);
   - UDP address observation through the relay's UDP endpoint, for listed callers or self-hosters only;
@@ -369,13 +369,16 @@ Each phase ships something usable on its own. Phases 0–3 are the minimum produ
   - simultaneous open;
   - peer TLS inside;
   - the relay as fallback.
-- **Gate (fleet-weighted, including failures, UDP blocked and restrictive NAT):**
+- **Measure and watch (fleet-weighted, including failures, UDP blocked and restrictive NAT):**
   - relay bytes fall by at least 50%;
   - 9 of 10 network switches recover within 5 s;
   - no repeated commands;
   - battery stays within the Phase 2 limit plus 1% per hour.
 
-  Otherwise it stays off.
+  Direct QUIC ships on by default and is used whenever it works; these
+  numbers are watched after release, not a precondition. The helper's
+  `MOUSSE_NET_QUIC=0` and the relay's `--udp-port 0` are emergency kill
+  switches, not user settings.
 - **WebTransport:** only if WSS shows a measured gap. Then pilot h3-webtransport, wtransport and web-transport-quinn on physical browsers, with wrong-pin rejection, fallback when UDP is blocked, authenticated refresh of certificate hashes, and recovery after every cached pin has expired.
 - **Owner check:** a 1 GB copy with a direct path sends under 5 MB through the relay.
 

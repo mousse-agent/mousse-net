@@ -18,6 +18,6 @@ LABEL org.opencontainers.image.title="mousse-relay" \
       org.opencontainers.image.licenses="MIT"
 USER 65532:65532
 VOLUME ["/state"]
-EXPOSE 443
+EXPOSE 443 443/udp
 ENTRYPOINT ["/mousse-relay"]
 CMD ["run", "--state", "/state"]

@@ -57,7 +57,10 @@ fn setup_with(
 ) -> Fx {
     let restart_a = !enroll_late;
     let mut env = FAST.to_vec();
-    env.push(("QUIC", quic));
+    // An empty `quic` leaves the variable unset: the default build.
+    if !quic.is_empty() {
+        env.push(("QUIC", quic));
+    }
     env.extend_from_slice(extra);
     let relay = if enroll_late {
         Relay::start_udp()
@@ -304,6 +307,26 @@ fn with_quic_off_the_session_stays_relayed() {
         .events("conn.up")
         .iter()
         .all(|m| m["route"]["kind"] != "quic"));
+    // The kill switch: neither side opens a UDP socket or tries a punch.
+    for app in [&fx.a, &fx.b] {
+        let log = std::fs::read_to_string(app.dir.join("helper.log")).unwrap_or_default();
+        assert!(log.contains("direct QUIC off: MOUSSE_NET_QUIC=0"), "{log}");
+        assert!(!log.contains("punch"), "{log}");
+    }
+}
+
+/// Direct QUIC is on by default: with `MOUSSE_NET_QUIC` unset on both
+/// sides the relayed session moves to a punched QUIC path.
+#[test]
+fn the_default_build_punches() {
+    let fx = setup("q0", "");
+    let relayed = nth_up(&fx.b, 0);
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    let relayed = relayed["conn"].as_u64().unwrap();
+    let reopen = fx.b.event("path.reopen", |m| m["from"] == relayed);
+    let quic = reopen["conn"].as_u64().unwrap();
+    let up = fx.b.event("conn.up", |m| m["conn"] == quic);
+    assert_eq!(up["route"]["kind"], "quic", "{up}");
 }
 
 /// Moved to QUIC: returns (relayed, quic) after `path.reopened`.
