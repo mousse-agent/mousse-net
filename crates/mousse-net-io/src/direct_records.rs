@@ -16,7 +16,7 @@ use mousse_net_core::pairing::{
 use crate::error::NetError;
 use sha2::{Digest, Sha256};
 
-use crate::store::{hex, unhex, write_atomic, FlowHold};
+use crate::store::{hex, unhex, write_atomic, FlowHold, UnlockOnDrop};
 
 /// A joiner's Pair with IP records. Every write is a compare and swap: it
 /// lands only if the stored record is still the one the flow last read or
@@ -333,7 +333,7 @@ impl DirectRecords for DirectRecordStore {
         let path = self.dir.join(format!("{}.lock", lookup.as_str()));
         let file = open_lock(&path)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(FlowHold::new(file))),
+            Ok(()) => Ok(Some(FlowHold::new(UnlockOnDrop(file)))),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(e)) => Err(store_err(&path, e)),
         }

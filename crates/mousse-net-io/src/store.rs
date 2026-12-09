@@ -1099,6 +1099,20 @@ impl FlowHold {
     }
 }
 
+/// A file lock released explicitly on drop, not only when the file closes.
+///
+/// A lock belongs to the open file, and a child process forked by any
+/// thread shares that open file until it execs. Closing our copy then
+/// leaves the lock held for a moment, and a new hold on the same ticket is
+/// refused. Unlocking releases it for every copy at once.
+pub(crate) struct UnlockOnDrop(pub(crate) File);
+
+impl Drop for UnlockOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl std::fmt::Debug for FlowHold {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("FlowHold")
@@ -1236,7 +1250,7 @@ impl FlowRecords for FlowRecordStore {
         let path = self.dir.join(format!("{}.lock", hex(ticket_hash)));
         let file = open_lock(&path)?;
         match file.try_lock() {
-            Ok(()) => Ok(FlowHold::new(file)),
+            Ok(()) => Ok(FlowHold::new(UnlockOnDrop(file))),
             Err(TryLockError::WouldBlock) => Err(flow_in_progress()),
             Err(TryLockError::Error(e)) => Err(store_err(&path, e)),
         }

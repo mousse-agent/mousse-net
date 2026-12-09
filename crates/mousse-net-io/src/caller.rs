@@ -613,6 +613,25 @@ impl<F: CodeExchangeFactory> Flow<F> {
 /// One join's flow, shared by every connection the join uses.
 type SharedJoiner<F> = Arc<Mutex<Flow<F>>>;
 
+/// Drops a join's hold on its ticket when the join itself is dropped
+/// before it ends (see `join`).
+struct ReleaseHold<F: CodeExchangeFactory>(Option<SharedJoiner<F>>);
+
+impl<F: CodeExchangeFactory> ReleaseHold<F> {
+    /// The join ended: what happens to the hold is its decision.
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: CodeExchangeFactory> Drop for ReleaseHold<F> {
+    fn drop(&mut self) {
+        if let Some(joiner) = self.0.take() {
+            lock_joiner(&joiner).hold = None;
+        }
+    }
+}
+
 fn lock_joiner<F: CodeExchangeFactory>(joiner: &Mutex<Flow<F>>) -> MutexGuard<'_, Flow<F>> {
     joiner.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1858,9 +1877,14 @@ where
             save_failed: None,
             hold: Some(hold),
         }));
+        // A cancel drops this future while the connection task may still
+        // keep `joiner` for a moment: the hold goes with the future, so a
+        // new join of the ticket is not refused as still in progress.
+        let release = ReleaseHold(Some(joiner.clone()));
         let result = self
             .join_redialling(pipe, ticket, &joiner, codes, redial)
             .await;
+        release.disarm();
         let mut flow = lock_joiner(&joiner);
         if result.is_ok() && flow.pairing.outcome_pending() {
             // Held until the app stores the pin.
