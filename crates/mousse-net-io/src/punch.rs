@@ -891,9 +891,9 @@ impl Puncher {
     }
 
     /// The live grant an offer on `conn` may arm under: only a connection
-    /// bound to a live grant, never a join-only or unpaired one, and (until
-    /// the per-peer "connect directly" setting exists, privacy.md) only a
-    /// grant with role `owner`. Must-fail control (`punch-on-join-only`):
+    /// bound to a live grant, never a join-only or unpaired one, and only a
+    /// grant with role `owner` (the owner's own devices; there is no
+    /// per-peer setting, privacy.md). Must-fail control (`punch-on-join-only`):
     /// any connection gets one.
     pub fn grant_for(host: &Host, conn: ConnectionId) -> Option<GrantId> {
         if cfg!(mousse_control = "punch-on-join-only") {

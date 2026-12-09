@@ -12,6 +12,9 @@
 # the firewall. Put no proxy or load balancer in front of the UDP port: the
 # relay must see each datagram's real source address. To turn it off, add
 #   command: ["run", "--state", "/state", "--udp-port", "0"]
+# and remove the "443:443/udp" mapping below: Docker will not start the
+# container while something else on the host holds UDP 443 (an HTTP/3 proxy,
+# for example).
 services:
   relay:
     image: ghcr.io/mousse-agent/mousse-relay@sha256:<digest from mousse-relay-image.digest>

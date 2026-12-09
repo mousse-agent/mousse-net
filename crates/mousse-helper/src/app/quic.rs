@@ -1,7 +1,8 @@
 //! Direct QUIC (Phase 7 §5.3, §5.4): a host reached through a relay is
 //! punched to, and a QUIC path that comes up takes over.
 //!
-//! - **Kill switch.** `MOUSSE_NET_QUIC` (default 0). Off: no [`Puncher`],
+//! - **Kill switch.** `MOUSSE_NET_QUIC` (default 1; 0 is the emergency
+//!   kill switch, not a user setting). Off: no [`Puncher`],
 //!   no UDP socket, `mousse-punch` streams are refused (the engine resets
 //!   them), no attempts. On: one [`Puncher`] for the helper; won host-side
 //!   connections are served as any inbound connection.
@@ -433,8 +434,8 @@ pub fn takes_punch(shared: &Shared, conn: &Connection) -> bool {
 }
 
 /// Whether this device punches to a host where its grant has `role` (as
-/// stored). Until the per-peer "connect directly" setting exists, only
-/// the owner's own devices do: addresses go to no one else.
+/// stored). Only the owner's own devices do (there is no per-peer
+/// setting): addresses go to no one else.
 pub(super) fn punches_for(role: &str) -> bool {
     super::pairing::role_text(role) == "owner"
 }

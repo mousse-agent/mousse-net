@@ -63,7 +63,7 @@ args = ["--bug", "quic-completes-after-revoke"]
 
 [[check]]
 id = "phase7.quic-session"
-title = "Two helpers and a relay on loopback with MOUSSE_NET_QUIC=1: the session starts relayed, a punch gives a QUIC path that takes over through path.reopen (the relayed path closes with PATH_REPLACED only after path.reopened), app streams work across the switch, and bulk on the QUIC path no longer goes through the relay; with MOUSSE_NET_QUIC=0 the session stays relayed and no QUIC path comes up"
+title = "Two helpers and a relay on loopback with direct QUIC on (the default): the session starts relayed, a punch gives a QUIC path that takes over through path.reopen (the relayed path closes with PATH_REPLACED only after path.reopened), app streams work across the switch, and bulk on the QUIC path no longer goes through the relay; with MOUSSE_NET_QUIC=0 the session stays relayed and no QUIC path comes up"
 plan = "docs/phase7-quic-design.md §5.3 and §6"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
 min_tests = 2
