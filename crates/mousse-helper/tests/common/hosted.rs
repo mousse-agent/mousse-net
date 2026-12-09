@@ -127,6 +127,31 @@ impl Fleet {
         );
     }
 
+    /// The fleet Plus lists with load hints: `(relay, load (0 normal, 1
+    /// busy, 2 full), move off)`, in this order.
+    pub fn list_hinted(&self, which: &[(usize, u64, bool)]) {
+        self.plus.set_fleet(
+            which
+                .iter()
+                .map(|&(i, load, rehome)| {
+                    let r = &self.relays[i];
+                    (
+                        r.key,
+                        "test".to_owned(),
+                        vec![r.addr.to_string()],
+                        load,
+                        rehome,
+                    )
+                })
+                .collect(),
+        );
+    }
+
+    /// The `host:port` relay `i` is listed at.
+    pub fn addr(&self, i: usize) -> String {
+        self.relays[i].addr.to_string()
+    }
+
     /// The destination a caller approves for relay `i`.
     pub fn destination(&self, i: usize) -> String {
         format!("relay://{}", self.relays[i].addr)

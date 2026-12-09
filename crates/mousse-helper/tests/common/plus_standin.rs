@@ -19,6 +19,10 @@ use mousse_net_core::cbor::{decode, encode, FieldError, Fields, Value};
 use mousse_net_core::identity::{PublicKey, RawSignature, SoftwareKey};
 use mousse_net_io::rng::{os_rng, random_bytes};
 use sha2::{Digest, Sha256};
+
+/// One `GET /v1/relays` entry: identity key, region, endpoints, load hint
+/// (0 normal, 1 busy, 2 full) and "move off".
+pub type FleetRow = ([u8; 65], String, Vec<String>, u64, bool);
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -250,7 +254,7 @@ struct State {
     /// Hostile: every fetch answers from the oldest message, whatever
     /// `after` says, and acknowledgements delete nothing.
     fetch_repeats: bool,
-    relays: Vec<([u8; 65], String, Vec<String>)>,
+    relays: Vec<FleetRow>,
 
     links: HashMap<[u8; 16], Link>,
     endpoints: HashMap<[u8; 16], Endpoint>,
@@ -627,15 +631,23 @@ impl State {
         let list = self
             .relays
             .iter()
-            .map(|(key, region, endpoints)| {
-                Value::Map(vec![
+            .map(|(key, region, endpoints, load, rehome)| {
+                let mut m = vec![
                     (1, bytes(key)),
                     (2, Value::Text(region.clone())),
                     (
                         3,
                         Value::Array(endpoints.iter().cloned().map(Value::Text).collect()),
                     ),
-                ])
+                ];
+                // The optional load hints, as a newer Plus sends them.
+                if *load != 0 {
+                    m.push((4, Value::Uint(*load)));
+                    if *rehome {
+                        m.push((5, Value::Uint(1)));
+                    }
+                }
+                Value::Map(m)
             })
             .collect();
         map(vec![(1, Value::Array(list))])
@@ -1534,14 +1546,16 @@ impl Live {
         );
     }
 
-    fn set_relays(&self, relays: &[([u8; 65], String, Vec<String>)]) {
+    fn set_relays(&self, relays: &[FleetRow]) {
         let list: Vec<serde_json::Value> = relays
             .iter()
-            .map(|(key, region, endpoints)| {
+            .map(|(key, region, endpoints, load, rehome)| {
                 serde_json::json!({
                     "key": live_hex(key),
                     "region": region,
                     "endpoints": endpoints,
+                    "load": load,
+                    "rehome": rehome,
                 })
             })
             .collect();
@@ -1917,8 +1931,20 @@ impl PlusStandIn {
         }
     }
 
-    /// The fleet `GET /v1/relays` lists: (identity key, region, endpoints).
+    /// The fleet `GET /v1/relays` lists: (identity key, region, endpoints),
+    /// all without load hints (as an older Plus answers).
     pub fn set_relays(&self, relays: Vec<([u8; 65], String, Vec<String>)>) {
+        self.set_fleet(
+            relays
+                .into_iter()
+                .map(|(k, r, e)| (k, r, e, 0, false))
+                .collect(),
+        );
+    }
+
+    /// The fleet with load hints: (identity key, region, endpoints, load
+    /// (0 normal, 1 busy, 2 full), move off).
+    pub fn set_fleet(&self, relays: Vec<FleetRow>) {
         if let Some(l) = &self.live {
             return l.set_relays(&relays);
         }

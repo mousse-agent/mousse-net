@@ -188,10 +188,14 @@ with the hooks below applied.
 - Request: `{"relay_id": hex32}` · Response: `{}`
 - Every lease on that relay is done.
 
-**`POST /internal/test/relays`** → `set_relays(relays)`
-- Request: `{"relays": [{"key": hex65, "region": str, "endpoints": [str]}]}`
+**`POST /internal/test/relays`** → `set_relays(relays)` / `set_fleet(relays)`
+- Request: `{"relays": [{"key": hex65, "region": str, "endpoints": [str],
+  "load": u64?, "rehome": bool?}]}`
 - Response: `{}`
-- Replaces the fleet `GET /v1/relays` lists, in this order.
+- Replaces the fleet `GET /v1/relays` lists, in this order. `load` (0
+  normal, 1 busy, 2 full) and `rehome` are the optional load hints (entry
+  keys 4 and 5); absent or 0/false, the entry has keys 1 to 3 only, as an
+  older Plus answers.
 
 **`POST /internal/test/fail_next`** → `fail_next(path, code, status, retry_after)`
 - Request: `{"path": str, "code": str, "status": u16, "retry_after": u64 | null}`
