@@ -63,7 +63,8 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_CLOCK_RECHECK_MS` | 1000 | 10 to 1000 | Longest time between readings of both clocks: connection deadlines, renewal, the host's step 2 timers (wire.md 6). |
 | `MOUSSE_NET_DEADLINE_POLL_MS` | 50 | 1 to 1000 | How often a pending write checks the connection deadline. |
 | `MOUSSE_NET_CLOSE_LINGER_MS` | 2000 | 100 to 30000 | Time a closing connection has to send its last frame and shut the pipe, while it reads and drops what the peer still sends. |
-| `MOUSSE_NET_QUIC_DEAD_PATH_MS` | 3000 | 500 to 15000 | Direct QUIC path: how long sent data may go without a QUIC acknowledgement before the path closes as unresponsive. Armed only while something was sent and nothing came back; an idle path keeps no timer. |
+| `MOUSSE_NET_QUIC_DEAD_PATH_MS` | 3000 | 500 to 15000 | Direct QUIC path: the shortest time sent data may go without a QUIC acknowledgement before the path closes as unresponsive. The window is `clamp(3 × PTO, this, QUIC_DEAD_PATH_MAX_MS)`, so a fast path keeps this value and a slow one waits longer. Armed only while something was sent and nothing came back; an idle path keeps no timer. |
+| `MOUSSE_NET_QUIC_DEAD_PATH_MAX_MS` | 10000 | 500 to 25000 | Direct QUIC path: the longest the RTT-scaled dead-path window grows on a slow (cellular) path; never below `QUIC_DEAD_PATH_MS`, and below QUIC's 30 s idle timeout. |
 | `MOUSSE_NET_WRITE_HIGH_WATER_BYTES` | 262144 | 16384 to 67108864 | Queued bytes per stream above which a write waits. |
 | `MOUSSE_NET_READ_BUFFER_BYTES` | 32768 | 1024 to 1048576 | Bytes read from the pipe at a time. |
 | `MOUSSE_NET_RX_CHUNK_BYTES` | 16384 | 1024 to 65536 | Size of the buffers received `DATA` frames share until read. A peer's tiny frames fill one buffer instead of an allocation each, so what waits unread costs about its bytes. |

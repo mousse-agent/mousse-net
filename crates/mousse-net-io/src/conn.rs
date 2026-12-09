@@ -76,13 +76,17 @@ pub(crate) struct DriverLimits {
     read_buffer: usize,
     /// Size of the buffers small received DATA frames share.
     rx_chunk: usize,
-    /// How long sent data may go unacknowledged on a direct QUIC path.
+    /// How long sent data may go unacknowledged on a direct QUIC path:
+    /// the floor of the RTT-scaled window.
     dead_path: Duration,
+    /// The longest that window grows on a slow path.
+    dead_path_max: Duration,
 }
 
 /// Counters a direct QUIC path reads from its transport (Phase 7 §5.3):
-/// acknowledgements received, which count only after decryption, and
-/// packets sent (retransmissions and probes included).
+/// acknowledgements received, which count only after decryption,
+/// ack-eliciting frames sent (retransmissions and probes included), and
+/// the transport's round-trip estimates, which size the dead-path window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PathStats {
     /// ACK frames received, after authentication.
@@ -90,22 +94,109 @@ pub struct PathStats {
     /// Ack-eliciting frames the transport sent (an ACK-only packet does
     /// not count: the peer never acknowledges it).
     pub sent: u64,
+    /// Smoothed round-trip time (zero: no sample yet).
+    pub rtt: Duration,
+    /// Lowest round-trip time seen.
+    pub min_rtt: Duration,
 }
 
-/// Reads a path's [`PathStats`]. Only direct QUIC paths have one.
-pub type PathProbe = Arc<dyn Fn() -> PathStats + Send + Sync>;
+/// The peer's largest ACK delay quinn assumes by default (RFC 9000
+/// §18.2 `max_ack_delay`), part of the probe timeout.
+const MAX_ACK_DELAY: Duration = Duration::from_millis(25);
+/// The timer granularity of RFC 9002 §6.1.2.
+const GRANULARITY: Duration = Duration::from_millis(1);
+/// Probe timeouts an unanswered send may take before the path is dead:
+/// RFC 9002 §7.6 calls three PTOs without an acknowledgement persistent
+/// congestion, the point where the sender treats the path as collapsed.
+pub const DEAD_PATH_PTOS: u32 = 3;
+
+impl PathStats {
+    /// The probe timeout of RFC 9002 §6.2.1:
+    /// `srtt + max(4 × rttvar, granularity) + max_ack_delay`. Quinn does
+    /// not expose `rttvar`; it is taken as `max(srtt − min_rtt, srtt / 4)`.
+    /// Queueing or radio delay lifts `srtt` above `min_rtt`, which is
+    /// what `rttvar` tracks; the `srtt / 4` floor is the variance a
+    /// steady path keeps. `None` before the first sample.
+    pub fn pto(&self) -> Option<Duration> {
+        if self.rtt.is_zero() {
+            return None;
+        }
+        let var = self.rtt.saturating_sub(self.min_rtt).max(self.rtt / 4);
+        Some(self.rtt + (var * 4).max(GRANULARITY) + MAX_ACK_DELAY)
+    }
+
+    /// How long a send may go unanswered on this path:
+    /// `clamp(DEAD_PATH_PTOS × PTO, floor, cap)`. A fast path keeps the
+    /// floor (`QUIC_DEAD_PATH_MS`); a slow one (a cellular link with deep
+    /// buffers) gets up to `cap` (`QUIC_DEAD_PATH_MAX_MS`).
+    pub fn dead_window(&self, floor: Duration, cap: Duration) -> Duration {
+        let cap = cap.max(floor);
+        self.pto()
+            .map_or(floor, |pto| (pto * DEAD_PATH_PTOS).clamp(floor, cap))
+    }
+}
+
+/// What a direct QUIC path offers its connection's driver: its counters,
+/// and a way to close the QUIC connection with a reason the peer sees.
+#[derive(Clone)]
+pub struct PathProbe {
+    stats: Arc<dyn Fn() -> PathStats + Send + Sync>,
+    close: Option<Arc<dyn Fn(u32, &'static str) + Send + Sync>>,
+}
+
+impl fmt::Debug for PathProbe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PathProbe")
+    }
+}
+
+impl PathProbe {
+    /// A probe reading `stats`.
+    pub fn new(stats: impl Fn() -> PathStats + Send + Sync + 'static) -> Self {
+        Self {
+            stats: Arc::new(stats),
+            close: None,
+        }
+    }
+
+    /// Also closes the transport with an application code and reason.
+    pub fn with_close(mut self, close: impl Fn(u32, &'static str) + Send + Sync + 'static) -> Self {
+        self.close = Some(Arc::new(close));
+        self
+    }
+
+    /// The counters now.
+    pub fn stats(&self) -> PathStats {
+        (self.stats)()
+    }
+
+    /// Close the transport, so the peer learns why.
+    fn close(&self, code: u32, reason: &'static str) {
+        if let Some(close) = &self.close {
+            close(code, reason);
+        }
+    }
+}
+
+/// The QUIC application close code the dead-path watchdog sends (the
+/// mux's `IDLE_TIMEOUT`), with the reason [`UNRESPONSIVE_REASON`].
+pub const UNRESPONSIVE_REASON: &str = "unresponsive";
 
 /// The probe of a quinn connection.
 #[cfg(feature = "quic")]
 pub fn quic_probe(conn: &quinn::Connection) -> PathProbe {
-    let conn = conn.clone();
-    Arc::new(move || {
-        let stats = conn.stats();
+    let read = conn.clone();
+    let close = conn.clone();
+    PathProbe::new(move || {
+        let stats = read.stats();
         PathStats {
             acks: stats.frame_rx.acks,
             sent: ack_eliciting_sent(&stats.frame_tx),
+            rtt: stats.path.rtt,
+            min_rtt: stats.path.min_rtt,
         }
     })
+    .with_close(move |code, reason| close.close(code.into(), reason.as_bytes()))
 }
 
 /// Ack-eliciting frames quinn sent (RFC 9002 §2): every frame but ACK,
@@ -227,6 +318,7 @@ impl DriverLimits {
             read_buffer: usize::try_from(io.read_buffer_bytes()).unwrap_or(usize::MAX),
             rx_chunk: usize::try_from(io.rx_chunk_bytes()).unwrap_or(usize::MAX),
             dead_path: ms(io.quic_dead_path_ms()),
+            dead_path_max: ms(io.quic_dead_path_max_ms()),
         }
     }
 }
@@ -1478,7 +1570,7 @@ impl Driver {
         let Some(probe) = &self.probe else { return };
         let now = Instant::now();
         self.watchdog = Some(Watchdog {
-            base: probe(),
+            base: probe.stats(),
             progress: now,
             check: now + self.watchdog_tick(),
             pinged: None,
@@ -1516,11 +1608,12 @@ impl Driver {
         if now < dog.check {
             return;
         }
-        let Some(probe) = &self.probe else {
+        let Some(probe) = self.probe.clone() else {
             self.watchdog = None;
             return;
         };
-        let stats = probe();
+        let stats = probe.stats();
+        let window = stats.dead_window(self.limits.dead_path, self.limits.dead_path_max);
         // A write waits (the peer's credit, or a full queue): the path is
         // not idle even when nothing goes out.
         let waiting = self.send_waiting();
@@ -1545,16 +1638,12 @@ impl Driver {
         dog.base = stats;
         // While a write waits and nothing is in flight, a PING draws the
         // acknowledgements that show the path still works.
-        if waiting
-            && dog
-                .pinged
-                .is_none_or(|t| now >= t + self.limits.dead_path / 2)
-        {
+        if waiting && dog.pinged.is_none_or(|t| now >= t + window / 2) {
             self.mux.ping();
             dog.pinged = Some(now);
             dog.sent_since_ack = true;
         }
-        let dead_at = dog.progress + self.limits.dead_path;
+        let dead_at = dog.progress + window;
         if now >= dead_at {
             self.watchdog = None;
             // Nothing sent since the last acknowledgement (or at all: a
@@ -1565,6 +1654,12 @@ impl Driver {
             }
             self.reason.get_or_insert(CloseReason::Unresponsive);
             self.close(ErrorCode::IdleTimeout);
+            // The QUIC close names why, so the peer's log does too (on a
+            // path that still carries it).
+            probe.close(
+                u32::from(ErrorCode::IdleTimeout.as_u16()),
+                UNRESPONSIVE_REASON,
+            );
             return;
         }
         dog.check = (now + self.watchdog_tick()).min(dead_at);
@@ -2993,14 +3088,20 @@ mod tests {
     struct FakePath(
         Arc<std::sync::atomic::AtomicU64>,
         Arc<std::sync::atomic::AtomicU64>,
+        Arc<Mutex<(Duration, Duration)>>,
     );
 
     impl FakePath {
         fn probe(&self) -> PathProbe {
             let me = self.clone();
-            Arc::new(move || PathStats {
-                acks: me.0.load(std::sync::atomic::Ordering::SeqCst),
-                sent: me.1.load(std::sync::atomic::Ordering::SeqCst),
+            PathProbe::new(move || {
+                let (rtt, min_rtt) = *me.2.lock().unwrap();
+                PathStats {
+                    acks: me.0.load(std::sync::atomic::Ordering::SeqCst),
+                    sent: me.1.load(std::sync::atomic::Ordering::SeqCst),
+                    rtt,
+                    min_rtt,
+                }
             })
         }
 
@@ -3106,6 +3207,144 @@ mod tests {
             !matches!(conn.status(), ConnStatus::Closed(_)),
             "{:?}",
             conn.status()
+        );
+    }
+
+    impl FakePath {
+        fn set_rtt(&self, rtt: Duration, min_rtt: Duration) {
+            *self.2.lock().unwrap() = (rtt, min_rtt);
+        }
+    }
+
+    /// The RTT-scaled window: three probe timeouts, from the floor up to
+    /// the cap. A cellular path with srtt 1.5 s and deep queues gets the
+    /// whole cap (an ACK 3.5 s late is no cut); a fast one keeps the floor.
+    #[test]
+    fn dead_path_window_scales_with_the_round_trip() {
+        let floor = Duration::from_millis(3_000);
+        let cap = Duration::from_millis(10_000);
+        let stats = |rtt: u64, min: u64| PathStats {
+            rtt: Duration::from_millis(rtt),
+            min_rtt: Duration::from_millis(min),
+            ..PathStats::default()
+        };
+        // No sample yet, loopback, a LAN, a good public path: the floor.
+        assert_eq!(PathStats::default().dead_window(floor, cap), floor);
+        assert_eq!(stats(1, 1).dead_window(floor, cap), floor);
+        assert_eq!(stats(40, 30).dead_window(floor, cap), floor);
+        assert_eq!(stats(120, 80).dead_window(floor, cap), floor);
+        // A loaded cellular link: srtt 1.5 s over a 100 ms floor.
+        assert_eq!(stats(1_500, 100).dead_window(floor, cap), cap);
+        // In between: srtt 400 ms over 150 ms is 3 × (400 + 1000 + 25) ms.
+        assert_eq!(
+            stats(400, 150).dead_window(floor, cap),
+            Duration::from_millis(4_275)
+        );
+        // A cap below the floor never shrinks the floor.
+        assert_eq!(stats(1_500, 100).dead_window(floor, floor / 2), floor);
+    }
+
+    /// A slow path (srtt 300 ms over a 100 ms floor: a window of
+    /// 3 × 1 125 ms) survives an ACK stall three times the floor that
+    /// a fast path would not; a real cut on it still closes within that
+    /// window; a fast path keeps the floor.
+    #[tokio::test]
+    async fn dead_path_slow_path_gets_a_longer_window() {
+        let slow = Duration::from_millis(3_375);
+        let path = FakePath::default();
+        let (conn, _peer, _valve) = quic_path(&path).await;
+        path.set_rtt(Duration::from_millis(300), Duration::from_millis(100));
+        let stream = within(
+            "open",
+            conn.open_stream(PriorityClass::Interactive, "terminal"),
+        )
+        .await
+        .unwrap();
+        // A send whose ACK comes after 3 × the floor.
+        path.send();
+        stream.writer.write(&[1; 512]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(3 * DEAD_PATH_MS)).await;
+        assert!(
+            !matches!(conn.status(), ConnStatus::Closed(_)),
+            "a slow path closed on a late ACK: {:?}",
+            conn.status()
+        );
+        path.ack();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Now a cut: sends that nothing answers.
+        let cut_at = Instant::now();
+        path.send();
+        stream.writer.write(&[2; 512]).await.unwrap();
+        let reason = tokio::time::timeout(slow * 2, conn.closed())
+            .await
+            .expect("the cut was never found");
+        let took = cut_at.elapsed();
+        assert_eq!(reason, CloseReason::Unresponsive);
+        assert!(
+            took >= slow - Duration::from_millis(100) && took < slow + Duration::from_millis(400),
+            "closed {took:?} after the cut, window {slow:?}"
+        );
+    }
+
+    /// A fast path (srtt 1 ms) keeps the floor: a cut closes within it.
+    #[tokio::test]
+    async fn dead_path_fast_path_keeps_the_floor() {
+        let path = FakePath::default();
+        let (conn, _peer, _valve) = quic_path(&path).await;
+        path.set_rtt(Duration::from_millis(1), Duration::from_millis(1));
+        let stream = within(
+            "open",
+            conn.open_stream(PriorityClass::Interactive, "terminal"),
+        )
+        .await
+        .unwrap();
+        let cut_at = Instant::now();
+        path.send();
+        stream.writer.write(&[1; 512]).await.unwrap();
+        let reason = within("closed", conn.closed()).await;
+        let took = cut_at.elapsed();
+        assert_eq!(reason, CloseReason::Unresponsive);
+        assert!(
+            took < Duration::from_millis(DEAD_PATH_MS + 250),
+            "closed {took:?} after the cut"
+        );
+    }
+
+    /// The watchdog's close names its reason on the transport, so the
+    /// peer's log says why instead of "connection lost".
+    #[tokio::test]
+    async fn dead_path_close_tells_the_transport_why() {
+        let closed: Arc<Mutex<Option<(u32, &'static str)>>> = Arc::default();
+        let path = FakePath::default();
+        let seen = closed.clone();
+        let read = path.probe();
+        let probe = PathProbe::new(move || read.stats())
+            .with_close(move |code, reason| *seen.lock().unwrap() = Some((code, reason)));
+        let limits = Limits::DEFAULT
+            .with_overrides(&[("QUIC_DEAD_PATH_MS", DEAD_PATH_MS)])
+            .unwrap();
+        let (conn, mut peer, _valve, _clock) =
+            connected_probed(3_600, limits, StreamAdmission::new(&limits), Some(probe)).await;
+        peer.mux.ping();
+        peer.flush().await;
+        let stream = within(
+            "open",
+            conn.open_stream(PriorityClass::Interactive, "terminal"),
+        )
+        .await
+        .unwrap();
+        path.send();
+        stream.writer.write(&[1; 512]).await.unwrap();
+        assert_eq!(
+            within("closed", conn.closed()).await,
+            CloseReason::Unresponsive
+        );
+        assert_eq!(
+            *closed.lock().unwrap(),
+            Some((
+                u32::from(ErrorCode::IdleTimeout.as_u16()),
+                UNRESPONSIVE_REASON
+            ))
         );
     }
 
