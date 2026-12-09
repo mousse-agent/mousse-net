@@ -676,3 +676,83 @@ fn plus_hosted_a_first_pick_skips_a_full_relay() {
     });
     assert!(fleet.handles_on(0).is_empty());
 }
+
+/// [`REHOME`] with the default day-long stage.
+const REHOME_STAGED: [(&str, &str); 4] = [
+    ("PLUS_REHOME_CHECK_SECS", "60"),
+    ("PLUS_FLEET_REFRESH_SECS", "60"),
+    ("PLUS_REHOME_COOLDOWN_SECS", "3600"),
+    ("VIA_RELAY_MOVE_STAGE_SECS", "86400"),
+];
+
+/// For a while: relay `home` still holds a block it has not released, and
+/// relay `other` got none.
+fn home_kept(fleet: &Fleet, home: usize, other: usize, what: &str) {
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        assert!(
+            fleet.leases_on(home).iter().any(|l| !l.3),
+            "{what}: the home relay was released"
+        );
+        assert!(
+            fleet.leases_on(other).is_empty(),
+            "{what}: the failed target was funded"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn plus_hosted_a_re_home_target_that_leaves_the_fleet_is_not_cut_over_to() {
+    let fleet = Fleet::start(3);
+    fleet.list(&[0, 1]);
+    let a_end = Endpoint::init("hrhx");
+    let mut a = funded_host(&fleet, &a_end, &manual_clock(), &REHOME_STAGED);
+    // Relay 0 full and asking this host to move: relay 1 is staged.
+    fleet.list_hinted(&[(1, 0, false), (0, 2, true)]);
+    advance(&mut a, 3_700);
+    a.event("plus.relay.rehoming", |m| m["reason"] == "overload");
+    fleet.until("relay 1 staged", |f| f.handles_on(1).len() == 1);
+    // Relay 1 leaves the fleet within the stage; the stage then ends.
+    fleet.list_hinted(&[(0, 2, true)]);
+    advance(&mut a, 120);
+    advance(&mut a, 86_400);
+    home_kept(&fleet, 0, 1, "a target gone from the fleet");
+    a.event("plus.relay.move_cancelled", |m| {
+        m["to"] == mousse_net_io::store::hex(&fleet.relays[1].id.0)
+    });
+    // A good relay appears: the next check stages it, and the cutover
+    // releases relay 0 first.
+    fleet.list_hinted(&[(2, 0, false), (0, 2, true)]);
+    advance(&mut a, 120);
+    fleet.until("relay 2 staged", |f| f.handles_on(2).len() == 1);
+    advance(&mut a, 86_400);
+    cut_over_releasing_first(&fleet, 0, 2);
+    assert!(fleet.leases_on(1).is_empty(), "relay 1 was funded");
+}
+
+#[test]
+fn plus_hosted_a_drain_target_that_goes_down_is_replaced_before_the_cutover() {
+    let mut fleet = Fleet::start(3);
+    let stage = [("VIA_RELAY_MOVE_STAGE_SECS", "86400")];
+    let a_end = Endpoint::init("hrhd");
+    let mut a = funded_host(&fleet, &a_end, &manual_clock(), &stage);
+    // Relay 0 is drained: relay 1 is staged.
+    fleet.list(&[1]);
+    a.call("test.clock", json!({"advance_secs": 3_600}));
+    fleet.until("relay 1 staged", |f| f.handles_on(1).len() == 1);
+    // Relay 1 goes down, still listed: its registration is not live, so
+    // the end of the stage does not cut over to it.
+    fleet.stop_relay(1);
+    std::thread::sleep(Duration::from_millis(500));
+    a.call("test.clock", json!({"advance_secs": 86_400}));
+    std::thread::sleep(Duration::from_millis(700));
+    home_kept(&fleet, 0, 1, "a target that is down");
+    // Plus drops it and lists relay 2: the move goes there instead.
+    fleet.list(&[2]);
+    a.call("test.clock", json!({"advance_secs": 3_600}));
+    fleet.until("relay 2 staged", |f| f.handles_on(2).len() == 1);
+    a.call("test.clock", json!({"advance_secs": 86_400}));
+    cut_over_releasing_first(&fleet, 0, 2);
+    assert!(fleet.leases_on(1).is_empty(), "relay 1 was funded");
+}
