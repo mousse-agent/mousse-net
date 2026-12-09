@@ -654,8 +654,7 @@ fn a_grant_removal_lets_an_in_flight_outbound_dial_finish() {
 
 #[test]
 fn a_grant_removal_lets_a_relayed_connection_upgrade_to_direct() {
-    // The TCP upgrade is under test: direct QUIC (on by default) is off.
-    let env = no_quic();
+    let env = relay_link::FAST;
     let relay = Relay::start();
     let a_end = Endpoint::init("rc-rm-upg-a");
     let b_end = Endpoint::init("rc-rm-upg-b");
@@ -997,11 +996,4 @@ fn a_pre_pairing_number_record_that_failed_to_delete_restores_no_relay_writes() 
         !approved_here(&a, &host),
         "a removed pairing-0 record's relay was approved again"
     );
-}
-
-/// `relay_link::FAST` with direct QUIC switched off by its kill switch.
-fn no_quic() -> Vec<(&'static str, &'static str)> {
-    let mut env = relay_link::FAST.to_vec();
-    env.push(("QUIC", "0"));
-    env
 }

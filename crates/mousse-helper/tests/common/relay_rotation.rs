@@ -12,11 +12,16 @@ use crate::common::*;
 use crate::relay_fixture::TestRelay as Relay;
 use serde_json::{json, Value};
 
-const FAST: [(&str, &str); 4] = [
+/// These tests pin relay-route behaviour (which route a session uses, its
+/// bulk companion, what closes on removal or rotation). Direct QUIC is on
+/// by default and on loopback would move the session off the relay, so
+/// its kill switch is set here; QUIC paths are tested in `app_quic`.
+const FAST: [(&str, &str); 5] = [
     ("VIA_RELAY_RETRY_FIRST_MS", "100"),
     ("VIA_RELAY_CHECK_MS", "100"),
     ("KEEP_RETRY_FIRST_MS", "100"),
     ("KEEP_RETRY_MAX_MS", "500"),
+    ("QUIC", "0"),
 ];
 
 fn manual_clock() -> [(&'static str, &'static Path); 1] {
