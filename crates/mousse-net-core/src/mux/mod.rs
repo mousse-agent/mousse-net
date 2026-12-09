@@ -252,6 +252,14 @@ pub struct Mux {
 }
 
 impl Mux {
+    /// Give the peer `ms` (instead of `LIVENESS_PONG_WAIT_MS`) to answer a
+    /// liveness probe. For a transport with its own dead-path check (direct
+    /// QUIC), so that check decides transport cuts and this one is left to
+    /// catch a peer whose mux stopped answering.
+    pub fn set_pong_wait_ms(&mut self, ms: u64) {
+        self.waits.pong_wait_ms = ms;
+    }
+
     /// A new mux; `now` starts both timers. Uses the default limits; see
     /// [`Mux::with_limits`].
     pub fn new(role: MuxRole, now: Millis) -> Self {

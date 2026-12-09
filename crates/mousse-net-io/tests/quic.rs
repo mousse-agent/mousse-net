@@ -385,7 +385,7 @@ async fn a_peers_close_reason_reaches_the_pipe_error() {
         let mut pipe = QuicPipe::accept(conn.clone()).await.unwrap();
         let mut one = [0u8; 1];
         pipe.read_exact(&mut one).await.unwrap();
-        conn.close(6u32.into(), b"unresponsive");
+        conn.close(5u32.into(), b"unresponsive");
         // Hold the pipe until the close went out.
         tokio::time::sleep(Duration::from_millis(200)).await;
     });
