@@ -1,7 +1,9 @@
 //! Path reports (N5, Plus API minor 1): aggregate counters of this
 //! computer's outbound paths by kind, and the relay connect times of the
 //! first home pick, sent to `POST /v1/paths/report` once per
-//! `MOUSSE_NET_PLUS_PATH_REPORT_SECS` and only while linked to Plus.
+//! `MOUSSE_NET_PLUS_PATH_REPORT_SECS` (and at the end of each UTC day) and
+//! only while linked to Plus. Each report is one window's counters, which
+//! Plus adds to the day's.
 //!
 //! Only aggregates leave the computer: per kind the number of sessions,
 //! bytes each way, how sessions ended (by close word) and connect time
@@ -76,8 +78,9 @@ impl PathStats {
     }
 
     /// The report of the window, once `interval` seconds have passed since
-    /// it began; the counters start again. `None` while not due or when
-    /// there is nothing to say.
+    /// it began or its UTC day has ended; the counters start again. `None`
+    /// while not due or when there is nothing to say. Each report carries
+    /// only its window's counters: Plus adds a day's windows up.
     pub fn take_due(
         &mut self,
         now: u64,
@@ -86,7 +89,7 @@ impl PathStats {
         request_id: [u8; 32],
     ) -> Option<PathReport> {
         let since = self.since?;
-        if now < since.saturating_add(interval) {
+        if now < since.saturating_add(interval) && now / 86_400 == since / 86_400 {
             return None;
         }
         let taken = std::mem::take(self);
@@ -177,6 +180,23 @@ mod tests {
         // The body is one a strict server accepts.
         assert_eq!(PathReport::decode(&r.encode()), Ok(r.clone()));
         assert!(s.take_due(1_800_000_000, 60, Vec::new(), [2; 32]).is_none());
+    }
+
+    /// A window ends with its UTC day too, so a day's report carries only
+    /// that day's paths (Plus adds a day's windows up).
+    #[test]
+    fn a_window_ends_at_the_end_of_its_day() {
+        let midnight = 1_790_035_200; // 2026-09-22 00:00:00 UTC
+        let mut s = PathStats::default();
+        s.record(midnight - 10, PathKind::Lan, 1, 1, "closed", None);
+        let r = s
+            .take_due(midnight + 10, 86_400, Vec::new(), [1; 32])
+            .expect("the day ended");
+        assert_eq!(r.day, "20260921");
+        s.record(midnight + 20, PathKind::Lan, 2, 2, "closed", None);
+        assert!(s
+            .take_due(midnight + 30, 86_400, Vec::new(), [2; 32])
+            .is_none());
     }
 
     #[test]
