@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::punch::{
-    classify, AddrClass, Candidate, LanInterface, LanScope, PUNCH_MIN_MINOR,
+    classify, AddrClass, Candidate, LanInterface, LanScope, PunchFailure, PUNCH_MIN_MINOR,
 };
 use mousse_net_core::ErrorCode;
 use mousse_net_io::punch::{Ports, PunchError, Puncher, ViewFn};
@@ -715,6 +715,32 @@ async fn work<E: Env>(
     }
 }
 
+/// Why a punch found no QUIC path, as `path.direct` names it: `off` (off
+/// here), `host_off`, `unsupported` (the host is too old), `no_answer`
+/// (no UDP reply before the deadline: a firewall or NAT that drops it),
+/// `no_path` (no address either side could try), `refused` (the host said
+/// no), or a connection error's own code.
+pub(super) fn punch_miss(e: &PunchError) -> paths::DirectMiss {
+    let why: String = match e {
+        PunchError::Disabled => "off".into(),
+        PunchError::HostDisabled => "host_off".into(),
+        PunchError::Unsupported => "unsupported".into(),
+        PunchError::Busy(_) => "busy".into(),
+        PunchError::Failed(PunchFailure::Deadline) => "no_answer".into(),
+        PunchError::Failed(PunchFailure::NoPath) => "no_path".into(),
+        PunchError::Failed(PunchFailure::Refused(_)) => "refused".into(),
+        PunchError::Failed(PunchFailure::WrongAttempt) => "error".into(),
+        PunchError::Net(e) => crate::peer::reason_of(e),
+    };
+    paths::DirectMiss {
+        kind: "quic",
+        why,
+        reason: e.to_string(),
+        direct: None,
+        relay: None,
+    }
+}
+
 /// One attempt over the relayed path `relay` (`relayed`).
 async fn attempt(
     shared: &Arc<Shared>,
@@ -744,10 +770,12 @@ async fn attempt(
         Err(PunchError::Busy(secs)) => return Tried::Busy(secs),
         Err(e @ (PunchError::Disabled | PunchError::HostDisabled | PunchError::Unsupported)) => {
             applog::line(format!("no direct QUIC to {}: {e}", short_id(&pin)));
+            paths::direct_missed(shared, &pin, relay, punch_miss(&e));
             return Tried::Stop;
         }
         Err(e) => {
             applog::line(format!("no direct QUIC to {} yet: {e}", short_id(&pin)));
+            paths::direct_missed(shared, &pin, relay, punch_miss(&e));
             return Tried::Failed;
         }
     };
@@ -760,6 +788,18 @@ async fn attempt(
             "kept the relay to {}: QUIC answers in {direct:?}, the relay in {through:?}",
             short_id(&pin)
         ));
+        paths::direct_missed(
+            shared,
+            &pin,
+            relay,
+            paths::DirectMiss {
+                kind: "quic",
+                why: "slower".into(),
+                reason: "direct QUIC answers slower than the relay".into(),
+                direct,
+                relay: through,
+            },
+        );
         conn.close(ErrorCode::NoError);
         return Tried::Failed;
     }

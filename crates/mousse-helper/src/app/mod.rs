@@ -107,6 +107,10 @@ pub const FEATURES: &[&str] = &[
     // `confirmed` on `join`, `join.check` and `join.probe`, and `host_device`
     // and `needs_confirm` in the `join.check` reply (`pairing::admit`).
     "confirmed-link",
+    // Why a relayed path stays on the relay: the `path.direct` event after
+    // each try to move it to a direct or QUIC path that did not; and
+    // `conn.rtt {conn}` → `{ms}`, a connection's round trip (`paths.rs`).
+    "direct-status",
 ];
 
 /// Listed only while Pair with IP is on (`crate::direct::enabled`: this
@@ -422,6 +426,17 @@ fn error_code(name: &str) -> ErrorCode {
         .unwrap_or(ErrorCode::Cancelled)
 }
 
+/// A connection's route (`conn.up`'s) as the log shows it: `over tcp lan`,
+/// `over relay relay_bulk`, `over quic`.
+fn route_words(route: &Value) -> String {
+    let word = |key: &str| route.get(key).and_then(Value::as_str);
+    match (word("kind"), word("class")) {
+        (Some(kind), Some(class)) => format!("over {kind} {class}"),
+        (Some(kind), None) => format!("over {kind}"),
+        _ => "over an unnamed route".into(),
+    }
+}
+
 fn error(id: &Value, error: &str, reason: impl Into<String>) -> Value {
     json!({"re": id, "error": error, "reason": reason.into()})
 }
@@ -593,8 +608,9 @@ impl App {
             fields["grant"] = json!(g.id.0);
             fields["role"] = json!(g.role.as_str());
         }
+        let shown = route_words(&fields["route"]);
         let no = self.shared.add_conn(conn, true, fields).ok()?;
-        applog::line(format!("connected {peer} (in)"));
+        applog::line(format!("connected {peer} (in) {shown}"));
         Some(no)
     }
 
@@ -1236,6 +1252,28 @@ impl Shared {
             "path.reopened" => {
                 let reply = changes::reopened(self, &mut core, &id, &map);
                 self.reply(&mut core, reply);
+            }
+            "conn.rtt" => {
+                // `direct-status`: the connection's best round trip of three
+                // pings, in ms, or null when it did not answer in time.
+                let conn = map
+                    .get("conn")
+                    .and_then(Value::as_u64)
+                    .and_then(|no| core.conns.get(&no).map(|e| e.conn.clone()));
+                match conn {
+                    None => self.reply(&mut core, error(&id, "no_conn", "no such connection")),
+                    Some(conn) => {
+                        drop(core);
+                        let shared = self.clone();
+                        tokio::spawn(async move {
+                            let within =
+                                crate::limits::ms(crate::limits::get().net.io().wake_ping_ms());
+                            let best = mousse_net_io::upgrade::round_trip(&conn, within).await;
+                            let ms = best.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                            shared.event(json!({"re": id, "ms": ms}));
+                        });
+                    }
+                }
             }
             "routes.config" => {
                 drop(core);

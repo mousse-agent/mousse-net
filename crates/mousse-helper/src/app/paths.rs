@@ -1049,15 +1049,96 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
                     short_id(&pin),
                     used.route
                 ));
+                direct_missed(
+                    &shared,
+                    &pin,
+                    relay,
+                    DirectMiss {
+                        kind: "direct",
+                        why: "slower".into(),
+                        reason: format!("{} answers slower than the relay", used.route),
+                        direct,
+                        relay: through,
+                    },
+                );
                 conn.close(mousse_net_core::ErrorCode::NoError);
             }
             // The host itself refused this device: nothing to move to.
-            Err(NetError::Closed(_) | NetError::Version { .. }) => return,
-            Err(_) => {}
+            Err(e @ (NetError::Closed(_) | NetError::Version { .. })) => {
+                applog::line(format!(
+                    "no direct path to {}: {e}; staying on the relay",
+                    short_id(&pin)
+                ));
+                direct_missed(&shared, &pin, relay, DirectMiss::of("direct", &e));
+                return;
+            }
+            Err(e) => {
+                applog::line(format!(
+                    "no direct path to {} yet: {e}; trying again in {wait:?}",
+                    short_id(&pin)
+                ));
+                direct_missed(&shared, &pin, relay, DirectMiss::of("direct", &e));
+            }
         }
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(longest);
     }
+}
+
+/// Why a try to move a relayed path to a direct one ended without moving
+/// (`path.direct`, feature `direct-status`).
+pub(super) struct DirectMiss {
+    /// `direct` (the host's own routes) or `quic` (a punched path).
+    pub kind: &'static str,
+    /// A short code: [`crate::peer::reason_of`]'s, or `slower` (the direct
+    /// path answered, the relay was quicker), or one of the QUIC codes.
+    pub why: String,
+    /// The same in words, for the log and a tooltip.
+    pub reason: String,
+    /// The direct path's best round trip, when it came up.
+    pub direct: Option<Duration>,
+    /// The relayed path's best round trip, when it was measured.
+    pub relay: Option<Duration>,
+}
+
+impl DirectMiss {
+    /// A try that failed on `e`.
+    pub fn of(kind: &'static str, e: &NetError) -> Self {
+        Self {
+            kind,
+            why: crate::peer::reason_of(e),
+            reason: crate::peer::describe(e),
+            direct: None,
+            relay: None,
+        }
+    }
+}
+
+/// Tell the app why the host `pin`, reached through the relayed path
+/// `relay`, stays on it for now: `path.direct {identity, conn, kind, why,
+/// reason, direct_ms?, relay_ms?}`. Raised after every such try; the next
+/// one, or a `conn.up` for a direct path, supersedes it.
+pub(super) fn direct_missed(
+    shared: &Shared,
+    pin: &IdentityPublicKey,
+    relay: u64,
+    miss: DirectMiss,
+) {
+    let mut event = json!({
+        "ev": "path.direct",
+        "identity": hex(pin.as_bytes()),
+        "conn": relay,
+        "kind": miss.kind,
+        "why": miss.why,
+        "reason": miss.reason,
+    });
+    if let Some(d) = miss.direct {
+        event["direct_ms"] = json!(d.as_millis() as u64);
+    }
+    if let Some(r) = miss.relay {
+        event["relay_ms"] = json!(r.as_millis() as u64);
+    }
+    shared.event(event);
 }
 
 /// Whether an outbound path to `pin` waits for `path.reopened`.

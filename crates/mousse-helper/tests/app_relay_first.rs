@@ -154,6 +154,9 @@ struct Case {
     relay_silent: bool,
     /// While B is down, A removes B's grant.
     remove_grant: bool,
+    /// Before B starts again, the proxy stops passing anything: A can only
+    /// be reached through the relay.
+    direct_cut: bool,
 }
 
 fn setup_case(tag: &str, case: Case) -> Fx {
@@ -164,6 +167,7 @@ fn setup_case(tag: &str, case: Case) -> Fx {
         b_env,
         relay_silent,
         remove_grant,
+        direct_cut,
     } = case;
     let relay = Relay::start();
     let a_end = Endpoint::init(&format!("{tag}a"));
@@ -228,6 +232,9 @@ fn setup_case(tag: &str, case: Case) -> Fx {
     }
     if relay_silent {
         relay.cut();
+    }
+    if direct_cut {
+        proxy.cut();
     }
     let mut env = FAST.to_vec();
     if let Some(map) = &map {
@@ -340,6 +347,59 @@ fn a_slower_direct_path_does_not_take_over() {
             .collect();
     assert_eq!(outs.len(), 1, "{outs:?}");
     carry(&mut fx.b, relayed, &mut fx.a, b"still relayed");
+    // The app hears why (`direct-status`), with both round trips.
+    let why = fx.b.event("path.direct", |m| m["conn"] == relayed);
+    assert_eq!(why["kind"], "direct", "{why}");
+    assert_eq!(why["why"], "slower", "{why}");
+    assert_eq!(why["identity"], fx.a.identity.as_str(), "{why}");
+    assert!(why["direct_ms"].as_u64().unwrap() >= 100, "{why}");
+    assert!(why["relay_ms"].is_u64(), "{why}");
+    // And can ask for the relayed path's round trip.
+    let rtt = fx.b.call("conn.rtt", json!({"conn": relayed}));
+    assert!(rtt["ms"].is_u64(), "{rtt}");
+    let gone = fx.b.request("conn.rtt", json!({"conn": 9_999}));
+    assert_eq!(gone["error"], "no_conn", "{gone}");
+}
+
+/// A host whose own routes do not answer stays on the relay, and each try
+/// tells the app why (`path.direct`), and says so in the log. Fails if the
+/// relay's upgrade drops the error unreported.
+#[test]
+fn a_direct_route_that_fails_is_reported_and_the_relay_kept() {
+    let mut fx = setup_case(
+        "rf6",
+        Case {
+            direct_cut: true,
+            ..Case::default()
+        },
+    );
+    let relayed = nth_up(&fx.b, 0);
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    let relayed = relayed["conn"].as_u64().unwrap();
+    let why = fx.b.event("path.direct", |m| m["conn"] == relayed);
+    assert_eq!(why["kind"], "direct", "{why}");
+    assert_eq!(why["identity"], fx.a.identity.as_str(), "{why}");
+    assert!(
+        why["why"]
+            .as_str()
+            .is_some_and(|w| !w.is_empty() && w != "slower"),
+        "{why}"
+    );
+    assert!(
+        why["reason"].as_str().is_some_and(|r| !r.is_empty()),
+        "{why}"
+    );
+    assert!(why.get("direct_ms").is_none(), "{why}");
+    let log = fx.b.dir.join("helper.log");
+    wait_until("B logged why it stays on the relay", || {
+        std::fs::read_to_string(&log).is_ok_and(|t| t.contains("no direct path to"))
+    });
+    assert!(fx.b.events("path.reopen").is_empty());
+    carry(&mut fx.b, relayed, &mut fx.a, b"still relayed");
+    // A's log names the route each inbound connection came over.
+    wait_until("A logged the relayed inbound's route", || {
+        fx._a_end.log().contains("(in) over relay relay")
+    });
 }
 
 /// The LAN wins over a relay whatever the round trips.
