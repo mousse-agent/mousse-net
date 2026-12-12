@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::punch::{
-    classify, AddrClass, Candidate, LanInterface, LanScope, PUNCH_MIN_MINOR,
+    classify, AddrClass, Candidate, LanInterface, LanScope, PunchFailure, PUNCH_MIN_MINOR,
 };
 use mousse_net_core::ErrorCode;
 use mousse_net_io::punch::{Ports, PunchError, Puncher, ViewFn};
@@ -715,6 +715,38 @@ async fn work<E: Env>(
     }
 }
 
+/// Why a punch found no QUIC path, as `path.direct` names it: `off` (off
+/// here), `host_off`, `unsupported` (the host is too old), `no_answer`
+/// (no UDP reply before the deadline: a firewall or NAT that drops it),
+/// `quic_timeout` (the deadline passed without proof UDP went unanswered:
+/// the host answered but the QUIC connection wasn't up in time, or no
+/// ping could be sent at all), `no_path` (no address either side could try), `refused` (the host said
+/// no), or a connection error's own code.
+pub(super) fn punch_miss(e: &PunchError) -> paths::DirectMiss {
+    let why: String = match e {
+        PunchError::Disabled => "off".into(),
+        PunchError::HostDisabled => "host_off".into(),
+        PunchError::Unsupported => "unsupported".into(),
+        PunchError::Busy(_) => "busy".into(),
+        // The one positive case: pings were sent and none was answered.
+        PunchError::Unanswered => "no_answer".into(),
+        // Any other deadline says nothing about UDP.
+        PunchError::TimedOut | PunchError::Failed(PunchFailure::Deadline) => "quic_timeout".into(),
+        PunchError::Failed(PunchFailure::NoPath) => "no_path".into(),
+        PunchError::Failed(PunchFailure::Refused(_)) => "refused".into(),
+        PunchError::Failed(PunchFailure::WrongAttempt) => "error".into(),
+        PunchError::Net(e) => crate::peer::reason_of(e),
+    };
+    paths::DirectMiss {
+        kind: "quic",
+        why,
+        reason: e.to_string(),
+        direct: None,
+        relay: None,
+        route: None,
+    }
+}
+
 /// One attempt over the relayed path `relay` (`relayed`).
 async fn attempt(
     shared: &Arc<Shared>,
@@ -739,15 +771,23 @@ async fn attempt(
     if !punches_for(&record.role) {
         return Tried::Stop;
     }
+    let net_gen = shared.net_gen();
     let (conn, reached) = match puncher.punch(&shared.caller, relayed, pin).await {
         Ok(won) => won,
-        Err(PunchError::Busy(secs)) => return Tried::Busy(secs),
+        Err(e @ PunchError::Busy(secs)) => {
+            // The host answered that it is busy: this try ended, the next
+            // comes when it said.
+            paths::direct_missed(shared, &pin, relay, net_gen, punch_miss(&e));
+            return Tried::Busy(secs);
+        }
         Err(e @ (PunchError::Disabled | PunchError::HostDisabled | PunchError::Unsupported)) => {
             applog::line(format!("no direct QUIC to {}: {e}", short_id(&pin)));
+            paths::direct_missed(shared, &pin, relay, net_gen, punch_miss(&e));
             return Tried::Stop;
         }
         Err(e) => {
             applog::line(format!("no direct QUIC to {} yet: {e}", short_id(&pin)));
+            paths::direct_missed(shared, &pin, relay, net_gen, punch_miss(&e));
             return Tried::Failed;
         }
     };
@@ -760,6 +800,20 @@ async fn attempt(
             "kept the relay to {}: QUIC answers in {direct:?}, the relay in {through:?}",
             short_id(&pin)
         ));
+        paths::direct_missed(
+            shared,
+            &pin,
+            relay,
+            net_gen,
+            paths::DirectMiss {
+                kind: "quic",
+                why: paths::kept_why(direct).into(),
+                reason: paths::kept_reason("direct QUIC", direct),
+                direct,
+                relay: through,
+                route: Some(json!({"kind": "quic", "class": "quic"})),
+            },
+        );
         conn.close(ErrorCode::NoError);
         return Tried::Failed;
     }
@@ -1318,5 +1372,26 @@ mod tests {
         assert!(attempts[1..].iter().all(|(_, relay)| *relay == 2));
         // The backoff carried on: the second attempt waited ~30 s, not 0.
         assert!(attempts[1].0 - attempts[0].0 >= Duration::from_secs(24));
+    }
+}
+
+#[cfg(test)]
+mod miss_tests {
+    use super::*;
+
+    /// No UDP reply and a QUIC connection that ran out of time are told
+    /// apart; neither is the silence of a path that came up.
+    #[test]
+    fn a_deadline_after_a_reply_is_a_quic_timeout() {
+        let silent = punch_miss(&PunchError::Unanswered);
+        assert_eq!(silent.why, "no_answer");
+        // A bare deadline carries no proof of a sent ping.
+        let bare = punch_miss(&PunchError::Failed(PunchFailure::Deadline));
+        assert_eq!(bare.why, "quic_timeout");
+        let late = punch_miss(&PunchError::TimedOut);
+        assert_eq!(late.why, "quic_timeout");
+        assert_eq!(late.reason, "the direct QUIC connection timed out");
+        assert_ne!(late.why, paths::kept_why(None));
+        assert_ne!(silent.why, paths::kept_why(None));
     }
 }

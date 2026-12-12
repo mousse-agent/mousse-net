@@ -527,6 +527,20 @@ async fn reach_local(
         .await
 }
 
+/// [`reach_local`], and on failure how many candidates it took to dial:
+/// `Some(0)` when the search ran and had nothing to try, `None` when it
+/// failed before it could start.
+async fn reach_local_tried(
+    shared: &Shared,
+    record: &PeerRecord,
+) -> Result<(Connection, Reached), (NetError, Option<usize>)> {
+    let pin = record.pin().map_err(|e| (e, None))?;
+    shared
+        .caller
+        .search_tried(local_search(shared, record, &pin), pin)
+        .await
+}
+
 /// The search for `record`'s host on its own routes and the browse.
 fn local_search(shared: &Shared, record: &PeerRecord, pin: &IdentityPublicKey) -> Search {
     let policy = shared.caller.addr_policy();
@@ -676,9 +690,14 @@ async fn relay_first(shared: &Shared, record: &PeerRecord, pin: IdentityPublicKe
     }
 }
 
-/// `{kind, class}` for `conn.up`.
+/// `{kind, class, address}` for `conn.up` and `path.direct`: `address` is
+/// the exact route dialled, as the host's stored candidates write it.
 pub fn route_json(reached: &Reached) -> Value {
-    json!({"kind": reached.route.kind().name(), "class": reached.class.name()})
+    json!({
+        "kind": reached.route.kind().name(),
+        "class": reached.class.name(),
+        "address": reached.route.uri(),
+    })
 }
 
 /// `approvals.list {identity?}`.
@@ -1014,6 +1033,7 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
         let Ok(record) = find_peer(&shared, &pin) else {
             return;
         };
+        let net_gen = shared.net_gen();
         let tried = {
             // One dial at a time per host, the keeper's and `dial`'s too.
             let lock = shared.keep.lock_for(pin);
@@ -1023,7 +1043,7 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
             if candidate_waiting(&shared, &pin) {
                 None
             } else {
-                Some(reach_local(&shared, &record).await)
+                Some(reach_local_tried(&shared, &record).await)
             }
         };
         let Some(tried) = tried else {
@@ -1049,15 +1069,149 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
                     short_id(&pin),
                     used.route
                 ));
+                direct_missed(
+                    &shared,
+                    &pin,
+                    relay,
+                    net_gen,
+                    DirectMiss {
+                        kind: "direct",
+                        why: kept_why(direct).into(),
+                        reason: kept_reason(&used.route.to_string(), direct),
+                        direct,
+                        relay: through,
+                        route: Some(route_json(&used)),
+                    },
+                );
                 conn.close(mousse_net_core::ErrorCode::NoError);
             }
+            // Nothing to try (no stored candidate, nothing browsed): not a
+            // failed try, so nothing is said about any route.
+            Err((e, Some(0))) => {
+                applog::line(format!(
+                    "no direct route to {} to try yet ({e}); trying again in {wait:?}",
+                    short_id(&pin)
+                ));
+                direct_missed(
+                    &shared,
+                    &pin,
+                    relay,
+                    net_gen,
+                    DirectMiss {
+                        kind: "direct",
+                        why: "no_candidates".into(),
+                        reason: "no direct route to try".into(),
+                        direct: None,
+                        relay: None,
+                        route: None,
+                    },
+                );
+            }
             // The host itself refused this device: nothing to move to.
-            Err(NetError::Closed(_) | NetError::Version { .. }) => return,
-            Err(_) => {}
+            Err((e @ (NetError::Closed(_) | NetError::Version { .. }), _)) => {
+                applog::line(format!(
+                    "no direct path to {}: {e}; staying on the relay",
+                    short_id(&pin)
+                ));
+                direct_missed(&shared, &pin, relay, net_gen, DirectMiss::of("direct", &e));
+                return;
+            }
+            Err((e, _)) => {
+                applog::line(format!(
+                    "no direct path to {} yet: {e}; trying again in {wait:?}",
+                    short_id(&pin)
+                ));
+                direct_missed(&shared, &pin, relay, net_gen, DirectMiss::of("direct", &e));
+            }
         }
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(longest);
     }
+}
+
+/// Why a direct path that came up did not take over: `slower` when it
+/// answered, `silent` when its pings did not (not `no_answer`, a punch
+/// that got no UDP reply at all).
+pub(super) fn kept_why(direct: Option<Duration>) -> &'static str {
+    if direct.is_some() {
+        "slower"
+    } else {
+        "silent"
+    }
+}
+
+/// [`kept_why`] in words, for `path`.
+pub(super) fn kept_reason(path: &str, direct: Option<Duration>) -> String {
+    if direct.is_some() {
+        format!("{path} answers slower than the relay")
+    } else {
+        format!("{path} came up but did not answer pings in time")
+    }
+}
+
+/// Why a try to move a relayed path to a direct one ended without moving
+/// (`path.direct`, feature `direct-status`).
+pub(super) struct DirectMiss {
+    /// `direct` (the host's own routes) or `quic` (a punched path).
+    pub kind: &'static str,
+    /// A short code: [`crate::peer::reason_of`]'s, or `slower` (the direct
+    /// path answered, the relay was quicker), or one of the QUIC codes.
+    pub why: String,
+    /// The same in words, for the log and a tooltip.
+    pub reason: String,
+    /// The direct path's best round trip, when it came up.
+    pub direct: Option<Duration>,
+    /// The relayed path's best round trip, when it was measured.
+    pub relay: Option<Duration>,
+    /// The route that answered (`{kind, class}`, as in `conn.up`), when
+    /// one did.
+    pub route: Option<Value>,
+}
+
+impl DirectMiss {
+    /// A try that failed on `e`.
+    pub fn of(kind: &'static str, e: &NetError) -> Self {
+        Self {
+            kind,
+            why: crate::peer::reason_of(e),
+            reason: crate::peer::describe(e),
+            direct: None,
+            relay: None,
+            route: None,
+        }
+    }
+}
+
+/// Tell the app why the host `pin`, reached through the relayed path
+/// `relay`, stays on it for now: `path.direct {identity, conn, kind, why,
+/// reason, direct_ms?, relay_ms?, route?}`. Raised after every such try; the next
+/// one, or a `conn.up` for a direct path, supersedes it.
+pub(super) fn direct_missed(
+    shared: &Shared,
+    pin: &IdentityPublicKey,
+    relay: u64,
+    net_gen: u64,
+    miss: DirectMiss,
+) {
+    let mut event = json!({
+        "ev": "path.direct",
+        "identity": hex(pin.as_bytes()),
+        "conn": relay,
+        "kind": miss.kind,
+        "why": miss.why,
+        "reason": miss.reason,
+    });
+    if let Some(d) = miss.direct {
+        event["direct_ms"] = json!(d.as_millis() as u64);
+    }
+    if let Some(r) = miss.relay {
+        event["relay_ms"] = json!(r.as_millis() as u64);
+    }
+    if let Some(route) = miss.route {
+        event["route"] = route;
+    }
+    // A try that began before a network change says nothing about now.
+    shared.event_at(net_gen, event);
 }
 
 /// Whether an outbound path to `pin` waits for `path.reopened`.
@@ -1766,5 +1920,21 @@ mod dial_state_tests {
             s.step(E::Look { has_path: false }, later, W, 3).1,
             A::Dial(3)
         );
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::{kept_reason, kept_why};
+    use std::time::Duration;
+
+    #[test]
+    fn a_path_that_answered_is_slower_and_a_silent_one_is_not_a_punch_miss() {
+        let measured = Some(Duration::from_millis(80));
+        assert_eq!(kept_why(measured), "slower");
+        assert_eq!(kept_why(None), "silent");
+        assert_ne!(kept_why(None), "no_answer");
+        assert!(kept_reason("direct QUIC", None).contains("did not answer pings"));
+        assert!(kept_reason("tcp://10.0.0.2:1", measured).contains("slower"));
     }
 }

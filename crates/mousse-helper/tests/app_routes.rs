@@ -1405,7 +1405,10 @@ fn a_tickets_public_hint_is_dialled_only_when_approved() {
     let joined = b.reply(join);
     assert!(joined.get("error").is_none(), "{joined}");
     let up = b.event("conn.up", |m| m["dir"] == "out");
-    assert_eq!(up["route"], json!({"kind": "tcp", "class": "public"}));
+    assert_eq!(
+        dialled_route(&up),
+        json!({"kind": "tcp", "class": "public"})
+    );
     let stored = approvals(&mut b, &a.identity);
     assert_eq!(stored.len(), 1, "{stored:?}");
     assert_eq!(stored[0]["destination"], a_route.as_str());
@@ -1528,7 +1531,10 @@ fn owner_addresses_of_every_kind_are_owner_approvals() {
     assert!(stored.iter().all(|s| s["source"] == "owner"));
     wait_outbound(&b, &a.identity, 0);
     let up = b.event("conn.up", |m| m["dir"] == "out");
-    assert_eq!(up["route"], json!({"kind": "tcp", "class": "public"}));
+    assert_eq!(
+        dialled_route(&up),
+        json!({"kind": "tcp", "class": "public"})
+    );
     b.call(
         "peer.addresses.set",
         json!({"identity": a.identity, "routes": [a_route]}),
@@ -1565,7 +1571,10 @@ fn a_last_route_that_lost_its_approval_is_not_dialled() {
     wait_outbound(&b, &a.identity, 0);
     assert_eq!(peer_of(&mut b, &a.identity)["last_route"], a_route.as_str());
     let up = b.event("conn.up", |m| m["dir"] == "out");
-    assert_eq!(up["route"], json!({"kind": "tcp", "class": "tailnet"}));
+    assert_eq!(
+        dialled_route(&up),
+        json!({"kind": "tcp", "class": "tailnet"})
+    );
     b.call(
         "peer.addresses.set",
         json!({"identity": a.identity, "routes": []}),
@@ -1634,7 +1643,7 @@ fn a_1_0_stores_routes_count_only_under_the_automatic_rule() {
 fn conn_up_names_the_route_on_both_sides() {
     let pair = pair_up("cur", &[], &[]);
     let out = pair.b.event("conn.up", |m| m["conn"] == json!(pair.b_conn));
-    assert_eq!(out["route"], json!({"kind": "tcp", "class": "lan"}));
+    assert_eq!(dialled_route(&out), json!({"kind": "tcp", "class": "lan"}));
     let inb = pair.a.event("conn.up", |m| m["conn"] == json!(pair.a_conn));
     assert_eq!(inb["route"], json!({"kind": "tcp", "class": "lan"}));
 }
@@ -1970,7 +1979,10 @@ fn an_inbound_connection_takes_the_class_of_the_port_it_arrived_on() {
         json!({"identity": a.identity, "routes": [a_route]}),
     );
     let out = b.event("conn.up", |m| m["dir"] == "out");
-    assert_eq!(out["route"], json!({"kind": "tcp", "class": "public"}));
+    assert_eq!(
+        dialled_route(&out),
+        json!({"kind": "tcp", "class": "public"})
+    );
     let b_identity = b.identity.clone();
     let inbound = a.event("conn.up", |m| {
         m["dir"] == "in" && m["identity"] == b_identity.as_str()
@@ -2038,13 +2050,13 @@ fn a_renewed_path_carries_its_route() {
         m["dir"] == "out" && m["identity"] == a_id.as_str()
     });
     let tailnet = json!({"kind": "tcp", "class": "tailnet"});
-    assert_eq!(first["route"], tailnet);
+    assert_eq!(dialled_route(&first), tailnet);
     let deadline = first["deadline"].as_i64().unwrap();
     clocks_to_renewal(&mut a, &mut b, deadline);
     let reopen = b.event("path.reopen", |m| m["identity"] == a_id.as_str());
     let renewed = reopen["conn"].clone();
     let up = b.event("conn.up", |m| m["conn"] == renewed);
-    assert_eq!(up["route"], tailnet, "{up}");
+    assert_eq!(dialled_route(&up), tailnet, "{up}");
     let b_id = b.identity.clone();
     let inbound = a.wait("the renewed path on A", WAIT, |st| {
         st.messages
@@ -2134,4 +2146,16 @@ fn a_renewal_on_the_tailnet_moves_to_the_lan_the_browse_found() {
     let renewed = reopen["conn"].clone();
     let up = b.event("conn.up", |m| m["conn"] == renewed);
     assert_eq!(up["route"]["class"], "lan", "{up}");
+}
+
+/// An outbound `conn.up`'s route without its address, after checking the
+/// address is there (`direct-status`): the route this side dialled.
+fn dialled_route(up: &Value) -> Value {
+    let mut route = up["route"].clone();
+    let address = route
+        .as_object_mut()
+        .and_then(|r| r.remove("address"))
+        .unwrap_or_else(|| panic!("no address in {up}"));
+    assert!(address.as_str().is_some_and(|a| a.contains("://")), "{up}");
+    route
 }

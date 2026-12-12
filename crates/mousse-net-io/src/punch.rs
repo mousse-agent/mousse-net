@@ -88,6 +88,14 @@ pub enum PunchError {
     Busy(u64),
     /// The attempt ended without a path.
     Failed(PunchFailure),
+    /// The deadline passed after pings were sent and none was answered:
+    /// the one deadline that says something about UDP (a firewall or NAT
+    /// dropping it). See [`ended`].
+    Unanswered,
+    /// The deadline passed without that proof: no ping was sent (an answer
+    /// at the deadline, no eligible candidate), or the host answered and
+    /// the QUIC connection was not up and authorized in time.
+    TimedOut,
     /// The engine stream or the inner connection failed.
     Net(NetError),
 }
@@ -100,6 +108,8 @@ impl fmt::Display for PunchError {
             Self::HostDisabled => f.write_str("the host has direct QUIC off"),
             Self::Busy(s) => write!(f, "the host is busy; retry in {s} s"),
             Self::Failed(why) => write!(f, "no direct path: {why:?}"),
+            Self::Unanswered => f.write_str("no reply to the direct QUIC pings"),
+            Self::TimedOut => f.write_str("the direct QUIC connection timed out"),
             Self::Net(e) => write!(f, "{e}"),
         }
     }
@@ -280,6 +290,9 @@ fn from_core(pin: CorePin) -> OuterPin {
     OuterPin(pin.0)
 }
 
+/// What [`read_message`] fails with when no message comes in time.
+const NO_MESSAGE_IN_TIME: &str = "punch message";
+
 async fn read_message(reader: &mut StreamReader, wait: Duration) -> Result<Vec<u8>, NetError> {
     let mut buf = Vec::new();
     let read = async {
@@ -304,7 +317,7 @@ async fn read_message(reader: &mut StreamReader, wait: Duration) -> Result<Vec<u
     };
     tokio::time::timeout(wait, read)
         .await
-        .map_err(|_| NetError::Refused("no punch message in time".into()))?
+        .map_err(|_| NetError::Timeout(NO_MESSAGE_IN_TIME))?
 }
 
 /// The registration check of one tuple of an attempt, run under the host
@@ -766,8 +779,9 @@ impl Puncher {
         )
     }
 
-    async fn send(&self, t: Transmit) {
-        let _ = self.socket.send_raw(&t.packet, t.to).await;
+    /// Send one datagram; true when the socket took it.
+    async fn send(&self, t: Transmit) -> bool {
+        self.socket.send_raw(&t.packet, t.to).await.is_ok()
     }
 
     async fn send_outcome(&self, out: PacketOutcome) {
@@ -1277,6 +1291,9 @@ impl Puncher {
             Err(NetError::StreamReset(ErrorCode::RefusedStream)) => {
                 return Err(PunchError::HostDisabled)
             }
+            // The host kept the stream open and never answered: nothing
+            // was pinged, so this is the neutral timeout.
+            Err(NetError::Timeout(NO_MESSAGE_IN_TIME)) => return Err(PunchError::TimedOut),
             Err(e) => return Err(e.into()),
         };
         match answer.status {
@@ -1286,7 +1303,8 @@ impl Puncher {
         }
         attempt.on_answer(&answer, self.now());
         let host_pin = match (attempt.status(), attempt.host_pin()) {
-            (AttemptStatus::Failed(why), _) => return Err(PunchError::Failed(why)),
+            // Nothing was pinged yet: a deadline here is the neutral one.
+            (AttemptStatus::Failed(why), _) => return Err(ended(why, false, false)),
             (_, Some(p)) => from_core(*p),
             (_, None) => return Err(PunchError::Failed(PunchFailure::Refused(1))),
         };
@@ -1301,6 +1319,8 @@ impl Puncher {
             std::collections::VecDeque::new();
         let mut authorizing: Option<(Authorizing, Reached, tokio::time::Instant)> = None;
         let mut tried: Vec<SocketAddr> = Vec::new();
+        // Whether any ping left the socket: only then can "no reply" be said.
+        let mut pinged = false;
         loop {
             // Start QUIC to working tuples, at most 3 at a time.
             for &to in attempt.working() {
@@ -1347,10 +1367,10 @@ impl Puncher {
             }
             let sends = attempt.poll(&mut os_rng(), self.now());
             for t in sends {
-                self.send(t).await;
+                pinged |= self.send(t).await;
             }
             if let AttemptStatus::Failed(why) = attempt.status() {
-                return Err(PunchError::Failed(why));
+                return Err(ended(why, pinged, !tried.is_empty()));
             }
             // Switched off meanwhile: stop (the connects end with the set).
             if !self.enabled() && !cfg!(mousse_control = "punch-ignores-kill-switch") {
@@ -1363,7 +1383,7 @@ impl Puncher {
                     let spent = self.now().ms().saturating_sub(since.ms());
                     let left = ATTEMPT_DEADLINE_MS.saturating_sub(spent);
                     if left == 0 {
-                        return Err(PunchError::Failed(PunchFailure::Deadline));
+                        return Err(PunchError::TimedOut);
                     }
                     // The whole deadline: the host may have claimed this
                     // tuple, and it has no other. It is cut short only
@@ -1435,7 +1455,7 @@ impl Puncher {
                         // late: the clock decides, not the timer.
                         if self.now().ms().saturating_sub(since.ms()) >= ATTEMPT_DEADLINE_MS {
                             drop(conn);
-                            return Err(PunchError::Failed(PunchFailure::Deadline));
+                            return Err(PunchError::TimedOut);
                         }
                         return Ok((conn, reached));
                     }
@@ -1443,6 +1463,19 @@ impl Puncher {
                 _ = tokio::time::sleep(sleep) => {}
             }
         }
+    }
+}
+
+/// How an attempt that ended on `why` is reported. A deadline is
+/// [`PunchError::Unanswered`] only on positive proof: a ping left the
+/// socket (`pinged`) and no tuple answered (`answered` false). Every
+/// other deadline is the neutral [`PunchError::TimedOut`]; other failures
+/// keep their own reason.
+fn ended(why: PunchFailure, pinged: bool, answered: bool) -> PunchError {
+    match why {
+        PunchFailure::Deadline if pinged && !answered => PunchError::Unanswered,
+        PunchFailure::Deadline => PunchError::TimedOut,
+        other => PunchError::Failed(other),
     }
 }
 
@@ -1522,6 +1555,26 @@ mod tests {
         assert!(!matches!(
             write_refusal(gone, None),
             PunchError::HostDisabled
+        ));
+    }
+}
+
+#[cfg(test)]
+mod ended_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_sent_and_unanswered_ping_is_unanswered() {
+        let d = PunchFailure::Deadline;
+        assert!(matches!(ended(d, true, false), PunchError::Unanswered));
+        // No ping sent: an answer at the deadline, or nothing eligible.
+        assert!(matches!(ended(d, false, false), PunchError::TimedOut));
+        // A tuple answered; QUIC ran late.
+        assert!(matches!(ended(d, true, true), PunchError::TimedOut));
+        assert!(matches!(ended(d, false, true), PunchError::TimedOut));
+        assert!(matches!(
+            ended(PunchFailure::NoPath, true, false),
+            PunchError::Failed(PunchFailure::NoPath)
         ));
     }
 }

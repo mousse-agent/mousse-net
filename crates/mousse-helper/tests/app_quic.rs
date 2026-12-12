@@ -432,6 +432,10 @@ fn with_the_local_network_off_and_no_observation_the_session_stays_relayed() {
         .events("conn.up")
         .iter()
         .all(|m| m["route"]["kind"] != "quic"));
+    // The app hears why the punch found nothing (`direct-status`).
+    let why = fx.b.event("path.direct", |m| m["kind"] == "quic");
+    assert_eq!(why["conn"], relayed, "{why}");
+    assert_eq!(why["why"], "no_path", "{why}");
     carry(
         &mut fx.b,
         relayed,
