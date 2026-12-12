@@ -738,6 +738,7 @@ pub(super) fn punch_miss(e: &PunchError) -> paths::DirectMiss {
         reason: e.to_string(),
         direct: None,
         relay: None,
+        route: None,
     }
 }
 
@@ -798,6 +799,7 @@ async fn attempt(
                 reason: "direct QUIC answers slower than the relay".into(),
                 direct,
                 relay: through,
+                route: Some(json!({"kind": "quic", "class": "quic"})),
             },
         );
         conn.close(ErrorCode::NoError);

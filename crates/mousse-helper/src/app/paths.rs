@@ -1059,6 +1059,7 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
                         reason: format!("{} answers slower than the relay", used.route),
                         direct,
                         relay: through,
+                        route: Some(route_json(&used)),
                     },
                 );
                 conn.close(mousse_net_core::ErrorCode::NoError);
@@ -1099,6 +1100,9 @@ pub(super) struct DirectMiss {
     pub direct: Option<Duration>,
     /// The relayed path's best round trip, when it was measured.
     pub relay: Option<Duration>,
+    /// The route that answered (`{kind, class}`, as in `conn.up`), when
+    /// one did.
+    pub route: Option<Value>,
 }
 
 impl DirectMiss {
@@ -1110,13 +1114,14 @@ impl DirectMiss {
             reason: crate::peer::describe(e),
             direct: None,
             relay: None,
+            route: None,
         }
     }
 }
 
 /// Tell the app why the host `pin`, reached through the relayed path
 /// `relay`, stays on it for now: `path.direct {identity, conn, kind, why,
-/// reason, direct_ms?, relay_ms?}`. Raised after every such try; the next
+/// reason, direct_ms?, relay_ms?, route?}`. Raised after every such try; the next
 /// one, or a `conn.up` for a direct path, supersedes it.
 pub(super) fn direct_missed(
     shared: &Shared,
@@ -1137,6 +1142,9 @@ pub(super) fn direct_missed(
     }
     if let Some(r) = miss.relay {
         event["relay_ms"] = json!(r.as_millis() as u64);
+    }
+    if let Some(route) = miss.route {
+        event["route"] = route;
     }
     shared.event(event);
 }

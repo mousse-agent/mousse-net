@@ -354,6 +354,12 @@ fn a_slower_direct_path_does_not_take_over() {
     assert_eq!(why["identity"], fx.a.identity.as_str(), "{why}");
     assert!(why["direct_ms"].as_u64().unwrap() >= 100, "{why}");
     assert!(why["relay_ms"].is_u64(), "{why}");
+    // It names the route that answered, which was not the LAN (that wins).
+    assert!(why["route"]["kind"].is_string(), "{why}");
+    assert!(
+        why["route"]["class"].as_str().is_some_and(|c| c != "lan"),
+        "{why}"
+    );
     // And can ask for the relayed path's round trip.
     let rtt = fx.b.call("conn.rtt", json!({"conn": relayed}));
     assert!(rtt["ms"].is_u64(), "{rtt}");
