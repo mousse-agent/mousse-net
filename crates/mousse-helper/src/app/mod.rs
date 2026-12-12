@@ -1256,11 +1256,21 @@ impl Shared {
             "conn.rtt" => {
                 // `direct-status`: the connection's best round trip of three
                 // pings, in ms, or null when it did not answer in time.
+                let unknown = map
+                    .keys()
+                    .find(|k| !matches!(k.as_str(), "op" | "id" | "conn"))
+                    .cloned();
                 let conn = map
                     .get("conn")
                     .and_then(Value::as_u64)
                     .and_then(|no| core.conns.get(&no).map(|e| e.conn.clone()));
                 match conn {
+                    _ if unknown.is_some() => {
+                        let field = unknown.unwrap_or_default();
+                        let reply =
+                            error(&id, "bad_request", format!("conn.rtt has no field {field}"));
+                        self.reply(&mut core, reply);
+                    }
                     None => self.reply(&mut core, error(&id, "no_conn", "no such connection")),
                     Some(conn) => {
                         drop(core);

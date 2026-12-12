@@ -365,6 +365,9 @@ fn a_slower_direct_path_does_not_take_over() {
     assert!(rtt["ms"].is_u64(), "{rtt}");
     let gone = fx.b.request("conn.rtt", json!({"conn": 9_999}));
     assert_eq!(gone["error"], "no_conn", "{gone}");
+    let odd =
+        fx.b.request("conn.rtt", json!({"conn": relayed, "bogus": true}));
+    assert_eq!(odd["error"], "bad_request", "{odd}");
 }
 
 /// A host whose own routes do not answer stays on the relay, and each try

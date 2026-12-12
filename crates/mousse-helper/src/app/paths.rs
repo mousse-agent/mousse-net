@@ -1055,8 +1055,8 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
                     relay,
                     DirectMiss {
                         kind: "direct",
-                        why: "slower".into(),
-                        reason: format!("{} answers slower than the relay", used.route),
+                        why: kept_why(direct).into(),
+                        reason: kept_reason(&used.route.to_string(), direct),
                         direct,
                         relay: through,
                         route: Some(route_json(&used)),
@@ -1083,6 +1083,25 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
         }
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(longest);
+    }
+}
+
+/// Why a direct path that came up did not take over: `slower` when it
+/// answered, `no_answer` when its pings did not.
+pub(super) fn kept_why(direct: Option<Duration>) -> &'static str {
+    if direct.is_some() {
+        "slower"
+    } else {
+        "no_answer"
+    }
+}
+
+/// [`kept_why`] in words, for `path`.
+pub(super) fn kept_reason(path: &str, direct: Option<Duration>) -> String {
+    if direct.is_some() {
+        format!("{path} answers slower than the relay")
+    } else {
+        format!("{path} came up but did not answer pings in time")
     }
 }
 

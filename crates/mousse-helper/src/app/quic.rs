@@ -768,7 +768,12 @@ async fn attempt(
     }
     let (conn, reached) = match puncher.punch(&shared.caller, relayed, pin).await {
         Ok(won) => won,
-        Err(PunchError::Busy(secs)) => return Tried::Busy(secs),
+        Err(e @ PunchError::Busy(secs)) => {
+            // The host answered that it is busy: this try ended, the next
+            // comes when it said.
+            paths::direct_missed(shared, &pin, relay, punch_miss(&e));
+            return Tried::Busy(secs);
+        }
         Err(e @ (PunchError::Disabled | PunchError::HostDisabled | PunchError::Unsupported)) => {
             applog::line(format!("no direct QUIC to {}: {e}", short_id(&pin)));
             paths::direct_missed(shared, &pin, relay, punch_miss(&e));
@@ -795,8 +800,8 @@ async fn attempt(
             relay,
             paths::DirectMiss {
                 kind: "quic",
-                why: "slower".into(),
-                reason: "direct QUIC answers slower than the relay".into(),
+                why: paths::kept_why(direct).into(),
+                reason: paths::kept_reason("direct QUIC", direct),
                 direct,
                 relay: through,
                 route: Some(json!({"kind": "quic", "class": "quic"})),
