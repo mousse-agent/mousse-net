@@ -290,6 +290,9 @@ fn from_core(pin: CorePin) -> OuterPin {
     OuterPin(pin.0)
 }
 
+/// What [`read_message`] fails with when no message comes in time.
+const NO_MESSAGE_IN_TIME: &str = "punch message";
+
 async fn read_message(reader: &mut StreamReader, wait: Duration) -> Result<Vec<u8>, NetError> {
     let mut buf = Vec::new();
     let read = async {
@@ -314,7 +317,7 @@ async fn read_message(reader: &mut StreamReader, wait: Duration) -> Result<Vec<u
     };
     tokio::time::timeout(wait, read)
         .await
-        .map_err(|_| NetError::Refused("no punch message in time".into()))?
+        .map_err(|_| NetError::Timeout(NO_MESSAGE_IN_TIME))?
 }
 
 /// The registration check of one tuple of an attempt, run under the host
@@ -1288,6 +1291,9 @@ impl Puncher {
             Err(NetError::StreamReset(ErrorCode::RefusedStream)) => {
                 return Err(PunchError::HostDisabled)
             }
+            // The host kept the stream open and never answered: nothing
+            // was pinged, so this is the neutral timeout.
+            Err(NetError::Timeout(NO_MESSAGE_IN_TIME)) => return Err(PunchError::TimedOut),
             Err(e) => return Err(e.into()),
         };
         match answer.status {

@@ -147,8 +147,6 @@ pub fn reopened(shared: &Shared, core: &mut Core, id: &Value, map: &Map<String, 
 /// React to an interface change or a wake.
 pub async fn on_change(shared: Arc<Shared>, change: NetChange) {
     applog::line(format!("network change: {change:?}"));
-    // What direct tries found before this no longer holds (`direct-status`).
-    shared.network_changed();
     if let Some(browse) = &shared.info.browse {
         browse.forget().await;
     }
@@ -156,6 +154,11 @@ pub async fn on_change(shared: Arc<Shared>, change: NetChange) {
     // pings, so a direct path can migrate while they wait, and a path the
     // change ends is not counted as a flap.
     shared.quic.on_change(change).await;
+    // What direct tries found before this no longer holds (`direct-status`).
+    // Only after the browse and the puncher are reset: a try that began
+    // before (or during) the reset holds the old generation, so its miss
+    // is either sent before `net.changed` (which clears it) or dropped.
+    shared.network_changed();
     let conns: Vec<_> = super::lock(&shared.core)
         .conns
         .values()

@@ -507,8 +507,8 @@ async fn a_consented_join_learns_its_outcome_after_the_ticket_expired() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// `search_tried` tells a search with nothing to dial (`0` tried) from one
-/// whose candidates were dialled and failed: the app words them apart.
+/// `search_tried` tells a search with nothing to dial (`Some(0)` tried) from
+/// one whose candidates were dialled and failed: the app words them apart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_search_with_nothing_to_dial_says_it_tried_nothing() {
     let mut good = TestHost::start(new_signer()).await;
@@ -521,7 +521,7 @@ async fn a_search_with_nothing_to_dial_says_it_tried_nothing() {
     )
     .await
     .unwrap_err();
-    assert_eq!(tried, 0);
+    assert_eq!(tried, Some(0));
 
     let nobody = {
         let listener = tokio::net::TcpListener::bind((LOOPBACK, 0)).await.unwrap();
@@ -536,6 +536,28 @@ async fn a_search_with_nothing_to_dial_says_it_tried_nothing() {
     )
     .await
     .unwrap_err();
-    assert_eq!(tried, 1);
+    assert_eq!(tried, Some(1));
     good.stop().await;
+}
+
+/// A search that fails before it can take a candidate (here: this device
+/// cannot issue its certificate) is not "nothing to try": it says so with
+/// `None`, and the app reports the error, not a neutral miss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_that_cannot_start_is_not_nothing_to_try() {
+    let clock = Arc::new(mousse_net_io::ManualClock::new());
+    // Past any time a certificate can carry: issuing one fails.
+    clock.freeze_at(mousse_net_core::time::UnixTime(u64::MAX / 2));
+    let caller = new_caller_with_clock(new_signer(), clock);
+    let pin = new_signer().public_key();
+    let route = parse_route("tcp://127.0.0.1:9").unwrap();
+    let candidates = vec![mousse_net_io::pipe::LocalRoute::from_route(route).unwrap()];
+    let (err, tried) = within(
+        "search",
+        caller.search_tried(mousse_net_io::caller::Search::of(candidates), pin),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, NetError::Signer(_)), "{err}");
+    assert_eq!(tried, None);
 }

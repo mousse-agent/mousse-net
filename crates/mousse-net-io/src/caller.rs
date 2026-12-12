@@ -1300,14 +1300,15 @@ where
     }
 
     /// [`Caller::search`], and on failure how many candidates the search
-    /// took to dial: `0` when it had none to try (nothing was attempted).
+    /// took to dial: `Some(0)` when it ran and had none to try, `None` when
+    /// it failed before it could take any (this device's certificate, say).
     pub async fn search_tried(
         &self,
         search: Search,
         pin: IdentityPublicKey,
-    ) -> Result<(Connection, Reached), (NetError, usize)> {
+    ) -> Result<(Connection, Reached), (NetError, Option<usize>)> {
         let gen = self.route_generation(&pin);
-        let mut tried = 0;
+        let mut tried = None;
         let (passed, reached, taken) = self
             .race_step1_tried(search, pin, &mut tried)
             .await
@@ -1320,7 +1321,7 @@ where
         };
         self.search_passed(found)
             .await
-            .map_err(|e| (e, tried.max(1)))
+            .map_err(|e| (e, Some(tried.unwrap_or(0).max(1))))
     }
 
     /// [`Caller::search`] up to step 1: the first candidate to pass it,
@@ -1434,17 +1435,18 @@ where
         search: Search,
         pin: IdentityPublicKey,
     ) -> Result<(Step1<BoxPipe>, Reached, Vec<LocalRoute>), NetError> {
-        let mut tried = 0;
+        let mut tried = None;
         self.race_step1_tried(search, pin, &mut tried).await
     }
 
     /// [`Caller::race_step1`], counting in `tried` the candidates the
-    /// search took to dial: none when it ends with nothing to try.
+    /// search took to dial: `Some(0)` once the search runs, `None` while it
+    /// has not started.
     async fn race_step1_tried(
         &self,
         search: Search,
         pin: IdentityPublicKey,
-        tried: &mut usize,
+        tried: &mut Option<usize>,
     ) -> Result<(Step1<BoxPipe>, Reached, Vec<LocalRoute>), NetError> {
         let io = *self.limits.io();
         // The control build takes every candidate and searches for as long
@@ -1491,6 +1493,8 @@ where
             tls: self.policy,
             opener: self.opener.clone(),
         };
+        // The search runs from here: an error now is not "nothing to try".
+        *tried = Some(0);
         // Names resolve once, for their class and for the try.
         let mut ranking: tokio::task::JoinSet<Ranked> = tokio::task::JoinSet::new();
         let mut known: Vec<(usize, LocalRoute)> = Vec::new();
@@ -1510,7 +1514,7 @@ where
                 continue;
             }
             taken.push(route.clone());
-            *tried = taken.len();
+            *tried = Some(taken.len());
             match class {
                 Some(class) => {
                     if class != 0 {
@@ -1685,7 +1689,7 @@ where
                         // Browse results are IP literals.
                         let Some(class) = class else { continue };
                         taken.push(route.clone());
-                        *tried = taken.len();
+                        *tried = Some(taken.len());
                         if class != 0 {
                             wide_taken += 1;
                         }

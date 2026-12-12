@@ -1361,3 +1361,22 @@ async fn an_answer_at_the_deadline_is_not_no_reply() {
     assert!(matches!(err, PunchError::TimedOut), "{err}");
     s.host.stop().await;
 }
+
+/// The host keeps the punch stream open and never answers in time: no
+/// ping went out, so the attempt is the neutral timeout, not an engine
+/// error and not "no reply".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_that_never_answers_is_a_neutral_timeout() {
+    let s = setup().await;
+    let p = puncher(Arc::new(mousse_net_io::ManualClock::new()));
+    // The host stalls while it arms, past the caller's answer wait.
+    let stall = mousse_net_io::punch::PUNCH_MESSAGE_WAIT + std::time::Duration::from_millis(500);
+    s.host_punch
+        .set_in_arm_hook(move || std::thread::sleep(stall));
+    let err = tokio::time::timeout(stall * 2, p.punch(&s.caller, &s.relayed, s.host.identity()))
+        .await
+        .expect("the punch ends")
+        .unwrap_err();
+    assert!(matches!(err, PunchError::TimedOut), "{err}");
+    s.host.stop().await;
+}

@@ -528,12 +528,13 @@ async fn reach_local(
 }
 
 /// [`reach_local`], and on failure how many candidates it took to dial:
-/// `0` when there was nothing to try.
+/// `Some(0)` when the search ran and had nothing to try, `None` when it
+/// failed before it could start.
 async fn reach_local_tried(
     shared: &Shared,
     record: &PeerRecord,
-) -> Result<(Connection, Reached), (NetError, usize)> {
-    let pin = record.pin().map_err(|e| (e, 0))?;
+) -> Result<(Connection, Reached), (NetError, Option<usize>)> {
+    let pin = record.pin().map_err(|e| (e, None))?;
     shared
         .caller
         .search_tried(local_search(shared, record, &pin), pin)
@@ -1086,7 +1087,7 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
             }
             // Nothing to try (no stored candidate, nothing browsed): not a
             // failed try, so nothing is said about any route.
-            Err((e, 0)) => {
+            Err((e, Some(0))) => {
                 applog::line(format!(
                     "no direct route to {} to try yet ({e}); trying again in {wait:?}",
                     short_id(&pin)
