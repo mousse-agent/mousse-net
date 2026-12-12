@@ -728,10 +728,10 @@ pub(super) fn punch_miss(e: &PunchError) -> paths::DirectMiss {
         PunchError::HostDisabled => "host_off".into(),
         PunchError::Unsupported => "unsupported".into(),
         PunchError::Busy(_) => "busy".into(),
-        // Pings were sent and none was answered by the deadline.
-        PunchError::Failed(PunchFailure::Deadline) => "no_answer".into(),
-        // The deadline, without proof UDP went unanswered.
-        PunchError::TimedOut => "quic_timeout".into(),
+        // The one positive case: pings were sent and none was answered.
+        PunchError::Unanswered => "no_answer".into(),
+        // Any other deadline says nothing about UDP.
+        PunchError::TimedOut | PunchError::Failed(PunchFailure::Deadline) => "quic_timeout".into(),
         PunchError::Failed(PunchFailure::NoPath) => "no_path".into(),
         PunchError::Failed(PunchFailure::Refused(_)) => "refused".into(),
         PunchError::Failed(PunchFailure::WrongAttempt) => "error".into(),
@@ -1383,8 +1383,11 @@ mod miss_tests {
     /// apart; neither is the silence of a path that came up.
     #[test]
     fn a_deadline_after_a_reply_is_a_quic_timeout() {
-        let silent = punch_miss(&PunchError::Failed(PunchFailure::Deadline));
+        let silent = punch_miss(&PunchError::Unanswered);
         assert_eq!(silent.why, "no_answer");
+        // A bare deadline carries no proof of a sent ping.
+        let bare = punch_miss(&PunchError::Failed(PunchFailure::Deadline));
+        assert_eq!(bare.why, "quic_timeout");
         let late = punch_miss(&PunchError::TimedOut);
         assert_eq!(late.why, "quic_timeout");
         assert_eq!(late.reason, "the direct QUIC connection timed out");

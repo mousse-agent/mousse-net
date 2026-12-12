@@ -757,7 +757,7 @@ async fn a_refused_tuple_is_a_lost_race() {
     )
     .await;
     match result {
-        Err(PunchError::Failed(_) | PunchError::TimedOut) => {}
+        Err(PunchError::Failed(_) | PunchError::TimedOut | PunchError::Unanswered) => {}
         Err(e) => panic!("a lost race ended the punch with {e}"),
         Ok(_) => panic!("a refused tuple became a path"),
     }
@@ -1340,6 +1340,24 @@ async fn a_deadline_with_no_ping_sent_is_not_no_reply() {
         ),
         "no ping was sent, yet: {err}"
     );
+    assert!(matches!(err, PunchError::TimedOut), "{err}");
+    s.host.stop().await;
+}
+
+/// The host's answer arrives at the attempt's deadline: the attempt ends
+/// before any ping goes out, so it is the neutral timeout, not "no reply".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_at_the_deadline_is_not_no_reply() {
+    let s = setup().await;
+    let clock = Arc::new(mousse_net_io::ManualClock::new());
+    let p = puncher(clock.clone());
+    // While the host arms (before it answers), the caller's clock reaches
+    // the deadline.
+    s.host_punch
+        .set_in_arm_hook(move || clock.advance_mono(5_000));
+    let err = within("punch", p.punch(&s.caller, &s.relayed, s.host.identity()))
+        .await
+        .unwrap_err();
     assert!(matches!(err, PunchError::TimedOut), "{err}");
     s.host.stop().await;
 }
