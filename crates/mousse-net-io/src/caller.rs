@@ -1299,6 +1299,30 @@ where
         self.search_passed(found).await
     }
 
+    /// [`Caller::search`], and on failure how many candidates the search
+    /// took to dial: `0` when it had none to try (nothing was attempted).
+    pub async fn search_tried(
+        &self,
+        search: Search,
+        pin: IdentityPublicKey,
+    ) -> Result<(Connection, Reached), (NetError, usize)> {
+        let gen = self.route_generation(&pin);
+        let mut tried = 0;
+        let (passed, reached, taken) = self
+            .race_step1_tried(search, pin, &mut tried)
+            .await
+            .map_err(|e| (e, tried))?;
+        let found = Found {
+            passed,
+            reached,
+            taken,
+            gen,
+        };
+        self.search_passed(found)
+            .await
+            .map_err(|e| (e, tried.max(1)))
+    }
+
     /// [`Caller::search`] up to step 1: the first candidate to pass it,
     /// with the session not touched and nothing sent after the handshake.
     /// Dropping the result closes it; [`Caller::search_passed`] goes on
@@ -1410,6 +1434,18 @@ where
         search: Search,
         pin: IdentityPublicKey,
     ) -> Result<(Step1<BoxPipe>, Reached, Vec<LocalRoute>), NetError> {
+        let mut tried = 0;
+        self.race_step1_tried(search, pin, &mut tried).await
+    }
+
+    /// [`Caller::race_step1`], counting in `tried` the candidates the
+    /// search took to dial: none when it ends with nothing to try.
+    async fn race_step1_tried(
+        &self,
+        search: Search,
+        pin: IdentityPublicKey,
+        tried: &mut usize,
+    ) -> Result<(Step1<BoxPipe>, Reached, Vec<LocalRoute>), NetError> {
         let io = *self.limits.io();
         // The control build takes every candidate and searches for as long
         // as the tries take.
@@ -1474,6 +1510,7 @@ where
                 continue;
             }
             taken.push(route.clone());
+            *tried = taken.len();
             match class {
                 Some(class) => {
                     if class != 0 {
@@ -1648,6 +1685,7 @@ where
                         // Browse results are IP literals.
                         let Some(class) = class else { continue };
                         taken.push(route.clone());
+                        *tried = taken.len();
                         if class != 0 {
                             wide_taken += 1;
                         }

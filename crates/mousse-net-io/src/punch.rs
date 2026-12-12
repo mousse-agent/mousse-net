@@ -88,6 +88,10 @@ pub enum PunchError {
     Busy(u64),
     /// The attempt ended without a path.
     Failed(PunchFailure),
+    /// The host answered over UDP and a QUIC connection was started, but
+    /// it was not up and authorized by the attempt's deadline. Not
+    /// [`PunchFailure::Deadline`], which says no UDP reply came at all.
+    TimedOut,
     /// The engine stream or the inner connection failed.
     Net(NetError),
 }
@@ -100,6 +104,7 @@ impl fmt::Display for PunchError {
             Self::HostDisabled => f.write_str("the host has direct QUIC off"),
             Self::Busy(s) => write!(f, "the host is busy; retry in {s} s"),
             Self::Failed(why) => write!(f, "no direct path: {why:?}"),
+            Self::TimedOut => f.write_str("the direct QUIC connection timed out"),
             Self::Net(e) => write!(f, "{e}"),
         }
     }
@@ -1350,6 +1355,11 @@ impl Puncher {
                 self.send(t).await;
             }
             if let AttemptStatus::Failed(why) = attempt.status() {
+                // A tuple answered and QUIC started on it: the connection,
+                // not the UDP, ran out of time.
+                if why == PunchFailure::Deadline && !tried.is_empty() {
+                    return Err(PunchError::TimedOut);
+                }
                 return Err(PunchError::Failed(why));
             }
             // Switched off meanwhile: stop (the connects end with the set).
@@ -1363,7 +1373,7 @@ impl Puncher {
                     let spent = self.now().ms().saturating_sub(since.ms());
                     let left = ATTEMPT_DEADLINE_MS.saturating_sub(spent);
                     if left == 0 {
-                        return Err(PunchError::Failed(PunchFailure::Deadline));
+                        return Err(PunchError::TimedOut);
                     }
                     // The whole deadline: the host may have claimed this
                     // tuple, and it has no other. It is cut short only
@@ -1435,7 +1445,7 @@ impl Puncher {
                         // late: the clock decides, not the timer.
                         if self.now().ms().saturating_sub(since.ms()) >= ATTEMPT_DEADLINE_MS {
                             drop(conn);
-                            return Err(PunchError::Failed(PunchFailure::Deadline));
+                            return Err(PunchError::TimedOut);
                         }
                         return Ok((conn, reached));
                     }

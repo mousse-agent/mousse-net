@@ -506,3 +506,36 @@ async fn a_consented_join_learns_its_outcome_after_the_ticket_expired() {
     host.stop().await;
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `search_tried` tells a search with nothing to dial (`0` tried) from one
+/// whose candidates were dialled and failed: the app words them apart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_with_nothing_to_dial_says_it_tried_nothing() {
+    let mut good = TestHost::start(new_signer()).await;
+    let caller = new_caller(new_signer());
+    drop(pair(&caller, &mut good, "laptop").await);
+    let pin = good.identity();
+    let (_, tried) = within(
+        "search",
+        caller.search_tried(mousse_net_io::caller::Search::default(), pin),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(tried, 0);
+
+    let nobody = {
+        let listener = tokio::net::TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let route = parse_route(&format!("tcp://{}", listener.local_addr().unwrap())).unwrap();
+        drop(listener);
+        route
+    };
+    let candidates = vec![mousse_net_io::pipe::LocalRoute::from_route(nobody).unwrap()];
+    let (_, tried) = within(
+        "search",
+        caller.search_tried(mousse_net_io::caller::Search::of(candidates), pin),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(tried, 1);
+    good.stop().await;
+}

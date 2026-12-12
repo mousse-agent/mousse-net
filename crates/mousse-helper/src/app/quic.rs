@@ -718,7 +718,8 @@ async fn work<E: Env>(
 /// Why a punch found no QUIC path, as `path.direct` names it: `off` (off
 /// here), `host_off`, `unsupported` (the host is too old), `no_answer`
 /// (no UDP reply before the deadline: a firewall or NAT that drops it),
-/// `no_path` (no address either side could try), `refused` (the host said
+/// `quic_timeout` (the host answered over UDP but the QUIC connection
+/// wasn't up in time), `no_path` (no address either side could try), `refused` (the host said
 /// no), or a connection error's own code.
 pub(super) fn punch_miss(e: &PunchError) -> paths::DirectMiss {
     let why: String = match e {
@@ -726,7 +727,10 @@ pub(super) fn punch_miss(e: &PunchError) -> paths::DirectMiss {
         PunchError::HostDisabled => "host_off".into(),
         PunchError::Unsupported => "unsupported".into(),
         PunchError::Busy(_) => "busy".into(),
+        // No UDP reply by the deadline.
         PunchError::Failed(PunchFailure::Deadline) => "no_answer".into(),
+        // The host answered; the QUIC connection didn't finish in time.
+        PunchError::TimedOut => "quic_timeout".into(),
         PunchError::Failed(PunchFailure::NoPath) => "no_path".into(),
         PunchError::Failed(PunchFailure::Refused(_)) => "refused".into(),
         PunchError::Failed(PunchFailure::WrongAttempt) => "error".into(),
@@ -1367,5 +1371,23 @@ mod tests {
         assert!(attempts[1..].iter().all(|(_, relay)| *relay == 2));
         // The backoff carried on: the second attempt waited ~30 s, not 0.
         assert!(attempts[1].0 - attempts[0].0 >= Duration::from_secs(24));
+    }
+}
+
+#[cfg(test)]
+mod miss_tests {
+    use super::*;
+
+    /// No UDP reply and a QUIC connection that ran out of time are told
+    /// apart; neither is the silence of a path that came up.
+    #[test]
+    fn a_deadline_after_a_reply_is_a_quic_timeout() {
+        let silent = punch_miss(&PunchError::Failed(PunchFailure::Deadline));
+        assert_eq!(silent.why, "no_answer");
+        let late = punch_miss(&PunchError::TimedOut);
+        assert_eq!(late.why, "quic_timeout");
+        assert_eq!(late.reason, "the direct QUIC connection timed out");
+        assert_ne!(late.why, paths::kept_why(None));
+        assert_ne!(silent.why, paths::kept_why(None));
     }
 }

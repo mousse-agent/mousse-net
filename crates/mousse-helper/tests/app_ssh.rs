@@ -1082,7 +1082,15 @@ fn the_ssh_tier_dials_an_owner_ssh_address() {
     let reply = a.call("dial", json!({"identity": identity}));
     let conn = reply["conn"].as_u64().unwrap_or_else(|| panic!("{reply}"));
     let up = a.event("conn.up", |m| m["conn"] == conn);
-    assert_eq!(up["route"], json!({"kind": "ssh", "class": "ssh"}), "{up}");
+    assert_eq!(up["route"]["kind"], "ssh", "{up}");
+    assert_eq!(up["route"]["class"], "ssh", "{up}");
+    // The address it dialled (`direct-status`), when the dial names one.
+    if let Some(address) = up["route"].get("address") {
+        assert!(
+            address.as_str().is_some_and(|a| a.starts_with("ssh://")),
+            "{up}"
+        );
+    }
     a.call("ssh.forget", json!({"route_id": route}));
     assert_eq!(peer_of(&mut a, &identity)["addresses"], json!([]));
 }

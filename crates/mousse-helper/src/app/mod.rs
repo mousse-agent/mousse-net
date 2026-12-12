@@ -36,6 +36,7 @@ pub use changes::listed_interface_ips;
 mod engine_ops;
 mod frame;
 mod lan;
+mod netgen;
 mod out;
 mod pairing;
 mod paths;
@@ -269,7 +270,7 @@ struct Shared {
     quic: quic::Quic,
     /// Network changes and wakes seen so far: a direct try that started
     /// before one says nothing about the network now (`path.direct`).
-    net_gen: std::sync::atomic::AtomicU64,
+    net_gen: netgen::NetGen,
 }
 
 /// One chunk from the app for the engine.
@@ -513,7 +514,7 @@ impl App {
             ssh: info.ssh.clone(),
             direct_denied,
             quic: quic::Quic::new(&limits, loopback),
-            net_gen: std::sync::atomic::AtomicU64::new(0),
+            net_gen: netgen::NetGen::default(),
             info,
             limits,
             engine,
@@ -689,7 +690,7 @@ impl App {
 impl Shared {
     /// The network generation now (see `net_gen`).
     fn net_gen(&self) -> u64 {
-        self.net_gen.load(std::sync::atomic::Ordering::SeqCst)
+        self.net_gen.now()
     }
 
     fn end(&self, end: End) {
@@ -724,6 +725,29 @@ impl Shared {
         let mut core = lock(&self.core);
         core.out.json(&value);
         crate::direct::wipe_code(&mut value);
+        self.queued(&core);
+    }
+
+    /// [`Self::event`], unless the network changed since generation
+    /// `net_gen`; true when it was sent. The check and the write share the
+    /// core lock with [`Self::network_changed`], so the app never hears a
+    /// stale result after `net.changed`.
+    fn event_at(&self, net_gen: u64, value: Value) -> bool {
+        let mut core = lock(&self.core);
+        if !self.net_gen.current(&core, net_gen) {
+            return false;
+        }
+        core.out.json(&value);
+        self.queued(&core);
+        true
+    }
+
+    /// Start a new network generation and tell the app (`net.changed`),
+    /// under the core lock (see [`Self::event_at`]).
+    fn network_changed(&self) {
+        let mut core = lock(&self.core);
+        self.net_gen.bump(&mut core);
+        core.out.json(&json!({"ev": "net.changed"}));
         self.queued(&core);
     }
 

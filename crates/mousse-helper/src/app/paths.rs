@@ -527,6 +527,19 @@ async fn reach_local(
         .await
 }
 
+/// [`reach_local`], and on failure how many candidates it took to dial:
+/// `0` when there was nothing to try.
+async fn reach_local_tried(
+    shared: &Shared,
+    record: &PeerRecord,
+) -> Result<(Connection, Reached), (NetError, usize)> {
+    let pin = record.pin().map_err(|e| (e, 0))?;
+    shared
+        .caller
+        .search_tried(local_search(shared, record, &pin), pin)
+        .await
+}
+
 /// The search for `record`'s host on its own routes and the browse.
 fn local_search(shared: &Shared, record: &PeerRecord, pin: &IdentityPublicKey) -> Search {
     let policy = shared.caller.addr_policy();
@@ -1029,7 +1042,7 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
             if candidate_waiting(&shared, &pin) {
                 None
             } else {
-                Some(reach_local(&shared, &record).await)
+                Some(reach_local_tried(&shared, &record).await)
             }
         };
         let Some(tried) = tried else {
@@ -1071,8 +1084,30 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
                 );
                 conn.close(mousse_net_core::ErrorCode::NoError);
             }
+            // Nothing to try (no stored candidate, nothing browsed): not a
+            // failed try, so nothing is said about any route.
+            Err((e, 0)) => {
+                applog::line(format!(
+                    "no direct route to {} to try yet ({e}); trying again in {wait:?}",
+                    short_id(&pin)
+                ));
+                direct_missed(
+                    &shared,
+                    &pin,
+                    relay,
+                    net_gen,
+                    DirectMiss {
+                        kind: "direct",
+                        why: "no_candidates".into(),
+                        reason: "no direct route to try".into(),
+                        direct: None,
+                        relay: None,
+                        route: None,
+                    },
+                );
+            }
             // The host itself refused this device: nothing to move to.
-            Err(e @ (NetError::Closed(_) | NetError::Version { .. })) => {
+            Err((e @ (NetError::Closed(_) | NetError::Version { .. }), _)) => {
                 applog::line(format!(
                     "no direct path to {}: {e}; staying on the relay",
                     short_id(&pin)
@@ -1080,7 +1115,7 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
                 direct_missed(&shared, &pin, relay, net_gen, DirectMiss::of("direct", &e));
                 return;
             }
-            Err(e) => {
+            Err((e, _)) => {
                 applog::line(format!(
                     "no direct path to {} yet: {e}; trying again in {wait:?}",
                     short_id(&pin)
@@ -1157,10 +1192,6 @@ pub(super) fn direct_missed(
     net_gen: u64,
     miss: DirectMiss,
 ) {
-    // A try that began before a network change says nothing about now.
-    if shared.net_gen() != net_gen {
-        return;
-    }
     let mut event = json!({
         "ev": "path.direct",
         "identity": hex(pin.as_bytes()),
@@ -1178,7 +1209,8 @@ pub(super) fn direct_missed(
     if let Some(route) = miss.route {
         event["route"] = route;
     }
-    shared.event(event);
+    // A try that began before a network change says nothing about now.
+    shared.event_at(net_gen, event);
 }
 
 /// Whether an outbound path to `pin` waits for `path.reopened`.

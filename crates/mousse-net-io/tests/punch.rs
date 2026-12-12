@@ -574,7 +574,8 @@ async fn a_repeated_enable_keeps_the_pending_resume() {
 }
 
 /// An authorization that becomes ready after the attempt's deadline is
-/// refused, whatever the timer said.
+/// refused, whatever the timer said, and reported as a QUIC connection
+/// that timed out: the host did answer over UDP.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_authorization_is_refused() {
     let s = setup().await;
@@ -584,13 +585,8 @@ async fn a_late_authorization_is_refused() {
     let err = within("punch", p.punch(&s.caller, &s.relayed, s.host.identity()))
         .await
         .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            PunchError::Failed(mousse_net_core::punch::PunchFailure::Deadline)
-        ),
-        "{err}"
-    );
+    assert!(matches!(err, PunchError::TimedOut), "{err}");
+    assert_eq!(err.to_string(), "the direct QUIC connection timed out");
     s.host.stop().await;
 }
 
@@ -761,7 +757,7 @@ async fn a_refused_tuple_is_a_lost_race() {
     )
     .await;
     match result {
-        Err(PunchError::Failed(_)) => {}
+        Err(PunchError::Failed(_) | PunchError::TimedOut) => {}
         Err(e) => panic!("a lost race ended the punch with {e}"),
         Ok(_) => panic!("a refused tuple became a path"),
     }

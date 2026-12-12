@@ -148,10 +148,7 @@ pub fn reopened(shared: &Shared, core: &mut Core, id: &Value, map: &Map<String, 
 pub async fn on_change(shared: Arc<Shared>, change: NetChange) {
     applog::line(format!("network change: {change:?}"));
     // What direct tries found before this no longer holds (`direct-status`).
-    shared
-        .net_gen
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    shared.event(json!({"ev": "net.changed"}));
+    shared.network_changed();
     if let Some(browse) = &shared.info.browse {
         browse.forget().await;
     }
