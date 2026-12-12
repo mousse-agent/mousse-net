@@ -88,9 +88,11 @@ pub enum PunchError {
     Busy(u64),
     /// The attempt ended without a path.
     Failed(PunchFailure),
-    /// The host answered over UDP and a QUIC connection was started, but
-    /// it was not up and authorized by the attempt's deadline. Not
-    /// [`PunchFailure::Deadline`], which says no UDP reply came at all.
+    /// The deadline passed without proof that UDP went unanswered: the
+    /// host answered and a QUIC connection was started but not up and
+    /// authorized in time, or no ping was sent at all (no eligible
+    /// candidate). [`PunchFailure::Deadline`] is kept for pings sent and
+    /// never answered.
     TimedOut,
     /// The engine stream or the inner connection failed.
     Net(NetError),
@@ -771,8 +773,9 @@ impl Puncher {
         )
     }
 
-    async fn send(&self, t: Transmit) {
-        let _ = self.socket.send_raw(&t.packet, t.to).await;
+    /// Send one datagram; true when the socket took it.
+    async fn send(&self, t: Transmit) -> bool {
+        self.socket.send_raw(&t.packet, t.to).await.is_ok()
     }
 
     async fn send_outcome(&self, out: PacketOutcome) {
@@ -1306,6 +1309,8 @@ impl Puncher {
             std::collections::VecDeque::new();
         let mut authorizing: Option<(Authorizing, Reached, tokio::time::Instant)> = None;
         let mut tried: Vec<SocketAddr> = Vec::new();
+        // Whether any ping left the socket: only then can "no reply" be said.
+        let mut pinged = false;
         loop {
             // Start QUIC to working tuples, at most 3 at a time.
             for &to in attempt.working() {
@@ -1352,12 +1357,14 @@ impl Puncher {
             }
             let sends = attempt.poll(&mut os_rng(), self.now());
             for t in sends {
-                self.send(t).await;
+                pinged |= self.send(t).await;
             }
             if let AttemptStatus::Failed(why) = attempt.status() {
-                // A tuple answered and QUIC started on it: the connection,
-                // not the UDP, ran out of time.
-                if why == PunchFailure::Deadline && !tried.is_empty() {
+                // "No UDP reply" only when a ping was sent and nothing
+                // answered. A tuple that answered (QUIC started on it) or
+                // no ping sent at all (every candidate off-link, say) is
+                // the neutral timeout.
+                if why == PunchFailure::Deadline && (!tried.is_empty() || !pinged) {
                     return Err(PunchError::TimedOut);
                 }
                 return Err(PunchError::Failed(why));

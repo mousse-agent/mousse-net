@@ -1286,3 +1286,60 @@ async fn an_ipv6_relay_address_is_not_probed() {
     assert!(got.is_err(), "an observation probe went to an IPv6 relay");
     s.host.stop().await;
 }
+
+/// No candidate of the host is one this caller may ping (all off-link):
+/// no ping leaves, so the deadline proves nothing about UDP. It is the
+/// neutral timeout, never "no UDP reply".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deadline_with_no_ping_sent_is_not_no_reply() {
+    let s = setup().await;
+    let clock = Arc::new(mousse_net_io::ManualClock::new());
+    // This caller's only LAN is 10.9.9.0/24, loopback not on-link: the
+    // host's loopback candidate is off-link and never pinged.
+    let off_link: ViewFn = Arc::new(|ports: Ports| {
+        (
+            // Its own LAN candidate, so it offers (no NoPath).
+            ports
+                .v4
+                .map(|port| Candidate::new(SocketAddr::from(([10, 9, 9, 1], port))))
+                .into_iter()
+                .collect(),
+            LanScope {
+                lan_way: true,
+                interfaces: vec![mousse_net_core::punch::LanInterface {
+                    addr: "10.9.9.1".parse().unwrap(),
+                    prefix: 24,
+                }],
+                loopback: false,
+            },
+        )
+    });
+    let p = puncher_on(
+        clock.clone(),
+        SocketConfig {
+            v4: (Ipv4Addr::LOCALHOST, 0).into(),
+            ..SocketConfig::default()
+        },
+        off_link,
+    );
+    let ticking = clock.clone();
+    let ticker = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            ticking.advance_mono(100);
+        }
+    });
+    let err = within("punch", p.punch(&s.caller, &s.relayed, s.host.identity()))
+        .await
+        .unwrap_err();
+    ticker.abort();
+    assert!(
+        !matches!(
+            err,
+            PunchError::Failed(mousse_net_core::punch::PunchFailure::Deadline)
+        ),
+        "no ping was sent, yet: {err}"
+    );
+    assert!(matches!(err, PunchError::TimedOut), "{err}");
+    s.host.stop().await;
+}

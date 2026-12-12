@@ -718,8 +718,9 @@ async fn work<E: Env>(
 /// Why a punch found no QUIC path, as `path.direct` names it: `off` (off
 /// here), `host_off`, `unsupported` (the host is too old), `no_answer`
 /// (no UDP reply before the deadline: a firewall or NAT that drops it),
-/// `quic_timeout` (the host answered over UDP but the QUIC connection
-/// wasn't up in time), `no_path` (no address either side could try), `refused` (the host said
+/// `quic_timeout` (the deadline passed without proof UDP went unanswered:
+/// the host answered but the QUIC connection wasn't up in time, or no
+/// ping could be sent at all), `no_path` (no address either side could try), `refused` (the host said
 /// no), or a connection error's own code.
 pub(super) fn punch_miss(e: &PunchError) -> paths::DirectMiss {
     let why: String = match e {
@@ -727,9 +728,9 @@ pub(super) fn punch_miss(e: &PunchError) -> paths::DirectMiss {
         PunchError::HostDisabled => "host_off".into(),
         PunchError::Unsupported => "unsupported".into(),
         PunchError::Busy(_) => "busy".into(),
-        // No UDP reply by the deadline.
+        // Pings were sent and none was answered by the deadline.
         PunchError::Failed(PunchFailure::Deadline) => "no_answer".into(),
-        // The host answered; the QUIC connection didn't finish in time.
+        // The deadline, without proof UDP went unanswered.
         PunchError::TimedOut => "quic_timeout".into(),
         PunchError::Failed(PunchFailure::NoPath) => "no_path".into(),
         PunchError::Failed(PunchFailure::Refused(_)) => "refused".into(),
