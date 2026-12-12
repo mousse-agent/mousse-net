@@ -267,6 +267,9 @@ struct Shared {
     engine: Arc<Engine>,
     /// Direct QUIC (Phase 7).
     quic: quic::Quic,
+    /// Network changes and wakes seen so far: a direct try that started
+    /// before one says nothing about the network now (`path.direct`).
+    net_gen: std::sync::atomic::AtomicU64,
 }
 
 /// One chunk from the app for the engine.
@@ -510,6 +513,7 @@ impl App {
             ssh: info.ssh.clone(),
             direct_denied,
             quic: quic::Quic::new(&limits, loopback),
+            net_gen: std::sync::atomic::AtomicU64::new(0),
             info,
             limits,
             engine,
@@ -683,6 +687,11 @@ impl App {
 }
 
 impl Shared {
+    /// The network generation now (see `net_gen`).
+    fn net_gen(&self) -> u64 {
+        self.net_gen.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn end(&self, end: End) {
         self.ended.send_if_modified(|v| {
             if v.is_none() {

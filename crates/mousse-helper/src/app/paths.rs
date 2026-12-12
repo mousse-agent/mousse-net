@@ -676,9 +676,14 @@ async fn relay_first(shared: &Shared, record: &PeerRecord, pin: IdentityPublicKe
     }
 }
 
-/// `{kind, class}` for `conn.up`.
+/// `{kind, class, address}` for `conn.up` and `path.direct`: `address` is
+/// the exact route dialled, as the host's stored candidates write it.
 pub fn route_json(reached: &Reached) -> Value {
-    json!({"kind": reached.route.kind().name(), "class": reached.class.name()})
+    json!({
+        "kind": reached.route.kind().name(),
+        "class": reached.class.name(),
+        "address": reached.route.uri(),
+    })
 }
 
 /// `approvals.list {identity?}`.
@@ -1014,6 +1019,7 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
         let Ok(record) = find_peer(&shared, &pin) else {
             return;
         };
+        let net_gen = shared.net_gen();
         let tried = {
             // One dial at a time per host, the keeper's and `dial`'s too.
             let lock = shared.keep.lock_for(pin);
@@ -1053,6 +1059,7 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
                     &shared,
                     &pin,
                     relay,
+                    net_gen,
                     DirectMiss {
                         kind: "direct",
                         why: kept_why(direct).into(),
@@ -1070,7 +1077,7 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
                     "no direct path to {}: {e}; staying on the relay",
                     short_id(&pin)
                 ));
-                direct_missed(&shared, &pin, relay, DirectMiss::of("direct", &e));
+                direct_missed(&shared, &pin, relay, net_gen, DirectMiss::of("direct", &e));
                 return;
             }
             Err(e) => {
@@ -1078,7 +1085,7 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
                     "no direct path to {} yet: {e}; trying again in {wait:?}",
                     short_id(&pin)
                 ));
-                direct_missed(&shared, &pin, relay, DirectMiss::of("direct", &e));
+                direct_missed(&shared, &pin, relay, net_gen, DirectMiss::of("direct", &e));
             }
         }
         tokio::time::sleep(wait).await;
@@ -1087,12 +1094,13 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
 }
 
 /// Why a direct path that came up did not take over: `slower` when it
-/// answered, `no_answer` when its pings did not.
+/// answered, `silent` when its pings did not (not `no_answer`, a punch
+/// that got no UDP reply at all).
 pub(super) fn kept_why(direct: Option<Duration>) -> &'static str {
     if direct.is_some() {
         "slower"
     } else {
-        "no_answer"
+        "silent"
     }
 }
 
@@ -1146,8 +1154,13 @@ pub(super) fn direct_missed(
     shared: &Shared,
     pin: &IdentityPublicKey,
     relay: u64,
+    net_gen: u64,
     miss: DirectMiss,
 ) {
+    // A try that began before a network change says nothing about now.
+    if shared.net_gen() != net_gen {
+        return;
+    }
     let mut event = json!({
         "ev": "path.direct",
         "identity": hex(pin.as_bytes()),
@@ -1874,5 +1887,21 @@ mod dial_state_tests {
             s.step(E::Look { has_path: false }, later, W, 3).1,
             A::Dial(3)
         );
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::{kept_reason, kept_why};
+    use std::time::Duration;
+
+    #[test]
+    fn a_path_that_answered_is_slower_and_a_silent_one_is_not_a_punch_miss() {
+        let measured = Some(Duration::from_millis(80));
+        assert_eq!(kept_why(measured), "slower");
+        assert_eq!(kept_why(None), "silent");
+        assert_ne!(kept_why(None), "no_answer");
+        assert!(kept_reason("direct QUIC", None).contains("did not answer pings"));
+        assert!(kept_reason("tcp://10.0.0.2:1", measured).contains("slower"));
     }
 }

@@ -157,6 +157,9 @@ struct Case {
     /// Before B starts again, the proxy stops passing anything: A can only
     /// be reached through the relay.
     direct_cut: bool,
+    /// B lists its interfaces from this file (`MOUSSE_HELPER_INTERFACES_FILE`),
+    /// so a test can change B's network.
+    interfaces: Option<std::path::PathBuf>,
 }
 
 fn setup_case(tag: &str, case: Case) -> Fx {
@@ -168,6 +171,7 @@ fn setup_case(tag: &str, case: Case) -> Fx {
         relay_silent,
         remove_grant,
         direct_cut,
+        interfaces,
     } = case;
     let relay = Relay::start();
     let a_end = Endpoint::init(&format!("{tag}a"));
@@ -241,7 +245,18 @@ fn setup_case(tag: &str, case: Case) -> Fx {
         env.push(("TEST_CLASS_MAP", map));
     }
     env.extend_from_slice(&b_env);
-    b = b_end.app("peerB", &env);
+    b = match &interfaces {
+        Some(file) => {
+            env.push(("IFACE_POLL_MS", "100"));
+            b_end.app_raw(
+                "peerB",
+                &env,
+                0,
+                &[("MOUSSE_HELPER_INTERFACES_FILE", file.as_path())],
+            )
+        }
+        None => b_end.app("peerB", &env),
+    };
     b.hello();
     Fx {
         _relay: relay,
@@ -354,7 +369,9 @@ fn a_slower_direct_path_does_not_take_over() {
     assert_eq!(why["identity"], fx.a.identity.as_str(), "{why}");
     assert!(why["direct_ms"].as_u64().unwrap() >= 100, "{why}");
     assert!(why["relay_ms"].is_u64(), "{why}");
-    // It names the route that answered, which was not the LAN (that wins).
+    // It names the exact route that answered, which was not the LAN (that
+    // wins).
+    assert_eq!(why["route"]["address"], fx.proxy.route.as_str(), "{why}");
     assert!(why["route"]["kind"].is_string(), "{why}");
     assert!(
         why["route"]["class"].as_str().is_some_and(|c| c != "lan"),
@@ -399,6 +416,9 @@ fn a_direct_route_that_fails_is_reported_and_the_relay_kept() {
         "{why}"
     );
     assert!(why.get("direct_ms").is_none(), "{why}");
+    // Nothing came up: the miss is about the search as a whole, so it names
+    // no route the app could pin it on.
+    assert!(why.get("route").is_none(), "{why}");
     let log = fx.b.dir.join("helper.log");
     wait_until("B logged why it stays on the relay", || {
         std::fs::read_to_string(&log).is_ok_and(|t| t.contains("no direct path to"))
@@ -409,6 +429,33 @@ fn a_direct_route_that_fails_is_reported_and_the_relay_kept() {
     wait_until("A logged the relayed inbound's route", || {
         fx._a_end.log().contains("(in) over relay relay")
     });
+}
+
+/// A network change tells the app that what direct tries found before no
+/// longer holds (`net.changed`); the relay keeps carrying the session.
+#[test]
+fn a_network_change_tells_the_app_and_keeps_the_relay() {
+    let dir = std::env::temp_dir().join(format!("mnet-rf7-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("interfaces.txt");
+    std::fs::write(&file, "wlan0 192.168.1.20 up\n").unwrap();
+    let mut fx = setup_case(
+        "rf7",
+        Case {
+            direct_cut: true,
+            interfaces: Some(file.clone()),
+            ..Case::default()
+        },
+    );
+    let relayed = nth_up(&fx.b, 0);
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    let relayed = relayed["conn"].as_u64().unwrap();
+    fx.b.event("path.direct", |m| m["conn"] == relayed);
+    assert!(fx.b.events("net.changed").is_empty());
+    std::fs::write(&file, "wlan0 10.0.0.7 up\n").unwrap();
+    fx.b.event("net.changed", |_| true);
+    carry(&mut fx.b, relayed, &mut fx.a, b"still relayed");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The LAN wins over a relay whatever the round trips.

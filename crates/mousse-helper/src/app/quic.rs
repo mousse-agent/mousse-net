@@ -766,22 +766,23 @@ async fn attempt(
     if !punches_for(&record.role) {
         return Tried::Stop;
     }
+    let net_gen = shared.net_gen();
     let (conn, reached) = match puncher.punch(&shared.caller, relayed, pin).await {
         Ok(won) => won,
         Err(e @ PunchError::Busy(secs)) => {
             // The host answered that it is busy: this try ended, the next
             // comes when it said.
-            paths::direct_missed(shared, &pin, relay, punch_miss(&e));
+            paths::direct_missed(shared, &pin, relay, net_gen, punch_miss(&e));
             return Tried::Busy(secs);
         }
         Err(e @ (PunchError::Disabled | PunchError::HostDisabled | PunchError::Unsupported)) => {
             applog::line(format!("no direct QUIC to {}: {e}", short_id(&pin)));
-            paths::direct_missed(shared, &pin, relay, punch_miss(&e));
+            paths::direct_missed(shared, &pin, relay, net_gen, punch_miss(&e));
             return Tried::Stop;
         }
         Err(e) => {
             applog::line(format!("no direct QUIC to {} yet: {e}", short_id(&pin)));
-            paths::direct_missed(shared, &pin, relay, punch_miss(&e));
+            paths::direct_missed(shared, &pin, relay, net_gen, punch_miss(&e));
             return Tried::Failed;
         }
     };
@@ -798,6 +799,7 @@ async fn attempt(
             shared,
             &pin,
             relay,
+            net_gen,
             paths::DirectMiss {
                 kind: "quic",
                 why: paths::kept_why(direct).into(),
