@@ -388,6 +388,27 @@ fn print_line(line: impl AsRef<str>) {
     crate::applog::line(line);
 }
 
+/// Refused inbound connections, logged at most once per
+/// `REFUSED_LOG_MS` with their count: a computer that keeps dialing with
+/// a pin this host refuses (each one fails its TLS handshake) writes one
+/// line per period, not one per dial.
+fn log_refused(why: String) {
+    static LOG: std::sync::OnceLock<Mutex<crate::front::DropLog>> = std::sync::OnceLock::new();
+    let log = LOG.get_or_init(|| {
+        Mutex::new(crate::front::DropLog::named(
+            "refused",
+            crate::limits::ms(crate::limits::helper().refused_log_ms()),
+        ))
+    });
+    let line = log
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .note(why, std::time::Instant::now());
+    if let Some(line) = line {
+        print_line(line);
+    }
+}
+
 /// Run step 1 and step 2 on an inbound pipe that holds `slot`; the host
 /// keeps the place until the connection is live or closed. `None` if it
 /// was refused.
@@ -400,7 +421,7 @@ async fn accept_holding<P: Pipe>(
     let conn = match host.accept_admitted(pipe, slot).await {
         Ok(conn) => conn,
         Err(e) => {
-            print_line(format!("refused {addr}: {e}"));
+            log_refused(format!("{addr}: {e}"));
             return None;
         }
     };
