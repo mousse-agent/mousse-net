@@ -285,16 +285,13 @@ impl fmt::Display for PunchReport {
             write!(f, ", {n} {}", why.name())?;
         }
         let failed: usize = self.send_errors.iter().map(|(_, n)| n).sum();
-        write!(
-            f,
-            "; pings {} sent, {failed} refused",
-            self.stats.pings_sent
-        )?;
+        let st = &self.stats;
+        write!(f, "; pings {} sent", st.pings_sent)?;
+        by_class(f, &st.sent_by)?;
+        write!(f, ", {failed} refused")?;
         for (kind, n) in &self.send_errors {
             write!(f, " ({n} {kind})")?;
         }
-        let st = &self.stats;
-        by_class(f, &st.sent_by)?;
         write!(f, "; received {} pings", st.pings_in)?;
         by_class(f, &st.pings_in_by)?;
         if st.pings_refused > 0 {

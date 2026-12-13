@@ -29,7 +29,7 @@ control = [
 
 [[check]]
 id = "phase7.sim-punch"
-title = "Simulator: direct QUIC punching in a seeded datagram world with NAT boxes (mapping and filtering endpoint-independent, address-dependent or address-and-port-dependent, mapping timeouts, hairpin), UDP blocked, loss, delay and reorder; every row of the NAT table, forged and replayed observe probes, a stale token, a v1 relay, a peer without punch, a candidate flood, revocation and network change mid-attempt, both directions at once"
+title = "Simulator: direct QUIC punching in a seeded datagram world with NAT boxes (mapping and filtering endpoint-independent, address-dependent or address-and-port-dependent, mapping timeouts, hairpin), UDP blocked, loss, delay and reorder; every row of the NAT table, forged and replayed observe probes, a stale token, a v1 relay, a peer without punch, a candidate flood, revocation and network change mid-attempt, both directions at once, a caller off the hosts' LAN with an overlapping private range, and two hosts behind one public address called at once (each call completes only on a tuple that reaches its own host)"
 plan = "docs/phase7-quic-design.md §4.5, §7 and §8 (slice 6)"
 targets = ["linux-x64"]
 judge = "marker"
@@ -60,6 +60,11 @@ args = ["--bug", "nat-keeps-expired-mappings"]
 name = "quic-completes-after-revoke"
 breaks = "the simulated caller completes QUIC after the host removed its grant"
 args = ["--bug", "quic-completes-after-revoke"]
+
+[[check.control]]
+name = "punch-replies-by-address"
+breaks = "the simulated caller matches a host's QUIC reply to its call by IP address alone, so with two hosts behind one public address one host's reply completes the other's call"
+args = ["--bug", "punch-replies-by-address"]
 
 [[check]]
 id = "phase7.quic-session"
