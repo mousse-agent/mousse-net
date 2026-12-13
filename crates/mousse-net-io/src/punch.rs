@@ -2172,10 +2172,11 @@ impl Puncher {
                 }
             }
             let sends = attempt.poll(&mut os_rng(), self.now());
+            // Counters first: a cancel while a send waits reports them.
+            diag.stats = attempt.stats();
             for t in sends {
                 pinged |= self.send(t).await;
             }
-            diag.stats = attempt.stats();
             if let AttemptStatus::Failed(why) = attempt.status() {
                 return Err(ended(why, pinged, !tried.is_empty()));
             }
@@ -2225,8 +2226,8 @@ impl Puncher {
             tokio::select! {
                 Some(d) = rx.recv() => {
                     let out = attempt.on_datagram(&mut os_rng(), d.from, &d.bytes, self.now());
-                    self.send_outcome(out).await;
                     diag.stats = attempt.stats();
+                    self.send_outcome(out).await;
                 }
                 Some(done) = connects.join_next(), if !connects.is_empty() => {
                     if let Ok(Some(won)) = done {
