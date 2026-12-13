@@ -2173,3 +2173,31 @@ async fn a_shared_observation_that_ran_out_leaves_the_joined_punch_to_observe() 
     caller.reopened(&conn).unwrap();
     mac.stop().await;
 }
+
+/// A network change on the host after an attempt won, while its report
+/// still waits on the relay leg, does not turn that report into
+/// "cancelled": the attempt keeps what it saw.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_network_change_after_a_win_keeps_the_hosts_won_report() {
+    let caller = Arc::new(new_caller(new_signer()));
+    let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let pc = paired_host(&caller, "phone", view_once_up(up)).await;
+    let phone = puncher_on(
+        Arc::new(mousse_net_io::SystemClock::new()),
+        SocketConfig {
+            v4: (Ipv4Addr::LOCALHOST, 0).into(),
+            ..SocketConfig::default()
+        },
+        loopback_view(),
+    );
+    let relayed = relayed_to(&caller, &pc).await;
+    let (conn, _) = within("punch", phone.punch(&caller, &relayed, pc.host.identity()))
+        .await
+        .expect("the PC goes direct");
+    caller.reopened(&conn).unwrap();
+    pc.punch.network_changed();
+    let host_side = report_of(&pc.reports, Leg::Host, caller.identity(), 0).await;
+    assert_eq!(host_side.outcome, "won", "{host_side}");
+    assert!(host_side.stats.acks_in >= 1, "{host_side}");
+    pc.host.stop().await;
+}

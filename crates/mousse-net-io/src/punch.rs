@@ -193,8 +193,11 @@ impl OwnCandidates {
     }
 }
 
-/// What one punch attempt saw, on one side: counts and reasons only,
-/// never an address, an attempt id or a key, so it may be logged. Given to
+/// What one punch attempt saw, on one side. Its text (`Display`) is
+/// counts and reasons only, never an address, an attempt id or a key, so
+/// it may be logged; the struct also carries the peer's identity
+/// ([`PunchReport::peer`]) for the embedder to file it under, which a sink
+/// must not log or send on. Given to
 /// the sink set with [`Puncher::set_report_sink`] when the attempt ends
 /// (the caller's when [`Puncher::punch`] returns, the host's when the
 /// armed attempt is over).
@@ -422,10 +425,24 @@ struct HostState {
     attempts: HashMap<PunchAttemptId, (quinn::ServerConfig, Expect)>,
     expires: HashMap<PunchAttemptId, Millis>,
     /// Bumped each time every armed attempt is cancelled (a network
-    /// change, the switch off): an attempt armed before it reports itself
-    /// cancelled, not whatever a later attempt with its id did.
+    /// change, the switch off). An attempt armed before it reports from
+    /// `ended`, never from a later attempt that reuses its id.
     epoch: u64,
+    /// Attempts armed in this epoch whose report has not been made.
+    pending: Vec<PunchAttemptId>,
+    /// What each pending attempt had seen (and its refused sends) when its
+    /// epoch ended, by (id, epoch): kept for its report.
+    ended: HashMap<(PunchAttemptId, u64), EndedReport>,
 }
+
+/// An attempt's report material, kept across a cancel.
+type EndedReport = (
+    Option<(
+        PingStats,
+        Option<mousse_net_core::punch::attempt::AttemptEnd>,
+    )>,
+    Vec<(&'static str, usize)>,
+);
 
 /// Hands a won host-side connection to the host's normal serving.
 pub type OnConnection = Arc<dyn Fn(Connection) + Send + Sync>;
@@ -728,6 +745,8 @@ impl Puncher {
                 attempts: HashMap::new(),
                 expires: HashMap::new(),
                 epoch: 0,
+                pending: Vec::new(),
+                ended: HashMap::new(),
             }),
             host_wake: Arc::new(Notify::new()),
             admission: Admission::new(),
@@ -1220,6 +1239,19 @@ impl Puncher {
         }
         host.attempts.clear();
         host.expires.clear();
+        // Each pending attempt keeps what it had seen (a won one stays won)
+        // and its own refused sends, before an id can be reused.
+        let now = self.now();
+        let epoch = host.epoch;
+        for id in std::mem::take(&mut host.pending) {
+            let report = host.punch.report(id, now);
+            let errors = lock(&self.send_errors).remove(&id).unwrap_or_default();
+            if host.ended.len() >= MAX_TOKENS {
+                // Diagnostics only: start over rather than grow.
+                host.ended.clear();
+            }
+            host.ended.insert((id, epoch), (report, errors));
+        }
         host.epoch = host.epoch.wrapping_add(1);
     }
 
@@ -1396,6 +1428,9 @@ impl Puncher {
                     now,
                 );
                 if matches!(answer.status, AnswerStatus::Go { .. }) {
+                    if st.pending.len() < MAX_TOKENS {
+                        st.pending.push(offer.attempt);
+                    }
                     let pins = OuterPins::new();
                     pins.insert(from_core(offer.caller_pin));
                     if let Ok(config) = server_config(&key, pins, 16) {
@@ -1456,11 +1491,16 @@ impl Puncher {
         let (outcome, stats, send_errors) = match answer.status {
             AnswerStatus::Go { .. } => {
                 let mut st = lock(&self.host);
-                let report = (st.epoch == armed_epoch)
-                    .then(|| st.punch.report(offer.attempt, self.now()))
-                    .flatten();
+                let (report, errors) = if st.epoch == armed_epoch {
+                    st.pending.retain(|id| *id != offer.attempt);
+                    let report = st.punch.report(offer.attempt, self.now());
+                    (report, self.take_send_errors(Some(offer.attempt)))
+                } else {
+                    st.ended
+                        .remove(&(offer.attempt, armed_epoch))
+                        .unwrap_or_default()
+                };
                 drop(st);
-                let errors = self.take_send_errors(Some(offer.attempt));
                 match report {
                     Some((stats, Some(end))) => (end.name(), stats, errors),
                     Some((stats, None)) => ("armed", stats, errors),
