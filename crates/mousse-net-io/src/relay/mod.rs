@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use mousse_net_core::relay::{close, Class, RefuseReason, RelayClientKey, RelayId, RelayMessage};
 
-pub use observe::{Datagram, ObserveToken, Observer};
+pub use observe::{Datagram, ObserveToken, Observed, Observer};
 pub use outer::{CloseWatch, RelayAddr, RelayLink, WsPipe};
 pub use target::{AllowSet, Proof, TargetCommand, TargetEvent, TargetLink};
 

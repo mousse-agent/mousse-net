@@ -99,6 +99,39 @@ impl<D: Datagram> Observer<D> {
             .ok()
             .flatten()
     }
+
+    /// [`Observer::observe`], all of it (the wait for this socket's turn
+    /// included) ending by `by`, and saying whether the turn never came in
+    /// time ([`Observed::Queued`]: nothing was sent) or the relay gave no
+    /// valid answer ([`Observed::NoReply`]).
+    pub async fn observe_by(&self, token: &ObserveToken, by: tokio::time::Instant) -> Observed {
+        let Ok(_turn) = tokio::time::timeout_at(by, self.turn.lock()).await else {
+            return Observed::Queued;
+        };
+        // A turn taken at or after `by` (the timeout polls the lock first)
+        // sends nothing.
+        let start = tokio::time::Instant::now();
+        if start >= by {
+            return Observed::Queued;
+        }
+        let deadline = (start + Duration::from_millis(OBSERVE_TIMEOUT_MS)).min(by);
+        match tokio::time::timeout_at(deadline, run(token, &self.socket, start, deadline)).await {
+            Ok(Some(addr)) => Observed::Got(addr),
+            _ => Observed::NoReply,
+        }
+    }
+}
+
+/// What [`Observer::observe_by`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Observed {
+    /// The address the relay saw.
+    Got(SocketAddr),
+    /// Probes went out and no valid answer came in time.
+    NoReply,
+    /// Other observations held the socket until the time ran out: no
+    /// probe was sent.
+    Queued,
 }
 
 async fn run<D: Datagram>(
@@ -142,5 +175,64 @@ async fn run<D: Datagram>(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mousse_net_core::relay::ObserveSecret;
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+
+    /// A relay UDP address where nothing answers.
+    async fn silent() -> (tokio::net::UdpSocket, SocketAddr) {
+        let s = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let at = s.local_addr().unwrap();
+        (s, at)
+    }
+
+    /// A report must tell "asked, no answer" from "never got to ask": with
+    /// a relay that does not answer, the run is `NoReply` by its end; a run
+    /// whose end comes while another holds the socket is `Queued`, and
+    /// sends nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_reply_and_queued_are_told_apart() {
+        let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let observer = Arc::new(Observer::new(socket));
+        let (relay, at) = silent().await;
+        let token = ObserveToken::new(ObserveSecret::from_bytes([1; 32]), at);
+        let now = tokio::time::Instant::now();
+        let holder = {
+            let (observer, token) = (observer.clone(), token.clone());
+            tokio::spawn(async move {
+                observer
+                    .observe_by(&token, now + Duration::from_millis(400))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let other = ObserveToken::new(ObserveSecret::from_bytes([2; 32]), at);
+        let queued = observer
+            .observe_by(
+                &other,
+                tokio::time::Instant::now() + Duration::from_millis(100),
+            )
+            .await;
+        assert_eq!(queued, Observed::Queued);
+        assert_eq!(holder.await.unwrap(), Observed::NoReply);
+        // Only the holder's probes reached the relay (0 and 200 ms).
+        let mut buf = [0u8; 128];
+        let mut probes = 0;
+        while let Ok(Ok(_)) =
+            tokio::time::timeout(Duration::from_millis(50), relay.recv_from(&mut buf)).await
+        {
+            probes += 1;
+        }
+        assert_eq!(probes, 2);
     }
 }

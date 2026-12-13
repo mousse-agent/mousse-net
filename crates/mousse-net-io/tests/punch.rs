@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use common::*;
 use mousse_net_core::punch::{Candidate, LanScope, PUNCH_LABEL};
-use mousse_net_io::punch::{Ports, PunchError, Puncher, ViewFn};
+use mousse_net_io::punch::{Leg, Ports, PunchError, PunchReport, Puncher, ViewFn};
 use mousse_net_io::quic::{Socket, SocketConfig};
 use mousse_net_io::{Caller, Connection, Host};
 use tokio::net::TcpListener;
@@ -1660,14 +1660,378 @@ async fn an_observation_from_before_a_network_change_is_not_reused() {
     mac.stop().await;
 }
 
+// ---- Paired runs with two hosts at once, and what each attempt reports ----
+
+/// One host of a paired run: its puncher, the reports it gave, and the
+/// listener its "relayed" connections come in on.
+struct PairedHost {
+    host: TestHost,
+    punch: Arc<Puncher>,
+    reports: Arc<std::sync::Mutex<Vec<PunchReport>>>,
+    addr: SocketAddr,
+}
+
+/// Collects every report a puncher gives.
+fn collect(punch: &Puncher) -> Arc<std::sync::Mutex<Vec<PunchReport>>> {
+    let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = reports.clone();
+    punch.set_report_sink(Some(Arc::new(move |r: PunchReport| {
+        sink.lock().unwrap().push(r);
+    })));
+    reports
+}
+
+/// The loopback view while `has_address` holds; before that, none: no
+/// candidate and no LAN interface, as a computer that started before its
+/// network came up.
+fn view_once_up(has_address: Arc<std::sync::atomic::AtomicBool>) -> ViewFn {
+    let up = loopback_view();
+    Arc::new(move |ports: Ports| {
+        if has_address.load(std::sync::atomic::Ordering::SeqCst) {
+            up(ports)
+        } else {
+            (
+                Vec::new(),
+                LanScope {
+                    lan_way: true,
+                    interfaces: vec![],
+                    loopback: false,
+                },
+            )
+        }
+    })
+}
+
+async fn paired_host(caller: &Caller, name: &str, view: ViewFn) -> PairedHost {
+    let mut host = TestHost::start(new_signer()).await;
+    drop(pair(caller, &mut host, name).await);
+    let punch = puncher_on(
+        host.clock.clone(),
+        SocketConfig {
+            v4: (Ipv4Addr::LOCALHOST, 0).into(),
+            ..SocketConfig::default()
+        },
+        view,
+    );
+    let reports = collect(&punch);
+    punch.serve_host(
+        host.host.clone(),
+        Arc::new(|conn| {
+            tokio::spawn(serve_echo(conn, Arc::new(AtomicUsize::new(0))));
+        }),
+    );
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    {
+        let (h, p) = (host.host.clone(), punch.clone());
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                if let Ok(conn) = h.accept_relay(tcp).await {
+                    serve(h.clone(), p.clone(), conn);
+                }
+            }
+        });
+    }
+    PairedHost {
+        host,
+        punch,
+        reports,
+        addr,
+    }
+}
+
+/// A new "relayed" connection from `caller` to `host` (a reconnect).
+async fn relayed_to(caller: &Caller, host: &PairedHost) -> Connection {
+    let pipe = tokio::net::TcpStream::connect(host.addr).await.unwrap();
+    let conn = within("relayed dial", caller.dial(pipe, host.host.identity()))
+        .await
+        .unwrap();
+    conn.hello_minor().await;
+    conn
+}
+
+/// The one report `reports` has from `leg` about `peer`, once it came.
+async fn report_of(
+    reports: &std::sync::Mutex<Vec<PunchReport>>,
+    leg: Leg,
+    peer: mousse_net_core::identity::IdentityPublicKey,
+    nth: usize,
+) -> PunchReport {
+    within("the report", async {
+        loop {
+            let found = reports
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.leg == leg && r.peer == peer)
+                .nth(nth)
+                .cloned();
+            if let Some(r) = found {
+                return r;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+}
+
+/// The incident, rebuilt: one phone punches to two computers at once. The
+/// "PC" goes direct; the "Mac" answers and pings, but its OS refuses every
+/// punch send ("no route to host", what macOS gives a program without
+/// local network permission), so the phone's attempt ends at its
+/// deadline, unanswered. Before these reports neither side said anything beyond
+/// "Deadline". Now the phone's report shows its pings went out and nothing
+/// came back, and the Mac's shows it heard the phone but every send of its
+/// own was refused, and why. Lifted, a reconnect punches through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_hosts_at_once_the_refused_one_says_why_and_recovers() {
+    let caller = Arc::new(new_caller(new_signer()));
+    let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let pc = paired_host(&caller, "phone", view_once_up(up.clone())).await;
+    let mac = paired_host(&caller, "phone", view_once_up(up)).await;
+    let phone = puncher_on(
+        Arc::new(mousse_net_io::SystemClock::new()),
+        SocketConfig {
+            v4: (Ipv4Addr::LOCALHOST, 0).into(),
+            ..SocketConfig::default()
+        },
+        loopback_view(),
+    );
+    let phone_reports = collect(&phone);
+    let to_pc = relayed_to(&caller, &pc).await;
+    let to_mac = relayed_to(&caller, &mac).await;
+    mac.punch
+        .socket()
+        .test_refuse(Some(std::io::ErrorKind::HostUnreachable));
+
+    let (pc_won, mac_failed) = tokio::join!(
+        within("PC punch", phone.punch(&caller, &to_pc, pc.host.identity())),
+        within(
+            "Mac punch",
+            phone.punch(&caller, &to_mac, mac.host.identity())
+        ),
+    );
+    let (pc_conn, _) = pc_won.expect("the PC goes direct");
+    caller.reopened(&pc_conn).unwrap();
+    assert!(
+        matches!(mac_failed, Err(PunchError::Unanswered)),
+        "{mac_failed:?}"
+    );
+
+    let won = report_of(&phone_reports, Leg::Caller, pc.host.identity(), 0).await;
+    assert_eq!(won.outcome, "won", "{won}");
+    let missed = report_of(&phone_reports, Leg::Caller, mac.host.identity(), 0).await;
+    assert_eq!(missed.outcome, "unanswered", "{missed}");
+    assert!(missed.answered && missed.stats.targets >= 1, "{missed}");
+    assert!(missed.stats.pings_sent >= 1, "{missed}");
+    assert_eq!(missed.stats.pings_in, 0, "{missed}");
+    assert_eq!(missed.stats.acks_in, 0, "{missed}");
+    assert!(missed.send_errors.is_empty(), "{missed}");
+    // No relay observed anything here: there was no token.
+    assert_eq!(
+        missed.observed,
+        Err(mousse_net_io::punch::ObserveMiss::NoToken)
+    );
+
+    // The Mac's side, once its armed lifetime is over.
+    let phone_id = caller.identity();
+    let mac_side = report_of(&mac.reports, Leg::Host, phone_id, 0).await;
+    assert_eq!(mac_side.outcome, "expired", "{mac_side}");
+    assert!(
+        mac_side.stats.pings_in >= 1,
+        "it heard the phone: {mac_side}"
+    );
+    let refused: usize = mac_side
+        .send_errors
+        .iter()
+        .filter(|(kind, _)| *kind == "host_unreachable")
+        .map(|(_, n)| n)
+        .sum();
+    assert!(refused >= 1, "{mac_side}");
+    assert!(
+        mac_side.to_string().contains("refused (")
+            && mac_side.to_string().contains("host_unreachable"),
+        "{mac_side}"
+    );
+    let pc_side = report_of(&pc.reports, Leg::Host, phone_id, 0).await;
+    assert_eq!(pc_side.outcome, "won", "{pc_side}");
+
+    // Lifted (the permission given), past the grant's cooldown, and on a
+    // new relayed connection: the next attempt goes through.
+    mac.punch.socket().test_refuse(None);
+    mac.host
+        .clock
+        .advance_mono(mousse_net_core::punch::attempt::GRANT_COOLDOWN_MS);
+    // The reconnect: the old relayed connection ends, a new one comes up.
+    to_mac.close(mousse_net_core::ErrorCode::NoError);
+    within("the old relayed path closes", to_mac.closed()).await;
+    let again = relayed_to(&caller, &mac).await;
+    let result = within(
+        "Mac punch again",
+        phone.punch(&caller, &again, mac.host.identity()),
+    )
+    .await;
+    if result.is_err() {
+        let p = report_of(&phone_reports, Leg::Caller, mac.host.identity(), 1).await;
+        let m = report_of(&mac.reports, Leg::Host, phone_id, 1).await;
+        panic!("{result:?}\nphone: {p}\nmac: {m}");
+    }
+    let (conn, _) = result.unwrap();
+    caller.reopened(&conn).unwrap();
+    let mut stream = open_echo(&conn).await;
+    assert_echo(&mut stream, b"direct at last").await;
+    let won = report_of(&phone_reports, Leg::Caller, mac.host.identity(), 1).await;
+    assert_eq!(won.outcome, "won", "{won}");
+    // The retry is counted as such and carries nothing of the first
+    // attempt: its own pings and acks, no refused send.
+    assert_eq!((missed.try_no, won.try_no), (1, 2), "{missed} / {won}");
+    assert!(won.stats.acks_in >= 1 && won.stats.working >= 1, "{won}");
+    assert!(won.send_errors.is_empty(), "{won}");
+    let mac_again = report_of(&mac.reports, Leg::Host, phone_id, 1).await;
+    assert_eq!((mac_side.try_no, mac_again.try_no), (1, 2));
+    assert_eq!(mac_again.outcome, "won", "{mac_again}");
+    assert!(mac_again.send_errors.is_empty(), "{mac_again}");
+    // Each side labels its peers by a number of its own, not an identity.
+    assert_ne!(
+        won.peer_label,
+        report_of(&phone_reports, Leg::Caller, pc.host.identity(), 0)
+            .await
+            .peer_label
+    );
+    let all: Vec<PunchReport> = phone_reports
+        .lock()
+        .unwrap()
+        .iter()
+        .chain(mac.reports.lock().unwrap().iter())
+        .chain(pc.reports.lock().unwrap().iter())
+        .cloned()
+        .collect();
+    for r in &all {
+        let text = r.to_string();
+        assert!(!text.contains("127.0.0.1"), "an address in {text}");
+        assert!(
+            !text.contains(&mousse_net_io::store::short_id(&r.peer)),
+            "an id in {text}"
+        );
+    }
+    pc.host.stop().await;
+    mac.host.stop().await;
+}
+
+/// A host that started with no usable interface offers nothing and has no
+/// LAN scope: with no observation either, it answers `no_udp` and both
+/// reports say so. Once its address appears, the next attempt (no
+/// cooldown: nothing was armed) goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_with_no_usable_interface_is_reached_once_an_address_appears() {
+    let caller = Arc::new(new_caller(new_signer()));
+    let up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mac = paired_host(&caller, "phone", view_once_up(up.clone())).await;
+    let phone = puncher_on(
+        Arc::new(mousse_net_io::SystemClock::new()),
+        SocketConfig {
+            v4: (Ipv4Addr::LOCALHOST, 0).into(),
+            ..SocketConfig::default()
+        },
+        loopback_view(),
+    );
+    let phone_reports = collect(&phone);
+    let relayed = relayed_to(&caller, &mac).await;
+    let missed = within("punch", phone.punch(&caller, &relayed, mac.host.identity())).await;
+    assert!(
+        matches!(
+            missed,
+            Err(PunchError::Failed(
+                mousse_net_core::punch::PunchFailure::Refused(_)
+            ))
+        ),
+        "{missed:?}"
+    );
+    let host_side = report_of(&mac.reports, Leg::Host, caller.identity(), 0).await;
+    assert_eq!(host_side.outcome, "no_udp", "{host_side}");
+    assert_eq!(host_side.own.lan, 0, "{host_side}");
+    assert_eq!(host_side.lan_interfaces, 0, "{host_side}");
+    assert_eq!(host_side.peer_offered, 1, "{host_side}");
+    // The refusal still says why the caller's candidate was not kept.
+    let dropped: usize = host_side.stats.dropped.iter().map(|(_, n)| n).sum();
+    assert_eq!(dropped, 1, "{host_side}");
+    let caller_side = report_of(&phone_reports, Leg::Caller, mac.host.identity(), 0).await;
+    assert_eq!(caller_side.outcome, "refused", "{caller_side}");
+
+    up.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (conn, _) = within(
+        "punch once up",
+        phone.punch(&caller, &relayed, mac.host.identity()),
+    )
+    .await
+    .expect("the address appeared");
+    caller.reopened(&conn).unwrap();
+    mac.host.stop().await;
+}
+
+/// Off any local network (the phone on mobile data) with no observation,
+/// the caller has no path to offer: no offer goes out and its report says
+/// why (nothing of its own, nothing observed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn off_the_local_network_with_no_observation_the_report_names_no_path() {
+    let caller = Arc::new(new_caller(new_signer()));
+    let mac = paired_host(
+        &caller,
+        "phone",
+        view_once_up(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+    )
+    .await;
+    let off_lan: ViewFn = Arc::new(|_| (Vec::new(), LanScope::default()));
+    let phone = puncher_on(
+        Arc::new(mousse_net_io::SystemClock::new()),
+        SocketConfig {
+            v4: (Ipv4Addr::LOCALHOST, 0).into(),
+            ..SocketConfig::default()
+        },
+        off_lan,
+    );
+    let phone_reports = collect(&phone);
+    let relayed = relayed_to(&caller, &mac).await;
+    let missed = within("punch", phone.punch(&caller, &relayed, mac.host.identity())).await;
+    assert!(
+        matches!(
+            missed,
+            Err(PunchError::Failed(
+                mousse_net_core::punch::PunchFailure::NoPath
+            ))
+        ),
+        "{missed:?}"
+    );
+    let r = report_of(&phone_reports, Leg::Caller, mac.host.identity(), 0).await;
+    assert_eq!(r.outcome, "no_path", "{r}");
+    assert!(!r.answered && !r.lan_way && r.own.lan == 0, "{r}");
+    let text = r.to_string();
+    let (head, tail) = text.split_once(" ms; ").expect("the wait in ms");
+    assert!(
+        head.starts_with("try 1; observed no (no_token) after "),
+        "{text}"
+    );
+    assert_eq!(
+        tail,
+        "own 0 lan, 0 public, 0 ipv6; lan way off, 0 lan interface(s); no answer"
+    );
+    assert!(
+        mac.reports.lock().unwrap().is_empty(),
+        "no offer reached it"
+    );
+    mac.host.stop().await;
+}
+
 /// A relayed connection's token is replaced while its first observation
 /// is still waiting for a slow relay: the punch observes with the new
-/// token instead of waiting behind the old run for the socket's turn.
+/// token, and the old run's late end changes nothing (its answer is not
+/// kept for the new token).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_token_replaced_mid_observation_is_observed_anew() {
     let caller = Arc::new(new_caller(new_signer()));
     let (mac, to_mac) = relayed_computer(&caller, quiet_host_view()).await;
     let phone = phone_puncher(observed_only_view());
+    let reports = collect(&phone);
     let old = observing_relay([6; 32], std::time::Duration::from_millis(5_000)).await;
     let new = observing_relay([7; 32], std::time::Duration::from_millis(50)).await;
     phone.set_token(mousse_net_io::punch::Leg::Caller, to_mac.id(), old);
@@ -1677,24 +2041,30 @@ async fn a_token_replaced_mid_observation_is_observed_anew() {
         .await
         .expect("observed with the new token");
     caller.reopened(&conn).unwrap();
+    let r = report_of(&reports, Leg::Caller, mac.identity(), 0).await;
+    assert_eq!(r.observed, Ok(()), "{r}");
     mac.stop().await;
 }
 
 /// The phone's network switches while its punch waits for the token's
-/// observation: the app drops that punch and the socket is rebound. The
-/// old run ends at the change instead of holding the socket's observation
-/// turn for the rest of its 1 s, so the next punch observes on the new
-/// socket (the relay takes 800 ms) and goes through.
+/// observation: the app drops that punch, the socket is rebound, and the
+/// observation still running belongs to the old socket. The next punch
+/// does not join or reuse it; it observes on the new socket and goes
+/// through, counted as the first try on the new network. The old run ends
+/// at the change instead of holding the socket's observation turn for the
+/// rest of its 1 s (which made the new one miss its own).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_network_switch_drops_the_waiting_punch_and_the_next_observes_anew() {
     let caller = Arc::new(new_caller(new_signer()));
     let (mac, to_mac) = relayed_computer(&caller, quiet_host_view()).await;
     let to_mac = Arc::new(to_mac);
     let phone = phone_puncher(observed_only_view());
+    let reports = collect(&phone);
     let token = observing_relay([8; 32], std::time::Duration::from_millis(800)).await;
     phone.socket().local_addr(false).unwrap();
     phone.set_token(mousse_net_io::punch::Leg::Caller, to_mac.id(), token);
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    // The waiting punch, dropped part way as the worker does on a change.
     let waiting = {
         let (phone, caller, pin) = (phone.clone(), caller.clone(), mac.identity());
         let relayed = to_mac.clone();
@@ -1707,6 +2077,19 @@ async fn a_network_switch_drops_the_waiting_punch_and_the_next_observes_anew() {
         .await
         .expect("observed again on the new socket");
     caller.reopened(&conn).unwrap();
+    let r = report_of(&reports, Leg::Caller, mac.identity(), 0).await;
+    assert_eq!(r.observed, Ok(()), "{r}");
+    assert_eq!(r.try_no, 1, "the first try on the new network: {r}");
+    // The relay takes 800 ms: had it waited for the old run's turn, its
+    // 1 s would have run out.
+    assert!(r.observe_ms >= 800, "{r}");
+    // The old run ends later, on the old socket; nothing of it is kept.
+    tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+    assert_eq!(
+        reports.lock().unwrap().len(),
+        1,
+        "the dropped punch reported"
+    );
     mac.stop().await;
 }
 
@@ -1720,6 +2103,7 @@ async fn a_cancelled_first_observer_leaves_the_waiting_one_to_observe() {
     let (mac, to_mac) = relayed_computer(&caller, quiet_host_view()).await;
     let to_mac = Arc::new(to_mac);
     let phone = phone_puncher(observed_only_view());
+    let reports = collect(&phone);
     // The relay answers nothing at first: the token's own observation
     // ends with no address and leaves nothing cached.
     let delay = Arc::new(std::sync::atomic::AtomicU64::new(60_000));
@@ -1753,6 +2137,8 @@ async fn a_cancelled_first_observer_leaves_the_waiting_one_to_observe() {
         .unwrap()
         .expect("the waiting caller observed itself");
     caller.reopened(&conn).unwrap();
+    let r = report_of(&reports, Leg::Caller, mac.identity(), 0).await;
+    assert_eq!(r.observed, Ok(()), "{r}");
     mac.stop().await;
 }
 
@@ -1786,4 +2172,40 @@ async fn a_shared_observation_that_ran_out_leaves_the_joined_punch_to_observe() 
         .expect("observed again after the shared run ran out");
     caller.reopened(&conn).unwrap();
     mac.stop().await;
+}
+
+/// A network change on the host after an attempt won, while its report
+/// still waits on the relay leg, does not turn that report into
+/// "cancelled": the attempt keeps what it saw.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_network_change_after_a_win_keeps_the_hosts_won_report() {
+    let caller = Arc::new(new_caller(new_signer()));
+    let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let pc = paired_host(&caller, "phone", view_once_up(up)).await;
+    let phone = puncher_on(
+        Arc::new(mousse_net_io::SystemClock::new()),
+        SocketConfig {
+            v4: (Ipv4Addr::LOCALHOST, 0).into(),
+            ..SocketConfig::default()
+        },
+        loopback_view(),
+    );
+    let relayed = relayed_to(&caller, &pc).await;
+    let (conn, _) = within("punch", phone.punch(&caller, &relayed, pc.host.identity()))
+        .await
+        .expect("the PC goes direct");
+    caller.reopened(&conn).unwrap();
+    // The host has recorded the win (the attempt is no longer armed)
+    // before the network changes.
+    within("the host records the win", async {
+        while pc.punch.armed() > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    pc.punch.network_changed();
+    let host_side = report_of(&pc.reports, Leg::Host, caller.identity(), 0).await;
+    assert_eq!(host_side.outcome, "won", "{host_side}");
+    assert!(host_side.stats.acks_in >= 1, "{host_side}");
+    pc.host.stop().await;
 }

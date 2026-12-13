@@ -393,6 +393,10 @@ pub struct Socket {
     cut: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(debug_assertions)]
     sent: Arc<Mutex<std::collections::VecDeque<Vec<u8>>>>,
+    /// Tests: the error every raw punch send fails with, as when the OS
+    /// refuses this program the destination.
+    #[cfg(debug_assertions)]
+    refuse: Mutex<Option<io::ErrorKind>>,
 }
 
 impl fmt::Debug for Socket {
@@ -434,6 +438,8 @@ impl Socket {
             cut: Arc::default(),
             #[cfg(debug_assertions)]
             sent: Arc::default(),
+            #[cfg(debug_assertions)]
+            refuse: Mutex::new(None),
         });
         (
             socket,
@@ -558,6 +564,13 @@ impl Socket {
         #[cfg(debug_assertions)]
         if self.cut.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(());
+        }
+        #[cfg(debug_assertions)]
+        if lane(bytes.first().copied()) == Lane::Punch {
+            let refused = *self.refuse.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(kind) = refused {
+                return Err(io::Error::from(kind).into());
+            }
         }
         family.raw.send_to(bytes, to).await?;
         Ok(())
@@ -705,6 +718,16 @@ impl Socket {
     #[cfg(debug_assertions)]
     pub fn test_cut(&self, on: bool) {
         self.cut.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Tests (debug builds only): make every raw punch send fail with
+    /// `kind` (`None` lifts it), as an OS that refuses this program the
+    /// destination would (macOS answers a send to the local network
+    /// without the local network permission with "no route to host").
+    /// Observation probes and QUIC packets still go.
+    #[cfg(debug_assertions)]
+    pub fn test_refuse(&self, kind: Option<io::ErrorKind>) {
+        *self.refuse.lock().unwrap_or_else(|e| e.into_inner()) = kind;
     }
 
     /// Tests (debug builds only): the last QUIC datagrams this socket

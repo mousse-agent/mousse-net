@@ -29,10 +29,10 @@ use mousse_net_core::punch::attempt::{
     ARMED_EXPIRY_MS, ATTEMPT_DEADLINE_MS, MAX_PARALLEL_CONNECTS,
 };
 use mousse_net_core::punch::{
-    check_target, peek_attempt, Answer, AnswerStatus, ArmRequest, ArmedInfo, AttemptStatus,
-    CallerAttempt, Candidate, HostPunch, LanScope, LocalView, Offer, OuterPin as CorePin,
-    PacketOutcome, PunchAttemptId, PunchFailure, Transmit, MAX_PUNCH_MESSAGE, PUNCH_LABEL,
-    PUNCH_MIN_MINOR,
+    check_target, classify, peek_attempt, AddrClass, Answer, AnswerStatus, ArmRequest, ArmedInfo,
+    AttemptStatus, CallerAttempt, Candidate, HostPunch, LanScope, LocalView, Offer,
+    OuterPin as CorePin, PacketOutcome, PingStats, PunchAttemptId, PunchFailure, Transmit,
+    MAX_PUNCH_MESSAGE, PUNCH_LABEL, PUNCH_MIN_MINOR,
 };
 use mousse_net_core::time::Millis;
 use mousse_net_core::ErrorCode;
@@ -123,6 +123,257 @@ impl From<NetError> for PunchError {
     }
 }
 
+/// Why this device had no public address from its relay for an attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObserveMiss {
+    /// The relayed connection came with no observe token (relay version 1,
+    /// observation off at the relay, or a join circuit).
+    NoToken,
+    /// The token's relay UDP address is IPv6: observation is IPv4 only
+    /// (wire.md 14.1), so nothing was probed.
+    Ipv6Relay,
+    /// This puncher observes nothing (no observation channel).
+    Off,
+    /// Asked, and no valid response came within the 1 s.
+    NoReply,
+    /// The socket was busy with other observations for the whole 1 s:
+    /// nothing was asked.
+    Queued,
+    /// This token's observation was already running and had no result
+    /// yet when the 1 s ran out: the answer may still come, too late for
+    /// this attempt.
+    Late,
+    /// The socket was rebound (a network change) while it ran.
+    SocketChanged,
+    /// The relayed connection's token was replaced while it ran.
+    Replaced,
+}
+
+impl ObserveMiss {
+    /// Stable snake_case name, for logs.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NoToken => "no_token",
+            Self::Ipv6Relay => "relay_over_ipv6",
+            Self::Off => "off",
+            Self::NoReply => "no_reply",
+            Self::Queued => "queued",
+            Self::Late => "late",
+            Self::SocketChanged => "socket_changed",
+            Self::Replaced => "replaced",
+        }
+    }
+}
+
+/// This device's own candidates for one attempt, by kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwnCandidates {
+    /// LAN addresses (loopback where it stands in for the LAN).
+    pub lan: usize,
+    /// Public IPv4 addresses (the relay's observation).
+    pub public: usize,
+    /// Global IPv6 addresses.
+    pub v6: usize,
+}
+
+impl OwnCandidates {
+    fn of(candidates: &[Candidate]) -> Self {
+        let mut out = Self::default();
+        for c in candidates {
+            let c = c.normalized();
+            if c.ip.is_ipv6() {
+                out.v6 += 1;
+            } else if c.ip.is_loopback() || classify(c.ip) == AddrClass::Lan {
+                out.lan += 1;
+            } else {
+                out.public += 1;
+            }
+        }
+        out
+    }
+}
+
+/// What one punch attempt saw, on one side. Its text (`Display`) is
+/// counts and reasons only, never an address, an attempt id or a key, so
+/// it may be logged; the struct also carries the peer's identity
+/// ([`PunchReport::peer`]) for the embedder to file it under, which a sink
+/// must not log or send on. Given to
+/// the sink set with [`Puncher::set_report_sink`] when the attempt ends
+/// (the caller's when [`Puncher::punch`] returns, the host's when the
+/// armed attempt is over).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PunchReport {
+    /// Which side this device was.
+    pub leg: Leg,
+    /// The peer's identity. Not part of the report's text: a log line
+    /// names the peer by [`PunchReport::peer_label`].
+    pub peer: IdentityPublicKey,
+    /// The peer's number on this puncher (1, 2, ... in the order peers
+    /// first punched or were punched to since it started): tells peers
+    /// apart in a log without naming them, and means nothing elsewhere.
+    pub peer_label: u32,
+    /// Which attempt with this peer this was on the current socket (1 =
+    /// the first since start or since the last network change or wake).
+    pub try_no: u32,
+    /// How it ended: `won`, `deadline`, `no_path`, `refused`, `host_off`,
+    /// `busy`, `no_udp`, `expired`, `cancelled`, `grant_removed`,
+    /// `connection_closed`, `wrong_attempt` or `error`.
+    pub outcome: &'static str,
+    /// Whether the relay observed this device's public address, or why not.
+    pub observed: Result<(), ObserveMiss>,
+    /// How long this attempt waited for that (a cached address: about 0),
+    /// within its 1 s.
+    pub observe_ms: u32,
+    /// This device's own candidates, by kind.
+    pub own: OwnCandidates,
+    /// This device's `lan` way was on.
+    pub lan_way: bool,
+    /// This device's LAN interfaces (the on-link scope for peer LAN
+    /// candidates).
+    pub lan_interfaces: usize,
+    /// The caller: whether the host's answer arrived. Always true for the
+    /// host.
+    pub answered: bool,
+    /// The caller: the host's go came at or after the attempt's deadline,
+    /// so nothing was pinged.
+    pub late_answer: bool,
+    /// How many candidates the peer offered.
+    pub peer_offered: usize,
+    /// What this side's pinging saw.
+    pub stats: PingStats,
+    /// Punch sends the OS refused, by error kind, e.g. `host_unreachable`
+    /// (where a local network permission blocks this program),
+    /// `network_unreachable` or `permission_denied`.
+    pub send_errors: Vec<(&'static str, usize)>,
+}
+
+impl fmt::Display for PunchReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "try {}; ", self.try_no)?;
+        match self.observed {
+            Ok(()) => write!(f, "observed yes in {} ms", self.observe_ms)?,
+            Err(why) => write!(
+                f,
+                "observed no ({}) after {} ms",
+                why.name(),
+                self.observe_ms
+            )?,
+        }
+        write!(
+            f,
+            "; own {} lan, {} public, {} ipv6; lan way {}, {} lan interface(s)",
+            self.own.lan,
+            self.own.public,
+            self.own.v6,
+            if self.lan_way { "on" } else { "off" },
+            self.lan_interfaces,
+        )?;
+        if !self.answered {
+            return f.write_str("; no answer");
+        }
+        if self.late_answer {
+            f.write_str("; the answer came at the deadline")?;
+        }
+        write!(
+            f,
+            "; peer offered {}, {} kept",
+            self.peer_offered, self.stats.targets
+        )?;
+        for (why, n) in &self.stats.dropped {
+            write!(f, ", {n} {}", why.name())?;
+        }
+        let failed: usize = self.send_errors.iter().map(|(_, n)| n).sum();
+        write!(
+            f,
+            "; pings {} sent, {failed} refused",
+            self.stats.pings_sent
+        )?;
+        for (kind, n) in &self.send_errors {
+            write!(f, " ({n} {kind})")?;
+        }
+        write!(
+            f,
+            "; received {} pings, {} acks; {} working",
+            self.stats.pings_in, self.stats.acks_in, self.stats.working
+        )
+    }
+}
+
+/// The caller's candidates the candidate rules drop, by reason, for a
+/// report of an offer that did not arm (an armed attempt counts them
+/// itself).
+fn drop_counts(
+    candidates: &[Candidate],
+    lan: &LanScope,
+) -> Vec<(mousse_net_core::punch::CandidateDrop, usize)> {
+    let mut out: Vec<(mousse_net_core::punch::CandidateDrop, usize)> = Vec::new();
+    for (_, why) in mousse_net_core::punch::filter_candidates(candidates, lan).dropped {
+        match out.iter_mut().find(|(w, _)| *w == why) {
+            Some((_, n)) => *n += 1,
+            None => out.push((why, 1)),
+        }
+    }
+    out
+}
+
+/// Where punch reports go.
+pub type ReportFn = Arc<dyn Fn(PunchReport) + Send + Sync>;
+
+/// A refused send's kind, for [`PunchReport::send_errors`].
+fn send_error_kind(e: &crate::quic::SocketError) -> &'static str {
+    use std::io::ErrorKind as K;
+    match e {
+        crate::quic::SocketError::Io(e) => match e.kind() {
+            K::HostUnreachable => "host_unreachable",
+            K::NetworkUnreachable => "network_unreachable",
+            K::PermissionDenied => "permission_denied",
+            K::AddrNotAvailable => "address_not_available",
+            K::ConnectionRefused => "connection_refused",
+            _ => "other",
+        },
+        crate::quic::SocketError::Suspended => "suspended",
+        _ => "other",
+    }
+}
+
+/// Most attempts whose refused sends are counted at once.
+const MAX_SEND_ERROR_ATTEMPTS: usize = 64;
+
+/// The caller's view of its attempt so far, for its report.
+#[derive(Default)]
+struct CallerDiag {
+    started: bool,
+    observe_ms: u32,
+    label: u32,
+    try_no: u32,
+    attempt: Option<PunchAttemptId>,
+    observed: Option<Result<(), ObserveMiss>>,
+    own: OwnCandidates,
+    lan: LanScope,
+    answered: bool,
+    late_answer: bool,
+    offered: usize,
+    stats: PingStats,
+}
+
+/// A report's outcome for a caller's result.
+fn caller_outcome(r: &Result<(Connection, Reached), PunchError>) -> &'static str {
+    match r {
+        Ok(_) => "won",
+        Err(PunchError::Failed(PunchFailure::Deadline)) => "deadline",
+        Err(PunchError::Failed(PunchFailure::NoPath)) => "no_path",
+        Err(PunchError::Failed(PunchFailure::Refused(_))) => "refused",
+        Err(PunchError::Failed(PunchFailure::WrongAttempt)) => "wrong_attempt",
+        Err(PunchError::HostDisabled) => "host_off",
+        Err(PunchError::Busy(_)) => "busy",
+        Err(PunchError::Disabled) => "off",
+        Err(PunchError::Unsupported) => "unsupported",
+        Err(PunchError::Unanswered) => "unanswered",
+        Err(PunchError::TimedOut) => "timed_out",
+        Err(PunchError::Net(_)) => "error",
+    }
+}
+
 /// The host's tag on an armed source: who must come through it.
 #[derive(Clone, Debug)]
 struct Expect {
@@ -173,7 +424,25 @@ struct HostState {
     /// it expires (the machine's own expiry).
     attempts: HashMap<PunchAttemptId, (quinn::ServerConfig, Expect)>,
     expires: HashMap<PunchAttemptId, Millis>,
+    /// Bumped each time every armed attempt is cancelled (a network
+    /// change, the switch off). An attempt armed before it reports from
+    /// `ended`, never from a later attempt that reuses its id.
+    epoch: u64,
+    /// Attempts armed in this epoch whose report has not been made.
+    pending: Vec<PunchAttemptId>,
+    /// What each pending attempt had seen (and its refused sends) when its
+    /// epoch ended, by (id, epoch): kept for its report.
+    ended: HashMap<(PunchAttemptId, u64), EndedReport>,
 }
+
+/// An attempt's report material, kept across a cancel.
+type EndedReport = (
+    Option<(
+        PingStats,
+        Option<mousse_net_core::punch::attempt::AttemptEnd>,
+    )>,
+    Vec<(&'static str, usize)>,
+);
 
 /// Hands a won host-side connection to the host's normal serving.
 pub type OnConnection = Arc<dyn Fn(Connection) + Send + Sync>;
@@ -204,11 +473,28 @@ pub struct Puncher {
     tokens: Mutex<HashMap<(Leg, ConnectionId), TokenEntry>>,
     serials: std::sync::atomic::AtomicU64,
     accept_turns: std::sync::atomic::AtomicUsize,
+    /// Where attempt reports go, if anywhere.
+    report: RwLock<Option<ReportFn>>,
+    /// Punch sends the OS refused, per attempt, by kind.
+    send_errors: Mutex<HashMap<PunchAttemptId, Vec<(&'static str, usize)>>>,
+    /// Each peer's label and its attempts on the current socket
+    /// generation, for reports.
+    peers: Mutex<HashMap<IdentityPublicKey, PeerTries>>,
     /// Bumped when a token is replaced or forgotten: an observation of a
     /// token that is gone ends then, instead of holding the socket's
     /// observation turn for nothing.
     token_changes: watch::Sender<u64>,
 }
+
+/// A peer's label and its attempts on one socket generation.
+struct PeerTries {
+    label: u32,
+    generation: u64,
+    tries: u32,
+}
+
+/// Most peers whose labels and attempts are kept for reports.
+const MAX_REPORT_PEERS: usize = 256;
 
 /// Which side's relayed connection a token belongs to: caller and host
 /// number their connections apart, so the key carries both.
@@ -238,7 +524,7 @@ struct TokenEntry {
 #[derive(Clone, Copy, Debug)]
 enum RunEnd {
     /// With this result.
-    Done(Option<SocketAddr>),
+    Done(Result<SocketAddr, ObserveMiss>),
     /// Dropped part way (its caller was cancelled): no result.
     Abandoned,
 }
@@ -251,8 +537,7 @@ struct Running<'a> {
     key: (Leg, ConnectionId),
     serial: u64,
     tx: watch::Sender<Option<RunEnd>>,
-    /// Set when the run finished: what it found.
-    result: Option<Option<SocketAddr>>,
+    result: Option<Result<SocketAddr, ObserveMiss>>,
 }
 
 impl Drop for Running<'_> {
@@ -459,6 +744,9 @@ impl Puncher {
                 punch: HostPunch::new(),
                 attempts: HashMap::new(),
                 expires: HashMap::new(),
+                epoch: 0,
+                pending: Vec::new(),
+                ended: HashMap::new(),
             }),
             host_wake: Arc::new(Notify::new()),
             admission: Admission::new(),
@@ -467,6 +755,9 @@ impl Puncher {
             tokens: Mutex::new(HashMap::new()),
             serials: std::sync::atomic::AtomicU64::new(0),
             accept_turns: std::sync::atomic::AtomicUsize::new(0),
+            report: RwLock::new(None),
+            send_errors: Mutex::new(HashMap::new()),
+            peers: Mutex::new(HashMap::new()),
             token_changes: watch::channel(0).0,
         });
         tokio::spawn(Self::run_datagrams(Arc::downgrade(&me), punch));
@@ -523,6 +814,55 @@ impl Puncher {
         )));
     }
 
+    /// Send a [`PunchReport`] to `sink` for every attempt from now on, on
+    /// both sides. `None` stops them.
+    pub fn set_report_sink(&self, sink: Option<ReportFn>) {
+        *self.report.write().unwrap_or_else(|e| e.into_inner()) = sink;
+    }
+
+    fn report(&self, report: PunchReport) {
+        let sink = self
+            .report
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(sink) = sink {
+            sink(report);
+        }
+    }
+
+    /// `peer`'s label and the number of this attempt with it on the
+    /// socket as it is now (counting this one).
+    fn next_try(&self, peer: IdentityPublicKey) -> (u32, u32) {
+        let generation = self.socket.generation();
+        let mut peers = lock(&self.peers);
+        if peers.len() >= MAX_REPORT_PEERS && !peers.contains_key(&peer) {
+            // Diagnostics only: start over rather than grow.
+            peers.clear();
+        }
+        let next = u32::try_from(peers.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        let entry = peers.entry(peer).or_insert(PeerTries {
+            label: next,
+            generation,
+            tries: 0,
+        });
+        if entry.generation != generation {
+            entry.generation = generation;
+            entry.tries = 0;
+        }
+        entry.tries = entry.tries.saturating_add(1);
+        (entry.label, entry.tries)
+    }
+
+    /// The refused sends counted for `attempt`, now forgotten.
+    fn take_send_errors(&self, attempt: Option<PunchAttemptId>) -> Vec<(&'static str, usize)> {
+        attempt
+            .and_then(|id| lock(&self.send_errors).remove(&id))
+            .unwrap_or_default()
+    }
+
     /// The relayed connection `conn` came with an observe token (its relay
     /// leg's, `WsPipe::take_observe_token`). A host observes at once, so
     /// it rarely waits on the offer's path.
@@ -555,7 +895,7 @@ impl Puncher {
         let me = Arc::downgrade(self);
         tokio::spawn(async move {
             if let Some(me) = me.upgrade() {
-                me.observed(leg, conn).await;
+                let _ = me.observed(leg, conn).await;
             }
         });
     }
@@ -571,7 +911,7 @@ impl Puncher {
     /// The whole wait, queueing for the socket's turn included, is at most
     /// the 1 s observation timeout. A result is kept only if the token and
     /// the socket are still the ones it was made with.
-    async fn observed(&self, leg: Leg, conn: ConnectionId) -> Option<SocketAddr> {
+    async fn observed(&self, leg: Leg, conn: ConnectionId) -> Result<SocketAddr, ObserveMiss> {
         let wait = Duration::from_millis(crate::relay::observe::OBSERVE_TIMEOUT_MS);
         let deadline = tokio::time::Instant::now() + wait;
         let key = (leg, conn);
@@ -579,10 +919,10 @@ impl Puncher {
             let generation = self.socket.generation();
             let (token, serial, tx) = {
                 let mut tokens = lock(&self.tokens);
-                let entry = tokens.get_mut(&key)?;
+                let entry = tokens.get_mut(&key).ok_or(ObserveMiss::NoToken)?;
                 if let Some((addr, at, gen)) = entry.last {
                     if gen == generation && at.elapsed() < OBSERVATION_FRESH {
-                        return Some(addr);
+                        return Ok(addr);
                     }
                 }
                 // The same token is being observed on this socket now (the
@@ -605,22 +945,26 @@ impl Puncher {
             let tx = match tx {
                 Ok(tx) => tx,
                 Err((mut rx, joined_serial)) => {
-                    let ended = tokio::time::timeout_at(deadline, rx.wait_for(Option::is_some))
-                        .await
-                        .ok()?
-                        .ok()
-                        .and_then(|ended| *ended);
+                    let ended =
+                        match tokio::time::timeout_at(deadline, rx.wait_for(Option::is_some)).await
+                        {
+                            // Still running at the end of this caller's 1 s: the
+                            // answer may yet come, too late for this attempt.
+                            Err(_) => return Err(ObserveMiss::Late),
+                            Ok(Ok(ended)) => *ended,
+                            Ok(Err(_)) => None,
+                        };
                     match ended {
                         // Delivered only if the token and the socket are
                         // still the ones the run observed for: a result for
                         // a replaced token is not this device's address now.
-                        Some(RunEnd::Done(Some(addr)))
+                        Some(RunEnd::Done(Ok(addr)))
                             if self.socket.generation() == generation
                                 && lock(&self.tokens)
                                     .get(&key)
                                     .is_some_and(|e| e.serial == joined_serial) =>
                         {
-                            return Some(addr)
+                            return Ok(addr)
                         }
                         // No result from that run (it ran out of its own
                         // caller's time, or its token or socket went), a
@@ -643,7 +987,7 @@ impl Puncher {
                     self.observe_now(&token, key, serial, generation, deadline)
                         .await
                 }
-                None => None,
+                None => Err(ObserveMiss::NoToken),
             };
             running.result = Some(result);
             return result;
@@ -660,14 +1004,14 @@ impl Puncher {
         serial: u64,
         generation: u64,
         deadline: tokio::time::Instant,
-    ) -> Option<SocketAddr> {
+    ) -> Result<SocketAddr, ObserveMiss> {
         // Observation is IPv4 only (wire.md 14.1): no probe to an IPv6
         // relay address, and no IPv6 result (a NAT64 path would report an
         // address the peer cannot use).
         if !token.relay_udp().is_ipv4() && !cfg!(mousse_control = "observe-over-ipv6") {
-            return None;
+            return Err(ObserveMiss::Ipv6Relay);
         }
-        let observer = self.observer.get()?;
+        let observer = self.observer.get().ok_or(ObserveMiss::Off)?;
         // The token replaced or forgotten (its relayed connection closed),
         // or the socket rebound, while this runs: it ends at once and
         // gives the socket's observation turn back, so the observations
@@ -676,21 +1020,21 @@ impl Puncher {
         let mut changes = self.token_changes.subscribe();
         // A change just before the subscriptions would not wake them: check
         // once now, before the probe takes the turn.
-        let current = || {
-            self.socket.generation() == generation
-                && lock(&self.tokens)
-                    .get(&key)
-                    .is_some_and(|e| e.serial == serial)
-        };
-        if !current() {
-            return None;
+        if self.socket.generation() != generation {
+            return Err(ObserveMiss::SocketChanged);
+        }
+        if lock(&self.tokens)
+            .get(&key)
+            .is_none_or(|e| e.serial != serial)
+        {
+            return Err(ObserveMiss::Replaced);
         }
         let gone = async {
             loop {
                 tokio::select! {
                     changed = sockets.changed() => {
                         if changed.is_err() || self.socket.generation() != generation {
-                            return;
+                            return ObserveMiss::SocketChanged;
                         }
                     }
                     changed = changes.changed() => {
@@ -698,27 +1042,35 @@ impl Puncher {
                             .get(&key)
                             .is_some_and(|e| e.serial == serial);
                         if changed.is_err() || !alive {
-                            return;
+                            return ObserveMiss::Replaced;
                         }
                     }
                 }
             }
         };
-        let addr = tokio::select! {
-            addr = tokio::time::timeout_at(deadline, observer.observe(token)) => addr,
-            () = gone => return None,
+        let observed = tokio::select! {
+            observed = observer.observe_by(token, deadline) => observed,
+            why = gone => return Err(why),
+        };
+        let addr = match observed {
+            crate::relay::Observed::Got(addr) => addr,
+            crate::relay::Observed::Queued => return Err(ObserveMiss::Queued),
+            crate::relay::Observed::NoReply => return Err(ObserveMiss::NoReply),
+        };
+        if !(addr.is_ipv4() || cfg!(mousse_control = "observe-over-ipv6")) {
+            return Err(ObserveMiss::NoReply);
         }
-        .ok()
-        .flatten()
-        .filter(|a| a.is_ipv4() || cfg!(mousse_control = "observe-over-ipv6"))?;
         if self.socket.generation() != generation {
-            return None;
+            return Err(ObserveMiss::SocketChanged);
         }
         // A token replaced while this probe ran: its result is not ours.
         let mut tokens = lock(&self.tokens);
-        let entry = tokens.get_mut(&key).filter(|e| e.serial == serial)?;
+        let entry = tokens
+            .get_mut(&key)
+            .filter(|e| e.serial == serial)
+            .ok_or(ObserveMiss::Replaced)?;
         entry.last = Some((addr, Instant::now(), generation));
-        Some(addr)
+        Ok(addr)
     }
 
     /// The shared socket.
@@ -880,13 +1232,27 @@ impl Puncher {
 
     fn cancel_attempts(&self) {
         let mut host = lock(&self.host);
-        host.punch = HostPunch::new();
+        host.punch.cancel_all();
         // A handshake already admitted must not register after this.
         for (_, e) in host.attempts.values() {
             e.live.store(false, std::sync::atomic::Ordering::SeqCst);
         }
         host.attempts.clear();
         host.expires.clear();
+        // Each pending attempt keeps what it had seen (a won one stays won)
+        // and its own refused sends, before an id can be reused.
+        let now = self.now();
+        let epoch = host.epoch;
+        for id in std::mem::take(&mut host.pending) {
+            let report = host.punch.report(id, now);
+            let errors = lock(&self.send_errors).remove(&id).unwrap_or_default();
+            if host.ended.len() >= MAX_TOKENS {
+                // Diagnostics only: start over rather than grow.
+                host.ended.clear();
+            }
+            host.ended.insert((id, epoch), (report, errors));
+        }
+        host.epoch = host.epoch.wrapping_add(1);
     }
 
     /// The network changed (§5.4): new socket, attempts cancelled.
@@ -927,7 +1293,11 @@ impl Puncher {
     /// This device's candidates and view for an attempt on the relayed
     /// connection `conn`: its own addresses, plus the public address its
     /// relay observed (first), when it has a token.
-    async fn local_view(&self, leg: Leg, conn: ConnectionId) -> (Vec<Candidate>, LocalView) {
+    async fn local_view(
+        &self,
+        leg: Leg,
+        conn: ConnectionId,
+    ) -> (Vec<Candidate>, LocalView, Result<(), ObserveMiss>, u32) {
         // The port and the observation come from one socket generation: a
         // rebind in between drops the observation (its port is gone).
         let generation = self.socket.generation();
@@ -938,25 +1308,51 @@ impl Puncher {
         };
         let (mut candidates, lan) = (self.view)(ports);
         *self.lan.write().unwrap_or_else(|e| e.into_inner()) = lan.clone();
-        let public = self
-            .observed(leg, conn)
-            .await
-            .filter(|_| self.socket.generation() == generation);
-        if let Some(addr) = public {
+        let asked = Instant::now();
+        let public = self.observed(leg, conn).await.and_then(|addr| {
+            if self.socket.generation() == generation {
+                Ok(addr)
+            } else {
+                Err(ObserveMiss::SocketChanged)
+            }
+        });
+        if let Ok(addr) = public {
             candidates.insert(0, Candidate::new(addr));
         }
         (
             candidates,
             LocalView {
-                observed: public.is_some(),
+                observed: public.is_ok(),
                 lan,
             },
+            public.map(|_| ()),
+            u32::try_from(asked.elapsed().as_millis()).unwrap_or(u32::MAX),
         )
     }
 
-    /// Send one datagram; true when the socket took it.
+    /// Send one punch packet; true when the socket took it. A send the
+    /// OS refuses is also counted for the packet's attempt (its id is in
+    /// the clear), for that attempt's report: a refusal looks like a lost
+    /// packet to the peer, so only this side can say it happened.
     async fn send(&self, t: Transmit) -> bool {
-        self.socket.send_raw(&t.packet, t.to).await.is_ok()
+        let Err(e) = self.socket.send_raw(&t.packet, t.to).await else {
+            return true;
+        };
+        let Some(id) = peek_attempt(&t.packet) else {
+            return false;
+        };
+        let kind = send_error_kind(&e);
+        let mut errors = lock(&self.send_errors);
+        if errors.len() >= MAX_SEND_ERROR_ATTEMPTS && !errors.contains_key(&id) {
+            // Diagnostics only: start over rather than grow.
+            errors.clear();
+        }
+        let counts = errors.entry(id).or_default();
+        match counts.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((kind, 1)),
+        }
+        false
     }
 
     async fn send_outcome(&self, out: PacketOutcome) {
@@ -999,7 +1395,9 @@ impl Puncher {
                 return;
             }
         };
-        let (candidates, view) = self.local_view(Leg::Host, conn.id()).await;
+        let (candidates, view, observed, observe_ms) = self.local_view(Leg::Host, conn.id()).await;
+        let (own, lan) = (OwnCandidates::of(&candidates), view.lan.clone());
+        let (label, try_no) = self.next_try(*conn.peer());
         let key = OuterKey::generate();
         let now = self.now();
         // The grant check and the arm are one critical section under the
@@ -1017,6 +1415,7 @@ impl Puncher {
                 if !self.enabled() && !cfg!(mousse_control = "punch-ignores-kill-switch") {
                     return None;
                 }
+                let epoch = st.epoch;
                 let answer = st.punch.arm(
                     ArmRequest {
                         offer: &offer,
@@ -1029,6 +1428,9 @@ impl Puncher {
                     now,
                 );
                 if matches!(answer.status, AnswerStatus::Go { .. }) {
+                    if st.pending.len() < MAX_TOKENS {
+                        st.pending.push(offer.attempt);
+                    }
                     let pins = OuterPins::new();
                     pins.insert(from_core(offer.caller_pin));
                     if let Ok(config) = server_config(&key, pins, 16) {
@@ -1055,10 +1457,10 @@ impl Puncher {
                         );
                     }
                 }
-                Some(answer)
+                Some((answer, epoch))
             })
             .flatten();
-        let Some(answer) = armed else {
+        let Some((answer, armed_epoch)) = armed else {
             writer.reset(ErrorCode::RefusedStream);
             return;
         };
@@ -1077,6 +1479,55 @@ impl Puncher {
                 self.disarm_conn(conn.id());
             }
         }
+        // What the attempt saw, now that it is over (or, refused, at once).
+        // Only the offer that armed the attempt reads its stats and its
+        // refused sends: a refused offer repeating an armed attempt's id
+        // takes nothing from it, and an attempt cancelled by a network
+        // change reports that, not what a later attempt with its id did.
+        let refused = PingStats {
+            dropped: drop_counts(&offer.candidates, &lan),
+            ..PingStats::default()
+        };
+        let (outcome, stats, send_errors) = match answer.status {
+            AnswerStatus::Go { .. } => {
+                let mut st = lock(&self.host);
+                let (report, errors) = if st.epoch == armed_epoch {
+                    st.pending.retain(|id| *id != offer.attempt);
+                    let report = st.punch.report(offer.attempt, self.now());
+                    (report, self.take_send_errors(Some(offer.attempt)))
+                } else {
+                    st.ended
+                        .remove(&(offer.attempt, armed_epoch))
+                        .unwrap_or_default()
+                };
+                drop(st);
+                match report {
+                    Some((stats, Some(end))) => (end.name(), stats, errors),
+                    Some((stats, None)) => ("armed", stats, errors),
+                    None => ("cancelled", PingStats::default(), errors),
+                }
+            }
+            AnswerStatus::Busy { .. } => ("busy", refused, Vec::new()),
+            AnswerStatus::NoUdp => ("no_udp", refused, Vec::new()),
+            AnswerStatus::Disabled => ("host_off", refused, Vec::new()),
+        };
+        self.report(PunchReport {
+            leg: Leg::Host,
+            peer: *conn.peer(),
+            peer_label: label,
+            try_no,
+            outcome,
+            observed,
+            observe_ms,
+            own,
+            lan_way: lan.lan_way,
+            lan_interfaces: lan.interfaces.len(),
+            answered: true,
+            late_answer: false,
+            peer_offered: offer.candidates.len(),
+            stats,
+            send_errors,
+        });
     }
 
     /// The live grant an offer on `conn` may arm under: only a connection
@@ -1422,13 +1873,51 @@ impl Puncher {
         relayed: &Connection,
         pin: IdentityPublicKey,
     ) -> Result<(Connection, Reached), PunchError> {
+        let mut diag = CallerDiag::default();
+        let result = self.punch_inner(caller, relayed, pin, &mut diag).await;
+        if diag.started {
+            self.report(PunchReport {
+                leg: Leg::Caller,
+                peer: pin,
+                peer_label: diag.label,
+                try_no: diag.try_no,
+                outcome: caller_outcome(&result),
+                observed: diag.observed.unwrap_or(Err(ObserveMiss::NoToken)),
+                observe_ms: diag.observe_ms,
+                own: diag.own,
+                lan_way: diag.lan.lan_way,
+                lan_interfaces: diag.lan.interfaces.len(),
+                answered: diag.answered,
+                late_answer: diag.late_answer,
+                peer_offered: diag.offered,
+                stats: diag.stats,
+                send_errors: self.take_send_errors(diag.attempt),
+            });
+        }
+        result
+    }
+
+    async fn punch_inner(
+        &self,
+        caller: &Arc<Caller>,
+        relayed: &Connection,
+        pin: IdentityPublicKey,
+        diag: &mut CallerDiag,
+    ) -> Result<(Connection, Reached), PunchError> {
         if !self.enabled() && !cfg!(mousse_control = "punch-ignores-kill-switch") {
             return Err(PunchError::Disabled);
         }
         if relayed.minor().unwrap_or(0) < PUNCH_MIN_MINOR {
             return Err(PunchError::Unsupported);
         }
-        let (candidates, view) = self.local_view(Leg::Caller, relayed.id()).await;
+        let (candidates, view, observed, observe_ms) =
+            self.local_view(Leg::Caller, relayed.id()).await;
+        diag.observe_ms = observe_ms;
+        diag.started = true;
+        (diag.label, diag.try_no) = self.next_try(pin);
+        diag.observed = Some(observed);
+        diag.own = OwnCandidates::of(&candidates);
+        diag.lan = view.lan.clone();
         let key = OuterKey::generate();
         let since = self.now();
         let (mut attempt, offer) = CallerAttempt::start(
@@ -1443,6 +1932,7 @@ impl Puncher {
             return Err(PunchError::Failed(PunchFailure::NoPath));
         };
         let id = attempt.id();
+        diag.attempt = Some(id);
         let (tx, mut rx) = mpsc::channel(64);
         lock(&self.callers).insert(id, tx);
         let _forget = Forget(self, id);
@@ -1471,12 +1961,19 @@ impl Puncher {
             Err(NetError::Timeout(NO_MESSAGE_IN_TIME)) => return Err(PunchError::TimedOut),
             Err(e) => return Err(e.into()),
         };
+        diag.answered = true;
         match answer.status {
             AnswerStatus::Disabled => return Err(PunchError::HostDisabled),
             AnswerStatus::Busy { retry_after } => return Err(PunchError::Busy(retry_after)),
             _ => {}
         }
         attempt.on_answer(&answer, self.now());
+        if let AnswerStatus::Go { candidates, .. } = &answer.status {
+            diag.offered = candidates.len();
+            // A go the attempt did not take came at or after its deadline.
+            diag.late_answer = !attempt.answered();
+        }
+        diag.stats = attempt.stats();
         let host_pin = match (attempt.status(), attempt.host_pin()) {
             // Nothing was pinged yet: a deadline here is the neutral one.
             (AttemptStatus::Failed(why), _) => return Err(ended(why, false, false)),
@@ -1544,6 +2041,7 @@ impl Puncher {
             for t in sends {
                 pinged |= self.send(t).await;
             }
+            diag.stats = attempt.stats();
             if let AttemptStatus::Failed(why) = attempt.status() {
                 return Err(ended(why, pinged, !tried.is_empty()));
             }
@@ -1594,6 +2092,7 @@ impl Puncher {
                 Some(d) = rx.recv() => {
                     let out = attempt.on_datagram(&mut os_rng(), d.from, &d.bytes, self.now());
                     self.send_outcome(out).await;
+                    diag.stats = attempt.stats();
                 }
                 Some(done) = connects.join_next(), if !connects.is_empty() => {
                     if let Ok(Some(won)) = done {

@@ -414,6 +414,21 @@ No `unsafe`. Raw sends for probes and pings go through the same socket.
   current until `Caller::reopened`, as today.
 - `Host::serve_punch(conn, stream)`: the host side of the engine stream,
   living in net-io so the phone shares it.
+- `Puncher::set_report_sink`: every attempt ends with a `PunchReport` on
+  each side (the caller's when `punch` returns, the host's when the armed
+  attempt is over). Its text holds counts and reasons only, never an
+  address or key; the typed report also carries the peer's identity, so
+  the embedder can file it under that peer (the helper and the phone log
+  only the text, under a run-local number or a short key): whether the
+  relay observed this device (or why not, such as
+  `relay_over_ipv6` or `no_token`), its own candidates by kind, its LAN
+  way and interfaces, the peer's candidates kept and dropped by reason,
+  pings sent and the sends the OS refused by error kind, and pings and
+  acks received. A failed punch reads the same ("Deadline") whether UDP was
+  blocked, the host's sends were refused, the candidates were off-link or
+  the answer came late; the two reports tell these apart. The helper logs
+  each as one `direct QUIC attempt to|from <peer>: <outcome>; ...` line,
+  and what it could offer at start and after each network change.
 
 ### 5.3 Upgrade policy (shared)
 

@@ -35,7 +35,7 @@ use mousse_net_core::punch::{
     classify, AddrClass, Candidate, LanInterface, LanScope, PunchFailure, PUNCH_MIN_MINOR,
 };
 use mousse_net_core::ErrorCode;
-use mousse_net_io::punch::{Ports, PunchError, Puncher, ViewFn};
+use mousse_net_io::punch::{Leg, Ports, PunchError, PunchReport, Puncher, ViewFn};
 use mousse_net_io::quic::{Socket, SocketConfig};
 use mousse_net_io::store::short_id;
 use mousse_net_io::upgrade::{
@@ -94,12 +94,20 @@ impl Quic {
                 punch_view(limits, loopback && cfg!(debug_assertions), interfaces),
             );
             puncher.attach_observe(inbound.observe);
+            puncher.set_report_sink(Some(Arc::new(|r: PunchReport| {
+                applog::line(report_line(&r));
+            })));
             #[cfg(debug_assertions)]
             test_cut_file(puncher.socket().clone());
             puncher
         });
-        if puncher.is_none() {
-            applog::line("direct QUIC off: MOUSSE_NET_QUIC=0 (kill switch), no UDP socket");
+        match &puncher {
+            None => applog::line("direct QUIC off: MOUSSE_NET_QUIC=0 (kill switch), no UDP socket"),
+            Some(_) => applog::line(format!(
+                "direct QUIC on; local network {}; {}",
+                if limits.quic_lan() == 1 { "on" } else { "off" },
+                view_summary(&interfaces()),
+            )),
         }
         Self {
             puncher,
@@ -132,6 +140,12 @@ impl Quic {
                     }
                 }
             }
+            // Logged once the old attempts are cancelled and the socket is
+            // new, so a slow log never holds that back.
+            applog::line(format!(
+                "direct QUIC after the change: {}",
+                view_summary(&interfaces())
+            ));
         }
     }
 
@@ -197,6 +211,20 @@ impl Quic {
     fn held_off(&self, pin: &IdentityPublicKey, now: Instant) -> Option<Instant> {
         self.flaps.held_off(pin, PathKind::Quic, now)
     }
+}
+
+/// One log line for a punch attempt's report: which side, the peer by its
+/// number in this run only (no identity, address or token), how it ended
+/// and what it saw (counts and reasons only).
+fn report_line(r: &PunchReport) -> String {
+    let side = match r.leg {
+        Leg::Caller => "to",
+        Leg::Host => "from",
+    };
+    format!(
+        "direct QUIC attempt {side} peer {}: {}; {r}",
+        r.peer_label, r.outcome
+    )
 }
 
 /// Where the QUIC socket binds: every interface, or with the debug test
@@ -327,6 +355,25 @@ fn v6_flags() -> std::collections::HashMap<std::net::Ipv6Addr, u32> {
         map.insert(std::net::Ipv6Addr::from(bits), flags);
     }
     map
+}
+
+/// What this computer could offer for direct QUIC now, without addresses:
+/// how many interfaces have an up, private, non-link-local IPv4 address
+/// (LAN candidates) and a global IPv6 address, and how many are up at all.
+fn view_summary(interfaces: &[Iface]) -> String {
+    let lan = interfaces
+        .iter()
+        .filter(|i| match i.ip {
+            IpAddr::V4(v4) => i.up && !v4.is_link_local() && classify(i.ip) == AddrClass::Lan,
+            IpAddr::V6(_) => false,
+        })
+        .count();
+    let v6 = interfaces
+        .iter()
+        .filter(|i| i.up && global_v6(i.ip))
+        .count();
+    let up = interfaces.iter().filter(|i| i.up).count();
+    format!("{lan} LAN IPv4, {v6} global IPv6 of {up} up address(es)")
 }
 
 /// At most this many IPv6 candidates, after the IPv4 ones (design §3).

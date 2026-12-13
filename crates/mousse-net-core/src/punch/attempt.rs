@@ -28,8 +28,8 @@ use std::net::SocketAddr;
 use rand_core::CryptoRng;
 
 use super::candidate::{
-    check_candidate, check_target, filter_candidates, loopback_lan, Candidate, LanScope,
-    MAX_CANDIDATES,
+    check_candidate, check_target, filter_candidates, loopback_lan, Candidate, CandidateDrop,
+    LanScope, MAX_CANDIDATES,
 };
 use super::classify::AddrClass;
 use super::message::{Answer, AnswerStatus, AttemptSecret, Offer, OuterPin, PunchAttemptId};
@@ -208,6 +208,8 @@ struct Pinger {
     /// Pings sent to each learned slot, ping-back included.
     learned_sent: Vec<usize>,
     acks: usize,
+    /// Valid acks received (each echoing a ping this side sent).
+    acks_in: usize,
     /// Nonces of the valid pings received: a repeat is dropped.
     seen: Vec<[u8; PUNCH_NONCE_LEN]>,
     working: Vec<SocketAddr>,
@@ -251,6 +253,7 @@ impl Pinger {
             sent_learned: 0,
             learned_sent: Vec::new(),
             acks: 0,
+            acks_in: 0,
             seen: Vec::new(),
             working: Vec::new(),
             learn_cap,
@@ -403,6 +406,17 @@ impl Pinger {
         true
     }
 
+    fn stats(&self, dropped: &[(CandidateDrop, usize)]) -> PingStats {
+        PingStats {
+            targets: self.targets.len(),
+            dropped: dropped.to_vec(),
+            pings_sent: self.sent.len(),
+            pings_in: self.seen.len(),
+            acks_in: self.acks_in,
+            working: self.working.len(),
+        }
+    }
+
     fn on_packet<R: CryptoRng + ?Sized>(
         &mut self,
         rng: &mut R,
@@ -459,6 +473,7 @@ impl Pinger {
                 if !self.sent.contains(&(from, packet.nonce)) {
                     return outcome;
                 }
+                self.acks_in = self.acks_in.saturating_add(1);
                 if !self.working.contains(&from) && self.working.len() < self.learn_cap {
                     self.working.push(from);
                     outcome.learned = Some(from);
@@ -481,6 +496,8 @@ pub struct CallerAttempt {
     host_pin: Option<OuterPin>,
     answered: bool,
     status: AttemptStatus,
+    /// The host's candidates this side dropped, by reason.
+    dropped: Vec<(CandidateDrop, usize)>,
 }
 
 impl CallerAttempt {
@@ -523,6 +540,7 @@ impl CallerAttempt {
             host_pin: None,
             answered: false,
             status: AttemptStatus::Running,
+            dropped: Vec::new(),
         };
         if no_path {
             me.check_time(now);
@@ -565,6 +583,16 @@ impl CallerAttempt {
         &self.pinger.targets
     }
 
+    /// What this attempt saw so far: counts only, for a diagnostic line.
+    pub fn stats(&self) -> PingStats {
+        self.pinger.stats(&self.dropped)
+    }
+
+    /// Whether the host's answer arrived.
+    pub fn answered(&self) -> bool {
+        self.answered
+    }
+
     fn fail(&mut self, why: PunchFailure) {
         if self.status == AttemptStatus::Running {
             self.status = AttemptStatus::Failed(why);
@@ -591,7 +619,9 @@ impl CallerAttempt {
             self.fail(PunchFailure::Refused(answer.status.code()));
             return;
         };
-        let accepted = filter_candidates(candidates, &self.pinger.lan).accepted;
+        let filtered = filter_candidates(candidates, &self.pinger.lan);
+        self.dropped = count_drops(&filtered);
+        let accepted = filtered.accepted;
         self.host_pin = Some(*host_pin);
         self.pinger.begin(
             accepted.into_iter().map(|(c, _)| c.socket_addr()).collect(),
@@ -690,6 +720,8 @@ struct Armed {
     info: ArmedInfo,
     pinger: Pinger,
     expires: Millis,
+    /// The caller's candidates the host dropped, by reason.
+    dropped: Vec<(CandidateDrop, usize)>,
 }
 
 /// The host's armed attempts.
@@ -699,6 +731,71 @@ pub struct HostPunch {
     /// When each grant may arm again; one entry per grant, pruned once
     /// passed.
     cooldown: Vec<(GrantId, Millis)>,
+    /// The last attempts that ended, newest last, at most [`MAX_ENDED`]:
+    /// what each saw and how it ended, for [`HostPunch::report`].
+    ended: Vec<(PunchAttemptId, PingStats, AttemptEnd)>,
+}
+
+/// Most ended attempts a host remembers for [`HostPunch::report`].
+pub const MAX_ENDED: usize = 2 * MAX_ARMED;
+
+/// What one side's pinging saw in one attempt: counts only, never an
+/// address, so it may be logged.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PingStats {
+    /// The peer's candidates this side accepted and pinged.
+    pub targets: usize,
+    /// The peer's candidates this side dropped, by reason, in first-seen
+    /// order.
+    pub dropped: Vec<(CandidateDrop, usize)>,
+    /// Pings this side sent (to candidates and learned tuples).
+    pub pings_sent: usize,
+    /// Valid pings received from the peer (distinct nonces).
+    pub pings_in: usize,
+    /// Valid acks received for this side's pings.
+    pub acks_in: usize,
+    /// Tuples that proved return routability.
+    pub working: usize,
+}
+
+/// How a host's armed attempt ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttemptEnd {
+    /// A QUIC path through it registered.
+    Won,
+    /// Its armed lifetime passed with no path.
+    Expired,
+    /// Its grant was removed.
+    GrantRemoved,
+    /// Its relayed connection closed.
+    ConnectionClosed,
+    /// Every attempt was cancelled (a network change, a suspend, the switch).
+    Cancelled,
+}
+
+impl AttemptEnd {
+    /// Stable snake_case name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Won => "won",
+            Self::Expired => "expired",
+            Self::GrantRemoved => "grant_removed",
+            Self::ConnectionClosed => "connection_closed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// The dropped candidates of `filtered`, counted by reason.
+fn count_drops(filtered: &super::candidate::Filtered) -> Vec<(CandidateDrop, usize)> {
+    let mut out: Vec<(CandidateDrop, usize)> = Vec::new();
+    for (_, why) in &filtered.dropped {
+        match out.iter_mut().find(|(w, _)| w == why) {
+            Some((_, n)) => *n += 1,
+            None => out.push((*why, 1)),
+        }
+    }
+    out
 }
 
 impl HostPunch {
@@ -713,8 +810,51 @@ impl HostPunch {
     }
 
     fn expire(&mut self, now: Millis) {
-        self.armed.retain(|a| now < a.expires);
+        self.end_where(|a| now >= a.expires, AttemptEnd::Expired);
         self.cooldown.retain(|(_, until)| now < *until);
+    }
+
+    /// Disarm every attempt `gone` picks, remembering how each ended.
+    fn end_where(&mut self, gone: impl Fn(&Armed) -> bool, how: AttemptEnd) {
+        let mut i = 0;
+        while i < self.armed.len() {
+            if gone(&self.armed[i]) {
+                let a = self.armed.remove(i);
+                if self.ended.len() >= MAX_ENDED {
+                    self.ended.remove(0);
+                }
+                self.ended
+                    .push((a.info.attempt, a.pinger.stats(&a.dropped), how));
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Cancel every armed attempt (a network change, a suspend, the
+    /// switch) and forget the grants' cooldowns.
+    pub fn cancel_all(&mut self) {
+        self.end_where(|_| true, AttemptEnd::Cancelled);
+        self.cooldown.clear();
+    }
+
+    /// What `attempt` saw so far and, once it ended, how (after expiry at
+    /// `now`); `None` when it is neither armed nor among the last
+    /// [`MAX_ENDED`] that ended.
+    pub fn report(
+        &mut self,
+        attempt: PunchAttemptId,
+        now: Millis,
+    ) -> Option<(PingStats, Option<AttemptEnd>)> {
+        self.expire(now);
+        if let Some(a) = self.armed.iter().find(|a| a.info.attempt == attempt) {
+            return Some((a.pinger.stats(&a.dropped), None));
+        }
+        self.ended
+            .iter()
+            .rev()
+            .find(|(id, _, _)| *id == attempt)
+            .map(|(_, stats, how)| (stats.clone(), Some(*how)))
     }
 
     /// Answer an offer (step 2): arm the attempt and start pinging the
@@ -746,7 +886,9 @@ impl HostPunch {
             });
         }
         let own = cap_own(req.candidates, req.view.observed, &req.view.lan);
-        let accepted = filter_candidates(&req.offer.candidates, &req.view.lan).accepted;
+        let filtered = filter_candidates(&req.offer.candidates, &req.view.lan);
+        let dropped = count_drops(&filtered);
+        let accepted = filtered.accepted;
         let own_lan = own
             .iter()
             .any(|c| path_without_observation(*c, &req.view.lan));
@@ -772,6 +914,7 @@ impl HostPunch {
             },
             pinger,
             expires: now.plus(ARMED_EXPIRY_MS),
+            dropped,
         });
         answer(AnswerStatus::Go {
             host_pin: req.host_pin,
@@ -839,17 +982,17 @@ impl HostPunch {
 
     /// The attempt won: disarm it.
     pub fn won(&mut self, attempt: PunchAttemptId) {
-        self.armed.retain(|a| a.info.attempt != attempt);
+        self.end_where(|a| a.info.attempt == attempt, AttemptEnd::Won);
     }
 
     /// A grant was removed: disarm its attempts.
     pub fn grant_removed(&mut self, grant: GrantId) {
-        self.armed.retain(|a| a.info.grant != grant);
+        self.end_where(|a| a.info.grant == grant, AttemptEnd::GrantRemoved);
     }
 
     /// A relayed connection closed: disarm the attempts offered on it.
     pub fn connection_closed(&mut self, conn: ConnectionId) {
-        self.armed.retain(|a| a.info.conn != conn);
+        self.end_where(|a| a.info.conn == conn, AttemptEnd::ConnectionClosed);
     }
 }
 
@@ -1612,5 +1755,115 @@ mod tests {
         );
         assert_eq!(answer.status, AnswerStatus::NoUdp);
         assert_eq!(host.armed(), 0);
+    }
+
+    /// Each side's stats count what it saw: the caller drops the host's
+    /// off-link LAN candidate and its own forbidden one by reason, counts
+    /// its pings and the host's ack; the host counts the caller's ping.
+    #[test]
+    fn stats_count_drops_pings_and_acks() {
+        let mut r = rng();
+        let (mut caller, offer) = start(open(), &[cand("8.8.4.4:4000")]);
+        let mut host = HostPunch::new();
+        let answer = arm(&mut host, &offer, &[cand("9.9.9.9:4000")], 0);
+        let AnswerStatus::Go { host_pin, .. } = answer.status else {
+            panic!("{answer:?}")
+        };
+        // The host's list as the caller gets it: one public, one LAN on
+        // another subnet, one tailnet.
+        let answer = Answer {
+            attempt: offer.attempt,
+            status: AnswerStatus::Go {
+                host_pin,
+                candidates: vec![
+                    cand("9.9.9.9:4000"),
+                    cand("10.9.9.9:4000"),
+                    cand("100.64.0.1:4000"),
+                ],
+            },
+        };
+        caller.on_answer(&answer, Millis(0));
+        let ping = caller.poll(&mut r, Millis(0))[0];
+        let ack = host
+            .on_datagram(&mut r, addr("8.8.4.4:4000"), &ping.packet, Millis(1))
+            .reply
+            .expect("ack");
+        caller.on_datagram(&mut r, addr("9.9.9.9:4000"), &ack.packet, Millis(2));
+        let stats = caller.stats();
+        assert_eq!(stats.targets, 1);
+        assert_eq!(
+            stats.dropped,
+            vec![
+                (CandidateDrop::OffLink, 1),
+                (CandidateDrop::Class(AddrClass::Tailnet), 1)
+            ]
+        );
+        assert_eq!((stats.pings_sent, stats.acks_in, stats.working), (1, 1, 1));
+        assert_eq!(stats.pings_in, 0);
+        let (host_stats, end) = host.report(offer.attempt, Millis(3)).expect("armed");
+        assert_eq!(end, None);
+        assert_eq!(host_stats.pings_in, 1);
+        assert_eq!(host_stats.targets, 1);
+    }
+
+    /// An attempt's report stays after it ends, with how it ended: expired,
+    /// won, cancelled.
+    /// [`start`] with its own seed: a distinct attempt id.
+    fn seeded(seed: u64, own: &[Candidate]) -> (CallerAttempt, Offer) {
+        let mut rng = ChaCha20Rng::seed_from_u64(seed);
+        let (caller, offer) = CallerAttempt::start(
+            &mut rng,
+            Millis(0),
+            Millis(0),
+            OuterPin([1; 32]),
+            own,
+            open(),
+        );
+        (caller, offer.expect("an offer"))
+    }
+
+    #[test]
+    fn a_host_remembers_how_each_attempt_ended() {
+        let mut host = HostPunch::new();
+        let (_, expired) = seeded(1, &[cand("8.8.4.4:4000")]);
+        arm_for(&mut host, &expired, &[cand("9.9.9.9:4000")], 0, 1);
+        let (_, won) = seeded(2, &[cand("8.8.4.5:4000")]);
+        arm_for(&mut host, &won, &[cand("9.9.9.9:4000")], 0, 2);
+        let (_, cancelled) = seeded(3, &[cand("8.8.4.6:4000")]);
+        arm_for(&mut host, &cancelled, &[cand("9.9.9.9:4000")], 0, 3);
+        host.won(won.attempt);
+        let end = |host: &mut HostPunch, id, at| host.report(id, Millis(at)).map(|(_, e)| e);
+        assert_eq!(end(&mut host, won.attempt, 1), Some(Some(AttemptEnd::Won)));
+        assert_eq!(end(&mut host, expired.attempt, 1), Some(None));
+        host.cancel_all();
+        assert_eq!(
+            end(&mut host, cancelled.attempt, 1),
+            Some(Some(AttemptEnd::Cancelled))
+        );
+        // Cancelled before it could expire.
+        assert_eq!(
+            end(&mut host, expired.attempt, ARMED_EXPIRY_MS),
+            Some(Some(AttemptEnd::Cancelled))
+        );
+        // A cancel forgets the cooldowns, as a fresh machine did.
+        let (_, next) = seeded(4, &[cand("8.8.4.4:4000")]);
+        let again = arm_for(&mut host, &next, &[cand("9.9.9.9:4000")], 2, 1);
+        assert!(matches!(again.status, AnswerStatus::Go { .. }), "{again:?}");
+        host.report(next.attempt, Millis(ARMED_EXPIRY_MS + 2))
+            .map(|(_, e)| assert_eq!(e, Some(AttemptEnd::Expired)))
+            .expect("remembered");
+        // At most MAX_ENDED are remembered.
+        for i in 0..MAX_ENDED as u64 {
+            let (_, o) = seeded(100 + i, &[cand("8.8.4.4:4000")]);
+            arm_for(
+                &mut host,
+                &o,
+                &[cand("9.9.9.9:4000")],
+                20_000 * (i + 1),
+                10 + i,
+            );
+            host.cancel_all();
+        }
+        assert!(host.report(won.attempt, Millis(400_000)).is_none());
     }
 }
