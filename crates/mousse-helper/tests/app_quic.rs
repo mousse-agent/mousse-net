@@ -32,6 +32,8 @@ struct Fx {
     b: App,
     /// While this file exists, B's QUIC socket drops every send.
     cut: std::path::PathBuf,
+    /// Set to stop A's interface list flapping.
+    flapping: Option<Flapper>,
 }
 
 /// Paired A (host, on a relay) and B (caller, the relay route approved),
@@ -49,7 +51,7 @@ fn setup_as(tag: &str, quic: &'static str, role: Option<&str>) -> Fx {
 /// last time: every punch and observation datagram B sends is dropped
 /// silently, as a firewall in its way would.
 fn setup_cut(tag: &str, extra: &[(&'static str, &'static str)]) -> Fx {
-    setup_full(tag, "1", None, false, extra, true)
+    setup_full(tag, "1", None, false, extra, true, false)
 }
 
 /// [`setup_as`]; with `enroll_late`, A pairs, restarts, and only then
@@ -62,9 +64,14 @@ fn setup_with(
     enroll_late: bool,
     extra: &[(&'static str, &'static str)],
 ) -> Fx {
-    setup_full(tag, quic, role, enroll_late, extra, false)
+    setup_full(tag, quic, role, enroll_late, extra, false, false)
 }
 
+/// [`setup_with`]; with `cut_from_start`, see [`setup_cut`]; with
+/// `a_ifaces`, A's last start reads its interface list from
+/// `<A's dir>/ifaces` (`MOUSSE_HELPER_INTERFACES_FILE`, debug builds),
+/// empty until the test writes it.
+#[allow(clippy::too_many_arguments)]
 fn setup_full(
     tag: &str,
     quic: &'static str,
@@ -72,6 +79,7 @@ fn setup_full(
     enroll_late: bool,
     extra: &[(&'static str, &'static str)],
     cut_from_start: bool,
+    a_ifaces: bool,
 ) -> Fx {
     let restart_a = !enroll_late;
     let mut env = FAST.to_vec();
@@ -131,7 +139,18 @@ fn setup_full(
     // A again, on a new port: B's stored route stops answering.
     if restart_a {
         a.kill();
-        a = a_end.app("hostA", &env);
+        let ifaces = a_end.dir.join("ifaces");
+        a = if a_ifaces {
+            std::fs::write(&ifaces, b"").unwrap();
+            a_end.app_raw(
+                "hostA",
+                &env,
+                0,
+                &[("MOUSSE_HELPER_INTERFACES_FILE", ifaces.as_path())],
+            )
+        } else {
+            a_end.app("hostA", &env)
+        };
         a.hello();
     }
     wait_until("A registered again", || {
@@ -158,9 +177,12 @@ fn setup_full(
     if cut_from_start {
         std::fs::write(&cut, b"").unwrap();
     }
+    // With `a_ifaces`, A's list flaps from before B's first punch.
+    let flapping = a_ifaces.then(|| flap(a_end.dir.join("ifaces")));
     b = b_end.app_raw("peerB", &env, 0, &raw);
     b.hello();
     Fx {
+        flapping,
         cut,
         relay,
         a_end,
@@ -649,4 +671,120 @@ fn a_failed_punch_is_explained_on_both_sides_and_a_later_one_recovers() {
         log_of(&fx.b).contains(": won;"),
         "the winning attempt is logged too"
     );
+}
+
+/// The interface list of a computer like the Mac in the field: Wi-Fi on
+/// a private /24, a split VPN on a shared-space (100.64/10) address, and
+/// IPv6 link-local addresses only. Neither IPv4 address is reachable from
+/// here: B (on this computer's real interfaces) is on no such network, so
+/// A's Wi-Fi address is off-link for B and never pinged, and the VPN
+/// address is never a candidate.
+const MAC_LIKE: &str =
+    "utun4 100.101.2.3 up\nen0 192.168.77.20 up\nen0 fe80::a8 up\nutun4 fe80::b4 up\n";
+
+/// Replace `file` with `text` at once (a rename), so a reader never sees
+/// it half written.
+fn write_whole(file: &std::path::Path, text: &str) {
+    let next = file.with_extension("next");
+    std::fs::write(&next, text).unwrap();
+    std::fs::rename(&next, file).unwrap();
+}
+
+/// The thread writing a flapping interface list; stopped and joined when
+/// dropped, so it never outlives its test, even one that fails.
+struct Flapper {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Flapper {
+    /// Stop writing and wait until the last write is done.
+    fn stop(mut self) {
+        self.halt();
+    }
+
+    fn halt(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Flapper {
+    fn drop(&mut self) {
+        self.halt();
+    }
+}
+
+/// Write [`MAC_LIKE`] to `file` with `awdl0`'s link-local address going
+/// up and down every 30 ms (as macOS `awdl0` / `llw0` do), until stopped.
+fn flap(file: std::path::PathBuf) -> Flapper {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = stop.clone();
+    let thread = std::thread::spawn(move || {
+        let mut up = false;
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            up = !up;
+            let state = if up { "up" } else { "down" };
+            write_whole(&file, &format!("{MAC_LIKE}awdl0 fe80::c1 {state}\n"));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    });
+    Flapper {
+        stop,
+        thread: Some(thread),
+    }
+}
+
+/// A host like the Mac in the field ([`MAC_LIKE`]) with an interface that
+/// carries only a link-local IPv6 address flapping. Such an address
+/// carries nothing here: it is never dialled, offered or advertised. Its
+/// flapping counted as a network change, and every change cancels the
+/// host's armed punch attempts, moves its UDP socket to a new port, pings
+/// every connection and restarts every backoff. The watcher now leaves
+/// link-local IPv6 out: B's punch goes through while it flaps, and a real
+/// change (the VPN address going) still counts.
+#[test]
+fn a_flapping_link_local_only_interface_is_no_network_change() {
+    let mut fx = setup_full(
+        "qa",
+        "1",
+        None,
+        false,
+        &[
+            ("IFACE_POLL_MS", "100"),
+            ("PUNCH_RETRY_FIRST_MS", "500"),
+            ("PUNCH_RETRY_MAX_MS", "1000"),
+        ],
+        false,
+        true,
+    );
+    let relayed = nth_up(&fx.b, 0);
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    let relayed = relayed["conn"].as_u64().unwrap();
+    let reopen = fx.b.event("path.reopen", |m| m["from"] == relayed);
+    let quic = reopen["conn"].as_u64().unwrap();
+    let up = fx.b.event("conn.up", |m| m["conn"] == quic);
+    assert_eq!(up["route"]["kind"], "quic", "{up}");
+    // Flapping for a while longer.
+    std::thread::sleep(Duration::from_millis(1_000));
+    let log = fx.a.dir.join("helper.log");
+    let changes = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .matches("network change: Interfaces")
+            .count()
+    };
+    // The empty list filled in is one change; the flaps are none.
+    let before = changes();
+    assert!(before <= 1, "{before} changes, from link-local flaps");
+    // Joined: no flapping write lands after this.
+    fx.flapping.take().unwrap().stop();
+    // A real change still counts: the VPN address goes.
+    write_whole(
+        &fx.a_end.dir.join("ifaces"),
+        "en0 192.168.77.20 up\nen0 fe80::a8 up\n",
+    );
+    wait_until("the VPN address going is a change", || changes() > before);
 }

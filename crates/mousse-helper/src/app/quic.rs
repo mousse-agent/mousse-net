@@ -994,6 +994,76 @@ mod tests {
         assert_eq!(addrs, want.map(|a| IpAddr::V4(Ipv4Addr::from(a))));
     }
 
+    /// A computer like the Mac in the field: Wi-Fi on a private /24, a
+    /// split VPN on a shared-space (100.64/10) /32 that routes a private
+    /// subnet elsewhere, IPv6 link-local only, sockets for both families.
+    /// In either interface order it offers its Wi-Fi address alone and
+    /// takes only the Wi-Fi /24 as on-link: the VPN address is never a
+    /// candidate and link-local IPv6 never is. A phone on the same /24 is
+    /// pinged; one on another subnet, or on the subnet the VPN routes, is
+    /// not (`off_link`), so no punch goes into the VPN and the VPN's routes
+    /// stay as they are; that pairing stays on the relay unless observed
+    /// public addresses work.
+    #[test]
+    fn a_split_vpn_and_link_local_only_ipv6_offer_the_wifi_address_alone() {
+        use mousse_net_core::punch::{filter_candidates, CandidateDrop};
+        let v4 = |a: [u8; 4], prefix| Iface {
+            ip: IpAddr::V4(Ipv4Addr::from(a)),
+            prefix,
+            up: true,
+            temporary: false,
+        };
+        let v6 = |text: &str| Iface {
+            ip: text.parse().unwrap(),
+            prefix: 64,
+            up: true,
+            temporary: false,
+        };
+        let vpn_first = vec![
+            v4([100, 101, 2, 3], 32),
+            v6("fe80::b4"),
+            v4([192, 168, 77, 20], 24),
+            v6("fe80::a8"),
+            v6("fe80::c1"),
+        ];
+        let mut wifi_first = vpn_first.clone();
+        wifi_first.reverse();
+        for ifaces in [vpn_first, wifi_first] {
+            let (candidates, scope) = lan_view(BOTH, &ifaces, false, true);
+            assert_eq!(
+                candidates,
+                [Candidate::new(SocketAddr::from((
+                    [192, 168, 77, 20],
+                    40_000
+                )))]
+            );
+            assert_eq!(
+                scope.interfaces,
+                [LanInterface {
+                    addr: IpAddr::V4(Ipv4Addr::new(192, 168, 77, 20)),
+                    prefix: 24
+                }]
+            );
+            assert!(scope.lan_way);
+            let phone = |a: [u8; 4]| [Candidate::new(SocketAddr::from((a, 50_000)))];
+            // Same Wi-Fi: pinged.
+            assert_eq!(
+                filter_candidates(&phone([192, 168, 77, 31]), &scope)
+                    .accepted
+                    .len(),
+                1
+            );
+            // Another subnet, or the one the VPN routes: never pinged.
+            for other in [[192, 168, 1, 31], [10, 20, 0, 5]] {
+                let f = filter_candidates(&phone(other), &scope);
+                assert_eq!(f.dropped[0].1, CandidateDrop::OffLink, "{other:?}");
+            }
+            // A peer on the VPN's own range is not a candidate at all.
+            let f = filter_candidates(&phone([100, 101, 2, 9]), &scope);
+            assert_eq!(f.dropped[0].1.name(), "tailnet");
+        }
+    }
+
     /// `MOUSSE_NET_QUIC_LAN=0` turns the local network off for punching:
     /// no LAN candidate is offered and the peer's are not pinged.
     #[test]
