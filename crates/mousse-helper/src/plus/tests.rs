@@ -48,6 +48,19 @@ pub fn open(
     (plus, rx)
 }
 
+async fn wait_for_event(rx: &mut mpsc::UnboundedReceiver<Json>, name: &str) -> Json {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(event) = rx.recv().await {
+            if event["ev"] == name {
+                return event;
+            }
+        }
+        panic!("Plus event channel closed before {name}");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {name}"))
+}
+
 /// A client linked to `standin`: the code is approved as a user would.
 pub async fn linked(
     standin: &PlusStandIn,
@@ -56,16 +69,8 @@ pub async fn linked(
     let (plus, mut rx) = open(standin, dir);
     let link = plus.link_start().await.unwrap();
     assert!(standin.approve(&link.user_code).is_some());
-    loop {
-        let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv())
-            .await
-            .expect("plus.link in time")
-            .unwrap();
-        if ev["ev"] == "plus.link" {
-            assert_eq!(ev["state"], "approved");
-            break;
-        }
-    }
+    let event = wait_for_event(&mut rx, "plus.link").await;
+    assert_eq!(event["state"], "approved");
     assert!(plus.is_linked());
     (plus, rx)
 }
@@ -101,7 +106,7 @@ async fn an_unlink_whose_answer_was_lost_is_finished_by_the_retry() {
     let standin = PlusStandIn::start();
     let dir = temp_dir("unlinklost");
     let (plus, mut rx) = linked(&standin, &dir).await;
-    while rx.recv().await.is_some_and(|ev| ev["ev"] != "plus.status") {}
+    wait_for_event(&mut rx, "plus.status").await;
     standin.lose_next_answer("/v1/endpoint/unlink");
     assert!(plus.unlink().await.is_err(), "the answer was lost");
     assert!(plus.is_linked());
@@ -118,7 +123,7 @@ async fn an_unlink_refused_for_another_reason_keeps_the_link() {
     let dir = temp_dir("unlinkkept");
     let (plus, mut rx) = linked(&standin, &dir).await;
     // The account refresh after the link is done (it takes a token too).
-    while rx.recv().await.is_some_and(|ev| ev["ev"] != "plus.status") {}
+    wait_for_event(&mut rx, "plus.status").await;
     standin.fail_next("/v1/endpoint/unlink", "unauthorized", 401, None);
     standin.fail_next("/v1/token", "unauthorized", 401, None);
     assert!(plus.unlink().await.is_err());
