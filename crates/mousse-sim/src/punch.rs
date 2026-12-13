@@ -452,6 +452,13 @@ impl RelayBox {
         let mut keys = vec![None];
         let mut all = Vec::new();
         for (j, target) in targets.iter().enumerate() {
+            // Caller keys are per pairing (relay.md): the first host keeps the
+            // key drawn above, each further one gets its own.
+            let caller = if j == 0 {
+                caller.clone()
+            } else {
+                RelayClientKey::new(key(sim))
+            };
             // Host j registers on `reg`, the caller calls on `call`, and the
             // host accepts on `accept`.
             let base = 10 * j as u64;

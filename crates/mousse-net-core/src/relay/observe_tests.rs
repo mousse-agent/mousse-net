@@ -47,6 +47,10 @@ struct World {
     versions: BTreeMap<u64, u64>,
     target: RelayClientKey,
     caller: RelayClientKey,
+    /// A second host, listed but registered only by [`World::register_second`].
+    second: RelayClientKey,
+    /// The caller's own key for its pairing with the second host.
+    second_caller: RelayClientKey,
 }
 
 impl World {
@@ -65,13 +69,18 @@ impl World {
         let relay_key = soft(1);
         let target = RelayClientKey::new(soft(0x61));
         let caller = RelayClientKey::new(soft(0x71));
+        let second = RelayClientKey::new(soft(0x62));
+        let second_caller = RelayClientKey::new(soft(0x72));
         let mut relay = Relay::new(
             RelayConfig {
                 relay_key: relay_key.public_key(),
                 boot_id: [0x22; 16],
                 limits,
             },
-            &[AuthorizedKey::listed(target.fingerprint())],
+            &[
+                AuthorizedKey::listed(target.fingerprint()),
+                AuthorizedKey::listed(second.fingerprint()),
+            ],
             &[],
         );
         relay.set_udp_port(Some(UDP));
@@ -83,6 +92,8 @@ impl World {
             versions: BTreeMap::new(),
             target,
             caller,
+            second,
+            second_caller,
         };
         w.open(0, 1, RELAY_VERSION);
         let msg = RelayMessage::Register {
@@ -208,6 +219,64 @@ impl World {
         )
     }
 
+    /// Register the second host on connection `reg`, with the caller's key
+    /// for that pairing on its allow-set.
+    fn register_second(&mut self, t: u64, reg: u64) {
+        self.open(t, reg, RELAY_VERSION);
+        let msg = RelayMessage::Register {
+            key: self.second.public_key(),
+            proof: self.second.register_proof(&self.id, &self.bindings[&reg]),
+            hosted: None,
+        };
+        self.send(t, reg, &msg);
+        let msg = RelayMessage::AllowSet {
+            sequence: 1,
+            callers: vec![self.second_caller.fingerprint()],
+            invitations: vec![],
+        };
+        self.send(t, reg, &msg);
+    }
+
+    /// Splice a call to the second host (registered on `reg`); returns the
+    /// observe secret its accept leg got.
+    fn splice_second(&mut self, t: u64, reg: u64, leg: u64, acc: u64) -> Option<ObserveSecret> {
+        let handle = self.second.handle(&self.id);
+        self.open(t, leg, RELAY_VERSION_2);
+        let msg = RelayMessage::Call {
+            handle,
+            key: self.second_caller.public_key(),
+            proof: self.second_caller.call_proof(
+                &self.id,
+                &handle,
+                &self.bindings[&leg],
+                Class::Interactive,
+            ),
+            class: Class::Interactive,
+        };
+        let outs = self.send(t, leg, &msg);
+        let circuit = self
+            .sent(&outs, reg)
+            .into_iter()
+            .find_map(|m| match m {
+                RelayMessage::Incoming { circuit, .. } => Some(circuit),
+                _ => None,
+            })
+            .expect("INCOMING to the second host");
+        self.open(t, acc, RELAY_VERSION_2);
+        let msg = RelayMessage::Accept {
+            handle,
+            circuit,
+            proof: self
+                .second
+                .accept_proof(&self.id, &circuit, &self.bindings[&acc]),
+        };
+        let outs = self.send(t, acc, &msg);
+        self.sent(&outs, acc).into_iter().find_map(|m| match m {
+            RelayMessage::Spliced { observe } => observe,
+            _ => None,
+        })
+    }
+
     fn call_v2(&mut self) -> ObserveKeys {
         let (a, _) = self.splice(10, (2, RELAY_VERSION_2), (3, RELAY_VERSION_2), false);
         a.expect("a v2 call leg gets a secret").keys()
@@ -330,15 +399,16 @@ fn per_token_rate_is_a_burst_of_three_then_one_per_two_seconds() {
     assert!(!ok(&mut w, 60_000, 11));
 }
 
-/// Two computers behind one router (one public IPv4 address, each its own
-/// port) observe at the same moment, each on its own circuit: each is told
-/// its own port, and with every resend both fit the per-source rate at the
-/// default limits (i189).
+/// Two registered hosts behind one router (one public IPv4 address, each
+/// its own port) observe at the same moment, each on its own circuit: each
+/// is told its own port, and with every resend both fit the per-source rate
+/// at the default limits (i189).
 #[test]
 fn two_hosts_behind_one_address_each_learn_their_own_port() {
     let mut w = World::new();
+    w.register_second(10, 9);
     let (_, one) = w.splice(10, (2, RELAY_VERSION_2), (3, RELAY_VERSION_2), false);
-    let (_, two) = w.splice(10, (4, RELAY_VERSION_2), (5, RELAY_VERSION_2), false);
+    let two = w.splice_second(10, 9, 4, 5);
     let (one, two) = (one.unwrap().keys(), two.unwrap().keys());
     let home = |port| SocketAddr::from(([31, 2, 2, 9], port));
     // A probe and its two resends from each, interleaved.

@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -366,27 +366,30 @@ pub struct LanRoutes {
 
 /// [`LanRoutes`] for `targets` (normalized) and this device's `lan` scope:
 /// for each private IPv4 target, the source address the OS picks for it
-/// (a UDP `connect`, which sends nothing), compared with the interfaces
-/// that have the target on their subnet. Loopback and other classes are
-/// left out.
-pub fn lan_routes(targets: &[SocketAddr], lan: &LanScope) -> LanRoutes {
+/// (a UDP `connect`, which sends nothing) from `bound`, the punch socket's
+/// IPv4 address (unspecified: any), compared with the interfaces that have
+/// the target on their subnet. Loopback and other classes are left out.
+pub fn lan_routes(targets: &[SocketAddr], lan: &LanScope, bound: IpAddr) -> LanRoutes {
+    let bound = match bound.to_canonical() {
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(_) => std::net::Ipv4Addr::UNSPECIFIED,
+    };
     let mut out = LanRoutes::default();
     for t in targets {
         let ip = Candidate::new(*t).normalized().ip;
         if !ip.is_ipv4() || ip.is_loopback() || classify(ip) != AddrClass::Lan {
             continue;
         }
-        let source =
-            std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).and_then(|s| {
-                s.connect(SocketAddr::new(ip, t.port().max(1)))?;
-                s.local_addr()
-            });
+        let source = std::net::UdpSocket::bind((bound, 0)).and_then(|s| {
+            s.connect(SocketAddr::new(ip, t.port().max(1)))?;
+            s.local_addr()
+        });
         match source {
             Ok(src)
                 if lan
                     .interfaces
                     .iter()
-                    .any(|i| i.addr == src.ip() && i.on_link(ip)) =>
+                    .any(|i| i.addr.to_canonical() == src.ip() && i.on_link(ip)) =>
             {
                 out.matching += 1
             }
@@ -816,6 +819,14 @@ async fn write_message(writer: &StreamWriter, message: &[u8]) -> Result<(), NetE
 }
 
 impl Puncher {
+    /// The punch socket's IPv4 address (unspecified when bound to any, or
+    /// not bound yet), for [`lan_routes`].
+    fn bound_v4(&self) -> IpAddr {
+        self.socket
+            .local_addr(false)
+            .map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |a| a.ip())
+    }
+
     /// A driver over `socket` (whose `inbound.punch` is `punch`), with this
     /// device's view. Installs the candidate rules as the socket's send
     /// filter. Call [`Puncher::serve_host`] to answer offers too. Needs a
@@ -1523,7 +1534,7 @@ impl Puncher {
                     .into_iter()
                     .map(|(c, _)| c.socket_addr())
                     .collect();
-            lan_routes(&kept, &lan)
+            lan_routes(&kept, &lan, self.bound_v4())
         };
         let (label, try_no) = self.next_try(*conn.peer());
         let key = OuterKey::generate();
@@ -2094,7 +2105,7 @@ impl Puncher {
             diag.late_answer = !attempt.answered();
         }
         diag.stats = attempt.stats();
-        diag.lan_routes = lan_routes(attempt.targets(), &diag.lan);
+        diag.lan_routes = lan_routes(attempt.targets(), &diag.lan, self.bound_v4());
         let host_pin = match (attempt.status(), attempt.host_pin()) {
             // Nothing was pinged yet: a deadline here is the neutral one.
             (AttemptStatus::Failed(why), _) => return Err(ended(why, false, false)),

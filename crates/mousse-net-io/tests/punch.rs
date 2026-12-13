@@ -2228,8 +2228,8 @@ fn reporting_phone() -> (Arc<Puncher>, Arc<std::sync::Mutex<Vec<PunchReport>>>) 
 
 /// The field counters, rebuilt: one phone punches to a PC and a Mac at
 /// once. The phone's route to the Mac leaves from another of its
-/// interfaces (here another loopback address standing in for it), so its
-/// pings and acks reach the Mac from an address the Mac never pinged,
+/// interfaces (here another socket, on another port, standing in for it),
+/// so its pings and acks reach the Mac from a source the Mac never pinged,
 /// and the Mac's answers go back there, where nothing listens. The PC
 /// goes direct; the Mac attempt ends unanswered with the phone having
 /// received the Mac's pings and no ack, as in the field. The reports now
@@ -2248,7 +2248,7 @@ async fn a_route_from_another_interface_gives_pings_without_acks() {
     let to_mac = relayed_to(&caller, &mac).await;
     let mac_at = mac.punch.socket().local_addr(false).unwrap();
     let other = Arc::new(
-        tokio::net::UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0))
+        tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap(),
     );
@@ -2391,9 +2391,13 @@ fn the_route_check_compares_the_source_the_os_picks() {
         interfaces: vec![LanInterface { addr, prefix }],
         loopback: false,
     };
+    let any = std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED);
     // An interface on the target's subnet that is not the source.
-    let elsewhere =
-        mousse_net_io::punch::lan_routes(&[target], &scope("192.168.77.20".parse().unwrap(), 24));
+    let elsewhere = mousse_net_io::punch::lan_routes(
+        &[target],
+        &scope("192.168.77.20".parse().unwrap(), 24),
+        any,
+    );
     if source.ip() != "192.168.77.20".parse::<std::net::IpAddr>().unwrap() {
         assert_eq!(
             (elsewhere.matching, elsewhere.other),
@@ -2402,8 +2406,17 @@ fn the_route_check_compares_the_source_the_os_picks() {
         );
     }
     // The source itself, covering the target.
-    let matching = mousse_net_io::punch::lan_routes(&[target], &scope(source.ip(), 0));
+    let matching = mousse_net_io::punch::lan_routes(&[target], &scope(source.ip(), 0), any);
     assert_eq!((matching.matching, matching.other), (1, 0), "{matching:?}");
+    // The same, with the punch socket bound to that address.
+    let bound = mousse_net_io::punch::lan_routes(&[target], &scope(source.ip(), 0), source.ip());
+    assert_eq!((bound.matching, bound.other), (1, 0), "{bound:?}");
+    // An interface address given as IPv4-mapped IPv6 still matches.
+    if let std::net::IpAddr::V4(v4) = source.ip() {
+        let mapped = scope(std::net::IpAddr::V6(v4.to_ipv6_mapped()), 96);
+        let r = mousse_net_io::punch::lan_routes(&[target], &mapped, any);
+        assert_eq!((r.matching, r.other), (1, 0), "{r:?}");
+    }
     // Loopback and public targets are not checked.
     let none = mousse_net_io::punch::lan_routes(
         &[
@@ -2411,6 +2424,7 @@ fn the_route_check_compares_the_source_the_os_picks() {
             "8.8.8.8:5000".parse().unwrap(),
         ],
         &scope(source.ip(), 0),
+        any,
     );
     assert_eq!(none, mousse_net_io::punch::LanRoutes::default());
 }
@@ -2438,7 +2452,11 @@ fn the_route_check_sees_a_default_network_that_is_not_the_lan() {
         ],
         loopback: false,
     };
-    let r = mousse_net_io::punch::lan_routes(&["192.168.77.31:5000".parse().unwrap()], &wifi);
+    let r = mousse_net_io::punch::lan_routes(
+        &["192.168.77.31:5000".parse().unwrap()],
+        &wifi,
+        Ipv4Addr::UNSPECIFIED.into(),
+    );
     let expect = std::env::var("EXPECT").unwrap_or_default();
     match expect.as_str() {
         "other" => assert_eq!((r.matching, r.other), (0, 1), "{r:?}"),
