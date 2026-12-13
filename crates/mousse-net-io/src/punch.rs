@@ -819,14 +819,6 @@ async fn write_message(writer: &StreamWriter, message: &[u8]) -> Result<(), NetE
 }
 
 impl Puncher {
-    /// The punch socket's IPv4 address (unspecified when bound to any, or
-    /// not bound yet), for [`lan_routes`].
-    fn bound_v4(&self) -> IpAddr {
-        self.socket
-            .local_addr(false)
-            .map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |a| a.ip())
-    }
-
     /// A driver over `socket` (whose `inbound.punch` is `punch`), with this
     /// device's view. Installs the candidate rules as the socket's send
     /// filter. Call [`Puncher::serve_host`] to answer offers too. Needs a
@@ -1594,22 +1586,26 @@ impl Puncher {
         };
         self.host_wake.notify_one();
         let go = matches!(answer.status, AnswerStatus::Go { .. });
+        let mut answered = false;
         if let Ok(bytes) = answer.encode() {
             if write_message(&writer, &bytes).await.is_ok() {
                 writer.finish();
+                answered = true;
             }
         }
         // Where this host's routes to the caller's on-link LAN candidates
-        // leave from (counts only, nothing sent): only for an armed attempt,
-        // so a refused or busy offer costs no route lookups.
-        let host_routes = if go {
+        // leave from (counts only, nothing sent): only for an armed attempt
+        // whose answer went out, on a socket still bound, so a refused, busy
+        // or stopped one costs no route lookups.
+        let bound = self.socket.local_addr(false).ok().map(|a| a.ip());
+        let host_routes = if let (true, true, Some(bound)) = (go, answered, bound) {
             let kept: Vec<SocketAddr> =
                 mousse_net_core::punch::filter_candidates(&offer.candidates, &lan)
                     .accepted
                     .into_iter()
                     .map(|(c, _)| c.socket_addr())
                     .collect();
-            lan_routes(&kept, &lan, self.bound_v4())
+            lan_routes(&kept, &lan, bound)
         } else {
             LanRoutes::default()
         };
@@ -2108,7 +2104,10 @@ impl Puncher {
             diag.late_answer = !attempt.answered();
         }
         diag.stats = attempt.stats();
-        diag.lan_routes = lan_routes(attempt.targets(), &diag.lan, self.bound_v4());
+        // Only while the punch socket is bound: a suspended one binds nothing.
+        if let Ok(bound) = self.socket.local_addr(false) {
+            diag.lan_routes = lan_routes(attempt.targets(), &diag.lan, bound.ip());
+        }
         let host_pin = match (attempt.status(), attempt.host_pin()) {
             // Nothing was pinged yet: a deadline here is the neutral one.
             (AttemptStatus::Failed(why), _) => return Err(ended(why, false, false)),
