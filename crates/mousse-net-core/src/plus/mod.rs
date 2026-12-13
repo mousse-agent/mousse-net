@@ -31,6 +31,7 @@ use std::ops::Deref;
 
 use crate::cbor::{self, FieldError, Fields, Value};
 use crate::identity::{PublicKey, RawSignature, SoftwareKey, PUBLIC_KEY_LEN};
+use crate::relay_endpoint::RelayEndpoint;
 use crate::relay_hosted::records::{
     self, AdmissionToken as AdmissionRecord, LeaseBlock, RecordError, SignedEnvelope,
 };
@@ -231,12 +232,18 @@ impl PlusError {
     }
 
     /// Whether the same request may succeed later without any change: a
-    /// timeout-like or server-side condition.
+    /// timeout-like or server-side condition. A code this build does not
+    /// know (or no code) is judged by the HTTP status alone (A.2).
     pub fn is_transient(&self) -> bool {
-        matches!(
-            self.code.as_str(),
-            "rate_limited" | "issuer_not_ready" | "fleet_paused" | "internal" | "unknown_boot"
-        ) || (self.code.is_empty() && (self.status >= 500 || self.status == 429))
+        match self.code.as_str() {
+            "rate_limited" | "issuer_not_ready" | "fleet_paused" | "internal" | "unknown_boot" => {
+                true
+            }
+            "invalid" | "version" | "unauthorized" | "forbidden" | "not_found" | "conflict"
+            | "quota" | "too_large" | "not_plus" | "allowance_used" | "balance_empty"
+            | "cap_reached" | "stale_generation" | "handle_taken" => false,
+            _ => self.status >= 500 || self.status == 429,
+        }
     }
 }
 
@@ -508,6 +515,7 @@ impl Signed<LeaseBlock> {
         let record = LeaseBlock::decode(&env.record)?;
         if record.rate_cap < BLOCK_FLOOR
             || record.bytes < BLOCK_FLOOR
+            || record.expires_at <= record.not_before
             || record.expires_at > record.not_before.saturating_add(BLOCK_MAX_LIFETIME)
         {
             return Err(BadAnswer("block outside the fixed bounds".into()));
@@ -662,8 +670,22 @@ pub struct PathReport {
     pub relays: Vec<RelayRtt>,
 }
 
+/// A real calendar day written `YYYYMMDD` (Gregorian leap years).
 fn valid_day(day: &str) -> bool {
-    day.len() == 8 && day.bytes().all(|b| b.is_ascii_digit())
+    if day.len() != 8 || !day.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let n = |r: std::ops::Range<usize>| day[r].parse::<u32>().unwrap_or(0);
+    let (y, m, d) = (n(0..4), n(4..6), n(6..8));
+    let leap = (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400);
+    let days = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    y != 0 && (1..=days).contains(&d)
 }
 
 impl PathReport {
@@ -715,8 +737,12 @@ impl PathReport {
         ])
     }
 
-    /// Decode a request body strictly (the server side).
+    /// Decode a request body strictly (the server side). A body over
+    /// [`REQUEST_MAX`] is refused before it is decoded.
     pub fn decode(body: &[u8]) -> Result<Self, FieldError> {
+        if body.len() > REQUEST_MAX {
+            return Err(FieldError::Invalid(0));
+        }
         let mut f = Fields::decode(body)?;
         let request_id = f.fixed(1)?;
         let day = f.text(2)?;
@@ -797,7 +823,10 @@ impl PathReport {
 /// `{1: "mousse-plus-node-enroll-v1", 2: enrolment code, 3: identity
 /// key[65], 4: report key[65], 5: ["host:port", ≤4], 6: build id, 7:
 /// issued at, 8: region hint?, 9: name?}` → [`EnrollAnswer`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// The enrolment code is a one-time secret: `Debug` hides it, and it is
+/// zeroized on drop together with the copies this codec makes of it.
+#[derive(Clone, PartialEq, Eq)]
 pub struct NodeEnroll {
     /// Key 2, the one-time enrolment code.
     pub code: String,
@@ -818,9 +847,42 @@ pub struct NodeEnroll {
     pub name: Option<String>,
 }
 
+impl fmt::Debug for NodeEnroll {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeEnroll")
+            .field("code", &"<redacted>")
+            .field("identity_key", &self.identity_key)
+            .field("report_key", &self.report_key)
+            .field("endpoints", &self.endpoints)
+            .field("build_id", &self.build_id)
+            .field("issued_at", &self.issued_at)
+            .field("region", &self.region)
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+impl Drop for NodeEnroll {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.code);
+    }
+}
+
+/// Owns a decoded tree that may hold a secret and wipes it when dropped.
+struct Wiped(Value);
+
+impl Drop for Wiped {
+    fn drop(&mut self) {
+        cbor::scrub(&mut self.0);
+    }
+}
+
+fn valid_endpoint(text: &str) -> bool {
+    !text.is_empty() && text.len() <= NODE_TEXT_MAX && RelayEndpoint::parse(text).is_some()
+}
+
 impl NodeEnroll {
-    /// The record's canonical bytes.
-    pub fn encode(&self) -> Vec<u8> {
+    fn value(&self) -> Wiped {
         let mut m = vec![
             (1, Value::Text(NODE_ENROLL_DOMAIN.into())),
             (2, Value::Text(self.code.clone())),
@@ -839,13 +901,42 @@ impl NodeEnroll {
         if let Some(n) = &self.name {
             m.push((9, Value::Text(n.clone())));
         }
-        map(m)
+        Wiped(Value::Map(m))
     }
 
-    /// Decode the record bytes strictly.
+    /// The record's canonical bytes. They carry the enrolment code; the
+    /// caller owns them.
+    pub fn encode(&self) -> Vec<u8> {
+        cbor::encode(&self.value().0)
+    }
+
+    /// Decode the record bytes strictly. Endpoints must parse as
+    /// `host:port` ([`RelayEndpoint::parse`]); they are kept as sent.
     pub fn decode(record: &[u8]) -> Result<Self, RecordError> {
-        let mut f = open_domain(record, NODE_ENROLL_DOMAIN)?;
-        let code = short_text(&mut f, 2)?;
+        let mut tree = cbor::decode_secret(record).map_err(FieldError::Cbor)?;
+        let Value::Map(entries) = &mut tree else {
+            cbor::scrub(&mut tree);
+            return Err(FieldError::NotAMap.into());
+        };
+        // Protect the code before checking the domain. Keep the usual field
+        // error order without allocating a second string of the same length.
+        let code = match entries.iter_mut().find(|(k, _)| *k == 2) {
+            Some((_, Value::Text(t))) => Ok(zeroize::Zeroizing::new(std::mem::take(t))),
+            Some((_, other)) => {
+                cbor::scrub(other);
+                Err(FieldError::WrongType(2))
+            }
+            None => Err(FieldError::Missing(2)),
+        };
+        let mut f = Fields::from_value(tree)?;
+        if f.text(1)? != NODE_ENROLL_DOMAIN {
+            return Err(RecordError::Domain);
+        }
+        let mut code = code?;
+        f.required(2)?;
+        if code.is_empty() || code.len() > NODE_TEXT_MAX {
+            return Err(FieldError::Invalid(2).into());
+        }
         let identity_key = key_field(&mut f, 3)?;
         let report_key = key_field(&mut f, 4)?;
         let raw = f.array(5)?;
@@ -855,7 +946,7 @@ impl NodeEnroll {
         let endpoints = raw
             .into_iter()
             .map(|v| match v {
-                Value::Text(t) if !t.is_empty() && t.len() <= NODE_TEXT_MAX => Ok(t),
+                Value::Text(t) if valid_endpoint(&t) => Ok(t),
                 Value::Text(_) => Err(FieldError::Invalid(5)),
                 _ => Err(FieldError::WrongType(5)),
             })
@@ -872,7 +963,7 @@ impl NodeEnroll {
         }
         f.finish()?;
         Ok(Self {
-            code,
+            code: std::mem::take(&mut *code),
             identity_key,
             report_key,
             endpoints,
@@ -883,18 +974,42 @@ impl NodeEnroll {
         })
     }
 
-    /// The request body: the record signed by the report key.
+    /// The request body: the record signed by the report key. The same
+    /// bytes as `envelope(&self.encode(), report_key)`.
     pub fn sign(&self, report_key: &SoftwareKey) -> Vec<u8> {
-        envelope(&self.encode(), report_key)
+        let record = zeroize::Zeroizing::new(self.encode());
+        let sig = report_key.sign_raw(&record);
+        let env = Wiped(Value::Map(vec![
+            (1, bytes(&record)),
+            (2, bytes(sig.as_bytes())),
+        ]));
+        cbor::encode(&env.0)
     }
 
     /// Decode a request body and check it under the report key it names.
+    /// The body is read as `{1: record, 2: raw signature}` like
+    /// [`SignedEnvelope::decode`], without unwiped copies of the record.
     pub fn open(body: &[u8]) -> Result<Self, RecordError> {
-        let env = SignedEnvelope::decode(body)?;
-        let r = Self::decode(&env.record)?;
+        let tree = Wiped(cbor::decode_secret(body).map_err(FieldError::Cbor)?);
+        let (record, signature) = match &tree.0 {
+            Value::Map(entries) => {
+                let field = |key: u64| match entries.iter().find(|(k, _)| *k == key) {
+                    Some((_, Value::Bytes(b))) => Ok(b.as_slice()),
+                    Some(_) => Err(FieldError::WrongType(key)),
+                    None => Err(FieldError::Missing(key)),
+                };
+                let (record, sig) = (field(1)?, field(2)?);
+                if let Some((k, _)) = entries.iter().find(|(k, _)| *k != 1 && *k != 2) {
+                    return Err(FieldError::Unknown(*k).into());
+                }
+                (record, RawSignature::from_slice(sig)?)
+            }
+            _ => return Err(FieldError::NotAMap.into()),
+        };
+        let r = Self::decode(record)?;
         let key = PublicKey::from_sec1(&r.report_key)
             .map_err(|_| RecordError::Field(FieldError::Invalid(4)))?;
-        env.verify(&key)?;
+        key.verify(record, &signature)?;
         Ok(r)
     }
 }
@@ -1120,8 +1235,13 @@ impl SyncAnswer {
             .array(1)?
             .into_iter()
             .map(|v| match v {
-                Value::Bytes(b) => <[u8; PUBLIC_KEY_LEN]>::try_from(b.as_slice())
-                    .map_err(|_| BadAnswer("issuer key is not 65 bytes".into())),
+                Value::Bytes(b) => {
+                    let k = <[u8; PUBLIC_KEY_LEN]>::try_from(b.as_slice())
+                        .map_err(|_| BadAnswer("issuer key is not 65 bytes".into()))?;
+                    PublicKey::from_sec1(&k)
+                        .map_err(|_| BadAnswer("issuer key is not a P-256 point".into()))?;
+                    Ok(k)
+                }
                 _ => Err(BadAnswer("issuer key is not bytes".into())),
             })
             .collect::<Result<Vec<_>, _>>()?;

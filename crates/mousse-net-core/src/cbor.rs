@@ -163,7 +163,7 @@ pub fn decode(input: &[u8]) -> Result<Value, CborError> {
 }
 
 /// Like [`decode`], for input that carries a secret: on any error, every
-/// byte string decoded so far is zeroized before it is dropped. On success
+/// byte or text string decoded so far is zeroized before it is dropped. On success
 /// the caller owns the value and must scrub it ([`scrub`]).
 pub fn decode_secret(input: &[u8]) -> Result<Value, CborError> {
     decode_with(input, true)
@@ -185,14 +185,15 @@ fn decode_with(input: &[u8], secret: bool) -> Result<Value, CborError> {
     Ok(value)
 }
 
-/// Zeroize every byte string in `value`.
+/// Zeroize every byte and text string in `value`.
 pub fn scrub(value: &mut Value) {
     use zeroize::Zeroize;
     match value {
         Value::Bytes(b) => b.zeroize(),
         Value::Array(items) => items.iter_mut().for_each(scrub),
         Value::Map(entries) => entries.iter_mut().for_each(|(_, v)| scrub(v)),
-        Value::Uint(_) | Value::Text(_) => {}
+        Value::Text(text) => text.zeroize(),
+        Value::Uint(_) => {}
     }
 }
 

@@ -401,7 +401,7 @@ fn an_old_node_s_stats_still_decode() {
 #[test]
 fn sync_answer_issuer_generation_is_optional() {
     let base = SyncAnswer {
-        issuer_keys: vec![[4; 65]],
+        issuer_keys: vec![*key(8).public_key().as_bytes()],
         desired_state: "active".into(),
         plus_time_ms: 1_790_000_000_000,
         issuer_generation: None,
@@ -414,17 +414,174 @@ fn sync_answer_issuer_generation_is_optional() {
     assert_eq!(SyncAnswer::decode(&with.encode()).unwrap(), with);
     // An older Plus: keys 1-3 only, the same bytes as `base`.
     let old = map(vec![
-        (1, Value::Array(vec![Value::Bytes(vec![4; 65])])),
+        (
+            1,
+            Value::Array(vec![Value::Bytes(key(8).public_key().as_bytes().to_vec())]),
+        ),
         (2, Value::Text("active".into())),
         (3, Value::Uint(1_790_000_000_000)),
     ]);
     assert_eq!(old, base.encode());
     assert_eq!(SyncAnswer::decode(&old).unwrap().issuer_generation, None);
     let bad = map(vec![
-        (1, Value::Array(vec![Value::Bytes(vec![4; 65])])),
+        (
+            1,
+            Value::Array(vec![Value::Bytes(key(8).public_key().as_bytes().to_vec())]),
+        ),
         (2, Value::Text("active".into())),
         (3, Value::Uint(1)),
         (4, Value::Text("seven".into())),
     ]);
     assert!(SyncAnswer::decode(&bad).is_err());
+}
+
+#[test]
+fn sync_answer_refuses_issuer_keys_off_the_curve() {
+    let good = key(8).public_key().as_bytes().to_vec();
+    let body = |k: Vec<u8>| {
+        map(vec![
+            (
+                1,
+                Value::Array(vec![Value::Bytes(good.clone()), Value::Bytes(k)]),
+            ),
+            (2, Value::Text("active".into())),
+            (3, Value::Uint(1)),
+        ])
+    };
+    assert!(SyncAnswer::decode(&body(good.clone())).is_ok());
+    // 65 bytes with the uncompressed tag, but not a point.
+    let mut off = vec![4; 65];
+    off[64] ^= 1;
+    assert!(SyncAnswer::decode(&body(off)).is_err());
+    assert!(SyncAnswer::decode(&body(vec![0; 65])).is_err());
+}
+
+#[test]
+fn path_report_days_are_calendar_days() {
+    for ok in ["20261209", "20240229", "20000229", "20261231", "00010101"] {
+        assert!(valid_day(ok), "{ok}");
+    }
+    for bad in [
+        "20230229", "19000229", "20261301", "20260001", "20260100", "20260431", "20261232",
+        "2026120", "2026120a", "+2026120", "00000101",
+    ] {
+        assert!(!valid_day(bad), "{bad}");
+    }
+    let body = map(vec![
+        (1, bytes(&[1; 32])),
+        (2, Value::Text("20230229".into())),
+        (3, Value::Array(vec![])),
+        (4, Value::Array(vec![])),
+    ]);
+    assert_eq!(PathReport::decode(&body), Err(FieldError::Invalid(2)));
+}
+
+#[test]
+fn path_report_over_request_max_is_refused_before_decode() {
+    // Not CBOR at all: the size check comes first.
+    assert_eq!(
+        PathReport::decode(&vec![0xff; REQUEST_MAX + 1]),
+        Err(FieldError::Invalid(0))
+    );
+    assert!(matches!(
+        PathReport::decode(&vec![0xff; REQUEST_MAX]),
+        Err(FieldError::Cbor(_))
+    ));
+}
+
+#[test]
+fn unknown_error_codes_fall_back_to_the_http_status() {
+    let e = |status: u16, code: &str| PlusError {
+        status,
+        code: code.into(),
+        retry_after: None,
+    };
+    assert!(e(503, "new_code").is_transient());
+    assert!(e(429, "new_code").is_transient());
+    assert!(!e(400, "new_code").is_transient());
+    assert!(!e(409, "new_code").is_transient());
+    // Known codes keep their meaning whatever the status.
+    assert!(e(409, "unknown_boot").is_transient());
+    assert!(!e(500, "invalid").is_transient());
+    assert!(!e(503, "handle_taken").is_transient());
+    assert!(e(503, "").is_transient());
+    assert!(!e(404, "").is_transient());
+}
+
+#[test]
+fn block_expiry_must_follow_not_before() {
+    let sign = |nb: u64, exp: u64| block_record(BLOCK_FLOOR, BLOCK_FLOOR, nb, exp);
+    assert!(Block::parse(&sign(100, 100)).is_err());
+    assert!(Block::parse(&sign(100, 99)).is_err());
+    assert!(Block::parse(&sign(100, 101)).is_ok());
+    assert!(Block::parse(&sign(100, 100 + BLOCK_MAX_LIFETIME)).is_ok());
+    assert!(Block::parse(&sign(100, 101 + BLOCK_MAX_LIFETIME)).is_err());
+}
+
+#[test]
+fn node_enroll_endpoints_must_be_host_port() {
+    let report = key(6);
+    let with = |endpoints: Vec<&str>| {
+        let mut e = sample_enroll(&report);
+        e.endpoints = endpoints.into_iter().map(String::from).collect();
+        e
+    };
+    for ok in [
+        vec!["relay1.example:443"],
+        vec!["192.0.2.1:8443", "[2001:db8::1]:443"],
+    ] {
+        let e = with(ok);
+        assert_eq!(NodeEnroll::open(&e.sign(&report)).unwrap(), e);
+    }
+    for bad in [
+        vec!["relay1.example"],
+        vec!["relay1.example:0"],
+        vec!["relay1.example:99999"],
+        vec!["https://relay1.example:443"],
+        vec!["relay1.example:443", "no port"],
+    ] {
+        let e = with(bad.clone());
+        assert!(
+            matches!(
+                NodeEnroll::open(&e.sign(&report)),
+                Err(RecordError::Field(FieldError::Invalid(5)))
+            ),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn node_enroll_keeps_its_bytes_and_hides_the_code() {
+    let report = key(6);
+    let enroll = sample_enroll(&report);
+    // The signed body is the generic envelope over the same record.
+    assert_eq!(enroll.sign(&report), envelope(&enroll.encode(), &report));
+    let shown = format!("{enroll:?}");
+    assert!(!shown.contains("ENROL-1234"), "{shown}");
+    assert!(shown.contains("<redacted>") && shown.contains("relay1.example:443"));
+    // Envelope shape errors match the generic envelope decoder.
+    let extra = map(vec![
+        (1, bytes(&enroll.encode())),
+        (2, bytes(&[0; 64])),
+        (3, Value::Uint(0)),
+    ]);
+    assert!(matches!(
+        NodeEnroll::open(&extra),
+        Err(RecordError::Field(FieldError::Unknown(3)))
+    ));
+    assert!(NodeEnroll::open(&map(vec![(2, bytes(&[0; 64]))])).is_err());
+    assert!(NodeEnroll::open(b"\xff").is_err());
+}
+
+#[test]
+fn node_enroll_wipe_clears_text_and_bytes() {
+    let mut v = Value::Map(vec![
+        (2, Value::Text("ENROL-1234".into())),
+        (3, Value::Array(vec![Value::Bytes(vec![7; 4])])),
+    ]);
+    cbor::scrub(&mut v);
+    let Value::Map(entries) = &v else { panic!() };
+    assert_eq!(entries[0].1, Value::Text(String::new()));
+    assert_eq!(entries[1].1, Value::Array(vec![Value::Bytes(vec![])]));
 }
