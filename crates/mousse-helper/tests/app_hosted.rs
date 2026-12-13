@@ -349,6 +349,9 @@ fn plus_hosted_a_restart_within_the_stage_still_cuts_over() {
     let stage = [("VIA_RELAY_MOVE_STAGE_SECS", "86400")];
     let a_end = Endpoint::init("hrsa");
     let mut a = funded_host(&fleet, &a_end, &manual_clock(), &stage);
+    // One idle host, both classes full. Count attempts too: Plus can
+    // refuse a premature request without issuing a block.
+    let before = fleet.plus.lease_request_ids();
     // Relay 0 leaves the fleet: relay 1 is staged.
     fleet.list(&[1]);
     a.call("test.clock", json!({"advance_secs": 3_600}));
@@ -375,6 +378,11 @@ fn plus_hosted_a_restart_within_the_stage_still_cuts_over() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    assert_eq!(
+        fleet.plus.lease_request_ids(),
+        before,
+        "a lease was requested during staging"
+    );
     // The stage ends.
     a.call("test.clock", json!({"advance_secs": 86_400}));
     // The cutover still comes: relay 0's blocks, from before the restart,

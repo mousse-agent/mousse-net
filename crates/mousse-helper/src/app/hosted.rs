@@ -945,10 +945,7 @@ fn stage_move(file: &mut HostedFile, rt: &mut Runtime, next: &FleetRelay, t: u64
     let staged = new_relay(next, t);
     let mut mv = RelayMove::new(stage_secs);
     let to = fixed::<32>(&staged.relay).unwrap_or_default();
-    // Staging funds nothing (only the fund-two-relays control's unit test
-    // asks otherwise): the home relay is funded only once no other relay
-    // holds blocks.
-    let _ = mv.staged(to, t);
+    mv.staged(to, t);
     rt.moving = Some(mv);
     file.moving = Some(MoveRecord {
         to: staged.relay.clone(),
@@ -1333,7 +1330,12 @@ fn ensure_runs(shared: &Arc<Shared>, plus: &Arc<Plus>, file: &HostedFile) {
         }
     }
     if let Some(staged) = &file.staged {
-        wanted.push((staged.clone(), staged.salt.clone(), Role::Unfunded));
+        let role = if RelayMove::fund_while_staged() {
+            Role::Funded
+        } else {
+            Role::Unfunded
+        };
+        wanted.push((staged.clone(), staged.salt.clone(), role));
     }
     let mut start = Vec::new();
     {

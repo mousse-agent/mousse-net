@@ -81,14 +81,13 @@ impl RelayMove {
     }
 
     /// The new relay is registered and its route staged.
-    pub fn staged(&mut self, to: [u8; 32], now: u64) -> Vec<MoveAction> {
+    pub fn staged(&mut self, to: [u8; 32], now: u64) {
         self.state = MoveState::Staged { to, since: now };
-        if cfg!(mousse_control = "fund-two-relays") {
-            // Must-fail control (tests only): fund the new relay while the
-            // old one still holds blocks.
-            return vec![MoveAction::FundNew(to)];
-        }
-        Vec::new()
+    }
+
+    /// Only the must-fail control asks for blocks during staging.
+    pub fn fund_while_staged() -> bool {
+        cfg!(mousse_control = "fund-two-relays")
     }
 
     /// Time passed, or the old relay is gone (`old_gone`: no live
@@ -135,8 +134,9 @@ mod tests {
     #[test]
     fn a_move_stages_then_releases_before_funding_the_new_relay() {
         let mut m = RelayMove::new(86_400);
+        m.staged(NEW, 1_000);
         assert!(
-            m.staged(NEW, 1_000).is_empty(),
+            !RelayMove::fund_while_staged(),
             "nothing funds the new relay while staged"
         );
         assert!(m.tick(1_000 + 86_399, false).is_empty());
