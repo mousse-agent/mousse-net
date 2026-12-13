@@ -756,3 +756,38 @@ fn plus_hosted_a_drain_target_that_goes_down_is_replaced_before_the_cutover() {
     cut_over_releasing_first(&fleet, 0, 2);
     assert!(fleet.leases_on(1).is_empty(), "relay 1 was funded");
 }
+
+#[test]
+fn plus_hosted_settled_blocks_on_a_gone_relay_do_not_delay_the_new_home() {
+    let mut fleet = Fleet::start(2);
+    let stage = [
+        ("VIA_RELAY_MOVE_STAGE_SECS", "0"),
+        ("HANDLE_ROTATE_SECS", "172800"),
+        ("MANIFEST_OVERLAP_SECS", "86400"),
+    ];
+    let a_end = Endpoint::init("hgone");
+    let mut a = funded_host(&fleet, &a_end, &manual_clock(), &stage);
+    // Relay 0 stops and Plus settles its blocks early (a verified stop).
+    // The helper still holds them on disk, valid for a day by its clock.
+    fleet.stop_relay(0);
+    for l in fleet.leases_on(0) {
+        fleet.plus.finalize_lease(l.0);
+    }
+    assert!(a.events("plus.relay.moved").is_empty());
+    // Plus lists only relay 1: the move cuts over, and relay 1 is funded
+    // well before the old blocks would expire locally.
+    fleet.list(&[1]);
+    a.call("test.clock", json!({"advance_secs": 3_600}));
+    cut_over_releasing_first(&fleet, 0, 1);
+    a.event("plus.relay.moved", |_| true);
+    // Said once, also as the old handle keeps retrying its release and
+    // when a rotated handle on relay 1 gets its first blocks.
+    advance(&mut a, 600);
+    advance(&mut a, 172_800);
+    fleet.until("a rotated handle funded on relay 1", |f| {
+        let handles: std::collections::HashSet<_> = f.leases_on(1).iter().map(|l| l.1).collect();
+        handles.len() >= 2
+    });
+    advance(&mut a, 600);
+    assert_eq!(a.events("plus.relay.moved").len(), 1);
+}

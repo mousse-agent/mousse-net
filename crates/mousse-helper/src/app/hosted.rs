@@ -270,9 +270,9 @@ pub struct Runtime {
     /// Read the fleet again at the next step (a registration failed).
     refresh: bool,
     moving: Option<RelayMove>,
-    /// The home relay was waiting for another relay's blocks to be
-    /// released (to say "moved" once it no longer waits).
-    funding_waited: bool,
+    /// Announce a live cutover once the replacement handle receives a block.
+    /// A later cutover replaces this target. Unlinking clears it.
+    moved_for: Option<String>,
     /// When each host's slot was last read (caller side).
     slot_reads: HashMap<String, u64>,
     /// TCP connect times of the first home pick (N4), until a path report
@@ -287,6 +287,17 @@ pub struct Runtime {
     /// A nearer relay seen at the last re-home check, and on how many
     /// checks in a row.
     nearer: Option<(String, u32)>,
+}
+
+impl Runtime {
+    /// A late response for an older handle cannot complete this move.
+    fn finish_move(&mut self, salt: &str) -> bool {
+        if self.moved_for.as_deref() != Some(salt) {
+            return false;
+        }
+        self.moved_for = None;
+        true
+    }
 }
 
 /// Whether this helper is linked to Plus now and its fleet, read within
@@ -851,6 +862,7 @@ fn stop_all(shared: &Shared) {
     }
     rt.fleet = None;
     rt.fleet_at = None;
+    rt.moved_for = None;
 }
 
 async fn read_fleet(shared: &Shared, plus: &Plus) {
@@ -1073,7 +1085,8 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
                     MoveAction::Interrupted => {
                         events.push(json!({"ev": "plus.relay.moving", "from": home.relay}));
                     }
-                    // Funded once no other relay holds blocks (below).
+                    // Plus funds the new home once no other relay holds
+                    // unfinished blocks (`ensure_runs`).
                     MoveAction::FundNew(_) => {}
                     #[cfg(test)]
                     MoveAction::Done(_) => {}
@@ -1081,12 +1094,19 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
             }
             if cut_over {
                 rt.moving = None;
+                // Say "moved" at the new home's first block (see `hold`).
+                rt.moved_for = file.home.as_ref().map(|h| h.salt.clone());
             }
         }
         // Rotation, and the end of old handles' overlaps.
         if let Some(home) = file.home.as_mut() {
             if file.staged.is_none() && t >= home.since.saturating_add(h.handle_rotate_secs()) {
                 let old = std::mem::replace(&mut home.salt, new_salt());
+                // A rotation before the move is funded: the newest handle
+                // is the one Plus funds, so it carries the announcement.
+                if rt.moved_for.as_deref() == Some(old.as_str()) {
+                    rt.moved_for = Some(home.salt.clone());
+                }
                 home.old.push(OldKey {
                     salt: old,
                     until: t.saturating_add(h.manifest_overlap_secs()),
@@ -1153,8 +1173,8 @@ fn wanted_salts(file: &HostedFile) -> Vec<String> {
 /// handle no longer wanted that still holds blocks (an old relay after a
 /// cutover, an old handle after its overlap, also from before a restart)
 /// registers to `RELEASE` them; any other run no longer wanted releases
-/// and ends. The home relay is funded only once no other relay holds
-/// blocks (A.8: one funded relay).
+/// and ends. The home relay always asks for blocks, and Plus funds it
+/// only once no other relay holds unfinished ones (A.8: one funded relay).
 fn ensure_runs(shared: &Arc<Shared>, plus: &Arc<Plus>, file: &HostedFile) {
     let wanted_now = wanted_salts(file);
     let leases = leases_load(shared);
@@ -1175,21 +1195,7 @@ fn ensure_runs(shared: &Arc<Shared>, plus: &Arc<Plus>, file: &HostedFile) {
             }
         });
     }
-    let home_relay = file.home.as_ref().map(|h| h.relay.clone());
-    let others_hold = leases.handles.iter().any(|(salt, e)| {
-        !wanted_now.contains(salt)
-            && Some(&e.relay) != home_relay.as_ref()
-            && !live_blocks(e).is_empty()
-    });
-    {
-        let mut rt = guard(&shared.relay.hosted);
-        if rt.funding_waited && !others_hold {
-            shared.event(json!({"ev": "plus.relay.moved"}));
-        }
-        rt.funding_waited = others_hold;
-    }
     let mut wanted: Vec<(HostedRelay, String, Role)> = Vec::new();
-    let funding_waits = others_hold;
     for (salt, e) in &leases.handles {
         if !wanted_now.contains(salt) && !live_blocks(e).is_empty() {
             let relay = HostedRelay {
@@ -1205,12 +1211,9 @@ fn ensure_runs(shared: &Arc<Shared>, plus: &Arc<Plus>, file: &HostedFile) {
         }
     }
     if let Some(home) = &file.home {
-        let role = if funding_waits {
-            Role::Unfunded
-        } else {
-            Role::Funded
-        };
-        wanted.push((home.clone(), home.salt.clone(), role));
+        // A retired relay can leave locally valid blocks on disk. Ask now
+        // and let Plus enforce the one-relay limit with `cap_reached`.
+        wanted.push((home.clone(), home.salt.clone(), Role::Funded));
         for o in &home.old {
             wanted.push((home.clone(), o.salt.clone(), Role::Unfunded));
         }
@@ -1519,6 +1522,10 @@ async fn hold(
                 e.boot = boot.clone();
                 e.blocks = blocks.iter().map(|b| hex(b)).collect();
             });
+            let moved = !blocks.is_empty() && guard(&shared.relay.hosted).finish_move(&salt);
+            if moved {
+                shared.event(json!({"ev": "plus.relay.moved"}));
+            }
         })
     };
     tokio::spawn(lease::run_funded(
@@ -1683,6 +1690,17 @@ pub async fn from_slot(shared: &Shared, pin: &IdentityPublicKey) -> bool {
 #[cfg(test)]
 mod pick_tests {
     use super::*;
+
+    #[test]
+    fn only_the_replacement_handle_completes_a_move_once() {
+        let mut rt = Runtime {
+            moved_for: Some("new".into()),
+            ..Runtime::default()
+        };
+        assert!(!rt.finish_move("old"));
+        assert!(rt.finish_move("new"));
+        assert!(!rt.finish_move("new"));
+    }
 
     #[test]
     fn only_a_listed_key_at_a_listed_endpoint_is_in_the_fleet() {
