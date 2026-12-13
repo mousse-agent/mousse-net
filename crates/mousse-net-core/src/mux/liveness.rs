@@ -9,7 +9,11 @@
 //!
 //! - a call waiting for the peer (this side sent on a stream the peer has
 //!   not finished, and has heard nothing since) sends a probe `PING` after
-//!   [`Limits::liveness_call_probe_ms`];
+//!   [`Limits::liveness_call_probe_ms`]. A frame on the call's own stream
+//!   (data, `FIN`, `CREDIT`) answers it. Any other frame that arrives within
+//!   that time of the call's first send may have left the peer before the
+//!   call reached it, so it only restarts the wait; later, any frame counts
+//!   as before;
 //! - a quiet link probes with the keepalive `PING` (wire.md 9.4);
 //! - after a probe, the peer has [`Limits::liveness_pong_wait_ms`] to send
 //!   anything (its `PONG`, or any other frame) before the connection is
@@ -62,6 +66,9 @@ pub(crate) enum Liveness {
     Waiting {
         /// This side's first send after it last heard from the peer.
         since: Millis,
+        /// When the probe wait runs from: `since`, or a later frame that
+        /// may have been on its way before the call reached the peer.
+        from: Millis,
     },
     /// A probe `PING` is queued or out; the peer must be heard from by
     /// `deadline`.
@@ -85,8 +92,10 @@ pub(crate) struct Queued(pub u64);
 /// What happened, as the check sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// A frame arrived from the peer.
-    Received,
+    /// A frame arrived from the peer at `now`; after it, `call_waiting` says
+    /// whether a stream this side sent on still has nothing back from the
+    /// peer.
+    Received { now: Millis, call_waiting: bool },
     /// This side sent on a stream the peer has not finished.
     SentCall(Millis),
     /// The keepalive `PING` is due, with this much queued ahead of it.
@@ -136,8 +145,27 @@ impl Liveness {
         use Liveness::*;
         match (self, step) {
             (Dead, _) => (Dead, Action::Nothing),
-            (_, Step::Received) => (Heard, Action::Nothing),
-            (Heard, Step::SentCall(now)) => (Waiting { since: now }, Action::Nothing),
+            // Soon after the call's first send, a frame not on its stream may
+            // have left the peer before the call reached it: the call waits
+            // on, from now. Later frames count as an answer, so a stream the
+            // peer never sends on does not keep a call waiting.
+            (
+                Waiting { since, .. },
+                Step::Received {
+                    now,
+                    call_waiting: true,
+                },
+            ) if now.since(since) < waits.call_probe_ms => {
+                (Waiting { since, from: now }, Action::Nothing)
+            }
+            (_, Step::Received { .. }) => (Heard, Action::Nothing),
+            (Heard, Step::SentCall(now)) => (
+                Waiting {
+                    since: now,
+                    from: now,
+                },
+                Action::Nothing,
+            ),
             (Heard | Waiting { .. }, Step::Keepalive(now, queued)) => (
                 Probing {
                     probe: Probe::Quiet,
@@ -146,8 +174,8 @@ impl Liveness {
                 },
                 Action::Ping,
             ),
-            (Waiting { since }, Step::Timer(now, queued))
-                if now.since(since) >= waits.call_probe_ms =>
+            (Waiting { since, from }, Step::Timer(now, queued))
+                if now.since(from) >= waits.call_probe_ms =>
             {
                 (
                     Probing {
@@ -179,7 +207,7 @@ impl Liveness {
     /// When [`Step::Timer`] must next run, if the state has a timer.
     pub(crate) fn wake_at(self, waits: Waits) -> Option<Millis> {
         match self {
-            Liveness::Waiting { since } => Some(since.plus(waits.call_probe_ms)),
+            Liveness::Waiting { from, .. } => Some(from.plus(waits.call_probe_ms)),
             Liveness::Probing { deadline, .. } => Some(deadline),
             Liveness::Heard | Liveness::Dead => None,
         }
@@ -219,11 +247,23 @@ mod tests {
             since: ms(since),
             deadline: ms(deadline),
         };
-        let waiting = |since| Waiting { since: ms(since) };
+        let waiting = |since| Waiting {
+            since: ms(since),
+            from: ms(since),
+        };
+        let restarted = |since, from| Waiting {
+            since: ms(since),
+            from: ms(from),
+        };
         let fail = |probe, waited_ms| Fail(LivenessFailure { probe, waited_ms });
+        let heard = |now, call_waiting| Step::Received {
+            now: ms(now),
+            call_waiting,
+        };
         let table: &[(Liveness, Step, Liveness, Action)] = &[
             // Heard: a send starts the wait; the keepalive starts a quiet probe.
-            (Heard, Step::Received, Heard, Nothing),
+            (Heard, heard(20, false), Heard, Nothing),
+            (Heard, heard(20, true), Heard, Nothing),
             (Heard, Step::SentCall(ms(10)), waiting(10), Nothing),
             (
                 Heard,
@@ -235,7 +275,29 @@ mod tests {
             // Waiting: more sends keep the first; an answer ends it; the
             // probe goes out once the call has waited long enough.
             (waiting(10), Step::SentCall(ms(500)), waiting(10), Nothing),
-            (waiting(10), Step::Received, Heard, Nothing),
+            (waiting(10), heard(20, false), Heard, Nothing),
+            // A frame soon after the send, with the call still unanswered,
+            // restarts its wait; one a probe wait later answers it.
+            (waiting(10), heard(20, true), restarted(10, 20), Nothing),
+            (
+                waiting(10),
+                heard(1_009, true),
+                restarted(10, 1_009),
+                Nothing,
+            ),
+            (waiting(10), heard(1_010, true), Heard, Nothing),
+            (
+                restarted(10, 20),
+                Step::Timer(ms(1_019), NONE),
+                restarted(10, 20),
+                Nothing,
+            ),
+            (
+                restarted(10, 20),
+                Step::Timer(ms(1_020), NONE),
+                call(10, 5_020),
+                Ping,
+            ),
             (
                 waiting(10),
                 Step::Timer(ms(1_009), NONE),
@@ -255,7 +317,9 @@ mod tests {
                 Ping,
             ),
             // Probing: anything heard ends it; nothing by the deadline fails.
-            (call(10, 5_010), Step::Received, Heard, Nothing),
+            (call(10, 5_010), heard(20, false), Heard, Nothing),
+            (call(10, 5_010), heard(20, true), Heard, Nothing),
+            (quiet(15_000, 19_000), heard(15_020, true), Heard, Nothing),
             (
                 call(10, 5_010),
                 Step::SentCall(ms(2_000)),
@@ -301,7 +365,8 @@ mod tests {
                 Ping,
             ),
             // Dead is final: a late answer changes nothing.
-            (Dead, Step::Received, Dead, Nothing),
+            (Dead, heard(1, false), Dead, Nothing),
+            (Dead, heard(1, true), Dead, Nothing),
             (Dead, Step::SentCall(ms(1)), Dead, Nothing),
             (Dead, Step::Keepalive(ms(1), NONE), Dead, Nothing),
             (Dead, Step::Timer(ms(1), NONE), Dead, Nothing),
@@ -316,8 +381,20 @@ mod tests {
         assert_eq!(Liveness::Heard.wake_at(W), None);
         assert_eq!(Liveness::Dead.wake_at(W), None);
         assert_eq!(
-            Liveness::Waiting { since: ms(10) }.wake_at(W),
+            Liveness::Waiting {
+                since: ms(10),
+                from: ms(10)
+            }
+            .wake_at(W),
             Some(ms(1_010))
+        );
+        assert_eq!(
+            Liveness::Waiting {
+                since: ms(10),
+                from: ms(300)
+            }
+            .wake_at(W),
+            Some(ms(1_300))
         );
         assert_eq!(
             Liveness::Probing {

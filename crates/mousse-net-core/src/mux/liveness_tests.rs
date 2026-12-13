@@ -72,6 +72,47 @@ fn a_missing_pong_closes_a_waiting_call_as_unresponsive() {
     );
 }
 
+/// A frame the peer sent before the call reached it (here a control message
+/// already on its way) is no answer to the call: the call is still probed,
+/// one probe wait after that frame, and closed when nothing more comes. A
+/// path that froze just after it came up stayed open until the keepalive.
+#[test]
+fn a_frame_already_on_its_way_does_not_answer_a_call() {
+    let mut m = waiting_caller();
+    let early = Frame::Control {
+        payload: vec![0xa0],
+    }
+    .encode();
+    m.receive(&early, Millis(5)).unwrap();
+    assert_eq!(
+        m.poll_timeout(),
+        Some(Millis(5 + PROBE)),
+        "no probe for the call"
+    );
+    m.on_timeout(Millis(5 + PROBE)).unwrap();
+    let bytes = m.poll_transmit(Millis(5 + PROBE)).expect("a probe PING");
+    assert!(matches!(decode(&bytes), Frame::Ping { .. }));
+    m.on_timeout(Millis(5 + DUE - 1)).unwrap();
+    // The wait is reported from the call's send.
+    assert_eq!(
+        m.on_timeout(Millis(5 + DUE)),
+        Err(unresponsive(Probe::Call, 5 + DUE))
+    );
+}
+
+/// A reply on the call's own stream answers it: no probe follows.
+#[test]
+fn a_reply_on_the_calls_stream_answers_it() {
+    let mut m = waiting_caller();
+    let reply = Frame::Data {
+        stream: StreamId(1),
+        payload: b"ok".to_vec(),
+    }
+    .encode();
+    m.receive(&reply, Millis(5)).unwrap();
+    assert_eq!(m.poll_timeout(), Some(Millis(KEEPALIVE)));
+}
+
 #[test]
 fn a_timely_pong_keeps_the_call_open() {
     let mut m = waiting_caller();

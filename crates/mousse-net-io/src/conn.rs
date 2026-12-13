@@ -1652,11 +1652,18 @@ impl Driver {
         // The counters are read before the writer hands a frame to quinn,
         // so a send can show up after the ACKs that answer it: what was
         // sent since the last ACK is tracked apart.
-        if stats.acks > dog.base.acks {
-            if stats.sent == dog.base.sent && !waiting {
-                self.watchdog = None;
-                return;
-            }
+        // An ACK shows progress only if it acknowledged something new, which
+        // gives the transport a round-trip sample. The peer repeats its last
+        // ACK in every packet it sends (its own probe, say): on a path that
+        // carries nothing of ours any more, that ACK is stale and must not
+        // push the dead time back.
+        let acked = stats.acks > dog.base.acks;
+        let sampled = stats.rtt != dog.base.rtt || stats.min_rtt != dog.base.min_rtt;
+        if acked && stats.sent == dog.base.sent && !waiting {
+            self.watchdog = None;
+            return;
+        }
+        if acked && sampled {
             dog.progress = now;
             dog.sent_since_ack = false;
         } else if stats.sent > dog.base.sent {
@@ -3137,7 +3144,18 @@ mod tests {
             })
         }
 
+        /// An ACK of something new: the transport takes a round-trip sample.
         fn ack(&self) {
+            {
+                let mut rtt = self.2.lock().unwrap();
+                rtt.0 += Duration::from_micros(1);
+            }
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// The peer's last ACK again, in a packet of its own: nothing new
+        /// acknowledged, no sample.
+        fn stale_ack(&self) {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
 
@@ -3441,6 +3459,49 @@ mod tests {
         let reason = within("closed", conn.closed()).await;
         let took = cut_at.elapsed();
         probing.abort();
+        assert_eq!(reason, CloseReason::Unresponsive);
+        assert!(
+            took < Duration::from_millis(DEAD_PATH_MS + 250),
+            "closed {took:?} after the cut"
+        );
+    }
+
+    /// A path cut one way, from this side only: the peer still gets packets
+    /// through (its own probe, say), and each repeats its last ACK. Those
+    /// ACKs acknowledge nothing new (no round-trip sample) and do not hold
+    /// the close back. Fails if any ACK counts as progress.
+    #[tokio::test]
+    async fn dead_path_stale_acks_after_a_cut_do_not_hold_the_close_back() {
+        let path = FakePath::default();
+        let (conn, _peer, valve) = quic_path(&path).await;
+        let stream = within(
+            "open",
+            conn.open_stream(PriorityClass::Interactive, "terminal"),
+        )
+        .await
+        .unwrap();
+        let until = Instant::now() + Duration::from_millis(DEAD_PATH_MS * 7 / 10);
+        while Instant::now() < until {
+            path.send();
+            path.ack();
+            stream.writer.write(&[1; 512]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        valve.close();
+        let cut_at = Instant::now();
+        let peer_talks = {
+            let path = path.clone();
+            tokio::spawn(async move {
+                loop {
+                    path.send();
+                    path.stale_ack();
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+        };
+        let reason = within("closed", conn.closed()).await;
+        let took = cut_at.elapsed();
+        peer_talks.abort();
         assert_eq!(reason, CloseReason::Unresponsive);
         assert!(
             took < Duration::from_millis(DEAD_PATH_MS + 250),
