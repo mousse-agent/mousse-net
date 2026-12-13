@@ -519,8 +519,7 @@ fn report(state: &Mutex<State>, body: Vec<u8>) -> (u16, Vec<u8>) {
 // rule and namespace cleanup are in `live_http.rs`, shared with the
 // helper's `plus_standin.rs`.
 
-#[path = "live_http.rs"]
-pub(crate) mod live_http;
+use super::live_http;
 
 const LIVE_URL_ENV: &str = "MOUSSE_NET_TEST_PLUS_URL";
 const LIVE_TOKEN_ENV: &str = "MOUSSE_NET_TEST_PLUS_TOKEN";

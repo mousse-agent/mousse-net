@@ -18,6 +18,7 @@
 mod common;
 #[path = "common/hosted.rs"]
 mod hosted;
+use common::plus_standin::live_http;
 #[path = "../../mousse-relay-plus/tests/support/test_issuer_standin.rs"]
 mod test_issuer_standin;
 

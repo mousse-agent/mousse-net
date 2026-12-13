@@ -10,6 +10,8 @@
 
 mod common;
 
+#[path = "../../mousse-relay-plus/tests/support/live_http.rs"]
+mod live_http;
 #[path = "../../mousse-relay-plus/tests/support/test_issuer_standin.rs"]
 mod test_issuer_standin;
 
