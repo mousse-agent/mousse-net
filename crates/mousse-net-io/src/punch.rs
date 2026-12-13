@@ -223,6 +223,41 @@ struct TokenEntry {
     token: ObserveToken,
     serial: u64,
     last: Option<(SocketAddr, Instant, u64)>,
+    /// The observation of this token running now and the socket generation
+    /// it runs on: a caller that needs the address while it runs waits for
+    /// its result instead of queueing another behind every other
+    /// observation on the shared socket.
+    running: Option<(watch::Receiver<Option<Option<SocketAddr>>>, u64)>,
+}
+
+/// Ends a token's running observation: tells whoever waits for it the
+/// result (none if it was dropped part way), and clears it from the entry
+/// if it is still this one.
+struct Running<'a> {
+    puncher: &'a Puncher,
+    key: (Leg, ConnectionId),
+    serial: u64,
+    tx: watch::Sender<Option<Option<SocketAddr>>>,
+    result: Option<SocketAddr>,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.tx.send_replace(Some(self.result));
+        let mut tokens = lock(&self.puncher.tokens);
+        if let Some(entry) = tokens
+            .get_mut(&self.key)
+            .filter(|e| e.serial == self.serial)
+        {
+            if entry
+                .running
+                .as_ref()
+                .is_some_and(|(rx, _)| rx.same_channel(&self.tx.subscribe()))
+            {
+                entry.running = None;
+            }
+        }
+    }
 }
 
 /// Most observe tokens kept (relayed connections with one).
@@ -488,6 +523,7 @@ impl Puncher {
                     token,
                     serial,
                     last: None,
+                    running: None,
                 },
             );
         }
@@ -511,16 +547,48 @@ impl Puncher {
     /// the socket are still the ones it was made with.
     async fn observed(&self, leg: Leg, conn: ConnectionId) -> Option<SocketAddr> {
         let generation = self.socket.generation();
-        let (token, serial) = {
-            let tokens = lock(&self.tokens);
-            let entry = tokens.get(&(leg, conn))?;
+        let wait = Duration::from_millis(crate::relay::observe::OBSERVE_TIMEOUT_MS);
+        let key = (leg, conn);
+        let (token, serial, tx) = {
+            let mut tokens = lock(&self.tokens);
+            let entry = tokens.get_mut(&key)?;
             if let Some((addr, at, gen)) = entry.last {
                 if gen == generation && at.elapsed() < OBSERVATION_FRESH {
                     return Some(addr);
                 }
             }
-            (entry.token.clone(), entry.serial)
+            // The same token is being observed on this socket now (the
+            // one started when the token came): wait for that result,
+            // within the same 1 s, rather than queue a second probe run.
+            let joined = entry
+                .running
+                .as_ref()
+                .filter(|(_, gen)| *gen == generation)
+                .map(|(rx, _)| rx.clone());
+            match joined {
+                Some(rx) => (None, entry.serial, Err(rx)),
+                None => {
+                    let (tx, rx) = watch::channel(None);
+                    entry.running = Some((rx, generation));
+                    (Some(entry.token.clone()), entry.serial, Ok(tx))
+                }
+            }
         };
+        let tx = match tx {
+            Ok(tx) => tx,
+            Err(mut rx) => {
+                let done = tokio::time::timeout(wait, rx.wait_for(Option::is_some)).await;
+                return done.ok()?.ok()?.flatten();
+            }
+        };
+        let mut running = Running {
+            puncher: self,
+            key,
+            serial,
+            tx,
+            result: None,
+        };
+        let token = token?;
         // Observation is IPv4 only (wire.md 14.1): no probe to an IPv6
         // relay address, and no IPv6 result (a NAT64 path would report an
         // address the peer cannot use).
@@ -528,7 +596,6 @@ impl Puncher {
             return None;
         }
         let observer = self.observer.get()?;
-        let wait = Duration::from_millis(crate::relay::observe::OBSERVE_TIMEOUT_MS);
         let addr = tokio::time::timeout(wait, observer.observe(&token))
             .await
             .ok()
@@ -538,11 +605,12 @@ impl Puncher {
             return None;
         }
         // A token replaced while this probe ran: its result is not ours.
-        let mut tokens = lock(&self.tokens);
-        let entry = tokens
-            .get_mut(&(leg, conn))
-            .filter(|e| e.serial == serial)?;
-        entry.last = Some((addr, Instant::now(), generation));
+        {
+            let mut tokens = lock(&self.tokens);
+            let entry = tokens.get_mut(&key).filter(|e| e.serial == serial)?;
+            entry.last = Some((addr, Instant::now(), generation));
+        }
+        running.result = Some(addr);
         Some(addr)
     }
 
