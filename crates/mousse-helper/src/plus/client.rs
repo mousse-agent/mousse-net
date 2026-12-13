@@ -76,10 +76,12 @@ impl Failure {
         }
     }
 
-    /// Plus's own `retry after`, if it gave one.
+    /// Limit remote retry hints to a day so all callers can safely set a timer.
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
-            Failure::Plus(e) => e.retry_after.map(Duration::from_secs),
+            Failure::Plus(e) => e
+                .retry_after
+                .map(|secs| Duration::from_secs(secs.min(86_400))),
             _ => None,
         }
     }

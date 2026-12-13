@@ -68,8 +68,13 @@ pub enum TargetEvent {
     /// `REFUSED(chain_full)`: the relay did not take a `SUCCESSOR` because
     /// the key chain is full. The registration goes on.
     ChainFull,
-    /// A `RELEASE` naming these leases was sent (hosted, §B.10).
+    /// A `RELEASE` naming these leases was sent (hosted, §B.10). Sent is
+    /// not settled: the relay ignores ids it does not hold.
     Released(Vec<[u8; 16]>),
+    /// A `LEASE` with this block was written to the relay connection
+    /// (hosted, §B.10). Local only: the relay answers an accepted `LEASE`
+    /// with nothing, so this is the closest the helper gets to delivery.
+    Leased(Vec<u8>),
 }
 
 /// Allow-set sequences grow for the life of the process and start from the
@@ -301,8 +306,16 @@ impl TargetLink {
                         return e;
                     }
                     last_sent = Instant::now();
-                    if let RelayMessage::Release { leases } = msg {
-                        let _ = events.send(TargetEvent::Released(leases));
+                    // Local notes after a successful write only: a send
+                    // that failed above never reports these.
+                    match msg {
+                        RelayMessage::Release { leases } => {
+                            let _ = events.send(TargetEvent::Released(leases));
+                        }
+                        RelayMessage::Lease { block } => {
+                            let _ = events.send(TargetEvent::Leased(block));
+                        }
+                        _ => {}
                     }
                 }
                 got = self.link.recv() => {

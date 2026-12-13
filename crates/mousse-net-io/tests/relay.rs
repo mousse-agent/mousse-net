@@ -182,7 +182,8 @@ impl Target {
                         TargetEvent::AcceptFailed { .. }
                         | TargetEvent::LeaseStatus(_)
                         | TargetEvent::ChainFull
-                        | TargetEvent::Released(_) => {}
+                        | TargetEvent::Released(_)
+                        | TargetEvent::Leased(_) => {}
                     }
                 }
             }
@@ -482,4 +483,51 @@ async fn a_relay_cannot_make_the_target_dial_more_accept_legs_than_its_limit() {
     .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(front.held.load(Ordering::SeqCst), 2);
+}
+
+/// The writer reports the envelope it sent exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_is_reported_only_once_written() {
+    let mut relay = TestRelay::start().await;
+    let reg = key();
+    relay.authorize(&reg).await;
+    let link = within(
+        "register",
+        TargetLink::register(&addr(&relay), relay.relay_id(), reg, Proof::Register, WAIT),
+    )
+    .await
+    .expect("registered");
+    let (_allow, allow_rx) = watch::channel(listing(&[]));
+    let (commands, commands_rx) = mpsc::unbounded_channel();
+    let (events_tx, mut events) = mpsc::unbounded_channel();
+    let task = tokio::spawn(link.run(
+        allow_rx,
+        commands_rx,
+        events_tx,
+        Duration::from_secs(10),
+        Duration::from_secs(60),
+        4,
+    ));
+    commands.send(TargetCommand::Lease(vec![7; 40])).unwrap();
+    let leased = within("leased", async {
+        loop {
+            match events.recv().await {
+                Some(TargetEvent::Leased(b)) => break b,
+                Some(_) => {}
+                None => panic!("the registration ended"),
+            }
+        }
+    })
+    .await;
+    assert_eq!(leased, vec![7; 40]);
+    // Once the registration ends, a new command cannot reach the writer.
+    drop(relay.running.take());
+    within("the registration ends", task).await.unwrap();
+    assert!(commands.send(TargetCommand::Lease(vec![8; 40])).is_err());
+    while let Ok(ev) = events.try_recv() {
+        assert!(
+            !matches!(ev, TargetEvent::Leased(_)),
+            "unwritten LEASE reported"
+        );
+    }
 }

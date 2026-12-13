@@ -163,6 +163,12 @@ struct LeaseEntry {
     /// The held blocks' signed envelopes (hex).
     #[serde(default)]
     blocks: Vec<String>,
+    /// Lease ids (hex) without a confirmed local write. Re-present on the same boot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unsent: Vec<String>,
+    /// Refused duplicates can still need release. They cannot fund new traffic.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    uncertain: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -213,16 +219,52 @@ fn live_blocks(entry: &LeaseEntry) -> Vec<Block> {
         .collect()
 }
 
-/// Drop `ids` from `salt`'s stored blocks once their `RELEASE` is sent.
-fn forget_released(shared: &Shared, salt: &str, ids: &[[u8; 16]]) {
+/// The hex lease ids of stored envelopes.
+fn stored_ids(list: &[String]) -> Vec<String> {
+    list.iter()
+        .filter_map(|h| unhex(h).ok())
+        .filter_map(|b| Block::parse(&b).ok())
+        .map(|b| hex(&b.lease_id))
+        .collect()
+}
+
+/// Store the driver's held `blocks`. A block new here is unsent until the
+/// registration reports its `LEASE` written. A block no longer held is gone
+/// from both lists.
+fn store_blocks(e: &mut LeaseEntry, blocks: &[Vec<u8>]) {
+    let blocks: Vec<String> = blocks.iter().map(|b| hex(b)).collect();
+    let before = stored_ids(&e.blocks);
+    let now = stored_ids(&blocks);
+    e.unsent.retain(|u| now.contains(u));
+    for id in now {
+        if !before.contains(&id) && !e.unsent.contains(&id) {
+            e.unsent.push(id);
+        }
+    }
+    e.blocks = blocks;
+}
+
+fn matching_ids(ids: &[String], adopted: &[Block]) -> Vec<[u8; 16]> {
+    adopted
+        .iter()
+        .filter(|b| ids.contains(&hex(&b.lease_id)))
+        .map(|b| b.lease_id)
+        .collect()
+}
+
+/// `envelope`'s `LEASE` was written to the relay connection.
+fn sent(e: &mut LeaseEntry, envelope: &[u8]) {
+    if let Ok(block) = Block::parse(envelope) {
+        let id = hex(&block.lease_id);
+        e.unsent.retain(|u| *u != id);
+    }
+}
+
+/// [`sent`] on `salt`'s stored entry.
+fn mark_sent(shared: &Shared, salt: &str, envelope: &[u8]) {
     leases_update(shared, |f| {
         if let Some(e) = f.handles.get_mut(salt) {
-            e.blocks.retain(|h| {
-                unhex(h)
-                    .ok()
-                    .and_then(|b| Block::parse(&b).ok())
-                    .is_none_or(|b| !ids.contains(&b.lease_id))
-            });
+            sent(e, envelope);
         }
     });
 }
@@ -1770,30 +1812,39 @@ async fn hold(
     let boot = hex(&reg.boot_id);
     // Blocks held before (a restart, a dropped registration) on this boot
     // are still the relay's; on another boot it finalized them at its stop.
-    let adopted = leases_load(shared)
-        .handles
-        .get(salt)
+    let stored = leases_load(shared).handles.get(salt).cloned();
+    let adopted: Vec<Block> = stored
+        .as_ref()
         .filter(|e| e.boot == boot)
         .map(live_blocks)
         .unwrap_or_default()
         .into_iter()
         .filter(|b| b.boot_id == reg.boot_id && b.handle == reg.handle)
         .collect();
+    let (unsent, uncertain) = stored
+        .map(|e| {
+            (
+                matching_ids(&e.unsent, &adopted),
+                matching_ids(&e.uncertain, &adopted),
+            )
+        })
+        .unwrap_or_default();
     let keep = {
         let shared = shared.clone();
         let relay = relay.clone();
         let salt = salt.to_owned();
         let boot = boot.clone();
-        Box::new(move |blocks: Vec<Vec<u8>>| {
+        Box::new(move |snapshot: lease::Snapshot| {
             leases_update(&shared, |f| {
                 let e = f
                     .handles
                     .entry(salt.clone())
                     .or_insert_with(|| entry_for(&relay));
                 e.boot = boot.clone();
-                e.blocks = blocks.iter().map(|b| hex(b)).collect();
+                store_blocks(e, &snapshot.envelopes);
+                e.uncertain = snapshot.uncertain.iter().map(|id| hex(id)).collect();
             });
-            if !blocks.is_empty() {
+            if snapshot.envelopes.len() > snapshot.uncertain.len() {
                 announce_move(&shared.relay.hosted, &salt, || {
                     shared.event(json!({"ev": "plus.relay.moved"}));
                 });
@@ -1804,7 +1855,12 @@ async fn hold(
         plus.clone(),
         reg,
         now_role == Role::Funded,
-        lease::HeldBlocks { adopted, keep },
+        lease::HeldBlocks {
+            adopted,
+            unsent,
+            uncertain,
+            keep,
+        },
         lease_rx,
         lcmd_tx,
         shared.engine.events(),
@@ -1848,11 +1904,15 @@ async fn hold(
                     let entries = entries.iter().filter_map(status_entry).collect();
                     let _ = lease_tx.send(RelayEvent::Status(entries));
                 }
-                // Sent: the relay finalizes these, so they are no longer
-                // this handle's to release after a restart.
-                TargetEvent::Released(ids) => forget_released(shared, salt, &ids),
+                // Sent is not settled: the relay ignores ids it does not
+                // hold. The driver drops each block once the relay reports
+                // it final or refused.
+                TargetEvent::Released(_) => {}
+                // Written to the relay connection: no longer unsent.
+                TargetEvent::Leased(block) => mark_sent(shared, salt, &block),
             },
             lc = lcmd_rx.recv(), if !lease_done => match lc {
+                // Unsent until the registration reports it written.
                 Some(RelayCommand::Lease(block)) => {
                     let _ = cmd_tx.send(TargetCommand::Lease(block));
                 }
@@ -1919,6 +1979,18 @@ async fn hold(
             } => break RelayError::Closed(None),
         }
     };
+    // Notes the registration made before it ended: a LEASE it wrote, and
+    // statuses the driver should still see.
+    while let Ok(event) = events.try_recv() {
+        match event {
+            TargetEvent::Leased(block) => mark_sent(shared, salt, &block),
+            TargetEvent::LeaseStatus(entries) => {
+                let entries = entries.iter().filter_map(status_entry).collect();
+                let _ = lease_tx.send(RelayEvent::Status(entries));
+            }
+            _ => {}
+        }
+    }
     let _ = lease_tx.send(RelayEvent::Closed);
     guard(&shared.relay.hosted).live.remove(salt);
     // The Plus client bounds each exchange (including token renewal).
@@ -1967,6 +2039,60 @@ pub async fn from_slot(shared: &Shared, pin: &IdentityPublicKey) -> bool {
 #[cfg(test)]
 mod pick_tests {
     use super::*;
+
+    fn envelope(id: u8) -> Vec<u8> {
+        use mousse_net_core::relay_hosted::{LeaseBlock, SignedEnvelope};
+        let record = LeaseBlock {
+            issuer_key_id: [0; 8],
+            lease_id: [id; 16],
+            relay_id: [1; 32],
+            boot_id: [2; 16],
+            handle: [3; 32],
+            class: mousse_net_core::plus::Class::Interactive,
+            sequence: u64::from(id),
+            rate_cap: 65_536,
+            bytes: 1 << 20,
+            not_before: 0,
+            expires_at: 3_600,
+            rate_group: [4; 16],
+        };
+        let key = SoftwareKey::generate(&mut mousse_net_io::rng::os_rng());
+        SignedEnvelope::sign(record.encode(), &key).encode()
+    }
+
+    /// A block granted while the registration was down stays stored and
+    /// unsent, and the next registration on the same boot presents only
+    /// that one. A block the relay already got is adopted, not presented.
+    #[test]
+    fn a_block_granted_after_close_is_presented_on_the_same_boot() {
+        let (a, b) = (envelope(1), envelope(2));
+        let mut e = LeaseEntry::default();
+        store_blocks(&mut e, std::slice::from_ref(&a));
+        assert_eq!(e.unsent, vec![hex(&[1u8; 16])]);
+        sent(&mut e, &a);
+        assert!(e.unsent.is_empty());
+        // Granted, stored and queued, but the registration closed before
+        // it reported the LEASE written: still unsent.
+        store_blocks(&mut e, &[a.clone(), b.clone()]);
+        assert_eq!(e.unsent, vec![hex(&[2u8; 16])]);
+        // The file survives a restart.
+        let e: LeaseEntry = serde_json::from_value(serde_json::to_value(&e).unwrap()).unwrap();
+        let adopted: Vec<Block> = [&a, &b].iter().map(|x| Block::parse(x).unwrap()).collect();
+        let present = matching_ids(&e.unsent, &adopted);
+        assert_eq!(present, vec![[2u8; 16]]);
+        // A RELEASE sent changes nothing: only the relay's final status,
+        // through the driver's next store, drops a block.
+        let mut e = e;
+        store_blocks(&mut e, std::slice::from_ref(&b));
+        assert_eq!(e.blocks, vec![hex(&b)]);
+        assert_eq!(e.unsent, vec![hex(&[2u8; 16])]);
+        // Older files have no unsent list: nothing is presented again.
+        let old: LeaseEntry = serde_json::from_value(json!({
+            "relay": "", "relay_key": "", "endpoints": [], "blocks": [hex(&a)]
+        }))
+        .unwrap();
+        assert!(matching_ids(&old.unsent, &adopted).is_empty());
+    }
 
     #[test]
     fn only_the_replacement_handle_completes_a_move_once() {

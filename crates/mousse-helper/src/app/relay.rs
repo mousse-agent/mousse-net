@@ -912,7 +912,9 @@ async fn hold(
                 TargetEvent::AllowSetOk { .. } => {}
                 TargetEvent::ChainFull => chain_full(shared, relay),
                 // Own relays are self-hosted: no leases.
-                TargetEvent::LeaseStatus(_) | TargetEvent::Released(_) => {}
+                TargetEvent::LeaseStatus(_)
+                | TargetEvent::Released(_)
+                | TargetEvent::Leased(_) => {}
             },
         }
     }

@@ -9,6 +9,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value as Json};
 use tokio::sync::mpsc;
@@ -37,6 +38,9 @@ pub struct StatusEntry {
 struct Held {
     block: Block,
     used: u64,
+    /// Presented again after a restart whose earlier `LEASE` may have
+    /// reached the relay: a refusal may only mean the relay holds it.
+    again: bool,
 }
 
 /// One class's blocks on one handle.
@@ -56,6 +60,10 @@ struct ClassBook {
     samples: Vec<(u64, u64)>,
     /// Total used on blocks that are final.
     used_before: u64,
+    /// Blocks presented again and refused: the relay may hold them from the
+    /// earlier `LEASE` (it refuses a duplicate) or not. Kept stored and
+    /// named in `RELEASE` until final or expired, never counted as cover.
+    uncertain: Vec<Block>,
 }
 
 /// What the driver must do.
@@ -139,31 +147,65 @@ impl Book {
     /// on the same relay boot: the relay still holds them, so they are not
     /// presented again, but they count for prefetch and are named in
     /// `RELEASE`. Each class's oldest is current, the next pending.
-    pub fn adopt(&mut self, mut blocks: Vec<Block>) {
+    ///
+    /// Blocks in `unsent` were never reported written: they are presented
+    /// again (returned) and a refusal of them is uncertain.
+    pub fn adopt(
+        &mut self,
+        mut blocks: Vec<Block>,
+        unsent: &[[u8; 16]],
+        uncertain: &[[u8; 16]],
+    ) -> Vec<Action> {
+        let mut again = Vec::new();
         blocks.sort_by_key(|b| (b.class, b.sequence));
         for block in blocks {
             let c = self.class(block.class);
-            let held = Held { block, used: 0 };
+            if uncertain.contains(&block.lease_id) {
+                c.uncertain.push(block);
+                continue;
+            }
+            let present = unsent.contains(&block.lease_id);
+            if present {
+                again.push(Action::Present(block.clone()));
+            }
+            let held = Held {
+                again: present,
+                block,
+                used: 0,
+            };
             if c.current.is_none() {
                 c.current = Some(held);
             } else if c.pending.is_none() {
                 c.pending = Some(held);
             }
         }
-    }
-
-    /// The signed blocks held now (current and pending), to keep on disk.
-    pub fn held_envelopes(&self) -> Vec<Vec<u8>> {
-        self.classes
-            .iter()
-            .flat_map(|c| [&c.current, &c.pending])
-            .flatten()
-            .map(|h| h.block.envelope.clone())
-            .collect()
+        again
     }
 
     fn class(&mut self, class: Class) -> &mut ClassBook {
         &mut self.classes[idx(class)]
+    }
+
+    fn held_blocks(&self) -> impl Iterator<Item = &Block> {
+        self.classes.iter().flat_map(|c| {
+            [&c.current, &c.pending]
+                .into_iter()
+                .flatten()
+                .map(|h| &h.block)
+                .chain(&c.uncertain)
+        })
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            envelopes: self.held_blocks().map(|b| b.envelope.clone()).collect(),
+            uncertain: self
+                .classes
+                .iter()
+                .flat_map(|c| &c.uncertain)
+                .map(|b| b.lease_id)
+                .collect(),
+        }
     }
 
     /// Request a missing block or prefetch at the byte or time threshold.
@@ -225,6 +267,7 @@ impl Book {
         let held = Held {
             block: block.clone(),
             used: 0,
+            again: false,
         };
         if c.current.is_none() {
             c.current = Some(held);
@@ -258,6 +301,7 @@ impl Book {
                     for h in [&mut c.current, &mut c.pending].into_iter().flatten() {
                         if h.block.lease_id == e.lease_id {
                             h.used = e.used;
+                            h.again = false;
                         }
                     }
                     if e.state == 1 && is(&c.pending) {
@@ -270,6 +314,7 @@ impl Book {
                 }
                 // Final: the pending block (if any) is current now.
                 2 => {
+                    c.uncertain.retain(|b| b.lease_id != e.lease_id);
                     if is(&c.current) {
                         if let Some(cur) = c.current.take() {
                             c.used_before += e.used.max(cur.used);
@@ -283,6 +328,10 @@ impl Book {
                 // refused for `not before`, or before the relay's first Plus
                 // answer, is fine a moment later).
                 _ => {
+                    let again = [&c.current, &c.pending]
+                        .into_iter()
+                        .flatten()
+                        .any(|h| h.again && h.block.lease_id == e.lease_id);
                     let block = if is(&c.current) {
                         c.current.take().map(|h| h.block)
                     } else if is(&c.pending) {
@@ -290,8 +339,12 @@ impl Book {
                     } else {
                         None
                     };
-                    if let Some(block) = block {
-                        c.retry = Some((block, now_ms + retry_ms));
+                    match block {
+                        // The relay refuses a duplicate of a lease it holds:
+                        // keep it to release, without counting on it.
+                        Some(block) if again => c.uncertain.push(block),
+                        Some(block) => c.retry = Some((block, now_ms + retry_ms)),
+                        None => {}
                     }
                 }
             }
@@ -317,6 +370,7 @@ impl Book {
         let deadline = self.refill_deadline_ms;
         for class in [Class::Interactive, Class::Bulk] {
             let c = self.class(class);
+            c.uncertain.retain(|b| b.expires_at > now_secs);
             if let Some((block, at)) = c.retry.clone() {
                 if block.expires_at <= now_secs {
                     c.retry = None;
@@ -326,11 +380,13 @@ impl Book {
                         c.current = Some(Held {
                             block: block.clone(),
                             used: 0,
+                            again: false,
                         });
                     } else {
                         c.pending = Some(Held {
                             block: block.clone(),
                             used: 0,
+                            again: false,
                         });
                     }
                     out.push(Action::Present(block));
@@ -381,24 +437,9 @@ impl Book {
         self.classes[idx(class)].paused
     }
 
-    /// Lease ids held for `class` (current and pending): what `RELEASE`
-    /// names when the helper stops using this handle.
+    /// Release every block the relay may hold, including refused duplicates.
     pub fn held_ids(&self) -> Vec<[u8; 16]> {
-        self.classes
-            .iter()
-            .flat_map(|c| [&c.current, &c.pending])
-            .flatten()
-            .map(|h| h.block.lease_id)
-            .collect()
-    }
-
-    /// Forget every block (after `RELEASE`).
-    pub fn released(&mut self) {
-        for c in &mut self.classes {
-            c.current = None;
-            c.pending = None;
-            c.retry = None;
-        }
+        self.held_blocks().map(|b| b.lease_id).collect()
     }
 
     /// What the app shows for `class`: bytes left, when the blocks expire,
@@ -512,6 +553,8 @@ pub async fn run(
 ) {
     let held = HeldBlocks {
         adopted: Vec::new(),
+        uncertain: Vec::new(),
+        unsent: Vec::new(),
         keep: Box::new(|_| {}),
     };
     run_funded(plus, reg, true, held, relay, commands, events, clock).await
@@ -523,8 +566,18 @@ pub async fn run(
 pub struct HeldBlocks {
     /// Blocks held before, on this relay boot.
     pub adopted: Vec<Block>,
-    /// Called with the held envelopes after every change.
-    pub keep: Box<dyn Fn(Vec<Vec<u8>>) + Send + Sync>,
+    /// Lease ids of adopted blocks whose `LEASE` was never reported
+    /// written: the driver presents them first.
+    pub unsent: Vec<[u8; 16]>,
+    /// Refused duplicates are retained for release only, even across restarts.
+    pub uncertain: Vec<[u8; 16]>,
+    pub keep: Box<dyn Fn(Snapshot) + Send + Sync>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub envelopes: Vec<Vec<u8>>,
+    pub uncertain: Vec<[u8; 16]>,
 }
 
 /// [`run`], starting funded or not (a staged relay, an older handle), with
@@ -550,6 +603,10 @@ pub async fn run_funded(
     drive(ask, reg, funded, held, relay, commands, events, clock).await
 }
 
+/// How long a release waits for the relay to report the released blocks
+/// final before the driver ends anyway, leaving them stored.
+const RELEASE_SETTLE: Duration = Duration::from_secs(5);
+
 /// One request to Plus for the next block of a class.
 type Ask = Arc<
     dyn Fn(Class) -> Pin<Box<dyn Future<Output = Result<Block, Failure>> + Send>> + Send + Sync,
@@ -569,11 +626,12 @@ enum End {
 ///
 /// When it is told to end it asks for nothing more and drops retries that
 /// are still waiting. Requests already sent still finish, and a block they
-/// bring is stored with `keep` before anything is released, so a block
-/// granted late is never lost. `RELEASE` is sent only after that last
-/// `keep`, so no later `keep` overwrites what the registration forgot
-/// once a `RELEASE` went out. No block is presented and no event is sent
-/// while ending.
+/// bring is stored with `keep` first. On a release that block is also
+/// presented, so the `LEASE` reaches the relay before the `RELEASE` that
+/// names it (the relay ignores a `RELEASE` of a lease it does not hold).
+/// After the `RELEASE` the blocks stay stored until the relay reports each
+/// final or refused. Unconfirmed blocks survive [`RELEASE_SETTLE`].
+/// On close nothing is presented. No event is sent while ending.
 #[allow(clippy::too_many_arguments)]
 async fn drive(
     ask: Ask,
@@ -587,8 +645,8 @@ async fn drive(
 ) {
     let mut book = Book::new();
     book.set_funded(funded);
-    book.adopt(held.adopted);
-    let mut kept = book.held_envelopes();
+    let again = book.adopt(held.adopted, &held.unsent, &held.uncertain);
+    let mut kept = book.snapshot();
     (held.keep)(kept.clone());
     let mut requests = tokio::task::JoinSet::new();
     let mut tick = tokio::time::interval(ms(helper().plus_not_before_retry_ms()));
@@ -596,35 +654,27 @@ async fn drive(
     let mut backoff = [Backoff::new(), Backoff::new()];
     let mut retry_at: [Option<tokio::time::Instant>; 2] = [None, None];
     let mut ending: Option<End> = None;
+    let mut release_by: Option<tokio::time::Instant> = None;
     let mut relay_open = true;
     let mut actions: Vec<Action> = [Class::Interactive, Class::Bulk]
         .into_iter()
         .filter(|c| book.wants(*c, clock.now().secs()))
         .map(Action::Request)
         .collect();
+    actions.splice(0..0, again);
     loop {
-        let now_held = book.held_envelopes();
+        let now_held = book.snapshot();
         if now_held != kept {
             (held.keep)(now_held.clone());
             kept = now_held;
         }
-        if let Some(end) = ending {
-            if requests.is_empty() {
-                if end == End::Release {
-                    for ids in book
-                        .held_ids()
-                        .chunks(mousse_net_core::relay::msg::RELEASE_MAX)
-                    {
-                        let _ = commands.send(RelayCommand::Release(ids.to_vec()));
-                    }
-                    // The stored blocks stay until each RELEASE is sent: the
-                    // registration forgets them then (a restart before
-                    // that still releases them).
-                    book.released();
-                }
-                return;
+        match ending {
+            // A release presents late blocks until its RELEASE is sent.
+            Some(End::Release) if release_by.is_none() => {
+                actions.retain(|a| matches!(a, Action::Present(_)))
             }
-            actions.clear();
+            Some(_) => actions.clear(),
+            None => {}
         }
         for action in std::mem::take(&mut actions) {
             match action {
@@ -645,11 +695,31 @@ async fn drive(
                 }
             }
         }
+        if let Some(end) = ending {
+            if requests.is_empty() {
+                if end == End::Release && release_by.is_none() {
+                    for ids in book
+                        .held_ids()
+                        .chunks(mousse_net_core::relay::msg::RELEASE_MAX)
+                    {
+                        let _ = commands.send(RelayCommand::Release(ids.to_vec()));
+                    }
+                    release_by = Some(tokio::time::Instant::now() + RELEASE_SETTLE);
+                }
+                // Sending RELEASE settles nothing: the blocks stay stored
+                // until the relay reports each final or refused. Any it
+                // does not report within RELEASE_SETTLE stay stored until
+                // they expire.
+                if end == End::Close || !relay_open || book.held_blocks().next().is_none() {
+                    return;
+                }
+            }
+        }
         let now_ms = clock.mono().ms();
         let next_retry = retry_at.iter().flatten().min().copied();
         tokio::select! {
             ev = relay.recv(), if relay_open => match ev {
-                Some(RelayEvent::Status(entries)) if ending.is_none() => {
+                Some(RelayEvent::Status(entries)) if ending != Some(End::Close) => {
                     actions = book.on_status(&entries, now_ms, clock.now().secs())
                 }
                 Some(RelayEvent::Funded(funded)) if ending.is_none() => {
@@ -677,6 +747,10 @@ async fn drive(
                 // command path is open.
                 Some(RelayEvent::Closed) | None => {
                     relay_open = false;
+                    if release_by.is_some() {
+                        // No final status can come any more.
+                        ending = Some(End::Close);
+                    }
                     ending.get_or_insert(End::Close);
                     retry_at = [None, None];
                 }
@@ -703,8 +777,7 @@ async fn drive(
                     }
                     Err(e) if ending.is_none() && book.funded => {
                         book.request_failed(class, &e.word());
-                        let wait =
-                            e.retry_after().unwrap_or_else(|| backoff[idx(class)].next());
+                        let wait = e.retry_after().unwrap_or_else(|| backoff[idx(class)].next());
                         // Retried with the same stored request id.
                         retry_at[idx(class)] = Some(tokio::time::Instant::now() + wait);
                     }
@@ -729,6 +802,12 @@ async fn drive(
                     }
                 }
             }
+            () = async {
+                match release_by {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => return,
             _ = tick.tick(), if ending.is_none() => {
                 actions = book.tick(clock.mono().ms(), clock.now().secs());
                 let _ = events.send(json!({
@@ -1023,7 +1102,7 @@ mod tests {
         future.record.not_before = HOUR;
         let mut empty = block(Class::Bulk, 2, 1000, HOUR);
         empty.record.not_before = HOUR;
-        b.adopt(vec![future, empty]);
+        b.adopt(vec![future, empty], &[], &[]);
 
         assert!(!b.wants(Class::Interactive, HOUR - 1));
         assert!(!b.wants(Class::Interactive, 2 * HOUR - 1));
@@ -1061,6 +1140,10 @@ mod tests {
     }
 
     fn rig() -> Rig {
+        rig_with(Vec::new(), Vec::new(), true)
+    }
+
+    fn rig_with(adopted: Vec<Block>, unsent: Vec<[u8; 16]>, funded: bool) -> Rig {
         let (ask_tx, asks) = mpsc::unbounded_channel();
         let ask: Ask = Arc::new(move |class| {
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1073,8 +1156,10 @@ mod tests {
         let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
         let k = kept.clone();
         let held = HeldBlocks {
-            adopted: Vec::new(),
-            keep: Box::new(move |b| k.lock().unwrap().push(b)),
+            adopted,
+            unsent,
+            uncertain: Vec::new(),
+            keep: Box::new(move |b| k.lock().unwrap().push(b.envelopes)),
         };
         let reg = Registration {
             relay_id: [1; 32],
@@ -1083,7 +1168,9 @@ mod tests {
         };
         let clock: Arc<dyn mousse_net_io::Clock> =
             Arc::new(mousse_net_io::clock::SystemClock::new());
-        let done = tokio::spawn(drive(ask, reg, true, held, relay_rx, cmd_tx, ev_tx, clock));
+        let done = tokio::spawn(drive(
+            ask, reg, funded, held, relay_rx, cmd_tx, ev_tx, clock,
+        ));
         Rig {
             asks,
             relay,
@@ -1112,8 +1199,15 @@ mod tests {
         }
     }
 
+    async fn command(r: &mut Rig) -> RelayCommand {
+        tokio::time::timeout(std::time::Duration::from_secs(1), r.commands.recv())
+            .await
+            .expect("a command in time")
+            .unwrap()
+    }
+
     async fn ended(r: &mut Rig) -> Vec<RelayCommand> {
-        tokio::time::timeout(std::time::Duration::from_secs(5), &mut r.done)
+        tokio::time::timeout(std::time::Duration::from_secs(60), &mut r.done)
             .await
             .expect("driver ends")
             .unwrap();
@@ -1146,16 +1240,27 @@ mod tests {
             .send(Ok(block(Class::Interactive, 7, 1000, u64::MAX)))
             .unwrap();
         bulk.send(Err(Failure::Local("x".into()))).unwrap();
-        let cmds = ended(&mut r).await;
-        assert_eq!(cmds, vec![RelayCommand::Release(vec![[7; 16]])]);
-        let kept = r.kept.lock().unwrap().clone();
-        assert_eq!(
-            kept.last().unwrap(),
-            &vec![vec![7u8]],
-            "kept before RELEASE"
-        );
+        // LEASE first: the relay ignores a RELEASE of a lease it lacks.
+        assert_eq!(command(&mut r).await, RelayCommand::Lease(vec![7]));
+        assert_eq!(command(&mut r).await, RelayCommand::Release(vec![[7; 16]]));
+        // Sent is not settled: still stored, and the driver waits.
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert!(!r.done.is_finished());
+        assert_eq!(r.kept.lock().unwrap().last().unwrap(), &vec![vec![7u8]]);
+        // The relay reports it final: forgotten, and the driver ends.
+        r.relay
+            .send(RelayEvent::Status(vec![status(
+                Class::Interactive,
+                7,
+                0,
+                1000,
+                2,
+            )]))
+            .unwrap();
+        assert!(ended(&mut r).await.is_empty());
+        assert!(r.kept.lock().unwrap().last().unwrap().is_empty());
         assert!(quiet(&mut r).is_empty(), "no events while ending");
-        // No Lease, no retry ask for the failed Bulk request.
+        // No retry ask for the failed Bulk request.
         assert!(r.asks.try_recv().is_err());
     }
 
@@ -1247,8 +1352,15 @@ mod tests {
             .send(Ok(block(Class::Interactive, 4, 1000, u64::MAX)))
             .unwrap();
         drop(bulk);
+        // Nothing can report it final: it stays stored once the wait ends.
         let cmds = ended(&mut r).await;
-        assert_eq!(cmds, vec![RelayCommand::Release(vec![[4; 16]])]);
+        assert_eq!(
+            cmds,
+            vec![
+                RelayCommand::Lease(vec![4]),
+                RelayCommand::Release(vec![[4; 16]])
+            ]
+        );
         assert_eq!(r.kept.lock().unwrap().last().unwrap(), &vec![vec![4u8]]);
     }
 
@@ -1271,5 +1383,136 @@ mod tests {
         assert!(r.asks.try_recv().is_err(), "no stale retry");
         drop(inter);
         r.relay.send(RelayEvent::Closed).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_release_ends_after_the_settle_wait_without_forgetting() {
+        let mut r = rig();
+        let [inter, bulk] = both(&mut r).await;
+        inter
+            .send(Ok(block(Class::Interactive, 3, 1000, u64::MAX)))
+            .unwrap();
+        drop(bulk);
+        assert_eq!(command(&mut r).await, RelayCommand::Lease(vec![3]));
+        r.relay.send(RelayEvent::ReleaseAll).unwrap();
+        assert_eq!(command(&mut r).await, RelayCommand::Release(vec![[3; 16]]));
+        tokio::time::sleep(RELEASE_SETTLE - std::time::Duration::from_millis(100)).await;
+        assert!(!r.done.is_finished(), "waits for the final status");
+        ended(&mut r).await;
+        assert_eq!(r.kept.lock().unwrap().last().unwrap(), &vec![vec![3u8]]);
+    }
+
+    #[test]
+    fn a_huge_retry_hint_is_capped() {
+        let e = Failure::Plus(mousse_net_core::plus::PlusError {
+            status: 503,
+            code: String::new(),
+            retry_after: Some(u64::MAX),
+        });
+        let w = e.retry_after().unwrap();
+        assert_eq!(w, Duration::from_secs(86_400));
+        let _ = tokio::time::Instant::now() + w;
+        let none = Failure::Local("x".into());
+        assert_eq!(none.retry_after(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_huge_retry_hint_waits_without_panicking() {
+        let mut r = rig();
+        let [_inter, bulk] = both(&mut r).await;
+        bulk.send(Err(Failure::Plus(mousse_net_core::plus::PlusError {
+            status: 503,
+            code: "busy".into(),
+            retry_after: Some(u64::MAX),
+        })))
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(3_600)).await;
+        assert!(!r.done.is_finished(), "the driver did not panic");
+        assert!(r.asks.try_recv().is_err());
+        let (class, _t) = tokio::time::timeout(Duration::from_secs(86_400), r.asks.recv())
+            .await
+            .expect("asks again at the cap")
+            .unwrap();
+        assert_eq!(class, Class::Bulk);
+    }
+
+    /// After a restart, a block never reported written is presented first.
+    /// If the earlier LEASE did reach the relay, it refuses the duplicate:
+    /// that block is kept and released, not dropped or retried.
+    #[tokio::test(start_paused = true)]
+    async fn a_block_presented_again_and_refused_is_kept_to_release() {
+        let sent = block(Class::Interactive, 1, 1000, u64::MAX);
+        let unsent = block(Class::Interactive, 2, 1000, u64::MAX);
+        let mut r = rig_with(vec![sent, unsent], vec![[2; 16]], false);
+        assert_eq!(command(&mut r).await, RelayCommand::Lease(vec![2]));
+        r.relay
+            .send(RelayEvent::Status(vec![status(
+                Class::Interactive,
+                2,
+                0,
+                1000,
+                3,
+            )]))
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        assert!(r.commands.try_recv().is_err(), "not presented again");
+        assert_eq!(
+            r.kept.lock().unwrap().last().unwrap(),
+            &vec![vec![1u8], vec![2u8]],
+            "still stored"
+        );
+        r.relay.send(RelayEvent::ReleaseAll).unwrap();
+        assert_eq!(
+            command(&mut r).await,
+            RelayCommand::Release(vec![[1; 16], [2; 16]])
+        );
+        r.relay
+            .send(RelayEvent::Status(vec![
+                status(Class::Interactive, 1, 0, 1000, 2),
+                status(Class::Interactive, 2, 0, 1000, 2),
+            ]))
+            .unwrap();
+        ended(&mut r).await;
+        assert!(r.kept.lock().unwrap().last().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_refused_duplicate_survives_another_restart_outside_both_lease_slots() {
+        let class = Class::Interactive;
+        let grant = |id| block(class, id, 1000, u64::MAX);
+        let mut book = Book::new();
+        book.adopt(vec![grant(1), grant(2)], &[[2; 16]], &[]);
+        let before = book.snapshot();
+        book.on_status(&[status(class, 2, 0, 1000, 3)], 1, 0);
+        let after = book.snapshot();
+        assert_eq!(before.envelopes, after.envelopes);
+        assert_eq!(after.uncertain, vec![[2; 16]]);
+        assert_ne!(
+            before, after,
+            "persist the change even with identical envelopes"
+        );
+        book.on_block(grant(3), 2);
+        let saved = book.snapshot();
+        let mut restarted = Book::new();
+        let blocks = saved.envelopes.iter().map(|e| grant(e[0])).collect();
+        assert!(restarted.adopt(blocks, &[], &saved.uncertain).is_empty());
+        assert_eq!(restarted.snapshot(), saved);
+        assert_eq!(restarted.held_ids(), vec![[1; 16], [3; 16], [2; 16]]);
+        restarted.on_status(&[status(class, 2, 0, 1000, 2)], 3, 0);
+        assert_eq!(restarted.held_ids(), vec![[1; 16], [3; 16]]);
+    }
+
+    /// An adopted block reported written is not presented again.
+    #[tokio::test(start_paused = true)]
+    async fn an_adopted_written_block_is_not_presented_again() {
+        let mut r = rig_with(
+            vec![block(Class::Interactive, 1, 1000, u64::MAX)],
+            Vec::new(),
+            false,
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert!(r.commands.try_recv().is_err());
+        r.relay.send(RelayEvent::Closed).unwrap();
+        ended(&mut r).await;
     }
 }
