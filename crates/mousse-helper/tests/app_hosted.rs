@@ -537,6 +537,82 @@ fn plus_fleet_an_approval_from_the_fleet_ends_with_the_plus_link() {
     assert!(!ok, "still approved from {source} after the unlink");
 }
 
+#[test]
+fn plus_fleet_an_owner_allow_makes_a_fleet_approval_the_owners_own() {
+    let fleet = Fleet::start(1);
+    let (_ends, _a, mut b, host, _) = fleet_pair(&fleet, "n6p", &[]);
+    let d = fleet.destination(0);
+    b.call(
+        "peer.relay.allow",
+        json!({"identity": host, "destination": d}),
+    );
+    let (ok, source) = route_approval(&mut b, &host, &d);
+    assert!(ok && source == "manifest", "not promoted: {source}");
+    // It no longer depends on the fleet: it outlives the unlink, and the
+    // owner is not asked again.
+    let before = offers(&b, &host, &d);
+    b.call("plus.unlink", json!({}));
+    std::thread::sleep(Duration::from_millis(1500));
+    let (ok, source) = route_approval(&mut b, &host, &d);
+    assert!(ok, "the owner's approval ended with the unlink: {source}");
+    assert_eq!(source, "manifest");
+    assert_eq!(
+        offers(&b, &host, &d),
+        before,
+        "offered a route the owner approved"
+    );
+}
+
+/// How many times `app` offered `destination` of `host` to the owner.
+fn offers(app: &App, host: &str, destination: &str) -> usize {
+    app.events("peer.relay.offered")
+        .iter()
+        .filter(|e| e["identity"] == host && e["destination"] == destination)
+        .count()
+}
+
+#[test]
+fn plus_fleet_an_unlink_offers_a_still_advertised_route_once() {
+    let fleet = Fleet::start(1);
+    let (_ends, _a, mut b, host, _) = fleet_pair(&fleet, "n6o", &[]);
+    let d = fleet.destination(0);
+    let before = offers(&b, &host, &d);
+    // No newer manifest: the host does not republish.
+    b.call("plus.unlink", json!({}));
+    b.event("peer.relay.offered", |e| {
+        e["identity"] == host.as_str() && e["destination"] == d.as_str()
+    });
+    // Once, not per tick.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(offers(&b, &host, &d), before + 1);
+    let (ok, source) = route_approval(&mut b, &host, &d);
+    assert!(!ok && source.is_null(), "still approved from {source}");
+    // The owner's answer is the normal one.
+    b.call(
+        "peer.relay.allow",
+        json!({"identity": host, "destination": d}),
+    );
+    let (ok, source) = route_approval(&mut b, &host, &d);
+    assert!(ok && source == "manifest", "{source}");
+}
+
+#[test]
+fn plus_fleet_an_unlink_does_not_offer_a_disallowed_route() {
+    let fleet = Fleet::start(1);
+    let (_ends, _a, mut b, host, _) = fleet_pair(&fleet, "n6x", &[]);
+    let d = fleet.destination(0);
+    let result = b.call(
+        "peer.relay.disallow",
+        json!({"identity": host, "destination": d}),
+    );
+    assert_eq!(result["changed"], true);
+    let before = offers(&b, &host, &d);
+    b.call("plus.unlink", json!({}));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(offers(&b, &host, &d), before, "offered a disallowed route");
+    assert!(!route_approval(&mut b, &host, &d).0);
+}
+
 // ---------------------------------------------------------------- re-homing
 
 /// A re-home check and a fleet read every minute (checks jittered to 30

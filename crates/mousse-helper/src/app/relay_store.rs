@@ -195,6 +195,17 @@ pub struct PeerRelay {
     /// never approves them again; only the owner's allow lifts it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub denied: Vec<String>,
+    /// Destinations approved for this host only because this helper's
+    /// Plus fleet lists their relay (N6). Kept here, not in
+    /// `approvals.json`, which older helpers take as unconditional; an
+    /// older helper drops this field and with it these approvals.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fleet: Vec<String>,
+    /// Whether this entry was made by a helper that records the owner's
+    /// denials. An entry an older helper made may have lost one, so N6
+    /// approves nothing for it without the owner.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub denials_kept: bool,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -334,5 +345,24 @@ mod tests {
         fs::write(dir.join("relay-peers.json"), b"{").unwrap();
         assert!(files.derived_from_seed());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_peer_entry_from_an_older_helper_has_no_fleet_approvals_and_unknown_denials() {
+        let old: PeerRelay =
+            serde_json::from_str(r#"{"identity":"04ab","salt":"00","sequence":3}"#).unwrap();
+        assert!(old.fleet.is_empty());
+        assert!(!old.denials_kept, "an older entry may have lost a denial");
+        let new = PeerRelay {
+            identity: "04ab".into(),
+            fleet: vec!["relay://r.example:443".into()],
+            denials_kept: true,
+            ..PeerRelay::default()
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        assert_eq!(serde_json::from_str::<PeerRelay>(&text).unwrap(), new);
+        // Nothing new is written for an entry without them.
+        let bare = serde_json::to_string(&old).unwrap();
+        assert!(!bare.contains("fleet") && !bare.contains("denials_kept"));
     }
 }

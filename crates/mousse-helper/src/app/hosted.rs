@@ -873,17 +873,31 @@ pub async fn run(shared: Arc<Shared>) {
     }
     let mut tick = tokio::time::interval(crate::limits::ms(limits().via_relay_check_ms()));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Recheck stored approvals on a new fleet, expiry or unlink. Most
+    // registration ticks need no peer-file reads or signature checks.
+    let mut checked = None;
     loop {
         tick.tick().await;
-        let Some(plus) = shared.engine.plus().cloned() else {
-            continue;
-        };
-        if !plus.is_linked() {
+        let plus = shared.engine.plus().filter(|p| p.is_linked());
+        let current = if let Some(plus) = plus {
+            step(&shared, plus).await;
+            let Some(at) = guard(&shared.relay.hosted).fleet_at else {
+                // Before the first fleet read, membership is unknown.
+                continue;
+            };
+            let until = at.saturating_add(limits().plus_fleet_refresh_secs().saturating_mul(2));
+            (now() <= until).then_some(at)
+        } else {
             stop_all(&shared);
-            continue;
+            None
+        };
+        if checked != Some(current) {
+            super::fleet_transition(&shared);
+            checked = Some(current);
         }
-        step(&shared, &plus).await;
-        report_paths(&shared, &plus).await;
+        if let Some(plus) = plus {
+            report_paths(&shared, plus).await;
+        }
     }
 }
 

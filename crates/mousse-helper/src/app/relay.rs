@@ -318,18 +318,23 @@ fn approvals(shared: &Shared) -> Vec<Approval> {
 /// Whether `destination`, served by the relay `relay`, is approved for
 /// the host `pin`: an entry for that host, or the owner's own relay
 /// (approved by pasting its link). An N6 entry counts only while this
-/// helper's Plus fleet lists that relay at that destination.
+/// helper's Plus fleet lists that relay at that destination and the
+/// owner has not denied it (unreadable: denied).
 fn approved(shared: &Shared, pin: &IdentityPublicKey, relay: &RelayId, destination: &str) -> bool {
     let list = approvals(shared);
-    let pin = hex(pin.as_bytes());
+    let identity = hex(pin.as_bytes());
     let me = hex(shared.info.identity.as_bytes());
+    // Older development builds stored conditional rows alongside
+    // explicit approvals. Require fresh evidence before using them.
     let exact = list.iter().any(|a| {
         a.destination == destination
-            && (a.identity == pin || (a.identity == me && a.source == "owner"))
-            && (a.source != APPROVAL_SOURCE_PLUS_FLEET
-                || hosted::fleet_lists(shared, relay, destination))
+            && (a.identity == identity || (a.identity == me && a.source == "owner"))
+            && a.source != APPROVAL_SOURCE_PLUS_FLEET
     });
-    if exact {
+    if exact
+        || (hosted::fleet_lists(shared, relay, destination)
+            && fleet_approved(shared, pin, destination) == Ok(true))
+    {
         return true;
     }
     // The control build approves every relay destination of a host once
@@ -337,7 +342,7 @@ fn approved(shared: &Shared, pin: &IdentityPublicKey, relay: &RelayId, destinati
     cfg!(mousse_control = "blanket-approval")
         && list
             .iter()
-            .any(|a| a.identity == pin && a.destination.starts_with("relay://"))
+            .any(|a| a.identity == identity && a.destination.starts_with("relay://"))
 }
 
 /// Approve `destination` for `identity` (hex), unless it is already. Like
@@ -363,25 +368,179 @@ fn add_approval(
         .map_err(|e| e.to_string())
 }
 
-/// Record (or lift) the owner's denial of `destination` for the host
-/// `pin`, which N6 never overrides.
-fn set_denied(
+/// N6: approve `destination` for the host `pin` because this helper's
+/// Plus fleet lists its relay, unless the owner denied it or the entry
+/// is one an older helper made (its denials may be lost). The approval
+/// is kept on the host's entry, apart from `approvals.json`, and written
+/// under the peers lock a disallow holds too, so the two cannot cross.
+/// Whether it is approved now.
+fn add_fleet_approval(
     shared: &Shared,
     pin: &IdentityPublicKey,
     destination: &str,
-    denied: bool,
-) -> Result<(), String> {
-    update_peer(shared, pin, |p| {
-        p.denied.retain(|d| d != destination);
-        if denied {
-            p.denied.push(destination.to_owned());
-        }
-    })
+) -> Result<bool, String> {
+    let peers = PeerStore::in_dir(&shared.info.state_dir);
+    let _held = peers.lock().map_err(|e| e.to_string())?;
+    let key = hex(pin.as_bytes());
+    let _io = guard(&shared.relay.io);
+    let mut file = shared.relay.files.peers()?;
+    let Some(p) = file.peers.iter_mut().find(|p| p.identity == key) else {
+        return Ok(false);
+    };
+    if !p.denials_kept || p.denied.iter().any(|d| d == destination) {
+        return Ok(false);
+    }
+    if !p.fleet.iter().any(|d| d == destination) {
+        p.fleet.push(destination.to_owned());
+        shared.relay.files.save_peers(file)?;
+    }
+    Ok(true)
 }
 
-/// Whether the owner disallowed `destination` for the host `pin`.
-fn denied(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> bool {
-    peer_entry(shared, pin).is_ok_and(|p| p.denied.iter().any(|d| d == destination))
+/// Whether the host `pin`'s entry holds an N6 approval of `destination`
+/// the owner has not denied; an error if it cannot be read.
+fn fleet_approved(
+    shared: &Shared,
+    pin: &IdentityPublicKey,
+    destination: &str,
+) -> Result<bool, String> {
+    let key = hex(pin.as_bytes());
+    let _io = guard(&shared.relay.io);
+    let file = shared.relay.files.peers()?;
+    Ok(file.peers.iter().any(|p| {
+        p.identity == key
+            && p.denials_kept
+            && p.fleet.iter().any(|d| d == destination)
+            && !p.denied.iter().any(|d| d == destination)
+    }))
+}
+
+/// `peer.relay.allow`: lift the owner's denial and approve `destination`
+/// for the host `pin`, under one peers lock. An N6 approval there becomes
+/// the owner's own, so it outlives the Plus link; an approval already in
+/// `approvals.json` keeps its source unless it is a pre-release N6 row.
+fn allow(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> Result<(), String> {
+    let peers = PeerStore::in_dir(&shared.info.state_dir);
+    let held = peers.lock().map_err(|e| e.to_string())?;
+    update_peer(shared, pin, |p| {
+        p.denied.retain(|d| d != destination);
+        p.fleet.retain(|d| d != destination);
+    })?;
+    let identity = hex(pin.as_bytes());
+    ApprovalStore::in_dir(&shared.info.state_dir)
+        .update(&held, |list| {
+            let explicit = Approval {
+                identity: identity.clone(),
+                destination: destination.into(),
+                source: APPROVAL_SOURCE_MANIFEST.into(),
+                at: now(),
+            };
+            match list
+                .iter_mut()
+                .find(|a| a.identity == identity && a.destination == destination)
+            {
+                Some(a) if a.source == APPROVAL_SOURCE_PLUS_FLEET => *a = explicit,
+                Some(_) => {}
+                None => list.push(explicit),
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// When the fleet stops vouching (an unlink, a relay leaving the fleet,
+/// or the fleet read going stale), end the N6 approvals it held up and
+/// offer the owner each route the host's signed manifest still
+/// advertises, once: the approval is dropped as it is offered. Not for a
+/// route the owner denied or approved. Called from the hosted relays'
+/// loop whenever the fleet's state is known.
+pub fn fleet_transition(shared: &Shared) {
+    // Which N6 approvals the fleet no longer backs, read without the
+    // peers lock (the fleet's lock is never taken under it).
+    let Ok(file) = ({
+        let _io = guard(&shared.relay.io);
+        shared.relay.files.peers()
+    }) else {
+        return;
+    };
+    let mut ended = Vec::new();
+    for p in file.peers.iter().filter(|p| !p.fleet.is_empty()) {
+        let Ok(pin) = identity_from_hex(&p.identity) else {
+            continue;
+        };
+        let routes: Vec<(RelayId, String)> = stored_manifest(p, &pin)
+            .map(|m| {
+                m.routes
+                    .iter()
+                    .flat_map(|r| r.endpoints.iter().map(|e| (r.relay(), e.destination())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for d in &p.fleet {
+            let mut advertised = false;
+            let mut listed = false;
+            for (relay, _) in routes.iter().filter(|(_, rd)| rd == d) {
+                advertised = true;
+                listed |= hosted::fleet_lists(shared, relay, d);
+            }
+            if !listed {
+                ended.push((p.identity.clone(), d.clone(), advertised, p.sequence));
+            }
+        }
+    }
+    if ended.is_empty() {
+        return;
+    }
+    let mut offers = Vec::new();
+    let done = (|| -> Result<(), String> {
+        let peers = PeerStore::in_dir(&shared.info.state_dir);
+        let _held = peers.lock().map_err(|e| e.to_string())?;
+        let rows = ApprovalStore::in_dir(&shared.info.state_dir)
+            .load()
+            .map_err(|e| e.to_string())?;
+        let _io = guard(&shared.relay.io);
+        let mut file = shared.relay.files.peers()?;
+        for (identity, d, advertised, sequence) in &ended {
+            let Some(p) = file
+                .peers
+                .iter_mut()
+                .find(|p| &p.identity == identity && p.sequence == *sequence)
+            else {
+                continue;
+            };
+            let before = p.fleet.len();
+            p.fleet.retain(|f| f != d);
+            let explicit = rows.iter().any(|a| {
+                (&a.identity == identity
+                    || (a.source == "owner" && a.identity == hex(shared.info.identity.as_bytes())))
+                    && &a.destination == d
+                    && a.source != APPROVAL_SOURCE_PLUS_FLEET
+            });
+            if p.fleet.len() < before
+                && *advertised
+                && !explicit
+                && !p.denied.iter().any(|x| x == d)
+            {
+                offers.push((identity.clone(), d.clone()));
+            }
+        }
+        shared.relay.files.save_peers(file)
+    })();
+    if let Err(e) = done {
+        applog::line(format!("ending relay fleet approvals failed: {e}"));
+        return;
+    }
+    for (identity, destination) in offers {
+        applog::line(format!(
+            "{destination} for {} is no longer in this computer's Plus relay fleet",
+            &identity[..identity.len().min(12)]
+        ));
+        shared.event(json!({
+            "ev": "peer.relay.offered",
+            "identity": identity,
+            "destination": destination,
+        }));
+    }
 }
 
 /// `peer.relay.disallow`: record the denial, drop the approval of
@@ -394,10 +553,20 @@ fn disallow(
     identity: &str,
     destination: &str,
 ) -> Result<bool, String> {
-    // The denial first: a manifest taken meanwhile finds it.
-    set_denied(shared, pin, destination, true)?;
+    // The denial and the approval change under one peers lock: N6 reads
+    // the denial under it too, so a manifest taken meanwhile cannot slip
+    // an approval in between.
     let peers = PeerStore::in_dir(&shared.info.state_dir);
     let held = peers.lock().map_err(|e| e.to_string())?;
+    let mut removed = false;
+    update_peer(shared, pin, |p| {
+        if !p.denied.iter().any(|d| d == destination) {
+            p.denied.push(destination.to_owned());
+        }
+        let before = p.fleet.len();
+        p.fleet.retain(|d| d != destination);
+        removed = p.fleet.len() != before;
+    })?;
     CompletionStore::in_dir(&shared.info.state_dir)
         .drop_destination(&held, identity, destination)
         .map_err(|e| e.to_string())?;
@@ -405,6 +574,7 @@ fn disallow(
         .update(&held, |list| {
             list.retain(|a| !(a.identity == identity && a.destination == destination))
         })
+        .map(|changed| changed || removed)
         .map_err(|e| e.to_string())
 }
 
@@ -1475,6 +1645,7 @@ fn peer_entry(shared: &Shared, pin: &IdentityPublicKey) -> Result<PeerRelay, Str
     let entry = PeerRelay {
         identity: key,
         salt: hex(&random_bytes::<16>()),
+        denials_kept: true,
         ..PeerRelay::default()
     };
     file.peers.push(entry.clone());
@@ -1846,16 +2017,11 @@ fn take_manifest(shared: &Shared, pin: &IdentityPublicKey, bytes: &[u8]) -> bool
             // host's new address after a failover or a drain) needs no
             // owner approval. The manifest is the host's own, signed; Plus
             // only vouches that the relay is in its fleet.
-            // An owner's denial wins.
-            if !denied(shared, &pin, &destination)
-                && hosted::fleet_lists(shared, &r.relay(), &destination)
-                && add_approval(
-                    shared,
-                    &hex(pin.as_bytes()),
-                    &destination,
-                    APPROVAL_SOURCE_PLUS_FLEET,
-                )
-                .is_ok()
+            // An owner's denial wins; it is checked under the lock that
+            // writes the approval.
+            if hosted::fleet_lists(shared, &r.relay(), &destination)
+                && add_fleet_approval(shared, &pin, &destination) == Ok(true)
+                && approved(shared, &pin, &r.relay(), &destination)
             {
                 applog::line(format!(
                     "approved {destination} for {}: in this computer's Plus relay fleet",
@@ -2316,6 +2482,7 @@ fn entry_mut<'f>(file: &'f mut PeersFile, key: &str) -> &'f mut PeerRelay {
             file.peers.push(PeerRelay {
                 identity: key.to_owned(),
                 salt: hex(&random_bytes::<16>()),
+                denials_kept: true,
                 ..PeerRelay::default()
             });
             file.peers.len() - 1
@@ -2631,7 +2798,13 @@ pub fn peer_json(shared: &Shared, pin: &IdentityPublicKey) -> Value {
         let source = approvals
             .iter()
             .find(|a| a.identity == pin_hex && a.destination == destination)
-            .map(|a| a.source.clone());
+            .map(|a| a.source.clone())
+            .or_else(|| {
+                entry
+                    .fleet
+                    .contains(&destination)
+                    .then(|| APPROVAL_SOURCE_PLUS_FLEET.to_owned())
+            });
         routes.push(json!({
             "destination": destination,
             "relay": hex(&relay.0),
@@ -2702,11 +2875,7 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
                 (Some(Ok(pin)), Some(destination)) => {
                     let key = hex(pin.as_bytes());
                     let done = if op == "peer.relay.allow" {
-                        set_denied(shared, &pin, &destination, false)
-                            .and_then(|()| {
-                                add_approval(shared, &key, &destination, APPROVAL_SOURCE_MANIFEST)
-                            })
-                            .map(|()| true)
+                        allow(shared, &pin, &destination).map(|()| true)
                     } else {
                         disallow(shared, &pin, &key, &destination)
                     };
