@@ -377,8 +377,9 @@ struct RelayBox {
     answered: BTreeSet<([u8; 16], [u8; 16])>,
     /// Token id → keys, for the `relay-answers-dead-token` bug.
     keys: BTreeMap<[u8; 16], ObserveKeys>,
-    /// The caller's leg of the first circuit.
+    /// The caller's leg of the first circuit, and that circuit's two tokens.
     caller_leg: u64,
+    first_tokens: Vec<[u8; 16]>,
 }
 
 fn now_at(ms: u64) -> Now {
@@ -451,6 +452,7 @@ impl RelayBox {
         };
         let mut keys = vec![None];
         let mut all = Vec::new();
+        let mut first: Vec<[u8; 16]> = Vec::new();
         for (j, target) in targets.iter().enumerate() {
             // Caller keys are per pairing (relay.md): the first host keeps the
             // key drawn above, each further one gets its own.
@@ -514,6 +516,11 @@ impl RelayBox {
             let (mine, theirs) = (secret(call), secret(accept));
             if j == 0 {
                 keys[0] = mine.clone();
+                first = [&mine, &theirs]
+                    .into_iter()
+                    .flatten()
+                    .map(|k| k.token_id)
+                    .collect();
             }
             keys.push(theirs.clone());
             all.extend([mine, theirs]);
@@ -524,6 +531,7 @@ impl RelayBox {
             answered: BTreeSet::new(),
             keys: BTreeMap::new(),
             caller_leg: 2,
+            first_tokens: first,
         };
         for k in all.iter().flatten() {
             b.live.insert(k.token_id, true);
@@ -532,13 +540,16 @@ impl RelayBox {
         (b, keys)
     }
 
-    /// The caller's leg closes: the circuit and both tokens die.
+    /// The caller's leg of the first circuit closes: that circuit and its
+    /// two tokens die; other circuits' tokens live on.
     fn close_leg(&mut self, sim: &mut Sim) {
         let now = now_at(sim.now);
         self.relay
             .closed(ConnId(self.caller_leg), now, &mut sim.rng);
-        for live in self.live.values_mut() {
-            *live = false;
+        for token in &self.first_tokens {
+            if let Some(live) = self.live.get_mut(token) {
+                *live = false;
+            }
         }
     }
 }

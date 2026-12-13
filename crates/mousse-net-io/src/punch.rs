@@ -1525,17 +1525,6 @@ impl Puncher {
         };
         let (candidates, view, observed, observe_ms) = self.local_view(Leg::Host, conn.id()).await;
         let (own, lan) = (OwnCandidates::of(&candidates), view.lan.clone());
-        // Where this host's routes to the caller's on-link LAN candidates
-        // leave from (counts only, nothing sent).
-        let host_routes = {
-            let kept: Vec<SocketAddr> =
-                mousse_net_core::punch::filter_candidates(&offer.candidates, &lan)
-                    .accepted
-                    .into_iter()
-                    .map(|(c, _)| c.socket_addr())
-                    .collect();
-            lan_routes(&kept, &lan, self.bound_v4())
-        };
         let (label, try_no) = self.next_try(*conn.peer());
         let key = OuterKey::generate();
         let now = self.now();
@@ -1610,6 +1599,20 @@ impl Puncher {
                 writer.finish();
             }
         }
+        // Where this host's routes to the caller's on-link LAN candidates
+        // leave from (counts only, nothing sent): only for an armed attempt,
+        // so a refused or busy offer costs no route lookups.
+        let host_routes = if go {
+            let kept: Vec<SocketAddr> =
+                mousse_net_core::punch::filter_candidates(&offer.candidates, &lan)
+                    .accepted
+                    .into_iter()
+                    .map(|(c, _)| c.socket_addr())
+                    .collect();
+            lan_routes(&kept, &lan, self.bound_v4())
+        } else {
+            LanRoutes::default()
+        };
         // The relay leg closing ends the attempt (§4.3): watch it for the
         // attempt's armed lifetime.
         if go {
