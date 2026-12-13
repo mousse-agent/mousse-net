@@ -397,6 +397,10 @@ pub struct Socket {
     /// refuses this program the destination.
     #[cfg(debug_assertions)]
     refuse: Mutex<Option<io::ErrorKind>>,
+    /// Tests: raw punch sends to this address leave from this other
+    /// socket instead, as from another interface of a multi-homed device.
+    #[cfg(debug_assertions)]
+    send_via: Mutex<Option<(SocketAddr, Arc<tokio::net::UdpSocket>)>>,
 }
 
 impl fmt::Debug for Socket {
@@ -440,6 +444,8 @@ impl Socket {
             sent: Arc::default(),
             #[cfg(debug_assertions)]
             refuse: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            send_via: Mutex::new(None),
         });
         (
             socket,
@@ -570,6 +576,16 @@ impl Socket {
             let refused = *self.refuse.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(kind) = refused {
                 return Err(io::Error::from(kind).into());
+            }
+            let via = self
+                .send_via
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .filter(|(target, _)| *target == to);
+            if let Some((_, other)) = via {
+                other.send_to(bytes, to).await?;
+                return Ok(());
             }
         }
         family.raw.send_to(bytes, to).await?;
@@ -728,6 +744,15 @@ impl Socket {
     #[cfg(debug_assertions)]
     pub fn test_refuse(&self, kind: Option<io::ErrorKind>) {
         *self.refuse.lock().unwrap_or_else(|e| e.into_inner()) = kind;
+    }
+
+    /// Tests (debug builds only): raw punch sends to `target` leave from
+    /// `other` instead (`None` lifts it), as a device whose route to that
+    /// address leaves from another interface. Replies to `other` are not
+    /// read by this socket.
+    #[cfg(debug_assertions)]
+    pub fn test_send_via(&self, via: Option<(SocketAddr, Arc<tokio::net::UdpSocket>)>) {
+        *self.send_via.lock().unwrap_or_else(|e| e.into_inner()) = via;
     }
 
     /// Tests (debug builds only): the last QUIC datagrams this socket

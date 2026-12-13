@@ -2209,3 +2209,257 @@ async fn a_network_change_after_a_win_keeps_the_hosts_won_report() {
     assert!(host_side.stats.acks_in >= 1, "{host_side}");
     pc.host.stop().await;
 }
+
+// ---- RC1 field result: the Mac's pings arrive, the phone's never answered ----
+
+/// A loopback-only phone puncher on the system clock, with its reports.
+fn reporting_phone() -> (Arc<Puncher>, Arc<std::sync::Mutex<Vec<PunchReport>>>) {
+    let phone = puncher_on(
+        Arc::new(mousse_net_io::SystemClock::new()),
+        SocketConfig {
+            v4: (Ipv4Addr::LOCALHOST, 0).into(),
+            ..SocketConfig::default()
+        },
+        loopback_view(),
+    );
+    let reports = collect(&phone);
+    (phone, reports)
+}
+
+/// The field counters, rebuilt: one phone punches to a PC and a Mac at
+/// once. The phone's route to the Mac leaves from another of its
+/// interfaces (here another socket, on another port, standing in for it),
+/// so its pings and acks reach the Mac from a source the Mac never pinged,
+/// and the Mac's answers go back there, where nothing listens. The PC
+/// goes direct; the Mac attempt ends unanswered with the phone having
+/// received the Mac's pings and no ack, as in the field. The reports now
+/// tell this apart: the phone sent pings and acks, nothing came back
+/// unmatched to it; the Mac received the phone's pings and acks, but from
+/// an address it did not ping (`unmatched`). Pings over the phone's own
+/// interface again, the next attempt goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_route_from_another_interface_gives_pings_without_acks() {
+    let caller = Arc::new(new_caller(new_signer()));
+    let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let pc = paired_host(&caller, "phone", view_once_up(up.clone())).await;
+    let mac = paired_host(&caller, "phone", view_once_up(up)).await;
+    let (phone, phone_reports) = reporting_phone();
+    let to_pc = relayed_to(&caller, &pc).await;
+    let to_mac = relayed_to(&caller, &mac).await;
+    let mac_at = mac.punch.socket().local_addr(false).unwrap();
+    let other = Arc::new(
+        tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap(),
+    );
+    phone.socket().test_send_via(Some((mac_at, other)));
+
+    let (pc_won, mac_failed) = tokio::join!(
+        within("PC punch", phone.punch(&caller, &to_pc, pc.host.identity())),
+        within(
+            "Mac punch",
+            phone.punch(&caller, &to_mac, mac.host.identity())
+        ),
+    );
+    let (conn, _) = pc_won.expect("the PC goes direct");
+    caller.reopened(&conn).unwrap();
+    assert!(
+        matches!(mac_failed, Err(PunchError::Unanswered)),
+        "{mac_failed:?}"
+    );
+    let phone_side = report_of(&phone_reports, Leg::Caller, mac.host.identity(), 0).await;
+    let st = &phone_side.stats;
+    assert_eq!(st.targets, 1, "{phone_side}");
+    // Every wave went to the Mac's candidate, no ping-back: the Mac's
+    // pings came from where it said it was.
+    assert_eq!(st.pings_sent, 7, "{phone_side}");
+    assert!(
+        st.pings_in >= 1 && st.pings_in_by.lan == st.pings_in,
+        "{phone_side}"
+    );
+    assert_eq!(
+        st.acks_out, st.pings_in,
+        "every ping answered: {phone_side}"
+    );
+    assert_eq!(
+        (st.acks_in, st.acks_unmatched, st.working),
+        (0, 0, 0),
+        "{phone_side}"
+    );
+    // The Mac's side: the phone's pings arrived, but from an address it
+    // never pinged, so it pinged that back (unheard) and the phone's acks
+    // did not count.
+    let mac_side = report_of(&mac.reports, Leg::Host, caller.identity(), 0).await;
+    let ms = &mac_side.stats;
+    assert!(ms.pings_in >= 1, "{mac_side}");
+    assert_eq!(ms.acks_in, 0, "{mac_side}");
+    assert!(ms.acks_unmatched >= 1, "{mac_side}");
+    assert!(
+        ms.pings_sent > 7,
+        "it pinged the other address back: {mac_side}"
+    );
+    assert!(mac_side.to_string().contains(" unmatched"), "{mac_side}");
+
+    // Over the phone's own interface again: the next attempt wins.
+    phone.socket().test_send_via(None);
+    mac.host
+        .clock
+        .advance_mono(mousse_net_core::punch::attempt::GRANT_COOLDOWN_MS);
+    to_mac.close(mousse_net_core::ErrorCode::NoError);
+    within("the old relayed path closes", to_mac.closed()).await;
+    let again = relayed_to(&caller, &mac).await;
+    let (conn, _) = within(
+        "Mac punch again",
+        phone.punch(&caller, &again, mac.host.identity()),
+    )
+    .await
+    .expect("direct over the phone's own interface");
+    caller.reopened(&conn).unwrap();
+    pc.host.stop().await;
+    mac.host.stop().await;
+}
+
+/// The Mac log's sequence: a QUIC path to the Mac comes up, then the
+/// phone goes away (to the background: its socket and QUIC paths close),
+/// comes back and reconnects through the relay, to both computers at
+/// once. The punches after that go through again, each counted as the
+/// first try on the phone's new socket, with nothing left over from the
+/// earlier session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_direct_session_ends_both_computers_are_punched_to_again() {
+    let caller = Arc::new(new_caller(new_signer()));
+    let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let pc = paired_host(&caller, "phone", view_once_up(up.clone())).await;
+    let mac = paired_host(&caller, "phone", view_once_up(up)).await;
+    let (phone, phone_reports) = reporting_phone();
+    let to_mac = relayed_to(&caller, &mac).await;
+    let (quic, _) = within(
+        "first punch",
+        phone.punch(&caller, &to_mac, mac.host.identity()),
+    )
+    .await
+    .expect("the first session");
+    caller.reopened(&quic).unwrap();
+    within("the relayed path is replaced", to_mac.closed()).await;
+    // The phone goes away and comes back.
+    phone.suspend();
+    within("the QUIC path closes", quic.closed()).await;
+    phone.resume().await.unwrap();
+    for host in [&pc, &mac] {
+        host.host
+            .clock
+            .advance_mono(mousse_net_core::punch::attempt::GRANT_COOLDOWN_MS);
+    }
+    let (to_pc, to_mac) = tokio::join!(relayed_to(&caller, &pc), relayed_to(&caller, &mac));
+    let (pc_won, mac_won) = tokio::join!(
+        within("PC punch", phone.punch(&caller, &to_pc, pc.host.identity())),
+        within(
+            "Mac punch",
+            phone.punch(&caller, &to_mac, mac.host.identity())
+        ),
+    );
+    for won in [pc_won, mac_won] {
+        let (conn, _) = won.expect("direct again");
+        caller.reopened(&conn).unwrap();
+    }
+    let again = report_of(&phone_reports, Leg::Caller, mac.host.identity(), 1).await;
+    assert_eq!(again.outcome, "won", "{again}");
+    assert_eq!(again.try_no, 1, "the first try on the new socket: {again}");
+    assert_eq!(again.stats.acks_unmatched, 0, "{again}");
+    assert!(again.send_errors.is_empty(), "{again}");
+    pc.host.stop().await;
+    mac.host.stop().await;
+}
+
+/// The route check: a private target whose route leaves from an address
+/// that is not on its subnet counts as "another interface"; one whose
+/// source is an interface on its subnet counts as "its subnet". Nothing
+/// is sent.
+#[test]
+fn the_route_check_compares_the_source_the_os_picks() {
+    use mousse_net_core::punch::LanInterface;
+    let target: SocketAddr = "192.168.77.31:5000".parse().unwrap();
+    // Whatever source this computer picks for it.
+    let Ok(source) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|s| {
+        s.connect(target)?;
+        s.local_addr()
+    }) else {
+        return; // no route at all on this computer
+    };
+    let scope = |addr, prefix| LanScope {
+        lan_way: true,
+        interfaces: vec![LanInterface { addr, prefix }],
+        loopback: false,
+    };
+    let any = std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    // An interface on the target's subnet that is not the source.
+    let elsewhere = mousse_net_io::punch::lan_routes(
+        &[target],
+        &scope("192.168.77.20".parse().unwrap(), 24),
+        any,
+    );
+    if source.ip() != "192.168.77.20".parse::<std::net::IpAddr>().unwrap() {
+        assert_eq!(
+            (elsewhere.matching, elsewhere.other),
+            (0, 1),
+            "{elsewhere:?}"
+        );
+    }
+    // The source itself, covering the target.
+    let matching = mousse_net_io::punch::lan_routes(&[target], &scope(source.ip(), 0), any);
+    assert_eq!((matching.matching, matching.other), (1, 0), "{matching:?}");
+    // The same, with the punch socket bound to that address.
+    let bound = mousse_net_io::punch::lan_routes(&[target], &scope(source.ip(), 0), source.ip());
+    assert_eq!((bound.matching, bound.other), (1, 0), "{bound:?}");
+    // An interface address given as IPv4-mapped IPv6 still matches.
+    if let std::net::IpAddr::V4(v4) = source.ip() {
+        let mapped = scope(std::net::IpAddr::V6(v4.to_ipv6_mapped()), 96);
+        let r = mousse_net_io::punch::lan_routes(&[target], &mapped, any);
+        assert_eq!((r.matching, r.other), (1, 0), "{r:?}");
+    }
+    // Loopback and public targets are not checked.
+    let none = mousse_net_io::punch::lan_routes(
+        &[
+            "127.0.0.1:5000".parse().unwrap(),
+            "8.8.8.8:5000".parse().unwrap(),
+        ],
+        &scope(source.ip(), 0),
+        any,
+    );
+    assert_eq!(none, mousse_net_io::punch::LanRoutes::default());
+}
+
+/// Run by hand inside a network namespace whose policy routing sends
+/// everything through another interface first (as a phone's VPN or
+/// mobile data as its default network), see the i189 notes:
+/// `unshare -rn sh -c '<setup>; punch-test --ignored --exact
+/// the_route_check_sees_a_default_network_that_is_not_the_lan'`.
+#[test]
+#[ignore]
+fn the_route_check_sees_a_default_network_that_is_not_the_lan() {
+    use mousse_net_core::punch::LanInterface;
+    let wifi = LanScope {
+        lan_way: true,
+        interfaces: vec![
+            LanInterface {
+                addr: "192.168.77.20".parse().unwrap(),
+                prefix: 24,
+            },
+            LanInterface {
+                addr: "10.8.0.2".parse().unwrap(),
+                prefix: 24,
+            },
+        ],
+        loopback: false,
+    };
+    let r = mousse_net_io::punch::lan_routes(
+        &["192.168.77.31:5000".parse().unwrap()],
+        &wifi,
+        Ipv4Addr::UNSPECIFIED.into(),
+    );
+    let expect = std::env::var("EXPECT").unwrap_or_default();
+    match expect.as_str() {
+        "other" => assert_eq!((r.matching, r.other), (0, 1), "{r:?}"),
+        _ => assert_eq!((r.matching, r.other), (1, 0), "{r:?}"),
+    }
+}

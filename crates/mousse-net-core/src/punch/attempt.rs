@@ -210,6 +210,17 @@ struct Pinger {
     acks: usize,
     /// Valid acks received (each echoing a ping this side sent).
     acks_in: usize,
+    /// Pings sent, valid pings received and valid acks received, by the
+    /// class of the peer's address ([`ByClass`]).
+    sent_by: ByClass,
+    pings_in_by: ByClass,
+    acks_in_by: ByClass,
+    /// Authentic pings of this attempt whose source the candidate rules
+    /// refused: not answered.
+    pings_refused: usize,
+    /// Authentic acks of this attempt that echo no ping this side sent to
+    /// the address they came from: not counted.
+    acks_unmatched: usize,
     /// Nonces of the valid pings received: a repeat is dropped.
     seen: Vec<[u8; PUNCH_NONCE_LEN]>,
     working: Vec<SocketAddr>,
@@ -254,6 +265,11 @@ impl Pinger {
             learned_sent: Vec::new(),
             acks: 0,
             acks_in: 0,
+            sent_by: ByClass::default(),
+            pings_in_by: ByClass::default(),
+            acks_in_by: ByClass::default(),
+            pings_refused: 0,
+            acks_unmatched: 0,
             seen: Vec::new(),
             working: Vec::new(),
             learn_cap,
@@ -339,6 +355,7 @@ impl Pinger {
         let mut nonce = [0u8; PUNCH_NONCE_LEN];
         rng.fill_bytes(&mut nonce);
         self.sent.push((normalize(to), nonce));
+        self.sent_by.add(to);
         Some(Transmit {
             to,
             packet: self.seal(PacketKind::Ping, nonce),
@@ -414,6 +431,12 @@ impl Pinger {
             pings_in: self.seen.len(),
             acks_in: self.acks_in,
             working: self.working.len(),
+            acks_out: self.acks,
+            sent_by: self.sent_by,
+            pings_in_by: self.pings_in_by,
+            acks_in_by: self.acks_in_by,
+            pings_refused: self.pings_refused,
+            acks_unmatched: self.acks_unmatched,
         }
     }
 
@@ -436,6 +459,7 @@ impl Pinger {
                 // The source must pass the candidate rules before anything
                 // is sent to it.
                 let Ok((source, _)) = check_target(Candidate::new(from), &self.lan) else {
+                    self.pings_refused = self.pings_refused.saturating_add(1);
                     return outcome;
                 };
                 // A repeated nonce is a replay (the peer draws a new one per
@@ -449,6 +473,7 @@ impl Pinger {
                 }
                 self.seen.push(packet.nonce);
                 let source = source.socket_addr();
+                self.pings_in_by.add(source);
                 if within(self.acks, MAX_TOTAL_PINGS) {
                     self.acks += 1;
                     outcome.reply = Some(Transmit {
@@ -471,9 +496,11 @@ impl Pinger {
             PacketKind::Ack => {
                 let from = normalize(from);
                 if !self.sent.contains(&(from, packet.nonce)) {
+                    self.acks_unmatched = self.acks_unmatched.saturating_add(1);
                     return outcome;
                 }
                 self.acks_in = self.acks_in.saturating_add(1);
+                self.acks_in_by.add(from);
                 if !self.working.contains(&from) && self.working.len() < self.learn_cap {
                     self.working.push(from);
                     outcome.learned = Some(from);
@@ -756,6 +783,48 @@ pub struct PingStats {
     pub acks_in: usize,
     /// Tuples that proved return routability.
     pub working: usize,
+    /// Acks this side sent for the peer's valid pings.
+    pub acks_out: usize,
+    /// Pings sent, by the class of the address they went to.
+    pub sent_by: ByClass,
+    /// Valid pings received, by the class of their source.
+    pub pings_in_by: ByClass,
+    /// Valid acks received, by the class of their source.
+    pub acks_in_by: ByClass,
+    /// Authentic pings of this attempt whose source the candidate rules
+    /// refused (an address off this side's subnets, or of a forbidden
+    /// class): received, never answered.
+    pub pings_refused: usize,
+    /// Authentic acks of this attempt that echo no ping this side sent to
+    /// the address they came from (an answer from another address than
+    /// the one pinged): received, not counted.
+    pub acks_unmatched: usize,
+}
+
+/// A count per class of peer address: `lan` (private IPv4, or loopback
+/// where it stands in for the LAN), `public` IPv4 and IPv6.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ByClass {
+    /// Private (LAN) IPv4.
+    pub lan: usize,
+    /// Public IPv4.
+    pub public: usize,
+    /// IPv6.
+    pub v6: usize,
+}
+
+impl ByClass {
+    fn add(&mut self, addr: SocketAddr) {
+        let ip = Candidate::new(addr).normalized().ip;
+        let n = if ip.is_ipv6() {
+            &mut self.v6
+        } else if ip.is_loopback() || super::classify::classify(ip) == AddrClass::Lan {
+            &mut self.lan
+        } else {
+            &mut self.public
+        };
+        *n = n.saturating_add(1);
+    }
 }
 
 /// How a host's armed attempt ended.
@@ -1865,5 +1934,136 @@ mod tests {
             host.cancel_all();
         }
         assert!(host.report(won.attempt, Millis(400_000)).is_none());
+    }
+
+    /// The counters that tell "never received", "not answered" and "not
+    /// counted" apart: a ping from a source the rules refuse is counted as
+    /// refused and gets no ack; an authentic ack from an address that was
+    /// not pinged is counted as unmatched and makes nothing working; each
+    /// count is kept by the class of the peer address.
+    #[test]
+    fn refused_pings_and_unmatched_acks_are_counted_apart() {
+        let mut r = rng();
+        let (mut caller, offer) = start(open(), &[cand("8.8.4.4:4000")]);
+        let mut host = HostPunch::new();
+        let answer = arm(&mut host, &offer, &[cand("9.9.9.9:4000")], 0);
+        caller.on_answer(&answer, Millis(0));
+        let ping = caller.poll(&mut r, Millis(0))[0];
+        // The host gets it from an address off its subnet: refused.
+        let out = host.on_datagram(&mut r, addr("10.9.9.9:4000"), &ping.packet, Millis(1));
+        assert_eq!(out, PacketOutcome::default());
+        // From the address the caller offered: answered.
+        let ack = host
+            .on_datagram(&mut r, addr("8.8.4.4:4000"), &ping.packet, Millis(1))
+            .reply
+            .expect("ack");
+        let (hs, _) = host.report(offer.attempt, Millis(2)).expect("armed");
+        assert_eq!((hs.pings_refused, hs.pings_in, hs.acks_out), (1, 1, 1));
+        assert_eq!(hs.pings_in_by.public, 1);
+        // The caller gets that ack from another address than it pinged.
+        caller.on_datagram(&mut r, addr("9.9.9.8:4000"), &ack.packet, Millis(3));
+        let cs = caller.stats();
+        assert_eq!((cs.acks_in, cs.acks_unmatched, cs.working), (0, 1, 0));
+        // And from the one it pinged: counted.
+        caller.on_datagram(&mut r, addr("9.9.9.9:4000"), &ack.packet, Millis(4));
+        let cs = caller.stats();
+        assert_eq!((cs.acks_in, cs.acks_unmatched, cs.working), (1, 1, 1));
+        assert_eq!(cs.acks_in_by.public, 1);
+        assert_eq!(cs.sent_by.public, 1);
+    }
+
+    /// What 14 sent, 7 received, 0 acks means. A caller keeps two of the
+    /// host's candidates and pings each in all 7 waves (14); the host
+    /// keeps one of the caller's and pings it in all 7 waves, which all
+    /// arrive (7), each answered with an ack (7 sent). Three ways the
+    /// caller's datagrams can fail give exactly that same caller-side
+    /// result; only the host's own counts tell them apart:
+    /// - never received: the host counts no ping from the caller;
+    /// - received from an address the host never pinged (the caller's
+    ///   route leaves from another interface): the host counts the pings
+    ///   and pings back, and the caller's acks are `unmatched`;
+    /// - refused by source (an address off the host's subnets): the host
+    ///   counts them as `refused`, answers none and pings nothing back.
+    #[test]
+    fn fourteen_seven_zero_has_three_causes_only_the_host_tells_apart() {
+        #[derive(Clone, Copy, Debug)]
+        enum Way {
+            Lost,
+            OtherSource,
+            RefusedSource,
+        }
+        let caller_at = addr("192.168.1.30:50000");
+        let host_lan = cand("192.168.1.40:40000");
+        let host_public = cand("9.9.9.9:40000");
+        for way in [Way::Lost, Way::OtherSource, Way::RefusedSource] {
+            let mut r = rng();
+            let (mut caller, offer) = start(open(), &[Candidate::new(caller_at)]);
+            let mut host = HostPunch::new();
+            let mut answer = arm(&mut host, &offer, &[host_lan, host_public], 0);
+            // The caller kept both host candidates as offered.
+            if let AnswerStatus::Go { candidates, .. } = &mut answer.status {
+                *candidates = vec![host_lan, host_public];
+            }
+            caller.on_answer(&answer, Millis(0));
+            let source = match way {
+                Way::Lost | Way::OtherSource => addr("192.168.1.31:50000"),
+                Way::RefusedSource => addr("10.8.0.2:50000"),
+            };
+            for t in 0..=ATTEMPT_DEADLINE_MS {
+                let now = Millis(t);
+                for x in host.poll(&mut r, now) {
+                    // Host to caller: always arrives (from the host's LAN
+                    // address, as the caller pinged).
+                    if x.to != caller_at {
+                        continue;
+                    }
+                    let out = caller.on_datagram(&mut r, host_lan.socket_addr(), &x.packet, now);
+                    if let (Some(ack), false) = (out.reply, matches!(way, Way::Lost)) {
+                        host.on_datagram(&mut r, source, &ack.packet, now);
+                    }
+                }
+                for x in caller.poll(&mut r, now) {
+                    if !matches!(way, Way::Lost) {
+                        host.on_datagram(&mut r, source, &x.packet, now);
+                    }
+                }
+            }
+            let cs = caller.stats();
+            assert_eq!(
+                (
+                    cs.targets,
+                    cs.pings_sent,
+                    cs.pings_in,
+                    cs.acks_out,
+                    cs.acks_in
+                ),
+                (2, 14, 7, 7, 0),
+                "{way:?}: {cs:?}"
+            );
+            assert_eq!(
+                caller.status(),
+                AttemptStatus::Failed(PunchFailure::Deadline)
+            );
+            let (hs, _) = host.report(offer.attempt, Millis(1)).expect("armed");
+            match way {
+                Way::Lost => assert_eq!(
+                    (hs.pings_in, hs.acks_unmatched, hs.pings_refused),
+                    (0, 0, 0)
+                ),
+                Way::OtherSource => {
+                    assert_eq!(hs.pings_in, 14, "{hs:?}");
+                    assert_eq!(hs.acks_unmatched, 7, "{hs:?}");
+                    assert!(hs.pings_sent > 7, "pinged the other source back: {hs:?}");
+                }
+                Way::RefusedSource => {
+                    assert_eq!(
+                        (hs.pings_in, hs.pings_refused, hs.acks_out),
+                        (0, 14, 0),
+                        "{hs:?}"
+                    );
+                    assert_eq!(hs.acks_unmatched, 7, "{hs:?}");
+                }
+            }
+        }
     }
 }

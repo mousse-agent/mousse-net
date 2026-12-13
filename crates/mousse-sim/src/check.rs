@@ -89,6 +89,9 @@ pub enum Invariant {
     PunchNatOutcome,
     /// Punch: a caller never completes QUIC after its grant was removed.
     PunchNoConnectAfterRevoke,
+    /// Punch: a caller's QUIC path to a host completes only on a tuple that
+    /// reaches that host, also when several hosts share one public address.
+    PunchReachesPeer,
     /// NAT model: a mapping idle past its timeout admits nothing, and a new
     /// outbound datagram makes a new one.
     NatMappingExpiry,
@@ -96,7 +99,7 @@ pub enum Invariant {
 
 impl Invariant {
     /// Every invariant.
-    pub const ALL: [Invariant; 28] = [
+    pub const ALL: [Invariant; 29] = [
         Invariant::SingleEnrollment,
         Invariant::DebitBeforeWork,
         Invariant::AttemptCap,
@@ -124,6 +127,7 @@ impl Invariant {
         Invariant::PunchVerdictByDeadline,
         Invariant::PunchNatOutcome,
         Invariant::PunchNoConnectAfterRevoke,
+        Invariant::PunchReachesPeer,
         Invariant::NatMappingExpiry,
     ];
 
@@ -157,6 +161,7 @@ impl Invariant {
             Invariant::PunchVerdictByDeadline => "punch-verdict-by-deadline",
             Invariant::PunchNatOutcome => "punch-nat-outcome",
             Invariant::PunchNoConnectAfterRevoke => "punch-no-connect-after-revoke",
+            Invariant::PunchReachesPeer => "punch-reaches-peer",
             Invariant::NatMappingExpiry => "nat-mapping-expiry",
         }
     }
