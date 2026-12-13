@@ -80,7 +80,7 @@ use mousse_net_io::store::{
     hex, identity_from_hex, short_id, unhex, Approval, ApprovalStore, CompletionRecord,
     CompletionRelay, CompletionStore, PeerStore, PeersLock,
 };
-use mousse_net_io::{CloseReason, ConnStatus, Connection, MuxStream, NetError};
+use mousse_net_io::{AppGate, CloseReason, ConnStatus, Connection, MuxStream, NetError};
 use serde_json::{json, Map, Value};
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
@@ -923,6 +923,7 @@ async fn hold(
             }
             Some(event) = events.recv() => match event {
                 TargetEvent::Incoming { circuit, class, caller, pipe } => {
+                    // An own relay's circuits are never gated.
                     tokio::spawn(accept_incoming(
                         shared.clone(),
                         relay.to_owned(),
@@ -931,6 +932,7 @@ async fn hold(
                         caller.is_none(),
                         class,
                         pipe,
+                        AppGate::new(),
                     ));
                 }
                 TargetEvent::AcceptFailed { error, .. } => {
@@ -1005,6 +1007,7 @@ fn note_relay_key(shared: &Arc<Shared>, relay: &str, key: Option<PublicKey>) {
 }
 
 /// A spliced circuit: the host side of a peer session runs on it.
+#[allow(clippy::too_many_arguments)]
 async fn accept_incoming(
     shared: Arc<Shared>,
     relay: String,
@@ -1013,9 +1016,12 @@ async fn accept_incoming(
     join: bool,
     class: Class,
     mut pipe: Box<WsPipe>,
+    // The gate of the registration that brought the circuit, taken when it
+    // registered: not looked up now, when another registration may hold
+    // the relay.
+    gate: AppGate,
 ) {
     let token = pipe.take_observe_token();
-    let gate = shared.relay.gates.get(&relay);
     let conn = match shared.host.accept_relay_gated(pipe, gate).await {
         Ok(conn) => conn,
         Err(e) => {

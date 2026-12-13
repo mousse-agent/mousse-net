@@ -187,33 +187,35 @@ struct LeasesFile {
     handles: std::collections::BTreeMap<String, LeaseEntry>,
 }
 
-/// Each relay's gate for app streams on the circuits it brings
-/// ([`AppGate`]). A cutover closes the old home's under the admission hold
-/// that decided it, so no app stream opens on a path being released (a
-/// proactive move happens only with none open); its circuits keep their
-/// other streams until the release ends them, and callers reach this host
-/// over its other routes. A relay that is home or staged again gets a new,
-/// open gate; circuits that kept the closed one stay closed.
+/// Each hosted registration's gate for app streams on the circuits it
+/// brings ([`AppGate`]), by its salt: a registration is one key on one
+/// relay, and a relay that is home or staged again registers with a new
+/// salt, so a new gate. A cutover closes the old home's registrations'
+/// gates under the admission hold that decided it, so no app stream opens
+/// on a path being released (a proactive move happens only with none
+/// open); its circuits keep their other streams until the release ends
+/// them, and callers reach this host over its other routes. A registration
+/// takes its gate when it registers and hands it to each circuit it
+/// brings, so a circuit accepted late still has its own registration's.
 #[derive(Default)]
 pub struct AppGates(std::sync::Mutex<HashMap<String, AppGate>>);
 
 impl AppGates {
-    /// The gate for circuits of `relay` (opened if it has none).
-    pub fn get(&self, relay: &str) -> AppGate {
-        guard(&self.0).entry(relay.to_owned()).or_default().clone()
+    /// The gate of the registration with `salt` (open if it has none).
+    fn of(&self, salt: &str) -> AppGate {
+        guard(&self.0).entry(salt.to_owned()).or_default().clone()
     }
 
-    /// No app stream opens on `relay`'s circuits from now on.
-    fn retire(&self, relay: &str) {
-        guard(&self.0).entry(relay.to_owned()).or_default().close();
+    /// No app stream opens on the circuits of the registration with `salt`
+    /// from now on, also of one that starts later with it.
+    fn retire(&self, salt: &str) {
+        guard(&self.0).entry(salt.to_owned()).or_default().close();
     }
 
-    /// `relay` is home or staged: its new circuits take app streams.
-    fn reopen(&self, relay: &str) {
-        let mut gates = guard(&self.0);
-        if gates.get(relay).is_some_and(AppGate::is_closed) {
-            gates.insert(relay.to_owned(), AppGate::new());
-        }
+    /// The registration with `salt` ended: its circuits keep the gate they
+    /// were given.
+    fn forget(&self, salt: &str) {
+        guard(&self.0).remove(salt);
     }
 }
 
@@ -1504,8 +1506,8 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
             // app stream from here on (see `AppGates`).
             if cut_over {
                 if let Some(old) = before.home.as_ref() {
-                    if file.home.as_ref().is_none_or(|h| h.relay != old.relay) {
-                        shared.relay.gates.retire(&old.relay);
+                    for salt in std::iter::once(&old.salt).chain(old.old.iter().map(|o| &o.salt)) {
+                        shared.relay.gates.retire(salt);
                     }
                 }
             }
@@ -1558,25 +1560,21 @@ fn wanted_salts(file: &HostedFile) -> Vec<String> {
     out
 }
 
-/// Relays registered on only to release what their handles hold: neither
-/// the home nor staged (an old handle of the home relay is not one).
-fn release_only_relays(file: &HostedFile, wanted: &[(HostedRelay, String, Role)]) -> Vec<String> {
+/// The salts of registrations kept only to release what they hold, on a
+/// relay that is neither the home nor staged (an old handle of the home
+/// relay is not one).
+fn release_only_salts(file: &HostedFile, wanted: &[(HostedRelay, String, Role)]) -> Vec<String> {
     let live: Vec<&str> = file
         .home
         .iter()
         .chain(&file.staged)
         .map(|r| r.relay.as_str())
         .collect();
-    let mut out: Vec<String> = Vec::new();
-    for (relay, _, role) in wanted {
-        if *role == Role::Release
-            && !live.contains(&relay.relay.as_str())
-            && !out.contains(&relay.relay)
-        {
-            out.push(relay.relay.clone());
-        }
-    }
-    out
+    wanted
+        .iter()
+        .filter(|(relay, _, role)| *role == Role::Release && !live.contains(&relay.relay.as_str()))
+        .map(|(_, salt, _)| salt.clone())
+        .collect()
 }
 
 /// Start the registrations that should run and give each its role. A
@@ -1586,9 +1584,6 @@ fn release_only_relays(file: &HostedFile, wanted: &[(HostedRelay, String, Role)]
 /// and ends. The home relay always asks for blocks, and Plus funds it
 /// only once no other relay holds unfinished ones (A.8: one funded relay).
 fn ensure_runs(shared: &Arc<Shared>, plus: &Arc<Plus>, file: &HostedFile) {
-    for relay in file.home.iter().chain(&file.staged) {
-        shared.relay.gates.reopen(&relay.relay);
-    }
     let wanted_now = wanted_salts(file);
     let leases = leases_load(shared);
     // Forget handles that hold nothing and are not wanted.
@@ -1639,10 +1634,10 @@ fn ensure_runs(shared: &Arc<Shared>, plus: &Arc<Plus>, file: &HostedFile) {
         };
         wanted.push((staged.clone(), staged.salt.clone(), role));
     }
-    // Gates live in memory: after a restart a relay kept only to release
-    // its blocks is closed again before its registration serves a circuit.
-    for relay in release_only_relays(file, &wanted) {
-        shared.relay.gates.retire(&relay);
+    // Gates live in memory: after a restart a registration kept only to
+    // release its blocks is closed again before it serves a circuit.
+    for salt in release_only_salts(file, &wanted) {
+        shared.relay.gates.retire(&salt);
     }
     let mut start = Vec::new();
     {
@@ -1807,6 +1802,7 @@ async fn registration(
         wait = (wait * 2).min(longest);
     }
     // Gone: forget the run.
+    shared.relay.gates.forget(&salt);
     {
         let mut rt = guard(&shared.relay.hosted);
         rt.live.remove(&salt);
@@ -1905,6 +1901,8 @@ async fn hold(
         handle: id,
     };
     guard(&shared.relay.hosted).live.insert(salt.to_owned());
+    // This registration's gate, handed to every circuit it brings.
+    let gate = shared.relay.gates.of(salt);
     let (events_tx, mut events) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let run = link.run(
@@ -2018,6 +2016,7 @@ async fn hold(
                         caller.is_none(),
                         class,
                         pipe,
+                        gate.clone(),
                     ));
                 }
                 TargetEvent::AcceptFailed { error, .. } => {
@@ -2399,9 +2398,10 @@ mod pick_tests {
         assert!(!samples_belong(None, Some(b)));
     }
 
-    /// After a restart, a relay kept only to release its blocks is gated
-    /// again before its registration serves a circuit; the home relay's
-    /// old handle releasing its blocks is not, nor is the staged relay.
+    /// After a restart, a registration kept only to release its blocks on
+    /// a relay that is not the home is gated again before it serves a
+    /// circuit; the home relay's old handle releasing its blocks is not,
+    /// nor is the staged relay's.
     #[test]
     fn release_only_relays_are_gated_again_after_a_restart() {
         let hosted = |relay: &str, salt: &str| HostedRelay {
@@ -2425,36 +2425,53 @@ mod pick_tests {
             (hosted("home", "h2"), "h2".to_owned(), Role::Funded),
             (hosted("next", "n1"), "n1".to_owned(), Role::Unfunded),
         ];
-        assert_eq!(release_only_relays(&file, &wanted), vec!["old".to_owned()]);
+        assert_eq!(
+            release_only_salts(&file, &wanted),
+            vec!["o1".to_owned(), "o2".to_owned()]
+        );
         // A fresh process: every gate starts open until ensure_runs closes
-        // the release-only relay's.
+        // the release-only registrations' (before they start).
         let gates = AppGates::default();
-        for relay in release_only_relays(&file, &wanted) {
-            gates.retire(&relay);
+        for salt in release_only_salts(&file, &wanted) {
+            gates.retire(&salt);
         }
-        assert!(gates.get("old").is_closed());
-        assert!(!gates.get("home").is_closed());
-        assert!(!gates.get("next").is_closed());
+        assert!(gates.of("o1").is_closed());
+        assert!(gates.of("o2").is_closed());
+        assert!(!gates.of("h1").is_closed());
+        assert!(!gates.of("h2").is_closed());
+        assert!(!gates.of("n1").is_closed());
     }
 
-    /// A retired relay's circuits, those open and those that come later,
-    /// take no new app stream; other relays' are untouched; a relay that is
-    /// home or staged again gets an open gate while circuits holding the
-    /// closed one stay closed.
+    /// The review's case: the host cut over from relay R (registration
+    /// "a"), and R is staged again (registration "b") while "a" still
+    /// releases. A circuit "a" brings, also one accepted late, has "a"'s
+    /// gate, closed; "b"'s circuits take app streams; another relay's
+    /// registration is untouched. When "a" ends its entry goes, and its
+    /// circuits keep their closed gate.
     #[test]
-    fn a_retired_relay_gates_its_circuits_until_it_is_home_again() {
+    fn a_late_circuit_of_a_retired_registration_never_gets_a_successor_s_gate() {
         let gates = AppGates::default();
-        let open_before = gates.get("old");
-        let other = gates.get("new");
-        gates.retire("old");
-        assert!(open_before.is_closed());
-        assert!(gates.get("old").is_closed(), "a later circuit of it");
+        // "a" registered on R: its circuits get this gate.
+        let a = gates.of("a");
+        let other = gates.of("x");
+        // Cutover, under the admission hold.
+        gates.retire("a");
+        assert!(a.is_closed(), "an open circuit of the old home");
+        // R staged again: a new registration, a new salt.
+        let b = gates.of("b");
+        assert!(!b.is_closed(), "the successor's circuits");
+        // A circuit of "a" accepted only now still has "a"'s gate, as does
+        // "a" registering again to release.
+        let late = a.clone();
+        assert!(late.is_closed(), "a late circuit took the successor's gate");
+        assert!(gates.of("a").is_closed());
         assert!(!other.is_closed());
-        gates.reopen("new");
-        assert!(!gates.get("new").is_closed());
-        gates.reopen("old");
-        assert!(!gates.get("old").is_closed());
-        assert!(open_before.is_closed(), "an earlier circuit stays closed");
+        gates.forget("a");
+        assert!(late.is_closed());
+        assert!(
+            !gates.0.lock().unwrap().contains_key("a"),
+            "kept after it ended"
+        );
     }
 
     #[test]
