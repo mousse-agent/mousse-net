@@ -1001,19 +1001,24 @@ impl Plus {
 
     /// The block of the last [`Plus::lease`] of this relay, boot, handle
     /// and class is kept: forget its request id, so the next request
-    /// reserves a new block.
+    /// reserves a new block. Whether it is forgotten; until it is, the
+    /// next request would get that block again.
     pub fn lease_settled(
         &self,
         relay_id: &[u8; 32],
         boot_id: &[u8; 16],
         handle: &[u8; 32],
         class: Class,
-    ) {
+    ) -> bool {
         let key = lease_key(relay_id, boot_id, handle, class);
-        if let Err(e) = self.update(|f| {
+        match self.update(|f| {
             f.lease_requests.remove(&key);
         }) {
-            applog::line(format!("Plus lease: forgetting a request id failed: {e}"));
+            Ok(()) => true,
+            Err(e) => {
+                applog::line(format!("Plus lease: forgetting a request id failed: {e}"));
+                false
+            }
         }
     }
 
