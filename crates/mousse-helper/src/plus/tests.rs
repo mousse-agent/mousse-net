@@ -214,19 +214,41 @@ async fn a_lease_retry_after_a_lost_answer_uses_the_same_request_id_across_a_res
     assert_eq!(ids[0], ids[1], "a retry must reuse the stored request id");
     assert_eq!(block.sequence, 1, "one block reserved, not two");
     // Not kept yet: asking again still gets that block.
-    let repeat = again
-        .lease(&r.reg.relay_id, &r.reg.boot_id, &r.reg.handle, Class::Bulk)
+    let (repeat, first_id) = again
+        .lease_with_id(&r.reg.relay_id, &r.reg.boot_id, &r.reg.handle, Class::Bulk)
         .await
         .unwrap();
     assert_eq!(repeat.lease_id, block.lease_id, "the id stays until kept");
+    assert_eq!(first_id, ids[0]);
     // Kept: the next request is a new one.
-    again.lease_settled(&r.reg.relay_id, &r.reg.boot_id, &r.reg.handle, Class::Bulk);
-    let next = again
-        .lease(&r.reg.relay_id, &r.reg.boot_id, &r.reg.handle, Class::Bulk)
+    assert!(again.lease_settled(
+        &r.reg.relay_id,
+        &r.reg.boot_id,
+        &r.reg.handle,
+        Class::Bulk,
+        &first_id
+    ));
+    let (next, next_id) = again
+        .lease_with_id(&r.reg.relay_id, &r.reg.boot_id, &r.reg.handle, Class::Bulk)
         .await
         .unwrap();
     assert_eq!(next.sequence, 2);
-    assert_ne!(standin.lease_request_ids()[3], ids[0]);
+    assert_ne!(next_id, first_id);
+    // A late clear of the old id (a later run replaying its saved mark)
+    // leaves the newer id alone: asking again still gets the newer block.
+    assert!(again.lease_settled(
+        &r.reg.relay_id,
+        &r.reg.boot_id,
+        &r.reg.handle,
+        Class::Bulk,
+        &first_id
+    ));
+    let (again_next, again_id) = again
+        .lease_with_id(&r.reg.relay_id, &r.reg.boot_id, &r.reg.handle, Class::Bulk)
+        .await
+        .unwrap();
+    assert_eq!(again_id, next_id, "a stale clear removed the newer id");
+    assert_eq!(again_next.lease_id, next.lease_id);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -385,6 +407,7 @@ async fn release_all_keeps_the_blocks_until_the_relay_reports_them_final() {
             adopted: Vec::new(),
             unsent: Vec::new(),
             uncertain: Vec::new(),
+            settle: Vec::new(),
             keep: Box::new(move |b| {
                 sink.lock().unwrap().push(b.envelopes);
                 true

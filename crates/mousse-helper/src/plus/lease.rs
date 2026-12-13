@@ -218,6 +218,7 @@ impl Book {
                 .flat_map(|c| &c.retry)
                 .map(|(b, _, _)| b.lease_id)
                 .collect(),
+            settle: Vec::new(),
         }
     }
 
@@ -579,6 +580,7 @@ pub async fn run(
         adopted: Vec::new(),
         uncertain: Vec::new(),
         unsent: Vec::new(),
+        settle: Vec::new(),
         keep: Box::new(|_| true),
     };
     run_funded(plus, reg, true, held, relay, commands, events, clock).await
@@ -595,6 +597,10 @@ pub struct HeldBlocks {
     pub unsent: Vec<[u8; 16]>,
     /// Refused duplicates are retained for release only, even across restarts.
     pub uncertain: Vec<[u8; 16]>,
+    /// Request ids an earlier run on this boot kept a block of but may not
+    /// have forgotten ([`Snapshot::settle`]): forgotten before that class
+    /// asks Plus again.
+    pub settle: Vec<(Class, [u8; 16])>,
     /// Stores the held blocks; whether they were saved. The driver saves
     /// again until they are, and does not end on an unsaved change before
     /// trying for [`RELEASE_SETTLE`].
@@ -608,6 +614,11 @@ pub struct Snapshot {
     /// Refused blocks waiting to be presented again: after a restart they
     /// are presented again (unsent) rather than taken as the relay's.
     pub retry: Vec<[u8; 16]>,
+    /// Request ids whose block is kept here but that may still be stored
+    /// at Plus's client: a class asks again only once its id is forgotten,
+    /// also in a later run (the id would bring that block back, spent and
+    /// finished or not).
+    pub settle: Vec<(Class, [u8; 16])>,
 }
 
 /// [`run`], starting funded or not (a staged relay, an older handle), with
@@ -625,12 +636,14 @@ pub async fn run_funded(
 ) {
     let settle: Settle = {
         let plus = plus.clone();
-        Arc::new(move |class| plus.lease_settled(&reg.relay_id, &reg.boot_id, &reg.handle, class))
+        Arc::new(move |class, id| {
+            plus.lease_settled(&reg.relay_id, &reg.boot_id, &reg.handle, class, &id)
+        })
     };
     let ask: Ask = Arc::new(move |class| {
         let plus = plus.clone();
         Box::pin(async move {
-            plus.lease(&reg.relay_id, &reg.boot_id, &reg.handle, class)
+            plus.lease_with_id(&reg.relay_id, &reg.boot_id, &reg.handle, class)
                 .await
         })
     });
@@ -681,12 +694,14 @@ async fn finish(
     settle: &Settle,
     last: Snapshot,
     saved: bool,
-    unsettled: [bool; 2],
+    unsettled: [Option<[u8; 16]>; 2],
 ) {
     if save_before_end(keep, last, saved).await {
         for class in [Class::Interactive, Class::Bulk] {
-            if unsettled[idx(class)] {
-                settle(class);
+            if let Some(id) = unsettled[idx(class)] {
+                // Left in the saved snapshot if this fails: the next run
+                // forgets it before asking.
+                settle(class, id);
             }
         }
     }
@@ -697,11 +712,13 @@ async fn finish(
 /// or a lost save, gets the same block from Plus. Whether it was
 /// forgotten: a class asks Plus again only once it is, or it would get
 /// that block back (also after it was spent and finished).
-type Settle = Arc<dyn Fn(Class) -> bool + Send + Sync>;
+type Settle = Arc<dyn Fn(Class, [u8; 16]) -> bool + Send + Sync>;
 
 /// One request to Plus for the next block of a class.
 type Ask = Arc<
-    dyn Fn(Class) -> Pin<Box<dyn Future<Output = Result<Block, Failure>> + Send>> + Send + Sync,
+    dyn Fn(Class) -> Pin<Box<dyn Future<Output = Result<(Block, [u8; 16]), Failure>> + Send>>
+        + Send
+        + Sync,
 >;
 
 /// Why a driver is ending.
@@ -739,7 +756,21 @@ async fn drive(
     let mut book = Book::new();
     book.set_funded(funded);
     let again = book.adopt(held.adopted, &held.unsent, &held.uncertain);
-    let mut kept = book.snapshot();
+    // Each class's request id whose block came and is not forgotten yet,
+    // also from an earlier run.
+    let mut unsettled: [Option<[u8; 16]>; 2] = [None, None];
+    for (class, id) in &held.settle {
+        unsettled[idx(*class)] = Some(*id);
+    }
+    let snap = |book: &Book, unsettled: &[Option<[u8; 16]>; 2]| {
+        let mut s = book.snapshot();
+        s.settle = [Class::Interactive, Class::Bulk]
+            .into_iter()
+            .filter_map(|c| unsettled[idx(c)].map(|id| (c, id)))
+            .collect();
+        s
+    };
+    let mut kept = snap(&book, &unsettled);
     let mut saved = (held.keep)(kept.clone());
     let mut requests = tokio::task::JoinSet::new();
     let mut tick = tokio::time::interval(ms(helper().plus_not_before_retry_ms()));
@@ -749,9 +780,6 @@ async fn drive(
     let mut ending: Option<End> = None;
     let mut release_by: Option<tokio::time::Instant> = None;
     let mut relay_open = true;
-    // Classes whose last block came and is not saved yet: their request
-    // ids are forgotten only once it is.
-    let mut unsettled = [false; 2];
     let mut actions: Vec<Action> = [Class::Interactive, Class::Bulk]
         .into_iter()
         .filter(|c| book.wants(*c, clock.now().secs()))
@@ -759,15 +787,17 @@ async fn drive(
         .collect();
     actions.splice(0..0, again);
     loop {
-        let now_held = book.snapshot();
+        let now_held = snap(&book, &unsettled);
         if now_held != kept || !saved {
             saved = (held.keep)(now_held.clone());
             kept = now_held;
         }
         if saved {
             for class in [Class::Interactive, Class::Bulk] {
-                if unsettled[idx(class)] && settle(class) {
-                    unsettled[idx(class)] = false;
+                if let Some(id) = unsettled[idx(class)] {
+                    if settle(class, id) {
+                        unsettled[idx(class)] = None;
+                    }
                 }
             }
         }
@@ -787,7 +817,7 @@ async fn drive(
                 // Not while the class's last request id is still stored:
                 // Plus would answer that block again. The class asks once
                 // it is forgotten (a later tick or status).
-                Action::Request(class) if unsettled[idx(class)] => {}
+                Action::Request(class) if unsettled[idx(class)].is_some() => {}
                 Action::Request(class) => {
                     book.requested(class, clock.mono().ms());
                     let result = ask(class);
@@ -875,20 +905,20 @@ async fn drive(
                     // (kept, then stopped before its id was forgotten):
                     // nothing new; the id is forgotten and the class asks
                     // afresh.
-                    Ok(block) if book.holds(&block.lease_id) => {
+                    Ok((block, id)) if book.holds(&block.lease_id) => {
                         backoff[idx(class)].reset();
                         book.request_dropped(class);
-                        unsettled[idx(class)] = !(saved && settle(class));
-                        if !unsettled[idx(class)]
+                        unsettled[idx(class)] = (!(saved && settle(class, id))).then_some(id);
+                        if unsettled[idx(class)].is_none()
                             && ending.is_none()
                             && book.wants(class, clock.now().secs())
                         {
                             actions.push(Action::Request(class));
                         }
                     }
-                    Ok(block) => {
+                    Ok((block, id)) => {
                         backoff[idx(class)].reset();
-                        unsettled[idx(class)] = true;
+                        unsettled[idx(class)] = Some(id);
                         actions = book.on_block(block, now_ms);
                         if ending.is_none() {
                             let _ = events.send(json!({
@@ -1267,35 +1297,65 @@ mod tests {
         settled: Arc<std::sync::Mutex<Vec<Class>>>,
         /// While set, forgetting a request id fails.
         fail_settle: Arc<std::sync::atomic::AtomicBool>,
+        /// The request ids to forget in each saved snapshot.
+        marks: Arc<std::sync::Mutex<Vec<Marks>>>,
         done: tokio::task::JoinHandle<()>,
     }
+
+    /// The request ids to forget in one saved snapshot.
+    type Marks = Vec<(Class, [u8; 16])>;
 
     fn rig() -> Rig {
         rig_with(Vec::new(), Vec::new(), true)
     }
 
     fn rig_with(adopted: Vec<Block>, unsent: Vec<[u8; 16]>, funded: bool) -> Rig {
+        rig_marked(adopted, unsent, funded, Vec::new())
+    }
+
+    /// The request id a test block is asked with: its lease id.
+    fn request_of(block: &Block) -> [u8; 16] {
+        block.lease_id
+    }
+
+    /// [`rig_with`], with request ids an earlier run left to forget.
+    fn rig_marked(
+        adopted: Vec<Block>,
+        unsent: Vec<[u8; 16]>,
+        funded: bool,
+        settle: Vec<(Class, [u8; 16])>,
+    ) -> Rig {
         let (ask_tx, asks) = mpsc::unbounded_channel();
         let ask: Ask = Arc::new(move |class| {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let _ = ask_tx.send((class, tx));
-            Box::pin(async move { rx.await.unwrap_or(Err(Failure::Local("gone".into()))) })
+            Box::pin(async move {
+                rx.await
+                    .unwrap_or(Err(Failure::Local("gone".into())))
+                    .map(|b| {
+                        let id = request_of(&b);
+                        (b, id)
+                    })
+            })
         });
         let (relay, relay_rx) = mpsc::unbounded_channel();
         let (cmd_tx, commands) = mpsc::unbounded_channel();
         let (ev_tx, events) = mpsc::unbounded_channel();
         let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
         let fail_save = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (k, fail) = (kept.clone(), fail_save.clone());
+        let marks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (k, fail, m) = (kept.clone(), fail_save.clone(), marks.clone());
         let held = HeldBlocks {
             adopted,
             unsent,
             uncertain: Vec::new(),
+            settle,
             keep: Box::new(move |b| {
                 if fail.load(std::sync::atomic::Ordering::SeqCst) {
                     return false;
                 }
                 k.lock().unwrap().push(b.envelopes);
+                m.lock().unwrap().push(b.settle);
                 true
             }),
         };
@@ -1310,7 +1370,7 @@ mod tests {
         let s = settled.clone();
         let fail_settle = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let failing = fail_settle.clone();
-        let settle: Settle = Arc::new(move |class| {
+        let settle: Settle = Arc::new(move |class, _| {
             if failing.load(std::sync::atomic::Ordering::SeqCst) {
                 return false;
             }
@@ -1329,6 +1389,7 @@ mod tests {
             fail_save,
             settled,
             fail_settle,
+            marks,
             done,
         }
     }
@@ -1529,6 +1590,66 @@ mod tests {
         assert_eq!(class, Class::Interactive);
         assert_eq!(*r.settled.lock().unwrap(), vec![Class::Interactive]);
         r.relay.send(RelayEvent::Closed).unwrap();
+    }
+
+    /// A block is kept, then forgetting its request id keeps failing while
+    /// it is spent and finished and the run ends: the id to forget is in
+    /// the saved snapshot, and the next run forgets it before its class
+    /// asks Plus (which would answer the finished block again and leave the
+    /// class without cover until it expires).
+    #[tokio::test(start_paused = true)]
+    async fn a_request_id_not_forgotten_is_forgotten_by_the_next_run_first() {
+        let mut r = rig();
+        let [inter, bulk] = both(&mut r).await;
+        r.fail_settle
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let spent = block(Class::Interactive, 7, 1000, u64::MAX);
+        inter.send(Ok(spent.clone())).unwrap();
+        assert_eq!(command(&mut r).await, RelayCommand::Lease(vec![7]));
+        // Spent and final: no longer held, and no longer stored.
+        r.relay
+            .send(RelayEvent::Status(vec![status(
+                Class::Interactive,
+                7,
+                1000,
+                1000,
+                2,
+            )]))
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        r.relay.send(RelayEvent::Closed).unwrap();
+        bulk.send(Err(Failure::Local("x".into()))).unwrap();
+        ended(&mut r).await;
+        assert!(r.kept.lock().unwrap().last().unwrap().is_empty());
+        let left = r.marks.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            left,
+            vec![(Class::Interactive, request_of(&spent))],
+            "the id to forget was not saved"
+        );
+        assert!(r.settled.lock().unwrap().is_empty());
+        // The next run (a reconnect or a restart) starts from that snapshot.
+        // While the old id still cannot be forgotten, only the other
+        // class asks.
+        let mut next = rig_marked(Vec::new(), Vec::new(), true, left);
+        next.fail_settle
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (class, _bulk) = ask(&mut next).await;
+        assert_eq!(class, Class::Bulk);
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        assert!(
+            next.asks.try_recv().is_err(),
+            "asked with the old id stored"
+        );
+        next.fail_settle
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let (class, _inter) = ask(&mut next).await;
+        assert_eq!(class, Class::Interactive);
+        assert_eq!(*next.settled.lock().unwrap(), vec![Class::Interactive]);
+        // Forgotten: the next save drops the mark.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert!(next.marks.lock().unwrap().last().unwrap().is_empty());
+        next.relay.send(RelayEvent::Closed).unwrap();
     }
 
     /// The held blocks cannot be saved: a block that reaches its threshold

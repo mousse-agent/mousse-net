@@ -965,7 +965,10 @@ impl Plus {
 
     /// The next block for `handle` and `class` on `relay_id`'s boot
     /// `boot_id`. The request id is stored before sending and reused for
-    /// every retry, also after a restart, until a block arrives (A.8).
+    /// every retry, also after a restart, until the block is kept
+    /// ([`Plus::lease_settled`], A.8). Tests; the lease driver uses
+    /// [`Plus::lease_with_id`].
+    #[cfg(test)]
     pub async fn lease(
         &self,
         relay_id: &[u8; 32],
@@ -973,6 +976,20 @@ impl Plus {
         handle: &[u8; 32],
         class: Class,
     ) -> Result<Block, Failure> {
+        self.lease_with_id(relay_id, boot_id, handle, class)
+            .await
+            .map(|(block, _)| block)
+    }
+
+    /// [`Plus::lease`], with the request id the block was asked with (for
+    /// [`Plus::lease_settled`]).
+    pub async fn lease_with_id(
+        &self,
+        relay_id: &[u8; 32],
+        boot_id: &[u8; 16],
+        handle: &[u8; 32],
+        class: Class,
+    ) -> Result<(Block, [u8; 16]), Failure> {
         let key = lease_key(relay_id, boot_id, handle, class);
         let request_id = self.stored_request_id(&key, true)?;
         let body = map(vec![
@@ -996,25 +1013,30 @@ impl Plus {
         // The request id stays until the block is kept where a restart
         // finds it ([`Plus::lease_settled`]): until then a retry, also after
         // a restart, gets the same block (A.8).
-        Ok(block)
+        Ok((block, request_id))
     }
 
-    /// The block of the last [`Plus::lease`] of this relay, boot, handle
-    /// and class is kept: forget its request id, so the next request
-    /// reserves a new block. Whether it is forgotten; until it is, the
-    /// next request would get that block again.
+    /// The block asked for with `request_id` for this relay, boot, handle
+    /// and class is kept: forget that request id, so the next request
+    /// reserves a new block. Another id stored for them now (a newer
+    /// request) is left alone. Whether `request_id` is no longer stored;
+    /// until it is not, the next request would get that block again.
     pub fn lease_settled(
         &self,
         relay_id: &[u8; 32],
         boot_id: &[u8; 16],
         handle: &[u8; 32],
         class: Class,
+        request_id: &[u8; 16],
     ) -> bool {
         let key = lease_key(relay_id, boot_id, handle, class);
-        match self.update(|f| {
-            f.lease_requests.remove(&key);
+        let id = hex(request_id);
+        match self.change_file(|f, _| {
+            (f.lease_requests.get(&key) == Some(&id)).then(|| {
+                f.lease_requests.remove(&key);
+            })
         }) {
-            Ok(()) => true,
+            Ok(_) => true,
             Err(e) => {
                 applog::line(format!("Plus lease: forgetting a request id failed: {e}"));
                 false

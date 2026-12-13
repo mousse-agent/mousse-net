@@ -173,6 +173,11 @@ struct LeaseEntry {
     /// Refused duplicates can still need release. They cannot fund new traffic.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     uncertain: Vec<String>,
+    /// Lease request ids (hex) whose block was kept but that the Plus
+    /// client may still store, by class code: forgotten before that class
+    /// asks again on the same boot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    settle: Vec<(u64, String)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -282,6 +287,20 @@ fn store_blocks(e: &mut LeaseEntry, blocks: &[Vec<u8>]) {
         }
     }
     e.blocks = blocks;
+}
+
+/// The lease request ids `stored` left to forget, for a run on `boot`:
+/// on the same boot only (they name its blocks).
+fn settle_marks(stored: Option<&LeaseEntry>, boot: &str) -> Vec<(Class, [u8; 16])> {
+    stored
+        .filter(|e| e.boot == boot)
+        .map(|e| {
+            e.settle
+                .iter()
+                .filter_map(|(c, id)| Some((Class::from_code(*c)?, fixed::<16>(id)?)))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn matching_ids(ids: &[String], adopted: &[Block]) -> Vec<[u8; 16]> {
@@ -1912,6 +1931,7 @@ async fn hold(
         .into_iter()
         .filter(|b| b.boot_id == reg.boot_id && b.handle == reg.handle)
         .collect();
+    let settle = settle_marks(stored.as_ref(), &boot);
     let (unsent, uncertain) = stored
         .map(|e| {
             (
@@ -1934,6 +1954,11 @@ async fn hold(
                 e.boot = boot.clone();
                 store_blocks(e, &snapshot.envelopes);
                 e.uncertain = snapshot.uncertain.iter().map(|id| hex(id)).collect();
+                e.settle = snapshot
+                    .settle
+                    .iter()
+                    .map(|(c, id)| (c.code(), hex(id)))
+                    .collect();
                 // A refused block waiting to be presented again is not the
                 // relay's: a restart presents it again.
                 for id in snapshot.retry.iter().map(|id| hex(id)) {
@@ -1958,6 +1983,7 @@ async fn hold(
             adopted,
             unsent,
             uncertain,
+            settle,
             keep,
         },
         lease_rx,
@@ -2137,6 +2163,29 @@ pub async fn from_slot(shared: &Shared, pin: &IdentityPublicKey) -> bool {
 
 #[cfg(test)]
 mod pick_tests {
+    /// Request ids left to forget survive in `hosted-leases.json` for a
+    /// later run on the same boot; another boot's are not carried over,
+    /// and a file an older helper wrote (no such field) has none.
+    #[test]
+    fn request_ids_to_forget_carry_over_on_the_same_boot() {
+        let id = [7u8; 16];
+        let entry = LeaseEntry {
+            boot: "b1".into(),
+            settle: vec![(Class::Bulk.code(), hex(&id))],
+            ..LeaseEntry::default()
+        };
+        let text = serde_json::to_string(&entry).unwrap();
+        let read: LeaseEntry = serde_json::from_str(&text).unwrap();
+        assert_eq!(settle_marks(Some(&read), "b1"), vec![(Class::Bulk, id)]);
+        assert!(settle_marks(Some(&read), "b2").is_empty());
+        assert!(settle_marks(None, "b1").is_empty());
+        let older: LeaseEntry =
+            serde_json::from_str(r#"{"relay":"r","relay_key":"k","endpoints":[],"boot":"b1"}"#)
+                .unwrap();
+        assert!(settle_marks(Some(&older), "b1").is_empty());
+        assert!(!serde_json::to_string(&older).unwrap().contains("settle"));
+    }
+
     use super::*;
 
     fn envelope(id: u8) -> Vec<u8> {
