@@ -164,9 +164,8 @@ impl Book {
         &mut self.classes[idx(class)]
     }
 
-    /// Whether `class` needs another block from Plus now: none is current,
-    /// or the current one passed the use threshold, or has at most the
-    /// lifetime share left at `now_secs`, and none is pending.
+    /// Request a missing block or prefetch at the byte or time threshold.
+    /// Interactive reaches its time threshold by halfway through the block.
     pub fn wants(&self, class: Class, now_secs: u64) -> bool {
         let c = &self.classes[idx(class)];
         if !self.funded || c.requesting_since.is_some() || c.retry.is_some() {
@@ -909,6 +908,21 @@ mod tests {
         two_classes(&mut b, 2 * HOUR);
         b.set_funded(false);
         assert!(!b.wants(Class::Interactive, HOUR));
+    }
+
+    #[test]
+    fn adopted_blocks_use_their_own_start_and_expiry() {
+        let mut b = Book::with(50, 5_000, 1_000);
+        let mut future = block(Class::Interactive, 1, 1000, 3 * HOUR);
+        future.record.not_before = HOUR;
+        let mut empty = block(Class::Bulk, 2, 1000, HOUR);
+        empty.record.not_before = HOUR;
+        b.adopt(vec![future, empty]);
+
+        assert!(!b.wants(Class::Interactive, HOUR - 1));
+        assert!(!b.wants(Class::Interactive, 2 * HOUR - 1));
+        assert!(b.wants(Class::Interactive, 2 * HOUR));
+        assert!(!b.wants(Class::Bulk, HOUR));
     }
 
     #[test]
