@@ -65,7 +65,7 @@ use mousse_net_core::relay::{RefuseReason, RelayClientKey, RelayId};
 use mousse_net_core::relay_endpoint::{derive_key, RelayEndpoint, REGISTRATION_KEY_INFO};
 use mousse_net_io::relay::{Proof, RelayError, TargetCommand, TargetEvent, TargetLink};
 use mousse_net_io::rng::random_bytes;
-use mousse_net_io::store::{hex, identity_from_hex, unhex, write_atomic};
+use mousse_net_io::store::{hex, identity_from_hex, unhex, write_atomic, write_atomic_checked};
 use mousse_net_io::SystemClock;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -107,7 +107,7 @@ pub struct HostedRelay {
     pub old: Vec<OldKey>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct HostedFile {
     version: u32,
     /// The funded relay.
@@ -126,9 +126,8 @@ struct HostedFile {
     /// older file: no change on record.
     #[serde(default)]
     rehomed_at: Option<u64>,
-    /// The handle a live cutover moved to, until its first block arrives
-    /// (then "moved" is said once). Kept so a restart in between still says
-    /// it, unless that handle already holds blocks.
+    /// The new home handle until its move event is queued. A restart
+    /// before the next journal write can repeat that event.
     #[serde(default)]
     moved_for: Option<String>,
 }
@@ -264,6 +263,9 @@ struct FleetRelay {
 /// The hosted client's memory, in the relay state.
 #[derive(Default)]
 pub struct Runtime {
+    /// Only after a rename whose directory sync failed. While disk may
+    /// show the proposed change, all readers use the last durable state.
+    before_failed_sync: Option<HostedFile>,
     /// Each running registration's role, by salt, with its relay.
     roles: HashMap<String, (String, watch::Sender<Role>)>,
     /// Salts whose registration is live.
@@ -740,6 +742,8 @@ async fn rehome_check(
         return None;
     }
     let home_i = fleet.iter().position(|f| f.relay == home.relay)?;
+    // Read before the hosted lock: `step` takes admission, then that lock.
+    let streams_open = shared.admission.open_streams() > 0;
     {
         let mut rt = guard(&shared.relay.hosted);
         if rt.moving.is_some() {
@@ -761,7 +765,7 @@ async fn rehome_check(
         {
             return None;
         }
-        if shared.admission.open_streams() > 0 {
+        if streams_open {
             rt.rehome_next = Some(t.saturating_add(REHOME_BUSY_RETRY_SECS));
             return None;
         }
@@ -818,39 +822,73 @@ fn file_path(shared: &Shared) -> std::path::PathBuf {
 }
 
 fn load(shared: &Shared) -> HostedFile {
+    // Serialize disk reads with save and publication of the fallback.
+    let rt = guard(&shared.relay.hosted);
+    if let Some(previous) = &rt.before_failed_sync {
+        return previous.clone();
+    }
     std::fs::read(file_path(shared))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
 
+/// How a `hosted.json` write ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Saved {
+    /// Durable: readers see it now.
+    Committed,
+    /// Not written: the file is as it was.
+    Failed,
+    /// Renamed, but not made durable: readers keep the previous state and
+    /// the next pass writes again.
+    InPlace,
+}
+
 /// Write `hosted.json`. Nothing that depends on a change (roles, routes,
-/// move events) may act on it unless this returns true.
-fn save(shared: &Shared, file: &HostedFile) -> bool {
-    if cfg!(debug_assertions) && shared.info.state_dir.join(SAVE_FAIL_HOOK).exists() {
-        // Debug-build test hook: the journal cannot be written.
-        applog::line("hosted relays: saving failed: test hook");
-        return false;
-    }
+/// move events) may act on it unless it is committed.
+fn save(shared: &Shared, file: &HostedFile) -> Saved {
     let mut f = file.clone();
     f.version = 1;
-    match serde_json::to_vec(&f) {
-        Ok(bytes) => match write_atomic(&file_path(shared), &bytes) {
-            Ok(()) => true,
-            Err(e) => {
-                applog::line(format!("hosted relays: saving failed: {e}"));
-                false
-            }
-        },
+    let path = file_path(shared);
+    let bytes = match serde_json::to_vec(&f) {
+        Ok(b) => b,
         Err(e) => {
             applog::line(format!("hosted relays: {e}"));
-            false
+            return Saved::Failed;
+        }
+    };
+    let hook = shared.info.state_dir.join(SAVE_FAIL_HOOK);
+    let result = if cfg!(debug_assertions) && hook.exists() {
+        // Debug-build test hook: "in-place" renames and then fails the
+        // sync, anything else fails before writing.
+        let in_place = std::fs::read(&hook).is_ok_and(|b| b.starts_with(b"in-place"));
+        if in_place {
+            let _ = write_atomic(&path, &bytes);
+        }
+        Err(mousse_net_io::store::WriteFailure {
+            error: mousse_net_io::NetError::Store("test hook".into()),
+            in_place,
+        })
+    } else {
+        write_atomic_checked(&path, &bytes)
+    };
+    match result {
+        Ok(()) => Saved::Committed,
+        Err(e) => {
+            applog::line(format!("hosted relays: saving failed: {}", e.error));
+            if e.in_place {
+                Saved::InPlace
+            } else {
+                Saved::Failed
+            }
         }
     }
 }
 
 /// Debug builds: while this file is in the state folder, `hosted.json`
-/// writes fail (a test of the journal guard).
+/// writes fail (a test of the journal guard). If it reads `in-place`, the
+/// rename is made and only its sync fails.
 const SAVE_FAIL_HOOK: &str = "hosted.save-fails";
 
 fn new_salt() -> String {
@@ -1085,11 +1123,15 @@ fn staged_target_failed(
 }
 
 /// The "moved" still to say after a start: only for the home's current
-/// handle, and only while it holds no blocks (else it was said before).
-fn pending_moved(file: &HostedFile, holds: impl Fn(&str) -> bool) -> Option<String> {
+/// handle. Held blocks prove nothing about the event, so a marker on disk
+/// is said again at that handle's first (or adopted) blocks. Delivery is
+/// at least once: the marker is cleared on disk only at the pass after the
+/// event, so a crash in between says "moved" twice. Without a crash it is
+/// said once.
+fn pending_moved(file: &HostedFile) -> Option<String> {
     file.moved_for
         .clone()
-        .filter(|salt| file.home.as_ref().is_some_and(|h| &h.salt == salt) && !holds(salt))
+        .filter(|salt| file.home.as_ref().is_some_and(|h| &h.salt == salt))
 }
 
 /// Whether a staged move may advance now. Only on a fleet read within the
@@ -1119,8 +1161,13 @@ fn may_advance(
 /// then the registrations that should run.
 async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
     read_fleet(shared, plus).await;
-    let Some(fleet) = guard(&shared.relay.hosted).fleet.clone() else {
-        return;
+    let (link, fleet) = {
+        let rt = guard(&shared.relay.hosted);
+        let link = plus.link();
+        let Some(fleet) = rt.fleet_for(link) else {
+            return;
+        };
+        (link, fleet.to_vec())
     };
     let t = now();
     let h = limits();
@@ -1134,21 +1181,31 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
     let rehome = rehome_check(shared, &fleet, &file, t).await;
     // Measurements may have spanned a fleet refresh deadline.
     let t = now();
-    let before = file.clone_parts();
+    let before = file.clone();
     let mut events = Vec::new();
     let mut cut_over = false;
-    let streams_open = shared.admission.open_streams() > 0;
+    // With a move staged, hold app stream admission until this pass is
+    // committed, so the zero-stream test of a proactive cutover still holds
+    // when the routes change. Lock order: admission, then hosted. Nothing
+    // below awaits while it is held.
+    let hold = file
+        .staged
+        .is_some()
+        .then(|| shared.admission.hold_app_streams());
+    let streams_open = match &hold {
+        Some(h) => h.app_streams() > 0,
+        None => shared.admission.open_streams() > 0,
+    };
     let committed = {
         let mut rt = guard(&shared.relay.hosted);
-        // After a start: a pending "moved" carries on, unless its handle is
-        // no longer the home's or already holds blocks (said before).
+        // A relink during measurement invalidates this fleet decision.
+        if plus.link() != link || rt.fleet_link != link {
+            return;
+        }
+        // After a start: a pending "moved" carries on while its handle is
+        // still the home's.
         if !std::mem::replace(&mut rt.moved_loaded, true) {
-            let held = leases_load(shared);
-            rt.moved_for = pending_moved(&file, |salt| {
-                held.handles
-                    .get(salt)
-                    .is_some_and(|e| !live_blocks(e).is_empty())
-            });
+            rt.moved_for = pending_moved(&file);
         }
         let undo = (rt.moving.clone(), rt.moved_for.clone());
         if file.home.is_none() {
@@ -1319,9 +1376,18 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
         file.moved_for = rt.moved_for.clone();
         // Keep the old state visible to grant callbacks until the move
         // is durable. A failed write cannot publish a new target.
-        if file.clone_parts() == before || save(shared, &file) {
+        let saved = if file == before && rt.before_failed_sync.is_none() {
+            Saved::Committed
+        } else {
+            save(shared, &file)
+        };
+        if saved == Saved::Committed {
+            rt.before_failed_sync = None;
             true
         } else {
+            if saved == Saved::InPlace {
+                rt.before_failed_sync = Some(before);
+            }
             (rt.moving, rt.moved_for) = undo;
             if rehome.is_some() {
                 rt.rehome_next = Some(t);
@@ -1329,7 +1395,10 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
             false
         }
     };
+    drop(hold);
     if !committed {
+        // `load` gives the last committed state, also after an in-place
+        // write, so roles and routes stay as they were.
         ensure_runs(shared, plus, &load(shared));
         return;
     }
@@ -1347,26 +1416,6 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
     }
     ensure_runs(shared, plus, &file);
     super::rebuild_manifest(shared);
-}
-
-type FileParts = (
-    Option<HostedRelay>,
-    Option<HostedRelay>,
-    Option<MoveRecord>,
-    Option<u64>,
-    Option<String>,
-);
-
-impl HostedFile {
-    fn clone_parts(&self) -> FileParts {
-        (
-            self.home.clone(),
-            self.staged.clone(),
-            self.moving.clone(),
-            self.rehomed_at,
-            self.moved_for.clone(),
-        )
-    }
 }
 
 /// The salts a hosted run is wanted for now: the home relay's current and
@@ -2196,7 +2245,7 @@ mod pick_tests {
     }
 
     #[test]
-    fn a_pending_moved_survives_a_restart_only_for_the_unfunded_home_handle() {
+    fn a_pending_moved_survives_a_restart_for_the_home_handle_only() {
         let home = HostedRelay {
             relay: "b".into(),
             relay_key: String::new(),
@@ -2211,12 +2260,11 @@ mod pick_tests {
             moved_for: Some(m.into()),
             ..HostedFile::default()
         };
-        let none = |_: &str| false;
-        assert_eq!(pending_moved(&file("new"), none).as_deref(), Some("new"));
-        assert_eq!(pending_moved(&file("old"), none), None, "a stale handle");
-        assert_eq!(pending_moved(&HostedFile::default(), none), None);
-        // Already funded before the restart: said then, not again.
-        assert_eq!(pending_moved(&file("new"), |s| s == "new"), None);
+        // Kept even if the handle already holds blocks: a crash after the
+        // block was kept and before the event must still say it.
+        assert_eq!(pending_moved(&file("new")).as_deref(), Some("new"));
+        assert_eq!(pending_moved(&file("old")), None, "a stale handle");
+        assert_eq!(pending_moved(&HostedFile::default()), None);
     }
 
     #[test]

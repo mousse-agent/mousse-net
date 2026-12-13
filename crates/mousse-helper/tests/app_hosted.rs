@@ -904,3 +904,59 @@ fn plus_hosted_a_move_waits_until_hosted_json_is_written() {
     advance(&mut a, 600);
     assert_eq!(a.events("plus.relay.moved").len(), 1);
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn plus_hosted_a_rename_whose_sync_fails_is_not_acted_on() {
+    let fleet = Fleet::start(2);
+    let stage = [("VIA_RELAY_MOVE_STAGE_SECS", "0")];
+    let a_end = Endpoint::init("hjip");
+    let mut a = funded_host(&fleet, &a_end, &manual_clock(), &stage);
+    // The rename is made, so the disk shows the staged move, but its sync
+    // fails: no role, route or event may follow it.
+    let hook = a_end.dir.join("hosted.save-fails");
+    std::fs::write(&hook, b"in-place").unwrap();
+    fleet.list(&[1]);
+    a.call("test.clock", json!({"advance_secs": 3_600}));
+    stays_unstaged(&fleet, 1, "acted on a write not made durable");
+    assert!(a.events("plus.relay.moved").is_empty());
+    assert!(fleet.leases_on(1).is_empty());
+    std::fs::remove_file(&hook).unwrap();
+    advance(&mut a, 60);
+    cut_over_releasing_first(&fleet, 0, 1);
+    a.event("plus.relay.moved", |_| true);
+    advance(&mut a, 600);
+    assert_eq!(a.events("plus.relay.moved").len(), 1);
+}
+
+#[test]
+fn plus_hosted_a_moved_marker_left_by_a_crash_is_said_after_the_restart() {
+    let fleet = Fleet::start(2);
+    let stage = [("VIA_RELAY_MOVE_STAGE_SECS", "0")];
+    let a_end = Endpoint::init("hjrs");
+    let mut a = funded_host(&fleet, &a_end, &manual_clock(), &stage);
+    fleet.list(&[1]);
+    a.call("test.clock", json!({"advance_secs": 3_600}));
+    cut_over_releasing_first(&fleet, 0, 1);
+    a.event("plus.relay.moved", |_| true);
+    // The pass after the event clears the marker on disk.
+    advance(&mut a, 60);
+    let path = a_end.dir.join("hosted.json");
+    let mut file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(file["moved_for"].is_null(), "marker kept after the event");
+    // An ordinary restart says nothing again.
+    a.kill();
+    let mut a = app_raw(&a_end, "hostA", &fleet.plus.url(), &manual_clock(), &stage);
+    advance(&mut a, 60);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(a.events("plus.relay.moved").is_empty(), "said again");
+    // A crash after the block was kept and before the event: the marker is
+    // still on disk, so the restart says it once.
+    a.kill();
+    file["moved_for"] = file["home"]["salt"].clone();
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    let mut a = app_raw(&a_end, "hostA", &fleet.plus.url(), &manual_clock(), &stage);
+    a.event("plus.relay.moved", |_| true);
+    advance(&mut a, 600);
+    assert_eq!(a.events("plus.relay.moved").len(), 1);
+}

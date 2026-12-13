@@ -90,6 +90,17 @@ struct Places {
     bot: usize,
 }
 
+/// App stream admission held still (see
+/// [`StreamAdmission::hold_app_streams`]).
+pub struct AppStreamsHold<'a>(std::sync::MutexGuard<'a, Places>);
+
+impl AppStreamsHold<'_> {
+    /// App streams open now, and none can open while this is held.
+    pub fn app_streams(&self) -> usize {
+        self.0.app
+    }
+}
+
 /// What one connection decided on its peer's first `HELLO`, whatever came
 /// after it (authorization, publication).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,6 +197,14 @@ impl StreamAdmission {
     /// streams).
     pub fn open_streams(&self) -> usize {
         self.open.lock().unwrap_or_else(|e| e.into_inner()).app
+    }
+
+    /// Hold app stream admission while the caller decides on the count it
+    /// reads from the hold: no app stream opens until the hold is dropped.
+    /// Keep it short and synchronous (never across an `.await`), and call
+    /// nothing else on this admission while holding it.
+    pub fn hold_app_streams(&self) -> AppStreamsHold<'_> {
+        AppStreamsHold(self.open.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Bot streams ([`BOT_LABELS`]) open now on all connections.
@@ -424,6 +443,29 @@ impl Drop for StreamPermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_stream_waits_while_admission_is_held() {
+        let a = StreamAdmission::new(&limits(4, 4));
+        let conn = a.connection();
+        let hold = a.hold_app_streams();
+        assert_eq!(hold.app_streams(), 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let opener = std::thread::spawn(move || {
+            let permit = conn.try_admit();
+            tx.send(permit.is_some()).unwrap();
+            permit
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "opened during the hold"
+        );
+        drop(hold);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        let _permit = opener.join().unwrap();
+        assert_eq!(a.open_streams(), 1);
+    }
 
     fn limits(per_conn: u64, per_endpoint: u64) -> Limits {
         Limits::DEFAULT
