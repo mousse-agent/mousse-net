@@ -45,6 +45,13 @@ fn setup_as(tag: &str, quic: &'static str, role: Option<&str>) -> Fx {
     setup_with(tag, quic, role, false, &[])
 }
 
+/// [`setup_with`], with B's UDP cut from the moment it starts for the
+/// last time: every punch and observation datagram B sends is dropped
+/// silently, as a firewall in its way would.
+fn setup_cut(tag: &str, extra: &[(&'static str, &'static str)]) -> Fx {
+    setup_full(tag, "1", None, false, extra, true)
+}
+
 /// [`setup_as`]; with `enroll_late`, A pairs, restarts, and only then
 /// enrolls the relay while running, so its accept leg is the one
 /// `relay.enroll` made (not one re-registered at start-up).
@@ -54,6 +61,17 @@ fn setup_with(
     role: Option<&str>,
     enroll_late: bool,
     extra: &[(&'static str, &'static str)],
+) -> Fx {
+    setup_full(tag, quic, role, enroll_late, extra, false)
+}
+
+fn setup_full(
+    tag: &str,
+    quic: &'static str,
+    role: Option<&str>,
+    enroll_late: bool,
+    extra: &[(&'static str, &'static str)],
+    cut_from_start: bool,
 ) -> Fx {
     let restart_a = !enroll_late;
     let mut env = FAST.to_vec();
@@ -133,6 +151,9 @@ fn setup_with(
         json!({"identity": a.identity, "routes": [route]}),
     );
     b.kill();
+    if cut_from_start {
+        std::fs::write(&cut, b"").unwrap();
+    }
     b = b_end.app_raw("peerB", &env, 0, &raw);
     b.hello();
     Fx {
@@ -406,8 +427,19 @@ fn a_non_owner_grant_gets_no_quic_path() {
         .iter()
         .all(|m| m["route"]["kind"] != "quic"));
     // No attempt was made: the host never saw an offer.
+    // Only what the switch and the interfaces offer is logged (at start
+    // and after a network change), nothing about an attempt.
     let log = std::fs::read_to_string(fx.b.dir.join("helper.log")).unwrap_or_default();
-    assert!(!log.contains("QUIC"), "B tried to punch: {log}");
+    let tried = log.lines().any(|l| {
+        l.contains("QUIC")
+            && !l.contains("direct QUIC on;")
+            && !l.contains("direct QUIC after the change:")
+    });
+    assert!(!tried, "B tried to punch: {log}");
+    assert!(
+        !log_of(&fx.a).contains("direct QUIC attempt"),
+        "an offer reached A"
+    );
 }
 
 /// With `MOUSSE_NET_QUIC_LAN=0` on both sides and a relay that observes
@@ -513,5 +545,92 @@ fn a_quic_path_cut_mid_transfer_falls_back_to_the_relay_quickly() {
         "mousse.rpc",
         "interactive",
         b"relayed again",
+    );
+}
+
+/// The number right before `word` in a report line (`7 sent`).
+fn count_before(line: &str, word: &str) -> usize {
+    let at = line
+        .find(word)
+        .unwrap_or_else(|| panic!("no {word:?} in {line}"));
+    line[..at]
+        .trim_end()
+        .rsplit(' ')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no number before {word:?} in {line}"))
+}
+
+/// What `app`'s helper logged so far.
+fn log_of(app: &App) -> String {
+    std::fs::read_to_string(app.dir.join("helper.log")).unwrap_or_default()
+}
+
+/// The first line of `log` that contains `what`.
+fn line_with(log: &str, what: &str) -> String {
+    log.lines()
+        .find(|l| l.contains(what))
+        .unwrap_or_else(|| panic!("no {what:?} in {log}"))
+        .to_owned()
+}
+
+/// The phone's "QUIC deadline" with nothing in the host's log, rebuilt:
+/// B's UDP is cut, so A answers B's offer and pings, but no tuple proves
+/// itself and B's attempt ends at its deadline while the session stays
+/// relayed. Each side now logs the attempt with counts that tell where it
+/// broke: B got A's pings but none of its own came back acked, A never
+/// heard from B. Once the cut is lifted, a later attempt moves the session
+/// to QUIC.
+#[test]
+fn a_failed_punch_is_explained_on_both_sides_and_a_later_one_recovers() {
+    let fx = setup_cut(
+        "q9",
+        &[
+            ("PUNCH_RETRY_FIRST_MS", "500"),
+            ("PUNCH_RETRY_MAX_MS", "1000"),
+        ],
+    );
+    let relayed = nth_up(&fx.b, 0);
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    let relayed = relayed["conn"].as_u64().unwrap();
+    wait_until("B's first attempt is logged", || {
+        log_of(&fx.b).contains("direct QUIC attempt to ")
+    });
+    let line = line_with(&log_of(&fx.b), "direct QUIC attempt to ");
+    // A pinged and got no answer: unanswered, not the neutral timeout.
+    assert!(line.contains(": unanswered;"), "{line}");
+    // This test relay observes nothing (no UDP port): no token.
+    assert!(line.contains("observed no (no_token)"), "{line}");
+    // A answered with candidates, B kept some and pinged them.
+    assert!(count_before(&line, "kept") >= 1, "{line}");
+    assert!(count_before(&line, "sent,") >= 1, "{line}");
+    assert_eq!(count_before(&line, "refused"), 0, "{line}");
+    // A's pings reached B, B's never came back acked: the cut is on B's
+    // side.
+    assert!(count_before(&line, "pings,") >= 1, "{line}");
+    assert_eq!(count_before(&line, "acks;"), 0, "{line}");
+    assert_eq!(count_before(&line, "working"), 0, "{line}");
+    // B's next tries come while A still holds the grant's cooldown: those
+    // are logged as `busy` at once, the first one once its armed lifetime
+    // is over.
+    wait_until("A's side of it is logged", || {
+        log_of(&fx.a)
+            .lines()
+            .any(|l| l.contains("direct QUIC attempt from ") && l.contains(": expired;"))
+    });
+    let line = line_with(&log_of(&fx.a), ": expired;");
+    assert!(count_before(&line, "sent,") >= 1, "{line}");
+    assert_eq!(count_before(&line, "pings,"), 0, "{line}");
+    assert_eq!(count_before(&line, "acks;"), 0, "{line}");
+    assert!(fx.b.events("path.reopen").is_empty());
+    // Lifted: a later attempt goes through.
+    std::fs::remove_file(&fx.cut).unwrap();
+    let reopen = fx.b.event("path.reopen", |m| m["from"] == relayed);
+    let quic = reopen["conn"].as_u64().unwrap();
+    let up = fx.b.event("conn.up", |m| m["conn"] == quic);
+    assert_eq!(up["route"]["kind"], "quic", "{up}");
+    assert!(
+        log_of(&fx.b).contains(": won;"),
+        "the winning attempt is logged too"
     );
 }
