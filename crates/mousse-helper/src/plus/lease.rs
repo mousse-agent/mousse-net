@@ -71,6 +71,11 @@ pub enum Action {
 /// with explicit numbers.
 pub const DEFAULT_LIFETIME_PERCENT: u64 = 25;
 
+/// Half of a two-hour block leaves an hour to keep typing. Each new
+/// block's lifetime starts at grant, so fetching much earlier shortens
+/// the time it covers beyond the first block.
+const INTERACTIVE_MIN_LIFETIME_PERCENT: u64 = 50;
+
 /// The blocks of one handle on one relay boot.
 #[derive(Clone, Debug)]
 pub struct Book {
@@ -180,11 +185,15 @@ impl Book {
         }
     }
 
-    /// Whether `block` has at most `lifetime_percent` of its lifetime left.
+    /// Whether the current block has reached its class's time threshold.
     fn late_in_life(&self, block: &Block, now_secs: u64) -> bool {
+        let percent = match block.class {
+            Class::Interactive => self.lifetime_percent.max(INTERACTIVE_MIN_LIFETIME_PERCENT),
+            Class::Bulk => self.lifetime_percent,
+        };
         let life = block.expires_at.saturating_sub(block.not_before);
         let left = block.expires_at.saturating_sub(now_secs);
-        life > 0 && left.saturating_mul(100) <= life.saturating_mul(self.lifetime_percent)
+        life > 0 && left.saturating_mul(100) <= life.saturating_mul(percent)
     }
 
     /// A request to Plus for `class` started.
@@ -778,13 +787,11 @@ mod tests {
         b.on_block(block(Class::Bulk, 2, 1000, 1_000), 0);
         assert!(!b.wants(Class::Bulk, 0));
         assert!(!b.wants(Class::Bulk, 749), "26% left is too early");
-        assert!(b
-            .tick(10, 749)
-            .iter()
-            .all(|a| !matches!(a, Action::Request(_))));
+        assert!(!b.tick(10, 749).contains(&Action::Request(Class::Bulk)));
         let out = b.on_status(&[status(Class::Bulk, 2, 0, 1000, 1)], 20, 700);
         assert!(!out.contains(&Action::Request(Class::Bulk)));
-        // At 25% left, both idle classes ask for their next block.
+        // At 25% left, idle Bulk asks for its next block. Interactive asked
+        // at half its lifetime and, never marked as requested here, still does.
         assert!(b.wants(Class::Bulk, 750));
         let out = b.tick(30, 750);
         assert!(out.contains(&Action::Request(Class::Bulk)), "{out:?}");
@@ -797,5 +804,127 @@ mod tests {
         // With the successor pending, nothing more.
         b.on_block(block(Class::Bulk, 3, 1000, 2_000), 40);
         assert!(!b.wants(Class::Bulk, 900));
+    }
+
+    const HOUR: u64 = 3_600;
+
+    /// Interactive and Bulk blocks with the given lifetime, nothing used.
+    fn two_classes(b: &mut Book, life: u64) {
+        b.on_block(block(Class::Interactive, 1, 1_000_000, life), 0);
+        b.on_block(block(Class::Bulk, 2, 1_000_000, life), 0);
+    }
+
+    #[test]
+    fn idle_interactive_asks_at_half_its_two_hour_life_at_the_defaults() {
+        let mut b = Book::with(50, 5_000, 1_000);
+        two_classes(&mut b, 2 * HOUR);
+        // Exact boundary: one second before an hour left is too early.
+        assert!(!b.wants(Class::Interactive, HOUR - 1));
+        assert!(b.wants(Class::Interactive, HOUR), "an hour left");
+        let out = b.tick(10, HOUR);
+        assert!(
+            out.contains(&Action::Request(Class::Interactive)),
+            "{out:?}"
+        );
+        // Bulk keeps 25%: 30 minutes left.
+        assert!(!out.contains(&Action::Request(Class::Bulk)));
+        assert!(!b.wants(Class::Bulk, 2 * HOUR - HOUR / 2 - 1));
+        assert!(b.wants(Class::Bulk, 2 * HOUR - HOUR / 2));
+    }
+
+    #[test]
+    fn an_outage_at_minute_75_has_an_hour_of_interactive_time_left() {
+        let mut b = Book::with(50, 5_000, 1_000);
+        two_classes(&mut b, 2 * HOUR);
+        for action in b.tick(HOUR * 1000, HOUR) {
+            if let Action::Request(class) = action {
+                b.requested(class, HOUR * 1000);
+                let mut next = block(class, 3, 1_000_000, 3 * HOUR);
+                next.record.not_before = HOUR;
+                b.on_block(next, HOUR * 1000);
+            }
+        }
+        let outage = 75 * 60;
+        assert_eq!(b.view(Class::Interactive, outage)["lasts_secs"], 105 * 60);
+        assert_eq!(b.view(Class::Bulk, outage)["lasts_secs"], 45 * 60);
+    }
+
+    #[test]
+    fn low_use_does_not_change_the_interactive_time_trigger() {
+        let mut b = Book::with(50, 5_000, 1_000);
+        two_classes(&mut b, 2 * HOUR);
+        let out = b.on_status(
+            &[status(Class::Interactive, 1, 10, 1_000_000, 1)],
+            20,
+            HOUR - 1,
+        );
+        assert!(!out.contains(&Action::Request(Class::Interactive)));
+        let out = b.on_status(&[status(Class::Interactive, 1, 10, 1_000_000, 1)], 30, HOUR);
+        assert!(
+            out.contains(&Action::Request(Class::Interactive)),
+            "{out:?}"
+        );
+        // The byte threshold still asks earlier.
+        let mut b = Book::with(50, 5_000, 1_000);
+        two_classes(&mut b, 2 * HOUR);
+        let out = b.on_status(
+            &[status(Class::Interactive, 1, 500_000, 1_000_000, 1)],
+            20,
+            60,
+        );
+        assert!(out.contains(&Action::Request(Class::Interactive)));
+    }
+
+    #[test]
+    fn a_higher_setting_still_asks_earlier_for_both_classes() {
+        let mut b = Book::with(50, 5_000, 1_000).with_lifetime_percent(75);
+        two_classes(&mut b, 1_000);
+        assert!(!b.wants(Class::Interactive, 249));
+        assert!(b.wants(Class::Interactive, 250));
+        assert!(b.wants(Class::Bulk, 250));
+        // The lowest setting leaves Interactive at half and Bulk at 5%.
+        let mut b = Book::with(50, 5_000, 1_000).with_lifetime_percent(5);
+        two_classes(&mut b, 1_000);
+        assert!(b.wants(Class::Interactive, 500));
+        assert!(!b.wants(Class::Bulk, 949));
+        assert!(b.wants(Class::Bulk, 950));
+    }
+
+    #[test]
+    fn in_flight_and_pending_suppress_the_interactive_ask() {
+        let mut b = Book::with(50, 5_000, 1_000);
+        two_classes(&mut b, 2 * HOUR);
+        b.requested(Class::Interactive, 10);
+        assert!(
+            !b.wants(Class::Interactive, HOUR + 60),
+            "one request at a time"
+        );
+        b.on_block(block(Class::Interactive, 3, 1_000_000, 4 * HOUR), 20);
+        assert!(!b.wants(Class::Interactive, HOUR + 120), "one pending");
+        assert!(!b
+            .tick(30, 2 * HOUR - 1)
+            .contains(&Action::Request(Class::Interactive)));
+        // Unfunded asks for nothing.
+        let mut b = Book::with(50, 5_000, 1_000);
+        two_classes(&mut b, 2 * HOUR);
+        b.set_funded(false);
+        assert!(!b.wants(Class::Interactive, HOUR));
+    }
+
+    #[test]
+    fn a_promoted_idle_interactive_block_asks_at_half_its_own_life() {
+        let mut b = Book::with(50, 5_000, 1_000);
+        b.on_block(block(Class::Interactive, 1, 1000, 2 * HOUR), 0);
+        b.requested(Class::Interactive, 0);
+        // The successor, granted at the hour mark, runs 1 h to 3 h.
+        let mut next = block(Class::Interactive, 2, 1000, 3 * HOUR);
+        next.record.not_before = HOUR;
+        b.on_block(next, 10);
+        // The current one expires unused and the pending one is promoted.
+        assert!(!b.wants(Class::Interactive, 2 * HOUR - 1));
+        let out = b.on_status(&[status(Class::Interactive, 1, 0, 1000, 2)], 20, 2 * HOUR);
+        assert!(out.contains(&Action::Request(Class::Interactive)));
+        // Bulk, never given a block here, is untouched by Interactive's timing.
+        assert!(b.wants(Class::Bulk, 2 * HOUR));
     }
 }

@@ -1594,7 +1594,7 @@ no measurement.
 | `MOUSSE_NET_PLUS_RETRY_FIRST_MS` | 1000 | 100 to 60000 | First wait before retrying Plus |
 | `MOUSSE_NET_PLUS_RETRY_MAX_MS` | 300000 | 1000 to 3600000 | Longest such wait |
 | `MOUSSE_NET_PLUS_PREFETCH_PERCENT` | 50 | 10 to 90 | Lease use that triggers the next request |
-| `MOUSSE_NET_PLUS_PREFETCH_LIFETIME_PERCENT` | 25 | 5 to 90 | Lease lifetime left that also triggers the next request, used or not (idle hosts) |
+| `MOUSSE_NET_PLUS_PREFETCH_LIFETIME_PERCENT` | 25 | 5 to 90 | Percentage of lease lifetime left that triggers the next request. Interactive uses at least 50%. Bulk uses the configured value. |
 | `MOUSSE_NET_PLUS_NOT_BEFORE_RETRY_MS` | 1000 | 1000 to 10000 | Wait before presenting a block or token again that a relay refused for `not before` or for having no Plus clock yet |
 | `MOUSSE_NET_VIA_RELAY_REJOIN_SECS` | 86400 | 600 to 86400 (tighten) | How long a consumed invitation's tag stays listed for relay-only pairing recovery (§B.7) |
 | `MOUSSE_NET_PLUS_REFILL_DEADLINE_MS` | 5000 | 1000 to 9000 | After this without a new block, relayed bulk shows paused; below the relay's default refill wait |
