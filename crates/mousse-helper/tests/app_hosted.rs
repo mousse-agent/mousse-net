@@ -596,7 +596,7 @@ fn write_rtts(path: &Path, fleet: &Fleet, ms: &[u64]) {
 #[test]
 fn plus_hosted_an_overloaded_home_re_homes_through_the_staged_move() {
     let fleet = Fleet::start(2);
-    fleet.list(&[0, 1]);
+    // Start with only relay 0 so loopback timing cannot choose the home.
     let a_end = Endpoint::init("hrho");
     let mut a = funded_host(&fleet, &a_end, &manual_clock(), &REHOME);
     // Plus says relay 0 is full and asks this host to move off it.
@@ -713,12 +713,14 @@ fn home_kept(fleet: &Fleet, home: usize, other: usize, what: &str) {
 #[test]
 fn plus_hosted_a_re_home_target_that_leaves_the_fleet_is_not_cut_over_to() {
     let fleet = Fleet::start(3);
-    fleet.list(&[0, 1]);
+    // Start with only relay 0 so loopback timing cannot choose the home.
     let a_end = Endpoint::init("hrhx");
     let mut a = funded_host(&fleet, &a_end, &manual_clock(), &REHOME_STAGED);
     // Relay 0 full and asking this host to move: relay 1 is staged.
     fleet.list_hinted(&[(1, 0, false), (0, 2, true)]);
     advance(&mut a, 3_700);
+    // The first pass may only have scheduled the jittered check.
+    advance(&mut a, 61);
     a.event("plus.relay.rehoming", |m| m["reason"] == "overload");
     fleet.until("relay 1 staged", |f| f.handles_on(1).len() == 1);
     // Relay 1 leaves the fleet within the stage; the stage then ends.

@@ -545,6 +545,22 @@ fn rehome_reason(asked: bool, home_ms: Option<u64>, target_ms: Option<u64>) -> O
         .then_some(Rehome::Nearer)
 }
 
+/// Apply the gain threshold before breaking near ties in fleet order.
+/// Otherwise a marginal candidate can hide one that clears the threshold.
+fn rehome_target(
+    asked: bool,
+    home: Option<u64>,
+    others: impl Iterator<Item = (Option<u64>, FleetLoad)>,
+) -> Option<(usize, Rehome)> {
+    let eligible: Vec<_> = others
+        .map(|(ms, load)| {
+            ms.filter(|_| load == FleetLoad::Normal && rehome_reason(asked, home, ms).is_some())
+        })
+        .collect();
+    let i = pick_index(&eligible, &[]);
+    Some((i, rehome_reason(asked, home, *eligible.get(i)?)?))
+}
+
 /// The next re-home check after `t`: between half and all of `period`.
 fn rehome_after(t: u64, period: u64) -> u64 {
     let half = period.div_ceil(2);
@@ -707,25 +723,18 @@ async fn rehome_check(
     }
     let candidates: Vec<&FleetRelay> = idx.iter().map(|i| &fleet[*i]).collect();
     let medians = measure(shared, &candidates).await;
-    // The best normal other candidate, as a first pick would choose.
-    let others: Vec<Option<u64>> = medians[1..]
-        .iter()
-        .zip(&candidates[1..])
-        .map(|(m, f)| m.filter(|_| f.load == FleetLoad::Normal))
-        .collect();
-    let normal = vec![FleetLoad::Normal; others.len()];
-    let target = others.iter().any(Option::is_some).then(|| {
-        let j = pick_index(&others, &normal);
-        (idx[j + 1], others[j])
-    });
-    let reason = rehome_reason(
+    let target = rehome_target(
         fleet[home_i].rehome,
         medians[0],
-        target.and_then(|(_, m)| m),
-    );
+        medians[1..]
+            .iter()
+            .copied()
+            .zip(candidates[1..].iter().map(|f| f.load)),
+    )
+    .map(|(j, reason)| (idx[j + 1], reason));
     let mut rt = guard(&shared.relay.hosted);
-    match (reason, target) {
-        (Some(Rehome::Nearer), Some((to, _))) => {
+    match target {
+        Some((to, Rehome::Nearer)) => {
             let relay = fleet[to].relay.clone();
             let seen = match &rt.nearer {
                 Some((r, n)) if *r == relay => n + 1,
@@ -738,7 +747,7 @@ async fn rehome_check(
             rt.nearer = None;
             Some((to, Rehome::Nearer))
         }
-        (Some(r), Some((to, _))) => {
+        Some((to, r)) => {
             rt.nearer = None;
             Some((to, r))
         }
@@ -1864,6 +1873,20 @@ mod pick_tests {
         // An older Plus: no hints, so all normal (the plain N4 rule plus
         // the band).
         assert_eq!(pick_index(&[Some(9), Some(3)], &[]), 0);
+    }
+
+    #[test]
+    fn a_near_tie_cannot_hide_a_clear_gain() {
+        use FleetLoad::{Busy, Normal};
+        let candidates = [(Some(70), Normal), (Some(60), Normal), (Some(10), Busy)];
+        assert_eq!(
+            rehome_target(false, Some(100), candidates.into_iter()),
+            Some((1, Rehome::Nearer))
+        );
+        assert_eq!(
+            rehome_target(true, Some(100), candidates.into_iter()),
+            Some((0, Rehome::Overload))
+        );
     }
 
     #[test]
