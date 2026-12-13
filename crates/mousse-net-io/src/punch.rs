@@ -241,6 +241,8 @@ pub struct PunchReport {
     pub peer_offered: usize,
     /// What this side's pinging saw.
     pub stats: PingStats,
+    /// How this device's routes to the peer's kept LAN addresses leave.
+    pub lan_routes: LanRoutes,
     /// Punch sends the OS refused, by error kind, e.g. `host_unreachable`
     /// (where a local network permission blocks this program),
     /// `network_unreachable` or `permission_denied`.
@@ -291,11 +293,31 @@ impl fmt::Display for PunchReport {
         for (kind, n) in &self.send_errors {
             write!(f, " ({n} {kind})")?;
         }
-        write!(
-            f,
-            "; received {} pings, {} acks; {} working",
-            self.stats.pings_in, self.stats.acks_in, self.stats.working
-        )
+        let st = &self.stats;
+        by_class(f, &st.sent_by)?;
+        write!(f, "; received {} pings", st.pings_in)?;
+        by_class(f, &st.pings_in_by)?;
+        if st.pings_refused > 0 {
+            write!(f, ", {} refused by source", st.pings_refused)?;
+        }
+        write!(f, ", {} acks", st.acks_in)?;
+        by_class(f, &st.acks_in_by)?;
+        if st.acks_unmatched > 0 {
+            write!(f, ", {} unmatched", st.acks_unmatched)?;
+        }
+        write!(f, "; {} acks sent; {} working", st.acks_out, st.working)?;
+        let r = &self.lan_routes;
+        if r.matching + r.other + r.unknown > 0 {
+            write!(
+                f,
+                "; lan routes {} via its subnet, {} via another interface",
+                r.matching, r.other
+            )?;
+            if r.unknown > 0 {
+                write!(f, ", {} unknown", r.unknown)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -311,6 +333,68 @@ fn drop_counts(
         match out.iter_mut().find(|(w, _)| *w == why) {
             Some((_, n)) => *n += 1,
             None => out.push((why, 1)),
+        }
+    }
+    out
+}
+
+/// ` (7 lan, 7 public)`: the non-zero classes of a count, if any.
+fn by_class(f: &mut fmt::Formatter<'_>, c: &mousse_net_core::punch::ByClass) -> fmt::Result {
+    let parts: Vec<String> = [(c.lan, "lan"), (c.public, "public"), (c.v6, "ipv6")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, name)| format!("{n} {name}"))
+        .collect();
+    if parts.is_empty() {
+        Ok(())
+    } else {
+        write!(f, " ({})", parts.join(", "))
+    }
+}
+
+/// Which way this device's routes to the peer's kept LAN addresses leave:
+/// from this device's interface on that address's subnet, or from another
+/// one (a VPN or another network the OS sends through first). Counts
+/// only; nothing is sent to find out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LanRoutes {
+    /// Routes leaving from this device's interface on the target's subnet.
+    pub matching: usize,
+    /// Routes leaving from any other address: such a ping never comes
+    /// from where the peer expects it, and on most networks never arrives.
+    pub other: usize,
+    /// Routes the OS would not say.
+    pub unknown: usize,
+}
+
+/// [`LanRoutes`] for `targets` (normalized) and this device's `lan` scope:
+/// for each private IPv4 target, the source address the OS picks for it
+/// (a UDP `connect`, which sends nothing), compared with the interfaces
+/// that have the target on their subnet. Loopback and other classes are
+/// left out.
+pub fn lan_routes(targets: &[SocketAddr], lan: &LanScope) -> LanRoutes {
+    let mut out = LanRoutes::default();
+    for t in targets {
+        let ip = Candidate::new(*t).normalized().ip;
+        if !ip.is_ipv4() || ip.is_loopback() || classify(ip) != AddrClass::Lan {
+            continue;
+        }
+        let source =
+            std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).and_then(|s| {
+                s.connect(SocketAddr::new(ip, t.port().max(1)))?;
+                s.local_addr()
+            });
+        match source {
+            Ok(src)
+                if lan
+                    .interfaces
+                    .iter()
+                    .any(|i| i.addr == src.ip() && i.on_link(ip)) =>
+            {
+                out.matching += 1
+            }
+            Ok(_) => out.other += 1,
+            Err(_) => out.unknown += 1,
         }
     }
     out
@@ -354,6 +438,42 @@ struct CallerDiag {
     late_answer: bool,
     offered: usize,
     stats: PingStats,
+    lan_routes: LanRoutes,
+}
+
+/// Sends the caller's report when its attempt ends or is dropped.
+struct CallerReport<'a> {
+    puncher: &'a Puncher,
+    pin: IdentityPublicKey,
+    outcome: Option<&'static str>,
+    diag: CallerDiag,
+}
+
+impl Drop for CallerReport<'_> {
+    fn drop(&mut self) {
+        let d = std::mem::take(&mut self.diag);
+        if !d.started {
+            return;
+        }
+        self.puncher.report(PunchReport {
+            leg: Leg::Caller,
+            peer: self.pin,
+            peer_label: d.label,
+            try_no: d.try_no,
+            outcome: self.outcome.unwrap_or("cancelled"),
+            observed: d.observed.unwrap_or(Err(ObserveMiss::NoToken)),
+            observe_ms: d.observe_ms,
+            own: d.own,
+            lan_way: d.lan.lan_way,
+            lan_interfaces: d.lan.interfaces.len(),
+            answered: d.answered,
+            late_answer: d.late_answer,
+            peer_offered: d.offered,
+            stats: d.stats,
+            lan_routes: d.lan_routes,
+            send_errors: self.puncher.take_send_errors(d.attempt),
+        });
+    }
 }
 
 /// A report's outcome for a caller's result.
@@ -1397,6 +1517,17 @@ impl Puncher {
         };
         let (candidates, view, observed, observe_ms) = self.local_view(Leg::Host, conn.id()).await;
         let (own, lan) = (OwnCandidates::of(&candidates), view.lan.clone());
+        // Where this host's routes to the caller's on-link LAN candidates
+        // leave from (counts only, nothing sent).
+        let host_routes = {
+            let kept: Vec<SocketAddr> =
+                mousse_net_core::punch::filter_candidates(&offer.candidates, &lan)
+                    .accepted
+                    .into_iter()
+                    .map(|(c, _)| c.socket_addr())
+                    .collect();
+            lan_routes(&kept, &lan)
+        };
         let (label, try_no) = self.next_try(*conn.peer());
         let key = OuterKey::generate();
         let now = self.now();
@@ -1526,6 +1657,7 @@ impl Puncher {
             late_answer: false,
             peer_offered: offer.candidates.len(),
             stats,
+            lan_routes: host_routes,
             send_errors,
         });
     }
@@ -1873,27 +2005,18 @@ impl Puncher {
         relayed: &Connection,
         pin: IdentityPublicKey,
     ) -> Result<(Connection, Reached), PunchError> {
-        let mut diag = CallerDiag::default();
-        let result = self.punch_inner(caller, relayed, pin, &mut diag).await;
-        if diag.started {
-            self.report(PunchReport {
-                leg: Leg::Caller,
-                peer: pin,
-                peer_label: diag.label,
-                try_no: diag.try_no,
-                outcome: caller_outcome(&result),
-                observed: diag.observed.unwrap_or(Err(ObserveMiss::NoToken)),
-                observe_ms: diag.observe_ms,
-                own: diag.own,
-                lan_way: diag.lan.lan_way,
-                lan_interfaces: diag.lan.interfaces.len(),
-                answered: diag.answered,
-                late_answer: diag.late_answer,
-                peer_offered: diag.offered,
-                stats: diag.stats,
-                send_errors: self.take_send_errors(diag.attempt),
-            });
-        }
+        // Reported when this ends, also when the attempt is dropped part
+        // way (the app cancelled it): then the outcome is `cancelled`.
+        let mut guard = CallerReport {
+            puncher: self,
+            pin,
+            outcome: None,
+            diag: CallerDiag::default(),
+        };
+        let result = self
+            .punch_inner(caller, relayed, pin, &mut guard.diag)
+            .await;
+        guard.outcome = Some(caller_outcome(&result));
         result
     }
 
@@ -1974,6 +2097,7 @@ impl Puncher {
             diag.late_answer = !attempt.answered();
         }
         diag.stats = attempt.stats();
+        diag.lan_routes = lan_routes(attempt.targets(), &diag.lan);
         let host_pin = match (attempt.status(), attempt.host_pin()) {
             // Nothing was pinged yet: a deadline here is the neutral one.
             (AttemptStatus::Failed(why), _) => return Err(ended(why, false, false)),

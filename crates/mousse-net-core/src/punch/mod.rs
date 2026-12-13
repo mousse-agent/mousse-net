@@ -16,7 +16,7 @@ mod message;
 mod packet;
 
 pub use attempt::{
-    ArmRequest, ArmedInfo, AttemptEnd, AttemptStatus, CallerAttempt, HostPunch, LocalView,
+    ArmRequest, ArmedInfo, AttemptEnd, AttemptStatus, ByClass, CallerAttempt, HostPunch, LocalView,
     PacketOutcome, PingStats, PunchFailure, Transmit, MAX_ENDED,
 };
 pub use candidate::{

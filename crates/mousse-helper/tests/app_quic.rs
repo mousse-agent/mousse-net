@@ -570,6 +570,18 @@ fn log_of(app: &App) -> String {
     std::fs::read_to_string(app.dir.join("helper.log")).unwrap_or_default()
 }
 
+/// The number right after `word` in a report line (`received 7`).
+fn count_after(line: &str, word: &str) -> usize {
+    let at = line
+        .find(word)
+        .unwrap_or_else(|| panic!("no {word:?} in {line}"));
+    line[at + word.len()..]
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no number after {word:?} in {line}"))
+}
+
 /// The first line of `log` that contains `what`.
 fn line_with(log: &str, what: &str) -> String {
     log.lines()
@@ -607,11 +619,11 @@ fn a_failed_punch_is_explained_on_both_sides_and_a_later_one_recovers() {
     assert!(line.contains("observed no (no_token)"), "{line}");
     // A answered with candidates, B kept some and pinged them.
     assert!(count_before(&line, "kept") >= 1, "{line}");
-    assert!(count_before(&line, "sent,") >= 1, "{line}");
+    assert!(count_after(&line, "; pings ") >= 1, "{line}");
     assert_eq!(count_before(&line, "refused"), 0, "{line}");
     // A's pings reached B, B's never came back acked: the cut is on B's
     // side.
-    assert!(count_before(&line, "pings,") >= 1, "{line}");
+    assert!(count_after(&line, "received ") >= 1, "{line}");
     assert_eq!(count_before(&line, "acks;"), 0, "{line}");
     assert_eq!(count_before(&line, "working"), 0, "{line}");
     // B's next tries come while A still holds the grant's cooldown: those
@@ -623,8 +635,8 @@ fn a_failed_punch_is_explained_on_both_sides_and_a_later_one_recovers() {
             .any(|l| l.contains("direct QUIC attempt from ") && l.contains(": expired;"))
     });
     let line = line_with(&log_of(&fx.a), ": expired;");
-    assert!(count_before(&line, "sent,") >= 1, "{line}");
-    assert_eq!(count_before(&line, "pings,"), 0, "{line}");
+    assert!(count_after(&line, "; pings ") >= 1, "{line}");
+    assert_eq!(count_after(&line, "received "), 0, "{line}");
     assert_eq!(count_before(&line, "acks;"), 0, "{line}");
     assert!(fx.b.events("path.reopen").is_empty());
     // Lifted: a later attempt goes through.
