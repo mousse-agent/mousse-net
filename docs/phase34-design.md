@@ -986,6 +986,15 @@ bulk stays a mux class on the same session.
   generation is the only lease-related state on disk. Plus handles a
   relay killed before its final report on its own side; the relay's part
   is the Plus clock (A.9 duty 12).
+- **Before downgrading the helper**, stop the current helper and check
+  every handle in `hosted-leases.json` for an `unsent`, `uncertain` or
+  `settle` list. Empty lists are omitted. If any list is present, run the
+  current helper again to let pending work settle, then stop it and check
+  again before downgrading. Older helpers ignore these lists and discard
+  them on the next save. During the same relay boot, an older helper can
+  count blocks the relay never accepted or reuse a request ID from
+  `plus.json` for a spent block. The handle can remain unfunded until
+  those blocks expire. Upgrading again cannot restore the discarded lists.
 
 ## B.11 Manifests, the `relay` route hint and dial approval
 
