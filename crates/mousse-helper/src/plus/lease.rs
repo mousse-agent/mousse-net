@@ -6,6 +6,8 @@
 //! [`Book`] is the decision logic with no I/O; [`run`] drives it against a
 //! relay registration (through channels) and Plus.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use serde_json::{json, Value as Json};
@@ -206,6 +208,12 @@ impl Book {
     pub fn request_failed(&mut self, class: Class, word: &str) {
         let c = self.class(class);
         c.refill_error = Some(word.to_owned());
+    }
+
+    /// The request for `class` was given up without a block (unfunded, or
+    /// the driver is ending): a later [`Book::wants`] may ask again.
+    pub fn request_dropped(&mut self, class: Class) {
+        self.class(class).requesting_since = None;
     }
 
     /// A block arrived from Plus: present it to the relay.
@@ -527,6 +535,51 @@ pub async fn run_funded(
     reg: Registration,
     funded: bool,
     held: HeldBlocks,
+    relay: mpsc::UnboundedReceiver<RelayEvent>,
+    commands: mpsc::UnboundedSender<RelayCommand>,
+    events: mpsc::UnboundedSender<Json>,
+    clock: Arc<dyn mousse_net_io::Clock>,
+) {
+    let ask: Ask = Arc::new(move |class| {
+        let plus = plus.clone();
+        Box::pin(async move {
+            plus.lease(&reg.relay_id, &reg.boot_id, &reg.handle, class)
+                .await
+        })
+    });
+    drive(ask, reg, funded, held, relay, commands, events, clock).await
+}
+
+/// One request to Plus for the next block of a class.
+type Ask = Arc<
+    dyn Fn(Class) -> Pin<Box<dyn Future<Output = Result<Block, Failure>> + Send>> + Send + Sync,
+>;
+
+/// Why a driver is ending.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// `RELEASE` every held block, then end.
+    Release,
+    /// The registration or its command channel is gone: keep what is held.
+    Close,
+}
+
+/// [`run_funded`] with the Plus request as a function, so tests control
+/// when and how each request ends.
+///
+/// When it is told to end it asks for nothing more and drops retries that
+/// are still waiting. Requests already sent still finish, and a block they
+/// bring is stored with `keep` before anything is released, so a block
+/// granted late is never lost. `RELEASE` is sent only after that last
+/// `keep`, so no later `keep` overwrites what the registration forgot
+/// once a `RELEASE` went out. No block is presented and no event is sent
+/// while ending.
+#[allow(clippy::too_many_arguments)]
+async fn drive(
+    ask: Ask,
+    reg: Registration,
+    funded: bool,
+    held: HeldBlocks,
     mut relay: mpsc::UnboundedReceiver<RelayEvent>,
     commands: mpsc::UnboundedSender<RelayCommand>,
     events: mpsc::UnboundedSender<Json>,
@@ -537,10 +590,13 @@ pub async fn run_funded(
     book.adopt(held.adopted);
     let mut kept = book.held_envelopes();
     (held.keep)(kept.clone());
-    let (got, mut blocks) = mpsc::unbounded_channel::<(Class, Result<Block, Failure>)>();
+    let mut requests = tokio::task::JoinSet::new();
     let mut tick = tokio::time::interval(ms(helper().plus_not_before_retry_ms()));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut backoff = [Backoff::new(), Backoff::new()];
+    let mut retry_at: [Option<tokio::time::Instant>; 2] = [None, None];
+    let mut ending: Option<End> = None;
+    let mut relay_open = true;
     let mut actions: Vec<Action> = [Class::Interactive, Class::Bulk]
         .into_iter()
         .filter(|c| book.wants(*c, clock.now().secs()))
@@ -552,6 +608,24 @@ pub async fn run_funded(
             (held.keep)(now_held.clone());
             kept = now_held;
         }
+        if let Some(end) = ending {
+            if requests.is_empty() {
+                if end == End::Release {
+                    for ids in book
+                        .held_ids()
+                        .chunks(mousse_net_core::relay::msg::RELEASE_MAX)
+                    {
+                        let _ = commands.send(RelayCommand::Release(ids.to_vec()));
+                    }
+                    // The stored blocks stay until each RELEASE is sent: the
+                    // registration forgets them then (a restart before
+                    // that still releases them).
+                    book.released();
+                }
+                return;
+            }
+            actions.clear();
+        }
         for action in std::mem::take(&mut actions) {
             match action {
                 Action::Present(block) => {
@@ -559,14 +633,8 @@ pub async fn run_funded(
                 }
                 Action::Request(class) => {
                     book.requested(class, clock.mono().ms());
-                    let plus = plus.clone();
-                    let got = got.clone();
-                    tokio::spawn(async move {
-                        let r = plus
-                            .lease(&reg.relay_id, &reg.boot_id, &reg.handle, class)
-                            .await;
-                        let _ = got.send((class, r));
-                    });
+                    let result = ask(class);
+                    requests.spawn(async move { (class, result.await) });
                 }
                 Action::Paused(class, paused) => {
                     let _ = events.send(json!({
@@ -578,13 +646,22 @@ pub async fn run_funded(
             }
         }
         let now_ms = clock.mono().ms();
+        let next_retry = retry_at.iter().flatten().min().copied();
         tokio::select! {
-            ev = relay.recv() => match ev {
-                Some(RelayEvent::Status(entries)) => {
+            ev = relay.recv(), if relay_open => match ev {
+                Some(RelayEvent::Status(entries)) if ending.is_none() => {
                     actions = book.on_status(&entries, now_ms, clock.now().secs())
                 }
-                Some(RelayEvent::Funded(funded)) => {
+                Some(RelayEvent::Funded(funded)) if ending.is_none() => {
                     book.set_funded(funded);
+                    if !funded {
+                        // A retry waiting now would ask while unfunded.
+                        for class in [Class::Interactive, Class::Bulk] {
+                            if retry_at[idx(class)].take().is_some() {
+                                book.request_dropped(class);
+                            }
+                        }
+                    }
                     actions = [Class::Interactive, Class::Bulk]
                         .into_iter()
                         .filter(|c| book.wants(*c, clock.now().secs()))
@@ -592,41 +669,67 @@ pub async fn run_funded(
                         .collect();
                 }
                 Some(RelayEvent::ReleaseAll) => {
-                    for ids in book.held_ids().chunks(mousse_net_core::relay::msg::RELEASE_MAX) {
-                        let _ = commands.send(RelayCommand::Release(ids.to_vec()));
+                    ending.get_or_insert(End::Release);
+                    retry_at = [None, None];
+                }
+                Some(RelayEvent::Status(_) | RelayEvent::Funded(_)) => {}
+                // A release already asked for still goes out if the
+                // command path is open.
+                Some(RelayEvent::Closed) | None => {
+                    relay_open = false;
+                    ending.get_or_insert(End::Close);
+                    retry_at = [None, None];
+                }
+            },
+            Some(answer) = requests.join_next(), if !requests.is_empty() => {
+                let Ok((class, result)) = answer else {
+                    // A failed task cannot deliver an answer. Drain the
+                    // other class before restarting the registration.
+                    ending.get_or_insert(End::Close);
+                    retry_at = [None, None];
+                    continue;
+                };
+                match result {
+                    Ok(block) => {
+                        backoff[idx(class)].reset();
+                        actions = book.on_block(block, now_ms);
+                        if ending.is_none() {
+                            let _ = events.send(json!({
+                                "ev": "plus.relay.block",
+                                "relay": mousse_net_io::store::hex(&reg.relay_id),
+                                "class": class.name(),
+                            }));
+                        }
                     }
-                    // The stored blocks stay until each RELEASE is sent: the
-                    // registration forgets them then (a restart before
-                    // that still releases them).
-                    book.released();
-                    return;
+                    Err(e) if ending.is_none() && book.funded => {
+                        book.request_failed(class, &e.word());
+                        let wait =
+                            e.retry_after().unwrap_or_else(|| backoff[idx(class)].next());
+                        // Retried with the same stored request id.
+                        retry_at[idx(class)] = Some(tokio::time::Instant::now() + wait);
+                    }
+                    Err(_) => book.request_dropped(class),
                 }
-                Some(RelayEvent::Closed) | None => return,
-            },
-            Some((class, result)) = blocks.recv() => match result {
-                Ok(block) => {
-                    backoff[idx(class)].reset();
-                    actions = book.on_block(block, now_ms);
-                    let _ = events.send(json!({
-                        "ev": "plus.relay.block",
-                        "relay": mousse_net_io::store::hex(&reg.relay_id),
-                        "class": class.name(),
-                    }));
+            }
+            () = async {
+                match next_retry {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
                 }
-                Err(e) => {
-                    book.request_failed(class, &e.word());
-                    let wait = e.retry_after().unwrap_or_else(|| backoff[idx(class)].next());
-                    // Retried with the same stored request id.
-                    let got = got.clone();
-                    let plus = plus.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(wait).await;
-                        let r = plus.lease(&reg.relay_id, &reg.boot_id, &reg.handle, class).await;
-                        let _ = got.send((class, r));
-                    });
+            } => {
+                let now = tokio::time::Instant::now();
+                for class in [Class::Interactive, Class::Bulk] {
+                    if retry_at[idx(class)].is_some_and(|at| at <= now) {
+                        retry_at[idx(class)] = None;
+                        if book.funded {
+                            actions.push(Action::Request(class));
+                        } else {
+                            book.request_dropped(class);
+                        }
+                    }
                 }
-            },
-            _ = tick.tick() => {
+            }
+            _ = tick.tick(), if ending.is_none() => {
                 actions = book.tick(clock.mono().ms(), clock.now().secs());
                 let _ = events.send(json!({
                     "ev": "plus.relay",
@@ -635,7 +738,10 @@ pub async fn run_funded(
                     "bulk": book.view(Class::Bulk, clock.now().secs()),
                 }));
             }
-            () = commands.closed() => return,
+            () = commands.closed(), if ending != Some(End::Close) => {
+                ending = Some(End::Close);
+                retry_at = [None, None];
+            }
         }
     }
 }
@@ -940,5 +1046,230 @@ mod tests {
         assert!(out.contains(&Action::Request(Class::Interactive)));
         // Bulk, never given a block here, is untouched by Interactive's timing.
         assert!(b.wants(Class::Bulk, 2 * HOUR));
+    }
+
+    /// A driver with a scripted Plus: each request shows up on `asks` with
+    /// a sender the test answers when it likes.
+    struct Rig {
+        asks:
+            mpsc::UnboundedReceiver<(Class, tokio::sync::oneshot::Sender<Result<Block, Failure>>)>,
+        relay: mpsc::UnboundedSender<RelayEvent>,
+        commands: mpsc::UnboundedReceiver<RelayCommand>,
+        events: mpsc::UnboundedReceiver<Json>,
+        kept: Arc<std::sync::Mutex<Vec<Vec<Vec<u8>>>>>,
+        done: tokio::task::JoinHandle<()>,
+    }
+
+    fn rig() -> Rig {
+        let (ask_tx, asks) = mpsc::unbounded_channel();
+        let ask: Ask = Arc::new(move |class| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let _ = ask_tx.send((class, tx));
+            Box::pin(async move { rx.await.unwrap_or(Err(Failure::Local("gone".into()))) })
+        });
+        let (relay, relay_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, commands) = mpsc::unbounded_channel();
+        let (ev_tx, events) = mpsc::unbounded_channel();
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let k = kept.clone();
+        let held = HeldBlocks {
+            adopted: Vec::new(),
+            keep: Box::new(move |b| k.lock().unwrap().push(b)),
+        };
+        let reg = Registration {
+            relay_id: [1; 32],
+            boot_id: [2; 16],
+            handle: [3; 32],
+        };
+        let clock: Arc<dyn mousse_net_io::Clock> =
+            Arc::new(mousse_net_io::clock::SystemClock::new());
+        let done = tokio::spawn(drive(ask, reg, true, held, relay_rx, cmd_tx, ev_tx, clock));
+        Rig {
+            asks,
+            relay,
+            commands,
+            events,
+            kept,
+            done,
+        }
+    }
+
+    async fn ask(r: &mut Rig) -> (Class, tokio::sync::oneshot::Sender<Result<Block, Failure>>) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), r.asks.recv())
+            .await
+            .expect("an ask in time")
+            .unwrap()
+    }
+
+    /// Both classes, in either order.
+    async fn both(r: &mut Rig) -> [tokio::sync::oneshot::Sender<Result<Block, Failure>>; 2] {
+        let (c1, t1) = ask(r).await;
+        let (_, t2) = ask(r).await;
+        if c1 == Class::Interactive {
+            [t1, t2]
+        } else {
+            [t2, t1]
+        }
+    }
+
+    async fn ended(r: &mut Rig) -> Vec<RelayCommand> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut r.done)
+            .await
+            .expect("driver ends")
+            .unwrap();
+        let mut out = Vec::new();
+        while let Ok(c) = r.commands.try_recv() {
+            out.push(c);
+        }
+        out
+    }
+
+    fn quiet(r: &mut Rig) -> Vec<Json> {
+        let mut out = Vec::new();
+        while let Ok(e) = r.events.try_recv() {
+            if e["ev"] != "plus.relay" {
+                out.push(e);
+            }
+        }
+        out
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_block_granted_after_release_all_is_kept_then_released() {
+        let mut r = rig();
+        let [inter, bulk] = both(&mut r).await;
+        r.relay.send(RelayEvent::ReleaseAll).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert!(!r.done.is_finished(), "waits for the requests already sent");
+        quiet(&mut r);
+        inter
+            .send(Ok(block(Class::Interactive, 7, 1000, u64::MAX)))
+            .unwrap();
+        bulk.send(Err(Failure::Local("x".into()))).unwrap();
+        let cmds = ended(&mut r).await;
+        assert_eq!(cmds, vec![RelayCommand::Release(vec![[7; 16]])]);
+        let kept = r.kept.lock().unwrap().clone();
+        assert_eq!(
+            kept.last().unwrap(),
+            &vec![vec![7u8]],
+            "kept before RELEASE"
+        );
+        assert!(quiet(&mut r).is_empty(), "no events while ending");
+        // No Lease, no retry ask for the failed Bulk request.
+        assert!(r.asks.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_all_drops_a_waiting_retry() {
+        let mut r = rig();
+        let [inter, bulk] = both(&mut r).await;
+        inter
+            .send(Ok(block(Class::Interactive, 1, 1000, u64::MAX)))
+            .unwrap();
+        bulk.send(Err(Failure::Local("x".into()))).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        r.relay.send(RelayEvent::ReleaseAll).unwrap();
+        let cmds = ended(&mut r).await;
+        assert_eq!(cmds.last(), Some(&RelayCommand::Release(vec![[1; 16]])));
+        tokio::time::sleep(ms(helper().plus_retry_max_ms()) * 2).await;
+        assert!(r.asks.try_recv().is_err(), "no ask after release");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_waiting_when_funding_ends_never_asks() {
+        let mut r = rig();
+        let [inter, bulk] = both(&mut r).await;
+        // Interactive stays in flight, so only Bulk can ask below.
+        bulk.send(Err(Failure::Local("x".into()))).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        r.relay.send(RelayEvent::Funded(false)).unwrap();
+        tokio::time::sleep(ms(helper().plus_retry_max_ms()) * 2).await;
+        assert!(r.asks.try_recv().is_err(), "no ask while unfunded");
+        // Funded again, Bulk asks at once (the dropped request is cleared).
+        r.relay.send(RelayEvent::Funded(true)).unwrap();
+        let (class, _t) = ask(&mut r).await;
+        assert_eq!(class, Class::Bulk);
+        drop(inter);
+        r.relay.send(RelayEvent::Closed).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_request_is_retried_after_the_backoff() {
+        let mut r = rig();
+        let [_inter, bulk] = both(&mut r).await;
+        bulk.send(Err(Failure::Local("x".into()))).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert!(r.asks.try_recv().is_err(), "not before the backoff");
+        let (class, _t) = ask(&mut r).await;
+        assert_eq!(class, Class::Bulk);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_block_granted_after_close_is_kept_not_presented() {
+        let mut r = rig();
+        let [inter, bulk] = both(&mut r).await;
+        r.relay.send(RelayEvent::Closed).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        quiet(&mut r);
+        inter
+            .send(Ok(block(Class::Interactive, 9, 1000, u64::MAX)))
+            .unwrap();
+        drop(bulk);
+        let cmds = ended(&mut r).await;
+        assert!(cmds.is_empty(), "no LEASE or RELEASE: {cmds:?}");
+        assert_eq!(r.kept.lock().unwrap().last().unwrap(), &vec![vec![9u8]]);
+        assert!(quiet(&mut r).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_command_channel_still_keeps_a_late_block() {
+        let mut r = rig();
+        let [inter, bulk] = both(&mut r).await;
+        r.commands.close();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        inter
+            .send(Ok(block(Class::Interactive, 5, 1000, u64::MAX)))
+            .unwrap();
+        drop(bulk);
+        ended(&mut r).await;
+        assert_eq!(r.kept.lock().unwrap().last().unwrap(), &vec![vec![5u8]]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_all_survives_the_relay_events_ending_mid_request() {
+        let mut r = rig();
+        let [inter, bulk] = both(&mut r).await;
+        r.relay.send(RelayEvent::ReleaseAll).unwrap();
+        // The event sender goes away while both requests are in flight.
+        r.relay = mpsc::unbounded_channel().0;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        inter
+            .send(Ok(block(Class::Interactive, 4, 1000, u64::MAX)))
+            .unwrap();
+        drop(bulk);
+        let cmds = ended(&mut r).await;
+        assert_eq!(cmds, vec![RelayCommand::Release(vec![[4; 16]])]);
+        assert_eq!(r.kept.lock().unwrap().last().unwrap(), &vec![vec![4u8]]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_while_unfunded_leaves_no_retry_behind() {
+        let mut r = rig();
+        let [inter, bulk] = both(&mut r).await;
+        r.relay.send(RelayEvent::Funded(false)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        bulk.send(Err(Failure::Local("x".into()))).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        // Funded again well before the first backoff: Bulk asks at once,
+        // and only once.
+        r.relay.send(RelayEvent::Funded(true)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert!(ms(helper().plus_retry_first_ms()) > std::time::Duration::from_millis(20));
+        let (class, _t) = r.asks.try_recv().expect("asks before any backoff");
+        assert_eq!(class, Class::Bulk);
+        tokio::time::sleep(ms(helper().plus_retry_max_ms()) * 2).await;
+        assert!(r.asks.try_recv().is_err(), "no stale retry");
+        drop(inter);
+        r.relay.send(RelayEvent::Closed).unwrap();
     }
 }

@@ -1653,7 +1653,7 @@ async fn hold(
             }
         })
     };
-    tokio::spawn(lease::run_funded(
+    let driver = tokio::spawn(lease::run_funded(
         plus.clone(),
         reg,
         now_role == Role::Funded,
@@ -1774,6 +1774,11 @@ async fn hold(
     };
     let _ = lease_tx.send(RelayEvent::Closed);
     guard(&shared.relay.hosted).live.remove(salt);
+    // The Plus client bounds each exchange (including token renewal).
+    // Drain those requests before the next registration reads its blocks.
+    if driver.await.is_err() {
+        applog::line("hosted relay: lease driver stopped unexpectedly");
+    }
     end
 }
 
