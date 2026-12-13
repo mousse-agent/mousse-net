@@ -252,6 +252,51 @@ async fn a_lease_retry_after_a_lost_answer_uses_the_same_request_id_across_a_res
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A `plus.json` that cannot be read or parsed is no proof a request id
+/// is gone: forgetting it reports failure and changes nothing, so the
+/// driver keeps its mark and tries again; once the file reads, the id is
+/// forgotten.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_id_is_not_taken_as_forgotten_from_an_unreadable_file() {
+    let standin = PlusStandIn::start();
+    let dir = temp_dir("settleread");
+    let (plus, _rx) = linked(&standin, &dir).await;
+    let r = relay(&standin, &plus).await;
+    let (block, id) = plus
+        .lease_with_id(&r.reg.relay_id, &r.reg.boot_id, &r.reg.handle, Class::Bulk)
+        .await
+        .unwrap();
+    let path = dir.join(super::client::PLUS_FILE);
+    let good = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"{ not json").unwrap();
+    let settle = || {
+        plus.lease_settled(
+            &r.reg.relay_id,
+            &r.reg.boot_id,
+            &r.reg.handle,
+            Class::Bulk,
+            &id,
+        )
+    };
+    assert!(!settle(), "an unparseable file taken as no id");
+    assert_eq!(std::fs::read(&path).unwrap(), b"{ not json", "rewritten");
+    std::fs::write(&path, &good).unwrap();
+    // Still stored: asking again gets the same block.
+    let (again, again_id) = plus
+        .lease_with_id(&r.reg.relay_id, &r.reg.boot_id, &r.reg.handle, Class::Bulk)
+        .await
+        .unwrap();
+    assert_eq!((again.lease_id, again_id), (block.lease_id, id));
+    assert!(settle());
+    let (next, next_id) = plus
+        .lease_with_id(&r.reg.relay_id, &r.reg.boot_id, &r.reg.handle, Class::Bulk)
+        .await
+        .unwrap();
+    assert_ne!(next_id, id);
+    assert_ne!(next.lease_id, block.lease_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn status(block: &Block, used: u64, state: u8) -> StatusEntry {
     StatusEntry {
         lease_id: block.lease_id,

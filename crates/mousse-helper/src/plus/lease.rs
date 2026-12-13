@@ -780,6 +780,8 @@ async fn drive(
     let mut ending: Option<End> = None;
     let mut release_by: Option<tokio::time::Instant> = None;
     let mut relay_open = true;
+    // New grants waiting for a saved snapshot before their `LEASE`.
+    let mut unsaved_grants: Vec<Block> = Vec::new();
     let mut actions: Vec<Action> = [Class::Interactive, Class::Bulk]
         .into_iter()
         .filter(|c| book.wants(*c, clock.now().secs()))
@@ -800,6 +802,13 @@ async fn drive(
                     }
                 }
             }
+        }
+        // A new grant goes to the relay only once a snapshot holding it is
+        // saved: one the relay spent but no file kept would leave only its
+        // request id, which brings back that spent block. A release still
+        // presents its late blocks (that handle asks for nothing more).
+        if saved || ending.is_some() {
+            actions.splice(0..0, unsaved_grants.drain(..).map(Action::Present));
         }
         match ending {
             // A release presents late blocks until its RELEASE is sent.
@@ -920,6 +929,14 @@ async fn drive(
                         backoff[idx(class)].reset();
                         unsettled[idx(class)] = Some(id);
                         actions = book.on_block(block, now_ms);
+                        // Presented once saved (above).
+                        actions.retain(|a| match a {
+                            Action::Present(b) => {
+                                unsaved_grants.push(b.clone());
+                                false
+                            }
+                            _ => true,
+                        });
                         if ending.is_none() {
                             let _ = events.send(json!({
                                 "ev": "plus.relay.block",
@@ -1652,19 +1669,31 @@ mod tests {
         next.relay.send(RelayEvent::Closed).unwrap();
     }
 
-    /// The held blocks cannot be saved: a block that reaches its threshold
-    /// does not ask Plus (whose answer would be that same block, again and
-    /// again); once the save succeeds its id is forgotten and the class
-    /// asks.
+    /// The held blocks cannot be saved: a new grant is not presented (the
+    /// relay could spend it while no file keeps it, and its kept request id
+    /// would then bring back the spent block), and its class does not ask
+    /// Plus. Once a save succeeds the grant goes out, its id is forgotten,
+    /// and the class asks again at its threshold.
     #[tokio::test(start_paused = true)]
-    async fn an_unsaved_block_does_not_ask_until_it_is_saved() {
+    async fn a_new_grant_is_presented_and_settled_only_once_saved() {
         let mut r = rig();
         let [inter, _bulk] = both(&mut r).await;
         r.fail_save.store(true, std::sync::atomic::Ordering::SeqCst);
         inter
             .send(Ok(block(Class::Interactive, 7, 1000, u64::MAX)))
             .unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        assert!(
+            r.commands.try_recv().is_err(),
+            "presented before it was saved"
+        );
+        assert!(r.asks.try_recv().is_err(), "asked before it was saved");
+        assert!(r.settled.lock().unwrap().is_empty());
+        r.fail_save
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(command(&mut r).await, RelayCommand::Lease(vec![7]));
+        assert_eq!(r.kept.lock().unwrap().last().unwrap(), &vec![vec![7u8]]);
+        assert_eq!(*r.settled.lock().unwrap(), vec![Class::Interactive]);
         r.relay
             .send(RelayEvent::Status(vec![status(
                 Class::Interactive,
@@ -1674,17 +1703,20 @@ mod tests {
                 1,
             )]))
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-        assert!(
-            r.asks.try_recv().is_err(),
-            "asked before the block was saved"
-        );
-        r.fail_save
-            .store(false, std::sync::atomic::Ordering::SeqCst);
         let (class, _next) = ask(&mut r).await;
         assert_eq!(class, Class::Interactive);
-        assert_eq!(r.kept.lock().unwrap().last().unwrap(), &vec![vec![7u8]]);
-        assert_eq!(*r.settled.lock().unwrap(), vec![Class::Interactive]);
+        r.relay.send(RelayEvent::Closed).unwrap();
+    }
+
+    /// A save that works keeps the normal path: the grant goes out at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_saved_grant_is_presented_at_once() {
+        let mut r = rig();
+        let [inter, _bulk] = both(&mut r).await;
+        inter
+            .send(Ok(block(Class::Interactive, 7, 1000, u64::MAX)))
+            .unwrap();
+        assert_eq!(command(&mut r).await, RelayCommand::Lease(vec![7]));
         r.relay.send(RelayEvent::Closed).unwrap();
     }
 

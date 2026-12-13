@@ -272,15 +272,26 @@ impl Plus {
     }
 
     fn load(&self) -> PlusFile {
-        let origin = self.transport.origin().text.clone();
+        self.load_checked().unwrap_or_else(|e| {
+            applog::line(format!("plus.json: {e}"));
+            self.for_origin(PlusFile::default())
+        })
+    }
+
+    /// [`Plus::load`], with a file that cannot be read or parsed an error
+    /// rather than empty. A missing file is empty.
+    fn load_checked(&self) -> Result<PlusFile, String> {
         let file = match fs::read(self.path()) {
-            Ok(bytes) => serde_json::from_slice::<PlusFile>(&bytes).unwrap_or_default(),
+            Ok(bytes) => serde_json::from_slice::<PlusFile>(&bytes).map_err(|e| e.to_string())?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => PlusFile::default(),
-            Err(e) => {
-                applog::line(format!("plus.json: {e}"));
-                PlusFile::default()
-            }
+            Err(e) => return Err(e.to_string()),
         };
+        Ok(self.for_origin(file))
+    }
+
+    /// `file`, or an empty one if it belongs to another Plus.
+    fn for_origin(&self, file: PlusFile) -> PlusFile {
+        let origin = self.transport.origin().text.clone();
         if file.origin != origin {
             // Another Plus: nothing of the old one applies.
             return PlusFile {
@@ -1031,16 +1042,31 @@ impl Plus {
     ) -> bool {
         let key = lease_key(relay_id, boot_id, handle, class);
         let id = hex(request_id);
-        match self.change_file(|f, _| {
-            (f.lease_requests.get(&key) == Some(&id)).then(|| {
-                f.lease_requests.remove(&key);
-            })
-        }) {
-            Ok(_) => true,
-            Err(e) => {
-                applog::line(format!("Plus lease: forgetting a request id failed: {e}"));
-                false
-            }
+        let failed = |e: &dyn std::fmt::Display| {
+            applog::line(format!("Plus lease: forgetting a request id failed: {e}"));
+            false
+        };
+        // Read under the lock writes take. A file that cannot be read is
+        // not proof the id is gone: it may still be there once it reads.
+        let _generation = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        let mut file = match self.load_checked() {
+            Ok(file) => file,
+            Err(e) => return failed(&e),
+        };
+        if file.lease_requests.get(&key) != Some(&id) {
+            // Absent, or a newer request's id: nothing of this one left.
+            return true;
+        }
+        file.lease_requests.remove(&key);
+        file.version = 1;
+        let bytes = match serde_json::to_vec(&file) {
+            Ok(b) => b,
+            Err(e) => return failed(&e),
+        };
+        match self.write_file(&bytes) {
+            Ok(()) => true,
+            // Not made durable: tried again, and then it finds the id gone.
+            Err(e) => failed(&e.error),
         }
     }
 
