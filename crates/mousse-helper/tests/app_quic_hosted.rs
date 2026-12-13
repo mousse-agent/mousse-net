@@ -336,9 +336,20 @@ fn plus_hosted_non_owner_grant_gets_no_quic_path() {
         .events("conn.up")
         .iter()
         .all(|m| m["route"]["kind"] != "quic"));
-    // No attempt was made: the host never saw an offer.
+    // No attempt was made: the host never saw an offer. Only what the
+    // switch and the interfaces offer is logged (at start and after a
+    // network change), nothing about an attempt.
     let log = log_of(&fx.b.dir);
-    assert!(!log.contains("QUIC"), "B tried to punch: {log}");
+    let tried = log.lines().any(|l| {
+        l.contains("QUIC")
+            && !l.contains("direct QUIC on;")
+            && !l.contains("direct QUIC after the change:")
+    });
+    assert!(!tried, "B tried to punch: {log}");
+    assert!(
+        !log_of(&fx.a.dir).contains("direct QUIC attempt"),
+        "an offer reached A"
+    );
     // Still on the hosted relay.
     assert!(
         fx.b.events("conn.down")

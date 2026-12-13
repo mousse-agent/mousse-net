@@ -260,7 +260,10 @@ async fn a_lease_retry_after_a_lost_answer_uses_the_same_request_id_across_a_res
 async fn a_request_id_is_not_taken_as_forgotten_from_an_unreadable_file() {
     let standin = PlusStandIn::start();
     let dir = temp_dir("settleread");
-    let (plus, _rx) = linked(&standin, &dir).await;
+    let (plus, mut rx) = linked(&standin, &dir).await;
+    // The account refresh after the link writes plus.json too: wait for it
+    // to be done before corrupting the file.
+    wait_for_event(&mut rx, "plus.status").await;
     let r = relay(&standin, &plus).await;
     let (block, id) = plus
         .lease_with_id(&r.reg.relay_id, &r.reg.boot_id, &r.reg.handle, Class::Bulk)
