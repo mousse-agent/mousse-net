@@ -296,6 +296,23 @@ impl fmt::Display for PunchReport {
     }
 }
 
+/// The caller's candidates the candidate rules drop, by reason, for a
+/// report of an offer that did not arm (an armed attempt counts them
+/// itself).
+fn drop_counts(
+    candidates: &[Candidate],
+    lan: &LanScope,
+) -> Vec<(mousse_net_core::punch::CandidateDrop, usize)> {
+    let mut out: Vec<(mousse_net_core::punch::CandidateDrop, usize)> = Vec::new();
+    for (_, why) in mousse_net_core::punch::filter_candidates(candidates, lan).dropped {
+        match out.iter_mut().find(|(w, _)| *w == why) {
+            Some((_, n)) => *n += 1,
+            None => out.push((why, 1)),
+        }
+    }
+    out
+}
+
 /// Where punch reports go.
 pub type ReportFn = Arc<dyn Fn(PunchReport) + Send + Sync>;
 
@@ -404,6 +421,10 @@ struct HostState {
     /// it expires (the machine's own expiry).
     attempts: HashMap<PunchAttemptId, (quinn::ServerConfig, Expect)>,
     expires: HashMap<PunchAttemptId, Millis>,
+    /// Bumped each time every armed attempt is cancelled (a network
+    /// change, the switch off): an attempt armed before it reports itself
+    /// cancelled, not whatever a later attempt with its id did.
+    epoch: u64,
 }
 
 /// Hands a won host-side connection to the host's normal serving.
@@ -706,6 +727,7 @@ impl Puncher {
                 punch: HostPunch::new(),
                 attempts: HashMap::new(),
                 expires: HashMap::new(),
+                epoch: 0,
             }),
             host_wake: Arc::new(Notify::new()),
             admission: Admission::new(),
@@ -1198,6 +1220,7 @@ impl Puncher {
         }
         host.attempts.clear();
         host.expires.clear();
+        host.epoch = host.epoch.wrapping_add(1);
     }
 
     /// The network changed (§5.4): new socket, attempts cancelled.
@@ -1360,6 +1383,7 @@ impl Puncher {
                 if !self.enabled() && !cfg!(mousse_control = "punch-ignores-kill-switch") {
                     return None;
                 }
+                let epoch = st.epoch;
                 let answer = st.punch.arm(
                     ArmRequest {
                         offer: &offer,
@@ -1398,10 +1422,10 @@ impl Puncher {
                         );
                     }
                 }
-                Some(answer)
+                Some((answer, epoch))
             })
             .flatten();
-        let Some(answer) = armed else {
+        let Some((answer, armed_epoch)) = armed else {
             writer.reset(ErrorCode::RefusedStream);
             return;
         };
@@ -1421,17 +1445,31 @@ impl Puncher {
             }
         }
         // What the attempt saw, now that it is over (or, refused, at once).
-        let (outcome, stats) = match answer.status {
+        // Only the offer that armed the attempt reads its stats and its
+        // refused sends: a refused offer repeating an armed attempt's id
+        // takes nothing from it, and an attempt cancelled by a network
+        // change reports that, not what a later attempt with its id did.
+        let refused = PingStats {
+            dropped: drop_counts(&offer.candidates, &lan),
+            ..PingStats::default()
+        };
+        let (outcome, stats, send_errors) = match answer.status {
             AnswerStatus::Go { .. } => {
-                match lock(&self.host).punch.report(offer.attempt, self.now()) {
-                    Some((stats, Some(end))) => (end.name(), stats),
-                    Some((stats, None)) => ("armed", stats),
-                    None => ("cancelled", PingStats::default()),
+                let mut st = lock(&self.host);
+                let report = (st.epoch == armed_epoch)
+                    .then(|| st.punch.report(offer.attempt, self.now()))
+                    .flatten();
+                drop(st);
+                let errors = self.take_send_errors(Some(offer.attempt));
+                match report {
+                    Some((stats, Some(end))) => (end.name(), stats, errors),
+                    Some((stats, None)) => ("armed", stats, errors),
+                    None => ("cancelled", PingStats::default(), errors),
                 }
             }
-            AnswerStatus::Busy { .. } => ("busy", PingStats::default()),
-            AnswerStatus::NoUdp => ("no_udp", PingStats::default()),
-            AnswerStatus::Disabled => ("host_off", PingStats::default()),
+            AnswerStatus::Busy { .. } => ("busy", refused, Vec::new()),
+            AnswerStatus::NoUdp => ("no_udp", refused, Vec::new()),
+            AnswerStatus::Disabled => ("host_off", refused, Vec::new()),
         };
         self.report(PunchReport {
             leg: Leg::Host,
@@ -1448,7 +1486,7 @@ impl Puncher {
             late_answer: false,
             peer_offered: offer.candidates.len(),
             stats,
-            send_errors: self.take_send_errors(Some(offer.attempt)),
+            send_errors,
         });
     }
 

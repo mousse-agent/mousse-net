@@ -1952,6 +1952,9 @@ async fn a_host_with_no_usable_interface_is_reached_once_an_address_appears() {
     assert_eq!(host_side.own.lan, 0, "{host_side}");
     assert_eq!(host_side.lan_interfaces, 0, "{host_side}");
     assert_eq!(host_side.peer_offered, 1, "{host_side}");
+    // The refusal still says why the caller's candidate was not kept.
+    let dropped: usize = host_side.stats.dropped.iter().map(|(_, n)| n).sum();
+    assert_eq!(dropped, 1, "{host_side}");
     let caller_side = report_of(&phone_reports, Leg::Caller, mac.host.identity(), 0).await;
     assert_eq!(caller_side.outcome, "refused", "{caller_side}");
 

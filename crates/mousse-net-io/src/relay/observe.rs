@@ -108,7 +108,12 @@ impl<D: Datagram> Observer<D> {
         let Ok(_turn) = tokio::time::timeout_at(by, self.turn.lock()).await else {
             return Observed::Queued;
         };
+        // A turn taken at or after `by` (the timeout polls the lock first)
+        // sends nothing.
         let start = tokio::time::Instant::now();
+        if start >= by {
+            return Observed::Queued;
+        }
         let deadline = (start + Duration::from_millis(OBSERVE_TIMEOUT_MS)).min(by);
         match tokio::time::timeout_at(deadline, run(token, &self.socket, start, deadline)).await {
             Ok(Some(addr)) => Observed::Got(addr),

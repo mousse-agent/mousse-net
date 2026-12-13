@@ -150,7 +150,11 @@ fn setup_full(
         "peer.addresses.set",
         json!({"identity": a.identity, "routes": [route]}),
     );
+    let b_log = b.dir.join("helper.log");
     b.kill();
+    // The tests read the restarted B's log: lines from the setup (an
+    // attempt before any cut, say) must not be taken for its own.
+    let _ = std::fs::remove_file(&b_log);
     if cut_from_start {
         std::fs::write(&cut, b"").unwrap();
     }

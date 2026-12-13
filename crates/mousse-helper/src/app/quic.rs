@@ -130,12 +130,6 @@ impl Quic {
         // The generation moves first: a path that ends from here on ended
         // with the old network, not as a flap.
         self.network.send_modify(|g| *g += 1);
-        if self.puncher.is_some() {
-            applog::line(format!(
-                "direct QUIC after the change: {}",
-                view_summary(&interfaces())
-            ));
-        }
         if let Some(puncher) = &self.puncher {
             match change {
                 NetChange::Interfaces => puncher.network_changed(),
@@ -146,6 +140,12 @@ impl Quic {
                     }
                 }
             }
+            // Logged once the old attempts are cancelled and the socket is
+            // new, so a slow log never holds that back.
+            applog::line(format!(
+                "direct QUIC after the change: {}",
+                view_summary(&interfaces())
+            ));
         }
     }
 
