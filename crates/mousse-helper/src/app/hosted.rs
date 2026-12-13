@@ -330,14 +330,20 @@ impl Runtime {
             .as_deref()
             .filter(|_| link.is_some() && self.fleet_link == link)
     }
+}
 
-    /// A late response for an older handle cannot complete this move.
-    fn finish_move(&mut self, salt: &str) -> bool {
-        if self.moved_for.as_deref() != Some(salt) {
-            return false;
-        }
-        self.moved_for = None;
-        true
+/// One lease driver per handle calls this synchronously. Leave the marker
+/// visible to journal writers until the event is queued. Enqueuing takes
+/// the app core lock, so release the hosted lock first.
+fn announce_move(hosted: &std::sync::Mutex<Runtime>, salt: &str, queue: impl FnOnce()) {
+    if guard(hosted).moved_for.as_deref() != Some(salt) {
+        return;
+    }
+    queue();
+    let mut rt = guard(hosted);
+    // A newer cutover may have replaced this marker while we queued.
+    if rt.moved_for.as_deref() == Some(salt) {
+        rt.moved_for = None;
     }
 }
 
@@ -1122,12 +1128,8 @@ fn staged_target_failed(
         })
 }
 
-/// The "moved" still to say after a start: only for the home's current
-/// handle. Held blocks prove nothing about the event, so a marker on disk
-/// is said again at that handle's first (or adopted) blocks. Delivery is
-/// at least once: the marker is cleared on disk only at the pass after the
-/// event, so a crash in between says "moved" twice. Without a crash it is
-/// said once.
+/// Replay a pending notification when the current home acquires or adopts
+/// blocks. Stored blocks alone cannot tell us whether the event was queued.
 fn pending_moved(file: &HostedFile) -> Option<String> {
     file.moved_for
         .clone()
@@ -1790,9 +1792,10 @@ async fn hold(
                 e.boot = boot.clone();
                 e.blocks = blocks.iter().map(|b| hex(b)).collect();
             });
-            let moved = !blocks.is_empty() && guard(&shared.relay.hosted).finish_move(&salt);
-            if moved {
-                shared.event(json!({"ev": "plus.relay.moved"}));
+            if !blocks.is_empty() {
+                announce_move(&shared.relay.hosted, &salt, || {
+                    shared.event(json!({"ev": "plus.relay.moved"}));
+                });
             }
         })
     };
@@ -1966,13 +1969,28 @@ mod pick_tests {
 
     #[test]
     fn only_the_replacement_handle_completes_a_move_once() {
-        let mut rt = Runtime {
+        let hosted = std::sync::Mutex::new(Runtime {
             moved_for: Some("new".into()),
             ..Runtime::default()
-        };
-        assert!(!rt.finish_move("old"));
-        assert!(rt.finish_move("new"));
-        assert!(!rt.finish_move("new"));
+        });
+        announce_move(&hosted, "old", || panic!("old handle"));
+        announce_move(&hosted, "new", || {
+            assert_eq!(guard(&hosted).moved_for.as_deref(), Some("new"));
+        });
+        assert!(guard(&hosted).moved_for.is_none());
+        announce_move(&hosted, "new", || panic!("repeated event"));
+    }
+
+    #[test]
+    fn a_newer_cutover_keeps_its_marker_while_an_event_is_queued() {
+        let hosted = std::sync::Mutex::new(Runtime {
+            moved_for: Some("first".into()),
+            ..Runtime::default()
+        });
+        announce_move(&hosted, "first", || {
+            guard(&hosted).moved_for = Some("second".into());
+        });
+        assert_eq!(guard(&hosted).moved_for.as_deref(), Some("second"));
     }
 
     fn counted(link: Link) -> Runtime {

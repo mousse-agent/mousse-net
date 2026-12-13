@@ -1035,6 +1035,11 @@ only by a typed core constructor, `IdentityRecord::manifest`, so
   3. The old route leaves the manifest at cutover. A caller that has not
      approved the new destination reaches this host by relay again once
      it does.
+  4. The helper queues `plus.relay.moved` when it receives or recovers
+     the first blocks for the new home. It clears the pending marker in
+     the next journal write. A crash between those steps can repeat the
+     event. The app should treat it as a signal to clear the moving status,
+     even if that status is already clear.
 - **Ticket hint:** wire.md §10.2.1 defines `relay` (now reserved):
   `relay://<host>:<port>/<base64url relay id>/<base64url handle>`, at most
   255 bytes. A reader that still treats it as reserved skips it, so no
