@@ -1560,19 +1560,15 @@ fn wanted_salts(file: &HostedFile) -> Vec<String> {
     out
 }
 
-/// The salts of registrations kept only to release what they hold, on a
-/// relay that is neither the home nor staged (an old handle of the home
-/// relay is not one).
+/// The salts of registrations kept only to release what they hold: no
+/// longer the home's (current or in its rotation overlap) nor the staged
+/// one's. Classified by salt, not relay: a relay that is home or staged
+/// again under a new salt does not reopen an old registration there.
 fn release_only_salts(file: &HostedFile, wanted: &[(HostedRelay, String, Role)]) -> Vec<String> {
-    let live: Vec<&str> = file
-        .home
-        .iter()
-        .chain(&file.staged)
-        .map(|r| r.relay.as_str())
-        .collect();
+    let live = wanted_salts(file);
     wanted
         .iter()
-        .filter(|(relay, _, role)| *role == Role::Release && !live.contains(&relay.relay.as_str()))
+        .filter(|(_, salt, role)| *role == Role::Release && !live.contains(salt))
         .map(|(_, salt, _)| salt.clone())
         .collect()
 }
@@ -2398,10 +2394,10 @@ mod pick_tests {
         assert!(!samples_belong(None, Some(b)));
     }
 
-    /// After a restart, a registration kept only to release its blocks on
-    /// a relay that is not the home is gated again before it serves a
-    /// circuit; the home relay's old handle releasing its blocks is not,
-    /// nor is the staged relay's.
+    /// After a restart, a registration kept only to release its blocks is
+    /// gated again before it serves a circuit, also on a relay that is the
+    /// home or staged again under another salt; the home's current and
+    /// in-overlap handles and the staged one are not.
     #[test]
     fn release_only_relays_are_gated_again_after_a_restart() {
         let hosted = |relay: &str, salt: &str| HostedRelay {
@@ -2413,21 +2409,30 @@ mod pick_tests {
             since: 0,
             old: Vec::new(),
         };
+        let mut home = hosted("home", "h2");
+        home.old.push(OldKey {
+            salt: "h1".into(),
+            until: 10,
+        });
         let file = HostedFile {
-            home: Some(hosted("home", "h2")),
+            home: Some(home.clone()),
+            // "next" is staged again: it was the home before, and its old
+            // registration "n0" still releases its blocks.
             staged: Some(hosted("next", "n1")),
             ..HostedFile::default()
         };
         let wanted = vec![
             (hosted("old", "o1"), "o1".to_owned(), Role::Release),
             (hosted("old", "o2"), "o2".to_owned(), Role::Release),
-            (hosted("home", "h1"), "h1".to_owned(), Role::Release),
-            (hosted("home", "h2"), "h2".to_owned(), Role::Funded),
+            (hosted("next", "n0"), "n0".to_owned(), Role::Release),
+            (hosted("home", "h0"), "h0".to_owned(), Role::Release),
+            (home.clone(), "h2".to_owned(), Role::Funded),
+            (home, "h1".to_owned(), Role::Unfunded),
             (hosted("next", "n1"), "n1".to_owned(), Role::Unfunded),
         ];
         assert_eq!(
             release_only_salts(&file, &wanted),
-            vec!["o1".to_owned(), "o2".to_owned()]
+            ["o1", "o2", "n0", "h0"].map(String::from).to_vec()
         );
         // A fresh process: every gate starts open until ensure_runs closes
         // the release-only registrations' (before they start).
@@ -2435,11 +2440,12 @@ mod pick_tests {
         for salt in release_only_salts(&file, &wanted) {
             gates.retire(&salt);
         }
-        assert!(gates.of("o1").is_closed());
-        assert!(gates.of("o2").is_closed());
-        assert!(!gates.of("h1").is_closed());
-        assert!(!gates.of("h2").is_closed());
-        assert!(!gates.of("n1").is_closed());
+        for salt in ["o1", "o2", "n0", "h0"] {
+            assert!(gates.of(salt).is_closed(), "{salt} reopened");
+        }
+        for salt in ["h2", "h1", "n1"] {
+            assert!(!gates.of(salt).is_closed(), "{salt} gated");
+        }
     }
 
     /// The review's case: the host cut over from relay R (registration
