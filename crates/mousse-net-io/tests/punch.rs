@@ -2195,6 +2195,14 @@ async fn a_network_change_after_a_win_keeps_the_hosts_won_report() {
         .await
         .expect("the PC goes direct");
     caller.reopened(&conn).unwrap();
+    // The host has recorded the win (the attempt is no longer armed)
+    // before the network changes.
+    within("the host records the win", async {
+        while pc.punch.armed() > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     pc.punch.network_changed();
     let host_side = report_of(&pc.reports, Leg::Host, caller.identity(), 0).await;
     assert_eq!(host_side.outcome, "won", "{host_side}");
