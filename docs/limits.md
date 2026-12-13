@@ -117,6 +117,7 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_FRONT_HEADER_WAIT_MS` | 2000 | 100 to 2000 | Front (`serve --app --front`): time a connection from the app has to send its `MOUSSE-FRONT/1` header line; then it is closed. Tighten only. |
 | `MOUSSE_NET_FRONT_PENDING_MAX` | 64 | 1 to 64 | Front: connections from the app waiting for their header at once; one more is closed at accept. Tighten only. |
 | `MOUSSE_NET_FRONT_DROP_LOG_MS` | 10000 | 1000 to 3600000 | Front: dropped connections (bad header, no header in time, too many waiting) are logged at most once per this long, with how many there were. |
+| `MOUSSE_NET_REFUSED_LOG_MS` | 600000 | 1000 to 3600000 | Refused inbound connections (a failed TLS handshake, a refused pin) are logged at most once per this long, with how many there were and the last one. Longer than the keeper's redial, so a computer redialing with a pin this host refuses writes one line per period. |
 | `MOUSSE_NET_FRONT_FOUND_MAX` | 64 | 1 to 64 | Front: addresses kept from one `front.found` answer; the rest are dropped. Tighten only. |
 | `MOUSSE_NET_INFO_REQUEST_WAIT_MS` | 5000 | 100 to 60000 | Host: time a `helper-info` requester has to finish its empty request. |
 | `MOUSSE_NET_INFO_ANSWER_MAX_BYTES` | 4096 | 256 to 65536 | Longest `helper-info` answer accepted. |

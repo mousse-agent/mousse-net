@@ -193,6 +193,8 @@ mousse_net_core::define_limits! {
         front_pending_max = "FRONT_PENDING_MAX": 64, [1, 64];
         /// Front: dropped connections are logged at most once per this long, with how many there were.
         front_drop_log_ms = "FRONT_DROP_LOG_MS": 10_000, [1_000, 3_600_000];
+        /// Refused inbound connections (a failed handshake, a refused pin) are logged at most once per this long, with how many there were.
+        refused_log_ms = "REFUSED_LOG_MS": 600_000, [1_000, 3_600_000];
         /// Front: addresses kept from one `front.found` (tighten only).
         front_found_max = "FRONT_FOUND_MAX": 64, [1, 64];
         /// App mode: the shortest time between two `peer.incompatible` events for one device (`docs/pair-with-ip-design.md` §5).

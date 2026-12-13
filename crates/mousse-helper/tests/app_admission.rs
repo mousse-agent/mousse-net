@@ -1061,3 +1061,63 @@ fn the_fence_covers_the_pipe_listener() {
         "a pipe got in while paused: {reply}"
     );
 }
+
+/// The `refused …` lines in `log`.
+fn refused_lines(log: &str) -> Vec<String> {
+    log.lines()
+        .filter(|l| l.contains(" refused "))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// One connection that fails its TLS handshake: bytes that are not TLS,
+/// then wait until the host closes it.
+fn refused_once(port: u16) {
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(b"not a TLS ClientHello\r\n\r\n").unwrap();
+    let mut rest = Vec::new();
+    let _ = s.read_to_end(&mut rest);
+}
+
+/// A computer that keeps dialing and keeps being refused (here: every
+/// handshake fails) writes one `refused` line per `REFUSED_LOG_MS`, with
+/// how many were refused since the last one, not one line per dial.
+#[test]
+fn connections_refused_again_and_again_are_logged_once_per_period_with_their_count() {
+    let end = Endpoint::init("refusedlog");
+    let mut a = end.app("hostA", &[("REFUSED_LOG_MS", "3000")]);
+    let port = a.hello()["port"].as_u64().unwrap() as u16;
+    let started = Instant::now();
+    for _ in 0..5 {
+        refused_once(port);
+    }
+    wait_for("the first refusal is logged", || {
+        !refused_lines(&end.log()).is_empty()
+    });
+    // The other four are counted, not logged: the period has not passed.
+    let lines = refused_lines(&end.log());
+    assert!(
+        started.elapsed() < Duration::from_millis(3_000),
+        "five refusals took longer than the period: {lines:?}"
+    );
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("refused 1 connection(s)"), "{}", lines[0]);
+    assert!(lines[0].contains("TLS handshake failed"), "{}", lines[0]);
+
+    std::thread::sleep(Duration::from_millis(3_100).saturating_sub(started.elapsed()));
+    refused_once(port);
+    wait_for("the next line is logged", || {
+        refused_lines(&end.log()).len() == 2
+    });
+    let lines = refused_lines(&end.log());
+    assert!(lines[1].contains("refused 5 connection(s)"), "{}", lines[1]);
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < end, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

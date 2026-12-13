@@ -434,26 +434,35 @@ impl BrowseSource for FrontBrowse {
     }
 }
 
-/// Dropped front connections, logged at most once per period with how
-/// many there were, so a local process opening connections cannot fill
-/// the log.
+/// Dropped or refused connections, logged at most once per period with
+/// how many there were, so a process opening connections over and over
+/// cannot fill the log.
 pub struct DropLog {
+    /// What the line says happened: `front: dropped`, `refused`.
+    what: &'static str,
     every: Duration,
     last: Option<Instant>,
     dropped: u64,
 }
 
 impl DropLog {
+    /// Front connections dropped before the helper reads them.
     pub fn new(every: Duration) -> Self {
+        Self::named("front: dropped", every)
+    }
+
+    /// Connections that end for one reason, said as `what`.
+    pub fn named(what: &'static str, every: Duration) -> Self {
         Self {
+            what,
             every,
             last: None,
             dropped: 0,
         }
     }
 
-    /// Count one dropped at `now` for `why`: the line to log, if one is due.
-    pub fn note(&mut self, why: &HeaderError, now: Instant) -> Option<String> {
+    /// Count one at `now` for `why`: the line to log, if one is due.
+    pub fn note(&mut self, why: impl std::fmt::Display, now: Instant) -> Option<String> {
         self.dropped += 1;
         if self
             .last
@@ -462,8 +471,8 @@ impl DropLog {
             return None;
         }
         let line = format!(
-            "front: dropped {} connection(s) since the last line; the last one: {why}",
-            self.dropped
+            "{} {} connection(s) since the last line; the last one: {why}",
+            self.what, self.dropped
         );
         self.last = Some(now);
         self.dropped = 0;
