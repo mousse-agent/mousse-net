@@ -1070,6 +1070,21 @@ only by a typed core constructor, `IdentityRecord::manifest`, so
   - **Change to 1b's `approvals.json`** (E-R3): the destination form gains
     `relay://host:port`, and the source gains `manifest`. `peer.forget`
     and a removal still delete that peer's entries.
+- **Plus fleet approvals (N6).** A linked helper can also use a route
+  from the host's signed manifest when its own Plus fleet lists the same
+  relay identity and destination. It checks both on each dial. The fleet
+  read is valid for at most two refresh periods. A local denial overrides
+  the fleet, including after the host republishes. An explicit allow
+  survives unlinking.
+  - The helper stores these conditional approvals with the peer in
+    `relay-peers.json`. It reports their source as `plus_fleet`. When
+    approval expires, it offers the route once if the manifest still
+    advertises it and the owner has neither allowed nor denied it.
+  - A peer record from a helper that did not track denials requires owner
+    approval. Earlier development builds also wrote `plus_fleet` rows to
+    `approvals.json`. Current helpers ignore those rows for dialing.
+    Before rolling back, use the pre-upgrade state or explicitly disallow
+    those routes. An old helper may treat such rows as permanent approvals.
 - **Launch:** one home relay per host; manifests already hold lists.
 
 ## B.12 Per-pairing material over the peer session
