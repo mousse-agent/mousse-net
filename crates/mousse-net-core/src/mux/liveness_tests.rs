@@ -113,6 +113,34 @@ fn a_reply_on_the_calls_stream_answers_it() {
     assert_eq!(m.poll_timeout(), Some(Millis(KEEPALIVE)));
 }
 
+/// A stream this side sent on long ago and the peer never answered on (a
+/// terminal's input without echo) does not make a new call look unanswered:
+/// the call answered on its own stream needs no probe.
+#[test]
+fn an_old_unanswered_stream_does_not_hold_a_new_call() {
+    let mut m = waiting_caller();
+    // The old call gets its probe and the PONG: the link is fine.
+    let opaque = probe_ping(&mut m);
+    m.receive(&Frame::Pong { opaque }.encode(), Millis(PROBE + 10))
+        .unwrap();
+    // A new call, answered on its own stream 50 ms later.
+    let t0 = 3_000;
+    let s = m.open_stream(PriorityClass::Interactive, "rpc").unwrap();
+    m.send(s, b"again").unwrap();
+    while m.poll_transmit(Millis(t0)).is_some() {}
+    let reply = Frame::Data {
+        stream: s,
+        payload: b"ok".to_vec(),
+    }
+    .encode();
+    m.receive(&reply, Millis(t0 + 50)).unwrap();
+    assert_eq!(
+        m.poll_timeout(),
+        Some(Millis(t0 + KEEPALIVE)),
+        "a probe for an answered call"
+    );
+}
+
 #[test]
 fn a_timely_pong_keeps_the_call_open() {
     let mut m = waiting_caller();

@@ -11,9 +11,9 @@
 //!   not finished, and has heard nothing since) sends a probe `PING` after
 //!   [`Limits::liveness_call_probe_ms`]. A frame on the call's own stream
 //!   (data, `FIN`, `CREDIT`) answers it. Any other frame that arrives within
-//!   that time of the call's first send may have left the peer before the
-//!   call reached it, so it only restarts the wait; later, any frame counts
-//!   as before;
+//!   that time of a still unanswered call's first send may have left the
+//!   peer before the call reached it, so it only restarts the wait; later,
+//!   any frame counts as before;
 //! - a quiet link probes with the keepalive `PING` (wire.md 9.4);
 //! - after a probe, the peer has [`Limits::liveness_pong_wait_ms`] to send
 //!   anything (its `PONG`, or any other frame) before the connection is
@@ -93,8 +93,8 @@ pub(crate) struct Queued(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     /// A frame arrived from the peer at `now`; after it, `call_waiting` says
-    /// whether a stream this side sent on still has nothing back from the
-    /// peer.
+    /// whether a stream this side sent on less than a probe wait ago still has
+    /// nothing back from the peer.
     Received { now: Millis, call_waiting: bool },
     /// This side sent on a stream the peer has not finished.
     SentCall(Millis),
@@ -145,19 +145,18 @@ impl Liveness {
         use Liveness::*;
         match (self, step) {
             (Dead, _) => (Dead, Action::Nothing),
-            // Soon after the call's first send, a frame not on its stream may
+            // Soon after a call's first send, a frame not on its stream may
             // have left the peer before the call reached it: the call waits
-            // on, from now. Later frames count as an answer, so a stream the
-            // peer never sends on does not keep a call waiting.
+            // on, from now. Later frames count as an answer (the mux says
+            // `call_waiting` only within a probe wait of a call's send), so a
+            // stream the peer never sends on does not keep a call waiting.
             (
                 Waiting { since, .. },
                 Step::Received {
                     now,
                     call_waiting: true,
                 },
-            ) if now.since(since) < waits.call_probe_ms => {
-                (Waiting { since, from: now }, Action::Nothing)
-            }
+            ) => (Waiting { since, from: now }, Action::Nothing),
             (_, Step::Received { .. }) => (Heard, Action::Nothing),
             (Heard, Step::SentCall(now)) => (
                 Waiting {
@@ -281,11 +280,10 @@ mod tests {
             (waiting(10), heard(20, true), restarted(10, 20), Nothing),
             (
                 waiting(10),
-                heard(1_009, true),
-                restarted(10, 1_009),
+                heard(1_500, true),
+                restarted(10, 1_500),
                 Nothing,
             ),
-            (waiting(10), heard(1_010, true), Heard, Nothing),
             (
                 restarted(10, 20),
                 Step::Timer(ms(1_019), NONE),

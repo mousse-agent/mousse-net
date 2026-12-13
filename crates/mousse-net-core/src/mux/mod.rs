@@ -198,9 +198,9 @@ struct Stream {
     peer_initiated: bool,
     /// Bytes sent the peer has not yet returned as credit.
     unreturned: u64,
-    /// This side sent on the stream (its `OPEN`, data or `FIN`) and has
-    /// received nothing for it since: a call waiting for the peer.
-    awaiting: bool,
+    /// When this side first sent on the stream (its `OPEN`, data or `FIN`)
+    /// after it last received anything for it: a call waiting for the peer.
+    awaiting_since: Option<Millis>,
 }
 
 impl Stream {
@@ -217,7 +217,7 @@ impl Stream {
             peer_fin: false,
             peer_initiated,
             unreturned: 0,
-            awaiting: false,
+            awaiting_since: None,
         }
     }
 
@@ -479,8 +479,14 @@ impl Mux {
             self.rx.drain(..used);
             self.last_received = now;
             self.handle(frame, now, &mut events)?;
-            // After the frame: one on a waiting call's stream answers it.
-            let call_waiting = self.streams.values().any(|s| s.awaiting);
+            // After the frame (one on a call's own stream answers it): a call
+            // sent less than a probe wait ago still has nothing back, so the
+            // frame may have left the peer before that call reached it.
+            let probe_ms = self.waits.call_probe_ms;
+            let call_waiting = self
+                .streams
+                .values()
+                .any(|s| s.awaiting_since.is_some_and(|t| now.since(t) < probe_ms));
             self.liveness_step(Step::Received { now, call_waiting })?;
             if self.closing.is_some() {
                 break;
@@ -529,7 +535,7 @@ impl Mux {
                 if s.peer_fin {
                     return Err(self.fail(ErrorCode::StreamClosed));
                 }
-                s.awaiting = false;
+                s.awaiting_since = None;
                 let len = payload.len() as u64;
                 if len > s.recv_window {
                     return Err(self.fail(ErrorCode::FlowControl));
@@ -544,7 +550,7 @@ impl Mux {
             Frame::Credit { stream, increment } => {
                 self.check_known(stream)?;
                 if let Some(s) = self.streams.get_mut(&stream.0) {
-                    s.awaiting = false;
+                    s.awaiting_since = None;
                     s.unreturned = s.unreturned.saturating_sub(u64::from(increment));
                     s.send_credit += u64::from(increment);
                     if s.send_credit > MAX_CREDIT {
@@ -559,7 +565,7 @@ impl Mux {
                         return Err(self.fail(ErrorCode::StreamClosed));
                     }
                     s.peer_fin = true;
-                    s.awaiting = false;
+                    s.awaiting_since = None;
                     let done = s.done();
                     events.push(MuxEvent::Finished { stream });
                     if done {
@@ -651,7 +657,7 @@ impl Mux {
         }?;
         if call {
             if let Some(s) = frame_stream(&frame).and_then(|id| self.streams.get_mut(&id.0)) {
-                s.awaiting = true;
+                s.awaiting_since.get_or_insert(now);
             }
             // A send step never fails; only a timer does.
             let _ = self.liveness_step(Step::SentCall(now));

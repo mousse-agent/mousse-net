@@ -1659,7 +1659,7 @@ impl Driver {
         // push the dead time back.
         let acked = stats.acks > dog.base.acks;
         let sampled = stats.rtt != dog.base.rtt || stats.min_rtt != dog.base.min_rtt;
-        if acked && stats.sent == dog.base.sent && !waiting {
+        if acked && sampled && stats.sent == dog.base.sent && !waiting {
             self.watchdog = None;
             return;
         }
@@ -3494,6 +3494,47 @@ mod tests {
             tokio::spawn(async move {
                 loop {
                     path.send();
+                    path.stale_ack();
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+        };
+        let reason = within("closed", conn.closed()).await;
+        let took = cut_at.elapsed();
+        peer_talks.abort();
+        assert_eq!(reason, CloseReason::Unresponsive);
+        assert!(
+            took < Duration::from_millis(DEAD_PATH_MS + 250),
+            "closed {took:?} after the cut"
+        );
+    }
+
+    /// The same cut while this side sends nothing more after one write
+    /// (quinn's probes back off): the peer's stale ACKs neither push the dead
+    /// time back nor put the watchdog to sleep as if all was acknowledged.
+    #[tokio::test]
+    async fn dead_path_stale_acks_do_not_disarm_the_watchdog() {
+        let path = FakePath::default();
+        let (conn, _peer, _valve) = quic_path(&path).await;
+        let stream = within(
+            "open",
+            conn.open_stream(PriorityClass::Interactive, "terminal"),
+        )
+        .await
+        .unwrap();
+        path.send();
+        path.ack();
+        stream.writer.write(&[1; 512]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The cut: what this side sends goes out (nothing waits) but is
+        // never acknowledged.
+        let cut_at = Instant::now();
+        path.send();
+        stream.writer.write(&[2; 512]).await.unwrap();
+        let peer_talks = {
+            let path = path.clone();
+            tokio::spawn(async move {
+                loop {
                     path.stale_ack();
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
