@@ -907,7 +907,7 @@ impl NodeEnroll {
     /// The record's canonical bytes. They carry the enrolment code; the
     /// caller owns them.
     pub fn encode(&self) -> Vec<u8> {
-        cbor::encode(&self.value().0)
+        cbor::encode_secret(&self.value().0)
     }
 
     /// Decode the record bytes strictly. Endpoints must parse as
@@ -983,7 +983,7 @@ impl NodeEnroll {
             (1, bytes(&record)),
             (2, bytes(sig.as_bytes())),
         ]));
-        cbor::encode(&env.0)
+        cbor::encode_secret(&env.0)
     }
 
     /// Decode a request body and check it under the report key it names.
