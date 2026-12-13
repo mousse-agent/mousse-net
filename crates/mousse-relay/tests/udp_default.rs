@@ -30,13 +30,14 @@ fn relay(state: &PathBuf) -> Command {
     cmd
 }
 
-/// A port free for both TCP and UDP on loopback.
-fn free_port() -> u16 {
+/// Reserve UDP on a free TCP port. Keep the socket for the bind-failure
+/// case so no other listener can take it between probing and rebinding.
+fn reserve_port() -> (u16, UdpSocket) {
     loop {
         let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = tcp.local_addr().unwrap().port();
-        if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
-            return port;
+        if let Ok(udp) = UdpSocket::bind(("127.0.0.1", port)) {
+            return (port, udp);
         }
     }
 }
@@ -101,22 +102,21 @@ fn run_on(tag: &str, port: u16, listen_port: u16, extra: &[&str]) -> (Running, s
 
 #[test]
 fn with_no_flag_the_relay_observes_on_its_tcp_port_number() {
-    let port = free_port();
+    let (port, _) = reserve_port();
     let (_relay, status) = run("default", port, &[]);
     assert_eq!(status["observe"], format!("on {port}"), "{status:#}");
 }
 
 #[test]
 fn udp_port_zero_keeps_observation_off() {
-    let port = free_port();
+    let (port, _) = reserve_port();
     let (_relay, status) = run("off", port, &["--udp-port", "0"]);
     assert_eq!(status["observe"], "off", "{status:#}");
 }
 
 #[test]
 fn a_udp_port_that_cannot_bind_leaves_the_relay_on_version_1() {
-    let port = free_port();
-    let _taken = UdpSocket::bind(("127.0.0.1", port)).unwrap();
+    let (port, _taken) = reserve_port();
     // `run` waits until the TCP listener answers: the relay keeps working.
     let (_relay, status) = run("taken", port, &[]);
     let observe = status["observe"].as_str().unwrap_or_default();
