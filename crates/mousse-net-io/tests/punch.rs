@@ -1380,3 +1380,410 @@ async fn a_host_that_never_answers_is_a_neutral_timeout() {
     assert!(matches!(err, PunchError::TimedOut), "{err}");
     s.host.stop().await;
 }
+
+// ---- One phone, two computers reconnecting at once: observation ----
+
+/// A relay's UDP observation for one leg's token, answering each valid
+/// probe after `delay` (its round trip), with the probe's source as seen
+/// here. Returns the token the leg would get.
+async fn observing_relay(
+    secret: [u8; 32],
+    delay: std::time::Duration,
+) -> mousse_net_io::relay::ObserveToken {
+    let ms = u64::try_from(delay.as_millis()).unwrap();
+    observing_relay_with(secret, Arc::new(std::sync::atomic::AtomicU64::new(ms))).await
+}
+
+/// [`observing_relay`], its answer delay in ms read at each probe.
+async fn observing_relay_with(
+    secret: [u8; 32],
+    delay_ms: Arc<std::sync::atomic::AtomicU64>,
+) -> mousse_net_io::relay::ObserveToken {
+    use mousse_net_core::relay::observe::{build_response, parse_probe, probe_mac_ok};
+    let secret = mousse_net_core::relay::ObserveSecret::from_bytes(secret);
+    let keys = secret.keys();
+    let socket = Arc::new(
+        tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap(),
+    );
+    let at = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 128];
+        while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+            let Some(probe) = parse_probe(&buf[..n]) else {
+                continue;
+            };
+            let Ok(bytes) = <[u8; 64]>::try_from(&buf[..n]) else {
+                continue;
+            };
+            if probe.token_id != keys.token_id || !probe_mac_ok(&keys.mac_key, &bytes) {
+                continue;
+            }
+            let response = build_response(&keys.mac_key, &probe.nonce, from);
+            let socket = socket.clone();
+            let delay = std::time::Duration::from_millis(
+                delay_ms.load(std::sync::atomic::Ordering::SeqCst),
+            );
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let _ = socket.send_to(&response, from).await;
+            });
+        }
+    });
+    mousse_net_io::relay::ObserveToken::new(secret, at)
+}
+
+/// A phone that offers no address of its own: only what a relay observed.
+/// Loopback stands in for the networks between them (debug builds), so a
+/// punch goes through exactly when this phone was observed, and ends at
+/// once with `NoPath` when it was not.
+fn observed_only_view() -> ViewFn {
+    Arc::new(|_| {
+        (
+            Vec::new(),
+            LanScope {
+                lan_way: true,
+                interfaces: vec![],
+                loopback: true,
+            },
+        )
+    })
+}
+
+/// A computer that offers nothing of its own either and was not observed:
+/// it reaches the phone only at the phone's observed address.
+fn quiet_host_view() -> ViewFn {
+    observed_only_view()
+}
+
+/// The phone's puncher: it observes through relays, as the app's does.
+fn phone_puncher(view: ViewFn) -> Arc<Puncher> {
+    let (socket, inbound) = Socket::new(SocketConfig {
+        v4: (Ipv4Addr::LOCALHOST, 0).into(),
+        ..SocketConfig::default()
+    });
+    let p = Puncher::start(
+        socket,
+        inbound.punch,
+        Arc::new(mousse_net_io::SystemClock::new()),
+        view,
+    );
+    p.attach_observe(inbound.observe);
+    p
+}
+
+/// A paired computer with punch on, and the phone's relayed connection to it.
+async fn relayed_computer(caller: &Caller, view: ViewFn) -> (TestHost, Connection) {
+    let mut host = TestHost::start(new_signer()).await;
+    drop(pair(caller, &mut host, "phone").await);
+    let punch = puncher_on(
+        host.clock.clone(),
+        SocketConfig {
+            v4: (Ipv4Addr::LOCALHOST, 0).into(),
+            ..SocketConfig::default()
+        },
+        view,
+    );
+    punch.serve_host(
+        host.host.clone(),
+        Arc::new(|conn| {
+            tokio::spawn(serve_echo(conn, Arc::new(AtomicUsize::new(0))));
+        }),
+    );
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    {
+        let (h, p) = (host.host.clone(), punch.clone());
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                if let Ok(conn) = h.accept_relay(tcp).await {
+                    serve(h.clone(), p.clone(), conn);
+                }
+            }
+        });
+    }
+    let pipe = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let relayed = within("relayed dial", caller.dial(pipe, host.host.identity()))
+        .await
+        .unwrap();
+    relayed.hello_minor().await;
+    (host, relayed)
+}
+
+/// After a network change on the phone only, two computers come back
+/// through their relays at once, each leg with an observe token, and the
+/// phone punches to both right away, as the app does. Every relay answers,
+/// in 300 ms. The tokens' own observations (started when each token came)
+/// are still running when the punches ask: a punch must use that
+/// observation, not queue a second one for the same token behind every
+/// other on the shared socket, where the last in line ran out of its 1 s
+/// and that computer's attempt went out with no address for the phone.
+/// In either order, both computers are punched to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_computers_back_at_once_each_get_the_phones_observed_address() {
+    for swapped in [false, true] {
+        let caller = Arc::new(new_caller(new_signer()));
+        let (pc, to_pc) = relayed_computer(&caller, quiet_host_view()).await;
+        let (mac, to_mac) = relayed_computer(&caller, quiet_host_view()).await;
+        let phone = phone_puncher(observed_only_view());
+        let rtt = std::time::Duration::from_millis(300);
+        let mut legs = vec![
+            (&pc, &to_pc, observing_relay([1; 32], rtt).await),
+            (&mac, &to_mac, observing_relay([2; 32], rtt).await),
+        ];
+        if swapped {
+            legs.reverse();
+        }
+        for (_, relayed, token) in &legs {
+            phone.set_token(
+                mousse_net_io::punch::Leg::Caller,
+                relayed.id(),
+                token.clone(),
+            );
+        }
+        // The tokens' observations start; the punches come a moment later.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let (first, second) = tokio::join!(
+            within(
+                "first punch",
+                phone.punch(&caller, legs[0].1, legs[0].0.identity())
+            ),
+            within(
+                "second punch",
+                phone.punch(&caller, legs[1].1, legs[1].0.identity())
+            ),
+        );
+        for (n, result) in [first, second].into_iter().enumerate() {
+            let (conn, _) = result.unwrap_or_else(|e| {
+                panic!("punch {n} (swapped {swapped}) had no observed address: {e:?}")
+            });
+            caller.reopened(&conn).unwrap();
+        }
+        pc.stop().await;
+        mac.stop().await;
+    }
+}
+
+/// Both computers on the phone's own network: no observation is needed,
+/// and two punches at once, in either order, both go through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_computers_on_the_same_network_are_both_punched_to_at_once() {
+    for swapped in [false, true] {
+        let caller = Arc::new(new_caller(new_signer()));
+        let (pc, to_pc) = relayed_computer(&caller, loopback_view()).await;
+        let (mac, to_mac) = relayed_computer(&caller, loopback_view()).await;
+        let phone = phone_puncher(loopback_view());
+        let mut legs = [(&pc, &to_pc), (&mac, &to_mac)];
+        if swapped {
+            legs.reverse();
+        }
+        let (first, second) = tokio::join!(
+            within(
+                "first punch",
+                phone.punch(&caller, legs[0].1, legs[0].0.identity())
+            ),
+            within(
+                "second punch",
+                phone.punch(&caller, legs[1].1, legs[1].0.identity())
+            ),
+        );
+        for result in [first, second] {
+            let (conn, _) = result.expect("a LAN punch");
+            caller.reopened(&conn).unwrap();
+        }
+        pc.stop().await;
+        mac.stop().await;
+    }
+}
+
+/// One relay slow to answer (900 ms) holds the shared socket's
+/// observation turn, so the other computer's observation, queued behind
+/// it within the same 1 s, may miss this attempt. Nothing is offered then
+/// (no grant cooldown starts), and the next attempt observes on its own
+/// and goes through: a token always leads to an address or a retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn behind_a_slow_relay_the_other_computer_gets_its_address_on_the_next_try() {
+    let caller = Arc::new(new_caller(new_signer()));
+    let (pc, to_pc) = relayed_computer(&caller, quiet_host_view()).await;
+    let (mac, to_mac) = relayed_computer(&caller, quiet_host_view()).await;
+    let phone = phone_puncher(observed_only_view());
+    let slow = observing_relay([3; 32], std::time::Duration::from_millis(900)).await;
+    let fast = observing_relay([4; 32], std::time::Duration::from_millis(50)).await;
+    phone.set_token(mousse_net_io::punch::Leg::Caller, to_pc.id(), slow);
+    phone.set_token(mousse_net_io::punch::Leg::Caller, to_mac.id(), fast);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let (pc_won, mac_first) = tokio::join!(
+        within("PC punch", phone.punch(&caller, &to_pc, pc.identity())),
+        within("Mac punch", phone.punch(&caller, &to_mac, mac.identity())),
+    );
+    let (conn, _) = pc_won.expect("the slow relay still answered within 1 s");
+    caller.reopened(&conn).unwrap();
+    let conn = match mac_first {
+        Ok((conn, _)) => conn,
+        Err(PunchError::Failed(mousse_net_core::punch::PunchFailure::NoPath)) => {
+            within(
+                "Mac punch again",
+                phone.punch(&caller, &to_mac, mac.identity()),
+            )
+            .await
+            .expect("observed on the retry")
+            .0
+        }
+        Err(e) => panic!("{e:?}"),
+    };
+    caller.reopened(&conn).unwrap();
+    pc.stop().await;
+    mac.stop().await;
+}
+
+/// The phone's network changes while a token's observation runs: that
+/// observation was for the old socket and is not reused. The punch
+/// observes again on the new one and goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_observation_from_before_a_network_change_is_not_reused() {
+    let caller = Arc::new(new_caller(new_signer()));
+    let (mac, to_mac) = relayed_computer(&caller, quiet_host_view()).await;
+    let phone = phone_puncher(observed_only_view());
+    let token = observing_relay([5; 32], std::time::Duration::from_millis(200)).await;
+    phone.socket().local_addr(false).unwrap();
+    phone.set_token(mousse_net_io::punch::Leg::Caller, to_mac.id(), token);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let before = phone.socket().local_addr(false).unwrap();
+    phone.network_changed();
+    let after = phone.socket().local_addr(false).unwrap();
+    assert_ne!(before, after, "rebound");
+    let (conn, _) = within("punch", phone.punch(&caller, &to_mac, mac.identity()))
+        .await
+        .expect("observed again on the new socket");
+    caller.reopened(&conn).unwrap();
+    mac.stop().await;
+}
+
+/// A relayed connection's token is replaced while its first observation
+/// is still waiting for a slow relay: the punch observes with the new
+/// token instead of waiting behind the old run for the socket's turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_token_replaced_mid_observation_is_observed_anew() {
+    let caller = Arc::new(new_caller(new_signer()));
+    let (mac, to_mac) = relayed_computer(&caller, quiet_host_view()).await;
+    let phone = phone_puncher(observed_only_view());
+    let old = observing_relay([6; 32], std::time::Duration::from_millis(5_000)).await;
+    let new = observing_relay([7; 32], std::time::Duration::from_millis(50)).await;
+    phone.set_token(mousse_net_io::punch::Leg::Caller, to_mac.id(), old);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    phone.set_token(mousse_net_io::punch::Leg::Caller, to_mac.id(), new);
+    let (conn, _) = within("punch", phone.punch(&caller, &to_mac, mac.identity()))
+        .await
+        .expect("observed with the new token");
+    caller.reopened(&conn).unwrap();
+    mac.stop().await;
+}
+
+/// The phone's network switches while its punch waits for the token's
+/// observation: the app drops that punch and the socket is rebound. The
+/// old run ends at the change instead of holding the socket's observation
+/// turn for the rest of its 1 s, so the next punch observes on the new
+/// socket (the relay takes 800 ms) and goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_network_switch_drops_the_waiting_punch_and_the_next_observes_anew() {
+    let caller = Arc::new(new_caller(new_signer()));
+    let (mac, to_mac) = relayed_computer(&caller, quiet_host_view()).await;
+    let to_mac = Arc::new(to_mac);
+    let phone = phone_puncher(observed_only_view());
+    let token = observing_relay([8; 32], std::time::Duration::from_millis(800)).await;
+    phone.socket().local_addr(false).unwrap();
+    phone.set_token(mousse_net_io::punch::Leg::Caller, to_mac.id(), token);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let waiting = {
+        let (phone, caller, pin) = (phone.clone(), caller.clone(), mac.identity());
+        let relayed = to_mac.clone();
+        tokio::spawn(async move { phone.punch(&caller, &relayed, pin).await.is_ok() })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    waiting.abort();
+    phone.network_changed();
+    let (conn, _) = within("punch", phone.punch(&caller, &to_mac, mac.identity()))
+        .await
+        .expect("observed again on the new socket");
+    caller.reopened(&conn).unwrap();
+    mac.stop().await;
+}
+
+/// Two callers need the same token's address (a punch and another use of
+/// the same relayed connection); the first starts the observation, the
+/// second waits for it. The first is cancelled part way: the second does
+/// not take that as "no address" but observes itself, within its own 1 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_first_observer_leaves_the_waiting_one_to_observe() {
+    let caller = Arc::new(new_caller(new_signer()));
+    let (mac, to_mac) = relayed_computer(&caller, quiet_host_view()).await;
+    let to_mac = Arc::new(to_mac);
+    let phone = phone_puncher(observed_only_view());
+    // The relay answers nothing at first: the token's own observation
+    // ends with no address and leaves nothing cached.
+    let delay = Arc::new(std::sync::atomic::AtomicU64::new(60_000));
+    let token = observing_relay_with([9; 32], delay.clone()).await;
+    phone.set_token(mousse_net_io::punch::Leg::Caller, to_mac.id(), token);
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    delay.store(400, std::sync::atomic::Ordering::SeqCst);
+    let first = {
+        let (phone, caller, pin, relayed) = (
+            phone.clone(),
+            caller.clone(),
+            mac.identity(),
+            to_mac.clone(),
+        );
+        tokio::spawn(async move { phone.punch(&caller, &relayed, pin).await.is_ok() })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let second = {
+        let (phone, caller, pin, relayed) = (
+            phone.clone(),
+            caller.clone(),
+            mac.identity(),
+            to_mac.clone(),
+        );
+        tokio::spawn(async move { phone.punch(&caller, &relayed, pin).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    first.abort();
+    let (conn, _) = within("second punch", second)
+        .await
+        .unwrap()
+        .expect("the waiting caller observed itself");
+    caller.reopened(&conn).unwrap();
+    mac.stop().await;
+}
+
+/// A punch that joined the token's own observation, which then ends with
+/// no address when its caller's 1 s runs out, does not take that as its
+/// own answer: it observes again in what is left of its 1 s, and a relay
+/// that answers by then gives it its address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_observation_that_ran_out_leaves_the_joined_punch_to_observe() {
+    let caller = Arc::new(new_caller(new_signer()));
+    let (mac, to_mac) = relayed_computer(&caller, quiet_host_view()).await;
+    let to_mac = Arc::new(to_mac);
+    let phone = phone_puncher(observed_only_view());
+    // Nothing answers the token's own observation within its 1 s.
+    let delay = Arc::new(std::sync::atomic::AtomicU64::new(60_000));
+    let token = observing_relay_with([10; 32], delay.clone()).await;
+    phone.set_token(mousse_net_io::punch::Leg::Caller, to_mac.id(), token);
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    // The punch joins that run with 1 s of its own; the relay answers in
+    // 200 ms from before the run ends, so only a fresh probe is answered.
+    let punch = {
+        let (phone, caller, pin) = (phone.clone(), caller.clone(), mac.identity());
+        let relayed = to_mac.clone();
+        tokio::spawn(async move { phone.punch(&caller, &relayed, pin).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    delay.store(200, std::sync::atomic::Ordering::SeqCst);
+    let (conn, _) = within("punch", punch)
+        .await
+        .unwrap()
+        .expect("observed again after the shared run ran out");
+    caller.reopened(&conn).unwrap();
+    mac.stop().await;
+}
