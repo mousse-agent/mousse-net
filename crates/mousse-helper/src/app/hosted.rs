@@ -75,6 +75,7 @@ use super::super::relay_store::{fixed, OldKey};
 use super::{guard, limits, now, resolve, Run, Shared};
 use crate::app::path_report::PathStats;
 use crate::applog;
+use crate::plus::client::Link;
 use crate::plus::lease::{self, Registration, RelayCommand, RelayEvent, StatusEntry};
 use crate::plus::relay_move::{MoveAction, RelayMove};
 use crate::plus::{Failure, Plus};
@@ -282,13 +283,13 @@ pub struct Runtime {
     moved_loaded: bool,
     /// When each host's slot was last read (caller side).
     slot_reads: HashMap<String, u64>,
-    /// TCP connect times of the first home pick (N4), until a path report
-    /// carries them.
-    rtt: Vec<RttSample>,
     /// Path counters of the current report window (N5).
     paths: PathStats,
     /// A report not yet taken by Plus, and when to try again.
     report: Option<(PathReport, u64)>,
+    /// The Plus link `paths` and `report` were counted for: none of
+    /// them is sent under another (see [`Runtime::bind_report`]).
+    report_link: Option<Link>,
     /// When the next re-home check is due (unset until the first fleet).
     rehome_next: Option<u64>,
     /// A nearer relay seen at the last re-home check, and on how many
@@ -297,6 +298,17 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// Bind the report state to `link`, the current Plus link: what was
+    /// counted for another link (or none) is dropped. Whether linked.
+    fn bind_report(&mut self, link: Option<Link>) -> bool {
+        if self.report_link != link {
+            self.paths = PathStats::default();
+            self.report = None;
+            self.report_link = link;
+        }
+        link.is_some()
+    }
+
     /// A late response for an older handle cannot complete this move.
     fn finish_move(&mut self, salt: &str) -> bool {
         if self.moved_for.as_deref() != Some(salt) {
@@ -342,20 +354,28 @@ fn fleet_has(fleet: &[FleetRelay], relay: &str, destination: &str) -> bool {
 /// How long a path report waits after a failed send.
 const REPORT_RETRY_SECS: u64 = 300;
 
-/// An outbound path ended (N5): count it while linked to Plus. A relayed
-/// path counts as hosted when its relay is in this helper's Plus fleet.
+/// The current Plus link, for [`path_ended`]: taken when a path opens.
+pub fn plus_link(shared: &Shared) -> Option<Link> {
+    shared.engine.plus().and_then(|p| p.link())
+}
+
+/// An outbound path opened under Plus link `opened` ended (N5): count it
+/// while still under that link. A relayed path counts as hosted when its
+/// relay is in this helper's Plus fleet.
 pub fn path_ended(
     shared: &Shared,
+    opened: Option<Link>,
     via: Option<&mousse_net_core::relay_endpoint::RelayRoute>,
     quic: bool,
     class: Option<&str>,
     (up, down): (u64, u64),
     cause: &str,
 ) {
-    if !shared.engine.plus().is_some_and(|p| p.is_linked()) {
+    let link = plus_link(shared);
+    let mut rt = guard(&shared.relay.hosted);
+    if !rt.bind_report(link) || opened != link {
         return;
     }
-    let mut rt = guard(&shared.relay.hosted);
     let kind = if quic {
         PathKind::DirectQuic
     } else if let Some(route) = via {
@@ -383,35 +403,27 @@ pub fn path_ended(
 /// Send the path report when one is due (N5).
 async fn report_paths(shared: &Shared, plus: &Plus) {
     let t = now();
+    let link = plus.link();
     let report = {
         let mut rt = guard(&shared.relay.hosted);
+        let Some(link) = link.filter(|_| rt.bind_report(link)) else {
+            return;
+        };
         if rt.report.is_none() {
-            let relays = rt
-                .rtt
-                .iter()
-                .map(|s| RelayRtt {
-                    relay_id: s.relay,
-                    rtt_ms_median: s.median_ms,
-                    samples: s.samples,
-                })
-                .collect();
-            let due = rt.paths.take_due(
-                t,
-                limits().plus_path_report_secs(),
-                relays,
-                random_bytes::<32>(),
-            );
+            let due = rt
+                .paths
+                .take_due(t, limits().plus_path_report_secs(), random_bytes::<32>());
             if let Some(r) = due {
-                rt.rtt.clear();
                 rt.report = Some((r, t));
             }
         }
         match &rt.report {
-            Some((r, at)) if t >= *at => r.clone(),
+            Some((r, at)) if t >= *at => (link, r.clone()),
             _ => return,
         }
     };
-    let keep = match plus.paths_report(&report).await {
+    let (link, report) = report;
+    let keep = match plus.paths_report(link, &report).await {
         Ok(()) => false,
         // An older Plus (minor 0) or a refusal: not worth sending again.
         Err(Failure::Plus(e)) if !e.is_transient() => {
@@ -424,10 +436,12 @@ async fn report_paths(shared: &Shared, plus: &Plus) {
         }
     };
     let mut rt = guard(&shared.relay.hosted);
-    if rt
-        .report
-        .as_ref()
-        .is_some_and(|(r, _)| r.request_id == report.request_id)
+    // Only the same link's same report: a relink meanwhile dropped it.
+    if rt.report_link == Some(link)
+        && rt
+            .report
+            .as_ref()
+            .is_some_and(|(r, _)| r.request_id == report.request_id)
     {
         rt.report = keep.then(|| (report, t.saturating_add(REPORT_RETRY_SECS)));
     }
@@ -612,7 +626,7 @@ async fn pick_home(shared: &Shared, fleet: &[FleetRelay]) -> usize {
         idx = (0..fleet.len().min(PICK_CANDIDATES)).collect();
     }
     let candidates: Vec<&FleetRelay> = idx.iter().map(|i| &fleet[*i]).collect();
-    let medians = measure(shared, &candidates).await;
+    let medians = measure(shared, &candidates, true).await;
     let loads: Vec<FleetLoad> = candidates.iter().map(|f| f.load).collect();
     let i = pick_index(&medians, &loads);
     applog::line(format!(
@@ -625,8 +639,11 @@ async fn pick_home(shared: &Shared, fleet: &[FleetRelay]) -> usize {
 }
 
 /// Time connects to each of `candidates` at once: their medians, in
-/// order. The samples replace those kept for the path report.
-async fn measure(shared: &Shared, candidates: &[&FleetRelay]) -> Vec<Option<u64>> {
+/// order. With `keep` (the first pick) the samples replace those kept for
+/// the path report, when the Plus link is still the one they began under;
+/// a re-home check's leave them until reported.
+async fn measure(shared: &Shared, candidates: &[&FleetRelay], keep: bool) -> Vec<Option<u64>> {
+    let began = plus_link(shared);
     let mut tasks = tokio::task::JoinSet::new();
     for (i, f) in candidates.iter().enumerate() {
         // The same address rules as registering there (§B.4).
@@ -659,11 +676,22 @@ async fn measure(shared: &Shared, candidates: &[&FleetRelay]) -> Vec<Option<u64>
             }
         }
     }
+    let link = plus_link(shared);
     let mut rt = guard(&shared.relay.hosted);
-    if !samples.is_empty() {
-        rt.paths.touch(now());
+    if keep && rt.bind_report(link) && began == link {
+        let relays: Vec<RelayRtt> = samples
+            .into_iter()
+            .map(|s| RelayRtt {
+                relay_id: s.relay,
+                rtt_ms_median: s.median_ms,
+                samples: s.samples,
+            })
+            .collect();
+        // Into the window of the day they were measured.
+        if !relays.is_empty() {
+            rt.paths.set_relays(now(), relays);
+        }
     }
-    rt.rtt = samples;
     medians
 }
 
@@ -722,7 +750,7 @@ async fn rehome_check(
         return None;
     }
     let candidates: Vec<&FleetRelay> = idx.iter().map(|i| &fleet[*i]).collect();
-    let medians = measure(shared, &candidates).await;
+    let medians = measure(shared, &candidates, false).await;
     let target = rehome_target(
         fleet[home_i].rehome,
         medians[0],
@@ -909,6 +937,7 @@ fn stop_all(shared: &Shared) {
     rt.fleet = None;
     rt.fleet_at = None;
     rt.moved_for = None;
+    rt.bind_report(None);
 }
 
 async fn read_fleet(shared: &Shared, plus: &Plus) {
@@ -1844,6 +1873,63 @@ mod pick_tests {
         assert!(!rt.finish_move("old"));
         assert!(rt.finish_move("new"));
         assert!(!rt.finish_move("new"));
+    }
+
+    fn counted(link: Link) -> Runtime {
+        let mut rt = Runtime::default();
+        assert!(rt.bind_report(Some(link)));
+        rt.paths.set_relays(
+            1_790_000_000,
+            vec![RelayRtt {
+                relay_id: [1; 32],
+                rtt_ms_median: 5,
+                samples: 3,
+            }],
+        );
+        rt.paths
+            .record(1_790_000_000, PathKind::Lan, 1, 1, "closed", None);
+        rt.report = Some((
+            rt.paths
+                .clone()
+                .take_due(1_790_086_400, 60, [4; 32])
+                .unwrap(),
+            0,
+        ));
+        rt
+    }
+
+    fn empty(rt: &Runtime) -> bool {
+        let mut paths = rt.paths.clone();
+        rt.report.is_none() && paths.take_due(u64::MAX / 2, 0, [0; 32]).is_none()
+    }
+
+    /// Totals, RTT samples and a pending retry of one link are dropped by
+    /// an unlink or any relink, even to the same endpoint; the same link
+    /// keeps them (and the retry's request id).
+    #[test]
+    fn report_state_is_bound_to_one_link() {
+        let a = crate::plus::client::Plus::test_link([1; 16], 2);
+        let a_again = crate::plus::client::Plus::test_link([1; 16], 4);
+        let b = crate::plus::client::Plus::test_link([2; 16], 6);
+
+        let mut rt = counted(a);
+        assert!(rt.bind_report(Some(a)));
+        assert!(!empty(&rt), "control: the same link keeps its counts");
+        assert_eq!(rt.report.as_ref().unwrap().0.request_id, [4; 32]);
+
+        assert!(!rt.bind_report(None));
+        assert!(empty(&rt), "an unlink drops them");
+        assert!(rt.bind_report(Some(a)), "and they do not come back");
+        assert!(empty(&rt));
+
+        let mut rt = counted(a);
+        assert!(rt.bind_report(Some(a_again)));
+        assert!(empty(&rt), "a fast relink to the same endpoint drops them");
+
+        let mut rt = counted(a);
+        assert!(rt.bind_report(Some(b)));
+        assert!(empty(&rt), "another endpoint's link drops them");
+        assert_eq!(rt.report_link, Some(b));
     }
 
     #[test]

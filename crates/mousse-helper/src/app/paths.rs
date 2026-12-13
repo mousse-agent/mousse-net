@@ -947,7 +947,8 @@ pub async fn dial(
         }
     };
     let fields = json!({"dir": "out", "role": role, "route": route});
-    let no = match shared.add_outbound(conn, gen, fields) {
+    let relayed = via.is_some();
+    let no = match shared.add_outbound_via(conn, gen, via, fields) {
         Ok(no) => no,
         Err(super::Stale::Paused) => return Err(DialError::Paused),
         // A dial checks no route generation: never rerouted.
@@ -955,8 +956,7 @@ pub async fn dial(
             return Err(DialError::NoPeer("forgotten while the path opened".into()))
         }
     };
-    if let Some(route) = via {
-        shared.set_via(no, route);
+    if relayed {
         tokio::spawn(upgrade(shared.clone(), pin, no, gen));
         // Direct QUIC, if it is on (Phase 7 §5.3).
         super::quic::upgrade(shared, pin, no, gen);

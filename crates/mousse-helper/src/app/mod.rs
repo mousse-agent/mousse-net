@@ -310,6 +310,9 @@ struct ConnEntry {
     /// How often `peer.forget` had removed the peer when this was published
     /// ([`Core::peer_gen`]): once it differs, the path is closing.
     gen: u64,
+    /// The Plus link when it was published: its path report counts it only
+    /// under that link.
+    plus_link: Option<crate::plus::client::Link>,
 }
 
 struct StreamEntry {
@@ -761,7 +764,7 @@ impl Shared {
         inbound: bool,
         fields: Value,
     ) -> Result<u64, Stale> {
-        self.publish(conn, inbound, None, None, fields)
+        self.publish(conn, inbound, None, None, None, fields)
     }
 
     /// The routes of `pin` changed (an address set, an approval given or
@@ -792,7 +795,19 @@ impl Shared {
         gen: u64,
         fields: Value,
     ) -> Result<u64, Stale> {
-        self.publish(conn, false, Some(gen), None, fields)
+        self.publish(conn, false, Some(gen), None, None, fields)
+    }
+
+    /// [`Shared::add_outbound`] for a path through relay route `via`, set
+    /// before the path is published so its close always sees it.
+    fn add_outbound_via(
+        self: &Arc<Self>,
+        conn: Connection,
+        gen: u64,
+        via: Option<mousse_net_core::relay_endpoint::RelayRoute>,
+        fields: Value,
+    ) -> Result<u64, Stale> {
+        self.publish(conn, false, Some(gen), None, via, fields)
     }
 
     /// [`Shared::add_outbound`] for a path found on `pin`'s routes at
@@ -804,7 +819,7 @@ impl Shared {
         routes: u64,
         fields: Value,
     ) -> Result<u64, Stale> {
-        self.publish(conn, false, Some(gen), Some(routes), fields)
+        self.publish(conn, false, Some(gen), Some(routes), None, fields)
     }
 
     /// Note that outbound connection `no` runs through a relay route.
@@ -820,9 +835,13 @@ impl Shared {
         inbound: bool,
         gen: Option<u64>,
         routes: Option<u64>,
+        via: Option<mousse_net_core::relay_endpoint::RelayRoute>,
         mut fields: Value,
     ) -> Result<u64, Stale> {
         let identity = *conn.peer();
+        // Read outside the core lock (a file read). A relink meanwhile
+        // only leaves this path out of the report.
+        let plus_link = relay::hosted::plus_link(self);
         let no = {
             let mut core = lock(&self.core);
             // Checked under the lock `watch_pause` closes connections
@@ -872,7 +891,7 @@ impl Shared {
                     inbound,
                     reopen,
                     caller_opened: false,
-                    via: None,
+                    via,
                     class: fields
                         .pointer("/route/class")
                         .and_then(Value::as_str)
@@ -884,6 +903,7 @@ impl Shared {
                     down: 0,
                     net_gen: self.quic.network_gen(),
                     gen,
+                    plus_link,
                 },
             );
             // A connection that agreed a version clears the device's
@@ -951,6 +971,7 @@ impl Shared {
         if !entry.inbound {
             relay::hosted::path_ended(
                 self,
+                entry.plus_link,
                 entry.via.as_ref(),
                 entry.quic,
                 entry.class.as_deref(),

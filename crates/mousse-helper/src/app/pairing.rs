@@ -966,11 +966,8 @@ async fn join(
                 );
             }
             let fields = json!({"dir": "out", "role": role, "route": route});
-            match shared.add_outbound(conn, gen, fields) {
+            match shared.add_outbound_via(conn, gen, via, fields) {
                 Ok(no) => {
-                    if let Some(route) = via {
-                        shared.set_via(no, route);
-                    }
                     json!({
                         "re": id,
                         "identity": hex(ticket.host_identity.as_bytes()),

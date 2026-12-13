@@ -147,6 +147,15 @@ struct PlusFile {
     admission_requests: BTreeMap<String, String>,
 }
 
+/// One link to Plus: the endpoint id and the link generation of this
+/// client (bumped on every link and unlink, so a relink to the same id is
+/// another link). Work bound to one link does not run under another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Link {
+    endpoint: [u8; 16],
+    generation: u64,
+}
+
 /// One endpoint's Plus client.
 pub struct Plus {
     dir: PathBuf,
@@ -158,8 +167,11 @@ pub struct Plus {
     /// Names the keystore entry.
     endpoint_id: String,
     key: Mutex<Option<SoftwareKey>>,
-    token: Mutex<Option<(String, u64)>>,
-    file: Mutex<()>,
+    /// The access token, its expiry and the link it was issued for.
+    token: Mutex<Option<(String, u64, Link)>>,
+    /// Held while `plus.json` changes. It guards the link generation (see
+    /// [`Link`]), which moves with each change of the endpoint id there.
+    file: Mutex<u64>,
     events: mpsc::UnboundedSender<Json>,
     polling: Mutex<bool>,
     /// Plus could not be reached since this time (Unix seconds).
@@ -217,7 +229,7 @@ impl Plus {
             endpoint_id: endpoint_id.to_owned(),
             key: Mutex::new(None),
             token: Mutex::new(None),
-            file: Mutex::new(()),
+            file: Mutex::new(0),
             events,
             polling: Mutex::new(false),
             outage: Mutex::new(None),
@@ -266,12 +278,16 @@ impl Plus {
     }
 
     fn update<T>(&self, change: impl FnOnce(&mut PlusFile) -> T) -> Result<T, Failure> {
-        let _lock = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        let mut generation = self.file.lock().unwrap_or_else(|e| e.into_inner());
         let mut file = self.load();
+        let before = file.endpoint_id.clone();
         let out = change(&mut file);
         file.version = 1;
         let bytes = serde_json::to_vec(&file).map_err(|e| Failure::Local(e.to_string()))?;
         write_atomic(&self.path(), &bytes).map_err(|e| Failure::Local(e.to_string()))?;
+        if file.endpoint_id != before {
+            *generation = generation.wrapping_add(1);
+        }
         Ok(out)
     }
 
@@ -408,6 +424,27 @@ impl Plus {
         Ok(Answer::decode(&response.body)?)
     }
 
+    /// A link for tests of work bound to one.
+    #[cfg(test)]
+    pub fn test_link(endpoint: [u8; 16], generation: u64) -> Link {
+        Link {
+            endpoint,
+            generation,
+        }
+    }
+
+    /// The current link, `None` while not linked.
+    /// Read under the file lock, so the endpoint and generation are of
+    /// the same file state.
+    pub fn link(&self) -> Option<Link> {
+        let generation = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        let endpoint = unhex(&self.load().endpoint_id?).ok()?.try_into().ok()?;
+        Some(Link {
+            endpoint,
+            generation: *generation,
+        })
+    }
+
     fn linked_id(&self) -> Result<[u8; 16], Failure> {
         let file = self.load();
         let id = file.endpoint_id.ok_or(Failure::NotLinked)?;
@@ -417,38 +454,70 @@ impl Plus {
             .ok_or_else(|| Failure::Local("stored endpoint id".into()))
     }
 
-    async fn token(&self, fresh: bool) -> Result<String, Failure> {
+    /// An access token and the link it is for. A token is kept only for
+    /// the link it was asked for under.
+    async fn token(&self, fresh: bool) -> Result<(String, Link), Failure> {
         let now = self.now();
         if !fresh {
-            if let Some((t, exp)) = self.token.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-                if now < exp {
-                    return Ok(t);
+            let cached = self.token.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some((t, exp, link)) = cached {
+                if now < exp && self.link() == Some(link) {
+                    return Ok((t, link));
                 }
             }
         }
         // The key first: a lost one unlinks.
         let key = self.key()?;
-        let endpoint = self.linked_id()?;
+        let link = self.link().ok_or(Failure::NotLinked)?;
         let nonce = random_bytes::<16>();
-        let body = wire::token_request(&key, &endpoint, &self.transport.origin().text, now, &nonce);
+        let body = wire::token_request(
+            &key,
+            &link.endpoint,
+            &self.transport.origin().text,
+            now,
+            &nonce,
+        );
         let answer = self.call("/v1/token", Some(&body), None).await?;
         let token = answer.text(1)?;
         let expires = answer.uint(2)?;
-        *self.token.lock().unwrap_or_else(|e| e.into_inner()) = Some((token.clone(), expires));
-        Ok(token)
+        // Not kept when the link changed while it was asked for (and kept
+        // tagged with its link, so it serves no other).
+        if self.link() == Some(link) {
+            *self.token.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((token.clone(), expires, link));
+        }
+        Ok((token, link))
     }
 
     /// A request with a bearer token; a refused token is renewed once.
     async fn bearer(&self, path: &str, body: Option<&[u8]>) -> Result<Answer, Failure> {
-        let token = self.token(false).await?;
-        match self
-            .call(path, body, Some(&format!("Bearer {token}")))
-            .await
-        {
+        self.bearer_as(None, path, body).await
+    }
+
+    /// [`Plus::bearer`], only under `link` when given: a token of another
+    /// link is never used (the call fails as not linked).
+    async fn bearer_as(
+        &self,
+        link: Option<Link>,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<Answer, Failure> {
+        let for_link = |fresh| async move {
+            if link.is_some_and(|l| self.link() != Some(l)) {
+                return Err(Failure::NotLinked);
+            }
+            let (token, got) = self.token(fresh).await?;
+            // Also when the link changed while the token was asked for.
+            if link.is_some_and(|l| l != got || self.link() != Some(l)) {
+                return Err(Failure::NotLinked);
+            }
+            Ok(format!("Bearer {token}"))
+        };
+        let auth = for_link(false).await?;
+        match self.call(path, body, Some(&auth)).await {
             Err(Failure::Plus(e)) if e.status == 401 => {
-                let token = self.token(true).await?;
-                self.call(path, body, Some(&format!("Bearer {token}")))
-                    .await
+                let auth = for_link(true).await?;
+                self.call(path, body, Some(&auth)).await
             }
             other => other,
         }
@@ -689,8 +758,9 @@ impl Plus {
 
     /// A path report (`POST /v1/paths/report`, API minor 1). Retried with
     /// the same request id until it lands.
-    pub async fn paths_report(&self, report: &PathReport) -> Result<(), Failure> {
-        self.bearer("/v1/paths/report", Some(&report.encode()))
+    /// Sent only under `link`, the link the report was counted for.
+    pub async fn paths_report(&self, link: Link, report: &PathReport) -> Result<(), Failure> {
+        self.bearer_as(Some(link), "/v1/paths/report", Some(&report.encode()))
             .await?;
         Ok(())
     }
@@ -923,6 +993,63 @@ mod tests {
                 return;
             }
         }
+    }
+
+    /// A report bound to a link is never sent under a later one, nor
+    /// with its token, even when the relink is quick; the new link's report
+    /// goes through.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_of_an_earlier_link_is_not_sent_under_the_next() {
+        use crate::plus::tests::{linked, temp_dir};
+        let standin = crate::plus::plus_standin::PlusStandIn::start();
+        let dir = temp_dir("reportlink");
+        let (plus, mut rx) = linked(&standin, &dir).await;
+        let first = plus.link().expect("linked");
+        assert_eq!(plus.link(), Some(first), "stable while linked");
+        let report = PathReport {
+            request_id: [9; 32],
+            day: "20261213".into(),
+            paths: Vec::new(),
+            relays: Vec::new(),
+        };
+        plus.token(false).await.expect("a token for the first link");
+        plus.unlink().await.unwrap();
+        assert_eq!(plus.link(), None);
+        assert_eq!(
+            plus.paths_report(first, &report).await,
+            Err(Failure::NotLinked)
+        );
+        // Relink at once on the same client.
+        let started = plus.link_start().await.unwrap();
+        assert!(standin.approve(&started.user_code).is_some());
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(ev) = rx.recv().await {
+                if ev["ev"] == "plus.link" && ev["state"] == "approved" {
+                    return;
+                }
+            }
+            panic!("events ended before the relink");
+        })
+        .await
+        .expect("relinked in time");
+        let second = plus.link().expect("linked again");
+        assert_ne!(first, second);
+        assert_eq!(
+            plus.paths_report(first, &report).await,
+            Err(Failure::NotLinked),
+            "the earlier link's report stays out of the new link"
+        );
+        let (_, got) = plus.token(false).await.unwrap();
+        assert_eq!(got, second, "tokens are the new link's");
+        assert_eq!(
+            standin.request_count("/v1/paths/report"),
+            0,
+            "no earlier-link report reached Plus"
+        );
+        // Must-fail control: the current link's report is sent and taken.
+        assert_eq!(plus.paths_report(second, &report).await, Ok(()));
+        assert_eq!(standin.request_count("/v1/paths/report"), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A Plus key found lost (its Keychain item gone) unlinks here, is set
