@@ -1755,3 +1755,35 @@ async fn a_cancelled_first_observer_leaves_the_waiting_one_to_observe() {
     caller.reopened(&conn).unwrap();
     mac.stop().await;
 }
+
+/// A punch that joined the token's own observation, which then ends with
+/// no address when its caller's 1 s runs out, does not take that as its
+/// own answer: it observes again in what is left of its 1 s, and a relay
+/// that answers by then gives it its address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_observation_that_ran_out_leaves_the_joined_punch_to_observe() {
+    let caller = Arc::new(new_caller(new_signer()));
+    let (mac, to_mac) = relayed_computer(&caller, quiet_host_view()).await;
+    let to_mac = Arc::new(to_mac);
+    let phone = phone_puncher(observed_only_view());
+    // Nothing answers the token's own observation within its 1 s.
+    let delay = Arc::new(std::sync::atomic::AtomicU64::new(60_000));
+    let token = observing_relay_with([10; 32], delay.clone()).await;
+    phone.set_token(mousse_net_io::punch::Leg::Caller, to_mac.id(), token);
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    // The punch joins that run with 1 s of its own; the relay answers in
+    // 200 ms from before the run ends, so only a fresh probe is answered.
+    let punch = {
+        let (phone, caller, pin) = (phone.clone(), caller.clone(), mac.identity());
+        let relayed = to_mac.clone();
+        tokio::spawn(async move { phone.punch(&caller, &relayed, pin).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    delay.store(200, std::sync::atomic::Ordering::SeqCst);
+    let (conn, _) = within("punch", punch)
+        .await
+        .unwrap()
+        .expect("observed again after the shared run ran out");
+    caller.reopened(&conn).unwrap();
+    mac.stop().await;
+}

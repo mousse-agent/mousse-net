@@ -594,7 +594,7 @@ impl Puncher {
                     .filter(|(_, gen)| *gen == generation)
                     .map(|(rx, _)| rx.clone());
                 match joined {
-                    Some(rx) => (None, entry.serial, Err(rx)),
+                    Some(rx) => (None, entry.serial, Err((rx, entry.serial))),
                     None => {
                         let (tx, rx) = watch::channel(None);
                         entry.running = Some((rx, generation));
@@ -604,17 +604,30 @@ impl Puncher {
             };
             let tx = match tx {
                 Ok(tx) => tx,
-                Err(mut rx) => {
+                Err((mut rx, joined_serial)) => {
                     let ended = tokio::time::timeout_at(deadline, rx.wait_for(Option::is_some))
                         .await
                         .ok()?
                         .ok()
                         .and_then(|ended| *ended);
                     match ended {
-                        Some(RunEnd::Done(result)) => return result,
-                        // The run was dropped part way (its caller was
-                        // cancelled): observe here, in what is left of the 1 s.
-                        Some(RunEnd::Abandoned) | None => continue,
+                        // Delivered only if the token and the socket are
+                        // still the ones the run observed for: a result for
+                        // a replaced token is not this device's address now.
+                        Some(RunEnd::Done(Some(addr)))
+                            if self.socket.generation() == generation
+                                && lock(&self.tokens)
+                                    .get(&key)
+                                    .is_some_and(|e| e.serial == joined_serial) =>
+                        {
+                            return Some(addr)
+                        }
+                        // No result from that run (it ran out of its own
+                        // caller's time, or its token or socket went), a
+                        // result for a token or socket that is gone, or the
+                        // run dropped part way: observe here, in what is
+                        // left of this caller's 1 s.
+                        _ => continue,
                     }
                 }
             };
@@ -661,6 +674,17 @@ impl Puncher {
         // that matter now are not kept waiting behind it.
         let mut sockets = self.socket.subscribe();
         let mut changes = self.token_changes.subscribe();
+        // A change just before the subscriptions would not wake them: check
+        // once now, before the probe takes the turn.
+        let current = || {
+            self.socket.generation() == generation
+                && lock(&self.tokens)
+                    .get(&key)
+                    .is_some_and(|e| e.serial == serial)
+        };
+        if !current() {
+            return None;
+        }
         let gone = async {
             loop {
                 tokio::select! {
