@@ -28,7 +28,7 @@
 //! Shared by every connection of the endpoint, it also carries each
 //! connection's version decision ([`HelloSeen`]) to whoever watches them.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mousse_net_core::identity::IdentityPublicKey;
@@ -98,6 +98,34 @@ impl AppStreamsHold<'_> {
     /// App streams open now, and none can open while this is held.
     pub fn app_streams(&self) -> usize {
         self.0.app
+    }
+}
+
+/// Whether app streams may open on the connections of one path, such as
+/// a relay being retired. The path's connections share it (see
+/// [`Host::accept_relay_gated`](crate::Host::accept_relay_gated)). Once
+/// closed, no app stream opens on them from either side; streams already
+/// open stay, and engine, control and bot streams still open. Connections
+/// of other paths are not affected. Close it while holding
+/// [`StreamAdmission::hold_app_streams`] to make a decision on the open
+/// count and the closing one step: every admission after the hold sees it.
+#[derive(Clone, Debug, Default)]
+pub struct AppGate(Arc<AtomicBool>);
+
+impl AppGate {
+    /// An open gate.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// No app stream opens through this gate from now on.
+    pub fn close(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether [`AppGate::close`] was called.
+    pub fn is_closed(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
     }
 }
 
@@ -241,10 +269,11 @@ impl StreamAdmission {
         self.refused.load(Ordering::Relaxed)
     }
 
-    /// A new connection's share.
-    pub(crate) fn connection(self: &Arc<Self>) -> ConnStreams {
+    /// A new connection's share; its app streams also pass `gate`.
+    pub(crate) fn connection(self: &Arc<Self>, gate: Option<AppGate>) -> ConnStreams {
         ConnStreams {
             admission: self.clone(),
+            gate,
             open: Arc::new(AtomicUsize::new(0)),
             engine_open: Arc::new(AtomicUsize::new(0)),
             control_open: Arc::new(AtomicUsize::new(0)),
@@ -282,6 +311,8 @@ impl StreamAdmission {
 /// One connection's places.
 pub(crate) struct ConnStreams {
     admission: Arc<StreamAdmission>,
+    /// The path's gate for app streams, if it has one.
+    gate: Option<AppGate>,
     /// Changed only under the admission's lock.
     open: Arc<AtomicUsize>,
     /// Engine streams open on this connection.
@@ -303,14 +334,16 @@ impl ConnStreams {
         }
     }
 
-    /// A place for one more app stream, if both caps allow it.
+    /// A place for one more app stream, if both caps and the path's gate
+    /// allow it. The gate is read under the lock a hold takes.
     pub(crate) fn try_admit(&self) -> Option<Arc<StreamPermit>> {
         let mut open = self
             .admission
             .open
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if open.app >= self.admission.per_endpoint
+        if self.gate.as_ref().is_some_and(AppGate::is_closed)
+            || open.app >= self.admission.per_endpoint
             || self.open.load(Ordering::Relaxed) >= self.admission.per_connection
         {
             return None;
@@ -447,7 +480,7 @@ mod tests {
     #[test]
     fn an_app_stream_waits_while_admission_is_held() {
         let a = StreamAdmission::new(&limits(4, 4));
-        let conn = a.connection();
+        let conn = a.connection(None);
         let hold = a.hold_app_streams();
         assert_eq!(hold.app_streams(), 0);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -467,6 +500,45 @@ mod tests {
         assert_eq!(a.open_streams(), 1);
     }
 
+    /// A gate closed under a hold: an app open waiting on the hold is
+    /// refused once it is dropped, on that path's connections only. A
+    /// stream already open stays, other rooms still admit, and another
+    /// path's connection is not affected.
+    #[test]
+    fn a_gate_closed_under_a_hold_refuses_later_app_streams_on_its_path_only() {
+        let a = StreamAdmission::new(&limits(4, 8));
+        let gate = AppGate::new();
+        let retiring = a.connection(Some(gate.clone()));
+        let other = a.connection(None);
+        let open = retiring.try_admit().expect("open before the close");
+        let hold = a.hold_app_streams();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let opener = std::thread::spawn(move || {
+            tx.send(retiring.try_admit().is_some()).unwrap();
+            retiring
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "opened during the hold"
+        );
+        assert_eq!(hold.app_streams(), 1);
+        gate.close();
+        drop(hold);
+        assert!(
+            !rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+            "an app stream opened past the closed gate"
+        );
+        let retiring = opener.join().unwrap();
+        assert_eq!(a.open_streams(), 1, "the open stream stays");
+        assert!(retiring.try_admit_engine().is_some());
+        assert!(retiring.try_admit_control().is_some());
+        assert!(retiring.try_admit_bot().is_some());
+        assert!(other.try_admit().is_some(), "another path is not gated");
+        drop(open);
+        assert!(retiring.try_admit().is_none(), "closed for good");
+    }
+
     fn limits(per_conn: u64, per_endpoint: u64) -> Limits {
         Limits::DEFAULT
             .with_overrides(&[
@@ -479,8 +551,8 @@ mod tests {
     #[test]
     fn both_caps_apply_and_places_free_when_every_holder_lets_go() {
         let admission = StreamAdmission::new(&limits(2, 3));
-        let a = admission.connection();
-        let b = admission.connection();
+        let a = admission.connection(None);
+        let b = admission.connection(None);
         let a1 = a.try_admit().unwrap();
         let _a2 = a.try_admit().unwrap();
         assert!(a.try_admit().is_none(), "connection cap");
@@ -497,7 +569,7 @@ mod tests {
     #[test]
     fn engine_streams_have_their_own_places() {
         let admission = StreamAdmission::new(&limits(1, 1));
-        let a = admission.connection();
+        let a = admission.connection(None);
         let _app = a.try_admit().unwrap();
         assert!(a.try_admit().is_none());
         let engine: Vec<_> = (0..4).map(|_| a.try_admit_engine().unwrap()).collect();
@@ -537,7 +609,7 @@ mod tests {
                 ])
                 .unwrap(),
         );
-        let a = admission.connection();
+        let a = admission.connection(None);
         let _hello = a.try_admit_in(Room::of("mousse.hello")).expect("hello");
         let call = a
             .try_admit_in(Room::of("mousse.rpc"))
@@ -569,8 +641,8 @@ mod tests {
                 ])
                 .unwrap(),
         );
-        let a = admission.connection();
-        let b = admission.connection();
+        let a = admission.connection(None);
+        let b = admission.connection(None);
         // Threads fill both app caps.
         let _app: Vec<_> = (0..2).map(|_| a.try_admit_in(Room::App).unwrap()).collect();
         let _b_app = b.try_admit_in(Room::App).unwrap();

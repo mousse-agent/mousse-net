@@ -52,7 +52,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tokio_rustls::TlsStream;
 
-use crate::admission::{ConnStreams, HelloSeen, Room, StreamAdmission, StreamPermit};
+use crate::admission::{AppGate, ConnStreams, HelloSeen, Room, StreamAdmission, StreamPermit};
 use crate::clock::Clock;
 use crate::error::NetError;
 use crate::limits::{ms, CoreLimits, Limits};
@@ -1121,6 +1121,8 @@ pub(crate) struct Start<P: Pipe> {
     pub streams: Arc<StreamAdmission>,
     /// A direct QUIC path's transport counters, for the dead-path watchdog.
     pub probe: Option<PathProbe>,
+    /// The path's gate for app streams ([`AppGate`]), if it has one.
+    pub gate: Option<AppGate>,
 }
 
 /// A command sender for a driver that is about to start. The host registers
@@ -1191,7 +1193,7 @@ pub(crate) fn spawn<P: Pipe>(
             &mux_limits(&start.limits, &start.streams),
         ),
         limits: DriverLimits::new(&start.limits),
-        admit: start.streams.connection(),
+        admit: start.streams.connection(start.gate),
         permits: HashMap::new(),
         deadline: Deadline::new(start.deadline, &*start.clock),
         clock: start.clock,
@@ -2460,6 +2462,17 @@ mod tests {
         streams: Arc<StreamAdmission>,
         probe: Option<PathProbe>,
     ) -> (Connection, Peer, Valve, Arc<ManualClock>) {
+        connected_gated(deadline_in, limits, streams, probe, None).await
+    }
+
+    /// [`connected_probed`], its app streams passing `gate`.
+    async fn connected_gated(
+        deadline_in: u64,
+        limits: Limits,
+        streams: Arc<StreamAdmission>,
+        probe: Option<PathProbe>,
+        gate: Option<AppGate>,
+    ) -> (Connection, Peer, Valve, Arc<ManualClock>) {
         let clock = Arc::new(ManualClock::new());
         let cert = |clock: Arc<ManualClock>| {
             CertManager::new(Arc::new(SoftwareKey::generate(&mut os_rng())), clock)
@@ -2498,6 +2511,7 @@ mod tests {
                 limits,
                 streams,
                 probe,
+                gate,
             },
             Box::new(OpenRole),
             cmd_tx,
@@ -3019,6 +3033,68 @@ mod tests {
             )
             .await
         );
+    }
+
+    /// A connection of a path whose gate closes: the app stream already
+    /// open stays and still carries data, a later app open from the peer
+    /// is refused and one from this side fails, and other rooms still open.
+    #[tokio::test]
+    async fn a_closed_gate_refuses_new_app_streams_and_keeps_open_ones() {
+        let admission = StreamAdmission::new(&Limits::DEFAULT);
+        let gate = AppGate::new();
+        let (conn, mut peer, _valve, _clock) = connected_gated(
+            3_600,
+            Limits::DEFAULT,
+            admission.clone(),
+            None,
+            Some(gate.clone()),
+        )
+        .await;
+        let before = peer
+            .mux
+            .open_stream(PriorityClass::Interactive, "terminal")
+            .unwrap();
+        peer.flush().await;
+        let mut open = within("the first stream", conn.accept_stream())
+            .await
+            .unwrap();
+        {
+            let _hold = admission.hold_app_streams();
+            gate.close();
+        }
+        let after = peer
+            .mux
+            .open_stream(PriorityClass::Interactive, "terminal")
+            .unwrap();
+        peer.mux
+            .open_stream(PriorityClass::Interactive, "mousse.botsub")
+            .unwrap();
+        peer.mux.send(before, b"still here").unwrap();
+        peer.flush().await;
+        assert!(
+            within(
+                "the refusal",
+                peer.read_until(|f| matches!(
+                    f,
+                    Frame::Reset { stream, code: ErrorCode::RefusedStream } if *stream == after
+                ))
+            )
+            .await
+        );
+        let bot = within("the bot stream", conn.accept_stream())
+            .await
+            .unwrap();
+        assert_eq!(bot.label(), "mousse.botsub");
+        let got = within("data on the open stream", open.reader.read())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got[..], b"still here");
+        assert!(conn
+            .open_stream(PriorityClass::Interactive, "terminal")
+            .await
+            .is_err());
+        assert_eq!(admission.open_streams(), 1);
     }
 
     /// A peer splitting its data into one-byte DATA frames while nobody

@@ -762,6 +762,38 @@ fn plus_hosted_a_first_pick_skips_a_full_relay() {
     assert!(fleet.handles_on(0).is_empty());
 }
 
+/// Every relay full: no home is taken (a full relay takes no new homes),
+/// also over a later fleet read; once a read lists a relay with room, that
+/// one becomes the home.
+#[test]
+fn plus_hosted_no_first_home_while_every_relay_is_full() {
+    let fleet = Fleet::start(2);
+    fleet.list_hinted(&[(0, 2, false), (1, 2, false)]);
+    let a_end = Endpoint::init("hrhn");
+    let mut a = app_raw(
+        &a_end,
+        "hostA",
+        &fleet.plus.url(),
+        &manual_clock(),
+        &[("PLUS_FLEET_REFRESH_SECS", "60")],
+    );
+    link(&mut a, &fleet);
+    let reads = |f: &Fleet| f.plus.request_count("/v1/relays");
+    fleet.until("the first fleet read", |f| reads(f) >= 1);
+    advance(&mut a, 61);
+    fleet.until("a second fleet read", |f| reads(f) >= 2);
+    stays_unstaged(&fleet, 0, "a home on a full relay");
+    stays_unstaged(&fleet, 1, "a home on a full relay");
+    assert_eq!(fleet.plus.request_count("/v1/relay-admission"), 0);
+    // Relay 1 has room again: the next read makes it the home.
+    fleet.list_hinted(&[(0, 2, false), (1, 0, false)]);
+    advance(&mut a, 61);
+    fleet.until("a handle admitted on relay 1", |f| {
+        f.handles_on(1).len() == 1
+    });
+    assert!(fleet.handles_on(0).is_empty());
+}
+
 /// [`REHOME`] with the default day-long stage.
 const REHOME_STAGED: [(&str, &str); 4] = [
     ("PLUS_REHOME_CHECK_SECS", "60"),

@@ -1731,7 +1731,7 @@ where
     /// [`Host::accept_admitted`]. No listener accepted it, so it is not
     /// answered Pair with IP.
     pub async fn accept<P: Pipe>(&self, pipe: P) -> Result<Connection, NetError> {
-        self.register(pipe, ListenerKind::Tcp, None, None, None)
+        self.register(pipe, ListenerKind::Tcp, None, None, None, None)
             .await
     }
 
@@ -1739,7 +1739,19 @@ where
     /// [`ListenerKind::Relay`] and holds no pre-auth place here (the relay
     /// admitted it). Pair with IP is never answered on it.
     pub async fn accept_relay<P: Pipe>(&self, pipe: P) -> Result<Connection, NetError> {
-        self.register(pipe, ListenerKind::Relay, None, None, None)
+        self.register(pipe, ListenerKind::Relay, None, None, None, None)
+            .await
+    }
+
+    /// [`Host::accept_relay`] for a circuit of a path whose app streams
+    /// pass `gate`: once it is closed, no app stream opens on the
+    /// connection ([`AppGate`](crate::AppGate)).
+    pub async fn accept_relay_gated<P: Pipe>(
+        &self,
+        pipe: P,
+        gate: crate::AppGate,
+    ) -> Result<Connection, NetError> {
+        self.register(pipe, ListenerKind::Relay, None, None, None, Some(gate))
             .await
     }
 
@@ -1752,7 +1764,8 @@ where
         slot: PreAuthSlot,
     ) -> Result<Connection, NetError> {
         let kind = slot.kind();
-        self.register(pipe, kind, Some(slot), None, None).await
+        self.register(pipe, kind, Some(slot), None, None, None)
+            .await
     }
 
     /// [`Host::accept_admitted`] for a direct QUIC path (Phase 7): the
@@ -1775,6 +1788,7 @@ where
             Some(slot),
             Some((peer, grant, attempt_live)),
             probe,
+            None,
         )
         .await
     }
@@ -1786,6 +1800,7 @@ where
         slot: Option<PreAuthSlot>,
         expect: Option<(IdentityPublicKey, GrantId, &(dyn Fn() -> bool + Sync))>,
         probe: Option<crate::conn::PathProbe>,
+        gate: Option<crate::AppGate>,
     ) -> Result<Connection, NetError> {
         let own = self.shared.certs.current()?;
         let (stream, handshake) =
@@ -1876,6 +1891,7 @@ where
                 limits: self.shared.limits,
                 streams: self.shared.streams.clone(),
                 probe,
+                gate,
             },
             Box::new(role),
             cmd_tx,

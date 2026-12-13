@@ -52,7 +52,7 @@ pub mod tls;
 pub mod upgrade;
 pub mod watch;
 
-pub use admission::{HelloSeen, Room, StreamAdmission, BOT_LABELS};
+pub use admission::{AppGate, HelloSeen, Room, StreamAdmission, BOT_LABELS};
 #[cfg(mousse_test_hooks)]
 pub use caller::DirectDialPause;
 pub use caller::{

@@ -17,9 +17,11 @@
 //! (three tries each) to up to eight fleet candidates, all at once, and the
 //! lowest median wins, except that a candidate Plus lists earlier whose
 //! median is within max(15 ms, 20 %) of it wins instead (Plus orders about
-//! as near relays by headroom). Relays Plus marks full are not candidates,
-//! and busy ones only when no normal one connects; when none connects it
-//! takes Plus's order. The samples are kept for the path report.
+//! as near relays by headroom). Relays Plus marks full are not candidates
+//! (with every relay full, no home is taken until a fleet read lists one
+//! with room), and busy ones only when no normal one connects; when none
+//! connects it takes Plus's order. The samples are kept for the path
+//! report.
 //!
 //! **Re-homing.** About every `MOUSSE_NET_PLUS_REHOME_CHECK_SECS`
 //! (jittered), and at least `MOUSSE_NET_PLUS_REHOME_COOLDOWN_SECS` after
@@ -47,7 +49,9 @@
 //! comes after `MOUSSE_NET_VIA_RELAY_MOVE_STAGE_SECS`, or at once if the old
 //! relay is gone: the old registrations `RELEASE` and end, the old route
 //! leaves the manifest, and only then is the new relay funded
-//! ([`crate::plus::relay_move`]).
+//! ([`crate::plus::relay_move`]). From the cutover no new app stream opens
+//! on the old relay's circuits ([`AppGates`]): a re-home cuts over only
+//! with no app stream open, and none starts on a path being released.
 //!
 //! **Directory slots (§B.12).** A caller whose routes all fail reads the
 //! host's directory slot (at most once per `MOUSSE_NET_PLUS_SLOT_READ_SECS`)
@@ -66,7 +70,7 @@ use mousse_net_core::relay_endpoint::{derive_key, RelayEndpoint, REGISTRATION_KE
 use mousse_net_io::relay::{Proof, RelayError, TargetCommand, TargetEvent, TargetLink};
 use mousse_net_io::rng::random_bytes;
 use mousse_net_io::store::{hex, identity_from_hex, unhex, write_atomic, write_atomic_checked};
-use mousse_net_io::SystemClock;
+use mousse_net_io::{AppGate, SystemClock};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
@@ -176,6 +180,36 @@ struct LeasesFile {
     version: u32,
     #[serde(default)]
     handles: std::collections::BTreeMap<String, LeaseEntry>,
+}
+
+/// Each relay's gate for app streams on the circuits it brings
+/// ([`AppGate`]). A cutover closes the old home's under the admission hold
+/// that decided it, so no app stream opens on a path being released (a
+/// proactive move happens only with none open); its circuits keep their
+/// other streams until the release ends them, and callers reach this host
+/// over its other routes. A relay that is home or staged again gets a new,
+/// open gate; circuits that kept the closed one stay closed.
+#[derive(Default)]
+pub struct AppGates(std::sync::Mutex<HashMap<String, AppGate>>);
+
+impl AppGates {
+    /// The gate for circuits of `relay` (opened if it has none).
+    pub fn get(&self, relay: &str) -> AppGate {
+        guard(&self.0).entry(relay.to_owned()).or_default().clone()
+    }
+
+    /// No app stream opens on `relay`'s circuits from now on.
+    fn retire(&self, relay: &str) {
+        guard(&self.0).entry(relay.to_owned()).or_default().close();
+    }
+
+    /// `relay` is home or staged: its new circuits take app streams.
+    fn reopen(&self, relay: &str) {
+        let mut gates = guard(&self.0);
+        if gates.get(relay).is_some_and(AppGate::is_closed) {
+            gates.insert(relay.to_owned(), AppGate::new());
+        }
+    }
 }
 
 /// Read-change-write steps on the leases file run one at a time.
@@ -694,16 +728,19 @@ async fn connect_times(addr: std::net::SocketAddr) -> Vec<u64> {
 }
 
 /// N4: measure the first candidates of `fleet` that are not full and
-/// return the index (in `fleet`) of the one to take as home. The samples
-/// are kept for the path report of `link`, the link `fleet` was read
-/// under.
-async fn pick_home(shared: &Shared, fleet: &[FleetRelay], link: Option<Link>) -> usize {
-    let mut idx: Vec<usize> = (0..fleet.len())
+/// return the index (in `fleet`) of the one to take as home; none while
+/// every relay is full (a full relay takes no new homes, A.7), so the
+/// helper stays without one until a fleet read lists a relay with room.
+/// The samples are kept for the path report of `link`, the link `fleet`
+/// was read under.
+async fn pick_home(shared: &Shared, fleet: &[FleetRelay], link: Option<Link>) -> Option<usize> {
+    let idx: Vec<usize> = (0..fleet.len())
         .filter(|i| fleet[*i].load != FleetLoad::Full)
         .take(PICK_CANDIDATES)
         .collect();
     if idx.is_empty() {
-        idx = (0..fleet.len().min(PICK_CANDIDATES)).collect();
+        applog::line("hosted relays: every relay in the fleet is full; no home yet");
+        return None;
     }
     let candidates: Vec<&FleetRelay> = idx.iter().map(|i| &fleet[*i]).collect();
     let medians = measure(shared, &candidates, link).await;
@@ -715,7 +752,15 @@ async fn pick_home(shared: &Shared, fleet: &[FleetRelay], link: Option<Link>) ->
         candidates.len(),
         candidates.get(i).map_or("none", |f| f.relay.as_str())
     ));
-    idx.get(i).copied().unwrap_or(0)
+    idx.get(i).or(idx.first()).copied()
+}
+
+/// Whether first-pick samples measured on the fleet read under
+/// `fleet_link` go into the path report of `now`, the current link: only
+/// when it is that same link, whatever link was current when measuring
+/// began.
+fn samples_belong(fleet_link: Option<Link>, now: Option<Link>) -> bool {
+    fleet_link.is_some() && fleet_link == now
 }
 
 /// Time connects to each of `candidates` at once: their medians, in
@@ -764,7 +809,7 @@ async fn measure(
     let mut rt = guard(&shared.relay.hosted);
     let link = plus_link(shared);
     // A measurement of an earlier link's fleet is dropped.
-    if keep.is_some() && keep == link && rt.bind_report(link) {
+    if samples_belong(keep, link) && rt.bind_report(link) {
         let relays: Vec<RelayRtt> = samples
             .into_iter()
             .map(|s| RelayRtt {
@@ -1228,7 +1273,7 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
     let mut file = load(shared);
     // N4: no home yet, so measure the candidates (outside the lock).
     let first_pick = match file.home {
-        None if !fleet.is_empty() => Some(pick_home(shared, &fleet, link).await),
+        None if !fleet.is_empty() => pick_home(shared, &fleet, link).await,
         _ => None,
     };
     // Re-homing, when a check is due (it measures too).
@@ -1265,7 +1310,6 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
         if file.home.is_none() {
             file.home = first_pick
                 .and_then(|i| fleet.get(i))
-                .or(fleet.first())
                 .map(|f| new_relay(f, t));
             if file.home.is_some() {
                 file.rehomed_at = Some(t);
@@ -1437,6 +1481,15 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
         };
         if saved == Saved::Committed {
             rt.before_failed_sync = None;
+            // Still under the hold: the old home's circuits take no new
+            // app stream from here on (see `AppGates`).
+            if cut_over {
+                if let Some(old) = before.home.as_ref() {
+                    if file.home.as_ref().is_none_or(|h| h.relay != old.relay) {
+                        shared.relay.gates.retire(&old.relay);
+                    }
+                }
+            }
             true
         } else {
             if saved == Saved::InPlace {
@@ -1493,6 +1546,9 @@ fn wanted_salts(file: &HostedFile) -> Vec<String> {
 /// and ends. The home relay always asks for blocks, and Plus funds it
 /// only once no other relay holds unfinished ones (A.8: one funded relay).
 fn ensure_runs(shared: &Arc<Shared>, plus: &Arc<Plus>, file: &HostedFile) {
+    for relay in file.home.iter().chain(&file.staged) {
+        shared.relay.gates.reopen(&relay.relay);
+    }
     let wanted_now = wanted_salts(file);
     let leases = leases_load(shared);
     // Forget handles that hold nothing and are not wanted.
@@ -2249,6 +2305,43 @@ mod pick_tests {
         assert_eq!(pick_index(&[Some(12), Some(12)], &n), 0);
         assert_eq!(pick_index(&[None, None], &n), 0);
         assert_eq!(pick_index(&[], &n), 0);
+    }
+
+    /// First-pick samples go only into the report of the link whose fleet
+    /// named the relays: a relink after the fleet was read (even before
+    /// measuring began) drops them, as does an unlink.
+    #[test]
+    fn first_pick_samples_belong_only_to_the_fleet_s_link() {
+        let a = Link::for_test([1; 16], 1);
+        let b = Link::for_test([1; 16], 2);
+        assert!(samples_belong(Some(a), Some(a)));
+        assert!(
+            !samples_belong(Some(a), Some(b)),
+            "relinked: another report"
+        );
+        assert!(!samples_belong(Some(a), None), "unlinked");
+        assert!(!samples_belong(None, None), "a re-home check keeps none");
+        assert!(!samples_belong(None, Some(b)));
+    }
+
+    /// A retired relay's circuits, those open and those that come later,
+    /// take no new app stream; other relays' are untouched; a relay that is
+    /// home or staged again gets an open gate while circuits holding the
+    /// closed one stay closed.
+    #[test]
+    fn a_retired_relay_gates_its_circuits_until_it_is_home_again() {
+        let gates = AppGates::default();
+        let open_before = gates.get("old");
+        let other = gates.get("new");
+        gates.retire("old");
+        assert!(open_before.is_closed());
+        assert!(gates.get("old").is_closed(), "a later circuit of it");
+        assert!(!other.is_closed());
+        gates.reopen("new");
+        assert!(!gates.get("new").is_closed());
+        gates.reopen("old");
+        assert!(!gates.get("old").is_closed());
+        assert!(open_before.is_closed(), "an earlier circuit stays closed");
     }
 
     #[test]

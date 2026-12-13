@@ -158,6 +158,17 @@ pub struct Link {
     generation: u64,
 }
 
+impl Link {
+    /// A link with these parts (tests).
+    #[cfg(test)]
+    pub fn for_test(endpoint: [u8; 16], generation: u64) -> Self {
+        Self {
+            endpoint,
+            generation,
+        }
+    }
+}
+
 /// One endpoint's Plus client.
 pub struct Plus {
     dir: PathBuf,

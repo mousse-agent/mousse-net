@@ -1368,6 +1368,7 @@ where
                 limits: self.limits,
                 streams: self.streams.clone(),
                 probe: None,
+                gate: None,
             },
             Box::new(role),
             cmd_tx,

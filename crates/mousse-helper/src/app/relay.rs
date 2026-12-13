@@ -168,6 +168,9 @@ pub struct State {
     sessions: Mutex<HashMap<String, HashSet<u64>>>,
     /// The hosted relays' registrations (Phase 4).
     hosted: Mutex<hosted::Runtime>,
+    /// Each relay's gate for app streams on the circuits it brings: closed
+    /// for a hosted relay this host cut over from.
+    gates: hosted::AppGates,
 }
 
 fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -210,6 +213,7 @@ impl State {
             bulk: tokio::sync::Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             hosted: Mutex::new(hosted::Runtime::default()),
+            gates: hosted::AppGates::default(),
         }
     }
 
@@ -1011,7 +1015,8 @@ async fn accept_incoming(
     mut pipe: Box<WsPipe>,
 ) {
     let token = pipe.take_observe_token();
-    let conn = match shared.host.accept_relay(pipe).await {
+    let gate = shared.relay.gates.get(&relay);
+    let conn = match shared.host.accept_relay_gated(pipe, gate).await {
         Ok(conn) => conn,
         Err(e) => {
             applog::line(format!("refused a relay circuit: {e}"));
