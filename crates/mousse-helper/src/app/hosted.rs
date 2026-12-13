@@ -1539,6 +1539,27 @@ fn wanted_salts(file: &HostedFile) -> Vec<String> {
     out
 }
 
+/// Relays registered on only to release what their handles hold: neither
+/// the home nor staged (an old handle of the home relay is not one).
+fn release_only_relays(file: &HostedFile, wanted: &[(HostedRelay, String, Role)]) -> Vec<String> {
+    let live: Vec<&str> = file
+        .home
+        .iter()
+        .chain(&file.staged)
+        .map(|r| r.relay.as_str())
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    for (relay, _, role) in wanted {
+        if *role == Role::Release
+            && !live.contains(&relay.relay.as_str())
+            && !out.contains(&relay.relay)
+        {
+            out.push(relay.relay.clone());
+        }
+    }
+    out
+}
+
 /// Start the registrations that should run and give each its role. A
 /// handle no longer wanted that still holds blocks (an old relay after a
 /// cutover, an old handle after its overlap, also from before a restart)
@@ -1598,6 +1619,11 @@ fn ensure_runs(shared: &Arc<Shared>, plus: &Arc<Plus>, file: &HostedFile) {
             Role::Unfunded
         };
         wanted.push((staged.clone(), staged.salt.clone(), role));
+    }
+    // Gates live in memory: after a restart a relay kept only to release
+    // its blocks is closed again before its registration serves a circuit.
+    for relay in release_only_relays(file, &wanted) {
+        shared.relay.gates.retire(&relay);
     }
     let mut start = Vec::new();
     {
@@ -2322,6 +2348,44 @@ mod pick_tests {
         assert!(!samples_belong(Some(a), None), "unlinked");
         assert!(!samples_belong(None, None), "a re-home check keeps none");
         assert!(!samples_belong(None, Some(b)));
+    }
+
+    /// After a restart, a relay kept only to release its blocks is gated
+    /// again before its registration serves a circuit; the home relay's
+    /// old handle releasing its blocks is not, nor is the staged relay.
+    #[test]
+    fn release_only_relays_are_gated_again_after_a_restart() {
+        let hosted = |relay: &str, salt: &str| HostedRelay {
+            relay: relay.into(),
+            relay_key: String::new(),
+            endpoints: Vec::new(),
+            region: String::new(),
+            salt: salt.into(),
+            since: 0,
+            old: Vec::new(),
+        };
+        let file = HostedFile {
+            home: Some(hosted("home", "h2")),
+            staged: Some(hosted("next", "n1")),
+            ..HostedFile::default()
+        };
+        let wanted = vec![
+            (hosted("old", "o1"), "o1".to_owned(), Role::Release),
+            (hosted("old", "o2"), "o2".to_owned(), Role::Release),
+            (hosted("home", "h1"), "h1".to_owned(), Role::Release),
+            (hosted("home", "h2"), "h2".to_owned(), Role::Funded),
+            (hosted("next", "n1"), "n1".to_owned(), Role::Unfunded),
+        ];
+        assert_eq!(release_only_relays(&file, &wanted), vec!["old".to_owned()]);
+        // A fresh process: every gate starts open until ensure_runs closes
+        // the release-only relay's.
+        let gates = AppGates::default();
+        for relay in release_only_relays(&file, &wanted) {
+            gates.retire(&relay);
+        }
+        assert!(gates.get("old").is_closed());
+        assert!(!gates.get("home").is_closed());
+        assert!(!gates.get("next").is_closed());
     }
 
     /// A retired relay's circuits, those open and those that come later,

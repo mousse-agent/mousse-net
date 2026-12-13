@@ -150,6 +150,31 @@ async fn an_approved_link_whose_save_failed_is_stored_once_it_can_be() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Plus approved the link and `plus.json` was replaced, but making it
+/// durable failed: readers see the result already, so it is told and the
+/// account refreshed, not taken for a poll another link superseded.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_link_saved_but_not_made_durable_is_told() {
+    let standin = PlusStandIn::start();
+    let dir = temp_dir("linkinplace");
+    let (plus, mut rx) = open(&standin, &dir);
+    let link = plus.link_start().await.unwrap();
+    std::fs::write(dir.join("plus.json.save-fails"), b"in-place").unwrap();
+    assert!(standin.approve(&link.user_code).is_some());
+    let event = wait_for_event(&mut rx, "plus.link").await;
+    assert_eq!(event["state"], "approved");
+    assert!(plus.is_linked());
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while standin.request_count("/v1/account") == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the account refreshed after the approval");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Another refusal of the token (here a clock or audience mismatch) is no
 /// proof the endpoint is unlinked: the link stays.
 #[tokio::test(flavor = "multi_thread")]
@@ -188,13 +213,20 @@ async fn a_lease_retry_after_a_lost_answer_uses_the_same_request_id_across_a_res
     assert_eq!(ids.len(), 2);
     assert_eq!(ids[0], ids[1], "a retry must reuse the stored request id");
     assert_eq!(block.sequence, 1, "one block reserved, not two");
-    // The next request is a new one.
+    // Not kept yet: asking again still gets that block.
+    let repeat = again
+        .lease(&r.reg.relay_id, &r.reg.boot_id, &r.reg.handle, Class::Bulk)
+        .await
+        .unwrap();
+    assert_eq!(repeat.lease_id, block.lease_id, "the id stays until kept");
+    // Kept: the next request is a new one.
+    again.lease_settled(&r.reg.relay_id, &r.reg.boot_id, &r.reg.handle, Class::Bulk);
     let next = again
         .lease(&r.reg.relay_id, &r.reg.boot_id, &r.reg.handle, Class::Bulk)
         .await
         .unwrap();
     assert_eq!(next.sequence, 2);
-    assert_ne!(standin.lease_request_ids()[2], ids[0]);
+    assert_ne!(standin.lease_request_ids()[3], ids[0]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

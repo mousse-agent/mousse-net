@@ -19,7 +19,7 @@ use mousse_net_core::cbor::Value;
 use mousse_net_core::identity::SoftwareKey;
 use mousse_net_io::keystore::{IdentityStore, KeyStorage, KeystoreFailure, StoredIdentity};
 use mousse_net_io::rng::random_bytes;
-use mousse_net_io::store::{hex, unhex, write_atomic};
+use mousse_net_io::store::{hex, unhex, write_atomic_checked, WriteFailure};
 use mousse_net_io::Clock;
 use mousse_net_io::NetError;
 use serde::{Deserialize, Serialize};
@@ -313,6 +313,16 @@ impl Plus {
         &self,
         change: impl FnOnce(&mut PlusFile, u64) -> Option<T>,
     ) -> Result<Option<T>, Failure> {
+        self.change_file_checked(change).map_err(|(e, _)| e)
+    }
+
+    /// [`Plus::change_file`], telling a failed save that left the file as
+    /// it was (`false`) from one whose replacement readers see already but
+    /// that was not made durable (`true`).
+    fn change_file_checked<T>(
+        &self,
+        change: impl FnOnce(&mut PlusFile, u64) -> Option<T>,
+    ) -> Result<Option<T>, (Failure, bool)> {
         let mut generation = self.file.lock().unwrap_or_else(|e| e.into_inner());
         let mut file = self.load();
         let before = file.endpoint_id.clone();
@@ -320,12 +330,34 @@ impl Plus {
             return Ok(None);
         };
         file.version = 1;
-        let bytes = serde_json::to_vec(&file).map_err(|e| Failure::Local(e.to_string()))?;
-        write_atomic(&self.path(), &bytes).map_err(|e| Failure::Local(e.to_string()))?;
-        if file.endpoint_id != before {
+        let bytes =
+            serde_json::to_vec(&file).map_err(|e| (Failure::Local(e.to_string()), false))?;
+        let written = self.write_file(&bytes);
+        // Readers see the new file after an in-place failure too: its link
+        // is the current one.
+        if (written.is_ok() || written.as_ref().is_err_and(|e| e.in_place))
+            && file.endpoint_id != before
+        {
             *generation = generation.wrapping_add(1);
         }
+        written.map_err(|e| (Failure::Local(e.error.to_string()), e.in_place))?;
         Ok(Some(out))
+    }
+
+    /// Replace `plus.json`. Debug builds: while `plus.json.save-fails` in
+    /// the folder reads `in-place`, the file is replaced and the save then
+    /// fails as a failed directory sync would.
+    fn write_file(&self, bytes: &[u8]) -> Result<(), WriteFailure> {
+        let hook = self.dir.join(format!("{PLUS_FILE}.save-fails"));
+        if cfg!(debug_assertions) && std::fs::read(&hook).is_ok_and(|b| b.starts_with(b"in-place"))
+        {
+            write_atomic_checked(&self.path(), bytes)?;
+            return Err(WriteFailure {
+                error: NetError::Store("test hook: the directory sync failed".into()),
+                in_place: true,
+            });
+        }
+        write_atomic_checked(&self.path(), bytes)
     }
 
     fn link_of(file: &PlusFile, generation: u64) -> Option<Link> {
@@ -726,7 +758,7 @@ impl Plus {
     }
 
     fn finish_link(&self, id: &str, result: &str, endpoint: Option<[u8; 16]>) -> Finished {
-        let saved = self.change_file(|f, _| {
+        let saved = self.change_file_checked(|f, _| {
             if f.link.as_ref().is_none_or(|pending| pending.id != id) {
                 return None;
             }
@@ -740,7 +772,13 @@ impl Plus {
         match saved {
             Ok(Some(())) => {}
             Ok(None) => return Finished::Superseded,
-            Err(e) => {
+            // Replaced but not made durable: every reader sees the result
+            // now, so it is told (a crash that undoes the replacement leaves
+            // the link pending, and the next start polls it again).
+            Err((e, true)) => applog::line(format!(
+                "Plus link: the {result} result is saved but not made durable: {e}"
+            )),
+            Err((e, false)) => {
                 applog::line(format!("Plus link: saving the {result} result failed: {e}"));
                 return Finished::NotSaved;
             }
@@ -955,10 +993,28 @@ impl Plus {
                 "block for another relay, boot, handle or class".into(),
             ));
         }
-        self.update(|f| {
-            f.lease_requests.remove(&key);
-        })?;
+        // The request id stays until the block is kept where a restart
+        // finds it ([`Plus::lease_settled`]): until then a retry, also after
+        // a restart, gets the same block (A.8).
         Ok(block)
+    }
+
+    /// The block of the last [`Plus::lease`] of this relay, boot, handle
+    /// and class is kept: forget its request id, so the next request
+    /// reserves a new block.
+    pub fn lease_settled(
+        &self,
+        relay_id: &[u8; 32],
+        boot_id: &[u8; 16],
+        handle: &[u8; 32],
+        class: Class,
+    ) {
+        let key = lease_key(relay_id, boot_id, handle, class);
+        if let Err(e) = self.update(|f| {
+            f.lease_requests.remove(&key);
+        }) {
+            applog::line(format!("Plus lease: forgetting a request id failed: {e}"));
+        }
     }
 
     /// The stored request id for `key`, made and stored durably first if

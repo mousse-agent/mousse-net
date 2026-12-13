@@ -456,6 +456,11 @@ impl Book {
         self.classes[idx(class)].paused
     }
 
+    /// Whether `lease_id` is one of the blocks held ([`Book::held_ids`]).
+    pub fn holds(&self, lease_id: &[u8; 16]) -> bool {
+        self.held_blocks().any(|b| &b.lease_id == lease_id)
+    }
+
     /// Release every block the relay may hold, including refused duplicates.
     pub fn held_ids(&self) -> Vec<[u8; 16]> {
         self.held_blocks().map(|b| b.lease_id).collect()
@@ -618,6 +623,10 @@ pub async fn run_funded(
     events: mpsc::UnboundedSender<Json>,
     clock: Arc<dyn mousse_net_io::Clock>,
 ) {
+    let settle: Settle = {
+        let plus = plus.clone();
+        Arc::new(move |class| plus.lease_settled(&reg.relay_id, &reg.boot_id, &reg.handle, class))
+    };
     let ask: Ask = Arc::new(move |class| {
         let plus = plus.clone();
         Box::pin(async move {
@@ -625,7 +634,10 @@ pub async fn run_funded(
                 .await
         })
     });
-    drive(ask, reg, funded, held, relay, commands, events, clock).await
+    drive(
+        ask, settle, reg, funded, held, relay, commands, events, clock,
+    )
+    .await
 }
 
 /// How long a release waits for the relay to report the released blocks
@@ -637,29 +649,51 @@ const RELEASE_SETTLE: Duration = Duration::from_secs(5);
 const SAVE_RETRY: Duration = Duration::from_millis(250);
 
 /// Before the driver ends: `last` (the held blocks) is saved. After a
-/// failed save it tries again for up to [`RELEASE_SETTLE`]; a block stored
-/// nowhere else (a grant whose request id is already cleared) would be
-/// lost with the driver.
+/// failed save it tries again for up to [`RELEASE_SETTLE`]. Whether it was
+/// saved: a block that never was keeps its request id, so the next request
+/// of its class (after a reconnect or a restart) gets it again.
 async fn save_before_end(
     keep: &(dyn Fn(Snapshot) -> bool + Send + Sync),
     last: Snapshot,
     saved: bool,
-) {
+) -> bool {
     if saved {
-        return;
+        return true;
     }
     let until = tokio::time::Instant::now() + RELEASE_SETTLE;
     loop {
         tokio::time::sleep(SAVE_RETRY).await;
         if keep(last.clone()) {
-            return;
+            return true;
         }
         if tokio::time::Instant::now() >= until {
-            crate::applog::line("hosted relay: held blocks could not be saved");
-            return;
+            crate::applog::line(
+                "hosted relay: held blocks could not be saved; their request ids are kept",
+            );
+            return false;
         }
     }
 }
+
+/// [`save_before_end`], then forget the request ids of the blocks it saved.
+async fn finish(
+    keep: &(dyn Fn(Snapshot) -> bool + Send + Sync),
+    settle: &Settle,
+    last: Snapshot,
+    saved: bool,
+    unsettled: Vec<Class>,
+) {
+    if save_before_end(keep, last, saved).await {
+        for class in unsettled {
+            settle(class);
+        }
+    }
+}
+
+/// Forget the request id of a class's last block once it is kept here
+/// (saved with the held blocks): until then a retry, also after a restart
+/// or a lost save, gets the same block from Plus.
+type Settle = Arc<dyn Fn(Class) + Send + Sync>;
 
 /// One request to Plus for the next block of a class.
 type Ask = Arc<
@@ -689,6 +723,7 @@ enum End {
 #[allow(clippy::too_many_arguments)]
 async fn drive(
     ask: Ask,
+    settle: Settle,
     reg: Registration,
     funded: bool,
     held: HeldBlocks,
@@ -710,6 +745,9 @@ async fn drive(
     let mut ending: Option<End> = None;
     let mut release_by: Option<tokio::time::Instant> = None;
     let mut relay_open = true;
+    // Classes whose last block came and is not saved yet: their request
+    // ids are forgotten only once it is.
+    let mut unsettled: Vec<Class> = Vec::new();
     let mut actions: Vec<Action> = [Class::Interactive, Class::Bulk]
         .into_iter()
         .filter(|c| book.wants(*c, clock.now().secs()))
@@ -721,6 +759,11 @@ async fn drive(
         if now_held != kept || !saved {
             saved = (held.keep)(now_held.clone());
             kept = now_held;
+        }
+        if saved {
+            for class in std::mem::take(&mut unsettled) {
+                settle(class);
+            }
         }
         match ending {
             // A release presents late blocks until its RELEASE is sent.
@@ -765,7 +808,7 @@ async fn drive(
                 // does not report within RELEASE_SETTLE stay stored until
                 // they expire.
                 if end == End::Close || !relay_open || book.held_blocks().next().is_none() {
-                    return save_before_end(held.keep.as_ref(), kept, saved).await;
+                    return finish(held.keep.as_ref(), &settle, kept, saved, unsettled).await;
                 }
             }
         }
@@ -818,8 +861,21 @@ async fn drive(
                     continue;
                 };
                 match result {
+                    // A kept request id answered with a block held already
+                    // (kept, then stopped before its id was forgotten):
+                    // nothing new; the id is forgotten and the class asks
+                    // afresh.
+                    Ok(block) if book.holds(&block.lease_id) => {
+                        backoff[idx(class)].reset();
+                        book.request_dropped(class);
+                        unsettled.push(class);
+                        if ending.is_none() && book.wants(class, clock.now().secs()) {
+                            actions.push(Action::Request(class));
+                        }
+                    }
                     Ok(block) => {
                         backoff[idx(class)].reset();
+                        unsettled.push(class);
                         actions = book.on_block(block, now_ms);
                         if ending.is_none() {
                             let _ = events.send(json!({
@@ -861,7 +917,7 @@ async fn drive(
                     Some(at) => tokio::time::sleep_until(at).await,
                     None => std::future::pending().await,
                 }
-            } => return save_before_end(held.keep.as_ref(), kept, saved).await,
+            } => return finish(held.keep.as_ref(), &settle, kept, saved, unsettled).await,
             // A failed save is tried again (at the top of the loop).
             () = tokio::time::sleep(SAVE_RETRY), if !saved => {}
             _ = tick.tick(), if ending.is_none() => {
@@ -1194,6 +1250,8 @@ mod tests {
         kept: Arc<std::sync::Mutex<Vec<Vec<Vec<u8>>>>>,
         /// While set, saving the held blocks fails.
         fail_save: Arc<std::sync::atomic::AtomicBool>,
+        /// Classes whose request id was forgotten, in order.
+        settled: Arc<std::sync::Mutex<Vec<Class>>>,
         done: tokio::task::JoinHandle<()>,
     }
 
@@ -1233,8 +1291,11 @@ mod tests {
         };
         let clock: Arc<dyn mousse_net_io::Clock> =
             Arc::new(mousse_net_io::clock::SystemClock::new());
+        let settled = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = settled.clone();
+        let settle: Settle = Arc::new(move |class| s.lock().unwrap().push(class));
         let done = tokio::spawn(drive(
-            ask, reg, funded, held, relay_rx, cmd_tx, ev_tx, clock,
+            ask, settle, reg, funded, held, relay_rx, cmd_tx, ev_tx, clock,
         ));
         Rig {
             asks,
@@ -1243,6 +1304,7 @@ mod tests {
             events,
             kept,
             fail_save,
+            settled,
             done,
         }
     }
@@ -1379,10 +1441,73 @@ mod tests {
         bulk.send(Err(Failure::Local("x".into()))).unwrap();
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         assert!(!r.done.is_finished(), "ended with the grant unsaved");
+        assert!(
+            r.settled.lock().unwrap().is_empty(),
+            "forgot an unsaved grant's id"
+        );
         r.fail_save
             .store(false, std::sync::atomic::Ordering::SeqCst);
         assert!(ended(&mut r).await.is_empty(), "nothing sent on a close");
         assert_eq!(r.kept.lock().unwrap().last().unwrap(), &vec![vec![7u8]]);
+        assert_eq!(*r.settled.lock().unwrap(), vec![Class::Interactive]);
+    }
+
+    /// Saving still fails when the driver must end: the grant's request id
+    /// is kept, so the next request of its class (a reconnect, a restart)
+    /// gets the same block from Plus instead of losing it.
+    #[tokio::test(start_paused = true)]
+    async fn a_grant_never_saved_keeps_its_request_id() {
+        let mut r = rig();
+        let [inter, bulk] = both(&mut r).await;
+        r.fail_save.store(true, std::sync::atomic::Ordering::SeqCst);
+        r.relay.send(RelayEvent::Closed).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        inter
+            .send(Ok(block(Class::Interactive, 7, 1000, u64::MAX)))
+            .unwrap();
+        bulk.send(Err(Failure::Local("x".into()))).unwrap();
+        assert!(ended(&mut r).await.is_empty());
+        assert!(
+            r.settled.lock().unwrap().is_empty(),
+            "the only way back to the grant was forgotten"
+        );
+    }
+
+    /// A kept request id answered with a block this handle already holds
+    /// (it was kept, then the id was not forgotten): it is not presented or
+    /// held twice; the id is forgotten and the class asks again.
+    #[tokio::test(start_paused = true)]
+    async fn a_repeat_answer_for_a_held_block_is_not_taken_twice() {
+        let mut r = rig();
+        let [inter, _bulk] = both(&mut r).await;
+        inter
+            .send(Ok(block(Class::Interactive, 7, 1000, u64::MAX)))
+            .unwrap();
+        assert_eq!(command(&mut r).await, RelayCommand::Lease(vec![7]));
+        // Half spent: the class asks for the next block.
+        r.relay
+            .send(RelayEvent::Status(vec![status(
+                Class::Interactive,
+                7,
+                600,
+                1000,
+                1,
+            )]))
+            .unwrap();
+        let (class, again) = ask(&mut r).await;
+        assert_eq!(class, Class::Interactive);
+        again
+            .send(Ok(block(Class::Interactive, 7, 1000, u64::MAX)))
+            .unwrap();
+        let (class, _fresh) = ask(&mut r).await;
+        assert_eq!(class, Class::Interactive, "asks afresh");
+        assert!(r.commands.try_recv().is_err(), "presented twice");
+        assert_eq!(
+            *r.settled.lock().unwrap(),
+            vec![Class::Interactive, Class::Interactive]
+        );
+        assert_eq!(r.kept.lock().unwrap().last().unwrap(), &vec![vec![7u8]]);
+        r.relay.send(RelayEvent::Closed).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
