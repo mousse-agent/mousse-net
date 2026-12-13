@@ -1647,3 +1647,53 @@ async fn an_observation_from_before_a_network_change_is_not_reused() {
     caller.reopened(&conn).unwrap();
     mac.stop().await;
 }
+
+/// A relayed connection's token is replaced while its first observation
+/// is still waiting for a slow relay: the punch observes with the new
+/// token instead of waiting behind the old run for the socket's turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_token_replaced_mid_observation_is_observed_anew() {
+    let caller = Arc::new(new_caller(new_signer()));
+    let (mac, to_mac) = relayed_computer(&caller, quiet_host_view()).await;
+    let phone = phone_puncher(observed_only_view());
+    let old = observing_relay([6; 32], std::time::Duration::from_millis(5_000)).await;
+    let new = observing_relay([7; 32], std::time::Duration::from_millis(50)).await;
+    phone.set_token(mousse_net_io::punch::Leg::Caller, to_mac.id(), old);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    phone.set_token(mousse_net_io::punch::Leg::Caller, to_mac.id(), new);
+    let (conn, _) = within("punch", phone.punch(&caller, &to_mac, mac.identity()))
+        .await
+        .expect("observed with the new token");
+    caller.reopened(&conn).unwrap();
+    mac.stop().await;
+}
+
+/// The phone's network switches while its punch waits for the token's
+/// observation: the app drops that punch and the socket is rebound. The
+/// old run ends at the change instead of holding the socket's observation
+/// turn for the rest of its 1 s, so the next punch observes on the new
+/// socket (the relay takes 800 ms) and goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_network_switch_drops_the_waiting_punch_and_the_next_observes_anew() {
+    let caller = Arc::new(new_caller(new_signer()));
+    let (mac, to_mac) = relayed_computer(&caller, quiet_host_view()).await;
+    let to_mac = Arc::new(to_mac);
+    let phone = phone_puncher(observed_only_view());
+    let token = observing_relay([8; 32], std::time::Duration::from_millis(800)).await;
+    phone.socket().local_addr(false).unwrap();
+    phone.set_token(mousse_net_io::punch::Leg::Caller, to_mac.id(), token);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let waiting = {
+        let (phone, caller, pin) = (phone.clone(), caller.clone(), mac.identity());
+        let relayed = to_mac.clone();
+        tokio::spawn(async move { phone.punch(&caller, &relayed, pin).await.is_ok() })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    waiting.abort();
+    phone.network_changed();
+    let (conn, _) = within("punch", phone.punch(&caller, &to_mac, mac.identity()))
+        .await
+        .expect("observed again on the new socket");
+    caller.reopened(&conn).unwrap();
+    mac.stop().await;
+}

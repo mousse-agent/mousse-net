@@ -204,6 +204,10 @@ pub struct Puncher {
     tokens: Mutex<HashMap<(Leg, ConnectionId), TokenEntry>>,
     serials: std::sync::atomic::AtomicU64,
     accept_turns: std::sync::atomic::AtomicUsize,
+    /// Bumped when a token is replaced or forgotten: an observation of a
+    /// token that is gone ends then, instead of holding the socket's
+    /// observation turn for nothing.
+    token_changes: watch::Sender<u64>,
 }
 
 /// Which side's relayed connection a token belongs to: caller and host
@@ -445,6 +449,7 @@ impl Puncher {
             tokens: Mutex::new(HashMap::new()),
             serials: std::sync::atomic::AtomicU64::new(0),
             accept_turns: std::sync::atomic::AtomicUsize::new(0),
+            token_changes: watch::channel(0).0,
         });
         tokio::spawn(Self::run_datagrams(Arc::downgrade(&me), punch));
         tokio::spawn(Self::run_host_timer(Arc::downgrade(&me)));
@@ -527,6 +532,8 @@ impl Puncher {
                 },
             );
         }
+        // A replaced token's observation still running ends now.
+        self.token_changes.send_modify(|n| *n = n.wrapping_add(1));
         let me = Arc::downgrade(self);
         tokio::spawn(async move {
             if let Some(me) = me.upgrade() {
@@ -538,6 +545,7 @@ impl Puncher {
     /// `conn` closed: forget its token.
     pub fn forget_token(&self, leg: Leg, conn: ConnectionId) {
         lock(&self.tokens).remove(&(leg, conn));
+        self.token_changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// This device's public address as the relay of `conn` saw it: a
@@ -596,11 +604,38 @@ impl Puncher {
             return None;
         }
         let observer = self.observer.get()?;
-        let addr = tokio::time::timeout(wait, observer.observe(&token))
-            .await
-            .ok()
-            .flatten()
-            .filter(|a| a.is_ipv4() || cfg!(mousse_control = "observe-over-ipv6"))?;
+        // The token replaced or forgotten (its relayed connection closed),
+        // or the socket rebound, while this runs: it ends at once and
+        // gives the socket's observation turn back, so the observations
+        // that matter now are not kept waiting behind it.
+        let mut sockets = self.socket.subscribe();
+        let mut changes = self.token_changes.subscribe();
+        let gone = async {
+            loop {
+                tokio::select! {
+                    changed = sockets.changed() => {
+                        if changed.is_err() || self.socket.generation() != generation {
+                            return;
+                        }
+                    }
+                    changed = changes.changed() => {
+                        let alive = lock(&self.tokens)
+                            .get(&key)
+                            .is_some_and(|e| e.serial == serial);
+                        if changed.is_err() || !alive {
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        let addr = tokio::select! {
+            addr = tokio::time::timeout(wait, observer.observe(&token)) => addr,
+            () = gone => return None,
+        }
+        .ok()
+        .flatten()
+        .filter(|a| a.is_ipv4() || cfg!(mousse_control = "observe-over-ipv6"))?;
         if self.socket.generation() != generation {
             return None;
         }
