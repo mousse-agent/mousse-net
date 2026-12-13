@@ -791,3 +791,29 @@ fn plus_hosted_settled_blocks_on_a_gone_relay_do_not_delay_the_new_home() {
     advance(&mut a, 600);
     assert_eq!(a.events("plus.relay.moved").len(), 1);
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn plus_hosted_a_move_waits_until_hosted_json_is_written() {
+    let fleet = Fleet::start(2);
+    let stage = [("VIA_RELAY_MOVE_STAGE_SECS", "0")];
+    let a_end = Endpoint::init("hjrn");
+    let mut a = funded_host(&fleet, &a_end, &manual_clock(), &stage);
+    assert!(a_end.dir.join("hosted.json").exists());
+    // The journal cannot be written: Plus drops relay 0, yet nothing is
+    // staged, registered or announced, and relay 0 stays funded.
+    let hook = a_end.dir.join("hosted.save-fails");
+    std::fs::write(&hook, b"").unwrap();
+    fleet.list(&[1]);
+    a.call("test.clock", json!({"advance_secs": 3_600}));
+    stays_unstaged(&fleet, 1, "staged without a journal write");
+    assert!(a.events("plus.relay.moved").is_empty());
+    assert!(fleet.leases_on(1).is_empty());
+    // Written again: the move goes on and is said once.
+    std::fs::remove_file(&hook).unwrap();
+    advance(&mut a, 60);
+    cut_over_releasing_first(&fleet, 0, 1);
+    a.event("plus.relay.moved", |_| true);
+    advance(&mut a, 600);
+    assert_eq!(a.events("plus.relay.moved").len(), 1);
+}

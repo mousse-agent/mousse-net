@@ -125,6 +125,11 @@ struct HostedFile {
     /// older file: no change on record.
     #[serde(default)]
     rehomed_at: Option<u64>,
+    /// The handle a live cutover moved to, until its first block arrives
+    /// (then "moved" is said once). Kept so a restart in between still says
+    /// it, unless that handle already holds blocks.
+    #[serde(default)]
+    moved_for: Option<String>,
 }
 
 /// A staged relay move, as kept on disk.
@@ -273,6 +278,8 @@ pub struct Runtime {
     /// Announce a live cutover once the replacement handle receives a block.
     /// A later cutover replaces this target. Unlinking clears it.
     moved_for: Option<String>,
+    /// `moved_for` was taken from `hosted.json` since this start.
+    moved_loaded: bool,
     /// When each host's slot was last read (caller side).
     slot_reads: HashMap<String, u64>,
     /// TCP connect times of the first home pick (N4), until a path report
@@ -753,18 +760,34 @@ fn load(shared: &Shared) -> HostedFile {
         .unwrap_or_default()
 }
 
-fn save(shared: &Shared, file: &HostedFile) {
+/// Write `hosted.json`. Nothing that depends on a change (roles, routes,
+/// move events) may act on it unless this returns true.
+fn save(shared: &Shared, file: &HostedFile) -> bool {
+    if cfg!(debug_assertions) && shared.info.state_dir.join(SAVE_FAIL_HOOK).exists() {
+        // Debug-build test hook: the journal cannot be written.
+        applog::line("hosted relays: saving failed: test hook");
+        return false;
+    }
     let mut f = file.clone();
     f.version = 1;
     match serde_json::to_vec(&f) {
-        Ok(bytes) => {
-            if let Err(e) = write_atomic(&file_path(shared), &bytes) {
+        Ok(bytes) => match write_atomic(&file_path(shared), &bytes) {
+            Ok(()) => true,
+            Err(e) => {
                 applog::line(format!("hosted relays: saving failed: {e}"));
+                false
             }
+        },
+        Err(e) => {
+            applog::line(format!("hosted relays: {e}"));
+            false
         }
-        Err(e) => applog::line(format!("hosted relays: {e}")),
     }
 }
+
+/// Debug builds: while this file is in the state folder, `hosted.json`
+/// writes fail (a test of the journal guard).
+const SAVE_FAIL_HOOK: &str = "hosted.save-fails";
 
 fn new_salt() -> String {
     hex(&random_bytes::<16>())
@@ -935,8 +958,8 @@ fn stage_move(file: &mut HostedFile, rt: &mut Runtime, next: &FleetRelay, t: u64
 }
 
 /// Whether the staged move's target is no longer good: not in the fleet,
-/// or full. A full target stays only for a drain (the home is not listed)
-/// with no other relay that is not full to go to.
+/// listed with another key or endpoints, or full. A drain can keep
+/// a full target when there is no other relay with room.
 fn staged_target_failed(
     fleet: &[FleetRelay],
     home: Option<&HostedRelay>,
@@ -945,6 +968,11 @@ fn staged_target_failed(
     let Some(entry) = fleet.iter().find(|f| f.relay == staged.relay) else {
         return true;
     };
+    // Another key or other endpoints than were staged and advertised: the
+    // staged route is not what Plus lists now. A load hint alone is not this.
+    if entry.relay_key != staged.relay_key || entry.endpoints != staged.endpoints {
+        return true;
+    }
     if entry.load != FleetLoad::Full {
         return false;
     }
@@ -954,6 +982,37 @@ fn staged_target_failed(
         || fleet.iter().any(|f| {
             f.relay != staged.relay && Some(f.relay.as_str()) != home && f.load != FleetLoad::Full
         })
+}
+
+/// The "moved" still to say after a start: only for the home's current
+/// handle, and only while it holds no blocks (else it was said before).
+fn pending_moved(file: &HostedFile, holds: impl Fn(&str) -> bool) -> Option<String> {
+    file.moved_for
+        .clone()
+        .filter(|salt| file.home.as_ref().is_some_and(|h| &h.salt == salt) && !holds(salt))
+}
+
+/// Whether a staged move may advance now. Only on a fleet read within the
+/// refresh period (the target was checked against it above). A drain (the
+/// home left the fleet) goes on once the target is live, or at once when
+/// the old relay is gone. A proactive re-home (the home still listed) waits
+/// for a live target and for app streams to close. A listed home that only
+/// lost its registration for a while is not a failover.
+fn may_advance(
+    fleet_current: bool,
+    home_listed: bool,
+    home_gone: bool,
+    target_ready: bool,
+    streams_open: bool,
+) -> bool {
+    if !fleet_current {
+        return false;
+    }
+    if home_listed {
+        target_ready && !streams_open
+    } else {
+        target_ready || home_gone
+    }
 }
 
 /// One pass: the fleet, the home relay, a move, rotation and overlaps,
@@ -973,11 +1032,25 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
     };
     // Re-homing, when a check is due (it measures too).
     let rehome = rehome_check(shared, &fleet, &file, t).await;
+    // Measurements may have spanned a fleet refresh deadline.
+    let t = now();
     let before = file.clone_parts();
     let mut events = Vec::new();
     let mut cut_over = false;
-    {
+    let streams_open = shared.admission.open_streams() > 0;
+    let committed = {
         let mut rt = guard(&shared.relay.hosted);
+        // After a start: a pending "moved" carries on, unless its handle is
+        // no longer the home's or already holds blocks (said before).
+        if !std::mem::replace(&mut rt.moved_loaded, true) {
+            let held = leases_load(shared);
+            rt.moved_for = pending_moved(&file, |salt| {
+                held.handles
+                    .get(salt)
+                    .is_some_and(|e| !live_blocks(e).is_empty())
+            });
+        }
+        let undo = (rt.moving.clone(), rt.moved_for.clone());
         if file.home.is_none() {
             file.home = first_pick
                 .and_then(|i| fleet.get(i))
@@ -1014,6 +1087,8 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
                 file.staged = None;
                 file.moving = None;
                 rt.moving = None;
+                // A re-home looks again soon (a drain restages below).
+                rt.rehome_next = Some(t);
             }
         }
         // The home relay left the fleet: stage the first other one that
@@ -1031,6 +1106,13 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
             }
             // A re-home: the same staged move, with the old relay still
             // listed (it keeps its registrations until the cutover).
+            // App streams opened while the check measured: later.
+            let rehome = rehome.filter(|_| {
+                if streams_open {
+                    rt.rehome_next = Some(t.saturating_add(REHOME_BUSY_RETRY_SECS));
+                }
+                !streams_open
+            });
             if let Some((i, why)) = rehome {
                 let next = fleet.get(i).filter(|f| f.relay != home.relay);
                 if let (Some(next), true) = (next, listed && file.staged.is_none()) {
@@ -1053,10 +1135,15 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
         // Cut over when the stage ends, or at once if the old relay is gone:
         // none of its registrations is live, and one has had a try since
         // this start (after a restart nothing is live yet).
-        let home_gone = file.home.as_ref().is_some_and(|home| {
-            let salts = || std::iter::once(&home.salt).chain(home.old.iter().map(|o| &o.salt));
-            !salts().any(|s| rt.live.contains(s)) && salts().any(|s| rt.tried.contains(s))
-        });
+        let home_listed = file
+            .home
+            .as_ref()
+            .is_some_and(|home| fleet.iter().any(|f| f.relay == home.relay));
+        let home_gone = !home_listed
+            && file.home.as_ref().is_some_and(|home| {
+                let salts = || std::iter::once(&home.salt).chain(home.old.iter().map(|o| &o.salt));
+                !salts().any(|s| rt.live.contains(s)) && salts().any(|s| rt.tried.contains(s))
+            });
         // While the old relay is up, the timer cuts over only to a target
         // whose registration is live: a target that is down keeps the old
         // relay home (and funded) until it is back or Plus drops it.
@@ -1064,7 +1151,19 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
             .staged
             .as_ref()
             .is_some_and(|s| rt.live.contains(&s.salt));
-        let may_tick = home_gone || target_ready;
+        let fleet_current = rt
+            .fleet_at
+            .is_some_and(|at| t < at.saturating_add(h.plus_fleet_refresh_secs()));
+        if file.staged.is_some() && !fleet_current {
+            rt.refresh = true;
+        }
+        let may_tick = may_advance(
+            fleet_current,
+            home_listed,
+            home_gone,
+            target_ready,
+            streams_open,
+        );
         if let (Some(home), Some(mv), true) = (file.home.clone(), rt.moving.as_mut(), may_tick) {
             for action in mv.tick(t, home_gone) {
                 match action {
@@ -1117,9 +1216,22 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
             // registration releases what it holds and ends.
             home.old.retain(|o| o.until > t);
         }
-    }
-    if file.clone_parts() != before {
-        save(shared, &file);
+        file.moved_for = rt.moved_for.clone();
+        // Keep the old state visible to grant callbacks until the move
+        // is durable. A failed write cannot publish a new target.
+        if file.clone_parts() == before || save(shared, &file) {
+            true
+        } else {
+            (rt.moving, rt.moved_for) = undo;
+            if rehome.is_some() {
+                rt.rehome_next = Some(t);
+            }
+            false
+        }
+    };
+    if !committed {
+        ensure_runs(shared, plus, &load(shared));
+        return;
     }
     if cut_over
         && cfg!(debug_assertions)
@@ -1142,6 +1254,7 @@ type FileParts = (
     Option<HostedRelay>,
     Option<MoveRecord>,
     Option<u64>,
+    Option<String>,
 );
 
 impl HostedFile {
@@ -1151,6 +1264,7 @@ impl HostedFile {
             self.staged.clone(),
             self.moving.clone(),
             self.rehomed_at,
+            self.moved_for.clone(),
         )
     }
 }
@@ -1819,6 +1933,81 @@ mod pick_tests {
             &b
         ));
         assert!(staged_target_failed(&[r("c", Normal)], Some(&a), &b));
+    }
+
+    #[test]
+    fn a_staged_target_fails_on_other_endpoints_or_key_but_not_on_a_load_hint() {
+        let listed = |key: &str, ep: &str, load| FleetRelay {
+            relay: "b".into(),
+            relay_key: key.into(),
+            region: String::new(),
+            endpoints: vec![ep.into()],
+            load,
+            rehome: false,
+        };
+        let home = FleetRelay {
+            relay: "a".into(),
+            ..listed("k", "a:1", FleetLoad::Normal)
+        };
+        let staged = HostedRelay {
+            relay: "b".into(),
+            relay_key: "k".into(),
+            endpoints: vec!["b:1".into()],
+            region: String::new(),
+            salt: String::new(),
+            since: 0,
+            old: Vec::new(),
+        };
+        let a = HostedRelay {
+            relay: "a".into(),
+            ..staged.clone()
+        };
+        let f = |b: FleetRelay| staged_target_failed(&[home.clone(), b], Some(&a), &staged);
+        assert!(!f(listed("k", "b:1", FleetLoad::Normal)));
+        assert!(!f(listed("k", "b:1", FleetLoad::Busy)), "a load hint");
+        assert!(f(listed("k", "b:2", FleetLoad::Normal)), "endpoints moved");
+        assert!(f(listed("j", "b:1", FleetLoad::Normal)), "another key");
+    }
+
+    #[test]
+    fn a_move_advances_only_on_a_current_fleet_and_proactive_ones_wait() {
+        // (fleet current, home listed, home gone, target live, streams)
+        assert!(!may_advance(false, false, true, true, false), "stale fleet");
+        // A drain: a live target, or at once when the old relay is gone,
+        // open streams or not.
+        assert!(may_advance(true, false, false, true, true));
+        assert!(may_advance(true, false, true, false, true));
+        assert!(!may_advance(true, false, false, false, false));
+        // A re-home: a live target and no open streams. A listed home that
+        // lost its registration is no failover (`home_gone` is only ever
+        // set for an unlisted home, and is ignored here).
+        assert!(may_advance(true, true, false, true, false));
+        assert!(!may_advance(true, true, false, true, true), "open streams");
+        assert!(!may_advance(true, true, true, false, false));
+    }
+
+    #[test]
+    fn a_pending_moved_survives_a_restart_only_for_the_unfunded_home_handle() {
+        let home = HostedRelay {
+            relay: "b".into(),
+            relay_key: String::new(),
+            endpoints: Vec::new(),
+            region: String::new(),
+            salt: "new".into(),
+            since: 0,
+            old: Vec::new(),
+        };
+        let file = |m: &str| HostedFile {
+            home: Some(home.clone()),
+            moved_for: Some(m.into()),
+            ..HostedFile::default()
+        };
+        let none = |_: &str| false;
+        assert_eq!(pending_moved(&file("new"), none).as_deref(), Some("new"));
+        assert_eq!(pending_moved(&file("old"), none), None, "a stale handle");
+        assert_eq!(pending_moved(&HostedFile::default(), none), None);
+        // Already funded before the restart: said then, not again.
+        assert_eq!(pending_moved(&file("new"), |s| s == "new"), None);
     }
 
     #[test]
