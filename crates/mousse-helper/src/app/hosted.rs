@@ -192,18 +192,24 @@ fn leases_load(shared: &Shared) -> LeasesFile {
         .unwrap_or_default()
 }
 
-fn leases_update(shared: &Shared, change: impl FnOnce(&mut LeasesFile)) {
+/// Change the leases file; whether the change was saved.
+fn leases_update(shared: &Shared, change: impl FnOnce(&mut LeasesFile)) -> bool {
     let _io = LEASES_IO.lock().unwrap_or_else(|e| e.into_inner());
     let mut file = leases_load(shared);
     change(&mut file);
     file.version = 1;
     match serde_json::to_vec(&file) {
-        Ok(bytes) => {
-            if let Err(e) = write_atomic(&leases_path(shared), &bytes) {
+        Ok(bytes) => match write_atomic(&leases_path(shared), &bytes) {
+            Ok(()) => true,
+            Err(e) => {
                 applog::line(format!("hosted relays: saving held blocks failed: {e}"));
+                false
             }
+        },
+        Err(e) => {
+            applog::line(format!("hosted relays: {e}"));
+            false
         }
-        Err(e) => applog::line(format!("hosted relays: {e}")),
     }
 }
 
@@ -689,8 +695,9 @@ async fn connect_times(addr: std::net::SocketAddr) -> Vec<u64> {
 
 /// N4: measure the first candidates of `fleet` that are not full and
 /// return the index (in `fleet`) of the one to take as home. The samples
-/// are kept for the path report.
-async fn pick_home(shared: &Shared, fleet: &[FleetRelay]) -> usize {
+/// are kept for the path report of `link`, the link `fleet` was read
+/// under.
+async fn pick_home(shared: &Shared, fleet: &[FleetRelay], link: Option<Link>) -> usize {
     let mut idx: Vec<usize> = (0..fleet.len())
         .filter(|i| fleet[*i].load != FleetLoad::Full)
         .take(PICK_CANDIDATES)
@@ -699,7 +706,7 @@ async fn pick_home(shared: &Shared, fleet: &[FleetRelay]) -> usize {
         idx = (0..fleet.len().min(PICK_CANDIDATES)).collect();
     }
     let candidates: Vec<&FleetRelay> = idx.iter().map(|i| &fleet[*i]).collect();
-    let medians = measure(shared, &candidates, true).await;
+    let medians = measure(shared, &candidates, link).await;
     let loads: Vec<FleetLoad> = candidates.iter().map(|f| f.load).collect();
     let i = pick_index(&medians, &loads);
     applog::line(format!(
@@ -712,14 +719,16 @@ async fn pick_home(shared: &Shared, fleet: &[FleetRelay]) -> usize {
 }
 
 /// Time connects to each of `candidates` at once: their medians, in
-/// order. With `keep` (the first pick) the samples replace those kept for
-/// the path report, when the Plus link is still the one they began under;
-/// a re-home check's leave them until reported.
-async fn measure(shared: &Shared, candidates: &[&FleetRelay], keep: bool) -> Vec<Option<u64>> {
-    let began = {
-        let _rt = guard(&shared.relay.hosted);
-        plus_link(shared)
-    };
+/// order. With `keep` (the first pick: the link the candidates' fleet was
+/// read under) the samples replace those kept for the path report, when
+/// that link is still the current one: a report only carries relays of
+/// its own link's fleet. A re-home check's (`None`) leave them until
+/// reported.
+async fn measure(
+    shared: &Shared,
+    candidates: &[&FleetRelay],
+    keep: Option<Link>,
+) -> Vec<Option<u64>> {
     let mut tasks = tokio::task::JoinSet::new();
     for (i, f) in candidates.iter().enumerate() {
         // The same address rules as registering there (§B.4).
@@ -754,8 +763,8 @@ async fn measure(shared: &Shared, candidates: &[&FleetRelay], keep: bool) -> Vec
     }
     let mut rt = guard(&shared.relay.hosted);
     let link = plus_link(shared);
-    // A late measurement of an earlier link is dropped.
-    if keep && rt.bind_report(link) && began == link {
+    // A measurement of an earlier link's fleet is dropped.
+    if keep.is_some() && keep == link && rt.bind_report(link) {
         let relays: Vec<RelayRtt> = samples
             .into_iter()
             .map(|s| RelayRtt {
@@ -829,7 +838,7 @@ async fn rehome_check(
         return None;
     }
     let candidates: Vec<&FleetRelay> = idx.iter().map(|i| &fleet[*i]).collect();
-    let medians = measure(shared, &candidates, false).await;
+    let medians = measure(shared, &candidates, None).await;
     let target = rehome_target(
         fleet[home_i].rehome,
         medians[0],
@@ -1219,7 +1228,7 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
     let mut file = load(shared);
     // N4: no home yet, so measure the candidates (outside the lock).
     let first_pick = match file.home {
-        None if !fleet.is_empty() => Some(pick_home(shared, &fleet).await),
+        None if !fleet.is_empty() => Some(pick_home(shared, &fleet, link).await),
         _ => None,
     };
     // Re-homing, when a check is due (it measures too).
@@ -1835,7 +1844,7 @@ async fn hold(
         let salt = salt.to_owned();
         let boot = boot.clone();
         Box::new(move |snapshot: lease::Snapshot| {
-            leases_update(&shared, |f| {
+            let saved = leases_update(&shared, |f| {
                 let e = f
                     .handles
                     .entry(salt.clone())
@@ -1843,12 +1852,20 @@ async fn hold(
                 e.boot = boot.clone();
                 store_blocks(e, &snapshot.envelopes);
                 e.uncertain = snapshot.uncertain.iter().map(|id| hex(id)).collect();
+                // A refused block waiting to be presented again is not the
+                // relay's: a restart presents it again.
+                for id in snapshot.retry.iter().map(|id| hex(id)) {
+                    if !e.unsent.contains(&id) {
+                        e.unsent.push(id);
+                    }
+                }
             });
-            if snapshot.envelopes.len() > snapshot.uncertain.len() {
+            if saved && snapshot.envelopes.len() > snapshot.uncertain.len() {
                 announce_move(&shared.relay.hosted, &salt, || {
                     shared.event(json!({"ev": "plus.relay.moved"}));
                 });
             }
+            saved
         })
     };
     let driver = tokio::spawn(lease::run_funded(

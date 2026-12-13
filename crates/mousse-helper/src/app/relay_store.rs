@@ -25,7 +25,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use mousse_net_io::store::{unhex, write_atomic};
+use mousse_net_io::store::{unhex, write_atomic, write_atomic_checked};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -235,6 +235,19 @@ pub struct PeersFile {
     pub peers: Vec<PeerRelay>,
 }
 
+/// A save that failed. `in_place`: the replacement was made, so readers
+/// see the new content already; only making it durable failed.
+#[derive(Debug)]
+pub struct SaveFailed {
+    pub error: String,
+    pub in_place: bool,
+}
+
+/// Debug builds: while `relay-peers.json.save-fails` in the state folder
+/// reads `in-place`, a checked save of the relay peers renames the new
+/// file in and then fails as a failed directory sync would.
+const PEERS_SAVE_FAIL_HOOK: &str = "relay-peers.json.save-fails";
+
 /// The three files of one state folder.
 #[derive(Clone, Debug)]
 pub struct Files {
@@ -310,6 +323,33 @@ impl Files {
     pub fn save_peers(&self, mut file: PeersFile) -> Result<(), String> {
         file.version = 1;
         self.write("relay-peers.json", &file)
+    }
+
+    /// [`Files::save_peers`], telling a failure that left the file as it
+    /// was from one after the replacement became visible.
+    pub fn save_peers_checked(&self, mut file: PeersFile) -> Result<(), SaveFailed> {
+        file.version = 1;
+        let failed = |error: String| SaveFailed {
+            error,
+            in_place: false,
+        };
+        let bytes = serde_json::to_vec_pretty(&file).map_err(|e| failed(e.to_string()))?;
+        let _one = self.one.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.dir.join("relay-peers.json");
+        if cfg!(debug_assertions)
+            && fs::read(self.dir.join(PEERS_SAVE_FAIL_HOOK))
+                .is_ok_and(|b| b.starts_with(b"in-place"))
+        {
+            write_atomic(&path, &bytes).map_err(|e| failed(e.to_string()))?;
+            return Err(SaveFailed {
+                error: "test hook: the directory sync failed".into(),
+                in_place: true,
+            });
+        }
+        write_atomic_checked(&path, &bytes).map_err(|e| SaveFailed {
+            error: e.error.to_string(),
+            in_place: e.in_place,
+        })
     }
 }
 

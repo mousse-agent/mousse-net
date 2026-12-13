@@ -88,6 +88,7 @@ use zeroize::Zeroizing;
 
 use super::relay_store::{
     fixed, Files, GrantKey, OldKey, OwnRelay, PeerRelay, PeersFile, PendingKey, Recovery,
+    SaveFailed,
 };
 
 /// Hosted relays from Plus (Phase 4).
@@ -419,9 +420,11 @@ fn fleet_approved(
 /// for the host `pin`, under one peers lock. An N6 approval there becomes
 /// the owner's own, so it outlives the Plus link; an approval already in
 /// `approvals.json` keeps its source unless it is a pre-release N6 row.
-/// The explicit approval is saved first: if that fails, the N6 approval
-/// and any denial stay as they were; if the second write fails, a retry
-/// finds the explicit row and only finishes the entry.
+/// The explicit approval is saved first and is the commit: if that fails,
+/// the N6 approval and any denial stay as they were and the allow fails.
+/// Once it is saved the route is approved (an explicit row wins over the
+/// entry's denial and N6 list), so the allow succeeds even if tidying the
+/// host's entry then fails; a later allow finishes the entry.
 fn allow(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> Result<(), String> {
     let peers = PeerStore::in_dir(&shared.info.state_dir);
     let held = peers.lock().map_err(|e| e.to_string())?;
@@ -444,10 +447,16 @@ fn allow(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> Result<
             }
         })
         .map_err(|e| e.to_string())?;
-    update_peer(shared, pin, |p| {
+    if let Err(e) = update_peer(shared, pin, |p| {
         p.denied.retain(|d| d != destination);
         p.fleet.retain(|d| d != destination);
-    })
+    }) {
+        applog::line(format!(
+            "allowed {destination} for {}; tidying its relay entry failed: {e}",
+            short_id(pin)
+        ));
+    }
+    Ok(())
 }
 
 /// When the fleet stops vouching (an unlink, a relay leaving the fleet,
@@ -457,7 +466,10 @@ fn allow(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> Result<
 /// route the owner denied or approved. Called from the hosted relays'
 /// loop whenever the fleet's state is known. Returns false when a file
 /// could not be read or saved: nothing was offered, and the loop calls
-/// again on its next tick.
+/// again on its next tick. A save whose replacement was made but not
+/// made durable still offers: the approvals are gone from what every
+/// reader sees, so no later pass would find them to offer (a crash that
+/// undoes the replacement brings them back, and they are offered again).
 pub fn fleet_transition(shared: &Shared) -> bool {
     // Which N6 approvals the fleet no longer backs, read without the
     // peers lock (the fleet's lock is never taken under it).
@@ -497,14 +509,18 @@ pub fn fleet_transition(shared: &Shared) -> bool {
         return true;
     }
     let mut offers = Vec::new();
-    let done = (|| -> Result<(), String> {
+    let failed = |error: String| SaveFailed {
+        error,
+        in_place: false,
+    };
+    let done = (|| -> Result<(), SaveFailed> {
         let peers = PeerStore::in_dir(&shared.info.state_dir);
-        let _held = peers.lock().map_err(|e| e.to_string())?;
+        let _held = peers.lock().map_err(|e| failed(e.to_string()))?;
         let rows = ApprovalStore::in_dir(&shared.info.state_dir)
             .load()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| failed(e.to_string()))?;
         let _io = guard(&shared.relay.io);
-        let mut file = shared.relay.files.peers()?;
+        let mut file = shared.relay.files.peers().map_err(failed)?;
         for (identity, d, advertised, sequence) in &ended {
             let Some(p) = file
                 .peers
@@ -529,11 +545,18 @@ pub fn fleet_transition(shared: &Shared) -> bool {
                 offers.push((identity.clone(), d.clone()));
             }
         }
-        shared.relay.files.save_peers(file)
+        shared.relay.files.save_peers_checked(file)
     })();
-    if let Err(e) = done {
-        applog::line(format!("ending relay fleet approvals failed: {e}"));
-        return false;
+    match done {
+        Ok(()) => {}
+        Err(e) if e.in_place => applog::line(format!(
+            "ending relay fleet approvals: saved but not made durable: {}",
+            e.error
+        )),
+        Err(e) => {
+            applog::line(format!("ending relay fleet approvals failed: {}", e.error));
+            return false;
+        }
     }
     for (identity, destination) in offers {
         applog::line(format!(

@@ -669,21 +669,20 @@ impl Plus {
                         0 => ms(link.poll_ms.max(1)),
                         1 => {
                             let endpoint = answer.fixed::<16>(2).ok();
-                            self.finish_link(&link.id, "approved", endpoint);
-                            return true;
+                            return self.settle_link(&link.id, "approved", endpoint).await;
                         }
                         2 => {
-                            self.finish_link(&link.id, "denied", None);
+                            self.settle_link(&link.id, "denied", None).await;
                             return false;
                         }
                         _ => {
-                            self.finish_link(&link.id, "expired", None);
+                            self.settle_link(&link.id, "expired", None).await;
                             return false;
                         }
                     }
                 }
                 Err(Failure::Plus(e)) if e.code == "not_found" => {
-                    self.finish_link(&link.id, "gone", None);
+                    self.settle_link(&link.id, "gone", None).await;
                     return false;
                 }
                 Err(e) if e.is_transient() || matches!(e, Failure::Transport(_)) => e
@@ -701,7 +700,21 @@ impl Plus {
         }
     }
 
-    fn finish_link(&self, id: &str, result: &str, endpoint: Option<[u8; 16]>) {
+    /// Store the result of the pending link `id`, trying again after a
+    /// failed save for as long as `id` is still the pending link (Plus's
+    /// answer is not asked for again). Whether it was stored.
+    async fn settle_link(&self, id: &str, result: &str, endpoint: Option<[u8; 16]>) -> bool {
+        let mut backoff = Backoff::new();
+        loop {
+            match self.finish_link(id, result, endpoint) {
+                Finished::Saved => return true,
+                Finished::Superseded => return false,
+                Finished::NotSaved => tokio::time::sleep(backoff.next()).await,
+            }
+        }
+    }
+
+    fn finish_link(&self, id: &str, result: &str, endpoint: Option<[u8; 16]>) -> Finished {
         let saved = self.change_file(|f, _| {
             if f.link.as_ref().is_none_or(|pending| pending.id != id) {
                 return None;
@@ -715,14 +728,15 @@ impl Plus {
         });
         match saved {
             Ok(Some(())) => {}
-            Ok(None) => return,
+            Ok(None) => return Finished::Superseded,
             Err(e) => {
-                applog::line(format!("Plus link: {e}"));
-                return;
+                applog::line(format!("Plus link: saving the {result} result failed: {e}"));
+                return Finished::NotSaved;
             }
         }
         applog::line(format!("Plus link: {result}"));
         self.event(json!({"ev": "plus.link", "state": result}));
+        Finished::Saved
     }
 
     // ----- Account ---------------------------------------------------------
@@ -1006,6 +1020,17 @@ pub fn base64url(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+/// What storing a link's result came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Finished {
+    /// Stored, and the app told.
+    Saved,
+    /// The link is no longer the pending one (cancelled or replaced).
+    Superseded,
+    /// The file could not be saved: the link is still pending.
+    NotSaved,
 }
 
 /// Waits that double from `MOUSSE_NET_PLUS_RETRY_FIRST_MS` up to

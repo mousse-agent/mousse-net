@@ -115,6 +115,41 @@ async fn an_unlink_whose_answer_was_lost_is_finished_by_the_retry() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Plus approved the link but `plus.json` could not be saved: the link
+/// stays pending and nothing says approved; once the folder can be
+/// written again the poll stores the result and says it, with no restart.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_link_whose_save_failed_is_stored_once_it_can_be() {
+    use std::os::unix::fs::PermissionsExt;
+    let standin = PlusStandIn::start();
+    let dir = temp_dir("linksave");
+    let (plus, mut rx) = open(&standin, &dir);
+    let link = plus.link_start().await.unwrap();
+    let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    // A privileged user writes anyway: nothing to test then.
+    if std::fs::write(dir.join("probe"), b"").is_ok() {
+        mode(0o755);
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    assert!(standin.approve(&link.user_code).is_some());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!plus.is_linked(), "linked without a saved result");
+    while let Ok(event) = rx.try_recv() {
+        assert_ne!(
+            event["ev"], "plus.link",
+            "told before it was saved: {event}"
+        );
+    }
+    mode(0o755);
+    let event = wait_for_event(&mut rx, "plus.link").await;
+    assert_eq!(event["state"], "approved");
+    assert!(plus.is_linked());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Another refusal of the token (here a clock or audience mismatch) is no
 /// proof the endpoint is unlinked: the link stays.
 #[tokio::test(flavor = "multi_thread")]
@@ -318,7 +353,10 @@ async fn release_all_keeps_the_blocks_until_the_relay_reports_them_final() {
             adopted: Vec::new(),
             unsent: Vec::new(),
             uncertain: Vec::new(),
-            keep: Box::new(move |b| sink.lock().unwrap().push(b.envelopes)),
+            keep: Box::new(move |b| {
+                sink.lock().unwrap().push(b.envelopes);
+                true
+            }),
         },
         relay_rx,
         cmd_tx,

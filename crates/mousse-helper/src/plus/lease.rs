@@ -48,8 +48,10 @@ struct Held {
 struct ClassBook {
     current: Option<Held>,
     pending: Option<Held>,
-    /// A block the relay refused, to present again at this monotonic time.
-    retry: Option<(Block, u64)>,
+    /// A block the relay refused, to present again at this monotonic time,
+    /// and whether it is still presented again after a restart (see
+    /// [`Held::again`]).
+    retry: Option<(Block, u64, bool)>,
     /// A request to Plus runs since this monotonic time.
     requesting_since: Option<u64>,
     /// The last refill failed with this error word.
@@ -186,6 +188,10 @@ impl Book {
         &mut self.classes[idx(class)]
     }
 
+    /// Every block this handle holds or may hold: current, pending,
+    /// refused duplicates, and a refused block waiting to be presented
+    /// again (granted, so kept until the relay finishes it or it expires;
+    /// one presented again after a restart may be the relay's).
     fn held_blocks(&self) -> impl Iterator<Item = &Block> {
         self.classes.iter().flat_map(|c| {
             [&c.current, &c.pending]
@@ -193,6 +199,7 @@ impl Book {
                 .flatten()
                 .map(|h| &h.block)
                 .chain(&c.uncertain)
+                .chain(c.retry.as_ref().map(|(b, _, _)| b))
         })
     }
 
@@ -204,6 +211,12 @@ impl Book {
                 .iter()
                 .flat_map(|c| &c.uncertain)
                 .map(|b| b.lease_id)
+                .collect(),
+            retry: self
+                .classes
+                .iter()
+                .flat_map(|c| &c.retry)
+                .map(|(b, _, _)| b.lease_id)
                 .collect(),
         }
     }
@@ -341,9 +354,15 @@ impl Book {
                     };
                     match block {
                         // The relay refuses a duplicate of a lease it holds:
-                        // keep it to release, without counting on it.
-                        Some(block) if again => c.uncertain.push(block),
-                        Some(block) => c.retry = Some((block, now_ms + retry_ms)),
+                        // keep it to release, without counting on it. Not
+                        // before the block's `not before`: a relay holding
+                        // it took it no earlier, so that refusal is the
+                        // early one. It is presented again, still
+                        // uncertain, like a fresh block.
+                        Some(block) if again && now_secs >= block.not_before => {
+                            c.uncertain.push(block)
+                        }
+                        Some(block) => c.retry = Some((block, now_ms + retry_ms, again)),
                         None => {}
                     }
                 }
@@ -371,7 +390,7 @@ impl Book {
         for class in [Class::Interactive, Class::Bulk] {
             let c = self.class(class);
             c.uncertain.retain(|b| b.expires_at > now_secs);
-            if let Some((block, at)) = c.retry.clone() {
+            if let Some((block, at, again)) = c.retry.clone() {
                 if block.expires_at <= now_secs {
                     c.retry = None;
                 } else if now_ms >= at {
@@ -380,13 +399,13 @@ impl Book {
                         c.current = Some(Held {
                             block: block.clone(),
                             used: 0,
-                            again: false,
+                            again,
                         });
                     } else {
                         c.pending = Some(Held {
                             block: block.clone(),
                             used: 0,
-                            again: false,
+                            again,
                         });
                     }
                     out.push(Action::Present(block));
@@ -555,7 +574,7 @@ pub async fn run(
         adopted: Vec::new(),
         uncertain: Vec::new(),
         unsent: Vec::new(),
-        keep: Box::new(|_| {}),
+        keep: Box::new(|_| true),
     };
     run_funded(plus, reg, true, held, relay, commands, events, clock).await
 }
@@ -571,13 +590,19 @@ pub struct HeldBlocks {
     pub unsent: Vec<[u8; 16]>,
     /// Refused duplicates are retained for release only, even across restarts.
     pub uncertain: Vec<[u8; 16]>,
-    pub keep: Box<dyn Fn(Snapshot) + Send + Sync>,
+    /// Stores the held blocks; whether they were saved. The driver saves
+    /// again until they are, and does not end on an unsaved change before
+    /// trying for [`RELEASE_SETTLE`].
+    pub keep: Box<dyn Fn(Snapshot) -> bool + Send + Sync>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub envelopes: Vec<Vec<u8>>,
     pub uncertain: Vec<[u8; 16]>,
+    /// Refused blocks waiting to be presented again: after a restart they
+    /// are presented again (unsent) rather than taken as the relay's.
+    pub retry: Vec<[u8; 16]>,
 }
 
 /// [`run`], starting funded or not (a staged relay, an older handle), with
@@ -604,8 +629,37 @@ pub async fn run_funded(
 }
 
 /// How long a release waits for the relay to report the released blocks
-/// final before the driver ends anyway, leaving them stored.
+/// final before the driver ends anyway, leaving them stored. Also how long
+/// an ending driver keeps trying to save its held blocks.
 const RELEASE_SETTLE: Duration = Duration::from_secs(5);
+
+/// The wait between tries to save the held blocks after a failed save.
+const SAVE_RETRY: Duration = Duration::from_millis(250);
+
+/// Before the driver ends: `last` (the held blocks) is saved. After a
+/// failed save it tries again for up to [`RELEASE_SETTLE`]; a block stored
+/// nowhere else (a grant whose request id is already cleared) would be
+/// lost with the driver.
+async fn save_before_end(
+    keep: &(dyn Fn(Snapshot) -> bool + Send + Sync),
+    last: Snapshot,
+    saved: bool,
+) {
+    if saved {
+        return;
+    }
+    let until = tokio::time::Instant::now() + RELEASE_SETTLE;
+    loop {
+        tokio::time::sleep(SAVE_RETRY).await;
+        if keep(last.clone()) {
+            return;
+        }
+        if tokio::time::Instant::now() >= until {
+            crate::applog::line("hosted relay: held blocks could not be saved");
+            return;
+        }
+    }
+}
 
 /// One request to Plus for the next block of a class.
 type Ask = Arc<
@@ -647,7 +701,7 @@ async fn drive(
     book.set_funded(funded);
     let again = book.adopt(held.adopted, &held.unsent, &held.uncertain);
     let mut kept = book.snapshot();
-    (held.keep)(kept.clone());
+    let mut saved = (held.keep)(kept.clone());
     let mut requests = tokio::task::JoinSet::new();
     let mut tick = tokio::time::interval(ms(helper().plus_not_before_retry_ms()));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -664,8 +718,8 @@ async fn drive(
     actions.splice(0..0, again);
     loop {
         let now_held = book.snapshot();
-        if now_held != kept {
-            (held.keep)(now_held.clone());
+        if now_held != kept || !saved {
+            saved = (held.keep)(now_held.clone());
             kept = now_held;
         }
         match ending {
@@ -711,7 +765,7 @@ async fn drive(
                 // does not report within RELEASE_SETTLE stay stored until
                 // they expire.
                 if end == End::Close || !relay_open || book.held_blocks().next().is_none() {
-                    return;
+                    return save_before_end(held.keep.as_ref(), kept, saved).await;
                 }
             }
         }
@@ -807,7 +861,9 @@ async fn drive(
                     Some(at) => tokio::time::sleep_until(at).await,
                     None => std::future::pending().await,
                 }
-            } => return,
+            } => return save_before_end(held.keep.as_ref(), kept, saved).await,
+            // A failed save is tried again (at the top of the loop).
+            () = tokio::time::sleep(SAVE_RETRY), if !saved => {}
             _ = tick.tick(), if ending.is_none() => {
                 actions = book.tick(clock.mono().ms(), clock.now().secs());
                 let _ = events.send(json!({
@@ -1136,6 +1192,8 @@ mod tests {
         commands: mpsc::UnboundedReceiver<RelayCommand>,
         events: mpsc::UnboundedReceiver<Json>,
         kept: Arc<std::sync::Mutex<Vec<Vec<Vec<u8>>>>>,
+        /// While set, saving the held blocks fails.
+        fail_save: Arc<std::sync::atomic::AtomicBool>,
         done: tokio::task::JoinHandle<()>,
     }
 
@@ -1154,12 +1212,19 @@ mod tests {
         let (cmd_tx, commands) = mpsc::unbounded_channel();
         let (ev_tx, events) = mpsc::unbounded_channel();
         let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let k = kept.clone();
+        let fail_save = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (k, fail) = (kept.clone(), fail_save.clone());
         let held = HeldBlocks {
             adopted,
             unsent,
             uncertain: Vec::new(),
-            keep: Box::new(move |b| k.lock().unwrap().push(b.envelopes)),
+            keep: Box::new(move |b| {
+                if fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    return false;
+                }
+                k.lock().unwrap().push(b.envelopes);
+                true
+            }),
         };
         let reg = Registration {
             relay_id: [1; 32],
@@ -1177,6 +1242,7 @@ mod tests {
             commands,
             events,
             kept,
+            fail_save,
             done,
         }
     }
@@ -1262,6 +1328,61 @@ mod tests {
         assert!(quiet(&mut r).is_empty(), "no events while ending");
         // No retry ask for the failed Bulk request.
         assert!(r.asks.try_recv().is_err());
+    }
+
+    /// A block granted during a release whose `LEASE` the relay refuses
+    /// (here before its `not before`) is not the relay's to finish: it
+    /// stays stored, to be presented again, rather than forgotten when the
+    /// driver ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_block_refused_during_a_release_stays_stored() {
+        let mut r = rig();
+        let [inter, bulk] = both(&mut r).await;
+        r.relay.send(RelayEvent::ReleaseAll).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        inter
+            .send(Ok(block(Class::Interactive, 7, 1000, u64::MAX)))
+            .unwrap();
+        bulk.send(Err(Failure::Local("x".into()))).unwrap();
+        assert_eq!(command(&mut r).await, RelayCommand::Lease(vec![7]));
+        assert_eq!(command(&mut r).await, RelayCommand::Release(vec![[7; 16]]));
+        r.relay
+            .send(RelayEvent::Status(vec![status(
+                Class::Interactive,
+                7,
+                0,
+                1000,
+                3,
+            )]))
+            .unwrap();
+        ended(&mut r).await;
+        assert_eq!(
+            r.kept.lock().unwrap().last().unwrap(),
+            &vec![vec![7u8]],
+            "a refused grant was forgotten"
+        );
+    }
+
+    /// A grant that arrives after the registration closed is stored before
+    /// the driver ends: a failed save is tried again, and the driver waits
+    /// for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_block_whose_save_failed_is_saved_before_the_driver_ends() {
+        let mut r = rig();
+        let [inter, bulk] = both(&mut r).await;
+        r.fail_save.store(true, std::sync::atomic::Ordering::SeqCst);
+        r.relay.send(RelayEvent::Closed).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        inter
+            .send(Ok(block(Class::Interactive, 7, 1000, u64::MAX)))
+            .unwrap();
+        bulk.send(Err(Failure::Local("x".into()))).unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(!r.done.is_finished(), "ended with the grant unsaved");
+        r.fail_save
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(ended(&mut r).await.is_empty(), "nothing sent on a close");
+        assert_eq!(r.kept.lock().unwrap().last().unwrap(), &vec![vec![7u8]]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1500,6 +1621,53 @@ mod tests {
         assert_eq!(restarted.held_ids(), vec![[1; 16], [3; 16], [2; 16]]);
         restarted.on_status(&[status(class, 2, 0, 1000, 2)], 3, 0);
         assert_eq!(restarted.held_ids(), vec![[1; 16], [3; 16]]);
+    }
+
+    /// A block presented again after a restart and refused before its
+    /// `not before` cannot be one the relay holds (it would have taken it
+    /// no earlier): it is presented again after the wait, still uncertain,
+    /// and stays stored and named in a release meanwhile. Refused again
+    /// once that time has passed, it is kept for release only.
+    #[test]
+    fn a_recovered_block_refused_before_its_not_before_is_presented_again() {
+        let class = Class::Interactive;
+        let mut early = block(class, 5, 1000, 10_000);
+        early.record.not_before = 500;
+        let mut b = Book::with(50, 60_000, 1_000);
+        assert_eq!(
+            b.adopt(vec![early.clone()], &[[5; 16]], &[]),
+            vec![Action::Present(early.clone())]
+        );
+        b.on_status(&[status(class, 5, 0, 1000, 3)], 0, 100);
+        let waiting = b.snapshot();
+        assert!(waiting.uncertain.is_empty(), "taken as the relay's");
+        assert_eq!(waiting.retry, vec![[5; 16]]);
+        assert_eq!(waiting.envelopes, vec![vec![5u8]]);
+        assert_eq!(b.held_ids(), vec![[5; 16]]);
+        assert!(b.tick(1_000, 600).contains(&Action::Present(early.clone())));
+        b.on_status(&[status(class, 5, 0, 1000, 3)], 1_100, 600);
+        let after = b.snapshot();
+        assert_eq!(after.uncertain, vec![[5; 16]]);
+        assert!(after.retry.is_empty());
+        assert!(!b.tick(5_000, 700).contains(&Action::Present(early)));
+    }
+
+    /// A fresh block the relay refused stays stored while it waits to be
+    /// presented again, marked to be presented again after a restart.
+    #[test]
+    fn a_refused_block_waiting_to_be_presented_again_is_stored() {
+        let class = Class::Interactive;
+        let mut b = Book::with(50, 60_000, 1_000);
+        b.on_block(block(class, 1, 1000, 10_000), 0);
+        b.on_status(&[status(class, 1, 0, 1000, 3)], 100, 0);
+        let saved = b.snapshot();
+        assert_eq!(saved.envelopes, vec![vec![1u8]]);
+        assert_eq!(saved.retry, vec![[1; 16]]);
+        assert!(saved.uncertain.is_empty());
+        // Presented again: no longer waiting.
+        b.tick(1_100, 50);
+        assert!(b.snapshot().retry.is_empty());
+        assert_eq!(b.snapshot().envelopes, vec![vec![1u8]]);
     }
 
     /// An adopted block reported written is not presented again.

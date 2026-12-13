@@ -918,6 +918,27 @@ fn plus_hosted_a_rename_whose_sync_fails_is_not_acted_on() {
     std::fs::write(&hook, b"in-place").unwrap();
     fleet.list(&[1]);
     a.call("test.clock", json!({"advance_secs": 3_600}));
+    // The rename was made: the file on disk names relay 1 as staged.
+    let target = fleet.addr(1);
+    let path = a_end.dir.join("hosted.json");
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let file: Value = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let staged = file["staged"]["endpoints"]
+            .as_array()
+            .is_some_and(|e| e.iter().any(|e| e == target.as_str()));
+        if staged {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "relay 1 never staged on disk: {file}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     stays_unstaged(&fleet, 1, "acted on a write not made durable");
     assert!(a.events("plus.relay.moved").is_empty());
     assert!(fleet.leases_on(1).is_empty());
@@ -1005,6 +1026,26 @@ fn plus_fleet_a_failed_owner_allow_keeps_the_fleet_approval() {
     assert!(ok && source == "manifest", "{source}");
 }
 
+/// The explicit approval is the allow's commit: once it is saved, a
+/// failure tidying the host's relay entry still answers success, and the
+/// owner's own row approves the route.
+#[test]
+fn plus_fleet_an_owner_allow_saved_before_a_failed_entry_write_succeeds() {
+    let fleet = Fleet::start(1);
+    let (ends, _a, mut b, host, _) = fleet_pair(&fleet, "n6g", &[]);
+    let d = fleet.destination(0);
+    let unblock = block(&ends[1].dir, "relay-peers.json");
+    let reply = b.request(
+        "peer.relay.allow",
+        json!({"identity": host, "destination": d}),
+    );
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(reply["changed"], true, "{reply}");
+    unblock();
+    let (ok, source) = route_approval(&mut b, &host, &d);
+    assert!(ok && source == "manifest", "{source}");
+}
+
 /// After an unlink while `file` cannot be read or saved, the offer comes
 /// once the file is back, without a newer manifest or fleet read.
 fn an_unlink_offers_after_the_store_recovers(tag: &str, file: &str) {
@@ -1024,6 +1065,31 @@ fn an_unlink_offers_after_the_store_recovers(tag: &str, file: &str) {
     assert_eq!(offers(&b, &host, &d), before + 1, "not offered once");
     // No newer manifest brought it; unlinked, no fleet is read either.
     assert_eq!(sequence(&mut b, &host), seq, "a newer manifest");
+    let (ok, source) = route_approval(&mut b, &host, &d);
+    assert!(!ok && source.is_null(), "still approved from {source}");
+}
+
+/// After an unlink whose relay peers save is renamed in but not made
+/// durable, the still-advertised route is offered once: the approval is
+/// gone from what every reader sees, so no later pass would find it.
+#[cfg(debug_assertions)]
+#[test]
+fn plus_fleet_an_unlink_offers_when_the_relay_peers_sync_fails() {
+    let fleet = Fleet::start(1);
+    let (ends, _a, mut b, host, _) = fleet_pair(&fleet, "n6ip", &[]);
+    let d = fleet.destination(0);
+    let before = offers(&b, &host, &d);
+    let hook = ends[1].dir.join("relay-peers.json.save-fails");
+    std::fs::write(&hook, b"in-place").unwrap();
+    b.call("plus.unlink", json!({}));
+    b.event("peer.relay.offered", |e| {
+        e["identity"] == host.as_str() && e["destination"] == d.as_str()
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(offers(&b, &host, &d), before + 1, "not offered once");
+    std::fs::remove_file(&hook).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(offers(&b, &host, &d), before + 1, "offered again");
     let (ok, source) = route_approval(&mut b, &host, &d);
     assert!(!ok && source.is_null(), "still approved from {source}");
 }
