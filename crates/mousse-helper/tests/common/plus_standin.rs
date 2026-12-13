@@ -1221,28 +1221,23 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 // Live mode: a real plus-server built with its `testkit` feature, driven
 // through `/internal/test/*` (docs/phase4-live-test-api.md). Chosen when
 // `MOUSSE_NET_TEST_PLUS_URL` is set; the in-memory stand-in is then not
-// started at all.
+// started at all. HTTP, the token rule and namespace cleanup are in
+// `live_http.rs`, shared with the relay's `test_issuer_standin.rs`.
+
+#[path = "../../../mousse-relay-plus/tests/support/live_http.rs"]
+pub(crate) mod live_http;
 
 const LIVE_URL_ENV: &str = "MOUSSE_NET_TEST_PLUS_URL";
 const LIVE_TOKEN_ENV: &str = "MOUSSE_NET_TEST_PLUS_TOKEN";
 const LIVE_REQUIRED_ENV: &str = "MOUSSE_NET_TEST_PLUS_REQUIRED";
-const LIVE_IO_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// One namespace on a live testkit server.
 struct Live {
-    /// Control host (no brackets), port and `host[:port]` for `Host:`.
-    host: String,
-    port: u16,
-    authority: String,
-    /// Path prefix of the control URL, without a trailing slash.
-    prefix: String,
-    /// 32 lowercase hex characters, sent as `X-Test-Namespace`.
-    namespace: String,
-    token: Option<String>,
+    /// Armed before `reset`: dropping it closes the namespace.
+    ctl: live_http::Control,
     /// The namespace's own Plus origin, from `reset`.
     url: String,
     issuer: [u8; 65],
-    stopped: bool,
 }
 
 fn live_hex(b: &[u8]) -> String {
@@ -1287,74 +1282,6 @@ fn live_list<'a>(v: &'a serde_json::Value, key: &str) -> &'a Vec<serde_json::Val
         .unwrap_or_else(|| panic!("external-plus: expected a list in {key:?}, got {v}"))
 }
 
-/// One HTTP/1.1 answer in `buf`: `None` while it is incomplete. With
-/// `eof` (nothing more will arrive) it is complete or an error.
-fn live_answer(buf: &[u8], eof: bool) -> std::io::Result<Option<(u16, Vec<u8>)>> {
-    let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_owned());
-    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return if eof {
-            Err(bad("no HTTP answer"))
-        } else {
-            Ok(None)
-        };
-    };
-    let head = std::str::from_utf8(&buf[..end]).map_err(|_| bad("answer head is not UTF-8"))?;
-    let mut lines = head.split("\r\n");
-    let status: u16 = lines
-        .next()
-        .and_then(|l| l.split(' ').nth(1))
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| bad("bad status line"))?;
-    let mut length = None;
-    let mut chunked = false;
-    for line in lines {
-        let Some((k, v)) = line.split_once(':') else {
-            continue;
-        };
-        let (k, v) = (k.trim(), v.trim());
-        if k.eq_ignore_ascii_case("content-length") {
-            length = Some(v.parse::<usize>().map_err(|_| bad("bad Content-Length"))?);
-        } else if k.eq_ignore_ascii_case("transfer-encoding")
-            && v.to_ascii_lowercase().contains("chunked")
-        {
-            chunked = true;
-        }
-    }
-    let rest = &buf[end + 4..];
-    if chunked {
-        return match live_dechunk(rest) {
-            Some(body) => Ok(Some((status, body))),
-            None if eof => Err(bad("truncated chunked answer")),
-            None => Ok(None),
-        };
-    }
-    match length {
-        Some(n) if rest.len() >= n => Ok(Some((status, rest[..n].to_vec()))),
-        Some(_) if eof => Err(bad("truncated answer")),
-        None if eof => Ok(Some((status, rest.to_vec()))),
-        _ => Ok(None),
-    }
-}
-
-/// A whole chunked body, or `None` while incomplete.
-fn live_dechunk(mut rest: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
-        let size_text = std::str::from_utf8(&rest[..line_end]).ok()?;
-        let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
-        rest = &rest[line_end + 2..];
-        if size == 0 {
-            return Some(out);
-        }
-        if rest.len() < size + 2 {
-            return None;
-        }
-        out.extend_from_slice(&rest[..size]);
-        rest = &rest[size + 2..];
-    }
-}
-
 impl Live {
     /// The live namespace when `MOUSSE_NET_TEST_PLUS_URL` is set: a fresh
     /// namespace id, then `POST /internal/test/reset`.
@@ -1369,35 +1296,16 @@ impl Live {
                 return None;
             }
         };
-        let rest = base.strip_prefix("http://").unwrap_or_else(|| {
-            panic!("external-plus: unsupported {LIVE_URL_ENV} {base:?}: only http:// control URLs")
-        });
-        let (authority, prefix) = match rest.find('/') {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, ""),
-        };
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((h, p)) if !authority.ends_with(']') => (
-                h,
-                p.parse::<u16>().unwrap_or_else(|_| {
-                    panic!("external-plus: bad port in {LIVE_URL_ENV} {base:?}")
-                }),
-            ),
-            _ => (authority, 80),
-        };
+        let target = live_http::Target::parse(&base)
+            .unwrap_or_else(|e| panic!("external-plus: {LIVE_URL_ENV}: {e}"));
         let mut live = Self {
-            host: host
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .to_owned(),
-            port,
-            authority: authority.to_owned(),
-            prefix: prefix.to_owned(),
-            namespace: live_hex(&random_bytes::<16>()),
-            token: std::env::var(LIVE_TOKEN_ENV).ok().filter(|t| !t.is_empty()),
+            ctl: live_http::Control::new(
+                target,
+                live_hex(&random_bytes::<16>()),
+                std::env::var(LIVE_TOKEN_ENV).ok().filter(|t| !t.is_empty()),
+            ),
             url: String::new(),
             issuer: [0; 65],
-            stopped: false,
         };
         let answer = live.post("reset", serde_json::json!({}));
         live.url = answer["url"]
@@ -1409,54 +1317,14 @@ impl Live {
         Some(live)
     }
 
-    /// Send one request to `/internal/test/<path>`.
-    fn exchange(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<&serde_json::Value>,
-    ) -> std::io::Result<(u16, Vec<u8>)> {
-        use std::io::{Read, Write};
-        let body = body.map(|b| serde_json::to_vec(b).expect("JSON encodes"));
-        let mut sock = std::net::TcpStream::connect((self.host.as_str(), self.port))?;
-        sock.set_read_timeout(Some(LIVE_IO_TIMEOUT))?;
-        sock.set_write_timeout(Some(LIVE_IO_TIMEOUT))?;
-        let mut head = format!(
-            "{method} {}/internal/test/{path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\nX-Test-Namespace: {}\r\n",
-            self.prefix, self.authority, self.namespace
-        );
-        if let Some(t) = &self.token {
-            head.push_str(&format!("X-Testkit-Token: {t}\r\n"));
-        }
-        match &body {
-            Some(b) => head.push_str(&format!(
-                "Content-Type: application/json\r\nContent-Length: {}\r\n",
-                b.len()
-            )),
-            None if method != "GET" => head.push_str("Content-Length: 0\r\n"),
-            None => {}
-        }
-        head.push_str("\r\n");
-        let mut out = head.into_bytes();
-        if let Some(b) = &body {
-            out.extend_from_slice(b);
-        }
-        sock.write_all(&out)?;
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            let n = sock.read(&mut chunk)?;
-            buf.extend_from_slice(&chunk[..n]);
-            if let Some(answer) = live_answer(&buf, n == 0)? {
-                return Ok(answer);
-            }
-        }
-    }
-
     /// One call; panics on anything but 200 (doc: status codes).
     fn call(&self, method: &str, path: &str, body: Option<serde_json::Value>) -> serde_json::Value {
         let full = format!("/internal/test/{path}");
-        match self.exchange(method, path, body.as_ref()) {
+        let body = body.map(|b| serde_json::to_vec(&b).expect("JSON encodes"));
+        match self
+            .ctl
+            .exchange(method, path, body.as_deref(), live_http::CALL_BUDGET)
+        {
             Ok((200, answer)) if answer.iter().all(u8::is_ascii_whitespace) => {
                 serde_json::json!({})
             }
@@ -1476,10 +1344,13 @@ impl Live {
             }
             Ok((status, answer)) => panic!(
                 "external-plus: {method} {full} (namespace {}) answered {status}: {}",
-                self.namespace,
+                self.ctl.namespace,
                 String::from_utf8_lossy(&answer)
             ),
-            Err(e) => panic!("external-plus: {method} {full} at {}: {e}", self.authority),
+            Err(e) => panic!(
+                "external-plus: {method} {full} at {}: {e}",
+                self.ctl.target.authority
+            ),
         }
     }
 
@@ -1691,17 +1562,9 @@ impl Live {
         live_list(&answer, "reports").clone()
     }
 
-    /// Close the namespace. Once; while unwinding, errors are ignored.
+    /// Close the namespace (`live_http::Control::stop`).
     fn stop(&mut self) {
-        if self.stopped {
-            return;
-        }
-        self.stopped = true;
-        if std::thread::panicking() {
-            let _ = self.exchange("POST", "stop", Some(&serde_json::json!({})));
-        } else {
-            self.post("stop", serde_json::json!({}));
-        }
+        self.ctl.stop();
     }
 }
 
