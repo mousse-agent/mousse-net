@@ -253,6 +253,8 @@ pub struct Mux {
     max_peer_streams: usize,
     send_chunk: usize,
     credit_return: u64,
+    /// The transport checks the path itself ([`Mux::set_transport_watched`]).
+    transport_watched: bool,
 }
 
 impl Mux {
@@ -262,6 +264,15 @@ impl Mux {
     /// catch a peer whose mux stopped answering.
     pub fn set_pong_wait_ms(&mut self, ms: u64) {
         self.waits.pong_wait_ms = ms;
+    }
+
+    /// The transport has its own dead-path check (direct QUIC): a frame from
+    /// the peer answers a waiting call as it always did. There, a call that
+    /// goes unacknowledged trips the transport's check by itself, and a probe
+    /// sent only because a frame came just after the call would be traffic
+    /// that check could take for progress on a path cut one way.
+    pub fn set_transport_watched(&mut self) {
+        self.transport_watched = true;
     }
 
     /// A new mux; `now` starts both timers. Uses the default limits; see
@@ -297,6 +308,7 @@ impl Mux {
             max_peer_streams: usize::try_from(limits.max_peer_streams()).unwrap_or(usize::MAX),
             send_chunk: usize::try_from(limits.send_chunk_bytes()).unwrap_or(usize::MAX),
             credit_return: limits.credit_return_bytes(),
+            transport_watched: false,
         }
     }
 
@@ -483,10 +495,11 @@ impl Mux {
             // sent less than a probe wait ago still has nothing back, so the
             // frame may have left the peer before that call reached it.
             let probe_ms = self.waits.call_probe_ms;
-            let call_waiting = self
-                .streams
-                .values()
-                .any(|s| s.awaiting_since.is_some_and(|t| now.since(t) < probe_ms));
+            let call_waiting = !self.transport_watched
+                && self
+                    .streams
+                    .values()
+                    .any(|s| s.awaiting_since.is_some_and(|t| now.since(t) < probe_ms));
             self.liveness_step(Step::Received { now, call_waiting })?;
             if self.closing.is_some() {
                 break;

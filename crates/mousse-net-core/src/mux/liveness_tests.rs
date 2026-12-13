@@ -100,6 +100,24 @@ fn a_frame_already_on_its_way_does_not_answer_a_call() {
     );
 }
 
+/// On a transport with its own dead-path check (direct QUIC) a frame still
+/// answers a waiting call, as before: no probe traffic for that check to
+/// take for progress.
+#[test]
+fn a_watched_transport_keeps_any_frame_as_an_answer() {
+    let mut m = Mux::new(MuxRole::Caller, Millis(0));
+    m.set_transport_watched();
+    let s = m.open_stream(PriorityClass::Interactive, "rpc").unwrap();
+    m.send(s, b"request").unwrap();
+    while m.poll_transmit(Millis(0)).is_some() {}
+    let early = Frame::Control {
+        payload: vec![0xa0],
+    }
+    .encode();
+    m.receive(&early, Millis(5)).unwrap();
+    assert_eq!(m.poll_timeout(), Some(Millis(KEEPALIVE)));
+}
+
 /// A reply on the call's own stream answers it: no probe follows.
 #[test]
 fn a_reply_on_the_calls_stream_answers_it() {
