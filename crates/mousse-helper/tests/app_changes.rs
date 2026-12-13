@@ -88,6 +88,9 @@ fn pump(mut from: TcpStream, mut to: TcpStream, mode: Arc<AtomicU8>) {
             continue;
         }
         match from.read(&mut buf) {
+            // A read started before the freeze can finish after it. Even
+            // one late reply tells the waiting caller the path is alive.
+            _ if mode.load(Ordering::SeqCst) == FREEZE => continue,
             Ok(0) => {
                 let _ = to.shutdown(Shutdown::Write);
                 return;
