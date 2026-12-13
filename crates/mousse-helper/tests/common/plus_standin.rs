@@ -1306,6 +1306,7 @@ impl Live {
                 target,
                 live_hex(&random_bytes::<16>()),
                 std::env::var(LIVE_TOKEN_ENV).ok().filter(|t| !t.is_empty()),
+                live_http::ca_from_env(),
             ),
             url: String::new(),
             issuer: [0; 65],

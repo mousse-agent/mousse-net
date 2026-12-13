@@ -27,8 +27,9 @@ from outside the test machine as a security incident.
 
 | Variable | Meaning |
 | --- | --- |
-| `MOUSSE_NET_TEST_PLUS_URL` | The testkit **control** base URL, `http://host:port[/prefix]` (plain HTTP only). Unset: in-memory mocks. |
-| `MOUSSE_NET_TEST_PLUS_TOKEN` | Optional. Both clients send `X-Testkit-Token` only to a loopback peer. Use a local tunnel for a remote test server. |
+| `MOUSSE_NET_TEST_PLUS_URL` | The testkit **control** base URL, `https://host:port[/prefix]`, or `http://host:port[/prefix]` when no token is set. Unset: in-memory mocks. |
+| `MOUSSE_NET_TEST_PLUS_TOKEN` | Optional. When set, both clients send `X-Testkit-Token` only over HTTPS verified with `MOUSSE_NET_TEST_PLUS_CA`, checking the URL's host name against the server certificate. A token with an `http://` URL, or with no CA, fails before connecting (also on loopback, where the port's owner cannot be checked). |
+| `MOUSSE_NET_TEST_PLUS_CA` | Path to the one test CA certificate (DER) that signs the testkit's HTTPS certificate. Needed for any `https://` URL. Only this CA is trusted, not the system roots. Use a test-only CA made for the test machine; never a production CA or key. |
 | `MOUSSE_NET_TEST_PLUS_REQUIRED` | `1`: a stand-in panics at start when `MOUSSE_NET_TEST_PLUS_URL` is unset, so a live check can never silently pass against the mocks. `checks/phase4-live.toml` sets it. |
 
 ## Namespaces and isolation (the one scheme)
@@ -97,14 +98,17 @@ namespace's admission tokens and lease blocks.
 
 - HTTP/1.1, one request per connection (`Connection: close`). Responses
   carry `Content-Length` or a complete chunked body including the final trailer terminator.
-  The clients allow 60 seconds per call and at most 32 MiB per response.
+  The clients allow 60 seconds per call (resolve, connect, TLS handshake
+  and all I/O together) and at most 32 MiB per response.
   Cleanup starts even if the reset reply is lost. A failed stop is retried
   up to three times on drop, with a 10-second deadline per attempt.
 - Request headers:
   - `X-Test-Namespace: <32 lowercase hex>`: required on every call.
   - `X-Testkit-Token: <token>`: sent when `MOUSSE_NET_TEST_PLUS_TOKEN` is
-    set. A server configured with a token answers `401` without the right
-    one.
+    set, only over verified HTTPS (see the environment table). A server
+    configured with a token answers `401` without the right one, and
+    serves its control API over TLS with a certificate for the host name
+    in the URL (for example `localhost`) from the test CA.
   - `Content-Type: application/json` on calls with a body. `GET` has none.
 - Request and response bodies are JSON objects. Byte strings are
   **lowercase hex** strings (`hex16` = 16 bytes = 32 characters, and so on;

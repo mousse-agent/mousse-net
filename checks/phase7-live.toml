@@ -6,9 +6,14 @@
 # Format: checks/README.md.
 #
 # Before running, start the testkit server on this machine and export
-#   MOUSSE_NET_TEST_PLUS_URL   = its control URL, http://127.0.0.1:<port>
+#   MOUSSE_NET_TEST_PLUS_URL   = its control URL: http://127.0.0.1:<port>
+#                                without a token, https://localhost:<port>
+#                                with one
 #   MOUSSE_NET_TEST_PLUS_TOKEN = its testkit token, if it has one
-# The kit passes its environment through to every command, so both reach
+#   MOUSSE_NET_TEST_PLUS_CA    = for HTTPS, path to the test CA (DER)
+#                                that signs the testkit's TLS certificate
+# A token is never sent over plain HTTP (docs/phase4-live-test-api.md).
+# The kit passes its environment through to every command, so these reach
 # the tests. Every local command also sets MOUSSE_NET_TEST_PLUS_REQUIRED=1:
 # the Plus stand-ins then panic when MOUSSE_NET_TEST_PLUS_URL is missing,
 # so this phase can never pass against the mocks. The testkit API:

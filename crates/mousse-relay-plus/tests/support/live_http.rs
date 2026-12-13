@@ -1,13 +1,16 @@
 //! The HTTP side of the live testkit clients (docs/phase4-live-test-api.md),
 //! shared by `test_issuer_standin.rs` and the helper's `plus_standin.rs`.
-//! Std only: it is included by several crates' tests.
+//! Std plus the workspace's pinned `rustls`: every crate that includes it
+//! already depends on that.
 //!
-//! - The token (`X-Testkit-Token`) goes over plain HTTP only on a connection
-//!   whose peer is a loopback address. A remote testkit is reached through a
-//!   local tunnel (for example `ssh -L 8790:127.0.0.1:8790 host`). Without a
-//!   token any host is allowed: the unauthenticated control case.
-//! - One exchange (connect, write, every read) has one deadline, and an
-//!   answer has a size cap.
+//! - The token (`X-Testkit-Token`) goes only over HTTPS that is verified
+//!   against a local test CA (`MOUSSE_NET_TEST_PLUS_CA`, one DER
+//!   certificate) with the URL's host name checked. A token with an
+//!   `http://` URL, or an `https://` URL without that CA, is refused before
+//!   connecting. Without a token plain HTTP is allowed: the unauthenticated
+//!   control case.
+//! - One exchange (resolve, connect, TLS handshake, write, every read) has
+//!   one deadline, and an answer has a size cap.
 //! - An answer must be complete: a short `Content-Length` body, a chunked
 //!   body without its last chunk and trailer end, or a bare LF where CRLF
 //!   belongs is an error.
@@ -19,7 +22,10 @@
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use rustls::pki_types::{CertificateDer, ServerName};
 
 /// Budget of one ordinary control call, connect to last byte.
 pub const CALL_BUDGET: Duration = Duration::from_secs(60);
@@ -31,10 +37,16 @@ pub const STOP_TRIES: usize = 3;
 pub const ANSWER_MAX: usize = 32 << 20;
 /// Largest answer head, and largest chunk-size or trailer line.
 const HEAD_MAX: usize = 64 << 10;
+/// Path of the DER test CA that an `https://` control URL is verified with.
+pub const CA_ENV: &str = "MOUSSE_NET_TEST_PLUS_CA";
+/// Largest CA file read.
+const CA_MAX: u64 = 64 << 10;
 
-/// A parsed control URL `http://host[:port][/prefix]`.
+/// A parsed control URL `http[s]://host[:port][/prefix]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
+    /// `https://`.
+    pub tls: bool,
     /// Host without brackets.
     pub host: String,
     pub port: u16,
@@ -50,9 +62,13 @@ impl Target {
         if base.bytes().any(|b| b.is_ascii_control() || b == b' ') {
             return Err("invalid whitespace in control URL".into());
         }
-        let rest = base
-            .strip_prefix("http://")
-            .ok_or_else(|| "only http:// control URLs are supported".to_owned())?;
+        let (tls, rest) = if let Some(r) = base.strip_prefix("https://") {
+            (true, r)
+        } else if let Some(r) = base.strip_prefix("http://") {
+            (false, r)
+        } else {
+            return Err("only http:// and https:// control URLs are supported".into());
+        };
         let (authority, prefix) = match rest.find('/') {
             Some(i) => (&rest[..i], &rest[i..]),
             None => (rest, ""),
@@ -66,9 +82,10 @@ impl Target {
                 p.parse::<u16>()
                     .map_err(|_| "bad port in control URL".to_owned())?,
             ),
-            _ => (authority, 80),
+            _ => (authority, if tls { 443 } else { 80 }),
         };
         Ok(Self {
+            tls,
             host: host
                 .trim_start_matches('[')
                 .trim_end_matches(']')
@@ -80,14 +97,55 @@ impl Target {
     }
 }
 
-/// Whether a credentialed plain-HTTP request may go to `ip`.
-pub fn token_allowed(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
+/// The test CA named by [`CA_ENV`], if set. Panics when it is set but
+/// unreadable, so a live run never falls back to something weaker.
+pub fn ca_from_env() -> Option<Vec<u8>> {
+    let path = std::env::var_os(CA_ENV).filter(|p| !p.is_empty())?;
+    let read = std::fs::File::open(&path).and_then(|f| {
+        let mut der = Vec::new();
+        f.take(CA_MAX + 1).read_to_end(&mut der)?;
+        Ok(der)
+    });
+    match read {
+        Ok(der) if der.len() as u64 <= CA_MAX => Some(der),
+        Ok(_) => panic!("external-plus: {CA_ENV}: file larger than {CA_MAX} bytes"),
+        Err(e) => panic!("external-plus: {CA_ENV}: {e}"),
     }
+}
+
+fn denied(m: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, m.to_owned())
+}
+
+/// The transport rule, checked before any connect: `https://` needs a CA
+/// to verify with, and a token needs `https://`.
+pub fn check_auth(target: &Target, with_token: bool, with_ca: bool) -> io::Result<()> {
+    if target.tls && !with_ca {
+        return Err(denied(
+            "https control URL without MOUSSE_NET_TEST_PLUS_CA: cannot verify the server",
+        ));
+    }
+    if with_token && !target.tls {
+        return Err(denied(
+            "refusing to send the testkit token over plain HTTP: use an https:// control URL and MOUSSE_NET_TEST_PLUS_CA",
+        ));
+    }
+    Ok(())
+}
+
+/// A client config trusting only `ca_der`.
+pub fn tls_config(ca_der: &[u8]) -> io::Result<Arc<rustls::ClientConfig>> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(ca_der.to_vec()))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("test CA: {e}")))?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
 }
 
 fn timed_out(what: &str) -> io::Error {
@@ -106,9 +164,45 @@ fn left(deadline: Instant, what: &str) -> io::Result<Duration> {
     }
 }
 
-/// A connection to `target` before `deadline`; with a token only to a
-/// loopback peer.
-fn connect(target: &Target, with_token: bool, deadline: Instant) -> io::Result<TcpStream> {
+/// A socket whose every read and write ends by `deadline`, so the TLS
+/// handshake and records are bounded too.
+struct Timed {
+    sock: TcpStream,
+    deadline: Instant,
+}
+
+fn deadline_err(e: io::Error, what: &str) -> io::Error {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    ) {
+        timed_out(what)
+    } else {
+        e
+    }
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.sock
+            .set_read_timeout(Some(left(self.deadline, "read")?))?;
+        self.sock.read(buf).map_err(|e| deadline_err(e, "read"))
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.sock
+            .set_write_timeout(Some(left(self.deadline, "write")?))?;
+        self.sock.write(buf).map_err(|e| deadline_err(e, "write"))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A connection to `target` before `deadline`.
+fn connect(target: &Target, deadline: Instant) -> io::Result<TcpStream> {
     let addrs = if let Ok(ip) = target.host.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, target.port)]
     } else {
@@ -128,27 +222,8 @@ fn connect(target: &Target, with_token: bool, deadline: Instant) -> io::Result<T
     };
     let mut last = io::Error::new(io::ErrorKind::NotFound, "control host resolves to nothing");
     for addr in addrs {
-        if with_token && !token_allowed(addr.ip()) {
-            last = io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "refusing to send the testkit token over plain HTTP to {addr}: not loopback (use a local tunnel)"
-                ),
-            );
-            continue;
-        }
         match TcpStream::connect_timeout(&addr, left(deadline, "connect")?) {
-            Ok(sock) => {
-                let peer = sock.peer_addr()?;
-                if with_token && !token_allowed(peer.ip()) {
-                    last = io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("refusing to send the testkit token to non-loopback peer {peer}"),
-                    );
-                    continue;
-                }
-                return Ok(sock);
-            }
+            Ok(sock) => return Ok(sock),
             Err(e) => last = e,
         }
     }
@@ -187,48 +262,46 @@ pub fn request(
     out
 }
 
-/// One exchange, all of it (connect, write, reads) within `budget`.
+/// One exchange, all of it (resolve, connect, handshake, write, reads)
+/// within `budget`. [`check_auth`] runs first: a refused rule connects
+/// nowhere.
 pub fn exchange(
     target: &Target,
     token: Option<&str>,
+    ca: Option<&[u8]>,
     req: &[u8],
     budget: Duration,
 ) -> io::Result<(u16, Vec<u8>)> {
+    check_auth(target, token.is_some(), ca.is_some())?;
     let deadline = Instant::now() + budget;
-    let mut sock = connect(target, token.is_some(), deadline)?;
-    let mut sent = 0;
-    while sent < req.len() {
-        sock.set_write_timeout(Some(left(deadline, "write")?))?;
-        match sock.write(&req[sent..]) {
-            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "control closed")),
-            Ok(n) => sent += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Err(timed_out("write"))
-            }
-            Err(e) => return Err(e),
+    let tls = match ca {
+        Some(der) if target.tls => {
+            let name = ServerName::try_from(target.host.clone()).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("control host: {e}"))
+            })?;
+            Some(rustls::ClientConnection::new(tls_config(der)?, name).map_err(io::Error::other)?)
         }
+        _ => None,
+    };
+    let io = Timed {
+        sock: connect(target, deadline)?,
+        deadline,
+    };
+    match tls {
+        Some(conn) => talk(rustls::StreamOwned::new(conn, io), req),
+        None => talk(io, req),
     }
+}
+
+fn talk(mut s: impl Read + Write, req: &[u8]) -> io::Result<(u16, Vec<u8>)> {
+    s.write_all(req)?;
+    s.flush()?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        sock.set_read_timeout(Some(left(deadline, "read")?))?;
-        let n = match sock.read(&mut chunk) {
+        let n = match s.read(&mut chunk) {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Err(timed_out("read"))
-            }
             Err(e) => return Err(e),
         };
         buf.extend_from_slice(&chunk[..n]);
@@ -393,16 +466,24 @@ pub struct Control {
     /// 32 lowercase hex characters, sent as `X-Test-Namespace`.
     pub namespace: String,
     token: Option<String>,
+    /// DER test CA for an `https://` target.
+    ca: Option<Vec<u8>>,
     armed: bool,
 }
 
 impl Control {
     /// An armed control channel; nothing is sent yet.
-    pub fn new(target: Target, namespace: String, token: Option<String>) -> Self {
+    pub fn new(
+        target: Target,
+        namespace: String,
+        token: Option<String>,
+        ca: Option<Vec<u8>>,
+    ) -> Self {
         Self {
             target,
             namespace,
             token,
+            ca,
             armed: true,
         }
     }
@@ -423,7 +504,13 @@ impl Control {
             path,
             body,
         );
-        exchange(&self.target, self.token.as_deref(), &req, budget)
+        exchange(
+            &self.target,
+            self.token.as_deref(),
+            self.ca.as_deref(),
+            &req,
+            budget,
+        )
     }
 
     /// Whether `stop` is still owed.

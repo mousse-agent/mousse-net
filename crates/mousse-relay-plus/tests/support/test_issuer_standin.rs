@@ -515,7 +515,7 @@ fn report(state: &Mutex<State>, body: Vec<u8>) -> (u16, Vec<u8>) {
 // Live mode: a real plus-server built with its `testkit` feature, driven
 // through `/internal/test/*` (docs/phase4-live-test-api.md). Chosen when
 // `MOUSSE_NET_TEST_PLUS_URL` is set. Std only: this file is included by
-// several crates' tests, some without a JSON or hex crate. HTTP, the token
+// several crates' tests, some without a JSON or hex crate. HTTP(S), the token
 // rule and namespace cleanup are in `live_http.rs`, shared with the
 // helper's `plus_standin.rs`.
 
@@ -806,6 +806,7 @@ impl Live {
                 target,
                 live_namespace(),
                 std::env::var(LIVE_TOKEN_ENV).ok().filter(|t| !t.is_empty()),
+                live_http::ca_from_env(),
             ),
             url: String::new(),
             // Replaced by the namespace's key below.
