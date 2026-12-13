@@ -330,6 +330,32 @@ fn per_token_rate_is_a_burst_of_three_then_one_per_two_seconds() {
     assert!(!ok(&mut w, 60_000, 11));
 }
 
+/// Two computers behind one router (one public IPv4 address, each its own
+/// port) observe at the same moment, each on its own circuit: each is told
+/// its own port, and with every resend both fit the per-source rate at the
+/// default limits (i189).
+#[test]
+fn two_hosts_behind_one_address_each_learn_their_own_port() {
+    let mut w = World::new();
+    let (_, one) = w.splice(10, (2, RELAY_VERSION_2), (3, RELAY_VERSION_2), false);
+    let (_, two) = w.splice(10, (4, RELAY_VERSION_2), (5, RELAY_VERSION_2), false);
+    let (one, two) = (one.unwrap().keys(), two.unwrap().keys());
+    let home = |port| SocketAddr::from(([31, 2, 2, 9], port));
+    // A probe and its two resends from each, interleaved.
+    for n in 0..3u8 {
+        for (keys, port, base) in [(&one, 41_000, 10), (&two, 57_476, 20)] {
+            let nonce = base + n;
+            let r = w
+                .obs(at(20), home(port), &probe(keys, nonce))
+                .unwrap_or_else(|| panic!("probe {nonce} from port {port} not answered"));
+            assert_eq!(
+                observe::verify_response(keys, &[nonce; 16], &r),
+                Ok(home(port))
+            );
+        }
+    }
+}
+
 fn tight(name: &str, value: u64) -> World {
     World::with(
         RelayLimits::DEFAULT

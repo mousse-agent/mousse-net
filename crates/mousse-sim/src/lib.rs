@@ -195,11 +195,15 @@ pub enum Bug {
     /// The simulated caller completes QUIC on a reply that arrives after
     /// the host removed its grant.
     QuicCompletesAfterRevoke,
+    /// The simulated caller matches a host's QUIC reply to its call by the
+    /// sender's IP address alone, not by attempt: with two hosts behind one
+    /// public address, one host's reply completes the other's call.
+    PunchRepliesByAddress,
 }
 
 impl Bug {
     /// Every planted bug.
-    pub const ALL: [Bug; 21] = [
+    pub const ALL: [Bug; 22] = [
         Bug::KeepChannelAfterRemoval,
         Bug::HostWorkBeforeDebit,
         Bug::JoinerWorkBeforeDebit,
@@ -221,6 +225,7 @@ impl Bug {
         Bug::RelayAnswersDeadToken,
         Bug::NatKeepsExpiredMappings,
         Bug::QuicCompletesAfterRevoke,
+        Bug::PunchRepliesByAddress,
     ];
 
     /// The CLI name.
@@ -247,6 +252,7 @@ impl Bug {
             Bug::RelayAnswersDeadToken => "relay-answers-dead-token",
             Bug::NatKeepsExpiredMappings => "nat-keeps-expired-mappings",
             Bug::QuicCompletesAfterRevoke => "quic-completes-after-revoke",
+            Bug::PunchRepliesByAddress => "punch-replies-by-address",
         }
     }
 
@@ -272,7 +278,8 @@ impl Bug {
             Bug::PunchRawCandidates
             | Bug::RelayAnswersDeadToken
             | Bug::NatKeepsExpiredMappings
-            | Bug::QuicCompletesAfterRevoke => Drill::Punch,
+            | Bug::QuicCompletesAfterRevoke
+            | Bug::PunchRepliesByAddress => Drill::Punch,
         }
     }
 
@@ -299,6 +306,7 @@ impl Bug {
             Bug::RelayAnswersDeadToken => Invariant::RelayObserveLive,
             Bug::NatKeepsExpiredMappings => Invariant::NatMappingExpiry,
             Bug::QuicCompletesAfterRevoke => Invariant::PunchNoConnectAfterRevoke,
+            Bug::PunchRepliesByAddress => Invariant::PunchReachesPeer,
         }
     }
 }

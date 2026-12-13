@@ -1,7 +1,8 @@
 //! The `punch` drill: direct QUIC hole punching (Phase 7) in a seeded
 //! datagram world.
 //!
-//! Two devices (and, in one variant, an attacker) sit behind NAT boxes with
+//! Two devices (in the `shared-ip` variants three: two hosts behind one NAT
+//! box, called at once; and, in one variant, an attacker) sit behind NAT boxes with
 //! seeded mapping and filtering behaviour (endpoint-independent,
 //! address-dependent, address-and-port-dependent), a mapping timeout and
 //! hairpinning on or off. Links add a seeded delay (so datagrams reorder) and,
@@ -24,7 +25,9 @@
 //! - no punch datagram outside its attempt's offer/answer exchange (before
 //!   it, or after a grant removal disarmed it);
 //! - every attempt has its verdict by its deadline, and, on loss-free
-//!   runs, the verdict the NAT table of the design (§4.5) predicts.
+//!   runs, the verdict the NAT table of the design (§4.5) predicts;
+//! - a caller's QUIC path completes only on a tuple that reaches the host
+//!   it called.
 //!
 //! The devices' I/O layer is the drill's own; the planted bugs live there.
 //!
@@ -81,6 +84,10 @@ pub(crate) const PUNCH_VARIANTS: &[&str] = &[
     "offsite-overlap",
     "offsite-ad-restricted",
     "offsite-ad-port-restricted",
+    "shared-ip",
+    "shared-ip-symmetric",
+    "shared-ip-same-port",
+    "shared-ip-ad-port-restricted",
 ];
 
 const WALL0: u64 = 1_790_000_000;
@@ -144,6 +151,8 @@ struct Nat {
     filtering: Kind,
     timeout: u64,
     hairpin: bool,
+    /// A new mapping keeps the internal port when no mapping uses it yet.
+    preserve: bool,
     next_port: u16,
     maps: Vec<Mapping>,
 }
@@ -173,8 +182,17 @@ impl Nat {
         {
             Some(i) => i,
             None => {
-                let port = self.next_port;
-                self.next_port = self.next_port.wrapping_add(1).max(20_000);
+                let wanted = internal.port();
+                let port = if self.preserve && !self.maps.iter().any(|m| m.port == wanted) {
+                    wanted
+                } else {
+                    let mut p = self.next_port;
+                    while self.maps.iter().any(|m| m.port == p) {
+                        p = p.wrapping_add(1).max(20_000);
+                    }
+                    self.next_port = p.wrapping_add(1).max(20_000);
+                    p
+                };
                 self.maps.push(Mapping {
                     internal,
                     key,
@@ -287,6 +305,8 @@ struct Obs {
 
 /// The caller side of one attempt, as the drill's I/O layer holds it.
 struct Calling {
+    /// Who calls.
+    caller: usize,
     /// Who is called.
     peer: usize,
     attempt: Option<CallerAttempt>,
@@ -298,6 +318,10 @@ struct Calling {
     refused: bool,
     /// Raw candidates of the host's answer (the `punch-raw-candidates` bug).
     raw: Vec<Candidate>,
+    /// The QUIC connection completed.
+    connected: bool,
+    /// The tuple it completed on, and when.
+    won_via: Option<(SocketAddr, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,15 +339,15 @@ enum Action {
     ObserveResend(usize),
     ObserveTimeout(usize),
     Offer {
-        host: usize,
+        call: usize,
         bytes: Vec<u8>,
     },
     Answer {
-        caller: usize,
+        call: usize,
         bytes: Vec<u8>,
     },
     Refused {
-        caller: usize,
+        call: usize,
     },
     Revoke {
         host: usize,
@@ -334,7 +358,7 @@ enum Action {
     Forge,
     /// The drill's own check of an attempt's verdict at its deadline.
     Deadline {
-        caller: usize,
+        call: usize,
     },
     /// Mapping timeout: a datagram to a mapping idle past its timeout.
     Expired {
@@ -342,8 +366,9 @@ enum Action {
     },
 }
 
-/// The relay box: a real [`Relay`] with one circuit spliced between the two
-/// devices; each leg's `SPLICED` carries that device's observe secret.
+/// The relay box: a real [`Relay`] with one circuit spliced between the
+/// caller and each host; each leg's `SPLICED` carries that device's observe
+/// secret.
 struct RelayBox {
     relay: Relay,
     /// Token id → whether its circuit is still open (as the drill knows).
@@ -352,7 +377,8 @@ struct RelayBox {
     answered: BTreeSet<([u8; 16], [u8; 16])>,
     /// Token id → keys, for the `relay-answers-dead-token` bug.
     keys: BTreeMap<[u8; 16], ObserveKeys>,
-    legs: [u64; 2],
+    /// The caller's leg of the first circuit.
+    caller_leg: u64,
 }
 
 fn now_at(ms: u64) -> Now {
@@ -363,20 +389,27 @@ fn now_at(ms: u64) -> Now {
 }
 
 impl RelayBox {
-    /// Boot, register the host (`B`, device 1), and splice one call from the
-    /// caller (device 0). Returns the box and each device's observe keys.
-    fn boot(sim: &mut Sim, v2: bool) -> (Self, [Option<ObserveKeys>; 2]) {
+    /// Boot, register `hosts` hosts (devices 1, 2, ...), and splice one
+    /// call from the caller (device 0) to each. Returns the box and each
+    /// device's observe keys: the caller's from its first circuit (its
+    /// public mapping toward the relay is the same for every token).
+    fn boot(sim: &mut Sim, v2: bool, hosts: usize) -> (Self, Vec<Option<ObserveKeys>>) {
         let key = |sim: &mut Sim| SoftwareKey::generate(&mut sim.rng);
         let relay_key = key(sim);
-        let target = RelayClientKey::new(key(sim));
+        let targets: Vec<RelayClientKey> =
+            (0..hosts).map(|_| RelayClientKey::new(key(sim))).collect();
         let caller = RelayClientKey::new(key(sim));
+        let listed: Vec<AuthorizedKey> = targets
+            .iter()
+            .map(|t| AuthorizedKey::listed(t.fingerprint()))
+            .collect();
         let mut relay = Relay::new(
             RelayConfig {
                 relay_key: relay_key.public_key(),
                 boot_id: [7; 16],
                 limits: RelayLimits::DEFAULT,
             },
-            &[AuthorizedKey::listed(target.fingerprint())],
+            &listed,
             &[],
         );
         relay.set_udp_port(Some(RELAY_UDP));
@@ -416,63 +449,76 @@ impl RelayBox {
                 })
                 .collect()
         };
-        let b = open(&mut relay, sim, 1, 1);
-        bindings.insert(1, b);
-        let msg = RelayMessage::Register {
-            key: target.public_key(),
-            proof: target.register_proof(&id, &bindings[&1]),
-            hosted: None,
-        };
-        send(&mut relay, sim, 1, &msg);
-        let msg = RelayMessage::AllowSet {
-            sequence: 1,
-            callers: vec![caller.fingerprint()],
-            invitations: vec![],
-        };
-        send(&mut relay, sim, 1, &msg);
-        let handle = target.handle(&id);
-        let b = open(&mut relay, sim, 2, version);
-        bindings.insert(2, b);
-        let msg = RelayMessage::Call {
-            handle,
-            key: caller.public_key(),
-            proof: caller.call_proof(&id, &handle, &bindings[&2], Class::Interactive),
-            class: Class::Interactive,
-        };
-        let outs = send(&mut relay, sim, 2, &msg);
-        let circuit = decode(&outs, 1, 1)
-            .into_iter()
-            .find_map(|m| match m {
-                RelayMessage::Incoming { circuit, .. } => Some(circuit),
-                _ => None,
-            })
-            .expect("INCOMING");
-        let b = open(&mut relay, sim, 3, version);
-        bindings.insert(3, b);
-        let msg = RelayMessage::Accept {
-            handle,
-            circuit,
-            proof: target.accept_proof(&id, &circuit, &bindings[&3]),
-        };
-        let outs = send(&mut relay, sim, 3, &msg);
-        let secret = |conn: u64| {
-            decode(&outs, conn, version)
+        let mut keys = vec![None];
+        let mut all = Vec::new();
+        for (j, target) in targets.iter().enumerate() {
+            // Host j registers on `reg`, the caller calls on `call`, and the
+            // host accepts on `accept`.
+            let base = 10 * j as u64;
+            let (reg, call, accept) = (base + 1, base + 2, base + 3);
+            let b = open(&mut relay, sim, reg, 1);
+            bindings.insert(reg, b);
+            let msg = RelayMessage::Register {
+                key: target.public_key(),
+                proof: target.register_proof(&id, &bindings[&reg]),
+                hosted: None,
+            };
+            send(&mut relay, sim, reg, &msg);
+            let msg = RelayMessage::AllowSet {
+                sequence: 1,
+                callers: vec![caller.fingerprint()],
+                invitations: vec![],
+            };
+            send(&mut relay, sim, reg, &msg);
+            let handle = target.handle(&id);
+            let b = open(&mut relay, sim, call, version);
+            bindings.insert(call, b);
+            let msg = RelayMessage::Call {
+                handle,
+                key: caller.public_key(),
+                proof: caller.call_proof(&id, &handle, &bindings[&call], Class::Interactive),
+                class: Class::Interactive,
+            };
+            let outs = send(&mut relay, sim, call, &msg);
+            let circuit = decode(&outs, reg, 1)
                 .into_iter()
                 .find_map(|m| match m {
-                    RelayMessage::Spliced { observe } => observe,
+                    RelayMessage::Incoming { circuit, .. } => Some(circuit),
                     _ => None,
                 })
-                .map(|s| s.keys())
-        };
-        let keys = [secret(2), secret(3)];
+                .expect("INCOMING");
+            let b = open(&mut relay, sim, accept, version);
+            bindings.insert(accept, b);
+            let msg = RelayMessage::Accept {
+                handle,
+                circuit,
+                proof: target.accept_proof(&id, &circuit, &bindings[&accept]),
+            };
+            let outs = send(&mut relay, sim, accept, &msg);
+            let secret = |conn: u64| {
+                decode(&outs, conn, version)
+                    .into_iter()
+                    .find_map(|m| match m {
+                        RelayMessage::Spliced { observe } => observe,
+                        _ => None,
+                    })
+                    .map(|s| s.keys())
+            };
+            let (mine, theirs) = (secret(call), secret(accept));
+            if j == 0 {
+                keys[0] = mine.clone();
+            }
+            keys.push(theirs.clone());
+            all.extend([mine, theirs]);
+        }
         let mut b = Self {
             relay,
             live: BTreeMap::new(),
             answered: BTreeSet::new(),
             keys: BTreeMap::new(),
-            legs: [2, 3],
+            caller_leg: 2,
         };
-        for k in keys.iter().flatten() {
+        for k in all.iter().flatten() {
             b.live.insert(k.token_id, true);
             b.keys.insert(k.token_id, k.clone());
         }
@@ -482,7 +528,8 @@ impl RelayBox {
     /// The caller's leg closes: the circuit and both tokens die.
     fn close_leg(&mut self, sim: &mut Sim) {
         let now = now_at(sim.now);
-        self.relay.closed(ConnId(self.legs[0]), now, &mut sim.rng);
+        self.relay
+            .closed(ConnId(self.caller_leg), now, &mut sim.rng);
         for live in self.live.values_mut() {
             *live = false;
         }
@@ -496,7 +543,8 @@ struct Drive<'a> {
     nats: Vec<Nat>,
     relay: RelayBox,
     obs: Vec<Obs>,
-    calls: Vec<Option<Calling>>,
+    /// Every call: the caller's side of its attempt.
+    calls: Vec<Calling>,
     hosts: Vec<HostPunch>,
     /// Peer-without-punch hosts.
     no_punch: Vec<bool>,
@@ -511,19 +559,17 @@ struct Drive<'a> {
     budget: BTreeMap<(usize, PunchAttemptId), (usize, usize)>,
     /// Attempt → the host that armed it and its caller's pin.
     armed_by: BTreeMap<PunchAttemptId, usize>,
-    connected: Vec<bool>,
     /// Per host: whether the caller's grant was removed, and when.
     revoked: Vec<Option<u64>>,
-    /// Per caller: the tuple its QUIC connection completed on, and when.
-    won_via: Vec<Option<(SocketAddr, u64)>>,
     /// (host, attempt) → tuple: Initials answered, handshake not done.
     admitting: BTreeMap<(usize, PunchAttemptId), SocketAddr>,
     /// The mapping-timeout check ran.
     expiry_checked: bool,
     /// The observed mapping the mapping-timeout check found expired.
     expired_mapping: Option<SocketAddr>,
-    /// The host's candidates beyond its real ones (candidate flood).
-    flood: Vec<Candidate>,
+    /// Per device: candidates beyond its real ones (candidate flood, an
+    /// interface on another subnet).
+    extra: Vec<Vec<Candidate>>,
     end: u64,
 }
 
@@ -766,11 +812,12 @@ impl<'a> Drive<'a> {
                 .sim
                 .note(self.nodes[node].name, format_args!("observation failed")),
         }
-        if self.calls[node]
-            .as_ref()
-            .is_some_and(|c| c.attempt.is_none() && c.deadline == 0)
-        {
-            self.start_attempt(node);
+        // Every call of this device starts at once on the one observation.
+        for call in 0..self.calls.len() {
+            let c = &self.calls[call];
+            if c.caller == node && c.attempt.is_none() && c.deadline == 0 {
+                self.start_attempt(call);
+            }
         }
     }
 
@@ -836,6 +883,7 @@ impl<'a> Drive<'a> {
         if let Some(a) = self.obs[node].result {
             out.push(Candidate::new(a));
         }
+        out.extend(self.extra[node].iter().copied());
         out
     }
 
@@ -846,8 +894,9 @@ impl<'a> Drive<'a> {
         }
     }
 
-    fn start_attempt(&mut self, caller: usize) {
+    fn start_attempt(&mut self, c: usize) {
         let now = self.sim.now;
+        let caller = self.calls[c].caller;
         let own = self.candidates(caller);
         let view = self.view(caller);
         let since = self.obs[caller].started;
@@ -860,9 +909,7 @@ impl<'a> Drive<'a> {
             view,
         );
         let name = self.nodes[caller].name;
-        let Some(call) = self.calls[caller].as_mut() else {
-            return;
-        };
+        let call = &mut self.calls[c];
         let peer = call.peer;
         match offer {
             None => {
@@ -878,38 +925,39 @@ impl<'a> Drive<'a> {
                 self.sim.note(
                     name,
                     format_args!(
-                        "offer {:?} with {} candidates",
+                        "offer {:?} to {} with {} candidates",
                         offer.attempt,
+                        self.nodes[peer].name,
                         offer.candidates.len()
                     ),
                 );
                 let d = self.sim.range(30, 120);
                 if self.no_punch[peer] {
-                    self.at(now + 2 * d, Action::Refused { caller });
+                    self.at(now + 2 * d, Action::Refused { call: c });
                 } else {
                     let bytes = offer.encode().expect("offer encodes").to_vec();
-                    self.at(now + d, Action::Offer { host: peer, bytes });
+                    self.at(now + d, Action::Offer { call: c, bytes });
                 }
             }
         }
-        let deadline = self.calls[caller].as_ref().map_or(now, |c| c.deadline);
-        self.at(deadline, Action::Deadline { caller });
+        let deadline = self.calls[c].deadline;
+        self.at(deadline, Action::Deadline { call: c });
         let end = deadline + TAIL_MS;
         self.end = self.end.max(end);
     }
 
-    fn on_offer(&mut self, host: usize, bytes: Vec<u8>) {
+    fn on_offer(&mut self, call: usize, bytes: Vec<u8>) {
         let now = self.sim.now;
+        let (caller, host) = (self.calls[call].caller, self.calls[call].peer);
         // The host answers with its observation in hand (design §4.2).
         if !self.obs[host].done {
             let at = self.obs[host].started + OBSERVE_TIMEOUT_MS;
-            self.at(at.max(now + 1), Action::Offer { host, bytes });
+            self.at(at.max(now + 1), Action::Offer { call, bytes });
             return;
         }
         let Ok(offer) = Offer::decode(&bytes) else {
             return;
         };
-        let caller = 1 - host;
         // A queued offer for a grant removed meanwhile is not armed: the
         // stream is reset, like on any connection whose grant is gone.
         if self.revoked[host].is_some() {
@@ -918,11 +966,10 @@ impl<'a> Drive<'a> {
                 name,
                 format_args!("offer for a removed grant: stream reset"),
             );
-            self.at(now + 1, Action::Refused { caller });
+            self.at(now + 1, Action::Refused { call });
             return;
         }
-        let mut own = self.candidates(host);
-        own.extend(self.flood.iter().copied());
+        let own = self.candidates(host);
         let view = self.view(host);
         let answer = self.hosts[host].arm(
             ArmRequest {
@@ -944,12 +991,12 @@ impl<'a> Drive<'a> {
         }
         let bytes = answer.encode().expect("answer encodes");
         let d = self.sim.range(30, 120);
-        self.at(now + d, Action::Answer { caller, bytes });
+        self.at(now + d, Action::Answer { call, bytes });
         let out = self.hosts[host].poll(&mut self.sim.rng, Millis(now));
         self.send_all(host, out);
     }
 
-    fn on_answer(&mut self, caller: usize, bytes: Vec<u8>) {
+    fn on_answer(&mut self, c: usize, bytes: Vec<u8>) {
         let now = self.sim.now;
         let Ok(answer) = Answer::decode(&bytes) else {
             return;
@@ -958,9 +1005,8 @@ impl<'a> Drive<'a> {
             AnswerStatus::Go { candidates, .. } => candidates.clone(),
             _ => Vec::new(),
         };
-        let Some(call) = self.calls[caller].as_mut() else {
-            return;
-        };
+        let call = &mut self.calls[c];
+        let caller = call.caller;
         call.raw = raw.clone();
         let Some(attempt) = call.attempt.as_mut() else {
             return;
@@ -985,15 +1031,14 @@ impl<'a> Drive<'a> {
         }
     }
 
-    fn on_refused(&mut self, caller: usize) {
-        if let Some(call) = self.calls[caller].as_mut() {
-            call.refused = true;
-            let name = self.nodes[caller].name;
-            self.sim.note(
-                name,
-                format_args!("mousse-punch: RESET REFUSED_STREAM, stays on the relay"),
-            );
-        }
+    fn on_refused(&mut self, c: usize) {
+        let call = &mut self.calls[c];
+        call.refused = true;
+        let name = self.nodes[call.caller].name;
+        self.sim.note(
+            name,
+            format_args!("mousse-punch: RESET REFUSED_STREAM, stays on the relay"),
+        );
     }
 
     /// A datagram reached `node`.
@@ -1022,18 +1067,19 @@ impl<'a> Drive<'a> {
                 let Some(id) = peek_attempt(&bytes) else {
                     return;
                 };
-                let mine = self.calls[node]
-                    .as_ref()
-                    .and_then(|c| c.attempt.as_ref())
-                    .is_some_and(|a| a.id() == id);
-                let outcome = if mine {
-                    let a = self.calls[node]
-                        .as_mut()
-                        .and_then(|c| c.attempt.as_mut())
-                        .expect("attempt");
-                    a.on_datagram(&mut self.sim.rng, from, &bytes, Millis(now))
-                } else {
-                    self.hosts[node].on_datagram(&mut self.sim.rng, from, &bytes, Millis(now))
+                // A caller's attempts are told apart by attempt id only, as
+                // the I/O layer does; anything else goes to the host side.
+                let mine = self.calls.iter().position(|c| {
+                    c.caller == node && c.attempt.as_ref().is_some_and(|a| a.id() == id)
+                });
+                let outcome = match mine {
+                    Some(c) => {
+                        let a = self.calls[c].attempt.as_mut().expect("attempt");
+                        a.on_datagram(&mut self.sim.rng, from, &bytes, Millis(now))
+                    }
+                    None => {
+                        self.hosts[node].on_datagram(&mut self.sim.rng, from, &bytes, Millis(now))
+                    }
                 };
                 let out: Vec<Transmit> =
                     outcome.reply.into_iter().chain(outcome.ping_back).collect();
@@ -1041,7 +1087,9 @@ impl<'a> Drive<'a> {
                 if let Some(t) = outcome.learned {
                     let name = self.nodes[node].name;
                     self.sim.note(name, format_args!("working {t}"));
-                    self.dial(node);
+                    if let Some(c) = mine {
+                        self.dial(c);
+                    }
                 }
             }
             Some(&QUIC_INITIAL) if bytes.len() == QUIC_LEN => {
@@ -1050,7 +1098,8 @@ impl<'a> Drive<'a> {
                 // The attempt stays armed until the handshake completes, so
                 // a retransmitted Initial after a lost reply is answered.
                 if let Some(info) = self.hosts[node].punched(from, Millis(now)) {
-                    if self.admitting.insert((node, info.attempt), from).is_none() {
+                    let first = self.admitting.insert((node, info.attempt), from).is_none();
+                    if first {
                         let name = self.nodes[node].name;
                         self.sim
                             .note(name, format_args!("quic admitting from {from}"));
@@ -1058,6 +1107,12 @@ impl<'a> Drive<'a> {
                     let mut reply = vec![QUIC_INITIAL, b'R'];
                     reply.extend_from_slice(&info.attempt.0);
                     self.send(node, from, reply, SendKind::Quic);
+                    // revoke-mid-attempt: a removal not due yet comes right
+                    // after the first reply left, while it is on its way.
+                    if first && self.variant == "revoke-mid-attempt" && self.revoked[node].is_none()
+                    {
+                        self.at(now + 1, Action::Revoke { host: node });
+                    }
                 }
             }
             Some(&QUIC_INITIAL) if bytes.get(1) == Some(&b'C') => {
@@ -1072,10 +1127,27 @@ impl<'a> Drive<'a> {
                 }
             }
             Some(&QUIC_INITIAL) => {
-                let Some(call) = self.calls[node].as_mut() else {
+                // The host's reply names its attempt: it reaches the call
+                // with that attempt, and only from a tuple that call dialed.
+                let Some(id) = bytes.get(2..18).and_then(|b| <[u8; 16]>::try_from(b).ok()) else {
                     return;
                 };
-                if !call.dialed.contains(&from) {
+                let id = PunchAttemptId(id);
+                // Planted bug: the reply goes to the first open call that
+                // dialed the sender's IP address, whatever the attempt.
+                let by_address = self.sim.bug(Bug::PunchRepliesByAddress);
+                let Some(c) = self.calls.iter().position(|c| {
+                    c.caller == node
+                        && if by_address {
+                            !c.connected && c.dialed.iter().any(|t| t.ip() == from.ip())
+                        } else {
+                            c.attempt.as_ref().is_some_and(|a| a.id() == id)
+                        }
+                }) else {
+                    return;
+                };
+                let call = &mut self.calls[c];
+                if !call.dialed.contains(&from) && !by_address {
                     return;
                 }
                 let peer = call.peer;
@@ -1089,28 +1161,84 @@ impl<'a> Drive<'a> {
                     return;
                 };
                 a.won(Millis(now));
-                if a.status() != AttemptStatus::Won || self.connected[node] {
+                if a.status() != AttemptStatus::Won || call.connected {
                     return;
                 }
                 let id = a.id();
-                self.connected[node] = true;
-                self.won_via[node] = Some((from, now));
+                call.connected = true;
+                call.won_via = Some((from, now));
                 let name = self.nodes[node].name;
+                let to = self.nodes[peer].name;
                 self.sim
-                    .note(name, format_args!("quic connected via {from}"));
+                    .note(name, format_args!("quic connected to {to} via {from}"));
                 let mut done = vec![QUIC_INITIAL, b'C'];
                 done.extend_from_slice(&id.0);
                 self.send(node, from, done, SendKind::Quic);
+                self.check_reached(c, from);
             }
             _ => {}
         }
     }
 
-    /// Start QUIC to new working tuples, at most three.
-    fn dial(&mut self, node: usize) {
-        let Some(call) = self.calls[node].as_mut() else {
-            return;
-        };
+    /// Which device a datagram from `node` to `to` reaches, as the network
+    /// would route it now (without changing any NAT state): a device on the
+    /// same LAN, a device with that public address, or the device behind
+    /// the NAT whose mapping has that public port.
+    fn owner_of(&self, node: usize, to: SocketAddr) -> Option<usize> {
+        if to.is_ipv6() {
+            return self.nodes.iter().position(|n| n.v6 == Some(to));
+        }
+        if let Some(n) = self.nodes[node].nat {
+            if let Some(d) = self
+                .nodes
+                .iter()
+                .position(|d| d.nat == Some(n) && d.v4 == to)
+            {
+                return Some(d);
+            }
+        }
+        if let Some(d) = self
+            .nodes
+            .iter()
+            .position(|d| d.nat.is_none() && d.v4 == to)
+        {
+            return Some(d);
+        }
+        let n = self
+            .nats
+            .iter()
+            .position(|n| IpAddr::V4(n.public) == to.ip())?;
+        let internal = self.nats[n]
+            .maps
+            .iter()
+            .find(|m| m.port == to.port())?
+            .internal;
+        self.nodes
+            .iter()
+            .position(|d| d.nat == Some(n) && d.v4 == internal)
+    }
+
+    /// Call `c` completed QUIC on `via`: that tuple must lead to the host
+    /// it called, not to another device behind the same public address.
+    fn check_reached(&mut self, c: usize, via: SocketAddr) {
+        let (caller, peer) = (self.calls[c].caller, self.calls[c].peer);
+        let owner = self.owner_of(caller, via);
+        if owner != Some(peer) {
+            let reached = owner.map_or("nothing", |o| self.nodes[o].name);
+            self.sim.fail(
+                Invariant::PunchReachesPeer,
+                format!(
+                    "{}'s call to {} completed via {via}, which reaches {reached}",
+                    self.nodes[caller].name, self.nodes[peer].name
+                ),
+            );
+        }
+    }
+
+    /// Start QUIC to new working tuples of call `c`, at most three.
+    fn dial(&mut self, c: usize) {
+        let call = &mut self.calls[c];
+        let node = call.caller;
         let Some(a) = call.attempt.as_ref() else {
             return;
         };
@@ -1154,11 +1282,17 @@ impl<'a> Drive<'a> {
             Action::ObserveStart(n) => self.observe_start(n),
             Action::ObserveResend(n) => self.observe_send(n),
             Action::ObserveTimeout(n) => self.observe_done(n, None),
-            Action::Offer { host, bytes } => self.on_offer(host, bytes),
-            Action::Answer { caller, bytes } => self.on_answer(caller, bytes),
-            Action::Refused { caller } => self.on_refused(caller),
+            Action::Offer { call, bytes } => self.on_offer(call, bytes),
+            Action::Answer { call, bytes } => self.on_answer(call, bytes),
+            Action::Refused { call } => self.on_refused(call),
             Action::Revoke { host } => {
-                let caller = 1 - host;
+                let Some(caller) = self.calls.iter().find(|c| c.peer == host).map(|c| c.caller)
+                else {
+                    return;
+                };
+                if self.revoked[host].is_some() {
+                    return;
+                }
                 self.hosts[host].grant_removed(grant_of(caller));
                 self.exchange.retain(|(n, _)| *n != host);
                 self.admitting.retain(|(n, _), _| *n != host);
@@ -1181,19 +1315,19 @@ impl<'a> Drive<'a> {
                 }
             }
             Action::Forge => self.forge(),
-            Action::Deadline { caller } => {
+            Action::Deadline { call } => {
                 let now = self.sim.now;
-                let out = match self.calls[caller].as_mut().and_then(|c| c.attempt.as_mut()) {
+                let caller = self.calls[call].caller;
+                let out = match self.calls[call].attempt.as_mut() {
                     Some(a) => a.poll(&mut self.sim.rng, Millis(now)),
                     None => Vec::new(),
                 };
                 self.send_all(caller, out);
-                let running = self.calls[caller].as_ref().is_some_and(|c| {
-                    !c.refused
-                        && c.attempt
-                            .as_ref()
-                            .is_some_and(|a| a.status() == AttemptStatus::Running)
-                });
+                let c = &self.calls[call];
+                let running = !c.refused
+                    && c.attempt
+                        .as_ref()
+                        .is_some_and(|a| a.status() == AttemptStatus::Running);
                 if running {
                     self.sim.fail(
                         Invariant::PunchVerdictByDeadline,
@@ -1262,16 +1396,16 @@ impl<'a> Drive<'a> {
                 t = Some(t.map_or(m.0, |x| x.min(m.0)));
             }
         };
-        for (i, c) in self.calls.iter().enumerate() {
-            if let Some(c) = c.as_ref() {
-                if let Some(a) = c.attempt.as_ref() {
-                    take(a.next_wake());
-                    if a.status() == AttemptStatus::Running && !c.dialed.is_empty() {
-                        take(Some(Millis(c.last_initial + INITIAL_RTO_MS)));
-                    }
+        for c in &self.calls {
+            if let Some(a) = c.attempt.as_ref() {
+                take(a.next_wake());
+                if a.status() == AttemptStatus::Running && !c.dialed.is_empty() {
+                    take(Some(Millis(c.last_initial + INITIAL_RTO_MS)));
                 }
             }
-            take(self.hosts[i].next_wake());
+        }
+        for h in &self.hosts {
+            take(h.next_wake());
         }
         let _ = &mut take;
         t
@@ -1279,23 +1413,25 @@ impl<'a> Drive<'a> {
 
     fn poll_all(&mut self) {
         let now = self.sim.now;
-        for node in 0..self.nodes.len() {
-            let out = match self.calls[node].as_mut().and_then(|c| c.attempt.as_mut()) {
+        for c in 0..self.calls.len() {
+            let caller = self.calls[c].caller;
+            let out = match self.calls[c].attempt.as_mut() {
                 Some(a) => a.poll(&mut self.sim.rng, Millis(now)),
                 None => Vec::new(),
             };
-            self.send_all(node, out);
+            self.send_all(caller, out);
+            self.check_deadline(c);
+        }
+        for node in 0..self.nodes.len() {
             let out = self.hosts[node].poll(&mut self.sim.rng, Millis(now));
             self.send_all(node, out);
-            self.check_deadline(node);
         }
     }
 
-    fn check_deadline(&mut self, node: usize) {
+    fn check_deadline(&mut self, c: usize) {
         let now = self.sim.now;
-        let Some(call) = self.calls[node].as_ref() else {
-            return;
-        };
+        let call = &self.calls[c];
+        let node = call.caller;
         let Some(a) = call.attempt.as_ref() else {
             return;
         };
@@ -1361,32 +1497,36 @@ impl<'a> Drive<'a> {
                 }
             }
             self.poll_all();
-            for node in 0..self.nodes.len() {
-                self.dial(node);
+            for c in 0..self.calls.len() {
+                self.dial(c);
             }
         }
         self.sim.now = self.end.max(self.sim.now);
         self.poll_all();
     }
 
-    /// The verdicts against what the NAT table predicts.
     /// The field result (i189): the caller kept both host candidates and
     /// pinged each in every wave, received the host's pings from where the
     /// host said it was and acked them, and got no ack; the host received
     /// nothing from the caller. Here the caller's NAT maps each destination
     /// address apart, so its datagrams to the host leave from a port the
     /// host's port-restricted router never saw the host send to.
+    /// With two hosts behind one public address, each call shows them.
     fn field_signature(&mut self) {
-        let Some(call) = self.calls[0].as_ref() else {
-            return;
-        };
-        let Some(attempt) = call.attempt.as_ref() else {
+        for c in 0..self.calls.len() {
+            self.field_signature_of(c);
+        }
+    }
+
+    fn field_signature_of(&mut self, c: usize) {
+        let peer = self.calls[c].peer;
+        let Some(attempt) = self.calls[c].attempt.as_ref() else {
             return;
         };
         let cs = attempt.stats();
         let id = attempt.id();
         let now = Millis(self.sim.now);
-        let host = self.hosts[1].report(id, now).map(|(s, _)| s);
+        let host = self.hosts[peer].report(id, now).map(|(s, _)| s);
         // 14 pings to the two candidates; one more when a host ping
         // arrived before the answer (then the caller pings its source back
         // before it knows it is a candidate).
@@ -1401,24 +1541,29 @@ impl<'a> Drive<'a> {
             && host
                 .as_ref()
                 .is_some_and(|h| h.pings_in == 0 && h.acks_in == 0);
+        let to = self.nodes[peer].name;
         self.sim.note(
             "punch",
-            format_args!("field signature: caller {cs:?}, host {host:?}"),
+            format_args!("field signature to {to}: caller {cs:?}, host {host:?}"),
         );
         if !ok {
             self.sim.fail(
                 Invariant::PunchNatOutcome,
-                format!("offsite-ad-port-restricted: not the field's counts: caller {cs:?}, host {host:?}"),
+                format!(
+                    "{}: not the field's counts to {to}: caller {cs:?}, host {host:?}",
+                    self.variant
+                ),
             );
         }
     }
 
+    /// The verdicts against what the NAT table predicts.
     fn verdicts(&mut self, expect: Expect) {
-        for node in 0..self.nodes.len() {
-            let Some(call) = self.calls[node].as_ref() else {
-                continue;
-            };
+        for c in 0..self.calls.len() {
+            let call = &self.calls[c];
+            let (node, won_via) = (call.caller, call.won_via);
             let name = self.nodes[node].name;
+            let to = self.nodes[call.peer].name;
             let got = match call.attempt.as_ref().map(|a| a.status()) {
                 _ if call.refused => Expect::Refused,
                 Some(AttemptStatus::Won) => Expect::Works,
@@ -1426,25 +1571,24 @@ impl<'a> Drive<'a> {
                 Some(AttemptStatus::Failed(_)) => Expect::Fails,
                 Some(AttemptStatus::Running) | None => Expect::Any,
             };
-            self.sim
-                .note(name, format_args!("verdict {got:?} (expected {expect:?})"));
+            let peer = call.peer;
+            self.sim.note(
+                name,
+                format_args!("verdict to {to} {got:?} (expected {expect:?})"),
+            );
             if self.variant == "same-lan" && got == Expect::Works {
-                let lan = self.won_via[node].is_some_and(|(t, _)| match t.ip() {
+                let lan = won_via.is_some_and(|(t, _)| match t.ip() {
                     IpAddr::V4(v4) => v4.is_private(),
                     IpAddr::V6(_) => false,
                 });
                 if !lan {
                     self.sim.fail(
                         Invariant::PunchNatOutcome,
-                        format!(
-                            "{name}: same-lan connected off the LAN: {:?}",
-                            self.won_via[node]
-                        ),
+                        format!("{name}: same-lan connected off the LAN: {won_via:?}"),
                     );
                 }
             }
-            if let (Some((via, at)), Some(removed)) = (self.won_via[node], self.revoked[call.peer])
-            {
+            if let (Some((via, at)), Some(removed)) = (won_via, self.revoked[peer]) {
                 if at > removed {
                     self.sim.fail(
                         Invariant::PunchNoConnectAfterRevoke,
@@ -1456,7 +1600,7 @@ impl<'a> Drive<'a> {
                 self.sim.fail(
                     Invariant::PunchNatOutcome,
                     format!(
-                        "{name}: {} gave {got:?}, the NAT table says {expect:?}",
+                        "{name} to {to}: {} gave {got:?}, the NAT table says {expect:?}",
                         self.variant
                     ),
                 );
@@ -1520,6 +1664,7 @@ fn nat(sim: &mut Sim, public: Ipv4Addr, mapping: Kind, filtering: Kind) -> Nat {
         filtering,
         timeout: sim.range(20_000, 120_000),
         hairpin: sim.chance(500),
+        preserve: false,
         next_port: sim.range(20_000, 60_000) as u16,
         maps: Vec::new(),
     }
@@ -1657,10 +1802,61 @@ pub(crate) fn run(sim: &mut Sim) -> &'static str {
                 _ => Expect::Works,
             }
         }
+        // i189: two computers on one home LAN behind one router (one public
+        // IPv4 address, each its own UDP port), the caller off that LAN on
+        // a Wi-Fi with the same private range, calling both at once. B has
+        // a second interface on another subnet (the caller drops it as
+        // off_link), C has not.
+        "shared-ip"
+        | "shared-ip-symmetric"
+        | "shared-ip-same-port"
+        | "shared-ip-ad-port-restricted" => {
+            let (caller_nat, home) = match variant {
+                // Any cone caller; a home router that filters by address
+                // and port.
+                "shared-ip" => (cone(sim), (Kind::Ei, Kind::Apd)),
+                // A home router that maps each destination apart: the hosts'
+                // pings come from ports they never offered.
+                "shared-ip-symmetric" => (cone(sim), (Kind::Apd, Kind::Apd)),
+                // Both hosts bind the same port behind a router that keeps
+                // the internal port when it can: only the first gets it.
+                "shared-ip-same-port" => (cone(sim), (Kind::Ei, Kind::Apd)),
+                // The field's NAT pair (see offsite-ad-port-restricted).
+                _ => ((Kind::Ad, Kind::Ei), (Kind::Ei, Kind::Apd)),
+            };
+            behind(&mut nodes, &mut nats, sim, 0, caller_nat);
+            behind(&mut nodes, &mut nats, sim, 1, home);
+            let h = nodes[1].nat;
+            nats[1].preserve = variant == "shared-ip-same-port";
+            let (b_port, c_port) = match variant {
+                "shared-ip-same-port" => (41_000, 41_000),
+                _ => (
+                    sim.range(30_000, 60_000) as u16,
+                    sim.range(30_000, 60_000) as u16,
+                ),
+            };
+            nodes[0].v4 = SocketAddr::from(([192, 168, 1, 50], 40_000));
+            nodes[1].v4 = SocketAddr::from(([192, 168, 1, 20], b_port));
+            nodes.push(Node {
+                name: "C",
+                v4: SocketAddr::from(([192, 168, 1, 21], c_port)),
+                nat: h,
+                v6: None,
+                blocked: false,
+                lan_way: true,
+            });
+            nodes[0].lan_way = true;
+            nodes[1].lan_way = true;
+            match variant {
+                "shared-ip-ad-port-restricted" => Expect::Fails,
+                _ => Expect::Works,
+            }
+        }
         "stale-token" | "v1-relay" => Expect::NoOffer,
         "no-punch-peer" => Expect::Refused,
         _ => Expect::Any,
     };
+    let n = nodes.len();
     for n in &nats {
         sim.note(
             "net",
@@ -1674,38 +1870,33 @@ pub(crate) fn run(sim: &mut Sim) -> &'static str {
             ),
         );
     }
-    let (relay, keys) = RelayBox::boot(sim, variant != "v1-relay");
+    let (relay, keys) = RelayBox::boot(sim, variant != "v1-relay", n - 1);
     let loss = match variant {
         "lossy" => sim.range(50, 300) as u32,
         _ => 0,
     };
     let delay = (sim.range(2, 20), sim.range(25, 90));
-    let [ka, kb] = keys;
     let mut d = Drive {
         sim,
         variant,
         nodes,
         nats,
         relay,
-        obs: vec![
-            Obs {
-                keys: ka,
+        obs: keys
+            .into_iter()
+            .map(|keys| Obs {
+                keys,
                 nonces: Vec::new(),
                 started: 0,
                 result: None,
                 done: false,
-            },
-            Obs {
-                keys: kb,
-                nonces: Vec::new(),
-                started: 0,
-                result: None,
-                done: false,
-            },
-        ],
-        calls: vec![None, None],
-        hosts: vec![HostPunch::new(), HostPunch::new()],
-        no_punch: vec![false, variant == "no-punch-peer"],
+            })
+            .collect(),
+        calls: Vec::new(),
+        hosts: (0..n).map(|_| HostPunch::new()).collect(),
+        no_punch: (0..n)
+            .map(|i| i == 1 && variant == "no-punch-peer")
+            .collect(),
         queue: BTreeMap::new(),
         actions: BTreeMap::new(),
         seq: 0,
@@ -1714,16 +1905,15 @@ pub(crate) fn run(sim: &mut Sim) -> &'static str {
         exchange: BTreeSet::new(),
         budget: BTreeMap::new(),
         armed_by: BTreeMap::new(),
-        connected: vec![false, false],
-        revoked: vec![None, None],
-        won_via: vec![None, None],
+        revoked: vec![None; n],
         admitting: BTreeMap::new(),
-        flood: Vec::new(),
+        extra: vec![Vec::new(); n],
         expiry_checked: false,
         expired_mapping: None,
         end: 0,
     };
-    let calling = |peer| Calling {
+    let calling = |caller, peer| Calling {
+        caller,
         peer,
         attempt: None,
         deadline: 0,
@@ -1731,15 +1921,25 @@ pub(crate) fn run(sim: &mut Sim) -> &'static str {
         last_initial: 0,
         refused: false,
         raw: Vec::new(),
+        connected: false,
+        won_via: None,
     };
     if variant != "mapping-timeout" {
-        d.calls[0] = Some(calling(1));
+        d.calls.push(calling(0, 1));
     }
     if variant == "both-directions" {
-        d.calls[1] = Some(calling(0));
+        d.calls.push(calling(1, 0));
+    }
+    if n == 3 {
+        // Both computers at once, in either order.
+        d.calls.push(calling(0, 2));
+        if d.sim.chance(500) {
+            d.calls.swap(0, 1);
+        }
+        d.extra[1] = vec![Candidate::new(SocketAddr::from(([172, 20, 0, 5], 41_500)))];
     }
     if variant == "candidate-flood" {
-        d.flood = [
+        d.extra[1] = [
             "127.0.0.1:4000",
             "100.100.1.1:41641",
             "169.254.169.254:80",
@@ -1760,8 +1960,10 @@ pub(crate) fn run(sim: &mut Sim) -> &'static str {
     }
     let start = d.sim.range(0, 50);
     d.at(start, Action::ObserveStart(0));
-    let b_start = d.sim.range(0, 50);
-    d.at(b_start, Action::ObserveStart(1));
+    for host in 1..n {
+        let t = d.sim.range(0, 50);
+        d.at(t, Action::ObserveStart(host));
+    }
     match variant {
         "forged-probe" => {
             let t = start + d.sim.range(1, 200);
@@ -1802,16 +2004,21 @@ pub(crate) fn run(sim: &mut Sim) -> &'static str {
             );
         }
     }
-    if !d.failed() && variant == "offsite-ad-port-restricted" {
+    if !d.failed()
+        && matches!(
+            variant,
+            "offsite-ad-port-restricted" | "shared-ip-ad-port-restricted"
+        )
+    {
         d.field_signature();
     }
     let pings: usize = d.budget.values().map(|(p, _)| p).sum();
+    let connected: Vec<bool> = d.calls.iter().map(|c| c.connected).collect();
     d.sim.note(
         "punch",
         format_args!(
-            "end: {} attempts, {pings} pings, connected {:?}",
+            "end: {} attempts, {pings} pings, connected {connected:?}",
             d.armed_by.len(),
-            d.connected
         ),
     );
     variant
