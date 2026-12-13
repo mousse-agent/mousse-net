@@ -72,6 +72,93 @@ fn a_missing_pong_closes_a_waiting_call_as_unresponsive() {
     );
 }
 
+/// A frame the peer sent before the call reached it (here a control message
+/// already on its way) is no answer to the call: the call is still probed,
+/// one probe wait after that frame, and closed when nothing more comes. A
+/// path that froze just after it came up stayed open until the keepalive.
+#[test]
+fn a_frame_already_on_its_way_does_not_answer_a_call() {
+    let mut m = waiting_caller();
+    let early = Frame::Control {
+        payload: vec![0xa0],
+    }
+    .encode();
+    m.receive(&early, Millis(5)).unwrap();
+    assert_eq!(
+        m.poll_timeout(),
+        Some(Millis(5 + PROBE)),
+        "no probe for the call"
+    );
+    m.on_timeout(Millis(5 + PROBE)).unwrap();
+    let bytes = m.poll_transmit(Millis(5 + PROBE)).expect("a probe PING");
+    assert!(matches!(decode(&bytes), Frame::Ping { .. }));
+    m.on_timeout(Millis(5 + DUE - 1)).unwrap();
+    // The wait is reported from the call's send.
+    assert_eq!(
+        m.on_timeout(Millis(5 + DUE)),
+        Err(unresponsive(Probe::Call, 5 + DUE))
+    );
+}
+
+/// On a transport with its own dead-path check (direct QUIC) a frame still
+/// answers a waiting call, as before: no probe traffic for that check to
+/// take for progress.
+#[test]
+fn a_watched_transport_keeps_any_frame_as_an_answer() {
+    let mut m = Mux::new(MuxRole::Caller, Millis(0));
+    m.set_transport_watched();
+    let s = m.open_stream(PriorityClass::Interactive, "rpc").unwrap();
+    m.send(s, b"request").unwrap();
+    while m.poll_transmit(Millis(0)).is_some() {}
+    let early = Frame::Control {
+        payload: vec![0xa0],
+    }
+    .encode();
+    m.receive(&early, Millis(5)).unwrap();
+    assert_eq!(m.poll_timeout(), Some(Millis(KEEPALIVE)));
+}
+
+/// A reply on the call's own stream answers it: no probe follows.
+#[test]
+fn a_reply_on_the_calls_stream_answers_it() {
+    let mut m = waiting_caller();
+    let reply = Frame::Data {
+        stream: StreamId(1),
+        payload: b"ok".to_vec(),
+    }
+    .encode();
+    m.receive(&reply, Millis(5)).unwrap();
+    assert_eq!(m.poll_timeout(), Some(Millis(KEEPALIVE)));
+}
+
+/// A stream this side sent on long ago and the peer never answered on (a
+/// terminal's input without echo) does not make a new call look unanswered:
+/// the call answered on its own stream needs no probe.
+#[test]
+fn an_old_unanswered_stream_does_not_hold_a_new_call() {
+    let mut m = waiting_caller();
+    // The old call gets its probe and the PONG: the link is fine.
+    let opaque = probe_ping(&mut m);
+    m.receive(&Frame::Pong { opaque }.encode(), Millis(PROBE + 10))
+        .unwrap();
+    // A new call, answered on its own stream 50 ms later.
+    let t0 = 3_000;
+    let s = m.open_stream(PriorityClass::Interactive, "rpc").unwrap();
+    m.send(s, b"again").unwrap();
+    while m.poll_transmit(Millis(t0)).is_some() {}
+    let reply = Frame::Data {
+        stream: s,
+        payload: b"ok".to_vec(),
+    }
+    .encode();
+    m.receive(&reply, Millis(t0 + 50)).unwrap();
+    assert_eq!(
+        m.poll_timeout(),
+        Some(Millis(t0 + KEEPALIVE)),
+        "a probe for an answered call"
+    );
+}
+
 #[test]
 fn a_timely_pong_keeps_the_call_open() {
     let mut m = waiting_caller();

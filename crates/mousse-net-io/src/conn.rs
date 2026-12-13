@@ -1219,6 +1219,7 @@ pub(crate) fn spawn<P: Pipe>(
     );
     if start.probe.is_some() {
         mux.set_pong_wait_ms(quic_pong_wait_ms(&start.limits));
+        mux.set_transport_watched();
     }
     let driver = Driver {
         mux,
