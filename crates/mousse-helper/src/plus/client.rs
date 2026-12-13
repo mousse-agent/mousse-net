@@ -173,7 +173,9 @@ pub struct Plus {
     /// [`Link`]), which moves with each change of the endpoint id there.
     file: Mutex<u64>,
     events: mpsc::UnboundedSender<Json>,
-    polling: Mutex<bool>,
+    /// A poll task runs; and a link was started while it ran, so another
+    /// poll is due when it ends.
+    polling: Mutex<(bool, bool)>,
     /// Plus could not be reached since this time (Unix seconds).
     outage: Mutex<Option<u64>>,
 }
@@ -231,7 +233,7 @@ impl Plus {
             token: Mutex::new(None),
             file: Mutex::new(0),
             events,
-            polling: Mutex::new(false),
+            polling: Mutex::new((false, false)),
             outage: Mutex::new(None),
         });
         Ok(Some(plus))
@@ -278,17 +280,47 @@ impl Plus {
     }
 
     fn update<T>(&self, change: impl FnOnce(&mut PlusFile) -> T) -> Result<T, Failure> {
+        self.change_file(|file, _| Some(change(file)))?
+            .ok_or(Failure::NotLinked)
+    }
+
+    /// Compare the link and write under the same lock, even for a relink
+    /// to the same endpoint. A superseded request writes nothing.
+    fn update_if<T>(
+        &self,
+        link: Link,
+        change: impl FnOnce(&mut PlusFile) -> T,
+    ) -> Result<Option<T>, Failure> {
+        self.change_file(|file, generation| {
+            (Self::link_of(file, generation) == Some(link)).then(|| change(file))
+        })
+    }
+
+    fn change_file<T>(
+        &self,
+        change: impl FnOnce(&mut PlusFile, u64) -> Option<T>,
+    ) -> Result<Option<T>, Failure> {
         let mut generation = self.file.lock().unwrap_or_else(|e| e.into_inner());
         let mut file = self.load();
         let before = file.endpoint_id.clone();
-        let out = change(&mut file);
+        let Some(out) = change(&mut file, *generation) else {
+            return Ok(None);
+        };
         file.version = 1;
         let bytes = serde_json::to_vec(&file).map_err(|e| Failure::Local(e.to_string()))?;
         write_atomic(&self.path(), &bytes).map_err(|e| Failure::Local(e.to_string()))?;
         if file.endpoint_id != before {
             *generation = generation.wrapping_add(1);
         }
-        Ok(out)
+        Ok(Some(out))
+    }
+
+    fn link_of(file: &PlusFile, generation: u64) -> Option<Link> {
+        let endpoint = unhex(file.endpoint_id.as_deref()?).ok()?.try_into().ok()?;
+        Some(Link {
+            endpoint,
+            generation,
+        })
     }
 
     fn now(&self) -> u64 {
@@ -438,11 +470,7 @@ impl Plus {
     /// the same file state.
     pub fn link(&self) -> Option<Link> {
         let generation = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        let endpoint = unhex(&self.load().endpoint_id?).ok()?.try_into().ok()?;
-        Some(Link {
-            endpoint,
-            generation: *generation,
-        })
+        Self::link_of(&self.load(), *generation)
     }
 
     fn linked_id(&self) -> Result<[u8; 16], Failure> {
@@ -581,40 +609,55 @@ impl Plus {
     fn spawn_poll(self: &Arc<Self>) {
         {
             let mut polling = self.polling.lock().unwrap_or_else(|e| e.into_inner());
-            if *polling {
+            if polling.0 {
+                polling.1 = true;
                 return;
             }
-            *polling = true;
+            *polling = (true, false);
         }
         let plus = self.clone();
         tokio::spawn(async move {
-            plus.poll_link().await;
-            *plus.polling.lock().unwrap_or_else(|e| e.into_inner()) = false;
+            let approved = plus.poll_link().await;
+            plus.poll_done();
+            // After the hand-off: a link started meanwhile is polled now.
+            if approved {
+                let _ = plus.refresh().await;
+            }
         });
     }
 
-    async fn poll_link(self: &Arc<Self>) {
+    /// The poll task ends: a link started while it was ending (whose
+    /// `spawn_poll` found it still running) gets its own poll.
+    fn poll_done(self: &Arc<Self>) {
+        let again = std::mem::take(&mut *self.polling.lock().unwrap_or_else(|e| e.into_inner())).1;
+        if again && self.load().link.is_some() {
+            self.spawn_poll();
+        }
+    }
+
+    /// Poll until the stored link ends; whether it was approved.
+    async fn poll_link(self: &Arc<Self>) -> bool {
         let mut backoff = Backoff::new();
         loop {
             let Some(link) = self.load().link else {
-                return;
+                return false;
             };
             let Ok(id) = unhex(&link.id).map(|b| <[u8; 16]>::try_from(b.as_slice())) else {
-                return;
+                return false;
             };
             let Ok(id) = id else {
-                return;
+                return false;
             };
             let key = match self.key() {
                 Ok(k) => k,
                 Err(e) => {
                     applog::line(format!("Plus link: {e}"));
-                    return;
+                    return false;
                 }
             };
             // A lost key ended the link it was started with.
             if self.load().link.is_none() {
-                return;
+                return false;
             }
             let body = wire::link_poll(&key, &id, self.now());
             let wait = match self.call("/v1/link/poll", Some(&body), None).await {
@@ -624,17 +667,22 @@ impl Plus {
                         0 => ms(link.poll_ms.max(1)),
                         1 => {
                             let endpoint = answer.fixed::<16>(2).ok();
-                            self.finish_link("approved", endpoint);
-                            let plus = self.clone();
-                            let _ = plus.refresh().await;
-                            return;
+                            self.finish_link(&link.id, "approved", endpoint);
+                            return true;
                         }
-                        2 => return self.finish_link("denied", None),
-                        _ => return self.finish_link("expired", None),
+                        2 => {
+                            self.finish_link(&link.id, "denied", None);
+                            return false;
+                        }
+                        _ => {
+                            self.finish_link(&link.id, "expired", None);
+                            return false;
+                        }
                     }
                 }
                 Err(Failure::Plus(e)) if e.code == "not_found" => {
-                    return self.finish_link("gone", None);
+                    self.finish_link(&link.id, "gone", None);
+                    return false;
                 }
                 Err(e) if e.is_transient() || matches!(e, Failure::Transport(_)) => e
                     .retry_after()
@@ -651,16 +699,25 @@ impl Plus {
         }
     }
 
-    fn finish_link(&self, result: &str, endpoint: Option<[u8; 16]>) {
-        let saved = self.update(|f| {
+    fn finish_link(&self, id: &str, result: &str, endpoint: Option<[u8; 16]>) {
+        let saved = self.change_file(|f, _| {
+            if f.link.as_ref().is_none_or(|pending| pending.id != id) {
+                return None;
+            }
             f.link = None;
             f.link_result = Some(result.to_owned());
             if let Some(id) = endpoint {
                 f.endpoint_id = Some(hex(&id));
             }
+            Some(())
         });
-        if let Err(e) = saved {
-            applog::line(format!("Plus link: {e}"));
+        match saved {
+            Ok(Some(())) => {}
+            Ok(None) => return,
+            Err(e) => {
+                applog::line(format!("Plus link: {e}"));
+                return;
+            }
         }
         applog::line(format!("Plus link: {result}"));
         self.event(json!({"ev": "plus.link", "state": result}));
@@ -671,8 +728,9 @@ impl Plus {
     /// `GET /v1/account` and `GET /v1/usage`, cached on disk; then a
     /// `plus.status` event.
     pub async fn refresh(&self) -> Result<Json, Failure> {
-        let account = self.bearer("/v1/account", None).await?;
-        let usage = self.bearer("/v1/usage", None).await?;
+        let link = self.link().ok_or(Failure::NotLinked)?;
+        let account = self.bearer_as(Some(link), "/v1/account", None).await?;
+        let usage = self.bearer_as(Some(link), "/v1/usage", None).await?;
         let account = json!({
             "plan": match account.opt_uint(1) {
                 Some(1) => "active",
@@ -706,11 +764,12 @@ impl Plus {
             })),
         });
         let now = self.now();
-        self.update(|f| {
+        self.update_if(link, |f| {
             f.account = Some(account);
             f.usage = Some(usage);
             f.fetched_at = now;
-        })?;
+        })?
+        .ok_or(Failure::NotLinked)?;
         let status = self.status();
         let mut event = status.clone();
         event["ev"] = json!("plus.status");
@@ -734,17 +793,29 @@ impl Plus {
     /// go at Plus; grants and pins here are untouched. When Plus says the
     /// endpoint is already unlinked (`unlinked`, to a token request signed
     /// with its key: an earlier try's answer was lost), the unlink is done.
+    ///
+    /// The request and its answer are bound to the link it began under: a
+    /// late answer after a relink clears nothing and says nothing of the
+    /// new link.
     pub async fn unlink(&self) -> Result<(), Failure> {
+        let link = self.link().ok_or(Failure::NotLinked)?;
         let body = map(vec![(1, Value::Bytes(random_bytes::<16>().to_vec()))]);
-        match self.bearer("/v1/endpoint/unlink", Some(&body)).await {
+        match self
+            .bearer_as(Some(link), "/v1/endpoint/unlink", Some(&body))
+            .await
+        {
             Ok(_) => {}
             Err(Failure::Plus(e)) if e.code == UNLINKED => {
                 applog::line("Plus had already unlinked this computer; the link here is cleared");
             }
             Err(e) => return Err(e),
         }
-        *self.token.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.update(|f| {
+        self.forget(link)
+    }
+
+    /// Clear the link `link` here, if it is still the current one.
+    fn forget(&self, link: Link) -> Result<(), Failure> {
+        let cleared = self.update_if(link, |f| {
             f.endpoint_id = None;
             f.account = None;
             f.usage = None;
@@ -752,6 +823,15 @@ impl Plus {
             f.lease_requests.clear();
             f.admission_requests.clear();
         })?;
+        if cleared.is_none() {
+            applog::line("Plus unlink: the link changed meanwhile; the new one is kept");
+            return Ok(());
+        }
+        let mut token = self.token.lock().unwrap_or_else(|e| e.into_inner());
+        if token.as_ref().is_some_and(|(_, _, l)| *l == link) {
+            *token = None;
+        }
+        drop(token);
         self.event(json!({"ev": "plus.link", "state": "unlinked"}));
         Ok(())
     }
@@ -769,8 +849,12 @@ impl Plus {
 
     /// The fleet (`GET /v1/relays`), with Plus's load hints when it sends
     /// them (an older Plus: every entry normal).
-    pub async fn relays(&self) -> Result<Vec<mousse_net_core::plus::FleetEntry>, Failure> {
-        let answer = self.bearer("/v1/relays", None).await?;
+    /// Read under `link` only (see [`Plus::paths_report`]).
+    pub async fn relays(
+        &self,
+        link: Link,
+    ) -> Result<Vec<mousse_net_core::plus::FleetEntry>, Failure> {
+        let answer = self.bearer_as(Some(link), "/v1/relays", None).await?;
         Ok(mousse_net_core::plus::FleetAnswer::from_answer(&answer)?.relays)
     }
 
@@ -1049,6 +1133,97 @@ mod tests {
         // Must-fail control: the current link's report is sent and taken.
         assert_eq!(plus.paths_report(second, &report).await, Ok(()));
         assert_eq!(standin.request_count("/v1/paths/report"), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A path report Plus can't decode is refused, even with a good token
+    /// (a must-fail control of the stand-in's check).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_malformed_path_report_is_refused() {
+        use crate::plus::tests::{linked, temp_dir};
+        let standin = crate::plus::plus_standin::PlusStandIn::start();
+        let dir = temp_dir("badreport");
+        let (plus, _rx) = linked(&standin, &dir).await;
+        let bad = map(vec![(1, Value::Bytes(vec![0; 3]))]);
+        match plus.post_bearer("/v1/paths/report", &bad).await {
+            Err(Failure::Plus(e)) => assert_eq!(e.code, "invalid"),
+            other => panic!("accepted: {other:?}"),
+        }
+        assert_eq!(standin.request_count("/v1/paths/report"), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A late unlink answer for an earlier link (here after a fast relink)
+    /// clears nothing and sends no `unlinked` event: the new link stays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_unlink_of_an_earlier_link_keeps_the_new_one() {
+        use crate::plus::tests::{linked, temp_dir};
+        let standin = crate::plus::plus_standin::PlusStandIn::start();
+        let dir = temp_dir("lateunlink");
+        let (plus, mut rx) = linked(&standin, &dir).await;
+        let first = plus.link().unwrap();
+        plus.unlink().await.unwrap();
+        let started = plus.link_start().await.unwrap();
+        assert!(standin.approve(&started.user_code).is_some());
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(ev) = rx.recv().await {
+                if ev["ev"] == "plus.link" && ev["state"] == "approved" {
+                    return;
+                }
+            }
+            panic!("events ended before the relink");
+        })
+        .await
+        .expect("relinked in time");
+        let second = plus.link().unwrap();
+        let (_, tagged) = plus.token(false).await.unwrap();
+        assert_eq!(tagged, second);
+        // The earlier link's unlink finishing now.
+        plus.forget(first).unwrap();
+        assert_eq!(plus.link(), Some(second));
+        assert!(plus.status()["linked"] == true);
+        while let Ok(ev) = rx.try_recv() {
+            assert_ne!(ev["state"], "unlinked", "no unlink of the new link");
+        }
+        assert!(
+            plus.token.lock().unwrap().is_some(),
+            "the new link's token is kept"
+        );
+        // Control: the same call for the current link does clear it.
+        plus.forget(second).unwrap();
+        assert_eq!(plus.link(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A link started while the last poll task was still ending (its
+    /// approval refresh, say) is polled once that task hands off.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_started_while_a_poll_ends_is_still_polled() {
+        use crate::plus::tests::{open, temp_dir};
+        let standin = crate::plus::plus_standin::PlusStandIn::start();
+        let dir = temp_dir("pollhandoff");
+        let (plus, mut rx) = open(&standin, &dir);
+        // An earlier poll task is still running.
+        *plus.polling.lock().unwrap() = (true, false);
+        let started = plus.link_start().await.unwrap();
+        assert_eq!(*plus.polling.lock().unwrap(), (true, true));
+        // A pending answer for an older code cannot consume this one.
+        plus.finish_link("obsolete", "denied", None);
+        assert_eq!(plus.load().link.unwrap().id, started.id);
+        assert!(standin.approve(&started.user_code).is_some());
+        // That task ends now.
+        plus.poll_done();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(ev) = rx.recv().await {
+                if ev["ev"] == "plus.link" && ev["state"] == "approved" {
+                    return;
+                }
+            }
+            panic!("events ended before the approval");
+        })
+        .await
+        .expect("the new link was polled");
+        assert!(plus.is_linked());
         let _ = fs::remove_dir_all(&dir);
     }
 

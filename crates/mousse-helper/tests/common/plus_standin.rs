@@ -407,8 +407,11 @@ impl State {
                     "/v1/inbox/put" => self.inbox_put(ep, body),
                     "/v1/inbox/fetch" => self.inbox_fetch(ep, body),
                     "/v1/inbox/ack" => self.inbox_ack(ep, body),
-                    // Taken and dropped: tests count the requests.
-                    "/v1/paths/report" => Ok(map(vec![])),
+                    // Checked as a strict Plus would, then dropped: tests
+                    // count the requests.
+                    "/v1/paths/report" => mousse_net_core::plus::PathReport::decode(body)
+                        .map(|_| map(vec![]))
+                        .map_err(|_| fail("invalid")),
                     _ => Err(fail("not_found")),
                 }
             }

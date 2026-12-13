@@ -273,6 +273,9 @@ pub struct Runtime {
     tried: HashSet<String>,
     fleet: Option<Vec<FleetRelay>>,
     fleet_at: Option<u64>,
+    /// The Plus link that read `fleet`: it vouches for nothing under
+    /// another (see [`Runtime::bind_fleet`]).
+    fleet_link: Option<Link>,
     /// Read the fleet again at the next step (a registration failed).
     refresh: bool,
     moving: Option<RelayMove>,
@@ -309,6 +312,23 @@ impl Runtime {
         link.is_some()
     }
 
+    /// Bind the fleet to `link`, the current Plus link: a fleet read under
+    /// another link (or none) is dropped, and read again for this one.
+    fn bind_fleet(&mut self, link: Option<Link>) {
+        if self.fleet_link != link {
+            self.fleet = None;
+            self.fleet_at = None;
+            self.fleet_link = link;
+        }
+    }
+
+    /// The fleet, if read under `link`.
+    fn fleet_for(&self, link: Option<Link>) -> Option<&[FleetRelay]> {
+        self.fleet
+            .as_deref()
+            .filter(|_| link.is_some() && self.fleet_link == link)
+    }
+
     /// A late response for an older handle cannot complete this move.
     fn finish_move(&mut self, salt: &str) -> bool {
         if self.moved_for.as_deref() != Some(salt) {
@@ -325,18 +345,19 @@ impl Runtime {
 /// manifest comes and again on every dial, so it ends with the link, with
 /// the relay leaving the fleet, and with another relay key at that
 /// address. Read-only.
+///
+/// The fleet must have been read under the current link (generation
+/// included), so a relink, even to the same endpoint id, ends it at once.
 pub fn fleet_lists(shared: &Shared, relay: &RelayId, destination: &str) -> bool {
-    if !shared.engine.plus().is_some_and(|p| p.is_linked()) {
-        return false;
-    }
     let rt = guard(&shared.relay.hosted);
+    // Read under the hosted lock: ordered with every bind of the fleet.
+    let link = plus_link(shared);
     let fresh = rt.fleet_at.is_some_and(|at| {
         now() <= at.saturating_add(limits().plus_fleet_refresh_secs().saturating_mul(2))
     });
     fresh
         && rt
-            .fleet
-            .as_deref()
+            .fleet_for(link)
             .is_some_and(|f| fleet_has(f, &hex(&relay.0), destination))
 }
 
@@ -355,6 +376,9 @@ fn fleet_has(fleet: &[FleetRelay], relay: &str, destination: &str) -> bool {
 const REPORT_RETRY_SECS: u64 = 300;
 
 /// The current Plus link, for [`path_ended`]: taken when a path opens.
+/// Report, fleet and RTT state read it while holding the hosted lock (the
+/// Plus file lock is taken under it, never the other way), so the links
+/// they bind to only move forward.
 pub fn plus_link(shared: &Shared) -> Option<Link> {
     shared.engine.plus().and_then(|p| p.link())
 }
@@ -371,8 +395,8 @@ pub fn path_ended(
     (up, down): (u64, u64),
     cause: &str,
 ) {
-    let link = plus_link(shared);
     let mut rt = guard(&shared.relay.hosted);
+    let link = plus_link(shared);
     if !rt.bind_report(link) || opened != link {
         return;
     }
@@ -381,8 +405,7 @@ pub fn path_ended(
     } else if let Some(route) = via {
         let relay = hex(&route.relay.0);
         let hosted = rt
-            .fleet
-            .as_ref()
+            .fleet_for(link)
             .is_some_and(|f| f.iter().any(|r| r.relay == relay));
         if hosted {
             PathKind::HostedRelay
@@ -403,9 +426,9 @@ pub fn path_ended(
 /// Send the path report when one is due (N5).
 async fn report_paths(shared: &Shared, plus: &Plus) {
     let t = now();
-    let link = plus.link();
     let report = {
         let mut rt = guard(&shared.relay.hosted);
+        let link = plus.link();
         let Some(link) = link.filter(|_| rt.bind_report(link)) else {
             return;
         };
@@ -643,7 +666,10 @@ async fn pick_home(shared: &Shared, fleet: &[FleetRelay]) -> usize {
 /// the path report, when the Plus link is still the one they began under;
 /// a re-home check's leave them until reported.
 async fn measure(shared: &Shared, candidates: &[&FleetRelay], keep: bool) -> Vec<Option<u64>> {
-    let began = plus_link(shared);
+    let began = {
+        let _rt = guard(&shared.relay.hosted);
+        plus_link(shared)
+    };
     let mut tasks = tokio::task::JoinSet::new();
     for (i, f) in candidates.iter().enumerate() {
         // The same address rules as registering there (§B.4).
@@ -676,8 +702,9 @@ async fn measure(shared: &Shared, candidates: &[&FleetRelay], keep: bool) -> Vec
             }
         }
     }
-    let link = plus_link(shared);
     let mut rt = guard(&shared.relay.hosted);
+    let link = plus_link(shared);
+    // A late measurement of an earlier link is dropped.
     if keep && rt.bind_report(link) && began == link {
         let relays: Vec<RelayRtt> = samples
             .into_iter()
@@ -908,13 +935,24 @@ pub async fn run(shared: Arc<Shared>) {
         tick.tick().await;
         let plus = shared.engine.plus().filter(|p| p.is_linked());
         let current = if let Some(plus) = plus {
+            // A relink since the last tick (even to the same id) drops the
+            // old fleet before anything reads it; `step` reads it again.
+            let link = {
+                let mut rt = guard(&shared.relay.hosted);
+                let link = plus.link();
+                rt.bind_fleet(link);
+                link
+            };
             step(&shared, plus).await;
-            let Some(at) = guard(&shared.relay.hosted).fleet_at else {
+            let Some(at) = ({
+                let rt = guard(&shared.relay.hosted);
+                rt.fleet_at.filter(|_| rt.fleet_link == link)
+            }) else {
                 // Before the first fleet read, membership is unknown.
                 continue;
             };
             let until = at.saturating_add(limits().plus_fleet_refresh_secs().saturating_mul(2));
-            (now() <= until).then_some(at)
+            (now() <= until).then_some((link, at))
         } else {
             stop_all(&shared);
             None
@@ -934,8 +972,7 @@ fn stop_all(shared: &Shared) {
     for (_, role) in rt.roles.values() {
         role.send_replace(Role::Release);
     }
-    rt.fleet = None;
-    rt.fleet_at = None;
+    rt.bind_fleet(None);
     rt.moved_for = None;
     rt.bind_report(None);
 }
@@ -952,7 +989,15 @@ async fn read_fleet(shared: &Shared, plus: &Plus) {
     if !due {
         return;
     }
-    match plus.relays().await {
+    let Some(link) = ({
+        let mut rt = guard(&shared.relay.hosted);
+        let link = plus.link();
+        rt.bind_fleet(link);
+        link
+    }) else {
+        return;
+    };
+    match plus.relays(link).await {
         Ok(list) => {
             let fleet = list
                 .into_iter()
@@ -969,6 +1014,12 @@ async fn read_fleet(shared: &Shared, plus: &Plus) {
                 })
                 .collect();
             let mut rt = guard(&shared.relay.hosted);
+            // A fleet read under an earlier link vouches for nothing now.
+            let now_link = plus.link();
+            rt.bind_fleet(now_link);
+            if now_link != Some(link) {
+                return;
+            }
             rt.fleet = Some(fleet);
             rt.fleet_at = Some(t);
             rt.refresh = false;
@@ -1930,6 +1981,34 @@ mod pick_tests {
         assert!(rt.bind_report(Some(b)));
         assert!(empty(&rt), "another endpoint's link drops them");
         assert_eq!(rt.report_link, Some(b));
+    }
+
+    /// A fleet read under one link vouches for nothing under the next,
+    /// even a fast relink to the same endpoint id, and is dropped on bind.
+    #[test]
+    fn the_fleet_is_bound_to_the_link_that_read_it() {
+        let a = crate::plus::client::Plus::test_link([1; 16], 2);
+        let a_again = crate::plus::client::Plus::test_link([1; 16], 4);
+        let mut rt = Runtime::default();
+        rt.bind_fleet(Some(a));
+        rt.fleet = Some(vec![FleetRelay {
+            relay: "ab".into(),
+            relay_key: "04ab".into(),
+            region: "eu".into(),
+            endpoints: vec!["relay-1.example:443".into()],
+            load: FleetLoad::Normal,
+            rehome: false,
+        }]);
+        rt.fleet_at = Some(1);
+        assert!(rt.fleet_for(Some(a)).is_some(), "control: same link");
+        assert!(rt.fleet_for(Some(a_again)).is_none());
+        assert!(rt.fleet_for(None).is_none());
+        rt.bind_fleet(Some(a));
+        assert!(rt.fleet.is_some(), "the same link keeps it");
+        rt.bind_fleet(Some(a_again));
+        assert!(rt.fleet.is_none() && rt.fleet_at.is_none());
+        assert_eq!(rt.fleet_link, Some(a_again));
+        assert!(rt.fleet_for(Some(a)).is_none(), "and A's never comes back");
     }
 
     #[test]
