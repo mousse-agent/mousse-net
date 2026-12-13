@@ -419,13 +419,12 @@ fn fleet_approved(
 /// for the host `pin`, under one peers lock. An N6 approval there becomes
 /// the owner's own, so it outlives the Plus link; an approval already in
 /// `approvals.json` keeps its source unless it is a pre-release N6 row.
+/// The explicit approval is saved first: if that fails, the N6 approval
+/// and any denial stay as they were; if the second write fails, a retry
+/// finds the explicit row and only finishes the entry.
 fn allow(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> Result<(), String> {
     let peers = PeerStore::in_dir(&shared.info.state_dir);
     let held = peers.lock().map_err(|e| e.to_string())?;
-    update_peer(shared, pin, |p| {
-        p.denied.retain(|d| d != destination);
-        p.fleet.retain(|d| d != destination);
-    })?;
     let identity = hex(pin.as_bytes());
     ApprovalStore::in_dir(&shared.info.state_dir)
         .update(&held, |list| {
@@ -444,8 +443,11 @@ fn allow(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> Result<
                 None => list.push(explicit),
             }
         })
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    update_peer(shared, pin, |p| {
+        p.denied.retain(|d| d != destination);
+        p.fleet.retain(|d| d != destination);
+    })
 }
 
 /// When the fleet stops vouching (an unlink, a relay leaving the fleet,
@@ -453,15 +455,18 @@ fn allow(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> Result<
 /// offer the owner each route the host's signed manifest still
 /// advertises, once: the approval is dropped as it is offered. Not for a
 /// route the owner denied or approved. Called from the hosted relays'
-/// loop whenever the fleet's state is known.
-pub fn fleet_transition(shared: &Shared) {
+/// loop whenever the fleet's state is known. Returns false when a file
+/// could not be read or saved: nothing was offered, and the loop calls
+/// again on its next tick.
+pub fn fleet_transition(shared: &Shared) -> bool {
     // Which N6 approvals the fleet no longer backs, read without the
     // peers lock (the fleet's lock is never taken under it).
     let Ok(file) = ({
         let _io = guard(&shared.relay.io);
         shared.relay.files.peers()
     }) else {
-        return;
+        applog::line("ending relay fleet approvals: the relay peers file is unreadable");
+        return false;
     };
     let mut ended = Vec::new();
     for p in file.peers.iter().filter(|p| !p.fleet.is_empty()) {
@@ -489,7 +494,7 @@ pub fn fleet_transition(shared: &Shared) {
         }
     }
     if ended.is_empty() {
-        return;
+        return true;
     }
     let mut offers = Vec::new();
     let done = (|| -> Result<(), String> {
@@ -528,7 +533,7 @@ pub fn fleet_transition(shared: &Shared) {
     })();
     if let Err(e) = done {
         applog::line(format!("ending relay fleet approvals failed: {e}"));
-        return;
+        return false;
     }
     for (identity, destination) in offers {
         applog::line(format!(
@@ -541,6 +546,7 @@ pub fn fleet_transition(shared: &Shared) {
             "destination": destination,
         }));
     }
+    true
 }
 
 /// `peer.relay.disallow`: record the denial, drop the approval of

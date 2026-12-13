@@ -960,3 +960,80 @@ fn plus_hosted_a_moved_marker_left_by_a_crash_is_said_after_the_restart() {
     advance(&mut a, 600);
     assert_eq!(a.events("plus.relay.moved").len(), 1);
 }
+
+/// Put a folder where `file` is in `dir`, so reading and saving it fail;
+/// the returned closure puts the file back.
+fn block(dir: &std::path::Path, file: &str) -> impl FnOnce() {
+    let path = dir.join(file);
+    let aside = dir.join(format!("{file}.aside"));
+    let had = path.exists();
+    if had {
+        std::fs::rename(&path, &aside).unwrap();
+    }
+    std::fs::create_dir(&path).unwrap();
+    move || {
+        std::fs::remove_dir(&path).unwrap();
+        if had {
+            std::fs::rename(&aside, &path).unwrap();
+        }
+    }
+}
+
+#[test]
+fn plus_fleet_a_failed_owner_allow_keeps_the_fleet_approval() {
+    let fleet = Fleet::start(1);
+    let (ends, _a, mut b, host, _) = fleet_pair(&fleet, "n6f", &[]);
+    let d = fleet.destination(0);
+    let unblock = block(&ends[1].dir, "approvals.json");
+    let reply = b.request(
+        "peer.relay.allow",
+        json!({"identity": host, "destination": d}),
+    );
+    assert_eq!(reply["error"], "store_failed", "{reply}");
+    unblock();
+    let (ok, source) = route_approval(&mut b, &host, &d);
+    assert!(
+        ok && source == "plus_fleet",
+        "lost by a failed allow: {source}"
+    );
+    // The retry promotes it.
+    b.call(
+        "peer.relay.allow",
+        json!({"identity": host, "destination": d}),
+    );
+    let (ok, source) = route_approval(&mut b, &host, &d);
+    assert!(ok && source == "manifest", "{source}");
+}
+
+/// After an unlink while `file` cannot be read or saved, the offer comes
+/// once the file is back, without a newer manifest or fleet read.
+fn an_unlink_offers_after_the_store_recovers(tag: &str, file: &str) {
+    let fleet = Fleet::start(1);
+    let (ends, _a, mut b, host, seq) = fleet_pair(&fleet, tag, &[]);
+    let d = fleet.destination(0);
+    let before = offers(&b, &host, &d);
+    let unblock = block(&ends[1].dir, file);
+    b.call("plus.unlink", json!({}));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(offers(&b, &host, &d), before, "offered while {file} failed");
+    unblock();
+    b.event("peer.relay.offered", |e| {
+        e["identity"] == host.as_str() && e["destination"] == d.as_str()
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(offers(&b, &host, &d), before + 1, "not offered once");
+    // No newer manifest brought it; unlinked, no fleet is read either.
+    assert_eq!(sequence(&mut b, &host), seq, "a newer manifest");
+    let (ok, source) = route_approval(&mut b, &host, &d);
+    assert!(!ok && source.is_null(), "still approved from {source}");
+}
+
+#[test]
+fn plus_fleet_an_unlink_offers_after_the_relay_peers_file_recovers() {
+    an_unlink_offers_after_the_store_recovers("n6rp", "relay-peers.json");
+}
+
+#[test]
+fn plus_fleet_an_unlink_offers_after_the_approvals_file_recovers() {
+    an_unlink_offers_after_the_store_recovers("n6ra", "approvals.json");
+}

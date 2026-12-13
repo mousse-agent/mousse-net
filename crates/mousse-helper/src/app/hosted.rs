@@ -1001,8 +1001,9 @@ pub async fn run(shared: Arc<Shared>) {
             stop_all(&shared);
             None
         };
-        if checked != Some(current) {
-            super::fleet_transition(&shared);
+        // Checked only once it went through: a file that could not be
+        // read or saved is tried again next tick.
+        if checked != Some(current) && super::fleet_transition(&shared) {
             checked = Some(current);
         }
         if let Some(plus) = plus {
