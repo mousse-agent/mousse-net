@@ -1515,6 +1515,9 @@ impl Puncher {
                 return;
             }
         };
+        // The socket the LAN snapshot belongs to: a route check on a socket
+        // rebound since then would compare it with the old interfaces.
+        let lan_generation = self.socket.generation();
         let (candidates, view, observed, observe_ms) = self.local_view(Leg::Host, conn.id()).await;
         let (own, lan) = (OwnCandidates::of(&candidates), view.lan.clone());
         let (label, try_no) = self.next_try(*conn.peer());
@@ -1597,7 +1600,12 @@ impl Puncher {
         // leave from (counts only, nothing sent): only for an armed attempt
         // whose answer went out, on a socket still bound, so a refused, busy
         // or stopped one costs no route lookups.
-        let bound = self.socket.local_addr(false).ok().map(|a| a.ip());
+        let bound = self
+            .socket
+            .local_addr(false)
+            .ok()
+            .filter(|_| self.socket.generation() == lan_generation)
+            .map(|a| a.ip());
         let host_routes = if let (true, true, Some(bound)) = (go, answered, bound) {
             let kept: Vec<SocketAddr> =
                 mousse_net_core::punch::filter_candidates(&offer.candidates, &lan)
@@ -2040,6 +2048,7 @@ impl Puncher {
         if relayed.minor().unwrap_or(0) < PUNCH_MIN_MINOR {
             return Err(PunchError::Unsupported);
         }
+        let lan_generation = self.socket.generation();
         let (candidates, view, observed, observe_ms) =
             self.local_view(Leg::Caller, relayed.id()).await;
         diag.observe_ms = observe_ms;
@@ -2104,8 +2113,13 @@ impl Puncher {
             diag.late_answer = !attempt.answered();
         }
         diag.stats = attempt.stats();
-        // Only while the punch socket is bound: a suspended one binds nothing.
-        if let Ok(bound) = self.socket.local_addr(false) {
+        // Only while the punch socket is bound (a suspended one binds
+        // nothing) and still the one the LAN snapshot was taken with.
+        if let Ok(bound) = self.socket.local_addr(false).map_err(|_| ()).and_then(|a| {
+            (self.socket.generation() == lan_generation)
+                .then_some(a)
+                .ok_or(())
+        }) {
             diag.lan_routes = lan_routes(attempt.targets(), &diag.lan, bound.ip());
         }
         let host_pin = match (attempt.status(), attempt.host_pin()) {
