@@ -1105,7 +1105,9 @@ fn connections_refused_again_and_again_are_logged_once_per_period_with_their_cou
     assert!(lines[0].contains("refused 1 connection(s)"), "{}", lines[0]);
     assert!(lines[0].contains("TLS handshake failed"), "{}", lines[0]);
 
-    std::thread::sleep(Duration::from_millis(3_100).saturating_sub(started.elapsed()));
+    // A full period after the first line was seen (it was written before
+    // then), so the next refusal is due its own line.
+    std::thread::sleep(Duration::from_millis(3_100));
     refused_once(port);
     wait_for("the next line is logged", || {
         refused_lines(&end.log()).len() == 2
