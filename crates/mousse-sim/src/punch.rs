@@ -78,6 +78,9 @@ pub(crate) const PUNCH_VARIANTS: &[&str] = &[
     "network-change",
     "both-directions",
     "lossy",
+    "offsite-overlap",
+    "offsite-ad-restricted",
+    "offsite-ad-port-restricted",
 ];
 
 const WALL0: u64 = 1_790_000_000;
@@ -1367,6 +1370,49 @@ impl<'a> Drive<'a> {
     }
 
     /// The verdicts against what the NAT table predicts.
+    /// The field result (i189): the caller kept both host candidates and
+    /// pinged each in every wave, received the host's pings from where the
+    /// host said it was and acked them, and got no ack; the host received
+    /// nothing from the caller. Here the caller's NAT maps each destination
+    /// address apart, so its datagrams to the host leave from a port the
+    /// host's port-restricted router never saw the host send to.
+    fn field_signature(&mut self) {
+        let Some(call) = self.calls[0].as_ref() else {
+            return;
+        };
+        let Some(attempt) = call.attempt.as_ref() else {
+            return;
+        };
+        let cs = attempt.stats();
+        let id = attempt.id();
+        let now = Millis(self.sim.now);
+        let host = self.hosts[1].report(id, now).map(|(s, _)| s);
+        // 14 pings to the two candidates; one more when a host ping
+        // arrived before the answer (then the caller pings its source back
+        // before it knows it is a candidate).
+        let ok = cs.targets == 2
+            && cs.sent_by.lan == 7
+            && (7..=8).contains(&cs.sent_by.public)
+            && cs.pings_in >= 1
+            && cs.pings_in_by.public == cs.pings_in
+            && cs.acks_out == cs.pings_in
+            && cs.acks_in == 0
+            && cs.acks_unmatched == 0
+            && host
+                .as_ref()
+                .is_some_and(|h| h.pings_in == 0 && h.acks_in == 0);
+        self.sim.note(
+            "punch",
+            format_args!("field signature: caller {cs:?}, host {host:?}"),
+        );
+        if !ok {
+            self.sim.fail(
+                Invariant::PunchNatOutcome,
+                format!("offsite-ad-port-restricted: not the field's counts: caller {cs:?}, host {host:?}"),
+            );
+        }
+    }
+
     fn verdicts(&mut self, expect: Expect) {
         for node in 0..self.nodes.len() {
             let Some(call) = self.calls[node].as_ref() else {
@@ -1586,6 +1632,31 @@ pub(crate) fn run(sim: &mut Sim) -> &'static str {
             nats[0].timeout = sim.range(1_000, 2_500);
             Expect::Any
         }
+        // The caller off the host's network, both on Wi-Fi with the same
+        // private range (192.168.1.0/24) behind different NATs: each keeps
+        // the other's LAN candidate (on its own subnet) and pings it into
+        // its own network, where nothing answers. The public path decides.
+        "offsite-overlap" | "offsite-ad-restricted" | "offsite-ad-port-restricted" => {
+            let (caller_nat, host_nat) = match variant {
+                // Any cone caller with a port-restricted home router.
+                "offsite-overlap" => (cone(sim), (Kind::Ei, Kind::Apd)),
+                // A caller NAT that maps per destination address but lets
+                // anything in, with an address-restricted home router.
+                "offsite-ad-restricted" => ((Kind::Ad, Kind::Ei), (Kind::Ei, Kind::Ad)),
+                // The same caller NAT with a port-restricted home router.
+                _ => ((Kind::Ad, Kind::Ei), (Kind::Ei, Kind::Apd)),
+            };
+            behind(&mut nodes, &mut nats, sim, 0, caller_nat);
+            behind(&mut nodes, &mut nats, sim, 1, host_nat);
+            nodes[0].v4 = SocketAddr::from(([192, 168, 1, 50], 40_000));
+            nodes[1].v4 = SocketAddr::from(([192, 168, 1, 20], 41_000));
+            nodes[0].lan_way = true;
+            nodes[1].lan_way = true;
+            match variant {
+                "offsite-ad-port-restricted" => Expect::Fails,
+                _ => Expect::Works,
+            }
+        }
         "stale-token" | "v1-relay" => Expect::NoOffer,
         "no-punch-peer" => Expect::Refused,
         _ => Expect::Any,
@@ -1730,6 +1801,9 @@ pub(crate) fn run(sim: &mut Sim) -> &'static str {
                 format!("the expired mapping {old:?} was reused instead of a new one"),
             );
         }
+    }
+    if !d.failed() && variant == "offsite-ad-port-restricted" {
+        d.field_signature();
     }
     let pings: usize = d.budget.values().map(|(p, _)| p).sum();
     d.sim.note(
