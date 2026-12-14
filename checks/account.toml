@@ -275,3 +275,36 @@ command = ["cargo", "test", "-p", "mousse-helper", "--test", "account_relay_pend
 name = "account-pending-unlisted"
 breaks = "a phone waiting for Allow gets no relay entry, so away from home it is refused by the relay and never hears AWAITING_APPROVAL"
 env = { RUSTFLAGS = '--cfg mousse_control="account-pending-unlisted"' }
+
+[[check]]
+id = "account.client"
+title = "The client role: a client app on the account posts its statement, verifies the list (pin, chain, replay checkpoint), derives the pair secret, reads the computer's slot and checked manifest, and reaches it through its hosted relay with the per-pair caller key, no pairing; it loses that on unlink, account close and expiry"
+plan = "docs/account-trust-design.md §7"
+targets = ["linux-x64", "macos-arm64", "windows-x64"]
+judge = "cargo-test"
+min_tests = 5
+
+[[check.local]]
+target = "linux-x64"
+host = "linux-x86_64"
+command = ["cargo", "test", "-p", "mousse-helper", "--test", "account_client", "--no-fail-fast"]
+
+[[check.local]]
+target = "macos-arm64"
+host = "macos-aarch64"
+command = ["cargo", "test", "-p", "mousse-helper", "--test", "account_client", "--no-fail-fast"]
+
+[[check.local]]
+target = "windows-x64"
+host = "windows-x86_64"
+command = ["cargo", "test", "-p", "mousse-helper", "--test", "account_client", "--no-fail-fast"]
+
+[[check.control]]
+name = "account-client-no-checkpoint"
+breaks = "the client checks every list as if it were the first, so an older list served again counts"
+env = { RUSTFLAGS = '--cfg mousse_control="account-client-no-checkpoint"' }
+
+[[check.control]]
+name = "account-client-unpinned-manifest"
+breaks = "the client takes the manifest in a computer's slot unchecked, so a manifest the computer did not sign sets its routes"
+env = { RUSTFLAGS = '--cfg mousse_control="account-client-unpinned-manifest"' }
