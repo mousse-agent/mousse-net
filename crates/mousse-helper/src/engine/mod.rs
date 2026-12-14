@@ -51,6 +51,8 @@ pub struct Engine {
     plus_started: OnceLock<()>,
     /// Pair secrets and the manifest, from the relay client.
     pairs: OnceLock<Arc<dyn mailbox::PairSource>>,
+    /// Account trust, when `MOUSSE_NET_ACCOUNT_ACCESS=1` and Plus is set up.
+    account: OnceLock<Arc<crate::plus::account::Account>>,
 }
 
 /// Ends a host's delivery turn when dropped.
@@ -94,6 +96,7 @@ impl Engine {
             plus: OnceLock::new(),
             plus_started: OnceLock::new(),
             pairs: OnceLock::new(),
+            account: OnceLock::new(),
         });
         (engine, rx)
     }
@@ -124,6 +127,17 @@ impl Engine {
         self.start_plus();
     }
 
+    /// Turn account trust on (docs/account-trust-design.md): its task
+    /// starts with the Plus client's background work.
+    pub fn attach_account(&self, account: Arc<crate::plus::account::Account>) {
+        let _ = self.account.set(account);
+    }
+
+    /// Account trust, if it is on.
+    pub fn account(&self) -> Option<&Arc<crate::plus::account::Account>> {
+        self.account.get()
+    }
+
     /// Start the attached Plus client's background work, once.
     pub fn start_plus(self: &Arc<Self>) {
         let Some(plus) = self.plus.get().cloned() else {
@@ -135,7 +149,14 @@ impl Engine {
                 .pairs
                 .get_or_init(|| Arc::new(mailbox::NoPairs))
                 .clone();
-            tokio::spawn(mailbox::run(self.clone(), plus, pairs));
+            tokio::spawn(mailbox::run(self.clone(), plus.clone(), pairs));
+            if let Some(account) = self.account.get() {
+                tokio::spawn(crate::plus::account::run(
+                    self.clone(),
+                    plus,
+                    account.clone(),
+                ));
+            }
             // A grant removed anywhere (the app, a session, mail, a replay)
             // takes its slot and deposit token away now, not at the next
             // poll.

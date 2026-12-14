@@ -208,6 +208,8 @@ pub enum Removed {
     /// Removed, journaled, but the save failed: networking is paused
     /// until a retry saves it.
     Paused,
+    /// An account grant: only the Plus account changes it; nothing done.
+    ManagedByAccount,
 }
 
 /// Why `grant.remove` changed nothing.
@@ -361,6 +363,17 @@ impl Removal {
             }
             return Ok((Removed::Gone, None));
         };
+        if let Err(mousse_net_io::NetError::Refused(why)) = &removed {
+            if why == mousse_net_io::host::MANAGED_BY_ACCOUNT {
+                // An account grant: nothing was removed, nothing to replay.
+                if !self.is_paused() {
+                    if let Err(e) = self.journal.clear() {
+                        applog::line(format!("clearing the removal journal failed: {e}"));
+                    }
+                }
+                return Ok((Removed::ManagedByAccount, None));
+            }
+        }
         // In memory the grant is gone either way: relays hear it now.
         self.removed.send_modify(|n| *n += 1);
         let removed = match removed {

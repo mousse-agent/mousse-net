@@ -155,6 +155,12 @@ mousse_net_core::define_limits! {
         plus_fleet_refresh_secs = "PLUS_FLEET_REFRESH_SECS": 3_600, [60, 86_400];
         /// Caller: the least time between two reads of one host's directory slot when no route reaches it (§B.12).
         plus_slot_read_secs = "PLUS_SLOT_READ_SECS": 300, [10, 86_400];
+        /// Account trust (docs/account-trust-design.md): 1 lets the client apps on this computer's Mousse Plus account in with full access, with no pairing. Off by default until the phone app ships it.
+        account_access = "ACCOUNT_ACCESS": 0, [0, 1];
+        /// Account trust: wait before asking for the account's device list again when Plus answers at once instead of holding the request.
+        plus_account_poll_secs = "PLUS_ACCOUNT_POLL_SECS": 5, [1, 60];
+        /// Account trust: wait before asking a Plus that does not serve account trust again.
+        plus_account_unsupported_secs = "PLUS_ACCOUNT_UNSUPPORTED_SECS": 21_600, [60, 86_400];
         /// IPC: longest line a local client may send (Phase 1b §6.2; tighten only).
         ipc_line_max_bytes = "IPC_LINE_MAX_BYTES": 65_536, [1_024, 65_536];
         /// IPC: how long a local client has to send its first line (Phase 1b §6.2; tighten only).

@@ -215,6 +215,12 @@ fn grant_json(shared: &Shared, g: &Grant) -> Value {
     json!({
         "relay": super::relay::grant_status(shared, g.id.0),
         "grant": g.id.0,
+        // `account`: a client app on this computer's Plus account
+        // (docs/account-trust-design.md §8.2); `paired` otherwise.
+        "source": match g.source {
+            mousse_net_core::grants::GrantSource::Local => "paired",
+            mousse_net_core::grants::GrantSource::Account { .. } => "account",
+        },
         "identity": hex(g.identity.as_bytes()),
         "name": g.name,
         "role": g.role.as_str(),
@@ -1271,6 +1277,11 @@ fn remove_grant(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value 
     }
     match removed {
         Ok(Removed::Gone) => json!({"re": id, "removed": false}),
+        Ok(Removed::ManagedByAccount) => error(
+            id,
+            "managed_by_account",
+            "this device gets access from your Mousse Plus account: unlink it there, or block it here",
+        ),
         Ok(Removed::Saved) => json!({"re": id, "removed": true}),
         Ok(Removed::Paused) => json!({"re": id, "removed": true, "paused": true}),
         Err(e) => {

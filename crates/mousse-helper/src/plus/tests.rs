@@ -438,8 +438,9 @@ mod account {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(plus.is_linked());
-        let account = plus.account_id().await.unwrap();
+        let (account, endpoint) = plus.account_ids().await.unwrap();
         assert_eq!(plus.endpoint_id(), Some(ep));
+        assert_eq!(endpoint, ep);
         let identity = SoftwareKey::generate(&mut os_rng());
         let agreement = AgreementKey::generate(&mut os_rng());
         let statement = MemberStatement {

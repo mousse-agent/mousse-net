@@ -1,6 +1,7 @@
 //! The helper's Plus client (Phase 4, E-L2 and E-L3): the endpoint's only
 //! path to Plus. The app reaches it through the app channel (`plus.*`).
 
+pub mod account;
 pub mod keys;
 pub mod lease;
 pub mod relay_move;

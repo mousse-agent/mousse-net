@@ -113,3 +113,46 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-replaces-paired"' }
 name = "account-grants-stored"
 breaks = "account grants are written to grants.json as local grants, so an unlinked phone keeps access after a restart"
 env = { RUSTFLAGS = '--cfg mousse_control="account-grants-stored"' }
+
+[[check]]
+id = "account.helper"
+title = "A computer with account access: an account phone gets full access with no pairing and loses it on unlink, account deletion or a new key chain; a second computer gets nothing; off by default"
+plan = "docs/account-trust-design.md §5, P1–P5"
+targets = ["linux-x64", "macos-arm64", "windows-x64"]
+judge = "cargo-test"
+min_tests = 18
+
+[[check.local]]
+target = "linux-x64"
+host = "linux-x86_64"
+command = ["cargo", "test", "-p", "mousse-helper", "--test", "account_access", "--no-fail-fast"]
+
+[[check.local]]
+target = "macos-arm64"
+host = "macos-aarch64"
+command = ["cargo", "test", "-p", "mousse-helper", "--test", "account_access", "--no-fail-fast"]
+
+[[check.local]]
+target = "windows-x64"
+host = "windows-x86_64"
+command = ["cargo", "test", "-p", "mousse-helper", "--test", "account_access", "--no-fail-fast"]
+
+[[check.control]]
+name = "account-keep-on-signout"
+breaks = "account grants outlive the account: a deleted account or an unlinked computer keeps letting its phones in"
+env = { RUSTFLAGS = '--cfg mousse_control="account-keep-on-signout"' }
+
+[[check.control]]
+name = "account-wall-clock-only"
+breaks = "account grants end only on the wall clock, so setting the clock back keeps an expired list granting"
+env = { RUSTFLAGS = '--cfg mousse_control="account-wall-clock-only"' }
+
+[[check.control]]
+name = "account-restore-offline"
+breaks = "after a restart the last list grants again before a fresh list from Plus has verified"
+env = { RUSTFLAGS = '--cfg mousse_control="account-restore-offline"' }
+
+[[check.control]]
+name = "account-damaged-as-new"
+breaks = "an unreadable account state or a malformed pin reads as a first link, so the next root Plus serves is pinned with no signed rotation"
+env = { RUSTFLAGS = '--cfg mousse_control="account-damaged-as-new"' }

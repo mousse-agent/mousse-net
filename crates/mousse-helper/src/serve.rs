@@ -774,6 +774,18 @@ pub async fn run(
     // there.
     if let Some(plus) = &plus {
         engine.attach_plus(plus.clone());
+        // Account trust (docs/account-trust-design.md), off by default:
+        // links say this is a computer, and the account task starts with
+        // the rest of Plus.
+        if crate::limits::helper().account_access() == 1 {
+            plus.set_link_kind(1);
+            engine.attach_account(crate::plus::account::Account::new(
+                endpoint.dir(),
+                key_storage,
+                endpoint.endpoint_id(),
+                plus.endpoint_id(),
+            ));
+        }
     }
     let app = if opts.app {
         // Outbound connections for the app: the same key, flow records and
