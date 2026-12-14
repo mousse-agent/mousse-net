@@ -73,6 +73,19 @@ impl Failure {
         }
     }
 
+    /// Whether the server does not serve this API minor or route (an older
+    /// Plus): `version`, or `not_found` for a route it does not know.
+    pub fn is_unsupported(&self) -> bool {
+        matches!(self, Failure::Plus(e) if e.code == "version" || (e.status == 404 && e.code == "not_found"))
+    }
+
+    /// Whether this endpoint is no longer linked: never linked, or Plus
+    /// refused its credential even after a fresh token (unlinked, or the
+    /// account was closed).
+    pub fn is_signed_out(&self) -> bool {
+        matches!(self, Failure::NotLinked) || matches!(self, Failure::Plus(e) if e.status == 401)
+    }
+
     /// Plus's own `retry after`, if it gave one.
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
@@ -187,6 +200,8 @@ pub struct Plus {
     polling: Mutex<bool>,
     /// Plus could not be reached since this time (Unix seconds).
     outage: Mutex<Option<u64>>,
+    /// The account kind a new link declares (account trust, API 1.1).
+    link_kind: Mutex<Option<u64>>,
 }
 
 fn platform() -> String {
@@ -248,6 +263,7 @@ impl Plus {
             events,
             polling: Mutex::new(false),
             outage: Mutex::new(None),
+            link_kind: Mutex::new(None),
         });
         Ok(Some(plus))
     }
@@ -409,7 +425,23 @@ impl Plus {
         body: Option<&[u8]>,
         auth: Option<&str>,
     ) -> Result<Answer, Failure> {
-        let response = self.transport.request(path, body, auth).await;
+        self.call_at(path, body, auth, 0, Duration::ZERO).await
+    }
+
+    /// [`Plus::call`] at API minor `minor`, with `extra` time for a
+    /// long-poll.
+    pub(crate) async fn call_at(
+        &self,
+        path: &str,
+        body: Option<&[u8]>,
+        auth: Option<&str>,
+        minor: u32,
+        extra: Duration,
+    ) -> Result<Answer, Failure> {
+        let response = self
+            .transport
+            .request_at(path, body, auth, minor, extra)
+            .await;
         self.note_reached(response.is_ok());
         let response = response.map_err(Failure::Transport)?;
         if !(200..300).contains(&response.status) {
@@ -455,15 +487,26 @@ impl Plus {
 
     /// A request with a bearer token; a refused token is renewed once.
     async fn bearer(&self, path: &str, body: Option<&[u8]>) -> Result<Answer, Failure> {
+        self.bearer_at(path, body, 0, Duration::ZERO).await
+    }
+
+    /// [`Plus::bearer`] at API minor `minor`, with `extra` time for a
+    /// long-poll. A 401 gets a fresh token once; a second 401 means this
+    /// endpoint is no longer linked (or its account is closed).
+    pub(crate) async fn bearer_at(
+        &self,
+        path: &str,
+        body: Option<&[u8]>,
+        minor: u32,
+        extra: Duration,
+    ) -> Result<Answer, Failure> {
         let token = self.token(false).await?;
-        match self
-            .call(path, body, Some(&format!("Bearer {token}")))
-            .await
-        {
+        let auth = format!("Bearer {token}");
+        match self.call_at(path, body, Some(&auth), minor, extra).await {
             Err(Failure::Plus(e)) if e.status == 401 => {
                 let token = self.token(true).await?;
-                self.call(path, body, Some(&format!("Bearer {token}")))
-                    .await
+                let auth = format!("Bearer {token}");
+                self.call_at(path, body, Some(&auth), minor, extra).await
             }
             other => other,
         }
@@ -497,11 +540,35 @@ impl Plus {
     /// `not_found`, never stopping at the helper's own copy of the expiry.
     pub async fn link_start(self: &Arc<Self>) -> Result<StoredLink, Failure> {
         let key = self.key()?;
-        let body = map(vec![
+        let mut fields = vec![
             (1, Value::Bytes(key.public_key().as_bytes().to_vec())),
             (2, Value::Text(platform())),
-        ]);
-        let answer = self.call("/v1/link/start", Some(&body), None).await?;
+        ];
+        let kind = *self.link_kind.lock().unwrap_or_else(|e| e.into_inner());
+        let answer = match kind {
+            // Account trust: the approval page shows what this device is
+            // (docs/account-trust-design.md §4.4). A server without it
+            // answers `version`; link as before.
+            Some(kind) => {
+                let mut with_kind = fields.clone();
+                with_kind.push((3, Value::Uint(kind)));
+                let body = map(with_kind);
+                match self
+                    .call_at("/v1/link/start", Some(&body), None, 1, Duration::ZERO)
+                    .await
+                {
+                    Err(e) if e.is_unsupported() => {
+                        let body = map(std::mem::take(&mut fields));
+                        self.call("/v1/link/start", Some(&body), None).await?
+                    }
+                    other => other?,
+                }
+            }
+            None => {
+                let body = map(fields);
+                self.call("/v1/link/start", Some(&body), None).await?
+            }
+        };
         let link = StoredLink {
             id: hex(&answer.fixed::<16>(1)?),
             user_code: answer.text(2)?,
@@ -515,6 +582,12 @@ impl Plus {
         })?;
         self.spawn_poll();
         Ok(link)
+    }
+
+    /// Declare this device's account kind on every new link (0 client app,
+    /// 1 computer; docs/account-trust-design.md §3).
+    pub fn set_link_kind(&self, kind: u64) {
+        *self.link_kind.lock().unwrap_or_else(|e| e.into_inner()) = Some(kind);
     }
 
     /// `plus.link.cancel`: stop polling and forget the link.
@@ -822,6 +895,12 @@ impl Plus {
                 .and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
                 .unwrap_or_default()
         })
+    }
+
+    /// This endpoint's id as the local link records it, without asking
+    /// Plus: `None` when not linked.
+    pub fn endpoint_id(&self) -> Option<[u8; 16]> {
+        self.linked_id().ok()
     }
 
     /// Whether this endpoint is linked.

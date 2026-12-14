@@ -404,3 +404,219 @@ async fn an_unlink_cut_short_after_the_set_aside_is_finished_next_time() {
     assert_eq!(event, json!({"ev": "plus.link", "state": "unlinked"}));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// --- Account trust routes (docs/account-trust-design.md §4.4) --------------
+
+mod account {
+    use super::*;
+    use mousse_net_core::account::{
+        verify_list, AccountId, AccountKind, AgreementKey, EndpointId, KeyPin, Me, MemberStatement,
+        SignedMember,
+    };
+    use mousse_net_core::time::UnixTime;
+
+    fn now() -> UnixTime {
+        UnixTime(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+    }
+
+    /// Link with `kind`, post a statement, and return what verifying needs.
+    async fn member(standin: &PlusStandIn, kind: AccountKind) -> (Arc<Plus>, Me, PathBuf) {
+        let dir = temp_dir("account");
+        let (plus, _rx) = open(standin, &dir);
+        plus.set_link_kind(kind.code());
+        let link = plus.link_start().await.unwrap();
+        let ep = standin.approve(&link.user_code).unwrap();
+        for _ in 0..200 {
+            if plus.is_linked() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(plus.is_linked());
+        let account = plus.account_id().await.unwrap();
+        assert_eq!(plus.endpoint_id(), Some(ep));
+        let identity = SoftwareKey::generate(&mut os_rng());
+        let agreement = AgreementKey::generate(&mut os_rng());
+        let statement = MemberStatement {
+            account: AccountId(account),
+            endpoint: EndpointId(ep),
+            plus_key: plus.key().unwrap().public_key(),
+            identity: identity.public_key(),
+            agreement: agreement.public_key(),
+            kind,
+            issued_at: now(),
+        };
+        let signed = SignedMember::sign(statement.clone(), &identity).unwrap();
+        plus.account_member([7; 16], signed.envelope())
+            .await
+            .unwrap();
+        // The same request again is answered the same.
+        plus.account_member([7; 16], signed.envelope())
+            .await
+            .unwrap();
+        let me = Me {
+            account: statement.account,
+            endpoint: statement.endpoint,
+            identity: statement.identity,
+            agreement: statement.agreement,
+            kind,
+        };
+        (plus, me, dir)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_phone_and_a_computer_see_each_other_in_a_verified_list() {
+        let standin = PlusStandIn::start();
+        let (computer, me_c, _d1) = member(&standin, AccountKind::Computer).await;
+        let (phone, me_p, _d2) = member(&standin, AccountKind::ClientApp).await;
+        let pin = KeyPin::first_use(&computer.account_keys().await.unwrap()).unwrap();
+        let list = computer.account_devices(None, 0).await.unwrap();
+        let v = verify_list(&list, &pin, &me_c, None, now(), 600).unwrap();
+        assert_eq!(v.others(&me_c, AccountKind::ClientApp).count(), 1);
+        let list = phone
+            .account_devices(Some((v.order.epoch, v.order.sequence)), 1)
+            .await
+            .unwrap();
+        let v = verify_list(&list, &pin, &me_p, None, now(), 600).unwrap();
+        assert_eq!(v.others(&me_p, AccountKind::Computer).count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unlinked_endpoint_is_signed_out_and_leaves_the_list() {
+        let standin = PlusStandIn::start();
+        let (computer, me_c, _d1) = member(&standin, AccountKind::Computer).await;
+        let (phone, me_p, _d2) = member(&standin, AccountKind::ClientApp).await;
+        standin.unlink_endpoint(me_p.endpoint.0);
+        let err = phone.account_devices(None, 0).await.unwrap_err();
+        assert!(err.is_signed_out(), "{err:?}");
+        let pin = KeyPin::first_use(&computer.account_keys().await.unwrap()).unwrap();
+        let list = computer.account_devices(None, 0).await.unwrap();
+        let v = verify_list(&list, &pin, &me_c, None, now(), 600).unwrap();
+        assert_eq!(v.others(&me_c, AccountKind::ClientApp).count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_phone_link_cannot_post_a_computer_statement() {
+        let standin = PlusStandIn::start();
+        let (phone, me, _d) = member(&standin, AccountKind::ClientApp).await;
+        let identity = SoftwareKey::generate(&mut os_rng());
+        let statement = MemberStatement {
+            account: me.account,
+            endpoint: me.endpoint,
+            plus_key: phone.key().unwrap().public_key(),
+            identity: identity.public_key(),
+            agreement: me.agreement,
+            kind: AccountKind::Computer,
+            issued_at: UnixTime(now().0 + 1),
+        };
+        let signed = SignedMember::sign(statement, &identity).unwrap();
+        let err = phone
+            .account_member([8; 16], signed.envelope())
+            .await
+            .unwrap_err();
+        assert_eq!(err.word(), "forbidden");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_older_plus_is_unsupported_and_still_links() {
+        let standin = PlusStandIn::start();
+        standin.serve_minor(0);
+        let dir = temp_dir("account-old");
+        let (plus, _rx) = open(&standin, &dir);
+        plus.set_link_kind(0);
+        let link = plus.link_start().await.unwrap();
+        assert!(standin.approve(&link.user_code).is_some());
+        assert!(plus.account_keys().await.unwrap_err().is_unsupported());
+    }
+
+    fn order_of(list: &[u8]) -> (u64, u64, [u8; 8]) {
+        let env = mousse_net_core::cbor::decode(list).unwrap();
+        let mousse_net_core::cbor::Value::Map(m) = env else {
+            panic!()
+        };
+        let mousse_net_core::cbor::Value::Bytes(rec) = &m[0].1 else {
+            panic!()
+        };
+        let mut f = mousse_net_core::cbor::Fields::decode(rec).unwrap();
+        let kid = f.fixed::<8>(2).unwrap();
+        (f.uint(4).unwrap(), f.uint(5).unwrap(), kid)
+    }
+
+    /// Hold a devices request on `plus` with the current order, run
+    /// `change` after a moment, and return the answer and how long it took.
+    async fn held(
+        plus: &Arc<Plus>,
+        known: (u64, u64),
+        wait: u64,
+        change: impl FnOnce(),
+    ) -> (Result<Vec<u8>, crate::plus::Failure>, Duration) {
+        let p = plus.clone();
+        let started = std::time::Instant::now();
+        let task = tokio::spawn(async move { p.account_devices(Some(known), wait).await });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        change();
+        let out = task.await.unwrap();
+        (out, started.elapsed())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_request_wakes_when_a_member_is_unlinked() {
+        let standin = PlusStandIn::start();
+        let (computer, _, _d1) = member(&standin, AccountKind::Computer).await;
+        let (_phone, me_p, _d2) = member(&standin, AccountKind::ClientApp).await;
+        let list = computer.account_devices(None, 0).await.unwrap();
+        let (e, q, _) = order_of(&list);
+        let (out, took) = held(&computer, (e, q), 20, || {
+            standin.unlink_endpoint(me_p.endpoint.0)
+        })
+        .await;
+        let (_, q2, _) = order_of(&out.unwrap());
+        assert!(q2 > q);
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_request_is_refused_when_the_account_closes() {
+        let standin = PlusStandIn::start();
+        let (computer, _, _d1) = member(&standin, AccountKind::Computer).await;
+        let list = computer.account_devices(None, 0).await.unwrap();
+        let (e, q, _) = order_of(&list);
+        let (out, took) = held(&computer, (e, q), 20, || {
+            standin.delete_account(super::super::plus_standin::STANDIN_ACCOUNT)
+        })
+        .await;
+        assert!(out.unwrap_err().is_signed_out());
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rotation_wakes_a_held_request_with_a_list_under_the_new_key() {
+        let standin = PlusStandIn::start();
+        let (computer, _, _d1) = member(&standin, AccountKind::Computer).await;
+        let list = computer.account_devices(None, 0).await.unwrap();
+        let (e, q, kid) = order_of(&list);
+        let (out, took) = held(&computer, (e, q), 20, || standin.rotate_account_key(0)).await;
+        let (_, q2, kid2) = order_of(&out.unwrap());
+        assert_eq!(q2, q);
+        assert_ne!(kid2, kid);
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unchanged_list_is_held_until_the_wait_and_served_from_the_cache() {
+        let standin = PlusStandIn::start();
+        let (computer, _, _d1) = member(&standin, AccountKind::Computer).await;
+        let first = computer.account_devices(None, 0).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let (e, q, _) = order_of(&first);
+        let started = std::time::Instant::now();
+        let again = computer.account_devices(Some((e, q)), 1).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(900));
+        assert_eq!(again, first, "the cached signed list");
+    }
+}

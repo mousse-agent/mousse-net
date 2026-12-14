@@ -15,8 +15,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mousse_net_core::account::{
+    key_id, AccountId, AccountKind, DeviceList, KeyLink, ListMember, Order, SignedMember,
+};
 use mousse_net_core::cbor::{decode, encode, FieldError, Fields, Value};
 use mousse_net_core::identity::{PublicKey, RawSignature, SoftwareKey};
+use mousse_net_core::time::UnixTime;
 use mousse_net_io::rng::{os_rng, random_bytes};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -41,6 +45,8 @@ const HANDLE_DOMAIN: &str = "mousse-plus-handle-v1";
 const ADMIT_DOMAIN: &str = "mousse-relay-admit-v1";
 const LEASE_DOMAIN: &str = "mousse-lease-v1";
 const CODE_ALPHABET: &[u8] = b"BCDFGHJKLMNPQRSTVWXZ";
+/// Internal: a held request, never sent.
+const HOLD: &str = "__hold";
 
 // ---------------------------------------------------------------------------
 // Public helpers
@@ -157,6 +163,7 @@ type Answer = Result<Vec<u8>, Fail>;
 // State
 
 struct Link {
+    kind: Option<u64>,
     key: [u8; 65],
     code: String,
     expires_at: u64,
@@ -168,7 +175,15 @@ struct Link {
 struct Endpoint {
     key: [u8; 65],
     linked: bool,
+    /// The kind its link declared (1.1), if any.
+    kind: Option<u64>,
+    account: [u8; 16],
+    /// Its member statement (account trust), with the platform.
+    member: Option<(Vec<u8>, String)>,
 }
+
+/// The account every endpoint is linked into unless a test says otherwise.
+pub const STANDIN_ACCOUNT: [u8; 16] = [0xac; 16];
 
 struct Handle {
     endpoint: [u8; 16],
@@ -274,6 +289,19 @@ struct State {
     lose_next: HashSet<String>,
     counts: HashMap<String, usize>,
     lease_ids: Vec<[u8; 16]>,
+    /// The highest API minor served (1: account trust).
+    serve_minor: u64,
+    /// Account trust: the restore epoch, sequences per account, the key
+    /// chain and the list lifetime.
+    account_epoch: u64,
+    account_seq: HashMap<[u8; 16], u64>,
+    account_keys: Vec<SoftwareKey>,
+    account_chain: Vec<Vec<u8>>,
+    account_list_secs: u64,
+    /// The newest signed list per account: (epoch, sequence, issued at,
+    /// bytes). Re-signed only on an order change, at half-life, or after a
+    /// key rotation (which clears it).
+    account_cache: HashMap<[u8; 16], (u64, u64, u64, Vec<u8>)>,
 }
 
 struct Request {
@@ -281,6 +309,8 @@ struct Request {
     path: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    /// A held `account/devices` request: when its wait ends.
+    deadline: Option<Instant>,
 }
 
 impl Request {
@@ -338,7 +368,85 @@ impl State {
             lose_next: HashSet::new(),
             counts: HashMap::new(),
             lease_ids: Vec::new(),
+            serve_minor: 1,
+            account_epoch: 1,
+            account_seq: HashMap::new(),
+            account_keys: Vec::new(),
+            account_chain: Vec::new(),
+            account_list_secs: 86_400,
+            account_cache: HashMap::new(),
         }
+        .with_account_key(0)
+    }
+
+    /// Start a new account key chain, or add a link to it.
+    fn with_account_key(mut self, previous_secs: u64) -> Self {
+        self.rotate_account_key(previous_secs);
+        self
+    }
+
+    fn rotate_account_key(&mut self, previous_secs: u64) {
+        let key = SoftwareKey::generate(&mut os_rng());
+        let t = now();
+        let (signer, envelope) = match self.account_keys.last() {
+            None => {
+                let link = KeyLink {
+                    signer: key_id(&key.public_key()),
+                    generation: 1,
+                    key: key.public_key(),
+                    issued_at: UnixTime(t),
+                    previous_until: UnixTime(t),
+                };
+                (key.clone(), link)
+            }
+            Some(prev) => {
+                let link = KeyLink {
+                    signer: key_id(&prev.public_key()),
+                    generation: self.account_chain.len() as u64 + 1,
+                    key: key.public_key(),
+                    issued_at: UnixTime(t),
+                    previous_until: UnixTime(t + previous_secs),
+                };
+                (prev.clone(), link)
+            }
+        };
+        self.account_chain.push(envelope.sign(&signer));
+        self.account_keys.push(key);
+        // Lists signed by the old key are not served again; held requests
+        // wake to a list under the new key (§4.3).
+        self.account_cache.clear();
+    }
+
+    fn bump(&mut self, account: [u8; 16]) {
+        *self.account_seq.entry(account).or_insert(0) += 1;
+    }
+
+    /// Unlink `ep` (by itself or from the website): tokens, slots and inbox
+    /// go, and its account's list changes.
+    fn unlink_now(&mut self, ep: [u8; 16]) {
+        let mut account = None;
+        if let Some(e) = self.endpoints.get_mut(&ep) {
+            if e.linked {
+                account = Some(e.account);
+            }
+            e.linked = false;
+            e.member = None;
+        }
+        if let Some(a) = account {
+            self.bump(a);
+        }
+        self.tokens.retain(|_, (owner, _)| *owner != ep);
+        let owned: Vec<[u8; 32]> = self
+            .slots
+            .iter()
+            .filter(|(_, slot)| slot.owner == ep)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in owned {
+            self.slots.remove(&id);
+            self.deleted_slots.insert(id);
+        }
+        self.inboxes.retain(|_, inbox| inbox.owner != ep);
     }
 
     /// One request → its answer, and whether the answer is to be lost.
@@ -362,18 +470,20 @@ impl State {
 
     fn route(&mut self, req: &Request) -> Answer {
         let version = req.header("mousse-plus-api").unwrap_or("");
-        let served = version
-            .split_once('.')
-            .is_some_and(|(major, minor)| major == "1" && minor == "0");
-        if !served {
+        let minor = match version.split_once('.') {
+            Some(("1", minor)) => minor.parse::<u64>().ok(),
+            _ => None,
+        };
+        let Some(minor) = minor.filter(|m| *m <= self.serve_minor) else {
             return Err(fail("version"));
-        }
+        };
         if req.body.len() > REQUEST_MAX {
             return Err(fail("too_large"));
         }
         let body = req.body.as_slice();
         match (req.method.as_str(), req.path.as_str()) {
-            ("POST", "/v1/link/start") => self.link_start(body),
+            ("POST", "/v1/link/start") => self.link_start(body, minor),
+            ("GET", "/v1/account/keys") if minor >= 1 => Ok(self.account_keys_answer()),
             ("POST", "/v1/link/poll") => self.link_poll(body),
             ("POST", "/v1/token") => self.token(body),
             ("POST", "/v1/dir/get") => self.dir_get(body),
@@ -381,7 +491,7 @@ impl State {
             ("POST", "/v1/message/state") => self.message_state(req),
             ("GET", "/v1/account") => {
                 let ep = self.bearer(req)?;
-                self.account(ep)
+                self.account(ep, minor)
             }
             ("GET", "/v1/usage") => {
                 self.bearer(req)?;
@@ -403,6 +513,10 @@ impl State {
                     "/v1/inbox/put" => self.inbox_put(ep, body),
                     "/v1/inbox/fetch" => self.inbox_fetch(ep, body),
                     "/v1/inbox/ack" => self.inbox_ack(ep, body),
+                    "/v1/account/member" if minor >= 1 => self.account_member(ep, body),
+                    "/v1/account/devices" if minor >= 1 => {
+                        self.account_devices(ep, body, req.deadline)
+                    }
                     _ => Err(fail("not_found")),
                 }
             }
@@ -465,10 +579,19 @@ impl State {
 
     // --- A.3 link and tokens ------------------------------------------------
 
-    fn link_start(&mut self, body: &[u8]) -> Answer {
+    fn link_start(&mut self, body: &[u8], minor: u64) -> Answer {
         let mut f = Fields::decode(body)?;
         let key: [u8; 65] = f.fixed(1)?;
         let platform = f.text(2)?;
+        let kind = if minor >= 1 {
+            match f.optional(3) {
+                Some(Value::Uint(k)) if k <= 1 => Some(k),
+                Some(_) => return Err(fail("invalid")),
+                None => None,
+            }
+        } else {
+            None
+        };
         f.finish()?;
         PublicKey::from_sec1(&key).map_err(|_| fail("invalid"))?;
         if platform.is_empty() || platform.len() > 64 {
@@ -483,6 +606,7 @@ impl State {
         self.links.insert(
             id,
             Link {
+                kind,
                 key,
                 code: code.clone(),
                 expires_at,
@@ -556,15 +680,163 @@ impl State {
 
     // --- A.4 account ------------------------------------------------------
 
-    fn account(&self, ep: [u8; 16]) -> Answer {
+    fn account(&self, ep: [u8; 16], minor: u64) -> Answer {
         let linked = self.endpoints.values().filter(|e| e.linked).count() as u64;
-        Ok(map(vec![
+        let mut m = vec![
             (1, Value::Uint(self.plan)),
             (2, Value::Text("standin".into())),
             (3, Value::Uint(self.period_start + PERIOD_SECS)),
             (4, bytes(&ep)),
             (5, Value::Uint(linked)),
-        ]))
+        ];
+        if minor >= 1 {
+            m.push((6, bytes(&self.endpoints[&ep].account)));
+        }
+        Ok(map(m))
+    }
+
+    // --- Account trust (docs/account-trust-design.md §4) -------------------
+
+    fn account_keys_answer(&self) -> Vec<u8> {
+        map(vec![(
+            1,
+            Value::Array(self.account_chain.iter().map(|e| bytes(e)).collect()),
+        )])
+    }
+
+    fn account_member(&mut self, ep: [u8; 16], body: &[u8]) -> Answer {
+        let mut f = Fields::decode(body)?;
+        let id: [u8; 16] = f.fixed(1)?;
+        let envelope = f.bytes(2)?;
+        f.finish()?;
+        self.once(&ep, "/v1/account/member", id, body, |s| {
+            let member = SignedMember::decode(&envelope).map_err(|_| fail("invalid"))?;
+            let st = member.statement();
+            let e = &s.endpoints[&ep];
+            if st.endpoint.0 != ep || st.plus_key.as_bytes() != &e.key || st.account.0 != e.account
+            {
+                return Err(fail("forbidden"));
+            }
+            let allowed = match e.kind {
+                Some(k) => k == st.kind.code(),
+                None => st.kind == AccountKind::Computer,
+            };
+            if !allowed {
+                return Err(fail("forbidden"));
+            }
+            if st.issued_at.0.abs_diff(now()) > SKEW {
+                return Err(fail("invalid"));
+            }
+            if let Some((stored, _)) = &e.member {
+                if *stored == envelope {
+                    return Ok(map(vec![]));
+                }
+                let old = SignedMember::decode(stored).map_err(|_| fail("internal"))?;
+                if st.issued_at <= old.statement().issued_at {
+                    return Err(fail("conflict"));
+                }
+            }
+            let taken = s.endpoints.iter().any(|(other, o)| {
+                *other != ep
+                    && o.linked
+                    && o.member.as_ref().is_some_and(|(env, _)| {
+                        SignedMember::decode(env)
+                            .is_ok_and(|m| m.statement().identity == st.identity)
+                    })
+            });
+            if taken {
+                return Err(fail("conflict"));
+            }
+            let account = e.account;
+            let platform = "standin".to_owned();
+            s.endpoints.get_mut(&ep).unwrap().member = Some((envelope.clone(), platform));
+            s.bump(account);
+            Ok(map(vec![]))
+        })
+    }
+
+    fn account_devices(&mut self, ep: [u8; 16], body: &[u8], deadline: Option<Instant>) -> Answer {
+        let mut f = Fields::decode(body)?;
+        let epoch = f.optional(1);
+        let sequence = f.optional(2);
+        let wait = match f.optional(3) {
+            Some(Value::Uint(w)) if w <= 50 => w,
+            Some(_) => return Err(fail("invalid")),
+            None => 0,
+        };
+        f.finish()?;
+        let known = match (epoch, sequence) {
+            (Some(Value::Uint(e)), Some(Value::Uint(q))) => Some((e, q)),
+            (None, None) => None,
+            _ => return Err(fail("invalid")),
+        };
+        let account = self.endpoints[&ep].account;
+        let order = self.account_order(account);
+        let fresh = self
+            .account_cache
+            .get(&account)
+            .is_some_and(|c| (c.0, c.1) == order && now() < c.2 + self.account_list_secs / 2);
+        let changed = known != Some(order) || !fresh;
+        let waiting = deadline.is_none_or(|d| Instant::now() < d);
+        if !changed && wait > 0 && waiting {
+            // Held: the server answers when the order changes, a rotation
+            // drops the cached list, or the wait ends (§4.5).
+            return Err(Fail {
+                code: HOLD.into(),
+                status: 0,
+                retry: Some(wait),
+            });
+        }
+        Ok(map(vec![(1, bytes(&self.device_list(account)))]))
+    }
+
+    fn account_order(&self, account: [u8; 16]) -> (u64, u64) {
+        // Sequences start at 1: 0 is malformed (§4.2).
+        (
+            self.account_epoch,
+            1 + self.account_seq.get(&account).copied().unwrap_or(0),
+        )
+    }
+
+    /// The account's signed list: the cached one while its order holds and
+    /// it is under half its lifetime.
+    fn device_list(&mut self, account: [u8; 16]) -> Vec<u8> {
+        let order = self.account_order(account);
+        let t = now();
+        if let Some(c) = self.account_cache.get(&account) {
+            if (c.0, c.1) == order && t < c.2 + self.account_list_secs / 2 {
+                return c.3.clone();
+            }
+        }
+        let key = self.account_keys.last().expect("a chain");
+        let mut members: Vec<ListMember> = self
+            .endpoints
+            .values()
+            .filter(|e| e.linked && e.account == account)
+            .filter_map(|e| e.member.as_ref())
+            .filter_map(|(env, platform)| {
+                Some(ListMember {
+                    member: SignedMember::decode(env).ok()?,
+                    platform: platform.clone(),
+                })
+            })
+            .collect();
+        members.sort_by_key(|m| m.member.statement().endpoint);
+        let signed = DeviceList {
+            key_id: key_id(&key.public_key()),
+            account: AccountId(account),
+            order: Order {
+                epoch: order.0,
+                sequence: order.1,
+            },
+            issued_at: UnixTime(t),
+            not_after: UnixTime(t + self.account_list_secs),
+            members,
+        }
+        .sign(key);
+        self.account_cache
+            .insert(account, (order.0, order.1, t, signed.clone()));
+        signed
     }
 
     fn usage(&self) -> Vec<u8> {
@@ -597,21 +869,7 @@ impl State {
         let id: [u8; 16] = f.fixed(1)?;
         f.finish()?;
         self.once(&ep, "/v1/endpoint/unlink", id, body, |s| {
-            if let Some(e) = s.endpoints.get_mut(&ep) {
-                e.linked = false;
-            }
-            s.tokens.retain(|_, (owner, _)| *owner != ep);
-            let owned: Vec<[u8; 32]> = s
-                .slots
-                .iter()
-                .filter(|(_, slot)| slot.owner == ep)
-                .map(|(id, _)| *id)
-                .collect();
-            for id in owned {
-                s.slots.remove(&id);
-                s.deleted_slots.insert(id);
-            }
-            s.inboxes.retain(|_, inbox| inbox.owner != ep);
+            s.unlink_now(ep);
             Ok(map(vec![]))
         })
     }
@@ -1105,10 +1363,21 @@ fn verify(key: &[u8; 65], record: &[u8], sig: &RawSignature) -> Result<(), Fail>
 async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>) {
     let request = read_request(&mut sock).await;
     let (answer, lose) = match request {
-        Ok(Some(req)) => {
-            let mut s = lock(&state);
-            s.handle(&req)
-        }
+        Ok(Some(mut req)) => loop {
+            // Every wake runs the request again from the top, so a token
+            // revoked meanwhile is refused (fresh authorization).
+            let (answer, lose) = lock(&state).handle(&req);
+            match &answer {
+                Err(f) if f.code == HOLD => {
+                    if req.deadline.is_none() {
+                        req.deadline =
+                            Some(Instant::now() + Duration::from_secs(f.retry.unwrap_or(0)));
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                _ => break (answer, lose),
+            }
+        },
         Ok(None) => return,
         Err(f) => (Err(f), false),
     };
@@ -1187,6 +1456,7 @@ async fn read_request(sock: &mut TcpStream) -> Result<Option<Request>, Fail> {
     }
     body.truncate(length);
     Ok(Some(Request {
+        deadline: None,
         method,
         path,
         headers,
@@ -1277,7 +1547,7 @@ impl PlusStandIn {
             .iter()
             .find(|(_, l)| l.code == code && l.state == 0 && t < l.expires_at)?
             .0;
-        let key = s.links[&link_id].key;
+        let (key, kind) = (s.links[&link_id].key, s.links[&link_id].kind);
         let existing = s
             .endpoints
             .iter()
@@ -1285,7 +1555,16 @@ impl PlusStandIn {
             .map(|(id, _)| *id);
         let ep = existing.unwrap_or_else(|| {
             let id: [u8; 16] = random_bytes();
-            s.endpoints.insert(id, Endpoint { key, linked: true });
+            s.endpoints.insert(
+                id,
+                Endpoint {
+                    key,
+                    linked: true,
+                    kind,
+                    account: STANDIN_ACCOUNT,
+                    member: None,
+                },
+            );
             id
         });
         let link = s.links.get_mut(&link_id).unwrap();
@@ -1293,6 +1572,97 @@ impl PlusStandIn {
         link.endpoint = Some(ep);
         link.expires_at = t + 86_400;
         Some(ep)
+    }
+
+    /// Account trust hooks (docs/account-trust-design.md §4).
+    ///
+    /// Serve API minors up to `minor` (0: a server without account trust).
+    pub fn serve_minor(&self, minor: u64) {
+        self.s().serve_minor = minor;
+    }
+
+    /// Put an endpoint into another account (before it posts a statement).
+    pub fn set_account(&self, ep: [u8; 16], account: [u8; 16]) {
+        if let Some(e) = self.s().endpoints.get_mut(&ep) {
+            e.account = account;
+        }
+    }
+
+    /// Unlink an endpoint from the website (dashboard Devices → Unlink).
+    pub fn unlink_endpoint(&self, ep: [u8; 16]) {
+        self.s().unlink_now(ep);
+    }
+
+    /// Delete an account: every endpoint of it is unlinked.
+    pub fn delete_account(&self, account: [u8; 16]) {
+        let mut s = self.s();
+        let eps: Vec<[u8; 16]> = s
+            .endpoints
+            .iter()
+            .filter(|(_, e)| e.account == account)
+            .map(|(id, _)| *id)
+            .collect();
+        for ep in eps {
+            s.unlink_now(ep);
+        }
+    }
+
+    /// Rotate the account key; lists signed by the old one count for
+    /// `previous_secs` more.
+    pub fn rotate_account_key(&self, previous_secs: u64) {
+        self.s().rotate_account_key(previous_secs);
+    }
+
+    /// Start a new account key chain (a lost key): devices see
+    /// `key_changed` until they sign in again.
+    pub fn new_account_chain(&self) {
+        let mut s = self.s();
+        s.account_keys.clear();
+        s.account_chain.clear();
+        s.rotate_account_key(0);
+    }
+
+    /// A Plus restore: the epoch rises and statements posted since the
+    /// "backup" (all of them, here) are lost.
+    pub fn restore_account_lists(&self) {
+        let mut s = self.s();
+        s.account_epoch += 1;
+        s.account_seq.clear();
+        for e in s.endpoints.values_mut() {
+            e.member = None;
+        }
+    }
+
+    /// The device list lifetime Plus signs (seconds).
+    pub fn set_account_list_secs(&self, secs: u64) {
+        self.s().account_list_secs = secs;
+    }
+
+    /// The account device list as Plus would serve it now.
+    pub fn account_list(&self, account: [u8; 16]) -> Vec<u8> {
+        self.s().device_list(account)
+    }
+
+    /// Drop the cached signed lists, as a half-life would.
+    pub fn expire_account_cache(&self) {
+        self.s().account_cache.clear();
+    }
+
+    /// The identity keys with a statement on `account`, with their kinds.
+    pub fn account_members(&self, account: [u8; 16]) -> Vec<([u8; 65], u64)> {
+        self.s()
+            .endpoints
+            .values()
+            .filter(|e| e.linked && e.account == account)
+            .filter_map(|e| e.member.as_ref())
+            .filter_map(|(env, _)| SignedMember::decode(env).ok())
+            .map(|m| {
+                (
+                    *m.statement().identity.as_bytes(),
+                    m.statement().kind.code(),
+                )
+            })
+            .collect()
     }
 
     /// Deny a pending link by its user code.
