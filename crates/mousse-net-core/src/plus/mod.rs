@@ -450,6 +450,36 @@ impl HandleProof {
     }
 }
 
+/// `link/start` key 3: the device kind (API 1.1 only, account trust).
+/// Reserved here; this crate does not send it.
+pub const LINK_START_KIND: u64 = 3;
+
+/// `link/start` key 4: the return target of a link through the browser
+/// (text, API 1.0 and 1.1).
+pub const LINK_START_RETURN_TARGET: u64 = 4;
+
+/// `link/start` key 5: SHA-256 of the verifier (32 bytes), required with
+/// the return target.
+pub const LINK_START_VERIFIER_HASH: u64 = 5;
+
+/// The `link/start` body: `{1: Plus public key, 2: platform}`, and for a
+/// link through the browser `{4: return target, 5: SHA-256(verifier)}`.
+pub fn link_start(
+    plus_key: &PublicKey,
+    platform: &str,
+    returning: Option<(&str, &[u8; 32])>,
+) -> Vec<u8> {
+    let mut fields = vec![
+        (1, bytes(plus_key.as_bytes())),
+        (2, Value::Text(platform.into())),
+    ];
+    if let Some((target, verifier_hash)) = returning {
+        fields.push((LINK_START_RETURN_TARGET, Value::Text(target.into())));
+        fields.push((LINK_START_VERIFIER_HASH, bytes(verifier_hash)));
+    }
+    map(fields)
+}
+
 /// The link poll envelope, signed by the Plus key.
 pub fn link_poll(
     key: &SoftwareKey,

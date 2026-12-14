@@ -56,7 +56,7 @@ impl Listener {
         Ok(Self { listener, port })
     }
 
-    /// The return target to name in `link/start` (key 3).
+    /// The return target to name in `link/start` (key 4).
     pub fn target(&self) -> String {
         format!("http://127.0.0.1:{}{RETURN_PATH}", self.port)
     }

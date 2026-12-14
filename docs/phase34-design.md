@@ -202,23 +202,25 @@ additive; a helper or Plus that doesn't know them links with the typed
 code as above.
 
 1. Before `link/start` the helper binds `127.0.0.1:0` and sends it as key
-   3, the **return target** (text): `http://127.0.0.1:<port>/plus/return`
+   4, the **return target** (text): `http://127.0.0.1:<port>/plus/return`
    (port 1024–65535), or `com.ryspa.mousse:/plus/return` from the phone
-   app. Plus accepts nothing else. With key 3 always goes key 4, the
+   app. Plus accepts nothing else. With key 4 always goes key 5, the
    **verifier hash**: SHA-256 of a fresh random 32-byte verifier `v` (a
-   32-byte CBOR byte string). An older Plus decodes strictly and answers
-   `invalid` to them; the helper then starts once more without both (also
-   on `bad_request`).
+   32-byte CBOR byte string). Both are valid at API 1.0 and 1.1. Key 3 is
+   the device kind (a uint, account trust, API 1.1 only; `invalid` at
+   1.0), which may go with them; this helper does not send it. An older
+   Plus decodes strictly and answers `invalid` to keys 4 and 5; the helper
+   then starts once more without both (also on `bad_request`).
 2. For a start with a return target, Plus answers key 6, the **browser
    URL** (text, `<website origin>/link/r/<handle>`, the handle 16 random
    bytes in base64url). The helper takes it only as `https://` (or
    `http://` from a Plus served over `http://`, debug builds) with a host,
    no fragment and at most 2048 bytes; any other key 6 fails the start
    (`bad_answer`), since the typed code would not find that link. A key 6
-   to a start without key 3 is ignored. The app opens key 6 with
+   to a start without key 4 is ignored. The app opens key 6 with
    `#v=<base64url(v), no padding>` (`browser_url` in the start reply and
    `plus.status`) and shows "Finish in your browser…" with **Paste code**.
-   The page approves only with a `v` that hashes to key 4, so whoever
+   The page approves only with a `v` that hashes to key 5, so whoever
    learns the handle alone can't approve the link in their account (a
    wrong `v` counts, and the fifth denies the link). `v` appears in
    exactly two places the app reads: the `browser_url` of the
@@ -269,9 +271,10 @@ code as above.
    Approval alone creates no endpoint: the endpoint is made by the first
    poll that shows the right code, and later polls with the same code get
    the same id until the link expires. The approved answer of a return
-   link also adds key 3, the approving account (its email, text), kept as `linked_account` in `plus.status` and
-   the `plus.link` `approved` event, so the app shows "Linked to
-   <email>"; it goes with an unlink.
+   link also adds key 3, the approving account (its email, text; missing
+   when that account was closed meanwhile), kept as `linked_account` in
+   `plus.status` and the `plus.link` `approved` event, so the app shows
+   "Linked to <email>"; it goes with an unlink.
 7. **Codes the helper sends.** Codes wait in a queue and each is sent
    until Plus answers it: a right code is given out only at approval, so
    `pending` to a poll with a code means it is wrong, and the helper drops
