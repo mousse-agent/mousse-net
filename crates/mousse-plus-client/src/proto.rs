@@ -184,14 +184,36 @@ fn bytes(b: &[u8]) -> Value {
     Value::Bytes(b.to_vec())
 }
 
+/// What signs as the Plus key: a software key in the helper, a key in the
+/// platform keystore on a phone. Signatures are raw P-256 (A.12).
+pub trait PlusSigner: Send + Sync {
+    /// The Plus public key.
+    fn public_key(&self) -> PublicKey;
+    /// A raw signature over `message`.
+    fn sign_raw(&self, message: &[u8]) -> Result<RawSignature, String>;
+}
+
+impl PlusSigner for SoftwareKey {
+    fn public_key(&self) -> PublicKey {
+        SoftwareKey::public_key(self)
+    }
+    fn sign_raw(&self, message: &[u8]) -> Result<RawSignature, String> {
+        Ok(SoftwareKey::sign_raw(self, message))
+    }
+}
+
 /// A signed envelope `{1: record bytes, 2: raw signature}` over `record`.
-pub fn envelope(record: &[u8], key: &SoftwareKey) -> Vec<u8> {
-    let sig = key.sign_raw(record);
-    map(vec![(1, bytes(record)), (2, bytes(sig.as_bytes()))])
+pub fn envelope<K: PlusSigner + ?Sized>(record: &[u8], key: &K) -> Result<Vec<u8>, String> {
+    let sig = key.sign_raw(record)?;
+    Ok(map(vec![(1, bytes(record)), (2, bytes(sig.as_bytes()))]))
 }
 
 /// The link poll record, signed by the Plus key.
-pub fn link_poll(key: &SoftwareKey, link_id: &[u8; 16], issued_at: u64) -> Vec<u8> {
+pub fn link_poll<K: PlusSigner + ?Sized>(
+    key: &K,
+    link_id: &[u8; 16],
+    issued_at: u64,
+) -> Result<Vec<u8>, String> {
     let record = map(vec![
         (1, Value::Text(LINK_DOMAIN.into())),
         (2, bytes(link_id)),
@@ -201,13 +223,13 @@ pub fn link_poll(key: &SoftwareKey, link_id: &[u8; 16], issued_at: u64) -> Vec<u
 }
 
 /// The token request record, signed by the Plus key.
-pub fn token_request(
-    key: &SoftwareKey,
+pub fn token_request<K: PlusSigner + ?Sized>(
+    key: &K,
     endpoint_id: &[u8; 16],
     audience: &str,
     issued_at: u64,
     nonce: &[u8; 16],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let record = map(vec![
         (1, Value::Text(TOKEN_DOMAIN.into())),
         (2, bytes(endpoint_id)),
@@ -401,7 +423,7 @@ mod tests {
     #[test]
     fn signed_records_carry_their_domain_and_verify_under_the_plus_key() {
         let key = SoftwareKey::generate(&mut os_rng());
-        let env = link_poll(&key, &[3; 16], 1_800_000_000);
+        let env = link_poll(&key, &[3; 16], 1_800_000_000).unwrap();
         let mut f = Fields::decode(&env).unwrap();
         let record = f.bytes(1).unwrap();
         let sig = RawSignature::from_slice(&f.bytes(2).unwrap()).unwrap();
@@ -413,7 +435,7 @@ mod tests {
         assert_eq!(r.uint(3).unwrap(), 1_800_000_000);
         r.finish().unwrap();
 
-        let env = token_request(&key, &[4; 16], "https://plus.example", 7, &[5; 16]);
+        let env = token_request(&key, &[4; 16], "https://plus.example", 7, &[5; 16]).unwrap();
         let mut f = Fields::decode(&env).unwrap();
         let mut r = Fields::decode(&f.bytes(1).unwrap()).unwrap();
         assert_eq!(r.text(1).unwrap(), TOKEN_DOMAIN);
@@ -460,7 +482,7 @@ mod tests {
             (12, Value::Uint(exp)),
             (13, Value::Bytes(vec![6; 16])),
         ]);
-        envelope(&record, &key)
+        envelope(&record, &key).unwrap()
     }
 
     #[test]

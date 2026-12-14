@@ -502,7 +502,8 @@ pub async fn run_funded(
     let (got, mut blocks) = mpsc::unbounded_channel::<(Class, Result<Block, Failure>)>();
     let mut tick = tokio::time::interval(ms(helper().plus_not_before_retry_ms()));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut backoff = [Backoff::new(), Backoff::new()];
+    let settings = super::settings();
+    let mut backoff = [Backoff::new(&settings), Backoff::new(&settings)];
     let mut actions: Vec<Action> = [Class::Interactive, Class::Bulk]
         .into_iter()
         .filter(|c| book.wants(*c))

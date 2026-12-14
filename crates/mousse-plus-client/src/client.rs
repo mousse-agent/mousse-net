@@ -17,19 +17,18 @@ use std::time::Duration;
 
 use mousse_net_core::cbor::Value;
 use mousse_net_core::identity::SoftwareKey;
-use mousse_net_io::keystore::{IdentityStore, KeyStorage, KeystoreFailure, StoredIdentity};
 use mousse_net_io::rng::random_bytes;
 use mousse_net_io::store::{hex, unhex, write_atomic};
 use mousse_net_io::Clock;
-use mousse_net_io::NetError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
 use tokio::sync::mpsc;
 
 use super::http::{Origin, Transport, TransportError};
-use super::proto::{self, map, AdmissionToken, Answer, BadAnswer, Block, Class, PlusError};
-use crate::applog;
-use crate::limits::{helper, ms};
+use super::proto::{
+    self, map, AdmissionToken, Answer, BadAnswer, Block, Class, PlusError, PlusSigner,
+};
+use crate::{ms, Log, Settings};
 
 /// The client's file, in the endpoint's folder.
 pub const PLUS_FILE: &str = "plus.json";
@@ -145,17 +144,43 @@ struct PlusFile {
     admission_requests: BTreeMap<String, String>,
 }
 
+/// What loading the Plus key found.
+pub enum KeyLoad {
+    /// There is no Plus key yet.
+    None,
+    /// The Plus key.
+    Key(Arc<dyn PlusSigner>),
+    /// The key is gone for good (its keystore item lost, or one this build
+    /// may not read): the link made with it goes.
+    Lost(String),
+    /// Another failure (a locked keystore): it decides nothing.
+    Failed(String),
+}
+
+/// Where the Plus key lives: the helper's identity store, or a phone's
+/// platform keystore. Separate from the identity key, so Plus never learns
+/// an identity key (A.3).
+pub trait PlusKeyStore: Send + Sync {
+    /// The stored key, if any.
+    fn load(&self) -> KeyLoad;
+    /// Whether a lost key was set aside (a new key goes under a new name).
+    fn has_set_aside(&self) -> bool;
+    /// Make a new key; `fresh` after a lost one, under a name no earlier
+    /// key used.
+    fn create(&self, fresh: bool) -> Result<Arc<dyn PlusSigner>, String>;
+    /// Set a lost key aside at `now` (Unix seconds).
+    fn set_aside(&self, now: u64) -> Result<(), String>;
+}
+
 /// One endpoint's Plus client.
 pub struct Plus {
     dir: PathBuf,
     transport: Transport,
     clock: Arc<dyn Clock>,
-    /// How the identity key is stored; the Plus key is kept the same way.
-    storage: KeyStorage,
-    key_store: IdentityStore,
-    /// Names the keystore entry.
-    endpoint_id: String,
-    key: Mutex<Option<SoftwareKey>>,
+    keys: Box<dyn PlusKeyStore>,
+    key: Mutex<Option<Arc<dyn PlusSigner>>>,
+    settings: Settings,
+    log: Log,
     token: Mutex<Option<(String, u64)>>,
     file: Mutex<()>,
     events: mpsc::UnboundedSender<Json>,
@@ -169,6 +194,8 @@ fn platform() -> String {
         "macos" => "macOS",
         "windows" => "Windows",
         "linux" => "Linux",
+        "android" => "Android",
+        "ios" => "iOS",
         other => other,
     };
     let arch = match std::env::consts::ARCH {
@@ -192,28 +219,30 @@ pub fn lease_key(relay: &[u8; 32], boot: &[u8; 16], handle: &[u8; 32], class: Cl
 
 impl Plus {
     /// The client for the endpoint in `dir` (its folder), or `None` when
-    /// `MOUSSE_NET_PLUS_URL` is unset. Reads nothing from the network.
+    /// no Plus URL is set (`MOUSSE_NET_PLUS_URL` in the helper). Reads
+    /// nothing from the network.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         url: Option<&str>,
         dir: &Path,
         clock: Arc<dyn Clock>,
-        storage: KeyStorage,
-        key_store: IdentityStore,
-        endpoint_id: &str,
+        keys: Box<dyn PlusKeyStore>,
+        settings: Settings,
+        log: Log,
         events: mpsc::UnboundedSender<Json>,
     ) -> Result<Option<Arc<Self>>, String> {
         let Some(url) = url else {
             return Ok(None);
         };
-        let transport = Transport::new(Origin::parse(url)?)?;
+        let transport = Transport::new(Origin::parse(url)?, &settings)?;
         let plus = Arc::new(Self {
             dir: dir.to_path_buf(),
             transport,
             clock,
-            storage,
-            key_store,
-            endpoint_id: endpoint_id.to_owned(),
+            keys,
             key: Mutex::new(None),
+            settings,
+            log,
             token: Mutex::new(None),
             file: Mutex::new(()),
             events,
@@ -248,7 +277,7 @@ impl Plus {
             Ok(bytes) => serde_json::from_slice::<PlusFile>(&bytes).unwrap_or_default(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => PlusFile::default(),
             Err(e) => {
-                applog::line(format!("plus.json: {e}"));
+                (self.log)(&format!("plus.json: {e}"));
                 PlusFile::default()
             }
         };
@@ -285,66 +314,52 @@ impl Plus {
     /// and this call makes a new key under a name no earlier key used, for
     /// the next Link. The account still lists the old link; without its key
     /// it can't be unlinked from here.
-    fn key(&self) -> Result<SoftwareKey, Failure> {
+    pub fn key(&self) -> Result<Arc<dyn PlusSigner>, Failure> {
         let mut slot = self.key.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(k) = slot.as_ref() {
             return Ok(k.clone());
         }
-        let store = &self.key_store;
-        let insecure = self.storage == KeyStorage::InsecureFile;
-        let key = self.key_from(store.exists().then(|| store.load(insecure)))?;
+        let key = self.key_from(self.keys.load())?;
         *slot = Some(key.clone());
         Ok(key)
     }
 
-    /// The Plus key from what loading it gave (`None`: there is none yet):
-    /// the key loaded, or a new one.
-    fn key_from(
-        &self,
-        loaded: Option<Result<StoredIdentity, NetError>>,
-    ) -> Result<SoftwareKey, Failure> {
-        let store = &self.key_store;
+    /// The Plus key from what loading it gave: the key loaded, or a new one.
+    #[doc(hidden)]
+    pub fn key_from(&self, loaded: KeyLoad) -> Result<Arc<dyn PlusSigner>, Failure> {
         let loaded = match loaded {
-            Some(Err(NetError::Keystore {
-                failure: KeystoreFailure::IdentityLost,
-                detail,
-            })) => {
+            KeyLoad::Lost(detail) => {
                 self.lose_key(&detail)?;
-                None
+                KeyLoad::None
             }
             loaded => loaded,
         };
-        let stored = match loaded {
-            Some(loaded) => loaded,
-            None if store.has_set_aside() => {
+        match loaded {
+            KeyLoad::Key(key) => Ok(key),
+            KeyLoad::Failed(e) => Err(e),
+            KeyLoad::None if self.keys.has_set_aside() => {
                 // A start cut short after the set-aside but before the link
                 // was forgotten: the link made with the lost key goes now.
                 let file = self.load();
                 if file.endpoint_id.is_some() || file.link.is_some() {
                     self.forget_link()?;
                 }
-                store.create_fresh(self.storage, &self.endpoint_id)
+                self.keys.create(true)
             }
-            None => store.create(self.storage, &self.endpoint_id),
+            KeyLoad::None | KeyLoad::Lost(_) => self.keys.create(false),
         }
-        .map_err(|e| Failure::Local(format!("Plus key: {e}")))?;
-        if let Some(e) = stored.move_failed() {
-            applog::line(format!(
-                "the Plus key could not be moved to where this build keeps it yet ({e}); it is tried again on its next use"
-            ));
-        }
-        Ok(stored.software_key().clone())
+        .map_err(|e| Failure::Local(format!("Plus key: {e}")))
     }
 
     /// The Plus key is lost: forget the link here, as an unlink does, so
     /// the app shows Plus as not linked, then set the key aside. A start cut
     /// short between the two does the rest on its next try (`key_from`).
     fn lose_key(&self, detail: &str) -> Result<(), Failure> {
-        applog::line(format!(
+        (self.log)(&format!(
             "the Plus key is lost ({detail}); it is set aside and Plus is no longer linked here"
         ));
         self.forget_link()?;
-        self.key_store
+        self.keys
             .set_aside(self.now())
             .map_err(|e| Failure::Local(format!("Plus key: {e}")))
     }
@@ -429,7 +444,8 @@ impl Plus {
         let endpoint = self.linked_id()?;
         let nonce = random_bytes::<16>();
         let body =
-            proto::token_request(&key, &endpoint, &self.transport.origin().text, now, &nonce);
+            proto::token_request(&*key, &endpoint, &self.transport.origin().text, now, &nonce)
+                .map_err(|e| Failure::Local(format!("Plus key: {e}")))?;
         let answer = self.call("/v1/token", Some(&body), None).await?;
         let token = answer.text(1)?;
         let expires = answer.uint(2)?;
@@ -524,7 +540,7 @@ impl Plus {
     }
 
     async fn poll_link(self: &Arc<Self>) {
-        let mut backoff = Backoff::new();
+        let mut backoff = Backoff::new(&self.settings);
         loop {
             let Some(link) = self.load().link else {
                 return;
@@ -538,7 +554,7 @@ impl Plus {
             let key = match self.key() {
                 Ok(k) => k,
                 Err(e) => {
-                    applog::line(format!("Plus link: {e}"));
+                    (self.log)(&format!("Plus link: {e}"));
                     return;
                 }
             };
@@ -546,7 +562,13 @@ impl Plus {
             if self.load().link.is_none() {
                 return;
             }
-            let body = proto::link_poll(&key, &id, self.now());
+            let body = match proto::link_poll(&*key, &id, self.now()) {
+                Ok(body) => body,
+                Err(e) => {
+                    (self.log)(&format!("Plus link: Plus key: {e}"));
+                    return;
+                }
+            };
             let wait = match self.call("/v1/link/poll", Some(&body), None).await {
                 Ok(answer) => {
                     backoff.reset();
@@ -573,7 +595,7 @@ impl Plus {
                 Err(e) => {
                     // A stale or refused poll (clock skew): try again later,
                     // the result stays readable at Plus until it expires.
-                    applog::line(format!("Plus link poll: {e}"));
+                    (self.log)(&format!("Plus link poll: {e}"));
                     backoff.next()
                 }
             };
@@ -590,9 +612,9 @@ impl Plus {
             }
         });
         if let Err(e) = saved {
-            applog::line(format!("Plus link: {e}"));
+            (self.log)(&format!("Plus link: {e}"));
         }
-        applog::line(format!("Plus link: {result}"));
+        (self.log)(&format!("Plus link: {result}"));
         self.event(json!({"ev": "plus.link", "state": result}));
     }
 
@@ -649,7 +671,7 @@ impl Plus {
     }
 
     async fn refresh_with_retry(&self) -> Result<Json, Failure> {
-        let mut backoff = Backoff::new();
+        let mut backoff = Backoff::new(&self.settings);
         loop {
             match self.refresh().await {
                 Err(e) if e.is_transient() => {
@@ -842,36 +864,35 @@ pub fn base64url(bytes: &[u8]) -> String {
     out
 }
 
-/// Waits that double from `MOUSSE_NET_PLUS_RETRY_FIRST_MS` up to
-/// `MOUSSE_NET_PLUS_RETRY_MAX_MS`.
+/// Waits that double from [`Settings::retry_first_ms`] up to
+/// [`Settings::retry_max_ms`] (`MOUSSE_NET_PLUS_RETRY_*` in the helper).
 pub struct Backoff {
+    first: u64,
+    max: u64,
     next: u64,
 }
 
 impl Backoff {
     /// From the first wait.
-    pub fn new() -> Self {
+    pub fn new(settings: &Settings) -> Self {
         Self {
-            next: helper().plus_retry_first_ms(),
+            first: settings.retry_first_ms,
+            max: settings.retry_max_ms,
+            next: settings.retry_first_ms,
         }
     }
 
     /// The next wait.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Duration {
         let wait = self.next;
-        self.next = (self.next.saturating_mul(2)).min(helper().plus_retry_max_ms());
+        self.next = (self.next.saturating_mul(2)).min(self.max);
         ms(wait)
     }
 
     /// Back to the first wait.
     pub fn reset(&mut self) {
-        self.next = helper().plus_retry_first_ms();
-    }
-}
-
-impl Default for Backoff {
-    fn default() -> Self {
-        Self::new()
+        self.next = self.first;
     }
 }
 
@@ -890,102 +911,15 @@ mod tests {
 
     #[test]
     fn backoff_doubles_up_to_the_maximum() {
-        let mut b = Backoff::new();
+        let settings = Settings::default();
+        let mut b = Backoff::new(&settings);
         let first = b.next();
-        assert_eq!(first, ms(helper().plus_retry_first_ms()));
+        assert_eq!(first, ms(settings.retry_first_ms));
         assert_eq!(b.next(), first * 2);
         for _ in 0..40 {
             b.next();
         }
-        assert_eq!(b.next(), ms(helper().plus_retry_max_ms()));
-    }
-
-    /// After the approved link, the first client's poll task refreshes the
-    /// account and writes plus.json; a test that reopens the files waits for
-    /// that write (its `plus.status` event) so two live clients don't race.
-    async fn account_refreshed(mut rx: tokio::sync::mpsc::UnboundedReceiver<Json>) {
-        loop {
-            let ev = tokio::time::timeout(std::time::Duration::from_secs(20), rx.recv())
-                .await
-                .expect("plus.status in time")
-                .unwrap();
-            if ev["ev"] == "plus.status" {
-                return;
-            }
-        }
-    }
-
-    /// A Plus key found lost (its Keychain item gone) unlinks here, is set
-    /// aside with its bytes, and the next key is a new one under a new
-    /// name, which a later start loads. The endpoint is not touched.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_lost_plus_key_is_set_aside_and_plus_reads_as_not_linked() {
-        use crate::plus::tests::{linked, open, temp_dir};
-        let standin = crate::plus::plus_standin::PlusStandIn::start();
-        let dir = temp_dir("pluslost");
-        let (plus, rx) = linked(&standin, &dir).await;
-        account_refreshed(rx).await;
-        let old = plus.key().unwrap();
-        let old_record = fs::read(dir.join("plus-key.json")).unwrap();
-        drop(plus);
-        // The next start: the key's item is gone.
-        let (plus, mut rx) = open(&standin, &dir);
-        let lost = NetError::Keystore {
-            failure: KeystoreFailure::IdentityLost,
-            detail: "no item".into(),
-        };
-        let fresh = plus.key_from(Some(Err(lost))).unwrap();
-        assert_ne!(fresh.public_key(), old.public_key());
-        assert!(!plus.is_linked());
-        assert_eq!(plus.status()["linked"], false);
-        let event = rx.try_recv().unwrap();
-        assert_eq!(event, json!({"ev": "plus.link", "state": "unlinked"}));
-        let aside: Vec<_> = fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("plus-key.json.lost-")
-            })
-            .collect();
-        assert_eq!(aside.len(), 1);
-        assert_eq!(fs::read(aside[0].path()).unwrap(), old_record);
-        // Another kind of failure decides nothing: no new key.
-        let locked = NetError::Keystore {
-            failure: KeystoreFailure::Locked,
-            detail: "locked".into(),
-        };
-        assert!(plus.key_from(Some(Err(locked))).is_err());
-        drop(plus);
-        let (again, _rx) = open(&standin, &dir);
-        assert_eq!(again.key().unwrap().public_key(), fresh.public_key());
-        assert!(again.link_start().await.is_ok());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// A start cut short after the lost key was set aside but before the
-    /// link was forgotten finishes the unlink on its next start.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_unlink_cut_short_after_the_set_aside_is_finished_next_time() {
-        use crate::plus::tests::{linked, open, temp_dir};
-        let standin = crate::plus::plus_standin::PlusStandIn::start();
-        let dir = temp_dir("pluscut");
-        let (plus, rx) = linked(&standin, &dir).await;
-        account_refreshed(rx).await;
-        let old = plus.key().unwrap();
-        drop(plus);
-        // The record went aside; plus.json still holds the link.
-        IdentityStore::plus_key(&dir).set_aside(1).unwrap();
-        let (plus, mut rx) = open(&standin, &dir);
-        assert!(plus.is_linked());
-        let fresh = plus.key().unwrap();
-        assert_ne!(fresh.public_key(), old.public_key());
-        assert!(!plus.is_linked());
-        assert_eq!(plus.status()["linked"], false);
-        let event = rx.try_recv().unwrap();
-        assert_eq!(event, json!({"ev": "plus.link", "state": "unlinked"}));
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(b.next(), ms(settings.retry_max_ms));
     }
 
     #[test]

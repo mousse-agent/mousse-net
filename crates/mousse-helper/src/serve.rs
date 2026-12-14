@@ -510,9 +510,13 @@ pub async fn run(
         crate::limits::settings().plus_url.as_deref(),
         endpoint.dir(),
         Arc::new(mousse_net_io::SystemClock::new()),
-        key_storage,
-        endpoint.plus_key_store(),
-        endpoint.endpoint_id(),
+        Box::new(crate::plus::keys::HelperPlusKeys::new(
+            key_storage,
+            endpoint.plus_key_store(),
+            endpoint.endpoint_id(),
+        )),
+        crate::plus::settings(),
+        crate::plus::log(),
         engine.events(),
     )?;
     // `routes.json` decides where to listen; without it, `--listen-ip`.

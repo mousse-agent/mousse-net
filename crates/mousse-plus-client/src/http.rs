@@ -3,7 +3,7 @@
 //! per request (`Connection: close`).
 //!
 //! Debug builds also speak plain HTTP to a loopback origin, for the test
-//! stand-in; [`crate::limits::check_plus_url`] refuses it everywhere else.
+//! stand-in; [`crate::check_plus_url`] refuses it everywhere else.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,9 +24,9 @@ pub struct Origin {
 }
 
 impl Origin {
-    /// Parse a URL [`crate::limits::check_plus_url`] accepted.
+    /// Parse a URL [`crate::check_plus_url`] accepted.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let text = crate::limits::check_plus_url(text)?;
+        let text = crate::check_plus_url(text)?;
         let (scheme, authority) = text.split_once("://").ok_or("no scheme")?;
         let tls = scheme == "https";
         let default = if tls { 443 } else { 80 };
@@ -120,18 +120,17 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
 
 impl Transport {
     /// A transport for `origin`.
-    pub fn new(origin: Origin) -> Result<Self, String> {
+    pub fn new(origin: Origin, settings: &crate::Settings) -> Result<Self, String> {
         let tls = if origin.tls {
             Some(tls_config()?)
         } else {
             None
         };
-        let limits = crate::limits::helper();
         Ok(Self {
             origin,
             tls,
-            timeout: crate::limits::ms(limits.plus_timeout_ms()),
-            answer_max: limits.plus_answer_max_bytes() as usize,
+            timeout: crate::ms(settings.timeout_ms),
+            answer_max: settings.answer_max_bytes as usize,
         })
     }
 

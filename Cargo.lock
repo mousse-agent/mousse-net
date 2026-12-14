@@ -1815,6 +1815,7 @@ dependencies = [
  "if-addrs",
  "mousse-net-core",
  "mousse-net-io",
+ "mousse-plus-client",
  "mousse-relay",
  "mousse-relay-plus",
  "portable-pty",
@@ -1886,6 +1887,21 @@ dependencies = [
  "tokio-tungstenite",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "mousse-plus-client"
+version = "0.1.0"
+dependencies = [
+ "mousse-net-core",
+ "mousse-net-io",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

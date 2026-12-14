@@ -448,35 +448,8 @@ impl Settings {
     }
 }
 
-/// Check a Plus origin: `https://host[:port]`, no path, query or user.
-/// Debug builds also take `http://` on a loopback address.
-pub fn check_plus_url(text: &str) -> Result<String, String> {
-    let text = text.strip_suffix('/').unwrap_or(text);
-    let (scheme, rest) = text
-        .split_once("://")
-        .ok_or_else(|| "needs https://host".to_string())?;
-    if rest.is_empty() || rest.contains(['/', '?', '#', '@', ' ']) {
-        return Err("must be an origin: https://host[:port], with no path".into());
-    }
-    match scheme {
-        "https" => Ok(text.to_owned()),
-        "http" if cfg!(debug_assertions) && is_loopback_authority(rest) => Ok(text.to_owned()),
-        "http" => Err("must use https (http only on loopback, in debug builds)".into()),
-        _ => Err("must use https".into()),
-    }
-}
-
-fn is_loopback_authority(authority: &str) -> bool {
-    let host = match authority.rsplit_once(':') {
-        Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
-        _ => authority,
-    };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host == "localhost"
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-}
+/// A Plus URL (`MOUSSE_NET_PLUS_URL`): the shared client's rule.
+pub use mousse_plus_client::check_plus_url;
 
 static SETTINGS_READ: OnceLock<Settings> = OnceLock::new();
 

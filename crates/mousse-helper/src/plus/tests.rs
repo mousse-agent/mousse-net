@@ -38,9 +38,13 @@ pub fn open(
         Some(&standin.url()),
         dir,
         Arc::new(SystemClock::new()),
-        KeyStorage::InsecureFile,
-        IdentityStore::plus_key(dir),
-        "test-endpoint",
+        Box::new(super::keys::HelperPlusKeys::new(
+            KeyStorage::InsecureFile,
+            IdentityStore::plus_key(dir),
+            "test-endpoint",
+        )),
+        super::settings(),
+        super::log(),
         tx,
     )
     .unwrap()
@@ -307,5 +311,96 @@ async fn release_all_leaves_the_kept_blocks_for_the_registration_to_clear_once_s
         last.contains(&first.envelope),
         "the kept blocks were cleared before the RELEASE was sent"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// After the approved link, the first client's poll task refreshes the
+/// account and writes plus.json; a test that reopens the files waits for
+/// that write (its `plus.status` event) so two live clients don't race.
+async fn account_refreshed(mut rx: mpsc::UnboundedReceiver<Json>) {
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+            .await
+            .expect("plus.status in time")
+            .unwrap();
+        if ev["ev"] == "plus.status" {
+            return;
+        }
+    }
+}
+
+/// A Plus key found lost (its Keychain item gone) unlinks here, is set
+/// aside with its bytes, and the next key is a new one under a new
+/// name, which a later start loads. The endpoint is not touched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_plus_key_is_set_aside_and_plus_reads_as_not_linked() {
+    use mousse_net_io::keystore::KeystoreFailure;
+    use mousse_net_io::NetError;
+    use serde_json::json;
+    use std::fs;
+    let standin = PlusStandIn::start();
+    let dir = temp_dir("pluslost");
+    let (plus, rx) = linked(&standin, &dir).await;
+    account_refreshed(rx).await;
+    let old = plus.key().unwrap();
+    let old_record = fs::read(dir.join("plus-key.json")).unwrap();
+    drop(plus);
+    // The next start: the key's item is gone.
+    let (plus, mut rx) = open(&standin, &dir);
+    let lost = NetError::Keystore {
+        failure: KeystoreFailure::IdentityLost,
+        detail: "no item".into(),
+    };
+    let fresh = plus.key_from(super::keys::classify(Err(lost))).unwrap();
+    assert_ne!(fresh.public_key(), old.public_key());
+    assert!(!plus.is_linked());
+    assert_eq!(plus.status()["linked"], false);
+    let event = rx.try_recv().unwrap();
+    assert_eq!(event, json!({"ev": "plus.link", "state": "unlinked"}));
+    let aside: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("plus-key.json.lost-")
+        })
+        .collect();
+    assert_eq!(aside.len(), 1);
+    assert_eq!(fs::read(aside[0].path()).unwrap(), old_record);
+    // Another kind of failure decides nothing: no new key.
+    let locked = NetError::Keystore {
+        failure: KeystoreFailure::Locked,
+        detail: "locked".into(),
+    };
+    assert!(plus.key_from(super::keys::classify(Err(locked))).is_err());
+    drop(plus);
+    let (again, _rx) = open(&standin, &dir);
+    assert_eq!(again.key().unwrap().public_key(), fresh.public_key());
+    assert!(again.link_start().await.is_ok());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A start cut short after the lost key was set aside but before the
+/// link was forgotten finishes the unlink on its next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unlink_cut_short_after_the_set_aside_is_finished_next_time() {
+    use serde_json::json;
+    let standin = PlusStandIn::start();
+    let dir = temp_dir("pluscut");
+    let (plus, rx) = linked(&standin, &dir).await;
+    account_refreshed(rx).await;
+    let old = plus.key().unwrap();
+    drop(plus);
+    // The record went aside; plus.json still holds the link.
+    IdentityStore::plus_key(&dir).set_aside(1).unwrap();
+    let (plus, mut rx) = open(&standin, &dir);
+    assert!(plus.is_linked());
+    let fresh = plus.key().unwrap();
+    assert_ne!(fresh.public_key(), old.public_key());
+    assert!(!plus.is_linked());
+    assert_eq!(plus.status()["linked"], false);
+    let event = rx.try_recv().unwrap();
+    assert_eq!(event, json!({"ev": "plus.link", "state": "unlinked"}));
     let _ = std::fs::remove_dir_all(&dir);
 }
