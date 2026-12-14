@@ -75,7 +75,14 @@ pub enum TransportError {
     Timeout,
     /// The request body is over `REQUEST_MAX` (a bug; never sent).
     TooLarge,
+    /// The caller's gate closed before the request was written: nothing
+    /// was sent.
+    Withdrawn,
 }
+
+/// A caller's gate: asked once the connection is up, right before the
+/// request is written; `false` withdraws it.
+pub type Gate<'a> = &'a (dyn Fn() -> bool + Sync);
 
 impl std::fmt::Display for TransportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -83,6 +90,7 @@ impl std::fmt::Display for TransportError {
             TransportError::Io(e) => write!(f, "Plus could not be reached: {e}"),
             TransportError::Timeout => f.write_str("Plus did not answer in time"),
             TransportError::TooLarge => f.write_str("request too large"),
+            TransportError::Withdrawn => f.write_str("request withdrawn before it was sent"),
         }
     }
 }
@@ -162,10 +170,26 @@ impl Transport {
         minor: u32,
         extra: Duration,
     ) -> Result<Response, TransportError> {
+        self.request_gated(path, body, authorization, minor, extra, None)
+            .await
+    }
+
+    /// [`Transport::request_at`] with a `gate`, asked after the connection
+    /// (and TLS) is set up, right before the request is written: when it
+    /// says no, nothing is written and the answer is `Withdrawn`.
+    pub async fn request_gated(
+        &self,
+        path: &str,
+        body: Option<&[u8]>,
+        authorization: Option<&str>,
+        minor: u32,
+        extra: Duration,
+        gate: Option<Gate<'_>>,
+    ) -> Result<Response, TransportError> {
         if body.is_some_and(|b| b.len() > REQUEST_MAX) {
             return Err(TransportError::TooLarge);
         }
-        let exchange = self.exchange(path, body, authorization, minor);
+        let exchange = self.exchange(path, body, authorization, minor, gate);
         match tokio::time::timeout(self.timeout + extra, exchange).await {
             Ok(r) => r,
             Err(_) => Err(TransportError::Timeout),
@@ -178,6 +202,7 @@ impl Transport {
         body: Option<&[u8]>,
         authorization: Option<&str>,
         minor: u32,
+        gate: Option<Gate<'_>>,
     ) -> Result<Response, TransportError> {
         let io = |e: std::io::Error| TransportError::Io(e.to_string());
         let tcp = TcpStream::connect((self.origin.host.as_str(), self.origin.port))
@@ -186,7 +211,7 @@ impl Transport {
         let _ = tcp.set_nodelay(true);
         let request = self.head(path, body, authorization, minor);
         match &self.tls {
-            None => send(tcp, &request, body, self.answer_max).await,
+            None => send(tcp, &request, body, self.answer_max, gate).await,
             Some(config) => {
                 let name = rustls::pki_types::ServerName::try_from(self.origin.host.clone())
                     .map_err(|e| TransportError::Io(e.to_string()))?;
@@ -194,7 +219,7 @@ impl Transport {
                     .connect(name, tcp)
                     .await
                     .map_err(io)?;
-                send(stream, &request, body, self.answer_max).await
+                send(stream, &request, body, self.answer_max, gate).await
             }
         }
     }
@@ -235,11 +260,17 @@ async fn send<S: AsyncRead + AsyncWrite + Unpin>(
     head: &str,
     body: Option<&[u8]>,
     answer_max: usize,
+    gate: Option<Gate<'_>>,
 ) -> Result<Response, TransportError> {
     let io = |e: std::io::Error| TransportError::Io(e.to_string());
     let mut out = head.as_bytes().to_vec();
     if let Some(b) = body {
         out.extend_from_slice(b);
+    }
+    // The last look, with the connection up: nothing is written once the
+    // gate has closed.
+    if gate.is_some_and(|g| !g()) {
+        return Err(TransportError::Withdrawn);
     }
     stream.write_all(&out).await.map_err(io)?;
     stream.flush().await.map_err(io)?;
@@ -394,6 +425,52 @@ mod tests {
         assert!(parse(over, false, 63).is_err());
         let two = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n";
         assert!(parse(two, false, 3).is_err());
+    }
+
+    /// The gate is asked once the connection is up, right before the
+    /// request is written: closed by then, not a byte goes out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_gate_closed_while_connecting_sends_nothing() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connected = Arc::new(AtomicBool::new(false));
+        let c = connected.clone();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            c.store(true, Ordering::SeqCst);
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut got = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut s, &mut got);
+            got
+        });
+        let origin = Origin::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let transport = Transport::new(origin, &crate::Settings::default()).unwrap();
+        // Open until the server holds the connection (a key change while
+        // the connection was being set up).
+        let gate = || {
+            let until = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < until {
+                if connected.load(Ordering::SeqCst) {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            true
+        };
+        let r = transport
+            .request_gated(
+                "/v1/dir/delete",
+                Some(b"slot"),
+                Some("Bearer t"),
+                0,
+                Duration::ZERO,
+                Some(&gate),
+            )
+            .await;
+        assert!(matches!(r, Err(TransportError::Withdrawn)), "{r:?}");
+        assert!(server.join().unwrap().is_empty(), "bytes went out");
     }
 
     #[test]

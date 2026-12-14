@@ -495,6 +495,10 @@ struct Shared<F: CodeExchangeFactory> {
     limits: Limits,
     owner: OwnerRef,
     next_conn: AtomicU64,
+    /// The account binding's epoch: raised, under `inner`'s lock, whenever
+    /// the binding ends (the Plus link changes). Account grants install only
+    /// under the epoch they were checked for.
+    account_epoch: AtomicU64,
     streams: Arc<StreamAdmission>,
     preauth: Arc<PreAuth>,
     /// Tests stop the ticker to show what holds without it.
@@ -1708,6 +1712,7 @@ where
             limits: config.limits,
             owner: config.owner,
             next_conn: AtomicU64::new(1),
+            account_epoch: AtomicU64::new(0),
             #[cfg(test)]
             ticker_paused: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, debug_assertions))]
@@ -2505,7 +2510,80 @@ where
         me: &Me,
         deadline: Option<Millis>,
     ) -> (bool, Vec<IdentityPublicKey>, Result<(), NetError>) {
+        self.sync_account_if(list, me, deadline, self.account_epoch(), &|| true)
+    }
+
+    /// The account binding's epoch now (see [`Host::end_account_binding`]).
+    pub fn account_epoch(&self) -> u64 {
+        self.shared.account_epoch.load(Ordering::SeqCst)
+    }
+
+    /// The account binding ends (the Plus link is about to change): in one
+    /// step under the lock that installs account grants, the epoch is
+    /// raised, so no install checked under the old one can happen after
+    /// this, and every account grant (one a racing install just made
+    /// included) goes, with its deadline.
+    pub fn end_account_binding(&self) -> Result<(), NetError> {
         let mut inner = lock(&self.shared);
+        self.shared.account_epoch.fetch_add(1, Ordering::SeqCst);
+        inner.account_deadline = None;
+        let had = inner
+            .grants
+            .grants()
+            .any(|g| g.source != GrantSource::Local);
+        let events = inner.grants.drop_account();
+        inner.apply_grant_events(events);
+        if had {
+            inner.persist()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The account grants of binding `epoch` reached the deadline
+    /// `deadline` someone observed outside the lock: checked here, under the
+    /// install lock, that the binding is still `epoch`, that `deadline` is
+    /// the one in force and that it has passed, and only then are the
+    /// account grants dropped. `true` if that binding's `deadline` has
+    /// ended (now, or already at the host's own gate); `false`, and nothing
+    /// changed, if the binding or its deadline has moved on since.
+    pub fn expire_account_if(&self, epoch: u64, deadline: Millis) -> bool {
+        let mut inner = lock(&self.shared);
+        if self.shared.account_epoch.load(Ordering::SeqCst) != epoch {
+            return false;
+        }
+        match inner.account_deadline {
+            Some(d) if d == deadline => {
+                let mono = self.shared.clock.mono();
+                if mono < d {
+                    return false;
+                }
+                inner.enforce_account_deadline(mono);
+                true
+            }
+            // A newer deadline in this binding (a fresh list).
+            Some(_) => false,
+            // Ended already, at the gate.
+            None => true,
+        }
+    }
+
+    /// [`Host::sync_account`] for the account binding of `epoch`, and only
+    /// while `still` holds, both checked under the same lock that installs
+    /// the grants: otherwise nothing is installed or changed (the binding
+    /// the list was fetched under has ended or moved on).
+    pub fn sync_account_if(
+        &self,
+        list: &VerifiedList,
+        me: &Me,
+        deadline: Option<Millis>,
+        epoch: u64,
+        still: &dyn Fn() -> bool,
+    ) -> (bool, Vec<IdentityPublicKey>, Result<(), NetError>) {
+        let mut inner = lock(&self.shared);
+        if self.shared.account_epoch.load(Ordering::SeqCst) != epoch || !still() {
+            return (false, Vec::new(), Ok(()));
+        }
         // Sampled under the lock: nothing between this reading and the
         // install can let a passed deadline through.
         let mono = self.shared.clock.mono();
@@ -3424,11 +3502,45 @@ mod tests {
             .grants()
             .iter()
             .any(|g| g.identity == phone_key.public_key()));
-        // A deadline ahead: installed with it.
+        // A deadline ahead, but the binding the list came under has moved
+        // on (asked under the install lock): nothing is installed.
         let ahead = Millis(clock.mono().0 + 60_000);
+        let epoch = host.account_epoch();
+        let (accepted, joined, _) = host.sync_account_if(&list, &me, Some(ahead), epoch, &|| false);
+        assert!(!accepted);
+        assert!(joined.is_empty());
+        assert!(!host
+            .grants()
+            .iter()
+            .any(|g| g.identity == phone_key.public_key()));
+        // Checked under an epoch the binding has since left: nothing.
+        host.end_account_binding().unwrap();
+        let (accepted, _, _) = host.sync_account_if(&list, &me, Some(ahead), epoch, &|| true);
+        assert!(!accepted);
+        assert!(!host
+            .grants()
+            .iter()
+            .any(|g| g.identity == phone_key.public_key()));
+        // A deadline ahead: installed with it.
         let (accepted, joined, _) = host.sync_account(&list, &me, Some(ahead));
         assert!(accepted);
         assert_eq!(joined, vec![phone_key.public_key()]);
+        // An expiry observed for another binding, or for a deadline no
+        // longer in force, or not yet passed, ends nothing.
+        let now_epoch = host.account_epoch();
+        assert!(!host.expire_account_if(now_epoch + 1, ahead));
+        assert!(!host.expire_account_if(now_epoch, Millis(ahead.0 - 1)));
+        assert!(!host.expire_account_if(now_epoch, ahead));
+        assert!(host
+            .grants()
+            .iter()
+            .any(|g| g.identity == phone_key.public_key()));
+        // The binding ends: the grant goes with it, at once.
+        host.end_account_binding().unwrap();
+        assert!(!host
+            .grants()
+            .iter()
+            .any(|g| g.identity == phone_key.public_key()));
     }
 
     #[tokio::test]

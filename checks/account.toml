@@ -120,7 +120,7 @@ title = "A computer with account access: an account phone gets full access with 
 plan = "docs/account-trust-design.md §5, P1–P5"
 targets = ["linux-x64", "macos-arm64", "windows-x64"]
 judge = "cargo-test"
-min_tests = 18
+min_tests = 22
 
 [[check.local]]
 target = "linux-x64"
@@ -156,3 +156,66 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-restore-offline"' }
 name = "account-damaged-as-new"
 breaks = "an unreadable account state or a malformed pin reads as a first link, so the next root Plus serves is pinned with no signed rotation"
 env = { RUSTFLAGS = '--cfg mousse_control="account-damaged-as-new"' }
+
+[[check.control]]
+name = "account-binding-outlives-link"
+breaks = "a link change does not end the account binding under the install lock, so a grant installed by a racing commit survives the unlink"
+env = { RUSTFLAGS = '--cfg mousse_control="account-binding-outlives-link"' }
+
+[[check.control]]
+name = "account-expiry-unchecked"
+breaks = "the watchdog drops account grants for a deadline it read outside the host lock, so an old timer ends a new binding's fresh grants"
+env = { RUSTFLAGS = '--cfg mousse_control="account-expiry-unchecked"' }
+
+[[check]]
+id = "account.provision"
+title = "Per phone: a derived relay caller key and a directory slot only (no mailbox), kept through expiry and with access off, deleted only on a confirmed removal, a new slot per membership incarnation; mousse-keys refused"
+plan = "docs/account-trust-design.md §7.1, §7.2"
+targets = ["linux-x64", "macos-arm64", "windows-x64"]
+judge = "cargo-test"
+min_tests = 173
+
+[[check.local]]
+target = "linux-x64"
+host = "linux-x86_64"
+command = ["cargo", "test", "-p", "mousse-helper", "--bin", "mousse-helper", "--test", "account_relay", "--no-fail-fast"]
+
+[[check.local]]
+target = "macos-arm64"
+host = "macos-aarch64"
+command = ["cargo", "test", "-p", "mousse-helper", "--bin", "mousse-helper", "--test", "account_relay", "--no-fail-fast"]
+
+[[check.local]]
+target = "windows-x64"
+host = "windows-x86_64"
+command = ["cargo", "test", "-p", "mousse-helper", "--bin", "mousse-helper", "--test", "account_relay", "--no-fail-fast"]
+
+[[check.control]]
+name = "account-no-relay-entry"
+breaks = "account phones get no relay caller key, so away from home they can never call in"
+env = { RUSTFLAGS = '--cfg mousse_control="account-no-relay-entry"' }
+
+[[check.control]]
+name = "account-keys-enroll"
+breaks = "mousse-keys enrolls a caller key for an account grant, mixing pairing material into account access"
+env = { RUSTFLAGS = '--cfg mousse_control="account-keys-enroll"' }
+
+[[check.control]]
+name = "account-slot-unrecorded"
+breaks = "a slot write is sent before its record is saved, so a lost answer leaves a readable slot nobody deletes"
+env = { RUSTFLAGS = '--cfg mousse_control="account-slot-unrecorded"' }
+
+[[check.control]]
+name = "account-slots-unconfirmed"
+breaks = "slot work runs before a fresh list confirmed this link's clients, so a restart while Plus is down deletes every slot"
+env = { RUSTFLAGS = '--cfg mousse_control="account-slots-unconfirmed"' }
+
+[[check.control]]
+name = "account-slot-unfenced"
+breaks = "slot work started under an old link commits after a new link or a sign-out"
+env = { RUSTFLAGS = '--cfg mousse_control="account-slot-unfenced"' }
+
+[[check.control]]
+name = "account-unbound-answers"
+breaks = "an answer that arrives after the link moved on (a roster, a key chain) still changes state and installs grants"
+env = { RUSTFLAGS = '--cfg mousse_control="account-unbound-answers"' }

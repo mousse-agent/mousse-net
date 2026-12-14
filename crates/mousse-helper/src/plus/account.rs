@@ -44,9 +44,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mousse_net_core::account::{
-    verify_list, AccountId, AccountKind, AgreementKey, ChainError, EndpointId, KeyPin, Last,
-    ListError, Me, MemberStatement, Order, SignedMember, VerifiedList,
+    caller_key, pair_secret, verify_list, AccountId, AccountKind, AgreementKey, ChainError,
+    EndpointId, KeyPin, Last, ListError, Me, MemberStatement, Order, SignedMember, VerifiedList,
 };
+use mousse_net_core::cbor::Value;
+use mousse_net_core::identity::IdentityPublicKey;
+use mousse_net_core::pairmail::{self, PairSecret};
 use mousse_net_core::time::UnixTime;
 use mousse_net_core::Millis;
 use mousse_net_io::keystore::{IdentityStore, KeyStorage};
@@ -55,10 +58,13 @@ use mousse_net_io::store::{hex, unhex, write_atomic};
 use mousse_plus_client::Backoff;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
+use sha2::{Digest, Sha256};
 
+use super::proto::Answer;
 use super::{Failure, Plus};
 use crate::applog;
 use crate::engine::Engine;
+use mousse_plus_client::http::Gate;
 
 /// The account state file, in the endpoint's folder.
 pub const ACCOUNT_FILE: &str = "account.json";
@@ -99,6 +105,9 @@ struct StateFile {
     checkpoint: Option<Checkpoint>,
     /// The pinned key is gone from Plus's chain; only a new link clears it.
     key_changed: bool,
+    /// The directory slots this computer wrote for its client apps, by
+    /// slot id (empty before the pin).
+    slots: Vec<SlotRecord>,
 }
 
 /// What a link's state knows of the account key.
@@ -129,6 +138,44 @@ where
     T: Deserialize<'de>,
 {
     Option::<T>::deserialize(d)
+}
+
+/// One directory slot written for an account client app (§7.2).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct SlotRecord {
+    /// The slot id (hex): the bookkeeping key, so a new incarnation's slot
+    /// never hides the old one's.
+    slot: String,
+    /// The client app it is for (identity, hex).
+    identity: String,
+    /// The version Plus holds.
+    version: u64,
+    /// SHA-256 of the manifest it carries (hex).
+    manifest: String,
+    /// Its client left: to delete, kept until Plus has answered.
+    deleting: bool,
+    /// A write of `version` was sent (or is about to be) and Plus has not
+    /// answered it yet: recorded first, so a lost answer never leaves a
+    /// slot nobody knows about.
+    pending: bool,
+}
+
+/// Slot work's standing: the link generation and the confirmation
+/// revision it started under. Work holds only while neither has moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ticket {
+    gen: u64,
+    rev: u64,
+}
+
+/// One confirmed client app's pair material (§7.1), derived from the
+/// verified list in memory (never saved).
+#[derive(Clone)]
+struct ClientPair {
+    identity: IdentityPublicKey,
+    secret: PairSecret,
+    caller: [u8; 32],
 }
 
 /// What `account.status` says while the state of this link is lost.
@@ -203,7 +250,12 @@ fn validate(f: &StateFile) -> Result<(), String> {
         }
         Pin::FirstUse => {
             ids()?;
-            if f.statement.is_some() || f.request.is_some() || f.posted || f.key_changed {
+            if f.statement.is_some()
+                || f.request.is_some()
+                || f.posted
+                || f.key_changed
+                || !f.slots.is_empty()
+            {
                 return Err("enrolment went past first use, but no key is pinned".into());
             }
         }
@@ -219,6 +271,20 @@ fn validate(f: &StateFile) -> Result<(), String> {
                         .ok_or("statement does not decode")?;
                 }
                 _ => return Err("statement, request and posted disagree".into()),
+            }
+            for (i, r) in f.slots.iter().enumerate() {
+                fixed::<32>(&Some(r.slot.clone())).ok_or("slot id is not an id")?;
+                fixed::<32>(&Some(r.manifest.clone())).ok_or("slot manifest is not a digest")?;
+                unhex(&r.identity)
+                    .ok()
+                    .and_then(|b| IdentityPublicKey::from_sec1(&b).ok())
+                    .ok_or("slot identity is not a public key")?;
+                if r.version == 0 {
+                    return Err("slot version 0".into());
+                }
+                if f.slots[..i].iter().any(|o| o.slot == r.slot) {
+                    return Err("the same slot twice".into());
+                }
             }
         }
     }
@@ -386,21 +452,47 @@ pub struct Account {
     /// The state, in memory: the only copy read; changed only through
     /// [`Account::update`].
     state: Mutex<StateFile>,
-    /// The installed list's signed `not after` and its monotonic deadline
-    /// (ms).
-    deadline: Mutex<Option<(u64, u64)>>,
+    /// The installed list's timing, for one account binding.
+    timing: Mutex<Timing>,
     /// A revocation in effect in memory whose save failed: no account grant
     /// is given until a save succeeds.
     unsaved_revocation: AtomicBool,
-    /// The list the host accepted, in memory only: its envelope, and when
-    /// it reaches half its lifetime on the monotonic clock (ms).
-    installed: Mutex<Option<(Vec<u8>, u64)>>,
-    /// The earliest half-life seen for the latest signed expiry:
-    /// `(not after, monotonic ms)`.
-    half_life: Mutex<Option<(u64, u64)>>,
     /// Damage found in the saved state, until the damaged file is kept
     /// aside and the state of the link it belonged to is marked lost.
     damaged: Mutex<Option<Damage>>,
+    /// The confirmed client apps' pair material, from the last verified
+    /// list in this run (in memory only).
+    pairs: Mutex<Vec<ClientPair>>,
+    /// Wakes the provisioning worker: the confirmed clients changed.
+    provision: tokio::sync::Notify,
+    /// The link (endpoint id) whose client list a fresh verified list
+    /// confirmed in this run: until then, provisioning does nothing, and
+    /// above all deletes nothing (§7.2).
+    confirmed: Mutex<Option<[u8; 16]>>,
+    /// Raised on every new link and sign-out: slot work started under an
+    /// older generation sends and commits nothing more.
+    link_gen: std::sync::atomic::AtomicU64,
+    /// Raised whenever the confirmation is cleared or its clients change:
+    /// a batch started under an older revision sends and commits nothing
+    /// more.
+    confirm_rev: std::sync::atomic::AtomicU64,
+}
+
+/// The timing of the installed list, all of it scoped to one account
+/// binding (the host's account epoch): a new binding starts with none, and
+/// a write for another epoch changes nothing.
+#[derive(Default)]
+struct Timing {
+    epoch: u64,
+    /// The installed list's signed `not after` and its monotonic deadline
+    /// (ms).
+    deadline: Option<(u64, u64)>,
+    /// The list the host accepted, in memory only: its envelope, and when
+    /// it reaches half its lifetime on the monotonic clock (ms).
+    installed: Option<(Vec<u8>, u64)>,
+    /// The earliest half-life seen for the latest signed expiry:
+    /// `(not after, monotonic ms)`.
+    half_life: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -458,12 +550,186 @@ impl Account {
                 members: Vec::new(),
             }),
             state: Mutex::new(state),
-            deadline: Mutex::new(None),
+            timing: Mutex::new(Timing::default()),
             unsaved_revocation: AtomicBool::new(false),
-            installed: Mutex::new(None),
-            half_life: Mutex::new(None),
             damaged: Mutex::new(damaged),
+            pairs: Mutex::new(Vec::new()),
+            provision: tokio::sync::Notify::new(),
+            confirmed: Mutex::new(None),
+            link_gen: std::sync::atomic::AtomicU64::new(0),
+            confirm_rev: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// A new link, or a sign-out: slot work under the old one stops, and
+    /// nothing is confirmed for the new one yet.
+    /// The Plus link is about to change: the account binding ends now.
+    /// Work bound to the old link stops, and in one step under the host's
+    /// install lock its epoch is raised and every account grant goes (one a
+    /// racing install just made included).
+    pub fn end_binding(&self, host: &mousse_net_io::host::Host) {
+        self.new_link_generation();
+        if cfg!(mousse_control = "account-keep-on-signout")
+            || cfg!(mousse_control = "account-binding-outlives-link")
+        {
+            // Must-fail controls (tests only): account grants outlive the
+            // account, or the link they were checked under.
+            return;
+        }
+        if let Err(e) = host.end_account_binding() {
+            applog::line(format!(
+                "account trust: dropping account grants not saved: {e}"
+            ));
+        }
+        // All timing starts afresh with the new epoch.
+        self.reset_timing(host.account_epoch());
+    }
+
+    fn timing(&self) -> std::sync::MutexGuard<'_, Timing> {
+        self.timing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A new binding of `epoch`: no timing carries over.
+    fn reset_timing(&self, epoch: u64) {
+        *self.timing() = Timing {
+            epoch,
+            ..Timing::default()
+        };
+    }
+
+    /// The deadline for a list checked under binding `epoch` (wall and
+    /// monotonic times sampled together): never later than one already
+    /// noted for the same expiry in this binding. `None` for another
+    /// binding.
+    fn note_deadline(
+        &self,
+        epoch: u64,
+        not_after: u64,
+        issued_at: u64,
+        (now, mono): (u64, u64),
+    ) -> Option<u64> {
+        let mut t = self.timing();
+        if t.epoch != epoch {
+            return None;
+        }
+        let next = next_deadline(t.deadline, not_after, issued_at, now, mono);
+        t.deadline = Some(next);
+        Some(next.1)
+    }
+
+    /// A list the host installed under binding `epoch`: kept with its
+    /// half-life (the earliest for the same expiry in this binding), which
+    /// is returned. `None`, and nothing changed, for another binding.
+    fn note_installed(
+        &self,
+        epoch: u64,
+        bytes: &[u8],
+        not_after: u64,
+        issued_at: u64,
+        (now, mono): (u64, u64),
+    ) -> Option<u64> {
+        let mut t = self.timing();
+        if t.epoch != epoch {
+            return None;
+        }
+        let next = next_half_life(t.half_life, not_after, issued_at, now, mono);
+        t.half_life = Some(next);
+        t.installed = Some((bytes.to_vec(), next.1));
+        Some(next.1)
+    }
+
+    fn new_link_generation(&self) -> u64 {
+        self.unconfirm();
+        self.link_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// A fresh verified list confirmed `link`'s client apps as `pairs`. A
+    /// first confirmation or a changed set raises the revision.
+    fn confirm(&self, link: [u8; 16], pairs: Vec<ClientPair>) {
+        let mut confirmed = self.confirmed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut current = self.pairs.lock().unwrap_or_else(|e| e.into_inner());
+        let same = |a: &[ClientPair], b: &[ClientPair]| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(x, y)| x.identity == y.identity && x.caller == y.caller)
+        };
+        if *confirmed != Some(link) || !same(&current, &pairs) {
+            self.confirm_rev.fetch_add(1, Ordering::SeqCst);
+        }
+        *current = pairs;
+        *confirmed = Some(link);
+    }
+
+    /// Nothing is confirmed any more (a new key chain, a list that cannot
+    /// count, a new link): slot work in flight stops; the slots stay.
+    fn unconfirm(&self) {
+        let mut confirmed = self.confirmed.lock().unwrap_or_else(|e| e.into_inner());
+        *confirmed = None;
+        self.confirm_rev.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The standing for slot work on `link`: only while a fresh verified
+    /// list has confirmed its clients in this run (§7.2).
+    fn ticket(&self, link: [u8; 16]) -> Option<Ticket> {
+        let confirmed = self.confirmed.lock().unwrap_or_else(|e| e.into_inner());
+        if *confirmed != Some(link) && !cfg!(mousse_control = "account-slots-unconfirmed") {
+            return None;
+        }
+        Some(Ticket {
+            gen: self.link_gen.load(Ordering::SeqCst),
+            rev: self.confirm_rev.load(Ordering::SeqCst),
+        })
+    }
+
+    /// Whether slot work under `t` may still send or commit.
+    fn holds(&self, t: Ticket) -> bool {
+        cfg!(mousse_control = "account-slot-unfenced")
+            || (self.link_gen.load(Ordering::SeqCst) == t.gen
+                && self.confirm_rev.load(Ordering::SeqCst) == t.rev)
+    }
+
+    /// The caller key fingerprint the relay allow-set lists for a confirmed
+    /// account client app (§7.1).
+    pub fn caller_fingerprint(&self, identity: &IdentityPublicKey) -> Option<[u8; 32]> {
+        if cfg!(mousse_control = "account-no-relay-entry") {
+            // Must-fail control (tests only): account phones get no relay
+            // entry, so away from home they can never call in.
+            return None;
+        }
+        self.pairs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|p| p.identity == *identity)
+            .map(|p| p.caller)
+    }
+
+    /// The pair material of `clients`, as the verified list named them.
+    fn pairs_for(&self, me: &Me, clients: &[MemberStatement]) -> Result<Vec<ClientPair>, Failure> {
+        let agreement = self.agreement()?;
+        let computer = MemberStatement {
+            account: me.account,
+            endpoint: me.endpoint,
+            // Not part of the derivation.
+            plus_key: me.identity,
+            identity: me.identity,
+            agreement: me.agreement,
+            kind: AccountKind::Computer,
+            issued_at: UnixTime(0),
+        };
+        Ok(clients
+            .iter()
+            .filter_map(|c| {
+                let secret = pair_secret(&agreement, c, &computer).ok()?;
+                let caller = caller_key(&secret).public_key().fingerprint();
+                Some(ClientPair {
+                    identity: c.identity,
+                    secret,
+                    caller,
+                })
+            })
+            .collect())
     }
 
     /// `account.status`.
@@ -506,7 +772,26 @@ impl Account {
     /// else reads or writes it meanwhile. On a failed save the state in
     /// memory stays as it was.
     fn update(&self, change: impl FnOnce(&mut StateFile)) -> Result<(), Failure> {
-        let mut current = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::commit(&self.dir, current, change)
+    }
+
+    /// [`Account::update`], only while `t` still holds (checked under the
+    /// state lock): `Ok(false)` and no change when a new link, a sign-out
+    /// or a cleared confirmation came in between.
+    fn update_if(&self, t: Ticket, change: impl FnOnce(&mut StateFile)) -> Result<bool, Failure> {
+        let current = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.holds(t) {
+            return Ok(false);
+        }
+        Self::commit(&self.dir, current, change).map(|()| true)
+    }
+
+    fn commit(
+        dir: &Path,
+        mut current: std::sync::MutexGuard<'_, StateFile>,
+        change: impl FnOnce(&mut StateFile),
+    ) -> Result<(), Failure> {
         let mut next = current.clone();
         change(&mut next);
         if next == *current {
@@ -516,8 +801,7 @@ impl Account {
             return Err(Failure::Local("account state not saved (test)".into()));
         }
         let bytes = serde_json::to_vec_pretty(&next).map_err(|e| Failure::Local(e.to_string()))?;
-        write_atomic(&self.dir.join(ACCOUNT_FILE), &bytes)
-            .map_err(|e| Failure::Local(e.to_string()))?;
+        write_atomic(&dir.join(ACCOUNT_FILE), &bytes).map_err(|e| Failure::Local(e.to_string()))?;
         *current = next;
         Ok(())
     }
@@ -587,6 +871,31 @@ impl Account {
     }
 }
 
+/// Debug builds: the watchdog pauses between reading an expired deadline
+/// and acting on it while the file named by
+/// `MOUSSE_HELPER_TEST_ACCOUNT_EXPIRY_PAUSE` exists (at most 20 s).
+async fn expiry_pause_for_tests() {
+    #[cfg(debug_assertions)]
+    if let Some(marker) = std::env::var_os("MOUSSE_HELPER_TEST_ACCOUNT_EXPIRY_PAUSE") {
+        let until = Instant::now() + Duration::from_secs(20);
+        while Path::new(&marker).exists() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// Debug builds: a pause between the last binding check and the grant
+/// install (under the host's lock) while the file named by
+/// `MOUSSE_HELPER_TEST_ACCOUNT_INSTALL_PAUSE` exists.
+fn install_pause_for_tests() {
+    #[cfg(debug_assertions)]
+    if let Some(marker) = std::env::var_os("MOUSSE_HELPER_TEST_ACCOUNT_INSTALL_PAUSE") {
+        if Path::new(&marker).exists() {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    }
+}
+
 /// Debug builds: saving the account state fails while the file named by
 /// `MOUSSE_HELPER_TEST_ACCOUNT_SAVE_FAILS` exists (a full or broken disk).
 fn save_fails_for_tests() -> bool {
@@ -636,6 +945,7 @@ pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
         restore_for_control(&engine, &account);
     }
     tokio::spawn(watchdog(engine.clone(), account.clone()));
+    tokio::spawn(provision(engine.clone(), plus.clone(), account.clone()));
     loop {
         let started = Instant::now();
         let next = match round(&engine, &plus, &account).await {
@@ -643,6 +953,9 @@ pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
                 backoff.reset();
                 next
             }
+            // The link moved on while the round waited: start again under
+            // the link held now.
+            Err(e) if is_moved(&e) => Next::Again(true),
             Err(e) if e.is_signed_out() => {
                 sign_out(&engine, &account);
                 Next::Wait(poll)
@@ -669,6 +982,18 @@ pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
 /// checkpoint stays.
 fn sign_out(engine: &Engine, account: &Account) {
     leave(engine, account, State::SignedOut);
+    // Unlinking deleted this endpoint's slots at Plus (A.3): their records
+    // and the clients behind them go too, and slot work under this link
+    // stops.
+    account.new_link_generation();
+    account
+        .pairs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    if let Err(e) = account.update(|f| f.slots.clear()) {
+        account.revocation_unsaved(engine, &e);
+    }
 }
 
 /// Ends the account grants at their monotonic deadline (the host checks it
@@ -677,14 +1002,20 @@ async fn watchdog(engine: Arc<Engine>, account: Arc<Account>) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tick.tick().await;
-        let due = account
-            .deadline
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|(_, d)| engine.clock.mono().0 >= d);
-        if due && !cfg!(mousse_control = "account-wall-clock-only") {
-            applog::line("account trust: the device list ran out on the monotonic clock");
-            expire(&engine, &account);
+        // What is seen here, outside the host's lock: the binding and the
+        // deadline that passed. Acted on only if both still hold there.
+        let seen = {
+            let t = account.timing();
+            t.deadline
+                .filter(|(_, d)| engine.clock.mono().0 >= *d)
+                .map(|deadline| (t.epoch, deadline))
+        };
+        if let Some((epoch, deadline)) = seen {
+            if cfg!(mousse_control = "account-wall-clock-only") {
+                continue;
+            }
+            expiry_pause_for_tests().await;
+            expire(&engine, &account, epoch, deadline);
         }
     }
 }
@@ -705,7 +1036,16 @@ fn restore_for_control(engine: &Engine, account: &Account) {
     };
     let (now, mono) = (engine.clock.now(), engine.clock.mono());
     if let Ok(v) = verify_list(&list, &pin, &me, None, now, skew()) {
-        apply(engine, account, &v, &me, &list, now.0, mono.0);
+        let epoch = engine.host.account_epoch();
+        apply(
+            engine,
+            account,
+            &v,
+            &me,
+            &list,
+            (now.0, mono.0),
+            (epoch, &|| true),
+        );
     }
 }
 
@@ -722,8 +1062,11 @@ fn me_of(engine: &Engine, account: &Account, file: &StateFile) -> Option<Me> {
 
 /// Every account grant goes, in memory, now.
 fn drop_grants(engine: &Engine, account: &Account) {
-    *account.installed.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *account.deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    {
+        let mut t = account.timing();
+        t.installed = None;
+        t.deadline = None;
+    }
     engine.host.set_account_deadline(None);
     if cfg!(mousse_control = "account-keep-on-signout") {
         // Must-fail control (tests only): account grants outlive the
@@ -735,16 +1078,29 @@ fn drop_grants(engine: &Engine, account: &Account) {
     }
 }
 
-/// The installed list ran out on the monotonic clock: its grants go, and
-/// its deadline stays, so the same signed list, answered again, grants
-/// nothing (only a later `not after` can).
-fn expire(engine: &Engine, account: &Account) {
-    *account.installed.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    if let Err(e) = engine.host.drop_account() {
-        applog::line(format!(
-            "account trust: dropping account grants not saved: {e}"
-        ));
+/// The installed list of binding `epoch` ran out on the monotonic clock at
+/// `deadline` (`(not after, ms)`): its grants go, checked in the host's
+/// install lock against the binding and deadline in force (a newer binding
+/// or list keeps its grants), and its deadline stays, so the same signed
+/// list, answered again, grants nothing (only a later `not after` can).
+fn expire(engine: &Engine, account: &Account, epoch: u64, deadline: (u64, u64)) {
+    let ended = cfg!(mousse_control = "account-expiry-unchecked")
+        || engine.host.expire_account_if(epoch, Millis(deadline.1));
+    if cfg!(mousse_control = "account-expiry-unchecked") {
+        // Must-fail control (tests only): the old unconditional drop.
+        let _ = engine.host.drop_account();
     }
+    if !ended {
+        return;
+    }
+    {
+        let mut t = account.timing();
+        if t.epoch != epoch || t.deadline != Some(deadline) {
+            return;
+        }
+        t.installed = None;
+    }
+    applog::line("account trust: the device list ran out on the monotonic clock");
     let mut s = account.status.lock().unwrap_or_else(|e| e.into_inner());
     s.state = State::Error("expired".into());
     s.members.clear();
@@ -761,6 +1117,80 @@ fn leave(engine: &Engine, account: &Account, state: State) {
     s.members.clear();
     s.order = None;
     s.not_after = None;
+}
+
+/// What a round's work is bound to: the Plus link (endpoint) it learned
+/// and the link generation then. Every answer that changes state is
+/// checked against it once it arrives ([`Bound::settle`]), and the grant
+/// install checks it under the host's lock.
+struct Bound<'a> {
+    plus: &'a Plus,
+    account: &'a Account,
+    endpoint: [u8; 16],
+    gen: u64,
+    /// The host's account epoch when the round began: grants install only
+    /// under it, checked under the host's install lock.
+    epoch: u64,
+}
+
+/// Why a round stopped: the link it was bound to moved on.
+const MOVED: &str = "the Plus link moved on";
+
+fn moved() -> Failure {
+    Failure::Local(MOVED.into())
+}
+
+fn is_moved(e: &Failure) -> bool {
+    matches!(e, Failure::Local(m) if m == MOVED)
+}
+
+impl<'a> Bound<'a> {
+    fn new(plus: &'a Plus, account: &'a Account, endpoint: [u8; 16], epoch: u64) -> Self {
+        Self {
+            plus,
+            account,
+            endpoint,
+            gen: account.link_gen.load(Ordering::SeqCst),
+            epoch,
+        }
+    }
+
+    /// Whether the link and its generation are still the ones bound.
+    fn holds(&self) -> bool {
+        // Must-fail control (tests only): answers count whatever the link
+        // did meanwhile.
+        cfg!(mousse_control = "account-unbound-answers")
+            || (self.plus.endpoint_id() == Some(self.endpoint)
+                && self.account.link_gen.load(Ordering::SeqCst) == self.gen)
+    }
+
+    /// An answer that arrived, success or error: the binding is checked
+    /// first, and a stale answer of either kind is the old binding's:
+    /// `moved` while still linked (start again), `NotLinked` once not.
+    fn settle<T>(&self, answer: Result<T, Failure>) -> Result<T, Failure> {
+        if !self.holds() {
+            return Err(if self.plus.is_linked() {
+                moved()
+            } else {
+                Failure::NotLinked
+            });
+        }
+        answer
+    }
+
+    /// Resolves once the binding no longer holds (a held request is then
+    /// given up at once).
+    async fn moved_on(&self) {
+        while self.holds() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+}
+
+/// The account key chain, for a link that still holds once it arrives.
+async fn keys(bound: &Bound<'_>) -> Result<Vec<Vec<u8>>, Failure> {
+    let chain = bound.plus.account_keys().await;
+    bound.settle(chain)
 }
 
 /// Whether `file` says the state of `link` was lost.
@@ -790,7 +1220,24 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
     if lost_for(&account.snapshot(), plus.endpoint_id()) {
         return Ok(lost_wait(engine, account));
     }
-    let (account_id, endpoint) = plus.account_ids().await?;
+    // The link held now is not the one the state belongs to (linked again
+    // here): the old binding's grants and slot work end at once, before
+    // Plus is asked anything.
+    let held = plus.endpoint_id();
+    if fixed::<16>(&account.snapshot().endpoint).is_some_and(|e| Some(e) != held) {
+        account.new_link_generation();
+        leave(engine, account, State::Off);
+    }
+    let gen = account.link_gen.load(Ordering::SeqCst);
+    // Before anything is asked: a binding that ends after this point
+    // installs nothing from this round.
+    let epoch = engine.host.account_epoch();
+    let ids = plus.account_ids().await;
+    let (account_id, endpoint) = ids?;
+    // The answer counts only for the link that asked, still held.
+    if plus.endpoint_id() != held || account.link_gen.load(Ordering::SeqCst) != gen {
+        return Err(moved());
+    }
     let file = account.snapshot();
     if lost_for(&file, Some(endpoint)) {
         return Ok(lost_wait(engine, account));
@@ -800,6 +1247,8 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
     {
         // A new link (or a first one, or one after a lost state): start
         // over, pin included.
+        // Slot work under the old link stops.
+        account.new_link_generation();
         if file.endpoint.is_some() {
             leave(engine, account, State::Off);
         }
@@ -815,6 +1264,12 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
         })?;
         account.unsaved_revocation.store(false, Ordering::SeqCst);
     }
+    // Every account request of this round goes out as this link's, with
+    // its bearer bound to it, and only while the binding holds: checked
+    // again with the connection up, right before it is written, and every
+    // answer once it arrives.
+    let bound = Bound::new(plus, account, endpoint, epoch);
+    let still = || bound.holds();
     let file = account.snapshot();
     if file.key_changed {
         leave(engine, account, State::KeyChanged);
@@ -838,7 +1293,7 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
 
     // The account key, pinned on first use (§4.3).
     let mut pin = match &file.pin {
-        Pin::FirstUse => first_use(plus, account).await?,
+        Pin::FirstUse => first_use(&bound).await?,
         Pin::Pinned { key } => match pin_key(key) {
             Ok(pin) => pin,
             Err(why) => {
@@ -856,41 +1311,47 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
         Pin::Lost { .. } => return Ok(lost_wait(engine, account)),
     };
 
-    post_statement(engine, plus, account, &me).await?;
+    post_statement(engine, &bound, &me, &still).await?;
 
     // The list, held by Plus until it changes.
     let last = last_of(&account.snapshot());
-    let half_life = account
-        .installed
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|(_, half)| *half);
+    let half_life = {
+        let t = account.timing();
+        t.installed
+            .as_ref()
+            .filter(|_| t.epoch == bound.epoch)
+            .map(|(_, half)| *half)
+    };
     let (known, wait) = devices_request(
         half_life,
         last.map(|l| (l.order.epoch, l.order.sequence)),
         engine.clock.mono().0,
     );
-    let list = plus.account_devices(known, wait).await?;
+    // Given up at once if the link moves while Plus holds the request.
+    let list = tokio::select! {
+        answer = plus.account_devices_for(endpoint, &still, known, wait) => bound.settle(answer)?,
+        () = bound.moved_on() => return Err(moved()),
+    };
     // The wall and monotonic clocks, sampled together before the list is
     // checked: its deadline and half-life are counted from this sample.
     let (now, mono) = (engine.clock.now(), engine.clock.mono());
     let mut checked = verify_list(&list, &pin, &me, last.as_ref(), now, skew());
     if checked == Err(ListError::UnknownKey) {
         // A rotation: follow the chain from the pinned key (§4.3).
-        match pin.advance(&plus.account_keys().await?) {
+        match pin.advance(&keys(&bound).await?) {
             Ok(next) => {
                 pin = next;
                 checked = verify_list(&list, &pin, &me, last.as_ref(), now, skew());
                 if checked.is_err() {
                     // The installed list again, under the new pin, in
                     // memory first: grants it no longer supports go now.
-                    let installed_list = account
-                        .installed
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .as_ref()
-                        .map(|(l, _)| l.clone());
+                    let installed_list = {
+                        let t = account.timing();
+                        t.installed
+                            .as_ref()
+                            .filter(|_| t.epoch == bound.epoch)
+                            .map(|(l, _)| l.clone())
+                    };
                     let installed = installed_list.as_ref().and_then(|l| {
                         verify_list(l, &pin, &me, None, now, skew())
                             .ok()
@@ -901,7 +1362,15 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
                             if let Err(e) = engine.host.revoke_account_missing(&v, &me) {
                                 applog::line(format!("account trust: grant table not saved: {e}"));
                             }
-                            apply(engine, account, &v, &me, &l, now.0, mono.0);
+                            apply(
+                                engine,
+                                account,
+                                &v,
+                                &me,
+                                &l,
+                                (now.0, mono.0),
+                                (bound.epoch, &still),
+                            );
                         }
                         None => leave(engine, account, State::Error("rotated".into())),
                     }
@@ -913,6 +1382,9 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
                 }
             }
             Err(ChainError::KeyChanged) => {
+                // Nothing confirmed any more: slots stay as they are, and
+                // slot work in flight stops.
+                account.unconfirm();
                 leave(engine, account, State::KeyChanged);
                 if let Err(e) = account.update(|f| f.key_changed = true) {
                     account.revocation_unsaved(engine, &e);
@@ -932,6 +1404,15 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
                 applog::line(format!("account trust: grant table not saved: {e}"));
             }
             let checkpoint = Checkpoint::of(&v.last());
+            // A list that names this computer confirms who its client apps
+            // are (in memory: their pair material is derived from it).
+            let clients: Vec<MemberStatement> = v
+                .members
+                .iter()
+                .map(|m| m.member.statement())
+                .filter(|s| s.kind == AccountKind::ClientApp && s.identity != me.identity)
+                .cloned()
+                .collect();
             if let Err(e) = account.update(|f| f.checkpoint = Some(checkpoint)) {
                 account.revocation_unsaved(engine, &e);
                 return Err(e);
@@ -940,11 +1421,32 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
                 let _ = write_atomic(&account.dir.join("account-list.control"), &list);
             }
             account.unsaved_revocation.store(false, Ordering::SeqCst);
-            apply(engine, account, &v, &me, &list, now.0, mono.0);
+            match account.pairs_for(&me, &clients) {
+                Ok(pairs) => account.confirm(endpoint, pairs),
+                Err(e) => {
+                    applog::line(format!("account trust: client pair material: {e}"));
+                    account.unconfirm();
+                }
+            }
+            apply(
+                engine,
+                account,
+                &v,
+                &me,
+                &list,
+                (now.0, mono.0),
+                (bound.epoch, &still),
+            );
+            // Slots follow on their own worker: directory I/O never holds
+            // up the next list (and so the next revocation).
+            account.provision.notify_one();
             Ok(Next::Again(changed))
         }
         Err(e) if e.drops_access() => {
             leave(engine, account, State::Error(format!("{e}")));
+            // Not a member, or a list that cannot count: no slot changes,
+            // and slot work in flight stops.
+            account.unconfirm();
             let saved = account.update(|f| {
                 if let ListError::NotMember(checkpoint) = e {
                     // An authenticated list without this device: it is the
@@ -973,22 +1475,262 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
     }
 }
 
-/// Pin the account key Plus serves now (first use, §4.3) and save it.
-async fn first_use(plus: &Plus, account: &Account) -> Result<KeyPin, Failure> {
-    let pin =
-        KeyPin::first_use(&plus.account_keys().await?).map_err(|e| Failure::Bad(e.to_string()))?;
+/// Pin the account key Plus serves now (first use, §4.3) and save it,
+/// only for a link that still holds once the chain arrives.
+async fn first_use(bound: &Bound<'_>) -> Result<KeyPin, Failure> {
+    let pin = KeyPin::first_use(&keys(bound).await?).map_err(|e| Failure::Bad(e.to_string()))?;
     let key = hex(&pin.to_cbor());
-    account.update(|f| f.pin = Pin::Pinned { key })?;
+    bound.account.update(|f| f.pin = Pin::Pinned { key })?;
     Ok(pin)
+}
+
+/// The provisioning worker: brings the slots in line with the committed
+/// client list whenever it changes, and retries on its own schedule, apart
+/// from the list polling.
+async fn provision(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
+    let mut backoff = Backoff::new(&super::settings());
+    loop {
+        match sync_slots(&engine, &plus, &account).await {
+            Ok(()) => {
+                backoff.reset();
+                tokio::select! {
+                    _ = account.provision.notified() => {}
+                    // A manifest change (a relay rotation) needs new slots.
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                }
+            }
+            Err(e) => {
+                applog::line(format!("account trust: directory slots: {e}"));
+                tokio::select! {
+                    _ = account.provision.notified() => {}
+                    _ = tokio::time::sleep(e.retry_after().unwrap_or_else(|| backoff.next())) => {}
+                }
+            }
+        }
+    }
+}
+
+/// Bring the confirmed client apps' directory slots in line (§7.2): write
+/// each one's slot (again when the manifest changed), and delete the slots
+/// of clients a confirmed list dropped, keeping each deletion until Plus
+/// has answered it. Slots carry a zero inbox id: account phones get no
+/// mailbox.
+async fn sync_slots(engine: &Engine, plus: &Plus, account: &Account) -> Result<(), Failure> {
+    let Some(link) = fixed::<16>(&account.snapshot().endpoint) else {
+        return Ok(());
+    };
+    // Nothing, and above all no deletion, until a fresh verified list has
+    // confirmed this link's client apps in this run (§7.2).
+    let Some(ticket) = account.ticket(link) else {
+        return Ok(());
+    };
+    let fence = Fence {
+        plus,
+        account,
+        ticket,
+        link,
+    };
+    let pairs = account
+        .pairs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let wanted: Vec<([u8; 32], &ClientPair)> =
+        pairs.iter().map(|p| (p.secret.slot_id(), p)).collect();
+    // Each record on its own: one that fails is retried later and never
+    // holds up the others.
+    let mut failed = None;
+    for rec in account.snapshot().slots {
+        let Some(slot) = fixed::<32>(&Some(rec.slot.clone())) else {
+            continue;
+        };
+        if wanted.iter().any(|(s, _)| *s == slot) {
+            continue;
+        }
+        if let Err(e) = delete_slot(&fence, &rec, slot).await {
+            applog::line(format!("account trust: deleting a slot: {e}"));
+            failed.get_or_insert(e);
+        }
+    }
+    // Deletions need no manifest; writes do.
+    if let Some(manifest) = engine.manifest() {
+        let digest = hex(&Sha256::digest(&manifest));
+        for (slot, pair) in wanted {
+            if let Err(e) = write_slot(&fence, slot, pair, &manifest, &digest).await {
+                applog::line(format!("account trust: writing a slot: {e}"));
+                failed.get_or_insert(e);
+            }
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+/// Slot work under one ticket: every request goes out as `link`'s, with
+/// its bearer and any renewal bound to that link, and only while the
+/// ticket holds; every record is committed only while it holds.
+struct Fence<'a> {
+    plus: &'a Plus,
+    account: &'a Account,
+    ticket: Ticket,
+    link: [u8; 16],
+}
+
+impl Fence<'_> {
+    /// The ticket holds and the link held now is still this one.
+    fn holds(&self) -> bool {
+        self.account.holds(self.ticket) && self.plus.endpoint_id() == Some(self.link)
+    }
+
+    /// A bearer request for this link, while the ticket holds: `None`, and
+    /// nothing sent, once it no longer does.
+    async fn post(&self, path: &str, body: &[u8]) -> Result<Option<Answer>, Failure> {
+        let still = || self.holds();
+        match self
+            .plus
+            .post_bearer_for(self.link, path, body, &still)
+            .await
+        {
+            Err(Failure::NotLinked)
+                if !self.holds() || self.plus.endpoint_id() != Some(self.link) =>
+            {
+                Ok(None)
+            }
+            other => other.map(Some),
+        }
+    }
+
+    /// Commit what an answer showed, only for this link still held (and,
+    /// under the state lock, while the ticket holds).
+    fn update(&self, change: impl FnOnce(&mut StateFile)) -> Result<bool, Failure> {
+        if self.plus.endpoint_id() != Some(self.link) {
+            return Ok(false);
+        }
+        self.account.update_if(self.ticket, change)
+    }
+}
+
+/// Delete one slot whose client left, recording the deletion first and
+/// forgetting the record only once Plus has answered; nothing once the
+/// link or the confirmation has moved.
+async fn delete_slot(fence: &Fence<'_>, rec: &SlotRecord, slot: [u8; 32]) -> Result<(), Failure> {
+    let id = rec.slot.clone();
+    if !rec.deleting
+        && !fence.update(|f| {
+            for r in f.slots.iter_mut().filter(|r| r.slot == id) {
+                r.deleting = true;
+            }
+        })?
+    {
+        return Ok(());
+    }
+    let body = crate::plus::proto::map(vec![(1, Value::Bytes(slot.to_vec()))]);
+    if fence.post("/v1/dir/delete", &body).await?.is_none() {
+        return Ok(());
+    }
+    fence.update(|f| f.slots.retain(|r| r.slot != id))?;
+    Ok(())
+}
+
+/// Write one confirmed client's slot when it is missing, pending or carries
+/// an old manifest: the record (owner, version, pending) is saved before
+/// the request, and nothing is sent or committed once the link or the
+/// confirmation has moved.
+async fn write_slot(
+    fence: &Fence<'_>,
+    slot: [u8; 32],
+    pair: &ClientPair,
+    manifest: &[u8],
+    digest: &str,
+) -> Result<(), Failure> {
+    let id = hex(&slot);
+    let stored = fence
+        .account
+        .snapshot()
+        .slots
+        .into_iter()
+        .find(|r| r.slot == id);
+    if stored
+        .as_ref()
+        .is_some_and(|r| r.manifest == digest && !r.deleting && !r.pending)
+    {
+        return Ok(());
+    }
+    // A pending write is sent again at its version (Plus may hold it, then
+    // `conflict` says so); otherwise the next version.
+    let mut version = match &stored {
+        Some(r) if r.pending => r.version,
+        Some(r) => r.version + 1,
+        None => 1,
+    };
+    let identity = hex(pair.identity.as_bytes());
+    let record = |version: u64, pending: bool| SlotRecord {
+        slot: id.clone(),
+        identity: identity.clone(),
+        version,
+        manifest: digest.to_owned(),
+        deleting: false,
+        pending,
+    };
+    let save = |rec: SlotRecord| {
+        fence.update(|f| {
+            f.slots.retain(|r| r.slot != rec.slot);
+            f.slots.push(rec);
+        })
+    };
+    // Ownership and the write first, then the request.
+    if !cfg!(mousse_control = "account-slot-unrecorded") && !save(record(version, true))? {
+        return Ok(());
+    }
+    let sealed = pairmail::seal(
+        &pair.secret.slot_key(),
+        random_bytes::<24>(),
+        &pairmail::slot_plaintext(manifest, &[0; pairmail::INBOX_ID_LEN]),
+    );
+    let put = |version: u64| {
+        crate::plus::proto::map(vec![
+            (1, Value::Bytes(random_bytes::<16>().to_vec())),
+            (2, Value::Bytes(slot.to_vec())),
+            (3, Value::Uint(version)),
+            (4, Value::Bytes(sealed.clone())),
+        ])
+    };
+    match fence.post("/v1/dir/put", &put(version)).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return Ok(()),
+        Err(Failure::Plus(e)) if e.code == "conflict" => {
+            let Some(listed) = fence
+                .post("/v1/dir/list", &crate::plus::proto::map(vec![]))
+                .await?
+            else {
+                return Ok(());
+            };
+            let current = listed
+                .maps(1)?
+                .into_iter()
+                .find(|s| s.fixed::<32>(1).ok() == Some(slot))
+                .and_then(|s| s.opt_uint(2))
+                .unwrap_or(0);
+            version = current + 1;
+            if !save(record(version, true))?
+                || fence.post("/v1/dir/put", &put(version)).await?.is_none()
+            {
+                return Ok(());
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    save(record(version, false))?;
+    Ok(())
 }
 
 /// This computer's member statement (§4.1), posted once per change.
 async fn post_statement(
     engine: &Engine,
-    plus: &Plus,
-    account: &Account,
+    bound: &Bound<'_>,
     me: &Me,
+    still: Gate<'_>,
 ) -> Result<(), Failure> {
+    let (plus, account) = (bound.plus, bound.account);
     let file = account.snapshot();
     let current = bytes(&file.statement)
         .and_then(|e| SignedMember::decode(&e).ok())
@@ -1030,7 +1772,11 @@ async fn post_statement(
             (m, request)
         }
     };
-    plus.account_member(request, member.envelope()).await?;
+    let posted = plus
+        .account_member_for(me.endpoint.0, still, request, member.envelope())
+        .await;
+    // Plus's answer counts only for the link still bound.
+    bound.settle(posted)?;
     account.update(|f| f.posted = true)
 }
 
@@ -1046,35 +1792,50 @@ fn apply(
     list: &VerifiedList,
     me: &Me,
     bytes: &[u8],
-    now: u64,
-    mono: u64,
+    (now, mono): (u64, u64),
+    (epoch, still): (u64, &dyn Fn() -> bool),
 ) {
     if account.unsaved_revocation.load(Ordering::SeqCst) {
         return;
     }
-    let deadline = {
-        let mut d = account.deadline.lock().unwrap_or_else(|e| e.into_inner());
-        let next = next_deadline(*d, list.not_after.0, list.issued_at.0, now, mono);
-        *d = Some(next);
-        next.1
+    // The binding the list came under has ended: nothing of it is noted.
+    let Some(deadline) =
+        account.note_deadline(epoch, list.not_after.0, list.issued_at.0, (now, mono))
+    else {
+        return;
     };
     // The grants and their deadline together, under the host's lock: no
     // grant is live without it, and one already passed installs nothing.
     let deadline = (!cfg!(mousse_control = "account-wall-clock-only")).then_some(Millis(deadline));
-    let (accepted, joined, saved) = engine.host.sync_account(list, me, deadline);
+    // ... and only while the binding the list was fetched under holds,
+    // checked under that same lock.
+    let checked = || {
+        let ok = still();
+        if ok {
+            install_pause_for_tests();
+        }
+        ok
+    };
+    let (accepted, joined, saved) = engine
+        .host
+        .sync_account_if(list, me, deadline, epoch, &checked);
     // Only a list the host took counts as installed (for the next poll's
-    // half-life).
-    *account.installed.lock().unwrap_or_else(|e| e.into_inner()) = accepted.then(|| {
-        (bytes.to_vec(), {
-            let mut h = account.half_life.lock().unwrap_or_else(|e| e.into_inner());
-            let next = next_half_life(*h, list.not_after.0, list.issued_at.0, now, mono);
-            *h = Some(next);
-            next.1
-        })
-    });
+    // half-life), and only in the binding it was taken under: a binding
+    // that ended after the host answered keeps nothing of it.
     if !accepted {
+        let mut t = account.timing();
+        if t.epoch == epoch {
+            t.installed = None;
+        }
         return;
     }
+    account.note_installed(
+        epoch,
+        bytes,
+        list.not_after.0,
+        list.issued_at.0,
+        (now, mono),
+    );
     if let Err(e) = saved {
         applog::line(format!("account trust: grant table not saved: {e}"));
     }
@@ -1251,6 +2012,14 @@ mod tests {
                 not_after: 9,
             }),
             key_changed: false,
+            slots: vec![SlotRecord {
+                slot: hex(&[6; 32]),
+                identity: hex(identity.public_key().as_bytes()),
+                version: 2,
+                manifest: hex(&[7; 32]),
+                deleting: false,
+                pending: true,
+            }],
         }
     }
 
@@ -1334,6 +2103,7 @@ mod tests {
         first.statement = None;
         first.request = None;
         first.posted = false;
+        first.slots.clear();
         assert!(read_json(&serde_json::to_value(&first).unwrap()).is_ok());
         first.key_changed = true;
         assert!(read_json(&serde_json::to_value(&first).unwrap()).is_err());
@@ -1351,15 +2121,22 @@ mod tests {
     /// unknown one added is damage, never a default.
     #[test]
     fn every_nested_field_is_required_and_nothing_else_is_allowed() {
-        fn walk(root: &Json, at: &mut Vec<String>, paths: &mut Vec<Vec<String>>) {
-            let node = at.iter().fold(root, |v, k| &v[k.as_str()]);
-            if let Some(map) = node.as_object() {
-                paths.push(at.clone());
-                for k in map.keys() {
-                    at.push(k.clone());
-                    walk(root, at, paths);
-                    at.pop();
+        // Every object, objects in arrays (slot records) included, by
+        // JSON pointer.
+        fn walk(node: &Json, at: String, paths: &mut Vec<String>) {
+            match node {
+                Json::Object(map) => {
+                    paths.push(at.clone());
+                    for (k, v) in map {
+                        walk(v, format!("{at}/{k}"), paths);
+                    }
                 }
+                Json::Array(items) => {
+                    for (i, v) in items.iter().enumerate() {
+                        walk(v, format!("{at}/{i}"), paths);
+                    }
+                }
+                _ => {}
             }
         }
         let lost = |endpoint: Option<String>| StateFile {
@@ -1372,27 +2149,32 @@ mod tests {
             let good = serde_json::to_value(&fixture).unwrap();
             assert_eq!(read_json(&good), Ok(fixture), "{good}");
             let mut paths = Vec::new();
-            walk(&good, &mut Vec::new(), &mut paths);
+            walk(&good, String::new(), &mut paths);
             for path in paths {
-                fn obj<'a>(
-                    v: &'a mut Json,
-                    path: &[String],
-                ) -> &'a mut serde_json::Map<String, Json> {
-                    path.iter()
-                        .fold(v, |v, k| &mut v[k.as_str()])
-                        .as_object_mut()
-                        .unwrap()
-                }
+                let obj = |v: &mut Json, f: &dyn Fn(&mut serde_json::Map<String, Json>)| {
+                    f(v.pointer_mut(&path).unwrap().as_object_mut().unwrap())
+                };
                 let mut extra = good.clone();
-                obj(&mut extra, &path).insert("unknown".into(), json!(1));
+                obj(&mut extra, &|m| {
+                    m.insert("unknown".into(), json!(1));
+                });
                 assert!(
                     read_json(&extra).is_err(),
                     "unknown field at {path:?} read as {extra}"
                 );
-                let keys: Vec<String> = obj(&mut good.clone(), &path).keys().cloned().collect();
+                let keys: Vec<String> = good
+                    .pointer(&path)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .cloned()
+                    .collect();
                 for key in keys {
                     let mut v = good.clone();
-                    obj(&mut v, &path).remove(&key);
+                    obj(&mut v, &|m| {
+                        m.remove(&key);
+                    });
                     assert!(read_json(&v).is_err(), "{path:?}.{key} missing read as {v}");
                 }
             }
@@ -1407,6 +2189,57 @@ mod tests {
         v["version"] = json!(1);
         let why = read_json(&v).unwrap_err();
         assert!(why.contains("version 1"), "{why}");
+    }
+
+    /// Slot records too: each field present and meaningful, and none
+    /// before the pin.
+    #[test]
+    fn every_slot_record_has_a_meaning() {
+        let good = serde_json::to_value(enrolled()).unwrap();
+        assert!(read_json(&good).is_ok());
+        let keys: Vec<String> = good["slots"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        for key in &keys {
+            let mut v = good.clone();
+            v["slots"][0].as_object_mut().unwrap().remove(key);
+            assert!(read_json(&v).is_err(), "slot {key} missing read as {v}");
+        }
+        let damaged = |change: &dyn Fn(&mut Json)| {
+            let mut v = good.clone();
+            change(&mut v);
+            read_json(&v)
+        };
+        assert!(damaged(&|v| v["slots"][0]["slot"] = json!("abcd")).is_err());
+        assert!(damaged(&|v| v["slots"][0]["identity"] = json!("not hex")).is_err());
+        // Hex, but no public key: short, or 65 bytes not on the curve.
+        assert!(damaged(&|v| v["slots"][0]["identity"] = json!("ab")).is_err());
+        assert!(damaged(&|v| v["slots"][0]["identity"] = json!(hex(&[4; 65]))).is_err());
+        assert!(damaged(&|v| v["slots"][0]["slot"] = json!(hex(&[6; 33]))).is_err());
+        assert!(damaged(&|v| v["slots"][0]["manifest"] = json!(hex(&[7; 31]))).is_err());
+        assert!(damaged(&|v| v["slots"][0]["manifest"] = json!("")).is_err());
+        assert!(damaged(&|v| v["slots"][0]["version"] = json!(0)).is_err());
+        assert!(
+            damaged(&|v| {
+                let first = v["slots"][0].clone();
+                v["slots"].as_array_mut().unwrap().push(first);
+            })
+            .is_err(),
+            "the same slot twice"
+        );
+        assert!(
+            damaged(&|v| {
+                v["pin"] = json!({"state": "first_use"});
+                v["statement"] = Json::Null;
+                v["request"] = Json::Null;
+                v["posted"] = json!(false);
+            })
+            .is_err(),
+            "slots before the pin"
+        );
     }
 
     /// The damaged file is kept aside before anything replaces it; if it
@@ -1437,6 +2270,170 @@ mod tests {
         assert!(lost_for(&now, Some([7; 16])));
         assert!(!lost_for(&now, Some([8; 16])), "a new link is not lost");
         assert!(!lost_for(&now, None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clearing_the_confirmation_stops_slot_work_in_flight() {
+        let dir = std::env::temp_dir().join(format!(
+            "mousse-account-rev-{}-{}",
+            std::process::id(),
+            hex(&random_bytes::<4>())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let account = Account::new(&dir, KeyStorage::InsecureFile, "test", None);
+        let link = [1; 16];
+        assert!(account.ticket(link).is_none(), "nothing confirmed yet");
+        account.confirm(link, Vec::new());
+        let ticket = account.ticket(link).unwrap();
+        assert!(account.holds(ticket));
+        // A new key chain (or a list that cannot count) clears it: the
+        // batch started under it sends and commits nothing more, even once
+        // a later list confirms the same clients again.
+        account.unconfirm();
+        assert!(!account.holds(ticket));
+        account.confirm(link, Vec::new());
+        assert!(!account.holds(ticket));
+        let record = SlotRecord {
+            slot: "aa".into(),
+            identity: "bb".into(),
+            version: 1,
+            manifest: String::new(),
+            deleting: false,
+            pending: true,
+        };
+        assert!(!account.update_if(ticket, |f| f.slots.push(record)).unwrap());
+        assert!(account.snapshot().slots.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slot_work_from_an_old_link_commits_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "mousse-account-gen-{}-{}",
+            std::process::id(),
+            hex(&random_bytes::<4>())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let account = Account::new(&dir, KeyStorage::InsecureFile, "test", None);
+        account.confirm([1; 16], Vec::new());
+        let old = account.ticket([1; 16]).unwrap();
+        account.new_link_generation();
+        let done = account
+            .update_if(old, |f| {
+                f.slots.push(SlotRecord {
+                    slot: "aa".into(),
+                    identity: "bb".into(),
+                    version: 1,
+                    manifest: String::new(),
+                    deleting: false,
+                    pending: true,
+                })
+            })
+            .unwrap();
+        assert!(!done);
+        assert!(account.snapshot().slots.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Answers that change state are checked against the current link
+    /// once they arrive: a key chain fetched for a link that has since
+    /// moved on pins nothing, and a slot answer for another link commits
+    /// nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn answers_for_a_link_that_moved_on_change_nothing() {
+        let standin = crate::plus::plus_standin::PlusStandIn::start();
+        let dir = crate::plus::tests::temp_dir("account-moved");
+        let (plus, _rx) = crate::plus::tests::linked(&standin, &dir).await;
+        let link = plus.endpoint_id().unwrap();
+        let account = Account::new(&dir, KeyStorage::InsecureFile, "test", Some(link));
+        account
+            .update(|f| {
+                f.endpoint = Some(hex(&link));
+                f.account = Some(hex(&[0xac; 16]));
+            })
+            .unwrap();
+        let bound = Bound::new(&plus, &account, link, 0);
+        assert!(bound.holds());
+        // The link moves on while the chain is on its way.
+        account.new_link_generation();
+        // A stale answer, error or not, is the moved binding's.
+        let stale: Result<(), Failure> = Err(Failure::Bad("late".into()));
+        assert!(bound.settle(stale).is_err_and(|e| is_moved(&e)));
+        let keys = keys(&bound).await;
+        assert!(keys.as_ref().is_err_and(is_moved), "{:?}", keys.err());
+        assert_eq!(standin.request_count("/v1/account/keys"), 1);
+        assert!(first_use(&bound).await.is_err_and(|e| is_moved(&e)));
+        assert_eq!(account.snapshot().pin, Pin::FirstUse);
+        // A slot answer under another link than the one held now.
+        account.confirm(link, Vec::new());
+        let mut other = link;
+        other[0] ^= 1;
+        let fence = Fence {
+            plus: &plus,
+            account: &account,
+            ticket: account.ticket(link).unwrap(),
+            link: other,
+        };
+        assert!(!fence.update(|f| f.posted = true).unwrap());
+        assert!(!account.snapshot().posted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Timing (deadline, installed list, half-life) belongs to one account
+    /// binding: a new binding starts afresh even for a list whose expiry is
+    /// the same or earlier, and a late write from the old one changes
+    /// nothing.
+    #[test]
+    fn a_new_binding_starts_its_timing_afresh() {
+        let dir = temp_dir("timing");
+        let account = Account::new(&dir, KeyStorage::InsecureFile, "test", None);
+        // Binding 0: a list to 1 060, issued 1 000, checked at wall 1 000 /
+        // mono 5 000: deadline 65 000, half-life 35 000.
+        assert_eq!(
+            account.note_deadline(0, 1_060, 1_000, (1_000, 5_000)),
+            Some(65_000)
+        );
+        assert_eq!(
+            account.note_installed(0, b"a", 1_060, 1_000, (1_000, 5_000)),
+            Some(35_000)
+        );
+        // The same list again in the same binding: the earliest stays.
+        assert_eq!(
+            account.note_deadline(0, 1_060, 1_000, (990, 15_000)),
+            Some(65_000)
+        );
+        assert_eq!(
+            account.note_installed(0, b"a", 1_060, 1_000, (990, 15_000)),
+            Some(35_000)
+        );
+        // The binding ends (a new link): binding 1.
+        account.reset_timing(1);
+        assert!(account.timing().installed.is_none());
+        assert!(account.timing().deadline.is_none());
+        // A late write from binding 0 changes nothing.
+        assert_eq!(
+            account.note_installed(0, b"a", 1_060, 1_000, (1_000, 5_000)),
+            None
+        );
+        assert_eq!(account.note_deadline(0, 1_060, 1_000, (1_000, 5_000)), None);
+        assert!(account.timing().installed.is_none());
+        // Binding 1's own list, same expiry, at mono 50 000: fresh, not the
+        // old cutoffs.
+        assert_eq!(
+            account.note_deadline(1, 1_060, 1_000, (1_000, 50_000)),
+            Some(110_000)
+        );
+        assert_eq!(
+            account.note_installed(1, b"b", 1_060, 1_000, (1_000, 50_000)),
+            Some(80_000)
+        );
+        // An earlier expiry too.
+        account.reset_timing(2);
+        assert_eq!(
+            account.note_installed(2, b"c", 1_040, 1_000, (1_000, 60_000)),
+            Some(80_000)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

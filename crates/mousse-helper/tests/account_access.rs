@@ -3,107 +3,17 @@
 //! full-access grant with no pairing, loses it when it is unlinked, and a
 //! second computer on the account gets nothing.
 
+#[path = "common/account_device.rs"]
+mod account_device;
 mod common;
 
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use account_device::device;
 use common::plus_standin::PlusStandIn;
 use common::*;
-use mousse_net_core::account::{
-    AccountId, AccountKind, AgreementKey, EndpointId, MemberStatement, SignedMember,
-};
-use mousse_net_core::identity::SoftwareKey;
-use mousse_net_io::rng::os_rng;
-use mousse_net_io::SystemClock;
-use mousse_plus_client::{no_log, KeyLoad, Plus, PlusKeyStore, PlusSigner, Settings};
+use mousse_net_core::account::AccountKind;
 use serde_json::{json, Value};
-
-/// A Plus key kept in memory, for the simulated devices.
-struct MemKeys(Mutex<Option<SoftwareKey>>);
-
-impl PlusKeyStore for MemKeys {
-    fn load(&self) -> KeyLoad {
-        match &*self.0.lock().unwrap() {
-            Some(k) => KeyLoad::Key(Arc::new(k.clone())),
-            None => KeyLoad::None,
-        }
-    }
-    fn has_set_aside(&self) -> bool {
-        false
-    }
-    fn create(&self, _fresh: bool) -> Result<Arc<dyn PlusSigner>, String> {
-        let k = SoftwareKey::generate(&mut os_rng());
-        *self.0.lock().unwrap() = Some(k.clone());
-        Ok(Arc::new(k))
-    }
-    fn set_aside(&self, _now: u64) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-/// Another device on the account, linked through Plus with `kind`, that
-/// has posted its member statement: its identity (hex) and endpoint id.
-fn device(standin: &PlusStandIn, kind: AccountKind) -> (String, [u8; 16]) {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        let dir = std::env::temp_dir().join(format!(
-            "mousse-account-device-{}-{}",
-            std::process::id(),
-            mousse_net_io::store::hex(&mousse_net_io::rng::random_bytes::<4>())
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let plus = Plus::open(
-            Some(&standin.url()),
-            &dir,
-            Arc::new(SystemClock::new()),
-            Box::new(MemKeys(Mutex::new(None))),
-            Settings::default(),
-            no_log(),
-            tx,
-        )
-        .unwrap()
-        .unwrap();
-        plus.set_link_kind(kind.code());
-        let link = plus.link_start().await.unwrap();
-        let endpoint = standin.approve(&link.user_code).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !plus.is_linked() {
-            assert!(Instant::now() < deadline, "device link");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let (account, _) = plus.account_ids().await.unwrap();
-        let identity = SoftwareKey::generate(&mut os_rng());
-        let statement = MemberStatement {
-            account: AccountId(account),
-            endpoint: EndpointId(endpoint),
-            plus_key: plus.key().unwrap().public_key(),
-            identity: identity.public_key(),
-            agreement: AgreementKey::generate(&mut os_rng()).public_key(),
-            kind,
-            issued_at: mousse_net_core::time::UnixTime(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs(),
-            ),
-        };
-        let signed = SignedMember::sign(statement, &identity).unwrap();
-        plus.account_member([1; 16], signed.envelope())
-            .await
-            .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        (
-            mousse_net_io::store::hex(identity.public_key().as_bytes()),
-            endpoint,
-        )
-    })
-}
 
 /// A computer with account access on, signed in to the stand-in.
 fn computer(end: &Endpoint, standin: &PlusStandIn, access: bool) -> App {
@@ -162,7 +72,8 @@ fn an_account_phone_gets_full_access_and_loses_it_when_unlinked() {
             .contains(&json!("account-access")),
         "{hello}"
     );
-    let (phone, phone_ep) = device(&standin, AccountKind::ClientApp);
+    let d = device(&standin, AccountKind::ClientApp);
+    let (phone, phone_ep) = (d.identity, d.endpoint);
     wait_grant(&mut app, &phone, "phone gets an account grant", |g| {
         g.is_some_and(|g| g["source"] == "account" && g["role"] == "owner")
     });
@@ -189,8 +100,8 @@ fn a_second_computer_on_the_account_gets_nothing() {
     let standin = PlusStandIn::start();
     let end = Endpoint::init("account-computer");
     let mut app = computer(&end, &standin, true);
-    let (other, _) = device(&standin, AccountKind::Computer);
-    let (phone, _) = device(&standin, AccountKind::ClientApp);
+    let other = device(&standin, AccountKind::Computer).identity;
+    let phone = device(&standin, AccountKind::ClientApp).identity;
     wait_grant(&mut app, &phone, "phone gets an account grant", |g| {
         g.is_some()
     });
@@ -202,7 +113,7 @@ fn deleting_the_account_drops_every_account_grant() {
     let standin = PlusStandIn::start();
     let end = Endpoint::init("account-delete");
     let mut app = computer(&end, &standin, true);
-    let (phone, _) = device(&standin, AccountKind::ClientApp);
+    let phone = device(&standin, AccountKind::ClientApp).identity;
     wait_grant(&mut app, &phone, "phone gets an account grant", |g| {
         g.is_some()
     });
@@ -217,13 +128,13 @@ fn a_new_key_chain_stops_account_access_until_signing_in_again() {
     let standin = PlusStandIn::start();
     let end = Endpoint::init("account-keychange");
     let mut app = computer(&end, &standin, true);
-    let (phone, _) = device(&standin, AccountKind::ClientApp);
+    let phone = device(&standin, AccountKind::ClientApp).identity;
     wait_grant(&mut app, &phone, "phone gets an account grant", |g| {
         g.is_some()
     });
     standin.new_account_chain();
     // The next list is signed by a key outside the pinned chain.
-    let (_, _) = device(&standin, AccountKind::ClientApp);
+    device(&standin, AccountKind::ClientApp);
     wait_grant(&mut app, &phone, "key changed drops grants", |g| {
         g.is_none()
     });
@@ -236,7 +147,7 @@ fn account_access_is_off_by_default() {
     let standin = PlusStandIn::start();
     let end = Endpoint::init("account-off");
     let mut app = computer(&end, &standin, false);
-    let (phone, _) = device(&standin, AccountKind::ClientApp);
+    let phone = device(&standin, AccountKind::ClientApp).identity;
     std::thread::sleep(Duration::from_secs(2));
     assert!(grant_of(&mut app, &phone).is_none());
     assert_eq!(app.call("account.status", json!({}))["state"], "off");
@@ -253,7 +164,7 @@ fn after_a_restart_nothing_is_granted_until_plus_answers() {
     let standin = PlusStandIn::start();
     let end = Endpoint::init("account-restart");
     let mut app = computer(&end, &standin, true);
-    let (phone, _) = device(&standin, AccountKind::ClientApp);
+    let phone = device(&standin, AccountKind::ClientApp).identity;
     wait_grant(&mut app, &phone, "phone gets an account grant", |g| {
         g.is_some()
     });
@@ -306,7 +217,7 @@ fn a_clock_moved_back_does_not_extend_account_access() {
         .approve(link["user_code"].as_str().unwrap())
         .unwrap();
     app.event("plus.link", |m| m["state"] == "approved");
-    let (phone, _) = device(&standin, AccountKind::ClientApp);
+    let phone = device(&standin, AccountKind::ClientApp).identity;
     wait_grant(&mut app, &phone, "phone gets an account grant", |g| {
         g.is_some()
     });
@@ -370,7 +281,8 @@ fn a_revocation_takes_effect_even_when_it_cannot_be_saved() {
         )],
     );
     app.hello();
-    let (phone, phone_ep) = device(&standin, AccountKind::ClientApp);
+    let d = device(&standin, AccountKind::ClientApp);
+    let (phone, phone_ep) = (d.identity, d.endpoint);
     wait_grant(&mut app, &phone, "phone gets an account grant", |g| {
         g.is_some()
     });
@@ -379,7 +291,7 @@ fn a_revocation_takes_effect_even_when_it_cannot_be_saved() {
     standin.unlink_endpoint(phone_ep);
     wait_grant(&mut app, &phone, "revoked in memory", |g| g.is_none());
     // While the save fails, no account grant is given.
-    let (other, _) = device(&standin, AccountKind::ClientApp);
+    let other = device(&standin, AccountKind::ClientApp).identity;
     std::thread::sleep(Duration::from_secs(3));
     assert!(grant_of(&mut app, &other).is_none());
     // Once saves work again, access resumes.
@@ -392,7 +304,7 @@ fn grant_remove_refuses_an_account_grant() {
     let standin = PlusStandIn::start();
     let end = Endpoint::init("account-remove");
     let (mut app, _) = computer_with_ep(&end, &standin, &[]);
-    let (phone, _) = device(&standin, AccountKind::ClientApp);
+    let phone = device(&standin, AccountKind::ClientApp).identity;
     wait_grant(&mut app, &phone, "phone gets an account grant", |g| {
         g.is_some()
     });
@@ -429,7 +341,7 @@ fn an_identical_list_after_the_monotonic_deadline_grants_nothing() {
         .approve(link["user_code"].as_str().unwrap())
         .unwrap();
     app.event("plus.link", |m| m["state"] == "approved");
-    let (phone, _) = device(&standin, AccountKind::ClientApp);
+    let phone = device(&standin, AccountKind::ClientApp).identity;
     wait_grant(&mut app, &phone, "phone gets an account grant", |g| {
         g.is_some()
     });
@@ -456,7 +368,7 @@ fn a_list_refreshed_at_the_same_order_reaches_the_computer_before_its_own_expire
     standin.set_account_list_secs(6);
     let end = Endpoint::init("account-refresh");
     let (mut app, _) = computer_with_ep(&end, &standin, &[]);
-    let (phone, _) = device(&standin, AccountKind::ClientApp);
+    let phone = device(&standin, AccountKind::ClientApp).identity;
     wait_grant(&mut app, &phone, "phone gets an account grant", |g| {
         g.is_some()
     });
@@ -479,7 +391,7 @@ fn damaged_state_fails_closed_until_relinked(name: &str, damage: impl Fn(&std::p
     let standin = PlusStandIn::start();
     let end = Endpoint::init(name);
     let mut app = computer(&end, &standin, true);
-    let (phone, _) = device(&standin, AccountKind::ClientApp);
+    let phone = device(&standin, AccountKind::ClientApp).identity;
     wait_grant(&mut app, &phone, "phone gets an account grant", |g| {
         g.is_some()
     });
@@ -575,7 +487,7 @@ fn damaged_state_and_an_old_link_gone_at_plus_need_one_relink() {
     let standin = PlusStandIn::start();
     let end = Endpoint::init("account-goneold");
     let (mut app, old) = computer_with_ep(&end, &standin, &[]);
-    let (phone, _) = device(&standin, AccountKind::ClientApp);
+    let phone = device(&standin, AccountKind::ClientApp).identity;
     wait_grant(&mut app, &phone, "phone gets an account grant", |g| {
         g.is_some()
     });
@@ -629,7 +541,7 @@ fn a_lost_state_missing_its_endpoint_stays_lost() {
     let standin = PlusStandIn::start();
     let end = Endpoint::init("account-lostnoep");
     let mut app = computer(&end, &standin, true);
-    let (phone, _) = device(&standin, AccountKind::ClientApp);
+    let phone = device(&standin, AccountKind::ClientApp).identity;
     wait_grant(&mut app, &phone, "phone gets an account grant", |g| {
         g.is_some()
     });
@@ -670,4 +582,184 @@ fn a_lost_state_missing_its_endpoint_stays_lost() {
     );
     let status = app.call("account.status", json!({}));
     assert_eq!(status["state"], "error", "{status}");
+}
+
+/// A roster already on its way when this computer unlinks: answered after
+/// the unlink, it installs nothing (no grant, no join notice), and the old
+/// grants go.
+#[test]
+fn a_roster_answered_after_a_local_unlink_grants_nothing() {
+    let standin = PlusStandIn::start();
+    let end = Endpoint::init("account-moved");
+    let mut app = computer(&end, &standin, true);
+    let first = device(&standin, AccountKind::ClientApp).identity;
+    wait_grant(&mut app, &first, "phone gets an account grant", |g| {
+        g.is_some()
+    });
+    // The next poll is held at Plus; its answer, once made, takes 3 s.
+    std::thread::sleep(Duration::from_millis(1500));
+    standin.set_answer_delay_ms("/v1/account/devices", 3000);
+    let second = device(&standin, AccountKind::ClientApp).identity;
+    std::thread::sleep(Duration::from_millis(500));
+    app.call("plus.unlink", json!({}));
+    wait_grant(&mut app, &first, "the old link's grant goes", |g| {
+        g.is_none()
+    });
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(grant_of(&mut app, &second).is_none());
+    let joined = app.events("account.joined");
+    assert!(
+        !joined.iter().any(|e| e["identity"] == second.as_str()),
+        "the roster answered after the unlink was installed: {joined:?}"
+    );
+}
+
+/// An unlink that races a grant install: the install pauses after its last
+/// check (under the host's lock), the computer unlinks meanwhile, and once
+/// the unlink has returned no account grant is left, nor appears.
+#[test]
+fn an_unlink_racing_a_grant_install_leaves_no_grant() {
+    let standin = PlusStandIn::start();
+    let end = Endpoint::init("account-race");
+    let pause = end.dir.join("install-pause");
+    let url = standin.url();
+    let mut app = end.app_raw(
+        "account",
+        &[
+            ("PLUS_URL", url.as_str()),
+            ("PLUS_RETRY_FIRST_MS", "100"),
+            ("PLUS_ACCOUNT_POLL_SECS", "1"),
+            ("ACCOUNT_ACCESS", "1"),
+        ],
+        0,
+        &[("MOUSSE_HELPER_TEST_ACCOUNT_INSTALL_PAUSE", pause.as_path())],
+    );
+    app.hello();
+    let link = app.call("plus.link.start", json!({}));
+    standin
+        .approve(link["user_code"].as_str().unwrap())
+        .unwrap();
+    app.event("plus.link", |m| m["state"] == "approved");
+    let first = device(&standin, AccountKind::ClientApp).identity;
+    wait_grant(&mut app, &first, "phone gets an account grant", |g| {
+        g.is_some()
+    });
+    // The next install pauses between its last check and the grants.
+    std::fs::write(&pause, b"").unwrap();
+    let second = device(&standin, AccountKind::ClientApp).identity;
+    std::thread::sleep(Duration::from_millis(1500));
+    app.call("plus.unlink", json!({}));
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        let grants = app.call("grants.list", json!({}));
+        let account: Vec<&Value> = grants["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|g| g["source"] == "account")
+            .collect();
+        assert!(
+            account.is_empty(),
+            "an account grant after the unlink returned ({first}, {second}): {account:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// An unlink whose answer is late while the app approves a new link: the
+/// late unlink ends only the link it started with, so the new link and its
+/// account grants stay.
+#[test]
+fn a_late_unlink_leaves_a_newer_link_and_its_grants() {
+    let standin = PlusStandIn::start();
+    let end = Endpoint::init("account-lateunlink");
+    let (mut app, old) = computer_with_ep(&end, &standin, &[]);
+    let phone = device(&standin, AccountKind::ClientApp).identity;
+    wait_grant(&mut app, &phone, "phone gets an account grant", |g| {
+        g.is_some()
+    });
+    // Plus unlinks at once; its answer takes 3 s.
+    standin.set_answer_delay_ms("/v1/endpoint/unlink", 3_000);
+    let unlink = app.start("plus.unlink", json!({}));
+    std::thread::sleep(Duration::from_millis(500));
+    let link = app.call("plus.link.start", json!({}));
+    let new = standin
+        .approve(link["user_code"].as_str().unwrap())
+        .unwrap();
+    assert_ne!(new, old);
+    let reply = app.reply(unlink);
+    assert!(reply.get("error").is_none(), "{reply}");
+    let status = app.call("plus.status", json!({}));
+    assert_eq!(status["linked"], json!(true), "{status}");
+    wait_grant(&mut app, &phone, "granted under the new link", |g| {
+        g.is_some_and(|g| g["source"] == "account")
+    });
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        assert!(
+            grant_of(&mut app, &phone).is_some(),
+            "the new link's grant went"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The watchdog reads an expired deadline and pauses before acting; the
+/// computer links again meanwhile and installs fresh grants. Released, the
+/// old timer ends nothing of the new binding.
+#[test]
+fn an_old_expiry_never_ends_a_new_bindings_grants() {
+    let standin = PlusStandIn::start();
+    standin.set_account_list_secs(60);
+    let end = Endpoint::init("account-oldexpiry");
+    let pause = end.dir.join("expiry-pause");
+    let url = standin.url();
+    let mut app = end.app_raw(
+        "account",
+        &[
+            ("PLUS_URL", url.as_str()),
+            ("PLUS_RETRY_FIRST_MS", "100"),
+            ("PLUS_ACCOUNT_POLL_SECS", "1"),
+            ("ACCOUNT_ACCESS", "1"),
+        ],
+        0,
+        &[
+            ("MOUSSE_HELPER_MANUAL_CLOCK", std::path::Path::new("1")),
+            ("MOUSSE_HELPER_TEST_ACCOUNT_EXPIRY_PAUSE", pause.as_path()),
+        ],
+    );
+    app.hello();
+    let link = app.call("plus.link.start", json!({}));
+    standin
+        .approve(link["user_code"].as_str().unwrap())
+        .unwrap();
+    app.event("plus.link", |m| m["state"] == "approved");
+    let phone = device(&standin, AccountKind::ClientApp).identity;
+    wait_grant(&mut app, &phone, "phone gets an account grant", |g| {
+        g.is_some()
+    });
+    // The list's 60 s pass on the monotonic clock; the watchdog sees the
+    // expired deadline and pauses before acting on it.
+    std::fs::write(&pause, b"").unwrap();
+    app.call("test.clock", json!({"advance_mono_ms": 61_000}));
+    std::thread::sleep(Duration::from_millis(1_500));
+    // Linked again (a new binding): fresh grants with a fresh deadline.
+    let link = app.call("plus.link.start", json!({}));
+    standin
+        .approve(link["user_code"].as_str().unwrap())
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    wait_grant(&mut app, &phone, "granted under the new binding", |g| {
+        g.is_some_and(|g| g["source"] == "account")
+    });
+    // The old timer goes on.
+    std::fs::remove_file(&pause).unwrap();
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        assert!(
+            grant_of(&mut app, &phone).is_some(),
+            "the old expiry ended the new binding's grant"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }

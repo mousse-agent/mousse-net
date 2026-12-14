@@ -779,12 +779,18 @@ pub async fn run(
         // the rest of Plus.
         if crate::limits::helper().account_access() == 1 {
             plus.set_link_kind(1);
-            engine.attach_account(crate::plus::account::Account::new(
+            let account = crate::plus::account::Account::new(
                 endpoint.dir(),
                 key_storage,
                 endpoint.endpoint_id(),
                 plus.endpoint_id(),
-            ));
+            );
+            // A link change (unlink, a new link) ends the account binding
+            // before it happens: under the host's install lock, so no
+            // account grant checked under the old link outlives it.
+            let (a, host) = (account.clone(), engine.host.clone());
+            plus.on_link_change(std::sync::Arc::new(move || a.end_binding(&host)));
+            engine.attach_account(account);
         }
     }
     let app = if opts.app {
