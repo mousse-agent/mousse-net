@@ -173,6 +173,12 @@ impl Engine {
         }
     }
 
+    /// This host's current signed manifest envelope, from the relay
+    /// client, if it has one.
+    pub fn manifest(&self) -> Option<Vec<u8>> {
+        self.pairs.get().and_then(|p| p.manifest())
+    }
+
     /// The Plus client, if Plus is set up.
     pub fn plus(&self) -> Option<&Arc<Plus>> {
         self.plus.get()

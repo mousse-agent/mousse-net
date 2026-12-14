@@ -51,7 +51,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use mousse_net_core::grants::GrantId;
+use mousse_net_core::grants::{GrantId, GrantSource};
 use mousse_net_core::identity::{IdentityPublicKey, IdentityRecord, PublicKey};
 use mousse_net_core::manifest::{Envelope, Manifest, ManifestRoute, MANIFEST_ROUTES_MAX};
 use mousse_net_core::mux::PriorityClass;
@@ -930,14 +930,24 @@ fn listed_callers_in(shared: &Shared, keys: &[GrantKey]) -> (Vec<(u64, [u8; 32])
     let mut listed = Vec::new();
     let mut over = Vec::new();
     for g in grants {
-        let identity = hex(g.identity.as_bytes());
-        let Some(k) = keys
-            .iter()
-            .find(|k| k.grant == g.id.0 && k.identity == identity)
-        else {
-            continue;
+        let fp = if g.source == GrantSource::Local {
+            let identity = hex(g.identity.as_bytes());
+            let Some(k) = keys
+                .iter()
+                .find(|k| k.grant == g.id.0 && k.identity == identity)
+            else {
+                continue;
+            };
+            fixed::<32>(&k.caller)
+        } else {
+            // A client app on the Plus account: both sides derive its
+            // caller key (docs/account-trust-design.md §7.1).
+            shared
+                .engine
+                .account()
+                .and_then(|a| a.caller_fingerprint(&g.identity))
         };
-        let Some(fp) = fixed::<32>(&k.caller) else {
+        let Some(fp) = fp else {
             continue;
         };
         if listed.len() < ALLOW_CALLERS_MAX {
@@ -1334,6 +1344,13 @@ async fn read_one(stream: mousse_net_io::StreamReader, max: usize) -> Option<Vec
 }
 
 /// Host: a caller enrolls its caller key for this pairing.
+/// Whether `mousse-keys` may enroll a caller key for `grant`: pairing
+/// grants only. An account grant's caller key and slot come from the
+/// account pair secret (docs/account-trust-design.md §7.1).
+fn keys_allowed(grant: &mousse_net_core::grants::Grant) -> bool {
+    grant.source == GrantSource::Local || cfg!(mousse_control = "account-keys-enroll")
+}
+
 pub async fn serve_keys(shared: Arc<Shared>, conn: Arc<Connection>, stream: MuxStream) {
     let (reader, writer) = stream.split();
     let peer = short_id(conn.peer());
@@ -1353,6 +1370,13 @@ pub async fn serve_keys(shared: Arc<Shared>, conn: Arc<Connection>, stream: MuxS
         refuse(ErrorCode::RefusedStream, "no live grant on the connection");
         return;
     };
+    if !keys_allowed(&grant) {
+        refuse(
+            ErrorCode::RefusedStream,
+            "an account grant derives its keys; it has none to enroll",
+        );
+        return;
+    }
     crate::peer::crash_point("keys-grant-read");
     let Ok(seed) = shared.relay.seed() else {
         refuse(ErrorCode::RefusedStream, "no relay seed");
@@ -3080,6 +3104,38 @@ fn end_overlaps(shared: &Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `mousse-keys` enrolls keys for pairing grants only; an account
+    /// grant's are derived (docs/account-trust-design.md §7.1).
+    #[test]
+    fn mousse_keys_refuses_an_account_grant() {
+        use mousse_net_core::account::{AccountId, EndpointId};
+        use mousse_net_core::grants::{Grant, GrantId, OwnerRef, Role};
+        use mousse_net_core::identity::SoftwareKey;
+        let key = SoftwareKey::from_secret_bytes(&[3; 32])
+            .unwrap()
+            .public_key();
+        let grant = |source| Grant {
+            id: GrantId(1),
+            identity: key,
+            name: "phone".into(),
+            role: Role::owner(),
+            revision: 1,
+            source,
+            authorizing_owner: OwnerRef([1; 16]),
+            adopted_into: None,
+            granted_at: mousse_net_core::UnixTime(0),
+            expires_at: None,
+            enrolled_by: None,
+            direct: false,
+        };
+        assert!(keys_allowed(&grant(GrantSource::Local)));
+        assert!(!keys_allowed(&grant(GrantSource::Account {
+            account: AccountId([1; 16]),
+            endpoint: EndpointId([2; 16]),
+            agreement: key,
+        })));
+    }
 
     /// A relayed pipe that passed step 1 and was not let in: the pinned
     /// host's own refusal ends the relay tries at once, so no later address

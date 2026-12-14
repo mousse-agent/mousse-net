@@ -7,6 +7,7 @@ use std::time::Duration;
 use mousse_net_core::cbor::Value;
 
 use crate::client::{Failure, Plus};
+use crate::http::Gate;
 use crate::proto::map;
 
 /// The API minor that serves account trust.
@@ -53,15 +54,40 @@ impl Plus {
         request_id: [u8; 16],
         envelope: &[u8],
     ) -> Result<(), Failure> {
+        self.member(None, request_id, envelope).await
+    }
+
+    /// [`Plus::account_member`] for `endpoint` only, while `still` holds:
+    /// checked before the token, before each request and, with the
+    /// connection up, right before it is written. Otherwise nothing is sent:
+    /// `NotLinked`.
+    pub async fn account_member_for(
+        &self,
+        endpoint: [u8; 16],
+        still: Gate<'_>,
+        request_id: [u8; 16],
+        envelope: &[u8],
+    ) -> Result<(), Failure> {
+        self.member(Some((endpoint, still)), request_id, envelope)
+            .await
+    }
+
+    async fn member(
+        &self,
+        bound: Option<([u8; 16], Gate<'_>)>,
+        request_id: [u8; 16],
+        envelope: &[u8],
+    ) -> Result<(), Failure> {
         let body = map(vec![
             (1, Value::Bytes(request_id.to_vec())),
             (2, Value::Bytes(envelope.to_vec())),
         ]);
-        self.bearer_at(
+        self.bearer_bound(
             "/v1/account/member",
             Some(&body),
             ACCOUNT_MINOR,
             Duration::ZERO,
+            bound,
         )
         .await?;
         Ok(())
@@ -72,6 +98,28 @@ impl Plus {
     /// request until the list changes.
     pub async fn account_devices(
         &self,
+        known: Option<(u64, u64)>,
+        wait_secs: u64,
+    ) -> Result<Vec<u8>, Failure> {
+        self.devices(None, known, wait_secs).await
+    }
+
+    /// [`Plus::account_devices`] for `endpoint` only, while `still` holds,
+    /// as [`Plus::account_member_for`].
+    pub async fn account_devices_for(
+        &self,
+        endpoint: [u8; 16],
+        still: Gate<'_>,
+        known: Option<(u64, u64)>,
+        wait_secs: u64,
+    ) -> Result<Vec<u8>, Failure> {
+        self.devices(Some((endpoint, still)), known, wait_secs)
+            .await
+    }
+
+    async fn devices(
+        &self,
+        bound: Option<([u8; 16], Gate<'_>)>,
         known: Option<(u64, u64)>,
         wait_secs: u64,
     ) -> Result<Vec<u8>, Failure> {
@@ -86,11 +134,12 @@ impl Plus {
         }
         let body = map(fields);
         let answer = self
-            .bearer_at(
+            .bearer_bound(
                 "/v1/account/devices",
                 Some(&body),
                 ACCOUNT_MINOR,
                 Duration::from_secs(wait),
+                bound,
             )
             .await?;
         Ok(answer.bytes(1)?)

@@ -33,6 +33,9 @@ use crate::{ms, Log, Settings};
 /// The client's file, in the endpoint's folder.
 pub const PLUS_FILE: &str = "plus.json";
 
+/// See [`Plus::on_link_change`].
+pub type LinkHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Why a Plus call failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
@@ -194,7 +197,9 @@ pub struct Plus {
     key: Mutex<Option<Arc<dyn PlusSigner>>>,
     settings: Settings,
     log: Log,
-    token: Mutex<Option<(String, u64)>>,
+    /// The bearer token, with the endpoint it was minted for and its
+    /// expiry.
+    token: Mutex<Option<([u8; 16], String, u64)>>,
     file: Mutex<()>,
     events: mpsc::UnboundedSender<Json>,
     polling: Mutex<bool>,
@@ -202,6 +207,12 @@ pub struct Plus {
     outage: Mutex<Option<u64>>,
     /// The account kind a new link declares (account trust, API 1.1).
     link_kind: Mutex<Option<u64>>,
+    /// Told before the link changes (approval, unlink, a forgotten link).
+    link_hook: Mutex<Option<LinkHook>>,
+    /// Every change of the link held (approval, unlink, forgetting) runs
+    /// under this lock: the check of which link is held, the hook and the
+    /// change, as one step.
+    link_mutation: Mutex<()>,
 }
 
 fn platform() -> String {
@@ -264,6 +275,8 @@ impl Plus {
             polling: Mutex::new(false),
             outage: Mutex::new(None),
             link_kind: Mutex::new(None),
+            link_hook: Mutex::new(None),
+            link_mutation: Mutex::new(()),
         });
         Ok(Some(plus))
     }
@@ -380,8 +393,28 @@ impl Plus {
             .map_err(|e| Failure::Local(format!("Plus key: {e}")))
     }
 
+    /// Whoever binds work to the link (account trust) is told before the
+    /// link changes: the hook runs while the old link is still the one held,
+    /// and the change is made only after it returns.
+    pub fn on_link_change(&self, hook: LinkHook) {
+        *self.link_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    fn link_changing(&self) {
+        let hook = self
+            .link_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     /// Forget the link made with a lost key.
     fn forget_link(&self) -> Result<(), Failure> {
+        let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        self.link_changing();
         *self.token.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.update(|f| {
             f.endpoint_id = None;
@@ -438,10 +471,28 @@ impl Plus {
         minor: u32,
         extra: Duration,
     ) -> Result<Answer, Failure> {
+        self.call_gated(path, body, auth, minor, extra, None).await
+    }
+
+    /// [`Plus::call_at`] with a transport gate (asked right before the
+    /// request is written); a withdrawn request is `NotLinked` and says
+    /// nothing about whether Plus can be reached.
+    async fn call_gated(
+        &self,
+        path: &str,
+        body: Option<&[u8]>,
+        auth: Option<&str>,
+        minor: u32,
+        extra: Duration,
+        gate: Option<crate::http::Gate<'_>>,
+    ) -> Result<Answer, Failure> {
         let response = self
             .transport
-            .request_at(path, body, auth, minor, extra)
+            .request_gated(path, body, auth, minor, extra, gate)
             .await;
+        if matches!(response, Err(TransportError::Withdrawn)) {
+            return Err(Failure::NotLinked);
+        }
         self.note_reached(response.is_ok());
         let response = response.map_err(Failure::Transport)?;
         if !(200..300).contains(&response.status) {
@@ -462,18 +513,25 @@ impl Plus {
             .ok_or_else(|| Failure::Local("stored endpoint id".into()))
     }
 
-    async fn token(&self, fresh: bool) -> Result<String, Failure> {
+    /// A bearer token for the linked endpoint; with `only`, for that
+    /// endpoint and no other (`NotLinked` once the link has moved on).
+    async fn token(&self, fresh: bool, only: Option<[u8; 16]>) -> Result<String, Failure> {
         let now = self.now();
+        let linked = self.linked_id()?;
+        if only.is_some_and(|e| e != linked) {
+            return Err(Failure::NotLinked);
+        }
         if !fresh {
-            if let Some((t, exp)) = self.token.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-                if now < exp {
+            if let Some((ep, t, exp)) = self.token.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            {
+                if ep == linked && now < exp {
                     return Ok(t);
                 }
             }
         }
         // The key first: a lost one unlinks.
         let key = self.key()?;
-        let endpoint = self.linked_id()?;
+        let endpoint = linked;
         let nonce = random_bytes::<16>();
         let body =
             proto::token_request(&*key, &endpoint, &self.transport.origin().text, now, &nonce)
@@ -481,7 +539,11 @@ impl Plus {
         let answer = self.call("/v1/token", Some(&body), None).await?;
         let token = answer.text(1)?;
         let expires = answer.uint(2)?;
-        *self.token.lock().unwrap_or_else(|e| e.into_inner()) = Some((token.clone(), expires));
+        *self.token.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((endpoint, token.clone(), expires));
+        if only.is_some() && self.linked_id().ok() != Some(endpoint) {
+            return Err(Failure::NotLinked);
+        }
         Ok(token)
     }
 
@@ -500,13 +562,52 @@ impl Plus {
         minor: u32,
         extra: Duration,
     ) -> Result<Answer, Failure> {
-        let token = self.token(false).await?;
+        self.bearer_bound(path, body, minor, extra, None).await
+    }
+
+    /// [`Plus::bearer_at`], bound (when `bound` is given) to one endpoint
+    /// and a caller's fence: the token sent, and the one a 401 is renewed
+    /// with, are that endpoint's, and the fence is asked before every
+    /// request. Once the link has moved on or the fence says no, nothing
+    /// more is sent: `NotLinked`.
+    pub(crate) async fn bearer_bound(
+        &self,
+        path: &str,
+        body: Option<&[u8]>,
+        minor: u32,
+        extra: Duration,
+        bound: Option<([u8; 16], &(dyn Fn() -> bool + Sync))>,
+    ) -> Result<Answer, Failure> {
+        let only = bound.map(|(endpoint, _)| endpoint);
+        let open = || match bound {
+            Some((endpoint, fence)) => self.linked_id().ok() == Some(endpoint) && fence(),
+            None => true,
+        };
+        let still = || {
+            if open() {
+                Ok(())
+            } else {
+                Err(Failure::NotLinked)
+            }
+        };
+        // Asked again by the transport once connected, right before the
+        // request is written.
+        let gate: Option<crate::http::Gate<'_>> = bound.map(|_| &open as _);
+        still()?;
+        let token = self.token(false, only).await?;
+        still()?;
         let auth = format!("Bearer {token}");
-        match self.call_at(path, body, Some(&auth), minor, extra).await {
+        match self
+            .call_gated(path, body, Some(&auth), minor, extra, gate)
+            .await
+        {
             Err(Failure::Plus(e)) if e.status == 401 => {
-                let token = self.token(true).await?;
+                still()?;
+                let token = self.token(true, only).await?;
+                still()?;
                 let auth = format!("Bearer {token}");
-                self.call_at(path, body, Some(&auth), minor, extra).await
+                self.call_gated(path, body, Some(&auth), minor, extra, gate)
+                    .await
             }
             other => other,
         }
@@ -680,6 +781,10 @@ impl Plus {
     }
 
     fn finish_link(&self, result: &str, endpoint: Option<[u8; 16]>) {
+        let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        if endpoint.is_some() {
+            self.link_changing();
+        }
         let saved = self.update(|f| {
             f.link = None;
             f.link_result = Some(result.to_owned());
@@ -760,9 +865,28 @@ impl Plus {
 
     /// `plus.unlink`: Plus stops serving this endpoint. Its slots and inbox
     /// go at Plus; grants and pins here are untouched.
+    ///
+    /// Bound to the link it started with: sent with that link's bearer,
+    /// and here it clears that link only, if it is still the one held when
+    /// Plus answers (a newer link approved meanwhile stays, its binding
+    /// untouched).
     pub async fn unlink(&self) -> Result<(), Failure> {
+        let start = self.linked_id()?;
         let body = map(vec![(1, Value::Bytes(random_bytes::<16>().to_vec()))]);
-        self.bearer("/v1/endpoint/unlink", Some(&body)).await?;
+        let always = || true;
+        self.bearer_bound(
+            "/v1/endpoint/unlink",
+            Some(&body),
+            0,
+            Duration::ZERO,
+            Some((start, &always)),
+        )
+        .await?;
+        let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        if self.linked_id().ok() != Some(start) {
+            return Ok(());
+        }
+        self.link_changing();
         *self.token.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.update(|f| {
             f.endpoint_id = None;
@@ -911,6 +1035,24 @@ impl Plus {
     /// A bearer `POST` for the directory and mailbox (E-L3).
     pub async fn post_bearer(&self, path: &str, body: &[u8]) -> Result<Answer, Failure> {
         self.bearer(path, Some(body)).await
+    }
+
+    /// [`Plus::post_bearer`] for `endpoint` only, while `still` holds: the
+    /// token, and the one a refused token is renewed with, are that
+    /// endpoint's, and `still` is asked before every request. When the link
+    /// has moved to another endpoint, or `still` says no, nothing more is
+    /// sent and the answer is `NotLinked`. For work that belongs to one
+    /// link (account directory slots), so a write for an old link never
+    /// goes out under a new one.
+    pub async fn post_bearer_for(
+        &self,
+        endpoint: [u8; 16],
+        path: &str,
+        body: &[u8],
+        still: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Answer, Failure> {
+        self.bearer_bound(path, Some(body), 0, Duration::ZERO, Some((endpoint, still)))
+            .await
     }
 
     /// An anonymous `POST` (directory reads).
@@ -1103,6 +1245,229 @@ mod tests {
             }
         }
         assert_eq!(failures.load(Ordering::SeqCst), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A bearer call bound to one endpoint sends nothing for another, and
+    /// a refused token is renewed and sent again only while the caller's
+    /// fence still holds.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bound_bearer_call_never_goes_out_under_another_link() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(10);
+        let dir = std::env::temp_dir().join(format!(
+            "mousse-plus-client-bound-{}-{}",
+            std::process::id(),
+            hex(&random_bytes::<4>())
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let keys = FlakyKeys {
+            key: SoftwareKey::generate(&mut mousse_net_io::rng::os_rng()),
+            failures: Arc::new(AtomicUsize::new(0)),
+        };
+        let settings = Settings {
+            retry_first_ms: 10,
+            retry_max_ms: 20,
+            ..Settings::default()
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let plus = Plus::open(
+            Some(&standin.url()),
+            &dir,
+            Arc::new(mousse_net_io::SystemClock::new()),
+            Box::new(keys),
+            settings,
+            crate::no_log(),
+            tx,
+        )
+        .unwrap()
+        .unwrap();
+        let link = plus.link_start().await.unwrap();
+        standin.approve(&link.user_code).unwrap();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+                .await
+                .expect("plus.link in time")
+                .unwrap();
+            if ev["ev"] == "plus.link" {
+                break;
+            }
+        }
+        let me = plus.endpoint_id().unwrap();
+        let list = proto::map(vec![]);
+        let always = || true;
+        // Another endpoint: no token, no request.
+        let mut other = me;
+        other[0] ^= 1;
+        let r = plus
+            .post_bearer_for(other, "/v1/dir/list", &list, &always)
+            .await;
+        assert!(matches!(r, Err(Failure::NotLinked)), "{:?}", r.err());
+        assert_eq!(standin.request_count("/v1/token"), 0);
+        assert_eq!(standin.request_count("/v1/dir/list"), 0);
+        // Its own endpoint: sent.
+        plus.post_bearer_for(me, "/v1/dir/list", &list, &always)
+            .await
+            .unwrap();
+        assert_eq!(standin.request_count("/v1/dir/list"), 1);
+        // The fence gone before the call: nothing sent.
+        let never = || false;
+        let r = plus
+            .post_bearer_for(me, "/v1/dir/list", &list, &never)
+            .await;
+        assert!(matches!(r, Err(Failure::NotLinked)), "{:?}", r.err());
+        assert_eq!(standin.request_count("/v1/dir/list"), 1);
+        // The account routes bound the same way: the member post and the
+        // device poll go out for this link only.
+        let r = plus.account_member_for(other, &always, [9; 16], b"x").await;
+        assert!(matches!(r, Err(Failure::NotLinked)), "{:?}", r.err());
+        let r = plus.account_devices_for(other, &always, None, 0).await;
+        assert!(matches!(r, Err(Failure::NotLinked)), "{:?}", r.err());
+        let r = plus.account_devices_for(me, &never, None, 0).await;
+        assert!(matches!(r, Err(Failure::NotLinked)), "{:?}", r.err());
+        assert_eq!(standin.request_count("/v1/account/member"), 0);
+        assert_eq!(standin.request_count("/v1/account/devices"), 0);
+        // A refused token, and the fence gone by the time it is renewed:
+        // the request is not sent again.
+        standin.fail_next("/v1/dir/list", "unauthorized", 401, None);
+        let asked = AtomicUsize::new(0);
+        // Open for the first request's three looks (before and after its
+        // token, and at write time), closed from the renewal on.
+        let once = || asked.fetch_add(1, Ordering::SeqCst) < 3;
+        let r = plus.post_bearer_for(me, "/v1/dir/list", &list, &once).await;
+        assert!(r.is_err());
+        assert_eq!(standin.request_count("/v1/dir/list"), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Whoever binds work to the link hears of every link change before
+    /// it happens: on approval and on unlink, while the old link is still
+    /// the one held.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_change_is_announced_before_it_happens() {
+        use std::sync::Mutex as StdMutex;
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(10);
+        let dir = std::env::temp_dir().join(format!(
+            "mousse-plus-client-hook-{}-{}",
+            std::process::id(),
+            hex(&random_bytes::<4>())
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let keys = FlakyKeys {
+            key: SoftwareKey::generate(&mut mousse_net_io::rng::os_rng()),
+            failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let plus = Plus::open(
+            Some(&standin.url()),
+            &dir,
+            Arc::new(mousse_net_io::SystemClock::new()),
+            Box::new(keys),
+            Settings {
+                retry_first_ms: 10,
+                retry_max_ms: 20,
+                ..Settings::default()
+            },
+            crate::no_log(),
+            tx,
+        )
+        .unwrap()
+        .unwrap();
+        let seen: Arc<StdMutex<Vec<Option<[u8; 16]>>>> = Arc::default();
+        let (s, p) = (seen.clone(), plus.clone());
+        plus.on_link_change(Arc::new(move || s.lock().unwrap().push(p.endpoint_id())));
+        let link = plus.link_start().await.unwrap();
+        standin.approve(&link.user_code).unwrap();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+                .await
+                .expect("plus.link in time")
+                .unwrap();
+            if ev["ev"] == "plus.link" {
+                break;
+            }
+        }
+        // Approval: heard before the new link was held.
+        assert_eq!(*seen.lock().unwrap(), vec![None]);
+        let me = plus.endpoint_id().unwrap();
+        plus.unlink().await.unwrap();
+        // Unlink: heard while the old link was still held.
+        assert_eq!(*seen.lock().unwrap(), vec![None, Some(me)]);
+        assert_eq!(plus.endpoint_id(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An unlink whose answer is late, while a new link is approved: the
+    /// unlink ends only the link it started with. The new link stays, and
+    /// its binding is not ended by the old unlink.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_unlink_never_clears_a_newer_link() {
+        use std::sync::Mutex as StdMutex;
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(10);
+        let dir = std::env::temp_dir().join(format!(
+            "mousse-plus-client-late-{}-{}",
+            std::process::id(),
+            hex(&random_bytes::<4>())
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let keys = FlakyKeys {
+            key: SoftwareKey::generate(&mut mousse_net_io::rng::os_rng()),
+            failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let plus = Plus::open(
+            Some(&standin.url()),
+            &dir,
+            Arc::new(mousse_net_io::SystemClock::new()),
+            Box::new(keys),
+            Settings {
+                retry_first_ms: 10,
+                retry_max_ms: 20,
+                ..Settings::default()
+            },
+            crate::no_log(),
+            tx,
+        )
+        .unwrap()
+        .unwrap();
+        async fn approved(rx: &mut mpsc::UnboundedReceiver<Json>) {
+            loop {
+                let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+                    .await
+                    .expect("plus.link in time")
+                    .unwrap();
+                if ev["ev"] == "plus.link" && ev["state"] == "approved" {
+                    break;
+                }
+            }
+        }
+        let link = plus.link_start().await.unwrap();
+        standin.approve(&link.user_code).unwrap();
+        approved(&mut rx).await;
+        let old = plus.endpoint_id().unwrap();
+        let seen: Arc<StdMutex<Vec<Option<[u8; 16]>>>> = Arc::default();
+        let (s, p) = (seen.clone(), plus.clone());
+        plus.on_link_change(Arc::new(move || s.lock().unwrap().push(p.endpoint_id())));
+        // Plus unlinks at once, but its answer takes 2 s.
+        standin.set_answer_delay_ms("/v1/endpoint/unlink", 2_000);
+        let p = plus.clone();
+        let unlink = tokio::spawn(async move { p.unlink().await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let link = plus.link_start().await.unwrap();
+        let new = standin.approve(&link.user_code).unwrap();
+        assert_ne!(new, old);
+        approved(&mut rx).await;
+        assert_eq!(plus.endpoint_id(), Some(new));
+        unlink.await.unwrap().unwrap();
+        // The new link stays, and only its approval ended a binding.
+        assert_eq!(plus.endpoint_id(), Some(new));
+        assert_eq!(*seen.lock().unwrap(), vec![Some(old)]);
         let _ = fs::remove_dir_all(&dir);
     }
 
