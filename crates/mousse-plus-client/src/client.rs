@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use mousse_net_core::identity::{PublicKey, SoftwareKey};
 use mousse_net_io::rng::random_bytes;
-use mousse_net_io::store::{hex, unhex, write_atomic};
+use mousse_net_io::store::{hex, unhex, write_atomic, write_atomic_checked};
 use mousse_net_io::Clock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
@@ -283,7 +283,9 @@ pub struct Plus {
     token: Mutex<Option<([u8; 16], String, u64)>>,
     file: Mutex<()>,
     events: mpsc::UnboundedSender<Json>,
-    polling: Mutex<bool>,
+    /// A poll task runs (`.0`), and a link was started while it was
+    /// ending (`.1`): [`Plus::poll_done`] then polls it.
+    polling: Mutex<(bool, bool)>,
     /// Plus could not be reached since this time (Unix seconds).
     outage: Mutex<Option<u64>>,
     /// The account kind a new link declares (account trust, API 1.1).
@@ -388,7 +390,7 @@ impl Plus {
             token: Mutex::new(None),
             file: Mutex::new(()),
             events,
-            polling: Mutex::new(false),
+            polling: Mutex::new((false, false)),
             outage: Mutex::new(None),
             link_kind: Mutex::new(None),
             link_hook: Mutex::new(None),
@@ -448,6 +450,27 @@ impl Plus {
         let bytes = serde_json::to_vec(&file).map_err(|e| Failure::Local(e.to_string()))?;
         write_atomic(&self.path(), &bytes).map_err(|e| Failure::Local(e.to_string()))?;
         Ok(out)
+    }
+
+    /// [`Plus::update`] for a change that may decide to write nothing
+    /// (`None`), telling a failed save that left the file as it was
+    /// (`false`) from one whose replacement readers see already but that
+    /// was not made durable (`true`).
+    fn update_checked<T>(
+        &self,
+        change: impl FnOnce(&mut PlusFile) -> Option<T>,
+    ) -> Result<Option<T>, (Failure, bool)> {
+        let _lock = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        let mut file = self.load();
+        let Some(out) = change(&mut file) else {
+            return Ok(None);
+        };
+        file.version = 1;
+        let bytes =
+            serde_json::to_vec(&file).map_err(|e| (Failure::Local(e.to_string()), false))?;
+        write_atomic_checked(&self.path(), &bytes)
+            .map_err(|e| (Failure::Local(e.error.to_string()), e.in_place))?;
+        Ok(Some(out))
     }
 
     fn now(&self) -> u64 {
@@ -772,32 +795,51 @@ impl Plus {
     /// opens the verify URL, as before. An older Plus answers `invalid` to
     /// keys 4 and 5; the start is then sent once more without them.
     pub async fn link_start(self: &Arc<Self>) -> Result<StoredLink, Failure> {
+        self.link_start_to(ReturnTarget::Loopback).await
+    }
+
+    /// [`Plus::link_start`] with the return target the browser comes back
+    /// to: the helper's loopback listener, or the phone app's own link
+    /// (`com.ryspa.mousse:/plus/return`), which the app hands to
+    /// [`Plus::link_code`]. Both send the same verifier hash.
+    pub async fn link_start_to(
+        self: &Arc<Self>,
+        target: ReturnTarget,
+    ) -> Result<StoredLink, Failure> {
         let key = self.key()?;
         let plus_key = key.public_key();
         let platform = platform();
         let verifier = random_bytes::<32>();
         let verifier_hash: [u8; 32] = Sha256::digest(verifier).into();
-        let mut listener = match link_return::Listener::bind().await {
-            Ok(l) => Some(l),
-            Err(e) => {
-                (self.log)(&format!(
-                    "Plus link: no loopback listener ({e}); linking with the typed code"
-                ));
-                None
-            }
+        let mut listener = None;
+        let target = match target {
+            ReturnTarget::Loopback => match link_return::Listener::bind().await {
+                Ok(l) => {
+                    let t = l.target();
+                    listener = Some(l);
+                    Some(t)
+                }
+                Err(e) => {
+                    (self.log)(&format!(
+                        "Plus link: no loopback listener ({e}); linking with the typed code"
+                    ));
+                    None
+                }
+            },
+            ReturnTarget::AppLink => Some(proto::APP_RETURN_TARGET.to_owned()),
         };
-        let target = listener.as_ref().map(link_return::Listener::target);
-        let returning = target.as_deref().map(|t| (t, &verifier_hash));
+        let mut returning = target.as_deref().map(|t| (t, &verifier_hash));
         let mut answer = self.start_call(&plus_key, &platform, returning).await;
         if returning.is_some() && refuses_return(&answer) {
             (self.log)(
                 "Plus link: Plus takes no return target (an older Plus); linking with the typed code",
             );
             listener = None;
+            returning = None;
             answer = self.start_call(&plus_key, &platform, None).await;
         }
         let answer = answer?;
-        let browser_url = match listener {
+        let browser_url = match returning {
             Some(_) => self
                 .browser_url(&answer)?
                 .map(|url| format!("{url}#v={}", base64url(&verifier))),
@@ -960,23 +1002,25 @@ impl Plus {
             .filter(|l| l.browser_url.is_some() && id.is_none_or(|id| id == l.id))
             .ok_or(Failure::NoLink)?;
         let pasted = id.is_none();
-        let taken = self.change_codes(&link.id, |c| {
-            if c.rejected.iter().any(|r| r == code) {
-                return Taken::Rejected;
-            }
-            if c.codes.iter().any(|k| k == code) {
-                return Taken::Known;
-            }
-            if pasted {
-                c.codes.insert(0, code.to_owned());
-            } else if c.returned >= RETURNED_CODES_MAX {
-                return Taken::TooMany;
-            } else {
-                c.returned += 1;
-                c.codes.push(code.to_owned());
-            }
-            Taken::New
-        });
+        let taken = self
+            .change_codes(&link.id, |c| {
+                if c.rejected.iter().any(|r| r == code) {
+                    return Taken::Rejected;
+                }
+                if c.codes.iter().any(|k| k == code) {
+                    return Taken::Known;
+                }
+                if pasted {
+                    c.codes.insert(0, code.to_owned());
+                } else if c.returned >= RETURNED_CODES_MAX {
+                    return Taken::TooMany;
+                } else {
+                    c.returned += 1;
+                    c.codes.push(code.to_owned());
+                }
+                Taken::New
+            })
+            .ok_or(Failure::NoLink)?;
         match taken {
             Taken::New => {
                 (self.log)(match pasted {
@@ -1008,17 +1052,14 @@ impl Plus {
 
     /// Change the handoff codes of the return link `id`: in memory at once,
     /// in `plus.json` if it can be saved (a failed save keeps the change
-    /// for this run). Changes are made one at a time.
-    fn change_codes<T>(&self, id: &str, change: impl FnOnce(&mut HandoffCodes) -> T) -> T {
+    /// for this run). Changes are made one at a time. `None`, and nothing
+    /// changed, when `id` is no longer the stored link.
+    fn change_codes<T>(&self, id: &str, change: impl FnOnce(&mut HandoffCodes) -> T) -> Option<T> {
         let mut slot = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
+        let stored = self.load().link.filter(|l| l.id == id)?;
         let mut codes = match &*slot {
             Some((of, codes)) if of == id => codes.clone(),
-            _ => self
-                .load()
-                .link
-                .filter(|l| l.id == id)
-                .map(|l| l.handoff)
-                .unwrap_or_default(),
+            _ => stored.handoff,
         };
         let out = change(&mut codes);
         *slot = Some((id.to_owned(), codes.clone()));
@@ -1032,13 +1073,15 @@ impl Plus {
                 "Plus link: keeping the handoff codes failed ({e}); they are used until the helper stops"
             ));
         }
-        out
+        Some(out)
     }
 
     /// Plus answered pending to a poll with `code`: the code is wrong (a
     /// right one is only given out at approval), so it is not sent again.
+    /// A pending answer for a link no longer stored (replaced or
+    /// cancelled) changes nothing and says nothing.
     fn reject_code(&self, id: &str, code: &str) {
-        self.change_codes(id, |c| {
+        let rejected = self.change_codes(id, |c| {
             c.codes.retain(|k| k != code);
             if !c.rejected.iter().any(|r| r == code) {
                 if c.rejected.len() >= REJECTED_CODES_MAX {
@@ -1047,6 +1090,9 @@ impl Plus {
                 c.rejected.push(code.to_owned());
             }
         });
+        if rejected.is_none() {
+            return;
+        }
         (self.log)("Plus link: Plus did not take a handoff code");
         self.event(json!({"ev": "plus.link", "state": "code_rejected"}));
     }
@@ -1069,40 +1115,55 @@ impl Plus {
     fn spawn_poll(self: &Arc<Self>) {
         {
             let mut polling = self.polling.lock().unwrap_or_else(|e| e.into_inner());
-            if *polling {
+            if polling.0 {
+                polling.1 = true;
                 return;
             }
-            *polling = true;
+            *polling = (true, false);
         }
         let plus = self.clone();
         tokio::spawn(async move {
-            plus.poll_link().await;
-            *plus.polling.lock().unwrap_or_else(|e| e.into_inner()) = false;
+            let approved = plus.poll_link().await;
+            plus.poll_done();
+            // After the hand-off: a link started meanwhile is polled now.
+            if approved {
+                let _ = plus.refresh().await;
+            }
         });
     }
 
-    async fn poll_link(self: &Arc<Self>) {
+    /// The poll task ends: a link started while it was ending (whose
+    /// `spawn_poll` found it still running) gets its own poll.
+    fn poll_done(self: &Arc<Self>) {
+        let again = std::mem::take(&mut *self.polling.lock().unwrap_or_else(|e| e.into_inner())).1;
+        if again && self.load().link.is_some() {
+            self.spawn_poll();
+        }
+    }
+
+    /// Poll until the stored link ends; whether it ended approved.
+    async fn poll_link(self: &Arc<Self>) -> bool {
         let mut backoff = Backoff::new(&self.settings);
         loop {
             let Some(link) = self.load().link else {
-                return;
+                return false;
             };
             let Ok(id) = unhex(&link.id).map(|b| <[u8; 16]>::try_from(b.as_slice())) else {
-                return;
+                return false;
             };
             let Ok(id) = id else {
-                return;
+                return false;
             };
             let key = match self.key() {
                 Ok(k) => k,
                 Err(e) => {
                     (self.log)(&format!("Plus link: {e}"));
-                    return;
+                    return false;
                 }
             };
             // A lost key ended the link it was started with.
             if self.load().link.is_none() {
-                return;
+                return false;
             }
             // Key 4 only for a return link, the first code not yet tried.
             let handoff = match link.browser_url {
@@ -1137,29 +1198,29 @@ impl Plus {
                         1 => {
                             let endpoint = answer.fixed::<16>(2).ok();
                             let account = linked_account(&answer);
-                            Some(self.finish_link(&link.id, "approved", endpoint, account))
+                            Some(
+                                self.settle_link(&link.id, "approved", endpoint, account)
+                                    .await,
+                            )
                         }
-                        2 => Some(self.finish_link(&link.id, "denied", None, None)),
-                        _ => Some(self.finish_link(&link.id, "expired", None, None)),
+                        2 => Some(self.settle_link(&link.id, "denied", None, None).await),
+                        _ => Some(self.settle_link(&link.id, "expired", None, None).await),
                     };
                     match settled {
                         // The link polled was replaced meanwhile: poll the
                         // new one.
-                        Some(false) => continue,
-                        Some(true) => {
-                            if answer.uint(1).ok() == Some(1) {
-                                let _ = self.refresh().await;
-                            }
-                            return;
-                        }
+                        Some(Settled::Superseded) => continue,
+                        Some(Settled::Stored) => return answer.uint(1).ok() == Some(1),
+                        // A late approval of a replaced link was taken.
+                        Some(Settled::Adopted) => return true,
                         None => ms(link.poll_ms.max(1)),
                     }
                 }
                 Err(Failure::Plus(e)) if e.code == "not_found" => {
-                    if self.finish_link(&link.id, "gone", None, None) {
-                        return;
+                    match self.settle_link(&link.id, "gone", None, None).await {
+                        Settled::Superseded => continue,
+                        _ => return false,
                     }
-                    continue;
                 }
                 Err(e) if e.is_transient() || matches!(e, Failure::Transport(_)) => e
                     .retry_after()
@@ -1183,45 +1244,109 @@ impl Plus {
         }
     }
 
-    /// Store the result of the pending link `id`. Whether it applied: a
-    /// link replaced meanwhile (a new start, a cancel) keeps its own state.
-    fn finish_link(
+    /// Store the result of the pending link `id`, trying again after a
+    /// failed save for as long as there is something to store (Plus's
+    /// answer is not asked for again, and the link stays pending here
+    /// until it is saved).
+    async fn settle_link(
         &self,
         id: &str,
         result: &str,
         endpoint: Option<[u8; 16]>,
         account: Option<String>,
-    ) -> bool {
-        let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
-        // The hook only when this result is still the one to apply.
-        if endpoint.is_some() && self.load().link.is_some_and(|pending| pending.id == id) {
-            self.link_changing();
-        }
-        let saved = self.update(|f| {
-            if f.link.as_ref().is_none_or(|pending| pending.id != id) {
-                return false;
+    ) -> Settled {
+        let mut backoff = Backoff::new(&self.settings);
+        loop {
+            match self.finish_link(id, result, endpoint, account.as_deref()) {
+                Finished::Saved(settled) => return settled,
+                Finished::Superseded => return Settled::Superseded,
+                Finished::NotSaved => tokio::time::sleep(backoff.next()).await,
             }
+        }
+    }
+
+    /// Store the result of link `id` once.
+    ///
+    /// A result for a link no longer stored (a new start or a cancel came
+    /// first) is dropped, except an approval naming an endpoint: Plus has
+    /// made that endpoint for this device's Plus key already, so it is
+    /// taken as this device's link (an adoption). Plus keeps one endpoint
+    /// per Plus key, so a link started meanwhile could not add another:
+    /// it is ended too. The app hears `approved` and can unlink. Unlinking
+    /// at Plus instead would need a token round trip that can fail and
+    /// leave the same unknown device, and would undo an approval the
+    /// person made in their own account.
+    fn finish_link(
+        &self,
+        id: &str,
+        result: &str,
+        endpoint: Option<[u8; 16]>,
+        account: Option<&str>,
+    ) -> Finished {
+        let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        // Whoever binds work to the link hears of it first, and only when
+        // this result changes the endpoint held (stored or adopted).
+        if let Some(ep) = endpoint {
+            let f = self.load();
+            let current = f.link.as_ref().is_some_and(|pending| pending.id == id);
+            let adopted = result == "approved" && f.endpoint_id.as_deref() != Some(&hex(&ep));
+            if current || adopted {
+                self.link_changing();
+            }
+        }
+        let mut decided = Settled::Superseded;
+        let saved = self.update_checked(|f| {
+            let current = f.link.as_ref().is_some_and(|pending| pending.id == id);
+            let settled = match (current, result, endpoint) {
+                (true, ..) => Settled::Stored,
+                (false, "approved", Some(ep)) if f.endpoint_id.as_deref() != Some(&hex(&ep)) => {
+                    Settled::Adopted
+                }
+                _ => return None,
+            };
             f.link = None;
             f.link_result = Some(result.to_owned());
-            if let Some(id) = endpoint {
-                f.endpoint_id = Some(hex(&id));
-                f.linked_account = account.clone();
+            if let Some(ep) = endpoint {
+                f.endpoint_id = Some(hex(&ep));
+                f.linked_account = account.map(str::to_owned);
             }
-            true
+            decided = settled;
+            Some(())
         });
-        match saved {
-            Ok(false) => return false,
-            Ok(true) => {}
-            Err(e) => (self.log)(&format!("Plus link: {e}")),
+        let settled = match saved {
+            Ok(Some(())) => decided,
+            Ok(None) => return Finished::Superseded,
+            // Replaced but not made durable: every reader sees the result
+            // now, so it is told (a crash that undoes the replacement leaves
+            // the link pending, and the next start polls it again).
+            Err((e, true)) => {
+                (self.log)(&format!(
+                    "Plus link: the {result} result is saved but not made durable: {e}"
+                ));
+                decided
+            }
+            Err((e, false)) => {
+                (self.log)(&format!(
+                    "Plus link: saving the {result} result failed: {e}"
+                ));
+                return Finished::NotSaved;
+            }
+        };
+        match settled {
+            Settled::Adopted => {
+                (self.log)("Plus link: a replaced link was approved; this device is linked by it");
+                *self.handoff.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.stop_return(None);
+            }
+            _ => self.stop_return(Some(id)),
         }
-        self.stop_return(Some(id));
         (self.log)(&format!("Plus link: {result}"));
         let mut event = json!({"ev": "plus.link", "state": result});
         if let (Some(account), Some(_)) = (account, endpoint) {
             event["linked_account"] = json!(account);
         }
         self.event(event);
-        true
+        Finished::Saved(settled)
     }
 
     // ----- Account ---------------------------------------------------------
@@ -1492,6 +1617,39 @@ pub fn base64url(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+/// Where the browser comes back to on a link through the browser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReturnTarget {
+    /// A one-time listener on `127.0.0.1` (the helper on a computer).
+    Loopback,
+    /// The phone app's own link, `com.ryspa.mousse:/plus/return`: no
+    /// listener; the app passes the code to [`Plus::link_code`].
+    AppLink,
+}
+
+/// How a link's result was stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settled {
+    /// The stored link's own result.
+    Stored,
+    /// The approval of a link replaced meanwhile, taken as this device's
+    /// link (see [`Plus::finish_link`]).
+    Adopted,
+    /// The link is no longer stored and there was nothing to keep.
+    Superseded,
+}
+
+/// What storing a link's result came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Finished {
+    /// Stored, and the app told.
+    Saved(Settled),
+    /// The link is no longer the stored one and there was nothing to keep.
+    Superseded,
+    /// The file could not be saved: the link is still pending.
+    NotSaved,
 }
 
 /// Waits that double from [`Settings::retry_first_ms`] up to
@@ -1888,6 +2046,256 @@ mod tests {
         // The new link stays, and only its approval ended a binding.
         assert_eq!(plus.endpoint_id(), Some(new));
         assert_eq!(*seen.lock().unwrap(), vec![Some(old)]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A client on `standin` with a fixed software key, in a fresh folder.
+    #[cfg(feature = "standin")]
+    fn standin_client(
+        standin: &crate::standin::PlusStandIn,
+        tag: &str,
+    ) -> (Arc<Plus>, mpsc::UnboundedReceiver<Json>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "mousse-plus-client-{tag}-{}-{}",
+            std::process::id(),
+            hex(&random_bytes::<4>())
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let keys = FlakyKeys {
+            key: SoftwareKey::generate(&mut mousse_net_io::rng::os_rng()),
+            failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let settings = Settings {
+            retry_first_ms: 10,
+            retry_max_ms: 50,
+            ..Settings::default()
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let plus = Plus::open(
+            Some(&standin.url()),
+            &dir,
+            Arc::new(mousse_net_io::SystemClock::new()),
+            Box::new(keys),
+            settings,
+            crate::no_log(),
+            tx,
+        )
+        .unwrap()
+        .unwrap();
+        (plus, rx, dir)
+    }
+
+    /// What the website approval of `link` goes by.
+    #[cfg(feature = "standin")]
+    fn approval(link: &StoredLink) -> String {
+        link.browser_url
+            .clone()
+            .unwrap_or_else(|| link.user_code.clone())
+    }
+
+    #[cfg(feature = "standin")]
+    async fn wait_link_event(rx: &mut mpsc::UnboundedReceiver<Json>) -> Json {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(ev) = rx.recv().await {
+                if ev["ev"] == "plus.link" {
+                    return ev;
+                }
+            }
+            panic!("events ended before plus.link");
+        })
+        .await
+        .expect("plus.link in time")
+    }
+
+    /// The `plus.link` events sent so far.
+    #[cfg(feature = "standin")]
+    fn link_events(rx: &mut mpsc::UnboundedReceiver<Json>) -> Vec<Json> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|ev| ev["ev"] == "plus.link")
+            .collect()
+    }
+
+    /// Plus approved a link that a new start replaced (or a cancel ended)
+    /// before its answer came: Plus made the endpoint, so it is taken as
+    /// this device's link, never left as a device only Plus knows. Other
+    /// late results change nothing.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_approval_of_a_replaced_link_is_kept() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(60_000);
+        standin.set_browser_returns(false);
+        let (plus, mut rx, dir) = standin_client(&standin, "late");
+        // Whoever binds work to the link hears of an adoption first, while
+        // the old endpoint is still the one held.
+        let seen: Arc<Mutex<Vec<Option<[u8; 16]>>>> = Arc::default();
+        let (s, p) = (seen.clone(), plus.clone());
+        plus.on_link_change(Arc::new(move || {
+            s.lock().unwrap().push(p.endpoint_id());
+        }));
+        let first = plus.link_start().await.unwrap();
+        let second = plus.link_start().await.unwrap();
+        assert_ne!(first.id, second.id);
+        assert!(plus.return_listener().is_some());
+        // Late results that keep nothing: the replaced link's denial, or an
+        // approval without an endpoint id.
+        let late = plus.settle_link(&first.id, "denied", None, None).await;
+        assert_eq!(late, Settled::Superseded);
+        let late = plus.settle_link(&first.id, "approved", None, None).await;
+        assert_eq!(late, Settled::Superseded);
+        assert!(link_events(&mut rx).is_empty());
+        assert_eq!(plus.pending_link().unwrap().id, second.id);
+        // The replaced link's approval, with the endpoint Plus made.
+        let ep = [7u8; 16];
+        let late = plus
+            .settle_link(
+                &first.id,
+                "approved",
+                Some(ep),
+                Some("ana@example.com".into()),
+            )
+            .await;
+        assert_eq!(late, Settled::Adopted);
+        assert_eq!(*seen.lock().unwrap(), vec![None]);
+        assert!(plus.is_linked());
+        assert_eq!(plus.load().endpoint_id, Some(hex(&ep)));
+        assert_eq!(plus.status()["linked_account"], "ana@example.com");
+        // Plus keeps one endpoint per key: the newer link could add none.
+        assert!(plus.pending_link().is_none());
+        assert!(plus.return_listener().is_none());
+        let events = link_events(&mut rx);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["state"], "approved");
+        assert_eq!(events[0]["linked_account"], "ana@example.com");
+        // The same approval again (a repeated answer) changes nothing.
+        let again = plus
+            .settle_link(&first.id, "approved", Some(ep), None)
+            .await;
+        assert_eq!(again, Settled::Superseded);
+        assert!(link_events(&mut rx).is_empty());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // After a cancel, too.
+        plus.unlink().await.ok();
+        let cancelled = plus.link_start().await.unwrap();
+        plus.link_cancel().unwrap();
+        let held = plus.endpoint_id();
+        let ep = [8u8; 16];
+        let late = plus
+            .settle_link(&cancelled.id, "approved", Some(ep), None)
+            .await;
+        assert_eq!(late, Settled::Adopted);
+        assert_eq!(plus.load().endpoint_id, Some(hex(&ep)));
+        assert_eq!(seen.lock().unwrap().last(), Some(&held));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A pending answer to a code for a link no longer stored says nothing
+    /// and leaves the codes as they are.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rejected_code_of_a_replaced_link_is_ignored() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(60_000);
+        standin.set_browser_returns(false);
+        let (plus, mut rx, dir) = standin_client(&standin, "rejectold");
+        let first = plus.link_start().await.unwrap();
+        let second = plus.link_start().await.unwrap();
+        plus.link_code("BCDFGHJK").unwrap();
+        let before = plus.handoff.lock().unwrap().clone();
+        assert_eq!(
+            before.as_ref().map(|(id, c)| (id.clone(), c.codes.clone())),
+            Some((second.id.clone(), vec!["BCDFGHJK".to_owned()]))
+        );
+        plus.reject_code(&first.id, "BCDFGHJK");
+        assert!(link_events(&mut rx).is_empty());
+        assert_eq!(*plus.handoff.lock().unwrap(), before);
+        assert_eq!(
+            plus.pending_link().unwrap().handoff.codes,
+            vec!["BCDFGHJK".to_owned()]
+        );
+        // Control: for the stored link it is rejected and said.
+        plus.reject_code(&second.id, "BCDFGHJK");
+        let events = link_events(&mut rx);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["state"], "code_rejected");
+        assert_eq!(
+            plus.pending_link().unwrap().handoff.rejected,
+            vec!["BCDFGHJK"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A link started while the last poll task was still ending (its
+    /// approval refresh, say) is polled once that task hands off.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_started_while_a_poll_ends_is_still_polled() {
+        let standin = crate::standin::PlusStandIn::start();
+        let (plus, mut rx, dir) = standin_client(&standin, "pollhandoff");
+        // An earlier poll task is still running.
+        *plus.polling.lock().unwrap() = (true, false);
+        let started = plus.link_start().await.unwrap();
+        assert_eq!(*plus.polling.lock().unwrap(), (true, true));
+        // A late answer for another link cannot consume this one.
+        assert_eq!(
+            plus.finish_link("obsolete", "denied", None, None),
+            Finished::Superseded
+        );
+        assert_eq!(plus.pending_link().unwrap().id, started.id);
+        assert!(standin.approve(&approval(&started)).is_some());
+        // That task ends now.
+        plus.poll_done();
+        assert_eq!(wait_link_event(&mut rx).await["state"], "approved");
+        assert!(plus.is_linked());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Account trust and an older Plus together: the kind (1.1) is refused
+    /// with `version`, keys 4 and 5 with `invalid`, so four starts end in a
+    /// typed link.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kind_and_a_return_target_both_refused_end_in_a_typed_link() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.serve_minor(0);
+        standin.set_return_links(crate::standin::ReturnLinks::Refused);
+        let (plus, mut rx, dir) = standin_client(&standin, "bothold");
+        plus.set_link_kind(1);
+        let link = plus.link_start().await.unwrap();
+        assert_eq!(standin.request_count("/v1/link/start"), 4);
+        assert_eq!(link.browser_url, None);
+        assert!(plus.return_listener().is_none());
+        assert_eq!(standin.return_target(&link.user_code), None);
+        assert!(standin.approve(&link.user_code).is_some());
+        assert_eq!(wait_link_event(&mut rx).await["state"], "approved");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The phone's return target: the app link, the same verifier, no
+    /// listener; the app hands the code in from its link.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_link_returns_to_the_app_link() {
+        let standin = crate::standin::PlusStandIn::start();
+        // The browser can't follow an app link here: the code is read.
+        standin.set_browser_returns(false);
+        let (plus, mut rx, dir) = standin_client(&standin, "applink");
+        let link = plus.link_start_to(ReturnTarget::AppLink).await.unwrap();
+        assert_eq!(
+            standin.return_target(&link.user_code).as_deref(),
+            Some(proto::APP_RETURN_TARGET)
+        );
+        assert!(plus.return_listener().is_none());
+        let url = link.browser_url.clone().expect("a browser URL");
+        let v = crate::standin::base64url_decode(url.split_once("#v=").unwrap().1).unwrap();
+        let hash: [u8; 32] = Sha256::digest(&v).into();
+        assert_eq!(standin.verifier_hash(&link.user_code), Some(hash));
+        assert!(standin.approve(&url).is_some());
+        let code = standin.handoff_code(&link.user_code).unwrap();
+        plus.link_code(&code).unwrap();
+        assert_eq!(wait_link_event(&mut rx).await["state"], "approved");
+        assert!(plus.is_linked());
         let _ = fs::remove_dir_all(&dir);
     }
 

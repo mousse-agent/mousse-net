@@ -309,6 +309,18 @@ code as above.
    stored last (checked under the file lock). A link waiting for handoff
    may be lost in a Plus restore like a pending one: the poll answers
    `not_found` and the helper starts again.
+9. **The phone app** sends `com.ryspa.mousse:/plus/return` as key 4
+   with the same verifier and no listener (`ReturnTarget::AppLink`); the
+   app takes the code from its link and hands it in as a pasted code.
+10. **Results:** a result is stored before the app hears it; a save
+   that fails is tried again with the same answer, and the link stays
+   pending meanwhile. A result for a link no longer stored (a new start
+   or a cancel came first) is dropped, and so is a pending answer to its
+   code, except an approval with an endpoint id: Plus made that endpoint
+   for this device's Plus key, so the helper takes it as its link (Plus
+   keeps one endpoint per key, so a newer link could add none and is
+   ended too) and says `approved`. The person can unlink; the helper
+   never leaves an endpoint only Plus knows.
 
 Custom labels ("Alex's laptop") stay in the app; Plus knows only the
 platform and dates.

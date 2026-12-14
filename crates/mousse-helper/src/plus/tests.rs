@@ -635,6 +635,41 @@ mod account {
     }
 }
 
+/// Plus approved the link but `plus.json` could not be saved: the link
+/// stays pending and nothing says approved; once the folder can be
+/// written again the poll stores the result and says it, with no restart.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_link_whose_save_failed_is_stored_once_it_can_be() {
+    use std::os::unix::fs::PermissionsExt;
+    let standin = PlusStandIn::start();
+    let dir = temp_dir("linksave");
+    let (plus, mut rx) = open(&standin, &dir);
+    let link = plus.link_start().await.unwrap();
+    let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    // A privileged user writes anyway: nothing to test then.
+    if std::fs::write(dir.join("probe"), b"").is_ok() {
+        mode(0o755);
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    assert!(standin.approve(&approval(&link)).is_some());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!plus.is_linked(), "linked without a saved result");
+    while let Ok(event) = rx.try_recv() {
+        assert_ne!(
+            event["ev"], "plus.link",
+            "told before it was saved: {event}"
+        );
+    }
+    mode(0o755);
+    let event = wait_for_event(&mut rx, "plus.link").await;
+    assert_eq!(event["state"], "approved");
+    assert!(plus.is_linked());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ----- Link through the browser (return links) -------------------------------
 
 use super::client::{return_lifetime, StoredLink, RETURNED_CODES_MAX};
