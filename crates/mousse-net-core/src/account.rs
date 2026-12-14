@@ -991,12 +991,16 @@ pub fn pair_secret(
     };
     let shared = own.shared(other);
     let hk = Hkdf::<Sha256>::new(Some(&client.account.0), shared.as_slice());
-    let mut info = Vec::with_capacity(PAIR_INFO.len() + 4 * 65);
+    // The endpoint ids make a new link a new pair: a slot id Plus deleted
+    // is never served again, so a re-linked phone needs a new one.
+    let mut info = Vec::with_capacity(PAIR_INFO.len() + 4 * 65 + 2 * ID_LEN);
     info.extend_from_slice(PAIR_INFO);
     info.extend_from_slice(client.identity.as_bytes());
     info.extend_from_slice(computer.identity.as_bytes());
     info.extend_from_slice(client.agreement.as_bytes());
     info.extend_from_slice(computer.agreement.as_bytes());
+    info.extend_from_slice(&client.endpoint.0);
+    info.extend_from_slice(&computer.endpoint.0);
     let mut out = [0u8; 32];
     hk.expand(&info, &mut out)
         .expect("32 bytes is a valid HKDF output length");

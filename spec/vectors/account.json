@@ -212,13 +212,13 @@
     }
   ],
   "pair": {
-    "caller_fingerprint": "e30a705a4f1abb8573522b6c461655f27b596daf9dafe2fbc4e1997351370cdf",
-    "caller_public": "047b219451eef07b0ed49c8c2c479d5081431fb0774dc909557f575341da05e88040b3fb0ab8a1cf34ef99c2006e376d0065acf30ca372833dd1a77891167324e6",
-    "caller_secret": "8214d507d28903639b277656ad0df7ff2a35a8b531d5acc966ecfba35bbd92e6",
+    "caller_fingerprint": "b14ff7396795993858e92701cc183ae872473390adbbfface53bcc15abd031f1",
+    "caller_public": "04fd5f562e9f7b4504d3a9abcb674a2064895dd3df04f8e06586919f76e8c4057ada1f076b7eb0995b78816c851519bc77d3007cf6d4ff84d6f8a1b7728036756d",
+    "caller_secret": "6fa0406b777eb949fe01ece0618192b157f8c67e3251ccde27449360d9cf4bc2",
     "client": "phone",
     "computer": "computer",
-    "pair_secret_slot_id": "1b224a54121ba73448093ab02e2aea466fba867e51919fe83377b90f0401ab18",
-    "slot_key": "a068451645ab33ab4b89b91f3360512eedfa849b7831ff689ee14a9d4753db6a"
+    "pair_secret_slot_id": "ca96a6926b51964f907b71355aed0151261c4b0ffe8f3297a660e44ff5ea58ec",
+    "slot_key": "77476ad1a8004345fac33a88efc803852a957527d669b37430769b10b6e83fb3"
   },
   "requests": {
     "account_devices": "a3011b00065bfeda25e0000206031832",

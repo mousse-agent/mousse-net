@@ -489,6 +489,13 @@ fn pair_material_needs_a_client_and_a_computer_on_one_account_and_our_key() {
         pair_secret(&agreement(0x66), ps, cs).unwrap_err(),
         PairError::NotOurs
     );
+    // A new link of the phone (a new endpoint id) is a new pair.
+    let mut relinked = ps.clone();
+    relinked.endpoint = EndpointId([0x09; ID_LEN]);
+    assert_ne!(
+        pair_secret(&c.agreement, ps, cs).unwrap().slot_id(),
+        pair_secret(&c.agreement, &relinked, cs).unwrap().slot_id()
+    );
     // The account id salts it: the same keys on another account differ.
     let mut ps2 = ps.clone();
     let mut cs2 = cs.clone();
