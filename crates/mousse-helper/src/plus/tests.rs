@@ -625,6 +625,29 @@ async fn a_return_link_is_approved_with_the_code_the_browser_brings_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The approved answer of a return link may lack the account (it was
+/// closed meanwhile): the link is approved all the same, with no account.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_return_link_approved_without_an_account_is_linked_with_none() {
+    let standin = PlusStandIn::start();
+    standin.set_omit_account(true);
+    let dir = temp_dir("returnnoaccount");
+    let (plus, mut rx) = open(&standin, &dir);
+    let link = plus.link_start().await.unwrap();
+    assert!(link.browser_url.is_some());
+    assert!(standin.approve(&approval(&link)).is_some());
+    let event = wait_for_event(&mut rx, "plus.link").await;
+    assert_eq!(event["state"], "approved");
+    assert_eq!(event["linked_account"], Json::Null);
+    assert!(plus.is_linked());
+    let status = plus.status();
+    assert_eq!(status["linked"], true);
+    assert_eq!(status["linked_account"], Json::Null);
+    let event = wait_for_event(&mut rx, "plus.status").await;
+    assert_eq!(event["linked_account"], Json::Null);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Wrong verifiers count at the page, and the fifth denies the link;
 /// malformed ones are refused without counting.
 #[tokio::test(flavor = "multi_thread")]

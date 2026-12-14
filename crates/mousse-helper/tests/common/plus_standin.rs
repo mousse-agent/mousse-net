@@ -283,6 +283,8 @@ struct State {
     browser_returns: bool,
     /// The account email the approved poll of a return link names.
     account_email: String,
+    /// Leave key 3 out of that answer (the account was closed meanwhile).
+    omit_account: bool,
     tag_quota: usize,
     inbox_quota: usize,
     page: usize,
@@ -374,6 +376,7 @@ impl State {
             return_links: ReturnLinks::Served,
             browser_returns: true,
             account_email: "ana@example.com".into(),
+            omit_account: false,
             tag_quota: 8,
             inbox_quota: 64,
             page: 32,
@@ -662,7 +665,7 @@ impl State {
         if let Some(ep) = link.endpoint {
             answer.push((2, bytes(&ep)));
         }
-        if link.state == 1 && link.target.is_some() {
+        if link.state == 1 && link.target.is_some() && !self.omit_account {
             answer.push((3, Value::Text(self.account_email.clone())));
         }
         Ok(map(answer))
@@ -1942,6 +1945,13 @@ impl PlusStandIn {
     pub fn set_account_email(&self, email: &str) {
         assert!(self.live.is_none(), "return link hooks are stand-in only");
         self.s().account_email = email.into();
+    }
+
+    /// Whether the approved poll of a return link leaves out the account
+    /// (key 3), as when the approving account was closed meanwhile.
+    pub fn set_omit_account(&self, omit: bool) {
+        assert!(self.live.is_none(), "return link hooks are stand-in only");
+        self.s().omit_account = omit;
     }
 
     /// The verifier hash the return link with this user code was started
