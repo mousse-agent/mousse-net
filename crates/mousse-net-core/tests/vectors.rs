@@ -4,6 +4,10 @@
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
+use mousse_net_core::account::{
+    caller_key, pair_secret, verify_list, AccountId, AccountKind, AgreementKey, EndpointId, KeyPin,
+    Last, Me, Order, SignedMember,
+};
 use mousse_net_core::authz::{
     CallerGate, CallerGateState, CallerTraffic, ConnectionGate, GateState, PairingOnlyStep,
     Traffic, Verdict,
@@ -53,6 +57,7 @@ fn checked_in(name: &str) -> Option<String> {
         };
     }
     files!(
+        "account.json",
         "authz.json",
         "cbor.json",
         "control.json",
@@ -1366,4 +1371,87 @@ fn punch_vectors() {
             "{group}"
         );
     }
+}
+
+#[test]
+fn account_trust() {
+    let v = load("account.json");
+    let chain: Vec<Vec<u8>> = list(&v["key_chain"]["links"])
+        .iter()
+        .map(|l| unhex(&l["envelope"]))
+        .collect();
+    let pin = KeyPin::first_use(&chain).expect("chain");
+    assert_eq!(pin.generation, u(&v["key_chain"]["pin"]["generation"]));
+    assert_eq!(pin.key, key(&v["key_chain"]["pin"]["key"]));
+
+    let members: Vec<SignedMember> = list(&v["members"])
+        .iter()
+        .map(|m| {
+            let signed = SignedMember::decode(&unhex(&m["envelope"])).expect("member");
+            let s = signed.statement();
+            assert_eq!(s.to_cbor(), unhex(&m["record"]));
+            assert_eq!(s.identity, key(&m["statement"]["identity"]));
+            assert_eq!(s.kind.code(), u(&m["statement"]["kind"]));
+            signed
+        })
+        .collect();
+    let (computer, phone) = (members[0].statement(), members[1].statement());
+    assert_eq!(computer.kind, AccountKind::Computer);
+    assert_eq!(phone.kind, AccountKind::ClientApp);
+    let me = Me {
+        account: AccountId(fixed(&v["account"])),
+        endpoint: EndpointId(computer.endpoint.0),
+        identity: computer.identity,
+        agreement: computer.agreement,
+        kind: computer.kind,
+    };
+    let d = &v["device_list"];
+    let now = UnixTime(u(&d["now"]));
+    let verified =
+        verify_list(&unhex(&d["list"]["envelope"]), &pin, &me, None, now, 600).expect("list");
+    assert_eq!(
+        verified.members_digest.to_vec(),
+        unhex(&d["members_digest"])
+    );
+    assert_eq!(verified.members.len(), 2);
+
+    for r in list(&v["list_refusals"]) {
+        let last = r["last"].as_object().map(|l| Last {
+            order: Order {
+                epoch: u(&l["epoch"]),
+                sequence: u(&l["sequence"]),
+            },
+            members_digest: fixed(&l["members_digest"]),
+        });
+        let err = verify_list(
+            &unhex(&r["envelope"]),
+            &pin,
+            &me,
+            last.as_ref(),
+            UnixTime(u(&r["now"])),
+            600,
+        )
+        .expect_err(s(&r["name"]));
+        let name = format!("{err:?}");
+        assert!(
+            name.starts_with(s(&r["error"])),
+            "{}: {name}",
+            s(&r["name"])
+        );
+        assert_eq!(err.drops_access(), r["drops_access"].as_bool().unwrap());
+    }
+
+    let m = list(&v["members"]);
+    let agreement =
+        AgreementKey::from_secret_bytes(&fixed(&m[0]["agreement_secret"])).expect("key");
+    let pair = pair_secret(&agreement, phone, computer).expect("pair");
+    assert_eq!(
+        pair.slot_id().to_vec(),
+        unhex(&v["pair"]["pair_secret_slot_id"])
+    );
+    let phone_side =
+        AgreementKey::from_secret_bytes(&fixed(&m[1]["agreement_secret"])).expect("key");
+    let caller = caller_key(&pair_secret(&phone_side, phone, computer).expect("pair"));
+    assert_eq!(caller.public_key(), key(&v["pair"]["caller_public"]));
+    let _ = cbor::decode(&unhex(&v["requests"]["account_member"])).expect("cbor");
 }

@@ -9,6 +9,7 @@
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
+mod account;
 mod direct;
 mod direct_joiner;
 mod relay;
@@ -106,6 +107,7 @@ fn checked_in(name: &str) -> Option<String> {
         };
     }
     files!(
+        "account.json",
         "authz.json",
         "cbor.json",
         "control.json",
@@ -2996,6 +2998,7 @@ fn all_vectors() -> Vec<(&'static str, J)> {
         ("direct-joiner.json", direct_joiner::direct_joiner_vectors()),
         ("relay-admission.json", relay::relay_admission_vectors()),
         ("relay-observe.json", relay_observe::relay_observe_vectors()),
+        ("account.json", account::account_vectors()),
     ]
 }
 
