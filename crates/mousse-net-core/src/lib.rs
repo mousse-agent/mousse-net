@@ -173,6 +173,7 @@ const _: () = {
 mod asn1;
 mod base64url;
 
+pub mod account;
 pub mod authz;
 pub mod cbor;
 pub mod codes;
