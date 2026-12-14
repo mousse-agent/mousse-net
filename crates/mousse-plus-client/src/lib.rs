@@ -4,6 +4,7 @@
 //! the directory and mailbox calls. Shared by `mousse-helper` and the phone
 //! engine; each gives its own settings, log and Plus key store.
 
+pub mod account;
 pub mod client;
 pub mod http;
 pub mod proto;

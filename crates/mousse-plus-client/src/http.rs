@@ -147,10 +147,26 @@ impl Transport {
         body: Option<&[u8]>,
         authorization: Option<&str>,
     ) -> Result<Response, TransportError> {
+        self.request_at(path, body, authorization, 0, Duration::ZERO)
+            .await
+    }
+
+    /// [`Transport::request`] at API minor `minor` (`Mousse-Plus-Api:
+    /// 1.<minor>`), allowing `extra` beyond the usual time limit (a
+    /// long-poll's wait).
+    pub async fn request_at(
+        &self,
+        path: &str,
+        body: Option<&[u8]>,
+        authorization: Option<&str>,
+        minor: u32,
+        extra: Duration,
+    ) -> Result<Response, TransportError> {
         if body.is_some_and(|b| b.len() > REQUEST_MAX) {
             return Err(TransportError::TooLarge);
         }
-        match tokio::time::timeout(self.timeout, self.exchange(path, body, authorization)).await {
+        let exchange = self.exchange(path, body, authorization, minor);
+        match tokio::time::timeout(self.timeout + extra, exchange).await {
             Ok(r) => r,
             Err(_) => Err(TransportError::Timeout),
         }
@@ -161,13 +177,14 @@ impl Transport {
         path: &str,
         body: Option<&[u8]>,
         authorization: Option<&str>,
+        minor: u32,
     ) -> Result<Response, TransportError> {
         let io = |e: std::io::Error| TransportError::Io(e.to_string());
         let tcp = TcpStream::connect((self.origin.host.as_str(), self.origin.port))
             .await
             .map_err(io)?;
         let _ = tcp.set_nodelay(true);
-        let request = self.head(path, body, authorization);
+        let request = self.head(path, body, authorization, minor);
         match &self.tls {
             None => send(tcp, &request, body, self.answer_max).await,
             Some(config) => {
@@ -182,10 +199,21 @@ impl Transport {
         }
     }
 
-    fn head(&self, path: &str, body: Option<&[u8]>, authorization: Option<&str>) -> String {
+    fn head(
+        &self,
+        path: &str,
+        body: Option<&[u8]>,
+        authorization: Option<&str>,
+        minor: u32,
+    ) -> String {
         let method = if body.is_some() { "POST" } else { "GET" };
+        let version = if minor == 0 {
+            API_VERSION.to_owned()
+        } else {
+            format!("1.{minor}")
+        };
         let mut head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\nMousse-Plus-Api: {API_VERSION}\r\nAccept: application/cbor\r\nConnection: close\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nMousse-Plus-Api: {version}\r\nAccept: application/cbor\r\nConnection: close\r\n",
             self.origin.authority()
         );
         if let Some(auth) = authorization {
