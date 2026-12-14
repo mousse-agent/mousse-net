@@ -108,7 +108,7 @@ keys peers will use.
   state directory (as the headless keystore, phase34 B.13).
 - A device posts a new statement when it links, when its agreement key
   changes, and whenever a fetched list lacks its current statement (this is
-  also how it recovers after a Plus restore, §7.4).
+  also how it recovers after a Plus restore, §6.3).
 
 ### 4.2 Account device list (Plus → endpoints)
 
@@ -119,7 +119,7 @@ Signed by an **account signing key** (§4.3), never by a relay issuer key.
 | 1 | `"mousse-plus-devices-v1"` |
 | 2 | signing key id (8) |
 | 3 | account id (16) |
-| 4 | epoch (uint): raised by every Plus restore (§7.4) |
+| 4 | epoch (uint): raised by every Plus restore (§6.3) |
 | 5 | sequence (uint): per account, +1 on every member change |
 | 6 | issued at |
 | 7 | not after: at most `ACCOUNT_LIST_MAX_LIFETIME` = 604 800 s (fixed) after issued at; Plus default 24 h |
@@ -365,13 +365,6 @@ kind. Members of an account learn each other's identity keys and
 platforms. Relays still see per-pair caller keys only (§8.1), so they cannot
 tell that one phone calls two computers by key.
 
-### 7.4 Rate of revocation
-
-Seconds while the computer is online (P2), bounded by the list lifetime when
-it is not. A restore: unlinks after the backup are replayed from the
-revocation log before the server opens (`restore.md` step 2), and members
-added after the backup re-post their statements on their next fetch.
-
 ## 8. Discovery and connection, with no pairing secret
 
 ### 8.1 What replaces the pair secret
@@ -446,12 +439,10 @@ long-poll this lasts seconds.
 
 ### 9.1 Model
 
-- Pairing, self-hosted relays, Pair with IP and "remove on all my hosts"
-  are unchanged (P6). Plus stays optional for them.
-- One grant per identity: a device both paired and on the account holds
-  its `Local` grant; unlinking it leaves the pairing (owner question 2).
-- Account grants are never created for kind 1, so computer-to-computer
-  access exists only through pairing.
+Pairing, self-hosted relays, Pair with IP and "remove on all my hosts"
+are unchanged (P6); Plus stays optional for them. One grant per
+identity: a device both paired and on the account keeps its `Local`
+grant (§6.2; owner question 2).
 
 ### 9.2 Helper control API (app channel)
 
@@ -594,10 +585,6 @@ key-set revocation, `unsupported` server, block/unblock, pair-then-unlink.
   since Plus is trusted for membership anyway.
 - **Publish one caller key per device** in the statement. Simpler, but a
   relay could see one phone call several computers by key (against B.16).
-- **Polling only (60 s).** Misses "immediately" and "promptly" by up to a
-  minute; kept only as the fallback.
-- **Store account grants in `grants.json`.** A downgraded helper would fail
-  to read it.
 
 ## 14. Slices (ordered; each ships alone)
 
