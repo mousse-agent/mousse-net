@@ -1,0 +1,1475 @@
+//! Account trust on a computer (`docs/account-trust-design.md` §5): the
+//! client apps on this computer's Mousse Plus account get full access, with
+//! no pairing.
+//!
+//! One background task, when `MOUSSE_NET_ACCOUNT_ACCESS=1` and Plus is set
+//! up: it learns the account, posts this computer's member statement, pins
+//! the account key on first use, asks for the device list (held by Plus
+//! until it changes), checks it with `mousse_net_core::account::verify_list`
+//! and hands it to the host's grant table. Everything Plus serves is
+//! checked there; nothing else here adds trust.
+//!
+//! - **One copy of the state.** `account.json` is read once; the copy in
+//!   memory is the only one anything reads, and every change is one
+//!   read-modify-write under its lock ([`Account::update`]).
+//! - **Revocations first.** A phone that left, a new pin or a sign-out
+//!   takes effect in memory at once; new grants wait until the state that
+//!   backs them is saved, and while a revocation is not saved, account
+//!   access stays closed.
+//! - **Time.** Grants end at the list's `not after` on the wall clock and at
+//!   a deadline on the monotonic clock that never moves later for the same
+//!   list, enforced by the host at its gate.
+//! - **Online first after every start.** The installed list lives in memory
+//!   only: after a restart nothing is granted until a fresh list from Plus
+//!   verifies (§5.3). Only the replay checkpoint, the pin and the slot
+//!   bookkeeping are kept on disk.
+//! - **Lost state fails closed.** Only a first link starts with no state.
+//!   Every field of `account.json` (format 2) is always written, required
+//!   at every depth with unknown fields refused, and has one meaning for
+//!   its `Pin` state (first use, pinned, lost); an older format is damage
+//!   by its version. A file that is
+//!   missing once linked, unreadable, malformed, missing a field, or whose
+//!   values disagree (say no pin once a statement was posted) is damaged:
+//!   it is kept aside first (if that fails, nothing is replaced and access
+//!   stays closed), then the state of the Plus link held when the damage
+//!   was found is marked lost. That link gets no account access; a new link
+//!   starts over, even when the old one is already gone at Plus. Nothing
+//!   is pinned as a first use on an established link.
+//!
+//! The agreement key is kept like the Plus key (`IdentityStore::account_key`).
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use mousse_net_core::account::{
+    verify_list, AccountId, AccountKind, AgreementKey, ChainError, EndpointId, KeyPin, Last,
+    ListError, Me, MemberStatement, Order, SignedMember, VerifiedList,
+};
+use mousse_net_core::time::UnixTime;
+use mousse_net_core::Millis;
+use mousse_net_io::keystore::{IdentityStore, KeyStorage};
+use mousse_net_io::rng::random_bytes;
+use mousse_net_io::store::{hex, unhex, write_atomic};
+use mousse_plus_client::Backoff;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value as Json};
+
+use super::{Failure, Plus};
+use crate::applog;
+use crate::engine::Engine;
+
+/// The account state file, in the endpoint's folder.
+pub const ACCOUNT_FILE: &str = "account.json";
+
+/// 2: every field required at every depth, unknown fields refused.
+const FILE_VERSION: u32 = 2;
+/// How long Plus may hold a device list request (§4.4).
+const WAIT_SECS: u64 = 50;
+
+/// The saved state. Every field is always written, and every value has
+/// one meaning on an established link: a file with a field missing, a
+/// field the build does not know, or values that disagree is damaged, never
+/// read as a fresh start (see [`validate`]).
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct StateFile {
+    version: u32,
+    /// The endpoint this state belongs to; a new link starts over. Set on
+    /// every state but a lost one.
+    #[serde(deserialize_with = "present")]
+    endpoint: Option<String>,
+    #[serde(deserialize_with = "present")]
+    account: Option<String>,
+    /// What is known of the account key (§4.3).
+    pin: Pin,
+    /// The member statement posted for this endpoint and its request id
+    /// (both or neither; only once pinned), and whether Plus took it.
+    #[serde(deserialize_with = "present")]
+    statement: Option<String>,
+    #[serde(deserialize_with = "present")]
+    request: Option<String>,
+    posted: bool,
+    /// The replay checkpoint: the newest authenticated list's order,
+    /// members digest and own not after; `null` before the first list.
+    /// Kept across drops, expiry, restarts and a new link to the same
+    /// account (§5.1).
+    #[serde(deserialize_with = "present")]
+    checkpoint: Option<Checkpoint>,
+    /// The pinned key is gone from Plus's chain; only a new link clears it.
+    key_changed: bool,
+}
+
+/// What a link's state knows of the account key.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum Pin {
+    /// A new link: nothing pinned or posted yet; the key Plus serves next
+    /// is pinned on first use. The only state that pins without a signed
+    /// rotation.
+    #[default]
+    FirstUse,
+    /// The pinned account key (`KeyPin` CBOR, hex).
+    Pinned { key: String },
+    /// The state of the link to `endpoint` (hex; `null` if there was no
+    /// link) was lost: that link gets no account access, and a new link
+    /// starts over.
+    Lost {
+        #[serde(deserialize_with = "present")]
+        endpoint: Option<String>,
+    },
+}
+
+/// An `Option` field that must be there: `null` is a value, a missing
+/// field is an error (serde would otherwise read it as `None`).
+fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d)
+}
+
+/// What `account.status` says while the state of this link is lost.
+const LOST: &str = "account state lost: link Plus again";
+
+/// The saved state, from what reading `account.json` gave (`None`: no
+/// such file). Only a first link starts empty: a missing file once the
+/// account key exists, or one that cannot be read, parsed or
+/// [validated](validate), is an error, never an empty state (which would
+/// drop the checkpoint and pin the next root Plus serves as if on first
+/// use).
+fn read_state(
+    read: Option<std::io::Result<Vec<u8>>>,
+    linked_before: bool,
+) -> Result<StateFile, String> {
+    let bytes = match read {
+        None if linked_before => return Err("missing, but the account key is there".into()),
+        None => {
+            return Ok(StateFile {
+                version: FILE_VERSION,
+                ..StateFile::default()
+            })
+        }
+        Some(Err(e)) => return Err(format!("unreadable: {e}")),
+        Some(Ok(b)) => b,
+    };
+    let raw: Json = serde_json::from_slice(&bytes).map_err(|e| format!("malformed: {e}"))?;
+    // The version first: an older format is refused as such, before its
+    // fields are read.
+    match raw.get("version").and_then(Json::as_u64) {
+        Some(v) if v == u64::from(FILE_VERSION) => {}
+        Some(v) => return Err(format!("version {v}")),
+        None => return Err("no version".into()),
+    }
+    // Every field required (`present`), unknown ones refused, at every
+    // depth; and, mechanically, the file must be exactly what this state
+    // writes back, so nothing it holds is dropped or defaulted.
+    let file: StateFile =
+        serde_json::from_value(raw.clone()).map_err(|e| format!("malformed: {e}"))?;
+    if serde_json::to_value(&file).ok().as_ref() != Some(&raw) {
+        return Err("holds fields this format does not".into());
+    }
+    validate(&file)?;
+    Ok(file)
+}
+
+/// Whether the values of a saved state agree: each field has one meaning
+/// for the state's [`Pin`], and nothing reads as a first use once
+/// enrolment has gone past it.
+fn validate(f: &StateFile) -> Result<(), String> {
+    if f.version != FILE_VERSION {
+        return Err(format!("version {}", f.version));
+    }
+    let ids = || -> Result<(), String> {
+        fixed::<16>(&f.endpoint).ok_or("endpoint is not an id")?;
+        fixed::<16>(&f.account).ok_or("account is not an id")?;
+        Ok(())
+    };
+    match &f.pin {
+        Pin::Lost { endpoint } => {
+            if endpoint.is_some() && fixed::<16>(endpoint).is_none() {
+                return Err("lost endpoint is not an id".into());
+            }
+            let only = StateFile {
+                version: FILE_VERSION,
+                pin: f.pin.clone(),
+                ..StateFile::default()
+            };
+            if *f != only {
+                return Err("a lost state carries other fields".into());
+            }
+        }
+        Pin::FirstUse => {
+            ids()?;
+            if f.statement.is_some() || f.request.is_some() || f.posted || f.key_changed {
+                return Err("enrolment went past first use, but no key is pinned".into());
+            }
+        }
+        Pin::Pinned { key } => {
+            ids()?;
+            pin_key(key)?;
+            match (&f.statement, &f.request) {
+                (None, None) if !f.posted => {}
+                (Some(statement), Some(_)) => {
+                    fixed::<16>(&f.request).ok_or("request is not an id")?;
+                    bytes(&Some(statement.clone()))
+                        .and_then(|b| SignedMember::decode(&b).ok())
+                        .ok_or("statement does not decode")?;
+                }
+                _ => return Err("statement, request and posted disagree".into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A pinned key, decoded.
+fn pin_key(key: &str) -> Result<KeyPin, String> {
+    unhex(key)
+        .map_err(|_| "pin is not hex".to_owned())
+        .and_then(|b| KeyPin::decode(&b).map_err(|e| format!("pin: {e}")))
+}
+
+/// Why the saved state cannot be used, and the Plus link (endpoint id) it
+/// belonged to, read locally when the damage was found.
+#[derive(Clone, Debug)]
+struct Damage {
+    why: String,
+    link: Option<[u8; 16]>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Checkpoint {
+    epoch: u64,
+    sequence: u64,
+    digest: [u8; 32],
+    not_after: u64,
+}
+
+impl Checkpoint {
+    fn of(l: &Last) -> Self {
+        Self {
+            epoch: l.order.epoch,
+            sequence: l.order.sequence,
+            digest: l.members_digest,
+            not_after: l.not_after.0,
+        }
+    }
+
+    fn last(&self) -> Last {
+        Last {
+            order: Order {
+                epoch: self.epoch,
+                sequence: self.sequence,
+            },
+            members_digest: self.digest,
+            not_after: UnixTime(self.not_after),
+        }
+    }
+}
+
+/// The monotonic deadline (ms) for a list that ends at `not_after` and was
+/// issued at `issued_at`, accepted when the wall clock read `now` and the
+/// monotonic clock `mono`. The time left is counted from the later of `now`
+/// and `issued_at`, so a clock set back cannot add to it; for the same
+/// signed expiry the deadline only ever moves earlier.
+fn next_deadline(
+    existing: Option<(u64, u64)>,
+    not_after: u64,
+    issued_at: u64,
+    now: u64,
+    mono: u64,
+) -> (u64, u64) {
+    let left = not_after.saturating_sub(now.max(issued_at));
+    let candidate = mono.saturating_add(left.saturating_mul(1000));
+    match existing {
+        Some((na, d)) if not_after <= na => (not_after, d.min(candidate)),
+        _ => (not_after, candidate),
+    }
+}
+
+/// When an accepted list reaches half its lifetime, on the monotonic clock
+/// (ms): from the wall and monotonic times sampled together when it was
+/// checked, counting from the later of that wall time and its issue.
+fn half_life_at(not_after: u64, issued_at: u64, now: u64, mono: u64) -> u64 {
+    let half = issued_at + not_after.saturating_sub(issued_at) / 2;
+    let left = half.saturating_sub(now.max(issued_at));
+    mono.saturating_add(left.saturating_mul(1000))
+}
+
+/// The half-life to keep for a list that ends at `not_after`: for the same
+/// signed expiry the earliest one seen, so a repeat checked after the wall
+/// clock was set back never pushes the poll cutoff later.
+fn next_half_life(
+    existing: Option<(u64, u64)>,
+    not_after: u64,
+    issued_at: u64,
+    now: u64,
+    mono: u64,
+) -> (u64, u64) {
+    let candidate = half_life_at(not_after, issued_at, now, mono);
+    match existing {
+        Some((na, h)) if not_after <= na => (not_after, h.min(candidate)),
+        _ => (not_after, candidate),
+    }
+}
+
+/// What to ask Plus for (§4.8): the known order and a wait while a list
+/// the host accepted is under half its lifetime on the monotonic clock,
+/// and never longer than the time to that half-life; otherwise no order,
+/// so Plus answers at once with what it has (a list refreshed at the same
+/// order included).
+fn devices_request(
+    half_life: Option<u64>,
+    known: Option<(u64, u64)>,
+    mono: u64,
+) -> (Option<(u64, u64)>, u64) {
+    match half_life {
+        // At least a whole second left; otherwise ask without the order.
+        Some(half) if half.saturating_sub(mono) >= 1000 => {
+            let secs = (half - mono) / 1000;
+            (known, secs.min(WAIT_SECS))
+        }
+        _ => (None, 0),
+    }
+}
+
+/// The wait before asking for the list again: none after a change, a short
+/// pause when Plus answered the same order at once (no long-poll).
+fn pause_after(changed: bool, elapsed: Duration, poll: Duration) -> Duration {
+    if changed || elapsed >= Duration::from_secs(2) {
+        Duration::ZERO
+    } else {
+        poll
+    }
+}
+
+/// What `account.status` shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum State {
+    /// Account access is off on this computer, or Plus is not set up.
+    Off,
+    /// Not signed in to Plus.
+    SignedOut,
+    /// This Plus does not serve account trust.
+    Unsupported,
+    /// Working: the list is current.
+    Active,
+    /// Plus started a new account key chain: sign in again.
+    KeyChanged,
+    /// The last round failed; the installed list counts until its expiry.
+    Error(String),
+}
+
+impl State {
+    fn word(&self) -> &'static str {
+        match self {
+            State::Off => "off",
+            State::SignedOut => "signed_out",
+            State::Unsupported => "unsupported",
+            State::Active => "active",
+            State::KeyChanged => "key_changed",
+            State::Error(_) => "error",
+        }
+    }
+}
+
+/// The account task's state, for the app channel.
+pub struct Account {
+    dir: PathBuf,
+    storage: KeyStorage,
+    endpoint_id: String,
+    status: Mutex<Status>,
+    /// The state, in memory: the only copy read; changed only through
+    /// [`Account::update`].
+    state: Mutex<StateFile>,
+    /// The installed list's signed `not after` and its monotonic deadline
+    /// (ms).
+    deadline: Mutex<Option<(u64, u64)>>,
+    /// A revocation in effect in memory whose save failed: no account grant
+    /// is given until a save succeeds.
+    unsaved_revocation: AtomicBool,
+    /// The list the host accepted, in memory only: its envelope, and when
+    /// it reaches half its lifetime on the monotonic clock (ms).
+    installed: Mutex<Option<(Vec<u8>, u64)>>,
+    /// The earliest half-life seen for the latest signed expiry:
+    /// `(not after, monotonic ms)`.
+    half_life: Mutex<Option<(u64, u64)>>,
+    /// Damage found in the saved state, until the damaged file is kept
+    /// aside and the state of the link it belonged to is marked lost.
+    damaged: Mutex<Option<Damage>>,
+}
+
+#[derive(Clone, Debug)]
+struct Status {
+    state: State,
+    account: Option<[u8; 16]>,
+    order: Option<Order>,
+    not_after: Option<u64>,
+    members: Vec<Json>,
+}
+
+impl Account {
+    /// The account state of the endpoint in `dir`, whose keys are kept as
+    /// `storage` says; `link` is the Plus link (endpoint id) the helper
+    /// holds now, which damaged state is taken to belong to.
+    pub fn new(
+        dir: &Path,
+        storage: KeyStorage,
+        endpoint_id: &str,
+        link: Option<[u8; 16]>,
+    ) -> Arc<Self> {
+        let read = match std::fs::read(dir.join(ACCOUNT_FILE)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            r => Some(r),
+        };
+        let (state, damaged) = match read_state(read, IdentityStore::account_key(dir).exists()) {
+            Ok(state) => (state, None),
+            // Must-fail control (tests only): damaged state reads as a
+            // first link.
+            Err(_) if cfg!(mousse_control = "account-damaged-as-new") => (
+                StateFile {
+                    version: FILE_VERSION,
+                    ..StateFile::default()
+                },
+                None,
+            ),
+            Err(why) => {
+                applog::line(format!("account trust: {ACCOUNT_FILE} {why}"));
+                let fresh = StateFile {
+                    version: FILE_VERSION,
+                    ..StateFile::default()
+                };
+                (fresh, Some(Damage { why, link }))
+            }
+        };
+        Arc::new(Self {
+            dir: dir.to_path_buf(),
+            storage,
+            endpoint_id: endpoint_id.to_owned(),
+            status: Mutex::new(Status {
+                state: State::Off,
+                account: None,
+                order: None,
+                not_after: None,
+                members: Vec::new(),
+            }),
+            state: Mutex::new(state),
+            deadline: Mutex::new(None),
+            unsaved_revocation: AtomicBool::new(false),
+            installed: Mutex::new(None),
+            half_life: Mutex::new(None),
+            damaged: Mutex::new(damaged),
+        })
+    }
+
+    /// `account.status`.
+    pub fn status(&self) -> Json {
+        let s = self
+            .status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut v = json!({
+            "state": s.state.word(),
+            "account": s.account.map(|a| hex(&a)),
+            "epoch": s.order.map(|o| o.epoch),
+            "sequence": s.order.map(|o| o.sequence),
+            "notAfter": s.not_after,
+        });
+        // `why`, not `error`: an `error` key marks a failed request.
+        if let State::Error(why) = &s.state {
+            v["why"] = json!(why);
+        }
+        v
+    }
+
+    /// `account.devices`: the account's other members, as the last list
+    /// named them.
+    pub fn devices(&self) -> Json {
+        let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        json!({ "members": s.members })
+    }
+
+    fn set_state(&self, state: State) {
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).state = state;
+    }
+
+    fn snapshot(&self) -> StateFile {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Change the state and save it, as one step under its lock: nothing
+    /// else reads or writes it meanwhile. On a failed save the state in
+    /// memory stays as it was.
+    fn update(&self, change: impl FnOnce(&mut StateFile)) -> Result<(), Failure> {
+        let mut current = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = current.clone();
+        change(&mut next);
+        if next == *current {
+            return Ok(());
+        }
+        if save_fails_for_tests() {
+            return Err(Failure::Local("account state not saved (test)".into()));
+        }
+        let bytes = serde_json::to_vec_pretty(&next).map_err(|e| Failure::Local(e.to_string()))?;
+        write_atomic(&self.dir.join(ACCOUNT_FILE), &bytes)
+            .map_err(|e| Failure::Local(e.to_string()))?;
+        *current = next;
+        Ok(())
+    }
+
+    /// Damage found in the saved state: keep the damaged file aside, then
+    /// mark the state of the link it belonged to lost. If it cannot be kept
+    /// aside, nothing is replaced and the damage stays (no account access).
+    fn settle_damage(&self) -> Result<(), Failure> {
+        let backup = format!("{ACCOUNT_FILE}.damaged-{}", hex(&random_bytes::<4>()));
+        self.settle_damage_to(&self.dir.join(backup))
+    }
+
+    fn settle_damage_to(&self, backup: &Path) -> Result<(), Failure> {
+        let mut damaged = self.damaged.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(damage) = damaged.clone() else {
+            return Ok(());
+        };
+        let path = self.dir.join(ACCOUNT_FILE);
+        let kept = match std::fs::read(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+            Ok(original) => write_atomic(backup, &original).map_err(|e| e.to_string()),
+        };
+        if let Err(e) = kept {
+            return Err(Failure::Local(format!(
+                "{ACCOUNT_FILE} ({}) could not be kept aside: {e}",
+                damage.why
+            )));
+        }
+        let lost = StateFile {
+            version: FILE_VERSION,
+            pin: Pin::Lost {
+                endpoint: damage.link.map(|l| hex(&l)),
+            },
+            ..StateFile::default()
+        };
+        self.update(|f| *f = lost)?;
+        applog::line(format!(
+            "account trust: {ACCOUNT_FILE} {}; kept aside as {}; this link gets no account access until a new link",
+            damage.why,
+            backup.display()
+        ));
+        *damaged = None;
+        Ok(())
+    }
+
+    /// This endpoint's agreement key, made on first use.
+    fn agreement(&self) -> Result<AgreementKey, Failure> {
+        let store = IdentityStore::account_key(&self.dir);
+        let stored = if store.exists() {
+            store.load(self.storage == KeyStorage::InsecureFile)
+        } else {
+            store.create(self.storage, &self.endpoint_id)
+        }
+        .map_err(|e| Failure::Local(format!("account key: {e}")))?;
+        AgreementKey::from_secret_bytes(&stored.software_key().secret_bytes())
+            .map_err(|e| Failure::Local(format!("account key: {e}")))
+    }
+
+    /// A revocation that is in memory but not saved: access stays closed.
+    fn revocation_unsaved(&self, engine: &Engine, e: &Failure) {
+        applog::line(format!(
+            "account trust: a revocation is in effect but not saved ({e}); account access stays closed"
+        ));
+        self.unsaved_revocation.store(true, Ordering::SeqCst);
+        drop_grants(engine, self);
+    }
+}
+
+/// Debug builds: saving the account state fails while the file named by
+/// `MOUSSE_HELPER_TEST_ACCOUNT_SAVE_FAILS` exists (a full or broken disk).
+fn save_fails_for_tests() -> bool {
+    #[cfg(debug_assertions)]
+    if let Some(marker) = std::env::var_os("MOUSSE_HELPER_TEST_ACCOUNT_SAVE_FAILS") {
+        return Path::new(&marker).exists();
+    }
+    false
+}
+
+fn fixed<const N: usize>(text: &Option<String>) -> Option<[u8; N]> {
+    text.as_deref()
+        .and_then(|t| unhex(t).ok())
+        .and_then(|b| b.try_into().ok())
+}
+
+fn bytes(text: &Option<String>) -> Option<Vec<u8>> {
+    text.as_deref().and_then(|t| unhex(t).ok())
+}
+
+fn last_of(file: &StateFile) -> Option<Last> {
+    file.checkpoint.map(|c| c.last())
+}
+
+fn skew() -> u64 {
+    crate::limits::get().net.core().clock_skew_secs()
+}
+
+/// What one round asks the loop to do next.
+enum Next {
+    /// Ask again: `true` if the order changed (at once), `false` if Plus
+    /// answered the same order (a pause if it answered at once).
+    Again(bool),
+    /// Wait this long first.
+    Wait(Duration),
+}
+
+/// The task: runs while the helper runs.
+pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
+    let limits = crate::limits::helper();
+    let poll = Duration::from_secs(limits.plus_account_poll_secs());
+    let unsupported = Duration::from_secs(limits.plus_account_unsupported_secs());
+    let mut backoff = Backoff::new(&super::settings());
+    if cfg!(mousse_control = "account-restore-offline") {
+        // Must-fail control (tests only): the last list grants again at
+        // start, before Plus has answered.
+        restore_for_control(&engine, &account);
+    }
+    tokio::spawn(watchdog(engine.clone(), account.clone()));
+    loop {
+        let started = Instant::now();
+        let next = match round(&engine, &plus, &account).await {
+            Ok(next) => {
+                backoff.reset();
+                next
+            }
+            Err(e) if e.is_signed_out() => {
+                sign_out(&engine, &account);
+                Next::Wait(poll)
+            }
+            Err(e) if e.is_unsupported() => {
+                account.set_state(State::Unsupported);
+                Next::Wait(unsupported)
+            }
+            Err(e) => {
+                applog::line(format!("account trust: {e}"));
+                account.set_state(State::Error(e.word()));
+                Next::Wait(e.retry_after().unwrap_or_else(|| backoff.next()))
+            }
+        };
+        let wait = match next {
+            Next::Again(changed) => pause_after(changed, started.elapsed(), poll),
+            Next::Wait(d) => d,
+        };
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// Signed out for good (unlinked, account closed): the grants go now. The
+/// checkpoint stays.
+fn sign_out(engine: &Engine, account: &Account) {
+    leave(engine, account, State::SignedOut);
+}
+
+/// Ends the account grants at their monotonic deadline (the host checks it
+/// too, at its gate).
+async fn watchdog(engine: Arc<Engine>, account: Arc<Account>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tick.tick().await;
+        let due = account
+            .deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|(_, d)| engine.clock.mono().0 >= d);
+        if due && !cfg!(mousse_control = "account-wall-clock-only") {
+            applog::line("account trust: the device list ran out on the monotonic clock");
+            expire(&engine, &account);
+        }
+    }
+}
+
+/// Must-fail control only: what an offline restore would do, from the
+/// list the control build also keeps on disk.
+fn restore_for_control(engine: &Engine, account: &Account) {
+    let file = account.snapshot();
+    let (Some(me), Some(pin), Ok(list)) = (
+        me_of(engine, account, &file),
+        match &file.pin {
+            Pin::Pinned { key } => pin_key(key).ok(),
+            _ => None,
+        },
+        std::fs::read(account.dir.join("account-list.control")),
+    ) else {
+        return;
+    };
+    let (now, mono) = (engine.clock.now(), engine.clock.mono());
+    if let Ok(v) = verify_list(&list, &pin, &me, None, now, skew()) {
+        apply(engine, account, &v, &me, &list, now.0, mono.0);
+    }
+}
+
+fn me_of(engine: &Engine, account: &Account, file: &StateFile) -> Option<Me> {
+    let agreement = account.agreement().ok()?;
+    Some(Me {
+        account: AccountId(fixed::<16>(&file.account)?),
+        endpoint: EndpointId(fixed::<16>(&file.endpoint)?),
+        identity: engine.signer.public_key(),
+        agreement: agreement.public_key(),
+        kind: AccountKind::Computer,
+    })
+}
+
+/// Every account grant goes, in memory, now.
+fn drop_grants(engine: &Engine, account: &Account) {
+    *account.installed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *account.deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    engine.host.set_account_deadline(None);
+    if cfg!(mousse_control = "account-keep-on-signout") {
+        // Must-fail control (tests only): account grants outlive the
+        // account.
+    } else if let Err(e) = engine.host.drop_account() {
+        applog::line(format!(
+            "account trust: dropping account grants not saved: {e}"
+        ));
+    }
+}
+
+/// The installed list ran out on the monotonic clock: its grants go, and
+/// its deadline stays, so the same signed list, answered again, grants
+/// nothing (only a later `not after` can).
+fn expire(engine: &Engine, account: &Account) {
+    *account.installed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Err(e) = engine.host.drop_account() {
+        applog::line(format!(
+            "account trust: dropping account grants not saved: {e}"
+        ));
+    }
+    let mut s = account.status.lock().unwrap_or_else(|e| e.into_inner());
+    s.state = State::Error("expired".into());
+    s.members.clear();
+    s.order = None;
+    s.not_after = None;
+}
+
+/// This computer's account grants end (signed out, unlinked, account
+/// closed, a new key chain): every account grant goes now.
+fn leave(engine: &Engine, account: &Account, state: State) {
+    drop_grants(engine, account);
+    let mut s = account.status.lock().unwrap_or_else(|e| e.into_inner());
+    s.state = state;
+    s.members.clear();
+    s.order = None;
+    s.not_after = None;
+}
+
+/// Whether `file` says the state of `link` was lost.
+fn lost_for(file: &StateFile, link: Option<[u8; 16]>) -> bool {
+    matches!(&file.pin, Pin::Lost { endpoint } if fixed::<16>(endpoint) == link && link.is_some())
+}
+
+/// The link whose state was lost gets no account access; the next round
+/// looks again (a new link starts over).
+fn lost_wait(engine: &Engine, account: &Account) -> Next {
+    leave(engine, account, State::Error(LOST.into()));
+    Next::Wait(Duration::from_secs(
+        crate::limits::helper().plus_account_poll_secs(),
+    ))
+}
+
+async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, Failure> {
+    if !plus.is_linked() {
+        return Err(Failure::NotLinked);
+    }
+    // Damage first, and with no network: until the damaged file is kept
+    // aside and its link marked lost, nothing else happens.
+    if let Err(e) = account.settle_damage() {
+        leave(engine, account, State::Error(LOST.into()));
+        return Err(e);
+    }
+    if lost_for(&account.snapshot(), plus.endpoint_id()) {
+        return Ok(lost_wait(engine, account));
+    }
+    let (account_id, endpoint) = plus.account_ids().await?;
+    let file = account.snapshot();
+    if lost_for(&file, Some(endpoint)) {
+        return Ok(lost_wait(engine, account));
+    }
+    if fixed::<16>(&file.endpoint) != Some(endpoint)
+        || fixed::<16>(&file.account) != Some(account_id)
+    {
+        // A new link (or a first one, or one after a lost state): start
+        // over, pin included.
+        if file.endpoint.is_some() {
+            leave(engine, account, State::Off);
+        }
+        let same_account = fixed::<16>(&file.account) == Some(account_id);
+        account.update(|f| {
+            *f = StateFile {
+                version: FILE_VERSION,
+                endpoint: Some(hex(&endpoint)),
+                account: Some(hex(&account_id)),
+                checkpoint: f.checkpoint.filter(|_| same_account),
+                ..StateFile::default()
+            };
+        })?;
+        account.unsaved_revocation.store(false, Ordering::SeqCst);
+    }
+    let file = account.snapshot();
+    if file.key_changed {
+        leave(engine, account, State::KeyChanged);
+        return Ok(Next::Wait(Duration::from_secs(
+            crate::limits::helper().plus_account_unsupported_secs(),
+        )));
+    }
+    let agreement = account.agreement()?;
+    let me = Me {
+        account: AccountId(account_id),
+        endpoint: EndpointId(endpoint),
+        identity: engine.signer.public_key(),
+        agreement: agreement.public_key(),
+        kind: AccountKind::Computer,
+    };
+    account
+        .status
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .account = Some(account_id);
+
+    // The account key, pinned on first use (§4.3).
+    let mut pin = match &file.pin {
+        Pin::FirstUse => first_use(plus, account).await?,
+        Pin::Pinned { key } => match pin_key(key) {
+            Ok(pin) => pin,
+            Err(why) => {
+                // Never a first use: a new root needs a signed rotation, or
+                // a new link. (Checked at load too; this is the copy in
+                // memory.)
+                *account.damaged.lock().unwrap_or_else(|e| e.into_inner()) = Some(Damage {
+                    why: why.clone(),
+                    link: Some(endpoint),
+                });
+                leave(engine, account, State::Error(LOST.into()));
+                return Err(Failure::Local(why));
+            }
+        },
+        Pin::Lost { .. } => return Ok(lost_wait(engine, account)),
+    };
+
+    post_statement(engine, plus, account, &me).await?;
+
+    // The list, held by Plus until it changes.
+    let last = last_of(&account.snapshot());
+    let half_life = account
+        .installed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(_, half)| *half);
+    let (known, wait) = devices_request(
+        half_life,
+        last.map(|l| (l.order.epoch, l.order.sequence)),
+        engine.clock.mono().0,
+    );
+    let list = plus.account_devices(known, wait).await?;
+    // The wall and monotonic clocks, sampled together before the list is
+    // checked: its deadline and half-life are counted from this sample.
+    let (now, mono) = (engine.clock.now(), engine.clock.mono());
+    let mut checked = verify_list(&list, &pin, &me, last.as_ref(), now, skew());
+    if checked == Err(ListError::UnknownKey) {
+        // A rotation: follow the chain from the pinned key (§4.3).
+        match pin.advance(&plus.account_keys().await?) {
+            Ok(next) => {
+                pin = next;
+                checked = verify_list(&list, &pin, &me, last.as_ref(), now, skew());
+                if checked.is_err() {
+                    // The installed list again, under the new pin, in
+                    // memory first: grants it no longer supports go now.
+                    let installed_list = account
+                        .installed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .map(|(l, _)| l.clone());
+                    let installed = installed_list.as_ref().and_then(|l| {
+                        verify_list(l, &pin, &me, None, now, skew())
+                            .ok()
+                            .map(|v| (v, l.clone()))
+                    });
+                    match installed {
+                        Some((v, l)) => {
+                            if let Err(e) = engine.host.revoke_account_missing(&v, &me) {
+                                applog::line(format!("account trust: grant table not saved: {e}"));
+                            }
+                            apply(engine, account, &v, &me, &l, now.0, mono.0);
+                        }
+                        None => leave(engine, account, State::Error("rotated".into())),
+                    }
+                }
+                let key = hex(&pin.to_cbor());
+                if let Err(e) = account.update(|f| f.pin = Pin::Pinned { key }) {
+                    account.revocation_unsaved(engine, &e);
+                    return Err(e);
+                }
+            }
+            Err(ChainError::KeyChanged) => {
+                leave(engine, account, State::KeyChanged);
+                if let Err(e) = account.update(|f| f.key_changed = true) {
+                    account.revocation_unsaved(engine, &e);
+                    return Err(e);
+                }
+                return Ok(Next::Again(true));
+            }
+            Err(e) => return Err(Failure::Bad(e.to_string())),
+        }
+    }
+    match checked {
+        Ok(v) => {
+            let changed = last.map(|l| l.order) != Some(v.order);
+            // Phones that left, or changed, lose their grants now; new and
+            // extended grants wait for the save below.
+            if let Err(e) = engine.host.revoke_account_missing(&v, &me) {
+                applog::line(format!("account trust: grant table not saved: {e}"));
+            }
+            let checkpoint = Checkpoint::of(&v.last());
+            if let Err(e) = account.update(|f| f.checkpoint = Some(checkpoint)) {
+                account.revocation_unsaved(engine, &e);
+                return Err(e);
+            }
+            if cfg!(mousse_control = "account-restore-offline") {
+                let _ = write_atomic(&account.dir.join("account-list.control"), &list);
+            }
+            account.unsaved_revocation.store(false, Ordering::SeqCst);
+            apply(engine, account, &v, &me, &list, now.0, mono.0);
+            Ok(Next::Again(changed))
+        }
+        Err(e) if e.drops_access() => {
+            leave(engine, account, State::Error(format!("{e}")));
+            let saved = account.update(|f| {
+                if let ListError::NotMember(checkpoint) = e {
+                    // An authenticated list without this device: it is the
+                    // newest, so no older list counts again (§5.1). Plus
+                    // lost our statement (a restore) or never had it: post
+                    // a new one next round.
+                    f.checkpoint = Some(Checkpoint::of(&checkpoint));
+                    f.posted = false;
+                    f.statement = None;
+                    f.request = None;
+                }
+            });
+            if let Err(e) = saved {
+                account.revocation_unsaved(engine, &e);
+                return Err(e);
+            }
+            Ok(Next::Again(true))
+        }
+        Err(e) => {
+            applog::line(format!("account trust: device list refused: {e}"));
+            account.set_state(State::Error(format!("{e}")));
+            Ok(Next::Wait(Duration::from_secs(
+                crate::limits::helper().plus_account_poll_secs(),
+            )))
+        }
+    }
+}
+
+/// Pin the account key Plus serves now (first use, §4.3) and save it.
+async fn first_use(plus: &Plus, account: &Account) -> Result<KeyPin, Failure> {
+    let pin =
+        KeyPin::first_use(&plus.account_keys().await?).map_err(|e| Failure::Bad(e.to_string()))?;
+    let key = hex(&pin.to_cbor());
+    account.update(|f| f.pin = Pin::Pinned { key })?;
+    Ok(pin)
+}
+
+/// This computer's member statement (§4.1), posted once per change.
+async fn post_statement(
+    engine: &Engine,
+    plus: &Plus,
+    account: &Account,
+    me: &Me,
+) -> Result<(), Failure> {
+    let file = account.snapshot();
+    let current = bytes(&file.statement)
+        .and_then(|e| SignedMember::decode(&e).ok())
+        .filter(|m| {
+            let s = m.statement();
+            s.account == me.account
+                && s.endpoint == me.endpoint
+                && s.identity == me.identity
+                && s.agreement == me.agreement
+                && s.kind == me.kind
+        });
+    if current.is_some() && file.posted {
+        return Ok(());
+    }
+    let (member, request) = match (current, fixed::<16>(&file.request)) {
+        (Some(m), Some(request)) => (m, request),
+        _ => {
+            let statement = MemberStatement {
+                account: me.account,
+                endpoint: me.endpoint,
+                plus_key: plus
+                    .key()
+                    .map_err(|e| Failure::Local(e.to_string()))?
+                    .public_key(),
+                identity: me.identity,
+                agreement: me.agreement,
+                kind: me.kind,
+                issued_at: engine.clock.now(),
+            };
+            let m = SignedMember::sign(statement, &*engine.signer)
+                .map_err(|e| Failure::Local(format!("member statement: {e:?}")))?;
+            let request = random_bytes::<16>();
+            let (env, req) = (hex(m.envelope()), hex(&request));
+            account.update(|f| {
+                f.statement = Some(env);
+                f.request = Some(req);
+                f.posted = false;
+            })?;
+            (m, request)
+        }
+    };
+    plus.account_member(request, member.envelope()).await?;
+    account.update(|f| f.posted = true)
+}
+
+/// Hand a verified list (`bytes`, its envelope) to the host's grant table,
+/// and tell the app about client apps that joined. `now` and `mono` are the
+/// wall and monotonic times sampled together when it was checked: the
+/// absolute deadline and half-life come from them, however long the save
+/// in between took. Gives nothing while a revocation is not saved.
+#[allow(clippy::too_many_arguments)]
+fn apply(
+    engine: &Engine,
+    account: &Account,
+    list: &VerifiedList,
+    me: &Me,
+    bytes: &[u8],
+    now: u64,
+    mono: u64,
+) {
+    if account.unsaved_revocation.load(Ordering::SeqCst) {
+        return;
+    }
+    let deadline = {
+        let mut d = account.deadline.lock().unwrap_or_else(|e| e.into_inner());
+        let next = next_deadline(*d, list.not_after.0, list.issued_at.0, now, mono);
+        *d = Some(next);
+        next.1
+    };
+    // The grants and their deadline together, under the host's lock: no
+    // grant is live without it, and one already passed installs nothing.
+    let deadline = (!cfg!(mousse_control = "account-wall-clock-only")).then_some(Millis(deadline));
+    let (accepted, joined, saved) = engine.host.sync_account(list, me, deadline);
+    // Only a list the host took counts as installed (for the next poll's
+    // half-life).
+    *account.installed.lock().unwrap_or_else(|e| e.into_inner()) = accepted.then(|| {
+        (bytes.to_vec(), {
+            let mut h = account.half_life.lock().unwrap_or_else(|e| e.into_inner());
+            let next = next_half_life(*h, list.not_after.0, list.issued_at.0, now, mono);
+            *h = Some(next);
+            next.1
+        })
+    });
+    if !accepted {
+        return;
+    }
+    if let Err(e) = saved {
+        applog::line(format!("account trust: grant table not saved: {e}"));
+    }
+    let members: Vec<Json> = list
+        .members
+        .iter()
+        .filter(|m| m.member.statement().identity != me.identity)
+        .map(|m| {
+            let s = m.member.statement();
+            json!({
+                "identity": hex(s.identity.as_bytes()),
+                "kind": match s.kind { AccountKind::ClientApp => "client", AccountKind::Computer => "computer" },
+                "platform": m.platform,
+                "endpoint": hex(&s.endpoint.0),
+            })
+        })
+        .collect();
+    {
+        let mut s = account.status.lock().unwrap_or_else(|e| e.into_inner());
+        s.state = State::Active;
+        s.order = Some(list.order);
+        s.not_after = Some(list.not_after.0);
+        s.members = members;
+    }
+    for identity in joined {
+        let platform = list
+            .members
+            .iter()
+            .find(|m| m.member.statement().identity == identity)
+            .map(|m| m.platform.clone())
+            .unwrap_or_default();
+        engine.event(json!({
+            "ev": "account.joined",
+            "identity": hex(identity.as_bytes()),
+            "platform": platform,
+        }));
+    }
+    engine.event(json!({ "ev": "account" }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plus_is_asked_without_the_order_once_the_list_is_past_half_life() {
+        // Issued at 1 000, valid to 1 060, checked at wall 1 000 / mono
+        // 5 000: half-life at mono 35 000, whatever the wall clock does.
+        let half = half_life_at(1_060, 1_000, 1_000, 5_000);
+        assert_eq!(half, 35_000);
+        let known = Some((1, 7));
+        assert_eq!(devices_request(Some(half), known, 15_000), (known, 20));
+        // Under a whole second left: ask without the order.
+        assert_eq!(devices_request(Some(half), known, 34_500), (None, 0));
+        assert_eq!(devices_request(Some(half), known, 35_000), (None, 0));
+        // Nothing the host accepted: ask without the order.
+        assert_eq!(devices_request(None, known, 15_000), (None, 0));
+        // A day-long list: the wait is capped at the usual 50 s.
+        let day = half_life_at(86_400, 0, 0, 0);
+        assert_eq!(devices_request(Some(day), known, 10_000), (known, 50));
+        // Checked with the wall clock behind its issue: counted from issue.
+        assert_eq!(half_life_at(1_060, 1_000, 900, 5_000), 35_000);
+    }
+
+    #[test]
+    fn a_repeated_list_never_moves_its_half_life_later() {
+        // First seen at wall 1 000 / mono 5 000: half-life at mono 35 000.
+        let first = next_half_life(None, 1_060, 1_000, 1_000, 5_000);
+        assert_eq!(first, (1_060, 35_000));
+        // The same signed list again after the wall clock was set back 20 s,
+        // 10 s later: the half-life stays where it was.
+        assert_eq!(
+            next_half_life(Some(first), 1_060, 1_000, 990, 15_000),
+            first
+        );
+        // A list with a later expiry moves it on.
+        assert_eq!(
+            next_half_life(Some(first), 1_120, 1_060, 1_060, 65_000),
+            (1_120, 95_000)
+        );
+    }
+
+    #[test]
+    fn under_a_whole_second_left_the_order_is_left_out() {
+        let known = Some((1, 7));
+        assert_eq!(devices_request(Some(35_000), known, 34_001), (None, 0));
+        assert_eq!(devices_request(Some(35_000), known, 34_000), (known, 1));
+    }
+
+    #[test]
+    fn the_deadline_counts_from_the_sample_taken_before_the_check() {
+        // Sampled at wall 1 000, mono 5 000 for a list valid to 1 060: the
+        // deadline is mono 65 000, however late the install happens.
+        assert_eq!(
+            next_deadline(None, 1_060, 1_000, 1_000, 5_000),
+            (1_060, 65_000)
+        );
+    }
+
+    #[test]
+    fn the_monotonic_deadline_never_moves_later_for_the_same_list() {
+        // Accepted at wall 1 000 (issued 1 000, not after 1 060), mono 0.
+        let first = next_deadline(None, 1_060, 1_000, 1_000, 0);
+        assert_eq!(first, (1_060, 60_000));
+        // The same list again after the clock was set back 30 s, 10 s on.
+        let again = next_deadline(Some(first), 1_060, 1_000, 980, 10_000);
+        assert_eq!(again, first);
+        // A clock set back before a fresh list cannot stretch it either:
+        // the time left counts from its issue.
+        let fresh = next_deadline(Some(first), 1_100, 1_040, 900, 40_000);
+        assert_eq!(fresh, (1_100, 100_000));
+    }
+
+    #[test]
+    fn the_list_is_asked_again_at_once_unless_plus_answered_the_same_at_once() {
+        let poll = Duration::from_secs(5);
+        assert_eq!(pause_after(true, Duration::ZERO, poll), Duration::ZERO);
+        assert_eq!(
+            pause_after(false, Duration::from_secs(50), poll),
+            Duration::ZERO
+        );
+        assert_eq!(pause_after(false, Duration::from_millis(30), poll), poll);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mousse-account-{tag}-{}-{}",
+            std::process::id(),
+            hex(&random_bytes::<4>())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A pinned, enrolled state as the task writes it.
+    fn enrolled() -> StateFile {
+        use mousse_net_core::account::{key_id, AgreementKey, KeyLink};
+        use mousse_net_core::identity::SoftwareKey;
+        let mut rng = mousse_net_io::rng::os_rng();
+        let root = SoftwareKey::generate(&mut rng);
+        let link = KeyLink {
+            signer: key_id(&root.public_key()),
+            generation: 1,
+            key: root.public_key(),
+            issued_at: UnixTime(1),
+            previous_until: UnixTime(1),
+        };
+        let pin = KeyPin::first_use(&[link.sign(&root)]).unwrap();
+        let identity = SoftwareKey::generate(&mut rng);
+        let statement = MemberStatement {
+            account: AccountId([2; 16]),
+            endpoint: EndpointId([1; 16]),
+            plus_key: identity.public_key(),
+            identity: identity.public_key(),
+            agreement: AgreementKey::generate(&mut rng).public_key(),
+            kind: AccountKind::Computer,
+            issued_at: UnixTime(1),
+        };
+        let member = SignedMember::sign(statement, &identity).unwrap();
+        StateFile {
+            version: FILE_VERSION,
+            endpoint: Some(hex(&[1; 16])),
+            account: Some(hex(&[2; 16])),
+            pin: Pin::Pinned {
+                key: hex(&pin.to_cbor()),
+            },
+            statement: Some(hex(member.envelope())),
+            request: Some(hex(&[3; 16])),
+            posted: true,
+            checkpoint: Some(Checkpoint {
+                epoch: 1,
+                sequence: 4,
+                digest: [5; 32],
+                not_after: 9,
+            }),
+            key_changed: false,
+        }
+    }
+
+    fn read_json(v: &Json) -> Result<StateFile, String> {
+        read_state(Some(Ok(serde_json::to_vec(v).unwrap())), true)
+    }
+
+    #[test]
+    fn unreadable_state_on_an_established_link_is_not_a_first_link() {
+        let fresh = StateFile {
+            version: FILE_VERSION,
+            ..StateFile::default()
+        };
+        // Nothing on disk, no account key: a first link.
+        assert_eq!(read_state(None, false), Ok(fresh.clone()));
+        // The state is gone but the account key is there: it was linked.
+        assert!(read_state(None, true).is_err());
+        // Unreadable, malformed or from another version: never empty.
+        assert!(read_state(
+            Some(Err(std::io::ErrorKind::PermissionDenied.into())),
+            false
+        )
+        .is_err());
+        assert!(read_state(Some(Ok(b"{not json".to_vec())), false).is_err());
+        let mut other = serde_json::to_value(enrolled()).unwrap();
+        other["version"] = json!(99);
+        assert!(read_json(&other).is_err());
+        let good = enrolled();
+        assert_eq!(read_json(&serde_json::to_value(&good).unwrap()), Ok(good));
+    }
+
+    /// Every field of an enrolled state has one meaning: none missing,
+    /// `null` where it means something else, or out of step with the pin
+    /// reads as a fresh start.
+    #[test]
+    fn every_field_of_an_established_state_has_a_meaning() {
+        let good = serde_json::to_value(enrolled()).unwrap();
+        let keys: Vec<String> = good.as_object().unwrap().keys().cloned().collect();
+        for key in &keys {
+            let mut v = good.clone();
+            v.as_object_mut().unwrap().remove(key);
+            assert!(read_json(&v).is_err(), "{key} missing read as {v}");
+        }
+        let damaged = |change: &dyn Fn(&mut Json)| {
+            let mut v = good.clone();
+            change(&mut v);
+            read_json(&v)
+        };
+        // A pin of null, or first use once a statement was posted.
+        assert!(damaged(&|v| v["pin"] = Json::Null).is_err());
+        assert!(damaged(&|v| v["pin"] = json!({"state": "first_use"})).is_err());
+        assert!(damaged(&|v| v["pin"] = json!({"state": "pinned", "key": "00ff"})).is_err());
+        assert!(damaged(&|v| v["pin"] = json!({"state": "pinned"})).is_err());
+        assert!(damaged(&|v| v["endpoint"] = Json::Null).is_err());
+        assert!(damaged(&|v| v["account"] = json!("ab")).is_err());
+        assert!(damaged(&|v| v["request"] = Json::Null).is_err());
+        assert!(damaged(&|v| v["statement"] = json!("00")).is_err());
+        assert!(
+            damaged(&|v| {
+                v["statement"] = Json::Null;
+                v["request"] = Json::Null;
+            })
+            .is_err(),
+            "posted with nothing posted"
+        );
+        assert!(
+            damaged(&|v| v["clients"] = json!([])).is_err(),
+            "unknown field"
+        );
+        assert!(damaged(&|v| v["pin"] = json!({"state": "lost", "endpoint": null})).is_err());
+        // What the task itself writes reads back.
+        assert!(damaged(&|v| {
+            v["statement"] = Json::Null;
+            v["request"] = Json::Null;
+            v["posted"] = json!(false);
+            v["checkpoint"] = Json::Null;
+        })
+        .is_ok());
+        let mut first = enrolled();
+        first.pin = Pin::FirstUse;
+        first.statement = None;
+        first.request = None;
+        first.posted = false;
+        assert!(read_json(&serde_json::to_value(&first).unwrap()).is_ok());
+        first.key_changed = true;
+        assert!(read_json(&serde_json::to_value(&first).unwrap()).is_err());
+        let lost = StateFile {
+            version: FILE_VERSION,
+            pin: Pin::Lost {
+                endpoint: Some(hex(&[1; 16])),
+            },
+            ..StateFile::default()
+        };
+        assert!(read_json(&serde_json::to_value(&lost).unwrap()).is_ok());
+    }
+
+    /// Every object in the file, at every depth: a field taken away or an
+    /// unknown one added is damage, never a default.
+    #[test]
+    fn every_nested_field_is_required_and_nothing_else_is_allowed() {
+        fn walk(root: &Json, at: &mut Vec<String>, paths: &mut Vec<Vec<String>>) {
+            let node = at.iter().fold(root, |v, k| &v[k.as_str()]);
+            if let Some(map) = node.as_object() {
+                paths.push(at.clone());
+                for k in map.keys() {
+                    at.push(k.clone());
+                    walk(root, at, paths);
+                    at.pop();
+                }
+            }
+        }
+        let lost = |endpoint: Option<String>| StateFile {
+            version: FILE_VERSION,
+            pin: Pin::Lost { endpoint },
+            ..StateFile::default()
+        };
+        let fixtures = [enrolled(), lost(Some(hex(&[1; 16]))), lost(None)];
+        for fixture in fixtures {
+            let good = serde_json::to_value(&fixture).unwrap();
+            assert_eq!(read_json(&good), Ok(fixture), "{good}");
+            let mut paths = Vec::new();
+            walk(&good, &mut Vec::new(), &mut paths);
+            for path in paths {
+                fn obj<'a>(
+                    v: &'a mut Json,
+                    path: &[String],
+                ) -> &'a mut serde_json::Map<String, Json> {
+                    path.iter()
+                        .fold(v, |v, k| &mut v[k.as_str()])
+                        .as_object_mut()
+                        .unwrap()
+                }
+                let mut extra = good.clone();
+                obj(&mut extra, &path).insert("unknown".into(), json!(1));
+                assert!(
+                    read_json(&extra).is_err(),
+                    "unknown field at {path:?} read as {extra}"
+                );
+                let keys: Vec<String> = obj(&mut good.clone(), &path).keys().cloned().collect();
+                for key in keys {
+                    let mut v = good.clone();
+                    obj(&mut v, &path).remove(&key);
+                    assert!(read_json(&v).is_err(), "{path:?}.{key} missing read as {v}");
+                }
+            }
+        }
+    }
+
+    /// The format is version 2; an older file is damage by its version.
+    #[test]
+    fn an_older_format_is_refused_by_its_version() {
+        let mut v = serde_json::to_value(enrolled()).unwrap();
+        assert_eq!(v["version"], json!(2));
+        v["version"] = json!(1);
+        let why = read_json(&v).unwrap_err();
+        assert!(why.contains("version 1"), "{why}");
+    }
+
+    /// The damaged file is kept aside before anything replaces it; if it
+    /// cannot be, it stays as it is and the damage stays.
+    #[test]
+    fn a_damaged_state_is_kept_aside_before_it_is_replaced() {
+        let dir = temp_dir("damaged");
+        std::fs::write(dir.join(ACCOUNT_FILE), b"{ torn").unwrap();
+        let account = Account::new(&dir, KeyStorage::InsecureFile, "test", Some([7; 16]));
+        // The backup cannot be written (a folder is in the way): nothing
+        // changes.
+        let blocked = dir.join("in-the-way");
+        std::fs::create_dir_all(blocked.join("inside")).unwrap();
+        assert!(account.settle_damage_to(&blocked).is_err());
+        assert_eq!(std::fs::read(dir.join(ACCOUNT_FILE)).unwrap(), b"{ torn");
+        assert!(account.damaged.lock().unwrap().is_some());
+        // It can: the copy first, then the lost state of that link.
+        let backup = dir.join("kept");
+        account.settle_damage_to(&backup).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), b"{ torn");
+        let now = read_state(Some(std::fs::read(dir.join(ACCOUNT_FILE))), true).unwrap();
+        assert_eq!(
+            now.pin,
+            Pin::Lost {
+                endpoint: Some(hex(&[7; 16]))
+            }
+        );
+        assert!(lost_for(&now, Some([7; 16])));
+        assert!(!lost_for(&now, Some([8; 16])), "a new link is not lost");
+        assert!(!lost_for(&now, None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_updates_never_lose_the_checkpoint() {
+        let dir = std::env::temp_dir().join(format!(
+            "mousse-account-state-{}-{}",
+            std::process::id(),
+            hex(&random_bytes::<4>())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let account = Account::new(&dir, KeyStorage::InsecureFile, "test", None);
+        let a = account.clone();
+        let seen = std::thread::spawn(move || {
+            for t in 1..=200u64 {
+                a.update(|f| f.posted = t % 2 == 0).unwrap();
+            }
+        });
+        account
+            .update(|f| {
+                f.checkpoint = Some(Checkpoint {
+                    epoch: 1,
+                    sequence: 8,
+                    digest: [7; 32],
+                    not_after: 99,
+                })
+            })
+            .unwrap();
+        seen.join().unwrap();
+        let on_disk: StateFile =
+            serde_json::from_slice(&std::fs::read(dir.join(ACCOUNT_FILE)).unwrap()).unwrap();
+        assert_eq!(last_of(&on_disk).unwrap().order.sequence, 8);
+        assert!(on_disk.posted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

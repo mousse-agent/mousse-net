@@ -170,6 +170,9 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_HANDLE_ROTATE_SECS` | 1209600 | 172800 to 7776000 | Hosted relays: a new registration key (handle) this often. At least twice `MANIFEST_OVERLAP_SECS`, so at most two handles per relay are live; startup refuses otherwise. |
 | `MOUSSE_NET_PLUS_FLEET_REFRESH_SECS` | 3600 | 60 to 86400 | Hosted relays: how often the relay fleet is read from Plus; also at once when this host's relay cannot be reached. |
 | `MOUSSE_NET_PLUS_SLOT_READ_SECS` | 300 | 10 to 86400 | Caller: the least time between two reads of one host's directory slot when no route reaches it (the slot's manifest brings rotated or moved routes). |
+| `MOUSSE_NET_ACCOUNT_ACCESS` | 0 | 0 or 1 | Account trust (`docs/account-trust-design.md`): 1 lets the client apps on this computer's Mousse Plus account in with full access, with no pairing. Off by default until the phone app ships it. |
+| `MOUSSE_NET_PLUS_ACCOUNT_POLL_SECS` | 60 | 1 to 3600 | Account trust: wait before asking for the account's device list again when Plus answers at once instead of holding the request. |
+| `MOUSSE_NET_PLUS_ACCOUNT_UNSUPPORTED_SECS` | 21600 | 60 to 86400 | Account trust: wait before asking a Plus that does not serve account trust again. |
 | `MOUSSE_NET_IPC_LINE_MAX_BYTES` | 65536 | 1024 to 65536 | Local control channel: longest line a client may send; a longer one closes the channel (Phase 1b §6.2). |
 | `MOUSSE_NET_IPC_FIRST_LINE_WAIT_MS` | 2000 | 100 to 2000 | Local control channel: time a client has to send its first line before the channel is closed. |
 | `MOUSSE_NET_VIA_RELAY_DIAL_MS` | 10000 | 1000 to 60000 | Through a relay: connect, outer TLS, upgrade, `CALL` or `JOIN`, the splice and step 1, for one try. Above the relay's refusal deadline, so an unlisted caller hears `UNREACHABLE` before it gives up (Phase 3 §B.6). |

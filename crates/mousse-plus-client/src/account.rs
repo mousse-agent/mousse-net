@@ -16,12 +16,13 @@ pub const ACCOUNT_MINOR: u32 = 1;
 pub const DEVICES_WAIT_MAX_SECS: u64 = 50;
 
 impl Plus {
-    /// `GET /v1/account` key 6: this endpoint's account id.
-    pub async fn account_id(&self) -> Result<[u8; 16], Failure> {
+    /// `GET /v1/account` at 1.1: this endpoint's account id (key 6) and its
+    /// own endpoint id (key 4).
+    pub async fn account_ids(&self) -> Result<([u8; 16], [u8; 16]), Failure> {
         let answer = self
             .bearer_at("/v1/account", None, ACCOUNT_MINOR, Duration::ZERO)
             .await?;
-        Ok(answer.fixed::<16>(6)?)
+        Ok((answer.fixed::<16>(6)?, answer.fixed::<16>(4)?))
     }
 
     /// `GET /v1/account/keys`: the account key chain, generation 1 first.
