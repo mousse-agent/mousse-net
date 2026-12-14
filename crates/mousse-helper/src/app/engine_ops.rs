@@ -12,6 +12,14 @@
 //! - `removal.list` → `{removals: [...], asks: [...]}`.
 //! - Events: `removal.state {id, host, removed, name, grant, state,
 //!   result?}` and `removal.ask {identity, name, host, grant}`.
+//! - `plus.status`, `plus.link.start`, `plus.link.cancel`, `plus.refresh`,
+//!   `plus.unlink`: the Plus client (`crate::plus`). `plus.link.start`
+//!   answers `{user_code, verify_url, expires_at, browser_url}`; with a
+//!   `browser_url` the app opens it and the browser finishes the link,
+//!   otherwise the app shows the user code and opens the verify URL.
+//! - `plus.link.code {code}`: a handoff code the person pasted for that
+//!   link through the browser (`bad_code`: not a code; `no_link`: no such
+//!   link waits).
 
 use std::sync::Arc;
 
@@ -22,7 +30,7 @@ use serde_json::{Map, Value};
 use super::{error, Shared};
 
 /// The ops handled here.
-pub const OPS: [&str; 9] = [
+pub const OPS: [&str; 10] = [
     "removal.plan",
     "removal.confirm",
     "removal.ask.answer",
@@ -30,6 +38,7 @@ pub const OPS: [&str; 9] = [
     "plus.status",
     "plus.link.start",
     "plus.link.cancel",
+    "plus.link.code",
     "plus.refresh",
     "plus.unlink",
 ];
@@ -47,7 +56,7 @@ fn reply(id: &Value, result: Result<Value, String>) -> Value {
 /// Handle one request.
 pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, Value>) {
     if op.starts_with("plus.") {
-        return plus_request(shared, id, op);
+        return plus_request(shared, id, op, map);
     }
     let engine = shared.engine.clone();
     let identity = map
@@ -115,7 +124,7 @@ fn failure(id: &Value, e: &crate::plus::Failure) -> Value {
 
 /// `plus.*`. Answers that need Plus run in the background; the reply comes
 /// when Plus answers (or the request fails).
-fn plus_request(shared: &Arc<Shared>, id: Value, op: &str) {
+fn plus_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, Value>) {
     let Some(plus) = shared.engine.plus().cloned() else {
         if op == "plus.status" {
             shared.event(serde_json::json!({"re": id, "configured": false}));
@@ -126,6 +135,7 @@ fn plus_request(shared: &Arc<Shared>, id: Value, op: &str) {
     };
     let shared = shared.clone();
     let op = op.to_owned();
+    let code = map.get("code").and_then(Value::as_str).map(str::to_owned);
     tokio::spawn(async move {
         let out = match op.as_str() {
             "plus.status" => {
@@ -140,8 +150,16 @@ fn plus_request(shared: &Arc<Shared>, id: Value, op: &str) {
                     "user_code": link.user_code,
                     "verify_url": link.verify_url,
                     "expires_at": link.expires_at,
+                    "browser_url": link.browser_url,
                 }),
                 Err(e) => failure(&id, &e),
+            },
+            "plus.link.code" => match code {
+                Some(code) => match plus.link_code(&code) {
+                    Ok(()) => serde_json::json!({"re": id}),
+                    Err(e) => failure(&id, &e),
+                },
+                None => error(&id, "bad_request", "plus.link.code needs code (text)"),
             },
             "plus.link.cancel" => match plus.link_cancel() {
                 Ok(()) => serde_json::json!({"re": id}),

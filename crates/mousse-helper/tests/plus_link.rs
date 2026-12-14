@@ -101,3 +101,64 @@ fn plus_ops_without_a_plus_url_say_so() {
         "plus_off"
     );
 }
+
+#[test]
+fn plus_sign_in_through_the_browser_with_a_returned_or_pasted_code() {
+    let standin = PlusStandIn::start();
+    let end = Endpoint::init("plusreturn");
+    let mut app = plus_app(&end, &standin.url());
+    // No link waits for a code yet.
+    assert_eq!(
+        app.request("plus.link.code", json!({"code": "BCDFGHJK"}))["error"],
+        "no_link"
+    );
+
+    // The browser comes back to the helper's loopback listener.
+    let link = app.call("plus.link.start", json!({}));
+    let browser = link["browser_url"].as_str().expect("a return link");
+    assert!(browser.starts_with(&format!("{}/link/r/", standin.url())));
+    let status = app.call("plus.status", json!({}));
+    assert_eq!(status["link"]["browser_url"], browser);
+    let code = link["user_code"].as_str().unwrap().to_owned();
+    let target = standin.return_target(&code).expect("key 3 sent");
+    assert!(target.starts_with("http://127.0.0.1:") && target.ends_with("/plus/return"));
+    assert!(standin.approve(&code).is_some());
+    app.event("plus.link", |m| m["state"] == "approved");
+    app.event("plus.status", |m| m["linked"] == true);
+    // The listener is gone with the link.
+    let authority = target
+        .trim_start_matches("http://")
+        .trim_end_matches("/plus/return");
+    assert!(std::net::TcpStream::connect(authority).is_err());
+    app.call("plus.unlink", json!({}));
+
+    // The browser can't come back: the person pastes the code.
+    standin.set_browser_returns(false);
+    let link = app.call("plus.link.start", json!({}));
+    assert!(link["browser_url"].is_string());
+    let code = link["user_code"].as_str().unwrap().to_owned();
+    assert!(standin.approve(&code).is_some());
+    let handoff = standin.handoff_code(&code).unwrap();
+    assert_eq!(
+        app.request("plus.link.code", json!({"code": "nope"}))["error"],
+        "bad_code"
+    );
+    assert_eq!(
+        app.request("plus.link.code", json!({}))["error"],
+        "bad_request"
+    );
+    app.call("plus.link.code", json!({ "code": handoff.to_lowercase() }));
+    // The second approval (`event` finds the first one again).
+    let started = std::time::Instant::now();
+    while app
+        .events("plus.link")
+        .iter()
+        .filter(|m| m["state"] == "approved")
+        .count()
+        < 2
+    {
+        assert!(started.elapsed() < Duration::from_secs(20), "not approved");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(app.call("plus.status", json!({}))["linked"], true);
+}

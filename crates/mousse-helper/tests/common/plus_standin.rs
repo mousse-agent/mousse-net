@@ -167,7 +167,30 @@ struct Link {
     state: u64,
     endpoint: Option<[u8; 16]>,
     last_poll: Option<Instant>,
+    /// Key 3 of its start, when it is a return link (key 6 answered).
+    target: Option<String>,
+    /// A return link approved and waiting for the handoff code: that code
+    /// and the endpoint id the right poll gets (made only then).
+    handoff: Option<(String, [u8; 16])>,
+    /// Polls with a wrong handoff code.
+    wrong_codes: u32,
 }
+
+/// How the stand-in takes a return target (key 3 of `link/start`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReturnLinks {
+    /// As the browser-return design says: key 6, handoff code in the poll.
+    Served,
+    /// Key 3 is read but no key 6 comes back: the typed flow.
+    NoBrowserUrl,
+    /// An older Plus: key 3 is an unknown key, `invalid`.
+    Refused,
+    /// Hostile: key 6 is not a web URL.
+    BadBrowserUrl,
+}
+
+/// Wrong handoff codes that deny a return link.
+const WRONG_CODES_MAX: u32 = 5;
 
 struct Endpoint {
     key: [u8; 65],
@@ -247,6 +270,9 @@ struct State {
     block_bytes: u64,
     admission_secs: u64,
     link_poll_ms: u64,
+    return_links: ReturnLinks,
+    /// Approving a return link sends the browser back to its target.
+    browser_returns: bool,
     tag_quota: usize,
     inbox_quota: usize,
     page: usize,
@@ -317,6 +343,8 @@ impl State {
             block_bytes: 8 << 20,
             admission_secs: 3600,
             link_poll_ms: 50,
+            return_links: ReturnLinks::Served,
+            browser_returns: true,
             tag_quota: 8,
             inbox_quota: 64,
             page: 32,
@@ -478,7 +506,21 @@ impl State {
         let mut f = Fields::decode(body)?;
         let key: [u8; 65] = f.fixed(1)?;
         let platform = f.text(2)?;
+        let target = match self.return_links {
+            ReturnLinks::Refused => None,
+            _ => match f.optional(3) {
+                None => None,
+                Some(Value::Text(t)) if return_target_ok(&t) => Some(t),
+                Some(_) => return Err(fail("invalid")),
+            },
+        };
         f.finish()?;
+        let target = target.filter(|_| {
+            matches!(
+                self.return_links,
+                ReturnLinks::Served | ReturnLinks::BadBrowserUrl
+            )
+        });
         PublicKey::from_sec1(&key).map_err(|_| fail("invalid"))?;
         if platform.is_empty() || platform.len() > 64 {
             return Err(fail("invalid"));
@@ -498,21 +540,38 @@ impl State {
                 state: 0,
                 endpoint: None,
                 last_poll: None,
+                target: target.clone(),
+                handoff: None,
+                wrong_codes: 0,
             },
         );
-        Ok(map(vec![
+        let mut answer = vec![
             (1, bytes(&id)),
             (2, Value::Text(code)),
             (3, Value::Text(format!("{}/link", self.origin))),
             (4, Value::Uint(expires_at)),
             (5, Value::Uint(self.link_poll_ms)),
-        ]))
+        ];
+        if target.is_some() {
+            let handle = base64url(&random_bytes::<16>());
+            let url = match self.return_links {
+                ReturnLinks::BadBrowserUrl => format!("javascript:alert('{handle}')"),
+                _ => format!("{}/link/r/{handle}", self.origin),
+            };
+            answer.push((6, Value::Text(url)));
+        }
+        Ok(map(answer))
     }
 
     fn link_poll(&mut self, body: &[u8]) -> Answer {
         let (record, sig, mut f) = open_envelope(body, LINK_DOMAIN)?;
         let id: [u8; 16] = f.fixed(2)?;
         let issued_at = f.uint(3)?;
+        let code = match f.optional(4) {
+            None => None,
+            Some(Value::Text(c)) if is_code(&c) => Some(c),
+            Some(_) => return Err(fail("invalid")),
+        };
         f.finish()?;
         let interval = Duration::from_millis(self.link_poll_ms);
         let link = self.links.get_mut(&id).ok_or_else(|| fail("not_found"))?;
@@ -528,7 +587,40 @@ impl State {
         link.last_poll = Some(Instant::now());
         if link.state == 0 && now() >= link.expires_at {
             link.state = 3;
+            link.handoff = None;
         }
+        // A return link: only the right handoff code finishes it, and makes
+        // the endpoint then; wrong codes count toward a denial.
+        let mut made = None;
+        if link.target.is_some() && link.state != 2 && link.state != 3 {
+            if let Some(code) = &code {
+                let right = link.handoff.as_ref().is_some_and(|(c, _)| c == code);
+                if right && link.state == 0 {
+                    made = link.handoff.as_ref().map(|(_, ep)| *ep);
+                } else if !right && link.state == 0 {
+                    link.wrong_codes += 1;
+                    if link.wrong_codes >= WRONG_CODES_MAX {
+                        link.state = 2;
+                        link.handoff = None;
+                    }
+                }
+            }
+            let right = code.is_some() && link.handoff.as_ref().map(|(c, _)| c) == code.as_ref();
+            if !right && link.state == 1 {
+                // Approved, but this poll does not show the code.
+                return Ok(map(vec![(1, Value::Uint(0))]));
+            }
+        }
+        if let Some(ep) = made {
+            let key = link.key;
+            link.state = 1;
+            link.endpoint = Some(ep);
+            link.expires_at = now() + 86_400;
+            self.endpoints
+                .entry(ep)
+                .or_insert(Endpoint { key, linked: true });
+        }
+        let link = self.links.get(&id).ok_or_else(|| fail("not_found"))?;
         let mut answer = vec![(1, Value::Uint(link.state))];
         if let Some(ep) = link.endpoint {
             answer.push((2, bytes(&ep)));
@@ -1114,6 +1206,24 @@ fn open_envelope(body: &[u8], domain: &str) -> Result<(Vec<u8>, RawSignature, Fi
     Ok((record, sig, fields))
 }
 
+/// A return target as the design allows it: the helper's loopback
+/// listener or the phone app's link.
+fn return_target_ok(t: &str) -> bool {
+    if t == "com.ryspa.mousse:/plus/return" {
+        return true;
+    }
+    t.strip_prefix("http://127.0.0.1:")
+        .and_then(|rest| rest.strip_suffix("/plus/return"))
+        .filter(|port| !port.starts_with('0'))
+        .and_then(|port| port.parse::<u16>().ok())
+        .is_some_and(|port| port >= 1024)
+}
+
+/// 8 characters from the code alphabet.
+fn is_code(c: &str) -> bool {
+    c.len() == 8 && c.bytes().all(|b| CODE_ALPHABET.contains(&b))
+}
+
 fn verify(key: &[u8; 65], record: &[u8], sig: &RawSignature) -> Result<(), Fail> {
     PublicKey::from_sec1(key)
         .ok()
@@ -1123,6 +1233,31 @@ fn verify(key: &[u8; 65], record: &[u8], sig: &RawSignature) -> Result<(), Fail>
 
 // ---------------------------------------------------------------------------
 // HTTP
+
+/// The browser following Plus's redirect to a loopback return target with
+/// `?code=`, on a thread of its own (the caller may be on the runtime the
+/// listener runs on). Other targets (the phone app) go nowhere here.
+fn browser_return(target: &str, code: &str) {
+    let Some(rest) = target.strip_prefix("http://") else {
+        return;
+    };
+    let Some((authority, path)) = rest.split_once('/') else {
+        return;
+    };
+    let request = format!(
+        "GET /{path}?code={code} HTTP/1.1\r\nHost: {authority}\r\nSec-Fetch-Mode: navigate\r\nUser-Agent: plus-standin\r\n\r\n"
+    );
+    let authority = authority.to_owned();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok(mut sock) = std::net::TcpStream::connect(&authority) {
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = sock.write_all(request.as_bytes());
+            let mut answer = Vec::new();
+            let _ = sock.read_to_end(&mut answer);
+        }
+    });
+}
 
 async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>) {
     let request = read_request(&mut sock).await;
@@ -1675,7 +1810,9 @@ impl PlusStandIn {
         let link_id = *s
             .links
             .iter()
-            .find(|(_, l)| l.code == code && l.state == 0 && t < l.expires_at)?
+            .find(|(_, l)| {
+                l.code == code && l.state == 0 && l.handoff.is_none() && t < l.expires_at
+            })?
             .0;
         let key = s.links[&link_id].key;
         let existing = s
@@ -1683,6 +1820,22 @@ impl PlusStandIn {
             .iter()
             .find(|(_, e)| e.linked && e.key == key)
             .map(|(id, _)| *id);
+        if let Some(target) = s.links[&link_id].target.clone() {
+            // A return link: the website approves it through its handle
+            // (here: found by the user code, a test shortcut), mints the
+            // handoff code and sends the browser back. No endpoint yet.
+            let ep = existing.unwrap_or_else(random_bytes);
+            let handoff: String = random_bytes::<8>()
+                .iter()
+                .map(|b| char::from(CODE_ALPHABET[usize::from(*b) % CODE_ALPHABET.len()]))
+                .collect();
+            s.links.get_mut(&link_id).unwrap().handoff = Some((handoff.clone(), ep));
+            if s.browser_returns {
+                drop(s);
+                browser_return(&target, &handoff);
+            }
+            return Some(ep);
+        }
         let ep = existing.unwrap_or_else(|| {
             let id: [u8; 16] = random_bytes();
             s.endpoints.insert(id, Endpoint { key, linked: true });
@@ -1695,6 +1848,52 @@ impl PlusStandIn {
         Some(ep)
     }
 
+    /// How `link/start` takes a return target (default: served).
+    pub fn set_return_links(&self, mode: ReturnLinks) {
+        assert!(self.live.is_none(), "return link hooks are stand-in only");
+        self.s().return_links = mode;
+    }
+
+    /// Whether approving a return link sends the browser back to its
+    /// target (default: yes). Off: the person reads the code from
+    /// **Show code** ([`PlusStandIn::handoff_code`]).
+    pub fn set_browser_returns(&self, on: bool) {
+        assert!(self.live.is_none(), "return link hooks are stand-in only");
+        self.s().browser_returns = on;
+    }
+
+    /// The return target the link with this user code was started with.
+    pub fn return_target(&self, user_code: &str) -> Option<String> {
+        assert!(self.live.is_none(), "return link hooks are stand-in only");
+        self.s()
+            .links
+            .values()
+            .find(|l| l.code == user_code)
+            .and_then(|l| l.target.clone())
+    }
+
+    /// The handoff code minted when the return link with this user code
+    /// was approved (what **Show code** reveals).
+    pub fn handoff_code(&self, user_code: &str) -> Option<String> {
+        assert!(self.live.is_none(), "return link hooks are stand-in only");
+        self.s()
+            .links
+            .values()
+            .find(|l| l.code == user_code)
+            .and_then(|l| l.handoff.as_ref().map(|(c, _)| c.clone()))
+    }
+
+    /// The state the link with this user code is in (0 pending, 1
+    /// approved, 2 denied, 3 expired) and its wrong handoff codes.
+    pub fn link_state(&self, user_code: &str) -> Option<(u64, u32)> {
+        assert!(self.live.is_none(), "return link hooks are stand-in only");
+        self.s()
+            .links
+            .values()
+            .find(|l| l.code == user_code)
+            .map(|l| (l.state, l.wrong_codes))
+    }
+
     /// Deny a pending link by its user code.
     pub fn deny(&self, user_code: &str) {
         if let Some(l) = &self.live {
@@ -1704,6 +1903,7 @@ impl PlusStandIn {
         for link in self.s().links.values_mut() {
             if link.code == code && link.state == 0 {
                 link.state = 2;
+                link.handoff = None;
             }
         }
     }
@@ -1717,7 +1917,7 @@ impl PlusStandIn {
         self.s()
             .links
             .values()
-            .filter(|l| l.state == 0 && t < l.expires_at)
+            .filter(|l| l.state == 0 && l.handoff.is_none() && t < l.expires_at)
             .map(|l| l.code.clone())
             .collect()
     }

@@ -165,6 +165,8 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_PLUS_PREFETCH_LIFETIME_PERCENT` | 25 | 5 to 90 | Percentage of the block's lifetime left when the helper requests the next one. Bulk uses this setting. Interactive uses at least 50%, so a lightly used two-hour block requests its successor with an hour left. Each block starts at grant. Short blocks, early byte-based requests, delays or insufficient allowance can leave less than an hour of coverage. |
 | `MOUSSE_NET_PLUS_NOT_BEFORE_RETRY_MS` | 1000 | 1000 to 10000 | Wait before presenting a block or admission token again that a relay refused for `not before`, or for having no Plus clock yet. |
 | `MOUSSE_NET_PLUS_REFILL_DEADLINE_MS` | 5000 | 1000 to 9000 | After this long without a new block, relayed bulk shows paused; below the relay's default refill wait. |
+| `MOUSSE_NET_PLUS_RETURN_REQUEST_MAX_BYTES` | 8192 | 2048 to 32768 | Link through the browser: largest request the helper's one-time loopback listener reads (the browser coming back with `GET /plus/return?code=…`). A larger one is closed unanswered. |
+| `MOUSSE_NET_PLUS_RETURN_WAIT_MS` | 5000 | 500 to 30000 | Link through the browser: how long one connection to that listener has to send its whole request before it is closed. |
 | `MOUSSE_NET_PLUS_MAIL_POLL_SECS` | 300 | 30 to 86400 | How often a host fetches its Plus inbox (also after a network change). |
 | `MOUSSE_NET_VIA_RELAY_MOVE_STAGE_SECS` | 86400 | 0 to 604800 | How long a move to another hosted relay stages the new route before cutting over. |
 | `MOUSSE_NET_PLUS_MAIL_PAGES_MAX` | 100 | 1 to 10000 | Most inbox pages one mail round fetches, so a Plus that pages without end cannot hold the round. |

@@ -164,6 +164,15 @@ impl Answer {
             .map_err(|_| BadAnswer(format!("key {key} is not {N} bytes")))
     }
 
+    /// An optional text string: absent is `None`, another type an error.
+    pub fn opt_text(&self, key: u64) -> Result<Option<String>, BadAnswer> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(Value::Text(t)) => Ok(Some(t.clone())),
+            Some(_) => Err(BadAnswer(format!("key {key} is not text"))),
+        }
+    }
+
     /// A required text string.
     pub fn text(&self, key: u64) -> Result<String, BadAnswer> {
         match self.get(key) {
@@ -287,24 +296,44 @@ fn open_domain(record: &[u8], domain: &str) -> Result<Fields, RecordError> {
     Ok(f)
 }
 
+/// The alphabet of link codes: the user code and the handoff code
+/// (consonants with no look-alikes).
+pub const LINK_CODE_ALPHABET: &[u8; 20] = b"BCDFGHJKLMNPQRSTVWXZ";
+
+/// Characters in a link code.
+pub const LINK_CODE_LEN: usize = 8;
+
+/// Whether `code` is a link code as it travels: exactly
+/// [`LINK_CODE_LEN`] characters from [`LINK_CODE_ALPHABET`].
+pub fn is_link_code(code: &str) -> bool {
+    code.len() == LINK_CODE_LEN && code.bytes().all(|c| LINK_CODE_ALPHABET.contains(&c))
+}
+
 /// The link poll record (`POST /v1/link/poll`), signed by the Plus key:
-/// `{1: "mousse-plus-link-v1", 2: link id, 3: issued at}`.
+/// `{1: "mousse-plus-link-v1", 2: link id, 3: issued at, 4: handoff code?}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkRecord {
     /// Key 2.
     pub link_id: [u8; 16],
     /// Key 3, Unix seconds.
     pub issued_at: u64,
+    /// Key 4, only for a link whose start returned a browser URL: the
+    /// handoff code the browser brought back ([`is_link_code`]).
+    pub handoff: Option<String>,
 }
 
 impl LinkRecord {
     /// The record's canonical bytes.
     pub fn encode(&self) -> Vec<u8> {
-        map(vec![
+        let mut fields = vec![
             (1, Value::Text(LINK_DOMAIN.into())),
             (2, bytes(&self.link_id)),
             (3, Value::Uint(self.issued_at)),
-        ])
+        ];
+        if let Some(code) = &self.handoff {
+            fields.push((4, Value::Text(code.clone())));
+        }
+        map(fields)
     }
 
     /// Decode the record bytes strictly.
@@ -313,8 +342,12 @@ impl LinkRecord {
         let r = Self {
             link_id: f.fixed(2)?,
             issued_at: f.uint(3)?,
+            handoff: opt_text(&mut f, 4)?,
         };
         f.finish()?;
+        if r.handoff.as_deref().is_some_and(|c| !is_link_code(c)) {
+            return Err(FieldError::Invalid(4).into());
+        }
         Ok(r)
     }
 
@@ -418,10 +451,16 @@ impl HandleProof {
 }
 
 /// The link poll envelope, signed by the Plus key.
-pub fn link_poll(key: &SoftwareKey, link_id: &[u8; 16], issued_at: u64) -> Vec<u8> {
+pub fn link_poll(
+    key: &SoftwareKey,
+    link_id: &[u8; 16],
+    issued_at: u64,
+    handoff: Option<&str>,
+) -> Vec<u8> {
     LinkRecord {
         link_id: *link_id,
         issued_at,
+        handoff: handoff.map(str::to_owned),
     }
     .sign(key)
 }
