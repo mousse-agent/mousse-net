@@ -773,7 +773,11 @@ impl GrantTable {
                     continue;
                 }
                 keep.insert(s.identity);
-                if self.denials.contains_key(&s.identity) {
+                // A local block wins. Must-fail control (tests only): it
+                // does not.
+                if self.denials.contains_key(&s.identity)
+                    && !cfg!(mousse_control = "account-overrides-deny")
+                {
                     continue;
                 }
                 let source = GrantSource::Account {
