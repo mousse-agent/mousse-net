@@ -71,7 +71,7 @@ pub fn base64url(input: &[u8]) -> String {
     out
 }
 
-fn base64url_decode(text: &str) -> Option<Vec<u8>> {
+pub fn base64url_decode(text: &str) -> Option<Vec<u8>> {
     let mut bits = 0u32;
     let mut held = 0;
     let mut out = Vec::new();
@@ -167,7 +167,38 @@ struct Link {
     state: u64,
     endpoint: Option<[u8; 16]>,
     last_poll: Option<Instant>,
+    /// Key 3 of its start, when it is a return link (key 6 answered).
+    target: Option<String>,
+    /// A return link's handle (in key 6) and verifier hash (start key 4).
+    handle: Option<String>,
+    verifier_hash: Option<[u8; 32]>,
+    /// A return link approved and waiting for the handoff code: that code
+    /// and the endpoint id the right poll gets (made only then).
+    handoff: Option<(String, [u8; 16])>,
+    /// Polls with a wrong handoff code.
+    wrong_codes: u32,
+    /// Approvals with a wrong (well-formed) verifier.
+    wrong_verifiers: u32,
 }
+
+/// How the stand-in takes a return target (key 3 of `link/start`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReturnLinks {
+    /// As the browser-return design says: key 6, handoff code in the poll.
+    Served,
+    /// Key 3 is read but no key 6 comes back: the typed flow.
+    NoBrowserUrl,
+    /// An older Plus: key 3 is an unknown key, `invalid`.
+    Refused,
+    /// Hostile: key 6 is not a web URL.
+    BadBrowserUrl,
+}
+
+/// Wrong handoff codes that deny a return link.
+const WRONG_CODES_MAX: u32 = 5;
+
+/// Wrong verifiers that deny a return link.
+const WRONG_VERIFIERS_MAX: u32 = 5;
 
 struct Endpoint {
     key: [u8; 65],
@@ -247,6 +278,13 @@ struct State {
     block_bytes: u64,
     admission_secs: u64,
     link_poll_ms: u64,
+    return_links: ReturnLinks,
+    /// Approving a return link sends the browser back to its target.
+    browser_returns: bool,
+    /// The account email the approved poll of a return link names.
+    account_email: String,
+    /// Leave key 3 out of that answer (the account was closed meanwhile).
+    omit_account: bool,
     tag_quota: usize,
     inbox_quota: usize,
     page: usize,
@@ -296,7 +334,25 @@ impl Request {
     }
 }
 
+/// A fresh code from the code alphabet.
+fn mint_code() -> String {
+    random_bytes::<8>()
+        .iter()
+        .map(|b| char::from(CODE_ALPHABET[usize::from(*b) % CODE_ALPHABET.len()]))
+        .collect()
+}
+
 impl State {
+    /// The endpoint a link of this Plus key gets: the one already linked,
+    /// or a new id.
+    fn endpoint_for(&self, key: [u8; 65]) -> [u8; 16] {
+        self.endpoints
+            .iter()
+            .find(|(_, e)| e.linked && e.key == key)
+            .map(|(id, _)| *id)
+            .unwrap_or_else(random_bytes)
+    }
+
     fn new(origin: String) -> Self {
         let issuer = SoftwareKey::generate(&mut os_rng());
         let kid = sha256(&[issuer.public_key().as_bytes()]);
@@ -317,6 +373,10 @@ impl State {
             block_bytes: 8 << 20,
             admission_secs: 3600,
             link_poll_ms: 50,
+            return_links: ReturnLinks::Served,
+            browser_returns: true,
+            account_email: "ana@example.com".into(),
+            omit_account: false,
             tag_quota: 8,
             inbox_quota: 64,
             page: 32,
@@ -478,7 +538,25 @@ impl State {
         let mut f = Fields::decode(body)?;
         let key: [u8; 65] = f.fixed(1)?;
         let platform = f.text(2)?;
+        let (target, verifier_hash) = match self.return_links {
+            ReturnLinks::Refused => (None, None),
+            _ => match (f.optional(3), f.optional(4)) {
+                (None, None) => (None, None),
+                // The verifier hash goes with the return target, always.
+                (Some(Value::Text(t)), Some(Value::Bytes(h))) if return_target_ok(&t) => {
+                    let h: [u8; 32] = h.try_into().map_err(|_| fail("invalid"))?;
+                    (Some(t), Some(h))
+                }
+                _ => return Err(fail("invalid")),
+            },
+        };
         f.finish()?;
+        let target = target.filter(|_| {
+            matches!(
+                self.return_links,
+                ReturnLinks::Served | ReturnLinks::BadBrowserUrl
+            )
+        });
         PublicKey::from_sec1(&key).map_err(|_| fail("invalid"))?;
         if platform.is_empty() || platform.len() > 64 {
             return Err(fail("invalid"));
@@ -498,21 +576,42 @@ impl State {
                 state: 0,
                 endpoint: None,
                 last_poll: None,
+                target: target.clone(),
+                handle: None,
+                verifier_hash,
+                handoff: None,
+                wrong_codes: 0,
+                wrong_verifiers: 0,
             },
         );
-        Ok(map(vec![
+        let mut answer = vec![
             (1, bytes(&id)),
             (2, Value::Text(code)),
             (3, Value::Text(format!("{}/link", self.origin))),
             (4, Value::Uint(expires_at)),
             (5, Value::Uint(self.link_poll_ms)),
-        ]))
+        ];
+        if target.is_some() {
+            let handle = base64url(&random_bytes::<16>());
+            self.links.get_mut(&id).unwrap().handle = Some(handle.clone());
+            let url = match self.return_links {
+                ReturnLinks::BadBrowserUrl => format!("javascript:alert('{handle}')"),
+                _ => format!("{}/link/r/{handle}", self.origin),
+            };
+            answer.push((6, Value::Text(url)));
+        }
+        Ok(map(answer))
     }
 
     fn link_poll(&mut self, body: &[u8]) -> Answer {
         let (record, sig, mut f) = open_envelope(body, LINK_DOMAIN)?;
         let id: [u8; 16] = f.fixed(2)?;
         let issued_at = f.uint(3)?;
+        let code = match f.optional(4) {
+            None => None,
+            Some(Value::Text(c)) if is_code(&c) => Some(c),
+            Some(_) => return Err(fail("invalid")),
+        };
         f.finish()?;
         let interval = Duration::from_millis(self.link_poll_ms);
         let link = self.links.get_mut(&id).ok_or_else(|| fail("not_found"))?;
@@ -528,10 +627,46 @@ impl State {
         link.last_poll = Some(Instant::now());
         if link.state == 0 && now() >= link.expires_at {
             link.state = 3;
+            link.handoff = None;
         }
+        // A return link: only the right handoff code finishes it, and makes
+        // the endpoint then; wrong codes count toward a denial.
+        let mut made = None;
+        if link.target.is_some() && link.state != 2 && link.state != 3 {
+            if let Some(code) = &code {
+                let right = link.handoff.as_ref().is_some_and(|(c, _)| c == code);
+                if right && link.state == 0 {
+                    made = link.handoff.as_ref().map(|(_, ep)| *ep);
+                } else if !right && link.state == 0 && link.handoff.is_some() {
+                    link.wrong_codes += 1;
+                    if link.wrong_codes >= WRONG_CODES_MAX {
+                        link.state = 2;
+                        link.handoff = None;
+                    }
+                }
+            }
+            let right = code.is_some() && link.handoff.as_ref().map(|(c, _)| c) == code.as_ref();
+            if !right && link.state == 1 {
+                // Approved, but this poll does not show the code.
+                return Ok(map(vec![(1, Value::Uint(0))]));
+            }
+        }
+        if let Some(ep) = made {
+            let key = link.key;
+            link.state = 1;
+            link.endpoint = Some(ep);
+            link.expires_at = now() + 86_400;
+            self.endpoints
+                .entry(ep)
+                .or_insert(Endpoint { key, linked: true });
+        }
+        let link = self.links.get(&id).ok_or_else(|| fail("not_found"))?;
         let mut answer = vec![(1, Value::Uint(link.state))];
         if let Some(ep) = link.endpoint {
             answer.push((2, bytes(&ep)));
+        }
+        if link.state == 1 && link.target.is_some() && !self.omit_account {
+            answer.push((3, Value::Text(self.account_email.clone())));
         }
         Ok(map(answer))
     }
@@ -1114,6 +1249,24 @@ fn open_envelope(body: &[u8], domain: &str) -> Result<(Vec<u8>, RawSignature, Fi
     Ok((record, sig, fields))
 }
 
+/// A return target as the design allows it: the helper's loopback
+/// listener or the phone app's link.
+fn return_target_ok(t: &str) -> bool {
+    if t == "com.ryspa.mousse:/plus/return" {
+        return true;
+    }
+    t.strip_prefix("http://127.0.0.1:")
+        .and_then(|rest| rest.strip_suffix("/plus/return"))
+        .filter(|port| !port.starts_with('0'))
+        .and_then(|port| port.parse::<u16>().ok())
+        .is_some_and(|port| port >= 1024)
+}
+
+/// 8 characters from the code alphabet.
+fn is_code(c: &str) -> bool {
+    c.len() == 8 && c.bytes().all(|b| CODE_ALPHABET.contains(&b))
+}
+
 fn verify(key: &[u8; 65], record: &[u8], sig: &RawSignature) -> Result<(), Fail> {
     PublicKey::from_sec1(key)
         .ok()
@@ -1123,6 +1276,31 @@ fn verify(key: &[u8; 65], record: &[u8], sig: &RawSignature) -> Result<(), Fail>
 
 // ---------------------------------------------------------------------------
 // HTTP
+
+/// The browser following Plus's redirect to a loopback return target with
+/// `?code=`, on a thread of its own (the caller may be on the runtime the
+/// listener runs on). Other targets (the phone app) go nowhere here.
+fn browser_return(target: &str, code: &str, referer: &str) {
+    let Some(rest) = target.strip_prefix("http://") else {
+        return;
+    };
+    let Some((authority, path)) = rest.split_once('/') else {
+        return;
+    };
+    let request = format!(
+        "GET /{path}?code={code} HTTP/1.1\r\nHost: {authority}\r\nReferer: {referer}\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\nUser-Agent: plus-standin\r\n\r\n"
+    );
+    let authority = authority.to_owned();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok(mut sock) = std::net::TcpStream::connect(&authority) {
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = sock.write_all(request.as_bytes());
+            let mut answer = Vec::new();
+            let _ = sock.read_to_end(&mut answer);
+        }
+    });
+}
 
 async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>) {
     let request = read_request(&mut sock).await;
@@ -1663,36 +1841,174 @@ impl PlusStandIn {
         *self.s().issuer.public_key().as_bytes()
     }
 
-    /// Approve a pending link by its user code (with or without the dash).
-    /// A Plus key that is already linked gets its existing endpoint id.
-    pub fn approve(&self, user_code: &str) -> Option<[u8; 16]> {
+    /// Approve a pending link, as the website does: a typed link by its
+    /// user code (with or without the dash), a return link by its browser
+    /// URL (key 6 with `#v=<verifier>`; the user code doesn't find it, and
+    /// without the right verifier nothing is approved). A Plus key that is
+    /// already linked gets its existing endpoint id.
+    pub fn approve(&self, user_code_or_url: &str) -> Option<[u8; 16]> {
         if let Some(l) = &self.live {
-            return l.approve(user_code);
+            return l.approve(user_code_or_url);
         }
-        let code: String = user_code.chars().filter(|c| *c != '-').collect();
+        if user_code_or_url.contains("/link/r/") {
+            return self.approve_return(user_code_or_url);
+        }
+        let code: String = user_code_or_url.chars().filter(|c| *c != '-').collect();
         let mut s = self.s();
         let t = now();
         let link_id = *s
             .links
             .iter()
-            .find(|(_, l)| l.code == code && l.state == 0 && t < l.expires_at)?
+            .find(|(_, l)| {
+                l.code == code && l.target.is_none() && l.state == 0 && t < l.expires_at
+            })?
             .0;
         let key = s.links[&link_id].key;
-        let existing = s
-            .endpoints
-            .iter()
-            .find(|(_, e)| e.linked && e.key == key)
-            .map(|(id, _)| *id);
-        let ep = existing.unwrap_or_else(|| {
-            let id: [u8; 16] = random_bytes();
-            s.endpoints.insert(id, Endpoint { key, linked: true });
-            id
-        });
+        let ep = s.endpoint_for(key);
+        s.endpoints.insert(ep, Endpoint { key, linked: true });
         let link = s.links.get_mut(&link_id).unwrap();
         link.state = 1;
         link.endpoint = Some(ep);
         link.expires_at = t + 86_400;
         Some(ep)
+    }
+
+    /// A return link approved through its page: the verifier in the URL's
+    /// fragment must hash to the one the start sent. It mints the handoff
+    /// code and sends the browser back; the endpoint is made only by the
+    /// poll that shows the code.
+    fn approve_return(&self, url: &str) -> Option<[u8; 16]> {
+        let (page, fragment) = url.split_once('#')?;
+        let handle = page.rsplit_once("/link/r/")?.1;
+        // A missing or malformed verifier is refused and not counted.
+        let verifier = base64url_decode(fragment.strip_prefix("v=")?)?;
+        if verifier.len() != 32 {
+            return None;
+        }
+        let mut s = self.s();
+        let t = now();
+        let link_id = *s
+            .links
+            .iter()
+            .find(|(_, l)| {
+                l.handle.as_deref() == Some(handle)
+                    && l.state == 0
+                    && l.handoff.is_none()
+                    && t < l.expires_at
+            })?
+            .0;
+        // A wrong one counts, and the fifth denies the link.
+        if s.links[&link_id].verifier_hash != Some(sha256(&[&verifier])) {
+            let link = s.links.get_mut(&link_id).unwrap();
+            link.wrong_verifiers += 1;
+            if link.wrong_verifiers >= WRONG_VERIFIERS_MAX {
+                link.state = 2;
+            }
+            return None;
+        }
+        let ep = s.endpoint_for(s.links[&link_id].key);
+        let target = s.links[&link_id].target.clone()?;
+        let code = mint_code();
+        s.links.get_mut(&link_id).unwrap().handoff = Some((code.clone(), ep));
+        if s.browser_returns {
+            let referer = format!("{}/", s.origin);
+            drop(s);
+            browser_return(&target, &code, &referer);
+        }
+        Some(ep)
+    }
+
+    /// The approving account comes back to the page of a return link that
+    /// waits for its code (**Open Mousse** or **Show code**): a new code
+    /// replaces the old, and the browser goes back again unless off.
+    pub fn reissue_code(&self, user_code: &str) -> Option<String> {
+        assert!(self.live.is_none(), "return link hooks are stand-in only");
+        let mut s = self.s();
+        let origin = s.origin.clone();
+        let returns = s.browser_returns;
+        let link = s
+            .links
+            .values_mut()
+            .find(|l| l.code == user_code && l.state == 0 && l.handoff.is_some())?;
+        let code = mint_code();
+        let ep = link.handoff.as_ref()?.1;
+        link.handoff = Some((code.clone(), ep));
+        let target = link.target.clone()?;
+        drop(s);
+        if returns {
+            browser_return(&target, &code, &format!("{origin}/"));
+        }
+        Some(code)
+    }
+
+    /// The email the approved poll of a return link names.
+    pub fn set_account_email(&self, email: &str) {
+        assert!(self.live.is_none(), "return link hooks are stand-in only");
+        self.s().account_email = email.into();
+    }
+
+    /// Whether the approved poll of a return link leaves out the account
+    /// (key 3), as when the approving account was closed meanwhile.
+    pub fn set_omit_account(&self, omit: bool) {
+        assert!(self.live.is_none(), "return link hooks are stand-in only");
+        self.s().omit_account = omit;
+    }
+
+    /// The verifier hash the return link with this user code was started
+    /// with (start key 4).
+    pub fn verifier_hash(&self, user_code: &str) -> Option<[u8; 32]> {
+        assert!(self.live.is_none(), "return link hooks are stand-in only");
+        self.s()
+            .links
+            .values()
+            .find(|l| l.code == user_code)
+            .and_then(|l| l.verifier_hash)
+    }
+
+    /// How `link/start` takes a return target (default: served).
+    pub fn set_return_links(&self, mode: ReturnLinks) {
+        assert!(self.live.is_none(), "return link hooks are stand-in only");
+        self.s().return_links = mode;
+    }
+
+    /// Whether approving a return link sends the browser back to its
+    /// target (default: yes). Off: the person reads the code from
+    /// **Show code** ([`PlusStandIn::handoff_code`]).
+    pub fn set_browser_returns(&self, on: bool) {
+        assert!(self.live.is_none(), "return link hooks are stand-in only");
+        self.s().browser_returns = on;
+    }
+
+    /// The return target the link with this user code was started with.
+    pub fn return_target(&self, user_code: &str) -> Option<String> {
+        assert!(self.live.is_none(), "return link hooks are stand-in only");
+        self.s()
+            .links
+            .values()
+            .find(|l| l.code == user_code)
+            .and_then(|l| l.target.clone())
+    }
+
+    /// The handoff code minted when the return link with this user code
+    /// was approved (what **Show code** reveals).
+    pub fn handoff_code(&self, user_code: &str) -> Option<String> {
+        assert!(self.live.is_none(), "return link hooks are stand-in only");
+        self.s()
+            .links
+            .values()
+            .find(|l| l.code == user_code)
+            .and_then(|l| l.handoff.as_ref().map(|(c, _)| c.clone()))
+    }
+
+    /// The state the link with this user code is in (0 pending, 1
+    /// approved, 2 denied, 3 expired) and its wrong handoff codes.
+    pub fn link_state(&self, user_code: &str) -> Option<(u64, u32)> {
+        assert!(self.live.is_none(), "return link hooks are stand-in only");
+        self.s()
+            .links
+            .values()
+            .find(|l| l.code == user_code)
+            .map(|l| (l.state, l.wrong_codes))
     }
 
     /// Deny a pending link by its user code.
@@ -1704,6 +2020,7 @@ impl PlusStandIn {
         for link in self.s().links.values_mut() {
             if link.code == code && link.state == 0 {
                 link.state = 2;
+                link.handoff = None;
             }
         }
     }
@@ -1717,7 +2034,7 @@ impl PlusStandIn {
         self.s()
             .links
             .values()
-            .filter(|l| l.state == 0 && t < l.expires_at)
+            .filter(|l| l.state == 0 && l.handoff.is_none() && t < l.expires_at)
             .map(|l| l.code.clone())
             .collect()
     }

@@ -4,6 +4,7 @@
 pub mod client;
 pub mod http;
 pub mod lease;
+pub mod link_return;
 pub mod relay_move;
 
 pub use client::{Failure, Plus};

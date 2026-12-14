@@ -62,14 +62,36 @@ fn link() -> J {
     let r = LinkRecord {
         link_id: [0x11; 16],
         issued_at: T,
+        handoff: None,
     };
     let env = r.sign(&plus_key());
     assert_eq!(LinkRecord::open(&env, &plus_key().public_key()), Ok(r));
-    assert_eq!(env, plus::link_poll(&plus_key(), &[0x11; 16], T));
+    assert_eq!(env, plus::link_poll(&plus_key(), &[0x11; 16], T, None));
     signed(
         "link_poll",
         env,
         json!({"link_id": hex(&[0x11; 16]), "issued_at": T}),
+    )
+}
+
+/// A poll for a link whose start returned a browser URL, with the handoff
+/// code the browser brought back (key 4).
+fn link_handoff() -> J {
+    let r = LinkRecord {
+        link_id: [0x11; 16],
+        issued_at: T,
+        handoff: Some("BCDFGHJK".into()),
+    };
+    let env = r.sign(&plus_key());
+    assert_eq!(LinkRecord::open(&env, &plus_key().public_key()), Ok(r));
+    assert_eq!(
+        env,
+        plus::link_poll(&plus_key(), &[0x11; 16], T, Some("BCDFGHJK"))
+    );
+    signed(
+        "link_poll_handoff",
+        env,
+        json!({"link_id": hex(&[0x11; 16]), "issued_at": T, "handoff": "BCDFGHJK"}),
     )
 }
 
@@ -441,7 +463,8 @@ fn rejections() -> J {
         LinkRecord::open(&token_env, &plus_key.public_key()),
         Err(RecordError::Domain)
     );
-    // A link record with an extra key.
+    // A link record with a number at key 4, which is the handoff code
+    // (text) since return links; still malformed.
     let extra = plus::map(vec![
         (1, Value::Text(plus::LINK_DOMAIN.into())),
         (2, Value::Bytes(vec![0x11; 16])),
@@ -451,12 +474,37 @@ fn rejections() -> J {
     let extra_env = plus::envelope(&extra, &plus_key);
     assert_eq!(
         LinkRecord::open(&extra_env, &plus_key.public_key()),
-        Err(RecordError::Field(FieldError::Unknown(4)))
+        Err(RecordError::Field(FieldError::WrongType(4)))
+    );
+    // A link record with a key it does not define.
+    let unknown = plus::map(vec![
+        (1, Value::Text(plus::LINK_DOMAIN.into())),
+        (2, Value::Bytes(vec![0x11; 16])),
+        (3, Value::Uint(T)),
+        (5, Value::Uint(0)),
+    ]);
+    let unknown_env = plus::envelope(&unknown, &plus_key);
+    assert_eq!(
+        LinkRecord::open(&unknown_env, &plus_key.public_key()),
+        Err(RecordError::Field(FieldError::Unknown(5)))
+    );
+    // A handoff code with a letter outside the code alphabet.
+    let bad_code = plus::map(vec![
+        (1, Value::Text(plus::LINK_DOMAIN.into())),
+        (2, Value::Bytes(vec![0x11; 16])),
+        (3, Value::Uint(T)),
+        (4, Value::Text("BCDFGHJA".into())),
+    ]);
+    let bad_code_env = plus::envelope(&bad_code, &plus_key);
+    assert_eq!(
+        LinkRecord::open(&bad_code_env, &plus_key.public_key()),
+        Err(RecordError::Field(FieldError::Invalid(4)))
     );
     // A link poll signed by another key.
     let wrong = LinkRecord {
         link_id: [0x11; 16],
         issued_at: T,
+        handoff: None,
     }
     .sign(&key(0x66));
     assert!(matches!(
@@ -515,6 +563,8 @@ fn rejections() -> J {
         {"name": "link_poll_with_token_domain", "kind": "link_poll", "envelope": hex(&token_env), "error": "domain"},
         {"name": "link_poll_unknown_key", "kind": "link_poll", "envelope": hex(&extra_env), "error": "malformed"},
         {"name": "link_poll_wrong_key", "kind": "link_poll", "envelope": hex(&wrong), "error": "signature"},
+        {"name": "link_poll_undefined_key", "kind": "link_poll", "envelope": hex(&unknown_env), "error": "malformed"},
+        {"name": "link_poll_handoff_outside_alphabet", "kind": "link_poll", "envelope": hex(&bad_code_env), "error": "malformed"},
         {"name": "path_report_bad_day", "kind": "path_report", "body": hex(&bad_day), "error": "malformed"},
         {"name": "path_report_unsorted_causes", "kind": "path_report", "body": hex(&unsorted), "error": "malformed"},
         {"name": "lease_block_too_long", "kind": "lease_block", "envelope": hex(&long_env), "error": "out_of_bounds"},
@@ -532,6 +582,7 @@ pub(super) fn plus_vectors() -> J {
         },
         "relay_id": hex(&relay_id()),
         "link_poll": link(),
+        "link_poll_handoff": link_handoff(),
         "token_request": token(),
         "handle_proof": handle_proof(),
         "errors": errors(),

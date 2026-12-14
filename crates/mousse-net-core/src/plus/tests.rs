@@ -13,7 +13,7 @@ fn key(seed: u8) -> SoftwareKey {
 #[test]
 fn signed_records_carry_their_domain_and_verify_under_the_plus_key() {
     let plus = key(1);
-    let env = link_poll(&plus, &[3; 16], 1_800_000_000);
+    let env = link_poll(&plus, &[3; 16], 1_800_000_000, None);
     let mut f = Fields::decode(&env).unwrap();
     let record = f.bytes(1).unwrap();
     let sig = RawSignature::from_slice(&f.bytes(2).unwrap()).unwrap();
@@ -39,9 +39,37 @@ fn signed_records_carry_their_domain_and_verify_under_the_plus_key() {
     assert_eq!(t.issued_at, 7);
     // A link record is not a token record.
     assert_eq!(
-        TokenRecord::open(&link_poll(&plus, &[3; 16], 1), &plus.public_key()),
+        TokenRecord::open(&link_poll(&plus, &[3; 16], 1, None), &plus.public_key()),
         Err(RecordError::Domain)
     );
+}
+
+#[test]
+fn a_link_poll_carries_a_handoff_code_only_from_the_code_alphabet() {
+    let plus = key(1);
+    let env = link_poll(&plus, &[3; 16], 9, Some("BCDFGHJK"));
+    let link = LinkRecord::open(&env, &plus.public_key()).unwrap();
+    assert_eq!(link.handoff.as_deref(), Some("BCDFGHJK"));
+    let mut f = Fields::decode(&env).unwrap();
+    let mut r = Fields::decode(&f.bytes(1).unwrap()).unwrap();
+    r.text(1).unwrap();
+    r.fixed::<16>(2).unwrap();
+    r.uint(3).unwrap();
+    assert_eq!(r.text(4).unwrap(), "BCDFGHJK");
+    r.finish().unwrap();
+    // Without key 4 the record is the one from before.
+    let plain = LinkRecord::open(&link_poll(&plus, &[3; 16], 9, None), &plus.public_key());
+    assert_eq!(plain.unwrap().handoff, None);
+    for bad in ["bcdfghjk", "BCDFGHJ", "BCDFGHJKL", "BCDF-GHJ", "ABCDEFGH"] {
+        let env = link_poll(&plus, &[3; 16], 9, Some(bad));
+        assert_eq!(
+            LinkRecord::open(&env, &plus.public_key()),
+            Err(RecordError::Field(FieldError::Invalid(4))),
+            "{bad}"
+        );
+    }
+    assert!(is_link_code("ZXWVTSRQ"));
+    assert!(!is_link_code("ZXWV-TSRQ"));
 }
 
 #[test]

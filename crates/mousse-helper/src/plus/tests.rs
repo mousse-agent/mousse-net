@@ -61,6 +61,14 @@ async fn wait_for_event(rx: &mut mpsc::UnboundedReceiver<Json>, name: &str) -> J
     .unwrap_or_else(|_| panic!("timed out waiting for {name}"))
 }
 
+/// What the website approval of `link` goes by: its browser URL for a
+/// return link, else its user code.
+pub fn approval(link: &super::client::StoredLink) -> String {
+    link.browser_url
+        .clone()
+        .unwrap_or_else(|| link.user_code.clone())
+}
+
 /// A client linked to `standin`: the code is approved as a user would.
 pub async fn linked(
     standin: &PlusStandIn,
@@ -68,7 +76,7 @@ pub async fn linked(
 ) -> (Arc<Plus>, mpsc::UnboundedReceiver<Json>) {
     let (plus, mut rx) = open(standin, dir);
     let link = plus.link_start().await.unwrap();
-    assert!(standin.approve(&link.user_code).is_some());
+    assert!(standin.approve(&approval(&link)).is_some());
     let event = wait_for_event(&mut rx, "plus.link").await;
     assert_eq!(event["state"], "approved");
     assert!(plus.is_linked());
@@ -134,7 +142,7 @@ async fn an_approved_link_whose_save_failed_is_stored_once_it_can_be() {
         let _ = std::fs::remove_dir_all(&dir);
         return;
     }
-    assert!(standin.approve(&link.user_code).is_some());
+    assert!(standin.approve(&approval(&link)).is_some());
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(!plus.is_linked(), "linked without a saved result");
     while let Ok(event) = rx.try_recv() {
@@ -161,7 +169,7 @@ async fn an_approved_link_saved_but_not_made_durable_is_told() {
     let (plus, mut rx) = open(&standin, &dir);
     let link = plus.link_start().await.unwrap();
     std::fs::write(dir.join("plus.json.save-fails"), b"in-place").unwrap();
-    assert!(standin.approve(&link.user_code).is_some());
+    assert!(standin.approve(&approval(&link)).is_some());
     let event = wait_for_event(&mut rx, "plus.link").await;
     assert_eq!(event["state"], "approved");
     assert!(plus.is_linked());
@@ -488,5 +496,543 @@ async fn release_all_keeps_the_blocks_until_the_relay_reports_them_final() {
         last.contains(&first.envelope),
         "the kept blocks were cleared without a final status"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ----- Link through the browser (return links) -------------------------------
+
+use super::client::{return_lifetime, StoredLink, RETURNED_CODES_MAX};
+use super::plus_standin::ReturnLinks;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// Wait until `check` holds, or fail after a while.
+async fn until(what: &str, mut check: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !check() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+/// Wait until nothing listens on `port` (the listener's task is aborted,
+/// which closes its socket shortly after).
+async fn port_closed(port: u16) -> bool {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// The browser bringing `code` to the listener on `port`, with these
+/// extra header lines; whether it got an answer.
+async fn hand_in(port: u16, code: &str, headers: &[&str]) -> bool {
+    let mut request =
+        format!("GET /plus/return?code={code} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n");
+    for h in headers {
+        request.push_str(h);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    sock.write_all(request.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), sock.read_to_end(&mut out)).await;
+    out.starts_with(b"HTTP/1.1 200 OK")
+}
+
+/// The Referer the Plus page's navigation carries (`Referrer-Policy:
+/// origin`).
+fn plus_referer(standin: &PlusStandIn) -> String {
+    format!("Referer: {}/", standin.url())
+}
+
+/// The return link `link`'s handoff codes as stored.
+fn codes(plus: &Plus) -> super::client::HandoffCodes {
+    plus.pending_link().map(|l| l.handoff).unwrap_or_default()
+}
+
+/// A return link approved on its page with the browser not coming back:
+/// its link and the handoff code **Show code** reveals.
+async fn approved_waiting(standin: &PlusStandIn, plus: &Arc<Plus>) -> (StoredLink, String) {
+    standin.set_browser_returns(false);
+    let link = plus.link_start().await.unwrap();
+    assert!(standin.approve(&approval(&link)).is_some());
+    let code = standin.handoff_code(&link.user_code).unwrap();
+    (link, code)
+}
+
+/// The start names the loopback listener and a verifier hash; Plus
+/// answers a browser URL, opened with the verifier in its fragment; the
+/// browser comes back from the Plus page with the handoff code; the poll
+/// sends it and the link is approved in the named account. The listener
+/// closes then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_return_link_is_approved_with_the_code_the_browser_brings_back() {
+    let standin = PlusStandIn::start();
+    standin.set_account_email("ana@example.com");
+    let dir = temp_dir("returnlink");
+    let (plus, mut rx) = open(&standin, &dir);
+    let link = plus.link_start().await.unwrap();
+    let browser = link.browser_url.clone().expect("a return link");
+    assert!(browser.starts_with(&format!("{}/link/r/", standin.url())));
+    // Key 4 of the start is SHA-256 of the 32-byte verifier in `#v=`.
+    let v = browser
+        .split_once("#v=")
+        .expect("verifier in the fragment")
+        .1;
+    let v = super::plus_standin::base64url_decode(v).unwrap();
+    assert_eq!(v.len(), 32);
+    let hash: [u8; 32] = Sha256::digest(&v).into();
+    assert_eq!(standin.verifier_hash(&link.user_code), Some(hash));
+    let port = plus.return_listener_port().expect("listening");
+    assert_eq!(
+        standin.return_target(&link.user_code),
+        Some(format!("http://127.0.0.1:{port}/plus/return"))
+    );
+    assert_eq!(plus.status()["link"]["browser_url"], browser.as_str());
+    // Without the verifier, the page approves nothing.
+    let page = browser.split_once('#').unwrap().0;
+    assert!(standin.approve(page).is_none());
+    assert!(standin.approve(&format!("{page}#v=AAAA")).is_none());
+    assert!(
+        standin.approve(&link.user_code).is_none(),
+        "the typed code doesn't find it"
+    );
+    // Polls without a code stay pending.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!plus.is_linked());
+    assert_eq!(standin.link_state(&link.user_code), Some((0, 0)));
+    assert!(standin.approve(&browser).is_some());
+    let event = wait_for_event(&mut rx, "plus.link").await;
+    assert_eq!(event["state"], "approved");
+    assert_eq!(event["linked_account"], "ana@example.com");
+    assert!(plus.is_linked());
+    assert_eq!(plus.status()["linked_account"], "ana@example.com");
+    assert_eq!(standin.link_state(&link.user_code), Some((1, 0)));
+    assert_eq!(plus.return_listener_port(), None);
+    assert!(port_closed(port).await, "the listener stops with the link");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The approved answer of a return link may lack the account (it was
+/// closed meanwhile): the link is approved all the same, with no account.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_return_link_approved_without_an_account_is_linked_with_none() {
+    let standin = PlusStandIn::start();
+    standin.set_omit_account(true);
+    let dir = temp_dir("returnnoaccount");
+    let (plus, mut rx) = open(&standin, &dir);
+    let link = plus.link_start().await.unwrap();
+    assert!(link.browser_url.is_some());
+    assert!(standin.approve(&approval(&link)).is_some());
+    let event = wait_for_event(&mut rx, "plus.link").await;
+    assert_eq!(event["state"], "approved");
+    assert_eq!(event["linked_account"], Json::Null);
+    assert!(plus.is_linked());
+    let status = plus.status();
+    assert_eq!(status["linked"], true);
+    assert_eq!(status["linked_account"], Json::Null);
+    let event = wait_for_event(&mut rx, "plus.status").await;
+    assert_eq!(event["linked_account"], Json::Null);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Wrong verifiers count at the page, and the fifth denies the link;
+/// malformed ones are refused without counting.
+#[tokio::test(flavor = "multi_thread")]
+async fn five_wrong_verifiers_deny_the_link() {
+    let standin = PlusStandIn::start();
+    let dir = temp_dir("returnwrongv");
+    let (plus, mut rx) = open(&standin, &dir);
+    let link = plus.link_start().await.unwrap();
+    let browser = link.browser_url.clone().unwrap();
+    let page = browser.split_once('#').unwrap().0;
+    assert!(standin.approve(&format!("{page}#v=AAAA")).is_none());
+    assert!(standin.approve(page).is_none());
+    let wrong = format!("{page}#v={}", super::client::base64url(&[7u8; 32]));
+    for _ in 0..4 {
+        assert!(standin.approve(&wrong).is_none());
+    }
+    assert_eq!(
+        standin.link_state(&link.user_code).unwrap().0,
+        0,
+        "still pending"
+    );
+    assert!(standin.approve(&wrong).is_none());
+    assert_eq!(standin.link_state(&link.user_code).unwrap().0, 2, "denied");
+    assert_eq!(
+        wait_for_event(&mut rx, "plus.link").await["state"],
+        "denied"
+    );
+    assert!(
+        standin.approve(&browser).is_none(),
+        "nothing approves it now"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A page elsewhere navigates to the listener with a code of a link its
+/// author approved in their own account: without the Plus page's Referer
+/// the code is not used, so nothing is polled with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_handed_in_from_another_page_is_not_used() {
+    let standin = PlusStandIn::start();
+    let dir = temp_dir("returninject");
+    let (plus, mut rx) = open(&standin, &dir);
+    let (link, code) = approved_waiting(&standin, &plus).await;
+    let port = plus.return_listener_port().unwrap();
+    for headers in [
+        &[][..],
+        &["Referer: https://evil.example/"],
+        &[
+            "Referer: https://evil.example/",
+            "Sec-Fetch-Mode: navigate",
+            "Sec-Fetch-Dest: document",
+        ],
+        &["Referer: http://127.0.0.1:1/"],
+    ] {
+        assert!(hand_in(port, &code, headers).await, "the neutral page");
+    }
+    // A fetch or an image from the Plus origin is not a navigation.
+    let referer = plus_referer(&standin);
+    assert!(
+        !hand_in(
+            port,
+            &code,
+            &[&referer, "Sec-Fetch-Mode: no-cors", "Sec-Fetch-Dest: image"]
+        )
+        .await
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(codes(&plus), Default::default(), "no code taken");
+    assert_eq!(standin.link_state(&link.user_code), Some((0, 0)));
+    assert!(!plus.is_linked());
+    // From the Plus page it is used.
+    assert!(
+        hand_in(
+            port,
+            &code,
+            &[
+                &referer,
+                "Sec-Fetch-Mode: navigate",
+                "Sec-Fetch-Dest: document"
+            ]
+        )
+        .await
+    );
+    assert_eq!(
+        wait_for_event(&mut rx, "plus.link").await["state"],
+        "approved"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The browser could not reach the listener: the person pastes the code
+/// from **Show code** (either case, with a hyphen) and the link finishes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pasted_handoff_code_finishes_a_return_link() {
+    let standin = PlusStandIn::start();
+    let dir = temp_dir("returnpaste");
+    let (plus, mut rx) = open(&standin, &dir);
+    let (_link, code) = approved_waiting(&standin, &plus).await;
+    assert!(matches!(
+        plus.link_code("not a code"),
+        Err(super::Failure::BadCode)
+    ));
+    let typed = format!("{}-{}", &code[..4], &code[4..]).to_lowercase();
+    plus.link_code(&typed).unwrap();
+    let event = wait_for_event(&mut rx, "plus.link").await;
+    assert_eq!(event["state"], "approved");
+    assert!(plus.is_linked());
+    // No link waits for a code any more.
+    assert!(matches!(plus.link_code(&code), Err(super::Failure::NoLink)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A wrong code keeps the link pending, says `code_rejected` and is sent
+/// once, not on every poll; pasting it again is refused; the right one
+/// then finishes the link.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_handoff_code_keeps_the_link_pending_and_is_not_sent_again() {
+    let standin = PlusStandIn::start();
+    let dir = temp_dir("returnwrong");
+    let (plus, mut rx) = open(&standin, &dir);
+    let (link, code) = approved_waiting(&standin, &plus).await;
+    let wrong = if code == "BBBBBBBB" {
+        "CCCCCCCC"
+    } else {
+        "BBBBBBBB"
+    };
+    plus.link_code(wrong).unwrap();
+    assert_eq!(
+        wait_for_event(&mut rx, "plus.link").await["state"],
+        "code_rejected"
+    );
+    assert_eq!(standin.link_state(&link.user_code), Some((0, 1)));
+    // Many poll intervals later: still pending, still one wrong code.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(standin.link_state(&link.user_code), Some((0, 1)));
+    assert!(!plus.is_linked());
+    let kept = codes(&plus);
+    assert!(kept.codes.is_empty());
+    assert_eq!(kept.rejected, vec![wrong.to_owned()]);
+    assert!(matches!(
+        plus.link_code(wrong),
+        Err(super::Failure::CodeRejected)
+    ));
+    plus.link_code(&code).unwrap();
+    let event = wait_for_event(&mut rx, "plus.link").await;
+    assert_eq!(event["state"], "approved");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Codes the listener hands in can't get the link denied: at most two are
+/// taken per link, each is tried once, and none replaces a pasted code or
+/// one not yet tried.
+#[tokio::test(flavor = "multi_thread")]
+async fn bogus_codes_from_the_listener_can_not_deny_the_link() {
+    let standin = PlusStandIn::start();
+    // A long interval, so the queue can be read between polls.
+    standin.set_link_poll_ms(2_000);
+    let dir = temp_dir("returnbogus");
+    let (plus, mut rx) = open(&standin, &dir);
+    let (link, code) = approved_waiting(&standin, &plus).await;
+    let port = plus.return_listener_port().unwrap();
+    let referer = plus_referer(&standin);
+    let bogus = [
+        "BBBBBBBB", "CCCCCCCC", "DDDDDDDD", "FFFFFFFF", "GGGGGGGG", "HHHHHHHH",
+    ];
+    let bogus: Vec<&str> = bogus
+        .iter()
+        .copied()
+        .filter(|b| *b != code)
+        .take(5)
+        .collect();
+    // The first poll ran at the start; the next is a while off.
+    assert!(hand_in(port, bogus[0], &[&referer]).await);
+    plus.link_code(&code).unwrap();
+    for b in &bogus[1..] {
+        assert!(hand_in(port, b, &[&referer]).await);
+    }
+    let queued = codes(&plus);
+    assert_eq!(queued.returned, RETURNED_CODES_MAX);
+    assert_eq!(
+        queued.codes,
+        vec![code.clone(), bogus[0].to_owned(), bogus[1].to_owned()],
+        "the pasted code first, then two from the listener, nothing replaced"
+    );
+    let event = wait_for_event(&mut rx, "plus.link").await;
+    assert_eq!(event["state"], "approved");
+    let (state, wrong) = standin.link_state(&link.user_code).unwrap();
+    assert_eq!(state, 1);
+    assert!(wrong <= RETURNED_CODES_MAX, "{wrong} wrong tries");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The approving account comes back to the page and gets a new code (the
+/// old one stops working): the listener's second code finishes the link.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reissued_code_from_the_listener_finishes_the_link() {
+    let standin = PlusStandIn::start();
+    let dir = temp_dir("returnreissue");
+    let (plus, mut rx) = open(&standin, &dir);
+    let (link, old) = approved_waiting(&standin, &plus).await;
+    let new = standin.reissue_code(&link.user_code).unwrap();
+    let port = plus.return_listener_port().unwrap();
+    let referer = plus_referer(&standin);
+    assert!(hand_in(port, &old, &[&referer]).await);
+    assert!(hand_in(port, &new, &[&referer]).await);
+    let mut states = Vec::new();
+    while states.last().map(String::as_str) != Some("approved") {
+        let event = wait_for_event(&mut rx, "plus.link").await;
+        states.push(event["state"].as_str().unwrap().to_owned());
+    }
+    assert!(states.len() <= 2, "{states:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A code that comes back while the poll waits out a retry-after does not
+/// cut that wait short.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_does_not_cut_a_retry_after_short() {
+    let standin = PlusStandIn::start();
+    let dir = temp_dir("returnretry");
+    let (plus, mut rx) = open(&standin, &dir);
+    let (_link, code) = approved_waiting(&standin, &plus).await;
+    let before = standin.request_count("/v1/link/poll");
+    standin.fail_next("/v1/link/poll", "rate_limited", 429, Some(2));
+    // The refused poll, then the code.
+    until("the refused poll", || {
+        standin.request_count("/v1/link/poll") > before
+    })
+    .await;
+    let refused_at = std::time::Instant::now();
+    plus.link_code(&code).unwrap();
+    let event = wait_for_event(&mut rx, "plus.link").await;
+    assert_eq!(event["state"], "approved");
+    assert!(
+        refused_at.elapsed() >= Duration::from_millis(1_500),
+        "polled {:?} after a 2 s retry-after",
+        refused_at.elapsed()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A handoff code is kept in `plus.json`: a poll that did not receive it
+/// (another run on the same folder, as after a restart) sends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handoff_code_kept_on_disk_is_sent_by_a_later_run() {
+    let standin = PlusStandIn::start();
+    let dir = temp_dir("returnkept");
+    let (first, mut rx) = open(&standin, &dir);
+    let (_link, code) = approved_waiting(&standin, &first).await;
+    let (second, _rx2) = open(&standin, &dir);
+    second.link_code(&code).unwrap();
+    let stored = std::fs::read_to_string(dir.join(super::client::PLUS_FILE)).unwrap();
+    assert!(stored.contains(&code));
+    // The first run's poll reads it from the file.
+    let event = wait_for_event(&mut rx, "plus.link").await;
+    assert_eq!(event["state"], "approved");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An older Plus answers `invalid` to key 3: the start goes once more
+/// without keys 3 and 4 and the link is the typed one; no listener stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_plus_refusing_the_return_target_gets_a_typed_start() {
+    let standin = PlusStandIn::start();
+    standin.set_return_links(ReturnLinks::Refused);
+    let dir = temp_dir("returnold");
+    let (plus, mut rx) = open(&standin, &dir);
+    let link = plus.link_start().await.unwrap();
+    assert_eq!(standin.request_count("/v1/link/start"), 2);
+    assert_eq!(link.browser_url, None);
+    assert_eq!(plus.status()["link"]["browser_url"], Json::Null);
+    assert_eq!(plus.return_listener_port(), None);
+    assert_eq!(standin.return_target(&link.user_code), None);
+    assert_eq!(standin.verifier_hash(&link.user_code), None);
+    assert!(matches!(
+        plus.link_code("BCDFGHJK"),
+        Err(super::Failure::NoLink)
+    ));
+    assert!(standin.approve(&link.user_code).is_some());
+    let event = wait_for_event(&mut rx, "plus.link").await;
+    assert_eq!(event["state"], "approved");
+    assert_eq!(event["linked_account"], Json::Null);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Plus that takes key 3 but answers no key 6: the typed flow, after a
+/// single start.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_browser_url_falls_back_to_the_typed_code() {
+    let standin = PlusStandIn::start();
+    standin.set_return_links(ReturnLinks::NoBrowserUrl);
+    let dir = temp_dir("returnnone");
+    let (plus, mut rx) = open(&standin, &dir);
+    let link = plus.link_start().await.unwrap();
+    assert_eq!(standin.request_count("/v1/link/start"), 1);
+    assert_eq!(link.browser_url, None);
+    assert_eq!(plus.return_listener_port(), None);
+    assert!(standin.approve(&link.user_code).is_some());
+    assert_eq!(
+        wait_for_event(&mut rx, "plus.link").await["state"],
+        "approved"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The listener stops when the link ends without approval: cancelled,
+/// denied, or replaced by a new start.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_return_listener_stops_when_the_link_ends() {
+    let standin = PlusStandIn::start();
+    standin.set_browser_returns(false);
+    let dir = temp_dir("returnend");
+    let (plus, mut rx) = open(&standin, &dir);
+
+    plus.link_start().await.unwrap();
+    let port = plus.return_listener_port().unwrap();
+    plus.link_cancel().unwrap();
+    assert_eq!(plus.return_listener_port(), None);
+    assert!(port_closed(port).await, "cancelled");
+
+    plus.link_start().await.unwrap();
+    let first_port = plus.return_listener_port().unwrap();
+    plus.link_start().await.unwrap();
+    let second_port = plus.return_listener_port().unwrap();
+    assert_ne!(first_port, second_port);
+    assert!(port_closed(first_port).await, "replaced");
+
+    let pending = plus.pending_link().unwrap();
+    standin.deny(&pending.user_code);
+    assert_eq!(
+        wait_for_event(&mut rx, "plus.link").await["state"],
+        "denied"
+    );
+    until("the listener to be dropped", || {
+        plus.return_listener_port().is_none()
+    })
+    .await;
+    assert!(port_closed(second_port).await, "denied");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two starts at the same time: the listener kept is the one of the link
+/// kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_starts_at_once_the_kept_link_keeps_its_listener() {
+    let standin = PlusStandIn::start();
+    standin.set_browser_returns(false);
+    let dir = temp_dir("returnrace");
+    let (plus, _rx) = open(&standin, &dir);
+    for _ in 0..10 {
+        let (a, b) = tokio::join!(plus.link_start(), plus.link_start());
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let kept = plus.pending_link().unwrap();
+        assert!(kept.id == a.id || kept.id == b.id);
+        let (listening_for, _) = plus.return_listener().expect("a listener");
+        assert_eq!(listening_for, kept.id);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The listener serves until the link's expiry, but at least 15 minutes
+/// and at most an hour, whatever this clock says against Plus's.
+#[test]
+fn the_listener_lifetime_is_bounded_whatever_the_clock() {
+    let min = Duration::from_secs(15 * 60);
+    let max = Duration::from_secs(3600);
+    assert_eq!(return_lifetime(1_000, 2_000), min, "clock ahead of Plus");
+    assert_eq!(
+        return_lifetime(1_000 + 20 * 60, 1_000),
+        Duration::from_secs(20 * 60)
+    );
+    assert_eq!(return_lifetime(u64::MAX, 0), max, "clock far behind");
+}
+
+/// A key 6 the app can't open fails the start: the link is a return link
+/// at Plus, which the typed code would not find.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_url_the_app_cannot_open_fails_the_start() {
+    let standin = PlusStandIn::start();
+    standin.set_return_links(ReturnLinks::BadBrowserUrl);
+    let dir = temp_dir("returnbad");
+    let (plus, _rx) = open(&standin, &dir);
+    let err = plus.link_start().await.unwrap_err();
+    assert_eq!(err.word(), "bad_answer");
+    assert!(plus.pending_link().is_none());
+    assert_eq!(plus.return_listener_port(), None);
     let _ = std::fs::remove_dir_all(&dir);
 }

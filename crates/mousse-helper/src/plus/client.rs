@@ -1,7 +1,9 @@
-//! The helper's Plus client (design A.3 to A.8, E-L2): linking with a code
-//! the user types in the browser, access tokens, account and usage (cached
-//! on disk and shown at once), unlinking, relay admission tokens and lease
-//! blocks with request ids stored before they are sent.
+//! The helper's Plus client (design A.3 to A.8, E-L2): linking through the
+//! browser (a return link, with the handoff code brought back to a loopback
+//! listener or pasted) or with a code the user types there, access tokens,
+//! account and usage (cached on disk and shown at once), unlinking, relay
+//! admission tokens and lease blocks with request ids stored before they
+//! are sent.
 //!
 //! Nothing here starts before the helper is ready, and nothing waits on
 //! Plus at start: every call runs in the background with backoff
@@ -24,9 +26,11 @@ use mousse_net_io::Clock;
 use mousse_net_io::NetError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use super::http::{Origin, Transport, TransportError};
+use super::link_return;
 use crate::applog;
 use crate::limits::{helper, ms};
 use mousse_net_core::plus::{
@@ -35,6 +39,31 @@ use mousse_net_core::plus::{
 
 /// The client's file, in the endpoint's folder.
 pub const PLUS_FILE: &str = "plus.json";
+
+/// Longest browser URL (key 6) the app is given.
+const BROWSER_URL_MAX: usize = 2048;
+
+/// The loopback listener of a return link serves until the link's expiry
+/// if nothing ends it before, measured from now, but at least this long
+/// (a helper clock behind or ahead of Plus's does not cut it short) ...
+const RETURN_LIFETIME_MIN_SECS: u64 = 15 * 60;
+
+/// ... and at most this long.
+const RETURN_LIFETIME_MAX_SECS: u64 = 3600;
+
+/// Codes the loopback listener may hand in per link: the redirect after
+/// approval and one **Open Mousse** after it. More come only by paste.
+pub const RETURNED_CODES_MAX: u32 = 2;
+
+/// Rejected codes remembered per link.
+const REJECTED_CODES_MAX: usize = 32;
+
+/// Key of the approved poll answer of a return link that names the
+/// approving account (its email; mousse-plus `docs/link-browser-return.md`).
+pub const LINKED_ACCOUNT_KEY: u64 = 3;
+
+/// Longest account name kept from it.
+const LINKED_ACCOUNT_MAX: usize = 320;
 
 /// Why a Plus call failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +80,12 @@ pub enum Failure {
     Bad(String),
     /// A local failure (key store, files).
     Local(String),
+    /// No link through the browser is waiting for a code.
+    NoLink,
+    /// A pasted code that is not 8 characters from the code alphabet.
+    BadCode,
+    /// A pasted code Plus already refused for this link.
+    CodeRejected,
 }
 
 impl Failure {
@@ -64,6 +99,9 @@ impl Failure {
             Failure::Plus(e) => e.code.clone(),
             Failure::Bad(_) => "bad_answer".into(),
             Failure::Local(_) => "local".into(),
+            Failure::NoLink => "no_link".into(),
+            Failure::BadCode => "bad_code".into(),
+            Failure::CodeRejected => "code_rejected".into(),
         }
     }
 
@@ -96,6 +134,9 @@ impl std::fmt::Display for Failure {
             Failure::Plus(e) => write!(f, "{e}"),
             Failure::Bad(e) => write!(f, "{e}"),
             Failure::Local(e) => f.write_str(e),
+            Failure::NoLink => f.write_str("no sign-in through the browser is waiting for a code"),
+            Failure::BadCode => f.write_str("that is not a sign-in code"),
+            Failure::CodeRejected => f.write_str("Plus did not accept that code"),
         }
     }
 }
@@ -119,6 +160,43 @@ pub struct StoredLink {
     pub expires_at: u64,
     /// The poll interval Plus asked for.
     pub poll_ms: u64,
+    /// For a return link (its start named a return target and Plus
+    /// answered key 6): the page the app opens in the browser, key 6 with
+    /// `#v=<verifier>`. It holds the verifier, so it is kept only here
+    /// and given only to the app, never logged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_url: Option<String>,
+    /// For a return link: the handoff codes that came back.
+    #[serde(default, flatten)]
+    pub handoff: HandoffCodes,
+}
+
+/// The handoff codes of a return link.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct HandoffCodes {
+    /// Codes not tried yet, in the order they go out (key 4 of the poll).
+    /// A pasted code goes first; nothing replaces a code not yet tried.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub codes: Vec<String>,
+    /// Codes Plus answered pending to, which are wrong: never sent again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<String>,
+    /// Codes taken from the loopback listener (at most
+    /// [`RETURNED_CODES_MAX`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub returned: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// How a handoff code was taken.
+enum Taken {
+    New,
+    Known,
+    Rejected,
+    TooMany,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -134,6 +212,10 @@ struct PlusFile {
     /// `expired`, `gone`).
     #[serde(default)]
     link_result: Option<String>,
+    /// The account a return link was approved in, as Plus named it in the
+    /// approved poll answer (its email), for "Linked to <email>".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linked_account: Option<String>,
     #[serde(default)]
     account: Option<Json>,
     #[serde(default)]
@@ -191,6 +273,13 @@ pub struct Plus {
     polling: Mutex<(bool, bool)>,
     /// Plus could not be reached since this time (Unix seconds).
     outage: Mutex<Option<u64>>,
+    /// The loopback listener of the pending return link, by link id.
+    returning: Mutex<Option<(String, link_return::Serving)>>,
+    /// The handoff codes of a return link as this run knows them, by link
+    /// id. They are ahead of `plus.json` when saving them there failed.
+    handoff: Mutex<Option<(String, HandoffCodes)>>,
+    /// A handoff code arrived: the poll goes now rather than after its wait.
+    wake: tokio::sync::Notify,
 }
 
 fn platform() -> String {
@@ -206,6 +295,28 @@ fn platform() -> String {
         other => other,
     };
     format!("{os} {arch}")
+}
+
+/// How long the loopback listener of a link expiring at `expires_at` (by
+/// Plus's clock) serves, when this clock reads `now`.
+pub fn return_lifetime(expires_at: u64, now: u64) -> Duration {
+    Duration::from_secs(
+        expires_at
+            .saturating_sub(now)
+            .clamp(RETURN_LIFETIME_MIN_SECS, RETURN_LIFETIME_MAX_SECS),
+    )
+}
+
+/// The approving account an approved poll answer names (return links),
+/// when it is plain text of a sane length.
+fn linked_account(answer: &Answer) -> Option<String> {
+    answer
+        .opt_text(LINKED_ACCOUNT_KEY)
+        .ok()
+        .flatten()
+        .filter(|a| {
+            !a.is_empty() && a.len() <= LINKED_ACCOUNT_MAX && !a.chars().any(char::is_control)
+        })
 }
 
 /// A key for the stored request-id maps.
@@ -248,6 +359,9 @@ impl Plus {
             events,
             polling: Mutex::new((false, false)),
             outage: Mutex::new(None),
+            returning: Mutex::new(None),
+            handoff: Mutex::new(None),
+            wake: tokio::sync::Notify::new(),
         });
         Ok(Some(plus))
     }
@@ -458,12 +572,14 @@ impl Plus {
     /// Forget the link made with a lost key.
     fn forget_link(&self) -> Result<(), Failure> {
         *self.token.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.stop_return(None);
         self.update(|f| {
             f.endpoint_id = None;
             f.link = None;
             f.account = None;
             f.usage = None;
             f.link_result = None;
+            f.linked_account = None;
             f.lease_requests.clear();
             f.admission_requests.clear();
         })?;
@@ -620,8 +736,10 @@ impl Plus {
                 "user_code": l.user_code,
                 "verify_url": l.verify_url,
                 "expires_at": l.expires_at,
+                "browser_url": l.browser_url,
             })),
             "link_result": file.link_result,
+            "linked_account": file.linked_account,
             "account": file.account,
             "usage": file.usage,
             "fetched_at": file.fetched_at,
@@ -629,37 +747,290 @@ impl Plus {
         })
     }
 
-    /// `plus.link.start`: ask Plus for a code. The app shows it and opens
-    /// the verify URL; the user types the code there. Polling runs in the
-    /// background until Plus answers approved, denied, expired or
-    /// `not_found`, never stopping at the helper's own copy of the expiry.
+    /// `plus.link.start`: start a link. Polling runs in the background
+    /// until Plus answers approved, denied, expired or `not_found`, never
+    /// stopping at the helper's own copy of the expiry.
+    ///
+    /// The start names a loopback listener as the return target (key 3)
+    /// and sends SHA-256 of a fresh 32-byte verifier `v` (key 4). When Plus
+    /// answers with a browser URL (key 6) it is a return link: the app
+    /// opens key 6 with `#v=<v>`, and the Plus page approves only with
+    /// `v`, so someone who learns the handle alone can't approve it. The
+    /// browser then comes back to the listener with the handoff code, and
+    /// the poll sends it (key 4). Otherwise the app shows the user code and
+    /// opens the verify URL, as before. An older Plus answers `invalid` to
+    /// key 3; the start is then sent once more without keys 3 and 4.
     pub async fn link_start(self: &Arc<Self>) -> Result<StoredLink, Failure> {
         let key = self.key()?;
-        let body = map(vec![
-            (1, Value::Bytes(key.public_key().as_bytes().to_vec())),
-            (2, Value::Text(platform())),
-        ]);
-        let answer = self.call("/v1/link/start", Some(&body), None).await?;
+        let verifier = random_bytes::<32>();
+        let body = |target: Option<&str>| {
+            let mut fields = vec![
+                (1, Value::Bytes(key.public_key().as_bytes().to_vec())),
+                (2, Value::Text(platform())),
+            ];
+            if let Some(target) = target {
+                fields.push((3, Value::Text(target.to_owned())));
+                fields.push((4, Value::Bytes(Sha256::digest(verifier).to_vec())));
+            }
+            map(fields)
+        };
+        let mut listener = match link_return::Listener::bind().await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                applog::line(format!(
+                    "Plus link: no loopback listener ({e}); linking with the typed code"
+                ));
+                None
+            }
+        };
+        let target = listener.as_ref().map(link_return::Listener::target);
+        let mut answer = self
+            .call("/v1/link/start", Some(&body(target.as_deref())), None)
+            .await;
+        if target.is_some()
+            && matches!(&answer, Err(Failure::Plus(e)) if matches!(e.code.as_str(), "invalid" | "bad_request"))
+        {
+            applog::line("Plus link: Plus takes no return target (an older Plus); linking with the typed code");
+            listener = None;
+            answer = self.call("/v1/link/start", Some(&body(None)), None).await;
+        }
+        let answer = answer?;
+        let browser_url = match listener {
+            Some(_) => self
+                .browser_url(&answer)?
+                .map(|url| format!("{url}#v={}", base64url(&verifier))),
+            None => None,
+        };
         let link = StoredLink {
             id: hex(&answer.fixed::<16>(1)?),
             user_code: answer.text(2)?,
             verify_url: answer.text(3)?,
             expires_at: answer.uint(4)?,
             poll_ms: answer.uint(5)?,
+            browser_url,
+            handoff: HandoffCodes::default(),
         };
         self.update(|f| {
             f.link = Some(link.clone());
             f.link_result = None;
         })?;
+        *self.handoff.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        match listener.filter(|_| link.browser_url.is_some()) {
+            Some(listener) => self.serve_return(&link, listener),
+            None => self.keep_return(&link.id, None),
+        }
         self.spawn_poll();
         Ok(link)
+    }
+
+    /// Key 6 of a `link/start` answer, the browser URL: `https://`, or
+    /// `http://` only from a Plus served over `http://` (debug builds, on
+    /// loopback), with a host and no fragment. Plus treats a start it
+    /// answered with key 6 as a return link, which the typed code no
+    /// longer finds, so a key 6 the app can't open fails the start rather
+    /// than falling back.
+    fn browser_url(&self, answer: &Answer) -> Result<Option<String>, Failure> {
+        let Some(url) = answer.opt_text(6)? else {
+            return Ok(None);
+        };
+        let http_ok = self.transport.origin().text.starts_with("http://");
+        let scheme = url.starts_with("https://") || (http_ok && url.starts_with("http://"));
+        if scheme
+            && url.len() <= BROWSER_URL_MAX
+            && url.bytes().all(|b| b.is_ascii_graphic() && b != b'#')
+            && link_return::origin_of(&url).is_some()
+        {
+            return Ok(Some(url));
+        }
+        Err(Failure::Bad(
+            "the browser URL is not one the app opens".into(),
+        ))
+    }
+
+    /// Serve the loopback listener for the return link `link` until the
+    /// link ends (or its lifetime passes, as a backstop). It takes codes
+    /// only from navigations whose `Referer` has the browser URL's origin.
+    fn serve_return(self: &Arc<Self>, link: &StoredLink, listener: link_return::Listener) {
+        let Some(origin) = link.browser_url.as_deref().and_then(link_return::origin_of) else {
+            return self.keep_return(&link.id, None);
+        };
+        let lifetime = return_lifetime(link.expires_at, self.now());
+        let plus = Arc::downgrade(self);
+        let id = link.id.clone();
+        let serving = listener.serve(lifetime, origin, move |code| {
+            if let Some(plus) = plus.upgrade() {
+                if let Err(e) = plus.take_handoff(Some(&id), &code) {
+                    applog::line(format!("Plus link: a handoff code came back: {e}"));
+                }
+            }
+        });
+        self.keep_return(&link.id, Some(serving));
+    }
+
+    /// Make `serving` the loopback listener (or none), if the stored link
+    /// is still `id`; checked under the file lock, so of two starts at the
+    /// same time the listener kept is the one of the link kept. Otherwise
+    /// `serving` is dropped and the current listener stays.
+    fn keep_return(&self, id: &str, serving: Option<link_return::Serving>) {
+        let _file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        if self.load().link.is_some_and(|l| l.id == id) {
+            *self.returning.lock().unwrap_or_else(|e| e.into_inner()) =
+                serving.map(|s| (id.to_owned(), s));
+        }
+    }
+
+    /// Stop the loopback listener: of the link `id`, or any.
+    fn stop_return(&self, id: Option<&str>) {
+        let mut returning = self.returning.lock().unwrap_or_else(|e| e.into_inner());
+        if returning
+            .as_ref()
+            .is_some_and(|(of, _)| id.is_none_or(|id| id == of))
+        {
+            *returning = None;
+        }
+    }
+
+    /// The pending link as stored (tests).
+    #[cfg(test)]
+    pub fn pending_link(&self) -> Option<StoredLink> {
+        self.load().link
+    }
+
+    /// The loopback listener kept, if any: its link id and port (tests).
+    #[cfg(test)]
+    pub fn return_listener(&self) -> Option<(String, u16)> {
+        self.returning
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(id, s)| (id.clone(), s.port()))
+    }
+
+    /// The port of the loopback listener of the return link (tests).
+    #[cfg(test)]
+    pub fn return_listener_port(&self) -> Option<u16> {
+        self.return_listener().map(|(_, port)| port)
+    }
+
+    /// `plus.link.code`: a handoff code the person pasted (the page's
+    /// **Show code**), for the pending return link. Either case, with or
+    /// without the middle hyphen. It goes out before any code the listener
+    /// brought.
+    pub fn link_code(self: &Arc<Self>, typed: &str) -> Result<(), Failure> {
+        let code = link_return::normalize_pasted(typed).ok_or(Failure::BadCode)?;
+        self.take_handoff(None, &code)
+    }
+
+    /// A handoff code for the pending return link: from the loopback
+    /// listener of link `id` (`Some`), or pasted (`None`). It joins the
+    /// codes not yet tried (a pasted one first), unless it is known or was
+    /// refused already; the listener hands in at most
+    /// [`RETURNED_CODES_MAX`]. A new code wakes the poll.
+    fn take_handoff(&self, id: Option<&str>, code: &str) -> Result<(), Failure> {
+        let link = self
+            .load()
+            .link
+            .filter(|l| l.browser_url.is_some() && id.is_none_or(|id| id == l.id))
+            .ok_or(Failure::NoLink)?;
+        let pasted = id.is_none();
+        let taken = self.change_codes(&link.id, |c| {
+            if c.rejected.iter().any(|r| r == code) {
+                return Taken::Rejected;
+            }
+            if c.codes.iter().any(|k| k == code) {
+                return Taken::Known;
+            }
+            if pasted {
+                c.codes.insert(0, code.to_owned());
+            } else if c.returned >= RETURNED_CODES_MAX {
+                return Taken::TooMany;
+            } else {
+                c.returned += 1;
+                c.codes.push(code.to_owned());
+            }
+            Taken::New
+        });
+        match taken {
+            Taken::New => {
+                applog::line(match pasted {
+                    true => "Plus link: a handoff code was pasted",
+                    false => "Plus link: a handoff code came back",
+                });
+                self.wake.notify_one();
+                Ok(())
+            }
+            Taken::Known => Ok(()),
+            Taken::Rejected if pasted => Err(Failure::CodeRejected),
+            Taken::Rejected => Ok(()),
+            Taken::TooMany => {
+                applog::line(
+                    "Plus link: another handoff code came back; only a pasted code is taken now",
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// The handoff codes of `link` as this run knows them.
+    fn codes_of(&self, link: &StoredLink) -> HandoffCodes {
+        match &*self.handoff.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some((id, codes)) if *id == link.id => codes.clone(),
+            _ => link.handoff.clone(),
+        }
+    }
+
+    /// Change the handoff codes of the return link `id`: in memory at once,
+    /// in `plus.json` if it can be saved (a failed save keeps the change
+    /// for this run). Changes are made one at a time.
+    fn change_codes<T>(&self, id: &str, change: impl FnOnce(&mut HandoffCodes) -> T) -> T {
+        let mut slot = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
+        let mut codes = match &*slot {
+            Some((of, codes)) if of == id => codes.clone(),
+            _ => self
+                .load()
+                .link
+                .filter(|l| l.id == id)
+                .map(|l| l.handoff)
+                .unwrap_or_default(),
+        };
+        let out = change(&mut codes);
+        *slot = Some((id.to_owned(), codes.clone()));
+        let saved = self.change_file(|f, _| {
+            let pending = f.link.as_mut().filter(|l| l.id == id)?;
+            pending.handoff = codes;
+            Some(())
+        });
+        if let Err(e) = saved {
+            applog::line(format!(
+                "Plus link: keeping the handoff codes failed ({e}); they are used until the helper stops"
+            ));
+        }
+        out
+    }
+
+    /// Plus answered pending to a poll with `code`: the code is wrong (a
+    /// right one is only given out at approval), so it is not sent again.
+    fn reject_code(&self, id: &str, code: &str) {
+        self.change_codes(id, |c| {
+            c.codes.retain(|k| k != code);
+            if !c.rejected.iter().any(|r| r == code) {
+                if c.rejected.len() >= REJECTED_CODES_MAX {
+                    c.rejected.remove(0);
+                }
+                c.rejected.push(code.to_owned());
+            }
+        });
+        applog::line("Plus link: Plus did not take a handoff code");
+        self.event(json!({"ev": "plus.link", "state": "code_rejected"}));
     }
 
     /// `plus.link.cancel`: stop polling and forget the link.
     pub fn link_cancel(&self) -> Result<(), Failure> {
         self.update(|f| {
             f.link = None;
-        })
+        })?;
+        self.stop_return(None);
+        Ok(())
     }
 
     fn spawn_poll(self: &Arc<Self>) {
@@ -715,28 +1086,46 @@ impl Plus {
             if self.load().link.is_none() {
                 return false;
             }
-            let body = wire::link_poll(&key, &id, self.now());
+            // Key 4 only for a return link, the first code not yet tried.
+            let handoff = match link.browser_url {
+                Some(_) => self.codes_of(&link).codes.first().cloned(),
+                None => None,
+            };
+            let body = wire::link_poll(&key, &id, self.now(), handoff.as_deref());
+            let polled = tokio::time::Instant::now();
+            // A code that comes back may cut the wait short only after a
+            // plain pending answer, never a retry-after or a backoff.
+            let mut early = false;
             let wait = match self.call("/v1/link/poll", Some(&body), None).await {
                 Ok(answer) => {
                     backoff.reset();
                     match answer.uint(1).unwrap_or(0) {
-                        0 => ms(link.poll_ms.max(1)),
+                        0 => {
+                            if let Some(code) = &handoff {
+                                self.reject_code(&link.id, code);
+                            }
+                            early = true;
+                            ms(link.poll_ms.max(1))
+                        }
                         1 => {
                             let endpoint = answer.fixed::<16>(2).ok();
-                            return self.settle_link(&link.id, "approved", endpoint).await;
+                            let account = linked_account(&answer);
+                            return self
+                                .settle_link(&link.id, "approved", endpoint, account)
+                                .await;
                         }
                         2 => {
-                            self.settle_link(&link.id, "denied", None).await;
+                            self.settle_link(&link.id, "denied", None, None).await;
                             return false;
                         }
                         _ => {
-                            self.settle_link(&link.id, "expired", None).await;
+                            self.settle_link(&link.id, "expired", None, None).await;
                             return false;
                         }
                     }
                 }
                 Err(Failure::Plus(e)) if e.code == "not_found" => {
-                    self.settle_link(&link.id, "gone", None).await;
+                    self.settle_link(&link.id, "gone", None, None).await;
                     return false;
                 }
                 Err(e) if e.is_transient() || matches!(e, Failure::Transport(_)) => e
@@ -750,17 +1139,30 @@ impl Plus {
                     backoff.next()
                 }
             };
-            tokio::time::sleep(wait).await;
+            // A handoff code that came back goes out now, though not
+            // faster than the poll interval.
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = self.wake.notified(), if early => {
+                    tokio::time::sleep_until(polled + ms(link.poll_ms.max(1))).await;
+                }
+            }
         }
     }
 
     /// Store the result of the pending link `id`, trying again after a
     /// failed save for as long as `id` is still the pending link (Plus's
     /// answer is not asked for again). Whether it was stored.
-    async fn settle_link(&self, id: &str, result: &str, endpoint: Option<[u8; 16]>) -> bool {
+    async fn settle_link(
+        &self,
+        id: &str,
+        result: &str,
+        endpoint: Option<[u8; 16]>,
+        account: Option<String>,
+    ) -> bool {
         let mut backoff = Backoff::new();
         loop {
-            match self.finish_link(id, result, endpoint) {
+            match self.finish_link(id, result, endpoint, account.as_deref()) {
                 Finished::Saved => return true,
                 Finished::Superseded => return false,
                 Finished::NotSaved => tokio::time::sleep(backoff.next()).await,
@@ -768,7 +1170,13 @@ impl Plus {
         }
     }
 
-    fn finish_link(&self, id: &str, result: &str, endpoint: Option<[u8; 16]>) -> Finished {
+    fn finish_link(
+        &self,
+        id: &str,
+        result: &str,
+        endpoint: Option<[u8; 16]>,
+        account: Option<&str>,
+    ) -> Finished {
         let saved = self.change_file_checked(|f, _| {
             if f.link.as_ref().is_none_or(|pending| pending.id != id) {
                 return None;
@@ -777,6 +1185,7 @@ impl Plus {
             f.link_result = Some(result.to_owned());
             if let Some(id) = endpoint {
                 f.endpoint_id = Some(hex(&id));
+                f.linked_account = account.map(str::to_owned);
             }
             Some(())
         });
@@ -794,8 +1203,13 @@ impl Plus {
                 return Finished::NotSaved;
             }
         }
+        self.stop_return(Some(id));
         applog::line(format!("Plus link: {result}"));
-        self.event(json!({"ev": "plus.link", "state": result}));
+        let mut event = json!({"ev": "plus.link", "state": result});
+        if let (Some(account), Some(_)) = (account, endpoint) {
+            event["linked_account"] = json!(account);
+        }
+        self.event(event);
         Finished::Saved
     }
 
@@ -896,6 +1310,7 @@ impl Plus {
             f.account = None;
             f.usage = None;
             f.link_result = None;
+            f.linked_account = None;
             f.lease_requests.clear();
             f.admission_requests.clear();
         })?;
@@ -1252,7 +1667,9 @@ mod tests {
         );
         // Relink at once on the same client.
         let started = plus.link_start().await.unwrap();
-        assert!(standin.approve(&started.user_code).is_some());
+        assert!(standin
+            .approve(&super::super::tests::approval(&started))
+            .is_some());
         tokio::time::timeout(Duration::from_secs(20), async {
             while let Some(ev) = rx.recv().await {
                 if ev["ev"] == "plus.link" && ev["state"] == "approved" {
@@ -1311,7 +1728,9 @@ mod tests {
         let first = plus.link().unwrap();
         plus.unlink().await.unwrap();
         let started = plus.link_start().await.unwrap();
-        assert!(standin.approve(&started.user_code).is_some());
+        assert!(standin
+            .approve(&super::super::tests::approval(&started))
+            .is_some());
         tokio::time::timeout(Duration::from_secs(20), async {
             while let Some(ev) = rx.recv().await {
                 if ev["ev"] == "plus.link" && ev["state"] == "approved" {
@@ -1355,9 +1774,11 @@ mod tests {
         let started = plus.link_start().await.unwrap();
         assert_eq!(*plus.polling.lock().unwrap(), (true, true));
         // A pending answer for an older code cannot consume this one.
-        plus.finish_link("obsolete", "denied", None);
+        plus.finish_link("obsolete", "denied", None, None);
         assert_eq!(plus.load().link.unwrap().id, started.id);
-        assert!(standin.approve(&started.user_code).is_some());
+        assert!(standin
+            .approve(&super::super::tests::approval(&started))
+            .is_some());
         // That task ends now.
         plus.poll_done();
         tokio::time::timeout(Duration::from_secs(20), async {
