@@ -338,6 +338,8 @@ struct State {
     poll_codes: Vec<Option<String>>,
     /// Leave key 1 out of the answer to the next link poll with a code.
     omit_next_poll_state: bool,
+    /// Refuse the next link poll with a code with this error.
+    fail_next_coded_poll: Option<Fail>,
     lease_ids: Vec<[u8; 16]>,
     /// The highest API minor served (1: account trust).
     serve_minor: u64,
@@ -473,6 +475,7 @@ impl State {
             poll_states: Vec::new(),
             poll_codes: Vec::new(),
             omit_next_poll_state: false,
+            fail_next_coded_poll: None,
             lease_ids: Vec::new(),
             serve_minor: 1,
             account_epoch: 1,
@@ -827,6 +830,11 @@ impl State {
         };
         f.finish()?;
         self.poll_codes.push(code.clone());
+        if code.is_some() {
+            if let Some(f) = self.fail_next_coded_poll.take() {
+                return Err(f);
+            }
+        }
         let interval = Duration::from_millis(self.link_poll_ms);
         let link = self.links.get_mut(&id).ok_or_else(|| fail("not_found"))?;
         verify(&link.key, &record, &sig)?;
@@ -2284,6 +2292,16 @@ impl PlusStandIn {
     /// that carries a handoff code.
     pub fn omit_next_poll_state(&self) {
         self.s().omit_next_poll_state = true;
+    }
+
+    /// Refuse the next link poll that carries a handoff code with this
+    /// error (polls without one are answered as usual).
+    pub fn fail_next_coded_poll(&self, code: &str, status: u16) {
+        self.s().fail_next_coded_poll = Some(Fail {
+            code: code.into(),
+            status,
+            retry: None,
+        });
     }
 
     /// The handoff code of every well-formed link poll so far, in order.

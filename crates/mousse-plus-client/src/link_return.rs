@@ -427,7 +427,7 @@ fn host_name(host: &str) -> Option<String> {
     if host.is_empty()
         || !host
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
     {
         return None;
     }
@@ -695,6 +695,7 @@ mod tests {
                 "https://[1:2:3:4:5:6:7:8]:8443",
                 "https://[1:2:3:4:5:6:7:8]:8443",
             ),
+            ("https://Plus_Edge.example/x", "https://plus_edge.example"),
         ] {
             assert_eq!(origin_of(url).as_deref(), Some(origin), "{url}");
         }

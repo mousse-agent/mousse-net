@@ -1136,6 +1136,39 @@ async fn an_unanswered_poll_sends_its_code_again() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Plus refusing a poll with a code for good (400 `invalid`) refuses that
+/// code: it is not sent again, and a code pasted after goes out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_plus_refuses_for_good_is_dropped() {
+    let standin = PlusStandIn::start();
+    let dir = temp_dir("returninvalid");
+    let (plus, mut rx) = open(&standin, &dir);
+    let (_link, code) = approved_waiting(&standin, &plus).await;
+    let bad = if code == "BCDFGHJK" {
+        "CDFGHJKL"
+    } else {
+        "BCDFGHJK"
+    };
+    standin.fail_next_coded_poll("invalid", 400);
+    plus.link_code(bad).unwrap();
+    until("the poll with the refused code", || {
+        standin.poll_codes().contains(&Some(bad.to_owned()))
+    })
+    .await;
+    plus.link_code(&code).unwrap();
+    assert_eq!(
+        wait_for_event(&mut rx, "plus.link").await["state"],
+        "code_rejected"
+    );
+    assert_eq!(
+        wait_for_event(&mut rx, "plus.link").await["state"],
+        "approved"
+    );
+    let sent: Vec<String> = standin.poll_codes().into_iter().flatten().collect();
+    assert_eq!(sent.iter().filter(|c| *c == bad).count(), 1, "{sent:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A handoff code is kept in `plus.json`: a poll that did not receive it
 /// (another run on the same folder, as after a restart) sends it.
 #[tokio::test(flavor = "multi_thread")]
