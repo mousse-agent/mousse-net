@@ -1070,9 +1070,8 @@ async fn a_handoff_code_kept_on_disk_is_sent_by_a_later_run() {
     let (_link, code) = approved_waiting(&standin, &first).await;
     let (second, _rx2) = open(&standin, &dir);
     second.link_code(&code).unwrap();
-    let stored = std::fs::read_to_string(dir.join(super::client::PLUS_FILE)).unwrap();
-    assert!(stored.contains(&code));
-    // The first run's poll reads it from the file.
+    // The first run's poll reads it from the file. (Reading the file here
+    // would race that poll, which takes the code out once approved.)
     let event = wait_for_event(&mut rx, "plus.link").await;
     assert_eq!(event["state"], "approved");
     let _ = std::fs::remove_dir_all(&dir);
