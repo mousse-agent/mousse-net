@@ -372,6 +372,9 @@ struct State {
     /// Answers to these paths are held this long once made (an answer in
     /// flight while the client moves on).
     answer_delay_ms: HashMap<String, u64>,
+    /// A device list served instead of the account's own (an old one
+    /// served again).
+    served_list: Option<Vec<u8>>,
 }
 
 struct Request {
@@ -494,6 +497,7 @@ impl State {
             refuse_deletes: HashSet::new(),
             dir_put_delay_ms: 0,
             answer_delay_ms: HashMap::new(),
+            served_list: None,
         }
         .with_account_key(0)
     }
@@ -1041,6 +1045,9 @@ impl State {
                 status: 0,
                 retry: Some(wait),
             });
+        }
+        if let Some(list) = &self.served_list {
+            return Ok(map(vec![(1, bytes(list))]));
         }
         Ok(map(vec![(1, bytes(&self.device_list(account)))]))
     }
@@ -2001,6 +2008,11 @@ impl PlusStandIn {
     }
 
     /// Make every `dir/put` wait `ms` before it is handled.
+    /// Serve `list` as every account's device list (`None`: their own).
+    pub fn serve_account_list(&self, list: Option<Vec<u8>>) {
+        self.s().served_list = list;
+    }
+
     pub fn set_answer_delay_ms(&self, path: &str, ms: u64) {
         self.s().answer_delay_ms.insert(path.to_owned(), ms);
     }
