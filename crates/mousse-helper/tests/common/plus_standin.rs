@@ -306,6 +306,18 @@ struct State {
     release_held: bool,
     /// Answer every request with this error code (Plus down).
     refuse_all: Option<String>,
+    /// Answer requests on these paths with these error codes.
+    refuse_paths: HashMap<String, String>,
+    /// Paths refused for one endpoint's bearer requests only.
+    refuse_for: HashMap<([u8; 16], String), String>,
+    /// Slots whose deletion fails.
+    refuse_deletes: HashSet<[u8; 32]>,
+    /// Hold every `dir/put` this long before handling it (slow directory
+    /// I/O), outside the state lock.
+    dir_put_delay_ms: u64,
+    /// Answers to these paths are held this long once made (an answer in
+    /// flight while the client moves on).
+    answer_delay_ms: HashMap<String, u64>,
 }
 
 struct Request {
@@ -381,6 +393,11 @@ impl State {
             account_cache: HashMap::new(),
             release_held: false,
             refuse_all: None,
+            refuse_paths: HashMap::new(),
+            refuse_for: HashMap::new(),
+            refuse_deletes: HashSet::new(),
+            dir_put_delay_ms: 0,
+            answer_delay_ms: HashMap::new(),
         }
         .with_account_key(0)
     }
@@ -467,7 +484,18 @@ impl State {
                 }
             }
         }
-        if let Some(code) = &self.refuse_all {
+        if let Some(code) = self
+            .refuse_all
+            .as_ref()
+            .or(self.refuse_paths.get(&req.path))
+        {
+            return (Err(fail(code)), false);
+        }
+        if let Some(code) = self
+            .bearer(req)
+            .ok()
+            .and_then(|ep| self.refuse_for.get(&(ep, req.path.clone())))
+        {
             return (Err(fail(code)), false);
         }
         if let Some(f) = self.fail_next.remove(&req.path) {
@@ -1128,6 +1156,9 @@ impl State {
         let mut f = Fields::decode(body)?;
         let slot_id: [u8; 32] = f.fixed(1)?;
         f.finish()?;
+        if self.refuse_deletes.contains(&slot_id) {
+            return Err(fail("internal"));
+        }
         match self.slots.get(&slot_id) {
             Some(slot) if slot.owner != ep => Err(fail("not_found")),
             Some(_) => {
@@ -1381,6 +1412,12 @@ async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>) {
     let request = read_request(&mut sock).await;
     let (answer, lose) = match request {
         Ok(Some(mut req)) => loop {
+            if req.path == "/v1/dir/put" && req.deadline.is_none() {
+                let delay = lock(&state).dir_put_delay_ms;
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+            }
             // Every wake runs the request again from the top, so a token
             // revoked meanwhile is refused (fresh authorization).
             let (answer, lose) = lock(&state).handle(&req);
@@ -1392,7 +1429,13 @@ async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>) {
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
-                _ => break (answer, lose),
+                _ => {
+                    let lag = lock(&state).answer_delay_ms.get(&req.path).copied();
+                    if let Some(ms) = lag {
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                    }
+                    break (answer, lose);
+                }
             }
         },
         Ok(None) => return,
@@ -1650,6 +1693,30 @@ impl PlusStandIn {
         }
     }
 
+    /// The member statement envelopes on `account`.
+    pub fn account_statements(&self, account: [u8; 16]) -> Vec<Vec<u8>> {
+        self.s()
+            .endpoints
+            .values()
+            .filter(|e| e.linked && e.account == account)
+            .filter_map(|e| e.member.as_ref().map(|(env, _)| env.clone()))
+            .collect()
+    }
+
+    /// A directory slot's ciphertext, as an anonymous read would get it.
+    pub fn slot_ciphertext(&self, slot: [u8; 32]) -> Option<Vec<u8>> {
+        self.s().slots.get(&slot).map(|s| s.ciphertext.clone())
+    }
+
+    /// Every deposit tag registered in any inbox.
+    pub fn inbox_tags(&self) -> Vec<[u8; 16]> {
+        self.s()
+            .inboxes
+            .values()
+            .flat_map(|i| i.tokens.iter().map(|(tag, _)| *tag))
+            .collect()
+    }
+
     /// The device list lifetime Plus signs (seconds).
     pub fn set_account_list_secs(&self, secs: u64) {
         self.s().account_list_secs = secs;
@@ -1660,9 +1727,42 @@ impl PlusStandIn {
         self.s().device_list(account)
     }
 
+    /// Answer requests on `path` with `code` (`None`: serve them again).
+    pub fn refuse_path(&self, path: &str, code: Option<&str>) {
+        let mut s = self.s();
+        match code {
+            Some(c) => s.refuse_paths.insert(path.to_owned(), c.to_owned()),
+            None => s.refuse_paths.remove(path),
+        };
+    }
+
+    /// Refuse `path` with `code` for `ep`'s bearer requests only (`None`:
+    /// answer it again).
+    pub fn refuse_path_for(&self, ep: [u8; 16], path: &str, code: Option<&str>) {
+        let mut s = self.s();
+        match code {
+            Some(c) => s.refuse_for.insert((ep, path.to_owned()), c.to_owned()),
+            None => s.refuse_for.remove(&(ep, path.to_owned())),
+        };
+    }
+
+    /// Make the deletion of `slot` fail until further notice.
+    pub fn refuse_slot_delete(&self, slot: [u8; 32]) {
+        self.s().refuse_deletes.insert(slot);
+    }
+
     /// Answer every request with `code` (`None`: serve again).
     pub fn refuse_all(&self, code: Option<&str>) {
         self.s().refuse_all = code.map(str::to_owned);
+    }
+
+    /// Make every `dir/put` wait `ms` before it is handled.
+    pub fn set_answer_delay_ms(&self, path: &str, ms: u64) {
+        self.s().answer_delay_ms.insert(path.to_owned(), ms);
+    }
+
+    pub fn set_dir_put_delay_ms(&self, ms: u64) {
+        self.s().dir_put_delay_ms = ms;
     }
 
     /// Answer every device list request at once from now on, with the

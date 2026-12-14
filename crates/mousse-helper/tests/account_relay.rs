@@ -14,14 +14,14 @@ mod test_issuer_standin;
 
 use std::time::{Duration, Instant};
 
-use account_device::device;
+use account_device::{device, relink, Device};
 use common::plus_standin::STANDIN_ACCOUNT;
 use common::*;
 use hosted::Fleet;
 use mousse_net_core::account::{pair_secret, AccountKind, SignedMember};
 use mousse_net_core::manifest::{Envelope, Manifest};
 use mousse_net_core::pairmail;
-use serde_json::json;
+use serde_json::{json, Value};
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -100,6 +100,44 @@ fn an_account_phone_gets_a_relay_entry_and_a_slot_and_loses_both_when_unlinked()
     let (manifest, _inbox) = pairmail::split_slot(&plain).unwrap();
     Manifest::open(&Envelope::decode(manifest).unwrap(), &computer.identity).unwrap();
 
+    // On disk: the checkpoint, pin and slot records, never the phones'
+    // signed statements (their pair material comes from the verified list
+    // in memory).
+    let saved = std::fs::read_to_string(end.dir.join("account.json")).unwrap();
+    let keys: Vec<String> = serde_json::from_str::<serde_json::Map<String, Value>>(&saved)
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    for key in &keys {
+        assert!(
+            [
+                "version",
+                "endpoint",
+                "account",
+                "pin",
+                "statement",
+                "request",
+                "posted",
+                "checkpoint",
+                "key_changed",
+                "lost",
+                "slots"
+            ]
+            .contains(&key.as_str()),
+            "account.json keeps {key:?}: {saved}"
+        );
+    }
+    for envelope in fleet.plus.account_statements(STANDIN_ACCOUNT) {
+        let m = SignedMember::decode(&envelope).unwrap();
+        if m.statement().kind == AccountKind::ClientApp {
+            assert!(
+                !saved.contains(&mousse_net_io::store::hex(&envelope)),
+                "a phone's statement on disk: {saved}"
+            );
+        }
+    }
+
     // Dashboard Devices → Unlink: the grant, the relay entry and the slot go.
     fleet.plus.unlink_endpoint(phone.endpoint);
     until("the phone's grant goes", || {
@@ -108,4 +146,270 @@ fn an_account_phone_gets_a_relay_entry_and_a_slot_and_loses_both_when_unlinked()
     until("the phone's slot goes", || {
         fleet.plus.slot_ciphertext(secret.slot_id()).is_none()
     });
+}
+
+/// A computer with account access on relay 0 of `fleet` (the manual clock
+/// if `clock`), signed in, with a handle admitted.
+fn host(fleet: &Fleet, end: &Endpoint, access: bool, clock: bool) -> App {
+    host_with(fleet, end, access, clock, &[])
+}
+
+fn host_with(
+    fleet: &Fleet,
+    end: &Endpoint,
+    access: bool,
+    clock: bool,
+    extra: &[(&str, &str)],
+) -> App {
+    let url = fleet.plus.url();
+    let mut env: Vec<(&str, &str)> = ENV
+        .iter()
+        .copied()
+        .filter(|(k, _)| access || *k != "ACCOUNT_ACCESS")
+        .filter(|(k, _)| !extra.iter().any(|(e, _)| e == k))
+        .collect();
+    env.extend_from_slice(extra);
+    env.push(("PLUS_URL", &url));
+    // Slow directory writes finish instead of timing out (see
+    // `slow_directory_writes_do_not_delay_a_revocation`).
+    env.push(("PLUS_TIMEOUT_MS", "60000"));
+    let raw: Vec<(&str, &std::path::Path)> = if clock {
+        vec![("MOUSSE_HELPER_MANUAL_CLOCK", std::path::Path::new("1"))]
+    } else {
+        Vec::new()
+    };
+    let mut app = end.app_raw("hostA", &env, 0, &raw);
+    app.hello();
+    app
+}
+
+fn sign_in(app: &mut App, fleet: &Fleet) {
+    let started = app.call("plus.link.start", json!({}));
+    fleet
+        .plus
+        .approve(started["user_code"].as_str().unwrap())
+        .unwrap();
+    app.event("plus.link", |m| m["state"] == "approved");
+    fleet.until("a handle admitted on relay 0", |f| {
+        f.handles_on(0).len() == 1
+    });
+}
+
+/// The phone's pair secret with the account's computer.
+fn secret_of(fleet: &Fleet, phone: &Device) -> mousse_net_core::pairmail::PairSecret {
+    let statement = || {
+        fleet
+            .plus
+            .account_statements(STANDIN_ACCOUNT)
+            .into_iter()
+            .filter_map(|e| SignedMember::decode(&e).ok())
+            .map(|m| m.statement().clone())
+            .find(|s| s.kind == AccountKind::Computer)
+    };
+    until("the computer posts its statement", || statement().is_some());
+    let computer = statement().unwrap();
+    pair_secret(&phone.agreement, &phone.statement, &computer).unwrap()
+}
+
+#[test]
+fn expiry_or_turning_account_access_off_never_deletes_a_slot() {
+    let fleet = Fleet::start(1);
+    let end = Endpoint::init("account-slot-keep");
+    let mut app = host(&fleet, &end, true, true);
+    sign_in(&mut app, &fleet);
+    let phone = device(&fleet.plus, AccountKind::ClientApp);
+    let slot = secret_of(&fleet, &phone).slot_id();
+    until("the phone's slot is written", || {
+        fleet.plus.slot_ciphertext(slot).is_some()
+    });
+    // A day passes on the monotonic clock: the grant ends, the slot stays.
+    app.call("test.clock", json!({"advance_mono_ms": 90_000_000u64}));
+    until("the grant ends", || {
+        relay_status(&mut app, &phone.identity).is_none()
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        fleet.plus.slot_ciphertext(slot).is_some(),
+        "slot kept after expiry"
+    );
+    // Account access turned off: the mailbox runs, the slot stays.
+    drop(app);
+    let _app = host(&fleet, &end, false, false);
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(
+        fleet.plus.slot_ciphertext(slot).is_some(),
+        "slot kept with access off"
+    );
+}
+
+#[test]
+fn an_account_phone_gets_a_slot_but_no_deposit_token() {
+    let fleet = Fleet::start(1);
+    let end = Endpoint::init("account-no-token");
+    let mut app = host(&fleet, &end, true, false);
+    sign_in(&mut app, &fleet);
+    let phone = device(&fleet.plus, AccountKind::ClientApp);
+    let secret = secret_of(&fleet, &phone);
+    until("the phone's slot is written", || {
+        fleet.plus.slot_ciphertext(secret.slot_id()).is_some()
+    });
+    assert!(!fleet.plus.inbox_tags().contains(&secret.tag()));
+}
+
+#[test]
+fn a_relinked_phone_gets_a_new_slot_and_its_old_one_goes() {
+    let fleet = Fleet::start(1);
+    let end = Endpoint::init("account-relink");
+    let mut app = host(&fleet, &end, true, false);
+    sign_in(&mut app, &fleet);
+    let phone = device(&fleet.plus, AccountKind::ClientApp);
+    let old = secret_of(&fleet, &phone).slot_id();
+    until("the old slot is written", || {
+        fleet.plus.slot_ciphertext(old).is_some()
+    });
+    let again = relink(&fleet.plus, &phone);
+    let new = secret_of(&fleet, &again).slot_id();
+    assert_ne!(old, new);
+    until("the new slot is written", || {
+        fleet.plus.slot_ciphertext(new).is_some()
+    });
+    until("the old slot goes", || {
+        fleet.plus.slot_ciphertext(old).is_none()
+    });
+}
+
+#[test]
+fn a_lost_first_write_never_leaves_a_readable_slot_behind() {
+    let fleet = Fleet::start(1);
+    let end = Endpoint::init("account-lost-put");
+    // Slow retries: the phone leaves before the lost write is sent again.
+    let mut app = host_with(
+        &fleet,
+        &end,
+        true,
+        false,
+        &[("PLUS_RETRY_FIRST_MS", "30000")],
+    );
+    sign_in(&mut app, &fleet);
+    // The first slot write reaches Plus, but its answer is lost.
+    fleet.plus.lose_next_answer("/v1/dir/put");
+    let phone = device(&fleet.plus, AccountKind::ClientApp);
+    let slot = secret_of(&fleet, &phone).slot_id();
+    until("the slot is at Plus", || {
+        fleet.plus.slot_ciphertext(slot).is_some()
+    });
+    fleet.plus.unlink_endpoint(phone.endpoint);
+    until("the orphaned slot goes", || {
+        fleet.plus.slot_ciphertext(slot).is_none()
+    });
+}
+
+#[test]
+fn slow_directory_writes_do_not_delay_a_revocation() {
+    let fleet = Fleet::start(1);
+    let end = Endpoint::init("account-slow-dir");
+    let mut app = host(&fleet, &end, true, false);
+    sign_in(&mut app, &fleet);
+    let first = device(&fleet.plus, AccountKind::ClientApp);
+    until("the first phone is listed", || {
+        relay_status(&mut app, &first.identity).as_deref() == Some("listed")
+    });
+    // Directory writes now take 20 s; a second phone joins, so a slot
+    // write is under way when the first phone is unlinked.
+    fleet.plus.set_dir_put_delay_ms(20_000);
+    let second = device(&fleet.plus, AccountKind::ClientApp);
+    until("the second phone has a grant", || {
+        relay_status(&mut app, &second.identity).is_some()
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let unlinked = Instant::now();
+    fleet.plus.unlink_endpoint(first.endpoint);
+    until("the first phone's grant goes", || {
+        relay_status(&mut app, &first.identity).is_none()
+    });
+    assert!(
+        unlinked.elapsed() < Duration::from_secs(10),
+        "revocation took {:?}",
+        unlinked.elapsed()
+    );
+    fleet.plus.set_dir_put_delay_ms(0);
+}
+
+#[test]
+fn a_restart_while_plus_is_down_keeps_every_slot() {
+    let fleet = Fleet::start(1);
+    let end = Endpoint::init("account-restart-slots");
+    let mut app = host(&fleet, &end, true, false);
+    sign_in(&mut app, &fleet);
+    let phone = device(&fleet.plus, AccountKind::ClientApp);
+    let slot = secret_of(&fleet, &phone).slot_id();
+    until("the phone's slot is written", || {
+        fleet.plus.slot_ciphertext(slot).is_some()
+    });
+    drop(app);
+    // Restarted while Plus answers no device list: nothing is confirmed, so
+    // nothing is deleted.
+    fleet
+        .plus
+        .refuse_path("/v1/account/devices", Some("internal"));
+    let mut app = host(&fleet, &end, true, false);
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(
+        fleet.plus.slot_ciphertext(slot).is_some(),
+        "slot burned at restart"
+    );
+    fleet.plus.refuse_path("/v1/account/devices", None);
+    until("the phone's grant is back", || {
+        relay_status(&mut app, &phone.identity).is_some()
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(fleet.plus.slot_ciphertext(slot).is_some(), "slot lost");
+}
+
+#[test]
+fn a_new_key_chain_keeps_every_slot() {
+    let fleet = Fleet::start(1);
+    let end = Endpoint::init("account-chain-slots");
+    let mut app = host(&fleet, &end, true, false);
+    sign_in(&mut app, &fleet);
+    let phone = device(&fleet.plus, AccountKind::ClientApp);
+    let slot = secret_of(&fleet, &phone).slot_id();
+    until("the phone's slot is written", || {
+        fleet.plus.slot_ciphertext(slot).is_some()
+    });
+    fleet.plus.new_account_chain();
+    device(&fleet.plus, AccountKind::ClientApp);
+    until("key changed", || {
+        app.call("account.status", json!({}))["state"] == "key_changed"
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        fleet.plus.slot_ciphertext(slot).is_some(),
+        "slot burned by a key change"
+    );
+}
+
+#[test]
+fn one_stuck_deletion_does_not_hold_up_the_others() {
+    let fleet = Fleet::start(1);
+    let end = Endpoint::init("account-stuck-delete");
+    let mut app = host(&fleet, &end, true, false);
+    sign_in(&mut app, &fleet);
+    let first = device(&fleet.plus, AccountKind::ClientApp);
+    let first_slot = secret_of(&fleet, &first).slot_id();
+    until("the first slot is written", || {
+        fleet.plus.slot_ciphertext(first_slot).is_some()
+    });
+    let second = device(&fleet.plus, AccountKind::ClientApp);
+    let second_slot = secret_of(&fleet, &second).slot_id();
+    until("the second slot is written", || {
+        fleet.plus.slot_ciphertext(second_slot).is_some()
+    });
+    fleet.plus.refuse_slot_delete(first_slot);
+    fleet.plus.unlink_endpoint(first.endpoint);
+    fleet.plus.unlink_endpoint(second.endpoint);
+    until("the second slot goes despite the first", || {
+        fleet.plus.slot_ciphertext(second_slot).is_none()
+    });
+    let _ = &mut app;
 }

@@ -46,10 +46,37 @@ pub struct Device {
     pub endpoint: [u8; 16],
     pub agreement: AgreementKey,
     pub statement: MemberStatement,
+    identity_key: SoftwareKey,
 }
 
 /// Link a device of `kind` to `standin` and post its member statement.
 pub fn device(standin: &PlusStandIn, kind: AccountKind) -> Device {
+    link(
+        standin,
+        kind,
+        SoftwareKey::generate(&mut os_rng()),
+        AgreementKey::generate(&mut os_rng()),
+    )
+}
+
+/// The same device, unlinked and linked again with the same keys: a new
+/// endpoint, so a new membership incarnation.
+pub fn relink(standin: &PlusStandIn, old: &Device) -> Device {
+    standin.unlink_endpoint(old.endpoint);
+    link(
+        standin,
+        old.statement.kind,
+        old.identity_key.clone(),
+        old.agreement.clone(),
+    )
+}
+
+fn link(
+    standin: &PlusStandIn,
+    kind: AccountKind,
+    identity: SoftwareKey,
+    agreement: AgreementKey,
+) -> Device {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -83,8 +110,6 @@ pub fn device(standin: &PlusStandIn, kind: AccountKind) -> Device {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let (account, _) = plus.account_ids().await.unwrap();
-        let identity = SoftwareKey::generate(&mut os_rng());
-        let agreement = AgreementKey::generate(&mut os_rng());
         let statement = MemberStatement {
             account: AccountId(account),
             endpoint: EndpointId(endpoint),
@@ -109,6 +134,7 @@ pub fn device(standin: &PlusStandIn, kind: AccountKind) -> Device {
             endpoint,
             agreement,
             statement,
+            identity_key: identity,
         }
     })
 }
