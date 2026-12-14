@@ -45,6 +45,33 @@ fn signed_records_carry_their_domain_and_verify_under_the_plus_key() {
 }
 
 #[test]
+fn a_link_start_puts_the_return_target_at_key_4_and_its_hash_at_key_5() {
+    let plus = key(1);
+    let target = "http://127.0.0.1:4000/plus/return";
+    let body = link_start(&plus.public_key(), "Linux x64", Some((target, &[9; 32])));
+    let mut f = Fields::decode(&body).unwrap();
+    assert_eq!(f.bytes(1).unwrap(), plus.public_key().as_bytes().to_vec());
+    assert_eq!(f.text(2).unwrap(), "Linux x64");
+    assert!(f.optional(LINK_START_KIND).is_none(), "no device kind");
+    assert_eq!(f.text(LINK_START_RETURN_TARGET).unwrap(), target);
+    assert_eq!(f.fixed::<32>(LINK_START_VERIFIER_HASH).unwrap(), [9; 32]);
+    f.finish().unwrap();
+    let plain = link_start(&plus.public_key(), "Linux x64", None);
+    let mut f = Fields::decode(&plain).unwrap();
+    f.bytes(1).unwrap();
+    f.text(2).unwrap();
+    f.finish().unwrap();
+    assert_eq!(
+        (
+            LINK_START_KIND,
+            LINK_START_RETURN_TARGET,
+            LINK_START_VERIFIER_HASH
+        ),
+        (3, 4, 5)
+    );
+}
+
+#[test]
 fn a_link_poll_carries_a_handoff_code_only_from_the_code_alphabet() {
     let plus = key(1);
     let env = link_poll(&plus, &[3; 16], 9, Some("BCDFGHJK"));

@@ -167,9 +167,9 @@ struct Link {
     state: u64,
     endpoint: Option<[u8; 16]>,
     last_poll: Option<Instant>,
-    /// Key 3 of its start, when it is a return link (key 6 answered).
+    /// Key 4 of its start, when it is a return link (key 6 answered).
     target: Option<String>,
-    /// A return link's handle (in key 6) and verifier hash (start key 4).
+    /// A return link's handle (in key 6) and verifier hash (start key 5).
     handle: Option<String>,
     verifier_hash: Option<[u8; 32]>,
     /// A return link approved and waiting for the handoff code: that code
@@ -181,14 +181,14 @@ struct Link {
     wrong_verifiers: u32,
 }
 
-/// How the stand-in takes a return target (key 3 of `link/start`).
+/// How the stand-in takes a return target (key 4 of `link/start`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReturnLinks {
     /// As the browser-return design says: key 6, handoff code in the poll.
     Served,
-    /// Key 3 is read but no key 6 comes back: the typed flow.
+    /// Key 4 is read but no key 6 comes back: the typed flow.
     NoBrowserUrl,
-    /// An older Plus: key 3 is an unknown key, `invalid`.
+    /// An older Plus: keys 4 and 5 are unknown, `invalid`.
     Refused,
     /// Hostile: key 6 is not a web URL.
     BadBrowserUrl,
@@ -540,7 +540,9 @@ impl State {
         let platform = f.text(2)?;
         let (target, verifier_hash) = match self.return_links {
             ReturnLinks::Refused => (None, None),
-            _ => match (f.optional(3), f.optional(4)) {
+            // Key 3 is the device kind of API 1.1, which this stand-in
+            // doesn't serve: unknown, `invalid`.
+            _ => match (f.optional(4), f.optional(5)) {
                 (None, None) => (None, None),
                 // The verifier hash goes with the return target, always.
                 (Some(Value::Text(t)), Some(Value::Bytes(h))) if return_target_ok(&t) => {
@@ -1955,7 +1957,7 @@ impl PlusStandIn {
     }
 
     /// The verifier hash the return link with this user code was started
-    /// with (start key 4).
+    /// with (start key 5).
     pub fn verifier_hash(&self, user_code: &str) -> Option<[u8; 32]> {
         assert!(self.live.is_none(), "return link hooks are stand-in only");
         self.s()

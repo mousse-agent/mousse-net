@@ -74,6 +74,35 @@ fn link() -> J {
     )
 }
 
+/// `link/start` bodies: the typed flow, and a link through the browser
+/// with its return target (key 4) and verifier hash (key 5). Key 3 is the
+/// device kind of API 1.1 and absent here.
+fn link_start() -> J {
+    use sha2::{Digest, Sha256};
+    let key = plus_key().public_key();
+    let target = "http://127.0.0.1:49152/plus/return";
+    let verifier = [0x42u8; 32];
+    let hash: [u8; 32] = Sha256::digest(verifier).into();
+    let plain = plus::link_start(&key, "Linux x64", None);
+    let returning = plus::link_start(&key, "Linux x64", Some((target, &hash)));
+    json!({
+        "typed": {
+            "plus_key": hex(key.as_bytes()),
+            "platform": "Linux x64",
+            "body": hex(&plain),
+        },
+        "return": {
+            "plus_key": hex(key.as_bytes()),
+            "platform": "Linux x64",
+            "return_target": target,
+            "verifier": hex(&verifier),
+            "verifier_hash": hex(&hash),
+            "browser_fragment": format!("#v={}", crate::base64url::encode(&verifier)),
+            "body": hex(&returning),
+        },
+    })
+}
+
 /// A poll for a link whose start returned a browser URL, with the handoff
 /// code the browser brought back (key 4).
 fn link_handoff() -> J {
@@ -581,6 +610,7 @@ pub(super) fn plus_vectors() -> J {
             "relay_identity": hex(identity_key().public_key().as_bytes()),
         },
         "relay_id": hex(&relay_id()),
+        "link_start": link_start(),
         "link_poll": link(),
         "link_poll_handoff": link_handoff(),
         "token_request": token(),

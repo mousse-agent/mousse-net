@@ -907,8 +907,8 @@ async fn a_handoff_code_kept_on_disk_is_sent_by_a_later_run() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An older Plus answers `invalid` to key 3: the start goes once more
-/// without keys 3 and 4 and the link is the typed one; no listener stays.
+/// An older Plus answers `invalid` to keys 4 and 5: the start goes once more
+/// without them and the link is the typed one; no listener stays.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_older_plus_refusing_the_return_target_gets_a_typed_start() {
     let standin = PlusStandIn::start();
@@ -933,7 +933,7 @@ async fn an_older_plus_refusing_the_return_target_gets_a_typed_start() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A Plus that takes key 3 but answers no key 6: the typed flow, after a
+/// A Plus that takes key 4 but answers no key 6: the typed flow, after a
 /// single start.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_browser_url_falls_back_to_the_typed_code() {

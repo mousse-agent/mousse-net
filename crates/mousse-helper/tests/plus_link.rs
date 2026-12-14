@@ -144,7 +144,7 @@ fn plus_sign_in_through_the_browser_with_a_returned_or_pasted_code() {
     let status = app.call("plus.status", json!({}));
     assert_eq!(status["link"]["browser_url"], browser);
     let code = link["user_code"].as_str().unwrap().to_owned();
-    let target = standin.return_target(&code).expect("key 3 sent");
+    let target = standin.return_target(&code).expect("key 4 sent");
     assert!(target.starts_with("http://127.0.0.1:") && target.ends_with("/plus/return"));
     // The user code doesn't find a return link; its page does.
     assert!(standin.approve(&code).is_none());

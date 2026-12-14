@@ -751,28 +751,27 @@ impl Plus {
     /// until Plus answers approved, denied, expired or `not_found`, never
     /// stopping at the helper's own copy of the expiry.
     ///
-    /// The start names a loopback listener as the return target (key 3)
-    /// and sends SHA-256 of a fresh 32-byte verifier `v` (key 4). When Plus
+    /// The start names a loopback listener as the return target (key 4)
+    /// and sends SHA-256 of a fresh 32-byte verifier `v` (key 5). When Plus
     /// answers with a browser URL (key 6) it is a return link: the app
     /// opens key 6 with `#v=<v>`, and the Plus page approves only with
     /// `v`, so someone who learns the handle alone can't approve it. The
     /// browser then comes back to the listener with the handoff code, and
     /// the poll sends it (key 4). Otherwise the app shows the user code and
     /// opens the verify URL, as before. An older Plus answers `invalid` to
-    /// key 3; the start is then sent once more without keys 3 and 4.
+    /// keys 4 and 5; the start is then sent once more without them. Key 3,
+    /// the device kind of API 1.1, is not sent.
     pub async fn link_start(self: &Arc<Self>) -> Result<StoredLink, Failure> {
         let key = self.key()?;
         let verifier = random_bytes::<32>();
+        let verifier_hash: [u8; 32] = Sha256::digest(verifier).into();
+        let platform = platform();
         let body = |target: Option<&str>| {
-            let mut fields = vec![
-                (1, Value::Bytes(key.public_key().as_bytes().to_vec())),
-                (2, Value::Text(platform())),
-            ];
-            if let Some(target) = target {
-                fields.push((3, Value::Text(target.to_owned())));
-                fields.push((4, Value::Bytes(Sha256::digest(verifier).to_vec())));
-            }
-            map(fields)
+            wire::link_start(
+                &key.public_key(),
+                &platform,
+                target.map(|t| (t, &verifier_hash)),
+            )
         };
         let mut listener = match link_return::Listener::bind().await {
             Ok(l) => Some(l),
