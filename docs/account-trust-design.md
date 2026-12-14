@@ -1,8 +1,8 @@
 # Account trust: account apps reach account computers without pairing
 
-Status: **draft for owner sign-off** (2026-12-14). It amends
+Status: **agreed** (owner, 2026-12-14; decisions in §14). It amends
 `phase34-design.md` (A.1, A.2, A.3, B.12, B.16, Decision 1); the amended
-text is in that doc. Nothing is built yet.
+text is in that doc. §4 is the wire spec Plus builds against.
 
 Repos: **net** = mousse-net (this repo), **plus** = mousse-plus
 (`plus-server/`, `plus-web/`), **desktop** = mousse, **phone** =
@@ -37,23 +37,24 @@ signs a manifest or a removal, and never grants anything between computers.
 Only relays pin issuer keys (`mousse-relay-plus/src/issuers.rs:1-30`,
 `core/src/relay_hosted/records.rs:191-229`); the helper does not even verify
 the admission token's signature (`helper/src/plus/proto.rs:282-283`). This
-design therefore adds a pinned key chain to helpers and phones (§4.3).
+design therefore adds an account key that helpers and phones pin on first
+use and follow through signed rotations (§4.3).
 
 ## 2. Goal as checkable predicates
 
 - **P1** A client app linked to account A connects to every computer linked
   to A, with no prompt on either side, within 10 s of both being online and
-  linked (long-poll, §5.2).
+  linked (long-poll, §4.8).
 - **P2** Unlinking that app, or deleting A, closes its live sessions and
   refuses new ones on every online computer within 10 s of the dashboard's
   answer; on a computer that cannot reach Plus, by the list's `not after`
-  (24 h default, §6.3) at the latest.
+  (24 h default, §5.3) at the latest.
 - **P3** A second computer linked to A gets no grant on the first, and the
   first never appears in its discovery.
 - **P4** No validly signed list makes a computer grant anything unless that
-  computer itself signed a member statement for that same account (§7).
+  computer itself signed a member statement for that same account (§6).
 - **P5** A list for account B, an older list, an expired list, or a list
-  signed by an unpinned key changes nothing (fails closed).
+  not signed by the pinned account key changes nothing (fails closed).
 - **P6** Paired devices and self-hosted pairing work exactly as today,
   with or without Plus.
 
@@ -63,7 +64,7 @@ Each linked endpoint declares a **kind**: `0` client app, `1` computer.
 
 - The kind is self-declared by the device, carried in its identity-signed
   member statement (§4.1), and also sent on `link/start` so the approval
-  page can say what the user is approving (§5.1). Plus refuses a statement
+  page can say what the user is approving (§4.4). Plus refuses a statement
   whose kind differs from its link's.
 - **Self-declaring is acceptable.** Anyone able to link a device to the
   account can link a phone and get client access; a computer that declared
@@ -77,16 +78,25 @@ Each linked endpoint declares a **kind**: `0` client app, `1` computer.
   the grant role `client` (`core/src/grants.rs:41-45`, a restricted browser
   device). An account grant has role `owner` (full access).
 
-## 4. Records
+## 4. Wire spec (normative for Plus and both clients)
 
-All are signed envelopes exactly as phase34 A.12: canonical CBOR, domain
-string at key 1, ECDSA P-256 / SHA-256, raw r‖s, strict keys. Times are
-Unix seconds. New typed constructors only; `IdentitySigner` still signs
-nothing else.
+Everything here follows phase34 A.2 and A.12 unless it says otherwise:
+canonical CBOR (wire.md §3), strict requests and open answers, the error
+codes and the 16-byte `request id` rule. A **signed envelope** is `{1:
+record (bytes), 2: signature (64 bytes, raw r‖s)}`, ECDSA P-256 / SHA-256
+over the record bytes, deterministic (RFC 6979); a DER signature is
+refused. Every record is a map whose key 1 is its domain string; a missing,
+extra or out-of-range key rejects it. Times are Unix seconds (uint). A
+**key id** is the first 8 bytes of SHA-256 of the SEC1 public key (as
+A.12). Ids are fixed-width byte strings: account id 16, endpoint id 16,
+request id 16. Keys are uncompressed SEC1 P-256 points (65 bytes) and must
+be on the curve. Test vectors for every record, derivation and refusal
+are in `spec/vectors/account.json` (§4.7).
 
 ### 4.1 Member statement (device → Plus → every member)
 
-Signed by the device's **identity key** (`IdentityRecord::account_member`).
+Signed by the device's **identity key**, through the typed constructor
+`IdentityRecord::account_member` (the domain joins wire.md §4.1's list).
 It is the device's own consent to belong to this account, and it binds the
 keys peers will use.
 
@@ -96,153 +106,187 @@ keys peers will use.
 | 2 | account id (16), from `GET /v1/account` key 6 |
 | 3 | endpoint id (16) |
 | 4 | Plus key (65), this endpoint's |
-| 5 | identity key (65) |
-| 6 | agreement key (65): a P-256 ECDH key for §8.1, new per endpoint |
-| 7 | kind (0 client app, 1 computer) |
+| 5 | identity key (65); the signature verifies under it |
+| 6 | agreement key (65): P-256 ECDH, §7.1 |
+| 7 | kind: 0 client app, 1 computer |
 | 8 | issued at |
 
 - The **agreement key** is separate from the Plus key and the identity key
-  (key separation: the identity key may live in a Secure Enclave or
-  StrongBox that only signs, `rc/native/mousse-phone-net/src/identity.rs:33-39`).
-  The platform keystore where it does ECDH, else a 0600 software key in the
-  state directory (as the headless keystore, phase34 B.13).
-- A device posts a new statement when it links, when its agreement key
-  changes, and whenever a fetched list lacks its current statement (this is
-  also how it recovers after a Plus restore, §6.3).
+  (the identity key may live in a Secure Enclave or StrongBox that only
+  signs, `rc/native/mousse-phone-net/src/identity.rs:33-39`). It is a
+  software key kept with the Plus state (0600), like the Plus key.
+- A device posts a statement when it links, when its agreement key
+  changes, and whenever a fetched list lacks its current statement (which
+  is also how it recovers after a Plus restore, §5.3).
 
 ### 4.2 Account device list (Plus → endpoints)
 
-Signed by an **account signing key** (§4.3), never by a relay issuer key.
+Signed by the account's **account signing key** (§4.3), never by a relay
+issuer key.
 
 | Key | Value |
 |---|---|
 | 1 | `"mousse-plus-devices-v1"` |
 | 2 | signing key id (8) |
 | 3 | account id (16) |
-| 4 | epoch (uint): raised by every Plus restore (§6.3) |
-| 5 | sequence (uint): per account, +1 on every member change |
+| 4 | epoch (uint ≥ 1): raised by every Plus restore |
+| 5 | sequence (uint ≥ 1): per account, +1 on every member change |
 | 6 | issued at |
-| 7 | not after: at most `ACCOUNT_LIST_MAX_LIFETIME` = 604 800 s (fixed) after issued at; Plus default 24 h |
-| 8 | members: array of at most `ACCOUNT_MEMBERS_MAX` = 64 (fixed) `{1: member statement envelope (bytes), 2: platform (text 1–64)}`, in endpoint-id order |
+| 7 | not after: above issued at, and at most `ACCOUNT_LIST_MAX_LIFETIME` = 604 800 s (fixed) after it; Plus default 24 h |
+| 8 | members: array of 0 to `ACCOUNT_MEMBERS_MAX` = 64 (fixed) maps `{1: member statement envelope (bytes), 2: platform (text, 1–64 bytes)}`, ordered by endpoint id (bytewise, ascending), no endpoint id or identity key twice |
 
-- Only endpoints that are linked **and** have posted a statement appear.
-  Unlinked endpoints and closed accounts never do.
-- The platform text is Plus's, unsigned, display only. Labels stay in the
-  apps.
-- `(epoch, sequence)` is the **order**, compared lexicographically. Two
-  lists with the same order must carry the same members (the same bytes at
-  key 8); a client that sees otherwise refuses the second and reports
-  `account_inconsistent`.
-- Size: a member is about 340 bytes, so 64 members fit in about 23 KB (an
-  answer, not a request, so `REQUEST_MAX` does not apply).
+- A member is a linked endpoint of this account that has posted a
+  statement; the envelope is the stored one, byte for byte. Unlinked
+  endpoints and closed accounts never appear.
+- The platform is Plus's text from `link/start`, unsigned, display only.
+  Labels stay in the apps.
+- `(epoch, sequence)` is the list's **order**, compared lexicographically.
+  Plus never signs two lists of one account with the same order and
+  different key 8.
+- Size: a member is about 340 bytes, so 64 fit in about 23 KB. It is an
+  answer, so `REQUEST_MAX` does not apply.
 
-### 4.3 Account key set and the pinned root
+### 4.3 Account key chain (trust on first use)
 
-Two levels, so an online-key theft can be recovered without an app release:
-
-- **Account root key** (P-256): kept **offline**, never on the Plus host.
-  Its public key is embedded in every helper and phone build
-  (`ACCOUNT_ROOT_KEYS`, a list so a root can be replaced by a release).
-  It signs only key sets.
-- **Account signing keys** (P-256): online on the Plus host, sealed like
-  issuer keys (`plus-server/src/issuer.rs:283-409`) but in their own table,
-  under their **own** wrapping-key file. They sign only device lists.
-
-Key set record, signed by a root key:
+Plus signs lists with one online **account signing key** at a time. It is
+a P-256 key separate from the relay issuer keys: its own table and its own
+wrapping-key file on the Plus host (sealed as `plus-server/src/issuer.rs:283-409`
+seals issuer keys). Each key is published as one **link** of a chain:
 
 | Key | Value |
 |---|---|
-| 1 | `"mousse-plus-account-keys-v1"` |
-| 2 | root key id (8) |
-| 3 | generation (uint, grows) |
-| 4 | signing keys: array of 1–4 SEC1 keys (65) |
+| 1 | `"mousse-plus-account-key-v1"` |
+| 2 | signer key id (8) |
+| 3 | generation (uint ≥ 1) |
+| 4 | key (65) |
 | 5 | issued at |
+| 6 | previous until: lists signed by generation − 1's key stay valid until this time; for generation 1, equal to key 5 |
 
-- Each build embeds the newest key set at release time. A verifier keeps
-  the highest-generation key set it has accepted (embedded or fetched) and
-  replaces it only with a higher generation signed by a pinned root. A
-  lower or equal generation with other keys is refused.
-- **Rotation:** sign a set holding old + new; publish; switch signing to the
-  new key; after `ACCOUNT_LIST_MAX_LIFETIME` sign a set without the old key.
-- **Online-key theft:** sign a set without the stolen key; every verifier
-  that fetches it (§5.1, on start, daily, and on any unknown key id) stops
-  trusting lists from the thief at once.
-- **Root theft or loss:** a release with a new `ACCOUNT_ROOT_KEYS`.
-- Test and staging builds take `MOUSSE_NET_PLUS_ACCOUNT_ROOTS` (hex keys).
-  A release build takes it only together with a non-default
-  `MOUSSE_NET_PLUS_URL`, and the app shows that origin. Anyone who can set
-  a helper's environment already controls that helper.
+- Generation 1 is signed by its own key (key 2 is the id of key 4).
+  Generation n > 1 is signed by generation n − 1's key (key 2 is that key's
+  id), and `previous until ≥ issued at`.
+- **First use:** a device with no pin verifies the whole chain from
+  generation 1 and pins the last link: its key, generation, and the
+  previous key with its `previous until`. The chain itself is trusted over
+  HTTPS to the configured Plus origin, as the old backend trusted its
+  server; that is the one TOFU step.
+- **Later:** the chain must hold the pinned generation with the pinned key
+  (else `key_changed`, below); each later link must be signed by the one
+  before it; the device pins the last. A shorter chain or a lower last
+  generation changes nothing.
+- **Lists** verify under the pinned key, or under the previous key while
+  `now < previous until`.
+- **Rotation** (plus-admin): make a key, sign its link with the current key,
+  publish, then sign lists with it. Set `previous until` to issued at +
+  the list lifetime for a planned rotation, or to issued at when the old
+  key is suspected stolen.
+- **A restore keeps** the chain and the keys (unlike `issuer::replace_all`).
+- **Lost or broken chain (`key_changed`):** if the current key is lost or
+  Plus must start a new chain, devices find their pinned key missing and
+  stop account access (paired devices are unaffected). **Recovery is to
+  sign out of Plus and sign in again** on each device: a new link clears
+  the pin, and the next fetch is a first use. The apps say "Mousse Plus
+  changed its signing key; sign in again to reconnect your devices."
+- Chains hold at most `ACCOUNT_KEY_CHAIN_MAX` = 32 links (fixed).
 
-## 5. Plus API (minor 1)
+### 4.4 Routes (minor 1)
 
-### 5.1 Requests
+| Request | Auth | Body | Answer |
+|---|---|---|---|
+| `POST /v1/link/start` | none | gains `3: kind` (uint 0 or 1), only at `1.1` | unchanged |
+| `GET /v1/account` | bearer | — | gains `6: account id (16)` at `1.1` |
+| `POST /v1/account/member` | bearer | `{1: request id, 2: member statement envelope (bytes)}` | `{}` |
+| `POST /v1/account/devices` | bearer | `{1: known epoch, 2: known sequence, 3: wait (uint s, 0–50)}`; 1 and 2 together or neither; 3 optional (0) | `{1: device list envelope (bytes)}`, `Cache-Control: no-store` |
+| `GET /v1/account/keys` | none | — | `{1: [link envelope (bytes)], generation 1 first, 1–32 links}`; `issuer_not_ready` before the first key exists |
 
-| Request | Auth | Body → answer |
-|---|---|---|
-| `POST /v1/link/start` | none | gains `3: kind` (1.1 only). The approval page shows it (§9.3). |
-| `GET /v1/account` | bearer | answer gains `6: account id (16)` |
-| `POST /v1/account/member` | bearer | `{1: request id, 2: member statement envelope}` → `{}` |
-| `POST /v1/account/devices` | bearer | `{1: known epoch, 2: known sequence, 3: wait (uint s, ≤ 50)}`, all optional → `{1: device list envelope}`; `Cache-Control: no-store` |
-| `GET /v1/account/keys` | none | `{1: key set envelope}`; cacheable |
+### 4.5 Server rules
 
-**`account/member` checks**, in one transaction: the signature under key 5;
-key 3 and key 4 are the bearer's endpoint and Plus key; key 2 is the
-bearer's account; key 7 equals the link's kind; `issued at` within skew and
-later than the endpoint's stored statement; key 5 is not the identity key of
-another linked endpoint, in any account (`conflict`). It stores the
-statement, identity key, agreement key and kind on the endpoint row and
-raises the account's sequence. A link made without a kind (at `1.0`)
-may post only kind 1, so no phone gets access without the approval page
-having said so. A repeat with the same request id returns
-`{}` (phase34 A.2 idempotency).
+- **`account/member`**, in one transaction:
+  1. Envelope and record parse (`invalid`); the signature verifies under
+     key 5 (`invalid`).
+  2. Keys 2, 3 and 4 are the bearer's account, endpoint and Plus key
+     (`forbidden`).
+  3. Key 7 equals the link's kind; a link made at `1.0` (no kind) may post
+     only kind 1, so no phone gets access without the approval page having
+     said so (`forbidden`).
+  4. `issued at` within the clock skew (600 s) of Plus's clock
+     (`invalid`).
+  5. If the endpoint already holds a statement: the same bytes answer `{}`
+     and change nothing; otherwise key 8 must be later (`conflict`).
+  6. Key 5 is not the identity key of another linked endpoint, in any
+     account (`conflict`).
+  7. Store the envelope, identity key, agreement key and kind on the
+     endpoint; raise the account's sequence; wake its waiting requests
+     after commit.
+  The request id rule (A.2) applies.
+- **The sequence** also rises, in the same transaction, when a member is
+  unlinked by any path and when the account closes (`unlink_in`,
+  `close_account_in`, `plus-server/src/unlink.rs:98-158, 404-485`).
+- **The epoch** is a singleton (`plus.account_epoch`) set at migration to
+  the time in µs and raised by `restore --offline` to `greatest(previous +
+  1, now µs)`, like `issuer_pin_generation` (`migrations/0014`).
+- **`account/devices`** answers at once when no order is sent, the current
+  order differs from the known one, or the account's newest signed list is
+  past half its lifetime; otherwise it waits up to `wait` seconds for the
+  order to change and then answers the current list. Plus signs a list
+  only on an order change or at half-life (`MOUSSE_PLUS_ACCOUNT_LIST_SECS`,
+  default 86 400, allowed 3 600–604 800, is its lifetime). A closed account
+  or unlinked endpoint answers `unauthorized`, since its tokens are gone
+  (`plus-server/src/tokens.rs:300-325`).
+- **Link approval** keeps the old dashboard's pre-filled code (the apps
+  already put the code in the verify URL's fragment,
+  `rc/src/plus/plusLink.ts:49-58`). For kind 0 the page warns: "Approve only
+  if you just started this sign-in on your phone. This phone will get full
+  access to every computer on your Mousse Plus account."
 
-**`account/devices`** answers at once when the account's order is above the
-known one, or when the cached list is past half its lifetime; otherwise it
-holds the request up to `wait` seconds and answers when the order changes
-(an account deletion answers `unauthorized`, because tokens are deleted,
-`plus-server/src/tokens.rs:300-325`). Plus signs a new list only on a
-change or at half-life, and caches it per account.
+### 4.6 Versioning
 
-### 5.2 How endpoints use it
+- Today the server accepts **exactly** `1.0` on helper routes
+  (`plus-server/src/wire.rs:26-28`, `api.rs:568-571`), contrary to phase34
+  A.2. Node routes use exactly `1.1` (`node_wire.rs:28`).
+- **Server:** every helper route accepts `1.0` and `1.1`; the new routes,
+  `link/start` key 3 and `account` key 6 need `1.1`.
+- **Helper and phone:** keep `1.0` on today's routes; send `1.1` on the new
+  routes and on `GET /v1/account` and `link/start` when account access is
+  on. If a `1.1` call gets `version` or `not_found` (unknown routes fall to
+  `not_found`, `api.rs:456-457`), account access is `unsupported`: every
+  other Plus service carries on, and it is tried again every 6 h and on
+  `plus.refresh`.
+- **Old helpers** never post a statement and are in no list: phones do not
+  see them, and the dashboard marks them "Update Mousse on this computer to
+  use it from your phone". **Old phones** get no account access and keep
+  pairing.
 
-- **Computer (helper):** long-poll loop `account/devices` with its known
-  order and `wait = 50`, back-off `MOUSSE_NET_PLUS_RETRY_*` on errors.
-  `MOUSSE_NET_PLUS_ACCOUNT_POLL_SECS` (default 60) applies only when the
-  server answers every request at once. Online revocation is therefore
-  seconds.
+### 4.7 Vectors
+
+`spec/vectors/account.json`, written by the core generator from fixed keys
+and times (`MOUSSE_NET_WRITE_VECTORS=1`), holds: member statements
+(record and envelope bytes), a device list and its envelope, a two-link key
+chain, the derived pair secret, slot id and caller key for one pair, and
+refusal cases (each with the error it must give). Plus's contract tests
+must produce the same bytes for the same inputs.
+
+### 4.8 How endpoints use the routes
+
+- **Computer (helper):** long-poll `account/devices` with its known order
+  and `wait = 50`, back-off `MOUSSE_NET_PLUS_RETRY_*` on errors.
+  `MOUSSE_NET_PLUS_ACCOUNT_POLL_SECS` (default 60) paces it when the server
+  answers every request at once. Online revocation is therefore seconds.
 - **Client app (phone):** fetch on start, on foreground, on network change,
   every 15 min in foreground, and when a dial to an account computer fails.
   The phone enforces nothing; it only discovers.
-- Both fetch `account/keys` on start, daily, and on an unknown signing key
-  id.
+- Both fetch `account/keys` on first use, daily, and when a list names a key
+  id they do not hold.
 
-### 5.3 Versioning
+## 5. Granting on a computer
 
-- Today the server accepts **exactly** `1.0` on helper routes
-  (`plus-server/src/wire.rs:26-28`, `api.rs:568-571`), contrary to the plan
-  (phase34 A.2: serve every minor up to the current one). Node routes
-  already use exactly `1.1` (`node_wire.rs:28`).
-- **Server:** every helper route accepts `1.0` and `1.1`; the new routes and
-  the new link key need `1.1`. A `1.0` request never sees the new keys.
-- **Helper/phone:** keep sending `1.0` on today's routes; send `1.1` on the
-  new ones and on a `link/start` that carries a kind. If a `1.1` call gets
-  `version` or `not_found` (unknown routes fall to `not_found`,
-  `api.rs:456-457`), account access is `unsupported`: link again at `1.0`
-  without a kind, keep every other Plus service, check again every 6 h and
-  on `plus.refresh`.
-- **Old helpers** never post a statement, so they are not in lists: phones
-  do not see those computers, and the dashboard marks them "Update Mousse
-  on this computer to use it from your phone". **Old phones** get no
-  account access and keep pairing.
+### 5.1 Verification (core, one function)
 
-## 6. Granting on a computer
-
-### 6.1 Verification (core, one function)
-
-`account::verify_list(envelope, key_set, me, last, now)`, in order; any
+`account::verify_list(envelope, pin, me, last, now)`, in order; any
 failure fails closed:
 
-1. Strict parse; domain; key id in the key set; raw signature.
+1. Strict parse; domain; key id is the pinned key's (or the previous
+   key's before its `previous until`, §4.3); raw signature.
 2. `issued at ≤ now + CLOCK_SKEW_SECS`, `now < not after`, and
    `not after − issued at ≤ ACCOUNT_LIST_MAX_LIFETIME`.
 3. Account id equals the stored one. The first one is stored when the
@@ -259,12 +303,12 @@ Outcome:
 
 | Result | Effect |
 |---|---|
-| valid | replace the stored list, reconcile (§6.2) |
+| valid | replace the stored list, reconcile (§5.2) |
 | bad signature, unknown key, old order, malformed | ignore it; keep the stored list until its own `not after`; log a count; `account.status` shows it |
 | valid but without self, or another account | **drop** the stored list and every account grant (Plus says this device is not a member) |
 | same order, other members | drop, `account_inconsistent` |
 
-### 6.2 Account grants inside the grant table
+### 5.2 Account grants inside the grant table
 
 Account grants are ordinary grants in `GrantTable`
 (`core/src/grants.rs:128-163`), so the accept path does not change: the
@@ -288,11 +332,11 @@ today, through `ConnectionGate::open_with_limits` (`io/src/host.rs:1799`).
   `CloseChannels{GrantRevoked}`, which closes live sessions
   (`io/src/host.rs:741`). Account grant removals go through the same revoke
   journal as local ones (`helper/src/revoke.rs:1-25`), so the slot delete
-  and allow-set push (§8) are replayed after a crash.
-- **Persistence:** in a new `account-grants.json` beside `grants.json`, not
-  inside it, so an older helper after a downgrade ignores the file and
-  simply has no account access. Rewritten only when members or `not after`
-  change (about twice a day).
+  and allow-set push (§7) are replayed after a crash.
+- **Persistence:** account grants are never written to `grants.json` (an
+  older helper refuses any source but `local`, `io/src/store.rs:535`).
+  At start the helper re-verifies its stored list (`account.json`) and runs
+  `sync_account` again; an expired list grants nothing.
 - **Local block wins:** "Block on this computer" is the existing denial
   (`grants.rs:620`; a denial already beats every grant). Unblock restores
   the account grant at the next reconcile.
@@ -305,9 +349,9 @@ today, through `ConnectionGate::open_with_limits` (`io/src/host.rs:1799`).
   account client is refused for paired grants by D.4 check 5 already, since
   the authorizing owners differ.
 - **`mousse-keys`:** the host refuses the stream on an account grant; both
-  sides derive the material instead (§8.1).
+  sides derive the material instead (§7.1).
 
-### 6.3 Revocation and staleness
+### 5.3 Revocation and staleness
 
 | Event | Online computer | Computer without Plus |
 |---|---|---|
@@ -326,26 +370,32 @@ today, through `ConnectionGate::open_with_limits` (`io/src/host.rs:1799`).
   **fail closed**: account clients lose that computer even on the LAN,
   until it reaches Plus. Paired devices are unaffected.
 
-## 7. Threat model
+## 6. Threat model
 
-### 7.1 Stated plainly
+### 6.1 Stated plainly
 
 - **Account takeover = full access to every computer on the account.** By
   design: whoever can approve a link in the dashboard can link a phone.
   Mitigations sit outside the protocol: dashboard sign-in strength, a
   fresh sign-in for link approval (the unlink route already needs one in
   the last 15 min, `plus-server/src/http/device_unlink.rs:4`), and the
-  "new phone" notice on every computer (§9.1).
+  "new phone" notice on every computer (§8.3).
 - **Plus itself (or its operator) can grant access** to any computer that
   is linked to an account, by inserting a member it controls. It can also
   point an account phone at a computer it controls. This is the reversal.
-- **Theft of an online account signing key** gives the same power until a
-  new key set is fetched (§4.3). It is a separate key from the relay
-  issuer keys, under a separate wrapping key, so a relay-side or issuer
+- **Theft of the account signing key** gives the same power, and the thief
+  can also sign a rotation to a key of their own. Recovery is a new chain
+  and every device signing in again (§4.3). It is a separate key from the
+  relay issuer keys, under a separate wrapping key, so an issuer
   compromise does not give it; the old "stolen issuer key only costs us
   relay traffic" line (B.16) still holds for issuer keys.
+- **First use trusts HTTPS** to the configured Plus origin, as the old
+  backend did. Someone who can serve that origin to a device on its first
+  fetch (a mis-issued certificate, or a changed `MOUSSE_NET_PLUS_URL`) can
+  pin their own key on that device. After first use, only a chained
+  rotation moves the pin.
 
-### 7.2 What must still hold, and why
+### 6.2 What must still hold, and why
 
 | Must hold | Because |
 |---|---|
@@ -355,38 +405,37 @@ today, through `ConnectionGate::open_with_limits` (`io/src/host.rs:1799`).
 | A relay operator cannot | Relays see caller-key fingerprints and ciphertext only; lists never pass a relay; the peer TLS pin is checked inside. |
 | A replayed or stale list cannot | Order check (step 4) against the stored order; `not after` (step 2); expiry in the grant table. |
 | A restore cannot bring access back | Restored rows never include an unlinked endpoint; the epoch rises so new lists outrank old ones. |
-| One account cannot reach another's devices | Steps 3 and 5; pair secrets and slots are derived per account id (§8.1). |
+| One account cannot reach another's devices | Steps 3 and 5; pair secrets and slots are derived per account id (§7.1). |
 | Plus still cannot read directory contents | Slot keys come from ECDH between two devices' agreement keys; Plus holds only public keys. |
 
-### 7.3 Privacy changes (`spec/privacy.md`)
+### 6.3 Privacy changes (`spec/privacy.md`)
 
 Plus newly learns each linked device's identity key, agreement key and
 kind. Members of an account learn each other's identity keys and
-platforms. Relays still see per-pair caller keys only (§8.1), so they cannot
+platforms. Relays still see per-pair caller keys only (§7.1), so they cannot
 tell that one phone calls two computers by key.
 
-## 8. Discovery and connection, with no pairing secret
+## 7. Discovery and connection, with no pairing secret
 
-### 8.1 What replaces the pair secret
+### 7.1 What replaces the pair secret
 
 For a client app C and a computer H on account A, both compute the same
 **account pair secret**, which Plus cannot:
 
 ```
-shared = ECDH(own agreement key, other's agreement key)      // 32-byte x
-pair   = HKDF-SHA256(salt = account id,
-                     IKM  = shared,
+shared = x-coordinate (32 bytes, big-endian) of own agreement secret × other's agreement key
+pair   = HKDF-SHA256(salt = account id (16), IKM = shared,
                      info = "mousse-account-pair-v1" ‖ C identity ‖ H identity
-                            ‖ C agreement ‖ H agreement, L = 32)
+                            ‖ C agreement ‖ H agreement   (4 × 65 bytes), L = 32)
 ```
 
-`pair` then feeds **B.12's existing derivations unchanged**
-(`core/src/pairmail.rs:1-17`): directory slot id and slot key. One new
-derivation:
-
-| Info | Use |
-|---|---|
-| `mousse-account-caller-v1` | C's **caller key** for H: a P-256 scalar from 48 HKDF bytes, reduced mod n−1, plus 1 |
+`pair` is a `PairSecret` and feeds **B.12's derivations unchanged**
+(`core/src/pairmail.rs:1-17`: HKDF-SHA256, empty salt, IKM `pair`), of
+which accounts use the directory slot id and slot key. One new derivation,
+C's **caller key** for H: for `c` = 0, 1, 2, …, `x = HKDF-Expand(PRK of
+pair, "mousse-account-caller-v1" ‖ c (1 byte), 32)`; the first `x` with
+1 ≤ x < n (the P-256 order) is the secret scalar. (A miss has probability
+about 2^-32; `c` stops at 255.)
 
 Both sides know the caller key, so H can list its fingerprint in its
 relay allow-set before C ever connects (B.5 needs it enrolled over a live
@@ -396,7 +445,7 @@ only lets H call itself. The keys stay per pair, as B.5 and B.16 require.
 No deposit token or mail key is registered for account clients: they get
 no inbox use (no Part D for them).
 
-### 8.2 Computer side (per client member, on reconcile)
+### 7.2 Computer side (per client member, on reconcile)
 
 1. Derive `pair` and the caller key; store them as the grant's relay entry
    (the same store as pairing's, `helper/src/app/relay_store.rs:13-16`).
@@ -407,9 +456,9 @@ no inbox use (no Part D for them).
 4. When the member leaves: the revoke journal deletes the slot and pushes
    the allow-set without it (`mailbox.rs:315`).
 
-### 8.3 Client side (per computer member)
+### 7.3 Client side (per computer member)
 
-The phone checks each list with the same `verify_list` (§6.1, with kind
+The phone checks each list with the same `verify_list` (§5.1, with kind
 client app for itself); a list that fails keeps the previous one. Off the
 LAN, a computer is reachable only through a relay route in its manifest:
 the hosted relay (active plan) or a self-hosted one.
@@ -435,16 +484,16 @@ the hosted relay (active plan) or a self-hosted one.
 answers `UNREACHABLE` or TLS is refused; C retries with back-off. With the
 long-poll this lasts seconds.
 
-## 9. Coexistence with pairing, and UI
+## 8. Coexistence with pairing, and UI
 
-### 9.1 Model
+### 8.1 Model
 
 Pairing, self-hosted relays, Pair with IP and "remove on all my hosts"
 are unchanged (P6); Plus stays optional for them. One grant per
 identity: a device both paired and on the account keeps its `Local`
-grant (§6.2; owner question 2).
+grant (§5.2; owner question 2).
 
-### 9.2 Helper control API (app channel)
+### 8.2 Helper control API (app channel)
 
 - Feature `account-access` in the hello reply's `features` (proto stays
   1.2, `helper/src/app/mod.rs:91`); the desktop checks it with `has()`.
@@ -457,7 +506,7 @@ grant (§6.2; owner question 2).
 - `grant.remove` on an account grant answers `managed_by_account`;
   blocking uses the existing deny op.
 
-### 9.3 What users see
+### 8.3 What users see
 
 - **Desktop, Settings → Devices** (`EngineDevicesSection.tsx`): after the
   Plus group, a **"Phones on your Plus account"** group: platform or label,
@@ -477,7 +526,7 @@ grant (§6.2; owner question 2).
 - **Link approval page:** for kind 0, "This phone will get full access to
   every computer on your Mousse Plus account."
 
-## 10. Failure modes per seam
+## 9. Failure modes per seam
 
 | Seam | Failure | Behaviour | User sees |
 |---|---|---|---|
@@ -486,7 +535,7 @@ grant (§6.2; owner question 2).
 | | `version` / `not_found` on 1.1 | `unsupported`; other Plus services stay | "Your Plus server doesn't support account access yet" |
 | | `conflict` on `account/member` (identity key on another linked endpoint) | stop; no account access | "This device is linked to another Plus account" |
 | | `quota` (over 64 members) | not listed | dashboard says the limit |
-| verify | any §6.1 failure | §6.1 table | `account.status.error` |
+| verify | any §5.1 failure | §5.1 table | `account.status.error` |
 | reconcile | crash midway | revoke journal replays slot/allow-set work; grants file written atomically | nothing |
 | | directory `quota` | no slot for that client; LAN and known routes only; retried on the next reconcile | row: "Not reachable away from home (slot limit)" |
 | | over 256 relay callers | no relay entry for the newest | row: "Not reachable through the relay (limit 256)" (as B.5) |
@@ -494,45 +543,36 @@ grant (§6.2; owner question 2).
 | phone ↔ computer | race before reconcile | retry with back-off | "Connecting…" |
 | keys | agreement key lost (keystore reset) | new key, new statement, new pair secret; old slot deleted by host on reconcile | brief reconnect |
 | Plus restore | epoch up, recent statements lost | devices re-post when absent | brief reconnect |
-| key set | unknown signing key id | fetch `account/keys`, then verify again once | nothing |
+| key chain | unknown signing key id | fetch `account/keys`, follow the chain, verify again once | nothing |
+| | pinned key missing from the chain (`key_changed`) | drop the list and account grants | "Mousse Plus changed its signing key; sign in again" |
 
-## 11. Changes per repo
+## 10. Changes per repo
 
 **net (mousse-net)**
 
-- core `account.rs`: records 4.1–4.3, `verify_list`, `verify_key_set`,
-  order, `pair_secret`, `caller_key`; `IdentityRecord::account_member`;
-  vectors `account.json`.
+- core `account.rs`: records 4.1–4.3, `KeyPin` (first use and chained
+  rotation), `verify_list`, order, `pair_secret`, `caller_key`;
+  `IdentityRecord::account_member`; vectors `account.json`.
 - core `grants.rs`: `GrantSource::Account`, `sync_account`,
   `managed_by_account`; `removal.rs` refuses account grants.
 - shared Plus client crate (the in-flight extraction of
   `helper/src/plus/{proto,http,client}.rs`): the 1.1 requests, the version
-  rule of §5.3, `account/keys`.
-- helper `plus/account.rs`: state `account.json` (key set, account id,
-  order, list), agreement key, statement post, long-poll, reconcile,
-  `account-grants.json`, relay entries and slots per client, app ops and
-  feature; comments at `client.rs:8-9` and `pairmail.rs:15-17` updated.
-- `checks/account.toml` and controls (§12).
+  rule of §4.6, `account/keys`.
+- helper `plus/account.rs`: state `account.json` (key pin, account id,
+  agreement key, last verified list), statement post, long-poll,
+  reconcile, relay entries and slots per client, app ops and feature;
+  comments at `client.rs:8-9` and `pairmail.rs:15-17` updated.
+- `checks/account.toml` and controls (§11).
 - Docs: this file; phase34 amendments (done on this branch);
   `docs/limits.md` (`MOUSSE_NET_PLUS_URL` note, `MOUSSE_NET_PLUS_ACCOUNT_*`);
   `spec/privacy.md`, `spec/threat-model.md`.
 
-**plus (mousse-plus)**
-
-- Version rule: helper routes accept 1.0 and 1.1.
-- Migration: `endpoints` gains `kind`, `identity_key` (unique among linked
-  rows), `agreement_key`, `member_statement`; `links` gains `kind`;
-  `accounts` gains `device_seq`; new singleton `plus.account_epoch`
-  (raised like `issuer_pin_generation`, `0014`, and by restore);
-  `plus.account_keys` + `plus.account_key_sets`.
-- `unlink_in` and `close_account_in` (`unlink.rs:98-158`, `404-485`) raise
-  `device_seq` in their transaction and wake long-polls after commit.
-- Routes of §5.1; contract tests; `plus-admin account-keys
-  {init,pending,activate,publish-set}`. Restore **keeps** account keys
-  (unlike `issuer::replace_all`) and raises the epoch.
-- `plus-web`: approval-page copy by kind, devices kind and statement
-  state, unlink copy. `docs/plus-plan.md` "Plus may never" amended to match
-  phase34 A.1.
+**plus (mousse-plus):** §4.4–4.6, built by its own engineer. Schema:
+`endpoints` gains `kind`, `identity_key` (unique among linked rows),
+`agreement_key`, `member_statement`; `links` gains `kind`; `accounts`
+gains `device_seq`; `plus.account_epoch`; `plus.account_keys` (sealed keys
+and chain links); `plus-admin account-keys {init,rotate}`; plus-web copy by
+kind; `docs/plus-plan.md` "Plus may never" amended to match phase34 A.1.
 
 **desktop (mousse):** bump the helper; `account-access` feature; the
 "Phones on your Plus account" group, block, notice; `source` on rows.
@@ -545,7 +585,7 @@ fetch and verify; account peers, slot read, derived caller keys,
 `account` dial approval; `listComputers` rows gain `source`; UI sections.
 The web build (no engine) is out of scope.
 
-## 12. Tests and must-fail controls
+## 11. Tests and must-fail controls
 
 Every control follows `checks/README.md:55-64` (`mousse_control` cfg,
 declared in the root `Cargo.toml:26`); the check passes only if the
@@ -554,7 +594,7 @@ control build fails its tests.
 | Control | Breaks | Caught by |
 |---|---|---|
 | `account-any-signer` | list signature not checked | vectors; check cell "forged list" |
-| `account-unrooted-keys` | key set accepted without a root signature | vectors |
+| `account-unchained-key` | a later chain link accepted without its predecessor's signature | vectors |
 | `account-foreign-account` | step 3 skipped | cell "account B list on A computer" |
 | `account-skip-self` | step 6 skipped | cell "unlinked computer still grants" |
 | `account-member-unsigned` | step 5 signature skipped | vectors |
@@ -571,14 +611,18 @@ only, no real accounts, phase34 Decision 9): P1 to P6 each, plus account
 deletion, Plus restore (epoch jump, statements re-posted), key rotation and
 key-set revocation, `unsupported` server, block/unblock, pair-then-unlink.
 
-## 13. Rejected alternatives
+## 12. Rejected alternatives
 
 - **Device-rooted roster** (legacy Mousse ID: one computer is the
   authority and approves phones, `rc/src/connection/types.ts:44-55`).
   Needs an Allow step, which the owner ruled out.
 - **Sign lists with the relay issuer key.** One theft would give both
   relay forwarding and full access; and restores replace issuer keys
-  (`issuer::replace_all`), which helpers could not follow without a root.
+  (`issuer::replace_all`), which a pin could not follow.
+- **An offline root key built into the apps** (this design's first draft).
+  It would let an online-key theft be undone without new sign-ins, but the
+  owner chose to follow the old backend, which trusted its server over
+  TLS; the chain keeps the key separate and the pin sticky.
 - **Identity keys kept from Plus**, with a binding exchanged after TLS.
   The host decides at the TLS gate by identity, and the phone needs the
   pin before dialling; it adds a round trip and a new stream for no gain,
@@ -586,7 +630,7 @@ key-set revocation, `unsupported` server, block/unblock, pair-then-unlink.
 - **Publish one caller key per device** in the statement. Simpler, but a
   relay could see one phone call several computers by key (against B.16).
 
-## 14. Slices (ordered; each ships alone)
+## 13. Slices (ordered; each ships alone)
 
 | # | Repo | Slice | Size | Proves |
 |---|---|---|---|---|
@@ -594,9 +638,9 @@ key-set revocation, `unsupported` server, block/unblock, pair-then-unlink.
 | 2 | net | core `account.rs`: records, verify, order, derivations, vectors, first 6 controls | M | vectors + controls |
 | 3 | plus | version rule 1.0/1.1 on helper routes | XS | contract test: 1.1 on `/v1/token` served |
 | 4 | plus | migration, account keys + epoch + `plus-admin`, restore keeps keys | M | restore test: epoch rises, keys kept |
-| 5 | plus | routes §5.1 incl. long-poll; seq bump in unlink/close | M | contract tests: order, wake on unlink, `conflict` |
+| 5 | plus | routes §4.4 incl. long-poll; seq bump in unlink/close | M | contract tests: order, wake on unlink, `conflict` |
 | 6 | net | shared Plus crate gains 1.1 requests; Plus double gains them | S | double contract tests (after the extraction lands) |
-| 7 | net | helper `account.rs` + `GrantSource::Account` + `account-grants.json` + app ops; behind `MOUSSE_NET_PLUS_ACCOUNT=0` default off | L | cells P2, P4, P5; controls 7–10 |
+| 7 | net | helper `account.rs` + `GrantSource::Account` + app ops; behind `MOUSSE_NET_PLUS_ACCOUNT=0` default off | L | cells P2, P4, P5; controls 7–10 |
 | 8 | net | helper provisioning: caller keys, allow-set, slots | M | cell P1 with a simulated client; controls 11–12 |
 | 9 | phone | engine bump, Plus link bridge, statement, list, account peers, dial | L | P1 on device against the double |
 | 10 | plus-web | approval copy, devices kind, unlink copy | S | screenshots |
@@ -607,17 +651,15 @@ key-set revocation, `unsupported` server, block/unblock, pair-then-unlink.
 Order: 2 ∥ 3 → 4 → 5 ∥ 6 → 7 → 8 → 9 ∥ 10 ∥ 11 → 12 → 13. Slice 6
 waits for the Plus-client extraction already in progress; slices 2–5 do not.
 
-## 15. Owner questions
+## 14. Decisions (owner, 2026-12-14, final)
 
-1. **Offline bound.** A computer that cannot reach Plus honours account
-   phones until the list's `not after`, then fails closed even on the LAN.
-   Recommended: **24 h**. (1 h: faster offline revocation, more outages;
-   7 days: the fixed maximum.)
-2. **A phone both paired and on the account.** Recommended: **unlink ends
-   only the account access; the pairing stays** and shows "Also on your
-   account". (Alternative: unlink also removes the pairing.)
-3. **New-phone notice on computers.** Recommended: **yes**, non-blocking,
-   so a takeover is visible.
-4. **Account root key custody.** Recommended: an offline hardware key held
-   by the owner, with a sealed backup; it signs only key sets (a few times
-   a year).
+1. **Offline limit:** 24 h list lifetime, then fail closed (§5.3).
+2. **Phone both paired and on the account:** unlinking it ends only the
+   account access; the pairing stays (§5.2).
+3. **Computers show a non-blocking "a phone joined your account" notice**
+   (§8.3).
+4. **No offline root key:** trust on first use over HTTPS, then chained
+   rotation; separate from the issuer keys; restore keeps them; a lost
+   chain is recovered by signing in again (§4.3).
+5. **Link approval stays pre-filled**, as the old dashboard did, with the
+   kind 0 warning (§4.5).
