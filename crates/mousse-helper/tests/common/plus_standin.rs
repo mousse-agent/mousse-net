@@ -71,7 +71,7 @@ pub fn base64url(input: &[u8]) -> String {
     out
 }
 
-fn base64url_decode(text: &str) -> Option<Vec<u8>> {
+pub fn base64url_decode(text: &str) -> Option<Vec<u8>> {
     let mut bits = 0u32;
     let mut held = 0;
     let mut out = Vec::new();
@@ -169,6 +169,9 @@ struct Link {
     last_poll: Option<Instant>,
     /// Key 3 of its start, when it is a return link (key 6 answered).
     target: Option<String>,
+    /// A return link's handle (in key 6) and verifier hash (start key 4).
+    handle: Option<String>,
+    verifier_hash: Option<[u8; 32]>,
     /// A return link approved and waiting for the handoff code: that code
     /// and the endpoint id the right poll gets (made only then).
     handoff: Option<(String, [u8; 16])>,
@@ -273,6 +276,8 @@ struct State {
     return_links: ReturnLinks,
     /// Approving a return link sends the browser back to its target.
     browser_returns: bool,
+    /// The account email the approved poll of a return link names.
+    account_email: String,
     tag_quota: usize,
     inbox_quota: usize,
     page: usize,
@@ -322,7 +327,25 @@ impl Request {
     }
 }
 
+/// A fresh code from the code alphabet.
+fn mint_code() -> String {
+    random_bytes::<8>()
+        .iter()
+        .map(|b| char::from(CODE_ALPHABET[usize::from(*b) % CODE_ALPHABET.len()]))
+        .collect()
+}
+
 impl State {
+    /// The endpoint a link of this Plus key gets: the one already linked,
+    /// or a new id.
+    fn endpoint_for(&self, key: [u8; 65]) -> [u8; 16] {
+        self.endpoints
+            .iter()
+            .find(|(_, e)| e.linked && e.key == key)
+            .map(|(id, _)| *id)
+            .unwrap_or_else(random_bytes)
+    }
+
     fn new(origin: String) -> Self {
         let issuer = SoftwareKey::generate(&mut os_rng());
         let kid = sha256(&[issuer.public_key().as_bytes()]);
@@ -345,6 +368,7 @@ impl State {
             link_poll_ms: 50,
             return_links: ReturnLinks::Served,
             browser_returns: true,
+            account_email: "ana@example.com".into(),
             tag_quota: 8,
             inbox_quota: 64,
             page: 32,
@@ -506,12 +530,16 @@ impl State {
         let mut f = Fields::decode(body)?;
         let key: [u8; 65] = f.fixed(1)?;
         let platform = f.text(2)?;
-        let target = match self.return_links {
-            ReturnLinks::Refused => None,
-            _ => match f.optional(3) {
-                None => None,
-                Some(Value::Text(t)) if return_target_ok(&t) => Some(t),
-                Some(_) => return Err(fail("invalid")),
+        let (target, verifier_hash) = match self.return_links {
+            ReturnLinks::Refused => (None, None),
+            _ => match (f.optional(3), f.optional(4)) {
+                (None, None) => (None, None),
+                // The verifier hash goes with the return target, always.
+                (Some(Value::Text(t)), Some(Value::Bytes(h))) if return_target_ok(&t) => {
+                    let h: [u8; 32] = h.try_into().map_err(|_| fail("invalid"))?;
+                    (Some(t), Some(h))
+                }
+                _ => return Err(fail("invalid")),
             },
         };
         f.finish()?;
@@ -541,6 +569,8 @@ impl State {
                 endpoint: None,
                 last_poll: None,
                 target: target.clone(),
+                handle: None,
+                verifier_hash,
                 handoff: None,
                 wrong_codes: 0,
             },
@@ -554,6 +584,7 @@ impl State {
         ];
         if target.is_some() {
             let handle = base64url(&random_bytes::<16>());
+            self.links.get_mut(&id).unwrap().handle = Some(handle.clone());
             let url = match self.return_links {
                 ReturnLinks::BadBrowserUrl => format!("javascript:alert('{handle}')"),
                 _ => format!("{}/link/r/{handle}", self.origin),
@@ -597,7 +628,7 @@ impl State {
                 let right = link.handoff.as_ref().is_some_and(|(c, _)| c == code);
                 if right && link.state == 0 {
                     made = link.handoff.as_ref().map(|(_, ep)| *ep);
-                } else if !right && link.state == 0 {
+                } else if !right && link.state == 0 && link.handoff.is_some() {
                     link.wrong_codes += 1;
                     if link.wrong_codes >= WRONG_CODES_MAX {
                         link.state = 2;
@@ -624,6 +655,9 @@ impl State {
         let mut answer = vec![(1, Value::Uint(link.state))];
         if let Some(ep) = link.endpoint {
             answer.push((2, bytes(&ep)));
+        }
+        if link.state == 1 && link.target.is_some() {
+            answer.push((3, Value::Text(self.account_email.clone())));
         }
         Ok(map(answer))
     }
@@ -1237,7 +1271,7 @@ fn verify(key: &[u8; 65], record: &[u8], sig: &RawSignature) -> Result<(), Fail>
 /// The browser following Plus's redirect to a loopback return target with
 /// `?code=`, on a thread of its own (the caller may be on the runtime the
 /// listener runs on). Other targets (the phone app) go nowhere here.
-fn browser_return(target: &str, code: &str) {
+fn browser_return(target: &str, code: &str, referer: &str) {
     let Some(rest) = target.strip_prefix("http://") else {
         return;
     };
@@ -1245,7 +1279,7 @@ fn browser_return(target: &str, code: &str) {
         return;
     };
     let request = format!(
-        "GET /{path}?code={code} HTTP/1.1\r\nHost: {authority}\r\nSec-Fetch-Mode: navigate\r\nUser-Agent: plus-standin\r\n\r\n"
+        "GET /{path}?code={code} HTTP/1.1\r\nHost: {authority}\r\nReferer: {referer}\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\nUser-Agent: plus-standin\r\n\r\n"
     );
     let authority = authority.to_owned();
     std::thread::spawn(move || {
@@ -1798,54 +1832,111 @@ impl PlusStandIn {
         *self.s().issuer.public_key().as_bytes()
     }
 
-    /// Approve a pending link by its user code (with or without the dash).
-    /// A Plus key that is already linked gets its existing endpoint id.
-    pub fn approve(&self, user_code: &str) -> Option<[u8; 16]> {
+    /// Approve a pending link, as the website does: a typed link by its
+    /// user code (with or without the dash), a return link by its browser
+    /// URL (key 6 with `#v=<verifier>`; the user code doesn't find it, and
+    /// without the right verifier nothing is approved). A Plus key that is
+    /// already linked gets its existing endpoint id.
+    pub fn approve(&self, user_code_or_url: &str) -> Option<[u8; 16]> {
         if let Some(l) = &self.live {
-            return l.approve(user_code);
+            return l.approve(user_code_or_url);
         }
-        let code: String = user_code.chars().filter(|c| *c != '-').collect();
+        if user_code_or_url.contains("/link/r/") {
+            return self.approve_return(user_code_or_url);
+        }
+        let code: String = user_code_or_url.chars().filter(|c| *c != '-').collect();
         let mut s = self.s();
         let t = now();
         let link_id = *s
             .links
             .iter()
             .find(|(_, l)| {
-                l.code == code && l.state == 0 && l.handoff.is_none() && t < l.expires_at
+                l.code == code && l.target.is_none() && l.state == 0 && t < l.expires_at
             })?
             .0;
         let key = s.links[&link_id].key;
-        let existing = s
-            .endpoints
-            .iter()
-            .find(|(_, e)| e.linked && e.key == key)
-            .map(|(id, _)| *id);
-        if let Some(target) = s.links[&link_id].target.clone() {
-            // A return link: the website approves it through its handle
-            // (here: found by the user code, a test shortcut), mints the
-            // handoff code and sends the browser back. No endpoint yet.
-            let ep = existing.unwrap_or_else(random_bytes);
-            let handoff: String = random_bytes::<8>()
-                .iter()
-                .map(|b| char::from(CODE_ALPHABET[usize::from(*b) % CODE_ALPHABET.len()]))
-                .collect();
-            s.links.get_mut(&link_id).unwrap().handoff = Some((handoff.clone(), ep));
-            if s.browser_returns {
-                drop(s);
-                browser_return(&target, &handoff);
-            }
-            return Some(ep);
-        }
-        let ep = existing.unwrap_or_else(|| {
-            let id: [u8; 16] = random_bytes();
-            s.endpoints.insert(id, Endpoint { key, linked: true });
-            id
-        });
+        let ep = s.endpoint_for(key);
+        s.endpoints.insert(ep, Endpoint { key, linked: true });
         let link = s.links.get_mut(&link_id).unwrap();
         link.state = 1;
         link.endpoint = Some(ep);
         link.expires_at = t + 86_400;
         Some(ep)
+    }
+
+    /// A return link approved through its page: the verifier in the URL's
+    /// fragment must hash to the one the start sent. It mints the handoff
+    /// code and sends the browser back; the endpoint is made only by the
+    /// poll that shows the code.
+    fn approve_return(&self, url: &str) -> Option<[u8; 16]> {
+        let (page, fragment) = url.split_once('#')?;
+        let handle = page.rsplit_once("/link/r/")?.1;
+        let verifier = base64url_decode(fragment.strip_prefix("v=")?)?;
+        let mut s = self.s();
+        let t = now();
+        let link_id = *s
+            .links
+            .iter()
+            .find(|(_, l)| {
+                l.handle.as_deref() == Some(handle)
+                    && l.state == 0
+                    && l.handoff.is_none()
+                    && t < l.expires_at
+            })?
+            .0;
+        if s.links[&link_id].verifier_hash != Some(sha256(&[&verifier])) {
+            return None;
+        }
+        let ep = s.endpoint_for(s.links[&link_id].key);
+        let target = s.links[&link_id].target.clone()?;
+        let code = mint_code();
+        s.links.get_mut(&link_id).unwrap().handoff = Some((code.clone(), ep));
+        if s.browser_returns {
+            let referer = format!("{}/", s.origin);
+            drop(s);
+            browser_return(&target, &code, &referer);
+        }
+        Some(ep)
+    }
+
+    /// The approving account comes back to the page of a return link that
+    /// waits for its code (**Open Mousse** or **Show code**): a new code
+    /// replaces the old, and the browser goes back again unless off.
+    pub fn reissue_code(&self, user_code: &str) -> Option<String> {
+        assert!(self.live.is_none(), "return link hooks are stand-in only");
+        let mut s = self.s();
+        let origin = s.origin.clone();
+        let returns = s.browser_returns;
+        let link = s
+            .links
+            .values_mut()
+            .find(|l| l.code == user_code && l.state == 0 && l.handoff.is_some())?;
+        let code = mint_code();
+        let ep = link.handoff.as_ref()?.1;
+        link.handoff = Some((code.clone(), ep));
+        let target = link.target.clone()?;
+        drop(s);
+        if returns {
+            browser_return(&target, &code, &format!("{origin}/"));
+        }
+        Some(code)
+    }
+
+    /// The email the approved poll of a return link names.
+    pub fn set_account_email(&self, email: &str) {
+        assert!(self.live.is_none(), "return link hooks are stand-in only");
+        self.s().account_email = email.into();
+    }
+
+    /// The verifier hash the return link with this user code was started
+    /// with (start key 4).
+    pub fn verifier_hash(&self, user_code: &str) -> Option<[u8; 32]> {
+        assert!(self.live.is_none(), "return link hooks are stand-in only");
+        self.s()
+            .links
+            .values()
+            .find(|l| l.code == user_code)
+            .and_then(|l| l.verifier_hash)
     }
 
     /// How `link/start` takes a return target (default: served).

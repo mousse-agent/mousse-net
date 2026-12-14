@@ -204,58 +204,90 @@ code as above.
 1. Before `link/start` the helper binds `127.0.0.1:0` and sends it as key
    3, the **return target** (text): `http://127.0.0.1:<port>/plus/return`
    (port 1024–65535), or `com.ryspa.mousse:/plus/return` from the phone
-   app. Plus accepts nothing else. An older Plus decodes strictly and
-   answers `invalid` to key 3; the helper then starts once more without
-   it (also on `bad_request`).
+   app. Plus accepts nothing else. With key 3 always goes key 4, the
+   **verifier hash**: SHA-256 of a fresh random 32-byte verifier `v` (a
+   32-byte CBOR byte string). An older Plus decodes strictly and answers
+   `invalid` to them; the helper then starts once more without both (also
+   on `bad_request`).
 2. For a start with a return target, Plus answers key 6, the **browser
    URL** (text, `<website origin>/link/r/<handle>`, the handle 16 random
-   bytes in base64url, finding the link only while it is pending). The
-   helper takes it only as `https://` (or `http://` from a Plus served
-   over `http://`, debug builds) of at most 2048 bytes; any other key 6
-   fails the start (`bad_answer`), since the typed code would not find
-   that link. A key 6 to a start without key 3 is ignored. With key 6 the
-   app opens it and shows "Finish in your browser…" with **Paste code**;
-   without it the helper drops the listener and the app shows the user
-   code and opens the verify URL. Keys 1–5 are unchanged; the typed user
-   code doesn't find a return link at Plus.
+   bytes in base64url). The helper takes it only as `https://` (or
+   `http://` from a Plus served over `http://`, debug builds) with a host,
+   no fragment and at most 2048 bytes; any other key 6 fails the start
+   (`bad_answer`), since the typed code would not find that link. A key 6
+   to a start without key 3 is ignored. The app opens key 6 with
+   `#v=<base64url(v), no padding>` (`browser_url` in the start reply and
+   `plus.status`) and shows "Finish in your browser…" with **Paste code**.
+   The page approves only with a `v` that hashes to key 4, so whoever
+   learns the handle alone can't approve the link in their account. `v`
+   is kept only in `browser_url`, in `plus.json` (0600) so the page can be
+   opened again, is never logged and goes in no other event. Without key
+   6 the helper drops the listener and the app shows the user code and
+   opens the verify URL. Keys 1–5 are unchanged; the typed user code
+   doesn't find a return link at Plus.
 3. On approval Plus mints the **handoff code** (8 characters from the
    user-code alphabet) and the page navigates to the return target with
-   `?code=<handoff code>`. The listener answers only `GET
-   /plus/return?code=<code>` from loopback, with exactly one `Host:
-   127.0.0.1:<port>`, no body, and, if the browser sends
-   `Sec-Fetch-Mode`, `navigate`. It replies with a short "Mousse is
-   linked. You can close this tab." page (`Cache-Control: no-store`,
-   `Referrer-Policy: no-referrer`). Other paths get 404; anything
-   malformed, larger than `PLUS_RETURN_REQUEST_MAX_BYTES` or slower than
-   `PLUS_RETURN_WAIT_MS` is closed unanswered; at most 8 connections are
-   served at once. Each well-formed code replaces the one before. The
-   listener stops when the link ends (approved, denied, expired, gone,
-   cancelled, replaced by a new start, or unlinked with a lost Plus key),
-   and at the latest a minute after the link's `expires at`.
-4. If the browser can't reach the listener, the page's **Show code**
+   `?code=<handoff code>`, sending `Referrer-Policy: origin`. The account
+   that approved can come back to the page for a new code (**Open Mousse**
+   or **Show code**), which replaces the old one.
+4. The **listener** answers only a browser navigation to `GET
+   /plus/return?code=<code>` from loopback: exactly one `Host:
+   127.0.0.1:<port>`, no body, and, when the browser sends `Sec-Fetch-*`
+   headers, `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`.
+   Other header values may hold any byte but CR, LF and NUL (cookies of
+   other local apps). Everything else, anything larger than
+   `PLUS_RETURN_REQUEST_MAX_BYTES` or slower than `PLUS_RETURN_WAIT_MS`
+   is closed unanswered, so a page can't tell the port from a closed one.
+   The navigation gets a neutral page ("Return to Mousse", with a pointer
+   to **Show code**; `Cache-Control: no-store`, `Referrer-Policy:
+   no-referrer`) whatever happens to its code. Its code is used only when
+   the `Referer` origin is the origin of key 6: a page elsewhere that
+   navigates here with a code of a link its author approved in their own
+   account gets the page and nothing else. A browser that sends no
+   `Referer` leaves the person to paste the code. At most 8 connections
+   are served at once; when all are taken, the oldest without a whole
+   request is dropped. The listener stops when the link ends (approved,
+   denied, expired, gone, cancelled, replaced by a new start, or unlinked
+   with a lost Plus key), and else after the time to the link's `expires
+   at` by this clock, but at least 15 minutes and at most an hour.
+5. If the browser can't reach the listener, the page's **Show code**
    reveals the code and the app passes it with `plus.link.code {code}`
    (either case, with or without the middle hyphen; `bad_code` if it is
-   not a code, `no_link` if no return link waits).
-5. The poll envelope gains key 4, the handoff code: `{1:
+   not a code, `no_link` if no return link waits, `code_rejected` if Plus
+   already refused it).
+6. The poll envelope gains key 4, the handoff code: `{1:
    "mousse-plus-link-v1", 2: link id, 3: issued at, 4: handoff code?}`.
    It is sent only for a link whose start returned key 6, and only once a
    code has come back. For such a link Plus answers `approved` (with the
    endpoint id) only when key 4 matches the code it minted; without key 4
-   or with a wrong one it answers `pending`, and five wrong codes deny the
-   link. Approval alone creates no endpoint: the endpoint is made by the
-   first poll that shows the right code, and later polls with the same
-   code get the same id until the link expires.
-6. A right code is given out only at approval, so `pending` to a poll
-   with a code means the code is wrong: the helper drops it and polls
-   without key 4 until another arrives. One mistyped code is therefore
-   one wrong code at Plus, however often the helper polls. A poll whose
-   answer is lost is sent again with the same code.
-7. **Durability:** the handoff code is kept with the pending link in
-   `plus.json` (and in memory when that save fails), so a helper that
-   restarts after the code came back still sends it. The listener does
-   not survive a restart; after one, only **Paste code** finishes a
-   return link that has no code yet. A link waiting for handoff may be
-   lost in a Plus restore like a pending one: the poll answers
+   or with a wrong one it answers `pending`. Each poll with a wrong key 4,
+   once the code is minted, is one wrong try, and five deny the link.
+   Approval alone creates no endpoint: the endpoint is made by the first
+   poll that shows the right code, and later polls with the same code get
+   the same id until the link expires. The approved answer of a return
+   link also adds key 3, the approving account (its email, text), kept as `linked_account` in `plus.status` and
+   the `plus.link` `approved` event, so the app shows "Linked to
+   <email>"; it goes with an unlink.
+7. **Codes the helper sends.** Codes wait in a queue and each is sent
+   until Plus answers it: a right code is given out only at approval, so
+   `pending` to a poll with a code means it is wrong, and the helper drops
+   it, remembers it as refused and says `plus.link` `code_rejected`. A
+   code is never sent again once refused, and nothing replaces a code not
+   yet tried: a pasted code goes to the front, a listener code to the
+   back, and the listener hands in at most two codes per link (the
+   redirect after approval and one **Open Mousse**). Bogus codes can so
+   cost at most two wrong tries, never the link. A poll whose answer is
+   lost is sent again with the same code. A new code cuts the poll's wait
+   short only after a plain `pending`, never a `retry after` or a backoff,
+   and never faster than the poll interval.
+8. **Durability:** the queue, the refused codes and the count of
+   listener codes are kept with the pending link in `plus.json` (and in
+   memory when that save fails), so a helper that restarts after a code
+   came back still sends it. The listener does not survive a restart;
+   after one, only **Paste code** finishes a return link that has no code
+   yet. Of two starts at once, the listener kept is the one of the link
+   stored last (checked under the file lock). A link waiting for handoff
+   may be lost in a Plus restore like a pending one: the poll answers
    `not_found` and the helper starts again.
 
 Custom labels ("Alex's laptop") stay in the app; Plus knows only the
@@ -1690,7 +1722,7 @@ no measurement.
 | `MOUSSE_NET_PLUS_NOT_BEFORE_RETRY_MS` | 1000 | 1000 to 10000 | Wait before presenting a block or token again that a relay refused for `not before` or for having no Plus clock yet |
 | `MOUSSE_NET_VIA_RELAY_REJOIN_SECS` | 86400 | 600 to 86400 (tighten) | How long a consumed invitation's tag stays listed for relay-only pairing recovery (§B.7) |
 | `MOUSSE_NET_PLUS_REFILL_DEADLINE_MS` | 5000 | 1000 to 9000 | After this without a new block, relayed bulk shows paused; below the relay's default refill wait |
-| `MOUSSE_NET_PLUS_RETURN_REQUEST_MAX_BYTES` | 8192 | 2048 to 32768 | Largest request the return-link listener reads |
+| `MOUSSE_NET_PLUS_RETURN_REQUEST_MAX_BYTES` | 32768 | 4096 to 65536 | Largest request the return-link listener reads |
 | `MOUSSE_NET_PLUS_RETURN_WAIT_MS` | 5000 | 500 to 30000 | Time a connection to that listener has to send its request |
 | `MOUSSE_NET_PLUS_MAIL_POLL_SECS` | 300 | 30 to 86400 | Inbox poll interval |
 | `MOUSSE_NET_PLUS_MAIL_PAGES_MAX` | 100 | 1 to 10000 | Most inbox pages one mail round fetches |

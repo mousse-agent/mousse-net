@@ -17,9 +17,12 @@
 //!   answers `{user_code, verify_url, expires_at, browser_url}`; with a
 //!   `browser_url` the app opens it and the browser finishes the link,
 //!   otherwise the app shows the user code and opens the verify URL.
+//!   `plus.link` `approved` (and `plus.status`) carry `linked_account`,
+//!   the email of the account a link through the browser joined; a code
+//!   Plus refused says `plus.link` `code_rejected`.
 //! - `plus.link.code {code}`: a handoff code the person pasted for that
 //!   link through the browser (`bad_code`: not a code; `no_link`: no such
-//!   link waits).
+//!   link waits; `code_rejected`: Plus already refused it).
 
 use std::sync::Arc;
 

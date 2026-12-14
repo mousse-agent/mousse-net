@@ -2,23 +2,27 @@
 //! loopback listener the browser comes back to with the handoff code.
 //!
 //! It is bound on `127.0.0.1:0` before `link/start` and named to Plus as
-//! the return target `http://127.0.0.1:<port>/plus/return`. It answers only
-//! `GET /plus/return?code=<8 characters from the code alphabet>` with a
-//! short page, and passes the code on. Everything else is closed or
-//! answered 404. The owner drops it when the link ends, which stops it.
+//! the return target `http://127.0.0.1:<port>/plus/return`. Only a browser
+//! navigation to `GET /plus/return?code=<8 characters from the code
+//! alphabet>` gets an answer: a short neutral page. Its code is passed on
+//! only when the navigation came from the Plus website (its `Referer`
+//! origin is the origin of the browser URL; Plus sends `Referrer-Policy:
+//! origin`). Everything else is closed unanswered. The owner drops the
+//! listener when the link ends, which stops it.
 //!
-//! The handoff code is useless without the link's Plus key, so a code that
-//! reaches this listener from elsewhere on the device can at most cost a
-//! poll; still, requests are read strictly and with small limits.
+//! The `Referer` check keeps a page elsewhere from handing in a code of a
+//! link its author approved in their own account; the person can still
+//! paste the code when their browser sends no `Referer`.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 use crate::limits::{helper, ms};
 use mousse_net_core::plus::is_link_code;
@@ -26,14 +30,17 @@ use mousse_net_core::plus::is_link_code;
 /// The path the browser comes back to.
 pub const RETURN_PATH: &str = "/plus/return";
 
-/// Connections served at once; more are closed at once. A browser opens a
+/// Connections served at once. When all are taken, the oldest that has not
+/// sent a whole request yet is dropped for the new one. A browser opens a
 /// few speculative connections that may never send anything.
 const CONNECTIONS_MAX: usize = 8;
 
-/// The page the browser shows.
+/// The page the browser shows, the same whether the code is taken or not:
+/// Mousse itself says whether the link finished.
 const PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width\"><title>Mousse</title></head>\
-<body><p>Mousse is linked. You can close this tab.</p></body></html>";
+<body><p>Return to Mousse.</p><p>If Mousse is still waiting, go back to the Plus page, \
+choose Show code and paste the code into Mousse.</p></body></html>";
 
 /// The loopback listener, bound and not yet serving.
 pub struct Listener {
@@ -55,17 +62,23 @@ impl Listener {
     }
 
     /// Serve until the returned handle is dropped or `lifetime` passes.
-    /// `on_code` gets every well-formed code, in arrival order.
+    /// `on_code` gets every code a navigation from `origin` (the Plus
+    /// website, see [`origin_of`]) brought, in arrival order.
     pub fn serve(
         self,
         lifetime: Duration,
+        origin: String,
         on_code: impl Fn(String) + Send + Sync + 'static,
     ) -> Serving {
         let port = self.port;
         let on_code = Arc::new(on_code);
+        let origin = Arc::new(origin);
         let task = tokio::spawn(async move {
             // Dropped with this task, which ends every connection with it.
             let mut connections = JoinSet::new();
+            // Each connection, oldest first, and whether its whole request
+            // is in.
+            let mut slots: Vec<(AbortHandle, Arc<AtomicBool>)> = Vec::new();
             let deadline = tokio::time::sleep(lifetime);
             tokio::pin!(deadline);
             loop {
@@ -79,15 +92,31 @@ impl Listener {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 };
-                if !peer_allowed(&peer) || connections.len() >= CONNECTIONS_MAX {
+                if !peer_allowed(&peer) {
                     continue;
                 }
+                while connections.try_join_next().is_some() {}
+                slots.retain(|(handle, _)| !handle.is_finished());
+                if slots.len() >= CONNECTIONS_MAX {
+                    match slots
+                        .iter()
+                        .position(|(_, got)| !got.load(Ordering::Relaxed))
+                    {
+                        Some(i) => slots.remove(i).0.abort(),
+                        // All are answering a whole request: they end soon.
+                        None => continue,
+                    }
+                }
                 let on_code = on_code.clone();
-                connections.spawn(async move {
-                    if let Some(code) = serve_one(sock, port).await {
+                let origin = origin.clone();
+                let got = Arc::new(AtomicBool::new(false));
+                let flag = got.clone();
+                let handle = connections.spawn(async move {
+                    if let Some(code) = serve_one(sock, port, &origin, &flag).await {
                         on_code(code);
                     }
                 });
+                slots.push((handle, got));
             }
         });
         Serving { task, port }
@@ -107,6 +136,12 @@ impl Serving {
     pub fn port(&self) -> u16 {
         self.port
     }
+
+    /// Whether it has stopped serving (tests).
+    #[cfg(test)]
+    pub fn is_finished(&self) -> bool {
+        self.task.is_finished()
+    }
 }
 
 impl Drop for Serving {
@@ -121,52 +156,50 @@ pub fn peer_allowed(peer: &SocketAddr) -> bool {
     peer.ip().is_loopback()
 }
 
-/// Read one request and answer it; the code it brought, if any.
-async fn serve_one(mut sock: TcpStream, port: u16) -> Option<String> {
+/// Read one request and answer it; the code it brought, if any. `got` is
+/// set once the whole request is in.
+async fn serve_one(
+    mut sock: TcpStream,
+    port: u16,
+    origin: &str,
+    got: &AtomicBool,
+) -> Option<String> {
     let limits = helper();
-    let max = usize::try_from(limits.plus_return_request_max_bytes()).unwrap_or(8_192);
+    let max = usize::try_from(limits.plus_return_request_max_bytes()).unwrap_or(16_384);
     let wait = ms(limits.plus_return_wait_ms());
     let head = tokio::time::timeout(wait, read_head(&mut sock, max))
         .await
         .ok()??;
-    let answer = match parse_request(&head, port) {
-        Ok(code) => Some(code),
-        Err(Refused::NotFound) => None,
-        // Not HTTP as a browser sends it: closed unanswered.
-        Err(Refused::Malformed) => return None,
+    got.store(true, Ordering::Relaxed);
+    // Anything but the return navigation is closed unanswered.
+    let code = match parse_request(&head, port, origin).ok()? {
+        Return::Code(code) => Some(code),
+        Return::Elsewhere => None,
     };
-    let response = match &answer {
-        Some(_) => format!(
-            "HTTP/1.1 200 OK\r\n\
-             Content-Type: text/html; charset=utf-8\r\n\
-             Content-Length: {}\r\n\
-             Cache-Control: no-store\r\n\
-             Referrer-Policy: no-referrer\r\n\
-             X-Content-Type-Options: nosniff\r\n\
-             Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n\
-             Connection: close\r\n\r\n{PAGE}",
-            PAGE.len()
-        ),
-        None => "HTTP/1.1 404 Not Found\r\n\
-                 Content-Length: 0\r\n\
-                 Cache-Control: no-store\r\n\
-                 Referrer-Policy: no-referrer\r\n\
-                 Connection: close\r\n\r\n"
-            .to_owned(),
-    };
+    let response = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n\
+         Connection: close\r\n\r\n{PAGE}",
+        PAGE.len()
+    );
     let _ = tokio::time::timeout(wait, async {
         let _ = sock.write_all(response.as_bytes()).await;
         let _ = sock.shutdown().await;
     })
     .await;
-    answer
+    code
 }
 
 /// The request head (through the blank line), or `None` when it is larger
 /// than `max` or the peer stops first. Nothing after it is read.
 async fn read_head(sock: &mut TcpStream, max: usize) -> Option<Vec<u8>> {
     let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 1024];
+    let mut chunk = [0u8; 2048];
     loop {
         let n = sock.read(&mut chunk).await.ok()?;
         if n == 0 {
@@ -190,33 +223,44 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Why a request gets no code.
+/// A return navigation.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Return {
+    /// From the Plus website, with its code.
+    Code(String),
+    /// From anywhere else, or without a `Referer`: it gets the page, its
+    /// code is not used.
+    Elsewhere,
+}
+
+/// Why a request is closed unanswered.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refused {
-    /// Well-formed HTTP, but not the return request: answered 404.
-    NotFound,
-    /// Not well-formed, or carrying what the return request never does:
-    /// closed unanswered.
+    /// Not HTTP as a browser sends it.
     Malformed,
+    /// Well-formed, but not a navigation to the return path with a code.
+    NotReturn,
 }
 
 /// Parse a request head (`head` ends with the blank line) for the listener
-/// on `port`: the handoff code of `GET /plus/return?code=<code>`.
+/// on `port`, whose browser URL has the origin `origin`.
 ///
-/// Strict: CRLF line ends, one space between the request line's three
-/// parts, HTTP/1.0 or 1.1, header names as tokens, no body, exactly one
-/// `Host: 127.0.0.1:<port>` (a page that reached this port through a
-/// rebound name says another host). A request with `Sec-Fetch-Mode` must
-/// be a navigation: the browser follows Plus's redirect as one, while a
-/// page that fetches the URL in the background says otherwise.
-pub fn parse_request(head: &[u8], port: u16) -> Result<String, Refused> {
-    let text = std::str::from_utf8(head).map_err(|_| Refused::Malformed)?;
-    let text = text.strip_suffix("\r\n\r\n").ok_or(Refused::Malformed)?;
-    let mut lines = text.split("\r\n");
+/// Strict where it matters: CRLF line ends, one space between the request
+/// line's three printable parts, HTTP/1.0 or 1.1, header names as tokens,
+/// no body, exactly one `Host: 127.0.0.1:<port>` (a page that reached this
+/// port through a rebound name says another host). Other header values may
+/// hold any byte but CR, LF and NUL (cookies of other local apps). When
+/// the browser sends `Sec-Fetch-*` headers, it must say a top-level
+/// navigation (`Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest: document`),
+/// which following Plus's redirect is, and fetches or images are not.
+pub fn parse_request(head: &[u8], port: u16, origin: &str) -> Result<Return, Refused> {
+    let head = head.strip_suffix(b"\r\n\r\n").ok_or(Refused::Malformed)?;
+    let mut lines = split_crlf(head);
     let request_line = lines.next().ok_or(Refused::Malformed)?;
-    if request_line.bytes().any(|b| !(0x20..0x7f).contains(&b)) {
+    if request_line.iter().any(|b| !(0x20..0x7f).contains(b)) {
         return Err(Refused::Malformed);
     }
+    let request_line = std::str::from_utf8(request_line).map_err(|_| Refused::Malformed)?;
     let mut parts = request_line.split(' ');
     let (Some(method), Some(target), Some(version), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -228,50 +272,122 @@ pub fn parse_request(head: &[u8], port: u16) -> Result<String, Refused> {
     }
     let host = format!("127.0.0.1:{port}");
     let mut hosts = 0;
+    let mut referer = None;
+    let (mut fetch_headers, mut mode, mut dest) = (false, None, None);
     for line in lines {
-        let (name, value) = line.split_once(':').ok_or(Refused::Malformed)?;
-        if name.is_empty() || !name.bytes().all(is_token) {
+        let colon = line
+            .iter()
+            .position(|b| *b == b':')
+            .ok_or(Refused::Malformed)?;
+        let (name, value) = (&line[..colon], &line[colon + 1..]);
+        if name.is_empty() || !name.iter().copied().all(is_token) {
             return Err(Refused::Malformed);
         }
-        if value
-            .bytes()
-            .any(|b| b != b'\t' && !(0x20..0x7f).contains(&b))
-        {
+        if value.iter().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
             return Err(Refused::Malformed);
         }
-        let value = value.trim_matches([' ', '\t']);
-        match name.to_ascii_lowercase().as_str() {
+        let name = std::str::from_utf8(name)
+            .map_err(|_| Refused::Malformed)?
+            .to_ascii_lowercase();
+        // The headers read below are checked as ASCII; others pass as bytes.
+        let text = || {
+            let value = value.trim_ascii();
+            match value.iter().all(|b| (0x20..0x7f).contains(b)) {
+                true => std::str::from_utf8(value).map_err(|_| Refused::Malformed),
+                false => Err(Refused::Malformed),
+            }
+        };
+        match name.as_str() {
             "host" => {
                 hosts += 1;
-                if value != host {
+                if text()? != host {
                     return Err(Refused::Malformed);
                 }
             }
-            "content-length" if value != "0" => return Err(Refused::Malformed),
+            "content-length" if text()? != "0" => return Err(Refused::Malformed),
             "transfer-encoding" => return Err(Refused::Malformed),
-            "sec-fetch-mode" if value != "navigate" => return Err(Refused::NotFound),
+            "referer" => {
+                if referer.is_some() {
+                    return Err(Refused::Malformed);
+                }
+                referer = Some(text()?.to_owned());
+            }
+            n if n.starts_with("sec-fetch-") => {
+                fetch_headers = true;
+                let v = text()?.to_owned();
+                match n {
+                    "sec-fetch-mode" => mode = Some(v),
+                    "sec-fetch-dest" => dest = Some(v),
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
     if hosts != 1 {
         return Err(Refused::Malformed);
     }
-    if method != "GET" {
-        return Err(Refused::NotFound);
+    let navigation = !fetch_headers
+        || (mode.as_deref() == Some("navigate") && dest.as_deref() == Some("document"));
+    if method != "GET" || !navigation {
+        return Err(Refused::NotReturn);
     }
     let code = target
         .strip_prefix(RETURN_PATH)
         .and_then(|rest| rest.strip_prefix("?code="))
-        .ok_or(Refused::NotFound)?;
-    if !is_link_code(code) {
-        return Err(Refused::NotFound);
-    }
-    Ok(code.to_owned())
+        .filter(|code| is_link_code(code))
+        .ok_or(Refused::NotReturn)?;
+    let from_plus = referer
+        .as_deref()
+        .and_then(origin_of)
+        .is_some_and(|o| o == origin);
+    Ok(match from_plus {
+        true => Return::Code(code.to_owned()),
+        false => Return::Elsewhere,
+    })
+}
+
+/// Lines of a head split at CRLF; a bare CR or LF makes a line malformed
+/// (it fails the checks above as a control byte or a bad header name).
+fn split_crlf(head: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = Some(head);
+    std::iter::from_fn(move || {
+        let r = rest?;
+        match find(r, b"\r\n") {
+            Some(i) => {
+                rest = Some(&r[i + 2..]);
+                Some(&r[..i])
+            }
+            None => {
+                rest = None;
+                Some(r)
+            }
+        }
+    })
 }
 
 /// RFC 9110 `tchar`.
 fn is_token(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+/// The origin of an `http(s)://` URL as `scheme://host[:port]`, lowercase,
+/// without a default port; `None` for anything else (no host, userinfo).
+pub fn origin_of(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default = match scheme.as_str() {
+        "https" => ":443",
+        "http" => ":80",
+        _ => return None,
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = rest[..end].to_ascii_lowercase();
+    if authority.is_empty() || authority.contains('@') || authority.starts_with(':') {
+        return None;
+    }
+    let authority = authority.strip_suffix(default).unwrap_or(&authority);
+    Some(format!("{scheme}://{authority}"))
 }
 
 /// A code the person pasted: either case, with or without the middle
@@ -292,31 +408,66 @@ pub fn normalize_pasted(typed: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    const ORIGIN: &str = "https://plus.example";
+    const OK: &str = "GET /plus/return?code=BCDFGHJK HTTP/1.1";
+    const HOST: &str = "Host: 127.0.0.1:4000";
+    const REFERER: &str = "Referer: https://plus.example/";
+
     fn head(lines: &[&str]) -> Vec<u8> {
         format!("{}\r\n\r\n", lines.join("\r\n")).into_bytes()
     }
 
-    const OK: &str = "GET /plus/return?code=BCDFGHJK HTTP/1.1";
-
-    #[test]
-    fn the_return_request_gives_its_code() {
-        let h = head(&[
-            OK,
-            "Host: 127.0.0.1:4000",
-            "User-Agent: test",
-            "Sec-Fetch-Mode: navigate",
-        ]);
-        assert_eq!(parse_request(&h, 4000), Ok("BCDFGHJK".into()));
-        let h = head(&[
-            "GET /plus/return?code=ZXWVTSRQ HTTP/1.0",
-            "host:127.0.0.1:4000",
-        ]);
-        assert_eq!(parse_request(&h, 4000), Ok("ZXWVTSRQ".into()));
+    fn parse(lines: &[&str]) -> Result<Return, Refused> {
+        parse_request(&head(lines), 4000, ORIGIN)
     }
 
     #[test]
-    fn other_paths_methods_and_codes_get_no_code() {
-        let host = "Host: 127.0.0.1:4000";
+    fn the_return_navigation_from_plus_gives_its_code() {
+        let code = Ok(Return::Code("BCDFGHJK".into()));
+        assert_eq!(parse(&[OK, HOST, REFERER]), code);
+        assert_eq!(
+            parse(&[
+                OK,
+                HOST,
+                "Referer: HTTPS://Plus.Example:443/link/r/abc",
+                "Sec-Fetch-Mode: navigate",
+                "Sec-Fetch-Dest: document",
+                "Sec-Fetch-Site: cross-site",
+                "Sec-Fetch-User: ?1",
+            ]),
+            code
+        );
+        let h = head(&[
+            "GET /plus/return?code=ZXWVTSRQ HTTP/1.0",
+            "host:127.0.0.1:4000",
+            "referer:https://plus.example",
+        ]);
+        assert_eq!(
+            parse_request(&h, 4000, ORIGIN),
+            Ok(Return::Code("ZXWVTSRQ".into()))
+        );
+    }
+
+    #[test]
+    fn a_return_navigation_from_elsewhere_gets_the_page_but_no_code() {
+        for referer in [
+            None,
+            Some("Referer: https://evil.example/"),
+            Some("Referer: http://plus.example/"),
+            Some("Referer: https://plus.example.evil.example/"),
+            Some("Referer: https://plus.example:8443/"),
+            Some("Referer: https://user@plus.example/"),
+            Some("Referer: about:blank"),
+            Some("Referer: "),
+        ] {
+            let mut lines = vec![OK, HOST];
+            lines.extend(referer);
+            assert_eq!(parse(&lines), Ok(Return::Elsewhere), "{referer:?}");
+        }
+    }
+
+    #[test]
+    fn anything_but_the_return_navigation_is_not_answered() {
         for line in [
             "GET / HTTP/1.1",
             "GET /favicon.ico HTTP/1.1",
@@ -334,44 +485,105 @@ mod tests {
             "HEAD /plus/return?code=BCDFGHJK HTTP/1.1",
         ] {
             assert_eq!(
-                parse_request(&head(&[line, host]), 4000),
-                Err(Refused::NotFound),
+                parse(&[line, HOST, REFERER]),
+                Err(Refused::NotReturn),
                 "{line}"
             );
         }
-        // A page fetching the URL in the background, not a navigation.
-        let h = head(&[OK, host, "Sec-Fetch-Mode: no-cors"]);
-        assert_eq!(parse_request(&h, 4000), Err(Refused::NotFound));
+        // Fetches, images and frames say so in their Sec-Fetch headers.
+        for fetch in [
+            &["Sec-Fetch-Mode: no-cors", "Sec-Fetch-Dest: image"][..],
+            &["Sec-Fetch-Mode: cors", "Sec-Fetch-Dest: empty"],
+            &["Sec-Fetch-Mode: navigate", "Sec-Fetch-Dest: iframe"],
+            &["Sec-Fetch-Mode: navigate"],
+            &["Sec-Fetch-Dest: document"],
+            &["Sec-Fetch-Site: cross-site"],
+        ] {
+            let mut lines = vec![OK, HOST, REFERER];
+            lines.extend_from_slice(fetch);
+            assert_eq!(parse(&lines), Err(Refused::NotReturn), "{fetch:?}");
+        }
     }
 
     #[test]
     fn requests_not_as_a_browser_sends_them_are_malformed() {
-        let host = "Host: 127.0.0.1:4000";
         let cases: Vec<Vec<u8>> = vec![
-            head(&[OK]),
-            head(&[OK, host, host]),
-            head(&[OK, "Host: localhost:4000"]),
-            head(&[OK, "Host: 127.0.0.1:4001"]),
-            head(&[OK, "Host: evil.example"]),
-            head(&[OK, host, "Content-Length: 5"]),
-            head(&[OK, host, "Transfer-Encoding: chunked"]),
-            head(&[OK, host, "Bad Header: x"]),
-            head(&[OK, host, "NoColon"]),
-            head(&["GET  /plus/return?code=BCDFGHJK HTTP/1.1", host]),
-            head(&["GET /plus/return?code=BCDFGHJK HTTP/2", host]),
-            head(&["GET /plus/return?code=BCDFGHJK", host]),
-            head(&["GET /plus/return?code=BCDFGHJK HTTP/1.1 x", host]),
-            format!("{OK}\n{host}\n\n").into_bytes(),
-            format!("{OK}\r\n{host}\r\n").into_bytes(),
+            head(&[OK, REFERER]),
+            head(&[OK, HOST, HOST, REFERER]),
+            head(&[OK, "Host: localhost:4000", REFERER]),
+            head(&[OK, "Host: 127.0.0.1:4001", REFERER]),
+            head(&[OK, "Host: evil.example", REFERER]),
+            head(&[OK, HOST, REFERER, REFERER]),
+            head(&[OK, HOST, REFERER, "Content-Length: 5"]),
+            head(&[OK, HOST, REFERER, "Transfer-Encoding: chunked"]),
+            head(&[OK, HOST, REFERER, "Bad Header: x"]),
+            head(&[OK, HOST, REFERER, "NoColon"]),
+            head(&[OK, HOST, "Referer: https://plus.example/\u{e9}"]),
+            head(&[OK, HOST, REFERER, "Sec-Fetch-Mode: navig\u{e9}te"]),
+            head(&["GET  /plus/return?code=BCDFGHJK HTTP/1.1", HOST]),
+            head(&["GET /plus/return?code=BCDFGHJK HTTP/2", HOST]),
+            head(&["GET /plus/return?code=BCDFGHJK", HOST]),
+            head(&["GET /plus/return?code=BCDFGHJK HTTP/1.1 x", HOST]),
+            format!("{OK}\n{HOST}\n\n").into_bytes(),
+            format!("{OK}\r\n{HOST}\r\n").into_bytes(),
             b"\xff\xfe\r\n\r\n".to_vec(),
+            [
+                OK.as_bytes(),
+                b"\r\nX-Nul: a\0b\r\n",
+                HOST.as_bytes(),
+                b"\r\n\r\n",
+            ]
+            .concat(),
         ];
         for h in cases {
-            assert_eq!(
-                parse_request(&h, 4000),
-                Err(Refused::Malformed),
+            assert!(
+                parse_request(&h, 4000, ORIGIN).is_err(),
                 "{}",
                 String::from_utf8_lossy(&h)
             );
+        }
+    }
+
+    #[test]
+    fn other_headers_may_carry_any_byte_such_as_a_cookie() {
+        let mut h = Vec::new();
+        h.extend_from_slice(OK.as_bytes());
+        h.extend_from_slice(b"\r\nCookie: session=\xc3\xa9\xff\x80; other=1\r\n");
+        h.extend_from_slice(b"User-Agent: test\x7f\r\n");
+        h.extend_from_slice(HOST.as_bytes());
+        h.extend_from_slice(b"\r\n");
+        h.extend_from_slice(REFERER.as_bytes());
+        h.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(
+            parse_request(&h, 4000, ORIGIN),
+            Ok(Return::Code("BCDFGHJK".into()))
+        );
+    }
+
+    #[test]
+    fn origins_are_compared_without_case_path_or_default_port() {
+        assert_eq!(
+            origin_of("https://Plus.Example/link/r/x#v=1"),
+            Some(ORIGIN.into())
+        );
+        assert_eq!(origin_of("https://plus.example:443"), Some(ORIGIN.into()));
+        assert_eq!(
+            origin_of("http://127.0.0.1:8080/x"),
+            Some("http://127.0.0.1:8080".into())
+        );
+        assert_eq!(
+            origin_of("http://plus.example:80/"),
+            Some("http://plus.example".into())
+        );
+        for bad in [
+            "",
+            "plus.example",
+            "ftp://plus.example",
+            "https://",
+            "https://a@b/",
+            "https://:443/",
+        ] {
+            assert_eq!(origin_of(bad), None, "{bad}");
         }
     }
 
@@ -410,45 +622,65 @@ mod tests {
         out
     }
 
-    #[tokio::test]
-    async fn the_listener_answers_the_return_request_and_passes_its_code_on() {
+    async fn start(lifetime: Duration) -> (Serving, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let listener = Listener::bind().await.unwrap();
-        let target = listener.target();
-        assert!(target.starts_with("http://127.0.0.1:") && target.ends_with(RETURN_PATH));
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let serving = listener.serve(Duration::from_secs(60), move |c| {
+        assert!(listener.target().starts_with("http://127.0.0.1:"));
+        assert!(listener.target().ends_with(RETURN_PATH));
+        let serving = listener.serve(lifetime, ORIGIN.into(), move |c| {
             let _ = tx.send(c);
         });
+        (serving, rx)
+    }
+
+    #[tokio::test]
+    async fn the_listener_answers_the_return_navigation_and_passes_its_code_on() {
+        let (serving, mut rx) = start(Duration::from_secs(60)).await;
         let port = serving.port();
         let host = format!("Host: 127.0.0.1:{port}");
 
-        // Wrong paths: 404, no code.
-        let out = send(port, &head(&["GET /favicon.ico HTTP/1.1", &host])).await;
-        assert!(
-            out.starts_with(b"HTTP/1.1 404 "),
-            "{}",
-            String::from_utf8_lossy(&out)
-        );
+        // Not the return navigation: closed unanswered, so a page can't
+        // tell this port from any other.
+        assert!(send(port, &head(&["GET /favicon.ico HTTP/1.1", &host]))
+            .await
+            .is_empty());
+        let image = head(&[
+            OK,
+            &host,
+            REFERER,
+            "Sec-Fetch-Mode: no-cors",
+            "Sec-Fetch-Dest: image",
+        ]);
+        assert!(send(port, &image).await.is_empty());
         // Malformed: closed unanswered.
-        let out = send(port, &head(&[OK, "Host: example.com"])).await;
-        assert!(out.is_empty());
+        assert!(send(port, &head(&[OK, "Host: example.com"]))
+            .await
+            .is_empty());
         // Oversized: closed unanswered.
-        let big = format!("X-Pad: {}", "a".repeat(9_000));
-        let out = send(port, &head(&[OK, &host, &big])).await;
-        assert!(out.is_empty());
+        let big = format!("X-Pad: {}", "a".repeat(40_000));
+        assert!(send(port, &head(&[OK, &host, &big])).await.is_empty());
         // A body after the head: closed unanswered.
-        let mut with_body = head(&[OK, &host]);
+        let mut with_body = head(&[OK, &host, REFERER]);
         with_body.extend_from_slice(b"extra");
         assert!(send(port, &with_body).await.is_empty());
+        // From another page, or without a Referer: the page, but no code.
+        let out = send(port, &head(&[OK, &host, "Referer: https://evil.example/"])).await;
+        assert!(out.starts_with(b"HTTP/1.1 200 OK"));
+        assert!(send(port, &head(&[OK, &host]))
+            .await
+            .starts_with(b"HTTP/1.1 200 OK"));
         assert!(rx.try_recv().is_err(), "no code from refused requests");
 
-        let out = send(port, &head(&[OK, &host])).await;
+        // A large cookie of another local app is fine.
+        let cookie = format!("Cookie: a={}", "b".repeat(12_000));
+        let out = send(port, &head(&[OK, &host, REFERER, &cookie])).await;
         let text = String::from_utf8(out).unwrap();
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
         assert!(text.contains("\r\nCache-Control: no-store\r\n"));
         assert!(text.contains("\r\nReferrer-Policy: no-referrer\r\n"));
         assert!(text.ends_with(PAGE));
-        assert!(PAGE.contains("Mousse is linked. You can close this tab."));
+        assert!(PAGE.contains("Return to Mousse."));
+        assert!(!PAGE.contains("linked"), "says nothing of the result");
         assert_eq!(rx.recv().await.as_deref(), Some("BCDFGHJK"));
 
         // Dropped: the port no longer answers.
@@ -458,20 +690,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_silent_connection_is_closed_after_the_wait_and_does_not_block_others() {
-        let listener = Listener::bind().await.unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let serving = listener.serve(Duration::from_secs(60), move |c| {
-            let _ = tx.send(c);
-        });
+    async fn silent_connections_can_not_hold_every_slot() {
+        let (serving, mut rx) = start(Duration::from_secs(60)).await;
         let port = serving.port();
-        // Speculative connections that never send.
+        // More speculative connections than slots, none sending.
         let mut idle = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..CONNECTIONS_MAX + 4 {
             idle.push(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
         }
+        tokio::time::sleep(Duration::from_millis(100)).await;
         let host = format!("Host: 127.0.0.1:{port}");
-        let out = send(port, &head(&[OK, &host])).await;
+        let out = send(port, &head(&[OK, &host, REFERER])).await;
         assert!(out.starts_with(b"HTTP/1.1 200 OK"));
         assert_eq!(rx.recv().await.as_deref(), Some("BCDFGHJK"));
         // A partial request is closed once the wait passes.
@@ -489,10 +718,15 @@ mod tests {
 
     #[tokio::test]
     async fn the_listener_stops_at_the_end_of_its_lifetime() {
-        let listener = Listener::bind().await.unwrap();
-        let serving = listener.serve(Duration::from_millis(100), |_| {});
+        let (serving, _rx) = start(Duration::from_millis(100)).await;
         let port = serving.port();
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !serving.is_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("stopped");
         assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
     }
 }

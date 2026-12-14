@@ -146,7 +146,7 @@ mousse_net_core::define_limits! {
         /// After this long without a new block, relayed bulk shows paused; below the relay's default refill wait.
         plus_refill_deadline_ms = "PLUS_REFILL_DEADLINE_MS": 5_000, [1_000, 9_000];
         /// Link through the browser: largest request the one-time loopback listener reads (the browser's `GET /plus/return`); a larger one is closed unanswered.
-        plus_return_request_max_bytes = "PLUS_RETURN_REQUEST_MAX_BYTES": 8_192, [2_048, 32_768];
+        plus_return_request_max_bytes = "PLUS_RETURN_REQUEST_MAX_BYTES": 32_768, [4_096, 65_536];
         /// Link through the browser: how long a connection to the loopback listener has to send its whole request.
         plus_return_wait_ms = "PLUS_RETURN_WAIT_MS": 5_000, [500, 30_000];
         /// How often a host fetches its Plus inbox.
