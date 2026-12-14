@@ -4,6 +4,7 @@ members = [
   "crates/mousse-net-core",
   "crates/mousse-sim",
   "crates/mousse-net-io",
+  "crates/mousse-plus-client",
   "crates/mousse-helper",
   "crates/mousse-check",
   "crates/mousse-relay",

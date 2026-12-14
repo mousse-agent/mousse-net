@@ -1305,6 +1305,16 @@ impl PlusStandIn {
         }
     }
 
+    /// Expire a pending link by its user code, as if its time ran out.
+    pub fn expire(&self, user_code: &str) {
+        let code: String = user_code.chars().filter(|c| *c != '-').collect();
+        for link in self.s().links.values_mut() {
+            if link.code == code && link.state == 0 {
+                link.expires_at = 0;
+            }
+        }
+    }
+
     /// User codes of links still waiting for approval.
     pub fn pending_codes(&self) -> Vec<String> {
         let t = now();
