@@ -950,6 +950,9 @@ impl HostPunch {
         if grant_busy
             || self.armed.len() >= MAX_ARMED
             || self.armed.iter().any(|a| a.info.attempt == attempt)
+            // An attempt id names at most one cooldown, so a late win
+            // clears only the wait its own attempt set.
+            || self.cooldown.iter().any(|(_, _, a)| *a == attempt)
         {
             return answer(AnswerStatus::Busy {
                 retry_after: BUSY_RETRY_AFTER_SECS,
@@ -1483,6 +1486,14 @@ mod tests {
                 .status
                 .code(),
             0
+        );
+        // A reused attempt id is refused while its cooldown lives, so a
+        // late win for it cannot clear another grant's wait.
+        assert_eq!(
+            arm_for(&mut host, &offers[0], &[], late + 2, 5)
+                .status
+                .code(),
+            1
         );
     }
 
