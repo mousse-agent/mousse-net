@@ -732,6 +732,38 @@ impl Account {
             .collect())
     }
 
+    /// Install the list in effect again, as it stands (a local block was
+    /// lifted): checked again, for the binding it was installed under only.
+    /// Without one, account access resumes with the next list.
+    pub fn reapply(&self, engine: &Engine) {
+        let (bytes, epoch) = {
+            let t = self.timing();
+            match &t.installed {
+                Some((b, _)) => (b.clone(), t.epoch),
+                None => return,
+            }
+        };
+        let file = self.snapshot();
+        let (Some(me), Pin::Pinned { key }) = (me_of(engine, self, &file), &file.pin) else {
+            return;
+        };
+        let Ok(pin) = pin_key(key) else {
+            return;
+        };
+        let (now, mono) = (engine.clock.now(), engine.clock.mono());
+        if let Ok(v) = verify_list(&bytes, &pin, &me, None, now, skew()) {
+            apply(
+                engine,
+                self,
+                &v,
+                &me,
+                &bytes,
+                (now.0, mono.0),
+                (epoch, &|| true),
+            );
+        }
+    }
+
     /// `account.status`.
     pub fn status(&self) -> Json {
         let s = self

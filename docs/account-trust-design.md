@@ -607,7 +607,12 @@ grant (§5.2; owner question 2).
 - Events: `account` (status or members changed), `account.joined` (a new
   client app appeared; drives the notice).
 - `grant.remove` on an account grant answers `managed_by_account`;
-  blocking uses the existing deny op.
+  blocking is `grant.deny {identity}` → `{denied: true}` (saved, closes
+  the device's sessions, wins over every account list) and
+  `grant.undeny {identity}` → `{undenied}` (account access resumes with
+  the list in effect, or the next one). Both need account access on.
+- `account.devices` rows also carry `blocked`, `connected` (a live
+  session on its grant) and `paired` (a local grant).
 
 ### 8.3 What users see
 

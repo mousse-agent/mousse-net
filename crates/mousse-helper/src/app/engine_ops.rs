@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 use super::{error, Shared};
 
 /// The ops handled here.
-pub const OPS: [&str; 11] = [
+pub const OPS: [&str; 13] = [
     "removal.plan",
     "removal.confirm",
     "removal.ask.answer",
@@ -34,6 +34,8 @@ pub const OPS: [&str; 11] = [
     "plus.unlink",
     "account.status",
     "account.devices",
+    "grant.deny",
+    "grant.undeny",
 ];
 
 fn reply(id: &Value, result: Result<Value, String>) -> Value {
@@ -55,7 +57,7 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
         // Account trust (docs/account-trust-design.md §8.2).
         let mut v = match (shared.engine.account(), op) {
             (Some(a), "account.status") => a.status(),
-            (Some(a), _) => a.devices(),
+            (Some(a), _) => devices_with_local_state(a.devices(), &shared.engine.host),
             (None, "account.status") => serde_json::json!({"state": "off"}),
             (None, _) => serde_json::json!({"members": []}),
         };
@@ -117,9 +119,59 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
                 ),
             }
         }
+        // A local block (docs/account-trust-design.md §8.2), with account
+        // access on: it wins over account grants, is saved, and closes the
+        // device's sessions; lifting it lets account access resume.
+        "grant.deny" | "grant.undeny" => match (engine.account(), identity) {
+            (None, _) => error(&id, "unsupported", "account access is off"),
+            (Some(account), Some(Ok(who))) => {
+                if op == "grant.deny" {
+                    match engine.host.deny(who) {
+                        Ok(()) => reply(&id, Ok(serde_json::json!({"denied": true}))),
+                        Err(e) => error(&id, "failed", e.to_string()),
+                    }
+                } else {
+                    match engine.host.undeny(&who) {
+                        Ok(lifted) => {
+                            if lifted {
+                                account.reapply(&engine);
+                            }
+                            reply(&id, Ok(serde_json::json!({"undenied": lifted})))
+                        }
+                        Err(e) => error(&id, "failed", e.to_string()),
+                    }
+                }
+            }
+            _ => error(&id, "bad_request", format!("{op} needs identity (hex)")),
+        },
         other => error(&id, "unknown_op", format!("unknown op {other:?}")),
     };
     shared.event(out);
+}
+
+/// `account.devices` rows with what this computer knows of each device:
+/// `blocked` (denied here), `connected` (a live session on its grant) and
+/// `paired` (a local grant).
+fn devices_with_local_state(mut devices: Value, host: &mousse_net_io::Host) -> Value {
+    let grants = host.grants();
+    if let Some(members) = devices.get_mut("members").and_then(Value::as_array_mut) {
+        for m in members {
+            let Some(who) = m
+                .get("identity")
+                .and_then(Value::as_str)
+                .and_then(|h| identity_from_hex(h).ok())
+            else {
+                continue;
+            };
+            let grant = grants.iter().find(|g| g.identity == who);
+            m["blocked"] = Value::Bool(host.is_denied(&who));
+            m["connected"] = Value::Bool(grant.is_some_and(|g| host.connections_for(g.id) > 0));
+            m["paired"] = Value::Bool(
+                grant.is_some_and(|g| g.source == mousse_net_core::grants::GrantSource::Local),
+            );
+        }
+    }
+    devices
 }
 
 fn failure(id: &Value, e: &crate::plus::Failure) -> Value {
