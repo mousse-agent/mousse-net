@@ -49,7 +49,15 @@ impl PairSecret {
         Self(Zeroizing::new(bytes))
     }
 
-    fn derive(&self, info: &[u8]) -> Zeroizing<[u8; 32]> {
+    /// The raw secret, for test vectors only.
+    #[cfg(test)]
+    pub(crate) fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// HKDF-SHA256 (empty salt) of this secret with `info`: every
+    /// derivation here, and the account caller key's (`account.rs`).
+    pub(crate) fn expand(&self, info: &[u8]) -> Zeroizing<[u8; 32]> {
         let hk = Hkdf::<Sha256>::new(None, self.0.as_slice());
         let mut out = Zeroizing::new([0u8; 32]);
         // 32 bytes is far below HKDF-SHA256's 8160-byte limit.
@@ -60,17 +68,17 @@ impl PairSecret {
 
     /// The pairing's directory slot id.
     pub fn slot_id(&self) -> [u8; 32] {
-        *self.derive(b"mousse-dir-slot-v1")
+        *self.expand(b"mousse-dir-slot-v1")
     }
 
     /// The key that seals the slot.
     pub fn slot_key(&self) -> Zeroizing<[u8; 32]> {
-        self.derive(b"mousse-dir-key-v1")
+        self.expand(b"mousse-dir-key-v1")
     }
 
     /// The deposit token the caller presents to the host's inbox.
     pub fn deposit_token(&self) -> Zeroizing<[u8; 32]> {
-        self.derive(b"mousse-mail-deposit-v1")
+        self.expand(b"mousse-mail-deposit-v1")
     }
 
     /// SHA-256 of the deposit token: what the host registers.
@@ -80,7 +88,7 @@ impl PairSecret {
 
     /// The deposit tag (16 bytes).
     pub fn tag(&self) -> [u8; 16] {
-        let full = self.derive(b"mousse-mail-tag-v1");
+        let full = self.expand(b"mousse-mail-tag-v1");
         let mut tag = [0u8; 16];
         tag.copy_from_slice(&full[..16]);
         tag
@@ -88,7 +96,7 @@ impl PairSecret {
 
     /// The key that seals mail for this pairing.
     pub fn mail_key(&self) -> Zeroizing<[u8; 32]> {
-        self.derive(b"mousse-mail-key-v1")
+        self.expand(b"mousse-mail-key-v1")
     }
 }
 

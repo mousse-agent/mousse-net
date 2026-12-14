@@ -198,7 +198,9 @@ canonical CBOR maps (section 3) whose key `1` is a text domain string, and
 each domain string names exactly one record type. Major version 1 has
 these domains: `mousse-session-v1`, the session record (5.1),
 `mousse-manifest-v1`, a host's relay manifest (9.5), and
-`mousse-removal-v1`, a removal from an owner-role device (9.5). A new signed record
+`mousse-removal-v1`, a removal from an owner-role device (9.5), and
+`mousse-account-member-v1`, a member statement for a Mousse Plus account
+(`docs/account-trust-design.md` §4.1). A new signed record
 needs a new domain string that no other record uses; the identity key MUST
 never sign raw bytes, a hash supplied from outside, or a record without its
 domain at key 1. This keeps any two signed things from ever being confused,
