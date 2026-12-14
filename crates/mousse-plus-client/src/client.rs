@@ -1260,18 +1260,23 @@ mod tests {
         .unwrap();
         let link = plus.link_start().await.unwrap();
         standin.approve(&link.user_code).unwrap();
+        // The approval, then the refresh after it (its token request is
+        // done before the counts below).
+        let mut linked = false;
         loop {
             let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv())
                 .await
-                .expect("plus.link in time")
+                .expect("plus.link and plus.status in time")
                 .unwrap();
-            if ev["ev"] == "plus.link" {
+            linked |= ev["ev"] == "plus.link";
+            if linked && ev["ev"] == "plus.status" {
                 break;
             }
         }
         let me = plus.endpoint_id().unwrap();
         let list = proto::map(vec![]);
         let always = || true;
+        let tokens = standin.request_count("/v1/token");
         // Another endpoint: no token, no request.
         let mut other = me;
         other[0] ^= 1;
@@ -1279,7 +1284,7 @@ mod tests {
             .post_bearer_for(other, "/v1/dir/list", &list, &always)
             .await;
         assert!(matches!(r, Err(Failure::NotLinked)), "{:?}", r.err());
-        assert_eq!(standin.request_count("/v1/token"), 0);
+        assert_eq!(standin.request_count("/v1/token"), tokens);
         assert_eq!(standin.request_count("/v1/dir/list"), 0);
         // Its own endpoint: sent.
         plus.post_bearer_for(me, "/v1/dir/list", &list, &always)
