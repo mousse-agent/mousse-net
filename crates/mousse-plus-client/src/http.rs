@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use super::proto::{API_VERSION, REQUEST_MAX};
+use super::proto::{API_HEADER, API_VERSION, REQUEST_MAX};
 
 /// A Plus origin, parsed.
 #[derive(Clone, Debug)]
@@ -238,7 +238,7 @@ impl Transport {
             format!("1.{minor}")
         };
         let mut head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\nMousse-Plus-Api: {version}\r\nAccept: application/cbor\r\nConnection: close\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\n{API_HEADER}: {version}\r\nAccept: application/cbor\r\nConnection: close\r\n",
             self.origin.authority()
         );
         if let Some(auth) = authorization {

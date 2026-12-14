@@ -102,6 +102,28 @@ pub fn encode(value: &Value) -> Vec<u8> {
     out
 }
 
+/// Reserve before copying secret fields. Growing a partially filled Vec
+/// can leave a copy of those fields in an allocation we can no longer wipe.
+/// The caller owns the final buffer and must wipe it.
+pub fn encode_secret(value: &Value) -> Vec<u8> {
+    // Each CBOR head is one initial byte and at most eight more bytes.
+    fn bound(value: &Value) -> usize {
+        const HEAD: usize = 9;
+        HEAD + match value {
+            Value::Uint(_) => 0,
+            Value::Bytes(b) => b.len(),
+            Value::Text(s) => s.len(),
+            Value::Array(items) => items.iter().map(bound).sum(),
+            Value::Map(entries) => entries.iter().map(|(_, v)| HEAD + bound(v)).sum(),
+        }
+    }
+    let capacity = bound(value);
+    let mut out = Vec::with_capacity(capacity);
+    encode_into(value, &mut out);
+    debug_assert!(out.len() <= capacity);
+    out
+}
+
 fn encode_into(value: &Value, out: &mut Vec<u8>) {
     match value {
         Value::Uint(n) => write_head(out, 0, *n),
@@ -163,7 +185,7 @@ pub fn decode(input: &[u8]) -> Result<Value, CborError> {
 }
 
 /// Like [`decode`], for input that carries a secret: on any error, every
-/// byte string decoded so far is zeroized before it is dropped. On success
+/// byte or text string decoded so far is zeroized before it is dropped. On success
 /// the caller owns the value and must scrub it ([`scrub`]).
 pub fn decode_secret(input: &[u8]) -> Result<Value, CborError> {
     decode_with(input, true)
@@ -185,14 +207,15 @@ fn decode_with(input: &[u8], secret: bool) -> Result<Value, CborError> {
     Ok(value)
 }
 
-/// Zeroize every byte string in `value`.
+/// Zeroize every byte and text string in `value`.
 pub fn scrub(value: &mut Value) {
     use zeroize::Zeroize;
     match value {
         Value::Bytes(b) => b.zeroize(),
         Value::Array(items) => items.iter_mut().for_each(scrub),
         Value::Map(entries) => entries.iter_mut().for_each(|(_, v)| scrub(v)),
-        Value::Uint(_) | Value::Text(_) => {}
+        Value::Text(text) => text.zeroize(),
+        Value::Uint(_) => {}
     }
 }
 
@@ -549,6 +572,16 @@ mod tests {
             decode(&[0xa2, 0x01, 0x00, 0x02, 0x00]),
             Ok(Value::Map(vec![(1, Value::Uint(0)), (2, Value::Uint(0))]))
         );
+    }
+
+    #[test]
+    fn secret_encoding_reserves_for_the_whole_record() {
+        let value = Value::Map(vec![
+            (u64::MAX, Value::Uint(u64::MAX)),
+            (2, Value::Text("a".repeat(256))),
+            (3, Value::Array(vec![Value::Bytes(vec![5; 65_536])])),
+        ]);
+        assert_eq!(encode_secret(&value), encode(&value));
     }
 
     #[test]
