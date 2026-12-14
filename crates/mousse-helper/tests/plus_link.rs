@@ -8,7 +8,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::plus_standin::PlusStandIn;
+use common::plus_standin::{PlusStandIn, ReturnLinks};
 use common::*;
 use serde_json::json;
 
@@ -49,17 +49,25 @@ fn plus_sign_in_with_a_typed_code_survives_a_lost_poll_answer() {
     assert_eq!(status["configured"], true);
     assert_eq!(status["linked"], false);
 
+    // The typed path: Plus gives no browser URL.
+    standin.set_return_links(ReturnLinks::NoBrowserUrl);
     let link = app.call("plus.link.start", json!({}));
+    assert!(link["browser_url"].is_null(), "{link}");
     let code = link["user_code"].as_str().unwrap().to_owned();
     assert!(!code.is_empty());
     assert!(link["verify_url"].as_str().unwrap().starts_with("http"));
-    // The browser step: the user types the code, Plus approves. The poll's
-    // answer is lost once; the helper polls again and still learns it.
-    standin.lose_next_answer("/v1/link/poll");
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(standin.approve(&approval(&link)).is_some());
+    // The browser step: the user types the code, Plus approves. The first
+    // poll answer that says approved is lost; the helper polls again and
+    // still learns it.
+    standin.lose_next_approved_poll();
+    assert!(standin.approve(&code).is_some());
     let done = app.event("plus.link", |m| m["state"] == "approved");
     assert_eq!(done["state"], "approved");
+    let states = standin.poll_states();
+    assert!(
+        states.iter().filter(|s| **s == 1).count() >= 2,
+        "the approved answer was lost and asked again: {states:?}"
+    );
     let status = app.event("plus.status", |m| m["linked"] == true);
     assert_eq!(status["account"]["plan"], "active");
     assert!(status["usage"]["bulk"]["available"].as_u64().unwrap() > 0);

@@ -33,6 +33,15 @@ pub fn open(
     standin: &PlusStandIn,
     dir: &std::path::Path,
 ) -> (Arc<Plus>, mpsc::UnboundedReceiver<Json>) {
+    open_logged(standin, dir, super::log())
+}
+
+/// [`open`] with the client's log lines going to `log`.
+fn open_logged(
+    standin: &PlusStandIn,
+    dir: &std::path::Path,
+    log: mousse_plus_client::Log,
+) -> (Arc<Plus>, mpsc::UnboundedReceiver<Json>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let plus = Plus::open(
         Some(&standin.url()),
@@ -44,7 +53,7 @@ pub fn open(
             "test-endpoint",
         )),
         super::settings(),
-        super::log(),
+        log,
         tx,
     )
     .unwrap()
@@ -637,14 +646,21 @@ mod account {
 
 /// Plus approved the link but `plus.json` could not be saved: the link
 /// stays pending and nothing says approved; once the folder can be
-/// written again the poll stores the result and says it, with no restart.
+/// written again the same answer is stored and said, with no restart and
+/// no new poll.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_approved_link_whose_save_failed_is_stored_once_it_can_be() {
     use std::os::unix::fs::PermissionsExt;
     let standin = PlusStandIn::start();
     let dir = temp_dir("linksave");
-    let (plus, mut rx) = open(&standin, &dir);
+    let lines: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let seen = lines.clone();
+    let (plus, mut rx) = open_logged(
+        &standin,
+        &dir,
+        Arc::new(move |line: &str| seen.lock().unwrap().push(line.to_owned())),
+    );
     let link = plus.link_start().await.unwrap();
     let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
     mode(0o555);
@@ -655,7 +671,15 @@ async fn an_approved_link_whose_save_failed_is_stored_once_it_can_be() {
         return;
     }
     assert!(standin.approve(&approval(&link)).is_some());
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The approved answer came, and saving it failed.
+    until("a failed save of the approval", || {
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("saving the approved result failed"))
+    })
+    .await;
     assert!(!plus.is_linked(), "linked without a saved result");
     while let Ok(event) = rx.try_recv() {
         assert_ne!(
@@ -663,10 +687,13 @@ async fn an_approved_link_whose_save_failed_is_stored_once_it_can_be() {
             "told before it was saved: {event}"
         );
     }
+    let polls = standin.request_count("/v1/link/poll");
     mode(0o755);
     let event = wait_for_event(&mut rx, "plus.link").await;
     assert_eq!(event["state"], "approved");
     assert!(plus.is_linked());
+    // The answer already had was stored: Plus was not asked again.
+    assert_eq!(standin.request_count("/v1/link/poll"), polls);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1041,22 +1068,71 @@ async fn a_code_does_not_cut_a_retry_after_short() {
     let dir = temp_dir("returnretry");
     let (plus, mut rx) = open(&standin, &dir);
     let (_link, code) = approved_waiting(&standin, &plus).await;
-    let before = standin.request_count("/v1/link/poll");
     standin.fail_next("/v1/link/poll", "rate_limited", 429, Some(2));
-    // The refused poll, then the code.
-    until("the refused poll", || {
-        standin.request_count("/v1/link/poll") > before
-    })
-    .await;
-    let refused_at = std::time::Instant::now();
+    // The 429 itself went out, then the code comes.
+    until("the 429", || !standin.failed_at("/v1/link/poll").is_empty()).await;
+    let refused_at = standin.failed_at("/v1/link/poll")[0];
     plus.link_code(&code).unwrap();
     let event = wait_for_event(&mut rx, "plus.link").await;
     assert_eq!(event["state"], "approved");
+    // The first poll after the 429 waited out its retry-after.
+    let next = standin
+        .request_times("/v1/link/poll")
+        .into_iter()
+        .find(|t| *t > refused_at)
+        .expect("a poll after the 429");
     assert!(
-        refused_at.elapsed() >= Duration::from_millis(1_500),
+        next - refused_at >= Duration::from_millis(1_900),
         "polled {:?} after a 2 s retry-after",
-        refused_at.elapsed()
+        next - refused_at
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A poll answer with no state says nothing about the code it carried:
+/// the code is not refused, and the next poll sends it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_poll_answer_without_a_state_keeps_its_code() {
+    let standin = PlusStandIn::start();
+    let dir = temp_dir("returnnostate");
+    let (plus, mut rx) = open(&standin, &dir);
+    let (_link, code) = approved_waiting(&standin, &plus).await;
+    standin.omit_next_poll_state();
+    plus.link_code(&code).unwrap();
+    // The first plus.link event is the approval, never code_rejected.
+    let event = wait_for_event(&mut rx, "plus.link").await;
+    assert_eq!(event["state"], "approved");
+    let sent: Vec<String> = standin.poll_codes().into_iter().flatten().collect();
+    assert_eq!(sent, vec![code.clone(), code], "the same code, twice");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A poll whose answer never came sends its code again, though another
+/// code was pasted meanwhile (that one goes after).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unanswered_poll_sends_its_code_again() {
+    let standin = PlusStandIn::start();
+    let dir = temp_dir("returnunanswered");
+    let (plus, mut rx) = open(&standin, &dir);
+    let (_link, code) = approved_waiting(&standin, &plus).await;
+    let other = if code == "BCDFGHJK" {
+        "CDFGHJKL"
+    } else {
+        "BCDFGHJK"
+    };
+    // The poll with the code is answered late, and that answer is lost.
+    standin.lose_next_approved_poll();
+    standin.set_answer_delay_ms("/v1/link/poll", 700);
+    plus.link_code(&code).unwrap();
+    until("the poll with the code", || {
+        standin.poll_codes().contains(&Some(code.clone()))
+    })
+    .await;
+    plus.link_code(other).unwrap();
+    let event = wait_for_event(&mut rx, "plus.link").await;
+    assert_eq!(event["state"], "approved");
+    let sent: Vec<String> = standin.poll_codes().into_iter().flatten().collect();
+    assert_eq!(sent[..2], [code.clone(), code], "{sent:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

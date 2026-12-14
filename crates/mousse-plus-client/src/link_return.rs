@@ -370,23 +370,112 @@ fn is_token(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
-/// The origin of an `http(s)://` URL as `scheme://host[:port]`, lowercase,
-/// without a default port; `None` for anything else (no host, userinfo).
+/// The origin of an `http(s)://` URL as a browser writes it (and sends it
+/// in `Referer`): `scheme://host[:port]`, lowercase, the port as a number
+/// and left out when it is the scheme's default, an IPv4 address in dotted
+/// decimal and an IPv6 one in its shortest form. `None` for anything a
+/// browser would not open as such a URL, or would read differently: no
+/// host, userinfo, a bad port or address, a percent-encoded or non-ASCII
+/// host, a host that ends in a number but is no plain IPv4 address.
 pub fn origin_of(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
     let default = match scheme.as_str() {
-        "https" => ":443",
-        "http" => ":80",
+        "https" => 443,
+        "http" => 80,
         _ => return None,
     };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = rest[..end].to_ascii_lowercase();
-    if authority.is_empty() || authority.contains('@') || authority.starts_with(':') {
+    let authority = &rest[..end];
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => {
+            let (addr, after) = v6.split_once(']')?;
+            let addr: std::net::Ipv6Addr = addr.parse().ok()?;
+            let port = match after {
+                "" => None,
+                after => Some(after.strip_prefix(':')?),
+            };
+            (format!("[{}]", ipv6_text(&addr)), port)
+        }
+        None => {
+            let (host, port) = match authority.rsplit_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (authority, None),
+            };
+            (host_name(host)?, port)
+        }
+    };
+    // An empty port is the default one, as in a browser.
+    let port = match port.filter(|p| !p.is_empty()) {
+        None => None,
+        Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(p.parse::<u16>().ok()?).filter(|p| *p != default)
+        }
+        Some(_) => return None,
+    };
+    Some(match port {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
+}
+
+/// A host name or IPv4 address, lowercase; an IPv4 address in dotted
+/// decimal only (a browser reads `0x7f.1` or `127.1` as an address too,
+/// and writes it otherwise).
+fn host_name(host: &str) -> Option<String> {
+    let host = host.to_ascii_lowercase();
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
         return None;
     }
-    let authority = authority.strip_suffix(default).unwrap_or(&authority);
-    Some(format!("{scheme}://{authority}"))
+    let last = host.trim_end_matches('.').rsplit('.').next().unwrap_or("");
+    let numeric = !last.is_empty()
+        && (last.bytes().all(|b| b.is_ascii_digit())
+            || last
+                .strip_prefix("0x")
+                .is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit())));
+    if numeric {
+        let addr: std::net::Ipv4Addr = host.parse().ok()?;
+        return (addr.to_string() == host).then_some(host);
+    }
+    Some(host)
+}
+
+/// An IPv6 address as a browser writes it in a URL: lowercase hex, the
+/// first longest run of two or more zero groups as `::`.
+fn ipv6_text(addr: &std::net::Ipv6Addr) -> String {
+    let groups = addr.segments();
+    let (mut best, mut run) = ((0, 0), (0, 0));
+    for (i, g) in groups.iter().enumerate() {
+        if *g == 0 {
+            if run.1 == 0 {
+                run.0 = i;
+            }
+            run.1 += 1;
+            if run.1 > best.1 {
+                best = run;
+            }
+        } else {
+            run = (0, 0);
+        }
+    }
+    let hex = |gs: &[u16]| {
+        gs.iter()
+            .map(|g| format!("{g:x}"))
+            .collect::<Vec<_>>()
+            .join(":")
+    };
+    if best.1 < 2 {
+        return hex(&groups);
+    }
+    format!(
+        "{}::{}",
+        hex(&groups[..best.0]),
+        hex(&groups[best.0 + best.1..])
+    )
 }
 
 /// A code the person pasted: either case, with or without the middle
@@ -581,6 +670,46 @@ mod tests {
             "https://",
             "https://a@b/",
             "https://:443/",
+        ] {
+            assert_eq!(origin_of(bad), None, "{bad}");
+        }
+    }
+
+    /// The origin is the one a browser sends in `Referer`: the port as a
+    /// number, without the default; addresses in their usual form.
+    #[test]
+    fn origins_are_written_as_a_browser_writes_them() {
+        for (url, origin) in [
+            ("https://plus.example:0443/link/r/x", ORIGIN),
+            ("https://plus.example:/link/r/x", ORIGIN),
+            ("https://plus.example:08443/x", "https://plus.example:8443"),
+            ("http://127.0.0.1:080/", "http://127.0.0.1"),
+            ("https://[::1]/x", "https://[::1]"),
+            ("https://[0:0:0:0:0:0:0:1]:443/x", "https://[::1]"),
+            (
+                "https://[2001:DB8:0:0:1:0:0:1]/",
+                "https://[2001:db8::1:0:0:1]",
+            ),
+            ("https://[::ffff:1.2.3.4]/", "https://[::ffff:102:304]"),
+            (
+                "https://[1:2:3:4:5:6:7:8]:8443",
+                "https://[1:2:3:4:5:6:7:8]:8443",
+            ),
+        ] {
+            assert_eq!(origin_of(url).as_deref(), Some(origin), "{url}");
+        }
+        for bad in [
+            "https://[]/link/r/x",
+            "https://[::1/x",
+            "https://[::1]x/",
+            "https://plus.example:99999/",
+            "https://plus.example:44a/",
+            "https://pl%75s.example/",
+            "https://plus example/",
+            "https://0x7f.0.0.1/",
+            "https://127.1/",
+            "https://1.2.3.999/",
+            "https://plus.example:443:443/",
         ] {
             assert_eq!(origin_of(bad), None, "{bad}");
         }

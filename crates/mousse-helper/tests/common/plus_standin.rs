@@ -325,7 +325,19 @@ struct State {
     // Hooks.
     fail_next: HashMap<String, Fail>,
     lose_next: HashSet<String>,
+    /// Lose the next link poll answer that says approved.
+    lose_next_approved: bool,
     counts: HashMap<String, usize>,
+    /// When each request came, by path.
+    request_times: HashMap<String, Vec<Instant>>,
+    /// When each `fail_next` failure went out, by path.
+    failed_at: HashMap<String, Vec<Instant>>,
+    /// The state (key 1) of every link poll answer, in order.
+    poll_states: Vec<u64>,
+    /// The handoff code (key 4) of every link poll read, in order.
+    poll_codes: Vec<Option<String>>,
+    /// Leave key 1 out of the answer to the next link poll with a code.
+    omit_next_poll_state: bool,
     lease_ids: Vec<[u8; 16]>,
     /// The highest API minor served (1: account trust).
     serve_minor: u64,
@@ -454,7 +466,13 @@ impl State {
             message_states: HashMap::new(),
             fail_next: HashMap::new(),
             lose_next: HashSet::new(),
+            lose_next_approved: false,
             counts: HashMap::new(),
+            request_times: HashMap::new(),
+            failed_at: HashMap::new(),
+            poll_states: Vec::new(),
+            poll_codes: Vec::new(),
+            omit_next_poll_state: false,
             lease_ids: Vec::new(),
             serve_minor: 1,
             account_epoch: 1,
@@ -547,6 +565,10 @@ impl State {
     /// One request → its answer, and whether the answer is to be lost.
     fn handle(&mut self, req: &Request) -> (Answer, bool) {
         *self.counts.entry(req.path.clone()).or_default() += 1;
+        self.request_times
+            .entry(req.path.clone())
+            .or_default()
+            .push(Instant::now());
         if req.path == "/v1/lease" {
             if let Ok(Value::Map(m)) = decode(&req.body) {
                 if let Some((_, Value::Bytes(id))) = m.iter().find(|(k, _)| *k == 1) {
@@ -571,10 +593,37 @@ impl State {
             return (Err(fail(code)), false);
         }
         if let Some(f) = self.fail_next.remove(&req.path) {
+            self.failed_at
+                .entry(req.path.clone())
+                .or_default()
+                .push(Instant::now());
             return (Err(f), false);
         }
-        let lose = self.lose_next.remove(&req.path);
-        (self.route(req), lose)
+        let mut lose = self.lose_next.remove(&req.path);
+        let mut answer = self.route(req);
+        if req.path == "/v1/link/poll" {
+            let state = answer.as_ref().ok().and_then(|b| match decode(b) {
+                Ok(Value::Map(m)) => m.into_iter().find_map(|(k, v)| match (k, v) {
+                    (1, Value::Uint(state)) => Some(state),
+                    _ => None,
+                }),
+                _ => None,
+            });
+            if let Some(state) = state {
+                self.poll_states.push(state);
+                if state == 1 && self.lose_next_approved {
+                    self.lose_next_approved = false;
+                    lose = true;
+                }
+                let coded = self.poll_codes.last().is_some_and(Option::is_some);
+                if coded && std::mem::take(&mut self.omit_next_poll_state) {
+                    if let Ok(Value::Map(m)) = decode(answer.as_ref().unwrap()) {
+                        answer = Ok(map(m.into_iter().filter(|(k, _)| *k != 1).collect()));
+                    }
+                }
+            }
+        }
+        (answer, lose)
     }
 
     fn route(&mut self, req: &Request) -> Answer {
@@ -777,6 +826,7 @@ impl State {
             Some(_) => return Err(fail("invalid")),
         };
         f.finish()?;
+        self.poll_codes.push(code.clone());
         let interval = Duration::from_millis(self.link_poll_ms);
         let link = self.links.get_mut(&id).ok_or_else(|| fail("not_found"))?;
         verify(&link.key, &record, &sig)?;
@@ -2206,6 +2256,44 @@ impl PlusStandIn {
     /// without answering.
     pub fn lose_next_answer(&self, path: &str) {
         self.s().lose_next.insert(path.into());
+    }
+
+    /// Process the next link poll that is answered approved fully, then
+    /// close the connection without answering (pending answers before it
+    /// go out as usual).
+    pub fn lose_next_approved_poll(&self) {
+        self.s().lose_next_approved = true;
+    }
+
+    /// When each request to `path` came, failed ones included.
+    pub fn request_times(&self, path: &str) -> Vec<Instant> {
+        self.s()
+            .request_times
+            .get(path)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// When each failure set with [`PlusStandIn::fail_next`] on `path` went
+    /// out.
+    pub fn failed_at(&self, path: &str) -> Vec<Instant> {
+        self.s().failed_at.get(path).cloned().unwrap_or_default()
+    }
+
+    /// Leave the state (key 1) out of the answer to the next link poll
+    /// that carries a handoff code.
+    pub fn omit_next_poll_state(&self) {
+        self.s().omit_next_poll_state = true;
+    }
+
+    /// The handoff code of every well-formed link poll so far, in order.
+    pub fn poll_codes(&self) -> Vec<Option<String>> {
+        self.s().poll_codes.clone()
+    }
+
+    /// The state of every link poll answer so far (lost ones included).
+    pub fn poll_states(&self) -> Vec<u64> {
+        self.s().poll_states.clone()
     }
 
     /// Requests seen on `path`, failed ones included.
