@@ -445,7 +445,7 @@ fn mailbox_only_an_expired_or_unknown_message_is_deposited_again() {
     assert_eq!(after_message_state(&plus_error(500, "internal")), None);
     assert_eq!(after_message_state(&plus_error(503, "")), None);
     assert_eq!(
-        after_message_state(&Err(Failure::Local("timeout".into()))),
+        after_message_state(&Err(Failure::local("state", "timeout"))),
         None
     );
 }

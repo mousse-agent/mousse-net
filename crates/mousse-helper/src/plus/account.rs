@@ -798,10 +798,15 @@ impl Account {
             return Ok(());
         }
         if save_fails_for_tests() {
-            return Err(Failure::Local("account state not saved (test)".into()));
+            return Err(Failure::local(
+                "state_file",
+                "account state not saved (test)",
+            ));
         }
-        let bytes = serde_json::to_vec_pretty(&next).map_err(|e| Failure::Local(e.to_string()))?;
-        write_atomic(&dir.join(ACCOUNT_FILE), &bytes).map_err(|e| Failure::Local(e.to_string()))?;
+        let bytes = serde_json::to_vec_pretty(&next)
+            .map_err(|e| Failure::local("state_file", e.to_string()))?;
+        write_atomic(&dir.join(ACCOUNT_FILE), &bytes)
+            .map_err(|e| Failure::local("state_file", e.to_string()))?;
         *current = next;
         Ok(())
     }
@@ -826,10 +831,13 @@ impl Account {
             Ok(original) => write_atomic(backup, &original).map_err(|e| e.to_string()),
         };
         if let Err(e) = kept {
-            return Err(Failure::Local(format!(
-                "{ACCOUNT_FILE} ({}) could not be kept aside: {e}",
-                damage.why
-            )));
+            return Err(Failure::local(
+                "state_file",
+                format!(
+                    "{ACCOUNT_FILE} ({}) could not be kept aside: {e}",
+                    damage.why
+                ),
+            ));
         }
         let lost = StateFile {
             version: FILE_VERSION,
@@ -856,9 +864,9 @@ impl Account {
         } else {
             store.create(self.storage, &self.endpoint_id)
         }
-        .map_err(|e| Failure::Local(format!("account key: {e}")))?;
+        .map_err(|e| Failure::local("account_key", format!("account key: {e}")))?;
         AgreementKey::from_secret_bytes(&stored.software_key().secret_bytes())
-            .map_err(|e| Failure::Local(format!("account key: {e}")))
+            .map_err(|e| Failure::local("account_key", format!("account key: {e}")))
     }
 
     /// A revocation that is in memory but not saved: access stays closed.
@@ -1137,11 +1145,11 @@ struct Bound<'a> {
 const MOVED: &str = "the Plus link moved on";
 
 fn moved() -> Failure {
-    Failure::Local(MOVED.into())
+    Failure::local("link_moved", MOVED)
 }
 
 fn is_moved(e: &Failure) -> bool {
-    matches!(e, Failure::Local(m) if m == MOVED)
+    matches!(e, Failure::Local(_, m) if m == MOVED)
 }
 
 impl<'a> Bound<'a> {
@@ -1305,7 +1313,7 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
                     link: Some(endpoint),
                 });
                 leave(engine, account, State::Error(LOST.into()));
-                return Err(Failure::Local(why));
+                return Err(Failure::local("account_state", why));
             }
         },
         Pin::Lost { .. } => return Ok(lost_wait(engine, account)),
@@ -1751,17 +1759,14 @@ async fn post_statement(
             let statement = MemberStatement {
                 account: me.account,
                 endpoint: me.endpoint,
-                plus_key: plus
-                    .key()
-                    .map_err(|e| Failure::Local(e.to_string()))?
-                    .public_key(),
+                plus_key: plus.key()?.public_key(),
                 identity: me.identity,
                 agreement: me.agreement,
                 kind: me.kind,
                 issued_at: engine.clock.now(),
             };
             let m = SignedMember::sign(statement, &*engine.signer)
-                .map_err(|e| Failure::Local(format!("member statement: {e:?}")))?;
+                .map_err(|e| Failure::local("account_state", format!("member statement: {e:?}")))?;
             let request = random_bytes::<16>();
             let (env, req) = (hex(m.envelope()), hex(&request));
             account.update(|f| {

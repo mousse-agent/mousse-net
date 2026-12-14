@@ -99,17 +99,19 @@ struct MailboxFile {
 
 fn load(path: &Path) -> Result<MailboxFile, Failure> {
     match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| Failure::Local(e.to_string())),
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|e| Failure::local("state_file", e.to_string()))
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(MailboxFile::default()),
-        Err(e) => Err(Failure::Local(e.to_string())),
+        Err(e) => Err(Failure::local("state_file", e.to_string())),
     }
 }
 
 fn save(path: &Path, file: &MailboxFile) -> Result<(), Failure> {
     let mut f = file.clone();
     f.version = 1;
-    let bytes = serde_json::to_vec(&f).map_err(|e| Failure::Local(e.to_string()))?;
-    write_atomic(path, &bytes).map_err(|e| Failure::Local(e.to_string()))
+    let bytes = serde_json::to_vec(&f).map_err(|e| Failure::local("state_file", e.to_string()))?;
+    write_atomic(path, &bytes).map_err(|e| Failure::local("state_file", e.to_string()))
 }
 
 fn sha_hex(parts: &[&[u8]]) -> String {
@@ -270,8 +272,9 @@ impl HostMail {
             &pairmail::slot_plaintext(manifest, inbox),
         );
         if sealed.len() > DIR_ENTRY_MAX {
-            return Err(Failure::Local(
-                "the manifest is too large for a slot".into(),
+            return Err(Failure::local(
+                "too_large",
+                "the manifest is too large for a slot",
             ));
         }
         let put = |version: u64| {
@@ -486,7 +489,7 @@ pub async fn deposit(
 ) -> Result<[u8; 16], Failure> {
     let sealed = pairmail::seal(&secret.mail_key(), random_bytes::<24>(), envelope);
     if sealed.len() > MAIL_ENVELOPE_MAX {
-        return Err(Failure::Local("removal too large for mail".into()));
+        return Err(Failure::local("too_large", "removal too large for mail"));
     }
     let body = map(vec![
         (1, rid()),

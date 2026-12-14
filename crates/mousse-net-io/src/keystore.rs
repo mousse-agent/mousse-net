@@ -1577,13 +1577,45 @@ mod os_keystore {
     }
 }
 
+/// How many times a Secret Service or Credential Manager call is made
+/// before its failure is kept. Each call opens a new session, and a
+/// session can fail now and then with nothing wrong on this side (KWallet
+/// has its own Diffie-Hellman padding fault, KDE bug 514194), so a failed
+/// call is made again. "No entry" is an answer, not a failure, and is never
+/// tried again.
+#[cfg_attr(
+    not(all(feature = "os-keystore", not(target_os = "macos"))),
+    allow(dead_code)
+)]
+const KEYSTORE_ATTEMPTS: usize = 3;
+
+/// `call` until it succeeds, `again` says its error is final, or
+/// [`KEYSTORE_ATTEMPTS`] calls were made; the last answer.
+#[cfg_attr(
+    not(all(feature = "os-keystore", not(target_os = "macos"))),
+    allow(dead_code)
+)]
+fn with_attempts<T, E>(
+    mut call: impl FnMut() -> Result<T, E>,
+    again: impl Fn(&E) -> bool,
+) -> Result<T, E> {
+    let mut answer = call();
+    for _ in 1..KEYSTORE_ATTEMPTS {
+        match &answer {
+            Err(e) if again(e) => answer = call(),
+            _ => break,
+        }
+    }
+    answer
+}
+
 /// The OS keystore on other systems (feature `os-keystore`, on by default):
 /// Windows Credential Manager or the Secret Service, through `keyring`.
 /// The relay builds without it: it keeps no endpoint identity, and a static
 /// Linux build cannot link the Secret Service client.
 #[cfg(all(feature = "os-keystore", not(target_os = "macos")))]
 mod os_keystore {
-    use super::{keystore_secret, keystore_text, Answer, Miss, NetError};
+    use super::{keystore_secret, keystore_text, with_attempts, Answer, Miss, NetError};
     use std::path::Path;
     use zeroize::Zeroizing;
 
@@ -1591,14 +1623,23 @@ mod os_keystore {
         keyring::Entry::new(service, user).map_err(|e| Miss::new(Answer::Uncertain, e.to_string()))
     }
 
+    /// Any failure but "no entry" may go away on the next session.
+    fn passing(e: &keyring::Error) -> bool {
+        !matches!(e, keyring::Error::NoEntry)
+    }
+
     pub fn set(service: &str, user: &str, secret: &[u8], _: Option<&Path>) -> Result<(), Miss> {
-        entry(service, user)?
-            .set_secret(keystore_text(secret).as_bytes())
+        let entry = entry(service, user)?;
+        let text = keystore_text(secret);
+        // Setting the same secret again is harmless: an item made by a
+        // call that then failed is found and set.
+        with_attempts(|| entry.set_secret(text.as_bytes()), passing)
             .map_err(|e| Miss::new(Answer::Uncertain, e.to_string()))
     }
 
     pub fn read(service: &str, user: &str, _: Option<&Path>) -> Result<Zeroizing<Vec<u8>>, Miss> {
-        match entry(service, user)?.get_secret() {
+        let entry = entry(service, user)?;
+        match with_attempts(|| entry.get_secret(), passing) {
             Ok(stored) => Ok(keystore_secret(&Zeroizing::new(stored))),
             Err(keyring::Error::NoEntry) => Err(Miss::new(Answer::Gone, "no entry")),
             Err(e) => Err(Miss::new(Answer::Uncertain, e.to_string())),
@@ -1606,7 +1647,8 @@ mod os_keystore {
     }
 
     pub fn delete(service: &str, user: &str, _: Option<&Path>) -> Result<(), NetError> {
-        match entry(service, user)?.delete_credential() {
+        let entry = entry(service, user)?;
+        match with_attempts(|| entry.delete_credential(), passing) {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(NetError::Store(format!("keystore: {e}"))),
         }
@@ -3345,5 +3387,45 @@ mod tests {
         b.delete().unwrap();
         fs::remove_dir_all(&a_dir).unwrap();
         fs::remove_dir_all(&b_dir).unwrap();
+    }
+
+    /// A keystore call that failed is made again, up to three times in
+    /// all; a final answer ("no entry") is not.
+    #[test]
+    fn a_failed_keystore_call_is_made_again() {
+        let calls = std::cell::Cell::new(0);
+        // Fails twice, then works: the third call's answer.
+        let r: Result<u8, &str> = with_attempts(
+            || {
+                calls.set(calls.get() + 1);
+                if calls.get() < 3 {
+                    Err("Client public key size is invalid")
+                } else {
+                    Ok(7)
+                }
+            },
+            |_| true,
+        );
+        assert_eq!((r, calls.get()), (Ok(7), 3));
+        // Always fails: three calls, the last failure kept.
+        calls.set(0);
+        let r: Result<u8, usize> = with_attempts(
+            || {
+                calls.set(calls.get() + 1);
+                Err(calls.get())
+            },
+            |_| true,
+        );
+        assert_eq!(r, Err(KEYSTORE_ATTEMPTS));
+        // A final answer: one call.
+        calls.set(0);
+        let r: Result<u8, &str> = with_attempts(
+            || {
+                calls.set(calls.get() + 1);
+                Err("no entry")
+            },
+            |e| *e != "no entry",
+        );
+        assert_eq!((r, calls.get()), (Err("no entry"), 1));
     }
 }
