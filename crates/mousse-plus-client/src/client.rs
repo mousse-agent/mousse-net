@@ -26,7 +26,7 @@ use tokio::sync::mpsc;
 
 use super::http::{Origin, Transport, TransportError};
 use super::proto::{
-    self, map, AdmissionToken, Answer, BadAnswer, Block, Class, PlusError, PlusSigner,
+    self, map, AdmissionToken, Answer, BadAnswer, Block, Class, ClassCode, PlusError, PlusSigner,
 };
 use crate::{ms, Log, Settings};
 
@@ -641,32 +641,27 @@ impl Plus {
     /// `not_found`, never stopping at the helper's own copy of the expiry.
     pub async fn link_start(self: &Arc<Self>) -> Result<StoredLink, Failure> {
         let key = self.key()?;
-        let mut fields = vec![
-            (1, Value::Bytes(key.public_key().as_bytes().to_vec())),
-            (2, Value::Text(platform())),
-        ];
+        let (plus_key, platform) = (key.public_key(), platform());
         let kind = *self.link_kind.lock().unwrap_or_else(|e| e.into_inner());
         let answer = match kind {
             // Account trust: the approval page shows what this device is
             // (docs/account-trust-design.md §4.4). A server without it
             // answers `version`; link as before.
             Some(kind) => {
-                let mut with_kind = fields.clone();
-                with_kind.push((3, Value::Uint(kind)));
-                let body = map(with_kind);
+                let body = proto::link_start(&plus_key, &platform, Some(kind), None);
                 match self
                     .call_at("/v1/link/start", Some(&body), None, 1, Duration::ZERO)
                     .await
                 {
                     Err(e) if e.is_unsupported() => {
-                        let body = map(std::mem::take(&mut fields));
+                        let body = proto::link_start(&plus_key, &platform, None, None);
                         self.call("/v1/link/start", Some(&body), None).await?
                     }
                     other => other?,
                 }
             }
             None => {
-                let body = map(fields);
+                let body = proto::link_start(&plus_key, &platform, None, None);
                 self.call("/v1/link/start", Some(&body), None).await?
             }
         };
@@ -736,7 +731,7 @@ impl Plus {
             if self.load().link.is_none() {
                 return;
             }
-            let body = match proto::link_poll(&*key, &id, self.now()) {
+            let body = match proto::link_poll(&*key, &id, self.now(), None) {
                 Ok(body) => body,
                 Err(e) => {
                     // A platform key can fail for a moment (a locked keystore):
@@ -903,21 +898,14 @@ impl Plus {
     // ----- Relay admission and leases (A.7, A.8) ----------------------------
 
     /// The fleet (`GET /v1/relays`): `(identity key, region, endpoints)`.
+    /// An entry whose key is not 65 bytes is skipped.
     pub async fn relays(&self) -> Result<Vec<(Vec<u8>, String, Vec<String>)>, Failure> {
         let answer = self.bearer("/v1/relays", None).await?;
-        let mut out = Vec::new();
-        for r in answer.maps(1)? {
-            let endpoints = r
-                .array(3)?
-                .into_iter()
-                .filter_map(|v| match v {
-                    Value::Text(t) => Some(t),
-                    _ => None,
-                })
-                .collect();
-            out.push((r.bytes(1)?, r.text(2).unwrap_or_default(), endpoints));
-        }
-        Ok(out)
+        Ok(proto::FleetAnswer::from_answer(&answer)?
+            .relays
+            .into_iter()
+            .map(|r| (r.identity_key.to_vec(), r.region, r.endpoints))
+            .collect())
     }
 
     /// An admission token for `registration`'s handle on `relay_id`. The

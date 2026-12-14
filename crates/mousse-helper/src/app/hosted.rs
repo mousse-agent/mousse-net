@@ -51,7 +51,7 @@ use super::super::relay_store::{fixed, OldKey};
 use super::{guard, limits, now, resolve, Run, Shared};
 use crate::applog;
 use crate::plus::lease::{self, Registration, RelayCommand, RelayEvent, StatusEntry};
-use crate::plus::proto::{AdmissionToken, Block, Class};
+use crate::plus::proto::{AdmissionToken, Block, Class, ClassCode};
 use crate::plus::relay_move::{MoveAction, RelayMove};
 use crate::plus::{Failure, Plus};
 
