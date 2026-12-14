@@ -77,6 +77,11 @@ pub(super) fn revoke_local(shared: &Shared, id: &Value, map: &Map<String, Value>
     }
     match removed {
         Ok(Removed::Gone) => json!({"re": id, "removed": false}),
+        Ok(Removed::ManagedByAccount) => error(
+            id,
+            "managed_by_account",
+            "this device gets access from your Mousse Plus account: unlink it there, or block it here",
+        ),
         Ok(Removed::Saved) => json!({"re": id, "removed": true}),
         Ok(Removed::Paused) => json!({"re": id, "removed": true, "paused": true}),
         Err(e) => {

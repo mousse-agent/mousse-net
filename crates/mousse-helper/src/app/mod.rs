@@ -1442,6 +1442,10 @@ impl Shared {
             if crate::direct::enabled() || cfg!(mousse_control = "direct-features-ungated") {
                 features.extend(DIRECT_FEATURES);
             }
+            // Account trust (docs/account-trust-design.md §8.2), when on.
+            if self.engine.account().is_some() {
+                features.push("account-access");
+            }
             reply["features"] = json!(features);
         }
         if let Some(front) = &self.info.front {

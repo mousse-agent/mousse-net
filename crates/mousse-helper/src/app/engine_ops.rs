@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 use super::{error, Shared};
 
 /// The ops handled here.
-pub const OPS: [&str; 9] = [
+pub const OPS: [&str; 11] = [
     "removal.plan",
     "removal.confirm",
     "removal.ask.answer",
@@ -32,6 +32,8 @@ pub const OPS: [&str; 9] = [
     "plus.link.cancel",
     "plus.refresh",
     "plus.unlink",
+    "account.status",
+    "account.devices",
 ];
 
 fn reply(id: &Value, result: Result<Value, String>) -> Value {
@@ -48,6 +50,17 @@ fn reply(id: &Value, result: Result<Value, String>) -> Value {
 pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, Value>) {
     if op.starts_with("plus.") {
         return plus_request(shared, id, op);
+    }
+    if op.starts_with("account.") {
+        // Account trust (docs/account-trust-design.md §8.2).
+        let mut v = match (shared.engine.account(), op) {
+            (Some(a), "account.status") => a.status(),
+            (Some(a), _) => a.devices(),
+            (None, "account.status") => serde_json::json!({"state": "off"}),
+            (None, _) => serde_json::json!({"members": []}),
+        };
+        v["re"] = id;
+        return shared.event(v);
     }
     let engine = shared.engine.clone();
     let identity = map
