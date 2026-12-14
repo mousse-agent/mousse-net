@@ -884,6 +884,19 @@ async fn expiry_pause_for_tests() {
     }
 }
 
+/// Debug builds: an expiry pauses just before it publishes its status
+/// while the file named by `MOUSSE_HELPER_TEST_ACCOUNT_STATUS_PAUSE` exists
+/// (at most 20 s).
+fn status_pause_for_tests() {
+    #[cfg(debug_assertions)]
+    if let Some(marker) = std::env::var_os("MOUSSE_HELPER_TEST_ACCOUNT_STATUS_PAUSE") {
+        let until = Instant::now() + Duration::from_secs(20);
+        while Path::new(&marker).exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 /// Debug builds: a pause between the last binding check and the grant
 /// install (under the host's lock) while the file named by
 /// `MOUSSE_HELPER_TEST_ACCOUNT_INSTALL_PAUSE` exists.
@@ -1093,13 +1106,15 @@ fn expire(engine: &Engine, account: &Account, epoch: u64, deadline: (u64, u64)) 
     if !ended {
         return;
     }
-    {
-        let mut t = account.timing();
-        if t.epoch != epoch || t.deadline != Some(deadline) {
-            return;
-        }
-        t.installed = None;
+    status_pause_for_tests();
+    // The list, its timing and the status the app shows change together,
+    // under the timing lock, only while that binding and deadline still
+    // hold: a newer binding's status is never overwritten.
+    let mut t = account.timing();
+    if t.epoch != epoch || t.deadline != Some(deadline) {
+        return;
     }
+    t.installed = None;
     applog::line("account trust: the device list ran out on the monotonic clock");
     let mut s = account.status.lock().unwrap_or_else(|e| e.into_inner());
     s.state = State::Error("expired".into());
@@ -1854,6 +1869,12 @@ fn apply(
         })
         .collect();
     {
+        // Published only for the binding the list was installed under,
+        // checked under the timing lock (as an expiry publishes).
+        let t = account.timing();
+        if t.epoch != epoch {
+            return;
+        }
         let mut s = account.status.lock().unwrap_or_else(|e| e.into_inner());
         s.state = State::Active;
         s.order = Some(list.order);

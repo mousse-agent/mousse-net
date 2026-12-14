@@ -120,7 +120,7 @@ title = "A computer with account access: an account phone gets full access with 
 plan = "docs/account-trust-design.md §5, P1–P5"
 targets = ["linux-x64", "macos-arm64", "windows-x64"]
 judge = "cargo-test"
-min_tests = 22
+min_tests = 23
 
 [[check.local]]
 target = "linux-x64"
