@@ -302,6 +302,10 @@ struct State {
     /// bytes). Re-signed only on an order change, at half-life, or after a
     /// key rotation (which clears it).
     account_cache: HashMap<[u8; 16], (u64, u64, u64, Vec<u8>)>,
+    /// Answer held device list requests at once, with the cached list.
+    release_held: bool,
+    /// Answer every request with this error code (Plus down).
+    refuse_all: Option<String>,
 }
 
 struct Request {
@@ -375,6 +379,8 @@ impl State {
             account_chain: Vec::new(),
             account_list_secs: 86_400,
             account_cache: HashMap::new(),
+            release_held: false,
+            refuse_all: None,
         }
         .with_account_key(0)
     }
@@ -460,6 +466,9 @@ impl State {
                     }
                 }
             }
+        }
+        if let Some(code) = &self.refuse_all {
+            return (Err(fail(code)), false);
         }
         if let Some(f) = self.fail_next.remove(&req.path) {
             return (Err(f), false);
@@ -772,13 +781,21 @@ impl State {
         };
         let account = self.endpoints[&ep].account;
         let order = self.account_order(account);
-        let fresh = self
-            .account_cache
-            .get(&account)
-            .is_some_and(|c| (c.0, c.1) == order && now() < c.2 + self.account_list_secs / 2);
-        let changed = known != Some(order) || !fresh;
+        // As Plus does: staleness is judged when the request arrives; a
+        // held request wakes only for a new order, a rotation (which drops
+        // the cache) or the end of its wait, not for a refresh at the same
+        // order meanwhile.
+        let cached = self.account_cache.get(&account);
+        let fresh =
+            cached.is_some_and(|c| (c.0, c.1) == order && now() < c.2 + self.account_list_secs / 2);
+        let changed = known != Some(order)
+            || if deadline.is_none() {
+                !fresh
+            } else {
+                cached.is_none()
+            };
         let waiting = deadline.is_none_or(|d| Instant::now() < d);
-        if !changed && wait > 0 && waiting {
+        if !changed && wait > 0 && waiting && !self.release_held {
             // Held: the server answers when the order changes, a rotation
             // drops the cached list, or the wait ends (§4.5).
             return Err(Fail {
@@ -1641,6 +1658,17 @@ impl PlusStandIn {
     /// The account device list as Plus would serve it now.
     pub fn account_list(&self, account: [u8; 16]) -> Vec<u8> {
         self.s().device_list(account)
+    }
+
+    /// Answer every request with `code` (`None`: serve again).
+    pub fn refuse_all(&self, code: Option<&str>) {
+        self.s().refuse_all = code.map(str::to_owned);
+    }
+
+    /// Answer every device list request at once from now on, with the
+    /// cached (byte-identical) list while it is fresh.
+    pub fn release_held_requests(&self) {
+        self.s().release_held = true;
     }
 
     /// Drop the cached signed lists, as a half-life would.
