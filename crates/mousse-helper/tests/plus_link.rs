@@ -193,4 +193,51 @@ fn plus_sign_in_through_the_browser_with_a_returned_or_pasted_code() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(app.call("plus.status", json!({}))["linked"], true);
+
+    // The verifiers appear only in `browser_url` of the start reply and of
+    // `plus.status`: in no other reply or event and in no log line.
+    let verifiers: Vec<String> = [
+        browser.to_owned(),
+        link["browser_url"].as_str().unwrap().to_owned(),
+    ]
+    .iter()
+    .map(|u| u.split_once("#v=").unwrap().1.to_owned())
+    .collect();
+    let messages = app.st().messages.clone();
+    let mut carried = 0;
+    for m in &messages {
+        let mut rest = m.clone();
+        let mut held = false;
+        for pointer in ["/browser_url", "/link/browser_url"] {
+            if let Some(field) = rest.pointer_mut(pointer) {
+                if field
+                    .as_str()
+                    .is_some_and(|u| verifiers.iter().any(|v| u.contains(v.as_str())))
+                {
+                    held = true;
+                    *field = json!(null);
+                }
+            }
+        }
+        if held {
+            carried += 1;
+            let start_reply = !m["re"].is_null() && m["user_code"].is_string();
+            let status =
+                m["ev"] == "plus.status" || (!m["re"].is_null() && m["configured"] == true);
+            assert!(start_reply || status, "a verifier in {m}");
+        }
+        let text = rest.to_string();
+        for v in &verifiers {
+            assert!(
+                !text.contains(v.as_str()),
+                "a verifier outside browser_url: {m}"
+            );
+        }
+    }
+    assert!(carried >= 2, "the start replies carry them");
+    let log = end.log();
+    assert!(!log.is_empty(), "the helper logged");
+    for v in &verifiers {
+        assert!(!log.contains(v.as_str()), "a verifier in helper.log");
+    }
 }

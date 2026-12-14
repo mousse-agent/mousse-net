@@ -625,6 +625,40 @@ async fn a_return_link_is_approved_with_the_code_the_browser_brings_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Wrong verifiers count at the page, and the fifth denies the link;
+/// malformed ones are refused without counting.
+#[tokio::test(flavor = "multi_thread")]
+async fn five_wrong_verifiers_deny_the_link() {
+    let standin = PlusStandIn::start();
+    let dir = temp_dir("returnwrongv");
+    let (plus, mut rx) = open(&standin, &dir);
+    let link = plus.link_start().await.unwrap();
+    let browser = link.browser_url.clone().unwrap();
+    let page = browser.split_once('#').unwrap().0;
+    assert!(standin.approve(&format!("{page}#v=AAAA")).is_none());
+    assert!(standin.approve(page).is_none());
+    let wrong = format!("{page}#v={}", super::client::base64url(&[7u8; 32]));
+    for _ in 0..4 {
+        assert!(standin.approve(&wrong).is_none());
+    }
+    assert_eq!(
+        standin.link_state(&link.user_code).unwrap().0,
+        0,
+        "still pending"
+    );
+    assert!(standin.approve(&wrong).is_none());
+    assert_eq!(standin.link_state(&link.user_code).unwrap().0, 2, "denied");
+    assert_eq!(
+        wait_for_event(&mut rx, "plus.link").await["state"],
+        "denied"
+    );
+    assert!(
+        standin.approve(&browser).is_none(),
+        "nothing approves it now"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A page elsewhere navigates to the listener with a code of a link its
 /// author approved in their own account: without the Plus page's Referer
 /// the code is not used, so nothing is polled with it.

@@ -177,6 +177,8 @@ struct Link {
     handoff: Option<(String, [u8; 16])>,
     /// Polls with a wrong handoff code.
     wrong_codes: u32,
+    /// Approvals with a wrong (well-formed) verifier.
+    wrong_verifiers: u32,
 }
 
 /// How the stand-in takes a return target (key 3 of `link/start`).
@@ -194,6 +196,9 @@ pub enum ReturnLinks {
 
 /// Wrong handoff codes that deny a return link.
 const WRONG_CODES_MAX: u32 = 5;
+
+/// Wrong verifiers that deny a return link.
+const WRONG_VERIFIERS_MAX: u32 = 5;
 
 struct Endpoint {
     key: [u8; 65],
@@ -573,6 +578,7 @@ impl State {
                 verifier_hash,
                 handoff: None,
                 wrong_codes: 0,
+                wrong_verifiers: 0,
             },
         );
         let mut answer = vec![
@@ -1871,7 +1877,11 @@ impl PlusStandIn {
     fn approve_return(&self, url: &str) -> Option<[u8; 16]> {
         let (page, fragment) = url.split_once('#')?;
         let handle = page.rsplit_once("/link/r/")?.1;
+        // A missing or malformed verifier is refused and not counted.
         let verifier = base64url_decode(fragment.strip_prefix("v=")?)?;
+        if verifier.len() != 32 {
+            return None;
+        }
         let mut s = self.s();
         let t = now();
         let link_id = *s
@@ -1884,7 +1894,13 @@ impl PlusStandIn {
                     && t < l.expires_at
             })?
             .0;
+        // A wrong one counts, and the fifth denies the link.
         if s.links[&link_id].verifier_hash != Some(sha256(&[&verifier])) {
+            let link = s.links.get_mut(&link_id).unwrap();
+            link.wrong_verifiers += 1;
+            if link.wrong_verifiers >= WRONG_VERIFIERS_MAX {
+                link.state = 2;
+            }
             return None;
         }
         let ep = s.endpoint_for(s.links[&link_id].key);

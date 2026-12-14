@@ -219,9 +219,13 @@ code as above.
    `#v=<base64url(v), no padding>` (`browser_url` in the start reply and
    `plus.status`) and shows "Finish in your browser…" with **Paste code**.
    The page approves only with a `v` that hashes to key 4, so whoever
-   learns the handle alone can't approve the link in their account. `v`
-   is kept only in `browser_url`, in `plus.json` (0600) so the page can be
-   opened again, is never logged and goes in no other event. Without key
+   learns the handle alone can't approve the link in their account (a
+   wrong `v` counts, and the fifth denies the link). `v` appears in
+   exactly two places the app reads: the `browser_url` of the
+   `plus.link.start` reply and the `link.browser_url` of `plus.status`
+   (its reply and its events), so the app can open the page again. It is
+   kept in `plus.json` (0600) for that, and is in no log line and no
+   other reply or event. Without key
    6 the helper drops the listener and the app shows the user code and
    opens the verify URL. Keys 1–5 are unchanged; the typed user code
    doesn't find a return link at Plus.
