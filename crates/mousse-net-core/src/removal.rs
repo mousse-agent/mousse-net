@@ -23,7 +23,7 @@ use std::fmt;
 use sha2::{Digest, Sha256};
 
 use crate::cbor::{self, FieldError, Fields, Value};
-use crate::grants::{Grant, GrantId, GrantTable, Role};
+use crate::grants::{Grant, GrantId, GrantSource, GrantTable, Role};
 use crate::identity::{
     IdentityPublicKey, IdentityRecord, IdentitySigner, PublicKey, RawSignature, SignatureError,
     SignerError,
@@ -554,8 +554,11 @@ pub fn decide(
             grant: None,
         };
     };
-    // Check 5.
-    if held.authorizing_owner != signer_owner && !cfg!(mousse_control = "ignore-owner") {
+    // Check 5. An account grant is never removed this way: only the Plus
+    // account changes it (docs/account-trust-design.md §5.2).
+    if held.source != GrantSource::Local
+        || (held.authorizing_owner != signer_owner && !cfg!(mousse_control = "ignore-owner"))
+    {
         return Decision::Journal {
             result: RemovalResult::Refused,
             grant: None,
@@ -645,6 +648,78 @@ mod tests {
             MAX_AGE,
             SKEW,
         )
+    }
+
+    #[test]
+    fn an_account_grant_is_never_removed_by_a_removal() {
+        use crate::account::{
+            AccountId, AccountKind, EndpointId, ListMember, Me, MemberStatement, Order,
+            SignedMember, VerifiedList,
+        };
+        let (host, admin, phone) = (key(1), key(2), key(3));
+        let member = |k: &SoftwareKey, e: u8, kind| {
+            let statement = MemberStatement {
+                account: AccountId([5; 16]),
+                endpoint: EndpointId([e; 16]),
+                plus_key: k.public_key(),
+                identity: k.public_key(),
+                agreement: k.public_key(),
+                kind,
+                issued_at: NOW,
+            };
+            SignedMember::sign(statement, k).unwrap()
+        };
+        let me = member(&host, 1, AccountKind::Computer);
+        let list = VerifiedList {
+            order: Order {
+                epoch: 1,
+                sequence: 1,
+            },
+            issued_at: NOW,
+            not_after: UnixTime(NOW.0 + 3600),
+            list_not_after: UnixTime(NOW.0 + 3600),
+            members: [
+                me.clone(),
+                member(&admin, 2, AccountKind::ClientApp),
+                member(&phone, 3, AccountKind::ClientApp),
+            ]
+            .into_iter()
+            .map(|member| ListMember {
+                member,
+                platform: "Android".into(),
+            })
+            .collect(),
+            members_digest: [0; 32],
+        };
+        let s = me.statement();
+        let mut table = GrantTable::new();
+        table.sync_account(
+            &list,
+            &Me {
+                account: s.account,
+                endpoint: s.endpoint,
+                identity: s.identity,
+                agreement: s.agreement,
+                kind: s.kind,
+            },
+            NOW,
+        );
+        let phone_grant = table.live_grant(&phone.public_key(), NOW).unwrap().id;
+        let w = World {
+            host,
+            admin,
+            phone,
+            table,
+            phone_grant,
+        };
+        let r = removal(&w, w.phone_grant, 1, NOW);
+        assert_eq!(
+            run(&w, &r, None),
+            Decision::Journal {
+                result: RemovalResult::Refused,
+                grant: None
+            }
+        );
     }
 
     #[test]

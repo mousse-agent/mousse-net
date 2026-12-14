@@ -17,11 +17,13 @@
 //! [`GrantTable::denials`] and [`GrantTable::next_grant_id`], and restores
 //! them with [`GrantTable::restore`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use rand_core::CryptoRng;
+use sha2::{Digest, Sha256};
 
+use crate::account::{AccountId, AccountKind, EndpointId, Me, VerifiedList};
 use crate::identity::IdentityPublicKey;
 use crate::pairing::InvitationId;
 use crate::time::UnixTime;
@@ -108,13 +110,44 @@ impl fmt::Debug for OwnerRef {
     }
 }
 
-/// Where a grant came from. Only `Local` exists until the shared roster
-/// (Phase 6).
+/// Where a grant came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GrantSource {
     /// Approved on this endpoint (pairing or a local action).
     Local,
+    /// A client app on this computer's Mousse Plus account, from a verified
+    /// device list (`docs/account-trust-design.md` §5.2). Only
+    /// [`GrantTable::sync_account`] makes, changes or removes these; they
+    /// are never stored with local grants, and expire with the list.
+    Account {
+        /// The account.
+        account: AccountId,
+        /// The client app's endpoint on it.
+        endpoint: EndpointId,
+        /// The agreement key its statement names: a new one is a new
+        /// grant, and the old one's sessions close
+        /// ([`GrantTable::sync_account`]).
+        agreement: crate::identity::PublicKey,
+    },
 }
+
+/// The authorizing owner of every grant from `account`: the first 16 bytes
+/// of `SHA-256("mousse-account-owner-v1" ‖ account id)`. It is no profile's
+/// id, so a removal signed under an account grant never matches a paired
+/// grant's owner (design D.4 check 5).
+pub fn account_owner(account: &AccountId) -> OwnerRef {
+    let mut h = Sha256::new();
+    h.update(b"mousse-account-owner-v1");
+    h.update(account.0);
+    let digest = h.finalize();
+    let mut id = [0u8; OwnerRef::LEN];
+    id.copy_from_slice(&digest[..OwnerRef::LEN]);
+    OwnerRef(id)
+}
+
+/// The name an account grant gets when the platform text is not a valid
+/// device name.
+const ACCOUNT_GRANT_NAME: &str = "Mousse app";
 
 /// A shared roster id (Phase 6). Present now so stored grants keep a stable
 /// shape; always `None` in `adopted_into` until then.
@@ -247,6 +280,9 @@ pub enum GrantError {
     RevisionConflict,
     /// The grant's revision cannot grow any more.
     RevisionOverflow,
+    /// The grant comes from the Plus account; only the account list changes
+    /// it (unlink it there, or deny it here).
+    ManagedByAccount,
 }
 
 impl fmt::Display for GrantError {
@@ -259,6 +295,7 @@ impl fmt::Display for GrantError {
             GrantError::InvalidName => "invalid device name",
             GrantError::Inconsistent => "inconsistent stored grants",
             GrantError::Expired => "the grant's expiry has passed",
+            GrantError::ManagedByAccount => "the grant comes from the Plus account",
             GrantError::RevisionConflict => "the grant changed since that revision",
             GrantError::RevisionOverflow => "the grant's revision cannot grow any more",
         })
@@ -539,6 +576,9 @@ impl GrantTable {
         if self.denials.contains_key(&grant.identity) {
             return Err(GrantError::Denied);
         }
+        if grant.source != GrantSource::Local {
+            return Err(GrantError::ManagedByAccount);
+        }
         // Must-fail control (tests only): a stale edit is applied.
         if grant.revision != expected_revision
             && !cfg!(mousse_control = "role-edit-ignores-revision")
@@ -707,6 +747,106 @@ impl GrantTable {
             .map(|g| g.id)
             .collect();
         expired.into_iter().flat_map(|id| self.remove(id)).collect()
+    }
+
+    /// Bring the account grants in line with a verified device list
+    /// (`docs/account-trust-design.md` §5.2): every client app on it other
+    /// than this device, not denied here and without a local grant, holds
+    /// an `owner` grant that expires with the list. Account grants of
+    /// anyone else, or of another account, are removed and their channels
+    /// closed. Local grants are never touched: a pairing wins.
+    pub fn sync_account(&mut self, list: &VerifiedList, me: &Me, now: UnixTime) -> Vec<GrantEvent> {
+        let mut events = Vec::new();
+        let expires_at = if cfg!(mousse_control = "account-ignore-expiry") {
+            // Must-fail control (tests only): account grants never expire.
+            None
+        } else {
+            Some(list.not_after)
+        };
+        let mut keep: BTreeSet<IdentityPublicKey> = BTreeSet::new();
+        if now < list.not_after {
+            for m in &list.members {
+                let s = m.member.statement();
+                let wanted = s.kind == AccountKind::ClientApp
+                    || cfg!(mousse_control = "account-grants-computer");
+                if !wanted || s.identity == me.identity || s.account != me.account {
+                    continue;
+                }
+                keep.insert(s.identity);
+                if self.denials.contains_key(&s.identity) {
+                    continue;
+                }
+                let source = GrantSource::Account {
+                    account: s.account,
+                    endpoint: s.endpoint,
+                    agreement: s.agreement,
+                };
+                if let Some(id) = self.by_identity.get(&s.identity).copied() {
+                    let grant = self.grants.get_mut(&id).expect("indexed grant");
+                    if grant.source == source {
+                        grant.expires_at = expires_at;
+                        continue;
+                    }
+                    if grant.source == GrantSource::Local
+                        && !cfg!(mousse_control = "account-replaces-paired")
+                    {
+                        continue;
+                    }
+                    events.extend(self.remove(id));
+                }
+                let name = if validate_name(&m.platform).is_ok() {
+                    m.platform.clone()
+                } else {
+                    ACCOUNT_GRANT_NAME.to_owned()
+                };
+                let id = GrantId(self.next_id);
+                self.next_id += 1;
+                self.by_identity.insert(s.identity, id);
+                self.grants.insert(
+                    id,
+                    Grant {
+                        id,
+                        identity: s.identity,
+                        name,
+                        role: Role::owner(),
+                        revision: 1,
+                        source,
+                        authorizing_owner: account_owner(&s.account),
+                        adopted_into: None,
+                        granted_at: now,
+                        expires_at,
+                        enrolled_by: None,
+                        direct: false,
+                    },
+                );
+            }
+        }
+        if cfg!(mousse_control = "account-keep-removed") {
+            // Must-fail control (tests only): leavers keep their grants.
+            return events;
+        }
+        let leavers: Vec<GrantId> = self
+            .grants
+            .values()
+            .filter(|g| g.source != GrantSource::Local && !keep.contains(&g.identity))
+            .map(|g| g.id)
+            .collect();
+        for id in leavers {
+            events.extend(self.remove(id));
+        }
+        events
+    }
+
+    /// Remove every account grant and close its channels: this device is
+    /// no longer a member, or account access is off.
+    pub fn drop_account(&mut self) -> Vec<GrantEvent> {
+        let ids: Vec<GrantId> = self
+            .grants
+            .values()
+            .filter(|g| g.source != GrantSource::Local)
+            .map(|g| g.id)
+            .collect();
+        ids.into_iter().flat_map(|id| self.remove(id)).collect()
     }
 
     /// The earliest grant expiry, so the caller knows when to call `tick`.
@@ -1117,5 +1257,303 @@ mod tests {
         assert!(Role::new("").is_err());
         assert!(Role::new("Owner").is_err());
         assert!(Role::new(&"a".repeat(33)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+    use crate::account::{ListMember, MemberStatement, Order, SignedMember};
+    use crate::identity::SoftwareKey;
+
+    const ACCOUNT: AccountId = AccountId([0xa1; 16]);
+    const NOW: UnixTime = UnixTime(1_000);
+    const NOT_AFTER: UnixTime = UnixTime(90_000);
+
+    fn member(seed: u8, kind: AccountKind) -> SignedMember {
+        let id = SoftwareKey::from_secret_bytes(&[seed; 32]).unwrap();
+        let statement = MemberStatement {
+            account: ACCOUNT,
+            endpoint: EndpointId([seed; 16]),
+            plus_key: id.public_key(),
+            identity: id.public_key(),
+            agreement: id.public_key(),
+            kind,
+            issued_at: NOW,
+        };
+        SignedMember::sign(statement, &id).unwrap()
+    }
+
+    fn me_of(m: &SignedMember) -> Me {
+        let s = m.statement();
+        Me {
+            account: s.account,
+            endpoint: s.endpoint,
+            identity: s.identity,
+            agreement: s.agreement,
+            kind: s.kind,
+        }
+    }
+
+    fn list(members: &[&SignedMember], sequence: u64) -> VerifiedList {
+        VerifiedList {
+            order: Order { epoch: 1, sequence },
+            issued_at: NOW,
+            not_after: NOT_AFTER,
+            list_not_after: NOT_AFTER,
+            members: members
+                .iter()
+                .map(|m| ListMember {
+                    member: (*m).clone(),
+                    platform: "Android".into(),
+                })
+                .collect(),
+            members_digest: [sequence as u8; 32],
+        }
+    }
+
+    struct World {
+        me: SignedMember,
+        phone: SignedMember,
+        other_computer: SignedMember,
+    }
+
+    fn world() -> World {
+        World {
+            me: member(1, AccountKind::Computer),
+            phone: member(2, AccountKind::ClientApp),
+            other_computer: member(3, AccountKind::Computer),
+        }
+    }
+
+    fn id(m: &SignedMember) -> IdentityPublicKey {
+        m.statement().identity
+    }
+
+    #[test]
+    fn client_apps_get_owner_grants_and_computers_get_none() {
+        // Control `account-grants-computer` gives the other computer one.
+        let w = world();
+        let mut t = GrantTable::new();
+        t.sync_account(
+            &list(&[&w.me, &w.phone, &w.other_computer], 1),
+            &me_of(&w.me),
+            NOW,
+        );
+        let g = t.live_grant(&id(&w.phone), NOW).expect("phone grant");
+        assert_eq!(g.role, Role::owner());
+        assert_eq!(g.expires_at, Some(NOT_AFTER));
+        assert_eq!(g.authorizing_owner, account_owner(&ACCOUNT));
+        assert!(matches!(g.source, GrantSource::Account { .. }));
+        assert!(t.live_grant(&id(&w.other_computer), NOW).is_none());
+        assert!(t.live_grant(&id(&w.me), NOW).is_none());
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_grant_and_a_leaver_is_closed_at_once() {
+        // Control `account-keep-removed` leaves the unlinked phone in.
+        let w = world();
+        let me = me_of(&w.me);
+        let mut t = GrantTable::new();
+        t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
+        let gid = t.live_grant(&id(&w.phone), NOW).unwrap().id;
+        t.bind(ConnectionId(7), gid, NOW).unwrap();
+        assert!(t
+            .sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW)
+            .is_empty());
+        assert_eq!(t.live_grant(&id(&w.phone), NOW).unwrap().id, gid);
+        let events = t.sync_account(&list(&[&w.me], 2), &me, NOW);
+        assert_eq!(
+            events,
+            vec![GrantEvent::CloseChannels {
+                grant: gid,
+                channels: vec![ConnectionId(7)],
+                code: ErrorCode::GrantRevoked,
+            }]
+        );
+        assert!(t.live_grant(&id(&w.phone), NOW).is_none());
+    }
+
+    #[test]
+    fn account_grants_end_with_the_list() {
+        // Control `account-ignore-expiry` keeps them past not after.
+        let w = world();
+        let mut t = GrantTable::new();
+        t.sync_account(&list(&[&w.me, &w.phone], 1), &me_of(&w.me), NOW);
+        let gid = t.live_grant(&id(&w.phone), NOW).unwrap().id;
+        t.bind(ConnectionId(7), gid, NOW).unwrap();
+        assert_eq!(t.next_expiry(), Some(NOT_AFTER));
+        assert_eq!(t.tick(NOT_AFTER).len(), 1);
+        assert!(t.live_grant(&id(&w.phone), NOT_AFTER).is_none());
+    }
+
+    #[test]
+    fn a_pairing_wins_over_the_account() {
+        // Control `account-replaces-paired` lets the account replace it.
+        let w = world();
+        let me = me_of(&w.me);
+        let mut t = GrantTable::new();
+        let (local, _) = t
+            .add(
+                NewGrant {
+                    identity: id(&w.phone),
+                    name: "my phone".into(),
+                    role: Role::owner(),
+                    authorizing_owner: OwnerRef([9; 16]),
+                    expires_at: None,
+                    enrolled_by: None,
+                },
+                NOW,
+            )
+            .unwrap();
+        t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
+        assert_eq!(t.live_grant(&id(&w.phone), NOW).unwrap().id, local);
+        // Unlinked from the account: the pairing stays.
+        t.sync_account(&list(&[&w.me], 2), &me, NOW);
+        assert_eq!(t.live_grant(&id(&w.phone), NOW).unwrap().id, local);
+        assert_eq!(t.drop_account(), Vec::new());
+        assert!(t.live_grant(&id(&w.phone), NOW).is_some());
+    }
+
+    #[test]
+    fn pairing_an_account_phone_makes_its_grant_local() {
+        let w = world();
+        let me = me_of(&w.me);
+        let mut t = GrantTable::new();
+        t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
+        t.add(
+            NewGrant {
+                identity: id(&w.phone),
+                name: "my phone".into(),
+                role: Role::owner(),
+                authorizing_owner: OwnerRef([9; 16]),
+                expires_at: None,
+                enrolled_by: None,
+            },
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(
+            t.live_grant(&id(&w.phone), NOW).unwrap().source,
+            GrantSource::Local
+        );
+        t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
+        assert_eq!(
+            t.live_grant(&id(&w.phone), NOW).unwrap().source,
+            GrantSource::Local
+        );
+    }
+
+    #[test]
+    fn a_local_denial_blocks_an_account_phone_and_undeny_restores_it() {
+        let w = world();
+        let me = me_of(&w.me);
+        let mut t = GrantTable::new();
+        t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
+        t.deny(id(&w.phone), NOW);
+        assert!(t.live_grant(&id(&w.phone), NOW).is_none());
+        t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
+        assert!(t.live_grant(&id(&w.phone), NOW).is_none());
+        t.undeny(&id(&w.phone));
+        t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
+        assert!(t.live_grant(&id(&w.phone), NOW).is_some());
+    }
+
+    #[test]
+    fn account_grants_cannot_be_edited_and_drop_removes_them() {
+        let w = world();
+        let mut t = GrantTable::new();
+        t.sync_account(&list(&[&w.me, &w.phone], 1), &me_of(&w.me), NOW);
+        let gid = t.live_grant(&id(&w.phone), NOW).unwrap().id;
+        assert_eq!(
+            t.set_role(gid, 1, Role::new("client").unwrap(), NOW)
+                .unwrap_err(),
+            GrantError::ManagedByAccount
+        );
+        t.bind(ConnectionId(3), gid, NOW).unwrap();
+        assert_eq!(t.drop_account().len(), 1);
+        assert!(t.live_grant(&id(&w.phone), NOW).is_none());
+    }
+
+    #[test]
+    fn an_expired_list_grants_nothing() {
+        let w = world();
+        let mut t = GrantTable::new();
+        t.sync_account(&list(&[&w.me, &w.phone], 1), &me_of(&w.me), NOT_AFTER);
+        assert!(t.grants().next().is_none());
+    }
+}
+
+#[cfg(test)]
+mod account_key_change_tests {
+    use super::*;
+    use crate::account::{ListMember, MemberStatement, Order, SignedMember};
+    use crate::identity::SoftwareKey;
+
+    const NOW: UnixTime = UnixTime(1_000);
+
+    fn member(seed: u8, agreement: u8, kind: AccountKind) -> SignedMember {
+        let id = SoftwareKey::from_secret_bytes(&[seed; 32]).unwrap();
+        let agreement = SoftwareKey::from_secret_bytes(&[agreement; 32]).unwrap();
+        let statement = MemberStatement {
+            account: AccountId([0xa1; 16]),
+            endpoint: EndpointId([seed; 16]),
+            plus_key: id.public_key(),
+            identity: id.public_key(),
+            agreement: agreement.public_key(),
+            kind,
+            issued_at: NOW,
+        };
+        SignedMember::sign(statement, &id).unwrap()
+    }
+
+    fn list(members: &[&SignedMember], sequence: u64) -> VerifiedList {
+        VerifiedList {
+            order: Order { epoch: 1, sequence },
+            issued_at: NOW,
+            not_after: UnixTime(90_000),
+            list_not_after: UnixTime(90_000),
+            members: members
+                .iter()
+                .map(|m| ListMember {
+                    member: (*m).clone(),
+                    platform: "Android".into(),
+                })
+                .collect(),
+            members_digest: [sequence as u8; 32],
+        }
+    }
+
+    #[test]
+    fn a_new_agreement_key_replaces_the_grant_and_closes_its_sessions() {
+        let me = member(1, 101, AccountKind::Computer);
+        let s = me.statement();
+        let me = Me {
+            account: s.account,
+            endpoint: s.endpoint,
+            identity: s.identity,
+            agreement: s.agreement,
+            kind: s.kind,
+        };
+        let me_member = member(1, 101, AccountKind::Computer);
+        let (old, new) = (
+            member(2, 102, AccountKind::ClientApp),
+            member(2, 103, AccountKind::ClientApp),
+        );
+        let phone = old.statement().identity;
+        let mut t = GrantTable::new();
+        t.sync_account(&list(&[&me_member, &old], 1), &me, NOW);
+        let gid = t.live_grant(&phone, NOW).unwrap().id;
+        t.bind(ConnectionId(9), gid, NOW).unwrap();
+        let events = t.sync_account(&list(&[&me_member, &new], 2), &me, NOW);
+        assert_eq!(
+            events,
+            vec![GrantEvent::CloseChannels {
+                grant: gid,
+                channels: vec![ConnectionId(9)],
+                code: ErrorCode::GrantRevoked,
+            }]
+        );
+        assert_ne!(t.live_grant(&phone, NOW).unwrap().id, gid);
     }
 }
