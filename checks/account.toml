@@ -1,0 +1,67 @@
+# Account trust: a client app signed in to a Mousse Plus account reaches the
+# account's computers without pairing (docs/account-trust-design.md §11).
+# Format: checks/README.md.
+
+phase = "account"
+title = "Account trust: account apps reach account computers"
+plan = "docs/account-trust-design.md#11-tests-and-must-fail-controls"
+
+[defer]
+
+[[check]]
+id = "account.records"
+title = "Member statements, the account key chain, device list checks and pair material, with the account.json vectors"
+plan = "docs/account-trust-design.md §4, §5.1, §7.1"
+targets = ["linux-x64", "macos-arm64", "windows-x64"]
+judge = "cargo-test"
+min_tests = 20
+
+[[check.local]]
+target = "linux-x64"
+host = "linux-x86_64"
+command = ["cargo", "test", "-p", "mousse-net-core", "--no-fail-fast", "account"]
+
+[[check.local]]
+target = "macos-arm64"
+host = "macos-aarch64"
+command = ["cargo", "test", "-p", "mousse-net-core", "--no-fail-fast", "account"]
+
+[[check.local]]
+target = "windows-x64"
+host = "windows-x86_64"
+command = ["cargo", "test", "-p", "mousse-net-core", "--no-fail-fast", "account"]
+
+[[check.control]]
+name = "account-any-signer"
+breaks = "a device list counts without its signature being checked"
+env = { RUSTFLAGS = '--cfg mousse_control="account-any-signer"' }
+
+[[check.control]]
+name = "account-unchained-key"
+breaks = "a later account key link counts without its predecessor's signature, so anyone can rotate the pin"
+env = { RUSTFLAGS = '--cfg mousse_control="account-unchained-key"' }
+
+[[check.control]]
+name = "account-member-unsigned"
+breaks = "a member statement counts without its identity key's signature, so Plus can put a real device into another account"
+env = { RUSTFLAGS = '--cfg mousse_control="account-member-unsigned"' }
+
+[[check.control]]
+name = "account-foreign-account"
+breaks = "a list for another account is accepted"
+env = { RUSTFLAGS = '--cfg mousse_control="account-foreign-account"' }
+
+[[check.control]]
+name = "account-old-order"
+breaks = "an older or contradicting list is accepted, so a replayed list brings back an unlinked phone"
+env = { RUSTFLAGS = '--cfg mousse_control="account-old-order"' }
+
+[[check.control]]
+name = "account-skip-self"
+breaks = "a list that does not name this device grants anyway, so a computer not linked to the account trusts it"
+env = { RUSTFLAGS = '--cfg mousse_control="account-skip-self"' }
+
+[[check.control]]
+name = "account-shared-caller-key"
+breaks = "one caller key serves every computer, so a relay links one phone's calls to several computers"
+env = { RUSTFLAGS = '--cfg mousse_control="account-shared-caller-key"' }
