@@ -1580,9 +1580,10 @@ mod os_keystore {
 /// How many times a Secret Service or Credential Manager call is made
 /// before its failure is kept. Each call opens a new session, and a
 /// session can fail now and then with nothing wrong on this side (KWallet
-/// has its own Diffie-Hellman padding fault, KDE bug 514194), so a failed
-/// call is made again. "No entry" is an answer, not a failure, and is never
-/// tried again.
+/// has its own Diffie-Hellman padding fault, KDE bug 514194), so a call
+/// that failed in the platform layer is made again. Nothing else is: "no
+/// entry" is an answer, and a refused or dismissed unlock (no storage
+/// access) is the person's, who is not asked again.
 #[cfg_attr(
     not(all(feature = "os-keystore", not(target_os = "macos"))),
     allow(dead_code)
@@ -1623,9 +1624,13 @@ mod os_keystore {
         keyring::Entry::new(service, user).map_err(|e| Miss::new(Answer::Uncertain, e.to_string()))
     }
 
-    /// Any failure but "no entry" may go away on the next session.
+    /// A failure of the platform layer (where a refused session, such as
+    /// KWallet's "Client public key size is invalid", lands) may go away
+    /// on the next session. Nothing else is tried again: not "no entry",
+    /// and not a refused, dismissed or failed unlock (`NoStorageAccess`),
+    /// which would ask the person again.
     fn passing(e: &keyring::Error) -> bool {
-        !matches!(e, keyring::Error::NoEntry)
+        matches!(e, keyring::Error::PlatformFailure(_))
     }
 
     pub fn set(service: &str, user: &str, secret: &[u8], _: Option<&Path>) -> Result<(), Miss> {
@@ -1651,6 +1656,24 @@ mod os_keystore {
         match with_attempts(|| entry.delete_credential(), passing) {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(NetError::Store(format!("keystore: {e}"))),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::passing;
+
+        /// Only a platform failure is tried again.
+        #[test]
+        fn only_a_platform_failure_is_tried_again() {
+            let platform = keyring::Error::PlatformFailure(
+                "DBus error: Client public key size is invalid".into(),
+            );
+            assert!(passing(&platform));
+            let dismissed = keyring::Error::NoStorageAccess("prompt dismissed".into());
+            assert!(!passing(&dismissed));
+            assert!(!passing(&keyring::Error::NoEntry));
+            assert!(!passing(&keyring::Error::TooLong("user".into(), 1)));
         }
     }
 }

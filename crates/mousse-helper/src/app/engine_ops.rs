@@ -136,7 +136,8 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
 
 /// A failed `plus.*` op: `error` is the word, `reason` the text, and a
 /// local failure also names what failed in `local` (a reason code the app
-/// can show, no secrets; the codes are listed on `Failure::Local`).
+/// can show, no secrets; the codes are listed in docs/phase1a-design.md
+/// §2.3 and on `Failure::Local`).
 fn failure(id: &Value, e: &crate::plus::Failure) -> Value {
     let mut out = error(id, &e.word(), e.to_string());
     if let Some(code) = e.local_code() {
