@@ -323,9 +323,15 @@ fn file_of(table: &GrantTable) -> GrantFile {
     // helper would serve the first as owner, and would drop the revision
     // of the second on its next save (back to 1, so a stale edit made
     // against an older revision could apply again after an upgrade).
-    let restricted = table
-        .grants()
-        .any(|g| g.role.as_str() != Role::OWNER || g.revision > 1);
+    // Account grants are never stored here: an older helper refuses any
+    // source but `local`, and they are rebuilt from the stored device list
+    // at start (docs/account-trust-design.md §5.2).
+    let local = || {
+        table.grants().filter(|g| {
+            g.source == GrantSource::Local || cfg!(mousse_control = "account-grants-stored")
+        })
+    };
+    let restricted = local().any(|g| g.role.as_str() != Role::OWNER || g.revision > 1);
     // Must-fail control (tests only): the version is not raised, so an
     // older helper loads a restricted grant and serves it as owner.
     let version = if restricted && !cfg!(mousse_control = "restricted-store-readable-by-old-helper")
@@ -337,7 +343,7 @@ fn file_of(table: &GrantTable) -> GrantFile {
     GrantFile {
         version,
         next_grant_id: table.next_grant_id(),
-        grants: table.grants().map(record_of).collect(),
+        grants: local().map(record_of).collect(),
         provisional: table.provisional_grants().map(record_of).collect(),
         denials: table
             .denials()
@@ -1346,6 +1352,74 @@ mod tests {
         assert_eq!(unhex("00abFF").unwrap(), vec![0x00, 0xab, 0xff]);
         assert!(unhex("0").is_err());
         assert!(unhex("zz").is_err());
+    }
+
+    #[test]
+    fn account_grants_are_never_written_to_grants_json() {
+        // Control `account-grants-stored` writes them as local grants, so
+        // an unlinked phone would keep access after a restart.
+        use mousse_net_core::account::{
+            AccountId, AccountKind, EndpointId, ListMember, Me, MemberStatement, Order,
+            SignedMember, VerifiedList,
+        };
+        let dir = temp_dir("account-grants");
+        let store = GrantStore::in_dir(&dir);
+        let member = |seed: u8, kind: AccountKind| {
+            let id = SoftwareKey::from_secret_bytes(&[seed; 32]).unwrap();
+            let statement = MemberStatement {
+                account: AccountId([1; 16]),
+                endpoint: EndpointId([seed; 16]),
+                plus_key: id.public_key(),
+                identity: id.public_key(),
+                agreement: id.public_key(),
+                kind,
+                issued_at: UnixTime(100),
+            };
+            SignedMember::sign(statement, &id).unwrap()
+        };
+        let (computer, phone) = (
+            member(3, AccountKind::Computer),
+            member(4, AccountKind::ClientApp),
+        );
+        let me = {
+            let s = computer.statement();
+            Me {
+                account: s.account,
+                endpoint: s.endpoint,
+                identity: s.identity,
+                agreement: s.agreement,
+                kind: s.kind,
+            }
+        };
+        let list = VerifiedList {
+            order: Order {
+                epoch: 1,
+                sequence: 1,
+            },
+            issued_at: UnixTime(100),
+            not_after: UnixTime(10_000),
+            list_not_after: UnixTime(10_000),
+            members: [computer, phone.clone()]
+                .into_iter()
+                .map(|member| ListMember {
+                    member,
+                    platform: "Android".into(),
+                })
+                .collect(),
+            members_digest: [0; 32],
+        };
+        let mut table = GrantTable::new();
+        table.sync_account(&list, &me, UnixTime(200));
+        assert!(table
+            .live_grant(&phone.statement().identity, UnixTime(200))
+            .is_some());
+        store.save(&table).unwrap();
+        let loaded = store.load().unwrap();
+        assert!(loaded
+            .live_grant(&phone.statement().identity, UnixTime(200))
+            .is_none());
+        assert_eq!(loaded.next_grant_id(), table.next_grant_id());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

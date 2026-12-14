@@ -65,3 +65,51 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-skip-self"' }
 name = "account-shared-caller-key"
 breaks = "one caller key serves every computer, so a relay links one phone's calls to several computers"
 env = { RUSTFLAGS = '--cfg mousse_control="account-shared-caller-key"' }
+
+[[check]]
+id = "account.grants"
+title = "Account grants: client apps only, expire with the list, leavers closed at once, pairings win, never stored with local grants"
+plan = "docs/account-trust-design.md §5.2"
+targets = ["linux-x64", "macos-arm64", "windows-x64"]
+judge = "cargo-test"
+min_tests = 30
+
+[[check.local]]
+target = "linux-x64"
+host = "linux-x86_64"
+command = ["cargo", "test", "-p", "mousse-net-core", "-p", "mousse-net-io", "--no-fail-fast", "account"]
+
+[[check.local]]
+target = "macos-arm64"
+host = "macos-aarch64"
+command = ["cargo", "test", "-p", "mousse-net-core", "-p", "mousse-net-io", "--no-fail-fast", "account"]
+
+[[check.local]]
+target = "windows-x64"
+host = "windows-x86_64"
+command = ["cargo", "test", "-p", "mousse-net-core", "-p", "mousse-net-io", "--no-fail-fast", "account"]
+
+[[check.control]]
+name = "account-grants-computer"
+breaks = "a computer on the account gets a grant, so computers trust each other through Plus"
+env = { RUSTFLAGS = '--cfg mousse_control="account-grants-computer"' }
+
+[[check.control]]
+name = "account-keep-removed"
+breaks = "a phone that left the list keeps its grant and its live sessions"
+env = { RUSTFLAGS = '--cfg mousse_control="account-keep-removed"' }
+
+[[check.control]]
+name = "account-ignore-expiry"
+breaks = "account grants never expire, so a computer cut off from Plus honours an unlinked phone forever"
+env = { RUSTFLAGS = '--cfg mousse_control="account-ignore-expiry"' }
+
+[[check.control]]
+name = "account-replaces-paired"
+breaks = "the account replaces a pairing, so unlinking the phone also ends its pairing"
+env = { RUSTFLAGS = '--cfg mousse_control="account-replaces-paired"' }
+
+[[check.control]]
+name = "account-grants-stored"
+breaks = "account grants are written to grants.json as local grants, so an unlinked phone keeps access after a restart"
+env = { RUSTFLAGS = '--cfg mousse_control="account-grants-stored"' }
