@@ -1422,6 +1422,7 @@ fn account_trust() {
                 sequence: u(&l["sequence"]),
             },
             members_digest: fixed(&l["members_digest"]),
+            not_after: UnixTime(u(&l["not_after"])),
         });
         let err = verify_list(
             &unhex(&r["envelope"]),
@@ -1441,10 +1442,21 @@ fn account_trust() {
         assert_eq!(err.drops_access(), r["drops_access"].as_bool().unwrap());
     }
 
+    for r in list(&v["chain_refusals"]) {
+        let chain: Vec<Vec<u8>> = list(&r["chain"]).iter().map(unhex).collect();
+        let err = pin.advance(&chain).expect_err(s(&r["name"]));
+        assert!(
+            format!("{err:?}").starts_with(s(&r["error"])),
+            "{}: {err:?}",
+            s(&r["name"])
+        );
+    }
+
     let m = list(&v["members"]);
     let agreement =
         AgreementKey::from_secret_bytes(&fixed(&m[0]["agreement_secret"])).expect("key");
     let pair = pair_secret(&agreement, phone, computer).expect("pair");
+    assert_eq!(unhex(&v["pair"]["pair_secret"]).len(), 32);
     assert_eq!(
         pair.slot_id().to_vec(),
         unhex(&v["pair"]["pair_secret_slot_id"])

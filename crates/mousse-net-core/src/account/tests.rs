@@ -195,7 +195,10 @@ fn first_use_pins_the_newest_link_and_keeps_the_previous_key_until_its_time() {
     assert_eq!(pin.generation, 2);
     assert_eq!(pin.key, k2.public_key());
     let old = key_id(&k1.public_key());
-    assert_eq!(pin.key_for(&old, UnixTime(T)), Some(&k1.public_key()));
+    assert_eq!(
+        pin.key_for(&old, UnixTime(T)),
+        Some((&k1.public_key(), Some(UnixTime(T + DAY))))
+    );
     assert_eq!(pin.key_for(&old, UnixTime(T + DAY)), None);
     assert_eq!(KeyPin::decode(&pin.to_cbor()).unwrap(), pin);
 }
@@ -229,7 +232,8 @@ fn a_rotation_counts_only_when_the_pinned_key_signed_it() {
 fn a_new_chain_is_key_changed_and_a_shorter_one_changes_nothing() {
     let (k1, k2, other) = (soft(0x31), soft(0x32), soft(0x34));
     let pin = KeyPin::first_use(&[genesis(&k1), rotate(&k1, &k2, 2, T)]).unwrap();
-    assert_eq!(pin.advance(&[genesis(&other)]), Ok(pin.clone()));
+    // A new root, even one shorter than the pinned chain, is a new chain.
+    assert_eq!(pin.advance(&[genesis(&other)]), Err(ChainError::KeyChanged));
     assert_eq!(
         pin.advance(&[genesis(&other), rotate(&other, &soft(0x36), 2, T)]),
         Err(ChainError::KeyChanged)
@@ -316,17 +320,17 @@ fn a_list_that_does_not_name_this_device_as_it_is_drops_access() {
     let (key, c, p) = (soft(0x31), computer(), phone());
     let bytes = list(&key, vec![p.listed()], (1, 1)).sign(&key);
     let err = check(&bytes, &pin_of(&key), &c.me(), None).unwrap_err();
-    assert_eq!(err, ListError::NotMember);
+    assert!(matches!(err, ListError::NotMember(_)), "{err:?}");
     assert!(err.drops_access());
 
     // Named, but with another agreement key than this device holds.
     let bytes = list(&key, vec![p.listed(), c.listed()], (1, 1)).sign(&key);
     let mut me = c.me();
     me.agreement = agreement(0x55).public_key();
-    assert_eq!(
+    assert!(matches!(
         check(&bytes, &pin_of(&key), &me, None),
-        Err(ListError::NotMember)
-    );
+        Err(ListError::NotMember(_))
+    ));
 }
 
 #[test]
@@ -505,4 +509,99 @@ fn pair_material_needs_a_client_and_a_computer_on_one_account_and_our_key() {
         pair_secret(&c.agreement, ps, cs).unwrap().slot_id(),
         pair_secret(&c.agreement, &ps2, &cs2).unwrap().slot_id()
     );
+}
+
+#[test]
+fn a_zero_epoch_or_sequence_is_refused() {
+    let (key, c) = (soft(0x31), computer());
+    for order in [(0, 1), (1, 0)] {
+        let bytes = list(&key, vec![c.listed()], order).sign(&key);
+        assert!(
+            matches!(
+                check(&bytes, &pin_of(&key), &c.me(), None),
+                Err(ListError::Format(_))
+            ),
+            "{order:?}"
+        );
+    }
+}
+
+#[test]
+fn a_same_order_list_cannot_move_expiry_backward() {
+    let (key, c) = (soft(0x31), computer());
+    let pin = pin_of(&key);
+    let l = list(&key, vec![c.listed()], (3, 4));
+    let v = check(&l.sign(&key), &pin, &c.me(), None).unwrap();
+    let mut earlier = l.clone();
+    earlier.not_after = UnixTime(T + DAY - 1);
+    assert_eq!(
+        check(&earlier.sign(&key), &pin, &c.me(), Some(&v.last())),
+        Err(ListError::Stale)
+    );
+    // The same list again is fine.
+    assert!(check(&l.sign(&key), &pin, &c.me(), Some(&v.last())).is_ok());
+}
+
+#[test]
+fn grants_from_the_previous_key_end_at_its_previous_until() {
+    let (k1, k2, c) = (soft(0x31), soft(0x32), computer());
+    let pin = KeyPin::first_use(&[genesis(&k1), rotate(&k1, &k2, 2, T + 3600)]).unwrap();
+    let old = check(
+        &list(&k1, vec![c.listed()], (1, 1)).sign(&k1),
+        &pin,
+        &c.me(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(old.not_after, UnixTime(T + 3600));
+    assert_eq!(old.last().not_after, UnixTime(T + DAY));
+    let new = check(
+        &list(&k2, vec![c.listed()], (1, 2)).sign(&k2),
+        &pin,
+        &c.me(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(new.not_after, UnixTime(T + DAY));
+}
+
+#[test]
+fn a_list_without_this_device_still_moves_the_checkpoint() {
+    // After order 8 leaves this computer out, order 7 must not count again.
+    let (key, c, p) = (soft(0x31), computer(), phone());
+    let pin = pin_of(&key);
+    let v7 = check(
+        &list(&key, vec![p.listed(), c.listed()], (1, 7)).sign(&key),
+        &pin,
+        &c.me(),
+        None,
+    )
+    .unwrap();
+    let err = check(
+        &list(&key, vec![p.listed()], (1, 8)).sign(&key),
+        &pin,
+        &c.me(),
+        Some(&v7.last()),
+    )
+    .unwrap_err();
+    let ListError::NotMember(checkpoint) = err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(
+        checkpoint.order,
+        Order {
+            epoch: 1,
+            sequence: 8
+        }
+    );
+    let replay = list(&key, vec![p.listed(), c.listed()], (1, 7)).sign(&key);
+    assert_eq!(
+        check(&replay, &pin, &c.me(), Some(&checkpoint)),
+        Err(ListError::Stale)
+    );
+}
+
+#[test]
+fn lists_live_at_most_a_day() {
+    assert_eq!(ACCOUNT_LIST_MAX_LIFETIME_SECS, 86_400);
 }

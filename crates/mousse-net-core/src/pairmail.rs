@@ -49,6 +49,12 @@ impl PairSecret {
         Self(Zeroizing::new(bytes))
     }
 
+    /// The raw secret, for test vectors only.
+    #[cfg(test)]
+    pub(crate) fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
     /// HKDF-SHA256 (empty salt) of this secret with `info`: every
     /// derivation here, and the account caller key's (`account.rs`).
     pub(crate) fn expand(&self, info: &[u8]) -> Zeroizing<[u8; 32]> {

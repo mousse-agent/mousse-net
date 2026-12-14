@@ -242,6 +242,7 @@ pub(super) fn account_vectors() -> J {
                 "epoch": l.order.epoch,
                 "sequence": l.order.sequence,
                 "members_digest": hex(&l.members_digest),
+                "not_after": l.not_after.0,
             })),
             "error": error_name(err),
             "drops_access": err.drops_access(),
@@ -293,10 +294,7 @@ pub(super) fn account_vectors() -> J {
     refuse(
         "same_order_other_members",
         with(&|l| l.members = vec![computer.listed()]).sign(&key2),
-        Some(Last {
-            order: list.order,
-            members_digest: verified.members_digest,
-        }),
+        Some(verified.last()),
         now,
     );
     refuse(
@@ -311,6 +309,62 @@ pub(super) fn account_vectors() -> J {
         None,
         now,
     );
+    refuse(
+        "zero_epoch",
+        with(&|l| l.order.epoch = 0).sign(&key2),
+        None,
+        now,
+    );
+    refuse(
+        "zero_sequence",
+        with(&|l| l.order.sequence = 0).sign(&key2),
+        None,
+        now,
+    );
+    refuse(
+        "same_order_earlier_not_after",
+        with(&|l| l.not_after = UnixTime(T + DAY - 1)).sign(&key2),
+        Some(verified.last()),
+        now,
+    );
+    // A member statement signed by a key other than its own identity key.
+    let forged_member = {
+        let record = phone.signed.statement().to_cbor();
+        let sig = thief.sign_raw(&record);
+        cbor::encode(&Value::Map(vec![
+            (1, Value::Bytes(record)),
+            (2, Value::Bytes(sig.as_bytes().to_vec())),
+        ]))
+    };
+    let unsigned_member = {
+        let mut members = vec![(1u64, Value::Bytes(computer.signed.envelope().to_vec()))];
+        members.push((2, Value::Text(computer.platform.into())));
+        let rec = cbor::encode(&Value::Map(vec![
+            (1, Value::Text(DEVICES_DOMAIN.into())),
+            (2, Value::Bytes(list.key_id.to_vec())),
+            (3, Value::Bytes(ACCOUNT.0.to_vec())),
+            (4, Value::Uint(list.order.epoch)),
+            (5, Value::Uint(list.order.sequence)),
+            (6, Value::Uint(list.issued_at.0)),
+            (7, Value::Uint(list.not_after.0)),
+            (
+                8,
+                Value::Array(vec![
+                    Value::Map(members),
+                    Value::Map(vec![
+                        (1, Value::Bytes(forged_member)),
+                        (2, Value::Text(phone.platform.into())),
+                    ]),
+                ]),
+            ),
+        ]));
+        let sig = key2.sign_raw(&rec);
+        cbor::encode(&Value::Map(vec![
+            (1, Value::Bytes(rec)),
+            (2, Value::Bytes(sig.as_bytes().to_vec())),
+        ]))
+    };
+    refuse("unsigned_member", unsigned_member, None, now);
     let stranger = Device::new(
         "stranger",
         0x40,
@@ -364,6 +418,7 @@ pub(super) fn account_vectors() -> J {
         "pair": {
             "client": "phone",
             "computer": "computer",
+            "pair_secret": hex(pair.as_bytes()),
             "pair_secret_slot_id": hex(&pair.slot_id()),
             "slot_key": hex(&*pair.slot_key()),
             "caller_secret": hex(&*caller.secret_bytes()),
@@ -371,5 +426,60 @@ pub(super) fn account_vectors() -> J {
             "caller_fingerprint": hex(&caller.public_key().fingerprint()),
         },
         "list_refusals": refusals,
+        "chain_refusals": chain_refusals(&key1, &key2, &thief, &pin),
     })
+}
+
+/// Chain refusals: each `chain` is checked with [`KeyPin::advance`] from
+/// the vectors' pin (generation 2).
+fn chain_refusals(key1: &SoftwareKey, key2: &SoftwareKey, thief: &SoftwareKey, pin: &KeyPin) -> J {
+    let genesis = |k: &SoftwareKey| {
+        KeyLink {
+            signer: key_id(&k.public_key()),
+            generation: 1,
+            key: k.public_key(),
+            issued_at: UnixTime(T - 30 * DAY),
+            previous_until: UnixTime(T - 30 * DAY),
+        }
+        .sign(k)
+    };
+    let link = |signer: &SoftwareKey, named: &SoftwareKey, key: &SoftwareKey, generation: u64| {
+        KeyLink {
+            signer: key_id(&named.public_key()),
+            generation,
+            key: key.public_key(),
+            issued_at: UnixTime(T),
+            previous_until: UnixTime(T),
+        }
+        .sign(signer)
+    };
+    let cases: Vec<(&str, Vec<Vec<u8>>)> = vec![
+        (
+            // Generation 3 names generation 2 as signer, but the thief signed it.
+            "forged_rotation",
+            vec![
+                genesis(key1),
+                link(key1, key1, key2, 2),
+                link(thief, key2, thief, 3),
+            ],
+        ),
+        // A new root after a lost key, shorter than the pinned chain.
+        ("new_shorter_root", vec![genesis(thief)]),
+    ];
+    J::Array(
+        cases
+            .into_iter()
+            .map(|(name, chain)| {
+                let err = pin
+                    .advance(&chain)
+                    .expect_err("a chain refusal must be refused");
+                let debug = format!("{err:?}");
+                json!({
+                    "name": name,
+                    "chain": chain.iter().map(|e| hex(e)).collect::<Vec<_>>(),
+                    "error": debug.split('(').next().unwrap_or_default(),
+                })
+            })
+            .collect(),
+    )
 }

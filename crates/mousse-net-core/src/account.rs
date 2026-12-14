@@ -41,8 +41,10 @@ pub const DEVICES_DOMAIN: &str = "mousse-plus-devices-v1";
 /// Domain of an account key chain link.
 pub const ACCOUNT_KEY_DOMAIN: &str = "mousse-plus-account-key-v1";
 
-/// The longest a device list may be valid: `not after − issued at`.
-pub const ACCOUNT_LIST_MAX_LIFETIME_SECS: u64 = 604_800;
+/// The longest a device list may be valid: `not after − issued at`. The
+/// owner's offline limit: a computer that cannot reach Plus fails closed
+/// after it (design §5.3).
+pub const ACCOUNT_LIST_MAX_LIFETIME_SECS: u64 = 86_400;
 /// The most members a device list may name.
 pub const ACCOUNT_MEMBERS_MAX: usize = 64;
 /// The most links an account key chain may hold.
@@ -474,6 +476,9 @@ pub struct KeyPin {
     pub key: PublicKey,
     /// The previous generation's key and until when lists it signed count.
     pub previous: Option<(PublicKey, UnixTime)>,
+    /// The key ids of generations 1 to `generation`: a later chain must
+    /// start with exactly these, or it is a new chain.
+    pub history: Vec<KeyId>,
 }
 
 impl KeyPin {
@@ -487,6 +492,7 @@ impl KeyPin {
             generation: last.generation,
             key: last.key,
             previous,
+            history: links.iter().map(|l| key_id(&l.key)).collect(),
         }
     }
 
@@ -496,33 +502,41 @@ impl KeyPin {
         Ok(Self::of(&verify_chain(chain)?))
     }
 
-    /// Follow a chained rotation. The chain must still hold the pinned key
-    /// at the pinned generation; a chain that ends at or below the pin
-    /// changes nothing.
+    /// Follow a chained rotation. The chain must start with the pinned
+    /// chain (every generation up to the shorter of the two); anything
+    /// else is a new chain, [`ChainError::KeyChanged`]. A genuine prefix
+    /// that ends at or below the pin changes nothing.
     pub fn advance(&self, chain: &[Vec<u8>]) -> Result<Self, ChainError> {
         let links = verify_chain(chain)?;
+        let prefix_differs = links
+            .iter()
+            .zip(&self.history)
+            .any(|(link, id)| key_id(&link.key) != *id);
         let at = (self.generation - 1) as usize;
-        match links.get(at) {
-            None => Ok(self.clone()),
-            Some(link) if link.key != self.key => Err(ChainError::KeyChanged),
-            Some(_) if links.len() == at + 1 => Ok(self.clone()),
-            Some(_) => Ok(Self::of(&links)),
+        if prefix_differs || links.get(at).is_some_and(|l| l.key != self.key) {
+            return Err(ChainError::KeyChanged);
         }
+        if links.len() <= at + 1 {
+            return Ok(self.clone());
+        }
+        Ok(Self::of(&links))
     }
 
-    /// The key a list naming `id` must verify under at `now`, if any.
-    pub fn key_for(&self, id: &KeyId, now: UnixTime) -> Option<&PublicKey> {
+    /// The key a list naming `id` must verify under at `now`, if any, and
+    /// for the previous key the time its lists stop counting.
+    pub fn key_for(&self, id: &KeyId, now: UnixTime) -> Option<(&PublicKey, Option<UnixTime>)> {
         if *id == key_id(&self.key) {
-            return Some(&self.key);
+            return Some((&self.key, None));
         }
         match &self.previous {
-            Some((key, until)) if now < *until && *id == key_id(key) => Some(key),
+            Some((key, until)) if now < *until && *id == key_id(key) => Some((key, Some(*until))),
             _ => None,
         }
     }
 
     /// The canonical CBOR, for storing the pin: `{1: generation, 2: key,
-    /// 3: previous key (optional), 4: previous until (with 3)}`.
+    /// 3: previous key (optional), 4: previous until (with 3), 5: the key
+    /// ids of generations 1 to `generation`}`.
     pub fn to_cbor(&self) -> Vec<u8> {
         let mut map = vec![
             (1, Value::Uint(self.generation)),
@@ -532,6 +546,15 @@ impl KeyPin {
             map.push((3, Value::Bytes(key.as_bytes().to_vec())));
             map.push((4, Value::Uint(until.0)));
         }
+        map.push((
+            5,
+            Value::Array(
+                self.history
+                    .iter()
+                    .map(|id| Value::Bytes(id.to_vec()))
+                    .collect(),
+            ),
+        ));
         cbor::encode(&Value::Map(map))
     }
 
@@ -548,11 +571,23 @@ impl KeyPin {
             Some(_) => return Err(AccountError::Format(FieldError::WrongType(3))),
             None => None,
         };
+        let history: Vec<KeyId> = f
+            .array(5)?
+            .into_iter()
+            .map(|v| match v {
+                Value::Bytes(b) => b.try_into().map_err(|_| FieldError::Invalid(5)),
+                _ => Err(FieldError::WrongType(5)),
+            })
+            .collect::<Result<_, _>>()?;
         f.finish()?;
+        if history.len() as u64 != generation || history.last() != Some(&key_id(&pinned)) {
+            return Err(AccountError::Format(FieldError::Invalid(5)));
+        }
         Ok(Self {
             generation,
             key: pinned,
             previous,
+            history,
         })
     }
 }
@@ -647,13 +682,16 @@ pub struct Me {
     pub kind: AccountKind,
 }
 
-/// What a device remembers of the last list it accepted.
+/// What a device remembers of the newest list it authenticated (its
+/// replay checkpoint), kept across drops and expiry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Last {
     /// Its order.
     pub order: Order,
     /// SHA-256 of its members (the canonical CBOR of key 8).
     pub members_digest: [u8; 32],
+    /// Its own `not after`: a list at the same order may not move it back.
+    pub not_after: UnixTime,
 }
 
 /// A list that passed every check of §5.1.
@@ -663,8 +701,12 @@ pub struct VerifiedList {
     pub order: Order,
     /// When Plus signed it.
     pub issued_at: UnixTime,
-    /// When it stops counting: the account grants' expiry.
+    /// When it stops counting: the account grants' expiry. For a list
+    /// signed by the previous key, no later than that key's `previous
+    /// until`.
     pub not_after: UnixTime,
+    /// The list's own `not after` (key 7).
+    pub list_not_after: UnixTime,
     /// Every member, this device included.
     pub members: Vec<ListMember>,
     /// SHA-256 of key 8.
@@ -677,6 +719,7 @@ impl VerifiedList {
         Last {
             order: self.order,
             members_digest: self.members_digest,
+            not_after: self.list_not_after,
         }
     }
 
@@ -712,7 +755,8 @@ pub enum ListError {
     Lifetime,
     /// Step 3: the list is for another account.
     OtherAccount,
-    /// Step 4: the order is below the last accepted one.
+    /// Step 4: the order is below the last accepted one, or the same with
+    /// an earlier `not after`.
     Stale,
     /// Step 4: the order equals the last accepted one with other members.
     Inconsistent,
@@ -725,8 +769,10 @@ pub enum ListError {
     Duplicate,
     /// Step 5: more than [`ACCOUNT_MEMBERS_MAX`] members.
     TooMany,
-    /// Step 6: the list does not name this device as it is.
-    NotMember,
+    /// Step 6: the list does not name this device as it is. It passed
+    /// every other check, so its checkpoint replaces the last one: an
+    /// older list that named this device never counts again.
+    NotMember(Last),
 }
 
 impl ListError {
@@ -736,7 +782,7 @@ impl ListError {
     pub fn drops_access(self) -> bool {
         matches!(
             self,
-            ListError::OtherAccount | ListError::Inconsistent | ListError::NotMember
+            ListError::OtherAccount | ListError::Inconsistent | ListError::NotMember(_)
         )
     }
 }
@@ -757,7 +803,7 @@ impl fmt::Display for ListError {
             ListError::MemberAccount(i) => write!(f, "device list member {i}: another account"),
             ListError::Duplicate => f.write_str("device list members repeat or are out of order"),
             ListError::TooMany => f.write_str("device list has too many members"),
-            ListError::NotMember => f.write_str("device list does not name this device"),
+            ListError::NotMember(_) => f.write_str("device list does not name this device"),
         }
     }
 }
@@ -783,6 +829,12 @@ pub fn verify_list(
         epoch: f.uint(4).map_err(field)?,
         sequence: f.uint(5).map_err(field)?,
     };
+    if order.epoch == 0 {
+        return Err(field(FieldError::Invalid(4)));
+    }
+    if order.sequence == 0 {
+        return Err(field(FieldError::Invalid(5)));
+    }
     let issued_at = UnixTime(f.uint(6).map_err(field)?);
     let not_after = UnixTime(f.uint(7).map_err(field)?);
     let raw_members = f.array(8).map_err(field)?;
@@ -790,7 +842,7 @@ pub fn verify_list(
     if raw_members.len() > ACCOUNT_MEMBERS_MAX {
         return Err(ListError::TooMany);
     }
-    let signer = pin.key_for(&kid, now).ok_or(ListError::UnknownKey)?;
+    let (signer, signer_until) = pin.key_for(&kid, now).ok_or(ListError::UnknownKey)?;
     if cfg!(mousse_control = "account-any-signer") {
         // Must-fail control (tests only): skip the list signature.
     } else {
@@ -825,6 +877,8 @@ pub fn verify_list(
             return Err(ListError::Stale);
         } else if order == last.order && members_digest != last.members_digest {
             return Err(ListError::Inconsistent);
+        } else if order == last.order && not_after < last.not_after {
+            return Err(ListError::Stale);
         }
     }
 
@@ -872,13 +926,18 @@ pub fn verify_list(
             && s.kind == me.kind
     });
     if !named && !cfg!(mousse_control = "account-skip-self") {
-        return Err(ListError::NotMember);
+        return Err(ListError::NotMember(Last {
+            order,
+            members_digest,
+            not_after,
+        }));
     }
 
     Ok(VerifiedList {
         order,
         issued_at,
-        not_after,
+        not_after: signer_until.map_or(not_after, |until| until.min(not_after)),
+        list_not_after: not_after,
         members,
         members_digest,
     })
