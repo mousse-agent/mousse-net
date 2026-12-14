@@ -108,7 +108,11 @@ generates. To regenerate after a deliberate change:
 
 ```
 MOUSSE_NET_WRITE_VECTORS=1 cargo test -p mousse-net-core
+MOUSSE_NET_WRITE_VECTORS=1 cargo test -p mousse-plus-client
 ```
+
+The second line rewrites `plus.json`, which `mousse-plus-client`'s
+`proto/vectors.rs` generates.
 
 Then review the diff. `crates/mousse-net-core/tests/vectors.rs` checks the
 files independently, through the public API only. `pairing-attempts.json` is
