@@ -84,6 +84,13 @@ const PLUS_FILE: &str = "plus-key.json";
 const PLUS_INSECURE_FILE: &str = "plus-key.key";
 const FILE_KEY_FILE: &str = "identity.secret";
 const PLUS_FILE_KEY_FILE: &str = "plus-key.secret";
+/// The account agreement key's record, kept like the Plus key
+/// (docs/account-trust-design.md §4.1).
+const ACCOUNT_FILE: &str = "account-key.json";
+/// The account agreement key in an owner-only file, where no keystore is used.
+const ACCOUNT_INSECURE_FILE: &str = "account-key.key";
+/// The file key of an account agreement key kept in a file.
+const ACCOUNT_FILE_KEY_FILE: &str = "account-key.secret";
 
 /// Where the identity secret is kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -461,6 +468,20 @@ impl IdentityStore {
             insecure_file: PLUS_INSECURE_FILE,
             file_key_file: PLUS_FILE_KEY_FILE,
             user_suffix: "-plus",
+            keystore: Keystore::default(),
+        }
+    }
+
+    /// The endpoint's account agreement key in `dir`: a P-256 key used
+    /// only for ECDH with the account's other devices
+    /// (docs/account-trust-design.md §7.1), kept like the Plus key.
+    pub fn account_key(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            file: ACCOUNT_FILE,
+            insecure_file: ACCOUNT_INSECURE_FILE,
+            file_key_file: ACCOUNT_FILE_KEY_FILE,
+            user_suffix: "-account",
             keystore: Keystore::default(),
         }
     }

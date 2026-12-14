@@ -40,11 +40,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
+use mousse_net_core::account::{AccountKind, Me, VerifiedList};
 use mousse_net_core::authz::{ConnectionGate, GateState, Traffic, Verdict};
 use mousse_net_core::control::{AuthorizedState, ControlMessage};
 use mousse_net_core::grants::{
-    validate_name, Denial, Grant, GrantError, GrantEvent, GrantId, GrantTable, NewGrant, OwnerRef,
-    Role,
+    validate_name, Denial, Grant, GrantError, GrantEvent, GrantId, GrantSource, GrantTable,
+    NewGrant, OwnerRef, Role,
 };
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::MuxRole;
@@ -458,6 +459,10 @@ struct Inner<F: CodeExchangeFactory> {
     store: Option<GrantStore>,
     /// The last save failed; the ticker retries it.
     unsaved: bool,
+    /// When the account grants end on the monotonic clock
+    /// (docs/account-trust-design.md §5.3): checked at the gate and by the
+    /// ticker, so a wall clock set back cannot keep them.
+    account_deadline: Option<Millis>,
     /// An enrollment is in force but its save could not be made durable
     /// (see [`EnrollmentSaveError::Unsettled`]). No grant is served until a
     /// save works.
@@ -522,7 +527,9 @@ fn run_hook(slot: &Mutex<Option<PairingHook>>) {
     }
 }
 
-/// A host. Cheap to clone; all clones share state.
+/// The refusal [`Host::remove_grant_of`] gives for an account grant.
+pub const MANAGED_BY_ACCOUNT: &str = "managed_by_account";
+
 /// What [`Host::remove_grant_of`] removed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RemovedGrant {
@@ -534,6 +541,7 @@ pub struct RemovedGrant {
     pub still_granted: bool,
 }
 
+/// A host. Cheap to clone; all clones share state.
 pub struct Host<F: CodeExchangeFactory = CpaceExchangeFactory> {
     shared: Arc<Shared<F>>,
 }
@@ -683,6 +691,19 @@ where
 
     fn kind_of(&self, conn: ConnectionId) -> ListenerKind {
         self.kinds.get(&conn).copied().unwrap_or(ListenerKind::Tcp)
+    }
+
+    /// Past the account grants' monotonic deadline: remove them all and
+    /// close their connections.
+    fn enforce_account_deadline(&mut self, mono: Millis) {
+        if self.account_deadline.is_some_and(|d| mono >= d) {
+            self.account_deadline = None;
+            let events = self.grants.drop_account();
+            self.apply_grant_events(events);
+            // A failed save is reported and retried by the ticker; the
+            // grants are gone in memory either way.
+            let _ = self.persist();
+        }
     }
 
     /// Remove the grants past their expiry, provisional ones too, close
@@ -1667,6 +1688,7 @@ where
                 conns: HashMap::new(),
                 store,
                 unsaved: false,
+                account_deadline: None,
                 reconcile: false,
                 paused: false,
                 suspended: HashSet::new(),
@@ -1796,6 +1818,8 @@ where
         {
             let mut inner = lock(&self.shared);
             let inner = &mut *inner;
+            // An account grant past its monotonic deadline lets nothing in.
+            inner.enforce_account_deadline(self.shared.clock.mono());
             let mut gate = ConnectionGate::open_with_limits(
                 conn,
                 peer,
@@ -2432,6 +2456,12 @@ where
             provisional,
             still_granted: provisional && inner.grants.grants().any(|g| g.identity == identity),
         };
+        // An account grant is the Plus account's to change, never this
+        // removal's (docs/account-trust-design.md §5.2).
+        let source = inner.grants.get(grant).map(|g| g.source);
+        if source.is_some_and(|s| s != GrantSource::Local) {
+            return Some((removed, Err(NetError::Refused(MANAGED_BY_ACCOUNT.into()))));
+        }
         if cfg!(mousse_control = "keep-removed-grant") {
             // The control build (tests only) reports success and changes
             // nothing.
@@ -2456,6 +2486,120 @@ where
         let events = inner.grants.remove(grant);
         inner.apply_grant_events(events);
         Some((removed, inner.persist()))
+    }
+
+    /// Bring the account grants in line with a verified device list
+    /// (docs/account-trust-design.md §5.2): client apps on it get `owner`
+    /// grants that expire with it; those that left lose theirs, and their
+    /// connections close at once with `GRANT_REVOKED`. Returns the
+    /// identities that gained an account grant, and whether the table was
+    /// saved (account grants themselves are never written to disk).
+    ///
+    /// `deadline` is when the grants end on the monotonic clock: set under
+    /// the same lock as the grants, so no grant is ever live without it, and
+    /// one already passed installs nothing. Returns first whether the list
+    /// was installed (`false`: its deadline had passed).
+    pub fn sync_account(
+        &self,
+        list: &VerifiedList,
+        me: &Me,
+        deadline: Option<Millis>,
+    ) -> (bool, Vec<IdentityPublicKey>, Result<(), NetError>) {
+        let mut inner = lock(&self.shared);
+        // Sampled under the lock: nothing between this reading and the
+        // install can let a passed deadline through.
+        let mono = self.shared.clock.mono();
+        let now = self.shared.clock.now();
+        inner.account_deadline = deadline;
+        if deadline.is_some_and(|d| mono >= d) {
+            inner.enforce_account_deadline(mono);
+            return (false, Vec::new(), Ok(()));
+        }
+        let accounted = |t: &GrantTable| -> Vec<(IdentityPublicKey, Option<UnixTime>)> {
+            t.grants()
+                .filter(|g| g.source != GrantSource::Local)
+                .map(|g| (g.identity, g.expires_at))
+                .collect()
+        };
+        let before = accounted(&inner.grants);
+        let events = inner.grants.sync_account(list, me, now);
+        let after = accounted(&inner.grants);
+        let joined = after
+            .iter()
+            .filter(|(id, _)| !before.iter().any(|(b, _)| b == id))
+            .map(|(id, _)| *id)
+            .collect();
+        inner.apply_grant_events(events);
+        let saved = if before != after {
+            inner.persist()
+        } else {
+            Ok(())
+        };
+        (true, joined, saved)
+    }
+
+    /// End every account grant at the monotonic time `deadline` (or never,
+    /// `None`), whatever the wall clock says: checked at the gate and by
+    /// the ticker.
+    pub fn set_account_deadline(&self, deadline: Option<Millis>) {
+        let mut inner = lock(&self.shared);
+        let mono = self.shared.clock.mono();
+        inner.account_deadline = deadline;
+        inner.enforce_account_deadline(mono);
+    }
+
+    /// Remove, at once and before anything is saved elsewhere, every
+    /// account grant that `list` no longer backs exactly (a phone that left,
+    /// or one whose statement changed), closing its connections. Adds and
+    /// extends nothing: that waits for [`Host::sync_account`].
+    pub fn revoke_account_missing(&self, list: &VerifiedList, me: &Me) -> Result<(), NetError> {
+        let mut inner = lock(&self.shared);
+        let backed = |g: &Grant| {
+            list.members.iter().any(|m| {
+                let s = m.member.statement();
+                s.kind == AccountKind::ClientApp
+                    && s.identity != me.identity
+                    && s.identity == g.identity
+                    && g.source
+                        == GrantSource::Account {
+                            account: s.account,
+                            endpoint: s.endpoint,
+                            agreement: s.agreement,
+                        }
+            })
+        };
+        let gone: Vec<GrantId> = inner
+            .grants
+            .grants()
+            .filter(|g| g.source != GrantSource::Local && !backed(g))
+            .map(|g| g.id)
+            .collect();
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let events: Vec<GrantEvent> = gone
+            .into_iter()
+            .flat_map(|id| inner.grants.remove(id))
+            .collect();
+        inner.apply_grant_events(events);
+        inner.persist()
+    }
+
+    /// Remove every account grant and close its connections: this device
+    /// left its account, or account access is off.
+    pub fn drop_account(&self) -> Result<(), NetError> {
+        let mut inner = lock(&self.shared);
+        let had = inner
+            .grants
+            .grants()
+            .any(|g| g.source != GrantSource::Local);
+        let events = inner.grants.drop_account();
+        inner.apply_grant_events(events);
+        if had {
+            inner.persist()
+        } else {
+            Ok(())
+        }
     }
 
     /// Tests: commit the provisional grant `grant` now, as its device's
@@ -2796,6 +2940,7 @@ async fn ticker<F: CodeExchangeFactory>(shared: Weak<Shared<F>>) {
         let mono = shared.clock.mono();
         let mut inner = lock(&shared);
         inner.expire_grants(now);
+        inner.enforce_account_deadline(mono);
         inner.reread_suspended();
         let actions = inner.pairing.tick(now);
         inner.apply(actions);
@@ -3206,6 +3351,167 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), fut)
             .await
             .unwrap_or_else(|_| panic!("timed out: {what}"))
+    }
+
+    #[tokio::test]
+    async fn account_grants_past_their_deadline_are_never_installed() {
+        use mousse_net_core::account::{
+            AccountId, AccountKind, EndpointId, ListMember, Me, MemberStatement, Order,
+            SignedMember, VerifiedList,
+        };
+        let clock = Arc::new(ManualClock::new());
+        let config = HostConfig {
+            name: "desk".into(),
+            state_dir: None,
+            owner: OwnerRef([1; OwnerRef::LEN]),
+            limits: Limits::DEFAULT,
+            clock: clock.clone(),
+            ticket_identity: None,
+            streams: None,
+        };
+        let key = Arc::new(SoftwareKey::generate(&mut os_rng()));
+        let (host, _events) = Host::new(key, config, CpaceExchangeFactory).unwrap();
+        let member = |k: &SoftwareKey, e: u8, kind| {
+            let st = MemberStatement {
+                account: AccountId([5; 16]),
+                endpoint: EndpointId([e; 16]),
+                plus_key: k.public_key(),
+                identity: k.public_key(),
+                agreement: k.public_key(),
+                kind,
+                issued_at: clock.now(),
+            };
+            SignedMember::sign(st, k).unwrap()
+        };
+        let (me_key, phone_key) = (
+            SoftwareKey::generate(&mut os_rng()),
+            SoftwareKey::generate(&mut os_rng()),
+        );
+        let me_m = member(&me_key, 1, AccountKind::Computer);
+        let s = me_m.statement();
+        let me = Me {
+            account: s.account,
+            endpoint: s.endpoint,
+            identity: s.identity,
+            agreement: s.agreement,
+            kind: s.kind,
+        };
+        let not_after = UnixTime(clock.now().0 + 3_600);
+        let list = VerifiedList {
+            order: Order {
+                epoch: 1,
+                sequence: 1,
+            },
+            issued_at: clock.now(),
+            not_after,
+            list_not_after: not_after,
+            members: [me_m, member(&phone_key, 2, AccountKind::ClientApp)]
+                .into_iter()
+                .map(|member| ListMember {
+                    member,
+                    platform: "Android".into(),
+                })
+                .collect(),
+            members_digest: [0; 32],
+        };
+        // A deadline already passed: nothing is installed, not for a moment.
+        clock.advance_mono(10_000);
+        let past = Millis(clock.mono().0 - 1);
+        let (accepted, joined, _) = host.sync_account(&list, &me, Some(past));
+        assert!(!accepted);
+        assert!(joined.is_empty());
+        assert!(!host
+            .grants()
+            .iter()
+            .any(|g| g.identity == phone_key.public_key()));
+        // A deadline ahead: installed with it.
+        let ahead = Millis(clock.mono().0 + 60_000);
+        let (accepted, joined, _) = host.sync_account(&list, &me, Some(ahead));
+        assert!(accepted);
+        assert_eq!(joined, vec![phone_key.public_key()]);
+    }
+
+    #[tokio::test]
+    async fn account_grants_end_at_the_monotonic_deadline_whatever_the_wall_clock() {
+        use mousse_net_core::account::{
+            AccountId, AccountKind, EndpointId, ListMember, Me, MemberStatement, Order,
+            SignedMember, VerifiedList,
+        };
+        let clock = Arc::new(ManualClock::new());
+        let config = HostConfig {
+            name: "desk".into(),
+            state_dir: None,
+            owner: OwnerRef([1; OwnerRef::LEN]),
+            limits: Limits::DEFAULT,
+            clock: clock.clone(),
+            ticket_identity: None,
+            streams: None,
+        };
+        let key = Arc::new(SoftwareKey::generate(&mut os_rng()));
+        let (host, _events) = Host::new(key, config, CpaceExchangeFactory).unwrap();
+        let member = |k: &SoftwareKey, e: u8, kind| {
+            let st = MemberStatement {
+                account: AccountId([5; 16]),
+                endpoint: EndpointId([e; 16]),
+                plus_key: k.public_key(),
+                identity: k.public_key(),
+                agreement: k.public_key(),
+                kind,
+                issued_at: clock.now(),
+            };
+            SignedMember::sign(st, k).unwrap()
+        };
+        let (me_key, phone_key) = (
+            SoftwareKey::generate(&mut os_rng()),
+            SoftwareKey::generate(&mut os_rng()),
+        );
+        let me_m = member(&me_key, 1, AccountKind::Computer);
+        let phone = member(&phone_key, 2, AccountKind::ClientApp);
+        let s = me_m.statement();
+        let me = Me {
+            account: s.account,
+            endpoint: s.endpoint,
+            identity: s.identity,
+            agreement: s.agreement,
+            kind: s.kind,
+        };
+        let not_after = UnixTime(clock.now().0 + 60);
+        let list = VerifiedList {
+            order: Order {
+                epoch: 1,
+                sequence: 1,
+            },
+            issued_at: clock.now(),
+            not_after,
+            list_not_after: not_after,
+            members: [me_m, phone]
+                .into_iter()
+                .map(|member| ListMember {
+                    member,
+                    platform: "Android".into(),
+                })
+                .collect(),
+            members_digest: [0; 32],
+        };
+        host.sync_account(&list, &me, None).2.unwrap();
+        let has = |h: &Host| {
+            h.grants()
+                .iter()
+                .any(|g| g.identity == phone_key.public_key())
+        };
+        assert!(has(&host));
+        host.set_account_deadline(Some(Millis(clock.mono().0 + 60_000)));
+        // The wall clock goes back an hour; a minute passes.
+        clock.advance(-3_600);
+        clock.advance_mono(61_000);
+        let start = std::time::Instant::now();
+        while has(&host) {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "the host never ended it"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 
     struct Live {
