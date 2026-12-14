@@ -207,7 +207,7 @@ value stops startup with a message naming the variable.
 
 | Variable | Default | What it sets |
 |---|---|---|
-| `MOUSSE_NET_PLUS_URL` | unset (no Plus) | The Plus origin, `https://host[:port]` with no path. Plus is not a trust anchor, so the platform verifier checks it and nothing is pinned. Debug builds also take `http://` on a loopback address, for the test stand-in. |
+| `MOUSSE_NET_PLUS_URL` | unset (no Plus) | The Plus origin, `https://host[:port]` with no path. The platform verifier checks it and nothing is pinned at the TLS layer: the account device list, the only Plus statement that grants access, is checked by signature (`account-trust-design.md` §4.3). Debug builds also take `http://` on a loopback address, for the test stand-in. |
 
 ## Relay
 

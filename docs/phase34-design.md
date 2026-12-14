@@ -1,7 +1,10 @@
 # Phase 3 and 4 design: the relay and the engine's side of Plus
 
 Status: **frozen** (2026-11-19), after three council rounds and the final
-review. Scope: PLAN "Phase 3" (self-hosted relay) and the engine's part of
+review. **Amended 2026-12-14** by `docs/account-trust-design.md`: Plus is
+now a trust anchor for one thing, the signed account device list that lets
+an account's client apps reach its computers (A.1, A.2, A.3, B.12, B.16 and
+Decision 1 changed; each change says so). Scope: PLAN "Phase 3" (self-hosted relay) and the engine's part of
 "Phase 4" (the hosted relay, the helper's Plus client and "remove on all
 my hosts"), and PLAN §5. Phase 5 onward, including the browser relay
 profile (WSS with Web PKI, ACME IP certificates), is out of scope.
@@ -61,11 +64,16 @@ follow the plan; sections about Plus's internals are left out.
 
 **Plus may never:**
 
-- add, change or remove a grant or a pin on any endpoint. No endpoint
-  accepts anything Plus signs or serves as authority over trust: a
-  manifest counts only if the pinned host signed it, and a removal only if
-  an owner-role device signed it (§B.11, Part D). Unlinking an endpoint
-  from an account only stops Plus services for it;
+- add, change or remove a grant or a pin on any endpoint, **except account
+  grants** (amended 2026-12-14, `account-trust-design.md`): a computer
+  linked to an account gives full access to that account's client apps
+  from a device list signed by a pinned account key, and only while that
+  list is fresh and names the computer itself. Nothing else Plus signs or
+  serves is authority over trust: a manifest counts only if the pinned
+  host signed it, a removal only if an owner-role device signed it (§B.11,
+  Part D), and computers never trust each other through the account.
+  Unlinking an endpoint stops Plus services for it and, for a client app,
+  ends its account grants;
 - read directory or mailbox contents. Plus never receives the keys;
 - name an account in anything a relay sees. Blocks and admission tokens
   carry no account, email or endpoint id;
@@ -83,8 +91,11 @@ fetched; the IP of anyone reading a directory slot.
 
 - **Transport:** HTTPS, TLS 1.3, Web PKI at the Plus origin, not behind a
   logging proxy. The base URL is the setting `MOUSSE_NET_PLUS_URL` on the
-  helper and `MOUSSE_NET_RELAY_PLUS_URL` on a hosted relay. Plus is not a
-  trust anchor (A.1), so clients use the platform verifier and no pin.
+  helper and `MOUSSE_NET_RELAY_PLUS_URL` on a hosted relay. Clients use the
+  platform verifier and no TLS pin: the one thing Plus serves that grants
+  access, the account device list, is checked by its signature against a
+  pinned key chain, never by the transport (amended 2026-12-14,
+  `account-trust-design.md` §4.3).
 - **Bodies:** `Content-Type: application/cbor`. Each body is one canonical
   CBOR map as wire.md §3 defines it. A request body is at most
   `REQUEST_MAX` = 16 384 bytes (fixed), except `POST /v1/relay/report`,
@@ -232,6 +243,7 @@ report bodies are signed envelopes under that key (A.9).
 |---|---|
 | Unlink an endpoint | Bearer tokens, admission renewals and new blocks stop at once. Blocks already held (at most a current and a pending per class and handle, on one relay) run out or expire. A live relay registration ends when its admission token has expired and it holds no usable block (§B.4): at most one admission token lifetime (1 h by default) or the held blocks' expiry, whichever is later. Its directory slots and inbox are deleted. |
 | Remove a deposit token from an inbox | Deposits with it, and state queries with it, are `unauthorized` at once; its waiting messages are deleted. |
+| Unlink a client app, or delete the account (added 2026-12-14) | Its account grants end on every online computer within seconds (long-poll), and on a computer that cannot reach Plus at the device list's `not after` (`account-trust-design.md` §6.3). |
 
 ## A.4 Accounts and endpoints API
 
@@ -625,7 +637,12 @@ the Plus plan.
 1. **Plus can never add trust or read traffic.** It holds ciphertext only
    for the directory and mailbox, and signs only relay leases and relay
    admission tokens. Nothing Plus signs or serves is accepted by an
-   endpoint as a grant, a pin, a manifest or a removal (§A.1).
+   endpoint as a grant, a pin, a manifest or a removal (§A.1). **Reversed
+   in part (2026-12-14, owner's decision):** Plus may now sign an account
+   device list, from which a computer grants full access to the account's
+   client apps (`account-trust-design.md`). It still never reads traffic,
+   never signs a manifest or a removal, and never makes computers trust
+   each other.
 2. **The helper is Plus's only client among the user's devices.** The app
    reaches Plus through the helper's app channel, and opens the Plus
    website in a browser. Each endpoint links with its own **Plus key**,
@@ -1064,6 +1081,11 @@ only by a typed core constructor, `IdentityRecord::manifest`, so
 
 ## B.12 Per-pairing material over the peer session
 
+*Amended 2026-12-14:* account grants have no pairing and do not use
+`mousse-keys`. Both sides derive the pair secret by ECDH of their account
+agreement keys and derive the caller key from it
+(`account-trust-design.md` §8.1); the table below then applies unchanged.
+
 Engine-owned streams have labels starting `mousse-`; the helper handles
 them and never passes them to the app. Wire minor 1 (Phase 3) adds
 `mousse-keys` and `mousse-manifest`; minor 2 (Phase 4) adds
@@ -1174,9 +1196,13 @@ gains "Relays" and "Plus".
   `status --json` reports both; `phase3.relay-hardening` checks them (control
   `relay-dumpable`), and `phase3.install` checks them in the release image
   and under the systemd unit.
-- **Threats:** Part C's table, plus: Plus can deny service but never add
-  trust; a stolen issuer key lets the thief forward relay traffic at our
-  cost until rotation, never read or authorize anything.
+- **Threats:** Part C's table, plus: Plus can deny service; a stolen issuer
+  key lets the thief forward relay traffic at our cost until rotation,
+  never read or authorize anything. **Amended 2026-12-14:** Plus, or a
+  thief of an online account signing key, can give a key it holds full
+  access to the computers linked to an account, until that key leaves the
+  key set (`account-trust-design.md` §7). It still cannot add trust between
+  computers or to a computer not linked to the account.
 
 ---
 
