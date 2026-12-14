@@ -756,9 +756,9 @@ struct Armed {
 #[derive(Debug, Default)]
 pub struct HostPunch {
     armed: Vec<Armed>,
-    /// When each grant may arm again; one entry per grant, pruned once
-    /// passed.
-    cooldown: Vec<(GrantId, Millis)>,
+    /// When each grant may arm again, and the attempt that set it; one
+    /// entry per grant, pruned once passed.
+    cooldown: Vec<(GrantId, Millis, PunchAttemptId)>,
     /// The last attempts that ended, newest last, at most [`MAX_ENDED`]:
     /// what each saw and how it ended, for [`HostPunch::report`].
     ended: Vec<(PunchAttemptId, PingStats, AttemptEnd)>,
@@ -881,7 +881,7 @@ impl HostPunch {
 
     fn expire(&mut self, now: Millis) {
         self.end_where(|a| now >= a.expires, AttemptEnd::Expired);
-        self.cooldown.retain(|(_, until)| now < *until);
+        self.cooldown.retain(|(_, until, _)| now < *until);
     }
 
     /// Disarm every attempt `gone` picks, remembering how each ended.
@@ -941,8 +941,8 @@ impl HostPunch {
         let cooling = self
             .cooldown
             .iter()
-            .find(|(g, _)| *g == req.grant && !unlimited);
-        if let Some(&(_, until)) = cooling {
+            .find(|(g, _, _)| *g == req.grant && !unlimited);
+        if let Some(&(_, until, _)) = cooling {
             return answer(AnswerStatus::Busy {
                 retry_after: until.since(now).div_ceil(1000).max(1),
             });
@@ -974,7 +974,8 @@ impl HostPunch {
             accepted.into_iter().map(|(c, _)| c.socket_addr()).collect(),
             now,
         );
-        self.cooldown.push((req.grant, now.plus(GRANT_COOLDOWN_MS)));
+        self.cooldown
+            .push((req.grant, now.plus(GRANT_COOLDOWN_MS), attempt));
         self.armed.push(Armed {
             info: ArmedInfo {
                 attempt,
@@ -1053,11 +1054,9 @@ impl HostPunch {
     /// The attempt won: disarm it.
     pub fn won(&mut self, attempt: PunchAttemptId) {
         // A win clears its grant's cooldown, so a quick return re-arms at
-        // once; a lost or expired attempt keeps it.
-        if let Some(a) = self.armed.iter().find(|a| a.info.attempt == attempt) {
-            let grant = a.info.grant;
-            self.cooldown.retain(|(g, _)| *g != grant);
-        }
+        // once; a lost or expired attempt keeps it. Keyed by the attempt,
+        // so a win reported just after the attempt expired still counts.
+        self.cooldown.retain(|(_, _, a)| *a != attempt);
         self.end_where(|a| a.info.attempt == attempt, AttemptEnd::Won);
     }
 
@@ -1471,6 +1470,19 @@ mod tests {
             AnswerStatus::Busy {
                 retry_after: (GRANT_COOLDOWN_MS - ARMED_EXPIRY_MS) / 1000
             }
+        );
+        // A win reported just after its attempt expired still clears the
+        // wait (grant 3's second attempt, armed at 1000).
+        let late = 1000 + ARMED_EXPIRY_MS;
+        assert_eq!(host.armed(), 1);
+        host.poll(&mut rng, Millis(late));
+        assert_eq!(host.armed(), 0);
+        host.won(offers[1].attempt);
+        assert_eq!(
+            arm_for(&mut host, &offers[0], &[], late + 1, 3)
+                .status
+                .code(),
+            0
         );
     }
 

@@ -62,8 +62,8 @@ release, not a precondition for it.
   and check the peer's against that pin. Anything else fails the outer
   handshake. The inner step 1 is still the authority for the peer.
 - Transport config: `grease_quic_bit` off (needed for byte-0 demux),
-  keep-alive off (the mux `PING` every 15 s keeps NAT mappings), 
-  `max_idle_timeout` 60 s, keep-alive 20 s, `initial_rtt` 100 ms, uni streams 0, datagrams
+  keep-alive 20 s (beside the mux `PING` every 15 s, so a NAT mapping or a
+  briefly paused peer does not drop the path), `max_idle_timeout` 60 s, `initial_rtt` 100 ms, uni streams 0, datagrams
   off, `max_concurrent_bidi_streams` 1, stream and connection receive
   windows 1 MiB, send window 1 MiB.
 - The caller opens bidi stream 0 and writes its inner ClientHello at once.
