@@ -319,8 +319,11 @@ code as above.
    code, except an approval with an endpoint id: Plus made that endpoint
    for this device's Plus key, so the helper takes it as its link (Plus
    keeps one endpoint per key, so a newer link could add none and is
-   ended too) and says `approved`. The person can unlink; the helper
-   never leaves an endpoint only Plus knows.
+   ended too) and says `approved`. The person can unlink. One case is
+   not covered: a cancel is local only, so if the person approves in the
+   browser after a cancel and no poll for that link is in flight, the
+   helper never hears of the endpoint Plus made. It shows only in the
+   account's device list at Plus, where it can be unlinked.
 
 Custom labels ("Alex's laptop") stay in the app; Plus knows only the
 platform and dates.
