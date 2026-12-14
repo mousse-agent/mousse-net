@@ -30,7 +30,12 @@ fn computer(end: &Endpoint, standin: &PlusStandIn, access: bool) -> App {
     app.hello();
     let link = app.call("plus.link.start", json!({}));
     standin
-        .approve(link["user_code"].as_str().unwrap())
+        .approve(
+            link["browser_url"]
+                .as_str()
+                .or(link["user_code"].as_str())
+                .unwrap(),
+        )
         .unwrap();
     app.event("plus.link", |m| m["state"] == "approved");
     app
@@ -214,7 +219,12 @@ fn a_clock_moved_back_does_not_extend_account_access() {
     app.hello();
     let link = app.call("plus.link.start", json!({}));
     standin
-        .approve(link["user_code"].as_str().unwrap())
+        .approve(
+            link["browser_url"]
+                .as_str()
+                .or(link["user_code"].as_str())
+                .unwrap(),
+        )
         .unwrap();
     app.event("plus.link", |m| m["state"] == "approved");
     let phone = device(&standin, AccountKind::ClientApp).identity;
@@ -251,7 +261,12 @@ fn computer_with_ep(
     app.hello();
     let link = app.call("plus.link.start", json!({}));
     let ep = standin
-        .approve(link["user_code"].as_str().unwrap())
+        .approve(
+            link["browser_url"]
+                .as_str()
+                .or(link["user_code"].as_str())
+                .unwrap(),
+        )
         .unwrap();
     app.event("plus.link", |m| m["state"] == "approved");
     (app, ep)
@@ -338,7 +353,12 @@ fn an_identical_list_after_the_monotonic_deadline_grants_nothing() {
     app.hello();
     let link = app.call("plus.link.start", json!({}));
     standin
-        .approve(link["user_code"].as_str().unwrap())
+        .approve(
+            link["browser_url"]
+                .as_str()
+                .or(link["user_code"].as_str())
+                .unwrap(),
+        )
         .unwrap();
     app.event("plus.link", |m| m["state"] == "approved");
     let phone = device(&standin, AccountKind::ClientApp).identity;
@@ -424,7 +444,12 @@ fn damaged_state_fails_closed_until_relinked(name: &str, damage: impl Fn(&std::p
     app.call("plus.unlink", json!({}));
     let link = app.call("plus.link.start", json!({}));
     standin
-        .approve(link["user_code"].as_str().unwrap())
+        .approve(
+            link["browser_url"]
+                .as_str()
+                .or(link["user_code"].as_str())
+                .unwrap(),
+        )
         .unwrap();
     app.event("plus.link", |m| m["state"] == "approved");
     wait_grant(&mut app, &phone, "granted again after linking again", |g| {
@@ -526,7 +551,12 @@ fn damaged_state_and_an_old_link_gone_at_plus_need_one_relink() {
     // One new link, with no unlink first (the old one is gone at Plus).
     let link = app.call("plus.link.start", json!({}));
     standin
-        .approve(link["user_code"].as_str().unwrap())
+        .approve(
+            link["browser_url"]
+                .as_str()
+                .or(link["user_code"].as_str())
+                .unwrap(),
+        )
         .unwrap();
     app.event("plus.link", |m| m["state"] == "approved");
     wait_grant(&mut app, &phone, "granted after one new link", |g| {
@@ -637,7 +667,12 @@ fn an_unlink_racing_a_grant_install_leaves_no_grant() {
     app.hello();
     let link = app.call("plus.link.start", json!({}));
     standin
-        .approve(link["user_code"].as_str().unwrap())
+        .approve(
+            link["browser_url"]
+                .as_str()
+                .or(link["user_code"].as_str())
+                .unwrap(),
+        )
         .unwrap();
     app.event("plus.link", |m| m["state"] == "approved");
     let first = device(&standin, AccountKind::ClientApp).identity;
@@ -684,7 +719,12 @@ fn a_late_unlink_leaves_a_newer_link_and_its_grants() {
     std::thread::sleep(Duration::from_millis(500));
     let link = app.call("plus.link.start", json!({}));
     let new = standin
-        .approve(link["user_code"].as_str().unwrap())
+        .approve(
+            link["browser_url"]
+                .as_str()
+                .or(link["user_code"].as_str())
+                .unwrap(),
+        )
         .unwrap();
     assert_ne!(new, old);
     let reply = app.reply(unlink);
@@ -731,7 +771,12 @@ fn an_old_expiry_never_ends_a_new_bindings_grants() {
     app.hello();
     let link = app.call("plus.link.start", json!({}));
     standin
-        .approve(link["user_code"].as_str().unwrap())
+        .approve(
+            link["browser_url"]
+                .as_str()
+                .or(link["user_code"].as_str())
+                .unwrap(),
+        )
         .unwrap();
     app.event("plus.link", |m| m["state"] == "approved");
     let phone = device(&standin, AccountKind::ClientApp).identity;
@@ -746,7 +791,12 @@ fn an_old_expiry_never_ends_a_new_bindings_grants() {
     // Linked again (a new binding): fresh grants with a fresh deadline.
     let link = app.call("plus.link.start", json!({}));
     standin
-        .approve(link["user_code"].as_str().unwrap())
+        .approve(
+            link["browser_url"]
+                .as_str()
+                .or(link["user_code"].as_str())
+                .unwrap(),
+        )
         .unwrap();
     std::thread::sleep(Duration::from_millis(500));
     wait_grant(&mut app, &phone, "granted under the new binding", |g| {

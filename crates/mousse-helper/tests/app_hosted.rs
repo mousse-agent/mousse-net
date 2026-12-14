@@ -91,8 +91,13 @@ fn funded_host(
 /// approves it).
 fn link(app: &mut App, fleet: &Fleet) {
     let started = app.call("plus.link.start", json!({}));
-    let code = started["user_code"].as_str().unwrap().to_owned();
-    assert!(fleet.plus.approve(&code).is_some());
+    // A return link is approved through its page, a typed one by code.
+    let approval = started["browser_url"]
+        .as_str()
+        .or(started["user_code"].as_str())
+        .unwrap()
+        .to_owned();
+    assert!(fleet.plus.approve(&approval).is_some());
     app.event("plus.link", |m| m["state"] == "approved");
 }
 
