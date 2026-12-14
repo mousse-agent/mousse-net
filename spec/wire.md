@@ -2146,8 +2146,9 @@ IPv6 candidate in the last place if the first 8 have none. A host keeps at most 
 It keeps at most one armed attempt per grant, and after arming one it
 answers `busy` to the next offer for the same grant until 10 s after the
 earlier one was armed (its 5 s lifetime plus 5 s backoff), with `retry
-after` set to the seconds left. Cancelling or closing does not shorten
-this.
+after` set to the seconds left. Cancelling, closing or expiring does not
+shorten this; an attempt that wins (a QUIC path through it registers)
+clears its grant's wait, so the next offer for that grant arms at once.
 A source tuple belongs to at most one armed attempt: once it is working
 for one, a packet from it for another live attempt is dropped.
 
@@ -2160,8 +2161,8 @@ for one, a packet from it for another live attempt is dropped.
   self-signed certificate for it. Both sides require a certificate from
   the peer and fail the handshake unless its key matches the peer's outer
   pin from 14.1.
-- The QUIC bit is not greased. No keep-alive (the mux `PING` keeps the
-  path), idle timeout 30 s, initial RTT 100 ms, no unidirectional streams,
+- The QUIC bit is not greased. Keep-alive every 20 s (so a NAT mapping
+  or a briefly paused peer does not drop the path), idle timeout 60 s, initial RTT 100 ms, no unidirectional streams,
   no datagrams, at most 1 bidirectional stream, 1 MiB stream and
   connection windows.
 - The caller opens bidirectional stream 0 and writes its inner TLS
