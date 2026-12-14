@@ -8,7 +8,7 @@ use mousse_net_core::cbor::Value;
 
 use crate::client::{Failure, Plus};
 use crate::http::Gate;
-use crate::proto::map;
+use crate::proto;
 
 /// The API minor that serves account trust.
 pub const ACCOUNT_MINOR: u32 = 1;
@@ -78,10 +78,7 @@ impl Plus {
         request_id: [u8; 16],
         envelope: &[u8],
     ) -> Result<(), Failure> {
-        let body = map(vec![
-            (1, Value::Bytes(request_id.to_vec())),
-            (2, Value::Bytes(envelope.to_vec())),
-        ]);
+        let body = proto::member_request(&request_id, envelope);
         self.bearer_bound(
             "/v1/account/member",
             Some(&body),
@@ -124,15 +121,7 @@ impl Plus {
         wait_secs: u64,
     ) -> Result<Vec<u8>, Failure> {
         let wait = wait_secs.min(DEVICES_WAIT_MAX_SECS);
-        let mut fields = Vec::new();
-        if let Some((epoch, sequence)) = known {
-            fields.push((1, Value::Uint(epoch)));
-            fields.push((2, Value::Uint(sequence)));
-        }
-        if wait > 0 {
-            fields.push((3, Value::Uint(wait)));
-        }
-        let body = map(fields);
+        let body = proto::devices_request(known, wait);
         let answer = self
             .bearer_bound(
                 "/v1/account/devices",

@@ -567,3 +567,23 @@ fn node_enroll_wipe_clears_text_and_bytes() {
     assert_eq!(entries[0].1, Value::Text(String::new()));
     assert_eq!(entries[1].1, Value::Array(vec![Value::Bytes(vec![])]));
 }
+
+#[test]
+fn debug_output_hides_tokens_and_handoff_codes() {
+    let answer = Answer::decode(&map(vec![
+        (1, Value::Text("secret-bearer-token".into())),
+        (2, Value::Uint(900)),
+    ]))
+    .unwrap();
+    let shown = format!("{answer:?}");
+    assert!(!shown.contains("secret-bearer-token"), "{shown}");
+    assert!(shown.contains("[1, 2]"), "{shown}");
+    let record = LinkRecord {
+        link_id: [3; 16],
+        issued_at: 9,
+        handoff: Some("BCDFGHJK".into()),
+    };
+    let shown = format!("{record:?}");
+    assert!(!shown.contains("BCDFGHJK"), "{shown}");
+    assert!(shown.contains("HandoffCode(..)"), "{shown}");
+}

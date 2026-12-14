@@ -191,7 +191,7 @@ fn handle_proof() -> J {
 fn errors() -> J {
     let cases = [
         ("handle_taken", 409u16, None),
-        ("internal", 503, Some(30u64)),
+        ("internal", 500, Some(30u64)),
     ];
     J::Array(
         cases
@@ -529,14 +529,111 @@ fn rejections() -> J {
     };
     let long_env = SignedEnvelope::sign(long.encode(), &issuer).encode();
     assert!(Block::parse(&long_env).is_err());
+    // A token request with a key the record does not define.
+    let token_extra = plus::map(vec![
+        (1, Value::Text(plus::TOKEN_DOMAIN.into())),
+        (2, Value::Bytes(vec![0x12; 16])),
+        (3, Value::Text("https://plus.example".into())),
+        (4, Value::Uint(T)),
+        (5, Value::Bytes(vec![0x13; 16])),
+        (6, Value::Uint(0)),
+    ]);
+    let token_extra_env = plus::envelope(&token_extra, &plus_key).expect("software key");
+    assert_eq!(
+        TokenRecord::open(&token_extra_env, &plus_key.public_key()),
+        Err(RecordError::Field(FieldError::Unknown(6)))
+    );
     json!([
         {"name": "link_poll_with_token_domain", "kind": "link_poll", "envelope": hex(&token_env), "error": "domain"},
-        {"name": "link_poll_unknown_key", "kind": "link_poll", "envelope": hex(&extra_env), "error": "malformed"},
+        {"name": "link_poll_handoff_wrong_type", "kind": "link_poll", "envelope": hex(&extra_env), "error": "malformed"},
         {"name": "link_poll_wrong_key", "kind": "link_poll", "envelope": hex(&wrong), "error": "signature"},
         {"name": "link_poll_undefined_key", "kind": "link_poll", "envelope": hex(&unknown_env), "error": "malformed"},
         {"name": "link_poll_handoff_outside_alphabet", "kind": "link_poll", "envelope": hex(&bad_code_env), "error": "malformed"},
+        {"name": "token_request_undefined_key", "kind": "token_request", "envelope": hex(&token_extra_env), "error": "malformed"},
         {"name": "lease_block_too_long", "kind": "lease_block", "envelope": hex(&long_env), "error": "out_of_bounds"},
     ])
+}
+
+/// The other request bodies an endpoint sends: unlink, relay admission,
+/// lease, account member and account devices. Each is checked against the
+/// map written out key by key.
+fn requests() -> J {
+    let b = |v: &[u8]| Value::Bytes(v.to_vec());
+    let request_id = [0x31; 16];
+    let reg = registration_key();
+    let relay = relay_id();
+    let proof = plus::handle_proof(&reg, &relay, &[0x12; 16]);
+    let handle = plus::handle(&relay, &reg.public_key());
+
+    let unlink = plus::unlink_request(&request_id);
+    assert_eq!(unlink, plus::map(vec![(1, b(&request_id))]));
+    let admission = plus::admission_request(&request_id, &relay, &reg.public_key(), &proof);
+    assert_eq!(
+        admission,
+        plus::map(vec![
+            (1, b(&request_id)),
+            (2, b(&relay)),
+            (3, b(reg.public_key().as_bytes())),
+            (4, b(proof.as_bytes())),
+        ])
+    );
+    let lease = plus::lease_request(&request_id, &relay, &[0x22; 16], &handle, Class::Bulk);
+    assert_eq!(
+        lease,
+        plus::map(vec![
+            (1, b(&request_id)),
+            (2, b(&relay)),
+            (3, b(&[0x22; 16])),
+            (4, b(&handle)),
+            (5, Value::Uint(1)),
+        ])
+    );
+    let statement = [0x41; 40];
+    let member = plus::member_request(&request_id, &statement);
+    assert_eq!(
+        member,
+        plus::map(vec![(1, b(&request_id)), (2, b(&statement))])
+    );
+    let devices_first = plus::devices_request(None, 0);
+    assert_eq!(devices_first, plus::map(vec![]));
+    let devices_wait = plus::devices_request(Some((3, 17)), 50);
+    assert_eq!(
+        devices_wait,
+        plus::map(vec![
+            (1, Value::Uint(3)),
+            (2, Value::Uint(17)),
+            (3, Value::Uint(50)),
+        ])
+    );
+    json!({
+        "unlink": {"request_id": hex(&request_id), "body": hex(&unlink)},
+        "relay_admission": {
+            "request_id": hex(&request_id),
+            "relay_id": hex(&relay),
+            "registration_key": hex(reg.public_key().as_bytes()),
+            "endpoint_id": hex(&[0x12; 16]),
+            "handle_proof": hex(proof.as_bytes()),
+            "body": hex(&admission),
+        },
+        "lease": {
+            "request_id": hex(&request_id),
+            "relay_id": hex(&relay),
+            "boot_id": hex(&[0x22; 16]),
+            "handle": hex(&handle),
+            "class": Class::Bulk.code(),
+            "body": hex(&lease),
+        },
+        "account_member": {
+            "api": plus::API_VERSION_1_1,
+            "request_id": hex(&request_id),
+            "statement": hex(&statement),
+            "body": hex(&member),
+        },
+        "account_devices": [
+            {"api": plus::API_VERSION_1_1, "known": null, "wait_secs": 0, "body": hex(&devices_first)},
+            {"api": plus::API_VERSION_1_1, "known": [3, 17], "wait_secs": 50, "body": hex(&devices_wait)},
+        ],
+    })
 }
 
 fn plus_vectors() -> J {
@@ -553,6 +650,7 @@ fn plus_vectors() -> J {
         "link_poll": link(),
         "link_poll_handoff": link_handoff(),
         "token_request": token(),
+        "requests": requests(),
         "handle_proof": handle_proof(),
         "errors": errors(),
         "lease_block": lease_block(),

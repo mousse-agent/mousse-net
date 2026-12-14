@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mousse_net_core::cbor::Value;
 use mousse_net_core::identity::SoftwareKey;
 use mousse_net_io::rng::random_bytes;
 use mousse_net_io::store::{hex, unhex, write_atomic};
@@ -26,7 +25,7 @@ use tokio::sync::mpsc;
 
 use super::http::{Origin, Transport, TransportError};
 use super::proto::{
-    self, map, AdmissionToken, Answer, BadAnswer, Block, Class, ClassCode, PlusError, PlusSigner,
+    self, AdmissionToken, Answer, BadAnswer, Block, Class, ClassCode, PlusError, PlusSigner,
 };
 use crate::{ms, Log, Settings};
 
@@ -867,7 +866,7 @@ impl Plus {
     /// untouched).
     pub async fn unlink(&self) -> Result<(), Failure> {
         let start = self.linked_id()?;
-        let body = map(vec![(1, Value::Bytes(random_bytes::<16>().to_vec()))]);
+        let body = proto::unlink_request(&random_bytes::<16>());
         let always = || true;
         self.bearer_bound(
             "/v1/endpoint/unlink",
@@ -924,15 +923,8 @@ impl Plus {
         );
         let request_id = self.stored_request_id(&key, false)?;
         let proof = proto::handle_proof(registration, relay_id, &endpoint);
-        let body = map(vec![
-            (1, Value::Bytes(request_id.to_vec())),
-            (2, Value::Bytes(relay_id.to_vec())),
-            (
-                3,
-                Value::Bytes(registration.public_key().as_bytes().to_vec()),
-            ),
-            (4, Value::Bytes(proof.as_bytes().to_vec())),
-        ]);
+        let body =
+            proto::admission_request(&request_id, relay_id, &registration.public_key(), &proof);
         let answer = self.bearer("/v1/relay-admission", Some(&body)).await?;
         let token = AdmissionToken::parse(&answer.bytes(1)?)?;
         if &token.relay_id != relay_id
@@ -960,13 +952,7 @@ impl Plus {
     ) -> Result<Block, Failure> {
         let key = lease_key(relay_id, boot_id, handle, class);
         let request_id = self.stored_request_id(&key, true)?;
-        let body = map(vec![
-            (1, Value::Bytes(request_id.to_vec())),
-            (2, Value::Bytes(relay_id.to_vec())),
-            (3, Value::Bytes(boot_id.to_vec())),
-            (4, Value::Bytes(handle.to_vec())),
-            (5, Value::Uint(class.code())),
-        ]);
+        let body = proto::lease_request(&request_id, relay_id, boot_id, handle, class);
         let answer = self.bearer("/v1/lease", Some(&body)).await?;
         let block = Block::parse(&answer.bytes(1)?)?;
         if &block.relay_id != relay_id

@@ -4,9 +4,12 @@
 //! records it carries to a relay.
 //!
 //! The one definition of this wire in this repository: the helper and the
-//! phone engine build requests and read answers with it, and every record
-//! also decodes the way a Plus server must, so `spec/vectors/plus.json`
-//! (written by `vectors.rs` here) pins both sides.
+//! phone engine build requests and read answers with it, and
+//! `spec/vectors/plus.json` (written by `vectors.rs` here) pins the bytes.
+//! The `decode` functions read records strictly, but they are not the
+//! server's: plus-server has its own decoders, and the node records here
+//! check more than it does (endpoints must parse as `host:port`, keys must
+//! be P-256 points) and leave the request size limit to the caller.
 //!
 //! Requests are strict: each body is built here with exactly its keys, and
 //! the `decode` functions of request types reject unknown keys. Answers are
@@ -98,9 +101,21 @@ impl From<RecordError> for BadAnswer {
 }
 
 /// An open answer map: typed reads by key, unknown keys ignored.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Answer {
     entries: Vec<(u64, Value)>,
+}
+
+/// Only the keys: an answer can hold an access token or other secrets.
+impl fmt::Debug for Answer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Answer")
+            .field(
+                "keys",
+                &self.entries.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl Answer {
@@ -326,7 +341,8 @@ pub fn is_link_code(code: &str) -> bool {
 
 /// The link poll record (`POST /v1/link/poll`), signed by the Plus key:
 /// `{1: "mousse-plus-link-v1", 2: link id, 3: issued at, 4: handoff code?}`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` hides the handoff code.
+#[derive(Clone, PartialEq, Eq)]
 pub struct LinkRecord {
     /// Key 2.
     pub link_id: [u8; 16],
@@ -335,6 +351,16 @@ pub struct LinkRecord {
     /// Key 4, only for a link whose start returned a browser URL: the
     /// handoff code the browser brought back ([`is_link_code`]).
     pub handoff: Option<String>,
+}
+
+impl fmt::Debug for LinkRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinkRecord")
+            .field("link_id", &self.link_id)
+            .field("issued_at", &self.issued_at)
+            .field("handoff", &self.handoff.as_ref().map(|_| "HandoffCode(..)"))
+            .finish()
+    }
 }
 
 impl LinkRecord {
@@ -533,6 +559,66 @@ pub fn link_start(
     if let Some((target, verifier_hash)) = returning {
         fields.push((LINK_START_RETURN_TARGET, Value::Text(target.into())));
         fields.push((LINK_START_VERIFIER_HASH, bytes(verifier_hash)));
+    }
+    map(fields)
+}
+
+/// `POST /v1/endpoint/unlink`: `{1: request id}`.
+pub fn unlink_request(request_id: &[u8; 16]) -> Vec<u8> {
+    map(vec![(1, bytes(request_id))])
+}
+
+/// `POST /v1/relay-admission`: `{1: request id, 2: relay id, 3:
+/// registration key, 4: handle proof}` ([`handle_proof`]).
+pub fn admission_request(
+    request_id: &[u8; 16],
+    relay_id: &[u8; 32],
+    registration: &PublicKey,
+    proof: &RawSignature,
+) -> Vec<u8> {
+    map(vec![
+        (1, bytes(request_id)),
+        (2, bytes(relay_id)),
+        (3, bytes(registration.as_bytes())),
+        (4, bytes(proof.as_bytes())),
+    ])
+}
+
+/// `POST /v1/lease`: `{1: request id, 2: relay id, 3: boot id, 4: handle,
+/// 5: class}`.
+pub fn lease_request(
+    request_id: &[u8; 16],
+    relay_id: &[u8; 32],
+    boot_id: &[u8; 16],
+    handle: &[u8; 32],
+    class: Class,
+) -> Vec<u8> {
+    map(vec![
+        (1, bytes(request_id)),
+        (2, bytes(relay_id)),
+        (3, bytes(boot_id)),
+        (4, bytes(handle)),
+        (5, Value::Uint(class.code())),
+    ])
+}
+
+/// `POST /v1/account/member` (API 1.1): `{1: request id, 2: member
+/// statement envelope}`.
+pub fn member_request(request_id: &[u8; 16], statement: &[u8]) -> Vec<u8> {
+    map(vec![(1, bytes(request_id)), (2, bytes(statement))])
+}
+
+/// `POST /v1/account/devices` (API 1.1): `{1: known epoch, 2: known
+/// sequence, 3: wait seconds}`, each optional: the order only when known,
+/// the wait only when not 0.
+pub fn devices_request(known: Option<(u64, u64)>, wait_secs: u64) -> Vec<u8> {
+    let mut fields = Vec::new();
+    if let Some((epoch, sequence)) = known {
+        fields.push((1, Value::Uint(epoch)));
+        fields.push((2, Value::Uint(sequence)));
+    }
+    if wait_secs > 0 {
+        fields.push((3, Value::Uint(wait_secs)));
     }
     map(fields)
 }
