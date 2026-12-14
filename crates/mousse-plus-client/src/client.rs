@@ -565,8 +565,11 @@ impl Plus {
             let body = match proto::link_poll(&*key, &id, self.now()) {
                 Ok(body) => body,
                 Err(e) => {
+                    // A platform key can fail for a moment (a locked keystore):
+                    // the link stays pending, so wait and sign again.
                     (self.log)(&format!("Plus link: Plus key: {e}"));
-                    return;
+                    tokio::time::sleep(backoff.next()).await;
+                    continue;
                 }
             };
             let wait = match self.call("/v1/link/poll", Some(&body), None).await {
@@ -920,6 +923,108 @@ mod tests {
             b.next();
         }
         assert_eq!(b.next(), ms(settings.retry_max_ms));
+    }
+
+    /// A key store whose signer fails its first signatures, as a locked
+    /// platform keystore does for a moment.
+    #[cfg(feature = "standin")]
+    struct FlakyKeys {
+        key: SoftwareKey,
+        failures: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(feature = "standin")]
+    struct FlakySigner(SoftwareKey, Arc<std::sync::atomic::AtomicUsize>);
+
+    #[cfg(feature = "standin")]
+    impl PlusSigner for FlakySigner {
+        fn public_key(&self) -> mousse_net_core::identity::PublicKey {
+            self.0.public_key()
+        }
+        fn sign_raw(
+            &self,
+            message: &[u8],
+        ) -> Result<mousse_net_core::identity::RawSignature, String> {
+            use std::sync::atomic::Ordering;
+            if self.1.load(Ordering::SeqCst) > 0 {
+                self.1.fetch_sub(1, Ordering::SeqCst);
+                return Err("keystore locked".into());
+            }
+            Ok(self.0.sign_raw(message))
+        }
+    }
+
+    #[cfg(feature = "standin")]
+    impl PlusKeyStore for FlakyKeys {
+        fn load(&self) -> KeyLoad {
+            KeyLoad::Key(Arc::new(FlakySigner(
+                self.key.clone(),
+                self.failures.clone(),
+            )))
+        }
+        fn has_set_aside(&self) -> bool {
+            false
+        }
+        fn create(&self, _fresh: bool) -> Result<Arc<dyn PlusSigner>, String> {
+            Err("unused".into())
+        }
+        fn set_aside(&self, _now: u64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A signing failure while polling waits and signs again: the link
+    /// still reaches its result.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_poll_whose_signature_fails_for_a_moment_is_tried_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(10);
+        let dir = std::env::temp_dir().join(format!(
+            "mousse-plus-client-flaky-{}-{}",
+            std::process::id(),
+            hex(&random_bytes::<4>())
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let failures = Arc::new(AtomicUsize::new(0));
+        let keys = FlakyKeys {
+            key: SoftwareKey::generate(&mut mousse_net_io::rng::os_rng()),
+            failures: failures.clone(),
+        };
+        let settings = Settings {
+            retry_first_ms: 10,
+            retry_max_ms: 20,
+            ..Settings::default()
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let plus = Plus::open(
+            Some(&standin.url()),
+            &dir,
+            Arc::new(mousse_net_io::SystemClock::new()),
+            Box::new(keys),
+            settings,
+            crate::no_log(),
+            tx,
+        )
+        .unwrap()
+        .unwrap();
+        let link = plus.link_start().await.unwrap();
+        // The next three signatures fail; the poll goes on after them.
+        failures.store(3, Ordering::SeqCst);
+        assert!(standin.approve(&link.user_code).is_some());
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+                .await
+                .expect("plus.link in time")
+                .unwrap();
+            if ev["ev"] == "plus.link" {
+                assert_eq!(ev["state"], "approved");
+                break;
+            }
+        }
+        assert_eq!(failures.load(Ordering::SeqCst), 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
