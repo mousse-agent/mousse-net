@@ -19,7 +19,8 @@
 //!   after [`NO_PATH_DEADLINE_MS`] with no pings when its observation failed
 //!   and neither side has a LAN or global IPv6 candidate.
 //! - The host keeps at most [`MAX_ARMED`] armed attempts, one per grant
-//!   and none within [`GRANT_COOLDOWN_MS`] of the grant's last one, each for
+//!   and none within [`GRANT_COOLDOWN_MS`] of the grant's last one unless
+//!   that one won, each for
 //!   [`ARMED_EXPIRY_MS`] after its answer, dropped at once when its grant
 //!   is removed, its relayed connection closes, or it wins.
 
@@ -755,9 +756,9 @@ struct Armed {
 #[derive(Debug, Default)]
 pub struct HostPunch {
     armed: Vec<Armed>,
-    /// When each grant may arm again; one entry per grant, pruned once
-    /// passed.
-    cooldown: Vec<(GrantId, Millis)>,
+    /// When each grant may arm again, and the attempt that set it; one
+    /// entry per grant, pruned once passed.
+    cooldown: Vec<(GrantId, Millis, PunchAttemptId)>,
     /// The last attempts that ended, newest last, at most [`MAX_ENDED`]:
     /// what each saw and how it ended, for [`HostPunch::report`].
     ended: Vec<(PunchAttemptId, PingStats, AttemptEnd)>,
@@ -880,7 +881,7 @@ impl HostPunch {
 
     fn expire(&mut self, now: Millis) {
         self.end_where(|a| now >= a.expires, AttemptEnd::Expired);
-        self.cooldown.retain(|(_, until)| now < *until);
+        self.cooldown.retain(|(_, until, _)| now < *until);
     }
 
     /// Disarm every attempt `gone` picks, remembering how each ended.
@@ -940,8 +941,8 @@ impl HostPunch {
         let cooling = self
             .cooldown
             .iter()
-            .find(|(g, _)| *g == req.grant && !unlimited);
-        if let Some(&(_, until)) = cooling {
+            .find(|(g, _, _)| *g == req.grant && !unlimited);
+        if let Some(&(_, until, _)) = cooling {
             return answer(AnswerStatus::Busy {
                 retry_after: until.since(now).div_ceil(1000).max(1),
             });
@@ -949,6 +950,9 @@ impl HostPunch {
         if grant_busy
             || self.armed.len() >= MAX_ARMED
             || self.armed.iter().any(|a| a.info.attempt == attempt)
+            // An attempt id names at most one cooldown, so a late win
+            // clears only the wait its own attempt set.
+            || self.cooldown.iter().any(|(_, _, a)| *a == attempt)
         {
             return answer(AnswerStatus::Busy {
                 retry_after: BUSY_RETRY_AFTER_SECS,
@@ -973,7 +977,8 @@ impl HostPunch {
             accepted.into_iter().map(|(c, _)| c.socket_addr()).collect(),
             now,
         );
-        self.cooldown.push((req.grant, now.plus(GRANT_COOLDOWN_MS)));
+        self.cooldown
+            .push((req.grant, now.plus(GRANT_COOLDOWN_MS), attempt));
         self.armed.push(Armed {
             info: ArmedInfo {
                 attempt,
@@ -1051,6 +1056,10 @@ impl HostPunch {
 
     /// The attempt won: disarm it.
     pub fn won(&mut self, attempt: PunchAttemptId) {
+        // A win clears its grant's cooldown, so a quick return re-arms at
+        // once; a lost or expired attempt keeps it. Keyed by the attempt,
+        // so a win reported just after the attempt expired still counts.
+        self.cooldown.retain(|(_, _, a)| *a != attempt);
         self.end_where(|a| a.info.attempt == attempt, AttemptEnd::Won);
     }
 
@@ -1428,6 +1437,63 @@ mod tests {
                 .status
                 .code(),
             0
+        );
+    }
+
+    #[test]
+    fn a_won_punch_re_arms_at_once_and_a_lost_one_waits() {
+        let mut rng = ChaCha20Rng::seed_from_u64(6);
+        let offers: Vec<Offer> = (0..4)
+            .map(|_| {
+                CallerAttempt::start(
+                    &mut rng,
+                    Millis(0),
+                    Millis(0),
+                    OuterPin([1; 32]),
+                    &[cand("8.8.4.4:4000")],
+                    open(),
+                )
+                .1
+                .expect("an offer")
+            })
+            .collect();
+        let mut host = HostPunch::new();
+        // Grant 3 wins: its next attempt arms at once.
+        assert_eq!(arm_for(&mut host, &offers[0], &[], 0, 3).status.code(), 0);
+        host.won(offers[0].attempt);
+        assert_eq!(
+            arm_for(&mut host, &offers[1], &[], 1000, 3).status.code(),
+            0
+        );
+        // Grant 4 expires with no path: its next attempt still waits.
+        assert_eq!(arm_for(&mut host, &offers[2], &[], 0, 4).status.code(), 0);
+        let busy = arm_for(&mut host, &offers[3], &[], ARMED_EXPIRY_MS, 4);
+        assert_eq!(
+            busy.status,
+            AnswerStatus::Busy {
+                retry_after: (GRANT_COOLDOWN_MS - ARMED_EXPIRY_MS) / 1000
+            }
+        );
+        // A win reported just after its attempt expired still clears the
+        // wait (grant 3's second attempt, armed at 1000).
+        let late = 1000 + ARMED_EXPIRY_MS;
+        assert_eq!(host.armed(), 1);
+        host.poll(&mut rng, Millis(late));
+        assert_eq!(host.armed(), 0);
+        host.won(offers[1].attempt);
+        assert_eq!(
+            arm_for(&mut host, &offers[0], &[], late + 1, 3)
+                .status
+                .code(),
+            0
+        );
+        // A reused attempt id is refused while its cooldown lives, so a
+        // late win for it cannot clear another grant's wait.
+        assert_eq!(
+            arm_for(&mut host, &offers[0], &[], late + 2, 5)
+                .status
+                .code(),
+            1
         );
     }
 

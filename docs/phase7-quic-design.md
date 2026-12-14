@@ -62,8 +62,8 @@ release, not a precondition for it.
   and check the peer's against that pin. Anything else fails the outer
   handshake. The inner step 1 is still the authority for the peer.
 - Transport config: `grease_quic_bit` off (needed for byte-0 demux),
-  keep-alive off (the mux `PING` every 15 s keeps NAT mappings), 
-  `max_idle_timeout` 30 s, `initial_rtt` 100 ms, uni streams 0, datagrams
+  keep-alive 20 s (beside the mux `PING` every 15 s, so a NAT mapping or a
+  briefly paused peer does not drop the path), `max_idle_timeout` 60 s, `initial_rtt` 100 ms, uni streams 0, datagrams
   off, `max_concurrent_bidi_streams` 1, stream and connection receive
   windows 1 MiB, send window 1 MiB.
 - The caller opens bidi stream 0 and writes its inner ClientHello at once.
@@ -476,7 +476,7 @@ Then Phase 7 adds:
   the point where QUIC itself treats the path as collapsed. Loopback, LAN
   and good public paths (srtt under about 250 ms) keep the 3 s floor; a
   loaded cellular link (srtt 1.5 s) gets the 10 s cap, which stays well
-  under quinn's 30 s idle timeout so the watchdog still decides first.
+  under quinn's 60 s idle timeout so the watchdog still decides first.
   At the window without an ACK it closes the
   path `Unresponsive` only if something was sent after the last ACK or
   data waits; otherwise the path just went quiet (a write that only
@@ -486,7 +486,7 @@ Then Phase 7 adds:
   window / 2 to draw ACKs. Anything the peer sends on the
   mux clears it only when nothing of this side's is unanswered: the
   peer's frames show it is alive, not that this side's sends get
-  through (a path can fail one way only). Quinn's own idle timeout (30 s, no keep-alive) is
+  through (a path can fail one way only). Quinn's own idle timeout (60 s, keep-alive every 20 s) is
   unchanged.
   On a direct QUIC path the mux's own liveness check waits
   `max(LIVENESS_PONG_WAIT_MS, max(QUIC_DEAD_PATH_MS, QUIC_DEAD_PATH_MAX_MS) + 1 s)`

@@ -86,7 +86,7 @@ RUSTFLAGS='--cfg mousse_control="break-authz"' cargo test -p mousse-net-core
 | `punch-unbounded-packets` | Ping waves and acks have no per-candidate cap. | `waves_follow_the_schedule_and_the_budget`, `acks_and_ping_backs_are_bounded_too` |
 | `punch-skip-mac` | A punch packet with a bad MAC is accepted. | `punch_vectors`, `packets_round_trip_and_reject_tampering`, `forged_pings_teach_nothing` |
 | `punch-replayed-pings` | A repeated ping nonce is acked and may be pinged back again. | `replayed_pings_cost_nothing` |
-| `punch-grant-unlimited` | A grant may hold several armed attempts and re-arm at once. | `one_attempt_per_grant_and_a_cooldown_across_attempts` |
+| `punch-grant-unlimited` | A grant may hold several armed attempts and re-arm at once, even after a lost attempt. | `one_attempt_per_grant_and_a_cooldown_across_attempts`, `a_won_punch_re_arms_at_once_and_a_lost_one_waits` |
 
 Each control runs the same tests as a normal build; at least one must fail.
 The cfg names are declared in the workspace lints. A build with any control

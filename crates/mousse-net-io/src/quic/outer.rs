@@ -417,15 +417,22 @@ pub fn server_tls(own: &OuterKey, pins: Arc<OuterPins>) -> Result<Arc<ServerConf
     Ok(Arc::new(config))
 }
 
+/// QUIC idle timeout (wire.md 14): QUIC uses the lower of both sides',
+/// and both sides take it from [`transport`].
+pub const QUIC_IDLE_TIMEOUT_MS: u32 = 60_000;
+/// QUIC keep-alive: well under the idle timeout and common NAT UDP
+/// mapping lifetimes, so a quiet or briefly paused path stays up.
+pub const QUIC_KEEP_ALIVE_MS: u64 = 20_000;
+
 /// The transport parameters of §1.
 pub fn transport() -> quinn::TransportConfig {
     const MIB: u32 = 1024 * 1024;
     let mut t = quinn::TransportConfig::default();
     t.max_concurrent_bidi_streams(1u32.into())
         .max_concurrent_uni_streams(0u32.into())
-        .max_idle_timeout(Some(quinn::VarInt::from_u32(30_000).into()))
+        .max_idle_timeout(Some(quinn::VarInt::from_u32(QUIC_IDLE_TIMEOUT_MS).into()))
         .initial_rtt(Duration::from_millis(100))
-        .keep_alive_interval(None)
+        .keep_alive_interval(Some(Duration::from_millis(QUIC_KEEP_ALIVE_MS)))
         .datagram_receive_buffer_size(None)
         .datagram_send_buffer_size(0)
         .stream_receive_window(MIB.into())
@@ -477,6 +484,13 @@ pub fn endpoint_config() -> quinn::EndpointConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transport_keeps_the_path_alive_within_a_60_s_idle_timeout() {
+        let t = format!("{:?}", transport());
+        assert!(t.contains("max_idle_timeout: Some(60000),"), "{t}");
+        assert!(t.contains("keep_alive_interval: Some(20s)"), "{t}");
+    }
     use rustls::{ClientConnection, HandshakeKind, ServerConnection};
 
     fn pump(client: &mut ClientConnection, server: &mut ServerConnection) -> Result<(), TlsError> {
