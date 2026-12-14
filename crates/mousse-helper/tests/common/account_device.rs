@@ -103,7 +103,9 @@ fn link(
         .unwrap();
         plus.set_link_kind(kind.code());
         let link = plus.link_start().await.unwrap();
-        let endpoint = standin.approve(&link.user_code).unwrap();
+        // A return link is approved through its page, a typed one by code.
+        let approval = link.browser_url.clone().unwrap_or(link.user_code.clone());
+        let endpoint = standin.approve(&approval).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while !plus.is_linked() {
             assert!(Instant::now() < deadline, "device link");

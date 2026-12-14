@@ -1,5 +1,7 @@
 //! The endpoint's Plus client (docs/phase34-design.md Part A, E-L2 and
-//! E-L3): linking with a code the user types in the browser, access tokens,
+//! E-L3): linking through the browser (a return link, its handoff code
+//! brought back to a loopback listener or pasted) or with a code the user
+//! types there, access tokens,
 //! account and usage, unlinking, relay admission tokens, lease blocks, and
 //! the directory and mailbox calls. Shared by `mousse-helper` and the phone
 //! engine; each gives its own settings, log and Plus key store.
@@ -7,6 +9,7 @@
 pub mod account;
 pub mod client;
 pub mod http;
+pub mod link_return;
 pub mod proto;
 
 #[cfg(feature = "standin")]
@@ -40,6 +43,12 @@ pub struct Settings {
     pub retry_first_ms: u64,
     /// The longest wait after transient failures.
     pub retry_max_ms: u64,
+    /// Link through the browser: the largest request the loopback
+    /// listener reads; a larger one is closed unanswered.
+    pub return_request_max_bytes: u64,
+    /// Link through the browser: how long one connection to the loopback
+    /// listener has to send its whole request.
+    pub return_wait_ms: u64,
 }
 
 impl Default for Settings {
@@ -49,6 +58,8 @@ impl Default for Settings {
             answer_max_bytes: 4_194_304,
             retry_first_ms: 1_000,
             retry_max_ms: 300_000,
+            return_request_max_bytes: 32_768,
+            return_wait_ms: 5_000,
         }
     }
 }

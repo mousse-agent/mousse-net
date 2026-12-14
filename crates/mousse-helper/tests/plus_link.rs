@@ -12,6 +12,28 @@ use common::plus_standin::PlusStandIn;
 use common::*;
 use serde_json::json;
 
+/// What the website approval of a started link goes by: its browser URL
+/// for a return link, else its user code.
+fn approval(link: &serde_json::Value) -> String {
+    link["browser_url"]
+        .as_str()
+        .or(link["user_code"].as_str())
+        .unwrap()
+        .to_owned()
+}
+
+/// Wait until nothing listens on `authority` any more.
+fn closed(authority: &str) -> bool {
+    let started = std::time::Instant::now();
+    while std::net::TcpStream::connect(authority).is_ok() {
+        if started.elapsed() > Duration::from_secs(10) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
 fn plus_app(end: &Endpoint, url: &str) -> App {
     let mut app = end.app("plus", &[("PLUS_URL", url), ("PLUS_RETRY_FIRST_MS", "100")]);
     app.hello();
@@ -35,7 +57,7 @@ fn plus_sign_in_with_a_typed_code_survives_a_lost_poll_answer() {
     // answer is lost once; the helper polls again and still learns it.
     standin.lose_next_answer("/v1/link/poll");
     std::thread::sleep(Duration::from_millis(200));
-    assert!(standin.approve(&code).is_some());
+    assert!(standin.approve(&approval(&link)).is_some());
     let done = app.event("plus.link", |m| m["state"] == "approved");
     assert_eq!(done["state"], "approved");
     let status = app.event("plus.status", |m| m["linked"] == true);
@@ -56,9 +78,7 @@ fn plus_status_is_shown_from_disk_while_plus_is_down() {
     let end = Endpoint::init("plusoffline");
     let mut app = plus_app(&end, &url);
     let link = app.call("plus.link.start", json!({}));
-    standin
-        .approve(link["user_code"].as_str().unwrap())
-        .unwrap();
+    standin.approve(&approval(&link)).unwrap();
     app.event("plus.status", |m| m["linked"] == true);
     drop(app);
     drop(standin);
@@ -100,4 +120,124 @@ fn plus_ops_without_a_plus_url_say_so() {
         app.request("plus.link.start", json!({}))["error"],
         "plus_off"
     );
+}
+
+#[test]
+fn plus_sign_in_through_the_browser_with_a_returned_or_pasted_code() {
+    let standin = PlusStandIn::start();
+    let end = Endpoint::init("plusreturn");
+    let mut app = plus_app(&end, &standin.url());
+    // No link waits for a code yet.
+    assert_eq!(
+        app.request("plus.link.code", json!({"code": "BCDFGHJK"}))["error"],
+        "no_link"
+    );
+
+    // The browser comes back to the helper's loopback listener.
+    let link = app.call("plus.link.start", json!({}));
+    let browser = link["browser_url"].as_str().expect("a return link");
+    assert!(browser.starts_with(&format!("{}/link/r/", standin.url())));
+    assert!(
+        browser.contains("#v="),
+        "the verifier rides in the fragment"
+    );
+    let status = app.call("plus.status", json!({}));
+    assert_eq!(status["link"]["browser_url"], browser);
+    let code = link["user_code"].as_str().unwrap().to_owned();
+    let target = standin.return_target(&code).expect("key 4 sent");
+    assert!(target.starts_with("http://127.0.0.1:") && target.ends_with("/plus/return"));
+    // The user code doesn't find a return link; its page does.
+    assert!(standin.approve(&code).is_none());
+    assert!(standin.approve(browser).is_some());
+    let done = app.event("plus.link", |m| m["state"] == "approved");
+    assert_eq!(done["linked_account"], "ana@example.com");
+    let status = app.event("plus.status", |m| m["linked"] == true);
+    assert_eq!(status["linked_account"], "ana@example.com");
+    // The listener is gone with the link.
+    let authority = target
+        .trim_start_matches("http://")
+        .trim_end_matches("/plus/return");
+    assert!(closed(authority));
+    app.call("plus.unlink", json!({}));
+    assert_eq!(
+        app.call("plus.status", json!({}))["linked_account"],
+        json!(null)
+    );
+
+    // The browser can't come back: the person pastes the code.
+    standin.set_browser_returns(false);
+    let link = app.call("plus.link.start", json!({}));
+    assert!(link["browser_url"].is_string());
+    let code = link["user_code"].as_str().unwrap().to_owned();
+    assert!(standin.approve(&approval(&link)).is_some());
+    let handoff = standin.handoff_code(&code).unwrap();
+    assert_eq!(
+        app.request("plus.link.code", json!({"code": "nope"}))["error"],
+        "bad_code"
+    );
+    assert_eq!(
+        app.request("plus.link.code", json!({}))["error"],
+        "bad_request"
+    );
+    app.call("plus.link.code", json!({ "code": handoff.to_lowercase() }));
+    // The second approval (`event` finds the first one again).
+    let started = std::time::Instant::now();
+    while app
+        .events("plus.link")
+        .iter()
+        .filter(|m| m["state"] == "approved")
+        .count()
+        < 2
+    {
+        assert!(started.elapsed() < Duration::from_secs(20), "not approved");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(app.call("plus.status", json!({}))["linked"], true);
+
+    // The verifiers appear only in `browser_url` of the start reply and of
+    // `plus.status`: in no other reply or event and in no log line.
+    let verifiers: Vec<String> = [
+        browser.to_owned(),
+        link["browser_url"].as_str().unwrap().to_owned(),
+    ]
+    .iter()
+    .map(|u| u.split_once("#v=").unwrap().1.to_owned())
+    .collect();
+    let messages = app.st().messages.clone();
+    let mut carried = 0;
+    for m in &messages {
+        let mut rest = m.clone();
+        let mut held = false;
+        for pointer in ["/browser_url", "/link/browser_url"] {
+            if let Some(field) = rest.pointer_mut(pointer) {
+                if field
+                    .as_str()
+                    .is_some_and(|u| verifiers.iter().any(|v| u.contains(v.as_str())))
+                {
+                    held = true;
+                    *field = json!(null);
+                }
+            }
+        }
+        if held {
+            carried += 1;
+            let start_reply = !m["re"].is_null() && m["user_code"].is_string();
+            let status =
+                m["ev"] == "plus.status" || (!m["re"].is_null() && m["configured"] == true);
+            assert!(start_reply || status, "a verifier in {m}");
+        }
+        let text = rest.to_string();
+        for v in &verifiers {
+            assert!(
+                !text.contains(v.as_str()),
+                "a verifier outside browser_url: {m}"
+            );
+        }
+    }
+    assert!(carried >= 2, "the start replies carry them");
+    let log = end.log();
+    assert!(!log.is_empty(), "the helper logged");
+    for v in &verifiers {
+        assert!(!log.contains(v.as_str()), "a verifier in helper.log");
+    }
 }

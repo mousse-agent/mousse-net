@@ -19,6 +19,8 @@ pub fn settings() -> mousse_plus_client::Settings {
         answer_max_bytes: limits.plus_answer_max_bytes(),
         retry_first_ms: limits.plus_retry_first_ms(),
         retry_max_ms: limits.plus_retry_max_ms(),
+        return_request_max_bytes: limits.plus_return_request_max_bytes(),
+        return_wait_ms: limits.plus_return_wait_ms(),
     }
 }
 

@@ -67,7 +67,12 @@ fn an_account_phone_gets_a_relay_entry_and_a_slot_and_loses_both_when_unlinked()
     let started = host.call("plus.link.start", json!({}));
     fleet
         .plus
-        .approve(started["user_code"].as_str().unwrap())
+        .approve(
+            started["browser_url"]
+                .as_str()
+                .or(started["user_code"].as_str())
+                .unwrap(),
+        )
         .unwrap();
     host.event("plus.link", |m| m["state"] == "approved");
     fleet.until("a handle admitted on relay 0", |f| {
@@ -187,7 +192,12 @@ fn sign_in(app: &mut App, fleet: &Fleet) {
     let started = app.call("plus.link.start", json!({}));
     fleet
         .plus
-        .approve(started["user_code"].as_str().unwrap())
+        .approve(
+            started["browser_url"]
+                .as_str()
+                .or(started["user_code"].as_str())
+                .unwrap(),
+        )
         .unwrap();
     app.event("plus.link", |m| m["state"] == "approved");
     fleet.until("a handle admitted on relay 0", |f| {
