@@ -49,6 +49,13 @@ pub struct Device {
     identity_key: SoftwareKey,
 }
 
+impl Device {
+    /// Its identity key: what it dials computers with.
+    pub fn identity_key(&self) -> &SoftwareKey {
+        &self.identity_key
+    }
+}
+
 /// Link a device of `kind` to `standin` and post its member statement.
 pub fn device(standin: &PlusStandIn, kind: AccountKind) -> Device {
     link(

@@ -7,12 +7,14 @@
 mod account_device;
 mod common;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use account_device::device;
 use common::plus_standin::PlusStandIn;
 use common::*;
 use mousse_net_core::account::AccountKind;
+use mousse_net_io::SystemClock;
 use serde_json::{json, Value};
 
 /// A computer with account access on, signed in to the stand-in.
@@ -762,4 +764,150 @@ fn an_old_expiry_never_ends_a_new_bindings_grants() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// A phone session straight to the computer's route, as `device`.
+fn session(
+    rt: &tokio::runtime::Runtime,
+    app: &mut App,
+    device: &account_device::Device,
+) -> Result<mousse_net_io::conn::Connection, String> {
+    let route = route_of(app);
+    let addr = route.trim_start_matches("tcp://").to_owned();
+    let pin = mousse_net_io::store::identity_from_hex(&app.identity).unwrap();
+    let caller = mousse_net_io::caller::Caller::new(
+        Arc::new(device.identity_key().clone()),
+        Arc::new(SystemClock::new()),
+        mousse_net_io::limits::Limits::DEFAULT,
+    );
+    rt.block_on(async move {
+        let tcp = tokio::net::TcpStream::connect(&addr)
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::time::timeout(Duration::from_secs(5), caller.dial(tcp, pin))
+            .await
+            .map_err(|_| "timeout".to_owned())?
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// The `account.devices` row of `identity`.
+fn device_row(app: &mut App, identity: &str) -> Option<Value> {
+    app.call("account.devices", json!({}))["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["identity"] == identity)
+        .cloned()
+}
+
+fn wait_row(app: &mut App, identity: &str, what: &str, cond: impl Fn(&Value) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let row = device_row(app, identity);
+        if row.as_ref().is_some_and(&cond) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{what}: {row:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A local block wins over account access: the phone's session closes,
+/// it gets no account grant (also after a restart, with a valid list), and
+/// lifting the block lets it in again.
+#[test]
+fn a_blocked_account_phone_is_shut_out_until_unblocked_also_across_a_restart() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let standin = PlusStandIn::start();
+    let end = Endpoint::init("account-block");
+    let mut app = computer(&end, &standin, true);
+    let phone = account_device::device(&standin, AccountKind::ClientApp);
+    wait_grant(
+        &mut app,
+        &phone.identity,
+        "phone gets an account grant",
+        |g| g.is_some(),
+    );
+    let conn = session(&rt, &mut app, &phone).expect("the phone's session");
+    wait_row(&mut app, &phone.identity, "connected, not blocked", |r| {
+        r["connected"] == true && r["blocked"] == false && r["paired"] == false
+    });
+    let denied = app.call("grant.deny", json!({"identity": phone.identity}));
+    assert_eq!(denied["denied"], true, "{denied}");
+    rt.block_on(async { tokio::time::timeout(Duration::from_secs(20), conn.closed()).await })
+        .expect("the blocked phone's session closes");
+    assert!(grant_of(&mut app, &phone.identity).is_none());
+    wait_row(&mut app, &phone.identity, "blocked", |r| {
+        r["blocked"] == true && r["connected"] == false
+    });
+    // Restarted: a fresh valid list names the phone; still blocked.
+    drop(app);
+    let url = standin.url();
+    let mut app = end.app(
+        "account",
+        &[
+            ("PLUS_URL", url.as_str()),
+            ("PLUS_RETRY_FIRST_MS", "100"),
+            ("PLUS_ACCOUNT_POLL_SECS", "1"),
+            ("ACCOUNT_ACCESS", "1"),
+        ],
+    );
+    app.hello();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.call("account.status", json!({}))["state"] != "active" {
+        assert!(Instant::now() < deadline, "the list after the restart");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    wait_row(&mut app, &phone.identity, "still blocked", |r| {
+        r["blocked"] == true
+    });
+    for _ in 0..10 {
+        assert!(
+            grant_of(&mut app, &phone.identity).is_none(),
+            "a blocked phone got a grant"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        session(&rt, &mut app, &phone).is_err(),
+        "a blocked phone got in"
+    );
+    // Unblocked: account access resumes.
+    let undenied = app.call("grant.undeny", json!({"identity": phone.identity}));
+    assert_eq!(undenied["undenied"], true, "{undenied}");
+    wait_grant(&mut app, &phone.identity, "access resumes", |g| {
+        g.is_some_and(|g| g["source"] == "account")
+    });
+    assert!(
+        session(&rt, &mut app, &phone).is_ok(),
+        "the unblocked phone gets in"
+    );
+    wait_row(&mut app, &phone.identity, "not blocked", |r| {
+        r["blocked"] == false
+    });
+}
+
+/// A newer valid list grants every listed phone but a blocked one.
+#[test]
+fn a_blocked_phone_gets_no_account_grant_from_a_newer_list() {
+    let standin = PlusStandIn::start();
+    let end = Endpoint::init("account-block-list");
+    let mut app = computer(&end, &standin, true);
+    let phone = account_device::device(&standin, AccountKind::ClientApp);
+    wait_grant(
+        &mut app,
+        &phone.identity,
+        "phone gets an account grant",
+        |g| g.is_some(),
+    );
+    app.call("grant.deny", json!({"identity": phone.identity}));
+    let other = account_device::device(&standin, AccountKind::ClientApp);
+    wait_grant(&mut app, &other.identity, "the newer list is in", |g| {
+        g.is_some()
+    });
+    assert!(grant_of(&mut app, &phone.identity).is_none());
 }
