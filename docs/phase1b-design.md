@@ -810,6 +810,19 @@ on A: A holds B's pin and is granted, so it only stores the route.
 - **`wss`:** the outer TLS is a separate rustls client with the platform
   verifier (`rustls-platform-verifier`, pinned), SNI equal to the URL's
   host, and ALPN `http/1.1`. TCP goes to the classified address (§1.2).
+- **On Android** the platform verifier hands the chain to Android's own
+  PKIX validation (the system and user trust store) through its Kotlin
+  library, then checks the leaf's revocation with Android's
+  `PKIXRevocationChecker` (soft fail, end entity only, public roots
+  only): a stapled OCSP response, else OCSP, else the CA's revocation
+  list. Revocation lists are fetched over plain HTTP, which Android
+  allows only for hosts the app's network security config lists; the
+  verifier library ships that list (from the CCADB), but an app with its
+  own `android:networkSecurityConfig` replaces it. Then a certificate
+  with no OCSP responder (Let's Encrypt and Google Trust Services since
+  2025) can't be checked and fails as `Revoked`. README, "Android", says
+  how an app keeps the list; `android_crl_hosts_blocked` tells at run
+  time.
 - **Test root.** Debug builds add one extra root from
   `MOUSSE_NET_TEST_EXTRA_ROOT`. Release builds never read it, and nothing
   is ever installed in an OS store.
