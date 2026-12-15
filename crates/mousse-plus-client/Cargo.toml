@@ -14,6 +14,10 @@ workspace = true
 # The Plus test stand-in (mousse-helper/tests/common/plus_standin.rs), for
 # other crates' tests (the phone engine's). Never in a release build.
 standin = ["tokio/rt-multi-thread"]
+# The client role of account trust (src/account_client.rs): a client app
+# on a Plus account reaches the account's computers with no pairing. Off by
+# default; the apps turn it on.
+account-access = []
 
 [dependencies]
 mousse-net-core = { path = "../mousse-net-core" }

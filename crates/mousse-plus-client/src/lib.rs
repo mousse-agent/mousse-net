@@ -7,6 +7,8 @@
 //! engine; each gives its own settings, log and Plus key store.
 
 pub mod account;
+#[cfg(feature = "account-access")]
+pub mod account_client;
 pub mod client;
 pub mod http;
 pub mod link_return;
