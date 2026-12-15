@@ -1798,6 +1798,7 @@ impl Plus {
             f.lease_requests.clear();
             f.admission_requests.clear();
         });
+        self.hook("unlink_saved");
         match saved {
             Ok(()) => {}
             // Closed while Plus answered: Plus has unlinked, but this
@@ -1805,7 +1806,9 @@ impl Plus {
             // close may own the folder). Said plainly: the folder still
             // holds the link, and a client opened on it finds Plus refusing
             // it as signed out (401).
-            Err(_) if self.is_closed() => {
+            // Keyed on the refusal the save gave, not on the flag read
+            // now: a save that failed for another reason keeps it.
+            Err(e) if e.local_code() == Some("closed") => {
                 return Err(Failure::local(
                     "unlinked_not_saved",
                     "Plus unlinked this device, but the client was closed before it could save that; the folder still holds the link, which Plus now refuses",
@@ -3071,6 +3074,39 @@ mod tests {
         let e = unlink.await.unwrap().unwrap_err();
         assert_eq!(e.local_code(), Some("unlinked_not_saved"));
         assert!(plus.is_linked(), "a closed client wrote");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An unlink whose save failed for another reason keeps that reason,
+    /// even when the client closes right after: only the closed refusal
+    /// itself is `unlinked_not_saved`.
+    #[cfg(all(unix, feature = "standin"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unlink_save_failure_keeps_its_reason() {
+        use std::os::unix::fs::PermissionsExt;
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(10);
+        standin.set_return_links(crate::standin::ReturnLinks::NoBrowserUrl);
+        let (plus, mut rx, dir) = standin_client(&standin, "unlinkreason");
+        let mode = |m| fs::set_permissions(&dir, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o555);
+        let privileged = fs::write(dir.join("probe"), b"").is_ok();
+        mode(0o755);
+        if privileged {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let link = plus.link_start().await.unwrap();
+        standin.approve(&link.user_code).unwrap();
+        assert_eq!(wait_link_event(&mut rx).await["state"], "approved");
+        // The save fails (read-only folder), and the client closes before
+        // the unlink looks at why.
+        mode(0o555);
+        let p = Arc::downgrade(&plus);
+        hook_once(&plus, "unlink_saved", move || p.upgrade().unwrap().close());
+        let e = plus.unlink().await.unwrap_err();
+        mode(0o755);
+        assert_eq!(e.local_code(), Some("state_file"), "{e}");
         let _ = fs::remove_dir_all(&dir);
     }
 
