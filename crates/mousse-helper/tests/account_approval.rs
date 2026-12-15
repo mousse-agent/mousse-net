@@ -2,7 +2,8 @@
 //! §15), against the Plus stand-in: a phone new to this computer is asked
 //! about with the device approval card, gets the chosen role, and keeps it
 //! across lists and restarts; "Not now", Block, leaving the account and
-//! `account_auto_allow` do what the design says.
+//! `account_auto_allow` do what the design says. These run with account
+//! access at its default (on).
 
 #[path = "common/account_device.rs"]
 mod account_device;
@@ -21,7 +22,6 @@ fn env(url: &str) -> Vec<(&str, &str)> {
         ("PLUS_URL", url),
         ("PLUS_RETRY_FIRST_MS", "100"),
         ("PLUS_ACCOUNT_POLL_SECS", "1"),
-        ("ACCOUNT_ACCESS", "1"),
     ]
 }
 
@@ -407,10 +407,8 @@ fn turning_account_access_off_forgets_the_approvals() {
     drop(app);
     let url = standin.url();
     // Off: no account access, and its approvals go.
-    let off: Vec<(&str, &str)> = env(&url)
-        .into_iter()
-        .filter(|(k, _)| *k != "ACCOUNT_ACCESS")
-        .collect();
+    let mut off = env(&url);
+    off.push(("ACCOUNT_ACCESS", "0"));
     let mut app = end.app("account", &off);
     app.hello();
     assert!(grant_of(&mut app, &phone).is_none());

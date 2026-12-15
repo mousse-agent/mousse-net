@@ -1,7 +1,7 @@
 /**
  * The Plus stand-in for app checks (Phase 1b §14, "Plus and egress"): a
  * loopback HTTP server that accepts any request, records it, and answers
- * 403. The app's Plus endpoints (MOUSSE_ID_ORIGIN, MOUSSE_PLUS_ORIGIN) and
+ * 403. The app's Plus endpoint (MOUSSE_PLUS_ORIGIN) and
  * its update feed (MOUSSE_UPDATE_FEED_URL, under /update-feed) point here,
  * so an app that asks Plus anything during a check is caught: run.mjs fails
  * the run with `plus_contacted` (or `egress_attempted` for the update feed).

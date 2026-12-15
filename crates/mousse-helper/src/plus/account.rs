@@ -1,9 +1,9 @@
-//! Account trust on a computer (`docs/account-trust-design.md` §5): the
-//! client apps on this computer's Mousse Plus account get full access, with
-//! no pairing.
+//! Account trust on a computer (`docs/account-trust-design.md` §5, §15):
+//! the client apps on this computer's Mousse Plus account reach it with no
+//! pairing, once the owner allows each one here.
 //!
-//! One background task, when `MOUSSE_NET_ACCOUNT_ACCESS=1` and Plus is set
-//! up: it learns the account, posts this computer's member statement, pins
+//! One background task, when Plus is set up (on by default; opt out with
+//! `MOUSSE_NET_ACCOUNT_ACCESS=0`): it learns the account, posts this computer's member statement, pins
 //! the account key on first use, asks for the device list (held by Plus
 //! until it changes), checks it with `mousse_net_core::account::verify_list`
 //! and hands it to the host's grant table. Everything Plus serves is

@@ -22,8 +22,8 @@
  * Phase 1b and later checks run with the kit's stand-ins (Phase 1b §14,
  * "Plus and egress"). Phase 0 and 1a checks run as they were signed.
  *
- * - Plus recorder (recorder.mjs): MOUSSE_ID_ORIGIN and MOUSSE_PLUS_ORIGIN
- *   point at a loopback server that records each request and answers 403;
+ * - Plus recorder (recorder.mjs): MOUSSE_PLUS_ORIGIN points at a loopback
+ *   server that records each request and answers 403;
  *   MOUSSE_UPDATE_FEED_URL points under it at /update-feed. It proves it
  *   records before each run. A Plus request fails the run with
  *   `plus_contacted`; an update check with `egress_attempted`.
@@ -439,7 +439,6 @@ async function runCheck({ id, flags, appDir, script, relays, tools, build }, env
     // A relay on another machine is the one address the route needs.
     const egress = withEgress(env.MOUSSE_NET_TEST_EGRESS, relays?.remote ?? [])
     Object.assign(childEnv, {
-      MOUSSE_ID_ORIGIN: recorder.url,
       MOUSSE_PLUS_ORIGIN: recorder.url,
       MOUSSE_UPDATE_FEED_URL: `${recorder.url}${UPDATE_FEED_PATH}`,
       MOUSSE_CHECK_EGRESS_GUARD: GUARD,

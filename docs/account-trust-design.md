@@ -821,7 +821,7 @@ key-set revocation, `unsupported` server, block/unblock, pair-then-unlink.
 | 4 | plus | migration, account keys + epoch + `plus-admin`, restore keeps keys | M | restore test: epoch rises, keys kept |
 | 5 | plus | routes §4.4 incl. long-poll; seq bump in unlink/close | M | contract tests: order, wake on unlink, `conflict` |
 | 6 | net | shared Plus crate gains 1.1 requests; Plus double gains them | S | double contract tests (after the extraction lands) |
-| 7 | net | helper `account.rs` + `GrantSource::Account` + app ops; behind `MOUSSE_NET_PLUS_ACCOUNT=0` default off | L | cells P2, P4, P5; controls 7–10 |
+| 7 | net | helper `account.rs` + `GrantSource::Account` + app ops; behind `MOUSSE_NET_ACCOUNT_ACCESS` (off by default then; on since N5) | L | cells P2, P4, P5; controls 7–10 |
 | 8 | net | helper provisioning: caller keys, allow-set, slots | M | cell P1 with a simulated client; controls 11–12 |
 | 9 | phone | engine bump, Plus link bridge, statement, list, account peers, dial | L | P1 on device against the double |
 | 10 | plus-web | approval copy, devices kind, unlink copy | S | screenshots |
@@ -858,8 +858,9 @@ access-level choice. **On by default.** This reverses "no prompt" in §1,
   its access level there.
 - **What stays:** no pairing secret (§7), the list and its checks (§4,
   §5.1), removal by unlink and expiry (§5.3), local block (§5.2), and
-  everything behind the `account-access` feature (turning it on by default
-  is a later slice).
+  everything behind the `account-access` feature, which is **on by
+  default** since slice N5 (`MOUSSE_NET_ACCOUNT_ACCESS=0` opts out, for
+  tests and support; turning it off forgets the stored approvals).
 - **How:** pending phones, stored choices, step 2's `AWAITING_APPROVAL`
   (§5.2); the `approval` event of kind `account`, `approval.answer` with a
   role, and `account.auto_allow` (§8.2); the approval card and the phone's

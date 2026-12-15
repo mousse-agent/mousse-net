@@ -26,7 +26,7 @@ change authorization or store an admission credential.
 5. **The access level is chosen with Allow,** applies from the moment the
    grant exists, and narrowing it cuts work already running.
 
-Out of scope: Mousse ID and Mousse Plus, native phones, reaching a computer
+Out of scope: Mousse Plus (accounts and account trust), native phones, reaching a computer
 through another paired one (#11), and setting up a tunnel (#10).
 
 ## Decisions
