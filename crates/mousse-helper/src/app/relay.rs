@@ -410,7 +410,10 @@ fn status_json(shared: &Shared, relay: &OwnRelay) -> Value {
             ..Status::default()
         });
     let destination = RelayEndpoint::parse(&relay.endpoint).map(|e| e.destination());
+    // Granted callers and the account phones waiting for Allow, counted
+    // apart; both count toward `callers_max`.
     let listed = shared.relay.allow.borrow().callers.len();
+    let granted = listed_callers(shared).0.len().min(listed);
     json!({
         "id": relay.relay,
         "endpoint": relay.endpoint,
@@ -418,7 +421,8 @@ fn status_json(shared: &Shared, relay: &OwnRelay) -> Value {
         "state": st.state,
         "reason": st.reason,
         "retry_ms": st.retry_ms,
-        "callers": listed,
+        "callers": granted,
+        "callers_waiting": listed - granted,
         "callers_max": ALLOW_CALLERS_MAX,
         "added_at": relay.added_at,
         "rotated_at": relay.rotated_at,

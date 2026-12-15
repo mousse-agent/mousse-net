@@ -574,7 +574,15 @@ accepted list that named this computer (their member statements, in
 2. Push the new allow-set to every relay in the manifest (B.5; the
    256-caller limit applies to paired and account callers together,
    waiting phones included). It is pushed again at once whenever a phone
-   starts or stops waiting (its approval card is raised or ended).
+   starts or stops waiting (its approval card is raised or ended). The
+   relay status counts them apart: `callers` (granted) and
+   `callers_waiting`, both under `callers_max`.
+   A waiting phone uses a little of the owner's hosted-relay lease: its
+   calls are spliced to this computer until the gate refuses it after the
+   join-proof wait, at most `RELAY_CIRCUITS_PER_CALLER` (8) open at once
+   per phone, and only while it is on the signed list. That is the price
+   of telling it "Waiting for Allow" away from home; a blocked phone, or
+   one that left the list, is listed no more.
 3. Write the directory slot `{nonce, AEAD(manifest envelope ‖ inbox id)}`
    with a **zero inbox id**: account phones get a directory slot only, no
    mailbox and no deposit token. The account module keeps these slots

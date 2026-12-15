@@ -57,13 +57,34 @@ fn until(what: &str, mut ok: impl FnMut() -> bool) {
     }
 }
 
+/// The periodic relay check after the restart: ten minutes, longer than
+/// any test, so a waiting phone's relay entry can only come from the push
+/// that follows its card.
+const SLOW_CHECK_MS: &str = "600000";
+
 /// A computer with account access on relay 0, signed in, with a handle
-/// admitted; account phones ask (the default).
+/// admitted; account phones ask (the default). It signs in with the
+/// periodic relay check at 100 ms (the hosted relay starts on that
+/// check), then restarts with it at [`SLOW_CHECK_MS`]: from then on the
+/// allow-set changes only when something pushes it.
 fn computer(fleet: &Fleet, end: &Endpoint) -> App {
     let url = fleet.plus.url();
     let mut env: Vec<(&str, &str)> = ENV.to_vec();
     env.push(("PLUS_URL", &url));
+    let app = signed_in(fleet, end, &env);
+    drop(app);
+    for (k, v) in env.iter_mut() {
+        if *k == "VIA_RELAY_CHECK_MS" {
+            *v = SLOW_CHECK_MS;
+        }
+    }
     let mut app = end.app("desk", &env);
+    app.hello();
+    app
+}
+
+fn signed_in(fleet: &Fleet, end: &Endpoint, env: &[(&str, &str)]) -> App {
+    let mut app = end.app("desk", env);
     app.hello();
     let started = app.call("plus.link.start", json!({}));
     fleet

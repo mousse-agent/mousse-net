@@ -720,6 +720,21 @@ where
 
     /// Past the account grants' monotonic deadline: remove them all and
     /// close their connections.
+    /// After account state was dropped: save if anything saved went
+    /// (`had`); if only phones waiting for Allow went (`waiting`), nothing
+    /// is saved, but watchers are told at once, so their approval cards
+    /// end and their relay entries go now, not at the next periodic check.
+    fn settle_account_drop(&mut self, had: bool, waiting: bool) -> Result<(), NetError> {
+        if had {
+            self.persist()
+        } else {
+            if waiting {
+                self.bump_grants();
+            }
+            Ok(())
+        }
+    }
+
     fn enforce_account_deadline(&mut self, mono: Millis) {
         if self.account_deadline.is_some_and(|d| mono >= d) {
             self.account_deadline = None;
@@ -2553,13 +2568,10 @@ where
             .grants()
             .any(|g| g.source != GrantSource::Local);
         let had = had || inner.grants.account_choices().next().is_some();
+        let waiting = inner.grants.account_pending().next().is_some();
         let events = inner.grants.forget_account();
         inner.apply_grant_events(events);
-        if had {
-            inner.persist()
-        } else {
-            Ok(())
-        }
+        inner.settle_account_drop(had, waiting)
     }
 
     /// The account grants of binding `epoch` reached the deadline
@@ -2762,17 +2774,14 @@ where
             .grants()
             .any(|g| g.source != GrantSource::Local)
             || (forget && inner.grants.account_choices().next().is_some());
+        let waiting = inner.grants.account_pending().next().is_some();
         let events = if forget {
             inner.grants.forget_account()
         } else {
             inner.grants.drop_account()
         };
         inner.apply_grant_events(events);
-        if had {
-            inner.persist()
-        } else {
-            Ok(())
-        }
+        inner.settle_account_drop(had, waiting)
     }
 
     /// Tests: commit the provisional grant `grant` now, as its device's
@@ -3533,6 +3542,89 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), fut)
             .await
             .unwrap_or_else(|_| panic!("timed out: {what}"))
+    }
+
+    /// When the only account state is phones waiting for Allow, ending the
+    /// binding or dropping the account still tells grant watchers at once:
+    /// their cards end and their relay entries go now.
+    #[tokio::test]
+    async fn dropping_only_waiting_phones_tells_watchers() {
+        use mousse_net_core::account::{
+            AccountId, AccountKind, EndpointId, ListMember, Me, MemberStatement, Order,
+            SignedMember, VerifiedList,
+        };
+        let clock = Arc::new(ManualClock::new());
+        let config = HostConfig {
+            name: "desk".into(),
+            state_dir: None,
+            owner: OwnerRef([1; OwnerRef::LEN]),
+            limits: Limits::DEFAULT,
+            clock: clock.clone(),
+            ticket_identity: None,
+            streams: None,
+        };
+        let key = Arc::new(SoftwareKey::generate(&mut os_rng()));
+        let (host, _events) = Host::new(key, config, CpaceExchangeFactory).unwrap();
+        let member = |k: &SoftwareKey, e: u8, kind| {
+            let st = MemberStatement {
+                account: AccountId([5; 16]),
+                endpoint: EndpointId([e; 16]),
+                plus_key: k.public_key(),
+                identity: k.public_key(),
+                agreement: k.public_key(),
+                kind,
+                issued_at: clock.now(),
+            };
+            SignedMember::sign(st, k).unwrap()
+        };
+        let (me_key, phone_key) = (
+            SoftwareKey::generate(&mut os_rng()),
+            SoftwareKey::generate(&mut os_rng()),
+        );
+        let me_m = member(&me_key, 1, AccountKind::Computer);
+        let s = me_m.statement();
+        let me = Me {
+            account: s.account,
+            endpoint: s.endpoint,
+            identity: s.identity,
+            agreement: s.agreement,
+            kind: s.kind,
+        };
+        let not_after = UnixTime(clock.now().0 + 3_600);
+        let list = VerifiedList {
+            order: Order {
+                epoch: 1,
+                sequence: 1,
+            },
+            issued_at: clock.now(),
+            not_after,
+            list_not_after: not_after,
+            members: [me_m, member(&phone_key, 2, AccountKind::ClientApp)]
+                .into_iter()
+                .map(|member| ListMember {
+                    member,
+                    platform: "Android".into(),
+                })
+                .collect(),
+            members_digest: [0; 32],
+        };
+        for forget in [true, false] {
+            host.sync_account(&list, &me, None).2.unwrap();
+            assert_eq!(host.account_pending().len(), 1);
+            assert!(host.grants().is_empty());
+            let mut changes = host.grants_changed();
+            changes.borrow_and_update();
+            if forget {
+                host.end_account_binding().unwrap();
+            } else {
+                host.drop_account(false).unwrap();
+            }
+            assert!(host.account_pending().is_empty());
+            assert!(
+                changes.has_changed().unwrap(),
+                "watchers not told (forget: {forget})"
+            );
+        }
     }
 
     #[tokio::test]
