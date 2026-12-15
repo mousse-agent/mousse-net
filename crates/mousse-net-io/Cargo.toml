@@ -51,8 +51,13 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Secu
 security-framework = { version = "=3.7.0", optional = true }
 core-foundation = { version = "=0.10.1", optional = true }
 
-[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+# Not on Android or iOS: keyring has no backend there and would keep secrets
+# in memory only (build.rs leaves `native_keystore` off for them).
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))'.dependencies]
 keyring = { version = "=3.6.3", features = ["sync-secret-service", "crypto-rust"], optional = true }
+
+# Only where keyring uses the Secret Service.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
 # Not used directly: keyring's Secret Service client. 4.2.1 is the first
 # that sends its Diffie-Hellman public key as the full 128 bytes. Before it,
 # about one session in 256 sent 127, which KWallet refuses with "Client
@@ -62,7 +67,8 @@ dbus-secret-service = { version = "4.2.1", optional = true }
 [features]
 # The OS keystore for endpoint identity keys. The relay turns it off: it
 # keeps no endpoint identity, and its static Linux build cannot link the
-# Secret Service client.
+# Secret Service client. On Android and iOS it builds but adds nothing:
+# there is no OS keystore there, and keys stay in owner-only files.
 default = ["os-keystore"]
 # Direct QUIC transport (Phase 7). Off by default; the relay never enables it.
 quic = ["dep:quinn", "dep:socket2"]

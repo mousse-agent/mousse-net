@@ -1357,7 +1357,7 @@ impl Keystore {
 /// Where the running program keeps secrets meant for the keystore. On
 /// macOS that depends on its code signature, checked once per process.
 fn platform_mode() -> Mode {
-    if cfg!(feature = "os-keystore") {
+    if cfg!(native_keystore) {
         mac_mode().unwrap_or(Mode::Shared)
     } else {
         Mode::Shared
@@ -1444,7 +1444,7 @@ fn team_signature(details: &str) -> bool {
 /// labelled `text/plain`, and KWallet 6.31 and later refuse a `text/plain`
 /// secret that is not valid UTF-8, which 32 random bytes almost never are.
 /// Hex is valid text everywhere, so the same form is used on every system.
-#[cfg_attr(not(feature = "os-keystore"), allow(dead_code))]
+#[cfg_attr(not(native_keystore), allow(dead_code))]
 fn keystore_text(secret: &[u8]) -> Zeroizing<String> {
     Zeroizing::new(hex(secret))
 }
@@ -1452,7 +1452,7 @@ fn keystore_text(secret: &[u8]) -> Zeroizing<String> {
 /// A secret read back from the OS keystore: hex text as [`keystore_text`]
 /// writes it, or the raw bytes an earlier build wrote. The secrets kept
 /// there are 32 bytes, so a raw one is never 64 hex digits.
-#[cfg_attr(not(feature = "os-keystore"), allow(dead_code))]
+#[cfg_attr(not(native_keystore), allow(dead_code))]
 fn keystore_secret(stored: &[u8]) -> Zeroizing<Vec<u8>> {
     let as_text = std::str::from_utf8(stored)
         .ok()
@@ -1584,18 +1584,12 @@ mod os_keystore {
 /// that failed in the platform layer is made again. Nothing else is: "no
 /// entry" is an answer, and a refused or dismissed unlock (no storage
 /// access) is the person's, who is not asked again.
-#[cfg_attr(
-    not(all(feature = "os-keystore", not(target_os = "macos"))),
-    allow(dead_code)
-)]
+#[cfg_attr(not(all(native_keystore, not(target_os = "macos"))), allow(dead_code))]
 const KEYSTORE_ATTEMPTS: usize = 3;
 
 /// `call` until it succeeds, `again` says its error is final, or
 /// [`KEYSTORE_ATTEMPTS`] calls were made; the last answer.
-#[cfg_attr(
-    not(all(feature = "os-keystore", not(target_os = "macos"))),
-    allow(dead_code)
-)]
+#[cfg_attr(not(all(native_keystore, not(target_os = "macos"))), allow(dead_code))]
 fn with_attempts<T, E>(
     mut call: impl FnMut() -> Result<T, E>,
     again: impl Fn(&E) -> bool,
@@ -1613,8 +1607,9 @@ fn with_attempts<T, E>(
 /// The OS keystore on other systems (feature `os-keystore`, on by default):
 /// Windows Credential Manager or the Secret Service, through `keyring`.
 /// The relay builds without it: it keeps no endpoint identity, and a static
-/// Linux build cannot link the Secret Service client.
-#[cfg(all(feature = "os-keystore", not(target_os = "macos")))]
+/// Linux build cannot link the Secret Service client. Android and iOS have
+/// none (`native_keystore` is off there, see build.rs).
+#[cfg(all(native_keystore, not(target_os = "macos")))]
 mod os_keystore {
     use super::{keystore_secret, keystore_text, with_attempts, Answer, Miss, NetError};
     use std::path::Path;
@@ -1678,7 +1673,10 @@ mod os_keystore {
     }
 }
 
-#[cfg(not(feature = "os-keystore"))]
+/// No OS keystore: a build without `os-keystore`, or Android and iOS, where
+/// keyring would only keep secrets in memory. Every call fails, so
+/// keystore-or-file keeps its key in its owner-only file.
+#[cfg(not(native_keystore))]
 mod os_keystore {
     use super::{Answer, Miss, NetError};
     use std::path::Path;
@@ -1775,6 +1773,37 @@ mod tests {
         store.delete().unwrap();
         assert!(!dir.join(FILE_KEY_FILE).exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Where there is no OS keystore (Android and iOS, or a build without
+    /// `os-keystore`), keystore-or-file keeps the key in its owner-only
+    /// file, and a fresh store loads it back, as after a restart. Plain
+    /// OS-keystore storage refuses rather than pretend it kept the key.
+    #[cfg(not(native_keystore))]
+    #[test]
+    fn with_no_os_keystore_keystore_or_file_keeps_the_key_in_its_file() {
+        let dir = temp_dir("nokeystore");
+        let created = IdentityStore::new(&dir)
+            .create(KeyStorage::KeystoreOrFile, "ep1")
+            .unwrap();
+        assert_eq!(created.storage(), KeyStorage::File);
+        assert!(dir.join(FILE_KEY_FILE).exists());
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join(IDENTITY_FILE)).unwrap()).unwrap();
+        assert_eq!(record["storage"], "file");
+        assert!(record["keyring_user"].is_null());
+
+        let loaded = IdentityStore::new(&dir).load(false).unwrap();
+        assert_eq!(loaded.public_key(), created.public_key());
+        assert_eq!(loaded.storage(), KeyStorage::File);
+
+        let other = temp_dir("nokeystore-os");
+        assert!(IdentityStore::new(&other)
+            .create(KeyStorage::OsKeystore, "ep1")
+            .is_err());
+        assert!(!other.join(FILE_KEY_FILE).exists());
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&other).unwrap();
     }
 
     #[test]
