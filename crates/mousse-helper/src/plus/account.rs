@@ -711,25 +711,8 @@ impl Account {
                 "that card is for an earlier sign-in of the phone".into(),
             ));
         }
-        let reason = if let (true, Some(role)) = (yes, role) {
-            match engine.host.allow_account(&identity, &endpoint, role) {
-                Ok(()) => "allowed",
-                Err(AllowError::Stale) => {
-                    return Err(("stale", AllowError::Stale.to_string()));
-                }
-                Err(e @ AllowError::NotWaiting(_)) => return Err(("no_request", e.to_string())),
-                Err(e @ AllowError::NotSaved(_)) => {
-                    self.end_asked(engine, request, "allowed");
-                    return Err(("store_failed", e.to_string()));
-                }
-            }
-        } else if deny {
-            if let Err(e) = engine.host.deny(identity) {
-                self.end_asked(engine, request, "denied");
-                return Err(("store_failed", e.to_string()));
-            }
-            "denied"
-        } else {
+        if !yes && !deny {
+            // Not now: it stays waiting, its card goes.
             self.asked
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -741,27 +724,47 @@ impl Account {
                 "reason": "not_now",
             }));
             return Ok(());
-        };
-        self.end_asked(engine, request, reason);
-        Ok(())
-    }
-
-    fn end_asked(&self, engine: &Engine, request: &str, reason: &str) {
-        let was = self
-            .asked
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(request);
-        // Said once: a grant change seen first may have ended it already.
-        if was.is_some() {
-            engine.event(json!({
-                "ev": "approval.ended",
-                "kind": "account",
-                "request": request,
-                "reason": reason,
-            }));
         }
+        // The card is taken, and the grant table changed, under the cards'
+        // lock: the change wakes `announce`, which must neither end it as
+        // `left` first nor raise it again meanwhile.
+        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        let held = asked.remove(request);
+        let put_back = |asked: &mut std::collections::BTreeMap<String, bool>| {
+            if let Some(dismissed) = held {
+                asked.entry(request.to_owned()).or_insert(dismissed);
+            }
+        };
+        let (reason, failed) = match role.filter(|_| yes) {
+            Some(role) => match engine.host.allow_account(&identity, &endpoint, role) {
+                Ok(()) => ("allowed", None),
+                Err(AllowError::Stale) => {
+                    put_back(&mut asked);
+                    return Err(("stale", AllowError::Stale.to_string()));
+                }
+                Err(e @ AllowError::NotWaiting(_)) => {
+                    put_back(&mut asked);
+                    return Err(("no_request", e.to_string()));
+                }
+                Err(e @ AllowError::NotSaved(_)) => ("allowed", Some(e.to_string())),
+            },
+            None => match engine.host.deny(identity) {
+                Ok(()) => ("denied", None),
+                Err(e) => ("denied", Some(e.to_string())),
+            },
+        };
+        drop(asked);
+        engine.event(json!({
+            "ev": "approval.ended",
+            "kind": "account",
+            "request": request,
+            "reason": reason,
+        }));
         engine.event(json!({ "ev": "account" }));
+        match failed {
+            None => Ok(()),
+            Some(e) => Err(("store_failed", e)),
+        }
     }
 
     /// A new link, or a sign-out: slot work under the old one stops, and
