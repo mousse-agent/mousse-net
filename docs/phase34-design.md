@@ -342,7 +342,11 @@ code as above.
      poll and account refresh and closes its listener (its background
      tasks hold the client, so dropping it alone doesn't); the pending
      link stays in `plus.json`, and the next client opened on the folder
-     polls it, so going A → B → A runs one poll on A's folder.
+     polls it, so going A → B → A runs one poll on A's folder. A closed
+     client writes nothing more: a start, a handoff code or an unlink
+     asked of it answers `closed`, and an unlink whose answer comes after
+     the close answers `unlinked_not_saved` (Plus unlinked, the folder
+     still holds the link, which Plus then refuses as signed out).
 10. **Results:** a result is stored before the app hears it; a save
    that fails is tried again with the same answer, and the link stays
    pending meanwhile. A result for a link no longer stored (a new start

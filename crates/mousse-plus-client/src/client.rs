@@ -1209,6 +1209,9 @@ impl Plus {
     /// refused already; the listener hands in at most
     /// [`RETURNED_CODES_MAX`]. A new code wakes the poll.
     fn take_handoff(&self, id: Option<&str>, code: &str) -> Result<Taken, Failure> {
+        if self.is_closed() {
+            return Err(Self::closed_failure());
+        }
         let link = self
             .load()
             .link
@@ -1245,7 +1248,10 @@ impl Plus {
                 },
                 |_| {},
             )
-            .ok_or(Failure::NoLink)?;
+            .ok_or_else(|| match self.is_closed() {
+                true => Self::closed_failure(),
+                false => Failure::NoLink,
+            })?;
         match taken {
             Taken::Promoted => {
                 (self.log)("Plus link: a pasted handoff code goes first");
@@ -1311,7 +1317,10 @@ impl Plus {
             // stored meanwhile (`finish_link`) may have ended the link: it
             // must still be the stored one.
             Err(e) => {
-                if self.load().link.is_none_or(|l| l.id != id) {
+                // Closed: no poll of this client will use the codes and the
+                // next client can't read them, so nothing is kept (the
+                // caller answers `closed`).
+                if self.is_closed() || self.load().link.is_none_or(|l| l.id != id) {
                     return None;
                 }
                 (self.log)(&format!(
@@ -1760,6 +1769,9 @@ impl Plus {
     /// Plus answers (a newer link approved meanwhile stays, its binding
     /// untouched).
     pub async fn unlink(&self) -> Result<(), Failure> {
+        if self.is_closed() {
+            return Err(Self::closed_failure());
+        }
         let start = self.linked_id()?;
         let body = proto::unlink_request(&random_bytes::<16>());
         let always = || true;
@@ -1777,7 +1789,7 @@ impl Plus {
         }
         self.link_changing();
         *self.token.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.update(|f| {
+        let saved = self.update(|f| {
             f.endpoint_id = None;
             f.account = None;
             f.usage = None;
@@ -1785,7 +1797,22 @@ impl Plus {
             f.linked_account = None;
             f.lease_requests.clear();
             f.admission_requests.clear();
-        })?;
+        });
+        match saved {
+            Ok(()) => {}
+            // Closed while Plus answered: Plus has unlinked, but this
+            // client may write nothing any more (a client opened after the
+            // close may own the folder). Said plainly: the folder still
+            // holds the link, and a client opened on it finds Plus refusing
+            // it as signed out (401).
+            Err(_) if self.is_closed() => {
+                return Err(Failure::local(
+                    "unlinked_not_saved",
+                    "Plus unlinked this device, but the client was closed before it could save that; the folder still holds the link, which Plus now refuses",
+                ));
+            }
+            Err(e) => return Err(e),
+        }
         self.event(json!({"ev": "plus.link", "state": "unlinked"}));
         Ok(())
     }
@@ -2975,6 +3002,75 @@ mod tests {
         // The closed client never wrote over it.
         assert!(first.is_linked());
         second.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// After close, a handoff code is refused as `closed`, never reported
+    /// queued (no poll of this client would send it, and the next client
+    /// couldn't read it); also when the close comes while it is taken.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_client_takes_no_handoff_code() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(60_000);
+        let (plus, _rx, dir) = standin_client(&standin, "closedcode");
+        plus.link_start_to(ReturnTarget::AppLink).await.unwrap();
+        // Closed while the code is being taken.
+        let p = Arc::downgrade(&plus);
+        hook_once(&plus, "codes_checked", move || p.upgrade().unwrap().close());
+        let e = plus.link_returned("BCDFGHJK").unwrap_err();
+        assert_eq!(e.local_code(), Some("closed"));
+        *plus.test_hook.lock().unwrap() = None;
+        // Closed before.
+        let e = plus.link_returned("CDFGHJKL").unwrap_err();
+        assert_eq!(e.local_code(), Some("closed"));
+        let e = plus.link_code("DFGH-JKLM").unwrap_err();
+        assert_eq!(e.local_code(), Some("closed"));
+        let codes = Plus::pending_return_link(&dir, &standin.url())
+            .unwrap()
+            .handoff;
+        assert!(codes.codes.is_empty(), "{:?}", codes.codes);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An unlink asked of a closed client sends nothing; one whose answer
+    /// comes after the close says that Plus unlinked but nothing was saved.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unlink_and_close_say_what_happened() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(10);
+        standin.set_return_links(crate::standin::ReturnLinks::NoBrowserUrl);
+        let linked = |tag: &'static str| {
+            let standin = &standin;
+            async move {
+                let (plus, mut rx, dir) = standin_client(standin, tag);
+                let link = plus.link_start().await.unwrap();
+                standin.approve(&link.user_code).unwrap();
+                assert_eq!(wait_link_event(&mut rx).await["state"], "approved");
+                (plus, dir)
+            }
+        };
+        // Closed first: nothing is sent.
+        let (plus, dir) = linked("closedunlink").await;
+        plus.close();
+        let e = plus.unlink().await.unwrap_err();
+        assert_eq!(e.local_code(), Some("closed"));
+        assert_eq!(standin.request_count("/v1/endpoint/unlink"), 0);
+        assert!(plus.is_linked());
+        let _ = fs::remove_dir_all(&dir);
+        // Closed while Plus answers: said, not saved.
+        let (plus, dir) = linked("lateunlink").await;
+        standin.set_answer_delay_ms("/v1/endpoint/unlink", 500);
+        let p = plus.clone();
+        let unlink = tokio::spawn(async move { p.unlink().await });
+        while standin.request_count("/v1/endpoint/unlink") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        plus.close();
+        let e = unlink.await.unwrap().unwrap_err();
+        assert_eq!(e.local_code(), Some("unlinked_not_saved"));
+        assert!(plus.is_linked(), "a closed client wrote");
         let _ = fs::remove_dir_all(&dir);
     }
 
