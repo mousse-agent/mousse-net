@@ -149,6 +149,17 @@ pub fn account_owner(account: &AccountId) -> OwnerRef {
 /// device name.
 const ACCOUNT_GRANT_NAME: &str = "Mousse app";
 
+/// The display name of a client app whose list entry names `platform`: the
+/// platform text when it is a valid device name, else "Mousse app". Account
+/// grants and approval cards both use it.
+pub fn account_name(platform: &str) -> String {
+    if validate_name(platform).is_ok() {
+        platform.to_owned()
+    } else {
+        ACCOUNT_GRANT_NAME.to_owned()
+    }
+}
+
 /// A shared roster id (Phase 6). Present now so stored grants keep a stable
 /// shape; always `None` in `adopted_into` until then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -228,10 +239,22 @@ pub struct AccountChoice {
     pub identity: IdentityPublicKey,
     /// The account it was allowed on; a list of another account ignores it.
     pub account: AccountId,
+    /// The membership it was allowed for: the phone's endpoint on the
+    /// account, new on every link. A phone that left and joined again is
+    /// asked again, even between two lists.
+    pub endpoint: EndpointId,
     /// The role it gets here.
     pub role: Role,
     /// When it was allowed.
     pub chosen_at: UnixTime,
+}
+
+impl AccountChoice {
+    /// Whether this choice is for the membership `source` names.
+    pub fn matches(&self, source: &GrantSource) -> bool {
+        matches!(source, GrantSource::Account { account, endpoint, .. }
+            if *account == self.account && *endpoint == self.endpoint)
+    }
 }
 
 /// A client app on the account's current list that has no grant here yet:
@@ -433,6 +456,8 @@ impl GrantTable {
         if let Some(old) = self.by_identity.get(&new.identity).copied() {
             events.extend(self.remove(old));
         }
+        // A pairing wins over a pending account phone (§15).
+        self.account_pending.remove(&new.identity);
         let id = GrantId(self.next_id);
         self.next_id += 1;
         let grant = Grant {
@@ -538,6 +563,7 @@ impl GrantTable {
             return Err(GrantError::UnknownGrant);
         };
         self.provisional_by_identity.remove(&identity);
+        self.account_pending.remove(&identity);
         self.by_identity.insert(identity, id);
         self.grants.insert(id, grant);
         Ok(events)
@@ -621,7 +647,10 @@ impl GrantTable {
         }
         // An account grant changes here only when the owner chose it here
         // (§15); the choice follows the edit.
-        let chosen = self.account_choices.get_mut(&grant.identity);
+        let chosen = self
+            .account_choices
+            .get_mut(&grant.identity)
+            .filter(|c| c.matches(&grant.source));
         if grant.source != GrantSource::Local && chosen.is_none() {
             return Err(GrantError::ManagedByAccount);
         }
@@ -856,7 +885,7 @@ impl GrantTable {
                 let role = self
                     .account_choices
                     .get(&s.identity)
-                    .filter(|c| c.account == s.account)
+                    .filter(|c| c.account == s.account && c.endpoint == s.endpoint)
                     .map(|c| c.role.clone())
                     .or_else(|| self.account_auto_allow.clone())
                     // Must-fail control (tests only): no Allow is asked for.
@@ -896,15 +925,19 @@ impl GrantTable {
                 };
                 self.insert_account_grant(s.identity, name, role, source, now, expires_at);
             }
-            // A choice ends when its phone leaves a valid list of its
-            // account: a later return asks again.
-            let listed: BTreeSet<IdentityPublicKey> = list
+            // A choice ends when its membership leaves a valid list of its
+            // account (the phone left, or left and joined again with a new
+            // endpoint): a later return asks again.
+            let listed: BTreeSet<(IdentityPublicKey, EndpointId)> = list
                 .members
                 .iter()
-                .map(|m| m.member.statement().identity)
+                .map(|m| {
+                    let s = m.member.statement();
+                    (s.identity, s.endpoint)
+                })
                 .collect();
             self.account_choices
-                .retain(|id, c| c.account != me.account || listed.contains(id));
+                .retain(|id, c| c.account != me.account || listed.contains(&(*id, c.endpoint)));
         }
         self.account_pending = pending;
         if cfg!(mousse_control = "account-keep-removed") {
@@ -967,6 +1000,7 @@ impl GrantTable {
     pub fn allow_account(
         &mut self,
         identity: &IdentityPublicKey,
+        endpoint: &EndpointId,
         role: Role,
         now: UnixTime,
     ) -> Result<GrantId, GrantError> {
@@ -977,6 +1011,10 @@ impl GrantTable {
         let (Some(not_after), Some(p)) = (not_after, self.account_pending.get(identity)) else {
             return Err(GrantError::UnknownGrant);
         };
+        // An answer to an earlier membership's card.
+        if p.endpoint != *endpoint {
+            return Err(GrantError::RevisionConflict);
+        }
         if self.by_identity.contains_key(identity) {
             // A pairing came first: it wins, and nothing is pending.
             self.account_pending.remove(identity);
@@ -998,6 +1036,7 @@ impl GrantTable {
             AccountChoice {
                 identity: p.identity,
                 account: p.account,
+                endpoint: p.endpoint,
                 role: role.clone(),
                 chosen_at: now,
             },
@@ -1046,7 +1085,10 @@ impl GrantTable {
             .values()
             .filter(|g| {
                 g.source != GrantSource::Local
-                    && !self.account_choices.contains_key(&g.identity)
+                    && !self
+                        .account_choices
+                        .get(&g.identity)
+                        .is_some_and(|c| c.matches(&g.source))
                     && role.as_ref() != Some(&g.role)
             })
             .map(|g| g.id)
@@ -1131,8 +1173,8 @@ impl GrantTable {
     /// Remove every account grant and close its channels: this device is
     /// no longer a member, or account access is off.
     pub fn drop_account(&mut self) -> Vec<GrantEvent> {
-        // Choices stay (they name their account); nothing is pending
-        // without a list.
+        // Choices stay (a list that ran out comes back with the same
+        // memberships); nothing is pending without a list.
         self.account_pending.clear();
         self.account_not_after = None;
         let ids: Vec<GrantId> = self
@@ -1142,6 +1184,15 @@ impl GrantTable {
             .map(|g| g.id)
             .collect();
         ids.into_iter().flat_map(|id| self.remove(id)).collect()
+    }
+
+    /// The account binding ends (signed out, unlinked, the account closed,
+    /// account access off): [`GrantTable::drop_account`], and the owner's
+    /// account choices go too. A later sign-in asks again for every phone:
+    /// it may be another account, or the same one with new memberships.
+    pub fn forget_account(&mut self) -> Vec<GrantEvent> {
+        self.account_choices.clear();
+        self.drop_account()
     }
 
     /// The earliest grant expiry, so the caller knows when to call `tick`.
@@ -1803,12 +1854,55 @@ mod account_tests {
         assert!(t.live_grant(&id(&w.phone), NOW).is_none());
         assert!(t.is_account_pending(&id(&w.phone)));
         assert_eq!(t.account_pending().count(), 2);
+        // It waits like any device with no grant (it may pair), and a
+        // connection that asks for anything else is told it awaits Allow.
         assert_eq!(
             crate::authz::decide(&t, &id(&w.phone), NOW),
-            crate::authz::Step2::Close(ErrorCode::AwaitingApproval)
+            crate::authz::Step2::AwaitJoinProof
         );
-        t.allow_account(&id(&w.phone), Role::owner(), NOW).unwrap();
-        t.allow_account(&id(&phone2), client(), NOW).unwrap();
+        let mut gate = crate::authz::ConnectionGate::open(
+            ConnectionId(1),
+            id(&w.phone),
+            &mut t,
+            NOW,
+            crate::time::Millis(0),
+        );
+        assert_eq!(
+            gate.check(crate::authz::Traffic::Stream),
+            crate::authz::Verdict::Close(ErrorCode::AwaitingApproval)
+        );
+        let mut gate = crate::authz::ConnectionGate::open(
+            ConnectionId(2),
+            id(&w.phone),
+            &mut t,
+            NOW,
+            crate::time::Millis(0),
+        );
+        // A join proof goes through: a pending phone may still pair.
+        assert_eq!(
+            gate.check(crate::authz::Traffic::JoinProof),
+            crate::authz::Verdict::Allow
+        );
+        let mut gate = crate::authz::ConnectionGate::open(
+            ConnectionId(3),
+            id(&w.phone),
+            &mut t,
+            NOW,
+            crate::time::Millis(0),
+        );
+        assert_eq!(
+            gate.on_timeout(crate::time::Millis(u64::MAX)),
+            Some(ErrorCode::AwaitingApproval)
+        );
+        t.allow_account(
+            &id(&w.phone),
+            &w.phone.statement().endpoint,
+            Role::owner(),
+            NOW,
+        )
+        .unwrap();
+        t.allow_account(&id(&phone2), &phone2.statement().endpoint, client(), NOW)
+            .unwrap();
         let g = t.live_grant(&id(&w.phone), NOW).unwrap();
         assert_eq!(
             (g.role.clone(), g.expires_at),
@@ -1830,11 +1924,16 @@ mod account_tests {
         assert_eq!(t.account_pending().count(), 0);
         // Allowing again, or something not pending, is refused.
         assert_eq!(
-            t.allow_account(&id(&w.phone), client(), NOW),
+            t.allow_account(&id(&w.phone), &w.phone.statement().endpoint, client(), NOW),
             Err(GrantError::UnknownGrant)
         );
         assert_eq!(
-            t.allow_account(&id(&w.other_computer), client(), NOW),
+            t.allow_account(
+                &id(&w.other_computer),
+                &w.other_computer.statement().endpoint,
+                client(),
+                NOW
+            ),
             Err(GrantError::UnknownGrant)
         );
     }
@@ -1861,7 +1960,8 @@ mod account_tests {
         let me = me_of(&w.me);
         let mut t = GrantTable::new();
         t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
-        t.allow_account(&id(&w.phone), client(), NOW).unwrap();
+        t.allow_account(&id(&w.phone), &w.phone.statement().endpoint, client(), NOW)
+            .unwrap();
         t.deny(id(&w.phone), NOW);
         assert!(t.live_grant(&id(&w.phone), NOW).is_none());
         assert_eq!(t.account_choices().count(), 0);
@@ -1885,7 +1985,14 @@ mod account_tests {
         let me = me_of(&w.me);
         let mut t = GrantTable::new();
         t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
-        let gid = t.allow_account(&id(&w.phone), Role::owner(), NOW).unwrap();
+        let gid = t
+            .allow_account(
+                &id(&w.phone),
+                &w.phone.statement().endpoint,
+                Role::owner(),
+                NOW,
+            )
+            .unwrap();
         t.bind(ConnectionId(5), gid, NOW).unwrap();
         let events = t.sync_account(&list(&[&w.me], 2), &me, NOW);
         assert_eq!(
@@ -1910,7 +2017,8 @@ mod account_tests {
         let me = me_of(&w.me);
         let mut t = GrantTable::new();
         t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
-        t.allow_account(&id(&w.phone), client(), NOW).unwrap();
+        t.allow_account(&id(&w.phone), &w.phone.statement().endpoint, client(), NOW)
+            .unwrap();
         let choices: Vec<AccountChoice> = t.account_choices().cloned().collect();
         let mut back = GrantTable::restore(Vec::new(), Vec::new(), t.next_grant_id()).unwrap();
         back.restore_account(choices.clone(), None).unwrap();
@@ -1964,13 +2072,134 @@ mod account_tests {
         let me = me_of(&w.me);
         let mut t = GrantTable::new();
         t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
-        let gid = t.allow_account(&id(&w.phone), Role::owner(), NOW).unwrap();
+        let gid = t
+            .allow_account(
+                &id(&w.phone),
+                &w.phone.statement().endpoint,
+                Role::owner(),
+                NOW,
+            )
+            .unwrap();
         let edit = t.set_role(gid, 1, client(), NOW).unwrap();
         assert!(edit.changed);
         assert_eq!(t.account_choices().next().unwrap().role, client());
         t.sync_account(&list(&[&w.me, &w.phone], 2), &me, NOW);
         let g = t.live_grant(&id(&w.phone), NOW).unwrap();
         assert_eq!((g.id, g.role.clone()), (gid, client()));
+    }
+
+    /// The same phone, linked again: a new endpoint, so a new membership.
+    fn rejoined(seed: u8, endpoint: u8) -> SignedMember {
+        let id = SoftwareKey::from_secret_bytes(&[seed; 32]).unwrap();
+        let statement = MemberStatement {
+            account: ACCOUNT,
+            endpoint: EndpointId([endpoint; 16]),
+            plus_key: id.public_key(),
+            identity: id.public_key(),
+            agreement: id.public_key(),
+            kind: AccountKind::ClientApp,
+            issued_at: NOW,
+        };
+        SignedMember::sign(statement, &id).unwrap()
+    }
+
+    /// A choice is for one membership: a phone that left and joined again
+    /// (a new endpoint), even between two lists, asks again, and an
+    /// answer to the old card is refused.
+    #[test]
+    fn a_phone_that_left_and_rejoined_asks_again() {
+        let w = world();
+        let me = me_of(&w.me);
+        let mut t = GrantTable::new();
+        t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
+        let old_ep = w.phone.statement().endpoint;
+        t.allow_account(&id(&w.phone), &old_ep, client(), NOW)
+            .unwrap();
+        let again = rejoined(2, 0x22);
+        t.sync_account(&list(&[&w.me, &again], 2), &me, NOW);
+        assert!(t.live_grant(&id(&w.phone), NOW).is_none());
+        assert!(t.is_account_pending(&id(&w.phone)));
+        assert_eq!(t.account_choices().count(), 0);
+        // The old card's answer: refused, nothing granted.
+        assert_eq!(
+            t.allow_account(&id(&w.phone), &old_ep, client(), NOW),
+            Err(GrantError::RevisionConflict)
+        );
+        assert!(t.live_grant(&id(&w.phone), NOW).is_none());
+        // The new card's answer counts.
+        t.allow_account(&id(&w.phone), &again.statement().endpoint, client(), NOW)
+            .unwrap();
+        assert_eq!(t.live_grant(&id(&w.phone), NOW).unwrap().role, client());
+    }
+
+    /// A choice made for another account (or another membership) neither
+    /// grants, nor makes an auto-allowed grant editable, nor keeps it when
+    /// auto-allow goes off.
+    #[test]
+    fn a_choice_for_another_account_counts_for_nothing() {
+        let w = world();
+        let me = me_of(&w.me);
+        let mut t = GrantTable::new();
+        let other = AccountChoice {
+            identity: id(&w.phone),
+            account: AccountId([0xb2; 16]),
+            endpoint: w.phone.statement().endpoint,
+            role: Role::owner(),
+            chosen_at: NOW,
+        };
+        t.restore_account(vec![other], Some(client())).unwrap();
+        t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
+        let g = t.live_grant(&id(&w.phone), NOW).unwrap().clone();
+        assert_eq!(
+            g.role,
+            client(),
+            "auto-allowed, not the other account's owner"
+        );
+        assert_eq!(
+            t.set_role(g.id, 1, Role::owner(), NOW).unwrap_err(),
+            GrantError::ManagedByAccount
+        );
+        t.set_account_auto_allow(None, NOW);
+        assert!(t.live_grant(&id(&w.phone), NOW).is_none());
+        assert!(t.is_account_pending(&id(&w.phone)));
+    }
+
+    /// Pairing a pending phone ends its wait; a sign-out forgets the
+    /// choices, a list that ran out keeps them.
+    #[test]
+    fn pairing_ends_the_wait_and_sign_out_forgets_choices() {
+        let w = world();
+        let me = me_of(&w.me);
+        let mut t = GrantTable::new();
+        let phone2 = member(4, AccountKind::ClientApp);
+        t.sync_account(&list(&[&w.me, &w.phone, &phone2], 1), &me, NOW);
+        t.add(
+            NewGrant {
+                identity: id(&w.phone),
+                name: "paired phone".into(),
+                role: Role::owner(),
+                authorizing_owner: OwnerRef([9; 16]),
+                expires_at: None,
+                enrolled_by: None,
+            },
+            NOW,
+        )
+        .unwrap();
+        assert!(!t.is_account_pending(&id(&w.phone)));
+        assert!(matches!(
+            crate::authz::decide(&t, &id(&w.phone), NOW),
+            crate::authz::Step2::Live { .. }
+        ));
+        t.allow_account(&id(&phone2), &phone2.statement().endpoint, client(), NOW)
+            .unwrap();
+        t.drop_account();
+        assert_eq!(t.account_choices().count(), 1, "kept when the list ran out");
+        t.forget_account();
+        assert_eq!(t.account_choices().count(), 0, "forgotten at sign-out");
+        assert!(
+            t.live_grant(&id(&w.phone), NOW).is_some(),
+            "the pairing stays"
+        );
     }
 }
 

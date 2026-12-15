@@ -71,7 +71,11 @@ fn asked(app: &App, phone: &str) -> Value {
     let ev = app.event("approval", |m| {
         m["kind"] == "account" && m["identity"] == phone
     });
-    assert_eq!(ev["request"], format!("account-{phone}"));
+    // Bound to the membership: identity and endpoint.
+    assert_eq!(
+        ev["request"],
+        format!("account-{phone}-{}", ev["endpoint"].as_str().unwrap())
+    );
     assert_eq!(ev["name"], ev["platform"]);
     let device = ev["device"].as_str().unwrap();
     assert_eq!(device.len(), 16, "{ev}");
@@ -112,9 +116,15 @@ fn an_account_phone_is_allowed_with_each_role_and_kept_across_restarts() {
         .iter()
         .any(|m| m["identity"] == owner_phone.as_str()));
 
-    app.call(
+    // Allow needs a role: no default.
+    let bare = app.request(
         "approval.answer",
         json!({"request": a["request"], "yes": true}),
+    );
+    assert_eq!(bare["error"], "bad_request", "{bare}");
+    app.call(
+        "approval.answer",
+        json!({"request": a["request"], "yes": true, "role": "owner"}),
     );
     ended(&app, a["request"].as_str().unwrap(), "allowed");
     app.call(
@@ -132,7 +142,7 @@ fn an_account_phone_is_allowed_with_each_role_and_kept_across_restarts() {
     // An answer to something no longer waiting.
     let again = app.request(
         "approval.answer",
-        json!({"request": a["request"], "yes": true}),
+        json!({"request": a["request"], "yes": true, "role": "owner"}),
     );
     assert_eq!(again["error"], "no_request", "{again}");
 
@@ -246,7 +256,7 @@ fn an_allowed_phone_that_leaves_loses_access_and_asks_again() {
         "access ends with the unlink",
         |g| g.is_none(),
     );
-    // Back on the account: a new card.
+    // Back on the account: a new card, for the new membership.
     let deadline = Instant::now() + Duration::from_secs(20);
     while app
         .events("approval")
@@ -258,6 +268,15 @@ fn an_allowed_phone_that_leaves_loses_access_and_asks_again() {
         assert!(Instant::now() < deadline, "asked again");
         std::thread::sleep(Duration::from_millis(100));
     }
+    assert!(grant_of(&mut app, &phone.identity).is_none());
+    let new_card = app.events("approval").last().unwrap().clone();
+    assert_ne!(new_card["request"], a["request"]);
+    // An answer to the old card is stale and grants nothing.
+    let old = app.request(
+        "approval.answer",
+        json!({"request": a["request"], "yes": true, "role": "owner"}),
+    );
+    assert_eq!(old["error"], "stale", "{old}");
     assert!(grant_of(&mut app, &phone.identity).is_none());
 }
 
@@ -281,4 +300,82 @@ fn auto_allow_grants_its_role_without_a_card() {
     assert!(off["autoAllow"].is_null());
     asked(&app, &phone);
     wait_grant(&mut app, &phone, "access ends", |g| g.is_none());
+}
+
+/// With account access off, `account.auto_allow` is refused and status
+/// shows no setting.
+#[test]
+fn auto_allow_is_refused_with_account_access_off() {
+    let end = Endpoint::init("account-off");
+    let mut app = end.app("account", &[]);
+    app.hello();
+    let status = app.call("account.status", json!({}));
+    assert_eq!(status["state"], "off");
+    assert!(status.get("autoAllow").is_none(), "{status}");
+    let set = app.request("account.auto_allow", json!({"role": "owner"}));
+    assert_eq!(set["error"], "account_off", "{set}");
+}
+
+/// Another grant op that settles a waiting phone (here a local grant, as a
+/// pairing makes) takes its card away at once, before the next list.
+#[test]
+fn a_grant_made_another_way_ends_the_card_at_once() {
+    let standin = PlusStandIn::start();
+    let end = Endpoint::init("account-other-op");
+    let mut app = computer(&end, &standin);
+    let phone = device(&standin, AccountKind::ClientApp).identity;
+    let card = asked(&app, &phone);
+    let added = app.call(
+        "grant.add",
+        json!({"identity": phone, "name": "my phone", "role": "client"}),
+    );
+    assert!(added.get("error").is_none(), "{added}");
+    let started = Instant::now();
+    ended(&app, card["request"].as_str().unwrap(), "left");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(pending(&mut app).is_empty());
+    assert_eq!(grant_of(&mut app, &phone).unwrap()["source"], "paired");
+}
+
+/// Signing out ends the binding: the choices go, and after signing in
+/// again every phone is asked about again.
+#[test]
+fn a_sign_out_forgets_the_choices() {
+    let standin = PlusStandIn::start();
+    let end = Endpoint::init("account-signout");
+    let mut app = computer(&end, &standin);
+    let phone = device(&standin, AccountKind::ClientApp).identity;
+    let card = asked(&app, &phone);
+    app.call(
+        "approval.answer",
+        json!({"request": card["request"], "yes": true, "role": "client"}),
+    );
+    wait_grant(&mut app, &phone, "allowed", |g| g.is_some());
+    app.call("plus.unlink", json!({}));
+    wait_grant(&mut app, &phone, "access ends at sign-out", |g| g.is_none());
+    let link = app.call("plus.link.start", json!({}));
+    standin
+        .approve(
+            link["browser_url"]
+                .as_str()
+                .or(link["user_code"].as_str())
+                .unwrap(),
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app
+        .events("approval")
+        .iter()
+        .filter(|e| e["identity"] == phone.as_str())
+        .count()
+        < 2
+    {
+        assert!(Instant::now() < deadline, "asked again after signing in");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(grant_of(&mut app, &phone).is_none());
 }

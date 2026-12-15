@@ -27,7 +27,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use mousse_net_core::account::AccountId;
+use mousse_net_core::account::{AccountId, EndpointId};
 use mousse_net_core::grants::{
     AccountChoice, Denial, Grant, GrantId, GrantSource, GrantTable, OwnerRef, Role,
 };
@@ -261,6 +261,8 @@ struct GrantFile {
 struct AccountChoiceRecord {
     identity: String,
     account: String,
+    /// The membership (the phone's endpoint on the account) it is for.
+    endpoint: String,
     role: String,
     chosen_at: u64,
 }
@@ -376,6 +378,7 @@ fn file_of(table: &GrantTable) -> GrantFile {
             .map(|c| AccountChoiceRecord {
                 identity: hex(c.identity.as_bytes()),
                 account: hex(&c.account.0),
+                endpoint: hex(&c.endpoint.0),
                 role: c.role.as_str().to_owned(),
                 chosen_at: c.chosen_at.secs(),
             })
@@ -620,6 +623,12 @@ fn table_of(file: GrantFile, origin: &Path) -> Result<GrantTable, NetError> {
                     .ok()
                     .and_then(|b| b.try_into().ok())
                     .ok_or_else(|| bad("account choice"))?,
+            ),
+            endpoint: EndpointId(
+                unhex(&c.endpoint)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| bad("account choice endpoint"))?,
             ),
             role: Role::new(&c.role).map_err(|_| bad("account choice role"))?,
             chosen_at: UnixTime(c.chosen_at),

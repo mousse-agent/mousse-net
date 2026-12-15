@@ -54,7 +54,8 @@ use and follow through signed rotations (§4.3).
 
 - **P1** A client app linked to account A shows on every computer linked to
   A as waiting for approval within 10 s of both being online and linked
-  (long-poll, §4.8), and is refused there with `AWAITING_APPROVAL` until
+  (long-poll, §4.8), and is refused there with `AWAITING_APPROVAL` (after
+  step 2's join-proof wait, so it may still pair) until
   the owner allows it. Once allowed on a computer (or at once, with that
   computer's `account_auto_allow` on), it connects there with the chosen
   access level and no further prompt, also after either side restarts.
@@ -372,15 +373,27 @@ today, through `ConnectionGate::open_with_limits` (`io/src/host.rs:1799`).
   bytes of `SHA-256("mousse-account-owner-v1" ‖ account id)`.
 - **Approval (2026-12-15, §15):** a listed client app with no local grant
   and no stored choice gets no grant: it is **pending**
-  (`GrantTable::account_pending`), and step 2 refuses it at once with
-  `AWAITING_APPROVAL` (wire code 18). `GrantTable::allow_account(identity,
-  role)` stores the choice `{identity, account, role}` and grants it at
-  once. Choices are the only account state in `grants.json`
+  (`GrantTable::account_pending`). Step 2 treats it like any device with
+  no grant (a join proof goes through, so it can still pair, which ends
+  the wait), but refuses anything else, or a connection whose proof wait
+  runs out, with `AWAITING_APPROVAL` (wire code 18) instead of
+  `NOT_AUTHORIZED`. `GrantTable::allow_account(identity, endpoint, role)`
+  stores the choice `{identity, account, endpoint, role}` and grants it at
+  once. A choice is for one **membership**: the phone's endpoint on the
+  account, new on every link, so a phone that left and joined again (even
+  between two lists) is asked again, and an answer to the old card is
+  refused. Choices are the only account state in `grants.json`
   (`account_choices`, with `account_auto_allow`); account grants are still
-  rebuilt from each list. A choice ends when its phone leaves a valid list
-  of that account, or is denied here; a later return asks again.
-  `set_role` changes an account grant that has a stored choice (and the
-  choice with it); an auto-allowed one stays managed by the account.
+  rebuilt from each list. A choice ends when its membership leaves a valid
+  list of that account, when it is denied here, or when the binding ends
+  (signed out, unlinked, the account closed, account access off):
+  `GrantTable::forget_account`. Asking again after a sign-out is the safe
+  side: the next sign-in may be another account, or the same one with new
+  memberships; only a list that ran out (`drop_account`) keeps them.
+  `set_role` changes an account grant whose stored choice is for its
+  membership (and the choice with it); a choice for another account or
+  membership counts for nothing, and an auto-allowed grant stays managed
+  by the account.
 - **Expiry is free:** `GrantTable::tick` already removes expired grants and
   closes their channels (`grants.rs:701-711`), so a computer that cannot
   refresh fails closed at `not after` with no new code path.
@@ -636,19 +649,28 @@ grant (§5.2; owner question 2).
   blocking uses the existing deny op.
 - **Approval (2026-12-15):** a pending phone raises the existing
   `approval` event with `kind: "account"`: `{ev: "approval", kind:
-  "account", request, identity, device, name, platform, endpoint}`
-  (`device` is the phone's short device id, which the phone shows too).
-  `approval.answer {request, yes: true, role?}` allows it with that role
-  (default `owner`); `{yes: false}` is "Not now" (it stays pending, and
-  the card comes back on the next start or `approvals.list`); `{yes:
-  false, deny: true}` blocks it with the existing denial. `approval.ended
-  {request, kind: "account", reason: allowed|denied|left}` takes the card
-  away (`not_now` too). `account.pending` lists the phones waiting
-  (`{pending: [...]}`, each as its `approval` event, `since` added), so
-  the card can come back after "Not now".
+  "account", request, identity, device, name, platform, endpoint, since}`.
+  `request` is `account-<identity hex>-<endpoint hex>` (one membership);
+  `device` is the phone's short device id, which the phone shows too;
+  `name` follows the account grant's name rule (the platform, or "Mousse
+  app" when that is no valid device name), and `platform` is the list's
+  text cut to 128 bytes.
+  `approval.answer {request, yes: true, role}` allows it with that role;
+  **`role` is required** (no default: `bad_request` without it). `{yes:
+  false}` is "Not now" (it stays pending, and the card comes back on the
+  next start or from `account.pending`); `{yes: false, deny: true}`
+  blocks it with the existing denial. An answer to a card of an earlier
+  membership is `stale`; to a phone not waiting, `no_request`.
+  `approval.ended {request, kind: "account", reason:
+  allowed|denied|not_now|left}` takes the card away; a block or a pairing
+  made through any other op ends it at once (`denied` / `left`).
+  `account.pending` lists the phones waiting (`{pending: [...]}`, each as
+  its `approval` event), so the card can come back after "Not now".
   `account.auto_allow {role | null}` sets the per-computer setting and
   applies it at once (pending phones are granted; turned off, auto-allowed
-  phones end and ask); `account.status` reports it as `autoAllow`.
+  phones end and ask); `account_off` while account access is off.
+  `account.status` reports it as `autoAllow` (left out while access is
+  off).
 
 ### 8.3 What users see
 
@@ -840,5 +862,10 @@ access-level choice. **On by default.** This reverses "no prompt" in §1,
 - **`account_auto_allow`** (per computer, off by default): when on, every
   listed client app gets the access level it names at once, as before this
   amendment but not necessarily `owner`. Its grants have no stored choice,
-  so turning it off makes those phones pending again at the next list.
+  so turning it off makes those phones pending again at once.
+- **Release note:** a helper from before this amendment ignores
+  `account_choices`; run with account access on, it gives every listed
+  phone `owner` again, as before §15. Going back to an older helper
+  undoes the approval rule until this one runs again (the stored choices
+  are kept, and count again).
 

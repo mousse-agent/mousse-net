@@ -75,7 +75,10 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
                 .map(|r| r.as_str().to_owned())
         };
         let mut v = match (shared.engine.account(), op) {
-            (_, "account.auto_allow") => return account_auto_allow(shared, id, map),
+            (Some(_), "account.auto_allow") => return account_auto_allow(shared, id, map),
+            (None, "account.auto_allow") => {
+                return shared.event(error(&id, "account_off", "account access is off here"));
+            }
             (Some(a), "account.status") => {
                 let mut v = a.status();
                 v["autoAllow"] = serde_json::json!(auto_allow());
@@ -83,9 +86,8 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
             }
             (Some(a), "account.pending") => a.pending(&shared.engine),
             (Some(a), _) => a.devices(),
-            (None, "account.status") => {
-                serde_json::json!({"state": "off", "autoAllow": auto_allow()})
-            }
+            // Off: no setting to show.
+            (None, "account.status") => serde_json::json!({"state": "off"}),
             (None, "account.pending") => serde_json::json!({"pending": []}),
             (None, _) => serde_json::json!({"members": []}),
         };
@@ -154,8 +156,9 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
 
 /// `account.auto_allow {role | null}` (account trust §15): set the role
 /// every account phone gets here without being asked, or `null` (the
-/// default) to ask for each. Saved with the grants; applies at the next
-/// list. Answers `{autoAllow}`.
+/// default) to ask for each. Saved with the grants and applied at once:
+/// waiting phones are granted, or, turned off, auto-allowed phones end and
+/// ask. Answers `{autoAllow}`; `account_off` while account access is off.
 fn account_auto_allow(shared: &Arc<Shared>, id: Value, map: &Map<String, Value>) {
     let role = match map.get("role") {
         None | Some(Value::Null) => None,

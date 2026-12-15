@@ -1213,20 +1213,16 @@ async fn a_cancelled_join_with_a_queued_code_does_nothing_more() {
     host.stop().await;
 }
 
-/// Account trust §15: a client app on the host's Plus account that the
-/// owner has not allowed is refused at once with `AWAITING_APPROVAL`, and
-/// connects with the chosen role once allowed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_account_phone_waits_for_allow_then_connects() {
+/// A host whose Plus account lists `phone` as a client app the owner has
+/// not allowed yet (account trust §15).
+async fn host_with_pending_phone(phone_key: &mousse_net_core::identity::SoftwareKey) -> TestHost {
     use mousse_net_core::account::{
         AccountId, AccountKind, EndpointId, ListMember, Me, MemberStatement, Order, SignedMember,
         VerifiedList,
     };
     use mousse_net_core::identity::SoftwareKey;
     let host_key = SoftwareKey::generate(&mut mousse_net_io::rng::os_rng());
-    let phone_key = SoftwareKey::generate(&mut mousse_net_io::rng::os_rng());
     let host = TestHost::start(Arc::new(host_key.clone())).await;
-    let caller = new_caller(Arc::new(phone_key.clone()));
     let now = host.clock.now();
     let member = |k: &SoftwareKey, e: u8, kind| {
         let st = MemberStatement {
@@ -1258,7 +1254,7 @@ async fn an_account_phone_waits_for_allow_then_connects() {
         issued_at: now,
         not_after,
         list_not_after: not_after,
-        members: [me_m, member(&phone_key, 2, AccountKind::ClientApp)]
+        members: [me_m, member(phone_key, 2, AccountKind::ClientApp)]
             .into_iter()
             .map(|member| ListMember {
                 member,
@@ -1272,7 +1268,19 @@ async fn an_account_phone_waits_for_allow_then_connects() {
     saved.unwrap();
     let pending = host.host.account_pending();
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].identity, caller.identity());
+    assert_eq!(pending[0].identity, phone_key.public_key());
+    host
+}
+
+/// Account trust §15: a client app on the host's Plus account that the
+/// owner has not allowed is refused with `AWAITING_APPROVAL`, and connects
+/// with the chosen role once allowed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_phone_waits_for_allow_then_connects() {
+    let phone_key =
+        mousse_net_core::identity::SoftwareKey::generate(&mut mousse_net_io::rng::os_rng());
+    let host = host_with_pending_phone(&phone_key).await;
+    let caller = new_caller(Arc::new(phone_key.clone()));
 
     let refused = dial_refused(&caller, &host).await;
     assert!(
@@ -1281,7 +1289,11 @@ async fn an_account_phone_waits_for_allow_then_connects() {
     );
 
     host.host
-        .allow_account(&caller.identity(), Role::new("client").unwrap())
+        .allow_account(
+            &caller.identity(),
+            &mousse_net_core::account::EndpointId([2; 16]),
+            Role::new("client").unwrap(),
+        )
         .unwrap();
     assert!(host.host.account_pending().is_empty());
     let conn = dial(&caller, &host.route(), host.identity()).await.unwrap();
@@ -1296,6 +1308,31 @@ async fn an_account_phone_waits_for_allow_then_connects() {
             .unwrap()
             .role,
         Role::new("client").unwrap()
+    );
+    host.stop().await;
+}
+
+/// A pending account phone may still pair with an invitation: its join
+/// proof goes through, and the pairing ends its wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pending_account_phone_can_still_pair() {
+    let phone_key =
+        mousse_net_core::identity::SoftwareKey::generate(&mut mousse_net_io::rng::os_rng());
+    let mut host = host_with_pending_phone(&phone_key).await;
+    let caller = new_caller(Arc::new(phone_key.clone()));
+    let conn = pair(&caller, &mut host, "phone").await;
+    let mut stream = open_echo(&conn).await;
+    assert_echo(&mut stream, b"paired\n").await;
+    assert!(host.host.account_pending().is_empty());
+    let grant = host.grant_of(&caller.identity()).unwrap();
+    assert_eq!(
+        host.host
+            .grants()
+            .into_iter()
+            .find(|g| g.id == grant)
+            .unwrap()
+            .source,
+        mousse_net_core::grants::GrantSource::Local
     );
     host.stop().await;
 }

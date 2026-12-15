@@ -430,6 +430,9 @@ fn one_stuck_deletion_does_not_hold_up_the_others() {
 /// approval (docs/account-trust-design.md §15); `account_approval.rs`
 /// tests the approval itself.
 fn auto_allow(app: &mut App) {
-    let reply = app.call("account.auto_allow", json!({"role": "owner"}));
-    assert_eq!(reply["autoAllow"], "owner", "{reply}");
+    let reply = app.request("account.auto_allow", json!({"role": "owner"}));
+    // Refused where account access is off: nothing to set there.
+    if reply["error"] != "account_off" {
+        assert_eq!(reply["autoAllow"], "owner", "{reply}");
+    }
 }

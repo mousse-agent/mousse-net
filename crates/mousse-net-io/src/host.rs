@@ -534,6 +534,27 @@ fn run_hook(slot: &Mutex<Option<PairingHook>>) {
 /// The refusal [`Host::remove_grant_of`] gives for an account grant.
 pub const MANAGED_BY_ACCOUNT: &str = "managed_by_account";
 
+/// Why [`Host::allow_account`] did not allow a phone.
+#[derive(Debug)]
+pub enum AllowError {
+    /// The card was for an earlier membership of that phone.
+    Stale,
+    /// It is not waiting here (allowed already, gone, denied).
+    NotWaiting(String),
+    /// Allowed, in memory only: the choice was not saved.
+    NotSaved(NetError),
+}
+
+impl std::fmt::Display for AllowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stale => f.write_str("that card is for an earlier sign-in of the phone"),
+            Self::NotWaiting(why) => write!(f, "the phone is not waiting here: {why}"),
+            Self::NotSaved(e) => write!(f, "allowed, but the choice was not saved: {e}"),
+        }
+    }
+}
+
 /// What [`Host::remove_grant_of`] removed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RemovedGrant {
@@ -2531,7 +2552,8 @@ where
             .grants
             .grants()
             .any(|g| g.source != GrantSource::Local);
-        let events = inner.grants.drop_account();
+        let had = had || inner.grants.account_choices().next().is_some();
+        let events = inner.grants.forget_account();
         inner.apply_grant_events(events);
         if had {
             inner.persist()
@@ -2678,14 +2700,24 @@ where
     /// holds a grant at once. Refused (and nothing changed) when it is not
     /// pending or is denied; an error after the change means the choice
     /// was not saved (it holds until the helper stops).
-    pub fn allow_account(&self, identity: &IdentityPublicKey, role: Role) -> Result<(), NetError> {
+    ///
+    /// `endpoint` is the membership the card was raised for: an answer to
+    /// an earlier membership's card (the phone left and joined again) is
+    /// refused with [`AllowError::Stale`].
+    pub fn allow_account(
+        &self,
+        identity: &IdentityPublicKey,
+        endpoint: &mousse_net_core::account::EndpointId,
+        role: Role,
+    ) -> Result<(), AllowError> {
         let mut inner = lock(&self.shared);
         let now = self.shared.clock.now();
-        inner
-            .grants
-            .allow_account(identity, role, now)
-            .map_err(|e| NetError::Refused(format!("allow account phone: {e}")))?;
-        inner.persist()
+        match inner.grants.allow_account(identity, endpoint, role, now) {
+            Ok(_) => {}
+            Err(GrantError::RevisionConflict) => return Err(AllowError::Stale),
+            Err(e) => return Err(AllowError::NotWaiting(e.to_string())),
+        }
+        inner.persist().map_err(AllowError::NotSaved)
     }
 
     /// `account_auto_allow` (§15): the role every listed client app gets
@@ -2706,14 +2738,21 @@ where
     }
 
     /// Remove every account grant and close its connections: this device
-    /// left its account, or account access is off.
-    pub fn drop_account(&self) -> Result<(), NetError> {
+    /// left its account, or account access is off. With `forget`, the
+    /// owner's account choices go too (the binding ended: a later sign-in
+    /// asks again); without, they stay (access is only paused).
+    pub fn drop_account(&self, forget: bool) -> Result<(), NetError> {
         let mut inner = lock(&self.shared);
         let had = inner
             .grants
             .grants()
-            .any(|g| g.source != GrantSource::Local);
-        let events = inner.grants.drop_account();
+            .any(|g| g.source != GrantSource::Local)
+            || (forget && inner.grants.account_choices().next().is_some());
+        let events = if forget {
+            inner.grants.forget_account()
+        } else {
+            inner.grants.drop_account()
+        };
         inner.apply_grant_events(events);
         if had {
             inner.persist()

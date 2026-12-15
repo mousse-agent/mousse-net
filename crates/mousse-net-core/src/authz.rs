@@ -86,8 +86,8 @@ pub fn decide(grants: &GrantTable, peer: &IdentityPublicKey, now: UnixTime) -> S
             role: grant.role.clone(),
         },
         // A client app on this computer's Plus account the owner has not
-        // allowed here yet: told so at once (account trust §15).
-        None if grants.is_account_pending(peer) => Step2::Close(ErrorCode::AwaitingApproval),
+        // allowed here yet waits like any device with no grant: it may
+        // still pair. Its refusal says why ([`ConnectionGate`]).
         None => Step2::AwaitJoinProof,
     }
 }
@@ -189,6 +189,10 @@ pub struct ConnectionGate {
     /// The host holds this connection after a lookup that found nothing
     /// (wire.md 10.9), until it closes it.
     held: bool,
+    /// The peer is a client app on this computer's Plus account waiting for
+    /// the owner's Allow (account trust §15): a refusal for anything but a
+    /// join proof says `AWAITING_APPROVAL`.
+    awaiting_approval: bool,
 }
 
 impl ConnectionGate {
@@ -232,6 +236,8 @@ impl ConnectionGate {
             },
             Step2::Close(code) => GateState::Closed(code),
         };
+        let awaiting_approval = matches!(state, GateState::AwaitingJoinProof { .. })
+            && grants.is_account_pending(&peer);
         Self {
             conn,
             peer,
@@ -241,6 +247,17 @@ impl ConnectionGate {
             provisional,
             cancel_attempt: None,
             held: false,
+            awaiting_approval,
+        }
+    }
+
+    /// The code that refuses a peer with no grant: `AWAITING_APPROVAL` for
+    /// an account phone waiting for Allow, else `NOT_AUTHORIZED`.
+    fn refusal(&self) -> ErrorCode {
+        if self.awaiting_approval {
+            ErrorCode::AwaitingApproval
+        } else {
+            ErrorCode::NotAuthorized
         }
     }
 
@@ -294,7 +311,7 @@ impl ConnectionGate {
             }
             #[cfg(not(any(mousse_control = "break-authz", mousse_control = "admit-ungranted")))]
             (GateState::AwaitingJoinProof { .. }, Pairing | Stream) => {
-                Verdict::Close(ErrorCode::NotAuthorized)
+                Verdict::Close(self.refusal())
             }
             // Must-fail controls: a connection with no grant, awaiting a
             // proof, may open streams.
@@ -415,8 +432,9 @@ impl ConnectionGate {
     pub fn on_timeout(&mut self, mono: Millis) -> Option<ErrorCode> {
         match self.state {
             GateState::AwaitingJoinProof { deadline } if mono >= deadline && !self.held => {
-                self.state = GateState::Closed(ErrorCode::NotAuthorized);
-                Some(ErrorCode::NotAuthorized)
+                let code = self.refusal();
+                self.state = GateState::Closed(code);
+                Some(code)
             }
             _ => None,
         }

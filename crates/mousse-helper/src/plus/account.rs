@@ -52,6 +52,7 @@ use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::pairmail::{self, PairSecret};
 use mousse_net_core::time::UnixTime;
 use mousse_net_core::Millis;
+use mousse_net_io::host::AllowError;
 use mousse_net_io::keystore::{IdentityStore, KeyStorage};
 use mousse_net_io::rng::random_bytes;
 use mousse_net_io::store::{hex, unhex, write_atomic};
@@ -567,48 +568,66 @@ impl Account {
 
     // ----- Approval of account phones (docs/account-trust-design.md §15) --
 
-    /// The approval request id of the account phone `identity`.
-    pub fn request_of(identity: &IdentityPublicKey) -> String {
-        format!("{ACCOUNT_REQUEST_PREFIX}{}", hex(identity.as_bytes()))
+    /// The approval request id of the account phone `identity` in its
+    /// membership `endpoint`: a phone that left and joined again gets a
+    /// new card, and an answer to the old one is `stale`.
+    pub fn request_of(identity: &IdentityPublicKey, endpoint: &EndpointId) -> String {
+        format!(
+            "{ACCOUNT_REQUEST_PREFIX}{}-{}",
+            hex(identity.as_bytes()),
+            hex(&endpoint.0)
+        )
+    }
+
+    /// The phone and membership a request id names.
+    fn parse_request(request: &str) -> Option<(IdentityPublicKey, EndpointId)> {
+        let rest = request.strip_prefix(ACCOUNT_REQUEST_PREFIX)?;
+        let (identity, endpoint) = rest.rsplit_once('-')?;
+        let identity = mousse_net_io::store::identity_from_hex(identity).ok()?;
+        let endpoint: [u8; 16] = unhex(endpoint).ok()?.try_into().ok()?;
+        Some((identity, EndpointId(endpoint)))
     }
 
     /// The `approval` event (without `ev`) for a pending account phone.
+    /// `name` follows the grant name's rule; `platform` is the list's text
+    /// cut to a device name's length.
     fn approval_of(p: &mousse_net_core::grants::PendingAccount) -> Json {
+        let mut platform = p.platform.clone();
+        let mut cut = platform.len().min(mousse_net_core::grants::MAX_NAME_LEN);
+        while !platform.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        platform.truncate(cut);
         json!({
             "kind": "account",
-            "request": Self::request_of(&p.identity),
+            "request": Self::request_of(&p.identity, &p.endpoint),
             "identity": hex(p.identity.as_bytes()),
             "device": mousse_net_io::store::short_id(&p.identity),
-            "name": p.platform,
-            "platform": p.platform,
+            "name": mousse_net_core::grants::account_name(&p.platform),
+            "platform": platform,
             "endpoint": hex(&p.endpoint.0),
             "since": p.since.secs(),
         })
     }
 
     /// Raise `approval` for every account phone newly waiting here, and
-    /// `approval.ended {reason: "left"}` for every announced one that no
-    /// longer is (it left the list, the list ended, or it was paired).
+    /// `approval.ended` for every announced one that no longer is:
+    /// `denied` when it is blocked here (by any op), else `left` (it left
+    /// the list, the list ended, or it was paired).
     pub fn announce(&self, engine: &Engine) {
         let pending = engine.host.account_pending();
+        let denied: std::collections::BTreeSet<IdentityPublicKey> = engine
+            .host
+            .denials()
+            .into_iter()
+            .map(|d| d.identity)
+            .collect();
         let mut events = Vec::new();
         {
             let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
-            for p in &pending {
-                let request = Self::request_of(&p.identity);
-                if asked.insert(request.clone(), false).is_none() {
-                    let mut ev = Self::approval_of(p);
-                    ev["ev"] = json!("approval");
-                    events.push(ev);
-                } else {
-                    // Kept as it was ("Not now" stays).
-                    let dismissed = asked.get(&request).copied().unwrap_or(false);
-                    asked.insert(request, dismissed);
-                }
-            }
             let live: std::collections::BTreeSet<String> = pending
                 .iter()
-                .map(|p| Self::request_of(&p.identity))
+                .map(|p| Self::request_of(&p.identity, &p.endpoint))
                 .collect();
             let gone: Vec<String> = asked
                 .keys()
@@ -617,12 +636,23 @@ impl Account {
                 .collect();
             for request in gone {
                 asked.remove(&request);
+                let blocked =
+                    Self::parse_request(&request).is_some_and(|(id, _)| denied.contains(&id));
                 events.push(json!({
                     "ev": "approval.ended",
                     "kind": "account",
                     "request": request,
-                    "reason": "left",
+                    "reason": if blocked { "denied" } else { "left" },
                 }));
+            }
+            for p in &pending {
+                let request = Self::request_of(&p.identity, &p.endpoint);
+                if let std::collections::btree_map::Entry::Vacant(slot) = asked.entry(request) {
+                    slot.insert(false);
+                    let mut ev = Self::approval_of(p);
+                    ev["ev"] = json!("approval");
+                    events.push(ev);
+                }
             }
         }
         for ev in events {
@@ -643,10 +673,11 @@ impl Account {
     }
 
     /// The owner's answer to an account phone's approval (§15): `yes`
-    /// allows it with `role` (`owner` when none), `deny` blocks it with the
-    /// denial, neither is "Not now" (it stays pending). The card goes with
-    /// `approval.ended`. `Err((code, text))`: not a waiting account phone,
-    /// or the choice was not saved.
+    /// allows it with `role` (required), `deny` blocks it with the denial,
+    /// neither is "Not now" (it stays pending). The card goes with
+    /// `approval.ended`. `Err((code, text))`: `bad_request` (Allow without
+    /// a role), `no_request` (not a waiting account phone), `stale` (a card
+    /// of an earlier membership), `store_failed` (done, but not saved).
     pub fn answer(
         &self,
         engine: &Engine,
@@ -655,37 +686,43 @@ impl Account {
         deny: bool,
         role: Option<mousse_net_core::grants::Role>,
     ) -> Result<(), (&'static str, String)> {
-        let identity = request
-            .strip_prefix(ACCOUNT_REQUEST_PREFIX)
-            .and_then(|h| mousse_net_io::store::identity_from_hex(h).ok())
-            .ok_or((
+        let no_request = || {
+            (
                 "no_request",
                 "no such approval request is waiting".to_owned(),
-            ))?;
+            )
+        };
+        let (identity, endpoint) = Self::parse_request(request).ok_or_else(no_request)?;
+        if yes && role.is_none() {
+            return Err((
+                "bad_request",
+                "Allow for an account phone needs a role".into(),
+            ));
+        }
         let waiting = engine
             .host
             .account_pending()
-            .iter()
-            .any(|p| p.identity == identity);
-        if !waiting {
-            return Err(("no_request", "no such approval request is waiting".into()));
+            .into_iter()
+            .find(|p| p.identity == identity)
+            .ok_or_else(no_request)?;
+        if waiting.endpoint != endpoint {
+            return Err((
+                "stale",
+                "that card is for an earlier sign-in of the phone".into(),
+            ));
         }
-        let reason = if yes {
-            let role = role.unwrap_or_else(mousse_net_core::grants::Role::owner);
-            if let Err(e) = engine.host.allow_account(&identity, role) {
-                let still = engine
-                    .host
-                    .account_pending()
-                    .iter()
-                    .any(|p| p.identity == identity);
-                if still {
-                    return Err(("stale", e.to_string()));
+        let reason = if let (true, Some(role)) = (yes, role) {
+            match engine.host.allow_account(&identity, &endpoint, role) {
+                Ok(()) => "allowed",
+                Err(AllowError::Stale) => {
+                    return Err(("stale", AllowError::Stale.to_string()));
                 }
-                // Allowed in memory; the choice was not saved.
-                self.end_asked(engine, request, "allowed");
-                return Err(("store_failed", e.to_string()));
+                Err(e @ AllowError::NotWaiting(_)) => return Err(("no_request", e.to_string())),
+                Err(e @ AllowError::NotSaved(_)) => {
+                    self.end_asked(engine, request, "allowed");
+                    return Err(("store_failed", e.to_string()));
+                }
             }
-            "allowed"
         } else if deny {
             if let Err(e) = engine.host.deny(identity) {
                 self.end_asked(engine, request, "denied");
@@ -710,16 +747,20 @@ impl Account {
     }
 
     fn end_asked(&self, engine: &Engine, request: &str, reason: &str) {
-        self.asked
+        let was = self
+            .asked
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(request);
-        engine.event(json!({
-            "ev": "approval.ended",
-            "kind": "account",
-            "request": request,
-            "reason": reason,
-        }));
+        // Said once: a grant change seen first may have ended it already.
+        if was.is_some() {
+            engine.event(json!({
+                "ev": "approval.ended",
+                "kind": "account",
+                "request": request,
+                "reason": reason,
+            }));
+        }
         engine.event(json!({ "ev": "account" }));
     }
 
@@ -1037,7 +1078,7 @@ impl Account {
             "account trust: a revocation is in effect but not saved ({e}); account access stays closed"
         ));
         self.unsaved_revocation.store(true, Ordering::SeqCst);
-        drop_grants(engine, self);
+        drop_grants(engine, self, false);
     }
 }
 
@@ -1116,6 +1157,17 @@ pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
     }
     tokio::spawn(watchdog(engine.clone(), account.clone()));
     tokio::spawn(provision(engine.clone(), plus.clone(), account.clone()));
+    // Any change of the grant table (a block or a pairing through any op)
+    // ends the cards it settles at once.
+    {
+        let (engine, account) = (engine.clone(), account.clone());
+        let mut changes = engine.host.grants_changed();
+        tokio::spawn(async move {
+            while changes.changed().await.is_ok() {
+                account.announce(&engine);
+            }
+        });
+    }
     loop {
         let started = Instant::now();
         let next = match round(&engine, &plus, &account).await {
@@ -1233,8 +1285,10 @@ fn me_of(engine: &Engine, account: &Account, file: &StateFile) -> Option<Me> {
 /// The prefix of an account phone's approval request id.
 pub const ACCOUNT_REQUEST_PREFIX: &str = "account-";
 
-/// Every account grant goes, in memory, now.
-fn drop_grants(engine: &Engine, account: &Account) {
+/// Every account grant goes, in memory, now. With `forget` (the binding
+/// ended: signed out, unlinked, the account closed, access off), the
+/// owner's account choices go too; a later sign-in asks again.
+fn drop_grants(engine: &Engine, account: &Account, forget: bool) {
     {
         let mut t = account.timing();
         t.installed = None;
@@ -1244,7 +1298,7 @@ fn drop_grants(engine: &Engine, account: &Account) {
     if cfg!(mousse_control = "account-keep-on-signout") {
         // Must-fail control (tests only): account grants outlive the
         // account.
-    } else if let Err(e) = engine.host.drop_account() {
+    } else if let Err(e) = engine.host.drop_account(forget) {
         applog::line(format!(
             "account trust: dropping account grants not saved: {e}"
         ));
@@ -1262,7 +1316,7 @@ fn expire(engine: &Engine, account: &Account, epoch: u64, deadline: (u64, u64)) 
         || engine.host.expire_account_if(epoch, Millis(deadline.1));
     if cfg!(mousse_control = "account-expiry-unchecked") {
         // Must-fail control (tests only): the old unconditional drop.
-        let _ = engine.host.drop_account();
+        let _ = engine.host.drop_account(false);
     }
     if !ended {
         return;
@@ -1285,7 +1339,7 @@ fn expire(engine: &Engine, account: &Account, epoch: u64, deadline: (u64, u64)) 
 /// This computer's account grants end (signed out, unlinked, account
 /// closed, a new key chain): every account grant goes now.
 fn leave(engine: &Engine, account: &Account, state: State) {
-    drop_grants(engine, account);
+    drop_grants(engine, account, true);
     let mut s = account.status.lock().unwrap_or_else(|e| e.into_inner());
     s.state = state;
     s.members.clear();

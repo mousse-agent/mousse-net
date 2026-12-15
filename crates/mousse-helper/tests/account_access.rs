@@ -830,6 +830,9 @@ fn an_old_expiry_never_ends_a_new_bindings_grants() {
 /// approval (docs/account-trust-design.md §15); `account_approval.rs`
 /// tests the approval itself.
 fn auto_allow(app: &mut App) {
-    let reply = app.call("account.auto_allow", json!({"role": "owner"}));
-    assert_eq!(reply["autoAllow"], "owner", "{reply}");
+    let reply = app.request("account.auto_allow", json!({"role": "owner"}));
+    // Refused where account access is off: nothing to set there.
+    if reply["error"] != "account_off" {
+        assert_eq!(reply["autoAllow"], "owner", "{reply}");
+    }
 }
