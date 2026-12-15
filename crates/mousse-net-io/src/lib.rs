@@ -133,7 +133,10 @@ fn blocked_crl_hosts<E>(
 /// config replaced the platform verifier's (an app's
 /// `android:networkSecurityConfig` wins over a library's) without its
 /// revocation list hosts: certificates without an OCSP responder then fail
-/// as revoked. Asks `android.security.NetworkSecurityPolicy`.
+/// as revoked. Empty means only that these few samples are allowed, not
+/// every revocation list host (another CA's, such as `crl3.digicert.com`,
+/// may still be refused): the app should carry the verifier's whole list
+/// (README, "Android"). Asks `android.security.NetworkSecurityPolicy`.
 #[cfg(target_os = "android")]
 pub fn android_crl_hosts_blocked(env: &mut jni::Env<'_>) -> Result<Vec<&'static str>, NetError> {
     use jni::objects::JValue;

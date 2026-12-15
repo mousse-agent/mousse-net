@@ -821,8 +821,9 @@ on A: A holds B's pin and is granted, so it only stores the route.
   own `android:networkSecurityConfig` replaces it. Then a certificate
   with no OCSP responder (Let's Encrypt and Google Trust Services since
   2025) can't be checked and fails as `Revoked`. README, "Android", says
-  how an app keeps the list; `android_crl_hosts_blocked` tells at run
-  time.
+  how an app keeps the whole list; `android_crl_hosts_blocked` checks a
+  few sample hosts at run time (a missing list shows; a partial one may
+  not).
 - **Test root.** Debug builds add one extra root from
   `MOUSSE_NET_TEST_EXTRA_ROOT`. Release builds never read it, and nothing
   is ever installed in an OS store.
