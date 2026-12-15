@@ -247,3 +247,31 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-slot-unfenced"' }
 name = "account-unbound-answers"
 breaks = "an answer that arrives after the link moved on (a roster, a key chain) still changes state and installs grants"
 env = { RUSTFLAGS = '--cfg mousse_control="account-unbound-answers"' }
+
+[[check]]
+id = "account.relay_pending"
+title = "A phone waiting for Allow is listed at the computer's relay after every granted caller, so through the hosted relay it hears AWAITING_APPROVAL; allowed, it gets in; blocked or gone from the list, its relay entry goes"
+plan = "docs/account-trust-design.md §7.2, §15"
+targets = ["linux-x64", "macos-arm64", "windows-x64"]
+judge = "cargo-test"
+min_tests = 2
+
+[[check.local]]
+target = "linux-x64"
+host = "linux-x86_64"
+command = ["cargo", "test", "-p", "mousse-helper", "--test", "account_relay_pending", "--no-fail-fast"]
+
+[[check.local]]
+target = "macos-arm64"
+host = "macos-aarch64"
+command = ["cargo", "test", "-p", "mousse-helper", "--test", "account_relay_pending", "--no-fail-fast"]
+
+[[check.local]]
+target = "windows-x64"
+host = "windows-x86_64"
+command = ["cargo", "test", "-p", "mousse-helper", "--test", "account_relay_pending", "--no-fail-fast"]
+
+[[check.control]]
+name = "account-pending-unlisted"
+breaks = "a phone waiting for Allow gets no relay entry, so away from home it is refused by the relay and never hears AWAITING_APPROVAL"
+env = { RUSTFLAGS = '--cfg mousse_control="account-pending-unlisted"' }

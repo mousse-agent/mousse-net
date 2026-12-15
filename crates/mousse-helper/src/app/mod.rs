@@ -558,7 +558,14 @@ impl App {
         let events_to = shared.clone();
         tokio::spawn(async move {
             while let Some(event) = engine_events.recv().await {
+                // An account phone started or stopped waiting for Allow:
+                // its relay entry follows at once (§7.2).
+                let pending_changed = event["kind"] == "account"
+                    && (event["ev"] == "approval" || event["ev"] == "approval.ended");
                 events_to.event(event);
+                if pending_changed {
+                    relay::refresh_allow(&events_to);
+                }
             }
         });
         Self { shared }

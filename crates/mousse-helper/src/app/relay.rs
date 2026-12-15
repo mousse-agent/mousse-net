@@ -1007,6 +1007,45 @@ pub fn grant_status(shared: &Shared, grant: u64) -> &'static str {
     }
 }
 
+/// The caller key fingerprints of the account phones waiting for Allow
+/// here (docs/account-trust-design.md §7.2, §15), so a waiting phone
+/// reaches this computer's gate through the relay and hears
+/// `AWAITING_APPROVAL` there. An allowed phone is listed by its grant, and
+/// a blocked one or one that left the list is no longer waiting.
+fn pending_callers(shared: &Shared) -> Vec<[u8; 32]> {
+    if cfg!(mousse_control = "account-pending-unlisted") {
+        // Must-fail control (tests only): waiting phones get no relay
+        // entry, so away from home they never hear AWAITING_APPROVAL.
+        return Vec::new();
+    }
+    let Some(account) = shared.engine.account() else {
+        return Vec::new();
+    };
+    shared
+        .host
+        .account_pending()
+        .iter()
+        .filter_map(|p| account.caller_fingerprint(&p.identity))
+        .collect()
+}
+
+/// The callers the allow-set lists: every granted caller first, then the
+/// waiting account phones in what room the cap leaves, so a granted caller
+/// never loses its place to a waiting one.
+fn allow_callers(granted: Vec<[u8; 32]>, pending: Vec<[u8; 32]>) -> Vec<[u8; 32]> {
+    let mut callers = granted;
+    callers.truncate(ALLOW_CALLERS_MAX);
+    for fp in pending {
+        if callers.len() >= ALLOW_CALLERS_MAX {
+            break;
+        }
+        if !callers.contains(&fp) {
+            callers.push(fp);
+        }
+    }
+    callers
+}
+
 fn compute_allow(shared: &Shared) -> AllowSet {
     let (listed, _) = listed_callers(shared);
     let t = now();
@@ -1022,7 +1061,10 @@ fn compute_allow(shared: &Shared) -> AllowSet {
     invitations.extend(recovery_entries(shared, &recovery, &listed, t));
     invitations.truncate(ALLOW_INVITATIONS_MAX);
     AllowSet {
-        callers: listed.into_iter().map(|(_, fp)| fp).collect(),
+        callers: allow_callers(
+            listed.into_iter().map(|(_, fp)| fp).collect(),
+            pending_callers(shared),
+        ),
         invitations,
     }
 }
@@ -3219,6 +3261,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Waiting account phones follow every granted caller and only fill
+    /// the room the cap leaves; one already listed is not listed twice.
+    #[test]
+    fn waiting_phones_follow_granted_callers_within_the_cap() {
+        let fp = |i: u16| {
+            let mut f = [0u8; 32];
+            f[..2].copy_from_slice(&i.to_be_bytes());
+            f
+        };
+        let granted: Vec<[u8; 32]> = (0..3).map(fp).collect();
+        let pending = vec![fp(100), fp(1), fp(101)];
+        assert_eq!(
+            allow_callers(granted.clone(), pending),
+            vec![fp(0), fp(1), fp(2), fp(100), fp(101)]
+        );
+        let max = ALLOW_CALLERS_MAX as u16;
+        let full: Vec<[u8; 32]> = (0..max - 1).map(fp).collect();
+        let got = allow_callers(full.clone(), vec![fp(1000), fp(1001)]);
+        assert_eq!(got.len(), ALLOW_CALLERS_MAX);
+        assert_eq!(&got[..full.len()], &full[..]);
+        assert_eq!(got.last(), Some(&fp(1000)));
+        let over: Vec<[u8; 32]> = (0..max + 5).map(fp).collect();
+        let got = allow_callers(over, vec![fp(2000)]);
+        assert_eq!(got.len(), ALLOW_CALLERS_MAX);
+        assert!(!got.contains(&fp(2000)));
     }
 
     #[test]

@@ -46,7 +46,8 @@ pub struct Device {
     pub endpoint: [u8; 16],
     pub agreement: AgreementKey,
     pub statement: MemberStatement,
-    identity_key: SoftwareKey,
+    /// Its identity key: the one it dials computers with.
+    pub identity_key: SoftwareKey,
 }
 
 /// Link a device of `kind` to `standin` and post its member statement.

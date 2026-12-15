@@ -564,9 +564,17 @@ accepted list that named this computer (their member statements, in
 `account.json`), apart from the grants.
 
 1. Derive `pair` and the caller key. The caller key's fingerprint joins
-   the allow-set for the phone's account grant.
+   the allow-set for the phone's account grant, and, while the phone waits
+   for Allow (§15), as a waiting phone: so away from home it reaches this
+   computer's gate through the relay and hears `AWAITING_APPROVAL` there,
+   not a relay refusal. Waiting phones are listed after every granted
+   caller, only in the room the cap leaves, so a granted caller never
+   loses its place to a waiting one. Allowed, the phone stays listed by its
+   grant; blocked, or gone from the list, it is listed no more.
 2. Push the new allow-set to every relay in the manifest (B.5; the
-   256-caller limit applies to paired and account callers together).
+   256-caller limit applies to paired and account callers together,
+   waiting phones included). It is pushed again at once whenever a phone
+   starts or stops waiting (its approval card is raised or ended).
 3. Write the directory slot `{nonce, AEAD(manifest envelope ‖ inbox id)}`
    with a **zero inbox id**: account phones get a directory slot only, no
    mailbox and no deposit token. The account module keeps these slots
