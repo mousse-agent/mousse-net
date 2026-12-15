@@ -85,6 +85,9 @@ pub fn decide(grants: &GrantTable, peer: &IdentityPublicKey, now: UnixTime) -> S
             grant: grant.id,
             role: grant.role.clone(),
         },
+        // A client app on this computer's Plus account the owner has not
+        // allowed here yet: told so at once (account trust §15).
+        None if grants.is_account_pending(peer) => Step2::Close(ErrorCode::AwaitingApproval),
         None => Step2::AwaitJoinProof,
     }
 }

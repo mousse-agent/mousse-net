@@ -569,6 +569,21 @@ fn answer(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
         Ok(role) => role,
         Err(e) => return error(id, "bad_request", e),
     };
+    // An account phone (docs/account-trust-design.md §15): allow with the
+    // role, block with `deny`, or "Not now".
+    if request.starts_with(crate::plus::account::ACCOUNT_REQUEST_PREFIX) {
+        let deny = map.get("deny").and_then(Value::as_bool).unwrap_or(false);
+        if deny && yes {
+            return error(id, "bad_request", "deny goes with yes: false");
+        }
+        let Some(account) = shared.engine.account() else {
+            return error(id, "no_request", "no such approval request is waiting");
+        };
+        return match account.answer(&shared.engine, request, yes, deny, role) {
+            Ok(()) => json!({"re": id}),
+            Err((code, why)) => error(id, code, why),
+        };
+    }
     // A Pair with IP request keeps its prompt until the host ends it.
     if let Some(reply) = direct::answer(shared, id, request, yes, role.clone()) {
         return reply;

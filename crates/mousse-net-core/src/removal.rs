@@ -693,6 +693,7 @@ mod tests {
         };
         let s = me.statement();
         let mut table = GrantTable::new();
+        table.set_account_auto_allow(Some(crate::grants::Role::owner()), UnixTime(0));
         table.sync_account(
             &list,
             &Me {

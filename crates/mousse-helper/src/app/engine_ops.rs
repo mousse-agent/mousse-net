@@ -33,7 +33,7 @@ use serde_json::{Map, Value};
 use super::{error, Shared};
 
 /// The ops handled here.
-pub const OPS: [&str; 12] = [
+pub const OPS: [&str; 14] = [
     "removal.plan",
     "removal.confirm",
     "removal.ask.answer",
@@ -46,6 +46,8 @@ pub const OPS: [&str; 12] = [
     "plus.unlink",
     "account.status",
     "account.devices",
+    "account.pending",
+    "account.auto_allow",
 ];
 
 fn reply(id: &Value, result: Result<Value, String>) -> Value {
@@ -64,11 +66,27 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
         return plus_request(shared, id, op, map);
     }
     if op.starts_with("account.") {
-        // Account trust (docs/account-trust-design.md §8.2).
+        // Account trust (docs/account-trust-design.md §8.2, §15).
+        let auto_allow = || {
+            shared
+                .engine
+                .host
+                .account_auto_allow()
+                .map(|r| r.as_str().to_owned())
+        };
         let mut v = match (shared.engine.account(), op) {
-            (Some(a), "account.status") => a.status(),
+            (_, "account.auto_allow") => return account_auto_allow(shared, id, map),
+            (Some(a), "account.status") => {
+                let mut v = a.status();
+                v["autoAllow"] = serde_json::json!(auto_allow());
+                v
+            }
+            (Some(a), "account.pending") => a.pending(&shared.engine),
             (Some(a), _) => a.devices(),
-            (None, "account.status") => serde_json::json!({"state": "off"}),
+            (None, "account.status") => {
+                serde_json::json!({"state": "off", "autoAllow": auto_allow()})
+            }
+            (None, "account.pending") => serde_json::json!({"pending": []}),
             (None, _) => serde_json::json!({"members": []}),
         };
         v["re"] = id;
@@ -132,6 +150,36 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
         other => error(&id, "unknown_op", format!("unknown op {other:?}")),
     };
     shared.event(out);
+}
+
+/// `account.auto_allow {role | null}` (account trust §15): set the role
+/// every account phone gets here without being asked, or `null` (the
+/// default) to ask for each. Saved with the grants; applies at the next
+/// list. Answers `{autoAllow}`.
+fn account_auto_allow(shared: &Arc<Shared>, id: Value, map: &Map<String, Value>) {
+    let role = match map.get("role") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(r)) => match mousse_net_core::grants::Role::new(r) {
+            Ok(role) => Some(role),
+            Err(e) => return shared.event(error(&id, "bad_request", e.to_string())),
+        },
+        Some(_) => {
+            return shared.event(error(&id, "bad_request", "role is a role name or null"));
+        }
+    };
+    let out = match shared.engine.host.set_account_auto_allow(role.clone()) {
+        Ok(()) => serde_json::json!({
+            "re": id,
+            "autoAllow": role.map(|r| r.as_str().to_owned()),
+        }),
+        Err(e) => error(&id, "store_failed", e.to_string()),
+    };
+    shared.event(out);
+    // Applied at once: cards come or go, grants change.
+    if let Some(account) = shared.engine.account() {
+        account.announce(&shared.engine);
+    }
+    shared.event(serde_json::json!({ "ev": "account" }));
 }
 
 /// A failed `plus.*` op: `error` is the word, `reason` the text, and a

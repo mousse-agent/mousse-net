@@ -476,6 +476,9 @@ pub struct Account {
     /// a batch started under an older revision sends and commits nothing
     /// more.
     confirm_rev: std::sync::atomic::AtomicU64,
+    /// Account phones announced as waiting for Allow, by request id; `true`
+    /// once the owner answered "Not now" (not raised again in this run).
+    asked: Mutex<std::collections::BTreeMap<String, bool>>,
 }
 
 /// The timing of the installed list, all of it scoped to one account
@@ -558,7 +561,166 @@ impl Account {
             confirmed: Mutex::new(None),
             link_gen: std::sync::atomic::AtomicU64::new(0),
             confirm_rev: std::sync::atomic::AtomicU64::new(0),
+            asked: Mutex::new(std::collections::BTreeMap::new()),
         })
+    }
+
+    // ----- Approval of account phones (docs/account-trust-design.md §15) --
+
+    /// The approval request id of the account phone `identity`.
+    pub fn request_of(identity: &IdentityPublicKey) -> String {
+        format!("{ACCOUNT_REQUEST_PREFIX}{}", hex(identity.as_bytes()))
+    }
+
+    /// The `approval` event (without `ev`) for a pending account phone.
+    fn approval_of(p: &mousse_net_core::grants::PendingAccount) -> Json {
+        json!({
+            "kind": "account",
+            "request": Self::request_of(&p.identity),
+            "identity": hex(p.identity.as_bytes()),
+            "device": mousse_net_io::store::short_id(&p.identity),
+            "name": p.platform,
+            "platform": p.platform,
+            "endpoint": hex(&p.endpoint.0),
+            "since": p.since.secs(),
+        })
+    }
+
+    /// Raise `approval` for every account phone newly waiting here, and
+    /// `approval.ended {reason: "left"}` for every announced one that no
+    /// longer is (it left the list, the list ended, or it was paired).
+    pub fn announce(&self, engine: &Engine) {
+        let pending = engine.host.account_pending();
+        let mut events = Vec::new();
+        {
+            let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+            for p in &pending {
+                let request = Self::request_of(&p.identity);
+                if asked.insert(request.clone(), false).is_none() {
+                    let mut ev = Self::approval_of(p);
+                    ev["ev"] = json!("approval");
+                    events.push(ev);
+                } else {
+                    // Kept as it was ("Not now" stays).
+                    let dismissed = asked.get(&request).copied().unwrap_or(false);
+                    asked.insert(request, dismissed);
+                }
+            }
+            let live: std::collections::BTreeSet<String> = pending
+                .iter()
+                .map(|p| Self::request_of(&p.identity))
+                .collect();
+            let gone: Vec<String> = asked
+                .keys()
+                .filter(|r| !live.contains(*r))
+                .cloned()
+                .collect();
+            for request in gone {
+                asked.remove(&request);
+                events.push(json!({
+                    "ev": "approval.ended",
+                    "kind": "account",
+                    "request": request,
+                    "reason": "left",
+                }));
+            }
+        }
+        for ev in events {
+            engine.event(ev);
+        }
+    }
+
+    /// `account.pending`: the account phones waiting for Allow here, "Not
+    /// now" ones included, as their `approval` events would show them.
+    pub fn pending(&self, engine: &Engine) -> Json {
+        let list: Vec<Json> = engine
+            .host
+            .account_pending()
+            .iter()
+            .map(Self::approval_of)
+            .collect();
+        json!({ "pending": list })
+    }
+
+    /// The owner's answer to an account phone's approval (§15): `yes`
+    /// allows it with `role` (`owner` when none), `deny` blocks it with the
+    /// denial, neither is "Not now" (it stays pending). The card goes with
+    /// `approval.ended`. `Err((code, text))`: not a waiting account phone,
+    /// or the choice was not saved.
+    pub fn answer(
+        &self,
+        engine: &Engine,
+        request: &str,
+        yes: bool,
+        deny: bool,
+        role: Option<mousse_net_core::grants::Role>,
+    ) -> Result<(), (&'static str, String)> {
+        let identity = request
+            .strip_prefix(ACCOUNT_REQUEST_PREFIX)
+            .and_then(|h| mousse_net_io::store::identity_from_hex(h).ok())
+            .ok_or((
+                "no_request",
+                "no such approval request is waiting".to_owned(),
+            ))?;
+        let waiting = engine
+            .host
+            .account_pending()
+            .iter()
+            .any(|p| p.identity == identity);
+        if !waiting {
+            return Err(("no_request", "no such approval request is waiting".into()));
+        }
+        let reason = if yes {
+            let role = role.unwrap_or_else(mousse_net_core::grants::Role::owner);
+            if let Err(e) = engine.host.allow_account(&identity, role) {
+                let still = engine
+                    .host
+                    .account_pending()
+                    .iter()
+                    .any(|p| p.identity == identity);
+                if still {
+                    return Err(("stale", e.to_string()));
+                }
+                // Allowed in memory; the choice was not saved.
+                self.end_asked(engine, request, "allowed");
+                return Err(("store_failed", e.to_string()));
+            }
+            "allowed"
+        } else if deny {
+            if let Err(e) = engine.host.deny(identity) {
+                self.end_asked(engine, request, "denied");
+                return Err(("store_failed", e.to_string()));
+            }
+            "denied"
+        } else {
+            self.asked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(request.to_owned(), true);
+            engine.event(json!({
+                "ev": "approval.ended",
+                "kind": "account",
+                "request": request,
+                "reason": "not_now",
+            }));
+            return Ok(());
+        };
+        self.end_asked(engine, request, reason);
+        Ok(())
+    }
+
+    fn end_asked(&self, engine: &Engine, request: &str, reason: &str) {
+        self.asked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(request);
+        engine.event(json!({
+            "ev": "approval.ended",
+            "kind": "account",
+            "request": request,
+            "reason": reason,
+        }));
+        engine.event(json!({ "ev": "account" }));
     }
 
     /// A new link, or a sign-out: slot work under the old one stops, and
@@ -1068,6 +1230,9 @@ fn me_of(engine: &Engine, account: &Account, file: &StateFile) -> Option<Me> {
     })
 }
 
+/// The prefix of an account phone's approval request id.
+pub const ACCOUNT_REQUEST_PREFIX: &str = "account-";
+
 /// Every account grant goes, in memory, now.
 fn drop_grants(engine: &Engine, account: &Account) {
     {
@@ -1084,6 +1249,7 @@ fn drop_grants(engine: &Engine, account: &Account) {
             "account trust: dropping account grants not saved: {e}"
         ));
     }
+    account.announce(engine);
 }
 
 /// The installed list of binding `epoch` ran out on the monotonic clock at
@@ -1878,6 +2044,7 @@ fn apply(
             "platform": platform,
         }));
     }
+    account.announce(engine);
     engine.event(json!({ "ev": "account" }));
 }
 

@@ -27,7 +27,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use mousse_net_core::grants::{Denial, Grant, GrantId, GrantSource, GrantTable, OwnerRef, Role};
+use mousse_net_core::account::AccountId;
+use mousse_net_core::grants::{
+    AccountChoice, Denial, Grant, GrantId, GrantSource, GrantTable, OwnerRef, Role,
+};
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::pairing::{InvitationId, JoinerRecord};
 use mousse_net_core::UnixTime;
@@ -244,6 +247,22 @@ struct GrantFile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     provisional: Vec<GrantRecord>,
     denials: Vec<DenialRecord>,
+    /// The owner's choices for account phones (account trust §15): the
+    /// only account state kept here. An older helper ignores them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    account_choices: Vec<AccountChoiceRecord>,
+    /// `account_auto_allow`: the role every account phone gets without a
+    /// choice; absent: each asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_auto_allow: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct AccountChoiceRecord {
+    identity: String,
+    account: String,
+    role: String,
+    chosen_at: u64,
 }
 
 /// An enrollment the host is saving.
@@ -352,6 +371,16 @@ fn file_of(table: &GrantTable) -> GrantFile {
                 denied_at: d.denied_at.secs(),
             })
             .collect(),
+        account_choices: table
+            .account_choices()
+            .map(|c| AccountChoiceRecord {
+                identity: hex(c.identity.as_bytes()),
+                account: hex(&c.account.0),
+                role: c.role.as_str().to_owned(),
+                chosen_at: c.chosen_at.secs(),
+            })
+            .collect(),
+        account_auto_allow: table.account_auto_allow().map(|r| r.as_str().to_owned()),
     }
 }
 
@@ -582,10 +611,31 @@ fn table_of(file: GrantFile, origin: &Path) -> Result<GrantTable, NetError> {
             denied_at: UnixTime(d.denied_at),
         });
     }
+    let mut choices = Vec::with_capacity(file.account_choices.len());
+    for c in file.account_choices {
+        choices.push(AccountChoice {
+            identity: identity_from_hex(&c.identity)?,
+            account: AccountId(
+                unhex(&c.account)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| bad("account choice"))?,
+            ),
+            role: Role::new(&c.role).map_err(|_| bad("account choice role"))?,
+            chosen_at: UnixTime(c.chosen_at),
+        });
+    }
+    let auto_allow = match file.account_auto_allow {
+        Some(role) => Some(Role::new(&role).map_err(|_| bad("account auto-allow role"))?),
+        None => None,
+    };
     let mut table = GrantTable::restore(grants, denials, file.next_grant_id)
         .map_err(|e| NetError::Store(format!("{}: {e}", origin.display())))?;
     table
         .restore_provisional(provisional)
+        .map_err(|e| NetError::Store(format!("{}: {e}", origin.display())))?;
+    table
+        .restore_account(choices, auto_allow)
         .map_err(|e| NetError::Store(format!("{}: {e}", origin.display())))?;
     Ok(table)
 }
@@ -1409,6 +1459,7 @@ mod tests {
             members_digest: [0; 32],
         };
         let mut table = GrantTable::new();
+        table.set_account_auto_allow(Some(Role::owner()), UnixTime(200));
         table.sync_account(&list, &me, UnixTime(200));
         assert!(table
             .live_grant(&phone.statement().identity, UnixTime(200))
@@ -1418,6 +1469,8 @@ mod tests {
         assert!(loaded
             .live_grant(&phone.statement().identity, UnixTime(200))
             .is_none());
+        // The setting is kept, the grant is not.
+        assert_eq!(loaded.account_auto_allow(), Some(&Role::owner()));
         assert_eq!(loaded.next_grant_id(), table.next_grant_id());
         fs::remove_dir_all(&dir).unwrap();
     }

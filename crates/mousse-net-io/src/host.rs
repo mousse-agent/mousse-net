@@ -45,7 +45,7 @@ use mousse_net_core::authz::{ConnectionGate, GateState, Traffic, Verdict};
 use mousse_net_core::control::{AuthorizedState, ControlMessage};
 use mousse_net_core::grants::{
     validate_name, Denial, Grant, GrantError, GrantEvent, GrantId, GrantSource, GrantTable,
-    NewGrant, OwnerRef, Role,
+    NewGrant, OwnerRef, PendingAccount, Role,
 };
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::MuxRole;
@@ -2663,6 +2663,48 @@ where
         inner.persist()
     }
 
+    /// Listed client apps of this computer's account waiting for the
+    /// owner's Allow here (docs/account-trust-design.md §15).
+    pub fn account_pending(&self) -> Vec<PendingAccount> {
+        lock(&self.shared)
+            .grants
+            .account_pending()
+            .cloned()
+            .collect()
+    }
+
+    /// The owner allows the pending account phone `identity` here with
+    /// `role` (§15): the choice is saved with the grants, and the phone
+    /// holds a grant at once. Refused (and nothing changed) when it is not
+    /// pending or is denied; an error after the change means the choice
+    /// was not saved (it holds until the helper stops).
+    pub fn allow_account(&self, identity: &IdentityPublicKey, role: Role) -> Result<(), NetError> {
+        let mut inner = lock(&self.shared);
+        let now = self.shared.clock.now();
+        inner
+            .grants
+            .allow_account(identity, role, now)
+            .map_err(|e| NetError::Refused(format!("allow account phone: {e}")))?;
+        inner.persist()
+    }
+
+    /// `account_auto_allow` (§15): the role every listed client app gets
+    /// without a choice, or `None` (each asks).
+    pub fn account_auto_allow(&self) -> Option<Role> {
+        lock(&self.shared).grants.account_auto_allow().cloned()
+    }
+
+    /// Set `account_auto_allow` and save it. It applies at once to the
+    /// current list: pending phones get the role; auto-allowed grants take
+    /// the new role or, turned off, end (their connections close) and ask.
+    pub fn set_account_auto_allow(&self, role: Option<Role>) -> Result<(), NetError> {
+        let mut inner = lock(&self.shared);
+        let now = self.shared.clock.now();
+        let events = inner.grants.set_account_auto_allow(role, now);
+        inner.apply_grant_events(events);
+        inner.persist()
+    }
+
     /// Remove every account grant and close its connections: this device
     /// left its account, or account access is off.
     pub fn drop_account(&self) -> Result<(), NetError> {
@@ -3449,6 +3491,7 @@ mod tests {
         };
         let key = Arc::new(SoftwareKey::generate(&mut os_rng()));
         let (host, _events) = Host::new(key, config, CpaceExchangeFactory).unwrap();
+        host.set_account_auto_allow(Some(Role::owner())).unwrap();
         let member = |k: &SoftwareKey, e: u8, kind| {
             let st = MemberStatement {
                 account: AccountId([5; 16]),
@@ -3561,6 +3604,7 @@ mod tests {
         };
         let key = Arc::new(SoftwareKey::generate(&mut os_rng()));
         let (host, _events) = Host::new(key, config, CpaceExchangeFactory).unwrap();
+        host.set_account_auto_allow(Some(Role::owner())).unwrap();
         let member = |k: &SoftwareKey, e: u8, kind| {
             let st = MemberStatement {
                 account: AccountId([5; 16]),
