@@ -57,7 +57,7 @@ use mousse_net_core::codes::ErrorCode;
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::manifest::{Envelope, Manifest};
 use mousse_net_core::pairmail;
-use mousse_net_core::relay::{Class, RelayClientKey};
+use mousse_net_core::relay::{close, Class, RefuseReason, RelayClientKey};
 use mousse_net_core::relay_endpoint::{EndpointHost, RelayEndpoint, RelayRoute};
 use mousse_net_core::time::UnixTime;
 use mousse_net_io::caller::Caller;
@@ -65,7 +65,7 @@ use mousse_net_io::clock::Clock;
 use mousse_net_io::conn::{CloseReason, Connection};
 use mousse_net_io::limits::Limits;
 use mousse_net_io::pipe::{AddrClass, AddrPolicy};
-use mousse_net_io::relay::{dial_call, RelayAddr};
+use mousse_net_io::relay::{dial_call, RelayAddr, RelayError};
 use mousse_net_io::rng::random_bytes;
 use mousse_net_io::store::{hex, short_id, unhex, write_atomic, write_atomic_checked};
 use mousse_net_io::{NetError, SharedSigner};
@@ -133,6 +133,19 @@ struct StateFile {
     checkpoint: Option<Checkpoint>,
     /// The pinned key is gone from Plus's chain: only a new link clears it.
     key_changed: bool,
+    /// The highest manifest sequence taken from each computer's slot: an
+    /// older one served again is refused. Kept across a new link; only
+    /// computers the last list named.
+    manifests: Vec<SeenManifest>,
+}
+
+/// The newest slot manifest taken from one computer.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct SeenManifest {
+    /// The computer's identity key (SEC1, hex).
+    computer: String,
+    sequence: u64,
 }
 
 /// What a link's state knows of the account key.
@@ -205,6 +218,27 @@ fn pin_key(key: &str) -> Result<KeyPin, String> {
         .and_then(|b| KeyPin::decode(&b).map_err(|e| format!("pin: {e}")))
 }
 
+/// Whether a slot's manifest may be used at `now`, given the highest
+/// sequence taken from that computer before (`seen`): not past its
+/// `expires_at`, and never older than one already taken (a slot served
+/// again from before the computer moved its routes).
+fn check_slot(seen: Option<u64>, manifest: &Manifest, now: UnixTime) -> Result<(), String> {
+    if now.0 >= manifest.expires_at {
+        return Err("the slot's manifest has expired".into());
+    }
+    if cfg!(mousse_control = "account-client-slot-rollback") {
+        // Must-fail control (tests only): an older manifest counts again.
+        return Ok(());
+    }
+    match seen {
+        Some(seen) if manifest.sequence < seen => Err(format!(
+            "the slot's manifest is older than one already taken ({} < {seen})",
+            manifest.sequence
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn fresh() -> StateFile {
     StateFile {
         version: FILE_VERSION,
@@ -232,6 +266,16 @@ fn read_state(bytes: &[u8]) -> Result<StateFile, String> {
 }
 
 fn validate(f: &StateFile) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for m in &f.manifests {
+        unhex(&m.computer)
+            .ok()
+            .and_then(|b| IdentityPublicKey::from_sec1(&b).ok())
+            .ok_or("a manifest's computer is not an identity key")?;
+        if !seen.insert(&m.computer) {
+            return Err("a computer's manifest is recorded twice".into());
+        }
+    }
     let ids = || -> Result<(), String> {
         fixed::<16>(&f.endpoint).ok_or("endpoint is not an id")?;
         fixed::<16>(&f.account).ok_or("account is not an id")?;
@@ -306,34 +350,52 @@ pub struct AccountClient {
     latest: Arc<Latest>,
 }
 
-/// The computers the last verified list names, and when it runs out;
-/// nothing after a sync that failed closed.
+/// The account as the last sync verified it; nothing after a sync that
+/// failed closed. Every [`ComputerAccess`] checks it before it dials.
 #[derive(Debug)]
 struct Latest {
     clock: Arc<dyn Clock>,
-    listed: Mutex<Option<(Vec<IdentityPublicKey>, UnixTime)>>,
+    view: Mutex<Option<AccountView>>,
+}
+
+/// Whether two statements of a computer give the same pair material.
+fn same_member(a: &MemberStatement, b: &MemberStatement) -> bool {
+    a.account == b.account
+        && a.endpoint == b.endpoint
+        && a.identity == b.identity
+        && a.agreement == b.agreement
+        && a.kind == b.kind
 }
 
 impl Latest {
-    fn set(&self, listed: Option<(Vec<IdentityPublicKey>, UnixTime)>) {
-        *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = listed;
+    fn set(&self, view: Option<AccountView>) {
+        *self.view.lock().unwrap_or_else(|e| e.into_inner()) = view;
     }
 
-    /// The time left for dialing `computer`: an error once the last list
-    /// no longer names it or has run out.
-    fn left_for(&self, computer: &IdentityPublicKey) -> Result<Duration, DialError> {
-        let listed = self.listed.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((computers, not_after)) = listed.as_ref() else {
+    fn view(&self) -> Option<AccountView> {
+        self.view.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The time left for using `computer`'s statement: an error once the
+    /// last list no longer names the computer with it (gone, or listed
+    /// again with new keys) or has run out.
+    fn left_for(&self, computer: &MemberStatement) -> Result<Duration, DialError> {
+        let view = self.view.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(view) = view.as_ref() else {
             return Err(DialError::NotListed);
         };
-        if !computers.contains(computer) {
+        if !view
+            .computers
+            .iter()
+            .any(|c| same_member(&c.statement, computer))
+        {
             return Err(DialError::NotListed);
         }
         let now = self.clock.now();
-        if now >= *not_after {
+        if now >= view.not_after {
             return Err(DialError::Expired);
         }
-        Ok(Duration::from_secs(not_after.0 - now.0))
+        Ok(Duration::from_secs(view.not_after.0 - now.0))
     }
 }
 
@@ -385,7 +447,7 @@ impl AccountClient {
         let link = plus.endpoint_id();
         let latest = Arc::new(Latest {
             clock: clock.clone(),
-            listed: Mutex::new(None),
+            view: Mutex::new(None),
         });
         Arc::new(Self {
             plus,
@@ -500,13 +562,17 @@ impl AccountClient {
         let _one = self.syncing.lock().await;
         let result = self.sync_once().await;
         match &result {
-            Ok(view) => self.latest.set(Some((
-                view.computers
+            Ok(view) => {
+                self.latest.set(Some(view.clone()));
+                // Only the listed computers' manifests are kept. A failed
+                // save keeps more, never less.
+                let listed: Vec<String> = view
+                    .computers
                     .iter()
-                    .map(|c| c.statement.identity)
-                    .collect(),
-                view.not_after,
-            ))),
+                    .map(|c| hex(c.statement.identity.as_bytes()))
+                    .collect();
+                let _ = self.update(|f| f.manifests.retain(|m| listed.contains(&m.computer)));
+            }
             // Fails closed: the list, the key or the link no longer holds
             // (signed out: unlinked, or the account closed).
             Err(e) if e.is_signed_out() || matches!(e, Failure::Bad(_)) => self.latest.set(None),
@@ -563,6 +629,7 @@ impl AccountClient {
                     endpoint: Some(hex(&endpoint)),
                     account: Some(hex(&account_id)),
                     checkpoint: f.checkpoint.filter(|_| same_account),
+                    manifests: std::mem::take(&mut f.manifests),
                     ..fresh()
                 };
             })?;
@@ -736,32 +803,25 @@ impl AccountClient {
         self.update(|f| f.posted = true)
     }
 
-    /// What reaching `computer` (a computer `view` names) takes: the pair
-    /// secret derived with it, its directory slot read and its manifest
-    /// checked as its own. Nothing once the list has run out.
-    pub async fn computer(
-        &self,
-        view: &AccountView,
-        computer: &IdentityPublicKey,
-    ) -> Result<ComputerAccess, Failure> {
-        // `view` and the last sync must both still name the computer, now
-        // and once the slot is read.
-        let current = || -> Result<(), Failure> {
-            if self.clock.now() >= view.not_after {
-                return Err(Failure::Bad("the device list ran out".into()));
-            }
-            self.latest
-                .left_for(computer)
-                .map(|_| ())
-                .map_err(|e| Failure::Bad(e.to_string()))
-        };
-        current()?;
-        let c = view
+    /// What reaching `computer` takes, as the last sync names it: the
+    /// pair secret derived with its current statement, its account
+    /// directory slot read, and the manifest in it checked as signed by
+    /// it, not past its `expires_at` and never older than one already taken
+    /// from it. The routes and the relay caller key it gives are in the
+    /// returned [`ComputerAccess`]. Nothing once the list has run out, or
+    /// if a sync meanwhile no longer names the computer with the same
+    /// statement.
+    pub async fn computer(&self, computer: &IdentityPublicKey) -> Result<ComputerAccess, Failure> {
+        let bad = |e: DialError| Failure::Bad(e.to_string());
+        let view = self.latest.view().ok_or(bad(DialError::NotListed))?;
+        let statement = view
             .computers
             .iter()
             .find(|c| c.statement.identity == *computer)
+            .map(|c| c.statement.clone())
             .ok_or_else(|| Failure::Bad("not a computer on the account".into()))?;
-        let secret = pair_secret(&self.agreement, &view.me, &c.statement)
+        self.latest.left_for(&statement).map_err(bad)?;
+        let secret = pair_secret(&self.agreement, &view.me, &statement)
             .map_err(|e| Failure::Bad(format!("pair secret: {e:?}")))?;
         let got = self
             .plus
@@ -783,9 +843,29 @@ impl AccountClient {
             Manifest::open(&envelope, computer)
                 .map_err(|e| Failure::Bad(format!("slot manifest: {e}")))?
         };
-        current()?;
+        let key = hex(computer.as_bytes());
+        let seen = self
+            .snapshot()
+            .manifests
+            .iter()
+            .find(|m| m.computer == key)
+            .map(|m| m.sequence);
+        check_slot(seen, &manifest, self.clock.now()).map_err(Failure::Bad)?;
+        // Still the computer's current statement, and the list still runs.
+        self.latest.left_for(&statement).map_err(bad)?;
+        let sequence = manifest.sequence;
+        self.update(
+            |f| match f.manifests.iter_mut().find(|m| m.computer == key) {
+                Some(m) => m.sequence = m.sequence.max(sequence),
+                None => f.manifests.push(SeenManifest {
+                    computer: key.clone(),
+                    sequence,
+                }),
+            },
+        )?;
         Ok(ComputerAccess {
             pin: *computer,
+            statement,
             manifest,
             caller: RelayClientKey::new(caller_key(&secret)),
             not_after: view.not_after,
@@ -800,6 +880,8 @@ impl AccountClient {
 /// What dialing one account computer through its hosted relay takes.
 pub struct ComputerAccess {
     pin: IdentityPublicKey,
+    /// The computer's statement this was derived from.
+    statement: MemberStatement,
     manifest: Manifest,
     caller: RelayClientKey,
     not_after: UnixTime,
@@ -815,9 +897,8 @@ pub enum DialError {
     /// computer's approval card; the app shows "Waiting for Allow on
     /// <computer>" with [`AccountClient::short_id`] to compare, and dials
     /// again later. It comes after the computer's join-proof wait (up to
-    /// 10 s), so `within` should allow for that. Through the hosted relay
-    /// the computer lists a device only once allowed, so there a waiting
-    /// device gets [`DialError::RelayRefused`] instead.
+    /// 10 s), so `within` should allow for that. It comes through the
+    /// hosted relay too: the computer lists a waiting device there.
     AwaitingApproval,
     /// `not_authorized`: the computer refused this device (`NOT_AUTHORIZED`
     /// or `GRANT_REVOKED`): blocked there, or no longer allowed.
@@ -827,11 +908,25 @@ pub enum DialError {
     Cancelled,
     /// `refused`: the computer closed the connection with another code.
     Refused(ErrorCode),
-    /// `relay_refused`: the computer's relay did not put the call through:
-    /// the computer is not connected to it (offline), or it does not list
-    /// this device there (not allowed yet, blocked or removed). The relay
-    /// does not say which.
+    /// `relay_refused`: the computer's relay did not put the call through
+    /// (`UNREACHABLE`, or `REFUSED` for this caller). By design the relay
+    /// does not say why, so each of these comes back as this one word: the
+    /// computer is offline (not connected to its relay), this device is
+    /// not listed there (blocked, removed, or no longer on the account),
+    /// the computer's relay lease is not funded, or its relay is over its
+    /// caller cap.
     RelayRefused,
+    /// `relay_limit`: the relay refused the call for a limit of its own
+    /// (`REFUSED(limit)`, or closed with its limit code), such as this
+    /// device's open calls to the computer. Try again later.
+    RelayLimit,
+    /// `relay_removed`: the relay ended the call because the computer took
+    /// this device out of its relay list (it was blocked or removed, or
+    /// left the account) while the call was being set up.
+    RelayRemoved,
+    /// `update_needed`: the computer and this device share no protocol
+    /// version; one of them needs updating.
+    UpdateNeeded,
     /// `unreachable`: no route answered: the relay could not be reached or
     /// stopped the call, a name did not resolve, or the connection dropped.
     /// What the last attempt said.
@@ -857,6 +952,9 @@ impl DialError {
             Self::Cancelled => "cancelled",
             Self::Refused(_) => "refused",
             Self::RelayRefused => "relay_refused",
+            Self::RelayLimit => "relay_limit",
+            Self::RelayRemoved => "relay_removed",
+            Self::UpdateNeeded => "update_needed",
             Self::Unreachable(_) => "unreachable",
             Self::NotListed => "not_listed",
             Self::Expired => "expired",
@@ -881,16 +979,26 @@ impl DialError {
             )
             | NetError::Io(_) => Self::Unreachable(e.to_string()),
             NetError::Timeout(_) => Self::Timeout,
+            NetError::Version { .. } => Self::UpdateNeeded,
             e => Self::Failed(e.to_string()),
         }
     }
 
-    /// The outcome of a relay call that failed, by its word.
-    fn from_relay(word: &'static str) -> Self {
-        match word {
-            "relay_refused" | "relay_not_authorized" => Self::RelayRefused,
-            "relay_key" | "relay_tls" | "relay_protocol" => Self::Failed(word.into()),
-            word => Self::Unreachable(word.into()),
+    /// The outcome of a relay call that failed.
+    fn from_relay(e: &RelayError) -> Self {
+        match e {
+            RelayError::Unreachable => Self::RelayRefused,
+            RelayError::Refused(RefuseReason::Limit) => Self::RelayLimit,
+            RelayError::Refused(_) => Self::RelayRefused,
+            RelayError::Closed(Some(close::REMOVED)) => Self::RelayRemoved,
+            RelayError::Closed(Some(close::LIMIT)) => Self::RelayLimit,
+            RelayError::Closed(_) | RelayError::Io(_) | RelayError::Timeout => {
+                Self::Unreachable(e.word().into())
+            }
+            RelayError::WrongRelay
+            | RelayError::Tls(_)
+            | RelayError::Upgrade(_)
+            | RelayError::Protocol(_) => Self::Failed(e.word().into()),
         }
     }
 
@@ -898,7 +1006,11 @@ impl DialError {
     fn is_computer_answer(&self) -> bool {
         matches!(
             self,
-            Self::AwaitingApproval | Self::NotAuthorized | Self::Cancelled | Self::Refused(_)
+            Self::AwaitingApproval
+                | Self::NotAuthorized
+                | Self::Cancelled
+                | Self::Refused(_)
+                | Self::UpdateNeeded
         )
     }
 }
@@ -946,7 +1058,7 @@ impl ComputerAccess {
     }
 
     fn left(&self) -> Result<Duration, DialError> {
-        let left = self.latest.left_for(&self.pin)?;
+        let left = self.latest.left_for(&self.statement)?;
         let now = self.latest.clock.now();
         if now >= self.not_after {
             return Err(DialError::Expired);
@@ -1001,7 +1113,7 @@ impl ComputerAccess {
                     {
                         Ok(pipe) => pipe,
                         Err(e) => {
-                            last = DialError::from_relay(e.word());
+                            last = DialError::from_relay(&e);
                             continue;
                         }
                     };
@@ -1134,6 +1246,10 @@ mod tests {
                 not_after: 9,
             }),
             key_changed: false,
+            manifests: vec![SeenManifest {
+                computer: hex(identity.public_key().as_bytes()),
+                sequence: 3,
+            }],
         }
     }
 
@@ -1217,6 +1333,12 @@ mod tests {
         );
         assert!(damaged(&|v| v["request"] = Json::Null).is_err());
         assert!(damaged(&|v| v["version"] = Json::from(2)).is_err());
+        assert!(damaged(&|v| v["manifests"][0]["computer"] = Json::from("00ff")).is_err());
+        assert!(damaged(&|v| {
+            let first = v["manifests"][0].clone();
+            v["manifests"].as_array_mut().unwrap().push(first);
+        })
+        .is_err());
         assert!(damaged(&|v| {
             v["statement"] = Json::Null;
             v["request"] = Json::Null;
@@ -1250,15 +1372,55 @@ mod tests {
                 DialError::from_net(&NetError::Tls("bad certificate".into())),
                 "failed",
             ),
-            (DialError::from_relay("relay_refused"), "relay_refused"),
             (
-                DialError::from_relay("relay_not_authorized"),
+                DialError::from_net(&NetError::Version {
+                    reason: CloseReason::Peer(ErrorCode::UnsupportedVersion),
+                    peer_minor: 0,
+                }),
+                "update_needed",
+            ),
+            (
+                DialError::from_relay(&RelayError::Unreachable),
                 "relay_refused",
             ),
-            (DialError::from_relay("relay_unreachable"), "unreachable"),
-            (DialError::from_relay("relay_timeout"), "unreachable"),
-            (DialError::from_relay("relay_stopping"), "unreachable"),
-            (DialError::from_relay("relay_key"), "failed"),
+            (
+                DialError::from_relay(&RelayError::Refused(RefuseReason::NotAuthorized)),
+                "relay_refused",
+            ),
+            (
+                DialError::from_relay(&RelayError::Refused(RefuseReason::Admission)),
+                "relay_refused",
+            ),
+            (
+                DialError::from_relay(&RelayError::Refused(RefuseReason::Limit)),
+                "relay_limit",
+            ),
+            (
+                DialError::from_relay(&RelayError::Closed(Some(close::LIMIT))),
+                "relay_limit",
+            ),
+            (
+                DialError::from_relay(&RelayError::Closed(Some(close::REMOVED))),
+                "relay_removed",
+            ),
+            (
+                DialError::from_relay(&RelayError::Io(std::io::Error::other("refused"))),
+                "unreachable",
+            ),
+            (DialError::from_relay(&RelayError::Timeout), "unreachable"),
+            (
+                DialError::from_relay(&RelayError::Closed(Some(close::RELAY_STOPPING))),
+                "unreachable",
+            ),
+            (
+                DialError::from_relay(&RelayError::Closed(None)),
+                "unreachable",
+            ),
+            (DialError::from_relay(&RelayError::WrongRelay), "failed"),
+            (
+                DialError::from_relay(&RelayError::Protocol("bad".into())),
+                "failed",
+            ),
             (DialError::NotListed, "not_listed"),
             (DialError::Expired, "expired"),
         ];
@@ -1271,30 +1433,111 @@ mod tests {
         );
         // Only the computer's own answers end the dial on the first route.
         assert!(peer(ErrorCode::AwaitingApproval).is_computer_answer());
-        assert!(!DialError::from_relay("relay_refused").is_computer_answer());
+        assert!(!DialError::from_relay(&RelayError::Unreachable).is_computer_answer());
+        assert!(DialError::UpdateNeeded.is_computer_answer());
     }
 
-    /// Access follows the last sync: a computer it no longer names, a
-    /// sync that failed closed and a list that ran out all stop it.
+    fn statement(
+        key: &mousse_net_core::identity::SoftwareKey,
+        endpoint: u8,
+        kind: AccountKind,
+    ) -> MemberStatement {
+        let mut rng = mousse_net_io::rng::os_rng();
+        MemberStatement {
+            account: AccountId([2; 16]),
+            endpoint: EndpointId([endpoint; 16]),
+            plus_key: key.public_key(),
+            identity: key.public_key(),
+            agreement: AgreementKey::generate(&mut rng).public_key(),
+            kind,
+            issued_at: UnixTime(1),
+        }
+    }
+
+    fn view_of(computers: &[&MemberStatement], not_after: UnixTime) -> AccountView {
+        let phone =
+            mousse_net_core::identity::SoftwareKey::generate(&mut mousse_net_io::rng::os_rng());
+        AccountView {
+            account: AccountId([2; 16]),
+            order: Order {
+                epoch: 1,
+                sequence: 1,
+            },
+            not_after,
+            me: statement(&phone, 9, AccountKind::ClientApp),
+            computers: computers
+                .iter()
+                .map(|s| AccountComputer {
+                    statement: (*s).clone(),
+                    platform: String::new(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Access follows the last sync: a computer it no longer names, one it
+    /// names again with new keys (a new link), a sync that failed closed
+    /// and a list that ran out all stop it.
     #[test]
     fn access_follows_the_last_sync() {
+        use mousse_net_core::identity::SoftwareKey;
         let clock = Arc::new(mousse_net_io::clock::ManualClock::new());
         let latest = Latest {
             clock: clock.clone(),
-            listed: Mutex::new(None),
+            view: Mutex::new(None),
         };
         let mut rng = mousse_net_io::rng::os_rng();
-        let desk = mousse_net_core::identity::SoftwareKey::generate(&mut rng).public_key();
-        let other = mousse_net_core::identity::SoftwareKey::generate(&mut rng).public_key();
+        let (desk_key, other_key) = (
+            SoftwareKey::generate(&mut rng),
+            SoftwareKey::generate(&mut rng),
+        );
+        let desk = statement(&desk_key, 1, AccountKind::Computer);
+        let other = statement(&other_key, 2, AccountKind::Computer);
         assert_eq!(latest.left_for(&desk), Err(DialError::NotListed));
         let until = UnixTime(clock.now().0 + 60);
-        latest.set(Some((vec![desk], until)));
+        latest.set(Some(view_of(&[&desk], until)));
         assert!(latest.left_for(&desk).is_ok());
         assert_eq!(latest.left_for(&other), Err(DialError::NotListed));
-        clock.advance(61);
-        assert_eq!(latest.left_for(&desk), Err(DialError::Expired));
-        latest.set(None);
+        // The same statement posted again later (only `issued_at` moves)
+        // gives the same pair material: still current.
+        let reposted = MemberStatement {
+            issued_at: UnixTime(50),
+            ..desk.clone()
+        };
+        latest.set(Some(view_of(&[&reposted], until)));
+        assert!(latest.left_for(&desk).is_ok());
+        // The computer linked again: same identity, new endpoint and keys.
+        // Access derived from the old statement stops.
+        let relinked = statement(&desk_key, 3, AccountKind::Computer);
+        latest.set(Some(view_of(&[&relinked], until)));
         assert_eq!(latest.left_for(&desk), Err(DialError::NotListed));
+        assert!(latest.left_for(&relinked).is_ok());
+        clock.advance(61);
+        assert_eq!(latest.left_for(&relinked), Err(DialError::Expired));
+        latest.set(None);
+        assert_eq!(latest.left_for(&relinked), Err(DialError::NotListed));
+    }
+
+    /// A slot's manifest counts only before its `expires_at`, and never
+    /// when it is older than one already taken from that computer.
+    #[test]
+    fn an_expired_or_older_slot_manifest_is_refused() {
+        let key =
+            mousse_net_core::identity::SoftwareKey::generate(&mut mousse_net_io::rng::os_rng());
+        let manifest = |sequence: u64, expires_at: u64| Manifest {
+            host: key.public_key(),
+            sequence,
+            issued_at: 1,
+            expires_at,
+            routes: Vec::new(),
+        };
+        let now = UnixTime(1_000);
+        assert!(check_slot(None, &manifest(5, 2_000), now).is_ok());
+        assert!(check_slot(Some(5), &manifest(5, 2_000), now).is_ok());
+        assert!(check_slot(Some(4), &manifest(5, 2_000), now).is_ok());
+        assert!(check_slot(Some(6), &manifest(5, 2_000), now).is_err());
+        assert!(check_slot(None, &manifest(5, 1_000), now).is_err());
+        assert!(check_slot(None, &manifest(5, 999), now).is_err());
     }
 
     #[test]

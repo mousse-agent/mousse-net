@@ -233,10 +233,10 @@ impl Phone {
 
     /// What reaching `computer` takes, once its slot is written.
     fn access(&self, computer: &IdentityPublicKey) -> ComputerAccess {
-        let view = self.view_with(computer);
+        self.view_with(computer);
         let mut access = None;
         until("the computer's slot", || {
-            access = self.rt.block_on(self.client.computer(&view, computer)).ok();
+            access = self.rt.block_on(self.client.computer(computer)).ok();
             access.is_some()
         });
         access.unwrap()
@@ -315,11 +315,11 @@ fn an_account_phone_reaches_the_computer_with_no_pairing_and_loses_it_when_unlin
 }
 
 /// A computer asks before an account phone gets in (§15). Until its owner
-/// taps Allow the computer answers `awaiting_approval` (the phone shows
-/// "Waiting for Allow" and its short id, which the card shows too); its
-/// relay does not put the phone through yet (`relay_refused`); an answer
-/// while a connection waits ends that one `cancelled`; once allowed, the
-/// phone gets in through the relay.
+/// taps Allow the computer answers `awaiting_approval`, through its hosted
+/// relay (which lists a waiting phone) and directly alike (the phone shows
+/// "Waiting for Allow" and its short id, which the card shows too); an
+/// answer while a connection waits ends that one `cancelled`; once
+/// allowed, the phone gets in through the relay.
 #[test]
 fn an_account_phone_waits_for_allow_on_the_computer() {
     let fleet = Fleet::start(1);
@@ -332,7 +332,14 @@ fn an_account_phone_waits_for_allow_on_the_computer() {
     let asked = card(&app, &phone.identity);
     assert_eq!(asked["device"], phone.client.short_id());
 
-    assert_eq!(phone.dial(&access).err(), Some(DialError::RelayRefused));
+    let mut through_relay = None;
+    until(
+        "the relay puts the waiting phone through to the gate",
+        || {
+            through_relay = phone.dial(&access).err();
+            through_relay == Some(DialError::AwaitingApproval)
+        },
+    );
     let refused = phone.dial_direct(&route, desk).err();
     assert_eq!(refused, Some(DialError::AwaitingApproval));
     assert_eq!(refused.unwrap().word(), "awaiting_approval");
@@ -496,7 +503,49 @@ fn an_account_phone_refuses_a_slot_manifest_the_computer_did_not_sign() {
         &pairmail::slot_plaintext(&forged, &[0; pairmail::INBOX_ID_LEN]),
     );
     fleet.plus.overwrite_slot(secret.slot_id(), 1_000, sealed);
-    let got = phone.rt.block_on(phone.client.computer(&view, &desk));
+    let got = phone.rt.block_on(phone.client.computer(&desk));
     assert!(got.is_err(), "a forged manifest counted");
     let _ = &phone.plus;
+}
+
+/// A slot served again from before the computer's newest manifest (its
+/// routes as they were) is refused once a newer one was taken.
+#[test]
+fn an_account_phone_refuses_an_older_slot_manifest_served_again() {
+    let fleet = Fleet::start(1);
+    let end = Endpoint::init("account-client-rollback");
+    let app = computer(&fleet, &end, false, true);
+    let desk = identity_of(&app);
+    let phone = phone(&fleet);
+    let first = phone.access(&desk);
+    let view = phone.view_with(&desk);
+    let statement = &view
+        .computers
+        .iter()
+        .find(|c| c.statement.identity == desk)
+        .unwrap()
+        .statement;
+    let secret = pair_secret(&phone.agreement, &view.me, statement).unwrap();
+    let old = fleet.plus.slot_ciphertext(secret.slot_id()).unwrap();
+    // The computer restarts and issues a newer manifest into the slot.
+    drop(app);
+    let url = fleet.plus.url();
+    let mut env: Vec<(&str, &str)> = ENV.to_vec();
+    env.push(("PLUS_URL", &url));
+    let mut app = end.app("desk", &env);
+    app.hello();
+    until("the phone takes the newer manifest", || {
+        phone
+            .rt
+            .block_on(phone.client.computer(&desk))
+            .is_ok_and(|a| a.manifest().sequence > first.manifest().sequence)
+    });
+    // The old slot served again.
+    fleet.plus.overwrite_slot(secret.slot_id(), 1_000_000, old);
+    let got = phone.rt.block_on(phone.client.computer(&desk));
+    assert!(
+        got.is_err(),
+        "an older manifest counted again: {:?}",
+        got.ok().map(|a| a.manifest().sequence)
+    );
 }
