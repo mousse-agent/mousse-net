@@ -223,6 +223,8 @@ pub type SharedSigner = Arc<dyn IdentitySigner + Send + Sync>;
         mousse_control = "blanket-approval",
         mousse_control = "no-pairing-recovery",
         mousse_control = "recovery-makes-grant",
+        mousse_control = "no-repair-on-join-circuit",
+        mousse_control = "no-repair-on-join-circuit",
         mousse_control = "no-overlap",
         mousse_control = "relay-overlap-ignored",
         mousse_control = "chain-full-ignored",
@@ -430,6 +432,8 @@ pub const CONTROL: Option<&str> = if cfg!(mousse_control = "skip-pin-check") {
     Some("no-pairing-recovery")
 } else if cfg!(mousse_control = "recovery-makes-grant") {
     Some("recovery-makes-grant")
+} else if cfg!(mousse_control = "no-repair-on-join-circuit") {
+    Some("no-repair-on-join-circuit")
 } else if cfg!(mousse_control = "no-overlap") {
     Some("no-overlap")
 } else if cfg!(mousse_control = "relay-overlap-ignored") {

@@ -997,3 +997,40 @@ fn a_pre_pairing_number_record_that_failed_to_delete_restores_no_relay_writes() 
         "a removed pairing-0 record's relay was approved again"
     );
 }
+
+// ---------------------------------------------------------------------------
+// A device that forgot the host pairs again through the relay
+
+/// A paired with B through the relay, then forgot B on its own side only
+/// (B still grants it). A new link through the relay pairs it again: B
+/// lets its proof on the live join circuit start a pairing, and the new
+/// grant replaces the old one (one grant, a new id, the new receipt).
+#[test]
+fn a_device_that_forgot_the_host_pairs_again_through_the_relay() {
+    let mut host = RelayHost::start("rc-forgot");
+    let a_end = Endpoint::init("rc-forgot-a");
+    let mut a = host.joiner(&a_end, &[], &[]);
+    let a_id = a.identity.clone();
+    let b_id = host.b.identity.clone();
+    let l1 = host.link();
+    let conn = joined_via_relay(&mut a, &host, &l1);
+    host.b
+        .event("enrolled", |m| m["invitation"] == l1.inv.as_str());
+    let old = host.b.call("grants.list", json!({}))["grants"][0]["grant"].clone();
+
+    a.call("peer.forget", json!({"identity": b_id}));
+    a.event("conn.down", |m| m["conn"] == conn);
+    let l2 = host.link();
+    joined_via_relay(&mut a, &host, &l2);
+    host.b
+        .event("enrolled", |m| m["invitation"] == l2.inv.as_str());
+    let list = host.b.call("grants.list", json!({}));
+    let grants = list["grants"].as_array().unwrap();
+    assert_eq!(grants.len(), 1, "{grants:?}");
+    assert_eq!(grants[0]["identity"], a_id.as_str());
+    assert_eq!(grants[0]["receipt"], l2.inv.as_str());
+    assert_ne!(grants[0]["grant"], old);
+    // The new pairing's way back works: A dials B through the relay.
+    let up = relay_link::dial_up(&mut a, &b_id);
+    assert_eq!(up["route"]["kind"], "relay", "{up}");
+}

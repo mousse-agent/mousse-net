@@ -504,6 +504,63 @@ pub fn a_grant_rides_a_recovery_circuit_only_for_its_own_invitation() {
     assert_eq!(grants.as_array().unwrap().len(), 2, "{grants}");
 }
 
+/// The same, while another relay invitation is open: A then gives a live
+/// connection on a join circuit the join-proof wait to start a re-pair
+/// (a device that forgot A pairing again). D sends a proof for the
+/// consumed invitation, which starts nothing, so A still closes it, and
+/// D's old grant gets no session there.
+pub fn a_grant_that_does_not_re_pair_is_closed_while_another_invitation_is_open() {
+    let relay = Relay::start();
+    let dest = relay.destination();
+    let a_end = Endpoint::init("roa");
+    let b_end = Endpoint::init("rob");
+    let d_end = Endpoint::init("rod");
+    let mut env = FAST.to_vec();
+    env.push(("JOIN_PROOF_WAIT_MS", "1000"));
+    let mut a = a_end.app("hostA", &env);
+    a.hello();
+    enroll(&mut a, &relay);
+    let mut d = d_end.app("peerD", &FAST);
+    d.hello();
+    pair_apps(&mut a, &mut d);
+    let no_keys = [("MOUSSE_HELPER_TEST_NO_KEYS", std::path::Path::new("1"))];
+    let mut b = b_end.app_raw("peerB", &FAST, 0, &no_keys);
+    b.hello();
+    let invite = a.call("invite.create", json!({}));
+    let invitation = invite["invitation"].as_str().unwrap().to_owned();
+    let ticket = relay_only(invite["uri"].as_str().unwrap());
+    let join = join_through(&mut a, &mut b, &ticket, &invitation, &dest);
+    assert!(join.get("error").is_none(), "{join}");
+    // Another invitation, open the whole time.
+    let open = a.call("invite.create", json!({"kind": "link"}));
+    assert!(open["invitation"].is_string(), "{open}");
+
+    let reply = d.request(
+        "join",
+        json!({"ticket": ticket, "pinned": true, "approved": [dest]}),
+    );
+    if let Some(conn) = reply["conn"].as_u64() {
+        let down = d.event("conn.down", |m| m["conn"] == conn);
+        assert!(
+            down["reason"]
+                .as_str()
+                .is_some_and(|r| r.eq_ignore_ascii_case("invitation_invalid")),
+            "{down}"
+        );
+    } else {
+        assert!(reply.get("error").is_some(), "{reply}");
+    }
+    let d_id = d.identity.clone();
+    let ups = a.events("conn.up");
+    assert!(
+        !ups.iter()
+            .any(|m| m["identity"] == d_id.as_str() && m["route"]["kind"] == "relay"),
+        "D's old grant got a session on the join circuit: {ups:?}"
+    );
+    let grants = a.call("grants.list", json!({}))["grants"].clone();
+    assert_eq!(grants.as_array().unwrap().len(), 2, "{grants}");
+}
+
 pub fn removals_reach_the_relay_after_a_restart_too() {
     let relay = Relay::start();
     let a_end = Endpoint::init("rja");
@@ -547,6 +604,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("a_relay_route_is_dialled_only_once_its_destination_is_approved", a_relay_route_is_dialled_only_once_its_destination_is_approved),
     ("relay_only_pairing_recovers_with_one_grant_and_only_for_that_grant", relay_only_pairing_recovers_with_one_grant_and_only_for_that_grant),
     ("a_grant_rides_a_recovery_circuit_only_for_its_own_invitation", a_grant_rides_a_recovery_circuit_only_for_its_own_invitation),
+    ("a_grant_that_does_not_re_pair_is_closed_while_another_invitation_is_open", a_grant_that_does_not_re_pair_is_closed_while_another_invitation_is_open),
     ("removals_reach_the_relay_after_a_restart_too", removals_reach_the_relay_after_a_restart_too),
     ("removing_a_relay_ends_the_sessions_through_it", removing_a_relay_ends_the_sessions_through_it),
 ];

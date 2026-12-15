@@ -1073,3 +1073,30 @@ fn malformed_link_requests_are_refused() {
     }
     assert!(b.events("invite.code").is_empty());
 }
+
+/// A device that forgot the host pairs again by link while the host still
+/// holds its old grant: the new pairing replaces that grant (one grant,
+/// a new id, this invitation as its receipt) and the old one is gone.
+#[test]
+fn a_device_that_forgot_the_host_pairs_again_while_its_old_grant_stands() {
+    let (_be, mut b) = start("lk-again-b", "hostB");
+    let (_ae, mut a) = start("lk-again-a", "peerA");
+    let first = pair_by_link(&mut a, &mut b, &[]);
+    let old = grants_for(&mut b, &a.identity.clone());
+    assert_eq!(old.len(), 1);
+    assert_eq!(old[0]["receipt"], first.inv.as_str());
+
+    a.call("peer.forget", json!({"identity": b.identity}));
+    let l = link(&mut b);
+    let id = join(&mut a, &l.uri(), json!({"approved": [l.route()]}));
+    nth(&a, "join.code_needed", &l.inv, 0);
+    type_code(&mut a, &l.inv, &l.code());
+    let reply = a.reply(id);
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(reply["already"], false, "{reply}");
+    b.event("enrolled", |m| m["invitation"] == l.inv.as_str());
+    let now = grants_for(&mut b, &a.identity.clone());
+    assert_eq!(now.len(), 1, "{now:?}");
+    assert_eq!(now[0]["receipt"], l.inv.as_str());
+    assert_ne!(now[0]["grant"], old[0]["grant"]);
+}

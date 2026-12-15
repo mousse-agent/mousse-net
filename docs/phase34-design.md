@@ -1058,7 +1058,16 @@ bulk stays a mux class on the same session.
   grant, and either then sends its caller key on `mousse-keys`, after
   which the host pushes the allow-set and sends `PROMOTE`. Any other
   identity, or a pairing attempt, gets `INVITATION_INVALID`, so recovery
-  never makes a second grant. A drop before `PAIRED` needs none of this:
+  never makes a second grant. One exception, which makes no second grant
+  either: while an open relay invitation is listed, a live connection on
+  a join circuit gets the join-proof wait to start a re-pair (wire.md §8
+  step 3). That is a device the host still grants which dropped its own
+  side of the pairing (a phone that tapped Forget) and came back with a
+  new link. Its valid proof for the open invitation starts a normal
+  pairing that replaces the old grant, so the old grant and its access
+  never come back; a connection that starts no re-pair in that wait is
+  closed with `INVITATION_INVALID` as before, and the old grant gets no
+  session on the circuit meanwhile. A drop before `PAIRED` needs none of this:
   the invitation is still open and its tag still listed. The relay sees
   an ordinary invitation entry, counted against `ALLOW_INVITATIONS_MAX`;
   nothing changes on the relay wire.
