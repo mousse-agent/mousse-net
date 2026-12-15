@@ -1082,6 +1082,20 @@ impl Plus {
         self.take_handoff(None, &code)
     }
 
+    /// A handoff code the app link brought back
+    /// ([`ReturnTarget::AppLink`]), for the pending return link. Taken as
+    /// the loopback listener takes one: exactly a code as it travels, after
+    /// the codes already queued, and at most [`RETURNED_CODES_MAX`] per
+    /// link, so links any app can fire can't push wrong codes until Plus
+    /// denies the link. More come only by paste ([`Self::link_code`]).
+    pub fn link_returned(&self, code: &str) -> Result<(), Failure> {
+        if !proto::is_link_code(code) {
+            return Err(Failure::BadCode);
+        }
+        let link = self.pending_link().ok_or(Failure::NoLink)?;
+        self.take_handoff(Some(&link.id), code)
+    }
+
     /// A handoff code for the pending return link: from the loopback
     /// listener of link `id` (`Some`), or pasted (`None`). It joins the
     /// codes not yet tried (a pasted one first), unless it is known or was
@@ -2726,6 +2740,58 @@ mod tests {
         plus.link_code(&code).unwrap();
         assert_eq!(wait_link_event(&mut rx).await["state"], "approved");
         assert!(plus.is_linked());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Codes the app link brings back are capped like the listener's: five
+    /// wrong ones can't deny the link (Plus denies at five), and the
+    /// pasted right code still finishes it.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn returned_app_link_codes_are_capped_and_cannot_deny_the_link() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_browser_returns(false);
+        let (plus, mut rx, dir) = standin_client(&standin, "returned");
+        let link = plus.link_start_to(ReturnTarget::AppLink).await.unwrap();
+        assert_eq!(plus.link_returned("nope"), Err(Failure::BadCode));
+        assert_eq!(plus.link_returned("bcdfghjk"), Err(Failure::BadCode));
+        assert!(standin.approve(&link.browser_url.unwrap()).is_some());
+        let right = standin.handoff_code(&link.user_code).unwrap();
+        let wrong: Vec<String> = ["BCDFGHJK", "CDFGHJKL", "DFGHJKLM", "FGHJKLMN", "GHJKLMNP"]
+            .into_iter()
+            .filter(|c| *c != right)
+            .map(str::to_owned)
+            .collect();
+        for code in &wrong {
+            plus.link_returned(code).unwrap();
+        }
+        let pending = plus.pending_link().unwrap();
+        let codes = plus.codes_of(&pending);
+        assert_eq!(codes.returned, RETURNED_CODES_MAX);
+        assert_eq!(codes.codes.len() + codes.rejected.len(), 2);
+        // Both wrong codes go out and are refused; the link stays open.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while plus.codes_of(&plus.pending_link().unwrap()).rejected.len() < 2 {
+            assert!(std::time::Instant::now() < deadline, "wrong codes sent");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Over the cap, even the right code is taken only by paste.
+        plus.link_returned(&right).unwrap();
+        assert!(plus.pending_link().is_some());
+        plus.link_code(&right).unwrap();
+        let mut rejected = 0;
+        loop {
+            match wait_link_event(&mut rx).await["state"].as_str() {
+                Some("code_rejected") => rejected += 1,
+                state => {
+                    assert_eq!(state, Some("approved"));
+                    break;
+                }
+            }
+        }
+        assert_eq!(rejected, 2);
+        assert!(plus.is_linked());
+        assert_eq!(plus.link_returned(&right), Err(Failure::NoLink));
         let _ = fs::remove_dir_all(&dir);
     }
 
