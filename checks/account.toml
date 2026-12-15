@@ -278,11 +278,11 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-pending-unlisted"' }
 
 [[check]]
 id = "account.client"
-title = "The client role: a client app on the account posts its statement, verifies the list (pin, chain, replay checkpoint), derives the pair secret, reads the computer's slot and checked manifest, and reaches it through its hosted relay with the per-pair caller key, no pairing; it loses that on unlink, account close and expiry"
-plan = "docs/account-trust-design.md §7"
+title = "The client role: a client app on the account posts its statement, verifies the list (pin, chain, replay checkpoint), derives the pair secret, reads the computer's slot and checked manifest, and reaches it through its hosted relay with the per-pair caller key, no pairing, once the computer's owner allows it; every dial outcome (awaiting_approval, cancelled, not_authorized, relay_refused, unreachable, timeout, not_listed, expired, failed) is its own; it loses access on unlink, account close and expiry"
+plan = "docs/account-trust-design.md §7, §15"
 targets = ["linux-x64", "macos-arm64", "windows-x64"]
 judge = "cargo-test"
-min_tests = 5
+min_tests = 8
 
 [[check.local]]
 target = "linux-x64"

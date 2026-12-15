@@ -4,7 +4,8 @@
 //! (`mousse_plus_client::account_client`), posts its statement, verifies
 //! the device list, derives the pair secret, reads the computer's slot and
 //! reaches it through its hosted relay with the per-pair caller key, with
-//! no pairing; it loses that on unlink, account close and expiry.
+//! no pairing once the computer's owner allows it (§15); it loses that on
+//! unlink, account close and expiry.
 
 mod common;
 #[path = "common/hosted.rs"]
@@ -28,14 +29,14 @@ use mousse_net_io::conn::Connection;
 use mousse_net_io::limits::Limits;
 use mousse_net_io::rng::{os_rng, random_bytes};
 use mousse_net_io::store::{hex, unhex};
-use mousse_net_io::SystemClock;
-use mousse_plus_client::account_client::{AccountClient, AccountView, ComputerAccess};
+use mousse_net_io::{Clock, ManualClock};
+use mousse_plus_client::account_client::{AccountClient, AccountView, ComputerAccess, DialError};
 use mousse_plus_client::{no_log, Failure, KeyLoad, Plus, PlusKeyStore, PlusSigner, Settings};
-use serde_json::json;
+use serde_json::{json, Value};
 
 const WAIT: Duration = Duration::from_secs(30);
 
-const ENV: [(&str, &str); 9] = [
+const ENV: [(&str, &str); 10] = [
     ("VIA_RELAY_RETRY_FIRST_MS", "100"),
     ("VIA_RELAY_CHECK_MS", "100"),
     ("KEEP_RETRY_FIRST_MS", "100"),
@@ -45,6 +46,9 @@ const ENV: [(&str, &str); 9] = [
     ("QUIC", "0"),
     ("ACCOUNT_ACCESS", "1"),
     ("PLUS_ACCOUNT_POLL_SECS", "1"),
+    // A phone not allowed yet is refused after this wait; long enough for
+    // the owner to answer while a connection waits.
+    ("JOIN_PROOF_WAIT_MS", "4000"),
 ];
 
 /// A Plus key kept in memory.
@@ -71,8 +75,10 @@ impl PlusKeyStore for MemKeys {
 }
 
 /// The account's computer: a helper with account access on relay 0,
-/// signed in, with a handle admitted.
-fn computer(fleet: &Fleet, end: &Endpoint, clock: bool) -> App {
+/// signed in, with a handle admitted. With `allow`, it lets every account
+/// phone in as a client with no card (`account_auto_allow`); otherwise
+/// each phone waits for Allow.
+fn computer(fleet: &Fleet, end: &Endpoint, clock: bool, allow: bool) -> App {
     let url = fleet.plus.url();
     let mut env: Vec<(&str, &str)> = ENV.to_vec();
     env.push(("PLUS_URL", &url));
@@ -86,13 +92,41 @@ fn computer(fleet: &Fleet, end: &Endpoint, clock: bool) -> App {
     let started = app.call("plus.link.start", json!({}));
     fleet
         .plus
-        .approve(started["user_code"].as_str().unwrap())
+        .approve(
+            started["browser_url"]
+                .as_str()
+                .or(started["user_code"].as_str())
+                .unwrap(),
+        )
         .unwrap();
     app.event("plus.link", |m| m["state"] == "approved");
     fleet.until("a handle admitted on relay 0", |f| {
         f.handles_on(0).len() == 1
     });
+    if allow {
+        let set = app.call("account.auto_allow", json!({"role": "client"}));
+        assert_eq!(set["autoAllow"], "client");
+    }
     app
+}
+
+/// The computer's approval card for `phone`.
+fn card(app: &App, phone: &IdentityPublicKey) -> Value {
+    let identity = hex(phone.as_bytes());
+    app.event("approval", |m| {
+        m["kind"] == "account" && m["identity"] == identity.as_str()
+    })
+}
+
+/// The owner answers the card for `phone`: Allow as a client, or Block.
+fn answer(app: &mut App, phone: &IdentityPublicKey, yes: bool) {
+    let card = card(app, phone);
+    let answer = if yes {
+        json!({"request": card["request"], "yes": true, "role": "client"})
+    } else {
+        json!({"request": card["request"], "yes": false, "deny": true})
+    };
+    app.call("approval.answer", answer);
 }
 
 fn identity_of(app: &App) -> IdentityPublicKey {
@@ -106,6 +140,8 @@ struct Phone {
     plus: Arc<Plus>,
     client: Arc<AccountClient>,
     caller: Caller,
+    clock: Arc<ManualClock>,
+    identity: IdentityPublicKey,
     agreement: AgreementKey,
     endpoint: [u8; 16],
     dir: PathBuf,
@@ -128,9 +164,10 @@ fn phone(fleet: &Fleet) -> Phone {
         hex(&random_bytes::<4>())
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let clock = Arc::new(SystemClock::new());
+    let clock = Arc::new(ManualClock::new());
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let _guard = rt.enter();
+    // `Plus::open` spawns on the runtime; the guard ends before `rt` moves.
+    let guard = rt.enter();
     let plus = Plus::open(
         Some(&fleet.plus.url()),
         &dir,
@@ -142,9 +179,13 @@ fn phone(fleet: &Fleet) -> Phone {
     )
     .unwrap()
     .unwrap();
+    drop(guard);
     plus.set_link_kind(AccountKind::ClientApp.code());
     let link = rt.block_on(plus.link_start()).unwrap();
-    let endpoint = fleet.plus.approve(&link.user_code).unwrap();
+    let endpoint = fleet
+        .plus
+        .approve(link.browser_url.as_deref().unwrap_or(&link.user_code))
+        .unwrap();
     until("the phone's link", || plus.is_linked());
     let identity = SoftwareKey::generate(&mut os_rng());
     let agreement = AgreementKey::generate(&mut os_rng());
@@ -156,12 +197,15 @@ fn phone(fleet: &Fleet) -> Phone {
         clock.clone(),
         Limits::DEFAULT,
     );
-    let caller = Caller::new(Arc::new(identity), clock, Limits::DEFAULT);
+    let public = identity.public_key();
+    let caller = Caller::new(Arc::new(identity), clock.clone(), Limits::DEFAULT);
     Phone {
         rt,
         plus,
         client,
         caller,
+        clock,
+        identity: public,
         agreement,
         endpoint,
         dir,
@@ -198,9 +242,23 @@ impl Phone {
         access.unwrap()
     }
 
-    fn dial(&self, access: &ComputerAccess) -> Result<Connection, String> {
+    fn dial(&self, access: &ComputerAccess) -> Result<Connection, DialError> {
         self.rt
-            .block_on(access.dial(&self.caller, Duration::from_secs(5)))
+            .block_on(access.dial(&self.caller, Duration::from_secs(10)))
+    }
+
+    /// Dial the computer straight at its own listening `route` (as on its
+    /// LAN), pinned to `pin`: the computer's answer, as an app that dials
+    /// on its own maps it.
+    fn dial_direct(&self, route: &str, pin: IdentityPublicKey) -> Result<Connection, DialError> {
+        let addr: std::net::SocketAddr = route.trim_start_matches("tcp://").parse().unwrap();
+        self.rt.block_on(async {
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            tokio::time::timeout(WAIT, self.caller.dial(tcp, pin))
+                .await
+                .expect("the computer answers")
+                .map_err(|e| DialError::from_net(&e))
+        })
     }
 
     /// Reached through the relay, as the computer lets it in.
@@ -239,7 +297,7 @@ fn until(what: &str, mut ok: impl FnMut() -> bool) {
 fn an_account_phone_reaches_the_computer_with_no_pairing_and_loses_it_when_unlinked() {
     let fleet = Fleet::start(1);
     let end = Endpoint::init("account-client-unlink");
-    let app = computer(&fleet, &end, false);
+    let app = computer(&fleet, &end, false, true);
     let desk = identity_of(&app);
     let phone = phone(&fleet);
     let (access, conn) = phone.reach(&desk);
@@ -249,13 +307,114 @@ fn an_account_phone_reaches_the_computer_with_no_pairing_and_loses_it_when_unlin
     assert_eq!(access.pin(), desk);
     fleet.plus.unlink_endpoint(phone.endpoint);
     phone.shut_out(&access, conn);
+    // Once a sync fails closed, the access dials no more.
+    until("the access is withdrawn", || {
+        let _ = phone.sync();
+        phone.dial(&access).err() == Some(DialError::NotListed)
+    });
+}
+
+/// A computer asks before an account phone gets in (§15). Until its owner
+/// taps Allow the computer answers `awaiting_approval` (the phone shows
+/// "Waiting for Allow" and its short id, which the card shows too); its
+/// relay does not put the phone through yet (`relay_refused`); an answer
+/// while a connection waits ends that one `cancelled`; once allowed, the
+/// phone gets in through the relay.
+#[test]
+fn an_account_phone_waits_for_allow_on_the_computer() {
+    let fleet = Fleet::start(1);
+    let end = Endpoint::init("account-client-allow");
+    let mut app = computer(&fleet, &end, false, false);
+    let desk = identity_of(&app);
+    let route = route_of(&mut app);
+    let phone = phone(&fleet);
+    let access = phone.access(&desk);
+    let asked = card(&app, &phone.identity);
+    assert_eq!(asked["device"], phone.client.short_id());
+
+    assert_eq!(phone.dial(&access).err(), Some(DialError::RelayRefused));
+    let refused = phone.dial_direct(&route, desk).err();
+    assert_eq!(refused, Some(DialError::AwaitingApproval));
+    assert_eq!(refused.unwrap().word(), "awaiting_approval");
+
+    // The owner allows the phone while a connection of it waits.
+    let waiting = std::thread::scope(|s| {
+        let dial = s.spawn(|| phone.dial_direct(&route, desk));
+        std::thread::sleep(Duration::from_millis(1500));
+        answer(&mut app, &phone.identity, true);
+        dial.join().unwrap()
+    });
+    assert_eq!(waiting.err(), Some(DialError::Cancelled));
+
+    let mut conn = None;
+    until("the phone gets in once allowed", || {
+        conn = phone.dial(&access).ok();
+        conn.is_some()
+    });
+}
+
+/// A phone the owner blocked on the computer is refused there
+/// (`not_authorized`), and its relay does not put it through.
+#[test]
+fn an_account_phone_the_owner_blocked_is_not_authorized() {
+    let fleet = Fleet::start(1);
+    let end = Endpoint::init("account-client-block");
+    let mut app = computer(&fleet, &end, false, false);
+    let desk = identity_of(&app);
+    let route = route_of(&mut app);
+    let phone = phone(&fleet);
+    let access = phone.access(&desk);
+    answer(&mut app, &phone.identity, false);
+    let refused = phone.dial_direct(&route, desk).err();
+    assert_eq!(refused, Some(DialError::NotAuthorized));
+    assert_eq!(refused.unwrap().word(), "not_authorized");
+    assert_eq!(phone.dial(&access).err(), Some(DialError::RelayRefused));
+}
+
+/// The other ways an allowed phone fails to dial, each its own outcome:
+/// out of time, the wrong pin, the computer offline, its relay down, and
+/// the list run out.
+#[test]
+fn each_way_an_allowed_phone_fails_to_dial_is_its_own_outcome() {
+    let mut fleet = Fleet::start(1);
+    let end = Endpoint::init("account-client-outcomes");
+    let mut app = computer(&fleet, &end, false, true);
+    let desk = identity_of(&app);
+    let route = route_of(&mut app);
+    let phone = phone(&fleet);
+    let (access, conn) = phone.reach(&desk);
+    drop(conn);
+
+    let quick = phone
+        .rt
+        .block_on(access.dial(&phone.caller, Duration::from_millis(1)));
+    assert_eq!(quick.err(), Some(DialError::Timeout));
+
+    let stranger = SoftwareKey::generate(&mut os_rng()).public_key();
+    let wrong = phone.dial_direct(&route, stranger).err().unwrap();
+    assert_eq!(wrong.word(), "failed", "{wrong:?}");
+
+    app.kill();
+    until("the computer is offline", || {
+        phone.dial(&access).err() == Some(DialError::RelayRefused)
+    });
+
+    fleet.stop_relay(0);
+    until("the relay is down", || {
+        matches!(phone.dial(&access), Err(DialError::Unreachable(_)))
+    });
+
+    let left = access.not_after().0 - phone.clock.now().0;
+    phone.clock.advance(left as i64 + 1);
+    assert_eq!(phone.dial(&access).err(), Some(DialError::Expired));
+    assert_eq!(access.usable(), Err(DialError::Expired));
 }
 
 #[test]
 fn an_account_phone_loses_the_computer_when_the_account_is_closed() {
     let fleet = Fleet::start(1);
     let end = Endpoint::init("account-client-close");
-    let app = computer(&fleet, &end, false);
+    let app = computer(&fleet, &end, false, true);
     let desk = identity_of(&app);
     let phone = phone(&fleet);
     let (access, conn) = phone.reach(&desk);
@@ -268,7 +427,7 @@ fn an_account_phone_loses_the_computer_when_the_list_expires() {
     let fleet = Fleet::start(1);
     fleet.plus.set_account_list_secs(60);
     let end = Endpoint::init("account-client-expiry");
-    let mut app = computer(&fleet, &end, true);
+    let mut app = computer(&fleet, &end, true, true);
     let desk = identity_of(&app);
     let phone = phone(&fleet);
     let (access, conn) = phone.reach(&desk);
@@ -284,7 +443,7 @@ fn an_account_phone_loses_the_computer_when_the_list_expires() {
 fn an_account_phone_refuses_an_older_list_served_again() {
     let fleet = Fleet::start(1);
     let end = Endpoint::init("account-client-replay");
-    let app = computer(&fleet, &end, false);
+    let app = computer(&fleet, &end, false, true);
     let desk = identity_of(&app);
     let phone = phone(&fleet);
     let first = phone.view_with(&desk);
@@ -312,7 +471,7 @@ fn an_account_phone_refuses_an_older_list_served_again() {
 fn an_account_phone_refuses_a_slot_manifest_the_computer_did_not_sign() {
     let fleet = Fleet::start(1);
     let end = Endpoint::init("account-client-forged");
-    let app = computer(&fleet, &end, false);
+    let app = computer(&fleet, &end, false, true);
     let desk = identity_of(&app);
     let phone = phone(&fleet);
     let access = phone.access(&desk);

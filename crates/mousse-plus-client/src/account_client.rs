@@ -15,6 +15,26 @@
 //! per-pair caller key the computer lists at its relay
 //! ([`ComputerAccess::dial`] does it with a [`Caller`]).
 //!
+//! Each computer asks its owner once before an account phone gets in
+//! (§15): until the owner taps Allow there (or turns on that computer's
+//! `account_auto_allow`), the computer refuses the phone with
+//! `AWAITING_APPROVAL`, which [`ComputerAccess::dial`] returns as
+//! [`DialError::AwaitingApproval`]. The app shows "Waiting for Allow on
+//! <computer>" and dials again later; nothing else is wrong.
+//!
+//! A [`ComputerAccess`] stays tied to its client: once a sync no longer
+//! names the computer, fails closed, or the list runs out, it dials no
+//! more ([`ComputerAccess::usable`]). Connections it made before that are
+//! the app's to close.
+//!
+//! The reason codes of the [`Failure::Local`] errors here: `account_state`
+//! (this link's state was lost, or Plus named another account for it: link
+//! Plus again), `account_key` (the account key chain was replaced: link
+//! Plus again), `link_moved` (the Plus link changed while a sync ran),
+//! `state_file` (the state file could not be written), `state` (stored
+//! state is not usable) and `plus_key_load` / `identity_sign` (a key did
+//! not load or sign).
+//!
 //! What it keeps, in `account-client.json` next to the Plus client's file:
 //! the link it belongs to, the pin, this device's statement and the replay
 //! checkpoint, every field always written. A file that cannot be read or
@@ -33,6 +53,7 @@ use mousse_net_core::account::{
     EndpointId, KeyPin, Last, ListError, Me, MemberStatement, Order, SignedMember,
 };
 use mousse_net_core::cbor::Value;
+use mousse_net_core::codes::ErrorCode;
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::manifest::{Envelope, Manifest};
 use mousse_net_core::pairmail;
@@ -41,12 +62,13 @@ use mousse_net_core::relay_endpoint::{EndpointHost, RelayEndpoint, RelayRoute};
 use mousse_net_core::time::UnixTime;
 use mousse_net_io::caller::Caller;
 use mousse_net_io::clock::Clock;
-use mousse_net_io::conn::Connection;
+use mousse_net_io::conn::{CloseReason, Connection};
 use mousse_net_io::limits::Limits;
+use mousse_net_io::pipe::{AddrClass, AddrPolicy};
 use mousse_net_io::relay::{dial_call, RelayAddr};
 use mousse_net_io::rng::random_bytes;
-use mousse_net_io::store::{hex, unhex, write_atomic};
-use mousse_net_io::SharedSigner;
+use mousse_net_io::store::{hex, short_id, unhex, write_atomic, write_atomic_checked};
+use mousse_net_io::{NetError, SharedSigner};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
@@ -58,11 +80,28 @@ pub const STATE_FILE: &str = "account-client.json";
 
 const FILE_VERSION: u32 = 1;
 
-/// What the errors say while the state of this link is lost.
-const LOST: &str = "account state lost: link Plus again";
+/// The error while the state of this link is lost.
+fn lost() -> Failure {
+    Failure::local("account_state", "account state lost: link Plus again")
+}
 
 /// Why a sync stopped: the Plus link moved on while it ran.
-const MOVED: &str = "the Plus link moved on";
+fn moved() -> Failure {
+    Failure::local("link_moved", "the Plus link moved on")
+}
+
+/// The error once the pinned account key is gone from Plus's chain.
+fn key_changed() -> Failure {
+    Failure::local(
+        "account_key",
+        "the account key chain was replaced: link Plus again",
+    )
+}
+
+/// How long a statement not yet taken by Plus is posted again as it is:
+/// Plus refuses one issued more than its clock skew (600 s) ago, so an
+/// older one is signed again, with a new request id.
+const STATEMENT_FRESH_SECS: u64 = 300;
 
 // ---------------------------------------------------------------------------
 // State
@@ -260,6 +299,42 @@ pub struct AccountClient {
     skew_secs: u64,
     state: Mutex<StateFile>,
     damaged: Mutex<Option<Damage>>,
+    /// One sync at a time, so a slower one never moves the replay
+    /// checkpoint back.
+    syncing: tokio::sync::Mutex<()>,
+    /// What the last sync verified, shared with every [`ComputerAccess`].
+    latest: Arc<Latest>,
+}
+
+/// The computers the last verified list names, and when it runs out;
+/// nothing after a sync that failed closed.
+#[derive(Debug)]
+struct Latest {
+    clock: Arc<dyn Clock>,
+    listed: Mutex<Option<(Vec<IdentityPublicKey>, UnixTime)>>,
+}
+
+impl Latest {
+    fn set(&self, listed: Option<(Vec<IdentityPublicKey>, UnixTime)>) {
+        *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = listed;
+    }
+
+    /// The time left for dialing `computer`: an error once the last list
+    /// no longer names it or has run out.
+    fn left_for(&self, computer: &IdentityPublicKey) -> Result<Duration, DialError> {
+        let listed = self.listed.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((computers, not_after)) = listed.as_ref() else {
+            return Err(DialError::NotListed);
+        };
+        if !computers.contains(computer) {
+            return Err(DialError::NotListed);
+        }
+        let now = self.clock.now();
+        if now >= *not_after {
+            return Err(DialError::Expired);
+        }
+        Ok(Duration::from_secs(not_after.0 - now.0))
+    }
 }
 
 /// The account as the last verified list names it.
@@ -308,6 +383,10 @@ impl AccountClient {
             },
         };
         let link = plus.endpoint_id();
+        let latest = Arc::new(Latest {
+            clock: clock.clone(),
+            listed: Mutex::new(None),
+        });
         Arc::new(Self {
             plus,
             dir: dir.to_path_buf(),
@@ -317,6 +396,8 @@ impl AccountClient {
             skew_secs: limits.core().clock_skew_secs(),
             state: Mutex::new(state),
             damaged: Mutex::new(damaged.map(|why| Damage { why, link })),
+            syncing: tokio::sync::Mutex::new(()),
+            latest,
         })
     }
 
@@ -328,8 +409,11 @@ impl AccountClient {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Change the state and save it as one step; on a failed save the
-    /// state in memory stays as it was.
+    /// Change the state and save it as one step. A save that failed before
+    /// the file was replaced leaves the state in memory as it was; one that
+    /// replaced the file and only failed to make it durable takes the new
+    /// state in memory too (and still fails), so this client decides the
+    /// same as one opened on that file.
     fn update(&self, change: impl FnOnce(&mut StateFile)) -> Result<(), Failure> {
         let mut current = self.lock();
         let mut next = current.clone();
@@ -337,11 +421,20 @@ impl AccountClient {
         if next == *current {
             return Ok(());
         }
-        let bytes = serde_json::to_vec_pretty(&next).map_err(|e| Failure::Local(e.to_string()))?;
-        write_atomic(&self.dir.join(STATE_FILE), &bytes)
-            .map_err(|e| Failure::Local(e.to_string()))?;
-        *current = next;
-        Ok(())
+        let bytes = serde_json::to_vec_pretty(&next)
+            .map_err(|e| Failure::local("state_file", e.to_string()))?;
+        match write_atomic_checked(&self.dir.join(STATE_FILE), &bytes) {
+            Ok(()) => {
+                *current = next;
+                Ok(())
+            }
+            Err(f) => {
+                if f.in_place {
+                    *current = next;
+                }
+                Err(Failure::local("state_file", f.error.to_string()))
+            }
+        }
     }
 
     /// Damage found at open: keep the damaged file aside, then mark the
@@ -363,10 +456,10 @@ impl AccountClient {
             Ok(original) => write_atomic(&backup, &original).map_err(|e| e.to_string()),
         };
         if let Err(e) = kept {
-            return Err(Failure::Local(format!(
-                "{STATE_FILE} ({}) could not be kept aside: {e}",
-                damage.why
-            )));
+            return Err(Failure::local(
+                "state_file",
+                format!("{STATE_FILE} ({}) could not be kept aside: {e}", damage.why),
+            ));
         }
         let lost = StateFile {
             pin: Pin::Lost {
@@ -377,6 +470,13 @@ impl AccountClient {
         self.update(|f| *f = lost)?;
         *damaged = None;
         Ok(())
+    }
+
+    /// This device's short id (16 hex characters of its identity key's
+    /// fingerprint): what a computer's approval card shows for it, for the
+    /// app to show beside "Waiting for Allow".
+    pub fn short_id(&self) -> String {
+        short_id(&self.identity.public_key())
     }
 
     fn me(&self, account: [u8; 16], endpoint: [u8; 16]) -> Me {
@@ -392,28 +492,69 @@ impl AccountClient {
     /// Post this device's statement, fetch the account's device list and
     /// check it (pin, chain, replay checkpoint, membership): the account
     /// as it now stands. Fails closed: a list that does not check out, a
-    /// key chain Plus replaced, or lost state gives nothing.
+    /// key chain Plus replaced, or lost state gives nothing, and every
+    /// [`ComputerAccess`] stops dialing. Only one sync runs at a time; a
+    /// failure to reach Plus leaves the last verified list in force until
+    /// it runs out.
     pub async fn sync(&self) -> Result<AccountView, Failure> {
+        let _one = self.syncing.lock().await;
+        let result = self.sync_once().await;
+        match &result {
+            Ok(view) => self.latest.set(Some((
+                view.computers
+                    .iter()
+                    .map(|c| c.statement.identity)
+                    .collect(),
+                view.not_after,
+            ))),
+            // Fails closed: the list, the key or the link no longer holds
+            // (signed out: unlinked, or the account closed).
+            Err(e) if e.is_signed_out() || matches!(e, Failure::Bad(_)) => self.latest.set(None),
+            Err(e)
+                if matches!(
+                    e.local_code(),
+                    Some("account_state" | "account_key" | "link_moved")
+                ) =>
+            {
+                self.latest.set(None)
+            }
+            // Plus out of reach, or a local write: the last list holds
+            // until it runs out.
+            Err(_) => {}
+        }
+        result
+    }
+
+    async fn sync_once(&self) -> Result<AccountView, Failure> {
         if !self.plus.is_linked() {
             return Err(Failure::NotLinked);
         }
         self.settle_damage()?;
         let held = self.plus.endpoint_id();
         if lost_for(&self.snapshot(), held) {
-            return Err(Failure::Local(LOST.into()));
+            return Err(lost());
         }
         let (account_id, endpoint) = self.plus.account_ids().await?;
         let still = || self.plus.endpoint_id() == Some(endpoint);
         if !still() || held != Some(endpoint) {
-            return Err(Failure::Local(MOVED.into()));
+            return Err(moved());
         }
         let file = self.snapshot();
         if lost_for(&file, Some(endpoint)) {
-            return Err(Failure::Local(LOST.into()));
+            return Err(lost());
         }
-        if fixed::<16>(&file.endpoint) != Some(endpoint)
-            || fixed::<16>(&file.account) != Some(account_id)
+        if fixed::<16>(&file.endpoint) == Some(endpoint)
+            && fixed::<16>(&file.account) != Some(account_id)
         {
+            // Plus names another account for the same link: that is not a
+            // new link, so the pin, checkpoint and key latch stay and the
+            // link gets nothing until it is made again.
+            return Err(Failure::local(
+                "account_state",
+                "Plus named another account for this link: link Plus again",
+            ));
+        }
+        if fixed::<16>(&file.endpoint) != Some(endpoint) {
             // A new link (or a first one): start over, pin included; the
             // checkpoint carries over within the same account.
             let same_account = fixed::<16>(&file.account) == Some(account_id);
@@ -428,24 +569,22 @@ impl AccountClient {
         }
         let file = self.snapshot();
         if file.key_changed {
-            return Err(Failure::Local(
-                "the account key chain was replaced: link Plus again".into(),
-            ));
+            return Err(key_changed());
         }
         let me = self.me(account_id, endpoint);
         let mut pin = match &file.pin {
             Pin::FirstUse => {
                 let chain = self.plus.account_keys().await?;
                 if !still() {
-                    return Err(Failure::Local(MOVED.into()));
+                    return Err(moved());
                 }
                 let pin = KeyPin::first_use(&chain).map_err(|e| Failure::Bad(e.to_string()))?;
                 let key = hex(&pin.to_cbor());
                 self.update(|f| f.pin = Pin::Pinned { key })?;
                 pin
             }
-            Pin::Pinned { key } => pin_key(key).map_err(Failure::Local)?,
-            Pin::Lost { .. } => return Err(Failure::Local(LOST.into())),
+            Pin::Pinned { key } => pin_key(key).map_err(|e| Failure::local("state", e))?,
+            Pin::Lost { .. } => return Err(lost()),
         };
         self.post_statement(&me, &still).await?;
 
@@ -462,7 +601,7 @@ impl AccountClient {
             .account_devices_for(endpoint, &still, None, 0)
             .await?;
         if !still() {
-            return Err(Failure::Local(MOVED.into()));
+            return Err(moved());
         }
         let now = self.clock.now();
         let mut checked = verify_list(&list, &pin, &me, last.as_ref(), now, self.skew_secs);
@@ -470,20 +609,20 @@ impl AccountClient {
             // A rotation: follow the chain from the pinned key only.
             let chain = self.plus.account_keys().await?;
             if !still() {
-                return Err(Failure::Local(MOVED.into()));
+                return Err(moved());
             }
             match pin.advance(&chain) {
                 Ok(next) => {
                     pin = next;
                     let key = hex(&pin.to_cbor());
                     self.update(|f| f.pin = Pin::Pinned { key })?;
+                    // Read the clock again: the chain fetch took time.
+                    let now = self.clock.now();
                     checked = verify_list(&list, &pin, &me, last.as_ref(), now, self.skew_secs);
                 }
                 Err(ChainError::KeyChanged) => {
                     self.update(|f| f.key_changed = true)?;
-                    return Err(Failure::Local(
-                        "the account key chain was replaced: link Plus again".into(),
-                    ));
+                    return Err(key_changed());
                 }
                 Err(e) => return Err(Failure::Bad(e.to_string())),
             }
@@ -554,6 +693,11 @@ impl AccountClient {
         if current.is_some() && file.posted {
             return Ok(());
         }
+        // Not taken yet and too old for Plus to take: sign it again, with a
+        // new request id, so enrolment never sticks on a stale statement.
+        let now = self.clock.now();
+        let current = current
+            .filter(|m| now.0.saturating_sub(m.statement().issued_at.0) <= STATEMENT_FRESH_SECS);
         let (member, request) = match (current, fixed::<16>(&file.request)) {
             (Some(m), Some(request)) => (m, request),
             _ => {
@@ -563,15 +707,16 @@ impl AccountClient {
                     plus_key: self
                         .plus
                         .key()
-                        .map_err(|e| Failure::Local(e.to_string()))?
+                        .map_err(|e| Failure::local("plus_key_load", e.to_string()))?
                         .public_key(),
                     identity: me.identity,
                     agreement: me.agreement,
                     kind: me.kind,
-                    issued_at: self.clock.now(),
+                    issued_at: now,
                 };
-                let m = SignedMember::sign(statement, &*self.identity)
-                    .map_err(|e| Failure::Local(format!("member statement: {e:?}")))?;
+                let m = SignedMember::sign(statement, &*self.identity).map_err(|e| {
+                    Failure::local("identity_sign", format!("member statement: {e:?}"))
+                })?;
                 let request = random_bytes::<16>();
                 let (env, req) = (hex(m.envelope()), hex(&request));
                 self.update(|f| {
@@ -586,7 +731,7 @@ impl AccountClient {
             .account_member_for(me.endpoint.0, still, request, member.envelope())
             .await?;
         if !still() {
-            return Err(Failure::Local(MOVED.into()));
+            return Err(moved());
         }
         self.update(|f| f.posted = true)
     }
@@ -599,9 +744,18 @@ impl AccountClient {
         view: &AccountView,
         computer: &IdentityPublicKey,
     ) -> Result<ComputerAccess, Failure> {
-        if self.clock.now() >= view.not_after {
-            return Err(Failure::Bad("the device list ran out".into()));
-        }
+        // `view` and the last sync must both still name the computer, now
+        // and once the slot is read.
+        let current = || -> Result<(), Failure> {
+            if self.clock.now() >= view.not_after {
+                return Err(Failure::Bad("the device list ran out".into()));
+            }
+            self.latest
+                .left_for(computer)
+                .map(|_| ())
+                .map_err(|e| Failure::Bad(e.to_string()))
+        };
+        current()?;
         let c = view
             .computers
             .iter()
@@ -629,11 +783,13 @@ impl AccountClient {
             Manifest::open(&envelope, computer)
                 .map_err(|e| Failure::Bad(format!("slot manifest: {e}")))?
         };
+        current()?;
         Ok(ComputerAccess {
             pin: *computer,
             manifest,
             caller: RelayClientKey::new(caller_key(&secret)),
             not_after: view.not_after,
+            latest: self.latest.clone(),
         })
     }
 }
@@ -647,7 +803,117 @@ pub struct ComputerAccess {
     manifest: Manifest,
     caller: RelayClientKey,
     not_after: UnixTime,
+    latest: Arc<Latest>,
 }
+
+/// Why [`ComputerAccess::dial`] did not connect. Each outcome has a
+/// stable word ([`DialError::word`]) for the app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DialError {
+    /// `awaiting_approval`: the computer has not allowed this device yet
+    /// (`GOAWAY` `AWAITING_APPROVAL`, §15). Its owner is asked on that
+    /// computer's approval card; the app shows "Waiting for Allow on
+    /// <computer>" with [`AccountClient::short_id`] to compare, and dials
+    /// again later. It comes after the computer's join-proof wait (up to
+    /// 10 s), so `within` should allow for that. Through the hosted relay
+    /// the computer lists a device only once allowed, so there a waiting
+    /// device gets [`DialError::RelayRefused`] instead.
+    AwaitingApproval,
+    /// `not_authorized`: the computer refused this device (`NOT_AUTHORIZED`
+    /// or `GRANT_REVOKED`): blocked there, or no longer allowed.
+    NotAuthorized,
+    /// `cancelled`: the computer's owner answered while this connection
+    /// waited (`CANCELLED`); the next dial gets the answer.
+    Cancelled,
+    /// `refused`: the computer closed the connection with another code.
+    Refused(ErrorCode),
+    /// `relay_refused`: the computer's relay did not put the call through:
+    /// the computer is not connected to it (offline), or it does not list
+    /// this device there (not allowed yet, blocked or removed). The relay
+    /// does not say which.
+    RelayRefused,
+    /// `unreachable`: no route answered: the relay could not be reached or
+    /// stopped the call, a name did not resolve, or the connection dropped.
+    /// What the last attempt said.
+    Unreachable(String),
+    /// `not_listed`: the last sync no longer names the computer, or failed
+    /// closed. Sync again; access is gone until a list names it.
+    NotListed,
+    /// `expired`: the device list ran out. Sync again.
+    Expired,
+    /// `timeout`: the time given ran out first.
+    Timeout,
+    /// `failed`: anything else (the computer's TLS did not match its pin,
+    /// a relay that is not the one named, a protocol error); what it said.
+    Failed(String),
+}
+
+impl DialError {
+    /// The stable word for the app.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::NotAuthorized => "not_authorized",
+            Self::Cancelled => "cancelled",
+            Self::Refused(_) => "refused",
+            Self::RelayRefused => "relay_refused",
+            Self::Unreachable(_) => "unreachable",
+            Self::NotListed => "not_listed",
+            Self::Expired => "expired",
+            Self::Timeout => "timeout",
+            Self::Failed(_) => "failed",
+        }
+    }
+
+    /// The outcome of a [`Caller`] dial to the computer, for apps that dial
+    /// with [`ComputerAccess::routes`] and [`ComputerAccess::caller_key`]
+    /// themselves; [`ComputerAccess::dial`] maps its errors the same way.
+    pub fn from_net(e: &NetError) -> Self {
+        match e {
+            NetError::Closed(CloseReason::Peer(code)) => match code {
+                ErrorCode::AwaitingApproval => Self::AwaitingApproval,
+                ErrorCode::NotAuthorized | ErrorCode::GrantRevoked => Self::NotAuthorized,
+                ErrorCode::Cancelled => Self::Cancelled,
+                code => Self::Refused(*code),
+            },
+            NetError::Closed(
+                CloseReason::PipeClosed | CloseReason::Io(_) | CloseReason::Unresponsive,
+            )
+            | NetError::Io(_) => Self::Unreachable(e.to_string()),
+            NetError::Timeout(_) => Self::Timeout,
+            e => Self::Failed(e.to_string()),
+        }
+    }
+
+    /// The outcome of a relay call that failed, by its word.
+    fn from_relay(word: &'static str) -> Self {
+        match word {
+            "relay_refused" | "relay_not_authorized" => Self::RelayRefused,
+            "relay_key" | "relay_tls" | "relay_protocol" => Self::Failed(word.into()),
+            word => Self::Unreachable(word.into()),
+        }
+    }
+
+    /// The computer's own answer: the same on every route.
+    fn is_computer_answer(&self) -> bool {
+        matches!(
+            self,
+            Self::AwaitingApproval | Self::NotAuthorized | Self::Cancelled | Self::Refused(_)
+        )
+    }
+}
+
+impl std::fmt::Display for DialError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(code) => write!(f, "refused: {}", code.name()),
+            Self::Unreachable(why) | Self::Failed(why) => write!(f, "{}: {why}", self.word()),
+            other => f.write_str(other.word()),
+        }
+    }
+}
+
+impl std::error::Error for DialError {}
 
 impl ComputerAccess {
     /// The computer's identity key: the pin for its TLS.
@@ -670,6 +936,24 @@ impl ComputerAccess {
         self.not_after
     }
 
+    /// Whether this may still be used: the last sync names the computer
+    /// and neither its list nor the one this came from has run out. Apps
+    /// that dial with [`ComputerAccess::routes`] and
+    /// [`ComputerAccess::caller_key`] check it before every dial and drop
+    /// this once it fails.
+    pub fn usable(&self) -> Result<(), DialError> {
+        self.left().map(|_| ())
+    }
+
+    fn left(&self) -> Result<Duration, DialError> {
+        let left = self.latest.left_for(&self.pin)?;
+        let now = self.latest.clock.now();
+        if now >= self.not_after {
+            return Err(DialError::Expired);
+        }
+        Ok(left.min(Duration::from_secs(self.not_after.0 - now.0)))
+    }
+
     /// The computer's relay routes, from its manifest.
     pub fn routes(&self) -> Vec<RelayRoute> {
         self.manifest
@@ -681,69 +965,128 @@ impl ComputerAccess {
 
     /// Dial the computer through its relay routes in turn with the per-pair
     /// caller key, and connect as `caller` (this device's identity), pinned
-    /// to the computer; returns once the computer has let it in. Apps with
-    /// their own route handling use [`ComputerAccess::routes`] and
+    /// to the computer; returns once the computer has let it in. The whole
+    /// dial, name lookups included, ends within `within`, and by the time
+    /// the list runs out. Only `public` and `tailnet` relay addresses are
+    /// dialled (§7.3). Nothing is dialled once [`ComputerAccess::usable`]
+    /// fails, and a connection made as it stopped holding is closed. Apps
+    /// with their own route handling use [`ComputerAccess::routes`] and
     /// [`ComputerAccess::caller_key`] instead.
-    pub async fn dial(&self, caller: &Caller, within: Duration) -> Result<Connection, String> {
-        let mut last = "no relay route".to_owned();
-        for route in self.routes() {
-            let addrs = match resolve(&route.endpoint).await {
-                Ok(a) => a,
-                Err(e) => {
-                    last = e;
-                    continue;
-                }
-            };
-            for addr in addrs {
-                let pipe = match dial_call(
-                    &addr,
-                    route.relay,
-                    route.handle,
-                    &self.caller,
-                    Class::Interactive,
-                    within,
-                )
-                .await
-                {
-                    Ok(pipe) => pipe,
+    pub async fn dial(&self, caller: &Caller, within: Duration) -> Result<Connection, DialError> {
+        let left = self.left()?;
+        let deadline = tokio::time::Instant::now() + within.min(left);
+        let policy = AddrPolicy::for_build().unwrap_or_else(|_| AddrPolicy::release());
+        let attempt = async {
+            let mut last = DialError::Unreachable("no relay route".into());
+            for route in self.routes() {
+                let addrs = match resolve(&policy, &route.endpoint).await {
+                    Ok(a) => a,
                     Err(e) => {
-                        last = e.word().to_owned();
+                        last = DialError::Unreachable(e);
                         continue;
                     }
                 };
-                match tokio::time::timeout(within, caller.dial(pipe, self.pin)).await {
-                    Ok(Ok(conn)) => return Ok(conn),
-                    Ok(Err(e)) => last = e.to_string(),
-                    Err(_) => last = "timeout".into(),
+                for addr in addrs {
+                    self.usable()?;
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let pipe = match dial_call(
+                        &addr,
+                        route.relay,
+                        route.handle,
+                        &self.caller,
+                        Class::Interactive,
+                        left,
+                    )
+                    .await
+                    {
+                        Ok(pipe) => pipe,
+                        Err(e) => {
+                            last = DialError::from_relay(e.word());
+                            continue;
+                        }
+                    };
+                    match caller.dial(pipe, self.pin).await {
+                        Ok(conn) => return Ok(conn),
+                        Err(e) => {
+                            last = DialError::from_net(&e);
+                            if last.is_computer_answer() {
+                                return Err(last);
+                            }
+                        }
+                    }
                 }
             }
+            Err(last)
+        };
+        let conn = match tokio::time::timeout_at(deadline, attempt).await {
+            Ok(Ok(conn)) => conn,
+            // The computer's own answer stands; any other failure once the
+            // time is spent is the time running out.
+            Ok(Err(e)) if e.is_computer_answer() => return Err(e),
+            Ok(Err(_)) | Err(_) if tokio::time::Instant::now() >= deadline => {
+                return Err(DialError::Timeout)
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(DialError::Timeout),
+        };
+        if let Err(e) = self.usable() {
+            conn.close(ErrorCode::GrantRevoked);
+            return Err(e);
         }
-        Err(last)
+        Ok(conn)
     }
 }
 
-async fn resolve(endpoint: &RelayEndpoint) -> Result<Vec<RelayAddr>, String> {
-    match &endpoint.host {
-        EndpointHost::Dns(name) => Ok(tokio::net::lookup_host((name.as_str(), endpoint.port))
-            .await
-            .map_err(|e| e.to_string())?
-            .map(|addr| RelayAddr {
-                addr,
-                name: Some(name.clone()),
-            })
-            .collect()),
-        _ => endpoint
-            .host_text()
-            .trim_matches(|c| c == '[' || c == ']')
-            .parse::<IpAddr>()
-            .map(|ip| {
-                vec![RelayAddr {
-                    addr: SocketAddr::new(ip, endpoint.port),
-                    name: None,
-                }]
-            })
-            .map_err(|e| e.to_string()),
+/// Whether a relay address of `class` may be dialled for an account
+/// computer: `public` or `tailnet` only (§7.3), so a manifest cannot point
+/// the phone at its LAN. Debug builds also take loopback, for tests on one
+/// computer.
+fn relay_class_ok(class: AddrClass, loopback: bool) -> bool {
+    match class {
+        AddrClass::Public | AddrClass::Tailnet => true,
+        AddrClass::Lan => loopback && cfg!(debug_assertions),
+        AddrClass::Forbidden => false,
     }
+}
+
+async fn resolve(policy: &AddrPolicy, endpoint: &RelayEndpoint) -> Result<Vec<RelayAddr>, String> {
+    let (name, addrs): (Option<String>, Vec<SocketAddr>) = match &endpoint.host {
+        EndpointHost::Dns(name) => (
+            Some(name.clone()),
+            tokio::net::lookup_host((name.as_str(), endpoint.port))
+                .await
+                .map_err(|e| e.to_string())?
+                .collect(),
+        ),
+        _ => (
+            None,
+            vec![SocketAddr::new(
+                endpoint
+                    .host_text()
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .parse::<IpAddr>()
+                    .map_err(|e| e.to_string())?,
+                endpoint.port,
+            )],
+        ),
+    };
+    let out: Vec<RelayAddr> = addrs
+        .into_iter()
+        .filter(|addr| {
+            relay_class_ok(
+                policy.class_of(*addr),
+                addr.ip().to_canonical().is_loopback(),
+            )
+        })
+        .map(|addr| RelayAddr {
+            addr,
+            name: name.clone(),
+        })
+        .collect();
+    if out.is_empty() {
+        return Err("no relay address that may be dialled".into());
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -881,6 +1224,77 @@ mod tests {
             v["checkpoint"] = Json::Null;
         })
         .is_ok());
+    }
+
+    /// Every dial outcome maps to its own variant and stable word: the
+    /// computer's answers, the relay's and the local ones.
+    #[test]
+    fn each_dial_outcome_has_its_own_variant_and_word() {
+        let peer = |code| DialError::from_net(&NetError::Closed(CloseReason::Peer(code)));
+        let cases = [
+            (peer(ErrorCode::AwaitingApproval), "awaiting_approval"),
+            (peer(ErrorCode::NotAuthorized), "not_authorized"),
+            (peer(ErrorCode::GrantRevoked), "not_authorized"),
+            (peer(ErrorCode::Cancelled), "cancelled"),
+            (peer(ErrorCode::CertExpired), "refused"),
+            (
+                DialError::from_net(&NetError::Closed(CloseReason::PipeClosed)),
+                "unreachable",
+            ),
+            (
+                DialError::from_net(&NetError::Io(std::io::Error::other("reset"))),
+                "unreachable",
+            ),
+            (DialError::from_net(&NetError::Timeout("step 1")), "timeout"),
+            (
+                DialError::from_net(&NetError::Tls("bad certificate".into())),
+                "failed",
+            ),
+            (DialError::from_relay("relay_refused"), "relay_refused"),
+            (
+                DialError::from_relay("relay_not_authorized"),
+                "relay_refused",
+            ),
+            (DialError::from_relay("relay_unreachable"), "unreachable"),
+            (DialError::from_relay("relay_timeout"), "unreachable"),
+            (DialError::from_relay("relay_stopping"), "unreachable"),
+            (DialError::from_relay("relay_key"), "failed"),
+            (DialError::NotListed, "not_listed"),
+            (DialError::Expired, "expired"),
+        ];
+        for (outcome, word) in cases {
+            assert_eq!(outcome.word(), word, "{outcome:?}");
+        }
+        assert_eq!(
+            peer(ErrorCode::CertExpired),
+            DialError::Refused(ErrorCode::CertExpired)
+        );
+        // Only the computer's own answers end the dial on the first route.
+        assert!(peer(ErrorCode::AwaitingApproval).is_computer_answer());
+        assert!(!DialError::from_relay("relay_refused").is_computer_answer());
+    }
+
+    /// Access follows the last sync: a computer it no longer names, a
+    /// sync that failed closed and a list that ran out all stop it.
+    #[test]
+    fn access_follows_the_last_sync() {
+        let clock = Arc::new(mousse_net_io::clock::ManualClock::new());
+        let latest = Latest {
+            clock: clock.clone(),
+            listed: Mutex::new(None),
+        };
+        let mut rng = mousse_net_io::rng::os_rng();
+        let desk = mousse_net_core::identity::SoftwareKey::generate(&mut rng).public_key();
+        let other = mousse_net_core::identity::SoftwareKey::generate(&mut rng).public_key();
+        assert_eq!(latest.left_for(&desk), Err(DialError::NotListed));
+        let until = UnixTime(clock.now().0 + 60);
+        latest.set(Some((vec![desk], until)));
+        assert!(latest.left_for(&desk).is_ok());
+        assert_eq!(latest.left_for(&other), Err(DialError::NotListed));
+        clock.advance(61);
+        assert_eq!(latest.left_for(&desk), Err(DialError::Expired));
+        latest.set(None);
+        assert_eq!(latest.left_for(&desk), Err(DialError::NotListed));
     }
 
     #[test]
