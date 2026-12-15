@@ -450,3 +450,60 @@ fn plus_hosted_after_a_restart_the_overlap_end_releases_the_old_handle_s_blocks(
     });
     assert!(fleet.leases_on(0).iter().any(|l| l.1 == new && !l.3));
 }
+
+/// Signed out and back in: Plus makes a new endpoint, which owns no handle
+/// yet, and has dropped the old one's inbox. The computer starts its
+/// hosted state and its mailbox over for the new link: a new handle
+/// admitted for the new endpoint and funded, a new inbox, and a caller
+/// reaches it through the hosted relay. (Keeping the old handle and token
+/// left the new endpoint with no handle and no blocks, and its inbox
+/// fetch answered 404, also after a restart.)
+#[test]
+fn plus_hosted_a_new_link_gets_its_own_handle_blocks_and_mailbox() {
+    let fleet = Fleet::start(1);
+    let (a_end, mut a, _b_end, mut b, _) =
+        funded_pair(&fleet, "hrl", false, &[], &[fleet.destination(0)]);
+    let host = a.identity.clone();
+    let linked = fleet.plus.linked_endpoints();
+    assert_eq!(linked.len(), 1, "only the host is linked");
+    let old = linked[0];
+    fleet.until("the first link's inbox", |f| {
+        f.plus.inbox_owners().contains(&old)
+    });
+
+    a.call("plus.unlink", json!({}));
+    a.event("plus.link", |m| m["state"] == "unlinked");
+    link(&mut a, &fleet);
+    // (The approved event `link` waits for may be the first link's.)
+    fleet.until("the host linked again", |f| {
+        f.plus.linked_endpoints().len() == 1
+    });
+    let new = fleet.plus.linked_endpoints()[0];
+    assert_ne!(new, old, "a new link is a new endpoint");
+
+    fleet.until("a handle admitted for the new endpoint", |f| {
+        f.plus.handle_owners().iter().any(|(_, ep)| *ep == new)
+    });
+    let new_handles: Vec<[u8; 32]> = fleet
+        .plus
+        .handle_owners()
+        .into_iter()
+        .filter(|(_, ep)| *ep == new)
+        .map(|(h, _)| h)
+        .collect();
+    fleet.until("blocks of both classes for the new handle", |f| {
+        let l = f.leases_on(0);
+        let mine = |class: u64| l.iter().any(|x| x.2 == class && new_handles.contains(&x.1));
+        mine(0) && mine(1)
+    });
+    fleet.until("the new link's inbox", |f| {
+        f.plus.inbox_owners().contains(&new)
+    });
+
+    // A moves to a port B does not know: only the new hosted handle
+    // reaches it (the old one released what it held and ended).
+    a.kill();
+    let _a = app(&a_end, "hostA", &fleet.plus.url(), false, &[]);
+    let up = dial_up(&mut b, &host);
+    assert_eq!(up["route"]["kind"], "relay", "{up}");
+}

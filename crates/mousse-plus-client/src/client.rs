@@ -1768,6 +1768,16 @@ impl Plus {
     /// and here it clears that link only, if it is still the one held when
     /// Plus answers (a newer link approved meanwhile stays, its binding
     /// untouched).
+    ///
+    /// Already unlinked at Plus (from the website, or the account closed):
+    /// Plus refuses the endpoint's credential (`unauthorized`, 401, also
+    /// with a fresh token) or no longer knows it (`not_found`). Signing out
+    /// is then done here too: the local link is cleared the same way and
+    /// the answer is success, with `already_unlinked` in the `plus.link`
+    /// event. Without that a device unlinked on the website could never
+    /// sign out. (A 401 from a clock far off also reads this way; the
+    /// device is signed out here either way, and the website still lists
+    /// it to unlink.)
     pub async fn unlink(&self) -> Result<(), Failure> {
         if self.is_closed() {
             return Err(Self::closed_failure());
@@ -1775,14 +1785,23 @@ impl Plus {
         let start = self.linked_id()?;
         let body = proto::unlink_request(&random_bytes::<16>());
         let always = || true;
-        self.bearer_bound(
-            "/v1/endpoint/unlink",
-            Some(&body),
-            0,
-            Duration::ZERO,
-            Some((start, &always)),
-        )
-        .await?;
+        let answered = self
+            .bearer_bound(
+                "/v1/endpoint/unlink",
+                Some(&body),
+                0,
+                Duration::ZERO,
+                Some((start, &always)),
+            )
+            .await;
+        let already = match answered {
+            Ok(_) => false,
+            Err(e) if Self::unlinked_at_plus(&e) => {
+                (self.log)(&format!("Plus unlink: already unlinked at Plus ({e})"));
+                true
+            }
+            Err(e) => return Err(e),
+        };
         let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
         if self.linked_id().ok() != Some(start) {
             return Ok(());
@@ -1816,8 +1835,24 @@ impl Plus {
             }
             Err(e) => return Err(e),
         }
-        self.event(json!({"ev": "plus.link", "state": "unlinked"}));
+        let mut event = json!({"ev": "plus.link", "state": "unlinked"});
+        if already {
+            event["already_unlinked"] = json!(true);
+        }
+        self.event(event);
         Ok(())
+    }
+
+    /// Whether an unlink's refusal says Plus has unlinked this endpoint
+    /// already: its credential refused (401) or the endpoint unknown
+    /// (`not_found`).
+    fn unlinked_at_plus(e: &Failure) -> bool {
+        if cfg!(mousse_control = "unlink-refused-keeps-link") {
+            // Must-fail control (tests only): a refused unlink keeps the
+            // local link.
+            return false;
+        }
+        matches!(e, Failure::Plus(p) if p.status == 401 || p.code == "unauthorized" || p.code == "not_found")
     }
 
     // ----- Relay admission and leases (A.7, A.8) ----------------------------
@@ -3074,6 +3109,57 @@ mod tests {
         let e = unlink.await.unwrap().unwrap_err();
         assert_eq!(e.local_code(), Some("unlinked_not_saved"));
         assert!(plus.is_linked(), "a closed client wrote");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Unlinked on the website first: Plus refuses the endpoint's
+    /// credential (401), and signing out here still clears the link and
+    /// succeeds, saying it was already unlinked. The same when Plus no
+    /// longer knows the endpoint (`not_found`). Any other refusal keeps
+    /// the link.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unlink_after_the_website_unlinked_signs_out_here() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(10);
+        standin.set_return_links(crate::standin::ReturnLinks::NoBrowserUrl);
+        let linked = |tag: &'static str| {
+            let standin = &standin;
+            async move {
+                let (plus, mut rx, dir) = standin_client(standin, tag);
+                let link = plus.link_start().await.unwrap();
+                standin.approve(&link.user_code).unwrap();
+                assert_eq!(wait_link_event(&mut rx).await["state"], "approved");
+                (plus, rx, dir)
+            }
+        };
+        // Unlinked on the website: 401, also with a fresh token.
+        let (plus, mut rx, dir) = linked("webunlink").await;
+        standin.unlink_endpoint(plus.endpoint_id().unwrap());
+        plus.unlink().await.unwrap();
+        assert!(!plus.is_linked());
+        assert_eq!(plus.status()["linked"], false);
+        let ev = wait_link_event(&mut rx).await;
+        assert_eq!(ev["state"], "unlinked");
+        assert_eq!(ev["already_unlinked"], true);
+        let _ = fs::remove_dir_all(&dir);
+        // Plus no longer knows the endpoint.
+        let (plus, mut rx, dir) = linked("goneunlink").await;
+        standin.fail_next("/v1/endpoint/unlink", "not_found", 404, None);
+        plus.unlink().await.unwrap();
+        assert!(!plus.is_linked());
+        assert_eq!(wait_link_event(&mut rx).await["already_unlinked"], true);
+        let _ = fs::remove_dir_all(&dir);
+        // Refused for another reason: still linked, and said.
+        let (plus, mut rx, dir) = linked("badunlink").await;
+        standin.fail_next("/v1/endpoint/unlink", "invalid", 400, None);
+        assert!(plus.unlink().await.is_err());
+        assert!(plus.is_linked());
+        // A plain unlink says nothing of before.
+        plus.unlink().await.unwrap();
+        let ev = wait_link_event(&mut rx).await;
+        assert_eq!(ev["state"], "unlinked");
+        assert!(ev.get("already_unlinked").is_none(), "{ev}");
         let _ = fs::remove_dir_all(&dir);
     }
 
