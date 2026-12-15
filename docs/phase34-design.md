@@ -318,8 +318,26 @@ code as above.
    may be lost in a Plus restore like a pending one: the poll answers
    `not_found` and the helper starts again.
 9. **The phone app** sends `com.ryspa.mousse:/plus/return` as key 4
-   with the same verifier and no listener (`ReturnTarget::AppLink`); the
-   app takes the code from its link and hands it in as a pasted code.
+   with the same verifier and no listener (`ReturnTarget::AppLink`). A
+   code from that link goes in through `Plus::link_returned`, taken like
+   a listener code (any app can fire the link): queued behind the codes
+   already taken, at most two per link. It answers `Returned::Queued`,
+   `AlreadyQueued`, `Refused` (Plus already refused it) or `Dropped`
+   (over the cap; the person can still paste it). A code the person pastes
+   goes in through `Plus::link_code`.
+   - **Which Plus:** the link names none (Plus takes the return target
+     only exactly, so it can carry no hint), and the code alone doesn't
+     say. An app with a folder per Plus URL hands a returned code to the
+     folder whose state holds a pending return link
+     (`Plus::pending_return_link(dir, url)`, read without a client), the
+     latest by expiry if several do, not to the URL open now. A code that
+     reaches the wrong Plus is only a wrong try there: the poll that
+     sends it is signed by that folder's own Plus key.
+   - **Leaving a Plus URL:** `Plus::close()` ends the client's sign-in
+     poll and account refresh and closes its listener (its background
+     tasks hold the client, so dropping it alone doesn't); the pending
+     link stays in `plus.json`, and the next client opened on the folder
+     polls it, so going A → B → A runs one poll on A's folder.
 10. **Results:** a result is stored before the app hears it; a save
    that fails is tried again with the same answer, and the link stays
    pending meanwhile. A result for a link no longer stored (a new start
