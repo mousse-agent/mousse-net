@@ -39,6 +39,10 @@ pub const PLUS_FILE: &str = "plus.json";
 /// See [`Plus::on_link_change`].
 pub type LinkHook = Arc<dyn Fn() + Send + Sync>;
 
+/// See `Plus::hook` (tests).
+#[cfg(test)]
+type TestHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Longest browser URL (key 6) the app is given.
 const BROWSER_URL_MAX: usize = 2048;
 
@@ -204,6 +208,8 @@ fn is_zero(n: &u32) -> bool {
 /// How a handoff code was taken.
 enum Taken {
     New,
+    /// A pasted code the listener had queued: it goes first now.
+    Promoted,
     Known,
     Rejected,
     TooMany,
@@ -296,6 +302,10 @@ pub struct Plus {
     /// under this lock: the check of which link is held, the hook and the
     /// change, as one step.
     link_mutation: Mutex<()>,
+    /// Called at named points of a link change (tests: to make another
+    /// change happen right there).
+    #[cfg(test)]
+    test_hook: Mutex<Option<TestHook>>,
     /// The loopback listener of the pending return link, by link id.
     returning: Mutex<Option<(String, link_return::Serving)>>,
     /// The handoff codes of a return link as this run knows them, by link
@@ -395,6 +405,8 @@ impl Plus {
             link_kind: Mutex::new(None),
             link_hook: Mutex::new(None),
             link_mutation: Mutex::new(()),
+            #[cfg(test)]
+            test_hook: Mutex::new(None),
             returning: Mutex::new(None),
             handoff: Mutex::new(None),
             wake: tokio::sync::Notify::new(),
@@ -541,6 +553,22 @@ impl Plus {
     pub fn on_link_change(&self, hook: LinkHook) {
         *self.link_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
     }
+
+    /// Run the test hook at `at` (tests only; nothing otherwise).
+    #[cfg(test)]
+    fn hook(&self, at: &str) {
+        let hook = self
+            .test_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(at);
+        }
+    }
+
+    #[cfg(not(test))]
+    fn hook(&self, _at: &str) {}
 
     fn link_changing(&self) {
         let hook = self
@@ -854,11 +882,19 @@ impl Plus {
             browser_url,
             handoff: HandoffCodes::default(),
         };
-        self.update(|f| {
-            f.link = Some(link.clone());
-            f.link_result = None;
-        })?;
-        *self.handoff.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // The replacement and the reset of the codes known in memory are one
+        // step under the handoff lock (taken before the file lock, as in
+        // `change_codes`): a code taken for a newer start is never cleared
+        // by an older one.
+        {
+            let mut slot = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
+            self.update(|f| {
+                f.link = Some(link.clone());
+                f.link_result = None;
+            })?;
+            self.hook("start_stored");
+            *slot = None;
+        }
         match listener.filter(|_| link.browser_url.is_some()) {
             Some(listener) => self.serve_return(&link, listener),
             None => self.keep_return(&link.id, None),
@@ -1003,25 +1039,42 @@ impl Plus {
             .ok_or(Failure::NoLink)?;
         let pasted = id.is_none();
         let taken = self
-            .change_codes(&link.id, |c| {
-                if c.rejected.iter().any(|r| r == code) {
-                    return Taken::Rejected;
-                }
-                if c.codes.iter().any(|k| k == code) {
-                    return Taken::Known;
-                }
-                if pasted {
-                    c.codes.insert(0, code.to_owned());
-                } else if c.returned >= RETURNED_CODES_MAX {
-                    return Taken::TooMany;
-                } else {
-                    c.returned += 1;
-                    c.codes.push(code.to_owned());
-                }
-                Taken::New
-            })
+            .change_codes(
+                &link.id,
+                |c| {
+                    if c.rejected.iter().any(|r| r == code) {
+                        return Taken::Rejected;
+                    }
+                    if let Some(at) = c.codes.iter().position(|k| k == code) {
+                        // A pasted code is the one the person has now: it goes
+                        // out first on the next new poll (a poll whose answer
+                        // was lost still sends its own code again first).
+                        if pasted && at > 0 {
+                            let code = c.codes.remove(at);
+                            c.codes.insert(0, code);
+                            return Taken::Promoted;
+                        }
+                        return Taken::Known;
+                    }
+                    if pasted {
+                        c.codes.insert(0, code.to_owned());
+                    } else if c.returned >= RETURNED_CODES_MAX {
+                        return Taken::TooMany;
+                    } else {
+                        c.returned += 1;
+                        c.codes.push(code.to_owned());
+                    }
+                    Taken::New
+                },
+                |_| {},
+            )
             .ok_or(Failure::NoLink)?;
         match taken {
+            Taken::Promoted => {
+                (self.log)("Plus link: a pasted handoff code goes first");
+                self.wake.notify_one();
+                Ok(())
+            }
             Taken::New => {
                 (self.log)(match pasted {
                     true => "Plus link: a handoff code was pasted",
@@ -1050,29 +1103,51 @@ impl Plus {
         }
     }
 
-    /// Change the handoff codes of the return link `id`: in memory at once,
-    /// in `plus.json` if it can be saved (a failed save keeps the change
-    /// for this run). Changes are made one at a time. `None`, and nothing
-    /// changed, when `id` is no longer the stored link.
-    fn change_codes<T>(&self, id: &str, change: impl FnOnce(&mut HandoffCodes) -> T) -> Option<T> {
+    /// Change the handoff codes of the return link `id`: in `plus.json`,
+    /// and in memory (a failed save keeps the change for this run); then
+    /// `told` runs with the outcome. All of it is one step under the handoff
+    /// lock, which a start and a cancel take too, so a change and what is
+    /// said of it always belong to the link still pending. `None`, nothing
+    /// changed and nothing told, when `id` is no longer the stored link.
+    fn change_codes<T>(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut HandoffCodes) -> T,
+        told: impl FnOnce(&T),
+    ) -> Option<T> {
         let mut slot = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
         let stored = self.load().link.filter(|l| l.id == id)?;
+        self.hook("codes_checked");
         let mut codes = match &*slot {
             Some((of, codes)) if of == id => codes.clone(),
             _ => stored.handoff,
         };
         let out = change(&mut codes);
-        *slot = Some((id.to_owned(), codes.clone()));
-        let saved = self.update(|f| {
-            if let Some(pending) = f.link.as_mut().filter(|l| l.id == id) {
-                pending.handoff = codes;
+        let saved = self.update(|f| match f.link.as_mut().filter(|l| l.id == id) {
+            Some(pending) => {
+                pending.handoff = codes.clone();
+                true
             }
+            None => false,
         });
-        if let Err(e) = saved {
-            (self.log)(&format!(
-                "Plus link: keeping the handoff codes failed ({e}); they are used until the helper stops"
-            ));
+        match saved {
+            // Ended meanwhile (a result was stored): nothing to change.
+            Ok(false) => return None,
+            Ok(true) => {}
+            // Not saved. A start or cancel waits on this lock, but a result
+            // stored meanwhile (`finish_link`) may have ended the link: it
+            // must still be the stored one.
+            Err(e) => {
+                if self.load().link.is_none_or(|l| l.id != id) {
+                    return None;
+                }
+                (self.log)(&format!(
+                    "Plus link: keeping the handoff codes failed ({e}); they are used until the helper stops"
+                ));
+            }
         }
+        *slot = Some((id.to_owned(), codes));
+        told(&out);
         Some(out)
     }
 
@@ -1081,20 +1156,22 @@ impl Plus {
     /// A pending answer for a link no longer stored (replaced or
     /// cancelled) changes nothing and says nothing.
     fn reject_code(&self, id: &str, code: &str) {
-        let rejected = self.change_codes(id, |c| {
-            c.codes.retain(|k| k != code);
-            if !c.rejected.iter().any(|r| r == code) {
-                if c.rejected.len() >= REJECTED_CODES_MAX {
-                    c.rejected.remove(0);
+        self.change_codes(
+            id,
+            |c| {
+                c.codes.retain(|k| k != code);
+                if !c.rejected.iter().any(|r| r == code) {
+                    if c.rejected.len() >= REJECTED_CODES_MAX {
+                        c.rejected.remove(0);
+                    }
+                    c.rejected.push(code.to_owned());
                 }
-                c.rejected.push(code.to_owned());
-            }
-        });
-        if rejected.is_none() {
-            return;
-        }
-        (self.log)("Plus link: Plus did not take a handoff code");
-        self.event(json!({"ev": "plus.link", "state": "code_rejected"}));
+            },
+            |_| {
+                (self.log)("Plus link: Plus did not take a handoff code");
+                self.event(json!({"ev": "plus.link", "state": "code_rejected"}));
+            },
+        );
     }
 
     /// Declare this device's account kind on every new link (0 client app,
@@ -1105,10 +1182,19 @@ impl Plus {
 
     /// `plus.link.cancel`: stop polling and forget the link.
     pub fn link_cancel(&self) -> Result<(), Failure> {
-        self.update(|f| {
-            f.link = None;
-        })?;
-        self.stop_return(None);
+        // Under the handoff lock, as a start: the codes known in memory go
+        // with the link they belong to.
+        let ended = {
+            let mut slot = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
+            let ended = self.update(|f| f.link.take().map(|l| l.id))?;
+            *slot = None;
+            ended
+        };
+        self.hook("cancel_stored");
+        // Only the cancelled link's listener: one a later start kept stays.
+        if let Some(id) = ended {
+            self.stop_return(Some(&id));
+        }
         Ok(())
     }
 
@@ -1144,6 +1230,11 @@ impl Plus {
     /// Poll until the stored link ends; whether it ended approved.
     async fn poll_link(self: &Arc<Self>) -> bool {
         let mut backoff = Backoff::new(&self.settings);
+        // The handoff code of a poll Plus gave no state for (lost, refused,
+        // or an answer without one), with its link id: the next poll of
+        // that link sends it again, whatever came meanwhile
+        // (docs/phase34-design.md, "Return link").
+        let mut unanswered: Option<(String, String)> = None;
         loop {
             let Some(link) = self.load().link else {
                 return false;
@@ -1165,11 +1256,21 @@ impl Plus {
             if self.load().link.is_none() {
                 return false;
             }
-            // Key 4 only for a return link, the first code not yet tried.
+            // Key 4 only for a return link: the code of an unanswered poll
+            // again, else the first code not yet tried.
             let handoff = match link.browser_url {
-                Some(_) => self.codes_of(&link).codes.first().cloned(),
+                Some(_) => {
+                    let codes = self.codes_of(&link).codes;
+                    match &unanswered {
+                        Some((of, code)) if *of == link.id && codes.contains(code) => {
+                            Some(code.clone())
+                        }
+                        _ => codes.first().cloned(),
+                    }
+                }
                 None => None,
             };
+            unanswered = handoff.clone().map(|code| (link.id.clone(), code));
             let body = match proto::link_poll(&*key, &id, self.now(), handoff.as_deref()) {
                 Ok(body) => body,
                 Err(e) => {
@@ -1185,9 +1286,16 @@ impl Plus {
             // plain pending answer, never a retry-after or a backoff.
             let mut early = false;
             let wait = match self.call("/v1/link/poll", Some(&body), None).await {
+                // No state: not an answer about the code, which is sent again.
+                Ok(answer) if answer.uint(1).is_err() => {
+                    (self.log)("Plus link poll: an answer with no state");
+                    backoff.next().max(ms(link.poll_ms.max(1)))
+                }
                 Ok(answer) => {
                     backoff.reset();
-                    let settled = match answer.uint(1).unwrap_or(0) {
+                    unanswered = None;
+                    let state = answer.uint(1).unwrap_or_default();
+                    let settled = match state {
                         0 => {
                             if let Some(code) = &handoff {
                                 self.reject_code(&link.id, code);
@@ -1210,7 +1318,7 @@ impl Plus {
                         // The link polled was replaced meanwhile: poll the
                         // new one.
                         Some(Settled::Superseded) => continue,
-                        Some(Settled::Stored) => return answer.uint(1).ok() == Some(1),
+                        Some(Settled::Stored) => return state == 1,
                         // A late approval of a replaced link was taken.
                         Some(Settled::Adopted) => return true,
                         None => ms(link.poll_ms.max(1)),
@@ -1226,6 +1334,24 @@ impl Plus {
                     .retry_after()
                     .unwrap_or_else(|| backoff.next())
                     .max(ms(link.poll_ms.max(1))),
+                // Plus refused the poll for good (400 `invalid` and the
+                // like): a code it carried is not sent again, and the next
+                // goes out. Not an answer about the signature or the link
+                // (401, 404) or a pace (408, 429).
+                Err(Failure::Plus(e))
+                    if handoff.is_some()
+                        && (400..500).contains(&e.status)
+                        && ![401, 404, 408, 429].contains(&e.status) =>
+                {
+                    (self.log)(&format!(
+                        "Plus link poll: the handoff code was refused: {e}"
+                    ));
+                    if let Some(code) = &handoff {
+                        self.reject_code(&link.id, code);
+                    }
+                    unanswered = None;
+                    backoff.next().max(ms(link.poll_ms.max(1)))
+                }
                 Err(e) => {
                     // A stale or refused poll (clock skew): try again later,
                     // the result stays readable at Plus until it expires.
@@ -1295,6 +1421,9 @@ impl Plus {
             }
         }
         let mut decided = Settled::Superseded;
+        // The pending link this result ends: `id`, or for an adoption the
+        // link started meanwhile.
+        let mut ended = None;
         let saved = self.update_checked(|f| {
             let current = f.link.as_ref().is_some_and(|pending| pending.id == id);
             let settled = match (current, result, endpoint) {
@@ -1304,7 +1433,7 @@ impl Plus {
                 }
                 _ => return None,
             };
-            f.link = None;
+            ended = f.link.take().map(|l| l.id);
             f.link_result = Some(result.to_owned());
             if let Some(ep) = endpoint {
                 f.endpoint_id = Some(hex(&ep));
@@ -1332,13 +1461,19 @@ impl Plus {
                 return Finished::NotSaved;
             }
         };
-        match settled {
-            Settled::Adopted => {
-                (self.log)("Plus link: a replaced link was approved; this device is linked by it");
-                *self.handoff.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                self.stop_return(None);
+        if settled == Settled::Adopted {
+            (self.log)("Plus link: a replaced link was approved; this device is linked by it");
+        }
+        self.hook("result_stored");
+        // Only what belonged to the link ended here: a link started after
+        // this result keeps its codes and listener.
+        if let Some(ended) = &ended {
+            let mut slot = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|(of, _)| of == ended) {
+                *slot = None;
             }
-            _ => self.stop_return(Some(id)),
+            drop(slot);
+            self.stop_return(Some(ended));
         }
         (self.log)(&format!("Plus link: {result}"));
         let mut event = json!({"ev": "plus.link", "state": result});
@@ -2190,6 +2325,196 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Make `plus` call `then` once, the first time a link change reaches
+    /// the point `at`.
+    #[cfg(feature = "standin")]
+    fn hook_once(plus: &Arc<Plus>, at: &'static str, then: impl FnOnce() + Send + 'static) {
+        let then = Mutex::new(Some(then));
+        *plus.test_hook.lock().unwrap() = Some(Arc::new(move |here: &str| {
+            if here == at {
+                if let Some(then) = then.lock().unwrap().take() {
+                    then();
+                }
+            }
+        }));
+    }
+
+    /// A handoff code that comes while a start is storing its link, and
+    /// that can't be saved, is kept in memory: the start's reset of the
+    /// codes happens before it, not after.
+    #[cfg(all(unix, feature = "standin"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_code_taken_while_a_start_stores_its_link_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(60_000);
+        // The first poll sends the code; its answer comes long after the
+        // checks below.
+        standin.set_answer_delay_ms("/v1/link/poll", 5_000);
+        let (plus, _rx, dir) = standin_client(&standin, "startlock");
+        let mode = |dir: &std::path::Path, m| {
+            fs::set_permissions(dir, fs::Permissions::from_mode(m)).unwrap()
+        };
+        mode(&dir, 0o555);
+        // A privileged user writes anyway: nothing to test then.
+        let privileged = fs::write(dir.join("probe"), b"").is_ok();
+        mode(&dir, 0o755);
+        if privileged {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let code = "BCDFGHJK";
+        let taker: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+        let (p, t, d) = (Arc::downgrade(&plus), taker.clone(), dir.clone());
+        hook_once(&plus, "start_stored", move || {
+            // The link is stored; a code for it comes now and can't be
+            // saved, so only memory holds it.
+            mode(&d, 0o555);
+            let plus = p.upgrade().unwrap();
+            let id = plus.load().link.unwrap().id;
+            *t.lock().unwrap() = Some(std::thread::spawn(move || {
+                let _ = plus.take_handoff(Some(&id), code);
+            }));
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        plus.link_start().await.unwrap();
+        taker.lock().unwrap().take().unwrap().join().unwrap();
+        mode(&dir, 0o755);
+        assert_eq!(
+            plus.codes_of(&plus.pending_link().unwrap()).codes,
+            vec![code]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A cancel stops only the listener of the link it cancelled: a link
+    /// started right after it keeps its own.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancel_leaves_the_listener_of_a_later_link() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(60_000);
+        let (plus, _rx, dir) = standin_client(&standin, "cancellistener");
+        let first = plus.link_start().await.unwrap();
+        assert_eq!(plus.return_listener().unwrap().0, first.id);
+        let later: Arc<Mutex<Option<StoredLink>>> = Arc::default();
+        let (p, l) = (Arc::downgrade(&plus), later.clone());
+        hook_once(&plus, "cancel_stored", move || {
+            let plus = p.upgrade().unwrap();
+            let link = tokio::runtime::Handle::current().block_on(plus.link_start());
+            *l.lock().unwrap() = Some(link.unwrap());
+        });
+        let p = plus.clone();
+        tokio::task::spawn_blocking(move || p.link_cancel())
+            .await
+            .unwrap()
+            .unwrap();
+        let later = later
+            .lock()
+            .unwrap()
+            .take()
+            .expect("a start during the cancel");
+        assert_eq!(plus.pending_link().unwrap().id, later.id);
+        assert_eq!(plus.return_listener().map(|(id, _)| id), Some(later.id));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Taking over a late approval ends the link pending then, with its
+    /// listener; a link started right after keeps its own.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_adoption_leaves_the_listener_of_a_later_link() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(60_000);
+        let (plus, _rx, dir) = standin_client(&standin, "adoptlistener");
+        let first = plus.link_start().await.unwrap();
+        let second = plus.link_start().await.unwrap();
+        assert_eq!(plus.return_listener().unwrap().0, second.id);
+        let later: Arc<Mutex<Option<StoredLink>>> = Arc::default();
+        let (p, l) = (Arc::downgrade(&plus), later.clone());
+        hook_once(&plus, "result_stored", move || {
+            let plus = p.upgrade().unwrap();
+            let link = tokio::runtime::Handle::current().block_on(plus.link_start());
+            *l.lock().unwrap() = Some(link.unwrap());
+        });
+        let (p, id) = (plus.clone(), first.id.clone());
+        let done = tokio::task::spawn_blocking(move || {
+            p.finish_link(&id, "approved", Some([7u8; 16]), None)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(done, Finished::Saved(Settled::Adopted)));
+        let later = later
+            .lock()
+            .unwrap()
+            .take()
+            .expect("a start during the adoption");
+        assert_eq!(plus.return_listener().map(|(id, _)| id), Some(later.id));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A code refused for a link whose result was stored meanwhile, when
+    /// the refusal can't be saved either, says nothing: the link is gone.
+    #[cfg(all(unix, feature = "standin"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_for_a_link_ended_meanwhile_says_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(60_000);
+        standin.set_answer_delay_ms("/v1/link/poll", 5_000);
+        let (plus, mut rx, dir) = standin_client(&standin, "endedrefusal");
+        let mode = |dir: &std::path::Path, m| {
+            fs::set_permissions(dir, fs::Permissions::from_mode(m)).unwrap()
+        };
+        mode(&dir, 0o555);
+        let privileged = fs::write(dir.join("probe"), b"").is_ok();
+        mode(&dir, 0o755);
+        if privileged {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let link = plus.link_start().await.unwrap();
+        let (stored_tx, stored_rx) = std::sync::mpsc::channel::<()>();
+        let stored_rx = Mutex::new(Some(stored_rx));
+        let finisher: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+        let (p, f, d, id) = (
+            Arc::downgrade(&plus),
+            finisher.clone(),
+            dir.clone(),
+            link.id.clone(),
+        );
+        let stored_tx = Mutex::new(stored_tx);
+        *plus.test_hook.lock().unwrap() = Some(Arc::new(move |at: &str| match at {
+            // The refusal checked the link; now its result is stored (by
+            // another thread), and then nothing can be saved.
+            "codes_checked" => {
+                let Some(stored) = stored_rx.lock().unwrap().take() else {
+                    return;
+                };
+                let (plus, id) = (p.upgrade().unwrap(), id.clone());
+                *f.lock().unwrap() = Some(std::thread::spawn(move || {
+                    plus.finish_link(&id, "denied", None, None);
+                }));
+                stored.recv().unwrap();
+                mode(&d, 0o555);
+            }
+            "result_stored" => {
+                let _ = stored_tx.lock().unwrap().send(());
+            }
+            _ => {}
+        }));
+        plus.reject_code(&link.id, "BCDFGHJK");
+        finisher.lock().unwrap().take().unwrap().join().unwrap();
+        *plus.test_hook.lock().unwrap() = None;
+        mode(&dir, 0o755);
+        let states: Vec<Json> = link_events(&mut rx)
+            .into_iter()
+            .map(|e| e["state"].clone())
+            .collect();
+        assert_eq!(states, vec![json!("denied")]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// A pending answer to a code for a link no longer stored says nothing
     /// and leaves the codes as they are.
     #[cfg(feature = "standin")]
@@ -2296,6 +2621,32 @@ mod tests {
         plus.link_code(&code).unwrap();
         assert_eq!(wait_link_event(&mut rx).await["state"], "approved");
         assert!(plus.is_linked());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A pasted code the listener had queued already goes first; a code
+    /// at the front already stays where it is.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pasted_code_the_listener_queued_goes_first() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(60_000);
+        let (plus, _rx, dir) = standin_client(&standin, "promote");
+        let link = plus.link_start().await.unwrap();
+        assert!(link.browser_url.is_some());
+        // The first poll is out (with no code); the next is a minute away.
+        while standin.request_count("/v1/link/poll") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (a, b) = ("BCDFGHJK", "CDFGHJKL");
+        plus.take_handoff(Some(&link.id), a).unwrap();
+        plus.take_handoff(Some(&link.id), b).unwrap();
+        let codes = || plus.codes_of(&plus.pending_link().unwrap()).codes;
+        assert_eq!(codes(), vec![a, b]);
+        plus.link_code(b).unwrap();
+        assert_eq!(codes(), vec![b, a]);
+        plus.link_code(b).unwrap();
+        assert_eq!(codes(), vec![b, a]);
         let _ = fs::remove_dir_all(&dir);
     }
 

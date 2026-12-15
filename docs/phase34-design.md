@@ -293,11 +293,15 @@ code as above.
    `pending` to a poll with a code means it is wrong, and the helper drops
    it, remembers it as refused and says `plus.link` `code_rejected`. A
    code is never sent again once refused, and nothing replaces a code not
-   yet tried: a pasted code goes to the front, a listener code to the
-   back, and the listener hands in at most two codes per link (the
-   redirect after approval and one **Open Mousse**). Bogus codes can so
-   cost at most two wrong tries, never the link. A poll whose answer is
-   lost is sent again with the same code. A new code cuts the poll's wait
+   yet tried: a pasted code goes to the front (one the listener queued
+   already moves there), a listener code to the back, and the listener
+   hands in at most two codes per link (the redirect after approval and
+   one **Open Mousse**). Bogus codes can so cost at most two wrong tries,
+   never the link. A poll whose answer is lost, a server error (5xx), a
+   pace or signature refusal (401, 408, 429), or an answer with no state
+   is sent again with the same code, even if a code was pasted meanwhile.
+   An explicit `pending` (state 0) or another 4xx refusal (such as 400
+   `invalid`) refuses the code: it is dropped and the next one goes out. A new code cuts the poll's wait
    short only after a plain `pending`, never a `retry after` or a backoff,
    and never faster than the poll interval.
 8. **Durability:** the queue, the refused codes and the count of
