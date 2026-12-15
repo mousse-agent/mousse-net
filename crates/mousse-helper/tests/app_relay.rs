@@ -37,6 +37,11 @@ fn a_grant_rides_a_recovery_circuit_only_for_its_own_invitation() {
 }
 
 #[test]
+fn a_grant_that_does_not_re_pair_is_closed_while_another_invitation_is_open() {
+    routes::a_grant_that_does_not_re_pair_is_closed_while_another_invitation_is_open();
+}
+
+#[test]
 fn removals_reach_the_relay_after_a_restart_too() {
     routes::removals_reach_the_relay_after_a_restart_too();
 }

@@ -326,10 +326,10 @@ steps = "on the relay machine: mousse-check relay-inspect --state <state dir> --
 
 [[check]]
 id = "phase3.relay-routes"
-title = "The app channel's cases over a relay route; bulk on its own outer connection and peer session; removing one caller closes only its circuits, also when the removal is replayed at start; caller keys per pairing; a relay route is dialled only after its destination is approved, per destination; relay-only pairing whose circuit dropped after PAIRED recovers with one grant, and only that grant rides the recovery circuit; disallowing a destination ends the paths through it, bulk included; removing an own relay ends the sessions through it; a caller's pair secret is not in a plain file"
+title = "The app channel's cases over a relay route; bulk on its own outer connection and peer session; removing one caller closes only its circuits, also when the removal is replayed at start; caller keys per pairing; a relay route is dialled only after its destination is approved, per destination; relay-only pairing whose circuit dropped after PAIRED recovers with one grant, and only that grant rides the recovery circuit, also while another invitation is open; disallowing a destination ends the paths through it, bulk included; removing an own relay ends the sessions through it; a caller's pair secret is not in a plain file"
 plan = "docs/phase34-design.md §B.5 to §B.8, §B.11, §B.12 and Part F (E-R3)"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
-min_tests = 8
+min_tests = 9
 local = [
   { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_relay", "--no-fail-fast"] },
   { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_relay", "--no-fail-fast"] },

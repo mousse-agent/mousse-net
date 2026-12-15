@@ -784,12 +784,32 @@ async fn accept_incoming(
     };
     if join {
         guard(&shared.relay.join_circuits).insert(conn.id(), (relay.clone(), salt, circuit));
-        let status = conn.settled(true).await;
+        let mut status = conn.settled(true).await;
+        if matches!(status, ConnStatus::Live)
+            && !recovery_allows(&shared, &conn)
+            && repair_possible(&shared)
+        {
+            // A device the host still grants, but that dropped its own
+            // side of the pairing, comes back with a new invitation: its
+            // proof on this live connection starts a pairing that
+            // replaces the old grant (wire.md §8 step 3, §10.6 rule 8).
+            // Give it the join-proof wait to start one; the old grant
+            // gets no session here meanwhile.
+            let wait = crate::limits::ms(crate::limits::get().net.core().join_proof_wait_ms());
+            if let Ok(next) = tokio::time::timeout(wait, conn.next_status(&ConnStatus::Live)).await
+            {
+                status = match next {
+                    ConnStatus::JoinOnly => conn.settled(true).await,
+                    other => other,
+                };
+            }
+        }
         if matches!(status, ConnStatus::Live) && !recovery_allows(&shared, &conn) {
-            // A join circuit admits a pairing, or the grant a consumed
-            // invitation made coming back to finish (§B.7); nobody else.
+            // A join circuit admits a pairing (a re-pair included, above),
+            // or the grant a consumed invitation made coming back to
+            // finish (§B.7); nobody else.
             applog::line(format!(
-                "closed a join circuit from {}: not the grant of a recovery entry",
+                "closed a join circuit from {}: not the grant of a recovery entry, and no re-pair",
                 short_id(conn.peer())
             ));
             conn.close(ErrorCode::InvitationInvalid);
@@ -882,6 +902,19 @@ fn destination_of(shared: &Shared, relay: &str) -> Option<String> {
         .and_then(|r| RelayEndpoint::parse(&r.endpoint))
         .map(|e| e.destination());
     own.or_else(|| hosted::destination_of(shared, relay))
+}
+
+/// Whether a join circuit may still carry a re-pair: an open relay
+/// invitation is listed. With none, a live connection there can only be a
+/// grant riding a recovery circuit, and [`recovery_allows`] decides at once.
+fn repair_possible(shared: &Shared) -> bool {
+    if cfg!(mousse_control = "no-repair-on-join-circuit") {
+        return false;
+    }
+    let t = now();
+    guard(&shared.relay.invites)
+        .iter()
+        .any(|i| i.expires_at > t)
 }
 
 /// Whether a live connection on a join circuit belongs there: its grant's
