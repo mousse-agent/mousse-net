@@ -20,7 +20,7 @@ pub mod standin;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub use client::{Backoff, Failure, KeyLoad, Plus, PlusKeyStore, StoredLink, PLUS_FILE};
+pub use client::{Backoff, Failure, KeyLoad, Plus, PlusKeyStore, Returned, StoredLink, PLUS_FILE};
 pub use proto::PlusSigner;
 
 /// Where the client's lines go (the helper's `helper.log`, a phone's log).

@@ -234,6 +234,21 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+/// What became of a handoff code the app link brought back
+/// ([`Plus::link_returned`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Returned {
+    /// Queued: the next new poll that reaches it sends it.
+    Queued,
+    /// Already queued; nothing changed.
+    AlreadyQueued,
+    /// Plus already refused this code for this link: not sent again.
+    Refused,
+    /// Not taken: this link already took [`RETURNED_CODES_MAX`] returned
+    /// codes. More come only by paste ([`Plus::link_code`]).
+    Dropped,
+}
+
 /// How a handoff code was taken.
 enum Taken {
     New,
@@ -321,6 +336,11 @@ pub struct Plus {
     /// A poll task runs (`.0`), and a link was started while it was
     /// ending (`.1`): [`Plus::poll_done`] then polls it.
     polling: Mutex<(bool, bool)>,
+    /// Set by [`Plus::close`]: no background work starts any more.
+    closed: std::sync::atomic::AtomicBool,
+    /// The background tasks running (sign-in poll, account refresh), to
+    /// end on [`Plus::close`].
+    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     /// Plus could not be reached since this time (Unix seconds).
     outage: Mutex<Option<u64>>,
     /// The account kind a new link declares (account trust, API 1.1).
@@ -434,6 +454,8 @@ impl Plus {
             file: Mutex::new(()),
             events,
             polling: Mutex::new((false, false)),
+            closed: std::sync::atomic::AtomicBool::new(false),
+            tasks: Mutex::new(Vec::new()),
             outage: Mutex::new(None),
             link_kind: Mutex::new(None),
             link_hook: Mutex::new(None),
@@ -458,10 +480,70 @@ impl Plus {
         }
         if file.endpoint_id.is_some() {
             let plus = self.clone();
-            tokio::spawn(async move {
+            self.spawn_task(async move {
                 let _ = plus.refresh_with_retry().await;
             });
         }
+    }
+
+    /// Run `work` in the background unless the client is closed; kept so
+    /// [`Plus::close`] can end it.
+    fn spawn_task(&self, work: impl std::future::Future<Output = ()> + Send + 'static) {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_closed() {
+            return;
+        }
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(tokio::spawn(work).abort_handle());
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Stop this client for good: the sign-in poll and the account refresh
+    /// end now, the loopback listener closes, and nothing starts again
+    /// (a later [`Plus::link_start`] fails with the local code `closed`).
+    /// What is stored stays: a pending link is still in `plus.json`, and a
+    /// client opened on the same folder later polls it again. For an app
+    /// that leaves a Plus URL and may come back to it, so two clients never
+    /// poll one folder. The background tasks hold the client, so dropping
+    /// it alone doesn't end them.
+    pub fn close(&self) {
+        let tasks = {
+            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::mem::take(&mut *tasks)
+        };
+        for task in tasks {
+            task.abort();
+        }
+        // A write of `plus.json` under way ends first; every later one sees
+        // the flag and writes nothing, so a client opened on the folder
+        // after this returns is never overwritten by this one.
+        drop(self.file.lock().unwrap_or_else(|e| e.into_inner()));
+        *self.polling.lock().unwrap_or_else(|e| e.into_inner()) = (false, false);
+        self.stop_return(None);
+    }
+
+    /// The failure of anything asked of a closed client.
+    fn closed_failure() -> Failure {
+        Failure::local("closed", "this Plus client is closed")
+    }
+
+    /// The return link pending in the client state of `dir` for the Plus at
+    /// `url`, without opening a client: for an app that keeps a folder per
+    /// Plus URL to find which one a returned code belongs to (a return link
+    /// names no Plus). `None` when there is none, the state belongs to
+    /// another Plus, or it can't be read.
+    pub fn pending_return_link(dir: &Path, url: &str) -> Option<StoredLink> {
+        let origin = Origin::parse(url).ok()?.text;
+        let bytes = fs::read(dir.join(PLUS_FILE)).ok()?;
+        let file = serde_json::from_slice::<PlusFile>(&bytes).ok()?;
+        if file.origin != origin {
+            return None;
+        }
+        file.link.filter(|l| l.browser_url.is_some())
     }
 
     fn path(&self) -> PathBuf {
@@ -491,6 +573,9 @@ impl Plus {
 
     fn update<T>(&self, change: impl FnOnce(&mut PlusFile) -> T) -> Result<T, Failure> {
         let _lock = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_closed() {
+            return Err(Self::closed_failure());
+        }
         let mut file = self.load();
         let out = change(&mut file);
         file.version = 1;
@@ -510,6 +595,9 @@ impl Plus {
         change: impl FnOnce(&mut PlusFile) -> Option<T>,
     ) -> Result<Option<T>, (Failure, bool)> {
         let _lock = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_closed() {
+            return Err((Self::closed_failure(), false));
+        }
         let mut file = self.load();
         let Some(out) = change(&mut file) else {
             return Ok(None);
@@ -890,6 +978,9 @@ impl Plus {
         self: &Arc<Self>,
         target: ReturnTarget,
     ) -> Result<StoredLink, Failure> {
+        if self.is_closed() {
+            return Err(Self::closed_failure());
+        }
         let key = self.key()?;
         let plus_key = key.public_key();
         let platform = platform();
@@ -956,6 +1047,11 @@ impl Plus {
             None => self.keep_return(&link.id, None),
         }
         self.spawn_poll();
+        // Closed while the start was under way: no poll runs for it here
+        // (the link stays stored for the next client on the folder).
+        if self.is_closed() {
+            return Err(Self::closed_failure());
+        }
         Ok(link)
     }
 
@@ -1034,7 +1130,9 @@ impl Plus {
     /// `serving` is dropped and the current listener stays.
     fn keep_return(&self, id: &str, serving: Option<link_return::Serving>) {
         let _file = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        if self.load().link.is_some_and(|l| l.id == id) {
+        // A closed client keeps no listener (`close` takes this lock after
+        // setting the flag, then stops any listener kept before).
+        if !self.is_closed() && self.load().link.is_some_and(|l| l.id == id) {
             *self.returning.lock().unwrap_or_else(|e| e.into_inner()) =
                 serving.map(|s| (id.to_owned(), s));
         }
@@ -1079,7 +1177,10 @@ impl Plus {
     /// brought.
     pub fn link_code(&self, typed: &str) -> Result<(), Failure> {
         let code = link_return::normalize_pasted(typed).ok_or(Failure::BadCode)?;
-        self.take_handoff(None, &code)
+        match self.take_handoff(None, &code)? {
+            Taken::Rejected => Err(Failure::CodeRejected),
+            _ => Ok(()),
+        }
     }
 
     /// A handoff code the app link brought back
@@ -1088,12 +1189,18 @@ impl Plus {
     /// the codes already queued, and at most [`RETURNED_CODES_MAX`] per
     /// link, so links any app can fire can't push wrong codes until Plus
     /// denies the link. More come only by paste ([`Self::link_code`]).
-    pub fn link_returned(&self, code: &str) -> Result<(), Failure> {
+    /// What became of it: [`Returned`].
+    pub fn link_returned(&self, code: &str) -> Result<Returned, Failure> {
         if !proto::is_link_code(code) {
             return Err(Failure::BadCode);
         }
         let link = self.pending_link().ok_or(Failure::NoLink)?;
-        self.take_handoff(Some(&link.id), code)
+        Ok(match self.take_handoff(Some(&link.id), code)? {
+            Taken::New | Taken::Promoted => Returned::Queued,
+            Taken::Known => Returned::AlreadyQueued,
+            Taken::Rejected => Returned::Refused,
+            Taken::TooMany => Returned::Dropped,
+        })
     }
 
     /// A handoff code for the pending return link: from the loopback
@@ -1101,7 +1208,10 @@ impl Plus {
     /// codes not yet tried (a pasted one first), unless it is known or was
     /// refused already; the listener hands in at most
     /// [`RETURNED_CODES_MAX`]. A new code wakes the poll.
-    fn take_handoff(&self, id: Option<&str>, code: &str) -> Result<(), Failure> {
+    fn take_handoff(&self, id: Option<&str>, code: &str) -> Result<Taken, Failure> {
+        if self.is_closed() {
+            return Err(Self::closed_failure());
+        }
         let link = self
             .load()
             .link
@@ -1138,12 +1248,14 @@ impl Plus {
                 },
                 |_| {},
             )
-            .ok_or(Failure::NoLink)?;
+            .ok_or_else(|| match self.is_closed() {
+                true => Self::closed_failure(),
+                false => Failure::NoLink,
+            })?;
         match taken {
             Taken::Promoted => {
                 (self.log)("Plus link: a pasted handoff code goes first");
                 self.wake.notify_one();
-                Ok(())
             }
             Taken::New => {
                 (self.log)(match pasted {
@@ -1151,18 +1263,15 @@ impl Plus {
                     false => "Plus link: a handoff code came back",
                 });
                 self.wake.notify_one();
-                Ok(())
             }
-            Taken::Known => Ok(()),
-            Taken::Rejected if pasted => Err(Failure::CodeRejected),
-            Taken::Rejected => Ok(()),
+            Taken::Known | Taken::Rejected => {}
             Taken::TooMany => {
                 (self.log)(
                     "Plus link: another handoff code came back; only a pasted code is taken now",
                 );
-                Ok(())
             }
         }
+        Ok(taken)
     }
 
     /// The handoff codes of `link` as this run knows them.
@@ -1208,7 +1317,10 @@ impl Plus {
             // stored meanwhile (`finish_link`) may have ended the link: it
             // must still be the stored one.
             Err(e) => {
-                if self.load().link.is_none_or(|l| l.id != id) {
+                // Closed: no poll of this client will use the codes and the
+                // next client can't read them, so nothing is kept (the
+                // caller answers `closed`).
+                if self.is_closed() || self.load().link.is_none_or(|l| l.id != id) {
                     return None;
                 }
                 (self.log)(&format!(
@@ -1294,7 +1406,7 @@ impl Plus {
             *polling = (true, false);
         }
         let plus = self.clone();
-        tokio::spawn(async move {
+        self.spawn_task(async move {
             let approved = plus.poll_link().await;
             plus.poll_done();
             // After the hand-off: a link started meanwhile is polled now.
@@ -1657,6 +1769,9 @@ impl Plus {
     /// Plus answers (a newer link approved meanwhile stays, its binding
     /// untouched).
     pub async fn unlink(&self) -> Result<(), Failure> {
+        if self.is_closed() {
+            return Err(Self::closed_failure());
+        }
         let start = self.linked_id()?;
         let body = proto::unlink_request(&random_bytes::<16>());
         let always = || true;
@@ -1674,7 +1789,7 @@ impl Plus {
         }
         self.link_changing();
         *self.token.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.update(|f| {
+        let saved = self.update(|f| {
             f.endpoint_id = None;
             f.account = None;
             f.usage = None;
@@ -1682,7 +1797,22 @@ impl Plus {
             f.linked_account = None;
             f.lease_requests.clear();
             f.admission_requests.clear();
-        })?;
+        });
+        match saved {
+            Ok(()) => {}
+            // Closed while Plus answered: Plus has unlinked, but this
+            // client may write nothing any more (a client opened after the
+            // close may own the folder). Said plainly: the folder still
+            // holds the link, and a client opened on it finds Plus refusing
+            // it as signed out (401).
+            Err(_) if self.is_closed() => {
+                return Err(Failure::local(
+                    "unlinked_not_saved",
+                    "Plus unlinked this device, but the client was closed before it could save that; the folder still holds the link, which Plus now refuses",
+                ));
+            }
+            Err(e) => return Err(e),
+        }
         self.event(json!({"ev": "plus.link", "state": "unlinked"}));
         Ok(())
     }
@@ -2762,8 +2892,16 @@ mod tests {
             .filter(|c| *c != right)
             .map(str::to_owned)
             .collect();
-        for code in &wrong {
-            plus.link_returned(code).unwrap();
+        // Two are queued; the same one again changes nothing; the rest are
+        // dropped, and the app is told.
+        assert_eq!(plus.link_returned(&wrong[0]), Ok(Returned::Queued));
+        assert_eq!(plus.link_returned(&wrong[0]), Ok(Returned::AlreadyQueued));
+        for code in &wrong[1..] {
+            let expected = match code == &wrong[1] {
+                true => Returned::Queued,
+                false => Returned::Dropped,
+            };
+            assert_eq!(plus.link_returned(code), Ok(expected), "{code}");
         }
         let pending = plus.pending_link().unwrap();
         let codes = plus.codes_of(&pending);
@@ -2775,8 +2913,10 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "wrong codes sent");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        // A code Plus refused is not taken again.
+        assert_eq!(plus.link_returned(&wrong[0]), Ok(Returned::Refused));
         // Over the cap, even the right code is taken only by paste.
-        plus.link_returned(&right).unwrap();
+        assert_eq!(plus.link_returned(&right), Ok(Returned::Dropped));
         assert!(plus.pending_link().is_some());
         plus.link_code(&right).unwrap();
         let mut rejected = 0;
@@ -2792,6 +2932,206 @@ mod tests {
         assert_eq!(rejected, 2);
         assert!(plus.is_linked());
         assert_eq!(plus.link_returned(&right), Err(Failure::NoLink));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A closed client polls no more, closes its listener and starts
+    /// nothing; the link it left is finished by the next client on the
+    /// folder, with the same Plus key (an app switching Plus URLs A → B → A
+    /// has one poll, not two).
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_client_stops_polling_and_the_next_one_takes_over() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(20);
+        standin.set_return_links(crate::standin::ReturnLinks::NoBrowserUrl);
+        let dir = std::env::temp_dir().join(format!(
+            "mousse-plus-client-close-{}-{}",
+            std::process::id(),
+            hex(&random_bytes::<4>())
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let key = SoftwareKey::generate(&mut mousse_net_io::rng::os_rng());
+        let open = |tx| {
+            Plus::open(
+                Some(&standin.url()),
+                &dir,
+                Arc::new(mousse_net_io::SystemClock::new()),
+                Box::new(FlakyKeys {
+                    key: key.clone(),
+                    failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                }),
+                Settings {
+                    retry_first_ms: 10,
+                    retry_max_ms: 50,
+                    ..Settings::default()
+                },
+                crate::no_log(),
+                tx,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let first = open(tx);
+        let link = first.link_start().await.unwrap();
+        let polled = || standin.request_count("/v1/link/poll");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while polled() < 2 {
+            assert!(std::time::Instant::now() < deadline, "first polls");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        first.close();
+        // An answer already on the way may still land; then nothing.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let after = polled();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(polled(), after, "a closed client still polls");
+        let e = first.link_start().await.unwrap_err();
+        assert_eq!(e.local_code(), Some("closed"));
+        // The link stays stored; a new client on the folder, with the same
+        // Plus key, polls it and finishes it.
+        assert_eq!(first.pending_link().unwrap().id, link.id);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let second = open(tx);
+        second.start();
+        assert!(standin.approve(&link.user_code).is_some());
+        assert_eq!(wait_link_event(&mut rx).await["state"], "approved");
+        assert!(second.is_linked());
+        assert!(standin.poll_states().contains(&1), "an approved answer");
+        // The closed client never wrote over it.
+        assert!(first.is_linked());
+        second.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// After close, a handoff code is refused as `closed`, never reported
+    /// queued (no poll of this client would send it, and the next client
+    /// couldn't read it); also when the close comes while it is taken.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_client_takes_no_handoff_code() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(60_000);
+        let (plus, _rx, dir) = standin_client(&standin, "closedcode");
+        plus.link_start_to(ReturnTarget::AppLink).await.unwrap();
+        // Closed while the code is being taken.
+        let p = Arc::downgrade(&plus);
+        hook_once(&plus, "codes_checked", move || p.upgrade().unwrap().close());
+        let e = plus.link_returned("BCDFGHJK").unwrap_err();
+        assert_eq!(e.local_code(), Some("closed"));
+        *plus.test_hook.lock().unwrap() = None;
+        // Closed before.
+        let e = plus.link_returned("CDFGHJKL").unwrap_err();
+        assert_eq!(e.local_code(), Some("closed"));
+        let e = plus.link_code("DFGH-JKLM").unwrap_err();
+        assert_eq!(e.local_code(), Some("closed"));
+        let codes = Plus::pending_return_link(&dir, &standin.url())
+            .unwrap()
+            .handoff;
+        assert!(codes.codes.is_empty(), "{:?}", codes.codes);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An unlink asked of a closed client sends nothing; one whose answer
+    /// comes after the close says that Plus unlinked but nothing was saved.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unlink_and_close_say_what_happened() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(10);
+        standin.set_return_links(crate::standin::ReturnLinks::NoBrowserUrl);
+        let linked = |tag: &'static str| {
+            let standin = &standin;
+            async move {
+                let (plus, mut rx, dir) = standin_client(standin, tag);
+                let link = plus.link_start().await.unwrap();
+                standin.approve(&link.user_code).unwrap();
+                assert_eq!(wait_link_event(&mut rx).await["state"], "approved");
+                (plus, dir)
+            }
+        };
+        // Closed first: nothing is sent.
+        let (plus, dir) = linked("closedunlink").await;
+        plus.close();
+        let e = plus.unlink().await.unwrap_err();
+        assert_eq!(e.local_code(), Some("closed"));
+        assert_eq!(standin.request_count("/v1/endpoint/unlink"), 0);
+        assert!(plus.is_linked());
+        let _ = fs::remove_dir_all(&dir);
+        // Closed while Plus answers: said, not saved.
+        let (plus, dir) = linked("lateunlink").await;
+        standin.set_answer_delay_ms("/v1/endpoint/unlink", 500);
+        let p = plus.clone();
+        let unlink = tokio::spawn(async move { p.unlink().await });
+        while standin.request_count("/v1/endpoint/unlink") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        plus.close();
+        let e = unlink.await.unwrap().unwrap_err();
+        assert_eq!(e.local_code(), Some("unlinked_not_saved"));
+        assert!(plus.is_linked(), "a closed client wrote");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A closed client writes nothing more to its folder, so it can't
+    /// overwrite what a client opened after it stored.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_client_writes_nothing() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(60_000);
+        let (plus, _rx, dir) = standin_client(&standin, "closedwrite");
+        let link = plus.link_start().await.unwrap();
+        plus.close();
+        let before = fs::read(dir.join(PLUS_FILE)).unwrap();
+        let e = plus.link_cancel().unwrap_err();
+        assert_eq!(e.local_code(), Some("closed"));
+        assert_eq!(fs::read(dir.join(PLUS_FILE)).unwrap(), before);
+        assert_eq!(plus.pending_link().unwrap().id, link.id);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A start under way when the client closes fails with `closed`
+    /// rather than reporting a link no poll follows.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_under_way_at_close_fails_closed() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(60_000);
+        standin.set_answer_delay_ms("/v1/link/start", 500);
+        let (plus, _rx, dir) = standin_client(&standin, "closedstart");
+        let p = plus.clone();
+        let start = tokio::spawn(async move { p.link_start().await });
+        while standin.request_count("/v1/link/start") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        plus.close();
+        let e = start.await.unwrap().unwrap_err();
+        assert_eq!(e.local_code(), Some("closed"));
+        assert_eq!(plus.return_listener(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The return link pending in a folder can be read without a client,
+    /// for the Plus it belongs to only.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pending_return_link_is_found_by_folder_and_plus() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(60_000);
+        let (plus, _rx, dir) = standin_client(&standin, "findlink");
+        assert_eq!(Plus::pending_return_link(&dir, &standin.url()), None);
+        let link = plus.link_start_to(ReturnTarget::AppLink).await.unwrap();
+        let found = Plus::pending_return_link(&dir, &standin.url()).unwrap();
+        assert_eq!(found.id, link.id);
+        assert_eq!(
+            Plus::pending_return_link(&dir, "https://other.example"),
+            None
+        );
+        plus.link_cancel().unwrap();
+        assert_eq!(Plus::pending_return_link(&dir, &standin.url()), None);
+        plus.close();
         let _ = fs::remove_dir_all(&dir);
     }
 
