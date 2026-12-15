@@ -709,7 +709,7 @@ and `onSessionClosed` (`BridgeProfileService.ts:752-777`).
 
 ### 4.6 Cases
 
-- **Same Mousse ID, also paired over v1:** two rows in 1a, one per path.
+- **The same device, also paired over v1:** two rows in 1a, one per path.
   - Each stream is bound to whichever path subscribed first; the other
     path's subscribe is refused (§3.4).
   - Routed private streams and artifacts are keyed by the reader's id,

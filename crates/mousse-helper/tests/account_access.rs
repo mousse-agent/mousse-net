@@ -23,8 +23,9 @@ fn computer(end: &Endpoint, standin: &PlusStandIn, access: bool) -> App {
         ("PLUS_RETRY_FIRST_MS", "100"),
         ("PLUS_ACCOUNT_POLL_SECS", "1"),
     ];
-    if access {
-        env.push(("ACCOUNT_ACCESS", "1"));
+    // On by default; `false` opts out.
+    if !access {
+        env.push(("ACCOUNT_ACCESS", "0"));
     }
     let mut app = end.app("account", &env);
     app.hello();
@@ -148,8 +149,23 @@ fn a_new_key_chain_stops_account_access_until_signing_in_again() {
     assert_eq!(status["state"], "key_changed", "{status}");
 }
 
+/// On by default: with no setting, an account phone shows and (with
+/// auto-allow on here) gets in.
 #[test]
-fn account_access_is_off_by_default() {
+fn account_access_is_on_by_default() {
+    let standin = PlusStandIn::start();
+    let end = Endpoint::init("account-default");
+    let mut app = computer(&end, &standin, true);
+    let phone = device(&standin, AccountKind::ClientApp).identity;
+    wait_grant(&mut app, &phone, "phone gets an account grant", |g| {
+        g.is_some_and(|g| g["source"] == "account")
+    });
+    assert_eq!(app.call("account.status", json!({}))["state"], "active");
+}
+
+/// `MOUSSE_NET_ACCOUNT_ACCESS=0` opts out: nothing of the account here.
+#[test]
+fn account_access_opts_out_with_zero() {
     let standin = PlusStandIn::start();
     let end = Endpoint::init("account-off");
     let mut app = computer(&end, &standin, false);

@@ -51,7 +51,7 @@ pub struct Engine {
     plus_started: OnceLock<()>,
     /// Pair secrets and the manifest, from the relay client.
     pairs: OnceLock<Arc<dyn mailbox::PairSource>>,
-    /// Account trust, when `MOUSSE_NET_ACCOUNT_ACCESS=1` and Plus is set up.
+    /// Account trust, when Plus is set up (unless `MOUSSE_NET_ACCOUNT_ACCESS=0`).
     account: OnceLock<Arc<crate::plus::account::Account>>,
 }
 

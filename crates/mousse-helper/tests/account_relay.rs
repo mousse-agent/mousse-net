@@ -171,9 +171,13 @@ fn host_with(
     let mut env: Vec<(&str, &str)> = ENV
         .iter()
         .copied()
-        .filter(|(k, _)| access || *k != "ACCOUNT_ACCESS")
+        .filter(|(k, _)| *k != "ACCOUNT_ACCESS")
         .filter(|(k, _)| !extra.iter().any(|(e, _)| e == k))
         .collect();
+    // On by default; `false` opts out.
+    if !access {
+        env.push(("ACCOUNT_ACCESS", "0"));
+    }
     env.extend_from_slice(extra);
     env.push(("PLUS_URL", &url));
     // Slow directory writes finish instead of timing out (see
