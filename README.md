@@ -118,7 +118,9 @@ which of a few sample hosts (`ANDROID_CRL_PROBE_HOSTS`: Let's Encrypt and
 Google Trust Services) the app's config still refuses. A non-empty result
 means the list is missing; an empty one says only that those samples are
 allowed, not that every host of the list is (for example
-`crl3.digicert.com`).
+`crl3.digicert.com`). Below Android 7.0 (API level 24) it returns `None`:
+Android can't tell there, and the platform verifier skips the revocation
+check anyway.
 
 The phone spike found release-only failures in some path renewal, port change
 and candidate timing tests. The same tests passed in debug on the Android

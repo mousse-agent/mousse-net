@@ -113,19 +113,30 @@ pub const ANDROID_CRL_PROBE_HOSTS: &[&str] = &[
     "c.pki.goog",
 ];
 
+/// The first Android API level that can say whether a host may be fetched
+/// over plain HTTP (`NetworkSecurityPolicy.isCleartextTrafficPermitted(String)`,
+/// Android 7.0); also the first at which the platform verifier checks
+/// revocation at all.
+pub const ANDROID_CRL_CHECK_MIN_SDK: i32 = 24;
+
 /// The probe hosts that `permitted` (may this app fetch `http://<host>/`?)
-/// refuses; stops at the first error.
+/// refuses on Android API level `sdk`; stops at the first error. `None`,
+/// with nothing asked, below [`ANDROID_CRL_CHECK_MIN_SDK`].
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn blocked_crl_hosts<E>(
+    sdk: i32,
     mut permitted: impl FnMut(&str) -> Result<bool, E>,
-) -> Result<Vec<&'static str>, E> {
+) -> Result<Option<Vec<&'static str>>, E> {
+    if sdk < ANDROID_CRL_CHECK_MIN_SDK {
+        return Ok(None);
+    }
     let mut blocked = Vec::new();
     for host in ANDROID_CRL_PROBE_HOSTS {
         if !permitted(host)? {
             blocked.push(*host);
         }
     }
-    Ok(blocked)
+    Ok(Some(blocked))
 }
 
 /// The [`ANDROID_CRL_PROBE_HOSTS`] this app's network security config
@@ -137,12 +148,30 @@ fn blocked_crl_hosts<E>(
 /// every revocation list host (another CA's, such as `crl3.digicert.com`,
 /// may still be refused): the app should carry the verifier's whole list
 /// (README, "Android"). Asks `android.security.NetworkSecurityPolicy`.
+///
+/// `Ok(None)`: this Android version can't tell (API level below
+/// [`ANDROID_CRL_CHECK_MIN_SDK`]); there the platform verifier skips the
+/// revocation check, so nothing is refused for it either. `Err` only when
+/// asking Android failed.
 #[cfg(target_os = "android")]
-pub fn android_crl_hosts_blocked(env: &mut jni::Env<'_>) -> Result<Vec<&'static str>, NetError> {
+pub fn android_crl_hosts_blocked(
+    env: &mut jni::Env<'_>,
+) -> Result<Option<Vec<&'static str>>, NetError> {
     use jni::objects::JValue;
     use jni::{jni_sig, jni_str};
     let failed =
         |e: jni::errors::Error| NetError::Refused(format!("Android network policy: {e:?}"));
+    let sdk = env
+        .get_static_field(
+            jni_str!("android/os/Build$VERSION"),
+            jni_str!("SDK_INT"),
+            jni_sig!("I"),
+        )
+        .and_then(|v| v.i())
+        .map_err(failed)?;
+    if sdk < ANDROID_CRL_CHECK_MIN_SDK {
+        return Ok(None);
+    }
     let policy = env
         .call_static_method(
             jni_str!("android/security/NetworkSecurityPolicy"),
@@ -152,7 +181,7 @@ pub fn android_crl_hosts_blocked(env: &mut jni::Env<'_>) -> Result<Vec<&'static 
         )
         .and_then(|v| v.l())
         .map_err(failed)?;
-    blocked_crl_hosts(|host| {
+    blocked_crl_hosts(sdk, |host| {
         let host = env.new_string(host)?;
         env.call_method(
             &policy,
@@ -500,10 +529,13 @@ mod android_tls_tests {
     #[test]
     fn blocked_crl_hosts_are_named() {
         // The app's own config replaced the verifier's: only loopback.
-        let only_loopback = blocked_crl_hosts(|h| Ok::<_, ()>(h == "127.0.0.1")).unwrap();
-        assert_eq!(only_loopback, ANDROID_CRL_PROBE_HOSTS.to_vec());
+        let only_loopback = blocked_crl_hosts(24, |h| Ok::<_, ()>(h == "127.0.0.1")).unwrap();
+        assert_eq!(only_loopback, Some(ANDROID_CRL_PROBE_HOSTS.to_vec()));
         // The verifier's list merged in: nothing blocked.
-        assert!(blocked_crl_hosts(|_| Ok::<_, ()>(true)).unwrap().is_empty());
+        assert_eq!(
+            blocked_crl_hosts(35, |_| Ok::<_, ()>(true)),
+            Ok(Some(vec![]))
+        );
         // Let's Encrypt and Google Trust Services are both probed.
         assert!(ANDROID_CRL_PROBE_HOSTS
             .iter()
@@ -511,11 +543,24 @@ mod android_tls_tests {
         assert!(ANDROID_CRL_PROBE_HOSTS.contains(&"c.pki.goog"));
         // An error stops the probe.
         let mut asked = 0;
-        let r = blocked_crl_hosts(|_| {
+        let r = blocked_crl_hosts(24, |_| {
             asked += 1;
             Err::<bool, _>("no policy")
         });
         assert_eq!((r, asked), (Err("no policy"), 1));
+    }
+
+    /// Below API level 24 Android can't tell: the answer is "can't check",
+    /// not a refusal, and nothing is asked.
+    #[test]
+    fn below_api_24_the_check_says_it_cannot_tell() {
+        let mut asked = 0;
+        let r = blocked_crl_hosts(23, |_| {
+            asked += 1;
+            Err::<bool, _>("isCleartextTrafficPermitted(String) is not there")
+        });
+        assert_eq!((r, asked), (Ok(None), 0));
+        assert_eq!(ANDROID_CRL_CHECK_MIN_SDK, 24);
     }
 
     /// Every probe host is in the platform verifier 0.2.0 Android
