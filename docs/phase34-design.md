@@ -331,8 +331,13 @@ code as above.
      folder whose state holds a pending return link
      (`Plus::pending_return_link(dir, url)`, read without a client), the
      latest by expiry if several do, not to the URL open now. A code that
-     reaches the wrong Plus is only a wrong try there: the poll that
-     sends it is signed by that folder's own Plus key.
+     still reaches the wrong Plus (two folders waiting at once) is a
+     wrong try there, and it uses up one of that link's two returned-code
+     slots even after that Plus refuses it: after two such codes, that
+     link's own returned code is `Dropped`, and the person pastes it from
+     **Show code** instead. The poll that sends a wrong code is signed by
+     the folder's own Plus key, so the code is of no use to the other
+     Plus.
    - **Leaving a Plus URL:** `Plus::close()` ends the client's sign-in
      poll and account refresh and closes its listener (its background
      tasks hold the client, so dropping it alone doesn't); the pending
