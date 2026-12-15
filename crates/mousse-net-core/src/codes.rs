@@ -43,11 +43,15 @@ pub enum ErrorCode {
     Cancelled = 16,
     /// An internal failure on the sender.
     InternalError = 17,
+    /// Step 2: the peer is a client app on this host's Plus account that the
+    /// owner has not allowed here yet (account trust, 2026-12-15). It stays
+    /// refused until allowed; an older peer reads this like any unknown code.
+    AwaitingApproval = 18,
 }
 
 impl ErrorCode {
     /// All codes, in numeric order.
-    pub const ALL: [ErrorCode; 18] = [
+    pub const ALL: [ErrorCode; 19] = [
         ErrorCode::NoError,
         ErrorCode::ProtocolError,
         ErrorCode::FrameTooLarge,
@@ -66,6 +70,7 @@ impl ErrorCode {
         ErrorCode::RefusedStream,
         ErrorCode::Cancelled,
         ErrorCode::InternalError,
+        ErrorCode::AwaitingApproval,
     ];
 
     /// The numeric wire value.
@@ -100,6 +105,7 @@ impl ErrorCode {
             ErrorCode::RefusedStream => "refused_stream",
             ErrorCode::Cancelled => "cancelled",
             ErrorCode::InternalError => "internal_error",
+            ErrorCode::AwaitingApproval => "awaiting_approval",
         }
     }
 }
@@ -117,6 +123,6 @@ mod tests {
             assert_eq!(usize::from(code.as_u16()), index);
             assert_eq!(ErrorCode::from_u16(code.as_u16()), Some(*code));
         }
-        assert_eq!(ErrorCode::from_u16(18), None);
+        assert_eq!(ErrorCode::from_u16(19), None);
     }
 }

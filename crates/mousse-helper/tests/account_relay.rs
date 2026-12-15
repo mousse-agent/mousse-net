@@ -64,6 +64,7 @@ fn an_account_phone_gets_a_relay_entry_and_a_slot_and_loses_both_when_unlinked()
     env.push(("PLUS_URL", &url));
     let mut host = end.app("hostA", &env);
     host.hello();
+    auto_allow(&mut host);
     let started = host.call("plus.link.start", json!({}));
     fleet
         .plus
@@ -185,6 +186,7 @@ fn host_with(
     };
     let mut app = end.app_raw("hostA", &env, 0, &raw);
     app.hello();
+    auto_allow(&mut app);
     app
 }
 
@@ -422,4 +424,15 @@ fn one_stuck_deletion_does_not_hold_up_the_others() {
         fleet.plus.slot_ciphertext(second_slot).is_none()
     });
     let _ = &mut app;
+}
+
+/// Account phones get `owner` here without being asked, as before account
+/// approval (docs/account-trust-design.md §15); `account_approval.rs`
+/// tests the approval itself.
+fn auto_allow(app: &mut App) {
+    let reply = app.request("account.auto_allow", json!({"role": "owner"}));
+    // Refused where account access is off: nothing to set there.
+    if reply["error"] != "account_off" {
+        assert_eq!(reply["autoAllow"], "owner", "{reply}");
+    }
 }

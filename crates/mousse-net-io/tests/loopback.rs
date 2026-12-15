@@ -1212,3 +1212,127 @@ async fn a_cancelled_join_with_a_queued_code_does_nothing_more() {
     assert!(host.grant_of(&caller.identity()).is_some());
     host.stop().await;
 }
+
+/// A host whose Plus account lists `phone` as a client app the owner has
+/// not allowed yet (account trust §15).
+async fn host_with_pending_phone(phone_key: &mousse_net_core::identity::SoftwareKey) -> TestHost {
+    use mousse_net_core::account::{
+        AccountId, AccountKind, EndpointId, ListMember, Me, MemberStatement, Order, SignedMember,
+        VerifiedList,
+    };
+    use mousse_net_core::identity::SoftwareKey;
+    let host_key = SoftwareKey::generate(&mut mousse_net_io::rng::os_rng());
+    let host = TestHost::start(Arc::new(host_key.clone())).await;
+    let now = host.clock.now();
+    let member = |k: &SoftwareKey, e: u8, kind| {
+        let st = MemberStatement {
+            account: AccountId([5; 16]),
+            endpoint: EndpointId([e; 16]),
+            plus_key: k.public_key(),
+            identity: k.public_key(),
+            agreement: k.public_key(),
+            kind,
+            issued_at: now,
+        };
+        SignedMember::sign(st, k).unwrap()
+    };
+    let me_m = member(&host_key, 1, AccountKind::Computer);
+    let s = me_m.statement();
+    let me = Me {
+        account: s.account,
+        endpoint: s.endpoint,
+        identity: s.identity,
+        agreement: s.agreement,
+        kind: s.kind,
+    };
+    let not_after = mousse_net_core::UnixTime(now.0 + 3_600);
+    let list = VerifiedList {
+        order: Order {
+            epoch: 1,
+            sequence: 1,
+        },
+        issued_at: now,
+        not_after,
+        list_not_after: not_after,
+        members: [me_m, member(phone_key, 2, AccountKind::ClientApp)]
+            .into_iter()
+            .map(|member| ListMember {
+                member,
+                platform: "Android".into(),
+            })
+            .collect(),
+        members_digest: [0; 32],
+    };
+    let (accepted, joined, saved) = host.host.sync_account(&list, &me, None);
+    assert!(accepted && joined.is_empty());
+    saved.unwrap();
+    let pending = host.host.account_pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].identity, phone_key.public_key());
+    host
+}
+
+/// Account trust §15: a client app on the host's Plus account that the
+/// owner has not allowed is refused with `AWAITING_APPROVAL`, and connects
+/// with the chosen role once allowed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_phone_waits_for_allow_then_connects() {
+    let phone_key =
+        mousse_net_core::identity::SoftwareKey::generate(&mut mousse_net_io::rng::os_rng());
+    let host = host_with_pending_phone(&phone_key).await;
+    let caller = new_caller(Arc::new(phone_key.clone()));
+
+    let refused = dial_refused(&caller, &host).await;
+    assert!(
+        closed_with(&refused, ErrorCode::AwaitingApproval),
+        "{refused:?}"
+    );
+
+    host.host
+        .allow_account(
+            &caller.identity(),
+            &mousse_net_core::account::EndpointId([2; 16]),
+            Role::new("client").unwrap(),
+        )
+        .unwrap();
+    assert!(host.host.account_pending().is_empty());
+    let conn = dial(&caller, &host.route(), host.identity()).await.unwrap();
+    let mut stream = open_echo(&conn).await;
+    assert_echo(&mut stream, b"allowed\n").await;
+    let grant = host.grant_of(&caller.identity()).unwrap();
+    assert_eq!(
+        host.host
+            .grants()
+            .into_iter()
+            .find(|g| g.id == grant)
+            .unwrap()
+            .role,
+        Role::new("client").unwrap()
+    );
+    host.stop().await;
+}
+
+/// A pending account phone may still pair with an invitation: its join
+/// proof goes through, and the pairing ends its wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pending_account_phone_can_still_pair() {
+    let phone_key =
+        mousse_net_core::identity::SoftwareKey::generate(&mut mousse_net_io::rng::os_rng());
+    let mut host = host_with_pending_phone(&phone_key).await;
+    let caller = new_caller(Arc::new(phone_key.clone()));
+    let conn = pair(&caller, &mut host, "phone").await;
+    let mut stream = open_echo(&conn).await;
+    assert_echo(&mut stream, b"paired\n").await;
+    assert!(host.host.account_pending().is_empty());
+    let grant = host.grant_of(&caller.identity()).unwrap();
+    assert_eq!(
+        host.host
+            .grants()
+            .into_iter()
+            .find(|g| g.id == grant)
+            .unwrap()
+            .source,
+        mousse_net_core::grants::GrantSource::Local
+    );
+    host.stop().await;
+}

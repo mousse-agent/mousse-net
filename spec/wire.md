@@ -1996,6 +1996,7 @@ Carried as uint16 in `RESET`, `GOAWAY` and `CODE_ABORT`. Values never change.
 | 15 | `REFUSED_STREAM` | Too many open streams |
 | 16 | `CANCELLED` | Cancelled locally |
 | 17 | `INTERNAL_ERROR` | Internal failure on the sender, or an unknown code |
+| 18 | `AWAITING_APPROVAL` | Step 2: a client app on the host's Plus account that the owner has not allowed on this host yet (account trust, `docs/account-trust-design.md` §15) |
 
 ## 13. Test vectors
 

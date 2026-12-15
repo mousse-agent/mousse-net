@@ -1,6 +1,7 @@
 # Account trust: account apps reach account computers without pairing
 
-Status: **agreed** (owner, 2026-12-14; decisions in §14). It amends
+Status: **agreed** (owner, 2026-12-14; decisions in §14), **amended**
+2026-12-15: account phones need Allow on each computer (§15). It amends
 `phase34-design.md` (A.1, A.2, A.3, B.12, B.16, Decision 1); the amended
 text is in that doc. §4 is the wire spec Plus builds against.
 
@@ -14,10 +15,19 @@ plus `origin/main` `5235e4d`.
 ## 1. The rule, and what it reverses
 
 **Owner's rule (decided, not open):** a **client app** (the phone app on
-Android or iOS) signed in to a Mousse Plus account gets **full access to
-every computer signed in to that account**, at once, with no pairing and no
-Allow. Unlinking the app (dashboard Devices → Unlink) or deleting the
-account ends that access promptly.
+Android or iOS) signed in to a Mousse Plus account can **reach every
+computer signed in to that account** with no pairing. Unlinking the app
+(dashboard Devices → Unlink) or deleting the account ends that access
+promptly.
+
+**Amended 2026-12-15 (§15):** each computer **asks once** before an
+account phone gets access: the phone shows on that computer's existing
+device approval card, with the same access-level choice, and gets nothing
+until the owner allows it there. The choice is kept on that computer, so
+the phone reconnects with no prompt after that. A per-computer setting,
+`account_auto_allow` (off by default), lets an owner keep the earlier
+behaviour: every account phone gets the access level the owner picked, with
+no card.
 
 **One direction only.** A second **computer** signed in to the same account
 gets nothing from the account: computer to computer stays on pairing.
@@ -42,9 +52,13 @@ use and follow through signed rotations (§4.3).
 
 ## 2. Goal as checkable predicates
 
-- **P1** A client app linked to account A connects to every computer linked
-  to A, with no prompt on either side, within 10 s of both being online and
-  linked (long-poll, §4.8).
+- **P1** A client app linked to account A shows on every computer linked to
+  A as waiting for approval within 10 s of both being online and linked
+  (long-poll, §4.8), and is refused there with `AWAITING_APPROVAL` (after
+  step 2's join-proof wait, so it may still pair) until
+  the owner allows it. Once allowed on a computer (or at once, with that
+  computer's `account_auto_allow` on), it connects there with the chosen
+  access level and no further prompt, also after either side restarts.
 - **P2** Unlinking that app, or deleting A, closes its live sessions and
   refuses new ones on every online computer within 10 s of the dashboard's
   answer; on a computer that cannot reach Plus, by the list's `not after`
@@ -353,9 +367,38 @@ today, through `ConnectionGate::open_with_limits` (`io/src/host.rs:1799`).
   is not denied and has no `Local` grant: add it, or extend its
   `expires_at`. Remove every account grant whose member left. It never
   touches a `Local` grant.
-- Each account grant: role `owner`; name = the platform until the app
-  labels it; `expires_at` = the list's `not after`; `authorizing_owner` =
-  first 16 bytes of `SHA-256("mousse-account-owner-v1" ‖ account id)`.
+- Each account grant: the role chosen at Allow (or the
+  `account_auto_allow` role); name = the platform until the app labels it;
+  `expires_at` = the list's `not after`; `authorizing_owner` = first 16
+  bytes of `SHA-256("mousse-account-owner-v1" ‖ account id)`.
+- **Approval (2026-12-15, §15):** a listed client app with no local grant
+  and no stored choice gets no grant: it is **pending**
+  (`GrantTable::account_pending`). Step 2 treats it like any device with
+  no grant (a join proof goes through, so it can still pair, which ends
+  the wait), but refuses anything else, or a connection whose proof wait
+  runs out, with `AWAITING_APPROVAL` (wire code 18) instead of
+  `NOT_AUTHORIZED`. That code is read at the moment of the refusal: a
+  phone allowed while its connection waited is told `CANCELLED` (the
+  connection has no grant; its next one does), and one blocked meanwhile
+  `NOT_AUTHORIZED`. `GrantTable::allow_account(identity, endpoint, role)`
+  stores the choice `{identity, account, endpoint, role}` and grants it at
+  once. A choice is for one **membership**: the phone's endpoint on the
+  account, new on every link, so a phone that left and joined again (even
+  between two lists) is asked again, and an answer to the old card is
+  refused. Choices are the only account state in `grants.json`
+  (`account_choices`, with `account_auto_allow`); account grants are still
+  rebuilt from each list. A choice ends when its membership leaves a valid
+  list of that account, when it is denied here, or when the binding ends
+  (signed out, unlinked, the account closed): `GrantTable::forget_account`.
+  A helper that starts with account access off clears the choices and
+  `account_auto_allow` (`GrantTable::clear_account`, one save), so turning
+  access on again asks for every phone. Asking again after a sign-out is the safe
+  side: the next sign-in may be another account, or the same one with new
+  memberships; only a list that ran out (`drop_account`) keeps them.
+  `set_role` changes an account grant whose stored choice is for its
+  membership (and the choice with it); a choice for another account or
+  membership counts for nothing, and an auto-allowed grant stays managed
+  by the account.
 - **Expiry is free:** `GrantTable::tick` already removes expired grants and
   closes their channels (`grants.rs:701-711`), so a computer that cannot
   refresh fails closed at `not after` with no new code path.
@@ -370,8 +413,9 @@ today, through `ConnectionGate::open_with_limits` (`io/src/host.rs:1799`).
   `account.json` keeps only the replay checkpoint, the pin, the statement
   and the slot bookkeeping.
 - **Local block wins:** "Block on this computer" is the existing denial
-  (`grants.rs:620`; a denial already beats every grant). Unblock restores
-  the account grant at the next reconcile.
+  (`grants.rs:620`; a denial already beats every grant). A block also
+  drops the phone's stored choice, so after Unblock it is pending again
+  and asks at the next reconcile.
 - **Pairing wins:** pairing a device that holds an account grant replaces it
   with a `Local` one (`GrantTable::add` already replaces by identity,
   `grants.rs:352-354`). Removing that pairing lets the next reconcile add
@@ -608,6 +652,30 @@ grant (§5.2; owner question 2).
   client app appeared; drives the notice).
 - `grant.remove` on an account grant answers `managed_by_account`;
   blocking uses the existing deny op.
+- **Approval (2026-12-15):** a pending phone raises the existing
+  `approval` event with `kind: "account"`: `{ev: "approval", kind:
+  "account", request, identity, device, name, platform, endpoint, since}`.
+  `request` is `account-<identity hex>-<endpoint hex>` (one membership);
+  `device` is the phone's short device id, which the phone shows too;
+  `name` follows the account grant's name rule (the platform, or "Mousse
+  app" when that is no valid device name), and `platform` is the list's
+  text cut to 128 bytes.
+  `approval.answer {request, yes: true, role}` allows it with that role;
+  **`role` is required** (no default: `bad_request` without it). `{yes:
+  false}` is "Not now" (it stays pending, and the card comes back on the
+  next start or from `account.pending`); `{yes: false, deny: true}`
+  blocks it with the existing denial. An answer to a card of an earlier
+  membership is `stale`; to a phone not waiting, `no_request`.
+  `approval.ended {request, kind: "account", reason:
+  allowed|denied|not_now|left}` takes the card away; a block or a pairing
+  made through any other op ends it at once (`denied` / `left`).
+  `account.pending` lists the phones waiting (`{pending: [...]}`, each as
+  its `approval` event), so the card can come back after "Not now".
+  `account.auto_allow {role | null}` sets the per-computer setting and
+  applies it at once (pending phones are granted; turned off, auto-allowed
+  phones end and ask); `account_off` while account access is off.
+  `account.status` reports it as `autoAllow` (left out while access is
+  off).
 
 ### 8.3 What users see
 
@@ -616,8 +684,14 @@ grant (§5.2; owner question 2).
   status, "Full access from your Plus account", menu **Block on this
   computer** / **Manage in dashboard**. The paired list stays as is; a
   device that is also on the account shows "Also on your account".
-  A non-blocking notice when a client joins: "A phone (Android) joined your
-  Plus account and can use this computer." Never a prompt.
+  A phone new to this computer shows on the **device approval card**
+  ("A phone (Android) on your Plus account wants to use this computer",
+  with its short device id, the access level choice, Allow, Not now,
+  Block); with `account_auto_allow` on, a non-blocking notice instead
+  (2026-12-15, §15).
+- **Phone:** while a computer has not allowed it, its connection there
+  ends with `awaiting_approval`; the phone shows "Waiting for Allow on
+  <computer>" with its own short device id to compare.
 - **Phone, Settings → Devices:** **"Your computers"** (from the account)
   above **"Paired computers"**; "Pair a computer" stays under self-hosted.
   After sign-in, the list fills itself (today nothing happens after
@@ -710,6 +784,7 @@ control build fails its tests.
 | `account-grants-stored` | `account.grants` | account grants are written to `grants.json` |
 | `account-keep-on-signout` | `account.helper` | account grants outlive a closed account or unlinked computer |
 | `account-no-relay-entry` | `account.provision` | account phones get no relay caller key |
+| `account-no-approval` | `account.approval` | an account phone gets owner access with no Allow (§15) |
 
 Check cells (`checks/account.toml`, Plus double and a local relay, loopback
 only, no real accounts, phase34 Decision 9): P1 to P6 each, plus account
@@ -720,7 +795,8 @@ key-set revocation, `unsupported` server, block/unblock, pair-then-unlink.
 
 - **Device-rooted roster** (legacy Mousse ID: one computer is the
   authority and approves phones, `rc/src/connection/types.ts:44-55`).
-  Needs an Allow step, which the owner ruled out.
+  One computer would decide for all; the 2026-12-15 amendment asks on
+  each computer instead (§15).
 - **Sign lists with the relay issuer key.** One theft would give both
   relay forwarding and full access; and restores replace issuer keys
   (`issuer::replace_all`), which a pin could not follow.
@@ -761,10 +837,40 @@ waits for the Plus-client extraction already in progress; slices 2–5 do not.
 1. **Offline limit:** 24 h list lifetime, then fail closed (§5.3).
 2. **Phone both paired and on the account:** unlinking it ends only the
    account access; the pairing stays (§5.2).
-3. **Computers show a non-blocking "a phone joined your account" notice**
-   (§8.3).
+3. ~~**Computers show a non-blocking "a phone joined your account" notice**
+   (§8.3).~~ Replaced 2026-12-15 (§15): each computer asks, with the
+   device approval card; the notice remains only with `account_auto_allow`.
 4. **No offline root key:** trust on first use over HTTPS, then chained
    rotation; separate from the issuer keys; restore keeps them; a lost
    chain is recovered by signing in again (§4.3).
 5. **Link approval stays pre-filled**, as the old dashboard did, with the
    kind 0 warning (§4.5).
+
+## 15. Amendment: account phones need approval (owner, 2026-12-15)
+
+**Decision:** a phone that joins through the Plus account must be approved
+on each computer, through the existing device approval card, with the same
+access-level choice. **On by default.** This reverses "no prompt" in §1,
+§2 P1, §8.3, §12 and §14.3.
+
+- **Why:** an account sign-in alone should not open every computer; the
+  owner confirms each phone on each computer, as with pairing, and picks
+  its access level there.
+- **What stays:** no pairing secret (§7), the list and its checks (§4,
+  §5.1), removal by unlink and expiry (§5.3), local block (§5.2), and
+  everything behind the `account-access` feature (turning it on by default
+  is a later slice).
+- **How:** pending phones, stored choices, step 2's `AWAITING_APPROVAL`
+  (§5.2); the `approval` event of kind `account`, `approval.answer` with a
+  role, and `account.auto_allow` (§8.2); the approval card and the phone's
+  "Waiting for Allow" (§8.3).
+- **`account_auto_allow`** (per computer, off by default): when on, every
+  listed client app gets the access level it names at once, as before this
+  amendment but not necessarily `owner`. Its grants have no stored choice,
+  so turning it off makes those phones pending again at once.
+- **Release note:** a helper from before this amendment ignores
+  `account_choices` and `account_auto_allow`; run with account access on,
+  it gives every listed phone `owner` again, as before §15. It also drops
+  both the next time it saves `grants.json`, so after going back to an
+  older helper and up again, phones are asked again.
+

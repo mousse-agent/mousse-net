@@ -45,7 +45,7 @@ use mousse_net_core::authz::{ConnectionGate, GateState, Traffic, Verdict};
 use mousse_net_core::control::{AuthorizedState, ControlMessage};
 use mousse_net_core::grants::{
     validate_name, Denial, Grant, GrantError, GrantEvent, GrantId, GrantSource, GrantTable,
-    NewGrant, OwnerRef, Role,
+    NewGrant, OwnerRef, PendingAccount, Role,
 };
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::MuxRole;
@@ -533,6 +533,27 @@ fn run_hook(slot: &Mutex<Option<PairingHook>>) {
 
 /// The refusal [`Host::remove_grant_of`] gives for an account grant.
 pub const MANAGED_BY_ACCOUNT: &str = "managed_by_account";
+
+/// Why [`Host::allow_account`] did not allow a phone.
+#[derive(Debug)]
+pub enum AllowError {
+    /// The card was for an earlier membership of that phone.
+    Stale,
+    /// It is not waiting here (allowed already, gone, denied).
+    NotWaiting(String),
+    /// Allowed, in memory only: the choice was not saved.
+    NotSaved(NetError),
+}
+
+impl std::fmt::Display for AllowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stale => f.write_str("that card is for an earlier sign-in of the phone"),
+            Self::NotWaiting(why) => write!(f, "the phone is not waiting here: {why}"),
+            Self::NotSaved(e) => write!(f, "allowed, but the choice was not saved: {e}"),
+        }
+    }
+}
 
 /// What [`Host::remove_grant_of`] removed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2531,7 +2552,8 @@ where
             .grants
             .grants()
             .any(|g| g.source != GrantSource::Local);
-        let events = inner.grants.drop_account();
+        let had = had || inner.grants.account_choices().next().is_some();
+        let events = inner.grants.forget_account();
         inner.apply_grant_events(events);
         if had {
             inner.persist()
@@ -2663,15 +2685,88 @@ where
         inner.persist()
     }
 
+    /// Listed client apps of this computer's account waiting for the
+    /// owner's Allow here (docs/account-trust-design.md §15).
+    pub fn account_pending(&self) -> Vec<PendingAccount> {
+        lock(&self.shared)
+            .grants
+            .account_pending()
+            .cloned()
+            .collect()
+    }
+
+    /// The owner allows the pending account phone `identity` here with
+    /// `role` (§15): the choice is saved with the grants, and the phone
+    /// holds a grant at once. Refused (and nothing changed) when it is not
+    /// pending or is denied; an error after the change means the choice
+    /// was not saved (it holds until the helper stops).
+    ///
+    /// `endpoint` is the membership the card was raised for: an answer to
+    /// an earlier membership's card (the phone left and joined again) is
+    /// refused with [`AllowError::Stale`].
+    pub fn allow_account(
+        &self,
+        identity: &IdentityPublicKey,
+        endpoint: &mousse_net_core::account::EndpointId,
+        role: Role,
+    ) -> Result<(), AllowError> {
+        let mut inner = lock(&self.shared);
+        let now = self.shared.clock.now();
+        match inner.grants.allow_account(identity, endpoint, role, now) {
+            Ok(_) => {}
+            Err(GrantError::RevisionConflict) => return Err(AllowError::Stale),
+            Err(e) => return Err(AllowError::NotWaiting(e.to_string())),
+        }
+        inner.persist().map_err(AllowError::NotSaved)
+    }
+
+    /// `account_auto_allow` (§15): the role every listed client app gets
+    /// without a choice, or `None` (each asks).
+    pub fn account_auto_allow(&self) -> Option<Role> {
+        lock(&self.shared).grants.account_auto_allow().cloned()
+    }
+
+    /// Set `account_auto_allow` and save it. It applies at once to the
+    /// current list: pending phones get the role; auto-allowed grants take
+    /// the new role or, turned off, end (their connections close) and ask.
+    pub fn set_account_auto_allow(&self, role: Option<Role>) -> Result<(), NetError> {
+        let mut inner = lock(&self.shared);
+        let now = self.shared.clock.now();
+        let events = inner.grants.set_account_auto_allow(role, now);
+        inner.apply_grant_events(events);
+        inner.persist()
+    }
+
+    /// Account access is off on this computer: every account grant, the
+    /// owner's account choices and `account_auto_allow` go, in one save
+    /// (none when there was nothing). Turned on again, every phone asks.
+    pub fn clear_account_state(&self) -> Result<(), NetError> {
+        let mut inner = lock(&self.shared);
+        let (had, events) = inner.grants.clear_account();
+        inner.apply_grant_events(events);
+        if had {
+            inner.persist()
+        } else {
+            Ok(())
+        }
+    }
+
     /// Remove every account grant and close its connections: this device
-    /// left its account, or account access is off.
-    pub fn drop_account(&self) -> Result<(), NetError> {
+    /// left its account, or account access is off. With `forget`, the
+    /// owner's account choices go too (the binding ended: a later sign-in
+    /// asks again); without, they stay (access is only paused).
+    pub fn drop_account(&self, forget: bool) -> Result<(), NetError> {
         let mut inner = lock(&self.shared);
         let had = inner
             .grants
             .grants()
-            .any(|g| g.source != GrantSource::Local);
-        let events = inner.grants.drop_account();
+            .any(|g| g.source != GrantSource::Local)
+            || (forget && inner.grants.account_choices().next().is_some());
+        let events = if forget {
+            inner.grants.forget_account()
+        } else {
+            inner.grants.drop_account()
+        };
         inner.apply_grant_events(events);
         if had {
             inner.persist()
@@ -3026,10 +3121,15 @@ async fn ticker<F: CodeExchangeFactory>(shared: Weak<Shared<F>>) {
         inner.apply_direct(actions, true);
         // The drivers end their holds on time; this is the backstop.
         inner.end_holds(mono);
+        let inner = &mut *inner;
+        let grants = &inner.grants;
         let overdue: Vec<(ConnectionId, ErrorCode)> = inner
             .gates
             .iter_mut()
-            .filter_map(|(conn, gate)| gate.on_timeout(mono).map(|code| (*conn, code)))
+            .filter_map(|(conn, gate)| {
+                gate.refresh_refusal(grants, now);
+                gate.on_timeout(mono).map(|code| (*conn, code))
+            })
             .collect();
         for (conn, code) in overdue {
             inner.send(conn, Cmd::Close(code));
@@ -3053,6 +3153,10 @@ impl<F: CodeExchangeFactory> HostRole<F> {
         let mono = self.shared.clock.mono();
         let mut guard = lock(&self.shared);
         let inner = &mut *guard;
+        // An account phone allowed or blocked while it waited is told so.
+        if let Some(gate) = inner.gates.get_mut(&self.conn) {
+            gate.refresh_refusal(&inner.grants, now);
+        }
         // The join-proof wait first: a proof that arrives after it is
         // refused even if the ticker has not run yet.
         if let Some(code) = inner
@@ -3449,6 +3553,7 @@ mod tests {
         };
         let key = Arc::new(SoftwareKey::generate(&mut os_rng()));
         let (host, _events) = Host::new(key, config, CpaceExchangeFactory).unwrap();
+        host.set_account_auto_allow(Some(Role::owner())).unwrap();
         let member = |k: &SoftwareKey, e: u8, kind| {
             let st = MemberStatement {
                 account: AccountId([5; 16]),
@@ -3561,6 +3666,7 @@ mod tests {
         };
         let key = Arc::new(SoftwareKey::generate(&mut os_rng()));
         let (host, _events) = Host::new(key, config, CpaceExchangeFactory).unwrap();
+        host.set_account_auto_allow(Some(Role::owner())).unwrap();
         let member = |k: &SoftwareKey, e: u8, kind| {
             let st = MemberStatement {
                 account: AccountId([5; 16]),
