@@ -85,6 +85,13 @@ use mousse_net_core::identity::IdentitySigner;
 /// Set up Android's platform certificate verifier before dialing a secure
 /// WebSocket or relay. Call this from JNI at app startup with the application
 /// context and package the verifier's Android library in the app.
+///
+/// Then call [`android_crl_hosts_blocked`]: the verifier checks the leaf
+/// certificate's revocation through Android, which fetches a CA's
+/// revocation list over plain HTTP, and the app's network security config
+/// must allow that (README, "Android"). If it doesn't, every certificate
+/// that names no OCSP responder (Let's Encrypt, Google Trust Services)
+/// fails as revoked.
 #[cfg(target_os = "android")]
 pub fn init_android_tls(
     env: &mut jni::Env<'_>,
@@ -92,6 +99,70 @@ pub fn init_android_tls(
 ) -> Result<(), NetError> {
     rustls_platform_verifier::android::init_with_env(env, context)
         .map_err(|e| NetError::Refused(format!("init Android TLS: {e:?}")))
+}
+
+/// Revocation list hosts of CAs whose certificates name no OCSP responder,
+/// so Android checks them through these lists alone: Let's Encrypt's
+/// current intermediates and Google Trust Services. All are in the platform
+/// verifier's own allow list.
+pub const ANDROID_CRL_PROBE_HOSTS: &[&str] = &[
+    "e7.c.lencr.org",
+    "e8.c.lencr.org",
+    "r12.c.lencr.org",
+    "r13.c.lencr.org",
+    "c.pki.goog",
+];
+
+/// The probe hosts that `permitted` (may this app fetch `http://<host>/`?)
+/// refuses; stops at the first error.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn blocked_crl_hosts<E>(
+    mut permitted: impl FnMut(&str) -> Result<bool, E>,
+) -> Result<Vec<&'static str>, E> {
+    let mut blocked = Vec::new();
+    for host in ANDROID_CRL_PROBE_HOSTS {
+        if !permitted(host)? {
+            blocked.push(*host);
+        }
+    }
+    Ok(blocked)
+}
+
+/// The [`ANDROID_CRL_PROBE_HOSTS`] this app's network security config
+/// keeps Android from fetching over plain HTTP. Not empty means the app's
+/// config replaced the platform verifier's (an app's
+/// `android:networkSecurityConfig` wins over a library's) without its
+/// revocation list hosts: certificates without an OCSP responder then fail
+/// as revoked. Empty means only that these few samples are allowed, not
+/// every revocation list host (another CA's, such as `crl3.digicert.com`,
+/// may still be refused): the app should carry the verifier's whole list
+/// (README, "Android"). Asks `android.security.NetworkSecurityPolicy`.
+#[cfg(target_os = "android")]
+pub fn android_crl_hosts_blocked(env: &mut jni::Env<'_>) -> Result<Vec<&'static str>, NetError> {
+    use jni::objects::JValue;
+    use jni::{jni_sig, jni_str};
+    let failed =
+        |e: jni::errors::Error| NetError::Refused(format!("Android network policy: {e:?}"));
+    let policy = env
+        .call_static_method(
+            jni_str!("android/security/NetworkSecurityPolicy"),
+            jni_str!("getInstance"),
+            jni_sig!(() -> android.security.NetworkSecurityPolicy),
+            &[],
+        )
+        .and_then(|v| v.l())
+        .map_err(failed)?;
+    blocked_crl_hosts(|host| {
+        let host = env.new_string(host)?;
+        env.call_method(
+            &policy,
+            jni_str!("isCleartextTrafficPermitted"),
+            jni_sig!((JString) -> jboolean),
+            &[JValue::from(&host)],
+        )?
+        .z()
+    })
+    .map_err(failed)
 }
 
 /// An identity signer that can be shared across tasks.
@@ -419,3 +490,45 @@ pub const CONTROL: Option<&str> = if cfg!(mousse_control = "skip-pin-check") {
 } else {
     None
 };
+
+#[cfg(test)]
+mod android_tls_tests {
+    use super::*;
+
+    /// The probe asks about every CRL-only CA host and names the ones a
+    /// network security config refuses.
+    #[test]
+    fn blocked_crl_hosts_are_named() {
+        // The app's own config replaced the verifier's: only loopback.
+        let only_loopback = blocked_crl_hosts(|h| Ok::<_, ()>(h == "127.0.0.1")).unwrap();
+        assert_eq!(only_loopback, ANDROID_CRL_PROBE_HOSTS.to_vec());
+        // The verifier's list merged in: nothing blocked.
+        assert!(blocked_crl_hosts(|_| Ok::<_, ()>(true)).unwrap().is_empty());
+        // Let's Encrypt and Google Trust Services are both probed.
+        assert!(ANDROID_CRL_PROBE_HOSTS
+            .iter()
+            .any(|h| h.ends_with(".lencr.org")));
+        assert!(ANDROID_CRL_PROBE_HOSTS.contains(&"c.pki.goog"));
+        // An error stops the probe.
+        let mut asked = 0;
+        let r = blocked_crl_hosts(|_| {
+            asked += 1;
+            Err::<bool, _>("no policy")
+        });
+        assert_eq!((r, asked), (Err("no policy"), 1));
+    }
+
+    /// Every probe host is in the platform verifier 0.2.0 Android
+    /// component's own allow list (its `network_security_config.xml`,
+    /// generated from the CCADB), so an app that merges that list passes.
+    #[test]
+    fn probe_hosts_are_in_the_verifier_allow_list() {
+        let list = include_str!("../tests/data/rustls-platform-verifier-android-0.2.0-nsc.xml");
+        for host in ANDROID_CRL_PROBE_HOSTS {
+            assert!(
+                list.contains(&format!(">{host}</domain>")),
+                "{host} is not in the verifier's list"
+            );
+        }
+    }
+}

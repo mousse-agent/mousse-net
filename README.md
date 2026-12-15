@@ -100,8 +100,25 @@ The first tag for protocol 1.3 is `v1.3.0`. Tags identify the tested commit on
 On Android, call `mousse_net_io::init_android_tls` from JNI with the
 application context before dialing secure WebSockets or relays. Include the
 [platform verifier's Android library](https://docs.rs/rustls-platform-verifier/0.7.1/rustls_platform_verifier/#android)
-in the app. Use `default-features = false` when using app-owned identity
-storage.
+(`org.rustls:rustls-platform-verifier` 0.2.0 for crate 0.7.1) in the app.
+Use `default-features = false` when using app-owned identity storage.
+
+The verifier checks a certificate's revocation through Android, which
+fetches a CA's revocation list over plain HTTP. The library allows those
+hosts in its own network security config, and an app that sets its own
+`android:networkSecurityConfig` replaces it. Then every certificate
+without an OCSP responder (Let's Encrypt, Google Trust Services) fails
+with `invalid peer certificate: Revoked`. Such an app must carry the
+library's whole `<domain-config>` for the revocation list hosts in its own
+config, next to its own entries, copied in full rather than picked from:
+[`crates/mousse-net-io/tests/data/rustls-platform-verifier-android-0.2.0-nsc.xml`](crates/mousse-net-io/tests/data/rustls-platform-verifier-android-0.2.0-nsc.xml)
+is that list for 0.2.0, and it changes with the library version. After
+`init_android_tls`, `mousse_net_io::android_crl_hosts_blocked` returns
+which of a few sample hosts (`ANDROID_CRL_PROBE_HOSTS`: Let's Encrypt and
+Google Trust Services) the app's config still refuses. A non-empty result
+means the list is missing; an empty one says only that those samples are
+allowed, not that every host of the list is (for example
+`crl3.digicert.com`).
 
 The phone spike found release-only failures in some path renewal, port change
 and candidate timing tests. The same tests passed in debug on the Android
