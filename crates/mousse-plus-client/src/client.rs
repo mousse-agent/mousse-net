@@ -58,6 +58,10 @@ const RETURN_LIFETIME_MAX_SECS: u64 = 3600;
 /// approval and one **Open Mousse** after it. More come only by paste.
 pub const RETURNED_CODES_MAX: u32 = 2;
 
+/// Polls in a row that may send one handoff code without an answer about
+/// it before another queued code goes first.
+const UNANSWERED_SENDS_MAX: u32 = 2;
+
 /// Rejected codes remembered per link.
 const REJECTED_CODES_MAX: usize = 32;
 
@@ -331,6 +335,10 @@ pub struct Plus {
     /// change happen right there).
     #[cfg(test)]
     test_hook: Mutex<Option<TestHook>>,
+    /// The next checked save is made but reported as not made durable, as
+    /// when the rename worked and the folder sync failed (tests).
+    #[cfg(test)]
+    not_durable_next: std::sync::atomic::AtomicBool,
     /// The loopback listener of the pending return link, by link id.
     returning: Mutex<Option<(String, link_return::Serving)>>,
     /// The handoff codes of a return link as this run knows them, by link
@@ -432,6 +440,8 @@ impl Plus {
             link_mutation: Mutex::new(()),
             #[cfg(test)]
             test_hook: Mutex::new(None),
+            #[cfg(test)]
+            not_durable_next: std::sync::atomic::AtomicBool::new(false),
             returning: Mutex::new(None),
             handoff: Mutex::new(None),
             wake: tokio::sync::Notify::new(),
@@ -513,6 +523,16 @@ impl Plus {
                 e.in_place,
             )
         })?;
+        #[cfg(test)]
+        if self
+            .not_durable_next
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err((
+                Failure::local("state_file", "folder sync failed (test)"),
+                true,
+            ));
+        }
         Ok(Some(out))
     }
 
@@ -1222,7 +1242,23 @@ impl Plus {
         // with the link they belong to.
         let ended = {
             let mut slot = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
-            let ended = self.update(|f| f.link.take().map(|l| l.id))?;
+            let mut taken = None;
+            let ended = match self.update_checked(|f| {
+                taken = f.link.take().map(|l| l.id);
+                Some(())
+            }) {
+                Ok(_) => taken,
+                // Replaced but not made durable: every reader sees the link
+                // gone now, so its listener goes too (a retry finds no link
+                // and would leave it).
+                Err((e, true)) => {
+                    (self.log)(&format!(
+                        "Plus link: the cancel is saved but not made durable: {e}"
+                    ));
+                    taken
+                }
+                Err((e, false)) => return Err(e),
+            };
             *slot = None;
             ended
         };
@@ -1267,10 +1303,13 @@ impl Plus {
     async fn poll_link(self: &Arc<Self>) -> bool {
         let mut backoff = Backoff::new(&self.settings);
         // The handoff code of a poll Plus gave no state for (lost, refused,
-        // or an answer without one), with its link id: the next poll of
-        // that link sends it again, whatever came meanwhile
-        // (docs/phase34-design.md, "Return link").
-        let mut unanswered: Option<(String, String)> = None;
+        // or an answer without one), with its link id and how many polls in
+        // a row sent it so: the next poll of that link sends it once more,
+        // whatever came meanwhile; after a second such poll another code
+        // goes first (docs/phase34-design.md, "Return link"). Plus counts a
+        // wrong code each time it reads it, so a stale code whose answers
+        // are lost must not spend the five wrong tries while another waits.
+        let mut unanswered: Option<(String, String, u32)> = None;
         loop {
             let Some(link) = self.load().link else {
                 return false;
@@ -1293,20 +1332,24 @@ impl Plus {
                 return false;
             }
             // Key 4 only for a return link: the code of an unanswered poll
-            // again, else the first code not yet tried.
+            // once more, else the first code not yet tried (after a code
+            // went unanswered twice, the first other one).
             let handoff = match link.browser_url {
                 Some(_) => {
                     let codes = self.codes_of(&link).codes;
                     match &unanswered {
-                        Some((of, code)) if *of == link.id && codes.contains(code) => {
-                            Some(code.clone())
+                        Some((of, code, sent)) if *of == link.id && codes.contains(code) => {
+                            if *sent < UNANSWERED_SENDS_MAX {
+                                Some(code.clone())
+                            } else {
+                                codes.iter().find(|c| *c != code).or(Some(code)).cloned()
+                            }
                         }
                         _ => codes.first().cloned(),
                     }
                 }
                 None => None,
             };
-            unanswered = handoff.clone().map(|code| (link.id.clone(), code));
             let body = match proto::link_poll(&*key, &id, self.now(), handoff.as_deref()) {
                 Ok(body) => body,
                 Err(e) => {
@@ -1317,6 +1360,14 @@ impl Plus {
                     continue;
                 }
             };
+            // Counted as unanswered until Plus says otherwise.
+            unanswered = handoff.clone().map(|code| {
+                let sent = match &unanswered {
+                    Some((of, c, sent)) if *of == link.id && *c == code => sent + 1,
+                    _ => 1,
+                };
+                (link.id.clone(), code, sent)
+            });
             let polled = tokio::time::Instant::now();
             // A code that comes back may cut the wait short only after a
             // plain pending answer, never a retry-after or a backoff.
@@ -2548,6 +2599,24 @@ mod tests {
             .map(|e| e["state"].clone())
             .collect();
         assert_eq!(states, vec![json!("denied")]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A cancel whose save was made but not made durable has still taken
+    /// the link away, and stops its listener (a retry would find no link).
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancel_not_made_durable_stops_its_listener() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(60_000);
+        let (plus, _rx, dir) = standin_client(&standin, "cancelsync");
+        let link = plus.link_start().await.unwrap();
+        assert_eq!(plus.return_listener().unwrap().0, link.id);
+        plus.not_durable_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        plus.link_cancel().unwrap();
+        assert!(plus.pending_link().is_none());
+        assert_eq!(plus.return_listener(), None);
         let _ = fs::remove_dir_all(&dir);
     }
 

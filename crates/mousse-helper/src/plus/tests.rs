@@ -1169,6 +1169,40 @@ async fn a_code_plus_refuses_for_good_is_dropped() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A code whose answers are lost goes out once more, then a code pasted
+/// meanwhile goes first: lost answers can't spend the wrong tries on a
+/// stale code while another waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_unanswered_twice_lets_a_waiting_code_go_first() {
+    let standin = PlusStandIn::start();
+    let dir = temp_dir("returnstale");
+    let (plus, mut rx) = open(&standin, &dir);
+    let (_link, code) = approved_waiting(&standin, &plus).await;
+    let stale = if code == "BCDFGHJK" {
+        "CDFGHJKL"
+    } else {
+        "BCDFGHJK"
+    };
+    standin.lose_coded_poll_answers(2);
+    plus.link_code(stale).unwrap();
+    until("the stale code's first poll", || {
+        standin.poll_codes().contains(&Some(stale.to_owned()))
+    })
+    .await;
+    plus.link_code(&code).unwrap();
+    assert_eq!(
+        wait_for_event(&mut rx, "plus.link").await["state"],
+        "approved"
+    );
+    let sent: Vec<String> = standin.poll_codes().into_iter().flatten().collect();
+    assert_eq!(
+        sent,
+        vec![stale.to_owned(), stale.to_owned(), code],
+        "{sent:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A handoff code is kept in `plus.json`: a poll that did not receive it
 /// (another run on the same folder, as after a restart) sends it.
 #[tokio::test(flavor = "multi_thread")]

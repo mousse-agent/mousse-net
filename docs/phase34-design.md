@@ -299,7 +299,11 @@ code as above.
    one **Open Mousse**). Bogus codes can so cost at most two wrong tries,
    never the link. A poll whose answer is lost, a server error (5xx), a
    pace or signature refusal (401, 408, 429), or an answer with no state
-   is sent again with the same code, even if a code was pasted meanwhile.
+   is sent again with the same code once, even if a code was pasted
+   meanwhile; if that one goes unanswered too, another queued code goes
+   first (the code stays queued for later). Plus counts a wrong code each
+   time it reads one, so lost answers can't spend the five wrong tries on
+   one stale code while another waits.
    An explicit `pending` (state 0) or another 4xx refusal (such as 400
    `invalid`) refuses the code: it is dropped and the next one goes out. A new code cuts the poll's wait
    short only after a plain `pending`, never a `retry after` or a backoff,
