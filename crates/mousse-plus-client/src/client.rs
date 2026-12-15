@@ -81,17 +81,42 @@ pub enum Failure {
     Plus(PlusError),
     /// Plus answered something this build cannot read.
     Bad(String),
-    /// A local failure (key store, files).
-    Local(String),
     /// No link through the browser is waiting for a code.
     NoLink,
     /// A pasted code that is not 8 characters from the code alphabet.
     BadCode,
     /// A pasted code Plus already refused for this link.
     CodeRejected,
+    /// A local failure (key store, files): a reason code the app can show,
+    /// and what happened. Neither carries a secret. The codes:
+    ///
+    /// - `plus_key_create`: a new Plus key could not be made or stored (the
+    ///   OS keystore refused it, or its file could not be written).
+    /// - `plus_key_load`: the stored Plus key could not be read.
+    /// - `plus_key_set_aside`: a lost Plus key could not be set aside.
+    /// - `plus_key_sign`: the Plus key did not sign.
+    /// - `state_file`: a state file could not be written or read.
+    /// - `state`: stored state is not usable.
+    ///
+    /// The helper adds its own (`account_key`, `account_state`, `too_large`,
+    /// `link_moved`).
+    Local(&'static str, String),
 }
 
 impl Failure {
+    /// A [`Failure::Local`].
+    pub fn local(code: &'static str, detail: impl Into<String>) -> Self {
+        Failure::Local(code, detail.into())
+    }
+
+    /// The reason code of a [`Failure::Local`], which the app can show.
+    pub fn local_code(&self) -> Option<&'static str> {
+        match self {
+            Failure::Local(code, _) => Some(code),
+            _ => None,
+        }
+    }
+
     /// The error word the app channel uses.
     pub fn word(&self) -> String {
         match self {
@@ -101,7 +126,7 @@ impl Failure {
             Failure::Plus(e) if e.code.is_empty() => "plus_error".into(),
             Failure::Plus(e) => e.code.clone(),
             Failure::Bad(_) => "bad_answer".into(),
-            Failure::Local(_) => "local".into(),
+            Failure::Local(..) => "local".into(),
             Failure::NoLink => "no_link".into(),
             Failure::BadCode => "bad_code".into(),
             Failure::CodeRejected => "code_rejected".into(),
@@ -147,7 +172,7 @@ impl std::fmt::Display for Failure {
             Failure::Transport(e) => write!(f, "{e}"),
             Failure::Plus(e) => write!(f, "{e}"),
             Failure::Bad(e) => write!(f, "{e}"),
-            Failure::Local(e) => f.write_str(e),
+            Failure::Local(_, e) => f.write_str(e),
             Failure::NoLink => f.write_str("no sign-in through the browser is waiting for a code"),
             Failure::BadCode => f.write_str("that is not a sign-in code"),
             Failure::CodeRejected => f.write_str("Plus did not accept that code"),
@@ -459,8 +484,10 @@ impl Plus {
         let mut file = self.load();
         let out = change(&mut file);
         file.version = 1;
-        let bytes = serde_json::to_vec(&file).map_err(|e| Failure::Local(e.to_string()))?;
-        write_atomic(&self.path(), &bytes).map_err(|e| Failure::Local(e.to_string()))?;
+        let bytes =
+            serde_json::to_vec(&file).map_err(|e| Failure::local("state_file", e.to_string()))?;
+        write_atomic(&self.path(), &bytes)
+            .map_err(|e| Failure::local("state_file", format!("{PLUS_FILE}: {e}")))?;
         Ok(out)
     }
 
@@ -478,10 +505,14 @@ impl Plus {
             return Ok(None);
         };
         file.version = 1;
-        let bytes =
-            serde_json::to_vec(&file).map_err(|e| (Failure::Local(e.to_string()), false))?;
-        write_atomic_checked(&self.path(), &bytes)
-            .map_err(|e| (Failure::Local(e.error.to_string()), e.in_place))?;
+        let bytes = serde_json::to_vec(&file)
+            .map_err(|e| (Failure::local("state_file", e.to_string()), false))?;
+        write_atomic_checked(&self.path(), &bytes).map_err(|e| {
+            (
+                Failure::local("state_file", format!("{PLUS_FILE}: {}", e.error)),
+                e.in_place,
+            )
+        })?;
         Ok(Some(out))
     }
 
@@ -517,9 +548,11 @@ impl Plus {
             }
             loaded => loaded,
         };
-        match loaded {
-            KeyLoad::Key(key) => Ok(key),
-            KeyLoad::Failed(e) => Err(e),
+        let made = match loaded {
+            KeyLoad::Key(key) => return Ok(key),
+            KeyLoad::Failed(e) => {
+                return Err(Failure::local("plus_key_load", format!("Plus key: {e}")))
+            }
             KeyLoad::None if self.keys.has_set_aside() => {
                 // A start cut short after the set-aside but before the link
                 // was forgotten: the link made with the lost key goes now.
@@ -530,8 +563,11 @@ impl Plus {
                 self.keys.create(true)
             }
             KeyLoad::None | KeyLoad::Lost(_) => self.keys.create(false),
-        }
-        .map_err(|e| Failure::Local(format!("Plus key: {e}")))
+        };
+        made.map_err(|e| {
+            (self.log)(&format!("the Plus key could not be made: {e}"));
+            Failure::local("plus_key_create", format!("Plus key: {e}"))
+        })
     }
 
     /// The Plus key is lost: forget the link here, as an unlink does, so
@@ -544,7 +580,7 @@ impl Plus {
         self.forget_link()?;
         self.keys
             .set_aside(self.now())
-            .map_err(|e| Failure::Local(format!("Plus key: {e}")))
+            .map_err(|e| Failure::local("plus_key_set_aside", format!("Plus key: {e}")))
     }
 
     /// Whoever binds work to the link (account trust) is told before the
@@ -682,7 +718,7 @@ impl Plus {
         unhex(&id)
             .ok()
             .and_then(|b| b.try_into().ok())
-            .ok_or_else(|| Failure::Local("stored endpoint id".into()))
+            .ok_or_else(|| Failure::local("state", "stored endpoint id"))
     }
 
     /// A bearer token for the linked endpoint; with `only`, for that
@@ -707,7 +743,7 @@ impl Plus {
         let nonce = random_bytes::<16>();
         let body =
             proto::token_request(&*key, &endpoint, &self.transport.origin().text, now, &nonce)
-                .map_err(|e| Failure::Local(format!("Plus key: {e}")))?;
+                .map_err(|e| Failure::local("plus_key_sign", format!("Plus key: {e}")))?;
         let answer = self.call("/v1/token", Some(&body), None).await?;
         let token = answer.text(1)?;
         let expires = answer.uint(2)?;
@@ -2647,6 +2683,105 @@ mod tests {
         assert_eq!(codes(), vec![b, a]);
         plus.link_code(b).unwrap();
         assert_eq!(codes(), vec![b, a]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A Plus key store that has no key, refuses the first `refusals`
+    /// creations, and loads as `load_fails` says.
+    struct RefusingKeys {
+        key: SoftwareKey,
+        refusals: Arc<std::sync::atomic::AtomicUsize>,
+        made: Arc<std::sync::atomic::AtomicBool>,
+        load_fails: bool,
+    }
+
+    impl PlusKeyStore for RefusingKeys {
+        fn load(&self) -> KeyLoad {
+            use std::sync::atomic::Ordering;
+            if self.load_fails {
+                KeyLoad::Failed("keystore: the item could not be read".into())
+            } else if self.made.load(Ordering::SeqCst) {
+                KeyLoad::Key(Arc::new(self.key.clone()))
+            } else {
+                KeyLoad::None
+            }
+        }
+        fn has_set_aside(&self) -> bool {
+            false
+        }
+        fn create(&self, _fresh: bool) -> Result<Arc<dyn PlusSigner>, String> {
+            use std::sync::atomic::Ordering;
+            if self
+                .refusals
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err("keystore: Platform secure storage failure: DBus error: \
+                     Client public key size is invalid"
+                    .into());
+            }
+            self.made.store(true, Ordering::SeqCst);
+            Ok(Arc::new(self.key.clone()))
+        }
+        fn set_aside(&self, _now: u64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A Plus key the keystore would not store fails the start before
+    /// anything goes to Plus, as a local failure named `plus_key_create`;
+    /// the next start makes the key and goes on. A key that can't be read
+    /// is `plus_key_load`.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plus_key_the_keystore_refused_is_a_named_local_failure() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        let standin = crate::standin::PlusStandIn::start();
+        let open = |tag: &str, load_fails: bool| {
+            let dir = std::env::temp_dir().join(format!(
+                "mousse-plus-client-{tag}-{}-{}",
+                std::process::id(),
+                hex(&random_bytes::<4>())
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let keys = RefusingKeys {
+                key: SoftwareKey::generate(&mut mousse_net_io::rng::os_rng()),
+                refusals: Arc::new(AtomicUsize::new(1)),
+                made: Arc::new(AtomicBool::new(false)),
+                load_fails,
+            };
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let plus = Plus::open(
+                Some(&standin.url()),
+                &dir,
+                Arc::new(mousse_net_io::SystemClock::new()),
+                Box::new(keys),
+                Settings::default(),
+                crate::no_log(),
+                tx,
+            )
+            .unwrap()
+            .unwrap();
+            (plus, dir)
+        };
+        let (plus, dir) = open("refused", false);
+        let e = plus.link_start().await.unwrap_err();
+        assert_eq!(e.word(), "local");
+        assert_eq!(e.local_code(), Some("plus_key_create"));
+        assert!(
+            e.to_string().contains("Client public key size is invalid"),
+            "{e}"
+        );
+        assert_eq!(standin.request_count("/v1/link/start"), 0);
+        // Nothing is kept from the refusal: the next start makes the key.
+        plus.link_start().await.unwrap();
+        assert_eq!(standin.request_count("/v1/link/start"), 1);
+        let _ = fs::remove_dir_all(&dir);
+
+        let (plus, dir) = open("unreadable", true);
+        let e = plus.link_start().await.unwrap_err();
+        assert_eq!(e.local_code(), Some("plus_key_load"));
+        assert_eq!(standin.request_count("/v1/link/start"), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 

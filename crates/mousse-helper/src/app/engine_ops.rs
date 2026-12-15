@@ -134,8 +134,16 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
     shared.event(out);
 }
 
+/// A failed `plus.*` op: `error` is the word, `reason` the text, and a
+/// local failure also names what failed in `local` (a reason code the app
+/// can show, no secrets; the codes are listed in docs/phase1a-design.md
+/// §2.3 and on `Failure::Local`).
 fn failure(id: &Value, e: &crate::plus::Failure) -> Value {
-    error(id, &e.word(), e.to_string())
+    let mut out = error(id, &e.word(), e.to_string());
+    if let Some(code) = e.local_code() {
+        out["local"] = Value::from(code);
+    }
+    out
 }
 
 /// `plus.*`. Answers that need Plus run in the background; the reply comes
@@ -201,4 +209,26 @@ fn plus_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, Val
 /// Whether a stored role is `owner`.
 pub fn is_owner(stored: &str) -> bool {
     super::pairing::role_text(stored) == mousse_net_core::grants::Role::OWNER
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plus::Failure;
+
+    /// A local failure names what failed, beside its text.
+    #[test]
+    fn a_local_failure_names_what_failed() {
+        let id = Value::from(4);
+        let e = Failure::local("plus_key_create", "Plus key: keystore: refused");
+        let out = failure(&id, &e);
+        assert_eq!(out["re"], 4);
+        assert_eq!(out["error"], "local");
+        assert_eq!(out["local"], "plus_key_create");
+        assert_eq!(out["reason"], "Plus key: keystore: refused");
+        // Other failures have no code.
+        let out = failure(&id, &Failure::NotLinked);
+        assert_eq!(out["error"], "not_linked");
+        assert!(out.get("local").is_none());
+    }
 }

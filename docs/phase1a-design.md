@@ -260,6 +260,23 @@ and a final write stalled on credit with FIN queued behind it.
 Requests carry `id`. Replies are `{re, ...}` or `{re, error, reason}`.
 Events carry `ev`.
 
+A failed `plus.*` request whose `error` is `local` (a failure on this
+device, before or apart from Plus) also carries `local`, a reason code the
+app can show; `reason` is the text. Neither carries a secret. The codes:
+
+| `local` | What failed |
+|---|---|
+| `plus_key_create` | A new Plus key could not be made or stored (the OS keystore refused it, or its file could not be written). |
+| `plus_key_load` | The stored Plus key could not be read. |
+| `plus_key_set_aside` | A lost Plus key could not be set aside. |
+| `plus_key_sign` | The Plus key did not sign. |
+| `state_file` | A state file could not be written or read. |
+| `state` | Stored state is not usable (for example the stored endpoint id). |
+| `account_key` | Helper only: the account agreement key could not be made or read. |
+| `account_state` | Helper only: the account trust state is damaged or a member statement could not be made. |
+| `too_large` | Helper only: a manifest or removal is too large for its slot or mail. |
+| `link_moved` | Helper only: the Plus link moved on while the request ran. |
+
 - **Session:** `hello`, `config.set {name}`, `shutdown`.
 - **Host:** `invite.create` returns `{invitation, uri, routes, expires_at}`.
   - Also `invite.cancel` and `approval.answer {request, yes}`.
