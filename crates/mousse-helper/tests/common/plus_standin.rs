@@ -1959,6 +1959,21 @@ impl PlusStandIn {
         self.s().slots.get(&slot).map(|s| s.ciphertext.clone())
     }
 
+    /// The endpoints that own an inbox.
+    pub fn inbox_owners(&self) -> Vec<[u8; 16]> {
+        self.s().inboxes.values().map(|i| i.owner).collect()
+    }
+
+    /// The endpoints linked now.
+    pub fn linked_endpoints(&self) -> Vec<[u8; 16]> {
+        self.s()
+            .endpoints
+            .iter()
+            .filter(|(_, e)| e.linked)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// Every deposit tag registered in any inbox.
     pub fn inbox_tags(&self) -> Vec<[u8; 16]> {
         self.s()
@@ -2388,6 +2403,16 @@ impl PlusStandIn {
             .leases
             .iter()
             .map(|(id, l)| (*id, l.relay, l.handle, l.class, l.done))
+            .collect()
+    }
+
+    /// Every handle given an admission token, with the endpoint it was
+    /// admitted for: `(handle, endpoint)`.
+    pub fn handle_owners(&self) -> Vec<([u8; 32], [u8; 16])> {
+        self.s()
+            .handles
+            .iter()
+            .map(|(h, x)| (*h, x.endpoint))
             .collect()
     }
 

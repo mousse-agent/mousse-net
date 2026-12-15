@@ -25,6 +25,15 @@
 //! leaves the manifest, and only then is the new relay funded
 //! ([`crate::plus::relay_move`]).
 //!
+//! **One link.** The state is kept for the Plus endpoint it was made
+//! under (`endpoint` in both files). Plus gives each endpoint its own
+//! handles, tokens and blocks, and a handle stays with the endpoint that
+//! was admitted for it. So when this computer is linked again (signed out
+//! and back in here, or unlinked on the website meanwhile) as a new
+//! endpoint, or the files name none, both files start over: a new
+//! registration key, a new token and new blocks for the new endpoint,
+//! never the old endpoint's handle, which Plus no longer funds.
+//!
 //! **Directory slots (§B.12).** A caller whose routes all fail reads the
 //! host's directory slot (at most once per `MOUSSE_NET_PLUS_SLOT_READ_SECS`)
 //! and keeps the manifest in it if the pinned host signed it and it is
@@ -82,6 +91,9 @@ pub struct HostedRelay {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct HostedFile {
     version: u32,
+    /// The Plus endpoint this state was made under (hex).
+    #[serde(default)]
+    endpoint: Option<String>,
     /// The funded relay.
     #[serde(default)]
     home: Option<HostedRelay>,
@@ -130,6 +142,9 @@ struct LeaseEntry {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct LeasesFile {
     version: u32,
+    /// The Plus endpoint these handles were admitted for (hex).
+    #[serde(default)]
+    endpoint: Option<String>,
     #[serde(default)]
     handles: std::collections::BTreeMap<String, LeaseEntry>,
 }
@@ -264,6 +279,57 @@ fn save(shared: &Shared, file: &HostedFile) {
     }
 }
 
+/// Start the hosted state over when it was made under another Plus
+/// endpoint than `endpoint` (or names none): the old endpoint's handles,
+/// tokens and blocks are not this link's. Returns whether it started over.
+fn bind_to_link(shared: &Shared, endpoint: &str) -> bool {
+    if cfg!(mousse_control = "hosted-state-outlives-link") {
+        // Must-fail control (tests only): a new link reuses the old state.
+        return false;
+    }
+    let file = load(shared);
+    let mut fresh = false;
+    if file.endpoint.as_deref() != Some(endpoint) {
+        save(
+            shared,
+            &HostedFile {
+                endpoint: Some(endpoint.to_owned()),
+                ..HostedFile::default()
+            },
+        );
+        fresh = true;
+    }
+    {
+        let _io = LEASES_IO.lock().unwrap_or_else(|e| e.into_inner());
+        if leases_load(shared).endpoint.as_deref() != Some(endpoint) {
+            let file = LeasesFile {
+                version: 1,
+                endpoint: Some(endpoint.to_owned()),
+                handles: Default::default(),
+            };
+            match serde_json::to_vec(&file) {
+                Ok(bytes) => {
+                    if let Err(e) = write_atomic(&leases_path(shared), &bytes) {
+                        applog::line(format!("hosted relays: saving held blocks failed: {e}"));
+                    }
+                }
+                Err(e) => applog::line(format!("hosted relays: {e}")),
+            }
+            fresh = true;
+        }
+    }
+    fresh
+}
+
+/// The Plus endpoint this computer is linked as now (hex).
+fn linked_endpoint(shared: &Shared) -> Option<String> {
+    shared
+        .engine
+        .plus()
+        .and_then(|p| p.endpoint_id())
+        .map(|e| hex(&e))
+}
+
 fn new_salt() -> String {
     hex(&random_bytes::<16>())
 }
@@ -287,6 +353,15 @@ fn endpoints(relay: &HostedRelay) -> Vec<RelayEndpoint> {
 /// relay's handle.
 pub fn manifest_routes(shared: &Shared) -> Vec<ManifestRoute> {
     let file = load(shared);
+    // Another link's handles are not this one's routes (until the next
+    // step starts the state over).
+    if let Some(linked) = linked_endpoint(shared) {
+        if file.endpoint.as_deref() != Some(linked.as_str())
+            && !cfg!(mousse_control = "hosted-state-outlives-link")
+        {
+            return Vec::new();
+        }
+    }
     let t = now();
     let mut routes = Vec::new();
     for relay in file.home.iter().chain(file.staged.iter()) {
@@ -411,6 +486,22 @@ fn new_relay(f: &FleetRelay, t: u64) -> HostedRelay {
 /// One pass: the fleet, the home relay, a move, rotation and overlaps,
 /// then the registrations that should run.
 async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
+    let Some(endpoint) = plus.endpoint_id().map(|e| hex(&e)) else {
+        return;
+    };
+    if bind_to_link(shared, &endpoint) {
+        // A new link: the old link's registrations release and end, and
+        // nothing of their runtime carries over.
+        stop_all(shared);
+        {
+            let mut rt = guard(&shared.relay.hosted);
+            rt.moving = None;
+            rt.funding_waited = false;
+        }
+        applog::line("hosted relays: a new Plus link, starting over");
+        // The mailbox is the link's too: sync it now, not at the next poll.
+        shared.engine.mail_kick();
+    }
     read_fleet(shared, plus).await;
     let Some(fleet) = guard(&shared.relay.hosted).fleet.clone() else {
         return;

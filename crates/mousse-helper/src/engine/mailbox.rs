@@ -11,6 +11,11 @@
 //! message is acted on and acknowledged whatever the result. When a
 //! pairing's grant goes, its slot is deleted and its tag leaves the set.
 //!
+//! The state is kept for the Plus endpoint it was made under: Plus drops
+//! an endpoint's inbox and slots when it is unlinked, so a new link (signed
+//! out and back in, or unlinked on the website meanwhile) starts over with
+//! a new inbox, token set and slots.
+//!
 //! **Caller (admin device).** A removal for a host it is not connected to
 //! is sealed with that pairing's mail key and deposited with its deposit
 //! token, after reading the host's inbox id from its slot. A slot counts
@@ -83,6 +88,9 @@ struct SlotRecord {
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 struct MailboxFile {
     version: u32,
+    /// The Plus endpoint this state was made under (hex).
+    #[serde(default)]
+    endpoint: Option<String>,
     /// The inbox id (hex), drawn once.
     #[serde(default)]
     inbox: Option<String>,
@@ -142,6 +150,32 @@ impl HostMail {
         }
     }
 
+    /// Start over when the state was made under another Plus endpoint
+    /// than the one linked now (or names none): that endpoint's inbox and
+    /// slots are gone at Plus. Nothing happens while not linked.
+    fn bind(&self, plus: &Plus) -> Result<(), Failure> {
+        let Some(endpoint) = plus.endpoint_id().map(|e| hex(&e)) else {
+            return Ok(());
+        };
+        if cfg!(mousse_control = "mailbox-outlives-link") {
+            // Must-fail control (tests only): a new link reuses the old
+            // inbox, token set and slots.
+            return Ok(());
+        }
+        let _l = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if load(&self.path)?.endpoint.as_deref() == Some(endpoint.as_str()) {
+            return Ok(());
+        }
+        applog::line("mail: a new Plus link, starting the mailbox over");
+        save(
+            &self.path,
+            &MailboxFile {
+                endpoint: Some(endpoint),
+                ..MailboxFile::default()
+            },
+        )
+    }
+
     /// The inbox id, drawn and stored on first use.
     pub fn inbox_id(&self) -> Result<[u8; 32], Failure> {
         let _l = self.lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -160,6 +194,7 @@ impl HostMail {
     /// Bring Plus in line: the inbox's token set, every pairing's slot,
     /// and no slot for a pairing that is gone.
     pub async fn sync(&self, plus: &Plus, pairs: &dyn PairSource) -> Result<(), Failure> {
+        self.bind(plus)?;
         let inbox = self.inbox_id()?;
         let pairings = pairs.host_pairings();
         // Gone pairings first: their slots free their places at Plus, so a
@@ -354,6 +389,7 @@ impl HostMail {
         engine: &Engine,
         pairs: &dyn PairSource,
     ) -> Result<usize, Failure> {
+        self.bind(plus)?;
         let inbox = self.inbox_id()?;
         let keys: Vec<([u8; 16], PairSecret)> = pairs
             .host_pairings()

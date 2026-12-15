@@ -159,7 +159,7 @@ env = { RUSTFLAGS = '--cfg mousse_control="removal-unsigned"' }
 
 [[check]]
 id = "phase4.helper-plus"
-title = "Sign-in with a typed code survives a lost answer; account and usage shown from disk while Plus is down; lease request ids stored and reused across a restart; prefetch at the threshold with one current and one pending; bulk pauses alone on a failed refill; a refused block is presented again, or a new one asked for once it expired; a relay move releases before it funds the new relay; end to end on real hosted relays: admission, funded calls with prefetch on LEASE_STATUS, handle rotation releasing the old handle, and a move to another relay"
+title = "Sign-in with a typed code survives a lost answer; account and usage shown from disk while Plus is down; lease request ids stored and reused across a restart; prefetch at the threshold with one current and one pending; bulk pauses alone on a failed refill; a refused block is presented again, or a new one asked for once it expired; a relay move releases before it funds the new relay; end to end on real hosted relays: admission, funded calls with prefetch on LEASE_STATUS, handle rotation releasing the old handle, a move to another relay, and a computer linked again as a new endpoint getting its own handle, blocks and inbox"
 plan = "docs/phase34-design.md A.3 to A.8, B.10, B.11 and F.1 (E-L2)"
 targets = ["windows-x64", "macos-arm64"]
 min_tests = 28
@@ -190,13 +190,35 @@ breaks = "a relay move asks Plus to fund the new relay while the old one still h
 env = { RUSTFLAGS = '--cfg mousse_control="fund-two-relays"' }
 
 [[check.control]]
+name = "hosted-state-outlives-link"
+breaks = "a computer linked again reuses the old endpoint's handle and token, so Plus funds nothing"
+env = { RUSTFLAGS = '--cfg mousse_control="hosted-state-outlives-link"' }
+
+[[check.control]]
 name = "pause-all-classes"
 breaks = "a failed bulk refill pauses interactive too"
 env = { RUSTFLAGS = '--cfg mousse_control="pause-all-classes"' }
 
 [[check]]
+id = "phase4.plus-unlink"
+title = "A device unlinked on the website signs out: an unlink Plus refuses as signed out (401) or whose endpoint it no longer knows (not_found) clears the local link and succeeds, saying already_unlinked; any other refusal keeps the link"
+plan = "docs/phase34-design.md A.3 (Leaving a Plus URL, Signing out after the website unlinked)"
+targets = ["linux-x64"]
+min_tests = 1
+
+[[check.local]]
+target = "linux-x64"
+host = "linux-x86_64"
+command = ["cargo", "test", "-p", "mousse-plus-client", "--features", "standin", "--lib", "an_unlink_after_the_website_unlinked", "--no-fail-fast"]
+
+[[check.control]]
+name = "unlink-refused-keeps-link"
+breaks = "a device unlinked on the website can never sign out: the refused unlink keeps the local link"
+env = { RUSTFLAGS = '--cfg mousse_control="unlink-refused-keeps-link"' }
+
+[[check]]
 id = "phase4.directory"
-title = "Slots per pairing from the pair secret; a removed pairing's slot and token go, also at the slot quota and at once, and its slot id stays unreadable; a lost slot write is written again; mail reaches an offline host; a swapped slot, a manifest another key signed (Manifest::open) and a removal Plus deposited itself are refused; a Plus that repeats its pages cannot hold the fetch; an offline caller finds a rotated route in its slot"
+title = "Slots per pairing from the pair secret; a removed pairing's slot and token go, also at the slot quota and at once, and its slot id stays unreadable; a lost slot write is written again; mail reaches an offline host; a swapped slot, a manifest another key signed (Manifest::open) and a removal Plus deposited itself are refused; a Plus that repeats its pages cannot hold the fetch; an offline caller finds a rotated route in its slot; a computer linked again as a new endpoint makes a new inbox"
 plan = "docs/phase34-design.md A.5, A.6, A.13, B.12 and F.1 (E-L3)"
 targets = ["windows-x64", "linux-x64"]
 min_tests = 16
@@ -220,6 +242,11 @@ env = { RUSTFLAGS = '--cfg mousse_control="keep-removed-slot"' }
 name = "unpinned-manifest"
 breaks = "a slot's manifest counts without the pinned host's signature"
 env = { RUSTFLAGS = '--cfg mousse_control="unpinned-manifest"' }
+
+[[check.control]]
+name = "mailbox-outlives-link"
+breaks = "a computer linked again keeps the old endpoint's inbox, token set and slots, so its inbox is never made"
+env = { RUSTFLAGS = '--cfg mousse_control="mailbox-outlives-link"' }
 
 [[check.control]]
 name = "trust-from-plus"

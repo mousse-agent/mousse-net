@@ -347,6 +347,19 @@ code as above.
      asked of it answers `closed`, and an unlink whose answer comes after
      the close answers `unlinked_not_saved` (Plus unlinked, the folder
      still holds the link, which Plus then refuses as signed out).
+   - **Signing out after the website unlinked:** an unlink that Plus
+     refuses as signed out (`unauthorized`, also with a fresh token) or
+     whose endpoint it no longer knows (`not_found`) is done here too:
+     the local link is cleared and the answer is success, with
+     `already_unlinked: true` in the `plus.link` event. Any other
+     refusal keeps the link.
+   - **Linking again:** Plus makes a new endpoint, which owns none of
+     the old endpoint's handles and has none of its inbox or slots. The
+     hosted relay state (`hosted.json`, `hosted-leases.json`) and the
+     mailbox (`mailbox.json`) name the endpoint they were made under,
+     and start over for a new one: a new registration key, token and
+     blocks, and a new inbox, token set and slots. Files that name no
+     endpoint (from before this) start over once too.
 10. **Results:** a result is stored before the app hears it; a save
    that fails is tried again with the same answer, and the link stays
    pending meanwhile. A result for a link no longer stored (a new start
