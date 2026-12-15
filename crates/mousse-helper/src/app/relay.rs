@@ -785,10 +785,12 @@ async fn accept_incoming(
     if join {
         guard(&shared.relay.join_circuits).insert(conn.id(), (relay.clone(), salt, circuit));
         let mut status = conn.settled(true).await;
-        if matches!(status, ConnStatus::Live)
-            && !recovery_allows(&shared, &conn)
-            && repair_possible(&shared)
-        {
+        // Decided once, at admission: a grant that came back to finish a
+        // consumed invitation stays admitted even if its recovery entry
+        // goes meanwhile (its caller key landing, from this or an older
+        // connection), and its proof may still start a re-pair.
+        let recovering = recovery_allows(&shared, &conn);
+        if matches!(status, ConnStatus::Live) && !recovering && repair_possible(&shared) {
             // A device the host still grants, but that dropped its own
             // side of the pairing, comes back with a new invitation: its
             // proof on this live connection starts a pairing that
@@ -804,7 +806,7 @@ async fn accept_incoming(
                 };
             }
         }
-        if matches!(status, ConnStatus::Live) && !recovery_allows(&shared, &conn) {
+        if matches!(status, ConnStatus::Live) && !recovering && !recovery_allows(&shared, &conn) {
             // A join circuit admits a pairing (a re-pair included, above),
             // or the grant a consumed invitation made coming back to
             // finish (§B.7); nobody else.
