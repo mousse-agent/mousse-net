@@ -340,6 +340,8 @@ struct State {
     omit_next_poll_state: bool,
     /// Refuse the next link poll with a code with this error.
     fail_next_coded_poll: Option<Fail>,
+    /// Lose the answers to this many next link polls with a code.
+    lose_coded_polls: u32,
     lease_ids: Vec<[u8; 16]>,
     /// The highest API minor served (1: account trust).
     serve_minor: u64,
@@ -476,6 +478,7 @@ impl State {
             poll_codes: Vec::new(),
             omit_next_poll_state: false,
             fail_next_coded_poll: None,
+            lose_coded_polls: 0,
             lease_ids: Vec::new(),
             serve_minor: 1,
             account_epoch: 1,
@@ -619,6 +622,10 @@ impl State {
                     lose = true;
                 }
                 let coded = self.poll_codes.last().is_some_and(Option::is_some);
+                if coded && self.lose_coded_polls > 0 {
+                    self.lose_coded_polls -= 1;
+                    lose = true;
+                }
                 if coded && std::mem::take(&mut self.omit_next_poll_state) {
                     if let Ok(Value::Map(m)) = decode(answer.as_ref().unwrap()) {
                         answer = Ok(map(m.into_iter().filter(|(k, _)| *k != 1).collect()));
@@ -2292,6 +2299,12 @@ impl PlusStandIn {
     /// that carries a handoff code.
     pub fn omit_next_poll_state(&self) {
         self.s().omit_next_poll_state = true;
+    }
+
+    /// Process the next `n` link polls that carry a handoff code fully, and
+    /// lose their answers.
+    pub fn lose_coded_poll_answers(&self, n: u32) {
+        self.s().lose_coded_polls = n;
     }
 
     /// Refuse the next link poll that carries a handoff code with this
