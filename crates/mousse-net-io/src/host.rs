@@ -2737,6 +2737,20 @@ where
         inner.persist()
     }
 
+    /// Account access is off on this computer: every account grant, the
+    /// owner's account choices and `account_auto_allow` go, in one save
+    /// (none when there was nothing). Turned on again, every phone asks.
+    pub fn clear_account_state(&self) -> Result<(), NetError> {
+        let mut inner = lock(&self.shared);
+        let (had, events) = inner.grants.clear_account();
+        inner.apply_grant_events(events);
+        if had {
+            inner.persist()
+        } else {
+            Ok(())
+        }
+    }
+
     /// Remove every account grant and close its connections: this device
     /// left its account, or account access is off. With `forget`, the
     /// owner's account choices go too (the binding ended: a later sign-in
@@ -3107,10 +3121,15 @@ async fn ticker<F: CodeExchangeFactory>(shared: Weak<Shared<F>>) {
         inner.apply_direct(actions, true);
         // The drivers end their holds on time; this is the backstop.
         inner.end_holds(mono);
+        let inner = &mut *inner;
+        let grants = &inner.grants;
         let overdue: Vec<(ConnectionId, ErrorCode)> = inner
             .gates
             .iter_mut()
-            .filter_map(|(conn, gate)| gate.on_timeout(mono).map(|code| (*conn, code)))
+            .filter_map(|(conn, gate)| {
+                gate.refresh_refusal(grants, now);
+                gate.on_timeout(mono).map(|code| (*conn, code))
+            })
             .collect();
         for (conn, code) in overdue {
             inner.send(conn, Cmd::Close(code));
@@ -3134,6 +3153,10 @@ impl<F: CodeExchangeFactory> HostRole<F> {
         let mono = self.shared.clock.mono();
         let mut guard = lock(&self.shared);
         let inner = &mut *guard;
+        // An account phone allowed or blocked while it waited is told so.
+        if let Some(gate) = inner.gates.get_mut(&self.conn) {
+            gate.refresh_refusal(&inner.grants, now);
+        }
         // The join-proof wait first: a proof that arrives after it is
         // refused even if the ticker has not run yet.
         if let Some(code) = inner

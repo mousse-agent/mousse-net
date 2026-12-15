@@ -193,6 +193,11 @@ pub struct ConnectionGate {
     /// the owner's Allow (account trust §15): a refusal for anything but a
     /// join proof says `AWAITING_APPROVAL`.
     awaiting_approval: bool,
+    /// It opened that way (only then does [`ConnectionGate::refresh_refusal`]
+    /// change anything).
+    opened_awaiting: bool,
+    /// Allowed while this connection waited: told `CANCELLED`.
+    allowed_meanwhile: bool,
 }
 
 impl ConnectionGate {
@@ -248,16 +253,35 @@ impl ConnectionGate {
             cancel_attempt: None,
             held: false,
             awaiting_approval,
+            opened_awaiting: awaiting_approval,
+            allowed_meanwhile: false,
         }
     }
 
     /// The code that refuses a peer with no grant: `AWAITING_APPROVAL` for
     /// an account phone waiting for Allow, else `NOT_AUTHORIZED`.
     fn refusal(&self) -> ErrorCode {
-        if self.awaiting_approval {
+        if self.allowed_meanwhile {
+            ErrorCode::Cancelled
+        } else if self.awaiting_approval {
             ErrorCode::AwaitingApproval
         } else {
             ErrorCode::NotAuthorized
+        }
+    }
+
+    /// For a connection that opened as an account phone waiting for Allow
+    /// (account trust §15): what it is told if it is refused now, read
+    /// from `grants` at that moment. Still waiting: `AWAITING_APPROVAL`;
+    /// allowed meanwhile: `CANCELLED` (this connection has no grant; the
+    /// next one does); blocked or gone: `NOT_AUTHORIZED`. Other connections
+    /// are not touched. Call it right before [`ConnectionGate::check`] or
+    /// [`ConnectionGate::on_timeout`].
+    pub fn refresh_refusal(&mut self, grants: &GrantTable, now: UnixTime) {
+        if self.opened_awaiting {
+            self.awaiting_approval = grants.is_account_pending(&self.peer);
+            self.allowed_meanwhile =
+                !self.awaiting_approval && grants.live_grant(&self.peer, now).is_some();
         }
     }
 

@@ -772,6 +772,17 @@ pub async fn run(
     // a `plus.*` request right after `hello` never reads "not set up". Its
     // background work starts below, once the relay client's pairings are
     // there.
+    // Account access off (or no Plus): nothing of it may wait for a later
+    // turn-on, so stored approvals and the auto-allow setting go now
+    // (docs/account-trust-design.md §15).
+    let account_on = plus.is_some() && crate::limits::helper().account_access() == 1;
+    if !account_on {
+        if let Err(e) = engine.host.clear_account_state() {
+            crate::applog::line(format!(
+                "account trust: clearing account state not saved: {e}"
+            ));
+        }
+    }
     if let Some(plus) = &plus {
         engine.attach_plus(plus.clone());
         // Account trust (docs/account-trust-design.md), off by default:

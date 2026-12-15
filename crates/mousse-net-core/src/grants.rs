@@ -1195,6 +1195,19 @@ impl GrantTable {
         self.drop_account()
     }
 
+    /// Account access is off on this computer: every account trace goes,
+    /// the owner's choices and `account_auto_allow` with the grants. Turned
+    /// on again later, every phone is asked again. Whether anything was
+    /// there to clear (so the caller saves only then).
+    pub fn clear_account(&mut self) -> (bool, Vec<GrantEvent>) {
+        let had = self.account_choices.values().next().is_some()
+            || self.account_auto_allow.is_some()
+            || !self.account_pending.is_empty()
+            || self.grants.values().any(|g| g.source != GrantSource::Local);
+        self.account_auto_allow = None;
+        (had, self.forget_account())
+    }
+
     /// The earliest grant expiry, so the caller knows when to call `tick`.
     pub fn next_expiry(&self) -> Option<UnixTime> {
         self.grants
@@ -1894,6 +1907,14 @@ mod account_tests {
             gate.on_timeout(crate::time::Millis(u64::MAX)),
             Some(ErrorCode::AwaitingApproval)
         );
+        // Connections that opened while waiting, refused after the answer:
+        // allowed meanwhile, the next connection will do (`CANCELLED`);
+        // blocked meanwhile, `NOT_AUTHORIZED`.
+        let waiting = |c: u64, t: &mut GrantTable, who: IdentityPublicKey| {
+            crate::authz::ConnectionGate::open(ConnectionId(c), who, t, NOW, crate::time::Millis(0))
+        };
+        let mut allowed_meanwhile = waiting(4, &mut t, id(&w.phone));
+        let mut blocked_meanwhile = waiting(5, &mut t, id(&phone2));
         t.allow_account(
             &id(&w.phone),
             &w.phone.statement().endpoint,
@@ -1901,6 +1922,18 @@ mod account_tests {
             NOW,
         )
         .unwrap();
+        allowed_meanwhile.refresh_refusal(&t, NOW);
+        assert_eq!(
+            allowed_meanwhile.check(crate::authz::Traffic::Stream),
+            crate::authz::Verdict::Close(ErrorCode::Cancelled)
+        );
+        let mut blocked_table = t.clone();
+        blocked_table.deny(id(&phone2), NOW);
+        blocked_meanwhile.refresh_refusal(&blocked_table, NOW);
+        assert_eq!(
+            blocked_meanwhile.on_timeout(crate::time::Millis(u64::MAX)),
+            Some(ErrorCode::NotAuthorized)
+        );
         t.allow_account(&id(&phone2), &phone2.statement().endpoint, client(), NOW)
             .unwrap();
         let g = t.live_grant(&id(&w.phone), NOW).unwrap();
@@ -2196,6 +2229,12 @@ mod account_tests {
         assert_eq!(t.account_choices().count(), 1, "kept when the list ran out");
         t.forget_account();
         assert_eq!(t.account_choices().count(), 0, "forgotten at sign-out");
+        // Access off: the setting goes too, and only then is there
+        // anything to save.
+        t.set_account_auto_allow(Some(client()), NOW);
+        assert!(t.clear_account().0);
+        assert_eq!(t.account_auto_allow(), None);
+        assert!(!t.clear_account().0, "nothing left to clear");
         assert!(
             t.live_grant(&id(&w.phone), NOW).is_some(),
             "the pairing stays"

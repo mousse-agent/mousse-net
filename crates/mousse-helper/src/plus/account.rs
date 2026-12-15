@@ -615,16 +615,19 @@ impl Account {
     /// `denied` when it is blocked here (by any op), else `left` (it left
     /// the list, the list ended, or it was paired).
     pub fn announce(&self, engine: &Engine) {
-        let pending = engine.host.account_pending();
-        let denied: std::collections::BTreeSet<IdentityPublicKey> = engine
-            .host
-            .denials()
-            .into_iter()
-            .map(|d| d.identity)
-            .collect();
         let mut events = Vec::new();
         {
+            // The cards' lock first, then the host's state: an answer
+            // changes both under this lock, so what is read here is never
+            // from before an answer whose card is already gone.
             let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = engine.host.account_pending();
+            let denied: std::collections::BTreeSet<IdentityPublicKey> = engine
+                .host
+                .denials()
+                .into_iter()
+                .map(|d| d.identity)
+                .collect();
             let live: std::collections::BTreeSet<String> = pending
                 .iter()
                 .map(|p| Self::request_of(&p.identity, &p.endpoint))
@@ -2696,6 +2699,103 @@ mod tests {
             serde_json::from_slice(&std::fs::read(dir.join(ACCOUNT_FILE)).unwrap()).unwrap();
         assert_eq!(last_of(&on_disk).unwrap().order.sequence, 8);
         assert!(on_disk.posted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pending account phone blocked through any other grant op (here
+    /// the host's deny, as `grant.deny` or the control socket call it)
+    /// loses its card at once, as `denied`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_block_through_another_op_ends_the_card_as_denied() {
+        use mousse_net_core::grants::OwnerRef;
+        use mousse_net_core::identity::SoftwareKey;
+        use mousse_net_core::pairing::CpaceExchangeFactory;
+        use mousse_net_io::rng::os_rng;
+        use mousse_net_io::{Host, HostConfig, SystemClock};
+        let dir = crate::plus::tests::temp_dir("account-block-other-op");
+        let host_key = SoftwareKey::generate(&mut os_rng());
+        let clock = Arc::new(SystemClock::new());
+        let config = HostConfig {
+            name: "host".into(),
+            state_dir: None,
+            owner: OwnerRef::from_bytes([7; 16]),
+            limits: mousse_net_io::Limits::DEFAULT,
+            clock: clock.clone(),
+            ticket_identity: None,
+            streams: None,
+        };
+        let (host, _events) =
+            Host::new(Arc::new(host_key.clone()), config, CpaceExchangeFactory).unwrap();
+        let removal = crate::revoke::Removal::start(host.clone(), &dir);
+        let (engine, mut rx) = Engine::new(
+            host.clone(),
+            removal,
+            Arc::new(host_key.clone()),
+            clock.clone(),
+            dir.clone(),
+        );
+        // The account lists this computer and a phone it has not allowed.
+        let phone_key = SoftwareKey::generate(&mut os_rng());
+        let now = UnixTime(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        );
+        let member = |k: &SoftwareKey, e: u8, kind| {
+            let st = MemberStatement {
+                account: AccountId([5; 16]),
+                endpoint: EndpointId([e; 16]),
+                plus_key: k.public_key(),
+                identity: k.public_key(),
+                agreement: k.public_key(),
+                kind,
+                issued_at: now,
+            };
+            SignedMember::sign(st, k).unwrap()
+        };
+        let me_m = member(&host_key, 1, AccountKind::Computer);
+        let s = me_m.statement();
+        let me = Me {
+            account: s.account,
+            endpoint: s.endpoint,
+            identity: s.identity,
+            agreement: s.agreement,
+            kind: s.kind,
+        };
+        let not_after = UnixTime(now.0 + 3_600);
+        let list = VerifiedList {
+            order: Order {
+                epoch: 1,
+                sequence: 1,
+            },
+            issued_at: now,
+            not_after,
+            list_not_after: not_after,
+            members: [me_m, member(&phone_key, 2, AccountKind::ClientApp)]
+                .into_iter()
+                .map(|member| mousse_net_core::account::ListMember {
+                    member,
+                    platform: "Android".into(),
+                })
+                .collect(),
+            members_digest: [0; 32],
+        };
+        host.sync_account(&list, &me, None).2.unwrap();
+        let account = Account::new(&dir, KeyStorage::InsecureFile, "test-endpoint", None);
+        account.announce(&engine);
+        let card = rx.recv().await.unwrap();
+        assert_eq!(
+            (card["ev"].clone(), card["kind"].clone()),
+            (json!("approval"), json!("account"))
+        );
+        // Blocked elsewhere: the next look ends the card as denied.
+        host.deny(phone_key.public_key()).unwrap();
+        account.announce(&engine);
+        let ended = rx.recv().await.unwrap();
+        assert_eq!(ended["ev"], "approval.ended", "{ended}");
+        assert_eq!(ended["request"], card["request"]);
+        assert_eq!(ended["reason"], "denied");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

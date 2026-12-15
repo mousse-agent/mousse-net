@@ -377,6 +377,9 @@ today, through `ConnectionGate::open_with_limits` (`io/src/host.rs:1799`).
   no grant (a join proof goes through, so it can still pair, which ends
   the wait), but refuses anything else, or a connection whose proof wait
   runs out, with `AWAITING_APPROVAL` (wire code 18) instead of
+  `NOT_AUTHORIZED`. That code is read at the moment of the refusal: a
+  phone allowed while its connection waited is told `CANCELLED` (the
+  connection has no grant; its next one does), and one blocked meanwhile
   `NOT_AUTHORIZED`. `GrantTable::allow_account(identity, endpoint, role)`
   stores the choice `{identity, account, endpoint, role}` and grants it at
   once. A choice is for one **membership**: the phone's endpoint on the
@@ -386,8 +389,10 @@ today, through `ConnectionGate::open_with_limits` (`io/src/host.rs:1799`).
   (`account_choices`, with `account_auto_allow`); account grants are still
   rebuilt from each list. A choice ends when its membership leaves a valid
   list of that account, when it is denied here, or when the binding ends
-  (signed out, unlinked, the account closed, account access off):
-  `GrantTable::forget_account`. Asking again after a sign-out is the safe
+  (signed out, unlinked, the account closed): `GrantTable::forget_account`.
+  A helper that starts with account access off clears the choices and
+  `account_auto_allow` (`GrantTable::clear_account`, one save), so turning
+  access on again asks for every phone. Asking again after a sign-out is the safe
   side: the next sign-in may be another account, or the same one with new
   memberships; only a list that ran out (`drop_account`) keeps them.
   `set_role` changes an account grant whose stored choice is for its
@@ -864,8 +869,8 @@ access-level choice. **On by default.** This reverses "no prompt" in §1,
   amendment but not necessarily `owner`. Its grants have no stored choice,
   so turning it off makes those phones pending again at once.
 - **Release note:** a helper from before this amendment ignores
-  `account_choices`; run with account access on, it gives every listed
-  phone `owner` again, as before §15. Going back to an older helper
-  undoes the approval rule until this one runs again (the stored choices
-  are kept, and count again).
+  `account_choices` and `account_auto_allow`; run with account access on,
+  it gives every listed phone `owner` again, as before §15. It also drops
+  both the next time it saves `grants.json`, so after going back to an
+  older helper and up again, phones are asked again.
 

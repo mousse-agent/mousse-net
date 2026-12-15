@@ -146,9 +146,19 @@ fn an_account_phone_is_allowed_with_each_role_and_kept_across_restarts() {
     );
     assert_eq!(again["error"], "no_request", "{again}");
 
-    // Later lists: same grants, no new card.
+    // Later lists: same grants, no new card, and an allowed card never
+    // ends again as `left`.
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(app.events("approval").len(), 2);
+    for card in [&a, &b] {
+        let ends: Vec<Value> = app
+            .events("approval.ended")
+            .into_iter()
+            .filter(|e| e["request"] == card["request"])
+            .collect();
+        assert_eq!(ends.len(), 1, "{ends:?}");
+        assert_eq!(ends[0]["reason"], "allowed");
+    }
     assert_eq!(grant_of(&mut app, &client_phone).unwrap()["role"], "client");
 
     // A role change goes through grant.set_role and is kept.
@@ -377,5 +387,38 @@ fn a_sign_out_forgets_the_choices() {
         assert!(Instant::now() < deadline, "asked again after signing in");
         std::thread::sleep(Duration::from_millis(100));
     }
+    assert!(grant_of(&mut app, &phone).is_none());
+}
+
+/// A restart with account access off forgets the approvals: turned on
+/// again, the phone is asked again.
+#[test]
+fn turning_account_access_off_forgets_the_approvals() {
+    let standin = PlusStandIn::start();
+    let end = Endpoint::init("account-access-off");
+    let mut app = computer(&end, &standin);
+    let phone = device(&standin, AccountKind::ClientApp).identity;
+    let card = asked(&app, &phone);
+    app.call(
+        "approval.answer",
+        json!({"request": card["request"], "yes": true, "role": "client"}),
+    );
+    wait_grant(&mut app, &phone, "allowed", |g| g.is_some());
+    drop(app);
+    let url = standin.url();
+    // Off: no account access, and its approvals go.
+    let off: Vec<(&str, &str)> = env(&url)
+        .into_iter()
+        .filter(|(k, _)| *k != "ACCOUNT_ACCESS")
+        .collect();
+    let mut app = end.app("account", &off);
+    app.hello();
+    assert!(grant_of(&mut app, &phone).is_none());
+    drop(app);
+    // On again: the phone asks, and has no access until Allow.
+    let mut app = end.app("account", &env(&url));
+    app.hello();
+    asked(&app, &phone);
+    std::thread::sleep(Duration::from_secs(2));
     assert!(grant_of(&mut app, &phone).is_none());
 }
