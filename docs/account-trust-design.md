@@ -661,13 +661,23 @@ grant (§5.2; owner question 2).
 - Feature `account-access` in the hello reply's `features` (proto stays
   1.2, `helper/src/app/mod.rs:91`); the desktop checks it with `has()`.
 - New ops: `account.status` → `{state: off|unsupported|active|stale|dropped,
-  account, order, notAfter, error?}`; `account.devices` → members with
-  kind, platform, identity, connected, blocked, paired.
+  account, order, notAfter, error?}`; `account.devices` → `{members:
+  [{identity, kind, platform, endpoint, blocked}]}`, the account's other
+  members as the last list named them; `blocked` is true when that
+  identity is denied on this computer (by Block on its card or any other
+  deny).
 - `grants.list` / `peers.list` rows gain `source: 'paired'|'account'`.
 - Events: `account` (status or members changed), `account.joined` (a new
   client app appeared; drives the notice).
 - `grant.remove` on an account grant answers `managed_by_account`;
-  blocking uses the existing deny op.
+  blocking uses the existing deny op. `account.unblock {identity}` lifts
+  it: a phone on the current list is asked again at once (pending, with a
+  new `approval` card and a new `since`), or with `account_auto_allow` on
+  holds its grant as the list gives it; a phone no longer on the list is
+  asked when it returns. It answers `{unblocked}`, `false` when the
+  identity was not blocked (nothing changed); `bad_request` without a hex
+  identity, `store_failed` when lifted but not saved, `account_off` while
+  account access is off.
 - **Approval (2026-12-15):** a pending phone raises the existing
   `approval` event with `kind: "account"`: `{ev: "approval", kind:
   "account", request, identity, device, name, platform, endpoint, since}`.

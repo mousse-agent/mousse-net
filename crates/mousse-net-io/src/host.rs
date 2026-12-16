@@ -2818,11 +2818,13 @@ where
         inner.persist()
     }
 
-    /// Lift a denial. Grants nothing. An error means the change was not
-    /// saved.
+    /// Lift a denial. Grants nothing, except as account auto-allow would:
+    /// an account phone on the current list is pending again at once
+    /// ([`GrantTable::undeny`]). An error means the change was not saved.
     pub fn undeny(&self, identity: &IdentityPublicKey) -> Result<bool, NetError> {
         let mut inner = lock(&self.shared);
-        let lifted = inner.grants.undeny(identity);
+        let now = self.shared.clock.now();
+        let lifted = inner.grants.undeny(identity, now);
         inner.persist()?;
         Ok(lifted)
     }

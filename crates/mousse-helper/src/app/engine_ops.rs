@@ -33,7 +33,7 @@ use serde_json::{Map, Value};
 use super::{error, Shared};
 
 /// The ops handled here.
-pub const OPS: [&str; 14] = [
+pub const OPS: [&str; 15] = [
     "removal.plan",
     "removal.confirm",
     "removal.ask.answer",
@@ -48,6 +48,7 @@ pub const OPS: [&str; 14] = [
     "account.devices",
     "account.pending",
     "account.auto_allow",
+    "account.unblock",
 ];
 
 fn reply(id: &Value, result: Result<Value, String>) -> Value {
@@ -76,7 +77,8 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
         };
         let mut v = match (shared.engine.account(), op) {
             (Some(_), "account.auto_allow") => return account_auto_allow(shared, id, map),
-            (None, "account.auto_allow") => {
+            (Some(_), "account.unblock") => return account_unblock(shared, id, map),
+            (None, "account.auto_allow" | "account.unblock") => {
                 return shared.event(error(&id, "account_off", "account access is off here"));
             }
             (Some(a), "account.status") => {
@@ -85,7 +87,7 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
                 v
             }
             (Some(a), "account.pending") => a.pending(&shared.engine),
-            (Some(a), _) => a.devices(),
+            (Some(a), _) => a.devices(&shared.engine),
             // Off: no setting to show.
             (None, "account.status") => serde_json::json!({"state": "off"}),
             (None, "account.pending") => serde_json::json!({"pending": []}),
@@ -179,6 +181,37 @@ fn account_auto_allow(shared: &Arc<Shared>, id: Value, map: &Map<String, Value>)
     };
     shared.event(out);
     // Applied at once: cards come or go, grants change.
+    if let Some(account) = shared.engine.account() {
+        account.announce(&shared.engine);
+    }
+    shared.event(serde_json::json!({ "ev": "account" }));
+}
+
+/// `account.unblock {identity}` (account trust §15): lift this computer's
+/// block of an account phone. A phone on the current list is asked again
+/// at once (pending, with a new `approval` card; with auto-allow on it
+/// holds its grant as the list gives it). Answers `{unblocked}`: `false`
+/// when it was not blocked (nothing changed). `bad_request` without a hex
+/// identity, `store_failed` when lifted but not saved, `account_off` while
+/// account access is off.
+fn account_unblock(shared: &Arc<Shared>, id: Value, map: &Map<String, Value>) {
+    let Some(Ok(identity)) = map
+        .get("identity")
+        .and_then(Value::as_str)
+        .map(identity_from_hex)
+    else {
+        return shared.event(error(
+            &id,
+            "bad_request",
+            "account.unblock needs identity (hex)",
+        ));
+    };
+    let out = match shared.engine.host.undeny(&identity) {
+        Ok(lifted) => serde_json::json!({"re": id, "unblocked": lifted}),
+        Err(e) => error(&id, "store_failed", e.to_string()),
+    };
+    shared.event(out);
+    // The new card now, not at the next grant change.
     if let Some(account) = shared.engine.account() {
         account.announce(&shared.engine);
     }
