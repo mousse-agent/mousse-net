@@ -33,7 +33,7 @@ use serde_json::{Map, Value};
 use super::{error, Shared};
 
 /// The ops handled here.
-pub const OPS: [&str; 15] = [
+pub const OPS: [&str; 19] = [
     "removal.plan",
     "removal.confirm",
     "removal.ask.answer",
@@ -44,6 +44,10 @@ pub const OPS: [&str; 15] = [
     "plus.link.code",
     "plus.refresh",
     "plus.unlink",
+    "plus.profile.set",
+    "plus.profile.avatar",
+    "plus.profile.defaults",
+    "plus.profile.check",
     "account.status",
     "account.devices",
     "account.pending",
@@ -241,6 +245,37 @@ fn plus_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, Val
         }
         return;
     };
+    // Checked here, before anything is sent.
+    let profile_change = match op {
+        "plus.profile.set" => match profile_args(map) {
+            Ok(change) => Some(change),
+            Err(why) => return shared.event(error(&id, "bad_request", why)),
+        },
+        _ => None,
+    };
+    let check = match op {
+        "plus.profile.check" => match map.get("username").and_then(Value::as_str) {
+            Some(name) => Some(name.to_owned()),
+            None => {
+                return shared.event(error(
+                    &id,
+                    "bad_request",
+                    "plus.profile.check needs username (text)",
+                ))
+            }
+        },
+        _ => None,
+    };
+    let avatar = match op {
+        "plus.profile.avatar" => match avatar_part(map) {
+            Ok(AvatarPart::Whole(image)) => Some(image),
+            Ok(AvatarPart::More(upload)) => {
+                return shared.event(serde_json::json!({"re": id, "upload": upload}));
+            }
+            Err(out) => return shared.event(out(&id)),
+        },
+        _ => None,
+    };
     let shared = shared.clone();
     let op = op.to_owned();
     let code = map.get("code").and_then(Value::as_str).map(str::to_owned);
@@ -284,10 +319,162 @@ fn plus_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, Val
                 Ok(()) => serde_json::json!({"re": id}),
                 Err(e) => failure(&id, &e),
             },
+            "plus.profile.set" => {
+                let (username, avatar) = profile_change.unwrap_or_default();
+                match plus
+                    .set_profile(username.as_deref(), avatar.as_deref())
+                    .await
+                {
+                    Ok(p) => serde_json::json!({
+                        "re": id,
+                        "profile": {
+                            "username": p.username,
+                            "avatarUrl": p.avatar_url,
+                            "revision": p.revision,
+                        },
+                    }),
+                    Err(e) => failure(&id, &e),
+                }
+            }
+            "plus.profile.avatar" => match plus.upload_avatar(&avatar.unwrap_or_default()).await {
+                Ok(url) => serde_json::json!({"re": id, "url": url}),
+                Err(e) => failure(&id, &e),
+            },
+            "plus.profile.check" => match plus.check_username(&check.unwrap_or_default()).await {
+                Ok(crate::plus::proto::UsernameCheck::Available) => {
+                    serde_json::json!({"re": id, "available": true})
+                }
+                Ok(crate::plus::proto::UsernameCheck::Unavailable { reason, suggestion }) => {
+                    let mut out = serde_json::json!({"re": id, "available": false});
+                    if !reason.is_empty() {
+                        out["reason"] = serde_json::json!(reason);
+                    }
+                    if let Some(s) = suggestion {
+                        out["suggestion"] = serde_json::json!(s);
+                    }
+                    out
+                }
+                Err(e) => failure(&id, &e),
+            },
+            "plus.profile.defaults" => match plus.avatar_defaults().await {
+                Ok(list) => serde_json::json!({
+                    "re": id,
+                    "defaults": list
+                        .iter()
+                        .map(|d| serde_json::json!({"id": d.id, "url": d.url}))
+                        .collect::<Vec<_>>(),
+                }),
+                Err(e) => failure(&id, &e),
+            },
             other => error(&id, "unknown_op", format!("unknown op {other:?}")),
         };
         shared.event(out);
     });
+}
+
+/// `plus.profile.set {username?, avatar?}`: each a string when given, and
+/// at least one given. The username rule is checked by the client.
+fn profile_args(map: &Map<String, Value>) -> Result<(Option<String>, Option<String>), String> {
+    let text = |key: &str| match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(t)) => Ok(Some(t.clone())),
+        Some(_) => Err(format!("plus.profile.set: {key} is text")),
+    };
+    let username = text("username")?;
+    let avatar = text("avatar")?;
+    if username.is_none() && avatar.is_none() {
+        return Err("plus.profile.set needs username or avatar (a default avatar id)".into());
+    }
+    Ok((username, avatar))
+}
+
+/// An avatar upload in parts (an app channel line is at most
+/// `IPC_LINE_MAX_BYTES`): the parts so far, under the id the helper gave
+/// out. One at a time; a new upload replaces one left unfinished.
+struct AvatarUpload {
+    id: String,
+    image: Vec<u8>,
+    touched: std::time::Instant,
+}
+
+static AVATAR_UPLOAD: std::sync::Mutex<Option<AvatarUpload>> = std::sync::Mutex::new(None);
+
+/// How long an unfinished upload waits for its next part.
+const AVATAR_PART_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+enum AvatarPart {
+    /// The whole image: send it.
+    Whole(Vec<u8>),
+    /// More parts come, under this id.
+    More(String),
+}
+
+type Refusal = Box<dyn FnOnce(&Value) -> Value>;
+
+/// `plus.profile.avatar {data, upload?, more?}`: `data` is base64 (standard,
+/// padding optional). Without `upload` it starts an upload; `more: true`
+/// keeps it open and answers its `upload` id (the same for every part), and
+/// the next part names it within a minute.
+/// The size is checked as parts come, before anything is sent:
+/// `avatar_too_large` (local) past 5 MB, which drops the upload.
+fn avatar_part(map: &Map<String, Value>) -> Result<AvatarPart, Refusal> {
+    let bad = |why: &'static str| -> Refusal { Box::new(move |id| error(id, "bad_request", why)) };
+    let Some(data) = map.get("data").and_then(Value::as_str) else {
+        return Err(bad("plus.profile.avatar needs data (base64)"));
+    };
+    let more = map.get("more").and_then(Value::as_bool).unwrap_or(false);
+    let upload = map.get("upload").and_then(Value::as_str);
+    let too_large = || -> Refusal {
+        Box::new(|id| {
+            failure(
+                id,
+                &crate::plus::Failure::local(
+                    "avatar_too_large",
+                    format!(
+                        "a picture is at most {} bytes",
+                        crate::plus::proto::AVATAR_MAX
+                    ),
+                ),
+            )
+        })
+    };
+    if data.len() / 4 * 3 > crate::plus::proto::AVATAR_MAX + 3 {
+        return Err(too_large());
+    }
+    let Some(part) = crate::ssh::b64_decode(data) else {
+        return Err(bad("plus.profile.avatar: data is not base64"));
+    };
+    let mut slot = AVATAR_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
+    let mut image = match upload {
+        None => Vec::new(),
+        Some(want) => match slot.take() {
+            Some(u) if u.id == want && u.touched.elapsed() < AVATAR_PART_WAIT => u.image,
+            _ => {
+                return Err(Box::new(|id| {
+                    error(id, "no_upload", "no such avatar upload is open")
+                }))
+            }
+        },
+    };
+    if image.len() + part.len() > crate::plus::proto::AVATAR_MAX {
+        *slot = None;
+        return Err(too_large());
+    }
+    image.extend_from_slice(&part);
+    if !more {
+        *slot = None;
+        return Ok(AvatarPart::Whole(image));
+    }
+    let id = upload.map_or_else(
+        || mousse_net_io::store::hex(&mousse_net_io::rng::random_bytes::<8>()),
+        str::to_owned,
+    );
+    *slot = Some(AvatarUpload {
+        id: id.clone(),
+        image,
+        touched: std::time::Instant::now(),
+    });
+    Ok(AvatarPart::More(id))
 }
 
 /// Whether a stored role is `owner`.

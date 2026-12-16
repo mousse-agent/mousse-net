@@ -62,6 +62,9 @@ pub const RETURNED_CODES_MAX: u32 = 2;
 /// it before another queued code goes first.
 const UNANSWERED_SENDS_MAX: u32 = 2;
 
+/// The time an avatar upload may take beyond the usual request limit.
+const UPLOAD_EXTRA: Duration = Duration::from_secs(60);
+
 /// Rejected codes remembered per link.
 const REJECTED_CODES_MAX: usize = 32;
 
@@ -101,6 +104,11 @@ pub enum Failure {
     /// - `plus_key_sign`: the Plus key did not sign.
     /// - `state_file`: a state file could not be written or read.
     /// - `state`: stored state is not usable.
+    /// - `username_invalid`: not a username Plus takes (3 to 24 of
+    ///   lowercase `a-z 0-9 _ . -`, starting with a letter); not sent.
+    /// - `profile_empty`: a profile change that changes nothing; not sent.
+    /// - `avatar_too_large`: an avatar over 5 MB; not sent.
+    /// - `avatar_type`: an avatar that is not PNG, JPEG or WebP; not sent.
     ///
     /// The helper adds its own (`account_key`, `account_state`, `too_large`,
     /// `link_moved`).
@@ -280,6 +288,10 @@ struct PlusFile {
     account: Option<Json>,
     #[serde(default)]
     usage: Option<Json>,
+    /// The Mousse ID profile as last fetched: `{username, avatarUrl,
+    /// revision}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<Json>,
     #[serde(default)]
     fetched_at: u64,
     /// Lease request ids by `relay|boot|handle|class` (hex), stored before
@@ -735,6 +747,7 @@ impl Plus {
             f.endpoint_id = None;
             f.link = None;
             f.account = None;
+            f.profile = None;
             f.usage = None;
             f.link_result = None;
             f.linked_account = None;
@@ -950,6 +963,7 @@ impl Plus {
             "usage": file.usage,
             "fetched_at": file.fetched_at,
             "unreachable_since": outage,
+            "profile": file.profile,
         })
     }
 
@@ -1411,6 +1425,10 @@ impl Plus {
             plus.poll_done();
             // After the hand-off: a link started meanwhile is polled now.
             if approved {
+                // The profile first, so the `plus.status` the refresh
+                // raises carries it, and a caller waiting for that status
+                // finds nothing more in flight.
+                let _ = plus.profile().await;
                 let _ = plus.refresh().await;
             }
         });
@@ -1811,6 +1829,7 @@ impl Plus {
         let saved = self.update(|f| {
             f.endpoint_id = None;
             f.account = None;
+            f.profile = None;
             f.usage = None;
             f.link_result = None;
             f.linked_account = None;
@@ -1853,6 +1872,192 @@ impl Plus {
             return false;
         }
         matches!(e, Failure::Plus(p) if p.status == 401 || p.code == "unauthorized" || p.code == "not_found")
+    }
+
+    // ----- Mousse ID profile -----------------------------------------------
+
+    /// `GET /v1/account/profile`: the account's username and picture. Kept
+    /// in `plus.json` (shown by [`Plus::status`] as `profile`), and a
+    /// `plus.profile` event `{username, avatarUrl, revision}` when the
+    /// revision differs from the one kept.
+    pub async fn profile(&self) -> Result<proto::Profile, Failure> {
+        let start = self.linked_id()?;
+        let answer = self.bearer(proto::PROFILE_PATH, None).await?;
+        let profile = proto::Profile::from_answer(&answer)?;
+        self.keep_profile(start, &profile)?;
+        Ok(profile)
+    }
+
+    /// `PUT /v1/account/profile` with what changes: a new `username`
+    /// and/or one of the default pictures ([`Plus::avatar_defaults`]).
+    /// Checked first: a username outside the rule is `username_invalid`
+    /// and nothing is sent. Plus's refusals come back as they are:
+    /// `taken`, `invalid`, `reserved`, `rate_limited`. Answers the profile
+    /// as it is now.
+    pub async fn set_profile(
+        &self,
+        username: Option<&str>,
+        default_avatar: Option<&str>,
+    ) -> Result<proto::Profile, Failure> {
+        if username.is_none() && default_avatar.is_none() {
+            return Err(Failure::local("profile_empty", "nothing to change"));
+        }
+        if username.is_some_and(|u| !proto::username_ok(u)) {
+            return Err(Failure::local(
+                "username_invalid",
+                "a username is 3 to 24 of lowercase a-z, 0-9, _ . -, starting with a letter",
+            ));
+        }
+        let start = self.linked_id()?;
+        let body = proto::ProfileUpdate {
+            username: username.map(str::to_owned),
+            default_avatar: default_avatar.map(str::to_owned),
+        }
+        .encode();
+        let answer = self
+            .bearer_send(
+                "PUT",
+                proto::PROFILE_PATH,
+                &body,
+                "application/cbor",
+                proto::REQUEST_MAX,
+                Duration::ZERO,
+            )
+            .await?;
+        // The new profile, if Plus answered it; read it otherwise.
+        if answer.opt_uint(3).is_some() {
+            let profile = proto::Profile::from_answer(&answer)?;
+            self.keep_profile(start, &profile)?;
+            return Ok(profile);
+        }
+        self.profile().await
+    }
+
+    /// `POST /v1/account/avatar`: `image` (PNG, JPEG or WebP, at most 5 MB,
+    /// checked here first: `avatar_type`, `avatar_too_large`) becomes the
+    /// account's picture. Answers its URL; the profile is read again after.
+    pub async fn upload_avatar(&self, image: &[u8]) -> Result<String, Failure> {
+        if image.len() > proto::AVATAR_MAX {
+            return Err(Failure::local(
+                "avatar_too_large",
+                format!("a picture is at most {} bytes", proto::AVATAR_MAX),
+            ));
+        }
+        let Some(content_type) = proto::avatar_type(image) else {
+            return Err(Failure::local(
+                "avatar_type",
+                "a picture is a PNG, JPEG or WebP image",
+            ));
+        };
+        let answer = self
+            .bearer_send(
+                "POST",
+                proto::AVATAR_PATH,
+                image,
+                content_type,
+                proto::AVATAR_MAX,
+                UPLOAD_EXTRA,
+            )
+            .await?;
+        let url = answer.text(1)?;
+        if let Err(e) = self.profile().await {
+            (self.log)(&format!(
+                "Plus profile: reading it after the upload failed: {e}"
+            ));
+        }
+        Ok(url)
+    }
+
+    /// `GET /v1/account/username?check=<name>`: whether `name` is free to
+    /// take, and if not why (`taken`, `invalid`, `reserved`) and a name
+    /// Plus suggests. A name outside the rule is `Unavailable("invalid")`
+    /// here, without asking Plus.
+    pub async fn check_username(&self, name: &str) -> Result<proto::UsernameCheck, Failure> {
+        if !proto::username_ok(name) {
+            return Ok(proto::UsernameCheck::Unavailable {
+                reason: "invalid".into(),
+                suggestion: None,
+            });
+        }
+        let answer = self.bearer(&proto::username_check_path(name), None).await?;
+        Ok(proto::UsernameCheck::from_answer(&answer)?)
+    }
+
+    /// `GET /v1/avatars/defaults`: the pictures a profile may pick by id.
+    pub async fn avatar_defaults(&self) -> Result<Vec<proto::AvatarDefault>, Failure> {
+        let answer = self.bearer(proto::AVATAR_DEFAULTS_PATH, None).await?;
+        Ok(proto::AvatarDefaults::from_answer(&answer)?.defaults)
+    }
+
+    /// Keep `profile`, read under the link to `endpoint`, if that link is
+    /// still held; a `plus.profile` event when its revision is new.
+    fn keep_profile(&self, endpoint: [u8; 16], profile: &proto::Profile) -> Result<(), Failure> {
+        let kept = json!({
+            "username": profile.username,
+            "avatarUrl": profile.avatar_url,
+            "revision": profile.revision,
+        });
+        let mut new = false;
+        self.update(|f| {
+            if f.endpoint_id.as_deref() != Some(hex(&endpoint).as_str()) {
+                return;
+            }
+            new = f.profile.as_ref().and_then(|p| p["revision"].as_u64()) != Some(profile.revision);
+            f.profile = Some(kept.clone());
+        })?;
+        if new {
+            let mut event = kept;
+            event["ev"] = json!("plus.profile");
+            self.event(event);
+        }
+        Ok(())
+    }
+
+    /// A bearer request that is not a `GET` or a CBOR `POST`: `method` with
+    /// `body` of `content_type`. A refused token is renewed once. An empty
+    /// answer body reads as an empty map.
+    async fn bearer_send(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: &[u8],
+        content_type: &'static str,
+        max: usize,
+        extra: Duration,
+    ) -> Result<Answer, Failure> {
+        let send = |token: String| async move {
+            let auth = format!("Bearer {token}");
+            let response = self
+                .transport
+                .request_with(
+                    path,
+                    crate::http::Sending {
+                        method,
+                        body,
+                        content_type,
+                        max,
+                    },
+                    Some(&auth),
+                    extra,
+                )
+                .await;
+            self.note_reached(response.is_ok());
+            let response = response.map_err(Failure::Transport)?;
+            if !(200..300).contains(&response.status) {
+                return Err(Failure::Plus(PlusError::from_body(
+                    response.status,
+                    &response.body,
+                )));
+            }
+            if response.body.is_empty() {
+                return Ok(Answer::decode(&proto::map(vec![]))?);
+            }
+            Ok(Answer::decode(&response.body)?)
+        };
+        match send(self.token(false, None).await?).await {
+            Err(Failure::Plus(e)) if e.status == 401 => send(self.token(true, None).await?).await,
+            other => other,
+        }
     }
 
     // ----- Relay admission and leases (A.7, A.8) ----------------------------
@@ -3109,6 +3314,163 @@ mod tests {
         let e = unlink.await.unwrap().unwrap_err();
         assert_eq!(e.local_code(), Some("unlinked_not_saved"));
         assert!(plus.is_linked(), "a closed client wrote");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The next event named `name`.
+    #[cfg(feature = "standin")]
+    async fn next_event(rx: &mut mpsc::UnboundedReceiver<Json>, name: &str) -> Json {
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+                .await
+                .expect("event in time")
+                .expect("event");
+            if ev["ev"] == name {
+                return ev;
+            }
+        }
+    }
+
+    /// The Mousse ID profile: read (Plus's `null` reads as none), kept in
+    /// the status, a `plus.profile` event only for a new revision; a
+    /// username and a default picture set, the rule checked before
+    /// sending, Plus's refusals passed on as they are; the defaults
+    /// listed.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_profile_is_read_kept_and_set() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(10);
+        standin.set_return_links(crate::standin::ReturnLinks::NoBrowserUrl);
+        let (plus, mut rx, dir) = standin_client(&standin, "profile");
+        let link = plus.link_start().await.unwrap();
+        standin.approve(&link.user_code).unwrap();
+        assert_eq!(wait_link_event(&mut rx).await["state"], "approved");
+        // Read after the link, with no username or picture yet (nulls).
+        let ev = next_event(&mut rx, "plus.profile").await;
+        assert_eq!(ev["username"], Json::Null);
+        assert_eq!(ev["avatarUrl"], Json::Null);
+        assert_eq!(ev["revision"], 1);
+        assert_eq!(plus.status()["profile"]["revision"], 1);
+        // The same revision again: no event.
+        let p = plus.profile().await.unwrap();
+        assert_eq!(p.username, None);
+
+        // Checked here, never sent.
+        let before = standin.request_count(proto::PROFILE_PATH);
+        for bad in ["ab", "Ada", "1ada", "ada lovelace"] {
+            let e = plus.set_profile(Some(bad), None).await.unwrap_err();
+            assert_eq!(e.local_code(), Some("username_invalid"), "{bad}");
+        }
+        let e = plus.set_profile(None, None).await.unwrap_err();
+        assert_eq!(e.local_code(), Some("profile_empty"));
+        assert_eq!(standin.request_count(proto::PROFILE_PATH), before);
+
+        // Plus's refusals, as they are.
+        standin.take_username("grace");
+        let e = plus.set_profile(Some("grace"), None).await.unwrap_err();
+        assert_eq!(e.word(), "taken");
+        let e = plus.set_profile(Some("admin"), None).await.unwrap_err();
+        assert_eq!(e.word(), "reserved");
+        let e = plus.set_profile(None, Some("unicorn")).await.unwrap_err();
+        assert_eq!(e.word(), "invalid");
+        standin.fail_next(proto::PROFILE_PATH, "rate_limited", 429, Some(30));
+        let e = plus.set_profile(Some("ada"), None).await.unwrap_err();
+        assert_eq!(e.word(), "rate_limited");
+
+        // Set: Plus answers `{}`, so the profile is read again.
+        let p = plus.set_profile(Some("ada"), Some("fox")).await.unwrap();
+        assert_eq!(p.username.as_deref(), Some("ada"));
+        assert!(p.avatar_url.as_deref().unwrap().ends_with("/fox.png"));
+        let ev = next_event(&mut rx, "plus.profile").await;
+        assert_eq!(ev["username"], "ada");
+        assert_eq!(ev["revision"], p.revision);
+        assert_eq!(plus.status()["profile"]["username"], "ada");
+
+        // Changed on the website: the next read says so.
+        standin.rename_on_site("ada.l");
+        let p = plus.profile().await.unwrap();
+        assert_eq!(p.username.as_deref(), Some("ada.l"));
+        assert_eq!(
+            next_event(&mut rx, "plus.profile").await["username"],
+            "ada.l"
+        );
+
+        // Checking names: free, taken (with a suggestion), reserved, and
+        // outside the rule (not sent).
+        use proto::UsernameCheck::{Available, Unavailable};
+        assert_eq!(plus.check_username("bob").await.unwrap(), Available);
+        assert_eq!(
+            plus.check_username("ada.l").await.unwrap(),
+            Available,
+            "its own"
+        );
+        assert_eq!(
+            plus.check_username("grace").await.unwrap(),
+            Unavailable {
+                reason: "taken".into(),
+                suggestion: Some("grace1".into())
+            }
+        );
+        assert_eq!(
+            plus.check_username("admin").await.unwrap(),
+            Unavailable {
+                reason: "reserved".into(),
+                suggestion: None
+            }
+        );
+        let checks = standin.request_count(proto::USERNAME_CHECK_PATH);
+        assert_eq!(
+            plus.check_username("Bob").await.unwrap(),
+            Unavailable {
+                reason: "invalid".into(),
+                suggestion: None
+            }
+        );
+        assert_eq!(standin.request_count(proto::USERNAME_CHECK_PATH), checks);
+
+        let defaults = plus.avatar_defaults().await.unwrap();
+        let ids: Vec<&str> = defaults.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, crate::standin::STANDIN_AVATARS);
+
+        // Unlinked: the profile goes with the link.
+        plus.unlink().await.unwrap();
+        assert_eq!(plus.status()["profile"], Json::Null);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An avatar: PNG, JPEG or WebP of at most 5 MB, checked before it is
+    /// sent; sent raw with its type, and the profile read again.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_avatar_is_checked_then_uploaded() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(10);
+        standin.set_return_links(crate::standin::ReturnLinks::NoBrowserUrl);
+        let (plus, mut rx, dir) = standin_client(&standin, "avatar");
+        let link = plus.link_start().await.unwrap();
+        standin.approve(&link.user_code).unwrap();
+        assert_eq!(wait_link_event(&mut rx).await["state"], "approved");
+        next_event(&mut rx, "plus.profile").await;
+
+        let e = plus.upload_avatar(b"GIF89a....").await.unwrap_err();
+        assert_eq!(e.local_code(), Some("avatar_type"));
+        let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
+        big.resize(proto::AVATAR_MAX + 1, 0);
+        let e = plus.upload_avatar(&big).await.unwrap_err();
+        assert_eq!(e.local_code(), Some("avatar_too_large"));
+        assert_eq!(standin.request_count(proto::AVATAR_PATH), 0);
+
+        // The largest allowed, a WebP.
+        let mut webp = b"RIFF\0\0\0\0WEBPVP8 ".to_vec();
+        webp.resize(proto::AVATAR_MAX, 7);
+        let url = plus.upload_avatar(&webp).await.unwrap();
+        let (kind, bytes) = standin.last_avatar().unwrap();
+        assert_eq!(kind, "image/webp");
+        assert_eq!(bytes, webp);
+        let ev = next_event(&mut rx, "plus.profile").await;
+        assert_eq!(ev["avatarUrl"], url.as_str());
+        assert_eq!(plus.status()["profile"]["avatarUrl"], url.as_str());
         let _ = fs::remove_dir_all(&dir);
     }
 

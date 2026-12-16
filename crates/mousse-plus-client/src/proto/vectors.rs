@@ -2,7 +2,7 @@
 //! `link/start` bodies, the records an endpoint signs for Plus (link poll,
 //! token request, handle proof), error bodies, the Plus-signed lease block
 //! and admission token as the helper reads them, the fleet answer and the
-//! node enrolment and sync records. Keys are fixed and signatures
+//! node enrolment and sync records, and the Mousse ID profile messages. Keys are fixed and signatures
 //! deterministic (RFC 6979), so a re-sign must equal the stored envelope.
 //! Each value is checked against the decoders before it is written.
 //!
@@ -310,6 +310,129 @@ fn fleet() -> J {
             "rehome": e.rehome,
         })).collect::<Vec<_>>(),
         "body": hex(&body),
+    })
+}
+
+/// The Mousse ID profile: the answer with and without values (Plus may
+/// write "none" as `null` or leave the key out), the update bodies, the
+/// avatar answer, the defaults list, and the username rule.
+fn profile() -> J {
+    let full = plus::Profile {
+        username: Some("ada.l-1".into()),
+        avatar_url: Some("https://cdn.example/avatars/7f3a.webp".into()),
+        revision: 7,
+    };
+    let full_body = full.encode();
+    assert_eq!(plus::Profile::decode(&full_body), Ok(full.clone()));
+    let empty = plus::Profile {
+        username: None,
+        avatar_url: None,
+        revision: 1,
+    };
+    let empty_body = empty.encode();
+    // {1: null, 2: null, 3: 1}, as a server may write it.
+    let with_nulls = vec![0xa3, 0x01, 0xf6, 0x02, 0xf6, 0x03, 0x01];
+    assert_eq!(plus::Profile::decode(&empty_body), Ok(empty.clone()));
+    assert_eq!(plus::Profile::decode(&with_nulls), Ok(empty.clone()));
+    let update = |username: Option<&str>, avatar: Option<&str>| {
+        let u = plus::ProfileUpdate {
+            username: username.map(str::to_owned),
+            default_avatar: avatar.map(str::to_owned),
+        };
+        let body = u.encode();
+        assert_eq!(plus::ProfileUpdate::decode(&body), Ok(u));
+        json!({"username": username, "default_avatar": avatar, "body": hex(&body)})
+    };
+    let defaults = plus::AvatarDefaults {
+        defaults: vec![
+            plus::AvatarDefault {
+                id: "fox".into(),
+                url: "https://cdn.example/avatars/default/fox.png".into(),
+            },
+            plus::AvatarDefault {
+                id: "owl".into(),
+                url: "https://cdn.example/avatars/default/owl.png".into(),
+            },
+        ],
+    };
+    let defaults_body = defaults.encode();
+    assert_eq!(
+        plus::AvatarDefaults::decode(&defaults_body),
+        Ok(defaults.clone())
+    );
+    let names = [
+        ("ada", true),
+        ("ada.l-1_x", true),
+        ("abcdefghijklmnopqrstuvwx", true),
+        ("ab", false),
+        ("abcdefghijklmnopqrstuvwxy", false),
+        ("1ada", false),
+        ("_ada", false),
+        ("Ada", false),
+        ("ada lovelace", false),
+        ("adé", false),
+    ];
+    for (name, ok) in names {
+        assert_eq!(plus::username_ok(name), ok, "{name}");
+    }
+    let check = |c: plus::UsernameCheck| {
+        let body = c.encode();
+        assert_eq!(plus::UsernameCheck::decode(&body), Ok(c.clone()));
+        let (available, reason, suggestion) = match &c {
+            plus::UsernameCheck::Available => (true, None, None),
+            plus::UsernameCheck::Unavailable { reason, suggestion } => {
+                (false, Some(reason.clone()), suggestion.clone())
+            }
+        };
+        json!({
+            "available": available,
+            "reason": reason,
+            "suggestion": suggestion,
+            "body": hex(&body),
+        })
+    };
+    let checks = json!({
+        "path": plus::username_check_path("ada"),
+        "answers": [
+            check(plus::UsernameCheck::Available),
+            check(plus::UsernameCheck::Unavailable {
+                reason: "taken".into(),
+                suggestion: Some("ada1".into()),
+            }),
+            check(plus::UsernameCheck::Unavailable {
+                reason: "reserved".into(),
+                suggestion: None,
+            }),
+        ],
+    });
+    json!({
+        "answer": {
+            "username": full.username,
+            "avatar_url": full.avatar_url,
+            "revision": full.revision,
+            "body": hex(&full_body),
+        },
+        "answer_empty": {
+            "revision": empty.revision,
+            "body": hex(&empty_body),
+            "body_with_nulls": hex(&with_nulls),
+        },
+        "updates": [
+            update(Some("ada"), None),
+            update(None, Some("fox")),
+            update(Some("ada"), Some("fox")),
+        ],
+        "avatar_answer": {
+            "url": full.avatar_url,
+            "body": hex(&plus::avatar_answer(full.avatar_url.as_deref().unwrap_or_default())),
+        },
+        "defaults": {
+            "defaults": defaults.defaults.iter().map(|d| json!({"id": d.id, "url": d.url})).collect::<Vec<_>>(),
+            "body": hex(&defaults_body),
+        },
+        "username_check": checks,
+        "usernames": names.iter().map(|(n, ok)| json!({"username": n, "ok": ok})).collect::<Vec<_>>(),
+        "avatar_max_bytes": plus::AVATAR_MAX,
     })
 }
 
@@ -657,6 +780,7 @@ fn plus_vectors() -> J {
         "admission_token": admission(),
         "fleet": fleet(),
         "node": node(),
+        "profile": profile(),
         "rejections": rejections(),
     })
 }

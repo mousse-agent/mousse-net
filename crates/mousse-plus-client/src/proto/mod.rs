@@ -119,9 +119,12 @@ impl fmt::Debug for Answer {
 }
 
 impl Answer {
-    /// Decode a body that must be one canonical CBOR map.
+    /// Decode a body that must be one canonical CBOR map. A `null` map
+    /// value reads as an absent key (Plus writes "no value" so, as in the
+    /// profile answer), and `false` / `true` as 0 / 1 (the username
+    /// check); simple values anywhere else are refused.
     pub fn decode(bytes: &[u8]) -> Result<Self, BadAnswer> {
-        Self::from_value(cbor::decode(bytes).map_err(|e| BadAnswer(e.to_string()))?)
+        Self::from_value(cbor::decode_open(bytes).map_err(|e| BadAnswer(e.to_string()))?)
     }
 
     /// Wrap an already decoded map.
@@ -1360,4 +1363,252 @@ impl FleetAnswer {
 /// `GET /v1/relays` entry and every relay record.
 pub fn relay_id(identity_key: &PublicKey) -> [u8; 32] {
     records::relay_id(identity_key)
+}
+
+// ----- Mousse ID profile ---------------------------------------------------
+
+/// `GET /v1/account/profile` (bearer).
+pub const PROFILE_PATH: &str = "/v1/account/profile";
+/// `POST /v1/account/avatar` (bearer), the raw image.
+pub const AVATAR_PATH: &str = "/v1/account/avatar";
+/// `GET /v1/avatars/defaults`.
+pub const AVATAR_DEFAULTS_PATH: &str = "/v1/avatars/defaults";
+/// The largest avatar upload.
+pub const AVATAR_MAX: usize = 5 * 1024 * 1024;
+/// The shortest username.
+pub const USERNAME_MIN: usize = 3;
+/// The longest username.
+pub const USERNAME_MAX: usize = 24;
+
+/// Whether `name` is a username Plus takes: 3 to 24 characters of
+/// lowercase `a-z`, `0-9`, `_`, `.` and `-`, starting with a letter.
+/// (Plus may still refuse it as `taken` or `reserved`.)
+pub fn username_ok(name: &str) -> bool {
+    let b = name.as_bytes();
+    (USERNAME_MIN..=USERNAME_MAX).contains(&b.len())
+        && b[0].is_ascii_lowercase()
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(c))
+}
+
+/// The `Content-Type` of an avatar upload, from its first bytes: PNG,
+/// JPEG or WebP; `None` for anything else.
+pub fn avatar_type(image: &[u8]) -> Option<&'static str> {
+    if image.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if image.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if image.len() >= 12 && &image[..4] == b"RIFF" && &image[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// The `GET /v1/account/profile` answer, `{1: username | null, 2: avatar
+/// url | null, 3: revision}`. An absent key reads as `null` too.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Profile {
+    /// Key 1.
+    pub username: Option<String>,
+    /// Key 2.
+    pub avatar_url: Option<String>,
+    /// Key 3: changes whenever the profile does.
+    pub revision: u64,
+}
+
+impl Profile {
+    /// The answer body, a `null` written as an absent key (the server side
+    /// of [`Profile::decode`]).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut m = Vec::new();
+        if let Some(u) = &self.username {
+            m.push((1, Value::Text(u.clone())));
+        }
+        if let Some(a) = &self.avatar_url {
+            m.push((2, Value::Text(a.clone())));
+        }
+        m.push((3, Value::Uint(self.revision)));
+        map(m)
+    }
+
+    /// Read an answer (open: unknown keys ignored).
+    pub fn decode(body: &[u8]) -> Result<Self, BadAnswer> {
+        Self::from_answer(&Answer::decode(body)?)
+    }
+
+    /// [`Profile::decode`] of an already decoded answer.
+    pub fn from_answer(a: &Answer) -> Result<Self, BadAnswer> {
+        Ok(Self {
+            username: a.opt_text(1)?,
+            avatar_url: a.opt_text(2)?,
+            revision: a.uint(3)?,
+        })
+    }
+}
+
+/// The `PUT /v1/account/profile` body, `{1?: username, 2?: default
+/// avatar id}`: only what changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileUpdate {
+    /// Key 1.
+    pub username: Option<String>,
+    /// Key 2: one of [`AvatarDefaults`].
+    pub default_avatar: Option<String>,
+}
+
+impl ProfileUpdate {
+    /// The request body.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut m = Vec::new();
+        if let Some(u) = &self.username {
+            m.push((1, Value::Text(u.clone())));
+        }
+        if let Some(d) = &self.default_avatar {
+            m.push((2, Value::Text(d.clone())));
+        }
+        map(m)
+    }
+
+    /// Read a request strictly (unknown keys refused).
+    pub fn decode(body: &[u8]) -> Result<Self, FieldError> {
+        let mut f = Fields::decode(body)?;
+        let text = |key: u64, v: Option<Value>| match v {
+            None => Ok(None),
+            Some(Value::Text(t)) => Ok(Some(t)),
+            Some(_) => Err(FieldError::WrongType(key)),
+        };
+        let username = text(1, f.optional(1))?;
+        let default_avatar = text(2, f.optional(2))?;
+        f.finish()?;
+        Ok(Self {
+            username,
+            default_avatar,
+        })
+    }
+}
+
+/// The `POST /v1/account/avatar` answer, `{1: url}`.
+pub fn avatar_answer(url: &str) -> Vec<u8> {
+    map(vec![(1, Value::Text(url.to_owned()))])
+}
+
+/// One default avatar, `{1: id, 2: url}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AvatarDefault {
+    /// Key 1: what [`ProfileUpdate::default_avatar`] names.
+    pub id: String,
+    /// Key 2.
+    pub url: String,
+}
+
+/// The `GET /v1/avatars/defaults` answer, `{1: [{1: id, 2: url}]}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AvatarDefaults {
+    /// Key 1.
+    pub defaults: Vec<AvatarDefault>,
+}
+
+impl AvatarDefaults {
+    /// The answer body.
+    pub fn encode(&self) -> Vec<u8> {
+        map(vec![(
+            1,
+            Value::Array(
+                self.defaults
+                    .iter()
+                    .map(|d| {
+                        Value::Map(vec![
+                            (1, Value::Text(d.id.clone())),
+                            (2, Value::Text(d.url.clone())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        )])
+    }
+
+    /// Read an answer (open: unknown keys ignored).
+    pub fn decode(body: &[u8]) -> Result<Self, BadAnswer> {
+        Self::from_answer(&Answer::decode(body)?)
+    }
+
+    /// [`AvatarDefaults::decode`] of an already decoded answer.
+    pub fn from_answer(a: &Answer) -> Result<Self, BadAnswer> {
+        let defaults = a
+            .maps(1)?
+            .iter()
+            .map(|d| {
+                Ok(AvatarDefault {
+                    id: d.text(1)?,
+                    url: d.text(2)?,
+                })
+            })
+            .collect::<Result<_, BadAnswer>>()?;
+        Ok(Self { defaults })
+    }
+}
+
+/// `GET /v1/account/username?check=<name>` (bearer).
+pub const USERNAME_CHECK_PATH: &str = "/v1/account/username";
+
+/// The path of a username check. Only for a name [`username_ok`] takes,
+/// whose characters need no escaping.
+pub fn username_check_path(name: &str) -> String {
+    format!("{USERNAME_CHECK_PATH}?check={name}")
+}
+
+/// The username check answer, `{1: available (bool), 2?: reason
+/// ("taken", "invalid", "reserved"), 3?: suggestion}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UsernameCheck {
+    /// Free to take.
+    Available,
+    /// Not free: why (Plus's word), and a name Plus suggests instead.
+    Unavailable {
+        /// Key 2 (empty when Plus gave none).
+        reason: String,
+        /// Key 3.
+        suggestion: Option<String>,
+    },
+}
+
+impl UsernameCheck {
+    /// The answer body, `available` as a CBOR boolean (the server side of
+    /// [`UsernameCheck::decode`]).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self {
+            Self::Available => {
+                out.extend([0xa1, 0x01, 0xf5]);
+            }
+            Self::Unavailable { reason, suggestion } => {
+                out.push(if suggestion.is_some() { 0xa3 } else { 0xa2 });
+                out.extend([0x01, 0xf4, 0x02]);
+                out.extend(cbor::encode(&Value::Text(reason.clone())));
+                if let Some(s) = suggestion {
+                    out.push(0x03);
+                    out.extend(cbor::encode(&Value::Text(s.clone())));
+                }
+            }
+        }
+        out
+    }
+
+    /// Read an answer (open: unknown keys ignored; `available` as a
+    /// boolean or 0 / 1).
+    pub fn decode(body: &[u8]) -> Result<Self, BadAnswer> {
+        Self::from_answer(&Answer::decode(body)?)
+    }
+
+    /// [`UsernameCheck::decode`] of an already decoded answer.
+    pub fn from_answer(a: &Answer) -> Result<Self, BadAnswer> {
+        Ok(match a.uint(1)? {
+            0 => Self::Unavailable {
+                reason: a.opt_text(2)?.unwrap_or_default(),
+                suggestion: a.opt_text(3)?,
+            },
+            _ => Self::Available,
+        })
+    }
 }

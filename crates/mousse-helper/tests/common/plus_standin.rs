@@ -38,6 +38,15 @@ const LINK_SECS: u64 = 600;
 const BLOCK_SECS: u64 = 86_400;
 const RATE_CAP: u64 = 8 << 20;
 const PERIOD_SECS: u64 = 30 * 86_400;
+const AVATAR_MAX: usize = 5 * 1024 * 1024;
+const PROFILE_PATH: &str = "/v1/account/profile";
+const AVATAR_PATH: &str = "/v1/account/avatar";
+const AVATAR_DEFAULTS_PATH: &str = "/v1/avatars/defaults";
+const USERNAME_CHECK_PATH: &str = "/v1/account/username";
+/// The default pictures, by id.
+pub const STANDIN_AVATARS: [&str; 2] = ["fox", "owl"];
+/// Usernames Plus keeps for itself.
+const RESERVED_USERNAMES: [&str; 3] = ["admin", "mousse", "support"];
 
 const LINK_DOMAIN: &str = "mousse-plus-link-v1";
 const TOKEN_DOMAIN: &str = "mousse-plus-token-v1";
@@ -276,6 +285,14 @@ impl Pool {
 /// (scope, path, request id) → (first body, first answer).
 type IdemKey = (Vec<u8>, String, [u8; 16]);
 
+/// One account's Mousse ID profile.
+#[derive(Clone, Debug, Default)]
+struct Profile {
+    username: Option<String>,
+    avatar_url: Option<String>,
+    revision: u64,
+}
+
 struct State {
     origin: String,
     issuer: SoftwareKey,
@@ -321,6 +338,10 @@ struct State {
     deleted_slots: HashSet<[u8; 32]>,
     inboxes: HashMap<[u8; 32], Inbox>,
     message_states: HashMap<[u8; 16], MessageState>,
+    /// Mousse ID profiles by account.
+    profiles: HashMap<[u8; 16], Profile>,
+    /// The last avatar uploaded: (content type, bytes).
+    last_avatar: Option<(String, Vec<u8>)>,
 
     // Hooks.
     fail_next: HashMap<String, Fail>,
@@ -379,7 +400,10 @@ struct State {
 
 struct Request {
     method: String,
+    /// The path without its query.
     path: String,
+    /// The query, after `?` (empty when none).
+    query: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     /// A held `account/devices` request: when its wait ends.
@@ -387,6 +411,15 @@ struct Request {
 }
 
 impl Request {
+    /// A query value (no escapes are decoded).
+    fn query(&self, key: &str) -> Option<&str> {
+        self.query
+            .split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v)
+    }
+
     fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -498,6 +531,8 @@ impl State {
             dir_put_delay_ms: 0,
             answer_delay_ms: HashMap::new(),
             served_list: None,
+            profiles: HashMap::new(),
+            last_avatar: None,
         }
         .with_account_key(0)
     }
@@ -649,7 +684,12 @@ impl State {
         let Some(minor) = minor.filter(|m| *m <= self.serve_minor) else {
             return Err(fail("version"));
         };
-        if req.body.len() > REQUEST_MAX {
+        let body_max = if req.path == AVATAR_PATH {
+            AVATAR_MAX
+        } else {
+            REQUEST_MAX
+        };
+        if req.body.len() > body_max {
             return Err(fail("too_large"));
         }
         let body = req.body.as_slice();
@@ -672,6 +712,23 @@ impl State {
             ("GET", "/v1/relays") => {
                 self.bearer(req)?;
                 Ok(self.relays())
+            }
+            ("GET", PROFILE_PATH) => {
+                let ep = self.bearer(req)?;
+                Ok(self.profile_answer(ep))
+            }
+            ("PUT", PROFILE_PATH) => {
+                let ep = self.bearer(req)?;
+                self.profile_put(ep, body)
+            }
+            ("POST", AVATAR_PATH) => {
+                let ep = self.bearer(req)?;
+                self.avatar_upload(ep, req)
+            }
+            ("GET", AVATAR_DEFAULTS_PATH) => Ok(self.avatar_defaults()),
+            ("GET", USERNAME_CHECK_PATH) => {
+                let ep = self.bearer(req)?;
+                self.username_check(ep, req.query("check").unwrap_or(""))
             }
             ("POST", path) => {
                 let ep = self.bearer(req)?;
@@ -1579,12 +1636,184 @@ impl State {
         Ok(map(vec![(1, Value::Uint(st.state))]))
     }
 
+    // --- Mousse ID profile -------------------------------------------------
+
+    fn account_of(&self, ep: [u8; 16]) -> [u8; 16] {
+        self.endpoints
+            .get(&ep)
+            .map_or(STANDIN_ACCOUNT, |e| e.account)
+    }
+
+    fn profile_mut(&mut self, account: [u8; 16]) -> &mut Profile {
+        self.profiles.entry(account).or_insert_with(|| Profile {
+            revision: 1,
+            ..Profile::default()
+        })
+    }
+
+    /// `{1: username | null, 2: avatar url | null, 3: revision}`, with an
+    /// explicit `null` for each value not set, as the server writes it.
+    fn profile_answer(&mut self, ep: [u8; 16]) -> Vec<u8> {
+        let p = self.profile_mut(self.account_of(ep)).clone();
+        let mut out = vec![0xa3, 0x01];
+        let text = |out: &mut Vec<u8>, t: &Option<String>| match t {
+            Some(t) => out.extend(encode(&Value::Text(t.clone()))),
+            None => out.push(0xf6),
+        };
+        text(&mut out, &p.username);
+        out.push(0x02);
+        text(&mut out, &p.avatar_url);
+        out.push(0x03);
+        out.extend(encode(&Value::Uint(p.revision)));
+        out
+    }
+
+    /// `PUT /v1/account/profile {1?: username, 2?: default avatar id}`.
+    /// Answers `{}` (the client reads the profile again).
+    fn profile_put(&mut self, ep: [u8; 16], body: &[u8]) -> Answer {
+        let mut f = Fields::decode(body)?;
+        let text = |v: Option<Value>| match v {
+            None => Ok(None),
+            Some(Value::Text(t)) => Ok(Some(t)),
+            Some(_) => Err(fail("invalid")),
+        };
+        let username = text(f.optional(1))?;
+        let avatar = text(f.optional(2))?;
+        f.finish()?;
+        if username.is_none() && avatar.is_none() {
+            return Err(fail("invalid"));
+        }
+        let account = self.account_of(ep);
+        if let Some(name) = &username {
+            if !standin_username_ok(name) {
+                return Err(fail("invalid"));
+            }
+            if RESERVED_USERNAMES.contains(&name.as_str()) {
+                return Err(fail("reserved"));
+            }
+            let taken = self
+                .profiles
+                .iter()
+                .any(|(a, p)| *a != account && p.username.as_deref() == Some(name.as_str()));
+            if taken {
+                return Err(fail("taken"));
+            }
+        }
+        if avatar
+            .as_deref()
+            .is_some_and(|a| !STANDIN_AVATARS.contains(&a))
+        {
+            return Err(fail("invalid"));
+        }
+        let origin = self.origin.clone();
+        let p = self.profile_mut(account);
+        if let Some(name) = username {
+            p.username = Some(name);
+        }
+        if let Some(id) = avatar {
+            p.avatar_url = Some(format!("{origin}/avatars/default/{id}.png"));
+        }
+        p.revision += 1;
+        Ok(map(vec![]))
+    }
+
+    /// `POST /v1/account/avatar`, the raw image: `{1: url}`.
+    fn avatar_upload(&mut self, ep: [u8; 16], req: &Request) -> Answer {
+        let content_type = req.header("content-type").unwrap_or("").to_owned();
+        let ext = match content_type.as_str() {
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            _ => return Err(fail("invalid")),
+        };
+        if req.body.is_empty() {
+            return Err(fail("invalid"));
+        }
+        let url = format!(
+            "{}/avatars/{}.{ext}",
+            self.origin,
+            hex_of(&sha256(&[&req.body])[..8])
+        );
+        self.last_avatar = Some((content_type, req.body.clone()));
+        let p = self.profile_mut(self.account_of(ep));
+        p.avatar_url = Some(url.clone());
+        p.revision += 1;
+        Ok(map(vec![(1, Value::Text(url))]))
+    }
+
+    /// `GET /v1/account/username?check=<name>`: `{1: available (a CBOR
+    /// boolean), 2?: reason, 3?: suggestion}`. A name the account holds
+    /// is available to it.
+    fn username_check(&mut self, ep: [u8; 16], name: &str) -> Answer {
+        let account = self.account_of(ep);
+        let held = |s: &Self, n: &str| {
+            s.profiles
+                .iter()
+                .any(|(a, p)| *a != account && p.username.as_deref() == Some(n))
+        };
+        let (reason, suggestion) = if !standin_username_ok(name) {
+            ("invalid", None)
+        } else if RESERVED_USERNAMES.contains(&name) {
+            ("reserved", None)
+        } else if held(self, name) {
+            let free = (1..)
+                .map(|i| format!("{name}{i}"))
+                .find(|n| !held(self, n) && standin_username_ok(n));
+            ("taken", free)
+        } else {
+            return Ok(vec![0xa1, 0x01, 0xf5]);
+        };
+        let mut out = vec![
+            if suggestion.is_some() { 0xa3 } else { 0xa2 },
+            0x01,
+            0xf4,
+            0x02,
+        ];
+        out.extend(encode(&Value::Text(reason.into())));
+        if let Some(s) = suggestion {
+            out.push(0x03);
+            out.extend(encode(&Value::Text(s)));
+        }
+        Ok(out)
+    }
+
+    /// `GET /v1/avatars/defaults`: `{1: [{1: id, 2: url}]}`.
+    fn avatar_defaults(&self) -> Vec<u8> {
+        let list = STANDIN_AVATARS
+            .iter()
+            .map(|id| {
+                Value::Map(vec![
+                    (1, Value::Text((*id).to_owned())),
+                    (
+                        2,
+                        Value::Text(format!("{}/avatars/default/{id}.png", self.origin)),
+                    ),
+                ])
+            })
+            .collect();
+        map(vec![(1, Value::Array(list))])
+    }
+
     fn owned_inbox(&self, ep: [u8; 16], inbox_id: &[u8; 32]) -> Result<&Inbox, Fail> {
         self.inboxes
             .get(inbox_id)
             .filter(|i| i.owner == ep)
             .ok_or_else(|| fail("not_found"))
     }
+}
+
+/// The username rule (the contract): 3 to 24 of lowercase `a-z 0-9 _ . -`,
+/// starting with a letter.
+fn standin_username_ok(name: &str) -> bool {
+    let b = name.as_bytes();
+    (3..=24).contains(&b.len())
+        && b[0].is_ascii_lowercase()
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(c))
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn insert_message(inbox: &mut Inbox, tag: [u8; 16], envelope: Vec<u8>) -> [u8; 16] {
@@ -1732,7 +1961,7 @@ async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>) {
 /// Read one request. `Ok(None)` when the peer went away.
 async fn read_request(sock: &mut TcpStream) -> Result<Option<Request>, Fail> {
     const HEAD_MAX: usize = 16_384;
-    const READ_MAX: usize = 1 << 20;
+    const READ_MAX: usize = AVATAR_MAX + (1 << 20);
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let head_end = loop {
@@ -1751,7 +1980,9 @@ async fn read_request(sock: &mut TcpStream) -> Result<Option<Request>, Fail> {
     let mut lines = head.split("\r\n");
     let mut first = lines.next().unwrap_or("").split(' ');
     let method = first.next().unwrap_or("").to_string();
-    let path = first.next().unwrap_or("").to_string();
+    let target = first.next().unwrap_or("");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let (path, query) = (path.to_string(), query.to_string());
     let mut headers = Vec::new();
     for line in lines {
         let (k, v) = line.split_once(':').ok_or_else(|| fail("invalid"))?;
@@ -1779,6 +2010,7 @@ async fn read_request(sock: &mut TcpStream) -> Result<Option<Request>, Fail> {
         deadline: None,
         method,
         path,
+        query,
         headers,
         body,
     }))
@@ -1957,6 +2189,33 @@ impl PlusStandIn {
     /// A directory slot's ciphertext, as an anonymous read would get it.
     pub fn slot_ciphertext(&self, slot: [u8; 32]) -> Option<Vec<u8>> {
         self.s().slots.get(&slot).map(|s| s.ciphertext.clone())
+    }
+
+    /// The stand-in account's profile: (username, avatar url, revision).
+    pub fn profile(&self) -> (Option<String>, Option<String>, u64) {
+        let mut s = self.s();
+        let p = s.profile_mut(STANDIN_ACCOUNT).clone();
+        (p.username, p.avatar_url, p.revision)
+    }
+
+    /// The profile changed on the website: the stand-in account's
+    /// username is now `name`, a new revision.
+    pub fn rename_on_site(&self, name: &str) {
+        let mut s = self.s();
+        let p = s.profile_mut(STANDIN_ACCOUNT);
+        p.username = Some(name.to_owned());
+        p.revision += 1;
+    }
+
+    /// Another account holds `name`.
+    pub fn take_username(&self, name: &str) {
+        let mut s = self.s();
+        s.profile_mut([0xbe; 16]).username = Some(name.to_owned());
+    }
+
+    /// The last avatar uploaded: (content type, bytes).
+    pub fn last_avatar(&self) -> Option<(String, Vec<u8>)> {
+        self.s().last_avatar.clone()
     }
 
     /// The endpoints that own an inbox.

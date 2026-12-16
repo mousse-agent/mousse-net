@@ -24,6 +24,22 @@ pub fn settings() -> mousse_plus_client::Settings {
     }
 }
 
+/// Keep the Mousse ID profile fresh: read at start and every
+/// `MOUSSE_NET_PLUS_PROFILE_SECS` while linked (the client reads it after a
+/// link itself). A new revision raises `plus.profile` (the client's
+/// [`Plus::profile`]).
+pub async fn keep_profile(plus: std::sync::Arc<Plus>) {
+    let every = std::time::Duration::from_secs(crate::limits::helper().plus_profile_secs());
+    loop {
+        if plus.is_linked() {
+            if let Err(e) = plus.profile().await {
+                crate::applog::line(format!("Plus profile: {e}"));
+            }
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
 /// The client's lines go to `helper.log`.
 pub fn log() -> mousse_plus_client::Log {
     std::sync::Arc::new(|line: &str| crate::applog::line(line))

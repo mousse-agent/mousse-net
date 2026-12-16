@@ -425,6 +425,56 @@ All with a bearer token.
 Unlinking another endpoint and deleting the account are done on the Plus
 website only.
 
+### Mousse ID profile (username and picture)
+
+The account's username and picture. Built against this contract while
+the server work is under way; `spec/vectors/plus.json` (`profile`) pins
+the bytes.
+
+| Request | Body | Answer |
+|---|---|---|
+| `GET /v1/account/profile` (bearer) | none | `{1: username or null, 2: avatar URL or null, 3: revision}`; an absent key reads as null too |
+| `PUT /v1/account/profile` (bearer) | `{1?: username, 2?: default avatar id}`, at least one | the profile as above, or `{}` (the client then reads it); refusals `taken`, `invalid`, `reserved`, `rate_limited` |
+| `POST /v1/account/avatar` (bearer) | the raw PNG, JPEG or WebP, at most 5 MB, with its `Content-Type` | `{1: URL}` |
+| `GET /v1/avatars/defaults` | none (sent with the bearer when linked) | `{1: [{1: id, 2: URL}]}` |
+| `GET /v1/account/username?check=<name>` (bearer) | none | `{1: available (bool), 2?: reason "taken", "invalid" or "reserved", 3?: suggestion}` |
+
+A username is 3 to 24 characters of lowercase `a-z 0-9 _ . -`, starting
+with a letter. The client checks the rule, the image type (by its first
+bytes) and the size before sending (local codes `username_invalid`,
+`profile_empty`, `avatar_type`, `avatar_too_large`); Plus's refusals come
+back as they are. `check_username` answers `Available` or
+`Unavailable(reason, suggestion?)`; a name outside the rule is
+`Unavailable("invalid")` without asking Plus. The CBOR decoder for Plus
+answers (`cbor::decode_open`) takes `null` as a map value and reads it as
+an absent key, and `false` / `true` as 0 / 1; everywhere else simple
+values stay refused.
+
+**App channel (helper).**
+- `plus.status` gains `profile: {username, avatarUrl, revision}` (or
+  null before the first read). The helper reads it at start, after a
+  link and every `MOUSSE_NET_PLUS_PROFILE_SECS` (900) while linked, and
+  raises `plus.profile {username, avatarUrl, revision}` when the
+  revision is new. It goes with an unlink.
+- `plus.profile.set {username?, avatar?}` (`avatar`: a default avatar id)
+  answers `{profile}`; `bad_request` when neither is given or one is not
+  text.
+- `plus.profile.avatar {data, upload?, more?}`: `data` is base64 (padding
+  optional). An app channel line is at most `IPC_LINE_MAX_BYTES` (64 KiB),
+  so a larger picture comes in parts: `more: true` keeps the upload open
+  and answers `{upload}` (one id for the whole upload); each next part
+  names it within a minute; the last part (no `more`) sends it and answers
+  `{url}`. The size is checked as parts come: past 5 MB the answer is
+  `local: avatar_too_large` and the upload is dropped. An unknown or
+  finished id is `no_upload`; one upload at a time (a new one replaces an
+  unfinished one).
+- `plus.profile.defaults` answers `{defaults: [{id, url}]}`.
+- `plus.profile.check {username}` answers `{available, reason?,
+  suggestion?}`; `bad_request` without a text `username`.
+- Failures are as for the other `plus.*` ops: `error` is Plus's code
+  (`taken`, `invalid`, `reserved`, `rate_limited`, ...) or `local` with
+  the local code in `local`.
+
 ## A.5 Directory API
 
 A **slot** holds one opaque ciphertext of at most `DIR_ENTRY_MAX` = 4096

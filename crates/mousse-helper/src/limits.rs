@@ -159,7 +159,9 @@ mousse_net_core::define_limits! {
         plus_fleet_refresh_secs = "PLUS_FLEET_REFRESH_SECS": 3_600, [60, 86_400];
         /// Caller: the least time between two reads of one host's directory slot when no route reaches it (§B.12).
         plus_slot_read_secs = "PLUS_SLOT_READ_SECS": 300, [10, 86_400];
-        /// Account trust (docs/account-trust-design.md): 1 lets the client apps on this computer's Mousse Plus account in with full access, with no pairing. Off by default until the phone app ships it.
+        /// How often the Mousse ID profile (username and picture) is read from Plus while linked; also at start and after a link.
+        plus_profile_secs = "PLUS_PROFILE_SECS": 900, [5, 86_400];
+        /// Account trust (docs/account-trust-design.md): 1 lets the client apps on this computer's Mousse Plus account in once the owner allows each one here (§15), with no pairing. On by default; 0 turns it off (tests, support).
         account_access = "ACCOUNT_ACCESS": 1, [0, 1];
         /// Account trust: wait before asking for the account's device list again when Plus answers at once instead of holding the request.
         plus_account_poll_secs = "PLUS_ACCOUNT_POLL_SECS": 5, [1, 60];
