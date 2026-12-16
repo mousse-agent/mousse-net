@@ -169,11 +169,11 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-expiry-unchecked"' }
 
 [[check]]
 id = "account.approval"
-title = "An account phone new to a computer is asked about with the approval card and gets nothing until Allow; Allow gives the chosen role and survives lists and restarts; Not now, Block, leaving the account and account_auto_allow"
-plan = "docs/account-trust-design.md §15"
+title = "An account phone new to a computer is asked about with the approval card and gets nothing until Allow; Allow gives the chosen role and survives lists and restarts; Not now, Block, leaving the account and account_auto_allow; account.devices says which phones are blocked here, and account.unblock asks a blocked phone again at once with a new card"
+plan = "docs/account-trust-design.md §8.2, §15"
 targets = ["linux-x64", "macos-arm64", "windows-x64"]
 judge = "cargo-test"
-min_tests = 4
+min_tests = 5
 
 [[check.local]]
 target = "linux-x64"
@@ -194,6 +194,11 @@ command = ["cargo", "test", "-p", "mousse-helper", "--test", "account_approval",
 name = "account-no-approval"
 breaks = "an account phone gets owner access on every computer with no Allow"
 env = { RUSTFLAGS = '--cfg mousse_control="account-no-approval"' }
+
+[[check.control]]
+name = "account-unblock-stays-unasked"
+breaks = "an unblocked account phone is not asked again until the next list"
+env = { RUSTFLAGS = '--cfg mousse_control="account-unblock-stays-unasked"' }
 
 [[check]]
 id = "account.provision"

@@ -245,6 +245,78 @@ fn not_now_block_and_leaving_the_account() {
         .any(|p| p["identity"] == later.identity.as_str()));
 }
 
+/// `account.devices` says which phones are blocked here, and
+/// `account.unblock` lifts the block: the phone is waiting again at once,
+/// with a new card, and can be allowed.
+#[test]
+fn a_blocked_phone_shows_as_blocked_and_unblock_asks_again() {
+    let standin = PlusStandIn::start();
+    let end = Endpoint::init("account-unblock");
+    let mut app = computer(&end, &standin);
+    let phone = device(&standin, AccountKind::ClientApp).identity;
+    let card = asked(&app, &phone);
+    let blocked = |app: &mut App| {
+        let devices = app.call("account.devices", json!({}));
+        devices["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["identity"] == phone.as_str())
+            .map(|m| m["blocked"].clone())
+    };
+    assert_eq!(blocked(&mut app), Some(json!(false)));
+
+    app.call(
+        "approval.answer",
+        json!({"request": card["request"], "yes": false, "deny": true}),
+    );
+    ended(&app, card["request"].as_str().unwrap(), "denied");
+    assert_eq!(blocked(&mut app), Some(json!(true)));
+    assert!(pending(&mut app).is_empty());
+
+    // Bad requests change nothing.
+    let bare = app.request("account.unblock", json!({}));
+    assert_eq!(bare["error"], "bad_request", "{bare}");
+    let bad = app.request("account.unblock", json!({"identity": "zz"}));
+    assert_eq!(bad["error"], "bad_request", "{bad}");
+    assert_eq!(blocked(&mut app), Some(json!(true)));
+
+    // Unblocked: waiting again at once (not at the next list), with a new
+    // card.
+    let done = app.call("account.unblock", json!({"identity": phone}));
+    assert_eq!(done["unblocked"], true, "{done}");
+    assert!(
+        pending(&mut app)
+            .iter()
+            .any(|p| p["identity"] == phone.as_str()),
+        "not waiting again at once"
+    );
+    assert_eq!(blocked(&mut app), Some(json!(false)));
+    let again = app.wait("a new card", Duration::from_secs(20), |st| {
+        st.messages
+            .iter()
+            .filter(|m| m["ev"] == "approval" && m["identity"] == phone.as_str())
+            .nth(1)
+            .cloned()
+    });
+    assert_eq!(again["request"], card["request"], "same membership");
+    assert!(again["since"].as_u64() >= card["since"].as_u64(), "{again}");
+    assert!(grant_of(&mut app, &phone).is_none());
+
+    // Not blocked any more: nothing to lift.
+    let twice = app.call("account.unblock", json!({"identity": phone}));
+    assert_eq!(twice["unblocked"], false, "{twice}");
+
+    // The new card works.
+    app.call(
+        "approval.answer",
+        json!({"request": again["request"], "yes": true, "role": "client"}),
+    );
+    wait_grant(&mut app, &phone, "allowed after unblock", |g| {
+        g.is_some_and(|g| g["source"] == "account" && g["role"] == "client")
+    });
+}
+
 /// An allowed phone that leaves the account loses access, and asks again if
 /// it comes back.
 #[test]
@@ -324,6 +396,8 @@ fn auto_allow_is_refused_with_account_access_off() {
     assert!(status.get("autoAllow").is_none(), "{status}");
     let set = app.request("account.auto_allow", json!({"role": "owner"}));
     assert_eq!(set["error"], "account_off", "{set}");
+    let unblock = app.request("account.unblock", json!({"identity": "00"}));
+    assert_eq!(unblock["error"], "account_off", "{unblock}");
 }
 
 /// Another grant op that settles a waiting phone (here a local grant, as a

@@ -963,10 +963,26 @@ impl Account {
     }
 
     /// `account.devices`: the account's other members, as the last list
-    /// named them.
-    pub fn devices(&self) -> Json {
+    /// named them, each with `blocked`: whether it is denied here.
+    pub fn devices(&self, engine: &Engine) -> Json {
+        let denied: std::collections::BTreeSet<String> = engine
+            .host
+            .denials()
+            .into_iter()
+            .map(|d| hex(d.identity.as_bytes()))
+            .collect();
         let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
-        json!({ "members": s.members })
+        let members: Vec<Json> = s
+            .members
+            .iter()
+            .map(|m| {
+                let mut m = m.clone();
+                let blocked = m["identity"].as_str().is_some_and(|i| denied.contains(i));
+                m["blocked"] = json!(blocked);
+                m
+            })
+            .collect();
+        json!({ "members": members })
     }
 
     fn set_state(&self, state: State) {

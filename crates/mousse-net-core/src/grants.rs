@@ -393,6 +393,10 @@ pub struct GrantTable {
     account_choices: BTreeMap<IdentityPublicKey, AccountChoice>,
     /// Listed client apps waiting for Allow (rebuilt from each list).
     account_pending: BTreeMap<IdentityPublicKey, PendingAccount>,
+    /// Listed client apps denied here (rebuilt from each list, and kept
+    /// by a denial between lists): what a lifted denial makes pending
+    /// again at once.
+    account_blocked: BTreeMap<IdentityPublicKey, PendingAccount>,
     /// `account_auto_allow` (§15): the role every listed client app gets
     /// with no choice; `None` (the default) asks (stored by the caller).
     account_auto_allow: Option<Role>,
@@ -741,7 +745,27 @@ impl GrantTable {
         self.denials.entry(identity).or_insert(now);
         // An account phone blocked here asks again after an undeny.
         self.account_choices.remove(&identity);
-        self.account_pending.remove(&identity);
+        let listed = self.account_pending.remove(&identity).or_else(|| {
+            let g = &self.grants[self.by_identity.get(&identity)?];
+            match g.source {
+                GrantSource::Account {
+                    account,
+                    endpoint,
+                    agreement,
+                } => Some(PendingAccount {
+                    identity,
+                    account,
+                    endpoint,
+                    agreement,
+                    platform: g.name.clone(),
+                    since: now,
+                }),
+                GrantSource::Local => None,
+            }
+        });
+        if let Some(p) = listed {
+            self.account_blocked.insert(identity, p);
+        }
         let mut events = Vec::new();
         if let Some(id) = self.provisional_by_identity.get(&identity).copied() {
             events.extend(self.remove(id));
@@ -752,9 +776,48 @@ impl GrantTable {
         events
     }
 
-    /// Lift a local denial. Grants nothing by itself.
-    pub fn undeny(&mut self, identity: &IdentityPublicKey) -> bool {
-        self.denials.remove(identity).is_some()
+    /// Lift a local denial. Grants nothing by itself: an account phone on
+    /// the current list that was blocked here is pending again at once
+    /// (asked anew), or, with [`GrantTable::account_auto_allow`] on, holds
+    /// its grant as the list would give it.
+    pub fn undeny(&mut self, identity: &IdentityPublicKey, now: UnixTime) -> bool {
+        let lifted = self.denials.remove(identity).is_some();
+        let listed = self.account_blocked.remove(identity);
+        let not_after = self.account_not_after.filter(|t| now < *t);
+        if cfg!(mousse_control = "account-unblock-stays-unasked") {
+            // Must-fail control (tests only): asked only at the next list.
+            return lifted;
+        }
+        if let (Some(p), Some(not_after), true) = (listed, not_after, lifted) {
+            if self.by_identity.contains_key(identity) {
+                return lifted;
+            }
+            match self.account_auto_allow.clone() {
+                Some(role) => {
+                    let name = if validate_name(&p.platform).is_ok() {
+                        p.platform.clone()
+                    } else {
+                        ACCOUNT_GRANT_NAME.to_owned()
+                    };
+                    let expires_at = if cfg!(mousse_control = "account-ignore-expiry") {
+                        None
+                    } else {
+                        Some(not_after)
+                    };
+                    let source = GrantSource::Account {
+                        account: p.account,
+                        endpoint: p.endpoint,
+                        agreement: p.agreement,
+                    };
+                    self.insert_account_grant(p.identity, name, role, source, now, expires_at);
+                }
+                None => {
+                    self.account_pending
+                        .insert(p.identity, PendingAccount { since: now, ..p });
+                }
+            }
+        }
+        lifted
     }
 
     /// Whether the identity is denied.
@@ -856,6 +919,7 @@ impl GrantTable {
         };
         let mut keep: BTreeSet<IdentityPublicKey> = BTreeSet::new();
         let mut pending: BTreeMap<IdentityPublicKey, PendingAccount> = BTreeMap::new();
+        let mut blocked: BTreeMap<IdentityPublicKey, PendingAccount> = BTreeMap::new();
         let valid = now < list.not_after;
         self.account_not_after = valid.then_some(list.not_after);
         if valid {
@@ -867,6 +931,22 @@ impl GrantTable {
                     continue;
                 }
                 if self.denials.contains_key(&s.identity) {
+                    let since = self
+                        .account_blocked
+                        .get(&s.identity)
+                        .filter(|b| b.endpoint == s.endpoint)
+                        .map_or(now, |b| b.since);
+                    blocked.insert(
+                        s.identity,
+                        PendingAccount {
+                            identity: s.identity,
+                            account: s.account,
+                            endpoint: s.endpoint,
+                            agreement: s.agreement,
+                            platform: m.platform.clone(),
+                            since,
+                        },
+                    );
                     continue;
                 }
                 let source = GrantSource::Account {
@@ -940,6 +1020,7 @@ impl GrantTable {
                 .retain(|id, c| c.account != me.account || listed.contains(&(*id, c.endpoint)));
         }
         self.account_pending = pending;
+        self.account_blocked = blocked;
         if cfg!(mousse_control = "account-keep-removed") {
             // Must-fail control (tests only): leavers keep their grants.
             return events;
@@ -1176,6 +1257,7 @@ impl GrantTable {
         // Choices stay (a list that ran out comes back with the same
         // memberships); nothing is pending without a list.
         self.account_pending.clear();
+        self.account_blocked.clear();
         self.account_not_after = None;
         let ids: Vec<GrantId> = self
             .grants
@@ -1310,7 +1392,7 @@ mod tests {
             GrantError::Denied
         );
         // Undeny lifts the block but grants nothing.
-        assert!(t.undeny(&id(1)));
+        assert!(t.undeny(&id(1), NOW));
         assert!(t.live_grant(&id(1), NOW).is_none());
         assert!(t.add(new_grant(1, None), NOW).is_ok());
     }
@@ -1821,7 +1903,10 @@ mod account_tests {
         assert!(t.live_grant(&id(&w.phone), NOW).is_none());
         t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
         assert!(t.live_grant(&id(&w.phone), NOW).is_none());
-        t.undeny(&id(&w.phone));
+        // Auto-allow on: lifted, it holds its grant at once, as the list
+        // gives it.
+        t.undeny(&id(&w.phone), NOW);
+        assert!(t.live_grant(&id(&w.phone), NOW).is_some());
         t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
         assert!(t.live_grant(&id(&w.phone), NOW).is_some());
     }
@@ -2004,10 +2089,43 @@ mod account_tests {
             crate::authz::decide(&t, &id(&w.phone), NOW),
             crate::authz::Step2::Close(ErrorCode::NotAuthorized)
         );
-        t.undeny(&id(&w.phone));
+        t.undeny(&id(&w.phone), NOW);
+        // Asked again at once, not at the next list.
+        assert!(t.is_account_pending(&id(&w.phone)));
+        assert!(t.live_grant(&id(&w.phone), NOW).is_none());
         t.sync_account(&list(&[&w.me, &w.phone], 3), &me, NOW);
         assert!(t.is_account_pending(&id(&w.phone)));
         assert!(t.live_grant(&id(&w.phone), NOW).is_none());
+    }
+
+    /// A phone blocked from its card (pending, no grant) is pending again
+    /// as soon as the block is lifted, also when it was blocked between
+    /// lists; one not on the list, or a lift with no denial, makes nothing
+    /// pending.
+    #[test]
+    fn a_lifted_block_asks_the_listed_phone_again_at_once() {
+        let w = world();
+        let me = me_of(&w.me);
+        let mut t = GrantTable::new();
+        t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
+        assert!(t.is_account_pending(&id(&w.phone)));
+        // Blocked from its card, between lists.
+        t.deny(id(&w.phone), NOW);
+        assert!(!t.is_account_pending(&id(&w.phone)));
+        let later = UnixTime(NOW.0 + 5);
+        assert!(t.undeny(&id(&w.phone), later));
+        let p = t.account_pending().next().unwrap();
+        assert_eq!(p.identity, id(&w.phone));
+        assert_eq!(p.since, later, "a new card, not the old one");
+        assert_eq!(p.endpoint, w.phone.statement().endpoint);
+        // No denial: nothing changes.
+        assert!(!t.undeny(&id(&w.phone), later));
+        assert_eq!(t.account_pending().count(), 1);
+        // Blocked, then the list drops it: lifted, it is not asked.
+        t.deny(id(&w.phone), NOW);
+        t.sync_account(&list(&[&w.me], 2), &me, NOW);
+        assert!(t.undeny(&id(&w.phone), later));
+        assert!(!t.is_account_pending(&id(&w.phone)));
     }
 
     /// Leaving the account list ends access and the choice: a return asks
