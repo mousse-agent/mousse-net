@@ -375,6 +375,36 @@ fn profile() -> J {
     for (name, ok) in names {
         assert_eq!(plus::username_ok(name), ok, "{name}");
     }
+    let check = |c: plus::UsernameCheck| {
+        let body = c.encode();
+        assert_eq!(plus::UsernameCheck::decode(&body), Ok(c.clone()));
+        let (available, reason, suggestion) = match &c {
+            plus::UsernameCheck::Available => (true, None, None),
+            plus::UsernameCheck::Unavailable { reason, suggestion } => {
+                (false, Some(reason.clone()), suggestion.clone())
+            }
+        };
+        json!({
+            "available": available,
+            "reason": reason,
+            "suggestion": suggestion,
+            "body": hex(&body),
+        })
+    };
+    let checks = json!({
+        "path": plus::username_check_path("ada"),
+        "answers": [
+            check(plus::UsernameCheck::Available),
+            check(plus::UsernameCheck::Unavailable {
+                reason: "taken".into(),
+                suggestion: Some("ada1".into()),
+            }),
+            check(plus::UsernameCheck::Unavailable {
+                reason: "reserved".into(),
+                suggestion: None,
+            }),
+        ],
+    });
     json!({
         "answer": {
             "username": full.username,
@@ -400,6 +430,7 @@ fn profile() -> J {
             "defaults": defaults.defaults.iter().map(|d| json!({"id": d.id, "url": d.url})).collect::<Vec<_>>(),
             "body": hex(&defaults_body),
         },
+        "username_check": checks,
         "usernames": names.iter().map(|(n, ok)| json!({"username": n, "ok": ok})).collect::<Vec<_>>(),
         "avatar_max_bytes": plus::AVATAR_MAX,
     })

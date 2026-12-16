@@ -121,9 +121,10 @@ impl fmt::Debug for Answer {
 impl Answer {
     /// Decode a body that must be one canonical CBOR map. A `null` map
     /// value reads as an absent key (Plus writes "no value" so, as in the
-    /// profile answer); `null` anywhere else is refused.
+    /// profile answer), and `false` / `true` as 0 / 1 (the username
+    /// check); simple values anywhere else are refused.
     pub fn decode(bytes: &[u8]) -> Result<Self, BadAnswer> {
-        Self::from_value(cbor::decode_dropping_nulls(bytes).map_err(|e| BadAnswer(e.to_string()))?)
+        Self::from_value(cbor::decode_open(bytes).map_err(|e| BadAnswer(e.to_string()))?)
     }
 
     /// Wrap an already decoded map.
@@ -1545,5 +1546,69 @@ impl AvatarDefaults {
             })
             .collect::<Result<_, BadAnswer>>()?;
         Ok(Self { defaults })
+    }
+}
+
+/// `GET /v1/account/username?check=<name>` (bearer).
+pub const USERNAME_CHECK_PATH: &str = "/v1/account/username";
+
+/// The path of a username check. Only for a name [`username_ok`] takes,
+/// whose characters need no escaping.
+pub fn username_check_path(name: &str) -> String {
+    format!("{USERNAME_CHECK_PATH}?check={name}")
+}
+
+/// The username check answer, `{1: available (bool), 2?: reason
+/// ("taken", "invalid", "reserved"), 3?: suggestion}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UsernameCheck {
+    /// Free to take.
+    Available,
+    /// Not free: why (Plus's word), and a name Plus suggests instead.
+    Unavailable {
+        /// Key 2 (empty when Plus gave none).
+        reason: String,
+        /// Key 3.
+        suggestion: Option<String>,
+    },
+}
+
+impl UsernameCheck {
+    /// The answer body, `available` as a CBOR boolean (the server side of
+    /// [`UsernameCheck::decode`]).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self {
+            Self::Available => {
+                out.extend([0xa1, 0x01, 0xf5]);
+            }
+            Self::Unavailable { reason, suggestion } => {
+                out.push(if suggestion.is_some() { 0xa3 } else { 0xa2 });
+                out.extend([0x01, 0xf4, 0x02]);
+                out.extend(cbor::encode(&Value::Text(reason.clone())));
+                if let Some(s) = suggestion {
+                    out.push(0x03);
+                    out.extend(cbor::encode(&Value::Text(s.clone())));
+                }
+            }
+        }
+        out
+    }
+
+    /// Read an answer (open: unknown keys ignored; `available` as a
+    /// boolean or 0 / 1).
+    pub fn decode(body: &[u8]) -> Result<Self, BadAnswer> {
+        Self::from_answer(&Answer::decode(body)?)
+    }
+
+    /// [`UsernameCheck::decode`] of an already decoded answer.
+    pub fn from_answer(a: &Answer) -> Result<Self, BadAnswer> {
+        Ok(match a.uint(1)? {
+            0 => Self::Unavailable {
+                reason: a.opt_text(2)?.unwrap_or_default(),
+                suggestion: a.opt_text(3)?,
+            },
+            _ => Self::Available,
+        })
     }
 }

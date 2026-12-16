@@ -437,13 +437,18 @@ the bytes.
 | `PUT /v1/account/profile` (bearer) | `{1?: username, 2?: default avatar id}`, at least one | the profile as above, or `{}` (the client then reads it); refusals `taken`, `invalid`, `reserved`, `rate_limited` |
 | `POST /v1/account/avatar` (bearer) | the raw PNG, JPEG or WebP, at most 5 MB, with its `Content-Type` | `{1: URL}` |
 | `GET /v1/avatars/defaults` | none (sent with the bearer when linked) | `{1: [{1: id, 2: URL}]}` |
+| `GET /v1/account/username?check=<name>` (bearer) | none | `{1: available (bool), 2?: reason "taken", "invalid" or "reserved", 3?: suggestion}` |
 
 A username is 3 to 24 characters of lowercase `a-z 0-9 _ . -`, starting
 with a letter. The client checks the rule, the image type (by its first
 bytes) and the size before sending (local codes `username_invalid`,
 `profile_empty`, `avatar_type`, `avatar_too_large`); Plus's refusals come
-back as they are. The CBOR decoder for Plus answers takes `null` as a map
-value and reads it as an absent key; everywhere else `null` stays refused.
+back as they are. `check_username` answers `Available` or
+`Unavailable(reason, suggestion?)`; a name outside the rule is
+`Unavailable("invalid")` without asking Plus. The CBOR decoder for Plus
+answers (`cbor::decode_open`) takes `null` as a map value and reads it as
+an absent key, and `false` / `true` as 0 / 1; everywhere else simple
+values stay refused.
 
 **App channel (helper).**
 - `plus.status` gains `profile: {username, avatarUrl, revision}` (or
@@ -464,6 +469,8 @@ value and reads it as an absent key; everywhere else `null` stays refused.
   finished id is `no_upload`; one upload at a time (a new one replaces an
   unfinished one).
 - `plus.profile.defaults` answers `{defaults: [{id, url}]}`.
+- `plus.profile.check {username}` answers `{available, reason?,
+  suggestion?}`; `bad_request` without a text `username`.
 - Failures are as for the other `plus.*` ops: `error` is Plus's code
   (`taken`, `invalid`, `reserved`, `rate_limited`, ...) or `local` with
   the local code in `local`.

@@ -191,13 +191,14 @@ pub fn decode_secret(input: &[u8]) -> Result<Value, CborError> {
     decode_with(input, true)
 }
 
-/// Like [`decode`], also taking `null` (simple value 22, `0xf6`) as a map
-/// value: the entry is left out, as if the key were absent. Keys must
-/// still ascend, the null entries' included. `null` anywhere else is
+/// Like [`decode`], also taking three simple values as a map value:
+/// `null` (`0xf6`) leaves the entry out, as if the key were absent, and
+/// `false` / `true` (`0xf4` / `0xf5`) read as `0` / `1`. Keys must still
+/// ascend, the null entries' included. Simple values anywhere else are
 /// rejected as by [`decode`]. For open answers from a server that writes
-/// "no value" as `null` (the Plus API); never for records or wire
-/// messages, whose single encoding [`decode`] keeps.
-pub fn decode_dropping_nulls(input: &[u8]) -> Result<Value, CborError> {
+/// "no value" as `null` and flags as booleans (the Plus API); never for
+/// records or wire messages, whose single encoding [`decode`] keeps.
+pub fn decode_open(input: &[u8]) -> Result<Value, CborError> {
     let mut decoder = Decoder {
         input,
         pos: 0,
@@ -245,7 +246,8 @@ struct Decoder<'a> {
     pos: usize,
     /// Zeroize partial values on error.
     secret: bool,
-    /// A `null` map value leaves its entry out ([`decode_dropping_nulls`]).
+    /// A `null` map value leaves its entry out, and `false` / `true` read
+    /// as 0 / 1 ([`decode_open`]).
     nulls: bool,
 }
 
@@ -387,9 +389,20 @@ impl Decoder<'_> {
                         return Err(CborError::UnsortedKeys);
                     }
                     last = Some(key);
-                    if self.nulls && self.input.get(self.pos) == Some(&0xf6) {
-                        self.pos += 1;
-                        continue;
+                    if self.nulls {
+                        match self.input.get(self.pos) {
+                            Some(0xf6) => {
+                                self.pos += 1;
+                                continue;
+                            }
+                            Some(b @ (0xf4 | 0xf5)) => {
+                                let flag = u64::from(*b == 0xf5);
+                                self.pos += 1;
+                                entries.push((key, Value::Uint(flag)));
+                                continue;
+                            }
+                            _ => {}
+                        }
                     }
                     let value = self.item(depth + 1)?;
                     entries.push((key, value));
@@ -582,31 +595,41 @@ mod tests {
     }
 
     #[test]
+    fn open_decoder_reads_booleans_as_numbers_in_maps_only() {
+        // {1: true, 2: false}
+        let input = [0xa2, 0x01, 0xf5, 0x02, 0xf4];
+        assert_eq!(decode(&input), Err(CborError::Unsupported));
+        assert_eq!(
+            decode_open(&input),
+            Ok(Value::Map(vec![(1, Value::Uint(1)), (2, Value::Uint(0))]))
+        );
+        assert_eq!(decode_open(&[0xf5]), Err(CborError::Unsupported));
+        assert_eq!(decode_open(&[0x81, 0xf4]), Err(CborError::Unsupported));
+    }
+
+    #[test]
     fn a_null_map_value_reads_as_absent_only_in_the_open_decoder() {
         // {1: null, 2: "a", 3: null}
         let input = [0xa3, 0x01, 0xf6, 0x02, 0x61, b'a', 0x03, 0xf6];
         assert_eq!(decode(&input), Err(CborError::Unsupported));
         assert_eq!(
-            decode_dropping_nulls(&input),
+            decode_open(&input),
             Ok(Value::Map(vec![(2, Value::Text("a".into()))]))
         );
         // Keys still ascend, the null entries' included.
         assert_eq!(
-            decode_dropping_nulls(&[0xa2, 0x02, 0xf6, 0x01, 0x00]),
+            decode_open(&[0xa2, 0x02, 0xf6, 0x01, 0x00]),
             Err(CborError::UnsortedKeys)
         );
         // Null anywhere else, and other simple values, stay rejected.
-        assert_eq!(decode_dropping_nulls(&[0xf6]), Err(CborError::Unsupported));
+        assert_eq!(decode_open(&[0xf6]), Err(CborError::Unsupported));
+        assert_eq!(decode_open(&[0x81, 0xf6]), Err(CborError::Unsupported));
         assert_eq!(
-            decode_dropping_nulls(&[0x81, 0xf6]),
+            decode_open(&[0xa1, 0x01, 0xf7]),
             Err(CborError::Unsupported)
         );
         assert_eq!(
-            decode_dropping_nulls(&[0xa1, 0x01, 0xf7]),
-            Err(CborError::Unsupported)
-        );
-        assert_eq!(
-            decode_dropping_nulls(&[0xa1, 0x01, 0xf6, 0x00]),
+            decode_open(&[0xa1, 0x01, 0xf6, 0x00]),
             Err(CborError::TrailingBytes)
         );
     }

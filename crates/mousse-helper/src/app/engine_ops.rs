@@ -33,7 +33,7 @@ use serde_json::{Map, Value};
 use super::{error, Shared};
 
 /// The ops handled here.
-pub const OPS: [&str; 18] = [
+pub const OPS: [&str; 19] = [
     "removal.plan",
     "removal.confirm",
     "removal.ask.answer",
@@ -47,6 +47,7 @@ pub const OPS: [&str; 18] = [
     "plus.profile.set",
     "plus.profile.avatar",
     "plus.profile.defaults",
+    "plus.profile.check",
     "account.status",
     "account.devices",
     "account.pending",
@@ -252,6 +253,19 @@ fn plus_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, Val
         },
         _ => None,
     };
+    let check = match op {
+        "plus.profile.check" => match map.get("username").and_then(Value::as_str) {
+            Some(name) => Some(name.to_owned()),
+            None => {
+                return shared.event(error(
+                    &id,
+                    "bad_request",
+                    "plus.profile.check needs username (text)",
+                ))
+            }
+        },
+        _ => None,
+    };
     let avatar = match op {
         "plus.profile.avatar" => match avatar_part(map) {
             Ok(AvatarPart::Whole(image)) => Some(image),
@@ -324,6 +338,22 @@ fn plus_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, Val
             }
             "plus.profile.avatar" => match plus.upload_avatar(&avatar.unwrap_or_default()).await {
                 Ok(url) => serde_json::json!({"re": id, "url": url}),
+                Err(e) => failure(&id, &e),
+            },
+            "plus.profile.check" => match plus.check_username(&check.unwrap_or_default()).await {
+                Ok(crate::plus::proto::UsernameCheck::Available) => {
+                    serde_json::json!({"re": id, "available": true})
+                }
+                Ok(crate::plus::proto::UsernameCheck::Unavailable { reason, suggestion }) => {
+                    let mut out = serde_json::json!({"re": id, "available": false});
+                    if !reason.is_empty() {
+                        out["reason"] = serde_json::json!(reason);
+                    }
+                    if let Some(s) = suggestion {
+                        out["suggestion"] = serde_json::json!(s);
+                    }
+                    out
+                }
                 Err(e) => failure(&id, &e),
             },
             "plus.profile.defaults" => match plus.avatar_defaults().await {

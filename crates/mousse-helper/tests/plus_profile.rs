@@ -113,6 +113,23 @@ fn plus_profile_is_read_shown_and_set() {
     let status = app.call("plus.status", json!({}));
     assert_eq!(status["profile"]["username"], "ada");
 
+    // Checking a name before setting it.
+    let r = app.request("plus.profile.check", json!({}));
+    assert_eq!(r["error"], "bad_request", "{r}");
+    let free = app.call("plus.profile.check", json!({"username": "bob"}));
+    assert_eq!(free["available"], true, "{free}");
+    assert!(free.get("reason").is_none(), "{free}");
+    let taken = app.call("plus.profile.check", json!({"username": "grace"}));
+    assert_eq!(taken["available"], false, "{taken}");
+    assert_eq!(taken["reason"], "taken");
+    assert_eq!(taken["suggestion"], "grace1");
+    let reserved = app.call("plus.profile.check", json!({"username": "support"}));
+    assert_eq!(reserved["reason"], "reserved", "{reserved}");
+    assert!(reserved.get("suggestion").is_none(), "{reserved}");
+    let invalid = app.call("plus.profile.check", json!({"username": "Bob"}));
+    assert_eq!(invalid["available"], false);
+    assert_eq!(invalid["reason"], "invalid", "{invalid}");
+
     let defaults = app.call("plus.profile.defaults", json!({}));
     let ids: Vec<&str> = defaults["defaults"]
         .as_array()

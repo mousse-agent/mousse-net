@@ -264,6 +264,29 @@
         "username": "ada"
       }
     ],
+    "username_check": {
+      "answers": [
+        {
+          "available": true,
+          "body": "a101f5",
+          "reason": null,
+          "suggestion": null
+        },
+        {
+          "available": false,
+          "body": "a301f4026574616b656e036461646131",
+          "reason": "taken",
+          "suggestion": "ada1"
+        },
+        {
+          "available": false,
+          "body": "a201f402687265736572766564",
+          "reason": "reserved",
+          "suggestion": null
+        }
+      ],
+      "path": "/v1/account/username?check=ada"
+    },
     "usernames": [
       {
         "ok": true,

@@ -42,6 +42,7 @@ const AVATAR_MAX: usize = 5 * 1024 * 1024;
 const PROFILE_PATH: &str = "/v1/account/profile";
 const AVATAR_PATH: &str = "/v1/account/avatar";
 const AVATAR_DEFAULTS_PATH: &str = "/v1/avatars/defaults";
+const USERNAME_CHECK_PATH: &str = "/v1/account/username";
 /// The default pictures, by id.
 pub const STANDIN_AVATARS: [&str; 2] = ["fox", "owl"];
 /// Usernames Plus keeps for itself.
@@ -399,7 +400,10 @@ struct State {
 
 struct Request {
     method: String,
+    /// The path without its query.
     path: String,
+    /// The query, after `?` (empty when none).
+    query: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     /// A held `account/devices` request: when its wait ends.
@@ -407,6 +411,15 @@ struct Request {
 }
 
 impl Request {
+    /// A query value (no escapes are decoded).
+    fn query(&self, key: &str) -> Option<&str> {
+        self.query
+            .split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v)
+    }
+
     fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -713,6 +726,10 @@ impl State {
                 self.avatar_upload(ep, req)
             }
             ("GET", AVATAR_DEFAULTS_PATH) => Ok(self.avatar_defaults()),
+            ("GET", USERNAME_CHECK_PATH) => {
+                let ep = self.bearer(req)?;
+                self.username_check(ep, req.query("check").unwrap_or(""))
+            }
             ("POST", path) => {
                 let ep = self.bearer(req)?;
                 match path {
@@ -1724,6 +1741,42 @@ impl State {
         Ok(map(vec![(1, Value::Text(url))]))
     }
 
+    /// `GET /v1/account/username?check=<name>`: `{1: available (a CBOR
+    /// boolean), 2?: reason, 3?: suggestion}`. A name the account holds
+    /// is available to it.
+    fn username_check(&mut self, ep: [u8; 16], name: &str) -> Answer {
+        let account = self.account_of(ep);
+        let held = |s: &Self, n: &str| {
+            s.profiles
+                .iter()
+                .any(|(a, p)| *a != account && p.username.as_deref() == Some(n))
+        };
+        let (reason, suggestion) = if !standin_username_ok(name) {
+            ("invalid", None)
+        } else if RESERVED_USERNAMES.contains(&name) {
+            ("reserved", None)
+        } else if held(self, name) {
+            let free = (1..)
+                .map(|i| format!("{name}{i}"))
+                .find(|n| !held(self, n) && standin_username_ok(n));
+            ("taken", free)
+        } else {
+            return Ok(vec![0xa1, 0x01, 0xf5]);
+        };
+        let mut out = vec![
+            if suggestion.is_some() { 0xa3 } else { 0xa2 },
+            0x01,
+            0xf4,
+            0x02,
+        ];
+        out.extend(encode(&Value::Text(reason.into())));
+        if let Some(s) = suggestion {
+            out.push(0x03);
+            out.extend(encode(&Value::Text(s)));
+        }
+        Ok(out)
+    }
+
     /// `GET /v1/avatars/defaults`: `{1: [{1: id, 2: url}]}`.
     fn avatar_defaults(&self) -> Vec<u8> {
         let list = STANDIN_AVATARS
@@ -1927,7 +1980,9 @@ async fn read_request(sock: &mut TcpStream) -> Result<Option<Request>, Fail> {
     let mut lines = head.split("\r\n");
     let mut first = lines.next().unwrap_or("").split(' ');
     let method = first.next().unwrap_or("").to_string();
-    let path = first.next().unwrap_or("").to_string();
+    let target = first.next().unwrap_or("");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let (path, query) = (path.to_string(), query.to_string());
     let mut headers = Vec::new();
     for line in lines {
         let (k, v) = line.split_once(':').ok_or_else(|| fail("invalid"))?;
@@ -1955,6 +2010,7 @@ async fn read_request(sock: &mut TcpStream) -> Result<Option<Request>, Fail> {
         deadline: None,
         method,
         path,
+        query,
         headers,
         body,
     }))

@@ -1965,6 +1965,21 @@ impl Plus {
         Ok(url)
     }
 
+    /// `GET /v1/account/username?check=<name>`: whether `name` is free to
+    /// take, and if not why (`taken`, `invalid`, `reserved`) and a name
+    /// Plus suggests. A name outside the rule is `Unavailable("invalid")`
+    /// here, without asking Plus.
+    pub async fn check_username(&self, name: &str) -> Result<proto::UsernameCheck, Failure> {
+        if !proto::username_ok(name) {
+            return Ok(proto::UsernameCheck::Unavailable {
+                reason: "invalid".into(),
+                suggestion: None,
+            });
+        }
+        let answer = self.bearer(&proto::username_check_path(name), None).await?;
+        Ok(proto::UsernameCheck::from_answer(&answer)?)
+    }
+
     /// `GET /v1/avatars/defaults`: the pictures a profile may pick by id.
     pub async fn avatar_defaults(&self) -> Result<Vec<proto::AvatarDefault>, Failure> {
         let answer = self.bearer(proto::AVATAR_DEFAULTS_PATH, None).await?;
@@ -3377,6 +3392,39 @@ mod tests {
             next_event(&mut rx, "plus.profile").await["username"],
             "ada.l"
         );
+
+        // Checking names: free, taken (with a suggestion), reserved, and
+        // outside the rule (not sent).
+        use proto::UsernameCheck::{Available, Unavailable};
+        assert_eq!(plus.check_username("bob").await.unwrap(), Available);
+        assert_eq!(
+            plus.check_username("ada.l").await.unwrap(),
+            Available,
+            "its own"
+        );
+        assert_eq!(
+            plus.check_username("grace").await.unwrap(),
+            Unavailable {
+                reason: "taken".into(),
+                suggestion: Some("grace1".into())
+            }
+        );
+        assert_eq!(
+            plus.check_username("admin").await.unwrap(),
+            Unavailable {
+                reason: "reserved".into(),
+                suggestion: None
+            }
+        );
+        let checks = standin.request_count(proto::USERNAME_CHECK_PATH);
+        assert_eq!(
+            plus.check_username("Bob").await.unwrap(),
+            Unavailable {
+                reason: "invalid".into(),
+                suggestion: None
+            }
+        );
+        assert_eq!(standin.request_count(proto::USERNAME_CHECK_PATH), checks);
 
         let defaults = plus.avatar_defaults().await.unwrap();
         let ids: Vec<&str> = defaults.iter().map(|d| d.id.as_str()).collect();
