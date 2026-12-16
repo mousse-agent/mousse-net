@@ -1425,8 +1425,11 @@ impl Plus {
             plus.poll_done();
             // After the hand-off: a link started meanwhile is polled now.
             if approved {
-                let _ = plus.refresh().await;
+                // The profile first, so the `plus.status` the refresh
+                // raises carries it, and a caller waiting for that status
+                // finds nothing more in flight.
                 let _ = plus.profile().await;
+                let _ = plus.refresh().await;
             }
         });
     }
