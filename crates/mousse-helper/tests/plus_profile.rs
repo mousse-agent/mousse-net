@@ -204,6 +204,35 @@ fn plus_profile_avatar_is_uploaded_in_parts_and_size_checked() {
     );
     assert_eq!(r["error"], "no_upload", "{r}");
 
+    // A part before the last must be whole base64 quads.
+    let r = app.request(
+        "plus.profile.avatar",
+        json!({"data": "iVBORw0KGgo", "more": true}),
+    );
+    assert_eq!(r["error"], "bad_request", "{r}");
+    // A wrong or old id leaves the open upload as it is.
+    let mut webp = b"RIFF\0\0\0\0WEBPVP8 ".to_vec();
+    webp.extend([9u8; 30]);
+    let (head, tail) = webp.split_at(12);
+    let open = app.call(
+        "plus.profile.avatar",
+        json!({"data": b64(head), "more": true}),
+    );
+    let id = open["upload"].as_str().unwrap().to_owned();
+    for wrong in ["0000000000000000", "not-an-id"] {
+        let r = app.request(
+            "plus.profile.avatar",
+            json!({"data": b64(tail), "upload": wrong}),
+        );
+        assert_eq!(r["error"], "no_upload", "{r}");
+    }
+    let done = app.call(
+        "plus.profile.avatar",
+        json!({"data": b64(tail), "upload": id}),
+    );
+    assert!(done["url"].as_str().is_some(), "{done}");
+    assert_eq!(standin.last_avatar().unwrap(), ("image/webp".into(), webp));
+
     // Checked here, nothing sent: not base64, not an image.
     let sent = standin.request_count("/v1/account/avatar");
     let r = app.request("plus.profile.avatar", json!({"data": "@@@"}));
