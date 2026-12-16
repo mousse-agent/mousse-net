@@ -150,6 +150,7 @@ impl Engine {
                 .get_or_init(|| Arc::new(mailbox::NoPairs))
                 .clone();
             tokio::spawn(mailbox::run(self.clone(), plus.clone(), pairs));
+            tokio::spawn(crate::plus::keep_profile(plus.clone()));
             if let Some(account) = self.account.get() {
                 tokio::spawn(crate::plus::account::run(
                     self.clone(),

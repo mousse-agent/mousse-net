@@ -217,6 +217,96 @@
       "signature": "5ed58458b2ff50708315406df747a55f913ba94d9f2e1c748b2afed38c8dc36fdd9ce5cf969b273c012c68e71491ec27b4b5b83963837c8c6ab52d0464b9a84e"
     }
   },
+  "profile": {
+    "answer": {
+      "avatar_url": "https://cdn.example/avatars/7f3a.webp",
+      "body": "a301676164612e6c2d3102782568747470733a2f2f63646e2e6578616d706c652f617661746172732f376633612e776562700307",
+      "revision": 7,
+      "username": "ada.l-1"
+    },
+    "answer_empty": {
+      "body": "a10301",
+      "body_with_nulls": "a301f602f60301",
+      "revision": 1
+    },
+    "avatar_answer": {
+      "body": "a101782568747470733a2f2f63646e2e6578616d706c652f617661746172732f376633612e77656270",
+      "url": "https://cdn.example/avatars/7f3a.webp"
+    },
+    "avatar_max_bytes": 5242880,
+    "defaults": {
+      "body": "a10182a20163666f7802782b68747470733a2f2f63646e2e6578616d706c652f617661746172732f64656661756c742f666f782e706e67a201636f776c02782b68747470733a2f2f63646e2e6578616d706c652f617661746172732f64656661756c742f6f776c2e706e67",
+      "defaults": [
+        {
+          "id": "fox",
+          "url": "https://cdn.example/avatars/default/fox.png"
+        },
+        {
+          "id": "owl",
+          "url": "https://cdn.example/avatars/default/owl.png"
+        }
+      ]
+    },
+    "updates": [
+      {
+        "body": "a10163616461",
+        "default_avatar": null,
+        "username": "ada"
+      },
+      {
+        "body": "a10263666f78",
+        "default_avatar": "fox",
+        "username": null
+      },
+      {
+        "body": "a201636164610263666f78",
+        "default_avatar": "fox",
+        "username": "ada"
+      }
+    ],
+    "usernames": [
+      {
+        "ok": true,
+        "username": "ada"
+      },
+      {
+        "ok": true,
+        "username": "ada.l-1_x"
+      },
+      {
+        "ok": true,
+        "username": "abcdefghijklmnopqrstuvwx"
+      },
+      {
+        "ok": false,
+        "username": "ab"
+      },
+      {
+        "ok": false,
+        "username": "abcdefghijklmnopqrstuvwxy"
+      },
+      {
+        "ok": false,
+        "username": "1ada"
+      },
+      {
+        "ok": false,
+        "username": "_ada"
+      },
+      {
+        "ok": false,
+        "username": "Ada"
+      },
+      {
+        "ok": false,
+        "username": "ada lovelace"
+      },
+      {
+        "ok": false,
+        "username": "adé"
+      }
+    ]
+  },
   "rejections": [
     {
       "envelope": "a2015857a501746d6f757373652d706c75732d746f6b656e2d7631025012121212121212121212121212121212037468747470733a2f2f706c75732e6578616d706c65041a6ab13b800550131313131313131313131313131313130258402675bf7241f54552799e590499ca614c7b3f551febc2fe9c246e36f50a014615acf97500483bccdf5896e76e68bc0872a91e6f0ee3bb2e6d4e93369ca4b30022",

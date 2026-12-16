@@ -126,6 +126,19 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     Ok(Arc::new(config))
 }
 
+/// What [`Transport::request_with`] sends.
+#[derive(Clone, Copy, Debug)]
+pub struct Sending<'a> {
+    /// `PUT`, `POST`, ...
+    pub method: &'static str,
+    /// The body.
+    pub body: &'a [u8],
+    /// Its `Content-Type`.
+    pub content_type: &'static str,
+    /// The largest body allowed (a larger one is `TooLarge`, never sent).
+    pub max: usize,
+}
+
 impl Transport {
     /// A transport for `origin`.
     pub fn new(origin: Origin, settings: &crate::Settings) -> Result<Self, String> {
@@ -189,7 +202,38 @@ impl Transport {
         if body.is_some_and(|b| b.len() > REQUEST_MAX) {
             return Err(TransportError::TooLarge);
         }
-        let exchange = self.exchange(path, body, authorization, minor, gate);
+        let method = if body.is_some() { "POST" } else { "GET" };
+        let body = body.map(|b| (b, "application/cbor"));
+        let exchange = self.exchange(path, method, body, authorization, minor, gate);
+        match tokio::time::timeout(self.timeout + extra, exchange).await {
+            Ok(r) => r,
+            Err(_) => Err(TransportError::Timeout),
+        }
+    }
+
+    /// `method` `path` with `body` of `content_type` (up to `max` bytes),
+    /// at API 1.0, allowing `extra` beyond the usual time limit (a large
+    /// upload): for the routes that are not a `GET` or a CBOR `POST`
+    /// (`PUT /v1/account/profile`, the raw image of `POST
+    /// /v1/account/avatar`).
+    pub async fn request_with(
+        &self,
+        path: &str,
+        send: Sending<'_>,
+        authorization: Option<&str>,
+        extra: Duration,
+    ) -> Result<Response, TransportError> {
+        if send.body.len() > send.max {
+            return Err(TransportError::TooLarge);
+        }
+        let exchange = self.exchange(
+            path,
+            send.method,
+            Some((send.body, send.content_type)),
+            authorization,
+            0,
+            None,
+        );
         match tokio::time::timeout(self.timeout + extra, exchange).await {
             Ok(r) => r,
             Err(_) => Err(TransportError::Timeout),
@@ -199,17 +243,22 @@ impl Transport {
     async fn exchange(
         &self,
         path: &str,
-        body: Option<&[u8]>,
+        method: &str,
+        body: Option<(&[u8], &str)>,
         authorization: Option<&str>,
         minor: u32,
         gate: Option<Gate<'_>>,
     ) -> Result<Response, TransportError> {
+        let (body, content_type) = match body {
+            Some((b, t)) => (Some(b), t),
+            None => (None, ""),
+        };
         let io = |e: std::io::Error| TransportError::Io(e.to_string());
         let tcp = TcpStream::connect((self.origin.host.as_str(), self.origin.port))
             .await
             .map_err(io)?;
         let _ = tcp.set_nodelay(true);
-        let request = self.head(path, body, authorization, minor);
+        let request = self.head(path, method, body, content_type, authorization, minor);
         match &self.tls {
             None => send(tcp, &request, body, self.answer_max, gate).await,
             Some(config) => {
@@ -227,11 +276,12 @@ impl Transport {
     fn head(
         &self,
         path: &str,
+        method: &str,
         body: Option<&[u8]>,
+        content_type: &str,
         authorization: Option<&str>,
         minor: u32,
     ) -> String {
-        let method = if body.is_some() { "POST" } else { "GET" };
         let version = if minor == 0 {
             API_VERSION.to_owned()
         } else {
@@ -246,7 +296,7 @@ impl Transport {
         }
         if let Some(b) = body {
             head.push_str(&format!(
-                "Content-Type: application/cbor\r\nContent-Length: {}\r\n",
+                "Content-Type: {content_type}\r\nContent-Length: {}\r\n",
                 b.len()
             ));
         }

@@ -1044,7 +1044,7 @@ fn b64_encode(bytes: &[u8]) -> String {
 
 /// Standard base64 with or without padding (`known_hosts` blobs); `None`
 /// for anything else.
-fn b64_decode(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn b64_decode(text: &str) -> Option<Vec<u8>> {
     let body = text.trim_end_matches('=');
     if text.len() - body.len() > 2 || body.len() % 4 == 1 {
         return None;
