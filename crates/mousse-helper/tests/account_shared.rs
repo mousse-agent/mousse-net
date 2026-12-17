@@ -2,13 +2,16 @@
 //! against the Plus stand-in: an Allow on one computer with `computers`
 //! allows the phone on those computers with the same role and ends their
 //! cards; an unticked computer keeps asking; an approval never passes a
-//! block, a stored choice or the setting; one that does not verify is
-//! ignored; one made while Plus is down is delivered later.
+//! block, a stored choice or the setting; one that does not verify, or was
+//! checked against a list since replaced, is ignored; one made while Plus
+//! is down is delivered later, signed anew if Plus finds it stale, and
+//! survives a crash in the middle of the Allow.
 
 #[path = "common/account_device.rs"]
 mod account_device;
 mod common;
 
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use account_device::{device, Device};
@@ -32,8 +35,13 @@ fn env(url: &str) -> Vec<(&str, &str)> {
 
 /// A computer with account access on, signed in to the stand-in.
 fn computer(end: &Endpoint, standin: &PlusStandIn) -> App {
+    computer_with(end, standin, &[])
+}
+
+/// [`computer`], with the debug-build test hooks `raw` set.
+fn computer_with(end: &Endpoint, standin: &PlusStandIn, raw: &[(&str, &Path)]) -> App {
     let url = standin.url();
-    let mut app = end.app("account", &env(&url));
+    let mut app = end.app_raw("account", &env(&url), 0, raw);
     app.hello();
     let link = app.call("plus.link.start", json!({}));
     standin
@@ -173,6 +181,10 @@ fn one_allow_reaches_the_ticked_computers_only() {
     );
     let status = a.call("account.status", json!({}));
     assert_eq!(status["acceptShared"], true, "{status}");
+    wait_for("Plus known to share", || {
+        let s = a.call("account.status", json!({}));
+        (s["sharedAllow"] == "supported").then_some(())
+    });
     a.call("account.label", json!({"label": "Studio Mac"}));
     let bad = a.request("account.label", json!({"label": "a\nb"}));
     assert_eq!(bad["error"], "bad_request", "{bad}");
@@ -442,6 +454,10 @@ fn an_older_plus_turns_sharing_off() {
             .contains(&json!("account-shared-allow"));
         (!listed).then_some(())
     });
+    // Told live, for an app that read the features before.
+    a.event("account", |_| true);
+    let status = a.call("account.status", json!({}));
+    assert_eq!(status["sharedAllow"], "unsupported", "{status}");
     let refused = a.request(
         "approval.answer",
         json!({"request": card["request"], "yes": true, "role": "owner", "computers": [b_ep]}),
@@ -451,4 +467,260 @@ fn an_older_plus_turns_sharing_off() {
     // Without computers, Allow works as before.
     let reply = allow(&mut a, &card, "owner", &[]);
     assert_eq!(reply["shared"], 0, "{reply}");
+}
+
+/// A marker file for a debug-build hook, absent until created.
+fn marker(end: &Endpoint, name: &str) -> PathBuf {
+    end.dir.join(name)
+}
+
+/// The approvals in `end`'s outbox.
+fn outbox(end: &Endpoint) -> usize {
+    fn find(dir: &Path) -> Option<PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.file_name().is_some_and(|n| n == "account-shared.json") {
+                return Some(path);
+            }
+            if path.is_dir() {
+                if let Some(found) = find(&path) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    let Some(file) = find(&end.dir) else {
+        return 0;
+    };
+    let v: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    v["outbox"].as_array().map_or(0, Vec::len)
+}
+
+/// An approval B fetched is checked against B's list then; if a newer list
+/// without its approver is installed before B applies it, it is not
+/// applied (checked again under the host's lock).
+#[test]
+fn an_approval_checked_against_a_list_since_replaced_is_not_applied() {
+    let standin = PlusStandIn::start();
+    let eb = Endpoint::init("shared-replaced-b");
+    let pause = marker(&eb, "shared-pause");
+    let mut b = computer_with(
+        &eb,
+        &standin,
+        &[("MOUSSE_HELPER_TEST_ACCOUNT_SHARED_PAUSE", pause.as_path())],
+    );
+    let other = device(&standin, AccountKind::Computer);
+    let phone = device(&standin, AccountKind::ClientApp);
+    asked(&b, &phone.identity);
+    row_of(&mut b, &other.identity);
+    let b_ep = standin
+        .linked_endpoints()
+        .into_iter()
+        .find(|e| *e != other.endpoint && *e != phone.endpoint)
+        .unwrap();
+    let account = other.statement.account.0;
+
+    // B fetches a good approval from the other computer, and holds it.
+    std::fs::write(&pause, b"").unwrap();
+    standin.force_approval(
+        approval(
+            account,
+            other.endpoint,
+            &phone,
+            &[b_ep],
+            &other.identity_key,
+        ),
+        vec![b_ep],
+    );
+    let reached = PathBuf::from(format!("{}.reached", pause.display()));
+    wait_for("B holds the approval", || reached.exists().then_some(()));
+    // Meanwhile the approver leaves and B installs the list without it.
+    standin.unlink_endpoint(other.endpoint);
+    wait_for("B installs the list without the approver", || {
+        let members = b.call("account.devices", json!({}))["members"].clone();
+        (!members
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["identity"] == other.identity))
+        .then_some(())
+    });
+    std::fs::remove_file(&pause).unwrap();
+    wait_for("B ignores it", || {
+        let s = b.call("account.status", json!({}));
+        (s["sharedIgnored"].as_u64() >= Some(1)).then_some(())
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(is_pending(&mut b, &phone.identity));
+    assert!(grant_of(&mut b, &phone.identity).is_none());
+    assert!(b
+        .events("approval.ended")
+        .iter()
+        .all(|e| e.get("by").is_none()));
+}
+
+/// Plus is down longer than it allows around an approval's `issued at`
+/// (here a 2 s window): Plus refuses the kept approval as stale, and A
+/// signs it anew once, which B then applies.
+#[test]
+fn an_approval_plus_finds_stale_is_signed_anew() {
+    let standin = PlusStandIn::start();
+    let (ea, eb) = (
+        Endpoint::init("shared-stale-a"),
+        Endpoint::init("shared-stale-b"),
+    );
+    let mut a = computer(&ea, &standin);
+    let mut b = computer(&eb, &standin);
+    let b_ep = endpoint_of(&mut a, &b);
+    let a_ep = endpoint_of(&mut b, &a);
+    let phone = device(&standin, AccountKind::ClientApp);
+    let card_a = asked(&a, &phone.identity);
+    let card_b = asked(&b, &phone.identity);
+
+    standin.set_approval_skew_secs(2);
+    standin.refuse_all(Some("fleet_paused"));
+    let first = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let reply = allow(&mut a, &card_a, "work", &[&b_ep]);
+    assert_eq!(reply["shared"], 1, "{reply}");
+    std::thread::sleep(Duration::from_secs(5));
+    standin.refuse_all(None);
+    a.event("account.shared", |m| {
+        m["request"] == card_a["request"] && m["state"] == "sent"
+    });
+    let stored = standin.stored_approvals();
+    assert_eq!(stored.len(), 1);
+    let kept = SignedApproval::own_approval(&stored[0]).unwrap();
+    assert!(kept.issued_at.0 >= first + 4, "signed anew: {kept:?}");
+    let end_b = ended(&b, card_b["request"].as_str().unwrap());
+    assert_eq!(end_b["by"], a_ep.as_str(), "{end_b}");
+    let g = wait_for("B grants the phone", || grant_of(&mut b, &phone.identity));
+    assert_eq!(g["role"], "work");
+}
+
+/// A crash in the middle of an Allow with computers: before the Allow
+/// landed here, nothing is shared (the kept approval is dropped, the phone
+/// still asks); after it landed, the approval is still delivered.
+#[test]
+fn an_allow_cut_short_by_a_crash_shares_only_what_landed() {
+    let standin = PlusStandIn::start();
+    let (ea, eb) = (
+        Endpoint::init("shared-crash-a"),
+        Endpoint::init("shared-crash-b"),
+    );
+    let before = marker(&ea, "crash-before");
+    let after = marker(&ea, "crash-after");
+    let hooks = [
+        ("MOUSSE_HELPER_TEST_ACCOUNT_SHARED_CRASH", before.as_path()),
+        (
+            "MOUSSE_HELPER_TEST_ACCOUNT_SHARED_CRASH_AFTER_ALLOW",
+            after.as_path(),
+        ),
+    ];
+    let mut a = computer_with(&ea, &standin, &hooks);
+    let mut b = computer(&eb, &standin);
+    let b_ep = endpoint_of(&mut a, &b);
+    let a_ep = endpoint_of(&mut b, &a);
+    let first = device(&standin, AccountKind::ClientApp);
+    let second = device(&standin, AccountKind::ClientApp);
+    let card_a1 = asked(&a, &first.identity);
+    let card_a2 = asked(&a, &second.identity);
+    let card_b2 = asked(&b, &second.identity);
+    let url = standin.url();
+
+    // Crash after the approval was kept, before the Allow here.
+    std::fs::write(&before, b"").unwrap();
+    a.start(
+        "approval.answer",
+        json!({"request": card_a1["request"], "yes": true, "role": "work", "computers": [b_ep]}),
+    );
+    assert!(a.exit_within(Duration::from_secs(20)).is_some());
+    assert_eq!(outbox(&ea), 1);
+    std::fs::remove_file(&before).unwrap();
+    let mut a = ea.app_raw("account", &env(&url), 0, &hooks);
+    a.hello();
+    wait_for("the unbacked approval dropped", || {
+        (outbox(&ea) == 0).then_some(())
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(standin.stored_approvals().is_empty());
+    assert!(is_pending(&mut a, &first.identity));
+    assert!(is_pending(&mut b, &first.identity));
+
+    // Crash right after the Allow here: still delivered after a restart.
+    std::fs::write(&after, b"").unwrap();
+    standin.refuse_all(Some("fleet_paused"));
+    a.start(
+        "approval.answer",
+        json!({"request": card_a2["request"], "yes": true, "role": "view", "computers": [b_ep]}),
+    );
+    assert!(a.exit_within(Duration::from_secs(20)).is_some());
+    std::fs::remove_file(&after).unwrap();
+    standin.refuse_all(None);
+    let mut a = ea.app_raw("account", &env(&url), 0, &hooks);
+    a.hello();
+    assert!(!is_pending(&mut a, &second.identity));
+    let end_b = ended(&b, card_b2["request"].as_str().unwrap());
+    assert_eq!(end_b["by"], a_ep.as_str(), "{end_b}");
+    let g = wait_for("B grants the phone", || grant_of(&mut b, &second.identity));
+    assert_eq!(g["role"], "view");
+}
+
+/// The approval cannot be kept (a full disk): the Allow still happens
+/// here, shares nothing, and says so.
+#[test]
+fn an_approval_that_cannot_be_kept_is_reported_not_shared() {
+    let standin = PlusStandIn::start();
+    let (ea, eb) = (
+        Endpoint::init("shared-full-a"),
+        Endpoint::init("shared-full-b"),
+    );
+    let full = marker(&ea, "shared-full");
+    let mut a = computer_with(
+        &ea,
+        &standin,
+        &[(
+            "MOUSSE_HELPER_TEST_ACCOUNT_SHARED_SAVE_FAILS",
+            full.as_path(),
+        )],
+    );
+    let mut b = computer(&eb, &standin);
+    let b_ep = endpoint_of(&mut a, &b);
+    let phone = device(&standin, AccountKind::ClientApp);
+    let card = asked(&a, &phone.identity);
+    asked(&b, &phone.identity);
+    std::fs::write(&full, b"").unwrap();
+    let reply = allow(&mut a, &card, "work", &[&b_ep]);
+    assert_eq!(reply["shared"], 0, "{reply}");
+    let ev = a.event("account.shared", |m| m["request"] == card["request"]);
+    assert_eq!(
+        (&ev["state"], &ev["error"]),
+        (&json!("failed"), &json!("local"))
+    );
+    wait_for("A grants the phone", || grant_of(&mut a, &phone.identity));
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(standin.stored_approvals().is_empty());
+    assert!(is_pending(&mut b, &phone.identity));
+}
+
+/// The label changes while its post is on the way: the new one is posted
+/// too, not taken as done.
+#[test]
+fn a_label_changed_while_posting_is_posted_again() {
+    let standin = PlusStandIn::start();
+    let ea = Endpoint::init("shared-label-a");
+    let mut a = computer(&ea, &standin);
+    let link = standin.linked_endpoints()[0];
+    standin.set_answer_delay_ms("/v1/account/label", 1_500);
+    a.call("account.label", json!({"label": "One"}));
+    std::thread::sleep(Duration::from_millis(500));
+    a.call("account.label", json!({"label": "Two"}));
+    wait_for("the new label posted", || {
+        (standin.label_of(link).as_deref() == Some("Two")).then_some(())
+    });
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(standin.label_of(link).as_deref(), Some("Two"));
 }

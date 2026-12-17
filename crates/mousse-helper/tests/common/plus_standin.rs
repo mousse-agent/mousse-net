@@ -392,6 +392,8 @@ struct State {
     /// Approvals served as they are to their targets (a hostile Plus):
     /// envelope, targets.
     forced_approvals: Vec<(Vec<u8>, Vec<[u8; 16]>)>,
+    /// How far an approval's `issued at` may be from now (600 s, as Plus).
+    approval_skew: u64,
     /// Answer held device list requests at once, with the cached list.
     release_held: bool,
     /// Answer every request with this error code (Plus down).
@@ -554,6 +556,7 @@ impl State {
             account_cache: HashMap::new(),
             approvals: HashMap::new(),
             forced_approvals: Vec::new(),
+            approval_skew: SKEW,
             release_held: false,
             refuse_all: None,
             refuse_paths: HashMap::new(),
@@ -1220,7 +1223,7 @@ impl State {
             if !targets_ok {
                 return Err(fail("forbidden"));
             }
-            if approval.issued_at.0.abs_diff(now()) > SKEW {
+            if approval.issued_at.0.abs_diff(now()) > s.approval_skew {
                 return Err(fail("invalid"));
             }
             let key = (ep, approval.client.0);
@@ -2508,6 +2511,12 @@ impl PlusStandIn {
 
     /// Serve an approval to `targets` as is, with no checks (a hostile Plus
     /// or a stolen account), and wake the account's held list requests.
+    /// Take approvals only this close (seconds) to their `issued at`: a
+    /// short window stands for a long outage.
+    pub fn set_approval_skew_secs(&self, secs: u64) {
+        self.s().approval_skew = secs;
+    }
+
     pub fn force_approval(&self, envelope: Vec<u8>, targets: Vec<[u8; 16]>) {
         let mut s = self.s();
         s.forced_approvals.push((envelope, targets));
