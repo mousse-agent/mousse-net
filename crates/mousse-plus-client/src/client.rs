@@ -1667,6 +1667,11 @@ impl Plus {
             ended = f.link.take().map(|l| l.id);
             f.link_result = Some(result.to_owned());
             if let Some(ep) = endpoint {
+                // Another endpoint (maybe another account): the profile
+                // kept was the old link's.
+                if f.endpoint_id.as_deref() != Some(&hex(&ep)) {
+                    f.profile = None;
+                }
                 f.endpoint_id = Some(hex(&ep));
                 f.linked_account = account.map(str::to_owned);
             }
@@ -1990,7 +1995,9 @@ impl Plus {
     }
 
     /// Keep `profile`, read under the link to `endpoint`, if that link is
-    /// still held; a `plus.profile` event when its revision is new.
+    /// still held and its revision is at least the one kept (a late read
+    /// never rolls back a newer one); a `plus.profile` event when its
+    /// revision is new.
     fn keep_profile(&self, endpoint: [u8; 16], profile: &proto::Profile) -> Result<(), Failure> {
         let kept = json!({
             "username": profile.username,
@@ -2002,7 +2009,11 @@ impl Plus {
             if f.endpoint_id.as_deref() != Some(hex(&endpoint).as_str()) {
                 return;
             }
-            new = f.profile.as_ref().and_then(|p| p["revision"].as_u64()) != Some(profile.revision);
+            let held = f.profile.as_ref().and_then(|p| p["revision"].as_u64());
+            if held.is_some_and(|r| profile.revision < r) {
+                return;
+            }
+            new = held != Some(profile.revision);
             f.profile = Some(kept.clone());
         })?;
         if new {
@@ -3480,6 +3491,68 @@ mod tests {
         // Unlinked: the profile goes with the link.
         plus.unlink().await.unwrap();
         assert_eq!(plus.status()["profile"], Json::Null);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A new link over an old one: the old link's profile goes with it, so
+    /// a failed read after the approval shows none rather than the old
+    /// account's, and the next read raises `plus.profile` even at the same
+    /// revision. A late read never rolls back a newer revision.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_link_drops_the_old_profile_and_a_late_read_never_rolls_back() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.set_link_poll_ms(10);
+        standin.set_return_links(crate::standin::ReturnLinks::NoBrowserUrl);
+        let (plus, mut rx, dir) = standin_client(&standin, "relinkprofile");
+        let link = plus.link_start().await.unwrap();
+        standin.approve(&link.user_code).unwrap();
+        assert_eq!(wait_link_event(&mut rx).await["state"], "approved");
+        next_event(&mut rx, "plus.profile").await;
+        let set = plus.set_profile(Some("ada"), None).await.unwrap();
+        next_event(&mut rx, "plus.profile").await;
+        let old = plus.endpoint_id().unwrap();
+
+        // Unlinked on the website, then linked again: a new endpoint, and
+        // the read after the approval fails.
+        standin.unlink_endpoint(old);
+        standin.fail_next(proto::PROFILE_PATH, "internal", 500, None);
+        let link = plus.link_start().await.unwrap();
+        standin.approve(&link.user_code).unwrap();
+        assert_eq!(wait_link_event(&mut rx).await["state"], "approved");
+        next_event(&mut rx, "plus.status").await;
+        assert_ne!(plus.endpoint_id().unwrap(), old);
+        assert_eq!(plus.status()["profile"], Json::Null);
+        // The next read: an event, though the revision is the same.
+        let again = plus.profile().await.unwrap();
+        assert_eq!(again.revision, set.revision);
+        assert_eq!(next_event(&mut rx, "plus.profile").await["username"], "ada");
+
+        // A late read of an older revision changes nothing.
+        let ep = plus.endpoint_id().unwrap();
+        let newer = proto::Profile {
+            username: Some("ada.new".into()),
+            avatar_url: None,
+            revision: set.revision + 5,
+        };
+        plus.keep_profile(ep, &newer).unwrap();
+        assert_eq!(
+            next_event(&mut rx, "plus.profile").await["username"],
+            "ada.new"
+        );
+        let late = proto::Profile {
+            username: Some("ada.old".into()),
+            avatar_url: None,
+            revision: set.revision + 1,
+        };
+        plus.keep_profile(ep, &late).unwrap();
+        assert_eq!(plus.status()["profile"]["username"], "ada.new");
+        // The same revision again: kept, no event.
+        plus.keep_profile(ep, &newer).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while let Ok(ev) = rx.try_recv() {
+            assert_ne!(ev["ev"], "plus.profile", "{ev}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

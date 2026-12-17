@@ -473,19 +473,33 @@ fn avatar_part(map: &Map<String, Value>) -> Result<AvatarPart, Refusal> {
     if data.len() / 4 * 3 > crate::plus::proto::AVATAR_MAX + 3 {
         return Err(too_large());
     }
+    // Each part is decoded on its own: one cut inside a base64 quad would
+    // decode to the wrong bytes, so every part but the last is whole quads.
+    if more && data.len() % 4 != 0 {
+        return Err(bad(
+            "plus.profile.avatar: a part before the last is a multiple of 4 base64 characters",
+        ));
+    }
     let Some(part) = crate::ssh::b64_decode(data) else {
         return Err(bad("plus.profile.avatar: data is not base64"));
     };
     let mut slot = AVATAR_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
+    let no_upload =
+        || -> Refusal { Box::new(|id| error(id, "no_upload", "no such avatar upload is open")) };
     let mut image = match upload {
         None => Vec::new(),
-        Some(want) => match slot.take() {
-            Some(u) if u.id == want && u.touched.elapsed() < AVATAR_PART_WAIT => u.image,
-            _ => {
-                return Err(Box::new(|id| {
-                    error(id, "no_upload", "no such avatar upload is open")
-                }))
+        // Only the open upload's own id takes it; a wrong or old id leaves
+        // it as it is.
+        Some(want) => match slot.as_ref() {
+            Some(u) if u.id == want && u.touched.elapsed() < AVATAR_PART_WAIT => {
+                slot.take().map(|u| u.image).unwrap_or_default()
             }
+            Some(u) if u.id == want => {
+                // Its own id, but it waited too long: it ends.
+                *slot = None;
+                return Err(no_upload());
+            }
+            _ => return Err(no_upload()),
         },
     };
     if image.len() + part.len() > crate::plus::proto::AVATAR_MAX {
