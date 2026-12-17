@@ -5,6 +5,7 @@ pub mod account;
 pub mod keys;
 pub mod lease;
 pub mod relay_move;
+pub mod spaces;
 
 // The client itself is shared with the phone engine (`mousse-plus-client`).
 pub use mousse_plus_client::{client, proto};
