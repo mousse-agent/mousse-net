@@ -772,7 +772,7 @@ impl State {
                 let endpoint = self.bearer(req)?;
                 match path {
                     "/v1/spaces/group" | "/v1/spaces/status" | "/v1/spaces/list"
-                    | "/v1/spaces/reserve" | "/v1/spaces/resolve" => {
+                    | "/v1/spaces/reserve" | "/v1/spaces/resolve" | "/v1/spaces/issuers" => {
                         self.spaces_seen.push(SpacesSeen {
                             path: path.to_owned(),
                             api: req.header("mousse-plus-api").unwrap_or("").to_owned(),
