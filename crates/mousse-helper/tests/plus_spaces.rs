@@ -31,6 +31,7 @@ fn plus_app(end: &Endpoint, url: &str) -> App {
     let features = hello["features"].as_array().expect("features at 1.2");
     assert!(features.contains(&json!("plus-spaces")), "{hello}");
     assert!(features.contains(&json!("plus-spaces-resolve")), "{hello}");
+    assert!(features.contains(&json!("plus-spaces-issuers")), "{hello}");
     app
 }
 
@@ -129,6 +130,35 @@ fn plus_spaces_resolve_posts_to_its_own_route_at_1_2() {
     let seen = standin.spaces_seen();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].path, "/v1/spaces/resolve");
+    assert_eq!(seen[0].api, "1.2");
+    assert_eq!(seen[0].content_type, "application/cbor");
+    assert!(
+        ep.contains(&seen[0].endpoint),
+        "posted with the endpoint's bearer"
+    );
+    assert_eq!(seen[0].body, body);
+}
+
+#[test]
+fn plus_spaces_issuers_posts_to_its_own_route_at_1_2() {
+    let standin = PlusStandIn::start();
+    standin.serve_minor(2);
+    let end = Endpoint::init("plusspacesissuers");
+    let mut app = plus_app(&end, &standin.url());
+    link(&mut app, &standin);
+    let ep = standin.linked_endpoints();
+
+    // {}: the stand-in answers with the body it got.
+    let body = [0xa0];
+    let reply = app.call(
+        "plus.spaces",
+        json!({"route": "issuers", "body": b64(&body)}),
+    );
+    assert_eq!(reply["status"], 200, "{reply}");
+    assert_eq!(reply["body"], b64(&body));
+    let seen = standin.spaces_seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].path, "/v1/spaces/issuers");
     assert_eq!(seen[0].api, "1.2");
     assert_eq!(seen[0].content_type, "application/cbor");
     assert!(
