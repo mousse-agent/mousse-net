@@ -692,6 +692,40 @@ fn a_kept_approval_reads_back_strictly() {
 }
 
 #[test]
+fn a_kept_approval_is_checked_to_be_this_computers_own() {
+    let (a, p, b) = (computer(), phone(), computer_b());
+    let approval = approval_from(&a, &p, &[&b]);
+    let mine = a.identity.public_key();
+    let me = approval.approver;
+    let signed = SignedApproval::sign(approval.clone(), &a.identity).unwrap();
+    assert_eq!(
+        SignedApproval::own_approval_checked(signed.envelope(), &mine, me).unwrap(),
+        approval
+    );
+    // Another computer's key, or another approver: refused.
+    let theirs = b.identity.public_key();
+    assert_eq!(
+        SignedApproval::own_approval_checked(signed.envelope(), &theirs, me),
+        Err(ApprovalError::BadSignature)
+    );
+    assert_eq!(
+        SignedApproval::own_approval_checked(signed.envelope(), &mine, EndpointId([9; 16])),
+        Err(ApprovalError::UnknownApprover)
+    );
+    // Altered after signing (another role, same length): refused.
+    let sig = a.identity.sign_raw(&approval.to_cbor());
+    let tampered = Approval {
+        issued_at: UnixTime(approval.issued_at.0 - 1000),
+        ..approval
+    };
+    let forged = envelope(&tampered.to_cbor(), &sig);
+    assert_eq!(
+        SignedApproval::own_approval_checked(&forged, &mine, me),
+        Err(ApprovalError::BadSignature)
+    );
+}
+
+#[test]
 fn an_approval_must_be_signed_by_the_named_approver() {
     let (a, p, b) = (computer(), phone(), computer_b());
     let approval = approval_from(&a, &p, &[&b]);

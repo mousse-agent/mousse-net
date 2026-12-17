@@ -1141,6 +1141,27 @@ impl SignedApproval {
         let (record, _) = open_envelope(bytes)?;
         Approval::decode(&record)
     }
+
+    /// The approval inside an envelope this computer kept, checked to be
+    /// its own: strict parse, `approver` names this computer's endpoint,
+    /// and the signature verifies under its identity key `identity`. A
+    /// kept envelope that fails (damaged or altered on disk) is never
+    /// posted nor signed anew.
+    pub fn own_approval_checked(
+        bytes: &[u8],
+        identity: &IdentityPublicKey,
+        approver: EndpointId,
+    ) -> Result<Approval, ApprovalError> {
+        let (record, signature) = open_envelope(bytes).map_err(ApprovalError::Format)?;
+        let approval = Approval::decode(&record).map_err(ApprovalError::Format)?;
+        if approval.approver != approver {
+            return Err(ApprovalError::UnknownApprover);
+        }
+        identity
+            .verify(&record, &signature)
+            .map_err(|_| ApprovalError::BadSignature)?;
+        Ok(approval)
+    }
 }
 
 /// Why an approval was not applied ([`verify_approval`]).
