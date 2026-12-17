@@ -480,10 +480,11 @@ values stay refused.
 Plus's hosted-Group routes (`/v1/spaces/*`, `docs/spaces-api.md` in
 mousse-plus) go through the helper, so the endpoint bearer never leaves
 it. Listed as the `plus-spaces` hello feature; a helper that also
-takes `route: "resolve"` lists `plus-spaces-resolve` too.
+takes `route: "resolve"` lists `plus-spaces-resolve` too, and one that
+takes `route: "issuers"` lists `plus-spaces-issuers`.
 
 - `plus.spaces {route, body}`: `route` is `group`, `status`, `list`,
-  `reserve` or `resolve`, nothing else; `body` is standard base64 of the CBOR request,
+  `reserve`, `resolve` or `issuers`, nothing else; `body` is standard base64 of the CBOR request,
   at most 16384 bytes decoded. The helper posts it to `<Plus
   origin>/v1/spaces/<route>` with `Mousse-Plus-Api: 1.2`, `Content-Type:
   application/cbor` and the endpoint's bearer (renewed once on a 401, as
