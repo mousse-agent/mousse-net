@@ -98,7 +98,7 @@ pub fn parse(
 /// Standard base64 with padding (the reply's `body`).
 pub fn b64(bytes: &[u8]) -> String {
     let mut out = crate::ssh::b64_encode(bytes);
-    while out.len() % 4 != 0 {
+    while !out.len().is_multiple_of(4) {
         out.push('=');
     }
     out
