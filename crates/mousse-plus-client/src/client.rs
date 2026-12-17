@@ -2195,6 +2195,50 @@ impl Plus {
             .await
     }
 
+    /// A bearer `POST` of `body` to `path` at API minor `minor`, for the
+    /// linked endpoint, whose HTTP answer is passed back as it came: its
+    /// status and raw body, error answers included (the caller reads Plus
+    /// error maps itself). The token is obtained and renewed on a 401 as in
+    /// [`Plus::post_bearer_for`], and only for the endpoint linked when the
+    /// call starts. `NotLinked` when not linked; `Transport` when Plus
+    /// gives no HTTP answer.
+    pub async fn post_bearer_raw(
+        &self,
+        path: &str,
+        body: &[u8],
+        minor: u32,
+    ) -> Result<(u16, Vec<u8>), Failure> {
+        let endpoint = self.linked_id()?;
+        let open = || self.linked_id().ok() == Some(endpoint);
+        let gate: crate::http::Gate<'_> = &open;
+        let mut renewed = false;
+        loop {
+            let token = self.token(renewed, Some(endpoint)).await?;
+            let auth = format!("Bearer {token}");
+            let response = self
+                .transport
+                .request_gated(
+                    path,
+                    Some(body),
+                    Some(&auth),
+                    minor,
+                    Duration::ZERO,
+                    Some(gate),
+                )
+                .await;
+            if matches!(response, Err(TransportError::Withdrawn)) {
+                return Err(Failure::NotLinked);
+            }
+            self.note_reached(response.is_ok());
+            let response = response.map_err(Failure::Transport)?;
+            if response.status == 401 && !renewed {
+                renewed = true;
+                continue;
+            }
+            return Ok((response.status, response.body));
+        }
+    }
+
     /// An anonymous `POST` (directory reads).
     pub async fn post_anonymous(&self, path: &str, body: &[u8]) -> Result<Answer, Failure> {
         self.call(path, Some(body), None).await
