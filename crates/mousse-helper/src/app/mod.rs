@@ -113,8 +113,12 @@ pub const FEATURES: &[&str] = &[
     // `conn.rtt {conn}` → `{ms}`, a connection's round trip (`paths.rs`).
     "direct-status",
     // `plus.spaces {route, body}` → `{status, body}`: Plus's hosted-Group
-    // routes through this helper's bearer (`engine_ops.rs`, `plus::spaces`).
+    // routes (`group`, `status`, `list`, `reserve`, `resolve`) through this
+    // helper's bearer (`engine_ops.rs`, `plus::spaces`).
     "plus-spaces",
+    // `plus.spaces` also takes `route: "resolve"` (`/v1/spaces/resolve`); a
+    // helper without it answers that route `invalid`.
+    "plus-spaces-resolve",
 ];
 
 /// Listed only while Pair with IP is on (`crate::direct::enabled`: this
