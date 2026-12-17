@@ -857,6 +857,7 @@ control build fails its tests.
 | `account-shared-setting-ignored` | `account.shared` | a computer with approvals from other computers turned off still applies them (§16) |
 | `account-shared-list-unchecked` | `account.shared` | an approval verified against a list since replaced (its approver gone) still applies (§16) |
 | `account-shared-unallowed-posted` | `account.shared` | an approval a crash left before its Allow landed is posted anyway (§16) |
+| `account-shared-intent-unchecked` | `account.shared` | an approval a crash left behind is posted on a later, different Allow of the same phone (§16) |
 | `account-shared-outbox-after-allow` | `account.shared` | the approval is kept after the Allow, so a crash in between loses it (§16) |
 
 Check cells (`checks/account.toml`, Plus double and a local relay, loopback
@@ -1047,9 +1048,14 @@ three routes' bodies, refusals) and `spec/vectors/plus.json` (requests).
   up: an older Plus, a refusal, a new link, `not_member`, or `local`).
   Kept first, because a crash between the two must not lose the sharing;
   the worker posts an entry only once this computer's own Allow of the
-  phone is on record (a choice for that membership, not `via` another
-  computer), so an entry a crash left before the Allow landed is dropped
-  (`local`), never posted, and a refused Allow takes its entry back. An
+  phone is on record: each shared Allow gets a random intent id, kept in
+  its outbox entry (through new request ids and new signatures) and saved
+  in the account choice (`intent` in `grants.json`) in the same step as
+  the grant, and an entry is posted or signed anew only while the choice
+  for that phone carries exactly that intent. An entry a crash left
+  before its Allow landed is dropped (`local`), never posted, even when
+  the owner later allows the same phone here differently; a refused
+  Allow takes its entry back. An
   approval that cannot be kept still allows here and shares nothing.
 - **Fresh.** Plus takes an approval only within 600 s of its `issued
   at`. Before posting one kept longer than 300 s (or issued that far
@@ -1090,5 +1096,5 @@ three routes' bodies, refusals) and `spec/vectors/plus.json` (requests).
   label counts as posted on a link only if it is still the label that was
   sent (one changed meanwhile is posted again).
 - **Ops and events:** §8.2.
-- **Release note:** an older helper ignores `account_accept_shared` and
-  `via` in `grants.json` and drops them on its next save.
+- **Release note:** an older helper ignores `account_accept_shared`,
+  `via` and `intent` in `grants.json` and drops them on its next save.

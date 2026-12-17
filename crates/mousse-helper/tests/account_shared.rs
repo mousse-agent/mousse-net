@@ -724,3 +724,74 @@ fn a_label_changed_while_posting_is_posted_again() {
     std::thread::sleep(Duration::from_secs(4));
     assert_eq!(standin.label_of(link).as_deref(), Some("Two"));
 }
+
+/// An approval a crash left behind before its Allow landed waits behind
+/// another one Plus keeps refusing for now; meanwhile the owner allows the
+/// same phone here differently (view, nothing ticked). That later Allow is
+/// not the one the old approval shares: once Plus answers, the old
+/// approval is dropped, never posted, and B still asks.
+#[test]
+fn an_orphaned_approval_never_rides_a_later_different_allow() {
+    let standin = PlusStandIn::start();
+    let (ea, eb) = (
+        Endpoint::init("shared-orphan-a"),
+        Endpoint::init("shared-orphan-b"),
+    );
+    let crash = marker(&ea, "crash-before");
+    let hooks = [("MOUSSE_HELPER_TEST_ACCOUNT_SHARED_CRASH", crash.as_path())];
+    let mut a = computer_with(&ea, &standin, &hooks);
+    let mut b = computer(&eb, &standin);
+    let b_ep = endpoint_of(&mut a, &b);
+    let a_ep = endpoint_of(&mut b, &a);
+    let first = device(&standin, AccountKind::ClientApp);
+    let orphan = device(&standin, AccountKind::ClientApp);
+    let card_a1 = asked(&a, &first.identity);
+    let card_aq = asked(&a, &orphan.identity);
+    let card_b1 = asked(&b, &first.identity);
+    let card_bq = asked(&b, &orphan.identity);
+
+    // The first approval is kept, and Plus refuses it for now.
+    standin.refuse_path("/v1/account/approval", Some("fleet_paused"));
+    let reply = allow(&mut a, &card_a1, "work", &[&b_ep]);
+    assert_eq!(reply["shared"], 1, "{reply}");
+    // The second is kept, then the helper crashes before allowing.
+    std::fs::write(&crash, b"").unwrap();
+    a.start(
+        "approval.answer",
+        json!({"request": card_aq["request"], "yes": true, "role": "owner", "computers": [b_ep]}),
+    );
+    assert!(a.exit_within(Duration::from_secs(20)).is_some());
+    std::fs::remove_file(&crash).unwrap();
+    assert_eq!(outbox(&ea), 2);
+
+    // After a restart the owner allows that phone here as view, sharing
+    // nothing, while the old approval still waits behind the first.
+    let url = standin.url();
+    let mut a = ea.app_raw("account", &env(&url), 0, &hooks);
+    a.hello();
+    wait_for("the phone asks again on A", || {
+        is_pending(&mut a, &orphan.identity).then_some(())
+    });
+    let reply = allow(&mut a, &card_aq, "view", &[]);
+    assert_eq!(reply["shared"], 0, "{reply}");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(outbox(&ea), 2, "the old approval still waits");
+
+    // Plus answers: the first is delivered, the orphan dropped.
+    standin.refuse_path("/v1/account/approval", None);
+    let end_b = ended(&b, card_b1["request"].as_str().unwrap());
+    assert_eq!(end_b["by"], a_ep.as_str(), "{end_b}");
+    wait_for("A's outbox empties", || (outbox(&ea) == 0).then_some(()));
+    std::thread::sleep(Duration::from_secs(3));
+    let stored = standin.stored_approvals();
+    assert_eq!(stored.len(), 1);
+    let posted = SignedApproval::own_approval(&stored[0]).unwrap();
+    assert_eq!(posted.client.0, first.endpoint);
+    assert!(is_pending(&mut b, &orphan.identity));
+    assert!(grant_of(&mut b, &orphan.identity).is_none());
+    assert!(b
+        .events("approval.ended")
+        .iter()
+        .all(|e| e["request"] != card_bq["request"]));
+    assert_eq!(grant_of(&mut a, &orphan.identity).unwrap()["role"], "view");
+}

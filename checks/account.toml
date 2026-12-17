@@ -207,11 +207,11 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-unblock-stays-unasked"' }
 
 [[check]]
 id = "account.shared"
-title = "One Allow for chosen computers: an Allow with computers allows the phone with the same role on the ticked computers only and ends their cards; never past a block, a stored choice or the setting; an approval from a non-member or signed by the wrong key is ignored; one checked against a list since replaced is not applied; one made while Plus is down is delivered later, signed anew when Plus finds it stale, and survives a crash in the middle of the Allow; one that cannot be kept is reported; a label changed while posting is posted again; an older Plus turns sharing off, told live"
+title = "One Allow for chosen computers: an Allow with computers allows the phone with the same role on the ticked computers only and ends their cards; never past a block, a stored choice or the setting; an approval from a non-member or signed by the wrong key is ignored; one checked against a list since replaced is not applied; one made while Plus is down is delivered later, signed anew when Plus finds it stale, and survives a crash in the middle of the Allow, never riding a later, different Allow of the phone; one that cannot be kept is reported; a label changed while posting is posted again; an older Plus turns sharing off, told live"
 plan = "docs/account-trust-design.md §16"
 targets = ["linux-x64", "macos-arm64", "windows-x64"]
 judge = "cargo-test"
-min_tests = 10
+min_tests = 11
 
 [[check.local]]
 target = "linux-x64"
@@ -247,6 +247,11 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-shared-list-unchecked"' }
 name = "account-shared-unallowed-posted"
 breaks = "an approval kept by an Allow a crash cut short is posted although the phone was never allowed here"
 env = { RUSTFLAGS = '--cfg mousse_control="account-shared-unallowed-posted"' }
+
+[[check.control]]
+name = "account-shared-intent-unchecked"
+breaks = "an approval a crash left behind is posted on a later, different Allow of the same phone"
+env = { RUSTFLAGS = '--cfg mousse_control="account-shared-intent-unchecked"' }
 
 [[check.control]]
 name = "account-shared-outbox-after-allow"
