@@ -5,7 +5,8 @@
 //! block, a stored choice or the setting; one that does not verify, or was
 //! checked against a list since replaced, is ignored; one made while Plus
 //! is down is delivered later, signed anew if Plus finds it stale, and
-//! survives a crash in the middle of the Allow.
+//! survives a crash in the middle of the Allow; one altered on disk is
+//! never posted nor signed anew.
 
 #[path = "common/account_device.rs"]
 mod account_device;
@@ -22,7 +23,7 @@ use mousse_net_core::grants::Role;
 use mousse_net_core::identity::SoftwareKey;
 use mousse_net_core::time::UnixTime;
 use mousse_net_io::rng::os_rng;
-use mousse_net_io::store::hex;
+use mousse_net_io::store::{hex, unhex};
 use serde_json::{json, Value};
 
 fn env(url: &str) -> Vec<(&str, &str)> {
@@ -474,8 +475,8 @@ fn marker(end: &Endpoint, name: &str) -> PathBuf {
     end.dir.join(name)
 }
 
-/// The approvals in `end`'s outbox.
-fn outbox(end: &Endpoint) -> usize {
+/// `end`'s `account-shared.json`, once written.
+fn shared_file(end: &Endpoint) -> Option<PathBuf> {
     fn find(dir: &Path) -> Option<PathBuf> {
         for entry in std::fs::read_dir(dir).ok()?.flatten() {
             let path = entry.path();
@@ -490,7 +491,12 @@ fn outbox(end: &Endpoint) -> usize {
         }
         None
     }
-    let Some(file) = find(&end.dir) else {
+    find(&end.dir)
+}
+
+/// The approvals in `end`'s outbox.
+fn outbox(end: &Endpoint) -> usize {
+    let Some(file) = shared_file(end) else {
         return 0;
     };
     let v: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
@@ -794,4 +800,71 @@ fn an_orphaned_approval_never_rides_a_later_different_allow() {
         .iter()
         .all(|e| e["request"] != card_bq["request"]));
     assert_eq!(grant_of(&mut a, &orphan.identity).unwrap()["role"], "view");
+}
+
+/// A kept approval altered on disk while the helper was down (here: a
+/// wider role, an old `issued at` so it would be signed anew, signed by a
+/// stranger key) is not this computer's word: it is dropped as `local`,
+/// never posted and never signed anew, and B keeps asking.
+#[test]
+fn a_kept_approval_altered_on_disk_is_never_posted_nor_signed_anew() {
+    let standin = PlusStandIn::start();
+    let (ea, eb) = (
+        Endpoint::init("shared-tamper-a"),
+        Endpoint::init("shared-tamper-b"),
+    );
+    let after = marker(&ea, "crash-after");
+    let hooks = [(
+        "MOUSSE_HELPER_TEST_ACCOUNT_SHARED_CRASH_AFTER_ALLOW",
+        after.as_path(),
+    )];
+    let mut a = computer_with(&ea, &standin, &hooks);
+    let mut b = computer(&eb, &standin);
+    let b_ep = endpoint_of(&mut a, &b);
+    let phone = device(&standin, AccountKind::ClientApp);
+    let card_a = asked(&a, &phone.identity);
+    asked(&b, &phone.identity);
+    let url = standin.url();
+
+    // The Allow lands here and its approval is kept; the helper stops
+    // before posting it.
+    std::fs::write(&after, b"").unwrap();
+    a.start(
+        "approval.answer",
+        json!({"request": card_a["request"], "yes": true, "role": "view", "computers": [b_ep]}),
+    );
+    assert!(a.exit_within(Duration::from_secs(20)).is_some());
+    std::fs::remove_file(&after).unwrap();
+    assert_eq!(outbox(&ea), 1);
+
+    // Altered on disk: same entry, another body and signature.
+    let file = shared_file(&ea).unwrap();
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let entry = &mut v["outbox"][0];
+    let kept = unhex(entry["envelope"].as_str().unwrap()).unwrap();
+    let kept = SignedApproval::own_approval(&kept).unwrap();
+    let stranger = SoftwareKey::generate(&mut os_rng());
+    let forged = SignedApproval::sign(
+        Approval {
+            role: Role::new("work").unwrap(),
+            issued_at: UnixTime(kept.issued_at.0 - 1000),
+            ..kept
+        },
+        &stranger,
+    )
+    .unwrap();
+    entry["envelope"] = json!(hex(forged.envelope()));
+    std::fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
+
+    let mut a = ea.app_raw("account", &env(&url), 0, &hooks);
+    a.hello();
+    wait_for("the altered approval dropped", || {
+        (outbox(&ea) == 0).then_some(())
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(standin.stored_approvals().is_empty());
+    assert!(is_pending(&mut b, &phone.identity));
+    assert!(grant_of(&mut b, &phone.identity).is_none());
+    // The Allow on A itself stands.
+    assert_eq!(grant_of(&mut a, &phone.identity).unwrap()["role"], "view");
 }

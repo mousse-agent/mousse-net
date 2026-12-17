@@ -858,6 +858,7 @@ control build fails its tests.
 | `account-shared-list-unchecked` | `account.shared` | an approval verified against a list since replaced (its approver gone) still applies (§16) |
 | `account-shared-unallowed-posted` | `account.shared` | an approval a crash left before its Allow landed is posted anyway (§16) |
 | `account-shared-intent-unchecked` | `account.shared` | an approval a crash left behind is posted on a later, different Allow of the same phone (§16) |
+| `account-shared-resign-unverified` | `account.shared` | an approval altered on disk is taken as this computer's own, signed anew and posted (§16) |
 | `account-shared-outbox-after-allow` | `account.shared` | the approval is kept after the Allow, so a crash in between loses it (§16) |
 
 Check cells (`checks/account.toml`, Plus double and a local relay, loopback
@@ -1057,6 +1058,12 @@ three routes' bodies, refusals) and `spec/vectors/plus.json` (requests).
   the owner later allows the same phone here differently; a refused
   Allow takes its entry back. An
   approval that cannot be kept still allows here and shares nothing.
+  Before posting or signing anew, the worker also checks the kept
+  envelope is its own: it parses strictly, names this computer's
+  endpoint on the entry's link as approver and the account it is on
+  now, and its signature verifies under this computer's identity key.
+  One damaged or altered on disk is dropped (`local`), never posted and
+  never signed anew.
 - **Fresh.** Plus takes an approval only within 600 s of its `issued
   at`. Before posting one kept longer than 300 s (or issued that far
   ahead of a clock set back), and once after Plus refuses one as

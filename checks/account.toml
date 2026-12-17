@@ -211,7 +211,7 @@ title = "One Allow for chosen computers: an Allow with computers allows the phon
 plan = "docs/account-trust-design.md §16"
 targets = ["linux-x64", "macos-arm64", "windows-x64"]
 judge = "cargo-test"
-min_tests = 11
+min_tests = 12
 
 [[check.local]]
 target = "linux-x64"
@@ -252,6 +252,11 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-shared-unallowed-posted"' }
 name = "account-shared-intent-unchecked"
 breaks = "an approval a crash left behind is posted on a later, different Allow of the same phone"
 env = { RUSTFLAGS = '--cfg mousse_control="account-shared-intent-unchecked"' }
+
+[[check.control]]
+name = "account-shared-resign-unverified"
+breaks = "an approval altered on disk is taken as this computer's own, signed anew and posted"
+env = { RUSTFLAGS = '--cfg mousse_control="account-shared-resign-unverified"' }
 
 [[check.control]]
 name = "account-shared-outbox-after-allow"

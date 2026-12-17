@@ -421,7 +421,34 @@ fn ready(engine: &Engine, account: &Account, o: &Outgoing, force: bool) -> Ready
     let Some(envelope) = unhex(&o.envelope).ok() else {
         return Ready::Drop("local");
     };
-    let Ok(approval) = SignedApproval::own_approval(&envelope) else {
+    // Its own: signed by this computer's identity key, naming this link
+    // as approver. One damaged or altered on disk is dropped, never posted
+    // nor signed anew (a re-sign would make it this computer's word).
+    // Must-fail control (tests only): taken as kept, unchecked.
+    let checked = if cfg!(mousse_control = "account-shared-resign-unverified") {
+        SignedApproval::own_approval(&envelope).map_err(|_| ())
+    } else {
+        let link = unhex(&o.link)
+            .ok()
+            .and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok());
+        link.ok_or(())
+            .and_then(|link| {
+                SignedApproval::own_approval_checked(
+                    &envelope,
+                    &engine.signer.public_key(),
+                    EndpointId(link),
+                )
+                .map_err(|e| applog::line(format!("account sharing: kept approval dropped: {e}")))
+            })
+            .and_then(|approval| {
+                // And for the account this computer is on now, when known.
+                let ours = account
+                    .current_view()
+                    .is_none_or(|(_, _, me)| me.account == approval.account);
+                ours.then_some(approval).ok_or(())
+            })
+    };
+    let Ok(approval) = checked else {
         return Ready::Drop("local");
     };
     // This computer's own Allow of the phone, the very one this entry
@@ -451,6 +478,9 @@ fn ready(engine: &Engine, account: &Account, o: &Outgoing, force: bool) -> Ready
     let Some((_, list, me)) = account.current_view() else {
         return Ready::Wait;
     };
+    if approval.account != me.account || approval.approver != me.endpoint {
+        return Ready::Drop("local");
+    }
     let Some(fresh) = renewed(&approval, &list, &me, now) else {
         return Ready::Drop("not_member");
     };
