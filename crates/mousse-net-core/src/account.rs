@@ -10,6 +10,11 @@
 //! - **Account key chain** (`mousse-plus-account-key-v1`, §4.3): the key a
 //!   device pins on first use ([`KeyPin::first_use`]) and follows through
 //!   chained rotations ([`KeyPin::advance`]).
+//! - **Approval** (`mousse-account-approval-v1`, §16): one computer's Allow
+//!   of an account client app, for the account's other computers it names,
+//!   signed by that computer's identity key and built only by
+//!   [`IdentityRecord::account_approval`]. [`verify_approval`] checks it
+//!   against a [`VerifiedList`].
 //! - **Pair material** (§7.1): the pair secret a client app and a computer
 //!   both derive by ECDH, and the client's caller key for that computer.
 //!
@@ -27,6 +32,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::cbor::{self, FieldError, Fields, Value};
+use crate::grants::Role;
 use crate::identity::{
     IdentityPublicKey, IdentityRecord, IdentitySigner, KeyError, PublicKey, RawSignature,
     SignatureError, SignerError, SoftwareKey,
@@ -40,6 +46,12 @@ pub const MEMBER_DOMAIN: &str = "mousse-account-member-v1";
 pub const DEVICES_DOMAIN: &str = "mousse-plus-devices-v1";
 /// Domain of an account key chain link.
 pub const ACCOUNT_KEY_DOMAIN: &str = "mousse-plus-account-key-v1";
+/// Domain of an approval of a client app for other computers
+/// (identity-signed, §16).
+pub const APPROVAL_DOMAIN: &str = "mousse-account-approval-v1";
+/// The most computers one approval may name: every other member of a full
+/// list.
+pub const APPROVAL_TARGETS_MAX: usize = ACCOUNT_MEMBERS_MAX - 1;
 
 /// The longest a device list may be valid: `not after − issued at`. The
 /// owner's offline limit: a computer that cannot reach Plus fails closed
@@ -135,6 +147,11 @@ pub enum AccountError {
     BadKind,
     /// The platform text is empty, too long or not UTF-8.
     BadPlatform,
+    /// An approval's role is not a valid role name.
+    BadRole,
+    /// An approval's targets are empty, too many, not strictly ascending,
+    /// or include the approver.
+    BadTargets,
 }
 
 impl fmt::Display for AccountError {
@@ -146,6 +163,8 @@ impl fmt::Display for AccountError {
             AccountError::BadSignature(e) => write!(f, "account record signature: {e}"),
             AccountError::BadKind => f.write_str("unknown account kind"),
             AccountError::BadPlatform => f.write_str("bad platform text"),
+            AccountError::BadRole => f.write_str("approval names an invalid role"),
+            AccountError::BadTargets => f.write_str("approval targets out of range"),
         }
     }
 }
@@ -941,6 +960,280 @@ pub fn verify_list(
         members,
         members_digest,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Approval (§16)
+// ---------------------------------------------------------------------------
+
+/// One computer's Allow of an account client app, for other computers of
+/// the account (§16). Every field is checked by [`Approval::decode`]; the
+/// signature and the members it names by [`verify_approval`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Approval {
+    /// The account (key 2).
+    pub account: AccountId,
+    /// The approving computer's endpoint (key 3): its identity key signs.
+    pub approver: EndpointId,
+    /// The client app's membership (key 4).
+    pub client: EndpointId,
+    /// The client app's identity key (key 5).
+    pub client_identity: IdentityPublicKey,
+    /// The access level every target gives it (key 6).
+    pub role: Role,
+    /// The computers that should allow it (key 7): 1 to
+    /// [`APPROVAL_TARGETS_MAX`], strictly ascending, never the approver.
+    pub targets: Vec<EndpointId>,
+    /// When the approver made it (key 8).
+    pub issued_at: UnixTime,
+}
+
+impl Approval {
+    /// The canonical CBOR of the record.
+    pub fn to_cbor(&self) -> Vec<u8> {
+        cbor::encode(&Value::Map(vec![
+            (1, Value::Text(APPROVAL_DOMAIN.to_owned())),
+            (2, Value::Bytes(self.account.0.to_vec())),
+            (3, Value::Bytes(self.approver.0.to_vec())),
+            (4, Value::Bytes(self.client.0.to_vec())),
+            (5, Value::Bytes(self.client_identity.as_bytes().to_vec())),
+            (6, Value::Text(self.role.as_str().to_owned())),
+            (
+                7,
+                Value::Array(
+                    self.targets
+                        .iter()
+                        .map(|t| Value::Bytes(t.0.to_vec()))
+                        .collect(),
+                ),
+            ),
+            (8, Value::Uint(self.issued_at.0)),
+        ]))
+    }
+
+    /// Whether the targets are in range: 1 to [`APPROVAL_TARGETS_MAX`],
+    /// strictly ascending, without the approver.
+    pub fn check_targets(&self) -> Result<(), AccountError> {
+        let ok = !self.targets.is_empty()
+            && self.targets.len() <= APPROVAL_TARGETS_MAX
+            && self.targets.windows(2).all(|w| w[0] < w[1])
+            && !self.targets.contains(&self.approver);
+        if ok {
+            Ok(())
+        } else {
+            Err(AccountError::BadTargets)
+        }
+    }
+
+    /// Parse a record: exactly keys 1 to 8, canonical, every value in range.
+    pub fn decode(bytes: &[u8]) -> Result<Self, AccountError> {
+        let mut f = open_record(bytes, APPROVAL_DOMAIN)?;
+        let account = AccountId(f.fixed::<ID_LEN>(2)?);
+        let approver = EndpointId(f.fixed::<ID_LEN>(3)?);
+        let client = EndpointId(f.fixed::<ID_LEN>(4)?);
+        let client_identity = key(&f.bytes(5)?)?;
+        let role = Role::new(&f.text(6)?).map_err(|_| AccountError::BadRole)?;
+        let mut targets = Vec::new();
+        for raw in f.array(7)? {
+            match raw {
+                Value::Bytes(b) => {
+                    let id = <[u8; ID_LEN]>::try_from(b.as_slice())
+                        .map_err(|_| AccountError::Format(FieldError::Invalid(7)))?;
+                    targets.push(EndpointId(id));
+                }
+                _ => return Err(AccountError::Format(FieldError::WrongType(7))),
+            }
+        }
+        let issued_at = UnixTime(f.uint(8)?);
+        f.finish()?;
+        let approval = Self {
+            account,
+            approver,
+            client,
+            client_identity,
+            role,
+            targets,
+            issued_at,
+        };
+        approval.check_targets()?;
+        Ok(approval)
+    }
+}
+
+impl IdentityRecord {
+    /// The identity record for `approval`: the only way an identity key
+    /// signs an approval.
+    pub fn account_approval(approval: &Approval) -> Self {
+        IdentityRecord::new(APPROVAL_DOMAIN, approval.to_cbor())
+    }
+}
+
+/// Why [`SignedApproval::sign`] failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApprovalSignError {
+    /// The approval is out of range ([`Approval::check_targets`]).
+    Invalid(AccountError),
+    /// The key store failed.
+    Signer(SignerError),
+}
+
+impl fmt::Display for ApprovalSignError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ApprovalSignError::Invalid(e) => write!(f, "approval: {e}"),
+            ApprovalSignError::Signer(e) => write!(f, "approval: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ApprovalSignError {}
+
+/// An approval signed by the approving computer's identity key: the
+/// envelope `{1: record, 2: signature}`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SignedApproval {
+    approval: Approval,
+    envelope: Vec<u8>,
+}
+
+impl fmt::Debug for SignedApproval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "SignedApproval({:?} for {:?})",
+            self.approval.approver, self.approval.client
+        )
+    }
+}
+
+impl SignedApproval {
+    /// Sign `approval` with this computer's identity key. Refuses an
+    /// approval that [`Approval::decode`] would refuse.
+    pub fn sign(
+        approval: Approval,
+        signer: &dyn IdentitySigner,
+    ) -> Result<Self, ApprovalSignError> {
+        approval
+            .check_targets()
+            .map_err(ApprovalSignError::Invalid)?;
+        let record = IdentityRecord::account_approval(&approval);
+        let signature = signer.sign(&record).map_err(ApprovalSignError::Signer)?;
+        Ok(Self {
+            envelope: envelope(record.as_bytes(), &signature),
+            approval,
+        })
+    }
+
+    /// The approval.
+    pub fn approval(&self) -> &Approval {
+        &self.approval
+    }
+
+    /// The envelope bytes, as posted to Plus and handed to the targets.
+    pub fn envelope(&self) -> &[u8] {
+        &self.envelope
+    }
+}
+
+/// Why an approval was not applied ([`verify_approval`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalError {
+    /// The envelope or record is malformed or out of range.
+    Format(AccountError),
+    /// It is for another account.
+    OtherAccount,
+    /// The approver is not a computer of the list, or is this device.
+    UnknownApprover,
+    /// The signature does not verify under the approver's identity key.
+    BadSignature,
+    /// It does not name this device among its targets.
+    NotTargeted,
+    /// The client app (key 4 and key 5) is not a client app of the list.
+    UnknownClient,
+    /// `issued at` is ahead of this device's clock by more than the skew.
+    NotYetValid,
+}
+
+impl fmt::Display for ApprovalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ApprovalError::Format(e) => write!(f, "malformed approval: {e}"),
+            ApprovalError::OtherAccount => f.write_str("approval for another account"),
+            ApprovalError::UnknownApprover => {
+                f.write_str("approval from a device that is not another computer of the list")
+            }
+            ApprovalError::BadSignature => f.write_str("approval signature does not verify"),
+            ApprovalError::NotTargeted => f.write_str("approval does not name this computer"),
+            ApprovalError::UnknownClient => {
+                f.write_str("approval names a client app that is not on the list")
+            }
+            ApprovalError::NotYetValid => f.write_str("approval issued in the future"),
+        }
+    }
+}
+
+impl std::error::Error for ApprovalError {}
+
+/// Check an approval for this computer (`me`) against the list it
+/// installed (§16), in order; any failure refuses it:
+///
+/// 1. Strict parse of the envelope and the record.
+/// 2. The account is `me`'s.
+/// 3. The approver (key 3) is a computer member of `list`, not `me`, and
+///    the signature verifies under that member's identity key.
+/// 4. `me` is one of the targets (key 7).
+/// 5. Key 4 and key 5 name a client app member of `list`.
+/// 6. `issued at ≤ now + skew_secs`.
+///
+/// What the computer then does (only for a pending phone, only with
+/// approvals from other computers accepted) is the helper's.
+pub fn verify_approval(
+    bytes: &[u8],
+    list: &VerifiedList,
+    me: &Me,
+    now: UnixTime,
+    skew_secs: u64,
+) -> Result<Approval, ApprovalError> {
+    let (record, signature) = open_envelope(bytes).map_err(ApprovalError::Format)?;
+    let approval = Approval::decode(&record).map_err(ApprovalError::Format)?;
+    if approval.account != me.account {
+        return Err(ApprovalError::OtherAccount);
+    }
+    let approver = list
+        .members
+        .iter()
+        .map(|m| m.member.statement())
+        .find(|s| s.endpoint == approval.approver)
+        .filter(|s| {
+            s.kind == AccountKind::Computer
+                && s.endpoint != me.endpoint
+                && s.identity != me.identity
+        })
+        .ok_or(ApprovalError::UnknownApprover)?;
+    if cfg!(mousse_control = "account-approval-unsigned") {
+        // Must-fail control (tests only): skip the approver's signature.
+    } else {
+        approver
+            .identity
+            .verify(&record, &signature)
+            .map_err(|_| ApprovalError::BadSignature)?;
+    }
+    if !approval.targets.contains(&me.endpoint) {
+        return Err(ApprovalError::NotTargeted);
+    }
+    let client_listed = list.members.iter().any(|m| {
+        let s = m.member.statement();
+        s.kind == AccountKind::ClientApp
+            && s.endpoint == approval.client
+            && s.identity == approval.client_identity
+    });
+    if !client_listed {
+        return Err(ApprovalError::UnknownClient);
+    }
+    if approval.issued_at.0 > now.0.saturating_add(skew_secs) {
+        return Err(ApprovalError::NotYetValid);
+    }
+    Ok(approval)
 }
 
 // ---------------------------------------------------------------------------

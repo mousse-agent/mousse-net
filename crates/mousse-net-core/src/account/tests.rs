@@ -605,3 +605,249 @@ fn a_list_without_this_device_still_moves_the_checkpoint() {
 fn lists_live_at_most_a_day() {
     assert_eq!(ACCOUNT_LIST_MAX_LIFETIME_SECS, 86_400);
 }
+
+// --- Approvals (§16) -------------------------------------------------------
+
+fn computer_b() -> Device {
+    Device::new(0x30, ACCOUNT, 0x03, AccountKind::Computer)
+}
+
+fn computer_c() -> Device {
+    Device::new(0x40, ACCOUNT, 0x04, AccountKind::Computer)
+}
+
+/// Computer A (0x01) approves the phone (0x02) for B (0x03) and C (0x04).
+fn approval_from(a: &Device, phone: &Device, targets: &[&Device]) -> Approval {
+    let p = phone.signed.statement();
+    let mut targets: Vec<EndpointId> = targets
+        .iter()
+        .map(|d| d.signed.statement().endpoint)
+        .collect();
+    targets.sort();
+    Approval {
+        account: ACCOUNT,
+        approver: a.signed.statement().endpoint,
+        client: p.endpoint,
+        client_identity: p.identity,
+        role: Role::new("work").unwrap(),
+        targets,
+        issued_at: UnixTime(T),
+    }
+}
+
+/// The list as computer B installs it: A, the phone, B and C.
+fn installed_by(b: &Device) -> VerifiedList {
+    let key = soft(0x31);
+    let members = vec![
+        computer().listed(),
+        phone().listed(),
+        computer_b().listed(),
+        computer_c().listed(),
+    ];
+    let env = list(&key, members, (1, 1)).sign(&key);
+    check(&env, &pin_of(&key), &b.me(), None).unwrap()
+}
+
+fn verify_at_b(envelope: &[u8]) -> Result<Approval, ApprovalError> {
+    let b = computer_b();
+    verify_approval(envelope, &installed_by(&b), &b.me(), UnixTime(T + 60), SKEW)
+}
+
+fn raw_envelope(record: Vec<u8>, signer: &SoftwareKey) -> Vec<u8> {
+    let sig = signer.sign_raw(&record);
+    envelope(&record, &sig)
+}
+
+#[test]
+fn an_approval_round_trips_and_verifies_for_each_target() {
+    let (a, p, b, c) = (computer(), phone(), computer_b(), computer_c());
+    let approval = approval_from(&a, &p, &[&b, &c]);
+    let signed = SignedApproval::sign(approval.clone(), &a.identity).unwrap();
+    assert_eq!(Approval::decode(&approval.to_cbor()).unwrap(), approval);
+    assert_eq!(verify_at_b(signed.envelope()).unwrap(), approval);
+    let at_c = verify_approval(
+        signed.envelope(),
+        &installed_by(&c),
+        &c.me(),
+        UnixTime(T + 60),
+        SKEW,
+    );
+    assert_eq!(at_c.unwrap().role.as_str(), "work");
+}
+
+#[test]
+fn an_approval_must_be_signed_by_the_named_approver() {
+    let (a, p, b) = (computer(), phone(), computer_b());
+    let approval = approval_from(&a, &p, &[&b]);
+    // Signed by the phone's key, or by another computer of the list.
+    for wrong in [&p.identity, &computer_c().identity, &soft(0x77)] {
+        let env = raw_envelope(approval.to_cbor(), wrong);
+        assert_eq!(verify_at_b(&env), Err(ApprovalError::BadSignature));
+    }
+}
+
+#[test]
+fn an_approval_from_a_non_computer_or_non_member_or_self_is_refused() {
+    let (a, p, b) = (computer(), phone(), computer_b());
+    // The phone names itself as approver.
+    let mut from_phone = approval_from(&a, &p, &[&b]);
+    from_phone.approver = p.signed.statement().endpoint;
+    let env = SignedApproval::sign(from_phone, &p.identity).unwrap();
+    assert_eq!(
+        verify_at_b(env.envelope()),
+        Err(ApprovalError::UnknownApprover)
+    );
+    // A computer that is not on the list.
+    let stranger = Device::new(0x50, ACCOUNT, 0x05, AccountKind::Computer);
+    let mut from_stranger = approval_from(&a, &p, &[&b]);
+    from_stranger.approver = stranger.signed.statement().endpoint;
+    let env = SignedApproval::sign(from_stranger, &stranger.identity).unwrap();
+    assert_eq!(
+        verify_at_b(env.envelope()),
+        Err(ApprovalError::UnknownApprover)
+    );
+    // B itself, in a record it never could have meant for itself.
+    let mut from_self = approval_from(&a, &p, &[&computer_c()]);
+    from_self.approver = b.signed.statement().endpoint;
+    let env = raw_envelope(from_self.to_cbor(), &b.identity);
+    assert_eq!(verify_at_b(&env), Err(ApprovalError::UnknownApprover));
+}
+
+#[test]
+fn an_approval_for_another_account_or_not_naming_this_computer_is_refused() {
+    let (a, p, b, c) = (computer(), phone(), computer_b(), computer_c());
+    let mut other = approval_from(&a, &p, &[&b]);
+    other.account = OTHER_ACCOUNT;
+    let env = SignedApproval::sign(other, &a.identity).unwrap();
+    assert_eq!(
+        verify_at_b(env.envelope()),
+        Err(ApprovalError::OtherAccount)
+    );
+    let only_c = SignedApproval::sign(approval_from(&a, &p, &[&c]), &a.identity).unwrap();
+    assert_eq!(
+        verify_at_b(only_c.envelope()),
+        Err(ApprovalError::NotTargeted)
+    );
+}
+
+#[test]
+fn an_approval_must_name_a_listed_client_app_with_its_identity() {
+    let (a, p, b, c) = (computer(), phone(), computer_b(), computer_c());
+    // A computer as the "client".
+    let mut for_computer = approval_from(&a, &p, &[&b]);
+    for_computer.client = c.signed.statement().endpoint;
+    for_computer.client_identity = c.signed.statement().identity;
+    let env = SignedApproval::sign(for_computer, &a.identity).unwrap();
+    assert_eq!(
+        verify_at_b(env.envelope()),
+        Err(ApprovalError::UnknownClient)
+    );
+    // The phone's membership with another identity key.
+    let mut wrong_key = approval_from(&a, &p, &[&b]);
+    wrong_key.client_identity = soft(0x66).public_key();
+    let env = SignedApproval::sign(wrong_key, &a.identity).unwrap();
+    assert_eq!(
+        verify_at_b(env.envelope()),
+        Err(ApprovalError::UnknownClient)
+    );
+    // A phone that is not on the list.
+    let gone = Device::new(0x60, ACCOUNT, 0x06, AccountKind::ClientApp);
+    let env = SignedApproval::sign(approval_from(&a, &gone, &[&b]), &a.identity).unwrap();
+    assert_eq!(
+        verify_at_b(env.envelope()),
+        Err(ApprovalError::UnknownClient)
+    );
+}
+
+#[test]
+fn an_approval_from_the_future_is_refused() {
+    let (a, p, b) = (computer(), phone(), computer_b());
+    let mut late = approval_from(&a, &p, &[&b]);
+    late.issued_at = UnixTime(T + 60 + SKEW + 1);
+    let env = SignedApproval::sign(late.clone(), &a.identity).unwrap();
+    assert_eq!(verify_at_b(env.envelope()), Err(ApprovalError::NotYetValid));
+    late.issued_at = UnixTime(T + 60 + SKEW);
+    let env = SignedApproval::sign(late, &a.identity).unwrap();
+    assert!(verify_at_b(env.envelope()).is_ok());
+}
+
+#[test]
+fn approval_targets_and_role_are_strict() {
+    let (a, p, b, c) = (computer(), phone(), computer_b(), computer_c());
+    let good = approval_from(&a, &p, &[&b, &c]);
+    let refused = |f: &dyn Fn(&mut Approval)| {
+        let mut x = good.clone();
+        f(&mut x);
+        // Sign refuses it, and a record built around the check is refused
+        // by decode.
+        assert!(matches!(
+            SignedApproval::sign(x.clone(), &a.identity),
+            Err(ApprovalSignError::Invalid(AccountError::BadTargets))
+        ));
+        let env = raw_envelope(x.to_cbor(), &a.identity);
+        assert_eq!(
+            verify_at_b(&env),
+            Err(ApprovalError::Format(AccountError::BadTargets))
+        );
+    };
+    refused(&|x| x.targets.reverse());
+    refused(&|x| x.targets = vec![]);
+    refused(&|x| x.targets.push(x.approver));
+    refused(&|x| x.targets = vec![x.targets[0], x.targets[0]]);
+    refused(&|x| {
+        x.targets = (0..64u8).map(|i| EndpointId([0x80 + i; ID_LEN])).collect();
+    });
+    // 63 targets are fine on the wire.
+    let mut most = good.clone();
+    most.targets = (0..63u8).map(|i| EndpointId([0x80 + i; ID_LEN])).collect();
+    assert_eq!(Approval::decode(&most.to_cbor()).unwrap(), most);
+
+    // A bad role, a short id and an extra key.
+    let record = |patch: &dyn Fn(&mut Vec<(u64, Value)>)| {
+        let Value::Map(mut entries) = cbor::decode(&good.to_cbor()).unwrap() else {
+            unreachable!()
+        };
+        patch(&mut entries);
+        cbor::encode(&Value::Map(entries))
+    };
+    let bad_role = record(&|e| e[5].1 = Value::Text("Owner!".into()));
+    assert_eq!(Approval::decode(&bad_role), Err(AccountError::BadRole));
+    let long_role = record(&|e| e[5].1 = Value::Text("a".repeat(33)));
+    assert_eq!(Approval::decode(&long_role), Err(AccountError::BadRole));
+    let short_target = record(&|e| e[6].1 = Value::Array(vec![Value::Bytes(vec![3; 15])]));
+    assert_eq!(
+        Approval::decode(&short_target),
+        Err(AccountError::Format(FieldError::Invalid(7)))
+    );
+    let extra = record(&|e| e.push((9, Value::Uint(0))));
+    assert_eq!(
+        Approval::decode(&extra),
+        Err(AccountError::Format(FieldError::Unknown(9)))
+    );
+    let missing = record(&|e| {
+        e.remove(7);
+    });
+    assert_eq!(
+        Approval::decode(&missing),
+        Err(AccountError::Format(FieldError::Missing(8)))
+    );
+    let member_domain = record(&|e| e[0].1 = Value::Text(MEMBER_DOMAIN.into()));
+    assert_eq!(
+        Approval::decode(&member_domain),
+        Err(AccountError::WrongDomain)
+    );
+}
+
+#[test]
+fn an_approval_is_an_identity_record_of_its_own_domain() {
+    let (a, p, b) = (computer(), phone(), computer_b());
+    let record = IdentityRecord::account_approval(&approval_from(&a, &p, &[&b]));
+    assert_eq!(record.domain(), APPROVAL_DOMAIN);
+    assert!(crate::identity::IDENTITY_DOMAINS.contains(&APPROVAL_DOMAIN));
+    // A member statement's signature never verifies as an approval.
+    let env = raw_envelope(p.signed.statement().to_cbor(), &a.identity);
+    assert_eq!(
+        verify_at_b(&env),
+        Err(ApprovalError::Format(AccountError::WrongDomain))
+    );
+}
