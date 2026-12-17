@@ -2737,9 +2737,24 @@ where
         endpoint: &mousse_net_core::account::EndpointId,
         role: Role,
     ) -> Result<(), AllowError> {
+        self.allow_account_intent(identity, endpoint, role, None)
+    }
+
+    /// [`Host::allow_account`], recording in the choice, saved with the
+    /// grant, the `intent` of an Allow shared with other computers (§16).
+    pub fn allow_account_intent(
+        &self,
+        identity: &IdentityPublicKey,
+        endpoint: &mousse_net_core::account::EndpointId,
+        role: Role,
+        intent: Option<[u8; 16]>,
+    ) -> Result<(), AllowError> {
         let mut inner = lock(&self.shared);
         let now = self.shared.clock.now();
-        match inner.grants.allow_account(identity, endpoint, role, now) {
+        match inner
+            .grants
+            .allow_account_intent(identity, endpoint, role, intent, now)
+        {
             Ok(_) => {}
             Err(GrantError::RevisionConflict) => return Err(AllowError::Stale),
             Err(e) => return Err(AllowError::NotWaiting(e.to_string())),

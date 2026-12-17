@@ -250,6 +250,11 @@ pub struct AccountChoice {
     /// The other computer of the account whose approval allowed it here
     /// (§16), or `None` when the owner allowed it on this computer.
     pub via: Option<EndpointId>,
+    /// The Allow it came from, when that Allow was shared with other
+    /// computers (§16): the helper posts the approval it kept for that
+    /// Allow only while the choice carries the same intent, so a later,
+    /// different Allow of the same phone never sends an older one.
+    pub intent: Option<[u8; 16]>,
 }
 
 impl AccountChoice {
@@ -1095,6 +1100,20 @@ impl GrantTable {
         self.allow_account_via(identity, endpoint, role, None, now)
     }
 
+    /// [`GrantTable::allow_account`] made here by the owner, recording the
+    /// `intent` of an Allow shared with other computers (§16) in the
+    /// choice, in the same step as the grant.
+    pub fn allow_account_intent(
+        &mut self,
+        identity: &IdentityPublicKey,
+        endpoint: &EndpointId,
+        role: Role,
+        intent: Option<[u8; 16]>,
+        now: UnixTime,
+    ) -> Result<GrantId, GrantError> {
+        self.allow_account_as(identity, endpoint, role, (None, intent), now)
+    }
+
     /// [`GrantTable::allow_account`], recording in the choice the other
     /// computer whose approval allowed it (`via`, §16). The same checks
     /// hold: only a pending phone (no grant, no denial, no choice) of that
@@ -1106,6 +1125,17 @@ impl GrantTable {
         endpoint: &EndpointId,
         role: Role,
         via: Option<EndpointId>,
+        now: UnixTime,
+    ) -> Result<GrantId, GrantError> {
+        self.allow_account_as(identity, endpoint, role, (via, None), now)
+    }
+
+    fn allow_account_as(
+        &mut self,
+        identity: &IdentityPublicKey,
+        endpoint: &EndpointId,
+        role: Role,
+        (via, intent): (Option<EndpointId>, Option<[u8; 16]>),
         now: UnixTime,
     ) -> Result<GrantId, GrantError> {
         if self.denials.contains_key(identity) {
@@ -1144,6 +1174,7 @@ impl GrantTable {
                 role: role.clone(),
                 chosen_at: now,
                 via,
+                intent,
             },
         );
         self.account_pending.remove(identity);
@@ -2396,6 +2427,7 @@ mod account_tests {
             role: Role::owner(),
             chosen_at: NOW,
             via: None,
+            intent: None,
         };
         t.restore_account(vec![other], Some(client())).unwrap();
         t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);

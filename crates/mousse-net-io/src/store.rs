@@ -274,6 +274,10 @@ struct AccountChoiceRecord {
     /// here (§16); absent when the owner allowed it on this computer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     via: Option<String>,
+    /// The shared Allow it came from (16 bytes, hex; §16); absent for an
+    /// Allow not shared. An older helper ignores it and drops it on save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    intent: Option<String>,
 }
 
 /// An enrollment the host is saving.
@@ -391,6 +395,7 @@ fn file_of(table: &GrantTable) -> GrantFile {
                 role: c.role.as_str().to_owned(),
                 chosen_at: c.chosen_at.secs(),
                 via: c.via.map(|v| hex(&v.0)),
+                intent: c.intent.map(|i| hex(&i)),
             })
             .collect(),
         account_auto_allow: table.account_auto_allow().map(|r| r.as_str().to_owned()),
@@ -651,6 +656,15 @@ fn table_of(file: GrantFile, origin: &Path) -> Result<GrantTable, NetError> {
                         .and_then(|b| b.try_into().ok())
                         .ok_or_else(|| bad("account choice via"))?,
                 )),
+            },
+            intent: match c.intent {
+                None => None,
+                Some(i) => Some(
+                    unhex(&i)
+                        .ok()
+                        .and_then(|b| b.try_into().ok())
+                        .ok_or_else(|| bad("account choice intent"))?,
+                ),
             },
         });
     }
@@ -1528,6 +1542,32 @@ mod tests {
         let choice = loaded.account_choices().next().unwrap();
         assert_eq!(choice.via, Some(via));
         assert_eq!(choice.role.as_str(), "work");
+        assert_eq!(choice.intent, None);
+
+        // A shared Allow made here keeps its intent.
+        let mut table = GrantTable::new();
+        table.sync_account(&list, &me, UnixTime(200));
+        table
+            .allow_account_intent(
+                &phone.statement().identity,
+                &phone.statement().endpoint,
+                Role::new("view").unwrap(),
+                Some([0x42; 16]),
+                UnixTime(200),
+            )
+            .unwrap();
+        store.save(&table).unwrap();
+        let text = fs::read_to_string(dir.join("grants.json")).unwrap();
+        assert!(text.contains(&hex(&[0x42; 16])));
+        let loaded = store.load().unwrap();
+        let choice = loaded.account_choices().next().unwrap();
+        assert_eq!((choice.intent, choice.via), (Some([0x42; 16]), None));
+        // A field this helper does not know (a newer one's) is tolerated,
+        // as an older helper tolerates `via` and `intent`.
+        let newer = text.replacen("\"intent\"", "\"later_field\": 1, \"intent\"", 1);
+        assert_ne!(newer, text);
+        fs::write(dir.join("grants.json"), newer).unwrap();
+        assert!(store.load().unwrap().account_choices().next().is_some());
         fs::remove_dir_all(&dir).unwrap();
     }
 
