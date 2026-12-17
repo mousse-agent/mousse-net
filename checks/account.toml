@@ -207,11 +207,11 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-unblock-stays-unasked"' }
 
 [[check]]
 id = "account.shared"
-title = "One Allow for chosen computers: an Allow with computers allows the phone with the same role on the ticked computers only and ends their cards; never past a block, a stored choice or the setting; an approval from a non-member or signed by the wrong key is ignored; one made while Plus is down is delivered later; an older Plus turns sharing off"
+title = "One Allow for chosen computers: an Allow with computers allows the phone with the same role on the ticked computers only and ends their cards; never past a block, a stored choice or the setting; an approval from a non-member or signed by the wrong key is ignored; one checked against a list since replaced is not applied; one made while Plus is down is delivered later, signed anew when Plus finds it stale, and survives a crash in the middle of the Allow; one that cannot be kept is reported; a label changed while posting is posted again; an older Plus turns sharing off, told live"
 plan = "docs/account-trust-design.md §16"
 targets = ["linux-x64", "macos-arm64", "windows-x64"]
 judge = "cargo-test"
-min_tests = 5
+min_tests = 10
 
 [[check.local]]
 target = "linux-x64"
@@ -237,6 +237,21 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-approval-unsigned"' }
 name = "account-shared-setting-ignored"
 breaks = "a computer with approvals from other computers turned off allows a phone another computer approved"
 env = { RUSTFLAGS = '--cfg mousse_control="account-shared-setting-ignored"' }
+
+[[check.control]]
+name = "account-shared-list-unchecked"
+breaks = "an approval checked against a list since replaced (its approver gone) still allows the phone"
+env = { RUSTFLAGS = '--cfg mousse_control="account-shared-list-unchecked"' }
+
+[[check.control]]
+name = "account-shared-unallowed-posted"
+breaks = "an approval kept by an Allow a crash cut short is posted although the phone was never allowed here"
+env = { RUSTFLAGS = '--cfg mousse_control="account-shared-unallowed-posted"' }
+
+[[check.control]]
+name = "account-shared-outbox-after-allow"
+breaks = "the approval is kept after the Allow, so a crash in between loses it"
+env = { RUSTFLAGS = '--cfg mousse_control="account-shared-outbox-after-allow"' }
 
 [[check]]
 id = "account.provision"

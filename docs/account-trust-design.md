@@ -518,7 +518,7 @@ today, through `ConnectionGate::open_with_limits` (`io/src/host.rs:1799`).
 |---|---|
 | Plus cannot reach a computer that is not signed in to the account | With no link there is no stored account id and no self statement; step 6 fails for every list. A computer signed in to account B checks step 3. |
 | Plus cannot put a real device into another account | Every member statement is signed by that device's identity key and names its account (step 5). Plus can add only keys it holds. |
-| Plus cannot make one computer trust another, except as §16 allows | Computers grant only kind 0 (§3); P3, control `account-grants-computer`. Since §16 a computer trusts another computer of the same verified list **only** to allow a client app of that list that is pending here, never for a grant to that computer itself, and never past a local block, a pairing or a choice stored here; controls `account-approval-unsigned`, `account-shared-setting-ignored`. |
+| Plus cannot make one computer trust another, except as §16 allows | Computers grant only kind 0 (§3); P3, control `account-grants-computer`. Since §16 a computer trusts another computer of the same verified list **only** to allow a client app of that list that is pending here, never for a grant to that computer itself, and never past a local block, a pairing or a choice stored here; controls `account-approval-unsigned`, `account-shared-setting-ignored`, `account-shared-list-unchecked`. |
 | A relay operator cannot | Relays see caller-key fingerprints and ciphertext only; lists never pass a relay; the peer TLS pin is checked inside. |
 | A replayed or stale list cannot | Order check (step 4) against the stored order; `not after` (step 2); expiry in the grant table. |
 | A restore cannot bring access back | Restored rows never include an unlinked endpoint; the epoch rises so new lists outrank old ones. |
@@ -728,7 +728,13 @@ grant (§5.2; owner question 2).
   computer's name for the account's other devices; `account.devices`
   computer rows carry `label` (or `null`). `account.accept_shared {on}` →
   `{acceptShared}` sets the per-computer setting; `account.status` reports
-  `acceptShared` and `sharedIgnored`.
+  `acceptShared`, `sharedIgnored` and `sharedAllow` (`supported`,
+  `unsupported` or `unknown` until Plus answered a sharing route), and an
+  `account` event follows when `sharedAllow` changes, so an app that read
+  the hello features before can hide the computers to tick. If the
+  approval cannot be kept (a full disk), the Allow still happens and
+  answers `{shared: 0}` with `account.shared {state: failed, error:
+  local}`.
 
 ### 8.3 What users see
 
@@ -849,6 +855,9 @@ control build fails its tests.
 | `account-no-approval` | `account.approval` | an account phone gets owner access with no Allow (§15) |
 | `account-approval-unsigned` | `account.records`, `account.shared` | an approval for other computers counts without the approving computer's signature (§16) |
 | `account-shared-setting-ignored` | `account.shared` | a computer with approvals from other computers turned off still applies them (§16) |
+| `account-shared-list-unchecked` | `account.shared` | an approval verified against a list since replaced (its approver gone) still applies (§16) |
+| `account-shared-unallowed-posted` | `account.shared` | an approval a crash left before its Allow landed is posted anyway (§16) |
+| `account-shared-outbox-after-allow` | `account.shared` | the approval is kept after the Allow, so a crash in between loses it (§16) |
 
 Check cells (`checks/account.toml`, Plus double and a local relay, loopback
 only, no real accounts, phase34 Decision 9): P1 to P6 each, plus account
@@ -1031,11 +1040,26 @@ three routes' bodies, refusals) and `spec/vectors/plus.json` (requests).
 
 - **Answer.** `approval.answer {request, yes: true, role, computers}`
   checks `computers` first (each another computer of the installed list),
-  allows here as before, then signs the approval and queues it in
-  `account-shared.json`; a worker posts it with the usual back-off until
-  Plus answers, so a crash or an offline Plus still delivers it, and raises
-  `account.shared` (`sent`, or `failed` with the error once given up: an
-  older Plus, a refusal, or a new link).
+  then signs the approval and keeps it in `account-shared.json` *before*
+  allowing here as before; a worker posts it with the usual back-off
+  until Plus answers, so a crash or an offline Plus still delivers it, and
+  raises `account.shared` (`sent`, or `failed` with the error once given
+  up: an older Plus, a refusal, a new link, `not_member`, or `local`).
+  Kept first, because a crash between the two must not lose the sharing;
+  the worker posts an entry only once this computer's own Allow of the
+  phone is on record (a choice for that membership, not `via` another
+  computer), so an entry a crash left before the Allow landed is dropped
+  (`local`), never posted, and a refused Allow takes its entry back. An
+  approval that cannot be kept still allows here and shares nothing.
+- **Fresh.** Plus takes an approval only within 600 s of its `issued
+  at`. Before posting one kept longer than 300 s (or issued that far
+  ahead of a clock set back), and once after Plus refuses one as
+  `invalid`, the worker checks it again against the installed list (this
+  computer still its approver on that account, the phone still the same
+  client member, the ticked computers still other computers of the list)
+  and signs it anew with the time now and a new request id; it is dropped
+  (`not_member`) only when the phone or every ticked computer has left. A
+  second `invalid` gives up.
 - **Apply.** After each installed list (and every few polls while a phone
   waits here, since Plus holds the list request of a computer that was not
   waiting when the approval came), the helper fetches `account/approvals`.
@@ -1046,7 +1070,13 @@ three routes' bodies, refusals) and `spec/vectors/plus.json` (requests).
   key 4/5 name a client member of the list; issued at ≤ now + skew); and
   the phone is pending here (no grant, no block, no stored choice). The
   host checks the setting and the pending state again under its lock
-  (`Host::allow_account_shared`), allows it with the approval's role, and
+  (`Host::allow_account_shared`), together with the list: the approval
+  applies only while the list it was verified against (order and members
+  digest) is still the one installed, in the same account binding, and
+  before that list's monotonic deadline (so a newer list that dropped the
+  approver, or a wall clock set back past expiry, always wins); the list
+  in force is forgotten as soon as a newer list's revocations begin. Then
+  it allows the phone with the approval's role, and
   stores the choice with `via` = the approver; the card ends with
   `approval.ended {…, reason: "allowed", role, by}`. Anything else is
   ignored; `account.status.sharedIgnored` counts the approvals of the last
@@ -1056,7 +1086,9 @@ three routes' bodies, refusals) and `spec/vectors/plus.json` (requests).
   `account-shared.json`, apart from `account.json`: neither is trust state,
   and an unreadable file starts empty (the other computers keep asking),
   while damage to `account.json` marks the link's trust state lost (§5).
-  Each queued approval is bound to the link it was signed under.
+  Each queued approval is bound to the link it was signed under. The
+  label counts as posted on a link only if it is still the label that was
+  sent (one changed meanwhile is posted again).
 - **Ops and events:** §8.2.
 - **Release note:** an older helper ignores `account_accept_shared` and
   `via` in `grants.json` and drops them on its next save.
