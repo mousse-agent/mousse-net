@@ -23,6 +23,14 @@
 //! - `plus.link.code {code}`: a handoff code the person pasted for that
 //!   link through the browser (`bad_code`: not a code; `no_link`: no such
 //!   link waits; `code_rejected`: Plus already refused it).
+//! - `plus.spaces {route, body}` → `{status, body}`: `body` (standard
+//!   base64 of a CBOR request, at most 16384 bytes decoded) posted to
+//!   Plus's `/v1/spaces/<route>` (`route`: `group`, `status`, `list` or
+//!   `reserve`) at API 1.2 with this endpoint's bearer; the reply carries
+//!   any HTTP answer's status and its body (base64), errors included.
+//!   Errors: `invalid` (bad route or body), `too_large`, `not_linked`,
+//!   `unavailable` (no HTTP answer), `plus_off` (no Plus configured).
+//!   Listed as the `plus-spaces` hello feature (`crate::plus::spaces`).
 
 use std::sync::Arc;
 
@@ -33,7 +41,7 @@ use serde_json::{Map, Value};
 use super::{error, Shared};
 
 /// The ops handled here.
-pub const OPS: [&str; 19] = [
+pub const OPS: [&str; 20] = [
     "removal.plan",
     "removal.confirm",
     "removal.ask.answer",
@@ -48,6 +56,7 @@ pub const OPS: [&str; 19] = [
     "plus.profile.avatar",
     "plus.profile.defaults",
     "plus.profile.check",
+    "plus.spaces",
     "account.status",
     "account.devices",
     "account.pending",
@@ -276,6 +285,13 @@ fn plus_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, Val
         },
         _ => None,
     };
+    let spaces = match op {
+        "plus.spaces" => match crate::plus::spaces::parse(map) {
+            Ok(request) => Some(request),
+            Err(e) => return shared.event(spaces_error(&id, e)),
+        },
+        _ => None,
+    };
     let shared = shared.clone();
     let op = op.to_owned();
     let code = map.get("code").and_then(Value::as_str).map(str::to_owned);
@@ -366,10 +382,26 @@ fn plus_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, Val
                 }),
                 Err(e) => failure(&id, &e),
             },
+            "plus.spaces" => match spaces {
+                Some((route, body)) => match crate::plus::spaces::post(&plus, route, &body).await {
+                    Ok((status, answer)) => serde_json::json!({
+                        "re": id,
+                        "status": status,
+                        "body": crate::plus::spaces::b64(&answer),
+                    }),
+                    Err(e) => spaces_error(&id, e),
+                },
+                None => spaces_error(&id, crate::plus::spaces::SpacesError::Invalid),
+            },
             other => error(&id, "unknown_op", format!("unknown op {other:?}")),
         };
         shared.event(out);
     });
+}
+
+/// A failed `plus.spaces`: the fixed code, and no upstream text.
+fn spaces_error(id: &Value, e: crate::plus::spaces::SpacesError) -> Value {
+    error(id, e.code(), e.code())
 }
 
 /// `plus.profile.set {username?, avatar?}`: each a string when given, and
