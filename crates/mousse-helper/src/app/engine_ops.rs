@@ -25,8 +25,8 @@
 //!   link waits; `code_rejected`: Plus already refused it).
 //! - `plus.spaces {route, body}` → `{status, body}`: `body` (standard
 //!   base64 of a CBOR request, at most 16384 bytes decoded) posted to
-//!   Plus's `/v1/spaces/<route>` (`route`: `group`, `status`, `list` or
-//!   `reserve`) at API 1.2 with this endpoint's bearer; the reply carries
+//!   Plus's `/v1/spaces/<route>` (`route`: `group`, `status`, `list`,
+//!   `reserve` or `resolve`) at API 1.2 with this endpoint's bearer; the reply carries
 //!   any HTTP answer's status and its body (base64), errors included.
 //!   Errors: `invalid` (bad route or body), `too_large`, `not_linked`,
 //!   `unavailable` (no HTTP answer), `plus_off` (no Plus configured).
