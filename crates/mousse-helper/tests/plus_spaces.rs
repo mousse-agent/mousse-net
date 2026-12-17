@@ -107,3 +107,32 @@ fn plus_spaces_posts_with_the_bearer_at_1_2_and_passes_back_any_answer() {
     let reply = app.request("plus.spaces", json!({"route": "list", "body": b64(&body)}));
     assert_eq!(reply["error"], "unavailable", "{reply}");
 }
+
+#[test]
+fn plus_spaces_resolve_posts_to_its_own_route_at_1_2() {
+    let standin = PlusStandIn::start();
+    standin.serve_minor(2);
+    let end = Endpoint::init("plusspacesresolve");
+    let mut app = plus_app(&end, &standin.url());
+    link(&mut app, &standin);
+    let ep = standin.linked_endpoints();
+
+    // {1: h'01'}: the stand-in answers with the body it got.
+    let body = [0xa1, 0x01, 0x41, 0x01];
+    let reply = app.call(
+        "plus.spaces",
+        json!({"route": "resolve", "body": b64(&body)}),
+    );
+    assert_eq!(reply["status"], 200, "{reply}");
+    assert_eq!(reply["body"], b64(&body));
+    let seen = standin.spaces_seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].path, "/v1/spaces/resolve");
+    assert_eq!(seen[0].api, "1.2");
+    assert_eq!(seen[0].content_type, "application/cbor");
+    assert!(
+        ep.contains(&seen[0].endpoint),
+        "posted with the endpoint's bearer"
+    );
+    assert_eq!(seen[0].body, body);
+}
