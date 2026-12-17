@@ -387,7 +387,7 @@ fn plus_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, Val
                     Ok((status, answer)) => serde_json::json!({
                         "re": id,
                         "status": status,
-                        "body": spaces_b64(&answer),
+                        "body": crate::plus::spaces::b64(&answer),
                     }),
                     Err(e) => spaces_error(&id, e),
                 },
@@ -402,15 +402,6 @@ fn plus_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, Val
 /// A failed `plus.spaces`: the fixed code, and no upstream text.
 fn spaces_error(id: &Value, e: crate::plus::spaces::SpacesError) -> Value {
     error(id, e.code(), e.code())
-}
-
-/// Standard base64 with padding.
-pub(crate) fn spaces_b64(bytes: &[u8]) -> String {
-    let mut out = crate::ssh::b64_encode(bytes);
-    while out.len() % 4 != 0 {
-        out.push('=');
-    }
-    out
 }
 
 /// `plus.profile.set {username?, avatar?}`: each a string when given, and

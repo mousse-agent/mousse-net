@@ -95,6 +95,15 @@ pub fn parse(
     Ok((route, body))
 }
 
+/// Standard base64 with padding (the reply's `body`).
+pub fn b64(bytes: &[u8]) -> String {
+    let mut out = crate::ssh::b64_encode(bytes);
+    while out.len() % 4 != 0 {
+        out.push('=');
+    }
+    out
+}
+
 /// Post `body` to `route` with the linked endpoint's bearer: the HTTP
 /// status and raw body of whatever Plus answered.
 pub async fn post(plus: &Plus, route: Route, body: &[u8]) -> Result<(u16, Vec<u8>), SpacesError> {
@@ -107,4 +116,76 @@ pub async fn post(plus: &Plus, route: Route, body: &[u8]) -> Result<(u16, Vec<u8
             Failure::NotLinked => SpacesError::NotLinked,
             _ => SpacesError::Unavailable,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn input(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    fn b64(n: usize) -> String {
+        super::b64(&vec![0xa0; n])
+    }
+
+    #[test]
+    fn every_route_maps_to_its_own_path_and_nothing_else_is_taken() {
+        for (name, path) in [
+            ("group", "/v1/spaces/group"),
+            ("status", "/v1/spaces/status"),
+            ("list", "/v1/spaces/list"),
+            ("reserve", "/v1/spaces/reserve"),
+        ] {
+            let (route, body) = parse(&input(json!({"route": name, "body": "oA=="}))).unwrap();
+            assert_eq!(route.path(), path);
+            assert_eq!(body, vec![0xa0]);
+        }
+        for bad in ["", "Group", "group/../x", "/v1/spaces/group", "delete"] {
+            let got = parse(&input(json!({"route": bad, "body": "oA=="})));
+            assert_eq!(got.unwrap_err(), SpacesError::Invalid, "{bad:?}");
+        }
+        assert_eq!(
+            parse(&input(json!({"route": 1, "body": "oA=="}))).unwrap_err(),
+            SpacesError::Invalid
+        );
+    }
+
+    #[test]
+    fn a_missing_or_malformed_body_is_invalid() {
+        for body in [json!(null), json!(5), json!("not base64!"), json!("a")] {
+            let got = parse(&input(json!({"route": "list", "body": body})));
+            assert_eq!(got.unwrap_err(), SpacesError::Invalid, "{body}");
+        }
+        assert_eq!(
+            parse(&input(json!({"route": "list"}))).unwrap_err(),
+            SpacesError::Invalid
+        );
+    }
+
+    #[test]
+    fn a_body_over_16384_bytes_is_too_large() {
+        let (_, body) = parse(&input(json!({"route": "group", "body": b64(BODY_MAX)}))).unwrap();
+        assert_eq!(body.len(), BODY_MAX);
+        let over = parse(&input(json!({"route": "group", "body": b64(BODY_MAX + 1)})));
+        assert_eq!(over.unwrap_err(), SpacesError::TooLarge);
+        let huge = parse(&input(
+            json!({"route": "group", "body": "A".repeat(1 << 20)}),
+        ));
+        assert_eq!(huge.unwrap_err(), SpacesError::TooLarge);
+    }
+
+    #[test]
+    fn the_error_codes_are_fixed() {
+        let codes = [
+            SpacesError::Invalid,
+            SpacesError::TooLarge,
+            SpacesError::NotLinked,
+            SpacesError::Unavailable,
+        ]
+        .map(SpacesError::code);
+        assert_eq!(codes, ["invalid", "too_large", "not_linked", "unavailable"]);
+    }
 }
