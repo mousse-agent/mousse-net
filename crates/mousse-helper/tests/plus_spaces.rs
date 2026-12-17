@@ -30,6 +30,7 @@ fn plus_app(end: &Endpoint, url: &str) -> App {
     let hello = app.call("hello", json!({"proto": [1, 2], "name": "spaces"}));
     let features = hello["features"].as_array().expect("features at 1.2");
     assert!(features.contains(&json!("plus-spaces")), "{hello}");
+    assert!(features.contains(&json!("plus-spaces-resolve")), "{hello}");
     app
 }
 
