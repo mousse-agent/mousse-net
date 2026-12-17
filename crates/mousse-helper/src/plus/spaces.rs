@@ -20,6 +20,7 @@ pub enum Route {
     Status,
     List,
     Reserve,
+    Resolve,
 }
 
 impl Route {
@@ -30,6 +31,7 @@ impl Route {
             "status" => Some(Self::Status),
             "list" => Some(Self::List),
             "reserve" => Some(Self::Reserve),
+            "resolve" => Some(Self::Resolve),
             _ => None,
         }
     }
@@ -41,6 +43,7 @@ impl Route {
             Self::Status => "/v1/spaces/status",
             Self::List => "/v1/spaces/list",
             Self::Reserve => "/v1/spaces/reserve",
+            Self::Resolve => "/v1/spaces/resolve",
         }
     }
 }
@@ -138,6 +141,7 @@ mod tests {
             ("status", "/v1/spaces/status"),
             ("list", "/v1/spaces/list"),
             ("reserve", "/v1/spaces/reserve"),
+            ("resolve", "/v1/spaces/resolve"),
         ] {
             let (route, body) = parse(&input(json!({"route": name, "body": "oA=="}))).unwrap();
             assert_eq!(route.path(), path);
