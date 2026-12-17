@@ -2,10 +2,18 @@
 //! what this computer keeps for sharing an account phone's Allow with the
 //! account's other computers, and the worker that posts it to Plus.
 //!
-//! - **Outbox.** An Allow with `computers` signs an approval and queues it
-//!   here; the worker posts it until Plus answers, with the usual back-off,
-//!   so a crash or an offline Plus still delivers it. Each entry is bound
-//!   to the Plus link it was signed under and posts only on that link.
+//! - **Outbox.** An Allow with `computers` signs an approval and keeps it
+//!   here *before* the Allow is made on this computer; the worker posts it
+//!   until Plus answers, with the usual back-off, so a crash or an offline
+//!   Plus still delivers it. Each entry is bound to the Plus link it was
+//!   signed under and posts only on that link, and only once this
+//!   computer's own Allow of the phone is on record: an entry a crash left
+//!   behind before that Allow landed is dropped, never posted.
+//! - **Fresh.** Plus takes an approval only near its `issued at`. One kept
+//!   longer than [`RESIGN_AFTER`] (a long outage), or one Plus refuses as
+//!   `invalid`, is checked again against the installed list and signed
+//!   anew (once for `invalid`); it is dropped only when the phone or every
+//!   ticked computer has left.
 //! - **Label.** This computer's name for the account's other devices
 //!   (display only, never signed), posted now and after each new link.
 //! - **Labels and support.** What the last `account/approvals` answer said:
@@ -17,18 +25,23 @@
 //! unreadable file starts empty (logged): the other computers then keep
 //! asking, which fails safe.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use mousse_net_core::account::{
+    AccountKind, Approval, EndpointId, Me, SignedApproval, VerifiedList,
+};
+use mousse_net_core::time::UnixTime;
 use mousse_net_io::rng::random_bytes;
 use mousse_net_io::store::{hex, unhex, write_atomic};
 use mousse_plus_client::Backoff;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::account::Account;
 use super::{Failure, Plus};
 use crate::applog;
 use crate::engine::Engine;
@@ -41,6 +54,11 @@ const SHARED_VERSION: u32 = 1;
 /// How often the worker looks again with nothing to do (a new link needs
 /// the label again).
 const IDLE: Duration = Duration::from_secs(30);
+
+/// An approval kept longer than this (seconds) is checked again and signed
+/// anew before it is posted: half of the 600 s Plus allows around `issued
+/// at`, so an outage of any length never makes Plus refuse it.
+pub const RESIGN_AFTER: u64 = 300;
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +86,10 @@ struct Outgoing {
     link: String,
     /// The signed approval envelope (hex).
     envelope: String,
+    /// Already signed anew after Plus refused it as `invalid`: a second
+    /// `invalid` gives up.
+    #[serde(default)]
+    resigned: bool,
 }
 
 /// Sharing state, held by [`super::account::Account`].
@@ -83,6 +105,9 @@ pub struct Shared {
     ignored: AtomicU64,
     /// The account binding (host epoch) approvals were last fetched in.
     fetched: Mutex<Option<u64>>,
+    /// Outbox entries kept by an Allow still in progress in this run: not
+    /// posted until it ends ([`Shared::commit`], [`Shared::abandon`]).
+    preparing: Mutex<HashSet<String>>,
 }
 
 impl Shared {
@@ -123,6 +148,7 @@ impl Shared {
             labels: Mutex::new(BTreeMap::new()),
             ignored: AtomicU64::new(0),
             fetched: Mutex::new(None),
+            preparing: Mutex::new(HashSet::new()),
         }
     }
 
@@ -142,18 +168,52 @@ impl Shared {
         })
     }
 
-    /// Queue a signed approval for card `request`, signed under `link`.
-    pub fn queue(&self, request: &str, link: [u8; 16], envelope: &[u8]) {
+    fn preparing(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.preparing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keep a signed approval for card `request`, signed under `link`,
+    /// before the Allow it shares is made here: saved, or nothing is kept
+    /// (`Err`, and nothing will be shared). Not posted until
+    /// [`Shared::commit`]; [`Shared::abandon`] takes it back.
+    pub fn prepare(
+        &self,
+        request: &str,
+        link: [u8; 16],
+        envelope: &[u8],
+    ) -> Result<String, String> {
+        let id = hex(&random_bytes::<16>());
         let entry = Outgoing {
-            id: hex(&random_bytes::<16>()),
+            id: id.clone(),
             request: request.to_owned(),
             link: hex(&link),
             envelope: hex(envelope),
+            resigned: false,
         };
-        // Kept in memory even when the save fails: posted while this run
-        // lasts.
-        let _ = self.change(|f| f.outbox.push(entry));
+        if save_fails_for_tests() {
+            return Err("save refused (test)".into());
+        }
+        self.preparing().insert(id.clone());
+        let saved = self.change(|f| f.outbox.push(entry));
+        if let Err(e) = saved {
+            self.preparing().remove(&id);
+            let _ = self.change(|f| f.outbox.retain(|o| o.id != id));
+            return Err(e);
+        }
+        crash_for_tests("MOUSSE_HELPER_TEST_ACCOUNT_SHARED_CRASH");
+        Ok(id)
+    }
+
+    /// The Allow of entry `id` is made: post it.
+    pub fn commit(&self, id: &str) {
+        self.preparing().remove(id);
         self.wake.notify_one();
+    }
+
+    /// The Allow of entry `id` was refused: it goes.
+    pub fn abandon(&self, id: &str) {
+        let _ = self.change(|f| f.outbox.retain(|o| o.id != id));
+        self.preparing().remove(id);
     }
 
     /// Set this computer's label (already checked); posted at once.
@@ -180,9 +240,23 @@ impl Shared {
         }
     }
 
-    pub(crate) fn set_supported(&self, on: bool) {
-        self.supported
-            .store(if on { 1 } else { 2 }, Ordering::SeqCst);
+    /// `account.status` `sharedAllow`: `supported`, `unsupported` or
+    /// `unknown` (not asked yet).
+    pub fn support_word(&self) -> &'static str {
+        match self.supported() {
+            Some(true) => "supported",
+            Some(false) => "unsupported",
+            None => "unknown",
+        }
+    }
+
+    /// Whether Plus serves sharing, as just learnt: `true` if that changed
+    /// (the caller tells the app with an `account` event).
+    pub(crate) fn set_supported(&self, on: bool) -> bool {
+        let was = self
+            .supported
+            .swap(if on { 1 } else { 2 }, Ordering::SeqCst);
+        was != if on { 1 } else { 2 }
     }
 
     /// The label of computer `endpoint`, if it set one.
@@ -219,10 +293,10 @@ impl Shared {
 }
 
 /// The posting worker: runs while the helper runs.
-pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, shared: Arc<Shared>) {
+pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
     let mut backoff = Backoff::new(&super::settings());
     loop {
-        let pause = match post_all(&engine, &plus, &shared).await {
+        let pause = match post_all(&engine, &plus, &account).await {
             Ok(()) => {
                 backoff.reset();
                 IDLE
@@ -233,7 +307,7 @@ pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, shared: Arc<Shared>) {
             }
         };
         tokio::select! {
-            () = shared.wake.notified() => {}
+            () = account.shared.wake.notified() => {}
             () = tokio::time::sleep(pause) => {}
         }
     }
@@ -243,29 +317,150 @@ pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, shared: Arc<Shared>) {
 enum Outcome {
     /// Taken (or given up): out of the outbox, with the event.
     Done(Option<String>),
+    /// Refused as `invalid` (its `issued at` too far from Plus's clock):
+    /// sign it anew, once.
+    Stale,
     /// Try again later.
     Retry(Failure),
 }
 
-fn outcome(answer: Result<(), Failure>, shared: &Shared) -> Outcome {
+fn outcome(answer: Result<(), Failure>, engine: &Engine, shared: &Shared) -> Outcome {
     match answer {
         Ok(()) => {
-            shared.set_supported(true);
+            if shared.set_supported(true) {
+                engine.event(json!({ "ev": "account" }));
+            }
             Outcome::Done(None)
         }
         Err(e) if e.is_unsupported() => {
-            shared.set_supported(false);
+            if shared.set_supported(false) {
+                engine.event(json!({ "ev": "account" }));
+            }
             Outcome::Done(Some("unsupported".into()))
         }
         // Not linked (or the link moved on), unreachable, busy: kept until
         // Plus answers.
         Err(e) if e.is_transient() || e.is_signed_out() => Outcome::Retry(e),
+        Err(e) if e.word() == "invalid" => Outcome::Stale,
         Err(e) => Outcome::Done(Some(e.word())),
     }
 }
 
+/// Whether an approval issued at `issued_at` is to be signed anew before it
+/// is posted at `now`: kept past [`RESIGN_AFTER`], or issued ahead of `now`
+/// by as much (the wall clock was set back).
+pub fn needs_resign(issued_at: UnixTime, now: UnixTime) -> bool {
+    now.0.abs_diff(issued_at.0) > RESIGN_AFTER
+}
+
+/// `approval` again at `now`, checked against the list installed now: this
+/// computer still its approver on that account, the phone still the same
+/// client app member, and the ticked computers that are still other
+/// computers of the list. `None` when the phone or every ticked computer
+/// has left (the approval is dropped).
+pub fn renewed(
+    approval: &Approval,
+    list: &VerifiedList,
+    me: &Me,
+    now: UnixTime,
+) -> Option<Approval> {
+    if approval.account != me.account || approval.approver != me.endpoint {
+        return None;
+    }
+    let member = |endpoint: &EndpointId, kind: AccountKind| {
+        list.members.iter().find(|m| {
+            let s = m.member.statement();
+            s.endpoint == *endpoint && s.kind == kind && s.account == me.account
+        })
+    };
+    let phone = member(&approval.client, AccountKind::ClientApp)?;
+    if phone.member.statement().identity != approval.client_identity {
+        return None;
+    }
+    let targets: Vec<EndpointId> = approval
+        .targets
+        .iter()
+        .filter(|t| **t != me.endpoint && member(t, AccountKind::Computer).is_some())
+        .copied()
+        .collect();
+    if targets.is_empty() {
+        return None;
+    }
+    Some(Approval {
+        targets,
+        issued_at: now,
+        ..approval.clone()
+    })
+}
+
+/// What the poster does with one entry before posting it.
+enum Ready {
+    /// Post it as kept.
+    Post(Vec<u8>),
+    /// Drop it, with this error.
+    Drop(&'static str),
+    /// Signed anew, under a new id: posted next.
+    Resigned,
+    /// Not now: no list is installed to check it against (asked again on
+    /// the worker's next turn).
+    Wait,
+}
+
+/// Check entry `o` before posting: this computer's own Allow of the phone
+/// is on record (else a crash came before it: dropped), and an old
+/// approval (or one refused as stale, `force`) is signed anew against the
+/// installed list.
+fn ready(engine: &Engine, account: &Account, o: &Outgoing, force: bool) -> Ready {
+    let Some(envelope) = unhex(&o.envelope).ok() else {
+        return Ready::Drop("local");
+    };
+    let Ok(approval) = SignedApproval::own_approval(&envelope) else {
+        return Ready::Drop("local");
+    };
+    // Must-fail control (tests only): posted without this computer's
+    // own Allow on record.
+    if !cfg!(mousse_control = "account-shared-unallowed-posted") {
+        let allowed = engine
+            .host
+            .account_choice(&approval.client_identity)
+            .is_some_and(|c| c.endpoint == approval.client && c.via.is_none());
+        if !allowed {
+            return Ready::Drop("local");
+        }
+    }
+    let now = engine.clock.now();
+    if !force && !needs_resign(approval.issued_at, now) {
+        return Ready::Post(envelope);
+    }
+    let Some((_, list, me)) = account.current_view() else {
+        return Ready::Wait;
+    };
+    let Some(fresh) = renewed(&approval, &list, &me, now) else {
+        return Ready::Drop("not_member");
+    };
+    let Ok(signed) = SignedApproval::sign(fresh, &*engine.signer) else {
+        return Ready::Drop("local");
+    };
+    let envelope = signed.envelope().to_vec();
+    // A new body takes a new request id: Plus answers a reused one with
+    // what it answered first.
+    let renewed = Outgoing {
+        id: hex(&random_bytes::<16>()),
+        envelope: hex(&envelope),
+        resigned: o.resigned || force,
+        ..o.clone()
+    };
+    let _ = account.shared.change(|f| {
+        if let Some(x) = f.outbox.iter_mut().find(|x| x.id == o.id) {
+            *x = renewed;
+        }
+    });
+    Ready::Resigned
+}
+
 /// Post every approval queued for the link held now, then the label.
-async fn post_all(engine: &Engine, plus: &Plus, shared: &Shared) -> Result<(), Failure> {
+async fn post_all(engine: &Engine, plus: &Plus, account: &Account) -> Result<(), Failure> {
+    let shared = &*account.shared;
     let Some(link) = plus.endpoint_id() else {
         return Ok(());
     };
@@ -287,25 +482,48 @@ async fn post_all(engine: &Engine, plus: &Plus, shared: &Shared) -> Result<(), F
             ended(engine, &o.request, Some("link_moved".into()));
         }
     }
+    // Each entry at most once a pass (a re-signed one comes back under its
+    // new id, and is posted in the same pass).
+    let mut seen: HashSet<String> = HashSet::new();
     loop {
-        let next = shared.file().outbox.first().cloned();
+        let next = {
+            let preparing = shared.preparing();
+            shared
+                .file()
+                .outbox
+                .iter()
+                .find(|o| !preparing.contains(&o.id) && !seen.contains(&o.id))
+                .cloned()
+        };
         let Some(o) = next else { break };
-        let (Ok(id), Ok(envelope)) = (unhex(&o.id), unhex(&o.envelope)) else {
-            let _ = shared.change(|f| f.outbox.retain(|x| x != &o));
-            ended(engine, &o.request, Some("local".into()));
+        seen.insert(o.id.clone());
+        let drop_entry = |error: Option<String>| {
+            let _ = shared.change(|f| f.outbox.retain(|x| x.id != o.id));
+            ended(engine, &o.request, error);
+        };
+        let id = unhex(&o.id)
+            .ok()
+            .and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok());
+        let Some(id) = id else {
+            drop_entry(Some("local".into()));
             continue;
         };
-        let Ok(id) = <[u8; 16]>::try_from(id.as_slice()) else {
-            let _ = shared.change(|f| f.outbox.retain(|x| x != &o));
-            ended(engine, &o.request, Some("local".into()));
-            continue;
+        let envelope = match ready(engine, account, &o, false) {
+            Ready::Post(envelope) => envelope,
+            Ready::Drop(error) => {
+                drop_entry(Some(error.into()));
+                continue;
+            }
+            Ready::Resigned | Ready::Wait => continue,
         };
         let answer = plus.account_approval_for(link, &still, id, &envelope).await;
-        match outcome(answer, shared) {
-            Outcome::Done(error) => {
-                let _ = shared.change(|f| f.outbox.retain(|x| x != &o));
-                ended(engine, &o.request, error);
-            }
+        match outcome(answer, engine, shared) {
+            Outcome::Done(error) => drop_entry(error),
+            Outcome::Stale if !o.resigned => match ready(engine, account, &o, true) {
+                Ready::Drop(error) => drop_entry(Some(error.into())),
+                Ready::Post(_) | Ready::Resigned | Ready::Wait => {}
+            },
+            Outcome::Stale => drop_entry(Some("invalid".into())),
             Outcome::Retry(e) => return Err(e),
         }
     }
@@ -319,15 +537,21 @@ async fn post_all(engine: &Engine, plus: &Plus, shared: &Shared) -> Result<(), F
         let answer = plus
             .account_label_for(link, &still, random_bytes::<16>(), &label)
             .await;
-        match outcome(answer, shared) {
-            Outcome::Done(error) => {
-                if let Some(e) = error {
-                    applog::line(format!("account sharing: label not taken: {e}"));
-                }
-                let _ = shared.change(|f| f.label_posted = Some(link_hex.clone()));
-            }
+        let done = match outcome(answer, engine, shared) {
+            Outcome::Done(error) => error,
+            Outcome::Stale => Some("invalid".into()),
             Outcome::Retry(e) => return Err(e),
+        };
+        if let Some(e) = done {
+            applog::line(format!("account sharing: label not taken: {e}"));
         }
+        // Only the label that was sent counts as posted: one changed
+        // meanwhile is posted on the next turn.
+        let _ = shared.change(|f| {
+            if f.label.as_deref() == Some(label.as_str()) {
+                f.label_posted = Some(link_hex.clone());
+            }
+        });
     }
     Ok(())
 }
@@ -343,4 +567,170 @@ fn ended(engine: &Engine, request: &str, error: Option<String>) {
         ev["error"] = json!(e);
     }
     engine.event(ev);
+}
+
+/// Debug builds: keeping an approval fails while the file named by
+/// `MOUSSE_HELPER_TEST_ACCOUNT_SHARED_SAVE_FAILS` exists.
+fn save_fails_for_tests() -> bool {
+    #[cfg(debug_assertions)]
+    if let Some(marker) = std::env::var_os("MOUSSE_HELPER_TEST_ACCOUNT_SHARED_SAVE_FAILS") {
+        return Path::new(&marker).exists();
+    }
+    false
+}
+
+/// Debug builds: the helper stops dead here while the file named by the
+/// variable `var` exists: `MOUSSE_HELPER_TEST_ACCOUNT_SHARED_CRASH` right
+/// after an approval is kept (before its Allow),
+/// `MOUSSE_HELPER_TEST_ACCOUNT_SHARED_CRASH_AFTER_ALLOW` right after the
+/// Allow.
+pub(crate) fn crash_for_tests(var: &str) {
+    #[cfg(debug_assertions)]
+    if let Some(marker) = std::env::var_os(var) {
+        if Path::new(&marker).exists() {
+            std::process::abort();
+        }
+    }
+    let _ = var;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mousse_net_core::account::{AccountId, ListMember, MemberStatement, Order, SignedMember};
+    use mousse_net_core::grants::Role;
+    use mousse_net_core::identity::SoftwareKey;
+    use mousse_net_io::rng::os_rng;
+
+    const T: u64 = 1_800_000_000;
+
+    struct World {
+        keys: Vec<SoftwareKey>,
+    }
+
+    impl World {
+        fn new() -> Self {
+            Self {
+                keys: (0..4)
+                    .map(|_| SoftwareKey::generate(&mut os_rng()))
+                    .collect(),
+            }
+        }
+
+        /// Member `i` (endpoint `[i + 1; 16]`): 0 is this computer, 1 the
+        /// phone, 2 and 3 other computers.
+        fn member(&self, i: usize, account: u8) -> SignedMember {
+            let k = &self.keys[i];
+            let st = MemberStatement {
+                account: AccountId([account; 16]),
+                endpoint: EndpointId([i as u8 + 1; 16]),
+                plus_key: k.public_key(),
+                identity: k.public_key(),
+                agreement: k.public_key(),
+                kind: if i == 1 {
+                    AccountKind::ClientApp
+                } else {
+                    AccountKind::Computer
+                },
+                issued_at: UnixTime(T),
+            };
+            SignedMember::sign(st, k).unwrap()
+        }
+
+        fn list(&self, members: &[usize]) -> VerifiedList {
+            VerifiedList {
+                order: Order {
+                    epoch: 1,
+                    sequence: 1,
+                },
+                issued_at: UnixTime(T),
+                not_after: UnixTime(T + 3_600),
+                list_not_after: UnixTime(T + 3_600),
+                members: members
+                    .iter()
+                    .map(|i| ListMember {
+                        member: self.member(*i, 5),
+                        platform: String::new(),
+                    })
+                    .collect(),
+                members_digest: [0; 32],
+            }
+        }
+
+        fn me(&self) -> Me {
+            let s = self.member(0, 5);
+            let s = s.statement();
+            Me {
+                account: s.account,
+                endpoint: s.endpoint,
+                identity: s.identity,
+                agreement: s.agreement,
+                kind: s.kind,
+            }
+        }
+
+        fn approval(&self) -> Approval {
+            Approval {
+                account: AccountId([5; 16]),
+                approver: EndpointId([1; 16]),
+                client: EndpointId([2; 16]),
+                client_identity: self.keys[1].public_key(),
+                role: Role::new("work").unwrap(),
+                targets: vec![EndpointId([3; 16]), EndpointId([4; 16])],
+                issued_at: UnixTime(T),
+            }
+        }
+    }
+
+    #[test]
+    fn an_approval_kept_past_half_the_plus_window_is_signed_anew() {
+        let at = UnixTime(T);
+        assert!(!needs_resign(at, UnixTime(T)));
+        assert!(!needs_resign(at, UnixTime(T + RESIGN_AFTER)));
+        assert!(needs_resign(at, UnixTime(T + RESIGN_AFTER + 1)));
+        // An outage longer than Plus's 600 s window.
+        assert!(needs_resign(at, UnixTime(T + 3_600)));
+        // The wall clock set back past it.
+        assert!(needs_resign(at, UnixTime(T - RESIGN_AFTER - 1)));
+    }
+
+    #[test]
+    fn a_renewed_approval_keeps_only_what_the_installed_list_still_backs() {
+        let w = World::new();
+        let (me, a) = (w.me(), w.approval());
+        let now = UnixTime(T + 3_600);
+        // Everyone still listed: the same approval, issued now.
+        let fresh = renewed(&a, &w.list(&[0, 1, 2, 3]), &me, now).unwrap();
+        assert_eq!(fresh.issued_at, now);
+        assert_eq!(
+            Approval {
+                issued_at: a.issued_at,
+                ..fresh.clone()
+            },
+            a
+        );
+        // A ticked computer left: the others only.
+        let fresh = renewed(&a, &w.list(&[0, 1, 3]), &me, now).unwrap();
+        assert_eq!(fresh.targets, vec![EndpointId([4; 16])]);
+        // Every ticked computer left, or the phone left: dropped.
+        assert!(renewed(&a, &w.list(&[0, 1]), &me, now).is_none());
+        assert!(renewed(&a, &w.list(&[0, 2, 3]), &me, now).is_none());
+        // The phone's membership now holds another identity: dropped.
+        let other = Approval {
+            client_identity: w.keys[2].public_key(),
+            ..a.clone()
+        };
+        assert!(renewed(&other, &w.list(&[0, 1, 2, 3]), &me, now).is_none());
+        // Signed under another link or account: dropped.
+        let moved = Approval {
+            approver: EndpointId([9; 16]),
+            ..a.clone()
+        };
+        assert!(renewed(&moved, &w.list(&[0, 1, 2, 3]), &me, now).is_none());
+        let elsewhere = Approval {
+            account: AccountId([6; 16]),
+            ..a.clone()
+        };
+        assert!(renewed(&elsewhere, &w.list(&[0, 1, 2, 3]), &me, now).is_none());
+    }
 }

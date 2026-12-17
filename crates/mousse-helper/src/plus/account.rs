@@ -763,6 +763,26 @@ impl Account {
             }));
             return Ok(0);
         }
+        // §16: the approval is signed and kept before the Allow here, so a
+        // crash between the two never loses it. The poster sends it only
+        // once this Allow is on record (an entry a crash left before it is
+        // dropped), and a refused Allow takes it back. If it cannot be
+        // kept, the Allow still happens and shares nothing (`shared: 0`
+        // and `account.shared` failed `local`).
+        // Must-fail control (tests only): kept after the Allow instead.
+        let late = cfg!(mousse_control = "account-shared-outbox-after-allow");
+        let share = sharing.filter(|_| yes).zip(role.clone());
+        let mut kept: Option<Result<(String, usize), String>> = None;
+        if !late {
+            kept = share
+                .clone()
+                .map(|(s, role)| self.keep_approval(engine, request, identity, endpoint, role, s));
+        }
+        let abandon = |kept: &Option<Result<(String, usize), String>>| {
+            if let Some(Ok((id, _))) = kept {
+                self.shared.abandon(id);
+            }
+        };
         // The card is taken, and the grant table changed, under the cards'
         // lock: the change wakes `announce`, which must neither end it as
         // `left` first nor raise it again meanwhile.
@@ -778,10 +798,14 @@ impl Account {
                 Ok(()) => ("allowed", None),
                 Err(AllowError::Stale) => {
                     put_back(&mut asked);
+                    drop(asked);
+                    abandon(&kept);
                     return Err(("stale", AllowError::Stale.to_string()));
                 }
                 Err(e @ AllowError::NotWaiting(_)) => {
                     put_back(&mut asked);
+                    drop(asked);
+                    abandon(&kept);
                     return Err(("no_request", e.to_string()));
                 }
                 Err(e @ AllowError::NotSaved(_)) => ("allowed", Some(e.to_string())),
@@ -792,6 +816,11 @@ impl Account {
             },
         };
         drop(asked);
+        super::shared_allow::crash_for_tests("MOUSSE_HELPER_TEST_ACCOUNT_SHARED_CRASH_AFTER_ALLOW");
+        if late {
+            kept = share
+                .map(|(s, role)| self.keep_approval(engine, request, identity, endpoint, role, s));
+        }
         let mut ended = json!({
             "ev": "approval.ended",
             "kind": "account",
@@ -799,35 +828,24 @@ impl Account {
             "reason": reason,
         });
         let mut shared = 0;
-        if reason == "allowed" {
-            if let Some(role) = role {
-                ended["role"] = json!(role.as_str());
-                if let Some((account, link, targets)) = sharing {
-                    let approval = Approval {
-                        account,
-                        approver: EndpointId(link),
-                        client: endpoint,
-                        client_identity: identity,
-                        role,
-                        targets,
-                        issued_at: engine.clock.now(),
-                    };
-                    shared = approval.targets.len();
-                    match SignedApproval::sign(approval, &*engine.signer) {
-                        Ok(signed) => self.shared.queue(request, link, signed.envelope()),
-                        Err(e) => {
-                            applog::line(format!("account sharing: approval not signed: {e}"));
-                            shared = 0;
-                            engine.event(json!({
-                                "ev": "account.shared",
-                                "request": request,
-                                "state": "failed",
-                                "error": "local",
-                            }));
-                        }
-                    }
-                }
+        if let Some(role) = role.filter(|_| reason == "allowed") {
+            ended["role"] = json!(role.as_str());
+        }
+        match &kept {
+            Some(Ok((id, n))) => {
+                shared = *n;
+                self.shared.commit(id);
             }
+            Some(Err(e)) => {
+                applog::line(format!("account sharing: approval not kept: {e}"));
+                engine.event(json!({
+                    "ev": "account.shared",
+                    "request": request,
+                    "state": "failed",
+                    "error": "local",
+                }));
+            }
+            None => {}
         }
         engine.event(ended);
         engine.event(json!({ "ev": "account" }));
@@ -835,6 +853,43 @@ impl Account {
             None => Ok(shared),
             Some(e) => Err(("store_failed", e)),
         }
+    }
+
+    /// Sign the approval sharing this Allow (§16) and keep it in the
+    /// outbox, not posted until [`super::shared_allow::Shared::commit`]:
+    /// its id and how many computers it names.
+    fn keep_approval(
+        &self,
+        engine: &Engine,
+        request: &str,
+        identity: IdentityPublicKey,
+        endpoint: EndpointId,
+        role: mousse_net_core::grants::Role,
+        (account, link, targets): (AccountId, [u8; 16], Vec<EndpointId>),
+    ) -> Result<(String, usize), String> {
+        let approval = Approval {
+            account,
+            approver: EndpointId(link),
+            client: endpoint,
+            client_identity: identity,
+            role,
+            targets,
+            issued_at: engine.clock.now(),
+        };
+        let n = approval.targets.len();
+        let signed = SignedApproval::sign(approval, &*engine.signer).map_err(|e| e.to_string())?;
+        let id = self.shared.prepare(request, link, signed.envelope())?;
+        Ok((id, n))
+    }
+
+    /// The list installed now, with its binding (host epoch) and who
+    /// checked it, if any.
+    pub(crate) fn current_view(&self) -> Option<(u64, VerifiedList, Me)> {
+        self.view
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(epoch, list, me, _)| (*epoch, list.clone(), me.clone()))
     }
 
     /// The account, link and targets for sharing with `computers`: each
@@ -1069,6 +1124,7 @@ impl Account {
             v["why"] = json!(why);
         }
         v["sharedIgnored"] = json!(self.shared.ignored());
+        v["sharedAllow"] = json!(self.shared.support_word());
         v
     }
 
@@ -1248,6 +1304,26 @@ fn install_pause_for_tests() {
     }
 }
 
+/// Debug builds: the approvals fetcher pauses between Plus's answer and
+/// applying it while the file named by
+/// `MOUSSE_HELPER_TEST_ACCOUNT_SHARED_PAUSE` exists (at most 20 s), and
+/// says so by creating `<that file>.reached`.
+async fn shared_pause_for_tests() {
+    #[cfg(debug_assertions)]
+    if let Some(marker) = std::env::var_os("MOUSSE_HELPER_TEST_ACCOUNT_SHARED_PAUSE") {
+        let marker = PathBuf::from(marker);
+        if marker.exists() {
+            let mut reached = marker.clone().into_os_string();
+            reached.push(".reached");
+            let _ = std::fs::write(&reached, b"");
+        }
+        let until = Instant::now() + Duration::from_secs(20);
+        while marker.exists() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
 /// Debug builds: saving the account state fails while the file named by
 /// `MOUSSE_HELPER_TEST_ACCOUNT_SAVE_FAILS` exists (a full or broken disk).
 fn save_fails_for_tests() -> bool {
@@ -1301,7 +1377,7 @@ pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
     tokio::spawn(super::shared_allow::run(
         engine.clone(),
         plus.clone(),
-        account.shared.clone(),
+        account.clone(),
     ));
     tokio::spawn(fetch_shared(engine.clone(), plus.clone(), account.clone()));
     // Any change of the grant table (a block or a pairing through any op)
@@ -2303,14 +2379,19 @@ async fn fetch_shared(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account
                 shared.set_supported(true);
                 shared.note_fetched(epoch);
                 shared.set_labels(a.labels);
+                if !a.approvals.is_empty() {
+                    shared_pause_for_tests().await;
+                }
                 if still() {
-                    apply_shared(&engine, &account, &list, &me, &a.approvals);
+                    apply_shared(&engine, &account, (epoch, &list), &me, &a.approvals);
                 }
                 engine.event(json!({ "ev": "account" }));
             }
             Err(e) if e.is_unsupported() => {
-                shared.set_supported(false);
                 shared.note_fetched(epoch);
+                if shared.set_supported(false) {
+                    engine.event(json!({ "ev": "account" }));
+                }
             }
             Err(e) => {
                 applog::line(format!("account sharing: approvals not fetched: {e}"));
@@ -2331,7 +2412,7 @@ async fn fetch_shared(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account
 fn apply_shared(
     engine: &Engine,
     account: &Account,
-    list: &VerifiedList,
+    (epoch, list): (u64, &VerifiedList),
     me: &Me,
     approvals: &[Vec<u8>],
 ) {
@@ -2376,6 +2457,8 @@ fn apply_shared(
             &approval.client,
             approval.role.clone(),
             approval.approver,
+            list,
+            epoch,
         );
         match allowed {
             Ok(()) => {}
