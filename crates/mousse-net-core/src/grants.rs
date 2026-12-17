@@ -247,6 +247,9 @@ pub struct AccountChoice {
     pub role: Role,
     /// When it was allowed.
     pub chosen_at: UnixTime,
+    /// The other computer of the account whose approval allowed it here
+    /// (§16), or `None` when the owner allowed it on this computer.
+    pub via: Option<EndpointId>,
 }
 
 impl AccountChoice {
@@ -400,6 +403,10 @@ pub struct GrantTable {
     /// `account_auto_allow` (§15): the role every listed client app gets
     /// with no choice; `None` (the default) asks (stored by the caller).
     account_auto_allow: Option<Role>,
+    /// Approvals from the account's other computers are ignored here
+    /// (§16): `account_accept_shared` off. `false`, the default, accepts
+    /// them (stored by the caller).
+    account_refuse_shared: bool,
     /// The current list's `not after`, for a grant made by an Allow
     /// between lists.
     account_not_after: Option<UnixTime>,
@@ -1085,6 +1092,22 @@ impl GrantTable {
         role: Role,
         now: UnixTime,
     ) -> Result<GrantId, GrantError> {
+        self.allow_account_via(identity, endpoint, role, None, now)
+    }
+
+    /// [`GrantTable::allow_account`], recording in the choice the other
+    /// computer whose approval allowed it (`via`, §16). The same checks
+    /// hold: only a pending phone (no grant, no denial, no choice) of that
+    /// membership is allowed, so an approval never overrides a block, a
+    /// pairing or a choice made here.
+    pub fn allow_account_via(
+        &mut self,
+        identity: &IdentityPublicKey,
+        endpoint: &EndpointId,
+        role: Role,
+        via: Option<EndpointId>,
+        now: UnixTime,
+    ) -> Result<GrantId, GrantError> {
         if self.denials.contains_key(identity) {
             return Err(GrantError::Denied);
         }
@@ -1120,6 +1143,7 @@ impl GrantTable {
                 endpoint: p.endpoint,
                 role: role.clone(),
                 chosen_at: now,
+                via,
             },
         );
         self.account_pending.remove(identity);
@@ -1150,6 +1174,18 @@ impl GrantTable {
     /// without a choice, or `None` (the default): each asks.
     pub fn account_auto_allow(&self) -> Option<&Role> {
         self.account_auto_allow.as_ref()
+    }
+
+    /// `account_accept_shared` (§16): whether approvals from the account's
+    /// other computers allow a pending phone here. On by default.
+    pub fn account_accept_shared(&self) -> bool {
+        !self.account_refuse_shared
+    }
+
+    /// Set `account_accept_shared` (stored by the caller). It changes no
+    /// grant: phones already allowed stay, pending ones keep asking.
+    pub fn set_account_accept_shared(&mut self, on: bool) {
+        self.account_refuse_shared = !on;
     }
 
     /// Set `account_auto_allow`, and apply it at once to the current list:
@@ -2128,6 +2164,68 @@ mod account_tests {
         assert!(!t.is_account_pending(&id(&w.phone)));
     }
 
+    /// An approval from another computer (§16) allows only a pending
+    /// phone: never past a block, a pairing or a choice made here; the
+    /// choice records the approver.
+    #[test]
+    fn an_allow_via_another_computer_only_ever_allows_a_pending_phone() {
+        let w = world();
+        let me = me_of(&w.me);
+        let via = Some(w.other_computer.statement().endpoint);
+        let ep = w.phone.statement().endpoint;
+        let all = || list(&[&w.me, &w.phone, &w.other_computer], 1);
+
+        let mut t = GrantTable::new();
+        assert!(t.account_accept_shared());
+        t.sync_account(&all(), &me, NOW);
+        t.allow_account_via(&id(&w.phone), &ep, client(), via, NOW)
+            .unwrap();
+        let c = t.account_choices().next().unwrap();
+        assert_eq!((c.via, &c.role), (via, &client()));
+        // A choice is stored: another approval changes nothing.
+        assert_eq!(
+            t.allow_account_via(&id(&w.phone), &ep, Role::owner(), via, NOW),
+            Err(GrantError::UnknownGrant)
+        );
+        assert_eq!(t.live_grant(&id(&w.phone), NOW).unwrap().role, client());
+
+        // Blocked here.
+        let mut t = GrantTable::new();
+        t.sync_account(&all(), &me, NOW);
+        t.deny(id(&w.phone), NOW);
+        assert_eq!(
+            t.allow_account_via(&id(&w.phone), &ep, client(), via, NOW),
+            Err(GrantError::Denied)
+        );
+
+        // Paired here.
+        let mut t = GrantTable::new();
+        t.add(
+            NewGrant {
+                identity: id(&w.phone),
+                name: "my phone".into(),
+                role: Role::owner(),
+                authorizing_owner: OwnerRef([9; 16]),
+                expires_at: None,
+                enrolled_by: None,
+            },
+            NOW,
+        )
+        .unwrap();
+        t.sync_account(&all(), &me, NOW);
+        assert_eq!(
+            t.allow_account_via(&id(&w.phone), &ep, client(), via, NOW),
+            Err(GrantError::UnknownGrant)
+        );
+        assert_eq!(
+            t.live_grant(&id(&w.phone), NOW).unwrap().role,
+            Role::owner()
+        );
+
+        t.set_account_accept_shared(false);
+        assert!(!t.account_accept_shared());
+    }
+
     /// Leaving the account list ends access and the choice: a return asks
     /// again.
     #[test]
@@ -2297,6 +2395,7 @@ mod account_tests {
             endpoint: w.phone.statement().endpoint,
             role: Role::owner(),
             chosen_at: NOW,
+            via: None,
         };
         t.restore_account(vec![other], Some(client())).unwrap();
         t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);

@@ -255,6 +255,11 @@ struct GrantFile {
     /// choice; absent: each asks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account_auto_allow: Option<String>,
+    /// `account_accept_shared` (§16): whether approvals from the account's
+    /// other computers allow a phone here. Absent means `true` (the
+    /// default); only `false` is written. An older helper ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_accept_shared: Option<bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -265,6 +270,10 @@ struct AccountChoiceRecord {
     endpoint: String,
     role: String,
     chosen_at: u64,
+    /// The other computer (endpoint id, hex) whose approval allowed it
+    /// here (§16); absent when the owner allowed it on this computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    via: Option<String>,
 }
 
 /// An enrollment the host is saving.
@@ -381,9 +390,11 @@ fn file_of(table: &GrantTable) -> GrantFile {
                 endpoint: hex(&c.endpoint.0),
                 role: c.role.as_str().to_owned(),
                 chosen_at: c.chosen_at.secs(),
+                via: c.via.map(|v| hex(&v.0)),
             })
             .collect(),
         account_auto_allow: table.account_auto_allow().map(|r| r.as_str().to_owned()),
+        account_accept_shared: (!table.account_accept_shared()).then_some(false),
     }
 }
 
@@ -632,6 +643,15 @@ fn table_of(file: GrantFile, origin: &Path) -> Result<GrantTable, NetError> {
             ),
             role: Role::new(&c.role).map_err(|_| bad("account choice role"))?,
             chosen_at: UnixTime(c.chosen_at),
+            via: match c.via {
+                None => None,
+                Some(v) => Some(EndpointId(
+                    unhex(&v)
+                        .ok()
+                        .and_then(|b| b.try_into().ok())
+                        .ok_or_else(|| bad("account choice via"))?,
+                )),
+            },
         });
     }
     let auto_allow = match file.account_auto_allow {
@@ -646,6 +666,7 @@ fn table_of(file: GrantFile, origin: &Path) -> Result<GrantTable, NetError> {
     table
         .restore_account(choices, auto_allow)
         .map_err(|e| NetError::Store(format!("{}: {e}", origin.display())))?;
+    table.set_account_accept_shared(file.account_accept_shared.unwrap_or(true));
     Ok(table)
 }
 
@@ -1481,6 +1502,32 @@ mod tests {
         // The setting is kept, the grant is not.
         assert_eq!(loaded.account_auto_allow(), Some(&Role::owner()));
         assert_eq!(loaded.next_grant_id(), table.next_grant_id());
+        // Approvals from other computers are accepted by default, and the
+        // key is written only when they are not (§16).
+        assert!(loaded.account_accept_shared());
+        let text = fs::read_to_string(dir.join("grants.json")).unwrap();
+        assert!(!text.contains("account_accept_shared"));
+
+        // A choice made through another computer keeps its approver.
+        let mut table = GrantTable::new();
+        table.sync_account(&list, &me, UnixTime(200));
+        let via = EndpointId([0x77; 16]);
+        table
+            .allow_account_via(
+                &phone.statement().identity,
+                &phone.statement().endpoint,
+                Role::new("work").unwrap(),
+                Some(via),
+                UnixTime(200),
+            )
+            .unwrap();
+        table.set_account_accept_shared(false);
+        store.save(&table).unwrap();
+        let loaded = store.load().unwrap();
+        assert!(!loaded.account_accept_shared());
+        let choice = loaded.account_choices().next().unwrap();
+        assert_eq!(choice.via, Some(via));
+        assert_eq!(choice.role.as_str(), "work");
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -2732,6 +2732,53 @@ where
         inner.persist().map_err(AllowError::NotSaved)
     }
 
+    /// Allow the pending account phone `identity` (membership `endpoint`)
+    /// with `role` on the approval of the account's other computer `via`
+    /// (§16). As [`Host::allow_account`], and refused as not waiting while
+    /// `account_accept_shared` is off; both are checked under one lock, so
+    /// a block, a pairing, a choice or the setting turned off just before
+    /// always wins.
+    pub fn allow_account_shared(
+        &self,
+        identity: &IdentityPublicKey,
+        endpoint: &mousse_net_core::account::EndpointId,
+        role: Role,
+        via: mousse_net_core::account::EndpointId,
+    ) -> Result<(), AllowError> {
+        let mut inner = lock(&self.shared);
+        if !inner.grants.account_accept_shared() {
+            return Err(AllowError::NotWaiting(
+                "approvals from other computers are off here".into(),
+            ));
+        }
+        let now = self.shared.clock.now();
+        match inner
+            .grants
+            .allow_account_via(identity, endpoint, role, Some(via), now)
+        {
+            Ok(_) => {}
+            Err(GrantError::RevisionConflict) => return Err(AllowError::Stale),
+            Err(e) => return Err(AllowError::NotWaiting(e.to_string())),
+        }
+        inner.persist().map_err(AllowError::NotSaved)
+    }
+
+    /// `account_accept_shared` (§16): whether approvals from the account's
+    /// other computers allow a pending phone here (on by default).
+    pub fn account_accept_shared(&self) -> bool {
+        lock(&self.shared).grants.account_accept_shared()
+    }
+
+    /// Set `account_accept_shared` and save it. No grant changes.
+    pub fn set_account_accept_shared(&self, on: bool) -> Result<(), NetError> {
+        let mut inner = lock(&self.shared);
+        if inner.grants.account_accept_shared() == on {
+            return Ok(());
+        }
+        inner.grants.set_account_accept_shared(on);
+        inner.persist()
+    }
+
     /// `account_auto_allow` (§15): the role every listed client app gets
     /// without a choice, or `None` (each asks).
     pub fn account_auto_allow(&self) -> Option<Role> {
