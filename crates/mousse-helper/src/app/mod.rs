@@ -1457,8 +1457,13 @@ impl Shared {
                 features.extend(DIRECT_FEATURES);
             }
             // Account trust (docs/account-trust-design.md §8.2), when on.
-            if self.engine.account().is_some() {
+            if let Some(account) = self.engine.account() {
                 features.push("account-access");
+                // One Allow for chosen computers (§16): until Plus is known
+                // not to serve it (ops then answer `unsupported`).
+                if account.shared.supported() != Some(false) {
+                    features.push("account-shared-allow");
+                }
             }
             reply["features"] = json!(features);
         }

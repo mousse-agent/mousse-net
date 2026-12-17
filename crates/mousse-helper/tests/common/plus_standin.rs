@@ -16,7 +16,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mousse_net_core::account::{
-    key_id, AccountId, AccountKind, DeviceList, KeyLink, ListMember, Order, SignedMember,
+    key_id, AccountId, AccountKind, Approval, DeviceList, KeyLink, ListMember, MemberStatement,
+    Order, SignedMember,
 };
 use mousse_net_core::cbor::{decode, encode, FieldError, Fields, Value};
 use mousse_net_core::identity::{PublicKey, RawSignature, SoftwareKey};
@@ -220,7 +221,15 @@ struct Endpoint {
     account: [u8; 16],
     /// Its member statement (account trust), with the platform.
     member: Option<(Vec<u8>, String)>,
+    /// The name a computer set with `account/label` (§16).
+    label: Option<String>,
 }
+
+/// A stored approval (§16): issued at, envelope, targets.
+type StoredApproval = (u64, Vec<u8>, Vec<[u8; 16]>);
+
+/// At most this many approvals per approver (§16).
+const APPROVALS_PER_APPROVER: usize = 64;
 
 /// The account every endpoint is linked into unless a test says otherwise.
 pub const STANDIN_ACCOUNT: [u8; 16] = [0xac; 16];
@@ -377,6 +386,14 @@ struct State {
     /// bytes). Re-signed only on an order change, at half-life, or after a
     /// key rotation (which clears it).
     account_cache: HashMap<[u8; 16], (u64, u64, u64, Vec<u8>)>,
+    /// Approvals for other computers (§16), by (approver, client): issued
+    /// at, envelope, targets.
+    approvals: HashMap<([u8; 16], [u8; 16]), StoredApproval>,
+    /// Approvals served as they are to their targets (a hostile Plus):
+    /// envelope, targets.
+    forced_approvals: Vec<(Vec<u8>, Vec<[u8; 16]>)>,
+    /// How far an approval's `issued at` may be from now (600 s, as Plus).
+    approval_skew: u64,
     /// Answer held device list requests at once, with the cached list.
     release_held: bool,
     /// Answer every request with this error code (Plus down).
@@ -469,6 +486,7 @@ impl State {
             kind,
             account: STANDIN_ACCOUNT,
             member: None,
+            label: None,
         });
     }
 
@@ -536,6 +554,9 @@ impl State {
             account_chain: Vec::new(),
             account_list_secs: 86_400,
             account_cache: HashMap::new(),
+            approvals: HashMap::new(),
+            forced_approvals: Vec::new(),
+            approval_skew: SKEW,
             release_held: false,
             refuse_all: None,
             refuse_paths: HashMap::new(),
@@ -603,7 +624,10 @@ impl State {
             }
             e.linked = false;
             e.member = None;
+            e.label = None;
         }
+        self.approvals
+            .retain(|(approver, client), _| *approver != ep && *client != ep);
         if let Some(a) = account {
             self.bump(a);
         }
@@ -777,6 +801,9 @@ impl State {
                     "/v1/account/devices" if minor >= 1 => {
                         self.account_devices(ep, body, req.deadline)
                     }
+                    "/v1/account/approval" if minor >= 1 => self.account_approval(ep, body),
+                    "/v1/account/approvals" if minor >= 1 => self.account_approvals(ep, body),
+                    "/v1/account/label" if minor >= 1 => self.account_label(ep, body),
                     _ => Err(fail("not_found")),
                 }
             }
@@ -1138,6 +1165,151 @@ impl State {
             return Ok(map(vec![(1, bytes(list))]));
         }
         Ok(map(vec![(1, bytes(&self.device_list(account)))]))
+    }
+
+    /// The member statement of a linked endpoint, if it posted one.
+    fn statement_of(&self, ep: &[u8; 16]) -> Option<MemberStatement> {
+        let e = self.endpoints.get(ep).filter(|e| e.linked)?;
+        let (env, _) = e.member.as_ref()?;
+        SignedMember::decode(env)
+            .ok()
+            .map(|m| m.statement().clone())
+    }
+
+    /// Wake the account's held `account/devices` requests: they answer
+    /// the current list at once (§16).
+    fn wake_devices(&mut self, account: [u8; 16]) {
+        self.account_cache.remove(&account);
+    }
+
+    fn account_approval(&mut self, ep: [u8; 16], body: &[u8]) -> Answer {
+        let mut f = Fields::decode(body)?;
+        let id: [u8; 16] = f.fixed(1)?;
+        let envelope = f.bytes(2)?;
+        f.finish()?;
+        self.once(&ep, "/v1/account/approval", id, body, |s| {
+            let mut e = Fields::decode(&envelope)?;
+            let record = e.bytes(1)?;
+            let signature = RawSignature::from_slice(&e.bytes(2)?).map_err(|_| fail("invalid"))?;
+            e.finish()?;
+            let approval = Approval::decode(&record).map_err(|_| fail("invalid"))?;
+            let me = s
+                .statement_of(&ep)
+                .filter(|st| st.kind == AccountKind::Computer)
+                .ok_or_else(|| fail("forbidden"))?;
+            me.identity
+                .verify(&record, &signature)
+                .map_err(|_| fail("invalid"))?;
+            let account = s.endpoints[&ep].account;
+            if approval.account.0 != account || approval.approver.0 != ep {
+                return Err(fail("forbidden"));
+            }
+            let client = s
+                .statement_of(&approval.client.0)
+                .filter(|st| {
+                    st.kind == AccountKind::ClientApp
+                        && st.account.0 == account
+                        && st.identity == approval.client_identity
+                })
+                .filter(|_| s.endpoints[&approval.client.0].account == account);
+            if client.is_none() {
+                return Err(fail("forbidden"));
+            }
+            let targets_ok = approval.targets.iter().all(|t| {
+                s.statement_of(&t.0).is_some_and(|st| {
+                    st.kind == AccountKind::Computer && s.endpoints[&t.0].account == account
+                })
+            });
+            if !targets_ok {
+                return Err(fail("forbidden"));
+            }
+            if approval.issued_at.0.abs_diff(now()) > s.approval_skew {
+                return Err(fail("invalid"));
+            }
+            let key = (ep, approval.client.0);
+            if let Some((issued, stored, _)) = s.approvals.get(&key) {
+                if *stored == envelope {
+                    return Ok(map(vec![]));
+                }
+                if approval.issued_at.0 <= *issued {
+                    return Err(fail("conflict"));
+                }
+            } else if s.approvals.keys().filter(|(a, _)| *a == ep).count() >= APPROVALS_PER_APPROVER
+            {
+                return Err(fail("quota"));
+            }
+            let targets = approval.targets.iter().map(|t| t.0).collect();
+            s.approvals
+                .insert(key, (approval.issued_at.0, envelope.clone(), targets));
+            s.wake_devices(account);
+            Ok(map(vec![]))
+        })
+    }
+
+    fn account_approvals(&mut self, ep: [u8; 16], body: &[u8]) -> Answer {
+        Fields::decode(body)?.finish()?;
+        let account = self.endpoints[&ep].account;
+        let mut found: Vec<&StoredApproval> = self
+            .approvals
+            .iter()
+            .filter(|((approver, client), (_, _, targets))| {
+                targets.contains(&ep) && self.is_linked(approver) && self.is_linked(client)
+            })
+            .map(|(_, row)| row)
+            .collect();
+        found.sort_by(|a, b| a.1.cmp(&b.1));
+        let forced = self
+            .forced_approvals
+            .iter()
+            .filter(|(_, targets)| targets.contains(&ep))
+            .map(|(env, _)| bytes(env));
+        let envelopes = found
+            .into_iter()
+            .map(|(_, env, _)| bytes(env))
+            .chain(forced)
+            .collect();
+        let mut labels: Vec<([u8; 16], String)> = self
+            .endpoints
+            .iter()
+            .filter(|(id, e)| {
+                e.linked
+                    && e.account == account
+                    && self
+                        .statement_of(id)
+                        .is_some_and(|st| st.kind == AccountKind::Computer)
+            })
+            .filter_map(|(id, e)| Some((*id, e.label.clone()?)))
+            .collect();
+        labels.sort();
+        let labels = labels
+            .into_iter()
+            .map(|(id, label)| Value::Map(vec![(1, bytes(&id)), (2, Value::Text(label))]))
+            .collect();
+        Ok(map(vec![
+            (1, Value::Array(envelopes)),
+            (2, Value::Array(labels)),
+        ]))
+    }
+
+    fn account_label(&mut self, ep: [u8; 16], body: &[u8]) -> Answer {
+        let mut f = Fields::decode(body)?;
+        let id: [u8; 16] = f.fixed(1)?;
+        let label = f.text(2)?;
+        f.finish()?;
+        self.once(&ep, "/v1/account/label", id, body, |s| {
+            let computer = s
+                .statement_of(&ep)
+                .is_some_and(|st| st.kind == AccountKind::Computer)
+                || s.endpoints[&ep].kind == Some(1);
+            if !computer {
+                return Err(fail("forbidden"));
+            }
+            if label.is_empty() || label.len() > 64 || label.chars().any(char::is_control) {
+                return Err(fail("invalid"));
+            }
+            s.endpoints.get_mut(&ep).unwrap().label = Some(label.clone());
+            Ok(map(vec![]))
+        })
     }
 
     fn account_order(&self, account: [u8; 16]) -> (u64, u64) {
@@ -2335,6 +2507,34 @@ impl PlusStandIn {
     /// cached (byte-identical) list while it is fresh.
     pub fn release_held_requests(&self) {
         self.s().release_held = true;
+    }
+
+    /// Serve an approval to `targets` as is, with no checks (a hostile Plus
+    /// or a stolen account), and wake the account's held list requests.
+    /// Take approvals only this close (seconds) to their `issued at`: a
+    /// short window stands for a long outage.
+    pub fn set_approval_skew_secs(&self, secs: u64) {
+        self.s().approval_skew = secs;
+    }
+
+    pub fn force_approval(&self, envelope: Vec<u8>, targets: Vec<[u8; 16]>) {
+        let mut s = self.s();
+        s.forced_approvals.push((envelope, targets));
+        s.wake_devices(STANDIN_ACCOUNT);
+    }
+
+    /// The approval envelopes stored, in no order.
+    pub fn stored_approvals(&self) -> Vec<Vec<u8>> {
+        self.s()
+            .approvals
+            .values()
+            .map(|(_, env, _)| env.clone())
+            .collect()
+    }
+
+    /// The label a computer set, if any.
+    pub fn label_of(&self, ep: [u8; 16]) -> Option<String> {
+        self.s().endpoints.get(&ep).and_then(|e| e.label.clone())
     }
 
     /// Drop the cached signed lists, as a half-life would.

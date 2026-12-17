@@ -5,8 +5,8 @@
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use mousse_net_core::account::{
-    caller_key, pair_secret, verify_list, AccountId, AccountKind, AgreementKey, EndpointId, KeyPin,
-    Last, Me, Order, SignedMember,
+    caller_key, pair_secret, verify_approval, verify_list, AccountId, AccountKind, AgreementKey,
+    Approval, EndpointId, KeyPin, Last, Me, Order, SignedMember,
 };
 use mousse_net_core::authz::{
     CallerGate, CallerGateState, CallerTraffic, ConnectionGate, GateState, PairingOnlyStep,
@@ -1466,4 +1466,39 @@ fn account_trust() {
     let caller = caller_key(&pair_secret(&phone_side, phone, computer).expect("pair"));
     assert_eq!(caller.public_key(), key(&v["pair"]["caller_public"]));
     let _ = cbor::decode(&unhex(&v["requests"]["account_member"])).expect("cbor");
+
+    // §16: the approval, verified by the second computer.
+    let a = &v["approval"];
+    let second = SignedMember::decode(&unhex(&a["verified_by"]["envelope"])).expect("member");
+    let s2 = second.statement();
+    let me2 = Me {
+        account: s2.account,
+        endpoint: s2.endpoint,
+        identity: s2.identity,
+        agreement: s2.agreement,
+        kind: s2.kind,
+    };
+    let now = UnixTime(u(&a["now"]));
+    let installed =
+        verify_list(&unhex(&a["list_envelope"]), &pin, &me2, None, now, 600).expect("list");
+    let approval =
+        verify_approval(&unhex(&a["envelope"]), &installed, &me2, now, 600).expect("approval");
+    assert_eq!(approval.to_cbor(), unhex(&a["record"]));
+    assert_eq!(approval.role.as_str(), s(&a["approval"]["role"]));
+    assert_eq!(approval.client.0, fixed(&a["approval"]["client"]));
+    // The computer that signed it does not count it for itself.
+    assert!(verify_approval(&unhex(&a["envelope"]), &verified, &me, now, 600).is_err());
+    for r in list(&a["refusals"]) {
+        let err = Approval::decode(&unhex(&r["record"])).expect_err(s(&r["name"]));
+        assert_eq!(format!("{err:?}"), s(&r["error"]), "{}", s(&r["name"]));
+        assert!(
+            verify_approval(&unhex(&r["envelope"]), &installed, &me2, now, 600).is_err(),
+            "{}",
+            s(&r["name"])
+        );
+    }
+    for body in ["account_approval", "account_approvals", "account_label"] {
+        let _ = cbor::decode(&unhex(&a["requests"][body])).expect("cbor");
+        let _ = cbor::decode(&unhex(&a["answers"][body])).expect("cbor");
+    }
 }

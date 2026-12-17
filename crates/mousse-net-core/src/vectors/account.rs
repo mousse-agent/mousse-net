@@ -7,12 +7,14 @@ use serde_json::{json, Value as J};
 
 use super::{hex, DAY, T};
 use crate::account::{
-    caller_key, key_id, pair_secret, verify_list, AccountId, AccountKind, AgreementKey, DeviceList,
-    EndpointId, KeyLink, KeyPin, Last, ListError, ListMember, Me, MemberStatement, Order,
-    SignedMember, ACCOUNT_KEY_CHAIN_MAX, ACCOUNT_KEY_DOMAIN, ACCOUNT_LIST_MAX_LIFETIME_SECS,
-    ACCOUNT_MEMBERS_MAX, DEVICES_DOMAIN, MEMBER_DOMAIN,
+    caller_key, key_id, pair_secret, verify_approval, verify_list, AccountId, AccountKind,
+    AgreementKey, Approval, DeviceList, EndpointId, KeyLink, KeyPin, Last, ListError, ListMember,
+    Me, MemberStatement, Order, SignedApproval, SignedMember, ACCOUNT_KEY_CHAIN_MAX,
+    ACCOUNT_KEY_DOMAIN, ACCOUNT_LIST_MAX_LIFETIME_SECS, ACCOUNT_MEMBERS_MAX, APPROVAL_DOMAIN,
+    APPROVAL_TARGETS_MAX, DEVICES_DOMAIN, MEMBER_DOMAIN,
 };
 use crate::cbor::{self, Value};
+use crate::grants::Role;
 use crate::identity::SoftwareKey;
 use crate::time::UnixTime;
 
@@ -21,6 +23,7 @@ const ACCOUNT: AccountId = AccountId([0xa1; 16]);
 const OTHER_ACCOUNT: AccountId = AccountId([0xa2; 16]);
 const COMPUTER_ENDPOINT: EndpointId = EndpointId([0x01; 16]);
 const PHONE_ENDPOINT: EndpointId = EndpointId([0x02; 16]);
+const SECOND_COMPUTER_ENDPOINT: EndpointId = EndpointId([0x04; 16]);
 const REQUEST_ID: [u8; 16] = [0x99; 16];
 
 fn soft(b: u8) -> SoftwareKey {
@@ -380,12 +383,16 @@ pub(super) fn account_vectors() -> J {
         now,
     );
 
+    let approval = approval_vectors(&computer, &phone, &key2, &pin, &list);
+
     json!({
-        "description": "Account trust (docs/account-trust-design.md §4): member statements, the account key chain, a device list, request and answer bodies, pair material and list refusals. Signatures are ECDSA P-256 / SHA-256, raw r‖s, RFC 6979.",
+        "description": "Account trust (docs/account-trust-design.md §4, §16): member statements, the account key chain, a device list, request and answer bodies, pair material, list refusals and an approval for other computers with its refusals. Signatures are ECDSA P-256 / SHA-256, raw r‖s, RFC 6979.",
         "constants": {
             "member_domain": MEMBER_DOMAIN,
             "devices_domain": DEVICES_DOMAIN,
             "account_key_domain": ACCOUNT_KEY_DOMAIN,
+            "approval_domain": APPROVAL_DOMAIN,
+            "approval_targets_max": APPROVAL_TARGETS_MAX,
             "list_max_lifetime_secs": ACCOUNT_LIST_MAX_LIFETIME_SECS,
             "members_max": ACCOUNT_MEMBERS_MAX,
             "key_chain_max": ACCOUNT_KEY_CHAIN_MAX,
@@ -427,6 +434,156 @@ pub(super) fn account_vectors() -> J {
         },
         "list_refusals": refusals,
         "chain_refusals": chain_refusals(&key1, &key2, &thief, &pin),
+        "approval": approval,
+    })
+}
+
+/// The approval of §16: the computer approves the phone for a second
+/// computer, which verifies it against a list naming all three. Then the
+/// three routes' bodies, and records every endpoint must refuse.
+fn approval_vectors(
+    computer: &Device,
+    phone: &Device,
+    key2: &SoftwareKey,
+    pin: &KeyPin,
+    list: &DeviceList,
+) -> J {
+    let second = Device::new(
+        "second_computer",
+        0x50,
+        ACCOUNT,
+        SECOND_COMPUTER_ENDPOINT,
+        AccountKind::Computer,
+        "Windows x64",
+    );
+    let mut three = list.clone();
+    three.members = vec![computer.listed(), phone.listed(), second.listed()];
+    let three_env = three.sign(key2);
+    let now = UnixTime(T + 60);
+    let installed = verify_list(&three_env, pin, &second.me(), None, now, SKEW).expect("good list");
+
+    let p = phone.signed.statement();
+    let approval = Approval {
+        account: ACCOUNT,
+        approver: COMPUTER_ENDPOINT,
+        client: p.endpoint,
+        client_identity: p.identity,
+        role: Role::new("work").expect("valid role"),
+        targets: vec![SECOND_COMPUTER_ENDPOINT],
+        issued_at: UnixTime(T + 30),
+    };
+    let signed = SignedApproval::sign(approval.clone(), &computer.identity).expect("valid");
+    let back = verify_approval(signed.envelope(), &installed, &second.me(), now, SKEW)
+        .expect("the second computer accepts it");
+    assert_eq!(back, approval);
+
+    let approval_request = cbor::encode(&Value::Map(vec![
+        (1, Value::Bytes(REQUEST_ID.to_vec())),
+        (2, Value::Bytes(signed.envelope().to_vec())),
+    ]));
+    let empty = cbor::encode(&Value::Map(vec![]));
+    let label = "Studio Mac";
+    let approvals_answer = cbor::encode(&Value::Map(vec![
+        (
+            1,
+            Value::Array(vec![Value::Bytes(signed.envelope().to_vec())]),
+        ),
+        (
+            2,
+            Value::Array(vec![Value::Map(vec![
+                (1, Value::Bytes(COMPUTER_ENDPOINT.0.to_vec())),
+                (2, Value::Text(label.into())),
+            ])]),
+        ),
+    ]));
+    let label_request = cbor::encode(&Value::Map(vec![
+        (1, Value::Bytes(REQUEST_ID.to_vec())),
+        (2, Value::Text(label.into())),
+    ]));
+
+    // Refusals: records signed by the approving computer's own key that
+    // Approval::decode (and so every endpoint) must refuse.
+    type Patch<'a> = &'a dyn Fn(&mut Vec<(u64, Value)>);
+    let record = |patch: Patch<'_>| {
+        let Value::Map(mut entries) = cbor::decode(&approval.to_cbor()).expect("canonical") else {
+            unreachable!("a record is a map")
+        };
+        patch(&mut entries);
+        cbor::encode(&Value::Map(entries))
+    };
+    let ids =
+        |ids: &[[u8; 16]]| Value::Array(ids.iter().map(|i| Value::Bytes(i.to_vec())).collect());
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "targets_not_ascending",
+            record(&|e| e[6].1 = ids(&[[0x06; 16], [0x05; 16]])),
+        ),
+        (
+            "approver_in_targets",
+            record(&|e| e[6].1 = ids(&[COMPUTER_ENDPOINT.0, SECOND_COMPUTER_ENDPOINT.0])),
+        ),
+        ("zero_targets", record(&|e| e[6].1 = ids(&[]))),
+        (
+            "too_many_targets",
+            record(&|e| {
+                let many: Vec<[u8; 16]> = (0..=APPROVAL_TARGETS_MAX as u8)
+                    .map(|i| [0x80 + i; 16])
+                    .collect();
+                e[6].1 = ids(&many);
+            }),
+        ),
+        (
+            "bad_role",
+            record(&|e| e[5].1 = Value::Text("Owner".into())),
+        ),
+        ("extra_key", record(&|e| e.push((9, Value::Uint(0))))),
+    ];
+    let refusals: Vec<J> = cases
+        .into_iter()
+        .map(|(name, rec)| {
+            let err = Approval::decode(&rec).expect_err("an approval refusal must be refused");
+            let sig = computer.identity.sign_raw(&rec);
+            let env = cbor::encode(&Value::Map(vec![
+                (1, Value::Bytes(rec.clone())),
+                (2, Value::Bytes(sig.as_bytes().to_vec())),
+            ]));
+            json!({
+                "name": name,
+                "record": hex(&rec),
+                "envelope": hex(&env),
+                "error": format!("{err:?}"),
+            })
+        })
+        .collect();
+
+    json!({
+        "approver": "computer",
+        "verified_by": second.json(),
+        "list_envelope": hex(&three_env),
+        "now": now.0,
+        "approval": {
+            "account": hex(&approval.account.0),
+            "approver": hex(&approval.approver.0),
+            "client": hex(&approval.client.0),
+            "client_identity": hex(approval.client_identity.as_bytes()),
+            "role": approval.role.as_str(),
+            "targets": approval.targets.iter().map(|t| hex(&t.0)).collect::<Vec<_>>(),
+            "issued_at": approval.issued_at.0,
+        },
+        "record": hex(&approval.to_cbor()),
+        "envelope": hex(signed.envelope()),
+        "requests": {
+            "account_approval": hex(&approval_request),
+            "account_approvals": hex(&empty),
+            "account_label": hex(&label_request),
+        },
+        "answers": {
+            "account_approval": hex(&empty),
+            "account_approvals": hex(&approvals_answer),
+            "account_label": hex(&empty),
+        },
+        "label": label,
+        "refusals": refusals,
     })
 }
 

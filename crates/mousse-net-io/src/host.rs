@@ -463,6 +463,11 @@ struct Inner<F: CodeExchangeFactory> {
     /// (docs/account-trust-design.md §5.3): checked at the gate and by the
     /// ticker, so a wall clock set back cannot keep them.
     account_deadline: Option<Millis>,
+    /// The device list the account grants were last installed from: its
+    /// order and members digest (§16: an approval applies only while the
+    /// list it was checked against is still the one in force). Cleared
+    /// with the account grants, and as soon as another list is on its way.
+    account_list: Option<(mousse_net_core::account::Order, [u8; 32])>,
     /// An enrollment is in force but its save could not be made durable
     /// (see [`EnrollmentSaveError::Unsettled`]). No grant is served until a
     /// save works.
@@ -738,6 +743,7 @@ where
     fn enforce_account_deadline(&mut self, mono: Millis) {
         if self.account_deadline.is_some_and(|d| mono >= d) {
             self.account_deadline = None;
+            self.account_list = None;
             let events = self.grants.drop_account();
             self.apply_grant_events(events);
             // A failed save is reported and retried by the ticker; the
@@ -1729,6 +1735,7 @@ where
                 store,
                 unsaved: false,
                 account_deadline: None,
+                account_list: None,
                 reconcile: false,
                 paused: false,
                 suspended: HashSet::new(),
@@ -2563,6 +2570,7 @@ where
         let mut inner = lock(&self.shared);
         self.shared.account_epoch.fetch_add(1, Ordering::SeqCst);
         inner.account_deadline = None;
+        inner.account_list = None;
         let had = inner
             .grants
             .grants()
@@ -2623,10 +2631,12 @@ where
         let mono = self.shared.clock.mono();
         let now = self.shared.clock.now();
         inner.account_deadline = deadline;
+        inner.account_list = None;
         if deadline.is_some_and(|d| mono >= d) {
             inner.enforce_account_deadline(mono);
             return (false, Vec::new(), Ok(()));
         }
+        inner.account_list = Some((list.order, list.members_digest));
         let accounted = |t: &GrantTable| -> Vec<(IdentityPublicKey, Option<UnixTime>)> {
             t.grants()
                 .filter(|g| g.source != GrantSource::Local)
@@ -2666,6 +2676,11 @@ where
     /// extends nothing: that waits for [`Host::sync_account`].
     pub fn revoke_account_missing(&self, list: &VerifiedList, me: &Me) -> Result<(), NetError> {
         let mut inner = lock(&self.shared);
+        // Another list is on its way: no approval checked against the one
+        // installed now applies any more.
+        if inner.account_list != Some((list.order, list.members_digest)) {
+            inner.account_list = None;
+        }
         let backed = |g: &Grant| {
             list.members.iter().any(|m| {
                 let s = m.member.statement();
@@ -2722,14 +2737,108 @@ where
         endpoint: &mousse_net_core::account::EndpointId,
         role: Role,
     ) -> Result<(), AllowError> {
+        self.allow_account_intent(identity, endpoint, role, None)
+    }
+
+    /// [`Host::allow_account`], recording in the choice, saved with the
+    /// grant, the `intent` of an Allow shared with other computers (§16).
+    pub fn allow_account_intent(
+        &self,
+        identity: &IdentityPublicKey,
+        endpoint: &mousse_net_core::account::EndpointId,
+        role: Role,
+        intent: Option<[u8; 16]>,
+    ) -> Result<(), AllowError> {
         let mut inner = lock(&self.shared);
         let now = self.shared.clock.now();
-        match inner.grants.allow_account(identity, endpoint, role, now) {
+        match inner
+            .grants
+            .allow_account_intent(identity, endpoint, role, intent, now)
+        {
             Ok(_) => {}
             Err(GrantError::RevisionConflict) => return Err(AllowError::Stale),
             Err(e) => return Err(AllowError::NotWaiting(e.to_string())),
         }
         inner.persist().map_err(AllowError::NotSaved)
+    }
+
+    /// Allow the pending account phone `identity` (membership `endpoint`)
+    /// with `role` on the approval of the account's other computer `via`
+    /// (§16), checked against `list` in account binding `epoch`. As
+    /// [`Host::allow_account`], and refused as not waiting while
+    /// `account_accept_shared` is off, once the binding moved on, once the
+    /// list's monotonic deadline passed (whatever the wall clock says), or
+    /// once `list` is no longer the list in force (a newer one may have
+    /// dropped the approver or the phone). All of it is checked under one
+    /// lock, so a block, a pairing, a choice, the setting turned off or a
+    /// newer list just before always wins.
+    pub fn allow_account_shared(
+        &self,
+        identity: &IdentityPublicKey,
+        endpoint: &mousse_net_core::account::EndpointId,
+        role: Role,
+        via: mousse_net_core::account::EndpointId,
+        list: &VerifiedList,
+        epoch: u64,
+    ) -> Result<(), AllowError> {
+        let mut inner = lock(&self.shared);
+        // Must-fail control (tests only): the setting is not checked.
+        let ignored = cfg!(mousse_control = "account-shared-setting-ignored");
+        if !inner.grants.account_accept_shared() && !ignored {
+            return Err(AllowError::NotWaiting(
+                "approvals from other computers are off here".into(),
+            ));
+        }
+        // Must-fail control (tests only): the list the approval was
+        // checked against is not compared with the one in force.
+        if !cfg!(mousse_control = "account-shared-list-unchecked") {
+            inner.enforce_account_deadline(self.shared.clock.mono());
+            let current = self.shared.account_epoch.load(Ordering::SeqCst) == epoch
+                && inner.account_list == Some((list.order, list.members_digest));
+            if !current {
+                return Err(AllowError::NotWaiting(
+                    "the device list it was checked against is no longer in force".into(),
+                ));
+            }
+        }
+        let now = self.shared.clock.now();
+        match inner
+            .grants
+            .allow_account_via(identity, endpoint, role, Some(via), now)
+        {
+            Ok(_) => {}
+            Err(GrantError::RevisionConflict) => return Err(AllowError::Stale),
+            Err(e) => return Err(AllowError::NotWaiting(e.to_string())),
+        }
+        inner.persist().map_err(AllowError::NotSaved)
+    }
+
+    /// The owner's account choice for `identity` here, if any.
+    pub fn account_choice(
+        &self,
+        identity: &IdentityPublicKey,
+    ) -> Option<mousse_net_core::grants::AccountChoice> {
+        lock(&self.shared)
+            .grants
+            .account_choices()
+            .find(|c| c.identity == *identity)
+            .cloned()
+    }
+
+    /// `account_accept_shared` (§16): whether approvals from the account's
+    /// other computers allow a pending phone here (on by default).
+    pub fn account_accept_shared(&self) -> bool {
+        lock(&self.shared).grants.account_accept_shared()
+    }
+
+    /// Set `account_accept_shared` and save it. No grant changes.
+    pub fn set_account_accept_shared(&self, on: bool) -> Result<(), NetError> {
+        let mut inner = lock(&self.shared);
+        if inner.grants.account_accept_shared() == on {
+            return Ok(());
+        }
+        inner.grants.set_account_accept_shared(on);
+        inner.persist()
     }
 
     /// `account_auto_allow` (§15): the role every listed client app gets
@@ -2775,6 +2884,7 @@ where
             .any(|g| g.source != GrantSource::Local)
             || (forget && inner.grants.account_choices().next().is_some());
         let waiting = inner.grants.account_pending().next().is_some();
+        inner.account_list = None;
         let events = if forget {
             inner.grants.forget_account()
         } else {
@@ -3740,6 +3850,123 @@ mod tests {
             .grants()
             .iter()
             .any(|g| g.identity == phone_key.public_key()));
+    }
+
+    /// §16: an approval applies only while the list it was checked against
+    /// is the one in force, in the same binding, before the list's
+    /// monotonic deadline: a newer list, a new binding or a passed
+    /// deadline (the wall clock set back) refuses it, under the lock.
+    #[tokio::test]
+    async fn a_shared_approval_needs_the_list_it_was_checked_against() {
+        use mousse_net_core::account::{
+            AccountId, AccountKind, EndpointId, ListMember, Me, MemberStatement, Order,
+            SignedMember, VerifiedList,
+        };
+        let clock = Arc::new(ManualClock::new());
+        let config = HostConfig {
+            name: "desk".into(),
+            state_dir: None,
+            owner: OwnerRef([1; OwnerRef::LEN]),
+            limits: Limits::DEFAULT,
+            clock: clock.clone(),
+            ticket_identity: None,
+            streams: None,
+        };
+        let key = Arc::new(SoftwareKey::generate(&mut os_rng()));
+        let (host, _events) = Host::new(key, config, CpaceExchangeFactory).unwrap();
+        let member = |k: &SoftwareKey, e: u8, kind| {
+            let st = MemberStatement {
+                account: AccountId([5; 16]),
+                endpoint: EndpointId([e; 16]),
+                plus_key: k.public_key(),
+                identity: k.public_key(),
+                agreement: k.public_key(),
+                kind,
+                issued_at: clock.now(),
+            };
+            SignedMember::sign(st, k).unwrap()
+        };
+        let keys: Vec<SoftwareKey> = (0..3)
+            .map(|_| SoftwareKey::generate(&mut os_rng()))
+            .collect();
+        let me_m = member(&keys[0], 1, AccountKind::Computer);
+        let s = me_m.statement();
+        let me = Me {
+            account: s.account,
+            endpoint: s.endpoint,
+            identity: s.identity,
+            agreement: s.agreement,
+            kind: s.kind,
+        };
+        let phone = keys[1].public_key();
+        let approver = EndpointId([3; 16]);
+        let list_of = |sequence, digest: u8| {
+            let not_after = UnixTime(clock.now().0 + 3_600);
+            VerifiedList {
+                order: Order { epoch: 1, sequence },
+                issued_at: clock.now(),
+                not_after,
+                list_not_after: not_after,
+                members: [
+                    me_m.clone(),
+                    member(&keys[1], 2, AccountKind::ClientApp),
+                    member(&keys[2], 3, AccountKind::Computer),
+                ]
+                .into_iter()
+                .map(|member| ListMember {
+                    member,
+                    platform: "Android".into(),
+                })
+                .collect(),
+                members_digest: [digest; 32],
+            }
+        };
+        let (old, new) = (list_of(1, 1), list_of(2, 2));
+        let ahead = || Some(Millis(clock.mono().0 + 60_000));
+        let allow = |list: &VerifiedList, epoch| {
+            host.allow_account_shared(
+                &phone,
+                &EndpointId([2; 16]),
+                Role::owner(),
+                approver,
+                list,
+                epoch,
+            )
+        };
+        let granted = |host: &Host| host.grants().iter().any(|g| g.identity == phone);
+        assert!(host.sync_account(&old, &me, ahead()).0);
+        assert_eq!(host.account_pending().len(), 1);
+
+        // A newer list is on its way (its revocations first), then in
+        // force: the approval checked against the old one is refused.
+        host.revoke_account_missing(&new, &me).unwrap();
+        let epoch = host.account_epoch();
+        assert!(matches!(allow(&old, epoch), Err(AllowError::NotWaiting(_))));
+        assert!(host.sync_account(&new, &me, ahead()).0);
+        assert!(matches!(allow(&old, epoch), Err(AllowError::NotWaiting(_))));
+        assert!(!granted(&host));
+        // Checked under a binding since left: refused.
+        assert!(matches!(
+            allow(&new, epoch + 1),
+            Err(AllowError::NotWaiting(_))
+        ));
+
+        // The list's monotonic deadline passes while the wall clock is set
+        // back: refused, and nothing is granted.
+        let deadline = Millis(clock.mono().0 + 1_000);
+        assert!(host.sync_account(&new, &me, Some(deadline)).0);
+        clock.advance(-3_000);
+        clock.advance_mono(1_000);
+        assert!(matches!(allow(&new, epoch), Err(AllowError::NotWaiting(_))));
+        assert!(!granted(&host));
+
+        // Against the list in force: allowed.
+        clock.advance(3_000);
+        assert!(host.sync_account(&new, &me, ahead()).0);
+        allow(&new, epoch).unwrap();
+        assert!(granted(&host));
+        let choice = host.account_choice(&phone).unwrap();
+        assert_eq!(choice.via, Some(approver));
     }
 
     #[tokio::test]

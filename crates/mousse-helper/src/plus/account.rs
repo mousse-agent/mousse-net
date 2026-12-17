@@ -44,8 +44,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mousse_net_core::account::{
-    caller_key, pair_secret, verify_list, AccountId, AccountKind, AgreementKey, ChainError,
-    EndpointId, KeyPin, Last, ListError, Me, MemberStatement, Order, SignedMember, VerifiedList,
+    caller_key, pair_secret, verify_approval, verify_list, AccountId, AccountKind, AgreementKey,
+    Approval, ChainError, EndpointId, KeyPin, Last, ListError, Me, MemberStatement, Order,
+    SignedApproval, SignedMember, VerifiedList,
 };
 use mousse_net_core::cbor::Value;
 use mousse_net_core::identity::IdentityPublicKey;
@@ -480,6 +481,15 @@ pub struct Account {
     /// Account phones announced as waiting for Allow, by request id; `true`
     /// once the owner answered "Not now" (not raised again in this run).
     asked: Mutex<std::collections::BTreeMap<String, bool>>,
+    /// One Allow for chosen computers (§16): the outbox, the label, and
+    /// what Plus last said of the others.
+    pub shared: Arc<super::shared_allow::Shared>,
+    /// The list installed last, for checking approvals (§16): its binding
+    /// (host epoch), the list, who checked it, and whether it changed since
+    /// approvals were last fetched. Gone with the grants.
+    view: Mutex<Option<(u64, VerifiedList, Me, bool)>>,
+    /// Wakes the approvals fetcher: a list was installed.
+    fetch: tokio::sync::Notify,
 }
 
 /// The timing of the installed list, all of it scoped to one account
@@ -563,6 +573,9 @@ impl Account {
             link_gen: std::sync::atomic::AtomicU64::new(0),
             confirm_rev: std::sync::atomic::AtomicU64::new(0),
             asked: Mutex::new(std::collections::BTreeMap::new()),
+            shared: Arc::new(super::shared_allow::Shared::load(dir)),
+            view: Mutex::new(None),
+            fetch: tokio::sync::Notify::new(),
         })
     }
 
@@ -678,9 +691,14 @@ impl Account {
     /// The owner's answer to an account phone's approval (§15): `yes`
     /// allows it with `role` (required), `deny` blocks it with the denial,
     /// neither is "Not now" (it stays pending). The card goes with
-    /// `approval.ended`. `Err((code, text))`: `bad_request` (Allow without
-    /// a role), `no_request` (not a waiting account phone), `stale` (a card
-    /// of an earlier membership), `store_failed` (done, but not saved).
+    /// `approval.ended`. With `computers` (§16), an Allow also signs an
+    /// approval naming them and queues it for Plus; the answer is how many
+    /// computers it names (0 without). `Err((code, text))`: `bad_request`
+    /// (Allow without a role, or a computer that is not another computer
+    /// of the installed list), `unsupported` (this Plus does not share
+    /// approvals), `no_request` (not a waiting account phone), `stale` (a
+    /// card of an earlier membership), `store_failed` (done, but not
+    /// saved). Nothing is done on any error but `store_failed`.
     pub fn answer(
         &self,
         engine: &Engine,
@@ -688,7 +706,8 @@ impl Account {
         yes: bool,
         deny: bool,
         role: Option<mousse_net_core::grants::Role>,
-    ) -> Result<(), (&'static str, String)> {
+        computers: &[[u8; 16]],
+    ) -> Result<usize, (&'static str, String)> {
         let no_request = || {
             (
                 "no_request",
@@ -702,6 +721,22 @@ impl Account {
                 "Allow for an account phone needs a role".into(),
             ));
         }
+        if !yes && !computers.is_empty() {
+            return Err(("bad_request", "computers go with yes only".into()));
+        }
+        // Checked before anything changes: an answer that cannot share
+        // changes nothing.
+        let sharing = if computers.is_empty() {
+            None
+        } else {
+            if self.shared.supported() == Some(false) {
+                return Err((
+                    "unsupported",
+                    "this Plus does not share approvals between computers".into(),
+                ));
+            }
+            Some(self.share_targets(computers)?)
+        };
         let waiting = engine
             .host
             .account_pending()
@@ -726,8 +761,33 @@ impl Account {
                 "request": request,
                 "reason": "not_now",
             }));
-            return Ok(());
+            return Ok(0);
         }
+        // §16: the approval is signed and kept before the Allow here, so a
+        // crash between the two never loses it. The poster sends it only
+        // once this Allow is on record (an entry a crash left before it is
+        // dropped), and a refused Allow takes it back. If it cannot be
+        // kept, the Allow still happens and shares nothing (`shared: 0`
+        // and `account.shared` failed `local`).
+        // Must-fail control (tests only): kept after the Allow instead.
+        let late = cfg!(mousse_control = "account-shared-outbox-after-allow");
+        let share = sharing.filter(|_| yes).zip(role.clone());
+        // The intent of a shared Allow: kept with its approval and saved in
+        // this computer's choice together with the grant, so the poster
+        // sends the approval only for this very Allow.
+        let intent = share.as_ref().map(|_| random_bytes::<16>());
+        let who = (identity, endpoint, intent.unwrap_or_default());
+        let mut kept: Option<Result<(String, usize), String>> = None;
+        if !late {
+            kept = share
+                .clone()
+                .map(|(s, role)| self.keep_approval(engine, request, who, role, s));
+        }
+        let abandon = |kept: &Option<Result<(String, usize), String>>| {
+            if let Some(Ok((id, _))) = kept {
+                self.shared.abandon(id);
+            }
+        };
         // The card is taken, and the grant table changed, under the cards'
         // lock: the change wakes `announce`, which must neither end it as
         // `left` first nor raise it again meanwhile.
@@ -738,15 +798,22 @@ impl Account {
                 asked.entry(request.to_owned()).or_insert(dismissed);
             }
         };
-        let (reason, failed) = match role.filter(|_| yes) {
-            Some(role) => match engine.host.allow_account(&identity, &endpoint, role) {
+        let (reason, failed) = match role.clone().filter(|_| yes) {
+            Some(role) => match engine
+                .host
+                .allow_account_intent(&identity, &endpoint, role, intent)
+            {
                 Ok(()) => ("allowed", None),
                 Err(AllowError::Stale) => {
                     put_back(&mut asked);
+                    drop(asked);
+                    abandon(&kept);
                     return Err(("stale", AllowError::Stale.to_string()));
                 }
                 Err(e @ AllowError::NotWaiting(_)) => {
                     put_back(&mut asked);
+                    drop(asked);
+                    abandon(&kept);
                     return Err(("no_request", e.to_string()));
                 }
                 Err(e @ AllowError::NotSaved(_)) => ("allowed", Some(e.to_string())),
@@ -757,17 +824,122 @@ impl Account {
             },
         };
         drop(asked);
-        engine.event(json!({
+        super::shared_allow::crash_for_tests("MOUSSE_HELPER_TEST_ACCOUNT_SHARED_CRASH_AFTER_ALLOW");
+        if late {
+            kept = share.map(|(s, role)| self.keep_approval(engine, request, who, role, s));
+        }
+        let mut ended = json!({
             "ev": "approval.ended",
             "kind": "account",
             "request": request,
             "reason": reason,
-        }));
+        });
+        let mut shared = 0;
+        if let Some(role) = role.filter(|_| reason == "allowed") {
+            ended["role"] = json!(role.as_str());
+        }
+        match &kept {
+            Some(Ok((id, n))) => {
+                shared = *n;
+                self.shared.commit(id);
+            }
+            Some(Err(e)) => {
+                applog::line(format!("account sharing: approval not kept: {e}"));
+                engine.event(json!({
+                    "ev": "account.shared",
+                    "request": request,
+                    "state": "failed",
+                    "error": "local",
+                }));
+            }
+            None => {}
+        }
+        engine.event(ended);
         engine.event(json!({ "ev": "account" }));
         match failed {
-            None => Ok(()),
+            None => Ok(shared),
             Some(e) => Err(("store_failed", e)),
         }
+    }
+
+    /// Sign the approval sharing this Allow (§16) and keep it in the
+    /// outbox, not posted until [`super::shared_allow::Shared::commit`]:
+    /// its id and how many computers it names.
+    fn keep_approval(
+        &self,
+        engine: &Engine,
+        request: &str,
+        (identity, endpoint, intent): (IdentityPublicKey, EndpointId, [u8; 16]),
+        role: mousse_net_core::grants::Role,
+        (account, link, targets): (AccountId, [u8; 16], Vec<EndpointId>),
+    ) -> Result<(String, usize), String> {
+        let approval = Approval {
+            account,
+            approver: EndpointId(link),
+            client: endpoint,
+            client_identity: identity,
+            role,
+            targets,
+            issued_at: engine.clock.now(),
+        };
+        let n = approval.targets.len();
+        let signed = SignedApproval::sign(approval, &*engine.signer).map_err(|e| e.to_string())?;
+        let id = self
+            .shared
+            .prepare(request, link, signed.envelope(), intent)?;
+        Ok((id, n))
+    }
+
+    /// The list installed now, with its binding (host epoch) and who
+    /// checked it, if any.
+    pub(crate) fn current_view(&self) -> Option<(u64, VerifiedList, Me)> {
+        self.view
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(epoch, list, me, _)| (*epoch, list.clone(), me.clone()))
+    }
+
+    /// The account, link and targets for sharing with `computers`: each
+    /// must be another computer of the installed list.
+    #[allow(clippy::type_complexity)]
+    fn share_targets(
+        &self,
+        computers: &[[u8; 16]],
+    ) -> Result<(AccountId, [u8; 16], Vec<EndpointId>), (&'static str, String)> {
+        let file = self.snapshot();
+        let (Some(account), Some(link)) = (fixed::<16>(&file.account), fixed::<16>(&file.endpoint))
+        else {
+            return Err(("bad_request", "no device list is installed here".into()));
+        };
+        let listed: std::collections::BTreeSet<String> = {
+            let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            s.members
+                .iter()
+                .filter(|m| m["kind"] == "computer")
+                .filter_map(|m| m["endpoint"].as_str().map(str::to_owned))
+                .collect()
+        };
+        let mut targets: Vec<[u8; 16]> = computers.to_vec();
+        targets.sort_unstable();
+        targets.dedup();
+        if let Some(unknown) = targets
+            .iter()
+            .find(|t| **t == link || !listed.contains(&hex(*t)))
+        {
+            return Err((
+                "bad_request",
+                format!("{} is not another computer of this account", hex(unknown)),
+            ));
+        }
+        if targets.len() > mousse_net_core::account::APPROVAL_TARGETS_MAX {
+            return Err(("bad_request", "too many computers".into()));
+        }
+        Ok((
+            AccountId(account),
+            link,
+            targets.into_iter().map(EndpointId).collect(),
+        ))
     }
 
     /// A new link, or a sign-out: slot work under the old one stops, and
@@ -959,11 +1131,14 @@ impl Account {
         if let State::Error(why) = &s.state {
             v["why"] = json!(why);
         }
+        v["sharedIgnored"] = json!(self.shared.ignored());
+        v["sharedAllow"] = json!(self.shared.support_word());
         v
     }
 
     /// `account.devices`: the account's other members, as the last list
-    /// named them, each with `blocked`: whether it is denied here.
+    /// named them, each with `blocked`: whether it is denied here, and a
+    /// computer with `label`: the name it set, or `null` (§16).
     pub fn devices(&self, engine: &Engine) -> Json {
         let denied: std::collections::BTreeSet<String> = engine
             .host
@@ -979,6 +1154,14 @@ impl Account {
                 let mut m = m.clone();
                 let blocked = m["identity"].as_str().is_some_and(|i| denied.contains(i));
                 m["blocked"] = json!(blocked);
+                if m["kind"] == "computer" {
+                    let label = m["endpoint"]
+                        .as_str()
+                        .and_then(|e| unhex(e).ok())
+                        .and_then(|e| <[u8; 16]>::try_from(e.as_slice()).ok())
+                        .and_then(|e| self.shared.label_of(&e));
+                    m["label"] = json!(label);
+                }
                 m
             })
             .collect();
@@ -1129,6 +1312,26 @@ fn install_pause_for_tests() {
     }
 }
 
+/// Debug builds: the approvals fetcher pauses between Plus's answer and
+/// applying it while the file named by
+/// `MOUSSE_HELPER_TEST_ACCOUNT_SHARED_PAUSE` exists (at most 20 s), and
+/// says so by creating `<that file>.reached`.
+async fn shared_pause_for_tests() {
+    #[cfg(debug_assertions)]
+    if let Some(marker) = std::env::var_os("MOUSSE_HELPER_TEST_ACCOUNT_SHARED_PAUSE") {
+        let marker = PathBuf::from(marker);
+        if marker.exists() {
+            let mut reached = marker.clone().into_os_string();
+            reached.push(".reached");
+            let _ = std::fs::write(&reached, b"");
+        }
+        let until = Instant::now() + Duration::from_secs(20);
+        while marker.exists() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
 /// Debug builds: saving the account state fails while the file named by
 /// `MOUSSE_HELPER_TEST_ACCOUNT_SAVE_FAILS` exists (a full or broken disk).
 fn save_fails_for_tests() -> bool {
@@ -1179,6 +1382,12 @@ pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
     }
     tokio::spawn(watchdog(engine.clone(), account.clone()));
     tokio::spawn(provision(engine.clone(), plus.clone(), account.clone()));
+    tokio::spawn(super::shared_allow::run(
+        engine.clone(),
+        plus.clone(),
+        account.clone(),
+    ));
+    tokio::spawn(fetch_shared(engine.clone(), plus.clone(), account.clone()));
     // Any change of the grant table (a block or a pairing through any op)
     // ends the cards it settles at once.
     {
@@ -1311,6 +1520,7 @@ pub const ACCOUNT_REQUEST_PREFIX: &str = "account-";
 /// ended: signed out, unlinked, the account closed, access off), the
 /// owner's account choices go too; a later sign-in asks again.
 fn drop_grants(engine: &Engine, account: &Account, forget: bool) {
+    *account.view.lock().unwrap_or_else(|e| e.into_inner()) = None;
     {
         let mut t = account.timing();
         t.installed = None;
@@ -1350,6 +1560,7 @@ fn expire(engine: &Engine, account: &Account, epoch: u64, deadline: (u64, u64)) 
         }
         t.installed = None;
     }
+    *account.view.lock().unwrap_or_else(|e| e.into_inner()) = None;
     applog::line("account trust: the device list ran out on the monotonic clock");
     let mut s = account.status.lock().unwrap_or_else(|e| e.into_inner());
     s.state = State::Error("expired".into());
@@ -1678,7 +1889,7 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
                     account.unconfirm();
                 }
             }
-            apply(
+            let installed = apply(
                 engine,
                 account,
                 &v,
@@ -1690,6 +1901,17 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
             // Slots follow on their own worker: directory I/O never holds
             // up the next list (and so the next revocation).
             account.provision.notify_one();
+            if installed {
+                // Approvals are fetched on their own worker: never in the
+                // way of the next list (and so the next revocation).
+                let mut view = account.view.lock().unwrap_or_else(|e| e.into_inner());
+                let was_changed = view
+                    .as_ref()
+                    .is_some_and(|(e, _, _, c)| *e == bound.epoch && *c);
+                *view = Some((bound.epoch, v.clone(), me.clone(), changed || was_changed));
+                drop(view);
+                account.fetch.notify_one();
+            }
             Ok(Next::Again(changed))
         }
         Err(e) if e.drops_access() => {
@@ -2033,6 +2255,7 @@ async fn post_statement(
 /// absolute deadline and half-life come from them, however long the save
 /// in between took. Gives nothing while a revocation is not saved.
 #[allow(clippy::too_many_arguments)]
+/// Install a verified list: whether the host took it.
 fn apply(
     engine: &Engine,
     account: &Account,
@@ -2041,15 +2264,15 @@ fn apply(
     bytes: &[u8],
     (now, mono): (u64, u64),
     (epoch, still): (u64, &dyn Fn() -> bool),
-) {
+) -> bool {
     if account.unsaved_revocation.load(Ordering::SeqCst) {
-        return;
+        return false;
     }
     // The binding the list came under has ended: nothing of it is noted.
     let Some(deadline) =
         account.note_deadline(epoch, list.not_after.0, list.issued_at.0, (now, mono))
     else {
-        return;
+        return false;
     };
     // The grants and their deadline together, under the host's lock: no
     // grant is live without it, and one already passed installs nothing.
@@ -2074,7 +2297,7 @@ fn apply(
         if t.epoch == epoch {
             t.installed = None;
         }
-        return;
+        return false;
     }
     account.note_installed(
         epoch,
@@ -2122,6 +2345,153 @@ fn apply(
     }
     account.announce(engine);
     engine.event(json!({ "ev": "account" }));
+    true
+}
+
+/// The approvals fetcher (§16): after a list was installed, fetch the
+/// approvals other computers made for this one, and the computers' labels,
+/// when it can matter: the first list of a binding, a changed list, or an
+/// account phone waiting here. While one waits, it also asks every few
+/// polls: Plus holds the list request of a computer that was not waiting
+/// when an approval came. An older Plus marks sharing unsupported; any
+/// other failure waits for the next turn.
+async fn fetch_shared(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
+    let every = Duration::from_secs(crate::limits::helper().plus_account_poll_secs() * 6);
+    loop {
+        tokio::select! {
+            () = account.fetch.notified() => {}
+            () = tokio::time::sleep(every) => {}
+        }
+        let view = {
+            let mut view = account.view.lock().unwrap_or_else(|e| e.into_inner());
+            view.as_mut().map(|(epoch, list, me, changed)| {
+                let seen = (*epoch, list.clone(), me.clone(), *changed);
+                *changed = false;
+                seen
+            })
+        };
+        let Some((epoch, list, me, changed)) = view else {
+            continue;
+        };
+        let shared = &account.shared;
+        let first = !shared.fetched_in(epoch);
+        if engine.host.account_epoch() != epoch
+            || (!first && !changed && engine.host.account_pending().is_empty())
+        {
+            continue;
+        }
+        let endpoint = me.endpoint.0;
+        let still = || plus.endpoint_id() == Some(endpoint) && engine.host.account_epoch() == epoch;
+        match plus.account_approvals_for(endpoint, &still).await {
+            Ok(a) => {
+                shared.set_supported(true);
+                shared.note_fetched(epoch);
+                shared.set_labels(a.labels);
+                if !a.approvals.is_empty() {
+                    shared_pause_for_tests().await;
+                }
+                if still() {
+                    apply_shared(&engine, &account, (epoch, &list), &me, &a.approvals);
+                }
+                engine.event(json!({ "ev": "account" }));
+            }
+            Err(e) if e.is_unsupported() => {
+                shared.note_fetched(epoch);
+                if shared.set_supported(false) {
+                    engine.event(json!({ "ev": "account" }));
+                }
+            }
+            Err(e) => {
+                applog::line(format!("account sharing: approvals not fetched: {e}"));
+            }
+        }
+    }
+}
+
+/// Apply each approval that names this computer, only when all of §16
+/// holds: approvals from other computers are on here, it verifies against
+/// the installed list ([`verify_approval`]), and its phone is waiting here
+/// (no grant, no block, no stored choice: checked again by the host under
+/// its lock). The phone is allowed with the approval's role, its choice
+/// recording the approver, and its card ends with `by`. Every other
+/// approval is ignored; those refused (setting off, not verified, the
+/// phone blocked here) are counted in `sharedIgnored`, while one for a
+/// phone already allowed or paired here is simply done.
+fn apply_shared(
+    engine: &Engine,
+    account: &Account,
+    (epoch, list): (u64, &VerifiedList),
+    me: &Me,
+    approvals: &[Vec<u8>],
+) {
+    let accept = engine.host.account_accept_shared()
+        || cfg!(mousse_control = "account-shared-setting-ignored");
+    let mut ignored = 0u64;
+    for envelope in approvals {
+        if !accept {
+            ignored += 1;
+            continue;
+        }
+        let approval = match verify_approval(envelope, list, me, engine.clock.now(), skew()) {
+            Ok(a) => a,
+            Err(e) => {
+                applog::line(format!("account sharing: approval ignored: {e}"));
+                ignored += 1;
+                continue;
+            }
+        };
+        let waiting = engine
+            .host
+            .account_pending()
+            .into_iter()
+            .any(|p| p.identity == approval.client_identity && p.endpoint == approval.client);
+        if !waiting {
+            let blocked = engine
+                .host
+                .denials()
+                .iter()
+                .any(|d| d.identity == approval.client_identity);
+            if blocked {
+                ignored += 1;
+            }
+            continue;
+        }
+        let request = Account::request_of(&approval.client_identity, &approval.client);
+        // As a local Allow: the card and the grant change together under
+        // the cards' lock.
+        let mut asked = account.asked.lock().unwrap_or_else(|e| e.into_inner());
+        let allowed = engine.host.allow_account_shared(
+            &approval.client_identity,
+            &approval.client,
+            approval.role.clone(),
+            approval.approver,
+            list,
+            epoch,
+        );
+        match allowed {
+            Ok(()) => {}
+            Err(AllowError::NotSaved(e)) => {
+                applog::line(format!("account sharing: allowed, not saved: {e}"));
+            }
+            Err(e) => {
+                drop(asked);
+                applog::line(format!("account sharing: approval not applied: {e}"));
+                ignored += 1;
+                continue;
+            }
+        }
+        asked.remove(&request);
+        drop(asked);
+        engine.event(json!({
+            "ev": "approval.ended",
+            "kind": "account",
+            "request": request,
+            "reason": "allowed",
+            "role": approval.role.as_str(),
+            "by": hex(&approval.approver.0),
+        }));
+    }
+    account.shared.set_ignored(ignored);
 }
 
 #[cfg(test)]
