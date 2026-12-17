@@ -41,7 +41,7 @@ use serde_json::{Map, Value};
 use super::{error, Shared};
 
 /// The ops handled here.
-pub const OPS: [&str; 20] = [
+pub const OPS: [&str; 22] = [
     "removal.plan",
     "removal.confirm",
     "removal.ask.answer",
@@ -62,6 +62,8 @@ pub const OPS: [&str; 20] = [
     "account.pending",
     "account.auto_allow",
     "account.unblock",
+    "account.label",
+    "account.accept_shared",
 ];
 
 fn reply(id: &Value, result: Result<Value, String>) -> Value {
@@ -91,12 +93,21 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
         let mut v = match (shared.engine.account(), op) {
             (Some(_), "account.auto_allow") => return account_auto_allow(shared, id, map),
             (Some(_), "account.unblock") => return account_unblock(shared, id, map),
-            (None, "account.auto_allow" | "account.unblock") => {
+            (Some(a), "account.label") => return account_label(shared, a, id, map),
+            (Some(_), "account.accept_shared") => return account_accept_shared(shared, id, map),
+            (
+                None,
+                "account.auto_allow"
+                | "account.unblock"
+                | "account.label"
+                | "account.accept_shared",
+            ) => {
                 return shared.event(error(&id, "account_off", "account access is off here"));
             }
             (Some(a), "account.status") => {
                 let mut v = a.status();
                 v["autoAllow"] = serde_json::json!(auto_allow());
+                v["acceptShared"] = serde_json::json!(shared.engine.host.account_accept_shared());
                 v
             }
             (Some(a), "account.pending") => a.pending(&shared.engine),
@@ -197,6 +208,53 @@ fn account_auto_allow(shared: &Arc<Shared>, id: Value, map: &Map<String, Value>)
     if let Some(account) = shared.engine.account() {
         account.announce(&shared.engine);
     }
+    shared.event(serde_json::json!({ "ev": "account" }));
+}
+
+/// `account.label {label}` (account trust §16): the name this computer
+/// shows the account's other devices (the desktop sends its computer name).
+/// Saved and posted to Plus now and after each new link. Answers
+/// `{label}`; `bad_request` for a label that is not 1 to 64 bytes of text
+/// without control characters, `account_off` while account access is off.
+fn account_label(
+    shared: &Arc<Shared>,
+    account: &crate::plus::account::Account,
+    id: Value,
+    map: &Map<String, Value>,
+) {
+    let label = match map.get("label").and_then(Value::as_str) {
+        Some(l) if mousse_plus_client::proto::valid_label(l) => l,
+        _ => {
+            return shared.event(error(
+                &id,
+                "bad_request",
+                "label is 1 to 64 bytes of text with no control characters",
+            ))
+        }
+    };
+    // Saved or not, it is posted in this run.
+    let _ = account.shared.set_label(label);
+    shared.event(serde_json::json!({"re": id, "label": label}));
+}
+
+/// `account.accept_shared {on}` (account trust §16): whether phone
+/// approvals from the account's other computers count here (on by
+/// default). Saved with the grants. Answers `{acceptShared}`;
+/// `bad_request` without a boolean `on`, `store_failed` when not saved,
+/// `account_off` while account access is off.
+fn account_accept_shared(shared: &Arc<Shared>, id: Value, map: &Map<String, Value>) {
+    let Some(on) = map.get("on").and_then(Value::as_bool) else {
+        return shared.event(error(
+            &id,
+            "bad_request",
+            "account.accept_shared needs on (true or false)",
+        ));
+    };
+    let out = match shared.engine.host.set_account_accept_shared(on) {
+        Ok(()) => serde_json::json!({"re": id, "acceptShared": on}),
+        Err(e) => error(&id, "store_failed", e.to_string()),
+    };
+    shared.event(out);
     shared.event(serde_json::json!({ "ev": "account" }));
 }
 

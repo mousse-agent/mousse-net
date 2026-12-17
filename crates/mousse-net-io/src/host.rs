@@ -2746,7 +2746,9 @@ where
         via: mousse_net_core::account::EndpointId,
     ) -> Result<(), AllowError> {
         let mut inner = lock(&self.shared);
-        if !inner.grants.account_accept_shared() {
+        // Must-fail control (tests only): the setting is not checked.
+        let ignored = cfg!(mousse_control = "account-shared-setting-ignored");
+        if !inner.grants.account_accept_shared() && !ignored {
             return Err(AllowError::NotWaiting(
                 "approvals from other computers are off here".into(),
             ));

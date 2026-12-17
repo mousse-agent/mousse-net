@@ -576,11 +576,32 @@ fn answer(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
         if deny && yes {
             return error(id, "bad_request", "deny goes with yes: false");
         }
+        // `computers` (§16): the account's other computers that allow it
+        // too, by endpoint (hex).
+        let computers: Vec<[u8; 16]> = match map.get("computers") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(list)) => {
+                let parsed: Option<Vec<[u8; 16]>> = list
+                    .iter()
+                    .map(|c| {
+                        let bytes = mousse_net_io::store::unhex(c.as_str()?).ok()?;
+                        <[u8; 16]>::try_from(bytes.as_slice()).ok()
+                    })
+                    .collect();
+                match parsed {
+                    Some(list) => list,
+                    None => {
+                        return error(id, "bad_request", "computers is a list of endpoints (hex)")
+                    }
+                }
+            }
+            Some(_) => return error(id, "bad_request", "computers is a list of endpoints (hex)"),
+        };
         let Some(account) = shared.engine.account() else {
             return error(id, "no_request", "no such approval request is waiting");
         };
-        return match account.answer(&shared.engine, request, yes, deny, role) {
-            Ok(()) => json!({"re": id}),
+        return match account.answer(&shared.engine, request, yes, deny, role, &computers) {
+            Ok(n) => json!({"re": id, "shared": n}),
             Err((code, why)) => error(id, code, why),
         };
     }
