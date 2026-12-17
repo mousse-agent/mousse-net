@@ -676,6 +676,22 @@ fn an_approval_round_trips_and_verifies_for_each_target() {
 }
 
 #[test]
+fn a_kept_approval_reads_back_strictly() {
+    let (a, p, b) = (computer(), phone(), computer_b());
+    let approval = approval_from(&a, &p, &[&b]);
+    let signed = SignedApproval::sign(approval.clone(), &a.identity).unwrap();
+    assert_eq!(
+        SignedApproval::own_approval(signed.envelope()).unwrap(),
+        approval
+    );
+    // Not an envelope, or one with trailing bytes: refused, typed.
+    assert!(SignedApproval::own_approval(&[0xa0]).is_err());
+    let mut longer = signed.envelope().to_vec();
+    longer.push(0);
+    assert!(SignedApproval::own_approval(&longer).is_err());
+}
+
+#[test]
 fn an_approval_must_be_signed_by_the_named_approver() {
     let (a, p, b) = (computer(), phone(), computer_b());
     let approval = approval_from(&a, &p, &[&b]);

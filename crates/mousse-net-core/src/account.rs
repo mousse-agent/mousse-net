@@ -1133,6 +1133,14 @@ impl SignedApproval {
     pub fn envelope(&self) -> &[u8] {
         &self.envelope
     }
+
+    /// The approval inside an envelope this computer signed and kept
+    /// itself (its outbox), parsed strictly but **not verified**: never use
+    /// it for an approval that came from elsewhere ([`verify_approval`]).
+    pub fn own_approval(bytes: &[u8]) -> Result<Approval, AccountError> {
+        let (record, _) = open_envelope(bytes)?;
+        Approval::decode(&record)
+    }
 }
 
 /// Why an approval was not applied ([`verify_approval`]).
