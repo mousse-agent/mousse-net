@@ -396,6 +396,19 @@ struct State {
     /// A device list served instead of the account's own (an old one
     /// served again).
     served_list: Option<Vec<u8>>,
+    /// Requests to `/v1/spaces/*` that reached a route, in order.
+    spaces_seen: Vec<SpacesSeen>,
+}
+
+/// A request to a hosted-Group route (`/v1/spaces/*`) as the stand-in saw
+/// it. The stand-in answers each with its own body.
+#[derive(Clone, Debug)]
+pub struct SpacesSeen {
+    pub path: String,
+    pub api: String,
+    pub content_type: String,
+    pub endpoint: [u8; 16],
+    pub body: Vec<u8>,
 }
 
 struct Request {
@@ -531,6 +544,7 @@ impl State {
             dir_put_delay_ms: 0,
             answer_delay_ms: HashMap::new(),
             served_list: None,
+            spaces_seen: Vec::new(),
             profiles: HashMap::new(),
             last_avatar: None,
         }
@@ -729,6 +743,23 @@ impl State {
             ("GET", USERNAME_CHECK_PATH) => {
                 let ep = self.bearer(req)?;
                 self.username_check(ep, req.query("check").unwrap_or(""))
+            }
+            ("POST", path) if path.starts_with("/v1/spaces/") && minor >= 2 => {
+                let endpoint = self.bearer(req)?;
+                match path {
+                    "/v1/spaces/group" | "/v1/spaces/status" | "/v1/spaces/list"
+                    | "/v1/spaces/reserve" => {
+                        self.spaces_seen.push(SpacesSeen {
+                            path: path.to_owned(),
+                            api: req.header("mousse-plus-api").unwrap_or("").to_owned(),
+                            content_type: req.header("content-type").unwrap_or("").to_owned(),
+                            endpoint,
+                            body: body.to_vec(),
+                        });
+                        Ok(body.to_vec())
+                    }
+                    _ => Err(fail("not_found")),
+                }
             }
             ("POST", path) => {
                 let ep = self.bearer(req)?;
@@ -2250,6 +2281,11 @@ impl PlusStandIn {
     /// The account device list as Plus would serve it now.
     pub fn account_list(&self, account: [u8; 16]) -> Vec<u8> {
         self.s().device_list(account)
+    }
+
+    /// The requests to `/v1/spaces/*` that reached a route, in order.
+    pub fn spaces_seen(&self) -> Vec<SpacesSeen> {
+        self.s().spaces_seen.clone()
     }
 
     /// Answer requests on `path` with `code` (`None`: serve them again).
