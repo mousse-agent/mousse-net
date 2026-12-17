@@ -1,7 +1,8 @@
 # Account trust: account apps reach account computers without pairing
 
 Status: **agreed** (owner, 2026-12-14; decisions in §14), **amended**
-2026-12-15: account phones need Allow on each computer (§15). It amends
+2026-12-15: account phones need Allow on each computer (§15), and
+2026-12-17: one Allow can cover chosen computers (§16). It amends
 `phase34-design.md` (A.1, A.2, A.3, B.12, B.16, Decision 1); the amended
 text is in that doc. §4 is the wire spec Plus builds against.
 
@@ -220,6 +221,9 @@ seals issuer keys). Each key is published as one **link** of a chain:
 | `POST /v1/account/member` | bearer | `{1: request id, 2: member statement envelope (bytes)}` | `{}` |
 | `POST /v1/account/devices` | bearer | `{1: known epoch, 2: known sequence, 3: wait (uint s, 0–50)}`; 1 and 2 together or neither; 3 optional (0) | `{1: device list envelope (bytes)}`, `Cache-Control: no-store` |
 | `GET /v1/account/keys` | none | — | `{1: [link envelope (bytes)], generation 1 first, 1–32 links}`; `issuer_not_ready` before the first key exists |
+
+§16 adds `account/approval`, `account/approvals` and `account/label`, also at
+`1.1`.
 
 ### 4.5 Server rules
 
@@ -486,6 +490,11 @@ today, through `ConnectionGate::open_with_limits` (`io/src/host.rs:1799`).
 - **Plus itself (or its operator) can grant access** to any computer that
   is linked to an account, by inserting a member it controls. It can also
   point an account phone at a computer it controls. This is the reversal.
+  Since §15 a member it inserts still needs Allow on each computer; since
+  §16 a fake *computer* member it inserts can give that Allow on the
+  computers that accept approvals from other computers (on by default),
+  the exposure accepted here before §15. Each computer can opt out
+  (§16.3).
 - **Theft of the account signing key** gives the same power, and the thief
   can also sign a rotation to a key of their own. Recovery is a new chain
   and every device signing in again (§4.3). It is a separate key from the
@@ -509,7 +518,7 @@ today, through `ConnectionGate::open_with_limits` (`io/src/host.rs:1799`).
 |---|---|
 | Plus cannot reach a computer that is not signed in to the account | With no link there is no stored account id and no self statement; step 6 fails for every list. A computer signed in to account B checks step 3. |
 | Plus cannot put a real device into another account | Every member statement is signed by that device's identity key and names its account (step 5). Plus can add only keys it holds. |
-| Plus cannot make one computer trust another | Computers grant only kind 0 (§3); P3, control `account-grants-computer`. |
+| Plus cannot make one computer trust another, except as §16 allows | Computers grant only kind 0 (§3); P3, control `account-grants-computer`. Since §16 a computer trusts another computer of the same verified list **only** to allow a client app of that list that is pending here, never for a grant to that computer itself, and never past a local block, a pairing or a choice stored here; controls `account-approval-unsigned`, `account-shared-setting-ignored`. |
 | A relay operator cannot | Relays see caller-key fingerprints and ciphertext only; lists never pass a relay; the peer TLS pin is checked inside. |
 | A replayed or stale list cannot | Order check (step 4) against the stored order; `not after` (step 2); expiry in the grant table. |
 | A restore cannot bring access back | Restored rows never include an unlinked endpoint; the epoch rises so new lists outrank old ones. |
@@ -521,7 +530,10 @@ today, through `ConnectionGate::open_with_limits` (`io/src/host.rs:1799`).
 Plus newly learns each linked device's identity key, agreement key and
 kind. Members of an account learn each other's identity keys and
 platforms. Relays still see per-pair caller keys only (§7.1), so they cannot
-tell that one phone calls two computers by key.
+tell that one phone calls two computers by key. Since §16 Plus also keeps
+each computer's label (the name the desktop sends, shown to the account's
+devices) and the approvals (which computer allowed which phone, for which
+other computers, at which level).
 
 ## 7. Discovery and connection, with no pairing secret
 
@@ -702,6 +714,21 @@ grant (§5.2; owner question 2).
   phones end and ask); `account_off` while account access is off.
   `account.status` reports it as `autoAllow` (left out while access is
   off).
+- **One Allow for chosen computers (2026-12-17, §16):** feature
+  `account-shared-allow` (with `account-access`, until Plus is known not
+  to serve the routes). `approval.answer {request, yes: true, role,
+  computers?: [endpoint hex]}` also signs an approval for those computers
+  (each must be another computer of the installed list, else
+  `bad_request`; `unsupported` once Plus is known not to serve sharing)
+  and answers `{shared: <count>}`; event `account.shared {request, state:
+  sent|failed, error?}` once Plus took it or it was given up.
+  `approval.ended` with reason `allowed` carries `role`, and `by` (the
+  approving computer's endpoint, hex) when another computer's approval
+  allowed it here. `account.label {label}` → `{label}` sets this
+  computer's name for the account's other devices; `account.devices`
+  computer rows carry `label` (or `null`). `account.accept_shared {on}` →
+  `{acceptShared}` sets the per-computer setting; `account.status` reports
+  `acceptShared` and `sharedIgnored`.
 
 ### 8.3 What users see
 
@@ -714,7 +741,11 @@ grant (§5.2; owner question 2).
   ("A phone (Android) on your Plus account wants to use this computer",
   with its short device id, the access level choice, Allow, Not now,
   Block); with `account_auto_allow` on, a non-blocking notice instead
-  (2026-12-15, §15).
+  (2026-12-15, §15). The card also shows **"Also allow on"**, one ticked
+  checkbox per other computer of the account; a computer allowed that way
+  shows "Phone allowed" naming the computer that allowed it, and Settings
+  has **"Accept phone approvals from your other computers"** (on by
+  default) (2026-12-17, §16).
 - **Phone:** while a computer has not allowed it, its connection there
   ends with `awaiting_approval`; the phone shows "Waiting for Allow on
   <computer>" with its own short device id to compare.
@@ -765,6 +796,10 @@ grant (§5.2; owner question 2).
   agreement key, last verified list), statement post, long-poll,
   reconcile, relay entries and slots per client, app ops and feature;
   comments at `client.rs:8-9` and `pairmail.rs:15-17` updated.
+- core `account.rs` (§16): the approval record, `IdentityRecord::account_approval`,
+  `verify_approval`; `grants.rs`: `account_accept_shared` and `via` on a
+  stored choice; helper `plus/shared_allow.rs` (`account-shared.json`: the
+  label and the approvals not yet posted).
 - `checks/account.toml` and controls (§11).
 - Docs: this file; phase34 amendments (done on this branch);
   `docs/limits.md` (`MOUSSE_NET_PLUS_URL` note, `MOUSSE_NET_PLUS_ACCOUNT_*`);
@@ -778,7 +813,8 @@ and chain links); `plus-admin account-keys {init,rotate}`; plus-web copy by
 kind; `docs/plus-plan.md` "Plus may never" amended to match phase34 A.1.
 
 **desktop (mousse):** bump the helper; `account-access` feature; the
-"Phones on your Plus account" group, block, notice; `source` on rows.
+"Phones on your Plus account" group, block, notice; `source` on rows;
+"Also allow on" and the accept setting (§16).
 
 **phone (mousse-client):** bump `mousse-phone-net` from `c9d71d6` (desktop
 and phone move together, as its `Cargo.toml` asks) onto the shared Plus
@@ -811,6 +847,8 @@ control build fails its tests.
 | `account-keep-on-signout` | `account.helper` | account grants outlive a closed account or unlinked computer |
 | `account-no-relay-entry` | `account.provision` | account phones get no relay caller key |
 | `account-no-approval` | `account.approval` | an account phone gets owner access with no Allow (§15) |
+| `account-approval-unsigned` | `account.records`, `account.shared` | an approval for other computers counts without the approving computer's signature (§16) |
+| `account-shared-setting-ignored` | `account.shared` | a computer with approvals from other computers turned off still applies them (§16) |
 
 Check cells (`checks/account.toml`, Plus double and a local relay, loopback
 only, no real accounts, phase34 Decision 9): P1 to P6 each, plus account
@@ -901,3 +939,124 @@ access-level choice. **On by default.** This reverses "no prompt" in §1,
   both the next time it saves `grants.json`, so after going back to an
   older helper and up again, phones are asked again.
 
+## 16. Amendment: one Allow for chosen computers (owner, 2026-12-17)
+
+**Decision:** the approval card still appears on every computer of the
+account, but the owner answers it **once**, on any computer. The card keeps
+its access-level choice and gains **"Also allow on"**: one checkbox per
+other computer of the account (its label, else its platform name, and a
+short device id), **all ticked by default**. That computer allows the phone
+itself and signs an **approval** naming the ticked computers and the level.
+Plus stores it and hands it to those computers; each verifies it and allows
+the phone with that same level, and its card goes (`approval.ended`,
+reason `allowed`). A computer that is off applies it when it next gets a
+verified device list.
+
+- One level for all ticked computers; each computer can change its own
+  later. Unticked computers keep their card.
+- Block stays per computer: an approval never overrides a local block, a
+  pairing (`Local` grant) or a choice already stored on that computer.
+- Per computer, **"Accept phone approvals from your other computers"**,
+  **on by default** (`account_accept_shared` in `grants.json`, `true` when
+  absent). Off: approvals from other computers are ignored here and this
+  computer keeps asking.
+
+### 16.1 Threat model change
+
+Plus cannot forge an approval: it is signed by the approving computer's
+identity key and verified against that computer's signed member statement
+in the verified list. But Plus (or a stolen account signing key) could
+insert a fake *computer* member and approve phones from it. This is the
+exposure §6.1 accepted before §15; the per-computer setting lets a
+computer opt out. §6.2's row "Plus cannot make one computer trust another"
+is narrowed: a computer trusts another computer of the same verified list
+**only** for allowing a pending client app of that list, never for a grant
+to that computer itself, and never past a local block or pairing.
+
+### 16.2 Wire (canonical CBOR, as §4)
+
+**Approval record** (domain `mousse-account-approval-v1`, signed envelope
+`{1: record, 2: signature}` by the approving computer's identity key,
+through `IdentityRecord::account_approval`):
+
+| Key | Value |
+|---|---|
+| 1 | `"mousse-account-approval-v1"` |
+| 2 | account id (16) |
+| 3 | approver endpoint id (16): the signing computer's |
+| 4 | client endpoint id (16): the phone's membership |
+| 5 | client identity key (65) |
+| 6 | role (text, a valid role name, 1–32 bytes) |
+| 7 | targets: 1 to 63 endpoint ids (16), strictly ascending bytewise, not containing key 3 |
+| 8 | issued at (Unix s) |
+
+Strict: a missing, extra or out-of-range key refuses it.
+
+**Routes** (minor 1, `1.1`, bearer):
+
+| Request | Body | Answer |
+|---|---|---|
+| `POST /v1/account/approval` | `{1: request id (16), 2: approval envelope (bytes)}` | `{}` |
+| `POST /v1/account/approvals` | `{}` | `{1: [approval envelope (bytes)], 2: [{1: endpoint id (16), 2: label (text)}]}`, `Cache-Control: no-store` |
+| `POST /v1/account/label` | `{1: request id (16), 2: label (text, 1–64 bytes UTF-8, no control chars)}` | `{}` |
+
+Server rules:
+
+- `account/approval`, one transaction: parse (`invalid`); the bearer is a
+  computer (kind 1) with a stored member statement (`forbidden`); the
+  signature verifies under that statement's identity key (`invalid`); key
+  2 is the bearer's account and key 3 the bearer's endpoint (`forbidden`);
+  key 4 is a linked client (kind 0) endpoint of the same account whose
+  stored statement's identity key equals key 5 (`forbidden`); every target
+  is a linked computer endpoint of the account with a statement
+  (`forbidden`); issued at within the 600 s clock skew (`invalid`). One row
+  per (approver, client), replaced only by a later issued at (the same
+  bytes answer `{}`; an earlier one is `conflict`); at most 64 rows per
+  approver (`quota`). After commit, the account's held `account/devices`
+  requests answer at once. The request id rule (A.2) applies. Rows go when
+  the approver or the client is unlinked, or the account closes.
+- `account/approvals`: the stored envelopes whose key 7 holds the bearer's
+  endpoint and whose approver and client are still linked, and the labels
+  of the account's linked computers that set one. Any kind may ask (a phone
+  gets labels and no approvals).
+- `account/label`: computers only (`forbidden`); replaced on each call.
+  Display only: never signed, never trusted for anything but a name.
+- An older server answers `not_found` / `version`: sharing is unsupported
+  and the card shows no checkboxes.
+
+Vectors: `spec/vectors/account.json` (`approval`: record, envelope, the
+three routes' bodies, refusals) and `spec/vectors/plus.json` (requests).
+
+### 16.3 Helper
+
+- **Answer.** `approval.answer {request, yes: true, role, computers}`
+  checks `computers` first (each another computer of the installed list),
+  allows here as before, then signs the approval and queues it in
+  `account-shared.json`; a worker posts it with the usual back-off until
+  Plus answers, so a crash or an offline Plus still delivers it, and raises
+  `account.shared` (`sent`, or `failed` with the error once given up: an
+  older Plus, a refusal, or a new link).
+- **Apply.** After each installed list (and every few polls while a phone
+  waits here, since Plus holds the list request of a computer that was not
+  waiting when the approval came), the helper fetches `account/approvals`.
+  An approval applies only when all hold: `account_accept_shared` is on;
+  `verify_approval` passes (strict parse; our account; the approver is a
+  computer member of the installed list, not this computer, and the
+  signature verifies under its identity key; this computer is a target;
+  key 4/5 name a client member of the list; issued at ≤ now + skew); and
+  the phone is pending here (no grant, no block, no stored choice). The
+  host checks the setting and the pending state again under its lock
+  (`Host::allow_account_shared`), allows it with the approval's role, and
+  stores the choice with `via` = the approver; the card ends with
+  `approval.ended {…, reason: "allowed", role, by}`. Anything else is
+  ignored; `account.status.sharedIgnored` counts the approvals of the last
+  fetch refused here (setting off, not verified, the phone blocked here).
+  Never applied to a computer member.
+- **State.** The label and the approvals not yet posted live in
+  `account-shared.json`, apart from `account.json`: neither is trust state,
+  and an unreadable file starts empty (the other computers keep asking),
+  while damage to `account.json` marks the link's trust state lost (§5).
+  Each queued approval is bound to the link it was signed under.
+- **Ops and events:** §8.2.
+- **Release note:** an older helper ignores `account_accept_shared` and
+  `via` in `grants.json` and drops them on its next save.
