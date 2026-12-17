@@ -772,11 +772,16 @@ impl Account {
         // Must-fail control (tests only): kept after the Allow instead.
         let late = cfg!(mousse_control = "account-shared-outbox-after-allow");
         let share = sharing.filter(|_| yes).zip(role.clone());
+        // The intent of a shared Allow: kept with its approval and saved in
+        // this computer's choice together with the grant, so the poster
+        // sends the approval only for this very Allow.
+        let intent = share.as_ref().map(|_| random_bytes::<16>());
+        let who = (identity, endpoint, intent.unwrap_or_default());
         let mut kept: Option<Result<(String, usize), String>> = None;
         if !late {
             kept = share
                 .clone()
-                .map(|(s, role)| self.keep_approval(engine, request, identity, endpoint, role, s));
+                .map(|(s, role)| self.keep_approval(engine, request, who, role, s));
         }
         let abandon = |kept: &Option<Result<(String, usize), String>>| {
             if let Some(Ok((id, _))) = kept {
@@ -794,7 +799,10 @@ impl Account {
             }
         };
         let (reason, failed) = match role.clone().filter(|_| yes) {
-            Some(role) => match engine.host.allow_account(&identity, &endpoint, role) {
+            Some(role) => match engine
+                .host
+                .allow_account_intent(&identity, &endpoint, role, intent)
+            {
                 Ok(()) => ("allowed", None),
                 Err(AllowError::Stale) => {
                     put_back(&mut asked);
@@ -818,8 +826,7 @@ impl Account {
         drop(asked);
         super::shared_allow::crash_for_tests("MOUSSE_HELPER_TEST_ACCOUNT_SHARED_CRASH_AFTER_ALLOW");
         if late {
-            kept = share
-                .map(|(s, role)| self.keep_approval(engine, request, identity, endpoint, role, s));
+            kept = share.map(|(s, role)| self.keep_approval(engine, request, who, role, s));
         }
         let mut ended = json!({
             "ev": "approval.ended",
@@ -862,8 +869,7 @@ impl Account {
         &self,
         engine: &Engine,
         request: &str,
-        identity: IdentityPublicKey,
-        endpoint: EndpointId,
+        (identity, endpoint, intent): (IdentityPublicKey, EndpointId, [u8; 16]),
         role: mousse_net_core::grants::Role,
         (account, link, targets): (AccountId, [u8; 16], Vec<EndpointId>),
     ) -> Result<(String, usize), String> {
@@ -878,7 +884,9 @@ impl Account {
         };
         let n = approval.targets.len();
         let signed = SignedApproval::sign(approval, &*engine.signer).map_err(|e| e.to_string())?;
-        let id = self.shared.prepare(request, link, signed.envelope())?;
+        let id = self
+            .shared
+            .prepare(request, link, signed.envelope(), intent)?;
         Ok((id, n))
     }
 

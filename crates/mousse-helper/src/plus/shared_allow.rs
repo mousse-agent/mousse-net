@@ -90,6 +90,11 @@ struct Outgoing {
     /// `invalid` gives up.
     #[serde(default)]
     resigned: bool,
+    /// The Allow it shares (16 bytes, hex): posted only while this
+    /// computer's choice for the phone carries the same intent. Kept
+    /// through new request ids and new signatures.
+    #[serde(default)]
+    intent: Option<String>,
 }
 
 /// Sharing state, held by [`super::account::Account`].
@@ -181,6 +186,7 @@ impl Shared {
         request: &str,
         link: [u8; 16],
         envelope: &[u8],
+        intent: [u8; 16],
     ) -> Result<String, String> {
         let id = hex(&random_bytes::<16>());
         let entry = Outgoing {
@@ -189,6 +195,7 @@ impl Shared {
             link: hex(&link),
             envelope: hex(envelope),
             resigned: false,
+            intent: Some(hex(&intent)),
         };
         if save_fails_for_tests() {
             return Err("save refused (test)".into());
@@ -417,13 +424,22 @@ fn ready(engine: &Engine, account: &Account, o: &Outgoing, force: bool) -> Ready
     let Ok(approval) = SignedApproval::own_approval(&envelope) else {
         return Ready::Drop("local");
     };
-    // Must-fail control (tests only): posted without this computer's
-    // own Allow on record.
+    // This computer's own Allow of the phone, the very one this entry
+    // shares: a later, different Allow of the same phone (another role,
+    // other computers or none) never sends an older entry.
+    // Must-fail controls (tests only): posted without that Allow on
+    // record, or with any Allow of the phone taken for it.
     if !cfg!(mousse_control = "account-shared-unallowed-posted") {
+        let intent = o.intent.as_deref().and_then(|i| unhex(i).ok());
         let allowed = engine
             .host
             .account_choice(&approval.client_identity)
-            .is_some_and(|c| c.endpoint == approval.client && c.via.is_none());
+            .is_some_and(|c| {
+                c.endpoint == approval.client
+                    && c.via.is_none()
+                    && (cfg!(mousse_control = "account-shared-intent-unchecked")
+                        || (intent.is_some() && c.intent.map(|i| i.to_vec()) == intent))
+            });
         if !allowed {
             return Ready::Drop("local");
         }
