@@ -626,6 +626,34 @@ pub fn devices_request(known: Option<(u64, u64)>, wait_secs: u64) -> Vec<u8> {
     map(fields)
 }
 
+/// `POST /v1/account/approval` (API 1.1, §16): `{1: request id, 2:
+/// approval envelope}`.
+pub fn approval_request(request_id: &[u8; 16], approval: &[u8]) -> Vec<u8> {
+    map(vec![(1, bytes(request_id)), (2, bytes(approval))])
+}
+
+/// `POST /v1/account/approvals` (API 1.1, §16): an empty map.
+pub fn approvals_request() -> Vec<u8> {
+    map(vec![])
+}
+
+/// `POST /v1/account/label` (API 1.1, §16): `{1: request id, 2: label}`.
+pub fn label_request(request_id: &[u8; 16], label: &str) -> Vec<u8> {
+    map(vec![
+        (1, bytes(request_id)),
+        (2, Value::Text(label.to_owned())),
+    ])
+}
+
+/// The longest computer label, in bytes (§16).
+pub const LABEL_MAX: usize = 64;
+
+/// Whether `label` is a computer label Plus takes (§16): 1 to
+/// [`LABEL_MAX`] bytes of UTF-8 with no control characters.
+pub fn valid_label(label: &str) -> bool {
+    !label.is_empty() && label.len() <= LABEL_MAX && !label.chars().any(char::is_control)
+}
+
 /// The link poll envelope, signed by the Plus key.
 pub fn link_poll<K: PlusSigner + ?Sized>(
     key: &K,

@@ -1,5 +1,5 @@
-//! The account trust routes (`docs/account-trust-design.md` §4.4), at API
-//! minor 1. The bytes they carry are checked by `mousse_net_core::account`;
+//! The account trust routes (`docs/account-trust-design.md` §4.4 and §16),
+//! at API minor 1. The bytes they carry are checked by `mousse_net_core::account`;
 //! this module only moves them.
 
 use std::time::Duration;
@@ -132,5 +132,160 @@ impl Plus {
             )
             .await?;
         Ok(answer.bytes(1)?)
+    }
+
+    /// `POST /v1/account/approval` (§16): post this computer's signed
+    /// approval of a client app for other computers. Retry with the same
+    /// `request_id`.
+    pub async fn account_approval(
+        &self,
+        request_id: [u8; 16],
+        envelope: &[u8],
+    ) -> Result<(), Failure> {
+        self.account_approval_for_opt(None, request_id, envelope)
+            .await
+    }
+
+    /// [`Plus::account_approval`] for `endpoint` only, while `still` holds,
+    /// as [`Plus::account_member_for`].
+    pub async fn account_approval_for(
+        &self,
+        endpoint: [u8; 16],
+        still: Gate<'_>,
+        request_id: [u8; 16],
+        envelope: &[u8],
+    ) -> Result<(), Failure> {
+        self.account_approval_for_opt(Some((endpoint, still)), request_id, envelope)
+            .await
+    }
+
+    async fn account_approval_for_opt(
+        &self,
+        bound: Option<([u8; 16], Gate<'_>)>,
+        request_id: [u8; 16],
+        envelope: &[u8],
+    ) -> Result<(), Failure> {
+        let body = proto::approval_request(&request_id, envelope);
+        self.bearer_bound(
+            "/v1/account/approval",
+            Some(&body),
+            ACCOUNT_MINOR,
+            Duration::ZERO,
+            bound,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// `POST /v1/account/approvals` (§16): the approvals naming this
+    /// endpoint and the labels of the account's computers. Nothing in it
+    /// is trusted until `mousse_net_core::account::verify_approval` checks
+    /// it; labels are display only.
+    pub async fn account_approvals(&self) -> Result<Approvals, Failure> {
+        self.account_approvals_for_opt(None).await
+    }
+
+    /// [`Plus::account_approvals`] for `endpoint` only, while `still`
+    /// holds, as [`Plus::account_member_for`].
+    pub async fn account_approvals_for(
+        &self,
+        endpoint: [u8; 16],
+        still: Gate<'_>,
+    ) -> Result<Approvals, Failure> {
+        self.account_approvals_for_opt(Some((endpoint, still)))
+            .await
+    }
+
+    async fn account_approvals_for_opt(
+        &self,
+        bound: Option<([u8; 16], Gate<'_>)>,
+    ) -> Result<Approvals, Failure> {
+        let body = proto::approvals_request();
+        let answer = self
+            .bearer_bound(
+                "/v1/account/approvals",
+                Some(&body),
+                ACCOUNT_MINOR,
+                Duration::ZERO,
+                bound,
+            )
+            .await?;
+        Approvals::read(&answer)
+    }
+
+    /// `POST /v1/account/label` (§16): this computer's display name for
+    /// the account's other devices. `Local("label_invalid")` and nothing
+    /// sent for a label [`proto::valid_label`] refuses.
+    pub async fn account_label(&self, request_id: [u8; 16], label: &str) -> Result<(), Failure> {
+        self.account_label_for_opt(None, request_id, label).await
+    }
+
+    /// [`Plus::account_label`] for `endpoint` only, while `still` holds,
+    /// as [`Plus::account_member_for`].
+    pub async fn account_label_for(
+        &self,
+        endpoint: [u8; 16],
+        still: Gate<'_>,
+        request_id: [u8; 16],
+        label: &str,
+    ) -> Result<(), Failure> {
+        self.account_label_for_opt(Some((endpoint, still)), request_id, label)
+            .await
+    }
+
+    async fn account_label_for_opt(
+        &self,
+        bound: Option<([u8; 16], Gate<'_>)>,
+        request_id: [u8; 16],
+        label: &str,
+    ) -> Result<(), Failure> {
+        if !proto::valid_label(label) {
+            return Err(Failure::local(
+                "label_invalid",
+                "a label is 1 to 64 bytes with no control characters",
+            ));
+        }
+        let body = proto::label_request(&request_id, label);
+        self.bearer_bound(
+            "/v1/account/label",
+            Some(&body),
+            ACCOUNT_MINOR,
+            Duration::ZERO,
+            bound,
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+/// The `account/approvals` answer (§16), as served: unchecked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Approvals {
+    /// Approval envelopes naming this endpoint (key 1).
+    pub approvals: Vec<Vec<u8>>,
+    /// The labels the account's computers set (key 2), by endpoint id. A
+    /// label that is not valid text for one is left out.
+    pub labels: Vec<([u8; 16], String)>,
+}
+
+impl Approvals {
+    fn read(answer: &proto::Answer) -> Result<Self, Failure> {
+        let approvals = answer
+            .array(1)?
+            .into_iter()
+            .map(|v| match v {
+                Value::Bytes(b) => Ok(b),
+                _ => Err(Failure::Bad("approval is not bytes".into())),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut labels = Vec::new();
+        for m in answer.maps(2)? {
+            let endpoint = m.fixed::<16>(1)?;
+            let label = m.text(2)?;
+            if proto::valid_label(&label) {
+                labels.push((endpoint, label));
+            }
+        }
+        Ok(Self { approvals, labels })
     }
 }

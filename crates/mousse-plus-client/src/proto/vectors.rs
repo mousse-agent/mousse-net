@@ -678,7 +678,8 @@ fn rejections() -> J {
 }
 
 /// The other request bodies an endpoint sends: unlink, relay admission,
-/// lease, account member and account devices. Each is checked against the
+/// lease, account member, account devices, account approval, account
+/// approvals and account label. Each is checked against the
 /// map written out key by key.
 fn requests() -> J {
     let b = |v: &[u8]| Value::Bytes(v.to_vec());
@@ -728,6 +729,22 @@ fn requests() -> J {
             (3, Value::Uint(50)),
         ])
     );
+    let approval = [0x51; 40];
+    let approval_body = plus::approval_request(&request_id, &approval);
+    assert_eq!(
+        approval_body,
+        plus::map(vec![(1, b(&request_id)), (2, b(&approval))])
+    );
+    let approvals = plus::approvals_request();
+    assert_eq!(approvals, plus::map(vec![]));
+    let label = plus::label_request(&request_id, "Studio Mac");
+    assert_eq!(
+        label,
+        plus::map(vec![
+            (1, b(&request_id)),
+            (2, Value::Text("Studio Mac".into())),
+        ])
+    );
     json!({
         "unlink": {"request_id": hex(&request_id), "body": hex(&unlink)},
         "relay_admission": {
@@ -756,6 +773,19 @@ fn requests() -> J {
             {"api": plus::API_VERSION_1_1, "known": null, "wait_secs": 0, "body": hex(&devices_first)},
             {"api": plus::API_VERSION_1_1, "known": [3, 17], "wait_secs": 50, "body": hex(&devices_wait)},
         ],
+        "account_approval": {
+            "api": plus::API_VERSION_1_1,
+            "request_id": hex(&request_id),
+            "approval": hex(&approval),
+            "body": hex(&approval_body),
+        },
+        "account_approvals": {"api": plus::API_VERSION_1_1, "body": hex(&approvals)},
+        "account_label": {
+            "api": plus::API_VERSION_1_1,
+            "request_id": hex(&request_id),
+            "label": "Studio Mac",
+            "body": hex(&label),
+        },
     })
 }
 
