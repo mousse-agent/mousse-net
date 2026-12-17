@@ -112,6 +112,9 @@ pub const FEATURES: &[&str] = &[
     // each try to move it to a direct or QUIC path that did not; and
     // `conn.rtt {conn}` → `{ms}`, a connection's round trip (`paths.rs`).
     "direct-status",
+    // `plus.spaces {route, body}` → `{status, body}`: Plus's hosted-Group
+    // routes through this helper's bearer (`engine_ops.rs`, `plus::spaces`).
+    "plus-spaces",
 ];
 
 /// Listed only while Pair with IP is on (`crate::direct::enabled`: this

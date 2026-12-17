@@ -475,6 +475,28 @@ values stay refused.
   (`taken`, `invalid`, `reserved`, `rate_limited`, ...) or `local` with
   the local code in `local`.
 
+### plus.spaces
+
+Plus's hosted-Group routes (`/v1/spaces/*`, `docs/spaces-api.md` in
+mousse-plus) go through the helper, so the endpoint bearer never leaves
+it. Listed as the `plus-spaces` hello feature.
+
+- `plus.spaces {route, body}`: `route` is `group`, `status`, `list` or
+  `reserve`, nothing else; `body` is standard base64 of the CBOR request,
+  at most 16384 bytes decoded. The helper posts it to `<Plus
+  origin>/v1/spaces/<route>` with `Mousse-Plus-Api: 1.2`, `Content-Type:
+  application/cbor` and the endpoint's bearer (renewed once on a 401, as
+  for every bearer call).
+- Any HTTP answer, success or error, comes back as `{status, body}`:
+  the status and the answer's CBOR in base64. The app reads Plus's
+  answers and error maps itself.
+- Without an HTTP answer the reply is an error with one fixed code and no
+  upstream text: `invalid` (route or body missing or malformed),
+  `too_large` (body over 16384 bytes), `not_linked`, `unavailable` (Plus
+  not reached, or a local failure before sending), `plus_off` (no Plus
+  configured).
+- Bodies are never logged.
+
 ## A.5 Directory API
 
 A **slot** holds one opaque ciphertext of at most `DIR_ENTRY_MAX` = 4096
