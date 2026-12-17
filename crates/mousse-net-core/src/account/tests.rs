@@ -803,7 +803,8 @@ fn approval_targets_and_role_are_strict() {
     assert_eq!(Approval::decode(&most.to_cbor()).unwrap(), most);
 
     // A bad role, a short id and an extra key.
-    let record = |patch: &dyn Fn(&mut Vec<(u64, Value)>)| {
+    type Patch<'a> = &'a dyn Fn(&mut Vec<(u64, Value)>);
+    let record = |patch: Patch<'_>| {
         let Value::Map(mut entries) = cbor::decode(&good.to_cbor()).unwrap() else {
             unreachable!()
         };

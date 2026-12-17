@@ -503,7 +503,8 @@ fn approval_vectors(
 
     // Refusals: records signed by the approving computer's own key that
     // Approval::decode (and so every endpoint) must refuse.
-    let record = |patch: &dyn Fn(&mut Vec<(u64, Value)>)| {
+    type Patch<'a> = &'a dyn Fn(&mut Vec<(u64, Value)>);
+    let record = |patch: Patch<'_>| {
         let Value::Map(mut entries) = cbor::decode(&approval.to_cbor()).expect("canonical") else {
             unreachable!("a record is a map")
         };
