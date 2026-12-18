@@ -11,7 +11,7 @@
 //!   there, as any way. A punch learns public addresses through the live
 //!   relayed session, so it needs one: on any other path it fails, with
 //!   that reason.
-//! - **Switching.** As every candidate path: proven with a round trip,
+//! - **Switching.** As every candidate path: proven by its authenticated `HELLO`,
 //!   `conn.up`, `path.reopen {from}`, the app reopens with
 //!   `path.reopened`, and only then does the relayed path close with
 //!   `PATH_REPLACED`. The QUIC path has no relay route, so bulk rides it.
@@ -554,7 +554,7 @@ pub(super) async fn attempt(
                 route: Some(json!({"kind": "quic", "class": "quic"})),
                 ..miss(
                     "no_answer",
-                    "direct QUIC came up but did not answer pings in time",
+                    "direct QUIC came up but its HELLO did not complete",
                 )
             },
         );

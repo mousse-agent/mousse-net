@@ -47,7 +47,7 @@ route to find public addresses; add a relay route too".
 - No path: dial the due ways in cost order. The host's own routes go as
   one search (cheapest class first), then the relay.
 - A path up: try the cheaper ways as they come due. A path found is proven
-  (it answers a round trip; the phone also waits out a short probation),
+  (its authenticated `HELLO` completed; the phone also waits out a short probation),
   then announced (`path.reopen`); the old path closes only once the app
   moved. A failed try backs that way off and never touches the live path.
 - The live path dies: its way backs off and the rest are tried in cost
@@ -55,4 +55,4 @@ route to find public addresses; add a relay route too".
   each backoff ends.
 - A network change makes every way due again.
 
-Both ends speak wire minor 5 only.
+Both ends speak the newest wire minor only (`PROTOCOL_MINOR_VERSION`); nothing older is kept.

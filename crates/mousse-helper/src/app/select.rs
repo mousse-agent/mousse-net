@@ -12,7 +12,7 @@
 //!   failed is skipped until its backoff ends, unless nothing else is due.
 //! - **Climbing** ([`climb`]): while a host's path is not on its cheapest
 //!   way, one loop per host tries the cheaper ways as they come due. A
-//!   path found is proven with a round trip, then announced (`conn.up`,
+//!   path found is proven by its authenticated `HELLO`, then announced (`conn.up`,
 //!   `path.reopen {from}`); the old path closes only once the app moved.
 //!   A failed try backs that way off and never touches the live path.
 //! - **Health.** A path that dies backs its way off, unless it was
@@ -376,8 +376,8 @@ async fn try_cheaper(
     None
 }
 
-/// A new path is proven once it answers a round trip.
+/// A new path is proven once its authenticated `HELLO` came back: the
+/// handshake already crossed the path both ways, so no extra round trip.
 pub async fn proven(conn: &mousse_net_io::Connection) -> bool {
-    let within = crate::limits::ms(crate::limits::get().net.io().wake_ping_ms());
-    conn.ping(within).await && !conn.is_closing()
+    conn.hello_minor().await.is_some() && !conn.is_closing()
 }
