@@ -389,7 +389,15 @@ fn plus_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, Val
                 }
                 Err(e) => failure(&id, &e),
             },
-            "plus.unlink" => match plus.unlink().await {
+            "plus.unlink" => match plus
+                .unlink_with(|origin, endpoint| {
+                    shared
+                        .engine
+                        .prune_unlinked_removals(origin, endpoint)
+                        .map_err(|e| crate::plus::Failure::local("state_file", e))
+                })
+                .await
+            {
                 Ok(()) => serde_json::json!({"re": id}),
                 Err(e) => failure(&id, &e),
             },
