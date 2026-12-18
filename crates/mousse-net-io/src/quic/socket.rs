@@ -470,6 +470,9 @@ fn bind_family(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
     if addr.is_ipv6() {
         socket.set_only_v6(true)?;
     }
+    // Kernels may clamp these to the device's socket limits.
+    let _ = socket.set_recv_buffer_size(2 * 1024 * 1024);
+    let _ = socket.set_send_buffer_size(2 * 1024 * 1024);
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     Ok(socket.into())
@@ -708,6 +711,14 @@ impl Socket {
     /// The bound address of a family, binding it if needed.
     pub fn local_addr(&self, ipv6: bool) -> Result<SocketAddr, SocketError> {
         Ok(self.family(ipv6)?.local)
+    }
+
+    /// Effective receive and send buffer sizes, in bytes. Binds the
+    /// family if needed, like [`Socket::local_addr`].
+    pub fn buffer_sizes(&self, ipv6: bool) -> Result<(usize, usize), SocketError> {
+        let family = self.family(ipv6)?;
+        let socket = socket2::SockRef::from(&family.raw);
+        Ok((socket.recv_buffer_size()?, socket.send_buffer_size()?))
     }
 
     /// Send a punch or observation datagram to `to` from the family's

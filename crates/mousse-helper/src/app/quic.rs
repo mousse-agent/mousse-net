@@ -102,6 +102,16 @@ impl Quic {
                 .set_close_sink(Some(Arc::new(|s: &CloseSummary| {
                     applog::line(s.to_string());
                 })));
+            for (family, ipv6) in [("IPv4", false), ("IPv6", true)] {
+                match puncher.socket().buffer_sizes(ipv6) {
+                    Ok((receive, send)) => applog::line(format!(
+                        "direct QUIC {family} UDP buffers: receive={receive} send={send} bytes"
+                    )),
+                    Err(error) => applog::line(format!(
+                        "direct QUIC {family} UDP buffers unavailable: {error}"
+                    )),
+                }
+            }
             #[cfg(debug_assertions)]
             test_cut_file(puncher.socket().clone());
             puncher
