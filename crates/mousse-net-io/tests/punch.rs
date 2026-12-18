@@ -163,6 +163,28 @@ async fn a_punch_gives_a_quic_path_that_carries_the_session() {
     s.host.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quic_initial_echoes_the_host_challenge_without_udp_acks() {
+    let s = setup().await;
+    // The caller can receive the host's challenge, but its standalone
+    // punch pings and ACKs never reach the host.
+    s.caller_punch
+        .socket()
+        .test_refuse(Some(std::io::ErrorKind::PermissionDenied));
+    let (conn, reached) = within(
+        "punch through the Initial",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reached.timing.dials, 1);
+    s.caller.reopened(&conn).unwrap();
+    let mut stream = open_echo(&conn).await;
+    assert_echo(&mut stream, b"authenticated Initial").await;
+    s.host.stop().await;
+}
+
 /// With the host's switch off the stream is refused. Fails under
 /// `punch-ignores-kill-switch`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2270,9 +2292,9 @@ async fn a_route_from_another_interface_gives_pings_without_acks() {
     let phone_side = report_of(&phone_reports, Leg::Caller, mac.host.identity(), 0).await;
     let st = &phone_side.stats;
     assert_eq!(st.targets, 1, "{phone_side}");
-    // Every wave went to the Mac's candidate, no ping-back: the Mac's
-    // pings came from where it said it was.
-    assert_eq!(st.pings_sent, 7, "{phone_side}");
+    // Every wave went to the Mac's candidate. A ping ahead of the relay
+    // answer can also elicit one ping-back to that same address.
+    assert!((7..=8).contains(&st.pings_sent), "{phone_side}");
     assert!(
         st.pings_in >= 1 && st.pings_in_by.lan == st.pings_in,
         "{phone_side}"

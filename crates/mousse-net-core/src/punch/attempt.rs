@@ -11,8 +11,8 @@
 //!   most as many acks per side. A repeated ping nonce is dropped.
 //! - Every ping carries a fresh random nonce; an ack echoes it. A tuple is
 //!   working only after return routability: this side pinged it with nonce
-//!   N and a valid ack with N came back from it. A ping alone never makes a
-//!   tuple working; a valid ping from a new source is pinged back.
+//!   N and a valid proof came back from it, in an ACK or a QUIC Initial.
+//!   A ping alone never makes a tuple working.
 //! - The source of a ping must pass the candidate rules
 //!   ([`check_target`]) before it is acked, pinged back or learned.
 //! - The caller's attempt ends [`ATTEMPT_DEADLINE_MS`] after the offer, or
@@ -27,6 +27,7 @@
 use std::net::SocketAddr;
 
 use rand_core::CryptoRng;
+use subtle::ConstantTimeEq;
 
 use super::candidate::{
     check_candidate, check_target, filter_candidates, loopback_lan, Candidate, CandidateDrop,
@@ -35,7 +36,8 @@ use super::candidate::{
 use super::classify::AddrClass;
 use super::message::{Answer, AnswerStatus, AttemptSecret, Offer, OuterPin, PunchAttemptId};
 use super::packet::{
-    peek_attempt, PacketKind, PunchKeys, PunchPacket, PunchRole, PUNCH_NONCE_LEN, PUNCH_PACKET_LEN,
+    peek_attempt, InitialProof, PacketKind, PunchKeys, PunchPacket, PunchRole, PUNCH_NONCE_LEN,
+    PUNCH_PACKET_LEN,
 };
 use crate::grants::GrantId;
 use crate::time::Millis;
@@ -188,6 +190,15 @@ enum Slot {
 
 /// The ping schedule and packet handling one side runs.
 #[derive(Debug)]
+struct SentPing {
+    to: SocketAddr,
+    nonce: [u8; PUNCH_NONCE_LEN],
+    at: Millis,
+    rtt_ms: Option<u64>,
+    initial: Option<InitialProof>,
+}
+
+#[derive(Debug)]
 struct Pinger {
     role: PunchRole,
     attempt: PunchAttemptId,
@@ -202,8 +213,8 @@ struct Pinger {
     schedule: Vec<(u64, Slot)>,
     next: usize,
     start: Option<Millis>,
-    /// Every ping sent: where to (normalized) and its nonce.
-    sent: Vec<(SocketAddr, [u8; PUNCH_NONCE_LEN])>,
+    /// Every ping sent, with a normalized destination.
+    sent: Vec<SentPing>,
     sent_advertised: usize,
     sent_learned: usize,
     /// Pings sent to each learned slot, ping-back included.
@@ -225,6 +236,7 @@ struct Pinger {
     /// Nonces of the valid pings received: a repeat is dropped.
     seen: Vec<[u8; PUNCH_NONCE_LEN]>,
     working: Vec<SocketAddr>,
+    initial_probes: Vec<(SocketAddr, InitialProof)>,
     learn_cap: usize,
 }
 
@@ -273,6 +285,7 @@ impl Pinger {
             acks_unmatched: 0,
             seen: Vec::new(),
             working: Vec::new(),
+            initial_probes: Vec::new(),
             learn_cap,
         }
     }
@@ -341,6 +354,7 @@ impl Pinger {
         rng: &mut R,
         to: SocketAddr,
         learned: bool,
+        now: Millis,
     ) -> Option<Transmit> {
         if learned {
             if !within(self.sent_learned, MAX_LEARNED_PINGS) {
@@ -355,7 +369,13 @@ impl Pinger {
         }
         let mut nonce = [0u8; PUNCH_NONCE_LEN];
         rng.fill_bytes(&mut nonce);
-        self.sent.push((normalize(to), nonce));
+        self.sent.push(SentPing {
+            to: normalize(to),
+            nonce,
+            at: now,
+            rtt_ms: None,
+            initial: (self.role == PunchRole::Host).then(|| self.keys.initial_proof(&nonce)),
+        });
         self.sent_by.add(to);
         Some(Transmit {
             to,
@@ -374,12 +394,12 @@ impl Pinger {
             }
             self.next += 1;
             let sent = match slot {
-                Slot::Advertised(i) => self.ping(rng, self.targets[i], false),
+                Slot::Advertised(i) => self.ping(rng, self.targets[i], false, now),
                 Slot::Learned(j) => {
                     // Seven pings per learned tuple, its ping-back included.
                     let per_tuple = self.learned_sent.get(j).copied().unwrap_or(0);
                     if within(per_tuple, PING_WAVES_MS.len()) {
-                        let sent = self.ping(rng, self.learned[j], true);
+                        let sent = self.ping(rng, self.learned[j], true, now);
                         if sent.is_some() {
                             self.learned_sent[j] += 1;
                         }
@@ -475,6 +495,13 @@ impl Pinger {
                 self.seen.push(packet.nonce);
                 let source = source.socket_addr();
                 self.pings_in_by.add(source);
+                if self.role == PunchRole::Caller
+                    && self.initial_probes.len() < MAX_CANDIDATES + MAX_LEARNED
+                    && !self.initial_probes.iter().any(|(addr, _)| *addr == source)
+                {
+                    self.initial_probes
+                        .push((source, self.keys.initial_proof(&packet.nonce)));
+                }
                 if within(self.acks, MAX_TOTAL_PINGS) {
                     self.acks += 1;
                     outcome.reply = Some(Transmit {
@@ -486,7 +513,7 @@ impl Pinger {
                     || self.targets.contains(&source)
                     || self.learned.contains(&source);
                 if !known && self.learn_source(source, now) {
-                    outcome.ping_back = self.ping(rng, from, true);
+                    outcome.ping_back = self.ping(rng, from, true, now);
                     if outcome.ping_back.is_some() {
                         if let Some(n) = self.learned_sent.last_mut() {
                             *n += 1;
@@ -496,14 +523,19 @@ impl Pinger {
             }
             PacketKind::Ack => {
                 let from = normalize(from);
-                if !self.sent.contains(&(from, packet.nonce)) {
+                let Some(sent) = self
+                    .sent
+                    .iter_mut()
+                    .find(|ping| ping.to == from && ping.nonce == packet.nonce)
+                else {
                     self.acks_unmatched = self.acks_unmatched.saturating_add(1);
                     return outcome;
-                }
+                };
                 self.acks_in = self.acks_in.saturating_add(1);
                 self.acks_in_by.add(from);
                 if !self.working.contains(&from) && self.working.len() < self.learn_cap {
                     self.working.push(from);
+                    sent.rtt_ms = Some(now.since(sent.at));
                     outcome.learned = Some(from);
                 }
             }
@@ -598,12 +630,33 @@ impl CallerAttempt {
         self.host_pin.as_ref()
     }
 
-    /// The working tuples learned so far, first first, at most
-    /// [`MAX_WORKING`]: the QUIC connect targets. The driver runs at most
+    /// The QUIC connect targets in the order they answered. At most [`MAX_WORKING`]. The driver runs at most
     /// [`MAX_PARALLEL_CONNECTS`] handshakes at a time and takes the next
     /// one when a handshake fails.
     pub fn working(&self) -> &[SocketAddr] {
         &self.pinger.working
+    }
+
+    /// A relayed candidate with a fresh authenticated host ping. The
+    /// Initial can echo that challenge while ordinary pings keep probing.
+    pub fn initial_probe(&self) -> Option<(SocketAddr, InitialProof)> {
+        if self.status != AttemptStatus::Running {
+            return None;
+        }
+        self.pinger
+            .initial_probes
+            .iter()
+            .copied()
+            .find(|(to, _)| self.pinger.targets.contains(to) && !self.pinger.working.contains(to))
+    }
+
+    /// RTT in milliseconds of the first matching ACK received on this tuple.
+    pub fn punch_rtt_ms(&self, to: SocketAddr) -> Option<u64> {
+        self.pinger
+            .sent
+            .iter()
+            .filter(|ping| ping.to == to)
+            .find_map(|ping| ping.rtt_ms)
     }
 
     /// The targets this attempt pings (the host's accepted candidates).
@@ -1043,8 +1096,33 @@ impl HostPunch {
         }
     }
 
-    /// The armed attempt for which `from` is a working tuple (its ack
-    /// echoed one of our pings), if any: QUIC packets from any other source
+    /// Accept a host challenge echoed in a QUIC Initial from its exact tuple.
+    pub fn prove_initial(
+        &mut self,
+        from: SocketAddr,
+        proof: InitialProof,
+        now: Millis,
+    ) -> Option<ArmedInfo> {
+        self.expire(now);
+        let from = normalize(from);
+        if self.armed.iter().any(|a| a.pinger.working.contains(&from)) {
+            return None;
+        }
+        let armed = self.armed.iter_mut().find(|a| {
+            a.pinger.working.len() < a.pinger.learn_cap
+                && a.pinger.sent.iter().any(|ping| {
+                    ping.to == from
+                        && ping
+                            .initial
+                            .is_some_and(|expected| bool::from(expected.ct_eq(&proof)))
+                })
+        })?;
+        armed.pinger.working.push(from);
+        Some(armed.info)
+    }
+
+    /// The armed attempt for which `from` is a working tuple, if any.
+    /// QUIC packets from any other source
     /// are dropped (wire.md 14.2).
     pub fn punched(&self, from: SocketAddr, now: Millis) -> Option<ArmedInfo> {
         let from = normalize(from);
@@ -1157,6 +1235,40 @@ mod tests {
             },
             Millis(now),
         )
+    }
+
+    #[test]
+    fn an_initial_proof_is_bound_to_the_challenged_tuple_and_attempt() {
+        let caller_addr = addr("8.8.4.4:4000");
+        let host_addr = addr("9.9.9.9:4000");
+        let (mut caller, offer) = start(open(), &[Candidate::new(caller_addr)]);
+        let mut host = HostPunch::new();
+        let answer = arm(&mut host, &offer, &[Candidate::new(host_addr)], 0);
+        let mut rng = rng();
+        let ping = host.poll(&mut rng, Millis(0))[0];
+        let _ = caller.on_datagram(&mut rng, host_addr, &ping.packet, Millis(1));
+        assert!(
+            caller.initial_probe().is_none(),
+            "the relayed answer is still required"
+        );
+        caller.on_answer(&answer, Millis(2));
+        let (target, proof) = caller.initial_probe().expect("fresh host challenge");
+        assert_eq!(target, host_addr);
+        assert!(caller.working().is_empty());
+        assert!(host
+            .prove_initial(addr("8.8.4.4:4001"), proof, Millis(3))
+            .is_none());
+        let mut wrong = proof;
+        wrong[0] ^= 1;
+        assert!(host.prove_initial(caller_addr, wrong, Millis(3)).is_none());
+        assert!(host.punched(caller_addr, Millis(3)).is_none());
+        let armed = host.prove_initial(caller_addr, proof, Millis(4)).unwrap();
+        assert_eq!(armed.attempt, offer.attempt);
+        assert_eq!(host.punched(caller_addr, Millis(4)), Some(armed));
+        assert!(host.prove_initial(caller_addr, proof, Millis(5)).is_none());
+        assert!(host
+            .prove_initial(caller_addr, proof, Millis(ARMED_EXPIRY_MS))
+            .is_none());
     }
 
     /// Run a caller to its deadline, polling every millisecond.
@@ -1526,6 +1638,7 @@ mod tests {
         let got = caller.on_datagram(&mut r, addr("9.9.9.9:4000"), &ack.packet, Millis(40));
         assert_eq!(got.learned, Some(addr("9.9.9.9:4000")));
         assert_eq!(caller.working(), [addr("9.9.9.9:4000")]);
+        assert_eq!(caller.punch_rtt_ms(addr("9.9.9.9:4000")), Some(10));
 
         // The caller acks the ping-back; the host learns the real port.
         let reply = caller

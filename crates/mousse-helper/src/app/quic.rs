@@ -1,55 +1,42 @@
-//! Direct QUIC (Phase 7 §5.3, §5.4): a host reached through a relay is
-//! punched to, and a QUIC path that comes up takes over.
+//! Direct QUIC (Phase 7 §5.3, §5.4): one way of the ranked list
+//! ([`super::select`]), cost 2, punched through a live relayed session.
 //!
 //! - **Kill switch.** `MOUSSE_NET_QUIC` (default 1; 0 is the emergency
-//!   kill switch, not a user setting). Off: no [`Puncher`],
-//!   no UDP socket, `mousse-punch` streams are refused (the engine resets
-//!   them), no attempts. On: one [`Puncher`] for the helper; won host-side
+//!   kill switch, not a user setting). Off: no [`Puncher`], no UDP socket,
+//!   `mousse-punch` streams are refused (the engine resets them), no
+//!   attempts. On: one [`Puncher`] for the helper; won host-side
 //!   connections are served as any inbound connection.
-//! - **When.** An attempt starts only once the relayed session is live.
-//!   The first goes at once, then after waits that double from
-//!   `PUNCH_RETRY_FIRST_MS` to `PUNCH_RETRY_MAX_MS`, each within a fifth
-//!   either way, at most `PUNCH_ATTEMPTS_PER_NETWORK` per network. A
-//!   network change or a wake starts them over.
-//! - **Which path.** The LAN wins outright (its probes treat a QUIC path as
-//!   off the LAN). A QUIC path takes over unless the relay's round trip is
-//!   shorter by more than `PUNCH_SWITCH_MARGIN_MS`.
-//! - **Switching.** As every candidate path: `conn.up`, `path.reopen
-//!   {from}`, the app reopens from its cursors with `path.reopened`, and
-//!   only then does the relayed path close with `PATH_REPLACED`. The QUIC
-//!   path has no relay route, so bulk rides it; the relay's bulk companion
-//!   ends with the relayed path. When the QUIC path dies the keeper redials
-//!   relay first, and bulk goes back to a companion.
-//! - **Flaps.** A QUIC path that ends within `LAN_STABLE_MS` holds
-//!   attempts off as LAN flaps do (`LAN_FLAP_COOLDOWN_MS` doubling up to
-//!   `LAN_FLAP_COOLDOWN_MAX_MS`), tracked apart from the LAN.
+//! - **When.** [`super::select::climb`] asks for one [`attempt`] while the
+//!   host is on a dearer way and QUIC is due; a failure backs QUIC off
+//!   there, as any way. A punch learns public addresses through the live
+//!   relayed session, so it needs one: on any other path it fails, with
+//!   that reason.
+//! - **Switching.** As every candidate path: proven by its authenticated `HELLO`,
+//!   `conn.up`, `path.reopen {from}`, the app reopens with
+//!   `path.reopened`, and only then does the relayed path close with
+//!   `PATH_REPLACED`. The QUIC path has no relay route, so bulk rides it.
 
-use std::collections::HashMap;
-use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::punch::{
     classify, AddrClass, Candidate, LanInterface, LanScope, PunchFailure, PUNCH_MIN_MINOR,
 };
+use mousse_net_core::route_select::Way;
 use mousse_net_core::ErrorCode;
 use mousse_net_io::punch::{Leg, Ports, PunchError, PunchReport, Puncher, ViewFn};
 use mousse_net_io::quic::{CloseSummary, Socket, SocketConfig};
 use mousse_net_io::store::short_id;
-use mousse_net_io::upgrade::{
-    jitter, round_trip, FlapLimits, PathFlaps, PathKind, PunchBudgets, PunchLimits,
-};
+use mousse_net_io::store::PeerRecord;
 use mousse_net_io::watch::NetChange;
-use mousse_net_io::{Connection, NetError, RouteClass};
+use mousse_net_io::{Connection, RouteClass};
 use serde_json::json;
-use tokio::sync::watch;
-use tokio::time::Instant;
 
 use super::{paths, Shared};
 use crate::applog;
-use crate::limits::{ms, HelperLimits};
+use crate::limits::HelperLimits;
 
 /// Whether direct QUIC is on. Must-fail control
 /// (`punch-ignores-kill-switch`): it is on whatever the switch says.
@@ -57,25 +44,9 @@ pub fn switched_on(limits: &HelperLimits) -> bool {
     limits.quic() == 1 || cfg!(mousse_control = "punch-ignores-kill-switch")
 }
 
-/// Hands a worker the newest relayed path: `(conn, peer generation)`.
-type Handoff = watch::Sender<(u64, u64)>;
-
 /// The helper's direct QUIC state.
 pub struct Quic {
     puncher: Option<Arc<Puncher>>,
-    flaps: PathFlaps,
-    /// The network generation: a change or a wake bumps it.
-    network: watch::Sender<u64>,
-    /// Each host's punch budget, kept across relay reconnects.
-    budgets: PunchBudgets,
-    /// Each host's punch worker: the newest relayed path `(conn, peer
-    /// generation)` goes to it, tagged with the worker's id.
-    workers: Mutex<HashMap<IdentityPublicKey, (u64, Handoff)>>,
-    next_worker: std::sync::atomic::AtomicU64,
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Quic {
@@ -108,20 +79,21 @@ impl Quic {
         });
         match &puncher {
             None => applog::line("direct QUIC off: MOUSSE_NET_QUIC=0 (kill switch), no UDP socket"),
-            Some(_) => applog::line(format!(
-                "direct QUIC on; local network {}; {}",
-                if limits.quic_lan() == 1 { "on" } else { "off" },
-                view_summary(&interfaces()),
-            )),
+            Some(puncher) => {
+                let buffers = |ipv6| match puncher.socket().buffer_sizes(ipv6) {
+                    Ok((receive, send)) => format!("receive={receive} send={send} bytes"),
+                    Err(error) => format!("unavailable ({error})"),
+                };
+                applog::line(format!(
+                    "direct QUIC on; local network {}; {}; UDP buffers IPv4 {}, IPv6 {}",
+                    if limits.quic_lan() == 1 { "on" } else { "off" },
+                    view_summary(&interfaces()),
+                    buffers(false),
+                    buffers(true),
+                ));
+            }
         }
-        Self {
-            puncher,
-            flaps: PathFlaps::default(),
-            network: watch::channel(0).0,
-            budgets: PunchBudgets::default(),
-            workers: Mutex::default(),
-            next_worker: Default::default(),
-        }
+        Self { puncher }
     }
 
     /// The puncher, while the switch is on.
@@ -132,9 +104,6 @@ impl Quic {
     /// A network change or a wake (§5.4): new socket, attempts cancelled,
     /// and every host's attempts start over.
     pub async fn on_change(&self, change: NetChange) {
-        // The generation moves first: a path that ends from here on ended
-        // with the old network, not as a flap.
-        self.network.send_modify(|g| *g += 1);
         if let Some(puncher) = &self.puncher {
             match change {
                 NetChange::Interfaces => puncher.network_changed(),
@@ -152,69 +121,6 @@ impl Quic {
                 view_summary(&interfaces())
             ));
         }
-    }
-
-    /// The network generation: a change or a wake bumps it.
-    pub fn network_gen(&self) -> u64 {
-        *self.network.borrow()
-    }
-
-    /// A QUIC path to `pin` ended after `lasted`.
-    pub fn down(
-        &self,
-        pin: IdentityPublicKey,
-        lasted: Duration,
-        replaced: bool,
-        net_gen: u64,
-        why: &str,
-        limits: &HelperLimits,
-    ) {
-        // Replaced by a newer path (a LAN path wins over QUIC): not a
-        // flap, so no hold-off, and the log says what happened.
-        if replaced {
-            applog::line(format!(
-                "QUIC path to {} ended after {lasted:?}: replaced by a newer path",
-                short_id(&pin),
-            ));
-            return;
-        }
-        // Published before a local network change or wake: the change
-        // ended it, not the path, so no hold-off on the new network.
-        // Control (tests only): it counts as a flap.
-        if net_gen != self.network_gen() && !cfg!(mousse_control = "punch-flap-on-net-change") {
-            applog::line(format!(
-                "QUIC path to {} ended after {lasted:?} ({why}): the network changed, no hold-off",
-                short_id(&pin),
-            ));
-            return;
-        }
-        // Must-fail control (`punch-no-flap-holdoff`): a flapping QUIC path
-        // is punched again at once.
-        if cfg!(mousse_control = "punch-no-flap-holdoff") {
-            return;
-        }
-        let limits = FlapLimits {
-            stable: ms(limits.lan_stable_ms()),
-            first: ms(limits.lan_flap_cooldown_ms()),
-            longest: ms(limits.lan_flap_cooldown_max_ms()),
-        };
-        match self
-            .flaps
-            .down(pin, PathKind::Quic, lasted, limits, Instant::now)
-        {
-            Some(hold) => applog::line(format!(
-                "QUIC path to {} ended after {lasted:?} ({why}): no punch for {hold:?}",
-                short_id(&pin),
-            )),
-            None => applog::line(format!(
-                "QUIC path to {} ended after {lasted:?} ({why}): no hold-off",
-                short_id(&pin),
-            )),
-        }
-    }
-
-    fn held_off(&self, pin: &IdentityPublicKey, now: Instant) -> Option<Instant> {
-        self.flaps.held_off(pin, PathKind::Quic, now)
     }
 }
 
@@ -512,35 +418,15 @@ pub(super) fn punches_for(role: &str) -> bool {
     super::pairing::role_text(role) == "owner"
 }
 
-/// The punch schedule's limits.
-fn punch_limits(limits: &HelperLimits) -> PunchLimits {
-    PunchLimits {
-        first: ms(limits.punch_retry_first_ms()),
-        longest: ms(limits.punch_retry_max_ms()),
-        per_network: limits.punch_attempts_per_network(),
-    }
-}
-
-/// Whether an attempt may go on a relayed session: only once it is live.
-/// Must-fail control (`punch-races-dial`): an attempt may go before the
-/// relayed session is live.
-fn may_attempt(live: bool) -> bool {
-    live || cfg!(mousse_control = "punch-races-dial")
-}
-
 /// How one attempt ended.
 #[derive(Debug)]
 pub(super) enum Tried {
-    /// The host is moving to the QUIC path.
-    Moved,
-    /// No path: try again on the schedule.
+    /// The host is moving to the QUIC path, published as this number.
+    Moved(u64),
+    /// No path: QUIC backs off.
     Failed,
-    /// Something else was changing the path: look again after this.
-    Later(Duration),
-    /// The host answered busy, with its `retry_after` in seconds.
-    Busy(u64),
-    /// Nothing to punch for (the host has it off, or is too old).
-    Stop,
+    /// Something else was changing the path: look again shortly.
+    Later,
 }
 
 /// The relayed path `relay` to `pin`, while it is the one carrying the
@@ -555,216 +441,6 @@ fn relayed(shared: &Shared, pin: &IdentityPublicKey, relay: u64) -> Option<Arc<C
         return None;
     }
     core.conns.get(&relay).map(|e| e.conn.clone())
-}
-
-/// What a host's punch worker needs from the helper; tests stand in for it.
-pub(super) trait Env: Clone + Send + Sync + 'static {
-    /// A relayed path.
-    type Relay: Send + Sync + 'static;
-    /// The direct QUIC state.
-    fn quic(&self) -> &Quic;
-    /// The punch schedule's limits.
-    fn limits(&self) -> PunchLimits;
-    /// The relayed path `relay` to `pin`, while it carries the host at peer
-    /// generation `gen` and punching may go (not paused).
-    fn relayed(&self, pin: &IdentityPublicKey, relay: u64, gen: u64) -> Option<Self::Relay>;
-    /// Whether the relayed session came live (the host's `HELLO`).
-    fn live(&self, relay: &Self::Relay) -> impl Future<Output = bool> + Send;
-    /// Ends when the relayed path closes.
-    fn closed(&self, relay: &Self::Relay) -> impl Future<Output = ()> + Send;
-    /// One attempt over `conn`, the relayed path `relay`.
-    fn attempt(
-        &self,
-        pin: IdentityPublicKey,
-        relay: u64,
-        gen: u64,
-        conn: &Self::Relay,
-    ) -> impl Future<Output = Tried> + Send;
-}
-
-impl Env for Arc<Shared> {
-    type Relay = Arc<Connection>;
-
-    fn quic(&self) -> &Quic {
-        &self.quic
-    }
-
-    fn limits(&self) -> PunchLimits {
-        punch_limits(&self.limits)
-    }
-
-    fn relayed(&self, pin: &IdentityPublicKey, relay: u64, gen: u64) -> Option<Arc<Connection>> {
-        if self.peer_gen(pin) != gen || self.removal.is_paused() {
-            return None;
-        }
-        relayed(self, pin, relay)
-    }
-
-    async fn live(&self, relay: &Arc<Connection>) -> bool {
-        relay.hello_minor().await.is_some()
-    }
-
-    async fn closed(&self, relay: &Arc<Connection>) {
-        relay.closed().await;
-    }
-
-    async fn attempt(
-        &self,
-        pin: IdentityPublicKey,
-        relay: u64,
-        gen: u64,
-        conn: &Arc<Connection>,
-    ) -> Tried {
-        let Some(puncher) = self.quic.puncher().cloned() else {
-            return Tried::Stop;
-        };
-        attempt(self, &puncher, pin, relay, conn, gen).await
-    }
-}
-
-/// Punch to `pin` while the relayed path `relay` carries it (published at
-/// peer generation `gen`). One worker runs per host: a newer relayed path
-/// is handed to the running one, which moves to it.
-pub fn upgrade(shared: &Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u64) {
-    if shared.quic.puncher().is_some() {
-        on_relayed(shared, pin, relay, gen);
-    }
-}
-
-/// Hand the relayed path `(relay, gen)` to `pin`'s worker, starting one if
-/// none runs.
-pub(super) fn on_relayed<E: Env>(env: &E, pin: IdentityPublicKey, relay: u64, gen: u64) {
-    let quic = env.quic();
-    let mut workers = lock(&quic.workers);
-    if let Some((_, tx)) = workers.get(&pin) {
-        tx.send_replace((relay, gen));
-        return;
-    }
-    let id = quic
-        .next_worker
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (tx, rx) = watch::channel((relay, gen));
-    workers.insert(pin, (id, tx));
-    drop(workers);
-    tokio::spawn(work(env.clone(), pin, id, rx));
-}
-
-/// The worker `id` for `pin` ends, unless a newer relayed path was handed
-/// to it meanwhile: checked under the registry lock, so a handoff is never
-/// lost between the check and the exit.
-fn may_end(
-    quic: &Quic,
-    pin: &IdentityPublicKey,
-    id: u64,
-    rx: &watch::Receiver<(u64, u64)>,
-) -> bool {
-    let mut workers = lock(&quic.workers);
-    if rx.has_changed().unwrap_or(false) {
-        return false;
-    }
-    if workers.get(pin).is_some_and(|(i, _)| *i == id) {
-        workers.remove(pin);
-    }
-    true
-}
-
-/// One host's punch worker, on the [`PunchSchedule`] kept in
-/// [`Quic::budgets`].
-///
-/// [`PunchSchedule`]: mousse_net_io::upgrade::PunchSchedule
-async fn work<E: Env>(
-    env: E,
-    pin: IdentityPublicKey,
-    id: u64,
-    mut rx: watch::Receiver<(u64, u64)>,
-) {
-    // Whatever way the worker ends (even a panic), its entry goes.
-    struct Done<'a>(&'a Quic, IdentityPublicKey, u64);
-    impl Drop for Done<'_> {
-        fn drop(&mut self) {
-            let mut workers = lock(&self.0.workers);
-            if workers.get(&self.1).is_some_and(|(i, _)| *i == self.2) {
-                workers.remove(&self.1);
-            }
-        }
-    }
-    let quic = env.quic();
-    let _done = Done(quic, pin, id);
-    let limits = env.limits();
-    let mut network = quic.network.subscribe();
-    'relay: loop {
-        let (relay, gen) = *rx.borrow_and_update();
-        // Waits on this relayed path until it ends, then may hand over.
-        'path: {
-            let Some(conn) = env.relayed(&pin, relay, gen) else {
-                break 'path;
-            };
-            // Under `punch-races-dial` nothing waits for the `HELLO`.
-            let live = if may_attempt(false) {
-                false
-            } else {
-                tokio::select! {
-                    live = env.live(&conn) => live,
-                    () = env.closed(&conn) => break 'path,
-                    _ = rx.changed() => continue 'relay,
-                }
-            };
-            loop {
-                // The relayed leg may have gone, or a direct path come up,
-                // while we waited.
-                if env.relayed(&pin, relay, gen).is_none() {
-                    break 'path;
-                }
-                let now = Instant::now();
-                let net = *network.borrow_and_update();
-                let due = if may_attempt(live) {
-                    quic.budgets
-                        .with(pin, net, limits, |s| s.due(now))
-                        .flatten()
-                } else {
-                    None
-                };
-                let at = match (due, quic.held_off(&pin, now)) {
-                    (Some(due), Some(held)) => Some(due.max(held)),
-                    (due, _) => due,
-                };
-                if at.is_none_or(|at| at > now) {
-                    let sleep = async {
-                        match at {
-                            Some(at) => tokio::time::sleep_until(at).await,
-                            None => std::future::pending().await,
-                        }
-                    };
-                    tokio::select! {
-                        // A newer network: its budget starts over.
-                        _ = network.changed() => {}
-                        () = sleep => {}
-                        () = env.closed(&conn) => break 'path,
-                        _ = rx.changed() => continue 'relay,
-                    }
-                    continue;
-                }
-                let tried = env.attempt(pin, relay, gen, &conn).await;
-                let now = Instant::now();
-                quic.budgets.with(pin, net, limits, |s| match tried {
-                    Tried::Moved => s.moved(),
-                    Tried::Failed => s.failed(now),
-                    Tried::Later(wait) => s.later(now, jitter(wait)),
-                    Tried::Busy(secs) => s.busy(now, secs),
-                    Tried::Stop => {}
-                });
-                match tried {
-                    Tried::Moved | Tried::Stop => break 'path,
-                    // A newer relayed path came during the attempt.
-                    _ if rx.has_changed().unwrap_or(false) => continue 'relay,
-                    _ => {}
-                }
-            }
-        }
-        if may_end(quic, &pin, id, &rx) {
-            return;
-        }
-    }
 }
 
 /// Why a punch found no QUIC path, as `path.direct` names it: `off` (off
@@ -799,108 +475,116 @@ pub(super) fn punch_miss(e: &PunchError) -> paths::DirectMiss {
     }
 }
 
-/// One attempt over the relayed path `relay` (`relayed`).
-async fn attempt(
+/// The reason an added QUIC route shows when no relayed session carries the
+/// host: a punch learns this computer's and the host's public addresses
+/// through one.
+pub const NEEDS_RELAY: &str =
+    "Direct QUIC needs a relay route to find public addresses; add a relay route too";
+
+/// One attempt from the path `from` to `pin` (on `on`), published at peer
+/// generation `gen`.
+pub(super) async fn attempt(
     shared: &Arc<Shared>,
-    puncher: &Puncher,
     pin: IdentityPublicKey,
-    relay: u64,
-    relayed: &Connection,
+    from: u64,
     gen: u64,
+    on: Way,
+    record: &PeerRecord,
 ) -> Tried {
-    let busy = Tried::Later(Duration::from_millis(500));
-    // One path change at a time: the keeper's dials, renewals, the LAN
-    // probes and the relay's own upgrade.
-    let Ok(_dial) = shared.keep.lock_for(pin).try_lock_owned() else {
-        return busy;
-    };
-    let Some(_turn) = shared.caller.try_path_turn(&pin) else {
-        return busy;
-    };
-    let Ok(record) = paths::find_peer(shared, &pin) else {
-        return Tried::Stop;
-    };
-    if !punches_for(&record.role) {
-        return Tried::Stop;
-    }
-    if self::relayed(shared, &pin, relay).is_none() {
-        return Tried::Stop;
-    }
-    // If the explicit route became reachable since the relay connected,
-    // publish it before spending the punch budget.
-    match paths::preferred_tunnel(shared, &record, pin).await {
-        Some(Ok((conn, used))) => {
-            paths::switch_to(shared, pin, relay, (gen, None), conn, &used, &record);
-            return Tried::Stop;
-        }
-        Some(Err(NetError::Closed(_) | NetError::Version { .. })) => return Tried::Stop,
-        _ => {}
-    }
     let net_gen = shared.net_gen();
-    let (conn, reached) = match puncher.punch(&shared.caller, relayed, pin).await {
-        Ok(won) => won,
-        Err(e @ PunchError::Busy(secs)) => {
-            // The host answered that it is busy: this try ended, the next
-            // comes when it said.
-            paths::direct_missed(shared, &pin, relay, net_gen, punch_miss(&e));
-            return Tried::Busy(secs);
-        }
-        Err(e @ (PunchError::Disabled | PunchError::HostDisabled | PunchError::Unsupported)) => {
-            applog::line(format!("no direct QUIC to {}: {e}", short_id(&pin)));
-            paths::direct_missed(shared, &pin, relay, net_gen, punch_miss(&e));
-            return Tried::Stop;
-        }
-        Err(e) => {
-            applog::line(format!("no direct QUIC to {} yet: {e}", short_id(&pin)));
-            paths::direct_missed(shared, &pin, relay, net_gen, punch_miss(&e));
-            return Tried::Failed;
-        }
+    let miss = |why: &str, reason: &str| paths::DirectMiss {
+        kind: "quic",
+        why: why.into(),
+        reason: reason.into(),
+        direct: None,
+        relay: None,
+        route: None,
     };
-    let within = ms(crate::limits::get().net.io().wake_ping_ms());
-    // Step 1 and HELLO are followed by three fresh round trips on the
-    // candidate. Keep the relay current throughout that proof.
-    if round_trip(&conn, within).await.is_none() || conn.is_closing() {
+    let Some(puncher) = shared.quic.puncher().cloned() else {
         paths::direct_missed(
             shared,
             &pin,
-            relay,
+            from,
+            net_gen,
+            miss("off", "direct QUIC is off"),
+        );
+        return Tried::Failed;
+    };
+    if !punches_for(&record.role) {
+        return Tried::Failed;
+    }
+    let relayed = match self::relayed(shared, &pin, from) {
+        Some(conn) if on == Way::Relay => conn,
+        _ => {
+            paths::direct_missed(
+                shared,
+                &pin,
+                from,
+                net_gen,
+                miss("needs_relay", NEEDS_RELAY),
+            );
+            return Tried::Failed;
+        }
+    };
+    // Live: the host's `HELLO` came back on the relayed session. Must-fail
+    // control (`punch-races-dial`): an attempt may go before it is.
+    if !cfg!(mousse_control = "punch-races-dial") && relayed.hello_minor().await.is_none() {
+        return Tried::Failed;
+    }
+    // One path change at a time: the keeper's dials, renewals and the
+    // climb's own searches.
+    let Ok(_dial) = shared.keep.lock_for(pin).try_lock_owned() else {
+        return Tried::Later;
+    };
+    let Some(_turn) = shared.caller.try_path_turn(&pin) else {
+        return Tried::Later;
+    };
+    let (conn, reached) = match puncher.punch(&shared.caller, &relayed, pin).await {
+        Ok(won) => won,
+        Err(e @ PunchError::Busy(_)) => {
+            paths::direct_missed(shared, &pin, from, net_gen, punch_miss(&e));
+            return Tried::Later;
+        }
+        Err(e) => {
+            applog::line(format!("no direct QUIC to {} yet: {e}", short_id(&pin)));
+            paths::direct_missed(shared, &pin, from, net_gen, punch_miss(&e));
+            return Tried::Failed;
+        }
+    };
+    // Proven before the relay stops being current.
+    if !super::select::proven(&conn).await {
+        paths::direct_missed(
+            shared,
+            &pin,
+            from,
             net_gen,
             paths::DirectMiss {
-                kind: "quic",
-                why: "no_answer".into(),
-                reason: paths::kept_reason("direct QUIC", None),
-                direct: None,
-                relay: None,
                 route: Some(json!({"kind": "quic", "class": "quic"})),
+                ..miss(
+                    "no_answer",
+                    "direct QUIC came up but its HELLO did not complete",
+                )
             },
         );
         conn.close(ErrorCode::NoError);
         return Tried::Failed;
     }
-    if self::relayed(shared, &pin, relay).is_none() || shared.net_gen() != net_gen {
+    if self::relayed(shared, &pin, from).is_none() || shared.net_gen() != net_gen {
         conn.close(ErrorCode::Cancelled);
-        return Tried::Stop;
+        return Tried::Later;
     }
     let policy = shared.caller.addr_policy();
     let class = RouteClass::of_tcp(policy.class_of(reached.addr));
     let route = json!({"kind": "quic", "class": class.name()});
     let shown = format!("quic://{}", reached.addr);
-    let Some(no) = paths::announce(
-        shared,
-        pin,
-        relay,
-        (gen, None),
-        conn,
-        route,
-        &shown,
-        &record,
-    ) else {
-        return Tried::Stop;
+    let Some(no) = paths::announce(shared, pin, from, (gen, None), conn, route, &shown, record)
+    else {
+        return Tried::Later;
     };
     // Must-fail control (`punch-bulk-stays-on-relay`): bulk on the QUIC
     // path still goes through the relay's companion.
     if cfg!(mousse_control = "punch-bulk-stays-on-relay") {
-        if let Some(route) = relayed_route(shared, relay) {
+        if let Some(route) = relayed_route(shared, from) {
             shared.set_via(no, route);
         }
     }
@@ -917,7 +601,7 @@ async fn attempt(
             let _ = shared.caller.reopened(&conn);
         }
     }
-    Tried::Moved
+    Tried::Moved(no)
 }
 
 /// The relay route of the relayed path `relay`, while it is up.
@@ -1194,93 +878,6 @@ mod tests {
     /// No attempt before the relayed session is live. Fails under
     /// `punch-races-dial`.
     #[test]
-    fn no_attempt_before_the_relayed_session_is_live() {
-        assert!(!may_attempt(false), "an attempt raced the relayed dial");
-        assert!(may_attempt(true));
-    }
-
-    #[test]
-    fn punch_limits_follow_the_helper_limits() {
-        let l = limits();
-        let p = punch_limits(&l);
-        assert_eq!(p.first, ms(l.punch_retry_first_ms()));
-        assert_eq!(p.longest, ms(l.punch_retry_max_ms()));
-        assert_eq!(p.per_network, l.punch_attempts_per_network());
-    }
-
-    /// A QUIC path that flaps holds attempts off, apart from the LAN.
-    /// Fails under `punch-no-flap-holdoff`.
-    #[test]
-    fn a_flapping_quic_path_is_held_off() {
-        let l = limits();
-        let quic = Quic {
-            puncher: None,
-            flaps: PathFlaps::default(),
-            network: watch::channel(0).0,
-            budgets: PunchBudgets::default(),
-            workers: Mutex::default(),
-            next_worker: Default::default(),
-        };
-        let pin =
-            mousse_net_core::identity::SoftwareKey::generate(&mut mousse_net_io::rng::os_rng())
-                .public_key();
-        quic.down(pin, Duration::from_millis(10), false, 0, "unresponsive", &l);
-        let now = Instant::now();
-        let held = quic.held_off(&pin, now).expect("no hold-off after a flap");
-        assert!(held >= now + ms(l.lan_flap_cooldown_ms()) - Duration::from_secs(1));
-        assert_eq!(quic.flaps.held_off(&pin, PathKind::Lan, now), None);
-        // A stable path forgets it.
-        quic.down(pin, ms(l.lan_stable_ms()), false, 0, "unresponsive", &l);
-        assert_eq!(quic.held_off(&pin, now), None);
-    }
-
-    /// A QUIC path that ends because of a local network change (or a
-    /// wake) is not a flap: no hold-off on the new network. One that ends
-    /// on the same network still is. Fails under
-    /// `punch-flap-on-net-change`.
-    #[tokio::test]
-    async fn a_network_change_drop_records_no_flap() {
-        let l = limits();
-        let quic = Quic {
-            puncher: None,
-            flaps: PathFlaps::default(),
-            network: watch::channel(0).0,
-            budgets: PunchBudgets::default(),
-            workers: Mutex::default(),
-            next_worker: Default::default(),
-        };
-        let pin =
-            mousse_net_core::identity::SoftwareKey::generate(&mut mousse_net_io::rng::os_rng())
-                .public_key();
-        let published = quic.network_gen();
-        quic.on_change(NetChange::Interfaces).await;
-        quic.down(
-            pin,
-            Duration::from_millis(10),
-            false,
-            published,
-            "unresponsive",
-            &l,
-        );
-        let now = Instant::now();
-        assert_eq!(
-            quic.held_off(&pin, now),
-            None,
-            "a network change counted as a flap"
-        );
-        // A path published on the new network that flaps is held off.
-        quic.down(
-            pin,
-            Duration::from_millis(10),
-            false,
-            quic.network_gen(),
-            "unresponsive",
-            &l,
-        );
-        assert!(quic.held_off(&pin, now).is_some());
-    }
-
-    #[test]
     fn only_owner_grants_punch() {
         assert!(punches_for("owner"));
         assert!(punches_for("Role(\"owner\")"));
@@ -1306,202 +903,6 @@ mod tests {
         let off = limits().with_overrides(&[("QUIC", 0)]).unwrap();
         assert!(!switched_on(&off));
     }
-
-    /// Stands in for the helper: relayed paths that can be opened and
-    /// closed, a `HELLO` that takes 2 s, and attempts that fail and are
-    /// logged.
-    #[derive(Clone)]
-    struct Stub(Arc<StubState>);
-
-    struct StubState {
-        quic: Quic,
-        limits: PunchLimits,
-        paths: Mutex<HashMap<u64, watch::Sender<bool>>>,
-        attempts: Mutex<Vec<(Instant, u64)>>,
-        /// Calls to `relayed`: the worker looks once per wakeup.
-        looks: std::sync::atomic::AtomicU64,
-        /// The worker looked far more often than a schedule allows: it
-        /// spun, and was stopped.
-        spun: std::sync::atomic::AtomicBool,
-    }
-
-    const HELLO: Duration = Duration::from_secs(2);
-
-    impl Stub {
-        fn new(limits: PunchLimits) -> Self {
-            Self(Arc::new(StubState {
-                quic: Quic {
-                    puncher: None,
-                    flaps: PathFlaps::default(),
-                    network: watch::channel(0).0,
-                    budgets: PunchBudgets::default(),
-                    workers: Mutex::default(),
-                    next_worker: Default::default(),
-                },
-                limits,
-                paths: Mutex::default(),
-                attempts: Mutex::default(),
-                looks: Default::default(),
-                spun: Default::default(),
-            }))
-        }
-
-        fn up(&self, relay: u64) {
-            lock(&self.0.paths).insert(relay, watch::channel(true).0);
-        }
-
-        fn down(&self, relay: u64) {
-            if let Some(tx) = lock(&self.0.paths).remove(&relay) {
-                tx.send_replace(false);
-            }
-        }
-
-        fn spun(&self) -> bool {
-            self.0.spun.load(std::sync::atomic::Ordering::Relaxed)
-        }
-
-        fn attempts(&self) -> Vec<(Instant, u64)> {
-            lock(&self.0.attempts).clone()
-        }
-    }
-
-    impl Env for Stub {
-        type Relay = watch::Receiver<bool>;
-
-        fn quic(&self) -> &Quic {
-            &self.0.quic
-        }
-
-        fn limits(&self) -> PunchLimits {
-            self.0.limits
-        }
-
-        fn relayed(&self, _: &IdentityPublicKey, relay: u64, _: u64) -> Option<Self::Relay> {
-            use std::sync::atomic::Ordering;
-            // A worker that never waits would spin forever under the paused
-            // clock: past the bound, end it (a panic here would be lost).
-            if self.0.looks.fetch_add(1, Ordering::Relaxed) >= 100 {
-                self.0.spun.store(true, Ordering::Relaxed);
-                return None;
-            }
-            lock(&self.0.paths)
-                .get(&relay)
-                .map(watch::Sender::subscribe)
-        }
-
-        async fn live(&self, _: &Self::Relay) -> bool {
-            tokio::time::sleep(HELLO).await;
-            true
-        }
-
-        async fn closed(&self, relay: &Self::Relay) {
-            let mut relay = relay.clone();
-            let _ = relay.wait_for(|up| !*up).await;
-        }
-
-        async fn attempt(
-            &self,
-            _: IdentityPublicKey,
-            relay: u64,
-            _: u64,
-            _: &Self::Relay,
-        ) -> Tried {
-            lock(&self.0.attempts).push((Instant::now(), relay));
-            Tried::Failed
-        }
-    }
-
-    fn pin() -> IdentityPublicKey {
-        mousse_net_core::identity::SoftwareKey::generate(&mut mousse_net_io::rng::os_rng())
-            .public_key()
-    }
-
-    const HOUR: Duration = Duration::from_secs(3600);
-
-    /// The gaps between `attempts` are the doubling waits `expected`
-    /// (seconds), each within a fifth either way.
-    fn assert_gaps(attempts: &[(Instant, u64)], expected: &[u64]) {
-        assert_eq!(attempts.len(), expected.len() + 1, "{attempts:?}");
-        for (pair, secs) in attempts.windows(2).zip(expected) {
-            let gap = pair[1].0 - pair[0].0;
-            let want = Duration::from_secs(*secs);
-            assert!(
-                gap >= want * 4 / 5 && gap <= want * 6 / 5,
-                "gap {gap:?}, expected {want:?} within a fifth"
-            );
-        }
-    }
-
-    /// With the default limits: the first attempt once the relayed session
-    /// is live, then 30 s doubling, at most 5 per network, also across a
-    /// relay reconnect; a network change starts over at once.
-    #[tokio::test(start_paused = true)]
-    async fn retries_back_off_and_stop_at_the_cap() {
-        let l = limits();
-        let stub = Stub::new(punch_limits(&l));
-        let pin = pin();
-        let start = Instant::now();
-        stub.up(1);
-        on_relayed(&stub, pin, 1, 0);
-        tokio::time::sleep(HOUR).await;
-        assert!(!stub.spun(), "the worker spun without waiting");
-        let attempts = stub.attempts();
-        assert_eq!(attempts[0].0, start + HELLO, "not at once once live");
-        assert_gaps(&attempts, &[30, 60, 120, 240]);
-        // The relay reconnects: a new worker, the same budget.
-        stub.down(1);
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert!(lock(&stub.0.quic.workers).is_empty(), "the worker stayed");
-        stub.up(2);
-        on_relayed(&stub, pin, 2, 0);
-        tokio::time::sleep(HOUR).await;
-        assert!(!stub.spun(), "the worker spun without waiting");
-        assert_eq!(stub.attempts().len(), 5, "a reconnect reset the budget");
-        // A network change starts over at once.
-        let changed = Instant::now();
-        stub.0.quic.on_change(NetChange::Interfaces).await;
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let attempts = stub.attempts();
-        assert_eq!(attempts.len(), 6);
-        assert_eq!(attempts[5], (changed, 2));
-    }
-
-    /// Waits stop doubling at `PUNCH_RETRY_MAX_MS`.
-    #[tokio::test(start_paused = true)]
-    async fn retries_wait_at_most_the_longest() {
-        let stub = Stub::new(PunchLimits {
-            first: Duration::from_secs(120),
-            longest: Duration::from_secs(300),
-            per_network: 5,
-        });
-        stub.up(1);
-        on_relayed(&stub, pin(), 1, 0);
-        tokio::time::sleep(HOUR).await;
-        assert!(!stub.spun(), "the worker spun without waiting");
-        assert_gaps(&stub.attempts(), &[120, 240, 300, 300]);
-    }
-
-    /// A relay that reconnects at once, before the old worker noticed,
-    /// hands over to the running worker, which keeps the backoff.
-    #[tokio::test(start_paused = true)]
-    async fn a_rapid_reconnect_moves_the_worker_to_the_new_relay() {
-        let stub = Stub::new(punch_limits(&limits()));
-        let pin = pin();
-        stub.up(1);
-        on_relayed(&stub, pin, 1, 0);
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        assert_eq!(stub.attempts().len(), 1);
-        stub.down(1);
-        stub.up(2);
-        on_relayed(&stub, pin, 2, 0);
-        tokio::time::sleep(HOUR).await;
-        assert!(!stub.spun(), "the worker spun without waiting");
-        let attempts = stub.attempts();
-        assert_eq!(attempts.len(), 5, "{attempts:?}");
-        assert!(attempts[1..].iter().all(|(_, relay)| *relay == 2));
-        // The backoff carried on: the second attempt waited ~30 s, not 0.
-        assert!(attempts[1].0 - attempts[0].0 >= Duration::from_secs(24));
-    }
 }
 
 #[cfg(test)]
@@ -1520,7 +921,5 @@ mod miss_tests {
         let late = punch_miss(&PunchError::TimedOut);
         assert_eq!(late.why, "quic_timeout");
         assert_eq!(late.reason, "the direct QUIC connection timed out");
-        assert_ne!(late.why, paths::kept_why(None));
-        assert_ne!(silent.why, paths::kept_why(None));
     }
 }

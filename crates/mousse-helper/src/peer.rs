@@ -434,7 +434,7 @@ pub async fn join(
         println!("joining; the host owner is asked to confirm");
     }
     let candidates: Vec<JoinRoute> = candidates.into_iter().map(JoinRoute::Local).collect();
-    let (conn, record, already_paired, _) = join_routes(
+    let (conn, record, already_paired, reached) = join_routes(
         &side.caller,
         &side.peers(),
         ticket,
@@ -448,6 +448,11 @@ pub async fn join(
         || true,
     )
     .await?;
+    let over = match &reached {
+        JoinedVia::Local(reached) => reached.route.uri(),
+        JoinedVia::Relay(route) => route.endpoint.destination(),
+    };
+    let approved = mousse_net_core::route_select::added_at_pairing(&approved, &over);
     if !already_paired && !approved.is_empty() {
         store_approvals(&side.peers(), ticket, &approved)
             .map_err(|e| Failure::new(e.to_string(), "store"))?;
@@ -773,7 +778,11 @@ fn finish_link(
         host_identity: identity,
         outcome: COMPLETION_PAIRED.into(),
         peer: peer.clone(),
-        approvals: ticket_approvals(ticket, approved, now),
+        approvals: ticket_approvals(
+            ticket,
+            &mousse_net_core::route_select::added_at_pairing(approved, hint),
+            now,
+        ),
         expires_at: ticket.expires_at.secs(),
         at: now,
         relay: link.relay.clone().map(|mut relay| {

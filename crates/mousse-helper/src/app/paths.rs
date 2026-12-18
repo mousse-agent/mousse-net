@@ -58,13 +58,13 @@ use std::time::Duration;
 
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::pairing::Route;
+use mousse_net_core::route_select::{Step, Way};
 use mousse_net_io::discovery::{BrowseSource, CachedBrowse};
 use mousse_net_io::pipe::{AddrPolicy, LocalRoute, RouteKind};
 use mousse_net_io::store::{
     hex, identity_from_hex, short_id, Approval, ApprovalStore, PeerRecord, PeerStore,
-    APPROVAL_SOURCE_OWNER,
+    APPROVAL_SOURCE_OWNER, APPROVAL_SOURCE_REMOVED,
 };
-use mousse_net_io::upgrade::{direct_wins, round_trip};
 use mousse_net_io::{CandidateSource, Connection, NetError, Reached, Search};
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
@@ -296,14 +296,14 @@ pub fn parse_owner_routes(
 }
 
 /// What may be dialled for one peer beyond the automatic rule.
-struct Allowed {
+pub(super) struct Allowed {
     approvals: Vec<Approval>,
     /// The control build counts a 1.0 store's routes as approved.
     trust_stored: bool,
 }
 
 impl Allowed {
-    fn load(dir: &Path) -> Self {
+    pub(super) fn load(dir: &Path) -> Self {
         let store = ApprovalStore::in_dir(dir);
         Self {
             approvals: store.load().unwrap_or_default(),
@@ -311,20 +311,35 @@ impl Allowed {
         }
     }
 
+    /// Whether the owner removed `destination` for the peer `identity`.
+    /// A removed route is never dialled, whoever supplies it again: a new
+    /// manifest, a pairing, the browse or the last working route.
+    pub(super) fn removed(&self, identity: &str, destination: &str) -> bool {
+        self.approvals.iter().any(|a| {
+            a.identity == identity
+                && a.destination == destination
+                && a.source == APPROVAL_SOURCE_REMOVED
+        })
+    }
+
     /// Whether `route` may be dialled for the peer `identity`.
     fn allows(&self, policy: &AddrPolicy, identity: &str, route: &LocalRoute) -> bool {
+        let uri = route.uri();
+        if self.removed(identity, &uri) {
+            return false;
+        }
         if policy.automatic(route) {
             return true;
         }
         if policy.names_forbidden(route) {
             return false;
         }
-        let uri = route.uri();
         self.trust_stored
-            || self
-                .approvals
-                .iter()
-                .any(|a| a.identity == identity && a.destination == uri)
+            || self.approvals.iter().any(|a| {
+                a.identity == identity
+                    && a.destination == uri
+                    && a.source != APPROVAL_SOURCE_REMOVED
+            })
     }
 }
 
@@ -374,27 +389,35 @@ pub fn stored_search(policy: &AddrPolicy, dir: &Path, record: &PeerRecord) -> Se
 /// and a new browse's as they arrive. Only hosts under the automatic rule
 /// (a LAN address) count. Without a browse source (LAN off, or a loopback
 /// helper) nothing is browsed.
-pub fn with_browse(
+pub(super) fn with_browse(
     mut search: Search,
     policy: &AddrPolicy,
     browse: Option<&Arc<CachedBrowse>>,
+    allowed: &Allowed,
+    identity: &str,
 ) -> Search {
     let Some(browse) = browse.filter(|_| !cfg!(mousse_control = "no-rediscovery")) else {
         return search;
     };
     for addr in browse.cached().unwrap_or_default() {
         let route = LocalRoute::tcp(addr);
-        if policy.automatic(&route) && !search.candidates.contains(&route) {
+        if allowed.allows(policy, identity, &route) && !search.candidates.contains(&route) {
             search.candidates.push(route);
         }
     }
+    let removed: Vec<String> = allowed
+        .approvals
+        .iter()
+        .filter(|a| a.identity == identity && a.source == APPROVAL_SOURCE_REMOVED)
+        .map(|a| a.destination.clone())
+        .collect();
     let (browse, policy) = (browse.clone(), policy.clone());
     search.later = Some(Box::pin(async move {
         match browse.addresses().await {
             Ok(found) => found
                 .into_iter()
                 .map(LocalRoute::tcp)
-                .filter(|r| policy.automatic(r))
+                .filter(|r| policy.automatic(r) && !removed.contains(&r.uri()))
                 .collect(),
             Err(e) => {
                 applog::line(format!("browse failed: {e}"));
@@ -411,8 +434,6 @@ pub struct StoreCandidates {
     pub dir: PathBuf,
     pub policy: AddrPolicy,
     pub browse: Option<Arc<CachedBrowse>>,
-    /// A host whose LAN keeps dropping dials it after its tailnet.
-    pub flaps: Arc<super::LanFlaps>,
 }
 
 impl CandidateSource for StoreCandidates {
@@ -424,10 +445,13 @@ impl CandidateSource for StoreCandidates {
             .and_then(|peers| peers.into_iter().find(|p| p.identity == key))
             .map(|record| stored_search(&self.policy, &self.dir, &record));
         match stored {
-            Some(search) => Search {
-                lan_demoted: self.flaps.cooling(pin),
-                ..with_browse(search, &self.policy, self.browse.as_ref())
-            },
+            Some(search) => with_browse(
+                search,
+                &self.policy,
+                self.browse.as_ref(),
+                &Allowed::load(&self.dir),
+                &key,
+            ),
             // Not paired any more: nothing to dial.
             None => Search::default(),
         }
@@ -463,55 +487,69 @@ enum Via {
     Relay(super::relay::Candidate),
 }
 
-/// Reach `record`'s host. Relay first: a host with a relay route is
-/// reached through the relay, which comes up quickly and reliably, and
-/// [`upgrade`] then tries its own routes in the background. A relay that
-/// has not passed step 1 within `RELAY_HEAD_START_MS` races the host's
-/// own routes ([`relay_first`]). Without a relay route, or if every relay
-/// route fails, its own routes and the browse, then its relay routes again
-/// once its directory slot was read (Phase 3 B.6, B.11). A refusal by the
+/// Reach `record`'s host on its ways in cost order
+/// ([`super::select`]): its own routes as one search (which dials them
+/// cheapest class first), then its relay routes, then once more after its
+/// directory slot was read (a moved relay, Phase 4 §B.12). Ways backing
+/// off after a failure are skipped while another is due. A refusal by the
 /// host itself ends it.
 async fn reach(shared: &Shared, record: &PeerRecord) -> Result<(Connection, Via), NetError> {
     let pin = record.pin()?;
-    if let Some(result) = preferred_tunnel(shared, record, pin).await {
-        match result {
-            Ok((conn, reached)) => return Ok((conn, Via::Local(reached))),
-            Err(e @ (NetError::Closed(_) | NetError::Version { .. })) => return Err(e),
-            Err(_) => {}
-        }
-    }
-    let mut searched = None;
-    // Whether the relay routes were tried just now.
-    let mut skip_relay = false;
-    if !super::relay::candidates(shared, &pin).is_empty() {
-        match relay_first(shared, record, pin).await {
-            Raced::Up(up) => return Ok(*up),
-            Raced::Refused(e) => return Err(e),
-            Raced::Failed { local, relay_done } => {
-                searched = local;
-                skip_relay = relay_done;
-            }
-        }
-    }
-    let local = match searched {
-        Some(e) => Err(e),
-        None => reach_local(shared, record).await,
-    };
-    let first = match local {
-        Ok((conn, used)) => return Ok((conn, Via::Local(used))),
-        Err(e @ (NetError::Closed(_) | NetError::Version { .. })) => return Err(e),
-        Err(e) => e,
-    };
     let mut read_slot = false;
     loop {
-        if !std::mem::take(&mut skip_relay) && !super::relay::candidates(shared, &pin).is_empty() {
+        let local = local_search(shared, record, &pin);
+        let ways = super::select::ways(shared, record, &local);
+        let now = super::select::now_ms();
+        let order = shared
+            .select
+            .with(pin, ways, super::select::backoff(shared), |s| {
+                match s.step(now) {
+                    Step::Dial(order) => order,
+                    // An explicit dial or the keeper's retry: every way.
+                    _ => s
+                        .allowed()
+                        .iter()
+                        .copied()
+                        .filter(|w| w.dialled())
+                        .collect(),
+                }
+            });
+        let failed = |ways: &[Way]| {
+            let now = super::select::now_ms();
+            shared.select.update(&pin, |s| {
+                for way in ways {
+                    s.failed(*way, now);
+                }
+            });
+        };
+        let direct: Vec<Way> = order.iter().copied().filter(|w| *w != Way::Relay).collect();
+        let mut last = None;
+        if !direct.is_empty() && !read_slot {
+            match shared
+                .caller
+                .search(super::select::only(shared, local, &direct), pin)
+                .await
+            {
+                Ok((conn, used)) => return Ok((conn, Via::Local(used))),
+                Err(e @ (NetError::Closed(_) | NetError::Version { .. })) => return Err(e),
+                Err(e) => {
+                    failed(&direct);
+                    last = Some(e);
+                }
+            }
+        }
+        if order.contains(&Way::Relay) {
             match super::relay::reach(shared, &pin).await {
                 Ok((conn, route)) => return Ok((conn, Via::Relay(route))),
                 Err(e) if super::relay::host_refused(&e) => return Err(e),
-                Err(_) => {}
+                Err(e) => {
+                    failed(&[Way::Relay]);
+                    last = Some(e);
+                }
             }
         }
-        // Every route failed: the host's directory slot may hold a newer
+        let first = last.unwrap_or_else(|| NetError::Refused("no route to try".into()));
+        // Every way failed: the host's directory slot may hold a newer
         // manifest (a rotated handle or a moved relay, Phase 4 §B.12).
         if read_slot || !super::relay::hosted::from_slot(shared, &pin).await {
             return Err(first);
@@ -520,226 +558,100 @@ async fn reach(shared: &Shared, record: &PeerRecord) -> Result<(Connection, Via)
     }
 }
 
-/// An approved WSS route gets its own attempt before any relay or punch
-/// can become current. Try LAN TCP first even if the stored tunnel is the
-/// last path that worked.
-pub(super) async fn preferred_tunnel(
-    shared: &Shared,
-    record: &PeerRecord,
-    pin: IdentityPublicKey,
-) -> Option<Result<(Connection, Reached), NetError>> {
-    let policy = shared.caller.addr_policy();
-    let search = local_search(shared, record, &pin);
-    let (mut lan, tunnels) = preferred_routes(policy, search.candidates);
-    if tunnels.is_empty() {
-        return None;
-    }
-    if !search.lan_demoted {
-        lan.later = search.later;
-        if !lan.candidates.is_empty() || lan.later.is_some() {
-            match shared.caller.search(lan, pin).await {
-                ok @ Ok(_) => return Some(ok),
-                Err(e @ (NetError::Closed(_) | NetError::Version { .. })) => return Some(Err(e)),
-                Err(_) => {}
+/// `peer.route.remove {identity, destination}`: the owner removes a route
+/// for good. Its approvals and the address go, and a tombstone keeps every
+/// other source (a new manifest, a pairing, the browse, the last working
+/// route) from bringing it back, restarts included. Only setting it again
+/// with `peer.addresses.set` lifts it. `destination` is canonical, as
+/// `approvals.list` shows it (`"quic"` for direct QUIC).
+pub fn remove_route(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
+    let identity = match map
+        .get("identity")
+        .and_then(Value::as_str)
+        .map(identity_from_hex)
+    {
+        Some(Ok(identity)) => identity,
+        _ => return error(id, "bad_request", "peer.route.remove needs identity (hex)"),
+    };
+    let Some(destination) = map.get("destination").and_then(Value::as_str) else {
+        return error(id, "bad_request", "peer.route.remove needs destination");
+    };
+    let destination = if destination == "quic" {
+        QUIC_ROUTE.to_owned()
+    } else {
+        destination.to_owned()
+    };
+    let key = hex(identity.as_bytes());
+    let dir = &shared.info.state_dir;
+    let at = crate::peer::now_secs();
+    let store = PeerStore::in_dir(dir);
+    let changed = store.lock().and_then(|held| {
+        if !held.load()?.iter().any(|p| p.identity == key) {
+            return Ok(false);
+        }
+        ApprovalStore::in_dir(dir).update(&held, |list| {
+            list.retain(|a| a.identity != key || a.destination != destination);
+            list.push(Approval {
+                identity: key.clone(),
+                destination: destination.clone(),
+                source: APPROVAL_SOURCE_REMOVED.into(),
+                at,
+            });
+        })?;
+        held.update(|list| {
+            if let Some(p) = list.iter_mut().find(|p| p.identity == key) {
+                p.addresses.retain(|a| *a != destination);
+                if p.last_route.as_deref() == Some(destination.as_str()) {
+                    p.last_route = None;
+                }
             }
+        })?;
+        Ok(true)
+    });
+    match changed {
+        Err(e) => error(id, "store_failed", e.to_string()),
+        Ok(false) => error(id, "no_peer", "not paired with that identity"),
+        Ok(true) => {
+            approvals_changed(shared, &identity);
+            shared.keep.kick(Kick::Reset(Some(identity)));
+            json!({"re": id, "removed": destination})
         }
     }
-    Some(shared.caller.search(Search::of(tunnels), pin).await)
 }
 
-fn preferred_routes(policy: &AddrPolicy, routes: Vec<LocalRoute>) -> (Search, Vec<LocalRoute>) {
-    let mut lan = Vec::new();
-    let mut tunnels = Vec::new();
-    for route in routes {
-        if policy.automatic(&route) {
-            lan.push(route);
-        } else if matches!(route, LocalRoute::Wss { .. }) {
-            tunnels.push(route);
-        }
-    }
-    (Search::of(lan), tunnels)
-}
+/// The approval that stands for an added direct QUIC way.
+pub(super) use mousse_net_core::route_select::QUIC_ROUTE;
 
-/// Local paths that keep priority over either relayed or punched traffic.
-pub(super) fn prefers_local(used: &Reached) -> bool {
-    used.class == mousse_net_io::RouteClass::Lan || matches!(used.route, LocalRoute::Wss { .. })
-}
-
-/// Reach `record`'s host on its own routes: the stored candidates, with
-/// what the browse source finds joining as it arrives. Returns the live
-/// connection and how it was reached.
-async fn reach_local(
-    shared: &Shared,
-    record: &PeerRecord,
-) -> Result<(Connection, Reached), NetError> {
-    let pin = record.pin()?;
-    shared
-        .caller
-        .search(local_search(shared, record, &pin), pin)
-        .await
-}
-
-/// [`reach_local`], and on failure how many candidates it took to dial:
-/// `Some(0)` when the search ran and had nothing to try, `None` when it
-/// failed before it could start.
-async fn reach_local_tried(
-    shared: &Shared,
-    record: &PeerRecord,
-) -> Result<(Connection, Reached), (NetError, Option<usize>)> {
-    let pin = record.pin().map_err(|e| (e, None))?;
-    shared
-        .caller
-        .search_tried(local_search(shared, record, &pin), pin)
-        .await
+/// Whether the owner added direct QUIC (`"quic"` in `peer.addresses.set`)
+/// for `record`'s host.
+/// A punch learns public addresses through a live relayed session, so an
+/// added QUIC route needs a relay route too.
+pub(super) fn quic_added(shared: &Shared, record: &PeerRecord) -> bool {
+    Allowed::load(&shared.info.state_dir)
+        .approvals
+        .iter()
+        .any(|a| {
+            a.identity == record.identity
+                && a.source == APPROVAL_SOURCE_OWNER
+                && a.destination == QUIC_ROUTE
+        })
 }
 
 /// The search for `record`'s host on its own routes and the browse.
-fn local_search(shared: &Shared, record: &PeerRecord, pin: &IdentityPublicKey) -> Search {
+pub(super) fn local_search(
+    shared: &Shared,
+    record: &PeerRecord,
+    pin: &IdentityPublicKey,
+) -> Search {
+    let _ = pin;
     let policy = shared.caller.addr_policy();
-    Search {
-        // A LAN that keeps dropping is dialled after the tailnet.
-        lan_demoted: shared.info.lan_flaps.cooling(pin),
-        ..with_browse(
-            stored_search(policy, &shared.info.state_dir, record),
-            policy,
-            shared.info.browse.as_ref(),
-        )
-    }
-}
-
-/// How the relay-first race ended.
-enum Raced {
-    Up(Box<(Connection, Via)>),
-    /// The host itself refused: nothing else is tried.
-    Refused(NetError),
-    /// No path came up. `local`: how the search on the host's own routes
-    /// ended, if it ran; `relay_done`: every relay route was tried.
-    Failed {
-        local: Option<NetError>,
-        relay_done: bool,
-    },
-}
-
-/// What woke the relay-first race. It lives for one turn of the race, on
-/// its stack.
-#[allow(clippy::large_enum_variant)]
-enum Woke {
-    Relay(
-        super::relay::RelayTries,
-        Result<super::relay::RelayPassed, NetError>,
-    ),
-    Start,
-    Local(Result<mousse_net_io::Found, NetError>),
-}
-
-/// Relay first, with a head start: the relay routes alone for
-/// `RELAY_HEAD_START_MS` (at once once they are done), then the host's own
-/// routes too, the usual search. Both go only up to step 1, pinned to the
-/// host, and the first to pass it is the one path let in (`HELLO`); the
-/// other's tries end there, closing what they opened, before it sends
-/// anything more. A relayed pipe that passes step 1 and is not let in
-/// lets the relay go on with its next address while the search starts
-/// again; one the search found that is not let in ends the race, and the
-/// relay routes are tried after it as before. A relay that refuses for
-/// the host ends it at once.
-async fn relay_first(shared: &Shared, record: &PeerRecord, pin: IdentityPublicKey) -> Raced {
-    let head = crate::limits::ms(shared.limits.relay_head_start_ms());
-    let next = move |mut tries: super::relay::RelayTries| async move {
-        let tried = tries.next(shared, &pin).await;
-        (tries, tried)
-    };
-    let search = || {
-        Box::pin(
-            shared
-                .caller
-                .search_step1(local_search(shared, record, &pin), pin),
-        )
-    };
-    let mut relay = Some(Box::pin(next(super::relay::RelayTries::new(shared, &pin))));
-    let mut local_at = Some(Instant::now() + head);
-    let mut local = None;
-    let mut searched = None;
-    loop {
-        // The relay is done: the host's own routes wait no longer.
-        if relay.is_none() && local_at.take().is_some() {
-            local = Some(search());
-        }
-        if relay.is_none() && local.is_none() {
-            return Raced::Failed {
-                local: searched,
-                relay_done: true,
-            };
-        }
-        let woke = tokio::select! {
-            // The relay, when both passed at once.
-            biased;
-            (tries, tried) = async {
-                match relay.as_mut() {
-                    Some(tries) => tries.await,
-                    None => std::future::pending().await,
-                }
-            }, if relay.is_some() => Woke::Relay(tries, tried),
-            found = async {
-                match local.as_mut() {
-                    Some(search) => search.await,
-                    None => std::future::pending().await,
-                }
-            }, if local.is_some() => Woke::Local(found),
-            () = async {
-                match local_at {
-                    Some(at) => tokio::time::sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            }, if local_at.is_some() => Woke::Start,
-        };
-        match woke {
-            Woke::Start => {
-                local_at = None;
-                local = Some(search());
-            }
-            Woke::Local(Ok(found)) => {
-                // The relay's tries end here, before this path is let in.
-                drop(relay.take());
-                drop(local.take());
-                return match shared.caller.search_passed(found).await {
-                    Ok((conn, used)) => Raced::Up(Box::new((conn, Via::Local(used)))),
-                    Err(e @ (NetError::Closed(_) | NetError::Version { .. })) => Raced::Refused(e),
-                    Err(e) => Raced::Failed {
-                        local: Some(e),
-                        relay_done: false,
-                    },
-                };
-            }
-            Woke::Local(Err(e)) => {
-                local = None;
-                searched = Some(e);
-            }
-            Woke::Relay(mut tries, Ok(relayed)) => {
-                // The search's tries end here.
-                let restart = local.take().is_some() || local_at.take().is_some();
-                let route = relayed.candidate().clone();
-                match super::relay::admit(shared, relayed).await {
-                    Ok(conn) => return Raced::Up(Box::new((conn, Via::Relay(route)))),
-                    Err(e) => {
-                        if let Err(e) = tries.failed(e) {
-                            return Raced::Refused(e);
-                        }
-                    }
-                }
-                relay = Some(Box::pin(next(tries)));
-                // The relay had its head start.
-                if restart {
-                    local = Some(search());
-                }
-            }
-            Woke::Relay(_, Err(e)) => {
-                relay = None;
-                if super::relay::host_refused(&e) {
-                    return Raced::Refused(e);
-                }
-            }
-        }
-    }
+    with_browse(
+        stored_search(policy, &shared.info.state_dir, record),
+        policy,
+        shared.info.browse.as_ref(),
+        &Allowed::load(&shared.info.state_dir),
+        &record.identity,
+    )
 }
 
 /// `{kind, class, address}` for `conn.up` and `path.direct`: `address` is
@@ -846,11 +758,6 @@ pub struct Keep {
     kicks: mpsc::UnboundedSender<Kick>,
     /// Per host: how many dials have ended, and how the last one failed.
     ends: Mutex<HashMap<IdentityPublicKey, (u64, Option<Failure>)>>,
-    /// Hosts reached through a relay whose direct routes are being tried
-    /// ([`upgrade`]).
-    pub(super) upgrading: Mutex<HashSet<IdentityPublicKey>>,
-    /// Moving hosts reached off the LAN to it ([`super::lan`]).
-    pub(super) lan: super::lan::Lan,
 }
 
 /// Something the keeper should look at.
@@ -879,8 +786,6 @@ impl Keep {
                 locks: Mutex::default(),
                 kicks,
                 ends: Mutex::default(),
-                upgrading: Mutex::default(),
-                lan: super::lan::Lan::default(),
             },
             receiver,
         )
@@ -911,10 +816,8 @@ impl Keep {
     }
 
     /// Queue work for the keeper, including the first hello before it runs.
-    /// The LAN probes look again too.
     pub fn kick(&self, kick: Kick) {
         let _ = self.kicks.send(kick);
-        self.lan.wake();
     }
 }
 
@@ -1051,183 +954,12 @@ pub async fn dial(
     };
     if let Some(route) = via {
         shared.set_via(no, route);
-        tokio::spawn(upgrade(shared.clone(), pin, no, gen));
-        // Direct QUIC, if it is on (Phase 7 §5.3).
-        super::quic::upgrade(shared, pin, no, gen);
     }
+    super::select::start(shared, pin, no, gen);
     Ok(Dialled {
         conn: no,
         already: false,
     })
-}
-
-/// Relay first, then direct if it is faster: with the relayed path `relay`
-/// to `pin` up, try the host's own routes (the usual tiers) in the
-/// background. A direct path that comes up is a candidate, as any dial
-/// while a path is current (Phase 1a §2): unless the relayed path's round
-/// trip is shorter by more than `RELAY_SWITCH_MARGIN_MS`, it is announced
-/// with `conn.up` and `path.reopen {from: relay}`, and the app moves its
-/// streams with `path.reopened`; otherwise it is closed. The tries repeat
-/// on the keeper's waits while the relayed path stays up and the host is
-/// not forgotten (`gen`). If the direct path drops later, the keeper dials
-/// again, relay first.
-async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u64) {
-    if !shared
-        .keep
-        .upgrading
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(pin)
-    {
-        return;
-    }
-    struct Done<'a>(&'a Keep, IdentityPublicKey);
-    impl Drop for Done<'_> {
-        fn drop(&mut self) {
-            self.0
-                .upgrading
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&self.1);
-        }
-    }
-    let _done = Done(&shared.keep, pin);
-    let limits = shared.limits;
-    let longest = crate::limits::ms(limits.keep_retry_max_ms());
-    let margin = crate::limits::ms(limits.relay_switch_margin_ms());
-    let mut wait = crate::limits::ms(limits.keep_retry_first_ms());
-    loop {
-        let relayed = super::lock(&shared.core)
-            .conns
-            .get(&relay)
-            .map(|e| e.conn.clone());
-        let Some(relayed) = relayed else { return };
-        if shared.peer_gen(&pin) != gen || shared.removal.is_paused() {
-            return;
-        }
-        let Ok(record) = find_peer(&shared, &pin) else {
-            return;
-        };
-        let net_gen = shared.net_gen();
-        let tried = {
-            // One dial at a time per host, the keeper's and `dial`'s too.
-            let lock = shared.keep.lock_for(pin);
-            let _turn = lock.lock().await;
-            // A candidate path (a QUIC or LAN move) waits for
-            // `path.reopened`: a new search would replace and close it.
-            if candidate_waiting(&shared, &pin) {
-                None
-            } else {
-                let tried = match preferred_tunnel(&shared, &record, pin).await {
-                    Some(ok @ Ok(_)) => ok.map_err(|e| (e, None)),
-                    Some(Err(e @ (NetError::Closed(_) | NetError::Version { .. }))) => {
-                        Err((e, None))
-                    }
-                    _ => reach_local_tried(&shared, &record).await,
-                };
-                Some(tried)
-            }
-        };
-        let Some(tried) = tried else {
-            tokio::time::sleep(wait).await;
-            continue;
-        };
-        match tried {
-            Ok((conn, used)) => {
-                let within = crate::limits::ms(crate::limits::get().net.io().wake_ping_ms());
-                if prefers_local(&used) {
-                    switch_to(&shared, pin, relay, (gen, None), conn, &used, &record);
-                    return;
-                }
-                let direct = round_trip(&conn, within).await;
-                let through = round_trip(&relayed, within).await;
-                if direct_wins(direct, through, margin) {
-                    switch_to(&shared, pin, relay, (gen, None), conn, &used, &record);
-                    return;
-                }
-                applog::line(format!(
-                    "kept the relay to {}: {} answers in {direct:?}, the relay in {through:?}",
-                    short_id(&pin),
-                    used.route
-                ));
-                direct_missed(
-                    &shared,
-                    &pin,
-                    relay,
-                    net_gen,
-                    DirectMiss {
-                        kind: "direct",
-                        why: kept_why(direct).into(),
-                        reason: kept_reason(&used.route.to_string(), direct),
-                        direct,
-                        relay: through,
-                        route: Some(route_json(&used)),
-                    },
-                );
-                conn.close(mousse_net_core::ErrorCode::NoError);
-            }
-            // Nothing to try (no stored candidate, nothing browsed): not a
-            // failed try, so nothing is said about any route.
-            Err((e, Some(0))) => {
-                applog::line(format!(
-                    "no direct route to {} to try yet ({e}); trying again in {wait:?}",
-                    short_id(&pin)
-                ));
-                direct_missed(
-                    &shared,
-                    &pin,
-                    relay,
-                    net_gen,
-                    DirectMiss {
-                        kind: "direct",
-                        why: "no_candidates".into(),
-                        reason: "no direct route to try".into(),
-                        direct: None,
-                        relay: None,
-                        route: None,
-                    },
-                );
-            }
-            // The host itself refused this device: nothing to move to.
-            Err((e @ (NetError::Closed(_) | NetError::Version { .. }), _)) => {
-                applog::line(format!(
-                    "no direct path to {}: {e}; staying on the relay",
-                    short_id(&pin)
-                ));
-                direct_missed(&shared, &pin, relay, net_gen, DirectMiss::of("direct", &e));
-                return;
-            }
-            Err((e, _)) => {
-                applog::line(format!(
-                    "no direct path to {} yet: {e}; trying again in {wait:?}",
-                    short_id(&pin)
-                ));
-                direct_missed(&shared, &pin, relay, net_gen, DirectMiss::of("direct", &e));
-            }
-        }
-        tokio::time::sleep(wait).await;
-        wait = (wait * 2).min(longest);
-    }
-}
-
-/// Why a direct path that came up did not take over: `slower` when it
-/// answered, `silent` when its pings did not (not `no_answer`, a punch
-/// that got no UDP reply at all).
-pub(super) fn kept_why(direct: Option<Duration>) -> &'static str {
-    if direct.is_some() {
-        "slower"
-    } else {
-        "silent"
-    }
-}
-
-/// [`kept_why`] in words, for `path`.
-pub(super) fn kept_reason(path: &str, direct: Option<Duration>) -> String {
-    if direct.is_some() {
-        format!("{path} answers slower than the relay")
-    } else {
-        format!("{path} came up but did not answer pings in time")
-    }
 }
 
 /// Why a try to move a relayed path to a direct one ended without moving
@@ -1296,7 +1028,7 @@ pub(super) fn direct_missed(
 }
 
 /// Whether an outbound path to `pin` waits for `path.reopened`.
-fn candidate_waiting(shared: &Shared, pin: &IdentityPublicKey) -> bool {
+pub(super) fn candidate_waiting(shared: &Shared, pin: &IdentityPublicKey) -> bool {
     super::lock(&shared.core)
         .conns
         .values()
@@ -1316,7 +1048,7 @@ pub(super) fn switch_to(
     conn: Connection,
     used: &Reached,
     record: &PeerRecord,
-) {
+) -> Option<u64> {
     let _ = PeerStore::in_dir(&shared.info.state_dir).note_route(&pin, used.route.uri());
     announce(
         shared,
@@ -1327,7 +1059,7 @@ pub(super) fn switch_to(
         route_json(used),
         &used.route.to_string(),
         record,
-    );
+    )
 }
 
 /// [`switch_to`] for a path with the route `route` (`conn.up`'s), shown in
@@ -1404,11 +1136,14 @@ pub fn set_addresses(shared: &Shared, id: &Value, map: &Map<String, Value>) -> V
     // An SSH address set up by `ssh.resolve` comes as `{route_id,
     // selector, shell}` (§7); it is stored as its route's own alias,
     // `ssh://mousse-<route_id>`, which the ssh tier's dialer opens.
+    // `"quic"` adds direct QUIC (a way with no address of its own).
+    let mut quic = false;
     let given = match map.get("routes") {
         Some(Value::Array(list)) => {
             let mut out = Vec::with_capacity(list.len());
             for entry in list {
                 match entry {
+                    Value::String(way) if way == "quic" => quic = true,
                     Value::Object(fields) => match shared.ssh.bind(fields) {
                         Ok(uri) => out.push(Value::String(uri)),
                         Err(f) => return error(id, f.error, f.reason),
@@ -1424,9 +1159,19 @@ pub fn set_addresses(shared: &Shared, id: &Value, map: &Map<String, Value>) -> V
         Ok(routes) => routes,
         Err((code, e)) => return error(id, code, e),
     };
+    // A punch learns public addresses through a relayed session: direct QUIC
+    // needs a relay route to go with it.
+    if quic && super::relay::candidates(shared, &identity).is_empty() {
+        return error(id, "needs_relay", super::quic::NEEDS_RELAY);
+    }
     let key = hex(identity.as_bytes());
     let dir = &shared.info.state_dir;
     let at = crate::peer::now_secs();
+    let mut approved = routes.clone();
+    if quic {
+        approved.push(QUIC_ROUTE.to_owned());
+    }
+    let routes = approved;
     // The row and its owner approvals change together, under the peers
     // lock.
     let store = PeerStore::in_dir(dir);
@@ -1435,10 +1180,14 @@ pub fn set_addresses(shared: &Shared, id: &Value, map: &Map<String, Value>) -> V
             return Ok(false);
         }
         ApprovalStore::in_dir(dir).update(&held, |list| {
+            // Setting an address lifts its tombstone ([`remove_route`]).
             list.retain(|a| {
                 a.identity != key
-                    || a.source != APPROVAL_SOURCE_OWNER
-                    || routes.contains(&a.destination)
+                    || match a.source.as_str() {
+                        APPROVAL_SOURCE_OWNER => routes.contains(&a.destination),
+                        APPROVAL_SOURCE_REMOVED => !routes.contains(&a.destination),
+                        _ => true,
+                    }
             });
             for r in &routes {
                 let has = list.iter().any(|a| {
@@ -1456,7 +1205,11 @@ pub fn set_addresses(shared: &Shared, id: &Value, map: &Map<String, Value>) -> V
         })?;
         held.update(|list| {
             if let Some(p) = list.iter_mut().find(|p| p.identity == key) {
-                p.addresses = routes.clone();
+                p.addresses = routes
+                    .iter()
+                    .filter(|r| *r != QUIC_ROUTE)
+                    .cloned()
+                    .collect();
             }
         })?;
         Ok(true)
@@ -1467,7 +1220,9 @@ pub fn set_addresses(shared: &Shared, id: &Value, map: &Map<String, Value>) -> V
         Ok(true) => {
             approvals_changed(shared, &identity);
             shared.keep.kick(Kick::Reset(Some(identity)));
-            json!({"re": id, "routes": routes})
+            let quic = routes.iter().any(|r| r == QUIC_ROUTE);
+            let routes: Vec<&String> = routes.iter().filter(|r| *r != QUIC_ROUTE).collect();
+            json!({"re": id, "routes": routes, "quic": quic})
         }
     }
 }
@@ -1712,7 +1467,6 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
             None => return,
         }
     }
-    tokio::spawn(super::lan::run(shared.clone()));
     loop {
         let now = Instant::now();
         if !shared.removal.is_paused() {
@@ -2001,51 +1755,5 @@ mod dial_state_tests {
             s.step(E::Look { has_path: false }, later, W, 3).1,
             A::Dial(3)
         );
-    }
-}
-
-#[cfg(test)]
-mod kept_tests {
-    use super::{kept_reason, kept_why};
-    use std::time::Duration;
-
-    #[test]
-    fn a_path_that_answered_is_slower_and_a_silent_one_is_not_a_punch_miss() {
-        let measured = Some(Duration::from_millis(80));
-        assert_eq!(kept_why(measured), "slower");
-        assert_eq!(kept_why(None), "silent");
-        assert_ne!(kept_why(None), "no_answer");
-        assert!(kept_reason("direct QUIC", None).contains("did not answer pings"));
-        assert!(kept_reason("tcp://10.0.0.2:1", measured).contains("slower"));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn approved_wss_and_lan_are_preferred_before_the_fallback_race() {
-        let policy = AddrPolicy::default();
-        let wss = LocalRoute::parse("wss://tunnel.example/mousse-net/1").unwrap();
-        let lan = LocalRoute::parse("tcp://192.168.1.10:1234").unwrap();
-        let public = LocalRoute::parse("tcp://8.8.8.8:1234").unwrap();
-        let (first, second) = preferred_routes(&policy, vec![wss.clone(), public, lan.clone()]);
-        assert_eq!(first.candidates, vec![lan]);
-        assert_eq!(second, vec![wss]);
-    }
-
-    #[test]
-    fn a_live_wss_outranks_faster_relay_and_unproven_quic() {
-        let reached = Reached {
-            route: LocalRoute::parse("wss://tunnel.example/mousse-net/1").unwrap(),
-            class: mousse_net_io::RouteClass::Tunnel,
-        };
-        assert!(prefers_local(&reached));
-        assert!(!direct_wins(
-            Some(Duration::from_millis(100)),
-            Some(Duration::from_millis(1)),
-            Duration::ZERO,
-        ));
     }
 }

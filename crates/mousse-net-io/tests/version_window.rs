@@ -101,7 +101,7 @@ async fn a_caller_below_the_hosts_oldest_minor_never_goes_live() {
 }
 
 #[tokio::test]
-async fn minor_5_dials_expose_the_role_of_the_authenticated_grant() {
+async fn current_dials_expose_the_role_of_the_authenticated_grant() {
     use mousse_net_core::grants::Role;
 
     let host = TestHost::start(new_signer()).await;
@@ -117,7 +117,7 @@ async fn minor_5_dials_expose_the_role_of_the_authenticated_grant() {
             .unwrap();
         let (hosts, callers) = tokio::io::duplex(1 << 16);
         let caller = new_caller_with_clock(signer, host.clock.clone());
-        let (accepted, dialled) = within("minor 5 handshake", async {
+        let (accepted, dialled) = within("current handshake", async {
             tokio::join!(
                 host.host.accept(hosts),
                 caller.dial(callers, host.identity())
@@ -126,9 +126,9 @@ async fn minor_5_dials_expose_the_role_of_the_authenticated_grant() {
         .await;
         let accepted = accepted.unwrap();
         let dialled = dialled.unwrap();
-        assert_eq!(accepted.minor(), Some(5));
+        assert_eq!(accepted.minor(), Some(VersionSupport::LOCAL.minor));
         assert_eq!(accepted.granted_role(), None);
-        assert_eq!(dialled.minor(), Some(5));
+        assert_eq!(dialled.minor(), Some(VersionSupport::LOCAL.minor));
         assert_eq!(dialled.granted_role(), Some(role));
         assert_eq!(dialled.can_punch(), Some(can_punch));
     }
@@ -136,7 +136,7 @@ async fn minor_5_dials_expose_the_role_of_the_authenticated_grant() {
 }
 
 #[tokio::test]
-async fn a_minor_4_caller_receives_plain_authorized_from_a_minor_5_host() {
+async fn a_minor_5_caller_is_refused_before_authorization() {
     let host = TestHost::start(new_signer()).await;
     let signer = new_signer();
     host.host
@@ -146,7 +146,7 @@ async fn a_minor_4_caller_receives_plain_authorized_from_a_minor_5_host() {
         .current()
         .unwrap();
     let (hosts, callers) = tokio::io::duplex(1 << 16);
-    let (accepted, connected) = within("minor 4 TLS", async {
+    let (accepted, connected) = within("minor 5 TLS", async {
         tokio::join!(
             host.host.accept(hosts),
             tls::connect(
@@ -165,7 +165,7 @@ async fn a_minor_4_caller_receives_plain_authorized_from_a_minor_5_host() {
     mux.send_control(
         ControlMessage::Hello {
             major_version: VersionSupport::LOCAL.major,
-            minor_version: 4,
+            minor_version: 5,
         }
         .encode(),
     )
@@ -177,26 +177,21 @@ async fn a_minor_4_caller_receives_plain_authorized_from_a_minor_5_host() {
 
     let mut messages = Vec::new();
     let mut buf = [0; 4096];
-    while messages.len() < 2 {
-        let count = within("host authorization", pipe.read(&mut buf))
+    let code = 'read: loop {
+        let count = within("host version refusal", pipe.read(&mut buf))
             .await
             .unwrap();
         assert_ne!(count, 0);
         for event in mux.receive(&buf[..count], host.clock.mono()).unwrap() {
-            if let MuxEvent::Control(bytes) = event {
-                messages.push(ControlMessage::decode_at(&bytes, 4).unwrap());
+            match event {
+                MuxEvent::Control(bytes) => messages.push(ControlMessage::decode(&bytes).unwrap()),
+                MuxEvent::GoAway { code } => break 'read code,
+                other => panic!("unexpected frame: {other:?}"),
             }
         }
-    }
-    assert_eq!(accepted.minor(), Some(4));
-    assert_eq!(
-        messages,
-        [
-            ControlMessage::hello(),
-            ControlMessage::Authorized {
-                state: AuthorizedState::Live
-            },
-        ]
-    );
+    };
+    assert_eq!(messages, [ControlMessage::hello()]);
+    assert_eq!(code, ErrorCode::UnsupportedVersion);
+    assert_eq!(accepted.minor(), None);
     host.stop().await;
 }

@@ -19,9 +19,8 @@ pub const DIRECT_MINOR_VERSION: u64 = 4;
 /// grant the host bound the connection to ([`ControlMessage::AuthorizedRole`]),
 /// so a caller learns what it may do here (an owner may also punch a direct
 /// QUIC path) from the authenticated handshake, account callers included,
-/// with no app-layer question. Not defined on a connection that agreed an
-/// older minor version: a host sends plain `AUTHORIZED {live}` there
-/// ([`ControlMessage::authorized_live`]).
+/// with no app-layer question. Every connection agrees this minor now
+/// ([`VersionSupport::LOCAL`]).
 pub const ROLE_MINOR_VERSION: u64 = 5;
 
 /// Largest encoded control message, in bytes.
@@ -445,19 +444,6 @@ fn optional_flag(f: &mut Fields, key: u64) -> Result<bool, FieldError> {
 }
 
 impl ControlMessage {
-    /// The `AUTHORIZED {live}` a host sends for a connection bound to a
-    /// grant with `role`, on a connection that agreed minor `agreed`: with
-    /// the role from [`ROLE_MINOR_VERSION`] on, plain before.
-    pub fn authorized_live(role: &Role, agreed: u64) -> Self {
-        if agreed >= ROLE_MINOR_VERSION {
-            ControlMessage::AuthorizedRole { role: role.clone() }
-        } else {
-            ControlMessage::Authorized {
-                state: AuthorizedState::Live,
-            }
-        }
-    }
-
     /// The role an `AUTHORIZED {live}` names, if it names one.
     pub fn granted_role(&self) -> Option<&Role> {
         match self {
@@ -487,11 +473,13 @@ pub struct VersionSupport {
 }
 
 impl VersionSupport {
-    /// What this build speaks: the current minor version and the one before.
+    /// What this build speaks: the current minor version only. Both ends
+    /// need it (no fallback to older minors): a peer that offers less is
+    /// told to update.
     pub const LOCAL: VersionSupport = VersionSupport {
         major: PROTOCOL_VERSION,
         minor: PROTOCOL_MINOR_VERSION,
-        oldest_minor: PROTOCOL_MINOR_VERSION.saturating_sub(1),
+        oldest_minor: PROTOCOL_MINOR_VERSION,
     };
 }
 
@@ -749,27 +737,13 @@ mod tests {
     #[test]
     fn authorized_names_the_granted_role_from_the_role_minor_on() {
         let role = Role::new("work").unwrap();
-        let named = ControlMessage::authorized_live(&role, ROLE_MINOR_VERSION);
+        let named = ControlMessage::AuthorizedRole { role: role.clone() };
         assert_eq!(named.granted_role(), Some(&role));
         let bytes = named.encode();
         assert_eq!(ControlMessage::decode(&bytes).unwrap(), named);
         assert_eq!(
             ControlMessage::decode_at(&bytes, ROLE_MINOR_VERSION).unwrap(),
             named
-        );
-        // An older connection never sees key 4: plain `AUTHORIZED {live}`
-        // is sent, and key 4 there is an unknown field.
-        let plain = ControlMessage::authorized_live(&role, ROLE_MINOR_VERSION - 1);
-        assert_eq!(
-            plain,
-            ControlMessage::Authorized {
-                state: AuthorizedState::Live
-            }
-        );
-        assert_eq!(plain.granted_role(), None);
-        assert_eq!(
-            ControlMessage::decode_at(&bytes, ROLE_MINOR_VERSION - 1),
-            Err(ControlError::Field(FieldError::Unknown(4)))
         );
         // Key 4 only with a live state and no invitation.
         let bad = |entries: Vec<(u64, Value)>| {

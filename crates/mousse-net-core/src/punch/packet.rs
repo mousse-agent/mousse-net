@@ -33,6 +33,10 @@ pub const HOST_KEY_INFO: &str = "mousse-punch-v1 host";
 pub const PACKET_MAC_DOMAIN: &str = "mousse-punch-v1 packet";
 
 const MAC_LEN: usize = 16;
+const INITIAL_MAC_DOMAIN: &str = "mousse-punch-v1 quic initial";
+
+/// Authentication tag carried in the first QUIC Initial's destination CID.
+pub type InitialProof = [u8; MAC_LEN];
 
 /// Who sent a packet (byte 6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -101,6 +105,11 @@ impl PunchKeys {
         hk.expand(HOST_KEY_INFO.as_bytes(), &mut keys.host)
             .expect("32-byte HKDF output");
         keys
+    }
+
+    /// Prove receipt of a host ping in the caller's QUIC Initial.
+    pub fn initial_proof(&self, nonce: &[u8; PUNCH_NONCE_LEN]) -> InitialProof {
+        domain_mac(&self.caller, INITIAL_MAC_DOMAIN, nonce)
     }
 
     /// The MAC key of packets `role` sends.
@@ -182,10 +191,14 @@ impl fmt::Display for PacketError {
 impl std::error::Error for PacketError {}
 
 fn mac(key: &[u8; 32], header: &[u8]) -> [u8; MAC_LEN] {
+    domain_mac(key, PACKET_MAC_DOMAIN, header)
+}
+
+fn domain_mac(key: &[u8; 32], domain: &str, input: &[u8]) -> [u8; MAC_LEN] {
     let mut m =
         <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
-    m.update(PACKET_MAC_DOMAIN.as_bytes());
-    m.update(header);
+    m.update(domain.as_bytes());
+    m.update(input);
     let full: [u8; 32] = m.finalize().into_bytes().into();
     let mut out = [0u8; MAC_LEN];
     out.copy_from_slice(&full[..MAC_LEN]);

@@ -615,11 +615,9 @@ fn tcp_connections_waiting_for_authorization_are_capped_per_source_and_in_all() 
         dropped(&late),
         "a second connection from the address got in"
     );
-    assert!(
-        a_end.log().contains("PREAUTH_PER_SOURCE"),
-        "{}",
-        a_end.log()
-    );
+    wait_for("the per-source refusal to be logged", || {
+        a_end.log().contains("PREAUTH_PER_SOURCE")
+    });
     // Step 2 ends (refused): the place is free again.
     let reply = c.reply(dial);
     assert!(reply.get("error").is_some(), "{reply}");
@@ -638,7 +636,9 @@ fn tcp_connections_waiting_for_authorization_are_capped_per_source_and_in_all() 
     assert!(!dropped(&first) && !dropped(&second));
     let third = silent_to(port);
     assert!(dropped(&third), "a third connection got in");
-    assert!(b_end.log().contains("PREAUTH_TCP"), "{}", b_end.log());
+    wait_for("the TCP pool refusal to be logged", || {
+        b_end.log().contains("PREAUTH_TCP")
+    });
     // `stats` counts them per kind.
     let stats = b.stats();
     assert_eq!(
@@ -681,8 +681,9 @@ fn the_listener_takes_nothing_while_a_removal_is_not_saved() {
     p.a.event("net.paused", |_| true);
     let s = silent_to(port);
     assert!(dropped(&s), "a connection got in while paused");
-    let log = p.a_end.log();
-    assert!(log.contains("networking is paused"), "{log}");
+    wait_for("the paused listener refusal to be logged", || {
+        p.a_end.log().contains("networking is paused")
+    });
 }
 
 /// The pre-auth and IPC caps can be lowered but never raised.

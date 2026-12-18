@@ -853,7 +853,8 @@ fn frame_from_json(v: &J) -> Frame {
         },
         "credit" => Frame::Credit {
             stream: stream(),
-            increment: u32::try_from(u(&v["increment"])).expect("u32"),
+            returned: u32::try_from(u(&v["returned"])).expect("u32"),
+            granted: u32::try_from(u(&v["granted"])).expect("u32"),
         },
         "fin" => Frame::Fin { stream: stream() },
         "reset" => Frame::Reset {
@@ -1278,6 +1279,11 @@ fn punch_vectors() {
         unhex(&k["caller_key"])
     );
     assert_eq!(keys.key(PunchRole::Host).to_vec(), unhex(&k["host_key"]));
+    let proof = &doc["initial_proof"];
+    assert_eq!(
+        keys.initial_proof(&fixed(&proof["host_nonce"])).to_vec(),
+        unhex(&proof["destination_cid"])
+    );
 
     for case in list(&doc["packets"]["valid"]) {
         let name = s(&case["name"]);

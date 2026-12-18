@@ -1,9 +1,8 @@
-//! One connection carries calls both ways (minor 3): the host opens app
-//! streams on the caller's connection, and the caller serves them under its
-//! own grant for the host (wire.md 8, step 5). `conn.up {both}` says so; a
-//! removal of that grant resets them. A peer one minor back (minor 3, the
-//! oldest this build speaks) still connects, and calls still go both
-//! ways; one two minors back is refused at `HELLO` (`app_version_refusals`).
+//! One connection carries calls both ways: the host opens app streams on
+//! the caller's connection, and the caller serves them under its own grant
+//! for the host (wire.md 8, step 5). `conn.up {both}` says so; a removal of
+//! that grant resets them. A peer on an older minor is refused at `HELLO`
+//! (`app_version_refusals`).
 //!
 //! A is the host, B joined it: B's outbound connection is the only one.
 
@@ -116,24 +115,28 @@ fn removing_the_grant_cuts_the_hosts_calls_and_keeps_the_connection() {
     );
 }
 
-/// A peer one minor back pairs and connects at minor 4, and the
-/// connection still carries calls both ways.
 #[test]
-fn a_minor_4_peer_connects_and_calls_go_both_ways() {
-    let (_ae, _be) = (Endpoint::init("bya"), Endpoint::init("byb"));
-    let mut a = _ae.app("hostA", &[]);
-    a.hello();
-    // B speaks minor 4, as a peer from before grant roles in AUTHORIZED.
-    let mut b = _be.app_raw(
+fn a_minor_5_caller_cannot_open_a_connection_to_the_current_host() {
+    let (ae, be) = (Endpoint::init("bya"), Endpoint::init("byb"));
+    let mut a = ae.app("hostA", &[]);
+    let hello = a.hello();
+    let mut b = be.app_raw(
         "peerB",
         &[],
         0,
-        &[("MOUSSE_NET_TEST_HELLO_MINOR", Path::new("4"))],
+        &[("MOUSSE_NET_TEST_HELLO_MINOR", Path::new("5"))],
     );
     b.hello();
-    let (j, _) = paired(&mut a, &mut b);
-    let up_a = a.event("conn.up", |m| m["conn"] == j.a_conn);
-    assert_eq!(up_a["both"], true, "{up_a}");
-    a.open(j.a_conn, "mousse.rpc", "interactive");
-    incoming_on_b(&b, j.b_conn, 0);
+    a.call(
+        "grant.add",
+        json!({"identity": b.identity, "name": "peerB"}),
+    );
+    b.call(
+        "peer.add",
+        json!({"identity": a.identity, "name": "hostA", "routes": hello["routes"]}),
+    );
+    let dial = b.request("dial", json!({"identity": a.identity}));
+    assert_eq!(dial["error"], "unsupported_version", "{dial}");
+    assert_eq!(dial["peer_minor"], mousse_net_core::PROTOCOL_MINOR_VERSION);
+    assert!(b.events("conn.up").is_empty());
 }

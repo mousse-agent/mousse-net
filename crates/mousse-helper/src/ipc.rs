@@ -513,16 +513,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A fresh owner-only folder. On Unix it is under `/tmp`: a socket
-    /// path must stay short, and the per-user temporary folder on macOS is
-    /// already half the limit.
+    /// A fresh owner-only folder.
     fn temp_dir(tag: &str) -> PathBuf {
-        let base = if cfg!(windows) {
-            std::env::temp_dir()
-        } else {
-            PathBuf::from("/tmp")
-        };
-        let dir = base.join(format!(
+        let dir = std::env::temp_dir().join(format!(
             "mousse-helper-ipc-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()

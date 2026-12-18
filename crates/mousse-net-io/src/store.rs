@@ -863,6 +863,9 @@ pub const APPROVAL_SOURCE_TICKET: &str = "ticket";
 /// Where an approval came from: an address the owner set
 /// (`peer.addresses.set`).
 pub const APPROVAL_SOURCE_OWNER: &str = "owner";
+/// `source` of a tombstone: the owner removed this destination, so it is
+/// never dialled again for that peer, whoever offers it.
+pub const APPROVAL_SOURCE_REMOVED: &str = "removed";
 
 /// A destination the owner approved for a peer (Phase 1b §1.3).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -951,11 +954,13 @@ impl ApprovalStore {
         Ok(true)
     }
 
-    /// Remove every approval for the peer `identity` (hex).
+    /// Remove every approval for the peer `identity` (hex). Its tombstones
+    /// stay: a route the owner removed stays removed if the peer is paired
+    /// again.
     pub fn remove_identity(&self, _held: &PeersLock<'_>, identity: &str) -> Result<(), NetError> {
         let mut list = self.load()?;
         let before = list.len();
-        list.retain(|a| a.identity != identity);
+        list.retain(|a| a.identity != identity || a.source == APPROVAL_SOURCE_REMOVED);
         if list.len() == before {
             return Ok(());
         }

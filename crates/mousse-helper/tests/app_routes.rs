@@ -674,7 +674,6 @@ async fn a_running_browse_does_not_hold_back_the_tailnet() {
     let search = Search {
         candidates: vec![tcp(tail)],
         later: Some(Box::pin(std::future::pending())),
-        ..Search::default()
     };
     let t0 = Instant::now();
     let (_conn, reached) = within(
@@ -738,7 +737,6 @@ async fn a_browse_result_fits_when_the_candidates_are_full() {
             tokio::time::sleep(Duration::from_millis(200)).await;
             vec![tcp(host)]
         })),
-        ..Search::default()
     };
     let (_conn, reached) = within(
         "the search",
@@ -784,44 +782,6 @@ async fn earlier_internet_candidates_leave_room_for_a_tailnet_one() {
     .unwrap();
     assert_eq!(reached.route, tcp(tail));
     assert_eq!(reached.class, RouteClass::Tailnet);
-}
-
-/// A host whose LAN keeps dropping (`lan_demoted`): its LAN candidates
-/// dial after the tailnet, with no head start, so a working tailnet wins
-/// before the LAN is tried; with no tailnet, the LAN is still dialled.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_demoted_lan_dials_after_the_tailnet_but_is_still_dialled() {
-    let e = engine().await;
-    let (lan, lan_taken) = relay(e.addr).await;
-    let (tail, _) = slow_relay(e.addr, Duration::from_millis(300)).await;
-    let mut caller = granted(
-        &e,
-        Arc::new(ManualClock::new()),
-        &[("LAN_HEAD_START_MS", 3_000), ("TIER_HEAD_START_MS", 3_000)],
-    );
-    with_tailnet(&mut caller, &[tail]);
-    let demoted = |candidates| Search {
-        candidates,
-        lan_demoted: true,
-        ..Search::default()
-    };
-    let (_conn, reached) = within(
-        "the search",
-        Duration::from_secs(15),
-        caller.search(demoted(vec![tcp(lan), tcp(tail)]), e.host.identity()),
-    )
-    .await
-    .unwrap();
-    assert_eq!(reached.class, RouteClass::Tailnet);
-    assert_eq!(lan_taken.load(Ordering::SeqCst), 0, "the LAN was dialled");
-    let (_conn, reached) = within(
-        "the LAN-only search",
-        Duration::from_secs(15),
-        caller.search(demoted(vec![tcp(lan)]), e.host.identity()),
-    )
-    .await
-    .unwrap();
-    assert_eq!(reached.class, RouteClass::Lan);
 }
 
 /// A name takes the class of the address it resolves to: a name of a LAN
@@ -1409,6 +1369,42 @@ fn a_tickets_public_hint_is_dialled_only_when_approved() {
         dialled_route(&up),
         json!({"kind": "tcp", "class": "public"})
     );
+    let stored = approvals(&mut b, &a.identity);
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert_eq!(stored[0]["destination"], a_route.as_str());
+    assert_eq!(stored[0]["source"], "ticket");
+}
+
+/// Of the hints approved at Connect, only the route the pairing completed
+/// over counts as added (stored as a `ticket` approval); the others stay in
+/// the record, listed and off.
+#[test]
+fn only_the_route_a_pairing_completed_over_is_added() {
+    let a_end = Endpoint::init("pca");
+    let b_end = Endpoint::init("pcb");
+    let mut a = a_end.app("hostA", &[]);
+    a.hello();
+    let a_route = route_of(&mut a);
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = format!("tcp://{}", dead.local_addr().unwrap());
+    drop(dead);
+    let map = format!("{}=public,{}=public", port_of(&a_route), port_of(&other));
+    let mut b = b_end.app("peerB", &[("TEST_CLASS_MAP", &map)]);
+    b.hello();
+    let invite = a.call("invite.create", json!({}));
+    let mut ticket = Ticket::from_fragment(invite["uri"].as_str().unwrap()).unwrap();
+    ticket.routes = vec![other.clone(), a_route.clone()];
+    let join = b.start(
+        "join",
+        json!({"ticket": ticket.to_fragment(), "pinned": true, "approved": [other, a_route]}),
+    );
+    let approval = a.event("approval", |_| true);
+    a.call(
+        "approval.answer",
+        json!({"request": approval["request"], "yes": true}),
+    );
+    let joined = b.reply(join);
+    assert!(joined.get("error").is_none(), "{joined}");
     let stored = approvals(&mut b, &a.identity);
     assert_eq!(stored.len(), 1, "{stored:?}");
     assert_eq!(stored[0]["destination"], a_route.as_str());
@@ -2114,12 +2110,7 @@ fn a_renewal_on_the_tailnet_moves_to_the_lan_the_browse_found() {
     let raw = [clock[0], ("MOUSSE_HELPER_BROWSE_FILE", browse.as_path())];
     let mut b = b_end.app_raw(
         "peerB",
-        &[
-            ("TEST_CLASS_MAP", &map),
-            ("BROWSE_CACHE_MS", "0"),
-            ("LAN_PROBE_FIRST_MS", "600000"),
-            ("LAN_PROBE_MAX_MS", "600000"),
-        ],
+        &[("TEST_CLASS_MAP", &map), ("BROWSE_CACHE_MS", "0")],
         0,
         &raw,
     );

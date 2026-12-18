@@ -350,8 +350,20 @@ fn approved(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> bool
     let list = approvals(shared);
     let pin = hex(pin.as_bytes());
     let me = hex(shared.info.identity.as_bytes());
+    // A relay the owner removed for this host stays removed, whatever a
+    // new manifest or ticket lists.
+    let removed = |a: &mousse_net_io::store::Approval| {
+        a.source == mousse_net_io::store::APPROVAL_SOURCE_REMOVED
+    };
+    if list
+        .iter()
+        .any(|a| a.destination == destination && a.identity == pin && removed(a))
+    {
+        return false;
+    }
     let exact = list.iter().any(|a| {
         a.destination == destination
+            && !removed(a)
             && (a.identity == pin || (a.identity == me && a.source == "owner"))
     });
     if exact {
@@ -2092,6 +2104,11 @@ impl Candidate {
     fn new(shared: &Shared, route: RelayRoute, configured: bool) -> Self {
         let source = route_source(shared, &route.relay, configured);
         Self { route, source }
+    }
+
+    /// Whether it is a Mousse ID (Plus) relay: the host is Plus-linked.
+    pub(super) fn is_mousse_id(&self) -> bool {
+        self.source == Some(RelaySource::MousseId)
     }
 
     pub(super) fn route_json(&self) -> Value {

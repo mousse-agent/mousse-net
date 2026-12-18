@@ -6,6 +6,10 @@
     "caller_key": "79015d5fd463f61aa0aa08a812dfef8cfc0cf3c6793a138a5e5cc8da1b272bf5",
     "host_key": "0f6685822366d036bcf7d93f81d4af15486c7557c8c4bc8bb3a769327671fe32"
   },
+  "initial_proof": {
+    "host_nonce": "0011223344556677",
+    "destination_cid": "49742f66bbd32b373b6ee72600c31a4d"
+  },
   "packets": {
     "valid": [
       {

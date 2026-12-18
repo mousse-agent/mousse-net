@@ -161,13 +161,24 @@ fn setup_full(
             .iter()
             .all(|r| r["state"] == "registered")
     });
+    if enroll_late {
+        // A kept its port: B removes that route, so A is reached through
+        // the relay (its own route would be cheaper).
+        let live = route_of(&mut a);
+        let removed = b.call(
+            "peer.route.remove",
+            json!({"identity": a.identity, "destination": live}),
+        );
+        assert!(removed.get("error").is_none(), "{removed}");
+    }
     // A port nothing listens on.
     let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let route = format!("tcp://{}", dead.local_addr().unwrap());
     drop(dead);
+    // Direct QUIC is a way the owner adds (the hosts here are not Plus).
     b.call(
         "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [route]}),
+        json!({"identity": a.identity, "routes": [route, "quic"]}),
     );
     let b_log = b.dir.join("helper.log");
     b.kill();
@@ -518,7 +529,8 @@ fn a_quic_path_cut_mid_transfer_falls_back_to_the_relay_quickly() {
     // A transfer in flight on the QUIC path.
     let before = fx.a.events("stream.incoming").len();
     let h = fx.b.open(quic, "mousse.blob", "bulk");
-    fx.b.send(h, &pattern(256 << 10, 7), false);
+    let first = 64 << 10;
+    fx.b.send(h, &pattern(first, 7), false);
     let incoming = fx.a.wait("the incoming stream", WAIT, |st| {
         st.messages
             .iter()
@@ -529,7 +541,12 @@ fn a_quic_path_cut_mid_transfer_falls_back_to_the_relay_quickly() {
     let ah = incoming["handle"].as_u64().unwrap() as u32;
     fx.a.accept(ah);
     fx.a.credit(ah, 1 << 24);
-    // Cut, while more is sent.
+    wait_until("the start of the transfer arrives", || {
+        fx.a.received(ah).0 == first
+    });
+    // Keep some initial wire credit available so the write after the cut
+    // reaches QUIC even if no CREDIT frame gets back.
+
     let cut_at = Instant::now();
     std::fs::write(&fx.cut, b"").unwrap();
     let log = fx.b.dir.join("helper.log");
@@ -621,13 +638,7 @@ fn line_with(log: &str, what: &str) -> String {
 /// to QUIC.
 #[test]
 fn a_failed_punch_is_explained_on_both_sides_and_a_later_one_recovers() {
-    let fx = setup_cut(
-        "q9",
-        &[
-            ("PUNCH_RETRY_FIRST_MS", "500"),
-            ("PUNCH_RETRY_MAX_MS", "1000"),
-        ],
-    );
+    let fx = setup_cut("q9", &[]);
     let relayed = nth_up(&fx.b, 0);
     assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
     let relayed = relayed["conn"].as_u64().unwrap();
@@ -752,11 +763,7 @@ fn a_flapping_link_local_only_interface_is_no_network_change() {
         "1",
         None,
         false,
-        &[
-            ("IFACE_POLL_MS", "100"),
-            ("PUNCH_RETRY_FIRST_MS", "500"),
-            ("PUNCH_RETRY_MAX_MS", "1000"),
-        ],
+        &[("IFACE_POLL_MS", "100")],
         false,
         true,
     );

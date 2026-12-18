@@ -29,9 +29,9 @@ pub use message::{
     ATTEMPT_ID_LEN, ATTEMPT_SECRET_LEN, MAX_PUNCH_MESSAGE, OUTER_PIN_LEN, PUNCH_LABEL,
 };
 pub use packet::{
-    peek_attempt, PacketError, PacketKind, PunchKeys, PunchPacket, PunchRole, CALLER_KEY_INFO,
-    HOST_KEY_INFO, PACKET_MAC_DOMAIN, PUNCH_MAGIC, PUNCH_NONCE_LEN, PUNCH_PACKET_LEN,
-    PUNCH_PACKET_VERSION,
+    peek_attempt, InitialProof, PacketError, PacketKind, PunchKeys, PunchPacket, PunchRole,
+    CALLER_KEY_INFO, HOST_KEY_INFO, PACKET_MAC_DOMAIN, PUNCH_MAGIC, PUNCH_NONCE_LEN,
+    PUNCH_PACKET_LEN, PUNCH_PACKET_VERSION,
 };
 
 pub use crate::PUNCH_MIN_MINOR;

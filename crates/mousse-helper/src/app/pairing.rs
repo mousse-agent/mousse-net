@@ -106,7 +106,7 @@ mod revoke_local;
 mod roles;
 
 /// The requests this module answers.
-pub const OPS: [&str; 27] = [
+pub const OPS: [&str; 28] = [
     "config.set",
     "invite.create",
     "routes.available",
@@ -131,6 +131,7 @@ pub const OPS: [&str; 27] = [
     "peer.add",
     "peer.forget",
     "peer.addresses.set",
+    "peer.route.remove",
     "grant.add_connected",
     "dial",
     "approvals.list",
@@ -352,6 +353,7 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
         "peer.add" => add_peer(shared, &id, map),
         "peer.forget" => forget_peer(shared, &id, map),
         "peer.addresses.set" => super::paths::set_addresses(shared, &id, map),
+        "peer.route.remove" => super::paths::remove_route(shared, &id, map),
         "grant.add_connected" => connected::add_connected(shared, &id, map),
         "dial" => match str_field(map, "identity") {
             Some(_) if shared.removal.is_paused() => paused(shared, &id),
@@ -978,7 +980,13 @@ async fn join(
             ));
             // A link join stored its approvals with its completion record.
             if ticket.kind == InvitationKind::InPerson && !already {
-                store_ticket_approvals(&shared, &ticket, &approved_routes);
+                let over = match &reached {
+                    JoinedVia::Local(reached) => reached.route.uri(),
+                    JoinedVia::Relay(route) => route.endpoint.destination(),
+                };
+                let added =
+                    mousse_net_core::route_select::added_at_pairing(&approved_routes, &over);
+                store_ticket_approvals(&shared, &ticket, &added);
             }
             shared.forget_routes(&ticket.host_identity);
             let linked = ticket.kind == InvitationKind::SendLink && !already;
@@ -1411,6 +1419,7 @@ fn forget_peer(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
             *core.peer_gen.entry(identity).or_default() += 1;
             core.void_joins(identity);
         }
+        shared.select.forget(&identity);
         crate::peer::drop_completions(&shared.info.state_dir, &held, &key)
     });
     let direct = match updated {

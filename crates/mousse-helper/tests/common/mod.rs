@@ -80,7 +80,7 @@ pub fn temp_dir(tag: &str) -> PathBuf {
     if cfg!(windows) {
         std::env::temp_dir().join(format!("mousse-app-{tag}-{}-{n}", std::process::id()))
     } else {
-        PathBuf::from("/tmp").join(format!(
+        std::env::temp_dir().join(format!(
             "ma-{tag}-{}-{}",
             std::process::id(),
             n % 1_000_000_000

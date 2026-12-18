@@ -39,9 +39,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::*;
-use mousse_net_core::control::{
-    AuthorizedState, ControlMessage, DirectRecovery, VersionSupport, DIRECT_MINOR_VERSION,
-};
+use mousse_net_core::control::{ControlMessage, DirectRecovery, VersionSupport};
 use mousse_net_core::grants::{OwnerRef, Role};
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::{Mux, MuxEvent, MuxRole, PriorityClass};
@@ -69,7 +67,6 @@ use tokio::task::JoinHandle;
 const HOLD_MS: u64 = Limits::DEFAULT.core().direct_miss_hold_ms();
 
 // This build speaks the Pair with IP minor.
-const _: () = assert!(VersionSupport::LOCAL.oldest_minor <= DIRECT_MINOR_VERSION);
 
 // ---------------------------------------------------------------------------
 // The host: a TCP listener that admits each connection as serve.rs does
@@ -271,7 +268,7 @@ impl Joiner {
         let mut mux = Mux::new(MuxRole::Caller, self.clock.mono());
         let hello = ControlMessage::Hello {
             major_version: VersionSupport::LOCAL.major,
-            minor_version: DIRECT_MINOR_VERSION,
+            minor_version: mousse_net_core::PROTOCOL_MINOR_VERSION,
         };
         mux.send_control(hello.encode()).unwrap();
         let mut peer = Peer {
@@ -568,12 +565,10 @@ async fn enrolled(host: &mut DirectHost, joiner: &Joiner, invite: &DirectInvite)
 /// An ordinary connection of the device, live under its grant (step 2).
 async fn ordinary(host: &DirectHost, joiner: &Joiner) -> Peer {
     let mut peer = joiner.dial(host).await;
-    assert_eq!(
+    assert!(matches!(
         peer.control().await,
-        ControlMessage::Authorized {
-            state: AuthorizedState::Live
-        }
-    );
+        ControlMessage::AuthorizedRole { .. }
+    ));
     peer
 }
 
@@ -748,9 +743,7 @@ async fn a_granted_devices_lookup_takes_a_place_counted_against_its_source() {
     let mut peer = joiner.dial(&host).await;
     assert!(matches!(
         peer.control().await,
-        ControlMessage::Authorized {
-            state: AuthorizedState::Live
-        }
+        ControlMessage::AuthorizedRole { .. }
     ));
     let held: Vec<_> = (0..per_source)
         .map(|_| host.host.admit(ListenerKind::Tcp, loopback).unwrap())
