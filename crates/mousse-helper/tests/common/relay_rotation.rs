@@ -68,6 +68,26 @@ fn wait_registered(app: &mut App) {
     }
 }
 
+/// `relay.rotate`, sent once the relay registration is up. The helper
+/// refuses a rotation with `not_registered` while its registration is
+/// reconnecting ("try again once it is"), and a registration can end and
+/// come back at any time, so the caller retries on exactly that refusal.
+fn rotate(app: &mut App, id: &str) -> Value {
+    let start = Instant::now();
+    loop {
+        wait_registered(app);
+        let reply = app.request("relay.rotate", json!({"relay": id}));
+        if reply["error"] != "not_registered" {
+            assert!(reply.get("error").is_none(), "{reply}");
+            return reply;
+        }
+        assert!(
+            start.elapsed() < WAIT,
+            "never registered to rotate: {reply}"
+        );
+    }
+}
+
 /// Wait until the relay took the new key: it is current, the old one in
 /// its overlap.
 fn wait_rotated(app: &mut App) {
@@ -149,7 +169,7 @@ pub fn a_manual_rotation_asks_nothing_and_an_offline_caller_comes_back_through_t
     c.kill();
 
     let offered = b.events("peer.relay.offered").len();
-    let rotated = a.call("relay.rotate", json!({"relay": id}));
+    let rotated = rotate(&mut a, &id);
     assert_eq!(rotated["relay"]["new_key_pending"], true, "{rotated}");
     wait_rotated(&mut a);
     relay.wait_live(2);
@@ -223,7 +243,7 @@ pub fn the_old_key_leaves_after_the_overlap() {
     a.hello();
     let id = enroll(&mut a, &relay);
     relay.wait_live(1);
-    a.call("relay.rotate", json!({"relay": id}));
+    rotate(&mut a, &id);
     relay.wait_live(2);
     a.call("test.clock", json!({"advance_secs": 604_800 + 1}));
     relay.wait_live(1);
