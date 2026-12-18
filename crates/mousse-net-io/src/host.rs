@@ -1943,6 +1943,7 @@ where
                 conn,
                 peer,
                 kx_group: handshake.kx_group,
+                conn_id: handshake.conn_id,
                 deadline,
                 clock: self.shared.clock.clone(),
                 limits: self.shared.limits,

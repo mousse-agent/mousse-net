@@ -39,6 +39,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use mousse_net_core::authz::{Traffic, Verdict};
+use mousse_net_core::conn_id::ConnId;
 use mousse_net_core::control::{ControlMessage, HelloOutcome, HelloState, VersionSupport};
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::{
@@ -850,6 +851,7 @@ pub struct Connection {
     id: ConnectionId,
     peer: IdentityPublicKey,
     kx_group: String,
+    conn_id: ConnId,
     deadline: UnixTime,
     cmd: mpsc::UnboundedSender<Cmd>,
     status: watch::Receiver<ConnStatus>,
@@ -884,6 +886,13 @@ impl Connection {
     /// The negotiated key exchange group.
     pub fn kx_group(&self) -> &str {
         &self.kx_group
+    }
+
+    /// The session's log id: 8 hex digits, the same at both ends, from the
+    /// inner handshake ([`ConnId`]). Every line about this connection
+    /// should carry it, so the two sides' logs can be matched.
+    pub fn conn_id(&self) -> ConnId {
+        self.conn_id
     }
 
     /// The last second this connection may carry traffic: the earlier
@@ -1119,6 +1128,8 @@ pub(crate) struct Start<P: Pipe> {
     pub conn: ConnectionId,
     pub peer: IdentityPublicKey,
     pub kx_group: String,
+    /// The session's log id, the same at both ends.
+    pub conn_id: ConnId,
     pub deadline: UnixTime,
     pub clock: Arc<dyn Clock>,
     pub limits: Limits,
@@ -1204,6 +1215,7 @@ pub(crate) fn spawn<P: Pipe>(
         id: start.conn,
         peer: start.peer,
         kx_group: start.kx_group.clone(),
+        conn_id: start.conn_id,
         deadline: start.deadline,
         cmd: cmd_tx.clone(),
         status: status_rx,
@@ -2486,6 +2498,41 @@ mod tests {
         connected_probed(deadline_in, limits, streams, None).await
     }
 
+    /// Both ends of one inner session get the same `conn_id`, from the
+    /// handshake; another session between the same two keys gets another.
+    #[tokio::test]
+    async fn both_ends_derive_the_same_conn_id_and_each_session_its_own() {
+        let clock = Arc::new(ManualClock::new());
+        let cert = |clock: Arc<ManualClock>| {
+            CertManager::new(Arc::new(SoftwareKey::generate(&mut os_rng())), clock)
+                .current()
+                .unwrap()
+        };
+        let (ours, theirs) = (cert(clock.clone()), cert(clock.clone()));
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let (a, b) = tokio::io::duplex(1 << 20);
+            let (connected, accepted) = tokio::join!(
+                tls::connect(
+                    a,
+                    &ours,
+                    *theirs.identity(),
+                    clock.clone(),
+                    TlsPolicy::default()
+                ),
+                tls::accept(b, &theirs, clock.clone(), TlsPolicy::default()),
+            );
+            let (_, caller) = connected.unwrap();
+            let (_, host) = accepted.unwrap();
+            assert_eq!(caller.conn_id, host.conn_id);
+            let shown = caller.conn_id.to_string();
+            assert_eq!(shown.len(), 8);
+            assert!(shown.bytes().all(|c| c.is_ascii_hexdigit()), "{shown}");
+            ids.push(caller.conn_id);
+        }
+        assert_ne!(ids[0], ids[1]);
+    }
+
     /// [`connected_limits`], watched by `probe` as a direct QUIC path.
     async fn connected_probed(
         deadline_in: u64,
@@ -2526,6 +2573,7 @@ mod tests {
                 conn: ConnectionId(1),
                 peer: handshake.peer.identity,
                 kx_group: handshake.kx_group,
+                conn_id: handshake.conn_id,
                 deadline: UnixTime(clock.now().0 + deadline_in),
                 clock: clock.clone(),
                 limits,

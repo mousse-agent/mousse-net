@@ -1191,6 +1191,7 @@ where
                 conn,
                 peer: handshake.peer.identity,
                 kx_group: handshake.kx_group,
+                conn_id: handshake.conn_id,
                 deadline,
                 clock: self.clock.clone(),
                 limits: self.limits,

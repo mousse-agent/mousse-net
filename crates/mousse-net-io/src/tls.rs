@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use mousse_net_core::conn_id::{ConnId, CONN_ID_EXPORTER_LABEL};
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::pairing::{SessionExporters, JOIN_EXPORTER_LABEL, PAIR_EXPORTER_LABEL};
 use mousse_net_core::session_cert::{
@@ -548,6 +549,8 @@ pub struct Handshake {
     pub exporters: SessionExporters,
     /// The negotiated key exchange group, for diagnostics.
     pub kx_group: String,
+    /// The session's log id, the same at both ends.
+    pub conn_id: ConnId,
 }
 
 /// Turn a handshake failure into an error that keeps our verifier's reason.
@@ -568,15 +571,16 @@ fn map_handshake_error(e: std::io::Error) -> NetError {
 
 fn exporters(
     export: impl Fn(&str) -> Result<[u8; 32], Error>,
-) -> Result<SessionExporters, NetError> {
+) -> Result<(SessionExporters, ConnId), NetError> {
     let join = export(JOIN_EXPORTER_LABEL).map_err(|e| NetError::Tls(e.to_string()))?;
     let pair = export(PAIR_EXPORTER_LABEL).map_err(|e| NetError::Tls(e.to_string()))?;
-    Ok(SessionExporters { join, pair })
+    let id = export(CONN_ID_EXPORTER_LABEL).map_err(|e| NetError::Tls(e.to_string()))?;
+    Ok((SessionExporters { join, pair }, ConnId::from_exporter(&id)))
 }
 
 fn finish(
     common: &CommonState,
-    exporters: SessionExporters,
+    (exporters, conn_id): (SessionExporters, ConnId),
     clock: &dyn Clock,
     pin: Option<&IdentityPublicKey>,
     local_window: ValidityWindow,
@@ -610,6 +614,7 @@ fn finish(
         local_window,
         exporters,
         kx_group: format!("{group:?}"),
+        conn_id,
     })
 }
 

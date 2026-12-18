@@ -950,17 +950,19 @@ pub async fn dial(
             // Only the route is noted, on the record as stored now.
             let _ = PeerStore::in_dir(&shared.info.state_dir).note_route(&pin, used.route.uri());
             applog::line(format!(
-                "connected {} (out) at {}",
+                "connected {} (out) at {} conn_id={}",
                 short_id(&pin),
-                used.route
+                used.route,
+                conn.conn_id()
             ));
             (route_json(&used), None)
         }
         Via::Relay(route) => {
             applog::line(format!(
-                "connected {} (out) through relay {}",
+                "connected {} (out) through relay {} conn_id={}",
                 short_id(&pin),
-                route.endpoint
+                route.endpoint,
+                conn.conn_id()
             ));
             (super::relay::route_json(&route, false), Some(route))
         }

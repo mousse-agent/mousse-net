@@ -177,6 +177,7 @@ pub mod account;
 pub mod authz;
 pub mod cbor;
 pub mod codes;
+pub mod conn_id;
 pub mod control;
 pub mod cpace;
 pub mod grants;
