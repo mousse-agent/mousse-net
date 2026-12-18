@@ -443,6 +443,12 @@ fn a_removed_relay_stays_removed_and_a_tunnel_link_never_tries_relay_or_quic() {
         json!({"identity": a_id, "destination": fx._relay.destination()}),
     );
     assert!(removed.get("error").is_none(), "{removed}");
+    // With the relay removed, adding direct QUIC is refused: it needs one.
+    let quic = fx.b.request(
+        "peer.addresses.set",
+        json!({"identity": a_id, "routes": ["quic"]}),
+    );
+    assert_eq!(quic["error"], "needs_relay", "{quic}");
     let tombstone = |b: &mut App| {
         let list = b.call("approvals.list", json!({"identity": a_id}));
         list["approvals"]

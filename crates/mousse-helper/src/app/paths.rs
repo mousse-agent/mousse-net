@@ -1159,6 +1159,11 @@ pub fn set_addresses(shared: &Shared, id: &Value, map: &Map<String, Value>) -> V
         Ok(routes) => routes,
         Err((code, e)) => return error(id, code, e),
     };
+    // A punch learns public addresses through a relayed session: direct QUIC
+    // needs a relay route to go with it.
+    if quic && super::relay::candidates(shared, &identity).is_empty() {
+        return error(id, "needs_relay", super::quic::NEEDS_RELAY);
+    }
     let key = hex(identity.as_bytes());
     let dir = &shared.info.state_dir;
     let at = crate::peer::now_secs();
