@@ -29,6 +29,7 @@ use quinn::{AsyncUdpSocket, Endpoint, Runtime, ServerConfig, TokioRuntime, UdpPo
 use tokio::sync::{mpsc, watch};
 
 use mousse_net_core::conn_id::ConnId;
+use mousse_net_core::punch::InitialProof;
 
 use super::outer::endpoint_config;
 use super::trace::{CloseRing, CloseSummary, PathTrace, RemoteTrace};
@@ -138,13 +139,88 @@ pub struct Inbound {
     pub punch: mpsc::Receiver<Datagram>,
 }
 
-/// Sources QUIC packets are accepted from, each until its deadline.
-#[derive(Debug, Default)]
-struct Gate(Mutex<HashMap<SocketAddr, Instant>>);
+#[cfg(debug_assertions)]
+type TestSendVia = Arc<Mutex<Option<(SocketAddr, Arc<tokio::net::UdpSocket>)>>>;
+
+type InitialVerifier = Arc<dyn Fn(SocketAddr, InitialProof) -> bool + Send + Sync>;
+
+#[derive(Debug)]
+struct Probe {
+    proof: InitialProof,
+    reply_cid: Option<quinn::ConnectionId>,
+}
+
+/// Limits an early dial to one client Initial until the tuple is proved.
+pub(crate) struct InitialProbe {
+    gate: Arc<Gate>,
+    to: SocketAddr,
+    proof: InitialProof,
+}
+
+impl Drop for InitialProbe {
+    fn drop(&mut self) {
+        self.gate.end_probe(self.to, self.proof);
+    }
+}
+
+#[derive(Default)]
+struct Gate {
+    sources: Mutex<HashMap<SocketAddr, Instant>>,
+    probes: Mutex<HashMap<SocketAddr, Probe>>,
+}
+
+const MIN_INITIAL_BYTES: usize = 1200;
+
+fn destination_cid(packet: &[u8]) -> Option<&[u8]> {
+    packet.get(6..6 + usize::from(*packet.get(5)?))
+}
+
+fn source_cid(packet: &[u8]) -> Option<quinn::ConnectionId> {
+    let tail = packet.get(6 + destination_cid(packet)?.len()..)?;
+    let (len, cid) = tail.split_first()?;
+    let len = usize::from(*len);
+    if !(1..=20).contains(&len) {
+        return None;
+    }
+    Some(quinn::ConnectionId::new(cid.get(..len)?))
+}
+
+/// QUIC v1 long-header Initial and the fixed-size proof CID.
+fn initial_proof(packet: &[u8]) -> Option<InitialProof> {
+    if packet.len() < MIN_INITIAL_BYTES
+        || packet[0] & 0xf0 != 0xc0
+        || packet[1..5] != 1u32.to_be_bytes()
+        || usize::from(packet[5]) != size_of::<InitialProof>()
+    {
+        return None;
+    }
+    destination_cid(packet)?.try_into().ok()
+}
 
 impl Gate {
     fn lock(&self) -> MutexGuard<'_, HashMap<SocketAddr, Instant>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.sources.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn probes(&self) -> MutexGuard<'_, HashMap<SocketAddr, Probe>> {
+        self.probes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn end_probe(&self, to: SocketAddr, proof: InitialProof) {
+        let mut probes = self.probes();
+        if probes.get(&to).is_some_and(|probe| probe.proof == proof) {
+            probes.remove(&to);
+        }
+    }
+
+    fn allows_probe_reply(&self, from: SocketAddr, packet: &[u8]) -> bool {
+        let Some(cid) = destination_cid(packet) else {
+            return false;
+        };
+        self.probes()
+            .get(&from)
+            .and_then(|probe| probe.reply_cid)
+            .is_some_and(|expected| &*expected == cid)
     }
 
     fn allows(&self, from: SocketAddr) -> bool {
@@ -169,6 +245,7 @@ impl Gate {
 struct Demux {
     inner: Arc<dyn AsyncUdpSocket>,
     send_filter: Arc<RwLock<Option<SendFilter>>>,
+    initial_verifier: Arc<RwLock<Option<InitialVerifier>>>,
     gate: Arc<Gate>,
     observe: mpsc::Sender<Datagram>,
     punch: mpsc::Sender<Datagram>,
@@ -180,6 +257,8 @@ struct Demux {
     /// Tests: the last QUIC datagrams sent, for replay.
     #[cfg(debug_assertions)]
     sent: Arc<Mutex<std::collections::VecDeque<Vec<u8>>>>,
+    #[cfg(debug_assertions)]
+    send_via: TestSendVia,
 }
 
 impl fmt::Debug for Demux {
@@ -189,6 +268,46 @@ impl fmt::Debug for Demux {
 }
 
 impl Demux {
+    fn send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        #[cfg(debug_assertions)]
+        {
+            let via = self
+                .send_via
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some((_, socket)) = via.filter(|(target, _)| *target == transmit.destination) {
+                let stride = transmit
+                    .segment_size
+                    .unwrap_or(transmit.contents.len())
+                    .max(1);
+                for packet in transmit.contents.chunks(stride) {
+                    match socket.try_send_to(packet, transmit.destination) {
+                        Ok(_) => {}
+                        // The alternate test socket has its own readiness.
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                return Ok(());
+            }
+        }
+        self.inner.try_send(transmit)
+    }
+
+    fn verifies_initial(&self, from: SocketAddr, packet: &[u8]) -> bool {
+        let Some(proof) = initial_proof(packet) else {
+            return false;
+        };
+        // Drop the hook lock before the callback acquires the punch state.
+        let verifier = self
+            .initial_verifier
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        verifier.is_some_and(|verify| verify(from, proof))
+    }
+
     /// Keep in `buf` only the segments (of `stride` bytes, the last may be
     /// shorter) bound for quinn, moved to the front. Others go to their
     /// channel or are dropped. Returns the bytes kept.
@@ -206,7 +325,12 @@ impl Demux {
                 // Retry) need a punched source; short headers go to quinn,
                 // which routes them by connection id and validates
                 // migration itself (§4.3).
-                Lane::Quic if !is_long_header(buf[read]) || self.gate.allows(from) => {
+                Lane::Quic
+                    if !is_long_header(buf[read])
+                        || self.verifies_initial(from, &buf[read..end])
+                        || self.gate.allows(from)
+                        || self.gate.allows_probe_reply(from, &buf[read..end]) =>
+                {
                     buf.copy_within(read..end, write);
                     write += seg_len;
                     quic_rx = true;
@@ -281,6 +405,26 @@ impl AsyncUdpSocket for Demux {
         if refused {
             return Ok(());
         }
+        let mut probes = transmit
+            .contents
+            .first()
+            .filter(|b| is_long_header(**b))
+            .map(|_| self.gate.probes());
+        let probe = probes.as_mut().and_then(|probes| probes.get_mut(&to));
+        let mut reply_cid = None;
+        if let Some(probe) = &probe {
+            reply_cid = source_cid(transmit.contents);
+            if probe.reply_cid.is_some()
+                || reply_cid.is_none()
+                || transmit.contents.len() != MIN_INITIAL_BYTES
+                || transmit
+                    .segment_size
+                    .is_some_and(|size| size < MIN_INITIAL_BYTES)
+                || initial_proof(transmit.contents) != Some(probe.proof)
+            {
+                return Ok(());
+            }
+        }
         #[cfg(debug_assertions)]
         {
             let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
@@ -295,7 +439,11 @@ impl AsyncUdpSocket for Demux {
                 sent.push_back(seg.to_vec());
             }
         }
-        self.inner.try_send(transmit)?;
+        self.send(transmit)?;
+        if let Some(probe) = probe {
+            probe.reply_cid = reply_cid;
+        }
+        drop(probes);
         // Counted only once the send went out.
         let segments = transmit
             .segment_size
@@ -431,6 +579,7 @@ pub struct Socket {
     state: Mutex<State>,
     server: Mutex<Option<ServerConfig>>,
     send_filter: Arc<RwLock<Option<SendFilter>>>,
+    initial_verifier: Arc<RwLock<Option<InitialVerifier>>>,
     generation: std::sync::atomic::AtomicU64,
     /// Bumped when a family may have become usable: a bind, a network
     /// change, a resume. Accept loops wait on it instead of polling.
@@ -450,10 +599,9 @@ pub struct Socket {
     /// refuses this program the destination.
     #[cfg(debug_assertions)]
     refuse: Mutex<Option<io::ErrorKind>>,
-    /// Tests: raw punch sends to this address leave from this other
-    /// socket instead, as from another interface of a multi-homed device.
+    /// Tests: punch and QUIC sends can leave from another interface.
     #[cfg(debug_assertions)]
-    send_via: Mutex<Option<(SocketAddr, Arc<tokio::net::UdpSocket>)>>,
+    send_via: TestSendVia,
 }
 
 impl fmt::Debug for Socket {
@@ -470,6 +618,9 @@ fn bind_family(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
     if addr.is_ipv6() {
         socket.set_only_v6(true)?;
     }
+    // Kernels may clamp these to the device's socket limits.
+    let _ = socket.set_recv_buffer_size(2 * 1024 * 1024);
+    let _ = socket.set_send_buffer_size(2 * 1024 * 1024);
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     Ok(socket.into())
@@ -582,6 +733,7 @@ impl Socket {
             state: Mutex::new(State::Idle),
             server: Mutex::new(None),
             send_filter: Arc::default(),
+            initial_verifier: Arc::default(),
             generation: Default::default(),
             changed: watch::channel(0).0,
             trace: Arc::default(),
@@ -594,7 +746,7 @@ impl Socket {
             #[cfg(debug_assertions)]
             refuse: Mutex::new(None),
             #[cfg(debug_assertions)]
-            send_via: Mutex::new(None),
+            send_via: Arc::default(),
         });
         (
             socket,
@@ -632,6 +784,7 @@ impl Socket {
         let demux = Arc::new(Demux {
             inner,
             send_filter: self.send_filter.clone(),
+            initial_verifier: self.initial_verifier.clone(),
             gate: self.gate.clone(),
             observe: self.observe.clone(),
             punch: self.punch.clone(),
@@ -640,6 +793,8 @@ impl Socket {
             cut: self.cut.clone(),
             #[cfg(debug_assertions)]
             sent: self.sent.clone(),
+            #[cfg(debug_assertions)]
+            send_via: self.send_via.clone(),
         });
         Ok((demux, raw, local))
     }
@@ -710,6 +865,14 @@ impl Socket {
         Ok(self.family(ipv6)?.local)
     }
 
+    /// Effective receive and send buffer sizes, in bytes. Binds the
+    /// family if needed, like [`Socket::local_addr`].
+    pub fn buffer_sizes(&self, ipv6: bool) -> Result<(usize, usize), SocketError> {
+        let family = self.family(ipv6)?;
+        let socket = socket2::SockRef::from(&family.raw);
+        Ok((socket.recv_buffer_size()?, socket.send_buffer_size()?))
+    }
+
     /// Send a punch or observation datagram to `to` from the family's
     /// socket. QUIC packets go through quinn only.
     pub async fn send_raw(&self, bytes: &[u8], to: SocketAddr) -> Result<(), SocketError> {
@@ -740,6 +903,40 @@ impl Socket {
         }
         family.raw.send_to(bytes, to).await?;
         Ok(())
+    }
+
+    pub(crate) fn set_initial_verifier(&self, verify: InitialVerifier) {
+        *self
+            .initial_verifier
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(verify);
+    }
+
+    pub(crate) fn probe_initial(
+        &self,
+        to: SocketAddr,
+        proof: InitialProof,
+    ) -> Option<InitialProbe> {
+        let mut probes = self.gate.probes();
+        if probes.len() >= MAX_ALLOWED || probes.contains_key(&to) {
+            return None;
+        }
+        probes.insert(
+            to,
+            Probe {
+                proof,
+                reply_cid: None,
+            },
+        );
+        Some(InitialProbe {
+            gate: self.gate.clone(),
+            to,
+            proof,
+        })
+    }
+
+    pub(crate) fn confirm_initial(&self, to: SocketAddr, proof: InitialProof) {
+        self.gate.end_probe(to, proof);
     }
 
     /// Let QUIC packets from `from` through until `until` (a punched
@@ -896,7 +1093,7 @@ impl Socket {
         *self.refuse.lock().unwrap_or_else(|e| e.into_inner()) = kind;
     }
 
-    /// Tests (debug builds only): raw punch sends to `target` leave from
+    /// Tests (debug builds only): punch and QUIC sends to `target` leave from
     /// `other` instead (`None` lifts it), as a device whose route to that
     /// address leaves from another interface. Replies to `other` are not
     /// read by this socket.
@@ -1035,6 +1232,7 @@ mod tests {
             Demux {
                 inner,
                 send_filter: Arc::default(),
+                initial_verifier: Arc::default(),
                 gate: Arc::default(),
                 observe,
                 punch,
@@ -1043,6 +1241,8 @@ mod tests {
                 cut: Arc::default(),
                 #[cfg(debug_assertions)]
                 sent: Arc::default(),
+                #[cfg(debug_assertions)]
+                send_via: Arc::default(),
             },
             Inbound {
                 observe: observe_rx,

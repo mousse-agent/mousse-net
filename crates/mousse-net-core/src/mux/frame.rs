@@ -87,12 +87,14 @@ pub enum Frame {
         /// Label naming the channel kind (1 to 64 bytes of UTF-8).
         label: String,
     },
-    /// Grant `increment` more bytes of send credit on a stream.
+    /// Return consumed bytes and grant additional send credit.
     Credit {
         /// Stream.
         stream: StreamId,
-        /// Bytes (at least 1).
-        increment: u32,
+        /// Previously sent bytes consumed by the receiver.
+        returned: u32,
+        /// New credit backed by the receiver’s budget.
+        granted: u32,
     },
     /// The sender will send no more bytes on the stream.
     Fin {
@@ -139,7 +141,15 @@ impl fmt::Debug for Frame {
                 class,
                 label,
             } => write!(f, "Open({}, {class:?}, {label:?})", stream.0),
-            Frame::Credit { stream, increment } => write!(f, "Credit({}, {increment})", stream.0),
+            Frame::Credit {
+                stream,
+                returned,
+                granted,
+            } => write!(
+                f,
+                "Credit({}, returned={returned}, granted={granted})",
+                stream.0
+            ),
             Frame::Fin { stream } => write!(f, "Fin({})", stream.0),
             Frame::Reset { stream, code } => write!(f, "Reset({}, {code:?})", stream.0),
             Frame::Ping { .. } => f.write_str("Ping"),
@@ -215,8 +225,12 @@ impl Frame {
                     (2, Value::Text(label.clone())),
                 ])),
             ),
-            Frame::Credit { increment, .. } => {
-                (frame_type::CREDIT, increment.to_be_bytes().to_vec())
+            Frame::Credit {
+                returned, granted, ..
+            } => {
+                let mut payload = returned.to_be_bytes().to_vec();
+                payload.extend_from_slice(&granted.to_be_bytes());
+                (frame_type::CREDIT, payload)
             }
             Frame::Fin { .. } => (frame_type::FIN, Vec::new()),
             Frame::Reset { code, .. } => (frame_type::RESET, code.as_u16().to_be_bytes().to_vec()),
@@ -301,12 +315,18 @@ pub fn decode(input: &[u8]) -> Result<Option<(Frame, usize)>, FrameError> {
             }
         }
         frame_type::CREDIT => {
-            let bytes: [u8; 4] = payload.try_into().map_err(|_| FrameError::BadPayload)?;
-            let increment = u32::from_be_bytes(bytes);
-            if increment == 0 {
+            let bytes: [u8; 8] = payload.try_into().map_err(|_| FrameError::BadPayload)?;
+            let [a, b, c, d, e, f, g, h] = bytes;
+            let returned = u32::from_be_bytes([a, b, c, d]);
+            let granted = u32::from_be_bytes([e, f, g, h]);
+            if returned == 0 && granted == 0 {
                 return Err(FrameError::BadPayload);
             }
-            Frame::Credit { stream, increment }
+            Frame::Credit {
+                stream,
+                returned,
+                granted,
+            }
         }
         frame_type::FIN => {
             if !payload.is_empty() {
@@ -367,7 +387,8 @@ mod tests {
             },
             Frame::Credit {
                 stream: StreamId(1),
-                increment: 65_536,
+                returned: 65_536,
+                granted: 786_432,
             },
             Frame::Fin {
                 stream: StreamId(1),
@@ -443,7 +464,25 @@ mod tests {
             Err(FrameError::BadPayload)
         );
         assert_eq!(
-            decode(&[0, 0, 0, 1, frame_type::CREDIT, 0, 0, 0, 4, 0, 0, 0, 0]),
+            decode(&[
+                0,
+                0,
+                0,
+                1,
+                frame_type::CREDIT,
+                0,
+                0,
+                0,
+                8,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+            ]),
             Err(FrameError::BadPayload)
         );
         assert_eq!(

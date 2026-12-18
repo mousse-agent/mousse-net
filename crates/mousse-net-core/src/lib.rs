@@ -210,11 +210,10 @@ pub const PROTOCOL_VERSION: u64 = 1;
 
 /// Minor protocol version this build speaks. Peers exchange it in `HELLO`;
 /// both ends need this one (no older minor is spoken).
-pub const PROTOCOL_MINOR_VERSION: u64 = 5;
+pub const PROTOCOL_MINOR_VERSION: u64 = 6;
 
-/// The minor version from which a caller may open the `mousse-punch` engine
-/// stream to upgrade a relayed session to direct QUIC (wire.md 9.5 and 14).
-pub const PUNCH_MIN_MINOR: u64 = 4;
+/// The oldest minor that speaks the current punch and QUIC Initial format.
+pub const PUNCH_MIN_MINOR: u64 = PROTOCOL_MINOR_VERSION;
 
 /// TLS ALPN protocol identifier for peer sessions. It carries the major
 /// version only.

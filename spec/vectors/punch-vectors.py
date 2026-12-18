@@ -137,6 +137,10 @@ doc = {
     "description": "Direct QUIC punch (wire.md 9.5 and 14): keys, 48-byte packets, mousse-punch messages and candidate filtering (the receiver's lan way and LAN interfaces are given). Written by punch-vectors.py.",
     "keys": {"attempt_id": ATTEMPT.hex(), "attempt_secret": SECRET.hex(),
              "caller_key": CALLER_KEY.hex(), "host_key": HOST_KEY.hex()},
+    "initial_proof": {
+        "host_nonce": N2.hex(),
+        "destination_cid": hmac.new(CALLER_KEY, b"mousse-punch-v1 quic initial" + N2, hashlib.sha256).digest()[:16].hex(),
+    },
     "packets": packets,
     "messages": messages,
     "filter": filters,

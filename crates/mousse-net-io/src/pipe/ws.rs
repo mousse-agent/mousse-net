@@ -22,6 +22,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
+use std::time::{Duration, Instant};
 
 use futures_core::Stream;
 use futures_sink::Sink;
@@ -585,6 +586,25 @@ pub async fn dial(
     addr: SocketAddr,
     limits: &IoLimits,
 ) -> Result<WsPipe<Outer>, NetError> {
+    dial_timed(target, addr, limits).await.map(|(pipe, _)| pipe)
+}
+
+/// Durations of opening a WebSocket before the inner TLS session starts.
+pub struct DialTiming {
+    /// Connecting the TCP socket.
+    pub tcp: Duration,
+    /// The outer TLS handshake, zero for plain WebSocket.
+    pub tls: Duration,
+    /// Requesting and checking the WebSocket upgrade.
+    pub upgrade: Duration,
+}
+
+/// As [`dial`], also returning the socket setup timings.
+pub async fn dial_timed(
+    target: &WsTarget,
+    addr: SocketAddr,
+    limits: &IoLimits,
+) -> Result<(WsPipe<Outer>, DialTiming), NetError> {
     // Control (tests only): plain ws leaves this computer.
     if !target.secure && !addr.ip().is_loopback() && !cfg!(mousse_control = "plain-ws-off-loopback")
     {
@@ -593,8 +613,10 @@ pub async fn dial(
         )));
     }
     super::test_egress::check_ip(addr.ip(), addr.port())?;
+    let tcp_started = Instant::now();
     let tcp = TcpStream::connect(addr).await?;
     tcp.set_nodelay(true)?;
+    let tls_started = Instant::now();
     let outer = if target.secure {
         let name = match &target.host {
             RouteHost::Dns(name) => ServerName::try_from(name.clone())
@@ -609,6 +631,7 @@ pub async fn dial(
     } else {
         Outer::Plain(tcp)
     };
+    let upgrade_started = Instant::now();
     let mut request = target
         .uri()
         .into_client_request()
@@ -628,7 +651,18 @@ pub async fn dial(
                     "ws: the host did not select mousse.1".into(),
                 ));
             }
-            Ok(WsPipe::new(ws))
+            Ok((
+                WsPipe::new(ws),
+                DialTiming {
+                    tcp: tls_started - tcp_started,
+                    tls: if target.secure {
+                        upgrade_started - tls_started
+                    } else {
+                        Duration::ZERO
+                    },
+                    upgrade: upgrade_started.elapsed(),
+                },
+            ))
         }
         Err(WsError::Http(response)) if response.status().is_redirection() => {
             Err(NetError::Refused("ws_redirect".into()))

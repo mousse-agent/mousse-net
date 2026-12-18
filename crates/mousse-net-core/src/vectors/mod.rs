@@ -1565,8 +1565,12 @@ fn frame_json(frame: &Frame) -> J {
         } => {
             json!({ "type": "open", "stream": stream.0, "class": *class as u8, "label": label })
         }
-        Frame::Credit { stream, increment } => {
-            json!({ "type": "credit", "stream": stream.0, "increment": increment })
+        Frame::Credit {
+            stream,
+            returned,
+            granted,
+        } => {
+            json!({ "type": "credit", "stream": stream.0, "returned": returned, "granted": granted })
         }
         Frame::Fin { stream } => json!({ "type": "fin", "stream": stream.0 }),
         Frame::Reset { stream, code } => {
@@ -1605,7 +1609,8 @@ fn mux_vectors() -> J {
         },
         Frame::Credit {
             stream: StreamId(3),
-            increment: 65_536,
+            returned: 65_536,
+            granted: 786_432,
         },
         Frame::Fin {
             stream: StreamId(5),
@@ -1668,7 +1673,8 @@ fn mux_vectors() -> J {
             bad("empty_data", header(1, 0, 0), "bad_payload"),
             bad("empty_control", header(0, 7, 0), "bad_payload"),
             bad("ping_7_bytes", with_payload(0, 5, &[0; 7]), "bad_payload"),
-            bad("credit_zero", with_payload(1, 2, &[0; 4]), "bad_payload"),
+            bad("credit_zero", with_payload(1, 2, &[0; 8]), "bad_payload"),
+            bad("credit_minor_5", with_payload(1, 2, &1u32.to_be_bytes()), "bad_payload"),
             bad("credit_3_bytes", with_payload(1, 2, &[0, 0, 1]), "bad_payload"),
             bad("fin_with_payload", with_payload(1, 3, &[0]), "bad_payload"),
             bad("reset_1_byte", with_payload(1, 4, &[0]), "bad_payload"),
@@ -1695,7 +1701,8 @@ fn mux_stream_vectors() -> J {
     };
     let credit = |id: u32| Frame::Credit {
         stream: StreamId(id),
-        increment: 1,
+        returned: 1,
+        granted: 0,
     };
     let fin = |id: u32| Frame::Fin {
         stream: StreamId(id),

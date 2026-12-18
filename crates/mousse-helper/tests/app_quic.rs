@@ -529,7 +529,8 @@ fn a_quic_path_cut_mid_transfer_falls_back_to_the_relay_quickly() {
     // A transfer in flight on the QUIC path.
     let before = fx.a.events("stream.incoming").len();
     let h = fx.b.open(quic, "mousse.blob", "bulk");
-    fx.b.send(h, &pattern(256 << 10, 7), false);
+    let first = 64 << 10;
+    fx.b.send(h, &pattern(first, 7), false);
     let incoming = fx.a.wait("the incoming stream", WAIT, |st| {
         st.messages
             .iter()
@@ -540,7 +541,12 @@ fn a_quic_path_cut_mid_transfer_falls_back_to_the_relay_quickly() {
     let ah = incoming["handle"].as_u64().unwrap() as u32;
     fx.a.accept(ah);
     fx.a.credit(ah, 1 << 24);
-    // Cut, while more is sent.
+    wait_until("the start of the transfer arrives", || {
+        fx.a.received(ah).0 == first
+    });
+    // Keep some initial wire credit available so the write after the cut
+    // reaches QUIC even if no CREDIT frame gets back.
+
     let cut_at = Instant::now();
     std::fs::write(&fx.cut, b"").unwrap();
     let log = fx.b.dir.join("helper.log");

@@ -507,6 +507,7 @@ pub(crate) enum Cmd {
     /// Close as [`CloseReason::Unresponsive`].
     CloseUnresponsive,
     Release(StreamId, u64),
+    Discard(StreamId, u64),
     Control(ControlMessage),
     Close(ErrorCode),
     /// A role's step from outside the driver, applied as one: control
@@ -610,14 +611,17 @@ impl RxQueue {
     }
 
     /// The reader let go: drop what waits.
-    fn close(&self) {
+    fn close(&self) -> u64 {
         let mut st = self.lock();
         st.gone = true;
+        let mut discarded = 0;
         for chunk in st.chunks.drain(..) {
-            self.admission.sub_queued(chunk.len() as u64);
+            discarded += chunk.len() as u64;
             self.admission
                 .sub_held(chunk.capacity() as u64 + RX_BUFFER_OVERHEAD);
         }
+        self.admission.sub_queued(discarded);
+        discarded
     }
 }
 
@@ -657,7 +661,10 @@ pub struct StreamReader {
 impl Drop for StreamReader {
     fn drop(&mut self) {
         // Bytes nobody will read leave the gauges.
-        self.rx.close();
+        let discarded = self.rx.close();
+        if discarded > 0 {
+            let _ = self.cmd.send(Cmd::Discard(self.id, discarded));
+        }
     }
 }
 
@@ -1292,10 +1299,12 @@ pub(crate) fn spawn<P: Pipe>(
         shutting: shutting.clone(),
         probe: start.probe.clone().map(Box::new),
     };
-    let mut mux = Mux::with_limits(
+    let mut mux = Mux::with_receive_budget(
         start.side,
         start.clock.mono(),
         &mux_limits(&start.limits, &start.streams),
+        (start.streams.places_per_connection() as u64)
+            .saturating_mul(u64::from(mousse_net_core::mux::INITIAL_CREDIT)),
     );
     if start.probe.is_some() {
         mux.set_pong_wait_ms(quic_pong_wait_ms(&start.limits));
@@ -1566,12 +1575,19 @@ impl Driver {
         if let Some(frame) = self.before_close.pop_front() {
             return Some(frame);
         }
-        let frame = self
-            .mux
-            .poll_transmit_with_transport(self.clock.mono(), self.watchdog.is_some());
+        let frame = self.mux.poll_transmit_with_transport(
+            self.clock.mono(),
+            self.watchdog.is_some(),
+            self.requested_ping(),
+        );
         // The first `HELLO` is queued before anything else.
         self.own_hello_out |= frame.is_some();
         frame
+    }
+
+    fn requested_ping(&self) -> Option<[u8; 8]> {
+        self.ping_generation
+            .filter(|_| self.pings.iter().any(|reply| !reply.is_closed()))
     }
 
     /// Close with `UNSUPPORTED_VERSION`. The peer learns this side's newest
@@ -1633,7 +1649,8 @@ impl Driver {
             return;
         }
         let timeout = if transport_busy {
-            self.mux.on_timeout_with_transport(mono, true)
+            self.mux
+                .on_timeout_with_transport(mono, true, self.requested_ping())
         } else {
             self.mux.on_timeout(mono)
         };
@@ -1875,6 +1892,7 @@ impl Driver {
                 self.streams.remove(&stream.0);
             }
             Cmd::Release(stream, n) => self.mux.release(stream, n),
+            Cmd::Discard(stream, n) => self.mux.discard(stream, n),
             Cmd::Control(message) => {
                 if self.refuse_if_expired().is_none() {
                     let _ = self.mux.send_control(self.encode_control(message));
@@ -2223,11 +2241,13 @@ impl Driver {
             }
             MuxEvent::Data { stream, bytes } => {
                 let chunk = self.limits.rx_chunk;
+                let n = bytes.len() as u64;
                 let delivered = self
                     .streams
                     .get(&stream.0)
                     .is_some_and(|tx| tx.rx.push(bytes, chunk));
                 if !delivered {
+                    self.mux.discard(stream, n);
                     if let Some(tx) = self.streams.remove(&stream.0) {
                         // A reset this side asked for may still wait in the
                         // command queue: send its code, not ours.
@@ -2298,6 +2318,7 @@ impl Driver {
                     self.watchdog = None;
                 }
                 if self.ping_generation == self.mux.last_pong() {
+                    self.ping_generation = None;
                     for reply in self.pings.drain(..) {
                         let _ = reply.send(());
                     }
@@ -2313,6 +2334,7 @@ impl Driver {
 fn stream_err(e: StreamError) -> NetError {
     match e {
         StreamError::Closing => NetError::Closed(CloseReason::PipeClosed),
+        StreamError::StreamLimit => NetError::StreamLimit,
         other => NetError::Refused(other.to_string()),
     }
 }
@@ -3364,6 +3386,24 @@ mod tests {
         fn send(&self) {
             self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_requested_quic_ping_follows_pending_writes_without_waiting_for_transport_acks() {
+        let path = FakePath::default();
+        let (conn, mut peer, _valve) = quic_path(&path).await;
+        let stream = conn
+            .open_stream(PriorityClass::Interactive, "rpc")
+            .await
+            .unwrap();
+        path.send();
+        stream.writer.write(b"before ping").await.unwrap();
+
+        let ping = tokio::spawn(async move { conn.ping(Duration::from_millis(100)).await });
+        assert!(peer.read_until(|f| matches!(f, Frame::Ping { .. })).await);
+        assert_eq!(data_of(&peer.frames), [b"before ping".as_slice()]);
+        peer.flush().await;
+        assert!(ping.await.unwrap());
     }
 
     const DEAD_PATH_MS: u64 = 500;

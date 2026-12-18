@@ -5,7 +5,7 @@
 //! wait, and once the host updates the same keeper connects and the
 //! refusal is gone before `conn.up`.
 //!
-//! A, the host, is made older with `MOUSSE_NET_TEST_HELLO_MINOR`: minor 3,
+//! A, the host, is made older with `MOUSSE_NET_TEST_HELLO_MINOR`: minor 4,
 //! one the current build refuses at `HELLO` (it speaks its own minor
 //! only), and old enough that A refuses B's too. B, which dials it, is
 //! current. Each side sees the other's minor once.
@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use common::*;
 use serde_json::{json, Value};
 
-const OLD: &str = "3";
-const OLD_MINOR: u64 = 3;
+const OLD: &str = "4";
+const OLD_MINOR: u64 = 4;
 
 // Outside this build's window, which is its own minor only.
 const _: () = assert!(OLD_MINOR < mousse_net_core::PROTOCOL_MINOR_VERSION);

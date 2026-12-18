@@ -8,6 +8,8 @@
 
 mod common;
 
+use std::path::Path;
+
 use common::*;
 use serde_json::{json, Value};
 
@@ -111,4 +113,30 @@ fn removing_the_grant_cuts_the_hosts_calls_and_keeps_the_connection() {
         "{:?}",
         b.events("conn.down")
     );
+}
+
+#[test]
+fn a_minor_5_caller_cannot_open_a_connection_to_the_current_host() {
+    let (ae, be) = (Endpoint::init("bya"), Endpoint::init("byb"));
+    let mut a = ae.app("hostA", &[]);
+    let hello = a.hello();
+    let mut b = be.app_raw(
+        "peerB",
+        &[],
+        0,
+        &[("MOUSSE_NET_TEST_HELLO_MINOR", Path::new("5"))],
+    );
+    b.hello();
+    a.call(
+        "grant.add",
+        json!({"identity": b.identity, "name": "peerB"}),
+    );
+    b.call(
+        "peer.add",
+        json!({"identity": a.identity, "name": "hostA", "routes": hello["routes"]}),
+    );
+    let dial = b.request("dial", json!({"identity": a.identity}));
+    assert_eq!(dial["error"], "unsupported_version", "{dial}");
+    assert_eq!(dial["peer_minor"], mousse_net_core::PROTOCOL_MINOR_VERSION);
+    assert!(b.events("conn.up").is_empty());
 }

@@ -79,11 +79,19 @@ impl Quic {
         });
         match &puncher {
             None => applog::line("direct QUIC off: MOUSSE_NET_QUIC=0 (kill switch), no UDP socket"),
-            Some(_) => applog::line(format!(
-                "direct QUIC on; local network {}; {}",
-                if limits.quic_lan() == 1 { "on" } else { "off" },
-                view_summary(&interfaces()),
-            )),
+            Some(puncher) => {
+                let buffers = |ipv6| match puncher.socket().buffer_sizes(ipv6) {
+                    Ok((receive, send)) => format!("receive={receive} send={send} bytes"),
+                    Err(error) => format!("unavailable ({error})"),
+                };
+                applog::line(format!(
+                    "direct QUIC on; local network {}; {}; UDP buffers IPv4 {}, IPv6 {}",
+                    if limits.quic_lan() == 1 { "on" } else { "off" },
+                    view_summary(&interfaces()),
+                    buffers(false),
+                    buffers(true),
+                ));
+            }
         }
         Self { puncher }
     }
