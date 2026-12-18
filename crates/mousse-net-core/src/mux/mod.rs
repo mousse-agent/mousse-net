@@ -35,6 +35,11 @@ pub const INITIAL_CREDIT: u32 = 262_144;
 /// enforces it too, so it is a protocol constant, not a limit.
 pub const MAX_CREDIT: u64 = 1 << 30;
 
+// Make the first complete DATA frame fit the initial congestion window
+// even after TLS and transport overhead. Full chunks resume immediately.
+const FIRST_DATA_BYTES: usize = 4 * 1024;
+const DATA_IDLE_MS: u64 = 200;
+
 /// Which end of the connection this is. Decides stream id parity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MuxRole {
@@ -186,6 +191,8 @@ struct Stream {
     send_credit: u64,
     /// Queued outgoing bytes.
     out: VecDeque<u8>,
+    /// Bytes still to send from a chunk split for the first flight.
+    chunk_remaining: usize,
     fin_queued: bool,
     fin_sent: bool,
     /// Bytes the peer may still send before we grant more.
@@ -209,6 +216,7 @@ impl Stream {
             class,
             send_credit: u64::from(INITIAL_CREDIT),
             out: VecDeque::new(),
+            chunk_remaining: 0,
             fin_queued: false,
             fin_sent: false,
             recv_window: u64::from(INITIAL_CREDIT),
@@ -240,6 +248,7 @@ pub struct Mux {
     control: VecDeque<Frame>,
     rx: Vec<u8>,
     last_sent: Millis,
+    last_data_sent: Option<Millis>,
     last_received: Millis,
     ping_counter: u64,
     pending_ping: Option<[u8; 8]>,
@@ -299,6 +308,7 @@ impl Mux {
             control: VecDeque::new(),
             rx: Vec::new(),
             last_sent: now,
+            last_data_sent: None,
             last_received: now,
             ping_counter: 0,
             pending_ping: None,
@@ -693,8 +703,8 @@ impl Mux {
                 Some((frame, open))
             }
             None => self
-                .next_stream_frame(PriorityClass::Interactive)
-                .or_else(|| self.next_stream_frame(PriorityClass::Bulk))
+                .next_stream_frame(PriorityClass::Interactive, now)
+                .or_else(|| self.next_stream_frame(PriorityClass::Bulk, now))
                 .or_else(|| {
                     if in_flight || self.has_outbound() {
                         return None;
@@ -737,7 +747,7 @@ impl Mux {
         Some(frame.encode())
     }
 
-    fn next_stream_frame(&mut self, class: PriorityClass) -> Option<(Frame, bool)> {
+    fn next_stream_frame(&mut self, class: PriorityClass, now: Millis) -> Option<(Frame, bool)> {
         let slot = class as usize;
         let after = self.cursor[slot];
         let pick = self
@@ -751,7 +761,24 @@ impl Mux {
         let stream = StreamId(pick);
         let call = !s.peer_fin;
         if !s.out.is_empty() {
-            let n = s.out.len().min(self.send_chunk).min(s.send_credit as usize);
+            let chunk_limit = if s.chunk_remaining == 0 {
+                self.send_chunk
+            } else {
+                s.chunk_remaining
+            };
+            let chunk = s.out.len().min(chunk_limit).min(s.send_credit as usize);
+            let n = if self
+                .last_data_sent
+                .is_none_or(|last| now.since(last) >= DATA_IDLE_MS)
+            {
+                chunk.min(FIRST_DATA_BYTES)
+            } else {
+                chunk
+            };
+            // Finish the split chunk before starting the next one so
+            // a small first frame doesn't shift every credit batch.
+            s.chunk_remaining = chunk - n;
+            self.last_data_sent = Some(now);
             let payload: Vec<u8> = s.out.drain(..n).collect();
             s.send_credit -= n as u64;
             s.unreturned += n as u64;
@@ -988,7 +1015,7 @@ mod tests {
         pump(&mut c, &mut h, Millis(0));
         c.send(bulk, &vec![1u8; 3 * SEND_CHUNK]).unwrap();
         let first = c.poll_transmit(Millis(0)).unwrap();
-        assert_eq!(first.len(), HEADER_LEN + SEND_CHUNK);
+        assert_eq!(first.len(), HEADER_LEN + FIRST_DATA_BYTES);
         c.send(typing, b"ls\n").unwrap();
         let next = c.poll_transmit(Millis(0)).unwrap();
         assert_eq!(
@@ -998,6 +1025,30 @@ mod tests {
                 payload: b"ls\n".to_vec()
             }
         );
+    }
+
+    #[test]
+    fn data_starts_small_after_connect_and_idle() {
+        let (mut caller, mut host) = pair();
+        let stream = caller
+            .open_stream(PriorityClass::Interactive, "reply")
+            .unwrap();
+        pump(&mut caller, &mut host, Millis(0));
+        caller.send(stream, &vec![1; 5 * SEND_CHUNK]).unwrap();
+
+        for (at, chunk) in [
+            (0, FIRST_DATA_BYTES),
+            (1, SEND_CHUNK - FIRST_DATA_BYTES),
+            (DATA_IDLE_MS, SEND_CHUNK),
+            (2 * DATA_IDLE_MS, FIRST_DATA_BYTES),
+            (2 * DATA_IDLE_MS + 1, SEND_CHUNK - FIRST_DATA_BYTES),
+            (2 * DATA_IDLE_MS + 2, SEND_CHUNK),
+        ] {
+            let frame = caller.poll_transmit(Millis(at)).unwrap();
+            assert_eq!(frame.len(), HEADER_LEN + chunk);
+            let events = host.receive(&frame, Millis(at)).unwrap();
+            assert!(matches!(&events[..], [MuxEvent::Data { bytes, .. }] if bytes.len() == chunk));
+        }
     }
 
     #[test]
