@@ -132,7 +132,7 @@ impl Waits {
     }
 
     /// The deadline of a probe sent at `now` with `queued` ahead of it.
-    fn deadline(self, now: Millis, Queued(queued): Queued) -> Millis {
+    pub(crate) fn deadline(self, now: Millis, Queued(queued): Queued) -> Millis {
         let rate = self.slow_link_bytes_per_sec.max(1);
         let drain_ms = queued.saturating_mul(1_000).div_ceil(rate);
         now.plus(self.pong_wait_ms).plus(drain_ms)

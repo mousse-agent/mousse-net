@@ -74,6 +74,10 @@ pub async fn forward_renewals(shared: Arc<Shared>) {
                     ));
                     continue;
                 }
+                if !paths::prefers_local(&reached) && paths::live_tunnel(&shared, &pin).is_some() {
+                    conn.close(ErrorCode::Cancelled);
+                    continue;
+                }
                 let role = paths::stored_role(&shared, &pin);
                 // Every conn.up carries its route, a renewed path's too.
                 let route = paths::route_json(&reached);
@@ -165,19 +169,9 @@ pub async fn on_change(shared: Arc<Shared>, change: NetChange) {
         .map(|e| e.conn.clone())
         .collect();
     let within = crate::limits::ms(crate::limits::get().net.io().wake_ping_ms());
-    let mut pings = tokio::task::JoinSet::new();
     for conn in conns {
-        pings.spawn(async move {
-            if !conn.ping(within).await {
-                applog::line(format!(
-                    "closing the path to {}: no answer after the change",
-                    short_id(conn.peer())
-                ));
-                conn.close_unresponsive();
-            }
-        });
+        conn.probe_after_change(within);
     }
-    while pings.join_next().await.is_some() {}
     shared
         .keep
         .lan
