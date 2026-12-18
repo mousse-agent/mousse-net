@@ -90,6 +90,20 @@ impl Way {
 /// way with no address of its own (a punch finds the addresses).
 pub const QUIC_ROUTE: &str = "quic://direct";
 
+/// Of the routes offered at pairing (a ticket's hints, or those the person
+/// approved at Connect), the ones that count as added by the person: only
+/// the route the pairing completed over (a tunnel link's tunnel, a
+/// Tailscale address). The others stay listed and off until the person
+/// turns them on. Same Wi-Fi needs nothing: LAN is automatic.
+pub fn added_at_pairing(offered: &[String], completed_over: &str) -> Vec<String> {
+    offered
+        .iter()
+        .filter(|route| route.as_str() == completed_over)
+        .take(1)
+        .cloned()
+        .collect()
+}
+
 /// How a computer is linked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Link {
@@ -372,6 +386,24 @@ mod tests {
             allowed(Link::Plus, &[Way::Relay], &[Way::Relay, Way::Quic]),
             [Way::Lan]
         );
+    }
+
+    #[test]
+    fn only_the_route_a_pairing_completed_over_is_added() {
+        let offered = [
+            "wss://t.example:443/x/mousse-net/1".to_owned(),
+            "tcp://100.64.0.2:47100".to_owned(),
+            "relay://relay.example:443".to_owned(),
+        ];
+        assert_eq!(
+            added_at_pairing(&offered, "wss://t.example:443/x/mousse-net/1"),
+            [offered[0].clone()]
+        );
+        assert_eq!(
+            added_at_pairing(&offered, "tcp://100.64.0.2:47100"),
+            [offered[1].clone()]
+        );
+        assert!(added_at_pairing(&offered, "tcp://192.168.1.5:47100").is_empty());
     }
 
     #[test]

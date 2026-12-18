@@ -1375,6 +1375,42 @@ fn a_tickets_public_hint_is_dialled_only_when_approved() {
     assert_eq!(stored[0]["source"], "ticket");
 }
 
+/// Of the hints approved at Connect, only the route the pairing completed
+/// over counts as added (stored as a `ticket` approval); the others stay in
+/// the record, listed and off.
+#[test]
+fn only_the_route_a_pairing_completed_over_is_added() {
+    let a_end = Endpoint::init("pca");
+    let b_end = Endpoint::init("pcb");
+    let mut a = a_end.app("hostA", &[]);
+    a.hello();
+    let a_route = route_of(&mut a);
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = format!("tcp://{}", dead.local_addr().unwrap());
+    drop(dead);
+    let map = format!("{}=public,{}=public", port_of(&a_route), port_of(&other));
+    let mut b = b_end.app("peerB", &[("TEST_CLASS_MAP", &map)]);
+    b.hello();
+    let invite = a.call("invite.create", json!({}));
+    let mut ticket = Ticket::from_fragment(invite["uri"].as_str().unwrap()).unwrap();
+    ticket.routes = vec![other.clone(), a_route.clone()];
+    let join = b.start(
+        "join",
+        json!({"ticket": ticket.to_fragment(), "pinned": true, "approved": [other, a_route]}),
+    );
+    let approval = a.event("approval", |_| true);
+    a.call(
+        "approval.answer",
+        json!({"request": approval["request"], "yes": true}),
+    );
+    let joined = b.reply(join);
+    assert!(joined.get("error").is_none(), "{joined}");
+    let stored = approvals(&mut b, &a.identity);
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert_eq!(stored[0]["destination"], a_route.as_str());
+    assert_eq!(stored[0]["source"], "ticket");
+}
+
 /// A ticket's plain `ws` hint is skipped, approved or not: plain ws is the
 /// owner's local tunnel hop only.
 #[test]
