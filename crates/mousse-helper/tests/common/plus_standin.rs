@@ -138,16 +138,17 @@ struct Fail {
     code: String,
     status: u16,
     retry: Option<u64>,
+    retry_header: Option<u64>,
 }
 
 fn fail(code: &str) -> Fail {
     let status = match code {
-        "invalid" | "version" => 400,
-        "unauthorized" => 401,
+        "invalid" | "version" | "clock_skew" | "wrong_audience" => 400,
+        "unauthorized" | "unlinked" => 401,
         "not_plus" | "allowance_used" | "balance_empty" => 402,
         "forbidden" => 403,
         "not_found" => 404,
-        "conflict" | "quota" | "cap_reached" | "unknown_boot" | "stale_generation"
+        "conflict" | "replay" | "quota" | "cap_reached" | "unknown_boot" | "stale_generation"
         | "handle_taken" => 409,
         "too_large" => 413,
         "rate_limited" => 429,
@@ -158,6 +159,7 @@ fn fail(code: &str) -> Fail {
         code: code.into(),
         status,
         retry: None,
+        retry_header: None,
     }
 }
 
@@ -676,6 +678,10 @@ impl State {
             return (Err(fail(code)), false);
         }
         if let Some(f) = self.fail_next.remove(&req.path) {
+            if req.path == "/v1/token" && f.code == "replay" {
+                // Reserve this nonce so retried bytes get another replay refusal.
+                let _ = self.token(&req.body);
+            }
             self.failed_at
                 .entry(req.path.clone())
                 .or_default()
@@ -1024,16 +1030,22 @@ impl State {
         let issued_at = f.uint(4)?;
         let nonce: [u8; 16] = f.fixed(5)?;
         f.finish()?;
-        let key = match self.endpoints.get(&ep) {
-            Some(e) if e.linked => e.key,
-            _ => return Err(fail("unauthorized")),
-        };
-        verify(&key, &record, &sig)?;
-        if audience != self.origin || issued_at.abs_diff(now()) > SKEW {
-            return Err(fail("unauthorized"));
+        if audience != self.origin {
+            return Err(fail("wrong_audience"));
+        }
+        if issued_at.abs_diff(now()) > SKEW {
+            return Err(fail("clock_skew"));
+        }
+        let endpoint = self
+            .endpoints
+            .get(&ep)
+            .ok_or_else(|| fail("unauthorized"))?;
+        verify(&endpoint.key, &record, &sig)?;
+        if !endpoint.linked {
+            return Err(fail("unlinked"));
         }
         if !self.nonces.insert((ep, nonce)) {
-            return Err(fail("unauthorized"));
+            return Err(fail("replay"));
         }
         let token = base64url(&random_bytes::<32>());
         let expires_at = now() + TOKEN_SECS;
@@ -1159,6 +1171,7 @@ impl State {
                 code: HOLD.into(),
                 status: 0,
                 retry: Some(wait),
+                retry_header: None,
             });
         }
         if let Some(list) = &self.served_list {
@@ -2143,7 +2156,10 @@ async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>) {
             if let Some(r) = f.retry {
                 m.push((2, Value::Uint(r)));
             }
-            (f.status, map(m), f.retry)
+            if f.code == "clock_skew" {
+                m.push((3, Value::Uint(now())));
+            }
+            (f.status, map(m), f.retry_header)
         }
     };
     let mut head = format!(
@@ -2785,8 +2801,22 @@ impl PlusStandIn {
             code: code.into(),
             status,
             retry: retry_after,
+            retry_header: retry_after,
         };
         self.s().fail_next.insert(path.into(), f);
+    }
+
+    /// Rate-limit the next request with independent header and body delays.
+    pub fn rate_limit_next(&self, path: &str, header: Option<u64>, body: u64) {
+        self.s().fail_next.insert(
+            path.into(),
+            Fail {
+                code: "rate_limited".into(),
+                status: 429,
+                retry: Some(body),
+                retry_header: header,
+            },
+        );
     }
 
     /// Process the next request to `path` fully, then close the connection
@@ -2836,6 +2866,7 @@ impl PlusStandIn {
             code: code.into(),
             status,
             retry: None,
+            retry_header: None,
         });
     }
 

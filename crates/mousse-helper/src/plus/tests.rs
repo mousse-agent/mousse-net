@@ -427,6 +427,29 @@ async fn an_unlink_cut_short_after_the_set_aside_is_finished_next_time() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offline_unlink_persists_the_rotated_key() {
+    let mut standin = PlusStandIn::start();
+    let dir = temp_dir("plus-offline-unlink");
+    let (plus, rx) = linked(&standin, &dir).await;
+    account_refreshed(rx).await;
+    let old = plus.key().unwrap().public_key();
+    standin.stop();
+
+    plus.unlink().await.unwrap();
+    assert!(!plus.is_linked());
+    assert!(plus.status()["account"].is_null());
+    let fresh = plus.key().unwrap().public_key();
+    assert_ne!(fresh, old);
+    plus.close();
+
+    let (reopened, _rx) = open(&standin, &dir);
+    assert!(!reopened.is_linked());
+    assert_eq!(reopened.key().unwrap().public_key(), fresh);
+    reopened.close();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 // --- Account trust routes (docs/account-trust-design.md §4.4) --------------
 
 mod account {
