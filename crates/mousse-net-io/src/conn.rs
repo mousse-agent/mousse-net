@@ -41,7 +41,7 @@ use std::time::Duration;
 use mousse_net_core::authz::{Traffic, Verdict};
 use mousse_net_core::conn_id::ConnId;
 use mousse_net_core::control::{
-    AuthorizedState, ControlMessage, HelloOutcome, HelloState, VersionSupport, ROLE_MINOR_VERSION,
+    AuthorizedState, ControlMessage, HelloOutcome, HelloState, VersionSupport,
 };
 use mousse_net_core::grants::Role as GrantRole;
 use mousse_net_core::identity::IdentityPublicKey;
@@ -1792,12 +1792,7 @@ impl Driver {
     }
 
     fn encode_control(&self, message: ControlMessage) -> Vec<u8> {
-        match message {
-            ControlMessage::AuthorizedRole { role } => {
-                ControlMessage::authorized_live(&role, self.hello.agreed().unwrap_or(0)).encode()
-            }
-            other => other.encode(),
-        }
+        message.encode()
     }
 
     fn apply(&mut self, out: Outbox) {
@@ -2280,12 +2275,7 @@ impl Driver {
                             state: AuthorizedState::Live,
                         }
                     }
-                    ControlMessage::Paired { ref role, .. }
-                        if self
-                            .hello
-                            .agreed()
-                            .is_some_and(|minor| minor >= ROLE_MINOR_VERSION) =>
-                    {
+                    ControlMessage::Paired { ref role, .. } => {
                         *self.peer_handshake.role() = Some(role.clone());
                         message
                     }

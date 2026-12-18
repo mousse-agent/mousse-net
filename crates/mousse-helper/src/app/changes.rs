@@ -73,10 +73,6 @@ pub async fn forward_renewals(shared: Arc<Shared>) {
                     ));
                     continue;
                 }
-                if !paths::prefers_local(&reached) && paths::live_tunnel(&shared, &pin).is_some() {
-                    conn.close(ErrorCode::Cancelled);
-                    continue;
-                }
                 let role = paths::stored_role(&shared, &pin);
                 // Every conn.up carries its route, a renewed path's too.
                 let route = paths::route_json(&reached);
@@ -171,10 +167,8 @@ pub async fn on_change(shared: Arc<Shared>, change: NetChange) {
     for conn in conns {
         conn.probe_after_change(within);
     }
-    shared
-        .keep
-        .lan
-        .rearm(crate::limits::ms(shared.limits.lan_probe_first_ms()));
+    // What failed on the last network says nothing about this one.
+    shared.select.network_changed();
     shared.keep.kick(paths::Kick::Reset(None));
 }
 

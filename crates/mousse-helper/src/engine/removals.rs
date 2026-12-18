@@ -28,7 +28,7 @@ use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::PriorityClass;
 use mousse_net_core::removal::{
     GrantList, Removal as RemovalRecord, RemovalAnswer, RemovalId, RemovalResult, SignedRemoval,
-    GRANTS_LABEL, REMOVAL_LABEL, REMOVAL_MIN_MINOR,
+    GRANTS_LABEL, REMOVAL_LABEL,
 };
 use mousse_net_core::ErrorCode;
 use mousse_net_io::rng::random_bytes;
@@ -97,7 +97,7 @@ pub async fn publish_grants(
     if opened.wait_for(|o| *o).await.is_err() {
         return;
     }
-    if conn.minor().unwrap_or(0) < REMOVAL_MIN_MINOR || !gets_grant_list(&engine, &conn) {
+    if !gets_grant_list(&engine, &conn) {
         return;
     }
     let mut changes = engine.host.grants_changed();
@@ -801,9 +801,6 @@ pub async fn receive_grants(engine: Arc<Engine>, conn: Arc<Connection>, stream: 
 /// on `mousse-removal`, one stream each, and record each answer. One
 /// delivery runs per host at a time.
 pub async fn deliver(engine: Arc<Engine>, conn: Arc<Connection>) {
-    if conn.minor().unwrap_or(0) < REMOVAL_MIN_MINOR {
-        return;
-    }
     let host = *conn.peer();
     let Some(_turn) = engine.delivery_turn(host) else {
         return;

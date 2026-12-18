@@ -71,8 +71,8 @@ The code exchange used by "Send link" pairing (CPace) is specified in
 
 **Minor version negotiation.** Each side speaks one major version and a
 range of minor versions, from its oldest to its newest. An implementation
-speaks its current minor version and the one before it (oldest = current −
-1, or 0). Each side sends `HELLO {1: major, 2: newest minor}` (section 11).
+speaks its current minor version only (oldest = current, 5): both ends
+need it, with no fallback to an older minor. Each side sends `HELLO {1: major, 2: newest minor}` (section 11).
 When the peer's `HELLO` arrives, each side decides on its own:
 
 1. If the peer's major version is not its own, close with
@@ -127,9 +127,9 @@ waits for the host's `HELLO` before it sends `JOIN_DIRECT`. If `agreed`
 is below `4` it closes with `UNSUPPORTED_VERSION`. Vectors:
 `hello.json` `cases` and `repeated`.
 
-Since a peer speaks only its newest minor and the one before it, a side
-MAY also close with `UNSUPPORTED_VERSION` when `agreed` is below the peer's
-minor − 1: the peer refuses it anyway. Doing so at the peer's `HELLO` keeps
+Since a peer speaks only its newest minor, a side MAY also close with
+`UNSUPPORTED_VERSION` when `agreed` is below the peer's minor: the peer
+refuses it anyway. Doing so at the peer's `HELLO` keeps
 a caller from going live on a connection the host refuses once it reads the
 caller's `HELLO`. A side that closes with `UNSUPPORTED_VERSION` sends its
 own `HELLO` before the `GOAWAY` (it does not drop a `HELLO` still queued),

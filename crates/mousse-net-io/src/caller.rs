@@ -91,6 +91,7 @@ use mousse_net_core::pairing::{
     Arrival, CodeExchangeFactory, CpaceExchangeFactory, InvitationKind, JoinerAction, JoinerName,
     JoinerPairing, JoinerRecord, JoinerState, PairedHost, PairingCode, Ticket,
 };
+use mousse_net_core::route_select::Way;
 use mousse_net_core::session::{CandidatePhase, PeerSession, SessionEvent};
 use mousse_net_core::session_cert::{CertError, SessionCertificate};
 use mousse_net_core::{ConnectionId, ErrorCode, Millis};
@@ -170,11 +171,6 @@ pub struct Search {
     /// More `tcp` candidates found while the search runs (an mDNS browse);
     /// they join their class as they arrive, after the others.
     pub later: Option<LaterCandidates>,
-    /// The host's LAN paths keep dropping soon after they come up: LAN
-    /// candidates rank with internet and tunnel ones, after the tailnet,
-    /// with no head start and no reserved places. Still dialled, never
-    /// left out.
-    pub lan_demoted: bool,
 }
 
 impl Search {
@@ -218,6 +214,17 @@ impl RouteClass {
             Self::Public => "public",
             Self::Tunnel => "tunnel",
             Self::Ssh => "ssh",
+        }
+    }
+
+    /// Its way in the ranked list.
+    pub fn way(self) -> Way {
+        match self {
+            Self::Lan => Way::Lan,
+            Self::Tailnet => Way::Tailscale,
+            Self::Public => Way::Public,
+            Self::Tunnel => Way::Tunnel,
+            Self::Ssh => Way::Ssh,
         }
     }
 
@@ -524,39 +531,53 @@ impl Dialing {
 /// Where one try dials: each address with its class (`None` for `ssh`).
 type Targets = Vec<(Option<SocketAddr>, RouteClass)>;
 
-/// The order a search dials classes in (Phase 1b §1.4): LAN, tailnet,
-/// public and tunnel, ssh.
+/// The order a search dials classes in, by cost
+/// ([`mousse_net_core::route_select::Way::cost`]): LAN, tailnet, then
+/// public and tunnel together, then ssh (as dear as a tunnel, but it starts
+/// a process, so it goes once the faster tiers had their time). A path
+/// found on a dearer way than one that later turns healthy is replaced by
+/// the route selector's loop.
 const CLASSES: usize = 4;
 
 /// The place of a path class in that order.
 fn rank(class: RouteClass) -> usize {
-    match class {
-        RouteClass::Lan => 0,
-        RouteClass::Tailnet => 1,
-        RouteClass::Public | RouteClass::Tunnel => 2,
-        RouteClass::Ssh => 3,
+    way_rank(class.way())
+}
+
+fn way_rank(way: Way) -> usize {
+    match way {
+        Way::Lan => 0,
+        Way::Tailscale => 1,
+        Way::Public | Way::Quic | Way::Tunnel => 2,
+        Way::Ssh | Way::Relay => 3,
+    }
+}
+
+/// The way `route` takes, as far as is known without a lookup: `None` for
+/// a `tcp` route to a name.
+pub fn route_way(policy: &AddrPolicy, route: &LocalRoute) -> Option<Way> {
+    match route.kind() {
+        RouteKind::Ssh => Some(Way::Ssh),
+        RouteKind::Ws => Some(Way::Tunnel),
+        RouteKind::Tcp => match (route.ip(), route.port()) {
+            (Some(ip), Some(port)) => {
+                Some(RouteClass::of_tcp(policy.class_of(SocketAddr::new(ip, port))).way())
+            }
+            _ => None,
+        },
+        RouteKind::Quic => Some(Way::Quic),
     }
 }
 
 /// The place of `route` in the search's order, when it is known without a
 /// lookup: `None` for a `tcp` route to a name.
 pub fn route_rank(policy: &AddrPolicy, route: &LocalRoute) -> Option<usize> {
-    match route.kind() {
-        RouteKind::Ssh => Some(rank(RouteClass::Ssh)),
-        RouteKind::Ws => Some(rank(RouteClass::Tunnel)),
-        RouteKind::Tcp => match (route.ip(), route.port()) {
-            (Some(ip), Some(port)) => Some(rank(RouteClass::of_tcp(
-                policy.class_of(SocketAddr::new(ip, port)),
-            ))),
-            _ => None,
-        },
-        RouteKind::Quic => None,
-    }
+    route_way(policy, route).map(way_rank)
 }
 
 /// Whether `route` is a LAN candidate as far as is known without a lookup.
 pub fn is_lan_route(policy: &AddrPolicy, route: &LocalRoute) -> bool {
-    route_rank(policy, route) == Some(rank(RouteClass::Lan))
+    route_way(policy, route) == Some(Way::Lan)
 }
 
 /// What woke a search.
@@ -1471,17 +1492,10 @@ where
         let Search {
             candidates,
             mut later,
-            lan_demoted,
         } = search;
-        // A demoted LAN dials as an internet route would.
-        let place = |class: usize| if lan_demoted && class == 0 { 2 } else { class };
-        let reserved = if lan_demoted {
-            0
-        } else {
-            usize::try_from(io.dial_lan_reserved())
-                .unwrap_or(0)
-                .min(max / 2)
-        };
+        let reserved = usize::try_from(io.dial_lan_reserved())
+            .unwrap_or(0)
+            .min(max / 2);
         let parallel = usize::try_from(io.dial_parallel()).unwrap_or(1).max(1);
         let policy = self.opener.addrs.clone();
         let mut taken: Vec<LocalRoute> = Vec::new();
@@ -1510,7 +1524,7 @@ where
         // name not resolved yet may be LAN: it comes right after LAN.
         let mut candidates: Vec<(Option<usize>, LocalRoute)> = candidates
             .into_iter()
-            .map(|route| (route_rank(&policy, &route).map(place), route))
+            .map(|route| (route_rank(&policy, &route), route))
             .collect();
         candidates.sort_by_key(|(class, _)| class.map_or(1, |c| 2 * c));
         for (class, route) in candidates {
@@ -1671,7 +1685,7 @@ where
                         Ok(mut targets) => {
                             // The best address first; the name takes its class.
                             targets.sort_by_key(|(_, class)| rank(*class));
-                            let class = place(targets.first().map_or(2, |(_, c)| rank(*c)));
+                            let class = targets.first().map_or(2, |(_, c)| rank(*c));
                             // A LAN name known before the tailnet started
                             // gets the LAN's head start.
                             if class == 0 && !started[1] {
@@ -1689,7 +1703,7 @@ where
                 Woke::Later(found) => {
                     later = None;
                     for route in found {
-                        let class = route_rank(&policy, &route).map(place);
+                        let class = route_rank(&policy, &route);
                         if taken.contains(&route) || !fits(class, &taken, wide_taken) {
                             continue;
                         }

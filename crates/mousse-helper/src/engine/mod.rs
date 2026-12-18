@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use mousse_net_core::grants::Role;
 use mousse_net_core::identity::IdentityPublicKey;
-use mousse_net_core::removal::{GRANTS_LABEL, REMOVAL_LABEL, REMOVAL_MIN_MINOR};
+use mousse_net_core::removal::{GRANTS_LABEL, REMOVAL_LABEL};
 use mousse_net_core::ErrorCode;
 use mousse_net_io::{Clock, Connection, Host, MuxStream, SharedSigner};
 use serde_json::Value;
@@ -244,11 +244,10 @@ impl Engine {
 
     /// A stream with a `mousse-` label. Handled here or refused.
     pub fn on_stream(self: &Arc<Self>, conn: Arc<Connection>, inbound: bool, stream: MuxStream) {
-        let minor = conn.minor().unwrap_or(0);
         let label = stream.label().to_owned();
-        if inbound && label == REMOVAL_LABEL && minor >= REMOVAL_MIN_MINOR {
+        if inbound && label == REMOVAL_LABEL {
             tokio::spawn(removals::serve_removal(self.clone(), stream));
-        } else if !inbound && label == GRANTS_LABEL && minor >= REMOVAL_MIN_MINOR {
+        } else if !inbound && label == GRANTS_LABEL {
             tokio::spawn(removals::receive_grants(self.clone(), conn, stream));
         } else {
             stream.writer.reset(ErrorCode::RefusedStream);

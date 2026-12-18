@@ -5,7 +5,7 @@
       "local": {
         "major": 1,
         "minor": 5,
-        "oldest_minor": 4
+        "oldest_minor": 5
       },
       "name": "same_version",
       "peer": {
@@ -19,7 +19,7 @@
       "local": {
         "major": 1,
         "minor": 5,
-        "oldest_minor": 4
+        "oldest_minor": 5
       },
       "name": "peer_newer_minor",
       "peer": {
@@ -29,25 +29,25 @@
       "result": 5
     },
     {
-      "connection": 4,
+      "connection": "close:unsupported_version",
       "local": {
         "major": 1,
         "minor": 5,
-        "oldest_minor": 4
+        "oldest_minor": 5
       },
       "name": "peer_previous_minor",
       "peer": {
         "major": 1,
         "minor": 4
       },
-      "result": 4
+      "result": "close:unsupported_version"
     },
     {
       "connection": "close:unsupported_version",
       "local": {
         "major": 1,
         "minor": 5,
-        "oldest_minor": 4
+        "oldest_minor": 5
       },
       "name": "peer_two_minors_back",
       "peer": {
@@ -61,7 +61,7 @@
       "local": {
         "major": 1,
         "minor": 5,
-        "oldest_minor": 4
+        "oldest_minor": 5
       },
       "name": "peer_major_2",
       "peer": {
@@ -75,7 +75,7 @@
       "local": {
         "major": 1,
         "minor": 5,
-        "oldest_minor": 4
+        "oldest_minor": 5
       },
       "name": "peer_major_0",
       "peer": {
@@ -173,7 +173,7 @@
       "local": {
         "major": 1,
         "minor": 5,
-        "oldest_minor": 4
+        "oldest_minor": 5
       },
       "name": "second_hello_same"
     },
@@ -211,7 +211,7 @@
       "local": {
         "major": 1,
         "minor": 5,
-        "oldest_minor": 4
+        "oldest_minor": 5
       },
       "name": "second_hello_other_major"
     },
@@ -230,7 +230,7 @@
       "local": {
         "major": 1,
         "minor": 5,
-        "oldest_minor": 4
+        "oldest_minor": 5
       },
       "name": "first_hello_refused"
     }
@@ -238,6 +238,6 @@
   "this_build": {
     "major": 1,
     "minor": 5,
-    "oldest_minor": 4
+    "oldest_minor": 5
   }
 }

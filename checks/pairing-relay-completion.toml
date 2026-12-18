@@ -17,9 +17,9 @@ plan = "docs/pairing-flow-design.md §9 and §11"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
 min_tests = 149
 local = [
-  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "-p", "mousse-helper", "--no-fail-fast", "--lib", "--test", "app_relay_first", "--test", "app_link", "--test", "app_relay_completion"] },
-  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-net-io", "-p", "mousse-helper", "--no-fail-fast", "--lib", "--test", "app_relay_first", "--test", "app_link", "--test", "app_relay_completion"] },
-  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "-p", "mousse-helper", "--no-fail-fast", "--lib", "--test", "app_relay_first", "--test", "app_link", "--test", "app_relay_completion"] },
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "-p", "mousse-helper", "--no-fail-fast", "--lib", "--test", "app_relay_paths", "--test", "app_link", "--test", "app_relay_completion"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-net-io", "-p", "mousse-helper", "--no-fail-fast", "--lib", "--test", "app_relay_paths", "--test", "app_link", "--test", "app_relay_completion"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "-p", "mousse-helper", "--no-fail-fast", "--lib", "--test", "app_relay_paths", "--test", "app_link", "--test", "app_relay_completion"] },
 ]
 control = [
   { name = "completion-omits-relay-admission", breaks = "the completion record holds no relay writes, which are made after it, so a crash between the two leaves a pairing that cannot be reached", env = { RUSTFLAGS = '--cfg mousse_control="completion-omits-relay-admission"' } },

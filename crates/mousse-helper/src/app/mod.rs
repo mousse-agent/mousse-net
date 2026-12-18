@@ -35,7 +35,6 @@ mod changes;
 pub use changes::listed_interface_ips;
 mod engine_ops;
 mod frame;
-mod lan;
 mod netgen;
 mod out;
 mod pairing;
@@ -45,9 +44,9 @@ mod refusals;
 mod relay;
 mod relay_store;
 mod routes;
+mod select;
 
 pub use changes::{clock, interface_ips, interface_source};
-pub use lan::LanFlaps;
 pub use paths::{browse_source, StoreCandidates};
 pub(crate) use relay::dial_join_route;
 
@@ -67,7 +66,7 @@ use zeroize::Zeroize;
 use mousse_net_core::grants::GrantId;
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::PriorityClass;
-use mousse_net_core::{ErrorCode, BOTH_WAYS_MIN_MINOR};
+use mousse_net_core::ErrorCode;
 use mousse_net_io::pipe::RouteKind;
 use mousse_net_io::store::{hex, short_id};
 use mousse_net_io::{
@@ -205,9 +204,6 @@ pub struct AppInfo {
     pub state_dir: PathBuf,
     /// Where to look for paired hosts that moved (Phase 1a §6).
     pub browse: Option<Arc<mousse_net_io::discovery::CachedBrowse>>,
-    /// Hosts whose LAN paths keep dropping (shared with
-    /// [`StoreCandidates`]).
-    pub lan_flaps: Arc<LanFlaps>,
     /// The identity key, to sign this host's manifest.
     pub signer: mousse_net_io::SharedSigner,
     /// The relay seed, read once at start ([`relay_seed`]), or why relays
@@ -266,6 +262,8 @@ struct Shared {
     admission: Arc<StreamAdmission>,
     pairing: Mutex<pairing::State>,
     keep: paths::Keep,
+    /// Every host's ranked ways and their health ([`select`]).
+    select: select::Book,
     /// The last refusal for version, per paired device.
     refusals: refusals::Refusals,
     relay: relay::State,
@@ -316,8 +314,6 @@ struct ConnEntry {
     class: Option<String>,
     /// A direct QUIC path (`conn.up`'s route kind `quic`).
     quic: bool,
-    /// When it was published.
-    since: tokio::time::Instant,
     /// The QUIC network generation when it was published: a path that ends
     /// after a local network change is not counted as a flap.
     net_gen: u64,
@@ -520,6 +516,7 @@ impl App {
             removal,
             pairing: Mutex::new(pairing::State::new(info.name.clone())),
             keep,
+            select: select::Book::default(),
             refusals: refusals::Refusals::in_dir(&info.state_dir),
             relay: relay::State::new(&info),
             ssh: info.ssh.clone(),
@@ -943,8 +940,7 @@ impl Shared {
                         .map(str::to_owned),
                     quic: fields.pointer("/route/kind").and_then(Value::as_str)
                         == Some(RouteKind::Quic.name()),
-                    since: tokio::time::Instant::now(),
-                    net_gen: self.quic.network_gen(),
+                    net_gen: self.net_gen(),
                     gen,
                 },
             );
@@ -959,7 +955,8 @@ impl Shared {
             fields["identity"] = json!(hex(identity.as_bytes()));
             fields["deadline"] = json!(conn.deadline().secs());
             // Minor 3: calls go both ways on this connection.
-            fields["both"] = json!(both_ways(&conn));
+            // Every connection carries calls both ways (wire minor 5).
+            fields["both"] = json!(true);
             core.out.conn_event(no, &fields);
             self.queued(&core);
             tokio::spawn(conn_task(self.clone(), no, conn.clone(), inbound));
@@ -1012,19 +1009,30 @@ impl Shared {
         drop(core);
         relay::conn_gone(self, no);
         if !entry.inbound {
-            if entry.quic {
-                self.quic.down(
-                    entry.identity,
-                    entry.since.elapsed(),
-                    reason.code() == Some(ErrorCode::PathReplaced),
-                    entry.net_gen,
-                    &close_word(reason),
-                    &self.limits,
+            // Health: a path that died backs its way off; one replaced,
+            // cancelled or ended by a network change does not.
+            if let Some(way) =
+                select::way_of(entry.quic, entry.via.is_some(), entry.class.as_deref())
+            {
+                // Must-fail controls: `punch-flap-on-net-change` counts a
+                // QUIC path a network change ended; `punch-no-flap-holdoff`
+                // punches again at once after one that died.
+                let changed = entry.net_gen != self.net_gen()
+                    && !(entry.quic && cfg!(mousse_control = "punch-flap-on-net-change"));
+                let ended_cleanly = matches!(
+                    reason.code(),
+                    Some(ErrorCode::PathReplaced | ErrorCode::Cancelled | ErrorCode::NoError)
                 );
-            } else if entry.class.as_deref() == Some(mousse_net_io::RouteClass::Lan.name()) {
-                self.info
-                    .lan_flaps
-                    .lan_down(entry.identity, entry.since.elapsed(), &self.limits);
+                let held_off = !(entry.quic && cfg!(mousse_control = "punch-no-flap-holdoff"));
+                let fault = !ended_cleanly && !changed && held_off;
+                let now = select::now_ms();
+                self.select.update(&entry.identity, |s| {
+                    if fault {
+                        s.failed(way, now);
+                    } else {
+                        s.closed(way);
+                    }
+                });
             }
             self.keep.kick(paths::Kick::PathLost(entry.identity));
             if entry.via.is_some() {
@@ -1261,17 +1269,6 @@ impl Shared {
                 // Engine stream labels belong to the helper.
                 let label = label.filter(|l| !l.starts_with(ENGINE_PREFIX));
                 match (entry, label, class) {
-                    // Calls toward the caller ride its connection only from
-                    // minor 3 (`conn.up {both}`).
-                    (Some((_, conn, _, _, true)), Some(_), Some(_)) if !both_ways(&conn) => self
-                        .reply(
-                            &mut core,
-                            error(
-                                &id,
-                                "one_way",
-                                "the caller on this connection does not take calls on it",
-                            ),
-                        ),
                     (Some((no, conn, pin, via, _)), Some(label), Some(class)) => {
                         drop(core);
                         let shared = self.clone();
@@ -1779,11 +1776,6 @@ async fn write_stdout(shared: Arc<Shared>) {
     }
 }
 
-/// Whether `conn` carries calls both ways: its agreed minor is 3 or more.
-fn both_ways(conn: &Connection) -> bool {
-    conn.minor().unwrap_or(0) >= BOTH_WAYS_MIN_MINOR
-}
-
 /// A stream the host opened on this computer's connection to it: passed
 /// to the app as `stream.incoming` with the grant it is served under, if
 /// the connection's minor allows it, its label is an app label, networking
@@ -1791,7 +1783,7 @@ fn both_ways(conn: &Connection) -> bool {
 /// refused. The grant is read under the core lock [`watch_served`] resets
 /// under, so a removal either sees the stream or is seen here.
 fn serve_host_stream(shared: &Arc<Shared>, no: u64, conn: &Connection, stream: MuxStream) {
-    let both = both_ways(conn) && LABELS.contains(&stream.label());
+    let both = LABELS.contains(&stream.label());
     let core = lock(&shared.core);
     let grant = if both && !shared.removal.is_paused() {
         shared.host.live_grant(conn.peer())

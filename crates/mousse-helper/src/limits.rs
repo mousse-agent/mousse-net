@@ -97,34 +97,10 @@ mousse_net_core::define_limits! {
         keep_retry_first_ms = "KEEP_RETRY_FIRST_MS": 1_000, [10, 60_000];
         /// Keep connected: longest wait between redials of a host that could not be reached; not below the first wait.
         keep_retry_max_ms = "KEEP_RETRY_MAX_MS": 60_000, [10, 3_600_000];
-        /// Relay first: a direct path takes over from a relayed one unless the relayed path's round trip is shorter by more than this (a LAN path always does).
-        relay_switch_margin_ms = "RELAY_SWITCH_MARGIN_MS": 20, [0, 1_000];
-        /// Relay first: how long the relay routes alone are tried before the host's own routes race them to step 1; the first to pass it is the one let in.
-        relay_head_start_ms = "RELAY_HEAD_START_MS": 1_000, [0, 60_000];
-        /// Moving to the LAN: wait after a host is reached another way before its LAN candidates are first probed; each next wait doubles (Phase 1b §1.4).
-        lan_probe_first_ms = "LAN_PROBE_FIRST_MS": 5_000, [100, 600_000];
-        /// Moving to the LAN: longest wait between probes of one host; not below the first.
-        lan_probe_max_ms = "LAN_PROBE_MAX_MS": 300_000, [100, 3_600_000];
-        /// Moving to the LAN: hosts probed at once (one probe per host).
-        lan_probe_parallel = "LAN_PROBE_PARALLEL": 2, [1, 16];
-        /// Moving to the LAN: a LAN path that ends sooner than this after it came up counts as a flap.
-        lan_stable_ms = "LAN_STABLE_MS": 60_000, [1_000, 3_600_000];
-        /// Moving to the LAN: how long a flap holds off the next probe of that host, and its redials and renewals try the LAN after the tailnet; each next flap doubles it.
-        lan_flap_cooldown_ms = "LAN_FLAP_COOLDOWN_MS": 60_000, [1_000, 3_600_000];
-        /// Moving to the LAN: longest hold-off after flaps; not below the first.
-        lan_flap_cooldown_max_ms = "LAN_FLAP_COOLDOWN_MAX_MS": 1_800_000, [1_000, 86_400_000];
         /// Direct QUIC (Phase 7), on by default and used whenever it works. 0 is an emergency kill switch, not a user setting: no UDP socket, `mousse-punch` refused, no attempts.
         quic = "QUIC": 1, [0, 1];
         /// Direct QUIC over the local network: 1 (the default) offers this device's LAN addresses to owner peers and pings their on-link LAN candidates; 0 turns the local network off for punching (public and IPv6 paths only). Independent of the TCP `lan` route.
         quic_lan = "QUIC_LAN": 1, [0, 1];
-        /// Direct QUIC: a punched path takes over from a relayed one unless the relayed path's round trip is shorter by more than this (a LAN path always wins).
-        punch_switch_margin_ms = "PUNCH_SWITCH_MARGIN_MS": 30, [0, 1_000];
-        /// Direct QUIC: wait after a failed attempt before the next; each next wait doubles (the first attempt goes at once).
-        punch_retry_first_ms = "PUNCH_RETRY_FIRST_MS": 30_000, [100, 600_000];
-        /// Direct QUIC: longest wait between attempts; not below the first.
-        punch_retry_max_ms = "PUNCH_RETRY_MAX_MS": 300_000, [100, 3_600_000];
-        /// Direct QUIC: attempts per host per network (a network change or a wake allows more).
-        punch_attempts_per_network = "PUNCH_ATTEMPTS_PER_NETWORK": 5, [1, 5];
         /// Oldest removal ("remove on all my hosts") a host accepts or an admin device keeps queued; also how long a host keeps removal ids (tighten only).
         removal_max_age_secs = "REMOVAL_MAX_AGE_SECS": 2_592_000, [86_400, 2_592_000];
         /// How long one side of `mousse-removal` waits for the other's message (the removal, or the host's answer).
@@ -286,24 +262,6 @@ mousse_net_core::define_limits! {
             return Err(LimitError::Conflict(format!(
                 "KEEP_RETRY_MAX_MS ({}) is below KEEP_RETRY_FIRST_MS ({})",
                 h.keep_retry_max_ms, h.keep_retry_first_ms
-            )));
-        }
-        if h.lan_probe_max_ms < h.lan_probe_first_ms {
-            return Err(LimitError::Conflict(format!(
-                "LAN_PROBE_MAX_MS ({}) is below LAN_PROBE_FIRST_MS ({})",
-                h.lan_probe_max_ms, h.lan_probe_first_ms
-            )));
-        }
-        if h.lan_flap_cooldown_max_ms < h.lan_flap_cooldown_ms {
-            return Err(LimitError::Conflict(format!(
-                "LAN_FLAP_COOLDOWN_MAX_MS ({}) is below LAN_FLAP_COOLDOWN_MS ({})",
-                h.lan_flap_cooldown_max_ms, h.lan_flap_cooldown_ms
-            )));
-        }
-        if h.punch_retry_max_ms < h.punch_retry_first_ms {
-            return Err(LimitError::Conflict(format!(
-                "PUNCH_RETRY_MAX_MS ({}) is below PUNCH_RETRY_FIRST_MS ({})",
-                h.punch_retry_max_ms, h.punch_retry_first_ms
             )));
         }
     }

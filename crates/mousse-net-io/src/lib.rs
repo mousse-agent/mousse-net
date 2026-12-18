@@ -56,10 +56,10 @@ pub use admission::{HelloSeen, Room, StreamAdmission, BOT_LABELS};
 #[cfg(mousse_test_hooks)]
 pub use caller::DirectDialPause;
 pub use caller::{
-    is_lan_route, route_rank, Caller, CandidateSource, CodeEntry, DirectCancel, DirectCancelFailed,
-    DirectDialFailure, DirectJoin, DirectJoinEvent, DirectJoined, DirectPins, DirectResumed,
-    DirectSetup, Found, JoinOutcome, LaterCandidates, NoCode, PathEvent, Reached, RouteClass,
-    Search, Step1, Step1Failures,
+    is_lan_route, route_rank, route_way, Caller, CandidateSource, CodeEntry, DirectCancel,
+    DirectCancelFailed, DirectDialFailure, DirectJoin, DirectJoinEvent, DirectJoined, DirectPins,
+    DirectResumed, DirectSetup, Found, JoinOutcome, LaterCandidates, NoCode, PathEvent, Reached,
+    RouteClass, Search, Step1, Step1Failures,
 };
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use conn::{

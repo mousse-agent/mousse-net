@@ -1,0 +1,383 @@
+//! Which path a host is reached on: one ranked list and one loop
+//! ([`mousse_net_core::route_select`], the same code the phone runs).
+//!
+//! - **Ways.** A host's ways are what its candidates allow: the stored
+//!   routes (each under the automatic LAN rule or an approval, and never
+//!   one the owner removed), LAN from the browse, a relay when an approved
+//!   relay route exists, and direct QUIC for a Plus host (one with a Mousse
+//!   ID relay) or one the owner added `quic://` to. Each way's cost and
+//!   health live in a [`Selector`] per host.
+//! - **Dialling** ([`super::paths::reach`]): the host's own routes as one
+//!   search, which dials them in cost order, then the relay. A way that
+//!   failed is skipped until its backoff ends, unless nothing else is due.
+//! - **Climbing** ([`climb`]): while a host's path is not on its cheapest
+//!   way, one loop per host tries the cheaper ways as they come due. A
+//!   path found is proven with a round trip, then announced (`conn.up`,
+//!   `path.reopen {from}`); the old path closes only once the app moved.
+//!   A failed try backs that way off and never touches the live path.
+//! - **Health.** A path that dies backs its way off, unless it was
+//!   replaced or cancelled. A network change makes every way due again.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use mousse_net_core::identity::IdentityPublicKey;
+use mousse_net_core::route_select::{Backoff, Selector, Step, Way};
+use mousse_net_io::store::{short_id, PeerRecord};
+use mousse_net_io::{route_way, NetError, Search};
+use tokio::time::Instant;
+
+use super::{paths, quic, Shared};
+use crate::applog;
+
+/// Every host's [`Selector`].
+#[derive(Default)]
+pub struct Book {
+    hosts: Mutex<HashMap<IdentityPublicKey, Selector>>,
+    /// Hosts whose [`climb`] runs.
+    climbing: Mutex<std::collections::HashSet<IdentityPublicKey>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Milliseconds on the helper's monotonic clock.
+pub fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(Instant::now);
+    u64::try_from(Instant::now().duration_since(start).as_millis()).unwrap_or(u64::MAX)
+}
+
+impl Book {
+    /// Run `f` on `pin`'s selector, its ways set to `ways` first.
+    pub fn with<R>(
+        &self,
+        pin: IdentityPublicKey,
+        ways: Vec<Way>,
+        backoff: Backoff,
+        f: impl FnOnce(&mut Selector) -> R,
+    ) -> R {
+        let mut hosts = lock(&self.hosts);
+        let selector = hosts
+            .entry(pin)
+            .or_insert_with(|| Selector::new(Vec::new(), backoff));
+        selector.set_allowed(ways);
+        f(selector)
+    }
+
+    /// Run `f` on `pin`'s selector as it is, if it has one.
+    pub fn update(&self, pin: &IdentityPublicKey, f: impl FnOnce(&mut Selector)) {
+        if let Some(selector) = lock(&self.hosts).get_mut(pin) {
+            f(selector);
+        }
+    }
+
+    /// Every way is due again: a network change.
+    pub fn network_changed(&self) {
+        for selector in lock(&self.hosts).values_mut() {
+            selector.network_changed();
+        }
+    }
+
+    /// Forget `pin`.
+    pub fn forget(&self, pin: &IdentityPublicKey) {
+        lock(&self.hosts).remove(pin);
+    }
+}
+
+/// The selector's backoff: the keeper's waits.
+pub fn backoff(shared: &Shared) -> Backoff {
+    Backoff {
+        first_ms: shared.limits.keep_retry_first_ms(),
+        max_ms: shared.limits.keep_retry_max_ms(),
+    }
+}
+
+/// The ways `record`'s host may be reached on, cheapest first, given the
+/// search on its own routes.
+pub fn ways(shared: &Shared, record: &PeerRecord, local: &Search) -> Vec<Way> {
+    let Ok(pin) = record.pin() else {
+        return Vec::new();
+    };
+    let policy = shared.caller.addr_policy();
+    let mut ways = vec![Way::Lan];
+    for route in &local.candidates {
+        // A name may resolve to any class: it counts once it has.
+        if let Some(way) = route_way(policy, route) {
+            ways.push(way);
+        }
+    }
+    let relays = super::relay::candidates(shared, &pin);
+    if !relays.is_empty() {
+        ways.push(Way::Relay);
+    }
+    let plus = relays.iter().any(super::relay::Candidate::is_mousse_id);
+    if plus || paths::quic_added(shared, record) {
+        ways.push(Way::Quic);
+    }
+    ways.sort();
+    ways.dedup();
+    ways
+}
+
+/// [`ways`] for `record`'s host now.
+fn ways_now(shared: &Shared, record: &PeerRecord) -> Vec<Way> {
+    let Ok(pin) = record.pin() else {
+        return Vec::new();
+    };
+    ways(shared, record, &paths::local_search(shared, record, &pin))
+}
+
+/// The way a published outbound path is on.
+pub fn way_of(quic: bool, relayed: bool, class: Option<&str>) -> Option<Way> {
+    if quic {
+        return Some(Way::Quic);
+    }
+    if relayed {
+        return Some(Way::Relay);
+    }
+    Some(match class? {
+        "lan" => Way::Lan,
+        "tailnet" => Way::Tailscale,
+        "public" => Way::Public,
+        "tunnel" => Way::Tunnel,
+        "ssh" => Way::Ssh,
+        "relay" => Way::Relay,
+        _ => return None,
+    })
+}
+
+/// `search` without the routes of ways not in `only`. The browse joins
+/// only when LAN is in it; a name, whose way is known only once it
+/// resolved, stays when any of the host's own ways is.
+pub fn only(shared: &Shared, mut search: Search, only: &[Way]) -> Search {
+    let policy = shared.caller.addr_policy();
+    search
+        .candidates
+        .retain(|route| match route_way(policy, route) {
+            Some(way) => only.contains(&way),
+            None => only.iter().any(|w| w.dialled() && *w != Way::Relay),
+        });
+    if !only.contains(&Way::Lan) {
+        search.later = None;
+    }
+    search
+}
+
+/// Start `pin`'s climb from the outbound path `from` (published at peer
+/// generation `gen`), unless one runs.
+pub fn start(shared: &Arc<Shared>, pin: IdentityPublicKey, from: u64, gen: u64) {
+    if !lock(&shared.select.climbing).insert(pin) {
+        return;
+    }
+    tokio::spawn(climb(shared.clone(), pin, from, gen));
+}
+
+/// The way and liveness of the outbound path `no` to `pin`.
+fn path_way(shared: &Shared, no: u64) -> Option<(Way, Arc<mousse_net_io::Connection>)> {
+    let core = super::lock(&shared.core);
+    let entry = core.conns.get(&no)?;
+    if entry.conn.is_closing() {
+        return None;
+    }
+    let way = way_of(entry.quic, entry.via.is_some(), entry.class.as_deref())?;
+    Some((way, entry.conn.clone()))
+}
+
+/// The one loop: while `pin`'s path is up and not on its cheapest way, try
+/// the cheaper ways as they come due, and move to the first proven.
+async fn climb(shared: Arc<Shared>, pin: IdentityPublicKey, mut from: u64, gen: u64) {
+    struct Done<'a>(&'a Book, IdentityPublicKey);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            lock(&self.0.climbing).remove(&self.1);
+        }
+    }
+    let _done = Done(&shared.select, pin);
+    let longest = Duration::from_millis(backoff(&shared).max_ms);
+    loop {
+        if shared.peer_gen(&pin) != gen || shared.removal.is_paused() {
+            return;
+        }
+        let Ok(record) = paths::find_peer(&shared, &pin) else {
+            return;
+        };
+        let Some((on, current)) = path_way(&shared, from) else {
+            applog::line(format!(
+                "climb to {} ends: conn {from} gone",
+                short_id(&pin)
+            ));
+            return;
+        };
+        let local = paths::local_search(&shared, &record, &pin);
+        let mut ways = ways(&shared, &record, &local);
+        // The live path's own way counts while it is up, even when what
+        // listed it changed since (a relay a newer manifest left out).
+        if !ways.contains(&on) {
+            ways.push(on);
+            ways.sort();
+        }
+        let now = now_ms();
+        let step = shared.select.with(pin, ways, backoff(&shared), |s| {
+            if s.current() != Some(on) {
+                s.proven(on);
+            }
+            s.step(now)
+        });
+        let tries = match step {
+            Step::Upgrade(tries) => tries,
+            Step::Wait { at: None } | Step::Dial(_) => return,
+            Step::Wait { at: Some(at) } => {
+                let wait = Duration::from_millis(at.saturating_sub(now)).min(longest);
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    _ = current.closed() => return,
+                }
+                continue;
+            }
+        };
+        match try_cheaper(&shared, pin, from, gen, &record, local, &tries, on).await {
+            Some(no) => from = no,
+            None => {
+                // Something else holds the host's turn, or nothing was
+                // due after all: look again shortly.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+}
+
+/// One round of [`climb`]: the host's own cheaper routes as one search,
+/// then direct QUIC. Returns the path that took over.
+#[allow(clippy::too_many_arguments)]
+async fn try_cheaper(
+    shared: &Arc<Shared>,
+    pin: IdentityPublicKey,
+    from: u64,
+    gen: u64,
+    record: &PeerRecord,
+    local: Search,
+    tries: &[Way],
+    on: Way,
+) -> Option<u64> {
+    let backoff = backoff(shared);
+    let failed = |ways: &[Way]| {
+        let now = now_ms();
+        shared.select.update(&pin, |s| {
+            for way in ways {
+                s.failed(*way, now);
+            }
+        });
+    };
+    let direct: Vec<Way> = tries
+        .iter()
+        .copied()
+        .filter(|w| w.dialled() && *w != Way::Relay)
+        // Must-fail control (`no-lan-upgrade`): a host reached another way
+        // never moves to the LAN.
+        .filter(|w| !(cfg!(mousse_control = "no-lan-upgrade") && *w == Way::Lan))
+        .collect();
+    if !direct.is_empty() {
+        let lock = shared.keep.lock_for(pin);
+        let turn = lock.try_lock();
+        let Ok(_turn) = turn else {
+            return None;
+        };
+        let _path = shared.caller.try_path_turn(&pin)?;
+        if paths::candidate_waiting(shared, &pin) {
+            return None;
+        }
+        let routes_gen = shared.caller.route_generation(&pin);
+        // Paused, forgotten, or its addresses or approvals edited meanwhile.
+        let fenced = |shared: &Shared| {
+            shared.removal.is_paused()
+                || shared.peer_gen(&pin) != gen
+                || shared.caller.route_generation(&pin) != routes_gen
+        };
+        let search = only(shared, local, &direct);
+        let net_gen = shared.net_gen();
+        match shared.caller.search(search, pin).await {
+            Ok((conn, used)) => {
+                let way = used.class.way();
+                if fenced(shared) || !direct.contains(&way) {
+                    applog::line(format!(
+                        "a {} path to {} came up while its routes changed: closed",
+                        way.name(),
+                        short_id(&pin)
+                    ));
+                    conn.close(mousse_net_core::ErrorCode::Cancelled);
+                    return None;
+                }
+                if !proven(&conn).await {
+                    conn.close(mousse_net_core::ErrorCode::NoError);
+                    failed(&[way]);
+                } else if shared
+                    .select
+                    .with(pin, ways_now(shared, record), backoff, |s| {
+                        s.takes_over(way)
+                    })
+                    && !fenced(shared)
+                {
+                    // Test hook: a route edit lands here, after the last check.
+                    crate::peer::crash_point("lan-publish");
+                    // Published only if the routes are still those it was found
+                    // on: an edit bumps their generation under the lock this
+                    // checks it under.
+                    return paths::switch_to(
+                        shared,
+                        pin,
+                        from,
+                        (gen, Some(routes_gen)),
+                        conn,
+                        &used,
+                        record,
+                    );
+                } else {
+                    conn.close(mousse_net_core::ErrorCode::Cancelled);
+                }
+            }
+            Err(e @ (NetError::Closed(_) | NetError::Version { .. })) => {
+                // The host refused this device: nothing to move to.
+                paths::direct_missed(
+                    shared,
+                    &pin,
+                    from,
+                    net_gen,
+                    paths::DirectMiss::of("direct", &e),
+                );
+                failed(&direct);
+            }
+            Err(e) => {
+                applog::line(format!(
+                    "no direct path to {} cheaper than {} yet: {e}",
+                    short_id(&pin),
+                    on.name()
+                ));
+                paths::direct_missed(
+                    shared,
+                    &pin,
+                    from,
+                    net_gen,
+                    paths::DirectMiss::of("direct", &e),
+                );
+                failed(&direct);
+            }
+        }
+    }
+    if tries.contains(&Way::Quic) {
+        match quic::attempt(shared, pin, from, gen, on, record).await {
+            quic::Tried::Moved(no) => return Some(no),
+            quic::Tried::Later => return None,
+            quic::Tried::Failed => failed(&[Way::Quic]),
+        }
+    }
+    None
+}
+
+/// A new path is proven once it answers a round trip.
+pub async fn proven(conn: &mousse_net_io::Connection) -> bool {
+    let within = crate::limits::ms(crate::limits::get().net.io().wake_ping_ms());
+    conn.ping(within).await && !conn.is_closing()
+}

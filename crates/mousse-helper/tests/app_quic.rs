@@ -161,13 +161,24 @@ fn setup_full(
             .iter()
             .all(|r| r["state"] == "registered")
     });
+    if enroll_late {
+        // A kept its port: B removes that route, so A is reached through
+        // the relay (its own route would be cheaper).
+        let live = route_of(&mut a);
+        let removed = b.call(
+            "peer.route.remove",
+            json!({"identity": a.identity, "destination": live}),
+        );
+        assert!(removed.get("error").is_none(), "{removed}");
+    }
     // A port nothing listens on.
     let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let route = format!("tcp://{}", dead.local_addr().unwrap());
     drop(dead);
+    // Direct QUIC is a way the owner adds (the hosts here are not Plus).
     b.call(
         "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [route]}),
+        json!({"identity": a.identity, "routes": [route, "quic"]}),
     );
     let b_log = b.dir.join("helper.log");
     b.kill();
@@ -621,13 +632,7 @@ fn line_with(log: &str, what: &str) -> String {
 /// to QUIC.
 #[test]
 fn a_failed_punch_is_explained_on_both_sides_and_a_later_one_recovers() {
-    let fx = setup_cut(
-        "q9",
-        &[
-            ("PUNCH_RETRY_FIRST_MS", "500"),
-            ("PUNCH_RETRY_MAX_MS", "1000"),
-        ],
-    );
+    let fx = setup_cut("q9", &[]);
     let relayed = nth_up(&fx.b, 0);
     assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
     let relayed = relayed["conn"].as_u64().unwrap();
@@ -752,11 +757,7 @@ fn a_flapping_link_local_only_interface_is_no_network_change() {
         "1",
         None,
         false,
-        &[
-            ("IFACE_POLL_MS", "100"),
-            ("PUNCH_RETRY_FIRST_MS", "500"),
-            ("PUNCH_RETRY_MAX_MS", "1000"),
-        ],
+        &[("IFACE_POLL_MS", "100")],
         false,
         true,
     );

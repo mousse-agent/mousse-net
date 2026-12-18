@@ -1,10 +1,8 @@
-//! Relay first, then direct if it is faster: a host with a relay route is
-//! dialled through the relay first; its own routes are tried in the
-//! background, and a direct path takes over (`path.reopen`) unless the
-//! relayed one is quicker by more than `RELAY_SWITCH_MARGIN_MS`. If the
-//! direct path drops, the relay carries the host again. A relay that has
-//! not passed step 1 within `RELAY_HEAD_START_MS` races the host's own
-//! routes, and only the first to pass step 1 is let in.
+//! A host with a relay route, in cost order: its own routes (LAN 1,
+//! tailnet 1.5, ...) before the relay (3). The relay carries the host only
+//! while its own routes fail, and the moment one of them turns healthy it
+//! is proven and takes over (`path.reopen`), whatever the round trips. If
+//! that path drops, the relay carries the host again.
 //!
 //! Host A is reached directly only through a loopback proxy this file
 //! runs, which can add delay or cut every connection. Loopback counts as
@@ -87,6 +85,11 @@ impl Proxy {
         Self { route, cut, socks }
     }
 
+    /// Pass connections again.
+    fn restore(&self) {
+        self.cut.store(false, Ordering::SeqCst);
+    }
+
     /// Close every connection, and every later one at once.
     fn cut(&self) {
         self.cut.store(true, Ordering::SeqCst);
@@ -127,6 +130,24 @@ struct Fx {
     a: App,
     b: App,
     proxy: Proxy,
+    /// How B was last started, to start it again.
+    b_env: Vec<(&'static str, String)>,
+    b_files: Vec<(&'static str, std::path::PathBuf)>,
+}
+
+impl Fx {
+    /// B again, as it was started.
+    fn restart_b(&mut self) {
+        self.b.kill();
+        let env: Vec<(&str, &str)> = self.b_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let files: Vec<(&str, &std::path::Path)> = self
+            .b_files
+            .iter()
+            .map(|(k, v)| (*k, v.as_path()))
+            .collect();
+        self.b = self._b_end.app_raw("peerB", &env, 0, &files);
+        self.b.hello();
+    }
 }
 
 /// `class`: what B counts the proxy's route as, when not the LAN.
@@ -270,7 +291,11 @@ fn setup_case(tag: &str, case: Case) -> Fx {
     }
     b = b_end.app_raw("peerB", &env, 0, &files);
     b.hello();
+    let b_env = env.iter().map(|(k, v)| (*k, (*v).to_owned())).collect();
+    let b_files = files.iter().map(|(k, v)| (*k, v.to_path_buf())).collect();
     Fx {
+        b_env,
+        b_files,
         _tunnels: tunnels,
         _relay: relay,
         _a_end: a_end,
@@ -318,21 +343,40 @@ fn carry(from: &mut App, conn: u64, to: &mut App, bytes: &[u8]) {
     assert_eq!(to.until_fin(h, WAIT), bytes);
 }
 
+/// Relayed only when its own route fails: a host whose own route answers
+/// is reached on it, never through the relay.
 #[test]
-fn a_host_with_a_relay_route_is_reached_through_the_relay_first() {
+fn the_relay_carries_a_host_only_while_its_own_routes_fail() {
     let fx = setup("rf1", Duration::ZERO, None);
     let first = nth_up(&fx.b, 0);
+    assert_eq!(first["route"]["kind"], "tcp", "{first}");
+    let fx = relayed_case("rf1r", Duration::ZERO, None);
+    let first = nth_up(&fx.b, 0);
     assert_eq!(first["route"]["kind"], "relay", "{first}");
+}
+
+/// The host's own route cut until B is up on the relay.
+fn relayed_case(tag: &str, delay: Duration, class: Option<&'static str>) -> Fx {
+    setup_case(
+        tag,
+        Case {
+            delay,
+            class,
+            direct_cut: true,
+            ..Case::default()
+        },
+    )
 }
 
 /// The relayed path keeps carrying streams until the app moves them; once
 /// it said `path.reopened`, the relayed path closes with `PATH_REPLACED`
 /// and the direct one carries them.
 #[test]
-fn a_faster_direct_path_takes_over_with_streams_intact() {
-    let mut fx = setup("rf2", Duration::ZERO, None);
+fn a_direct_path_that_turns_healthy_takes_over_with_streams_intact() {
+    let mut fx = relayed_case("rf2", Duration::ZERO, None);
     let relayed = nth_up(&fx.b, 0);
     assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    fx.proxy.restore();
     let relayed = relayed["conn"].as_u64().unwrap();
     let reopen = fx.b.event("path.reopen", |m| m["from"] == relayed);
     let direct = reopen["conn"].as_u64().unwrap();
@@ -374,6 +418,54 @@ fn a_healthy_wss_tunnel_is_used_before_relay_and_quic() {
     assert_eq!(dialled["conn"], conn, "{dialled}");
     assert_eq!(dialled["already"], true);
     assert!(fx.b.events("path.reopen").is_empty());
+}
+
+/// Tunnel only: the relay route the owner removed is never used again, not
+/// after a restart that reads the host's manifest again; direct
+/// QUIC, which nobody added, is never tried. The tunnel carries the host
+/// whenever it answers.
+#[test]
+fn a_removed_relay_stays_removed_and_a_tunnel_link_never_tries_relay_or_quic() {
+    let mut fx = setup_case(
+        "rf-rm",
+        Case {
+            wss: true,
+            a_env: vec![("QUIC", "1")],
+            b_env: vec![("QUIC", "1")],
+            ..Case::default()
+        },
+    );
+    let a_id = fx.a.identity.clone();
+    let up = nth_up(&fx.b, 0);
+    assert_eq!(up["route"]["class"], "tunnel", "{up}");
+    let removed = fx.b.call(
+        "peer.route.remove",
+        json!({"identity": a_id, "destination": fx._relay.destination()}),
+    );
+    assert!(removed.get("error").is_none(), "{removed}");
+    let tombstone = |b: &mut App| {
+        let list = b.call("approvals.list", json!({"identity": a_id}));
+        list["approvals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["source"] == "removed")
+    };
+    assert!(tombstone(&mut fx.b));
+    // A restart of B, which reads the host's stored manifest again: the
+    // tunnel again, never the relay.
+    fx.restart_b();
+    assert!(tombstone(&mut fx.b));
+    let up = nth_up(&fx.b, 0);
+    assert_eq!(up["route"]["class"], "tunnel", "{up}");
+    std::thread::sleep(Duration::from_millis(1_500));
+    let relayed: Vec<Value> = outs(&fx.b)
+        .into_iter()
+        .filter(|m| m["route"]["kind"] == "relay" || m["route"]["kind"] == "quic")
+        .collect();
+    assert!(relayed.is_empty(), "{relayed:?}");
+    let log = std::fs::read_to_string(fx.b.dir.join("helper.log")).unwrap_or_default();
+    assert!(!log.contains("direct QUIC attempt to"), "QUIC was tried");
 }
 
 #[test]
@@ -430,9 +522,11 @@ fn relay_list_keeps_distinct_verified_keys_with_the_same_endpoint() {
     });
 }
 
+/// A cheaper path takes over even when its round trip is slower than the
+/// relay's: cost decides, not a race of round trips.
 #[test]
-fn a_slower_direct_path_does_not_take_over() {
-    let mut fx = setup("rf3", Duration::from_millis(100), Some("tailnet"));
+fn a_slower_cheaper_path_still_takes_over() {
+    let mut fx = relayed_case("rf3", Duration::from_millis(100), Some("tailnet"));
     let relayed = nth_up(&fx.b, 0);
     assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
     let inbound = fx.a.event("conn.up", |event| {
@@ -453,39 +547,6 @@ fn a_slower_direct_path_does_not_take_over() {
         "{list}"
     );
     let relayed = relayed["conn"].as_u64().unwrap();
-    // The direct path is tried and measured, and the relay kept.
-    let log = fx.b.dir.join("helper.log");
-    wait_until("B measured the direct path", || {
-        std::fs::read_to_string(&log).is_ok_and(|t| t.contains("kept the relay"))
-    });
-    std::thread::sleep(Duration::from_millis(1_000));
-    assert!(
-        fx.b.events("path.reopen").is_empty(),
-        "{:?}",
-        fx.b.events("path.reopen")
-    );
-    let outs: Vec<Value> =
-        fx.b.events("conn.up")
-            .into_iter()
-            .filter(|m| m["dir"] == "out")
-            .collect();
-    assert_eq!(outs.len(), 1, "{outs:?}");
-    carry(&mut fx.b, relayed, &mut fx.a, b"still relayed");
-    // The app hears why (`direct-status`), with both round trips.
-    let why = fx.b.event("path.direct", |m| m["conn"] == relayed);
-    assert_eq!(why["kind"], "direct", "{why}");
-    assert_eq!(why["why"], "slower", "{why}");
-    assert_eq!(why["identity"], fx.a.identity.as_str(), "{why}");
-    assert!(why["direct_ms"].as_u64().unwrap() >= 100, "{why}");
-    assert!(why["relay_ms"].is_u64(), "{why}");
-    // It names the exact route that answered, which was not the LAN (that
-    // wins).
-    assert_eq!(why["route"]["address"], fx.proxy.route.as_str(), "{why}");
-    assert!(why["route"]["kind"].is_string(), "{why}");
-    assert!(
-        why["route"]["class"].as_str().is_some_and(|c| c != "lan"),
-        "{why}"
-    );
     // And can ask for the relayed path's round trip.
     let rtt = fx.b.call("conn.rtt", json!({"conn": relayed}));
     assert!(rtt["ms"].is_u64(), "{rtt}");
@@ -494,6 +555,10 @@ fn a_slower_direct_path_does_not_take_over() {
     let odd =
         fx.b.request("conn.rtt", json!({"conn": relayed, "bogus": true}));
     assert_eq!(odd["error"], "bad_request", "{odd}");
+    fx.proxy.restore();
+    let reopen = fx.b.event("path.reopen", |m| m["from"] == relayed);
+    let up = fx.b.event("conn.up", |m| m["conn"] == reopen["conn"]);
+    assert_eq!(up["route"]["class"], "tailnet", "{up}");
 }
 
 /// A host whose own routes do not answer stays on the relay, and each try
@@ -570,9 +635,10 @@ fn a_network_change_tells_the_app_and_keeps_the_relay() {
 /// The LAN wins over a relay whatever the round trips.
 #[test]
 fn a_slower_lan_path_still_takes_over() {
-    let mut fx = setup("rf5", Duration::from_millis(100), None);
+    let mut fx = relayed_case("rf5", Duration::from_millis(100), None);
     let relayed = nth_up(&fx.b, 0);
     assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    fx.proxy.restore();
     let relayed = relayed["conn"].as_u64().unwrap();
     let reopen = fx.b.event("path.reopen", |m| m["from"] == relayed);
     let direct = reopen["conn"].as_u64().unwrap();
@@ -586,8 +652,9 @@ fn a_slower_lan_path_still_takes_over() {
 
 #[test]
 fn the_relay_carries_the_host_again_when_the_direct_path_drops() {
-    let mut fx = setup("rf4", Duration::ZERO, None);
+    let mut fx = relayed_case("rf4", Duration::ZERO, None);
     let relayed = nth_up(&fx.b, 0)["conn"].as_u64().unwrap();
+    fx.proxy.restore();
     let reopen = fx.b.event("path.reopen", |m| m["from"] == relayed);
     let direct = reopen["conn"].as_u64().unwrap();
     fx.b.call("path.reopened", json!({"conn": direct}));
@@ -605,7 +672,7 @@ fn the_relay_carries_the_host_again_when_the_direct_path_drops() {
 }
 
 // ---------------------------------------------------------------------------
-// The relay's head start
+// A silent relay
 
 /// B's relay dial limit, far past the test's wait: through the relay
 /// alone, a silent relay would hold B's first dial that long.
@@ -619,10 +686,9 @@ fn outs(app: &App) -> Vec<Value> {
         .collect()
 }
 
-/// The relay takes B's circuit and never answers: once the relay's head
-/// start is over, B's working direct route races it and is the path that
-/// comes up, without waiting out the relay's dial limit. It is the only
-/// one.
+/// The relay takes B's circuit and never answers: B's working direct
+/// route, cheaper, is dialled first and is the path that comes up, without
+/// waiting out the relay's dial limit. It is the only one.
 #[test]
 fn a_silent_relay_does_not_hold_back_a_working_direct_route() {
     let mut fx = setup_case(
@@ -669,32 +735,6 @@ fn the_hosts_refusal_on_the_direct_route_ends_the_dial_past_a_silent_relay() {
         "parked after the refusal"
     );
     assert!(outs(&fx.b).is_empty(), "{:?}", outs(&fx.b));
-}
-
-/// With no head start, the relay passes step 1 while B's search on its
-/// slow direct route is still out: the relayed path is let in, the
-/// search's tries end there, and the direct route then takes over by the
-/// usual upgrade. Two paths in all: the raced search let none in.
-#[test]
-fn a_relay_that_passes_step_1_first_ends_the_search_it_raced() {
-    let mut fx = setup_case(
-        "rf8",
-        Case {
-            delay: Duration::from_millis(300),
-            b_env: vec![("RELAY_HEAD_START_MS", "0")],
-            ..Case::default()
-        },
-    );
-    let relayed = nth_up(&fx.b, 0);
-    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
-    let relayed = relayed["conn"].as_u64().unwrap();
-    let reopen = fx.b.event("path.reopen", |m| m["from"] == relayed);
-    let direct = reopen["conn"].as_u64().unwrap();
-    fx.b.call("path.reopened", json!({"conn": direct}));
-    let down = fx.b.event("conn.down", |m| m["conn"] == relayed);
-    assert_eq!(down["reason"], "path_replaced", "{down}");
-    carry(&mut fx.b, direct, &mut fx.a, b"moved after the race");
-    assert_eq!(outs(&fx.b).len(), 2, "{:?}", outs(&fx.b));
 }
 
 // ---------------------------------------------------------------------------

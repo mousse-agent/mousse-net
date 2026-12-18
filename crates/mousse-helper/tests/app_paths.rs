@@ -693,8 +693,6 @@ fn off_lan_with(tag: &str, b_env: &[(&str, &str)], hold: Option<&str>) -> OffLan
         ("KEEP_RETRY_FIRST_MS", "100"),
         ("KEEP_RETRY_MAX_MS", "400"),
         ("BROWSE_CACHE_MS", "0"),
-        ("LAN_PROBE_FIRST_MS", "200"),
-        ("LAN_PROBE_MAX_MS", "400"),
     ];
     env.extend_from_slice(b_env);
     let hold_file = hold.map(|_| b_end.dir.join("held"));
@@ -751,7 +749,7 @@ fn downs(app: &App, conn: u64) -> Vec<Value> {
 /// lasted so short a time holds off the next probe for the cooldown.
 #[test]
 fn a_host_reached_over_the_tailnet_moves_to_the_lan_and_back() {
-    let mut fx = off_lan("lnm", &[("LAN_FLAP_COOLDOWN_MS", "3000")]);
+    let mut fx = off_lan("lnm", &[]);
     let a_id = fx.a.identity.clone();
     // No LAN known: it stays on the tailnet, SSH beside it or not.
     std::thread::sleep(Duration::from_millis(1_000));
@@ -781,23 +779,25 @@ fn a_host_reached_over_the_tailnet_moves_to_the_lan_and_back() {
     wait_outbound(&fx.b, &a_id, seen);
     let back = fx.b.events("conn.up").last().cloned().unwrap();
     assert_eq!(back["route"]["class"], "tailnet", "{back}");
-    // The LAN comes back at once, but the flap holds the probe off.
+    // The LAN comes back: once its backoff ends, the cheaper way is healthy
+    // again and takes over at once. No separate flap hold-off.
     lan.restore();
     let again = fx.b.event("path.reopen", |m| m["from"] == back["conn"]);
+    let up = fx.b.event("conn.up", |m| m["conn"] == again["conn"]);
+    assert_eq!(up["route"]["class"], "lan", "{up}");
     assert!(
-        lost.elapsed() >= Duration::from_millis(2_500),
-        "probed again {:?} after a flap: {again}",
+        lost.elapsed() >= Duration::from_millis(100),
+        "the LAN was tried again before its backoff: {:?}",
         lost.elapsed()
     );
 }
 
-/// A LAN that still answers but dropped a short-lived path is not
-/// redialled first: while the flap cools down, the keeper's redial goes to
-/// the tailnet ahead of the LAN, so it does not land on the same unstable
-/// path again.
+/// A LAN that dropped its path is backed off (its health), so the redial
+/// takes the tailnet; the LAN is tried again once its backoff ends and
+/// takes over, as the cheapest healthy way.
 #[test]
-fn a_lan_that_answers_but_keeps_dropping_is_redialled_after_the_tailnet() {
-    let mut fx = off_lan("lnd", &[("LAN_FLAP_COOLDOWN_MS", "60000")]);
+fn a_lan_that_dropped_is_backed_off_then_taken_back() {
+    let mut fx = off_lan("lnd", &[]);
     let a_id = fx.a.identity.clone();
     let lan = forwarder(&route_of(&mut fx.a), Duration::ZERO);
     list_browse(&fx, &[&lan.route]);
@@ -806,18 +806,18 @@ fn a_lan_that_answers_but_keeps_dropping_is_redialled_after_the_tailnet() {
     let moved = reopen["conn"].as_u64().unwrap();
     fx.b.call("path.reopened", json!({"conn": moved}));
     fx.b.event("conn.down", |m| m["conn"] == first);
-    // The LAN drops the path but still answers: the redial takes the
-    // tailnet. Then the tailnet drops too: still cooling, the redial takes
-    // the tailnet again rather than the LAN.
-    let mut live = moved;
-    for (round, path) in [&lan, &fx.tail].into_iter().enumerate() {
-        let seen = outbound_ups(&fx.b, &a_id);
-        path.drop_all();
-        fx.b.event("conn.down", |m| m["conn"] == live);
-        wait_outbound(&fx.b, &a_id, seen);
-        let back = fx.b.events("conn.up").last().cloned().unwrap();
-        assert_eq!(back["route"]["class"], "tailnet", "round {round}: {back}");
-        live = back["conn"].as_u64().unwrap();
+    let seen = outbound_ups(&fx.b, &a_id);
+    lan.drop_all();
+    fx.b.event("conn.down", |m| m["conn"] == moved);
+    wait_outbound(&fx.b, &a_id, seen);
+    let back = fx.b.events("conn.up").last().cloned().unwrap();
+    let back_conn = back["conn"].clone();
+    if back["route"]["class"] == "tailnet" {
+        let again = fx.b.event("path.reopen", |m| m["from"] == back_conn);
+        let up = fx.b.event("conn.up", |m| m["conn"] == again["conn"]);
+        assert_eq!(up["route"]["class"], "lan", "{up}");
+    } else {
+        assert_eq!(back["route"]["class"], "lan", "{back}");
     }
 }
 

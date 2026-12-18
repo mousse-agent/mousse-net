@@ -512,10 +512,8 @@ pub(crate) fn flush_endpoint(sim: &mut Sim, dev: DevId, ep: &mut Endpoint) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mousse_net_core::control::{AuthorizedState, DIRECT_MINOR_VERSION};
+    use mousse_net_core::control::AuthorizedState;
     use mousse_net_core::pairing::{DirectLookup, InvitationId};
-
-    const _: () = assert!(VersionSupport::LOCAL.oldest_minor <= DIRECT_MINOR_VERSION);
 
     /// At the current minor, Pair with IP's messages still decode.
     #[test]
