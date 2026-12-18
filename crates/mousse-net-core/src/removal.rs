@@ -693,18 +693,26 @@ mod tests {
         };
         let s = me.statement();
         let mut table = GrantTable::new();
-        table.set_account_auto_allow(Some(crate::grants::Role::owner()), UnixTime(0));
-        table.sync_account(
-            &list,
-            &Me {
-                account: s.account,
-                endpoint: s.endpoint,
-                identity: s.identity,
-                agreement: s.agreement,
-                kind: s.kind,
-            },
-            NOW,
-        );
+        let me = Me {
+            account: s.account,
+            endpoint: s.endpoint,
+            identity: s.identity,
+            agreement: s.agreement,
+            kind: s.kind,
+        };
+        table.sync_account(&list, &me, NOW);
+        // Both phones were allowed here (account grants need an Allow).
+        for m in &list.members[1..] {
+            let st = m.member.statement();
+            table
+                .allow_account(
+                    &st.identity,
+                    &st.endpoint,
+                    crate::grants::Role::owner(),
+                    NOW,
+                )
+                .unwrap();
+        }
         let phone_grant = table.live_grant(&phone.public_key(), NOW).unwrap().id;
         let w = World {
             host,

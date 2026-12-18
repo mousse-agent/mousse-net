@@ -501,6 +501,7 @@ impl HostDev {
             }
             ControlMessage::Authorized { .. }
             | ControlMessage::AuthorizedDirect { .. }
+            | ControlMessage::AuthorizedRole { .. }
             | ControlMessage::Paired { .. } => return,
             // Pair with IP is not simulated here: a simulated ticket host
             // has no direct invitation, and no simulated caller sends one.

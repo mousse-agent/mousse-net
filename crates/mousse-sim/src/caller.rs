@@ -596,6 +596,9 @@ impl CallerDev {
                 let actions = match msg {
                     ControlMessage::Hello { .. } => return,
                     ControlMessage::Authorized { state } => flow.on_authorized(state),
+                    ControlMessage::AuthorizedRole { .. } => {
+                        flow.on_authorized(mousse_net_core::control::AuthorizedState::Live)
+                    }
                     ControlMessage::CodeExchange { attempt, payload } => {
                         flow.on_code_exchange(attempt, &payload)
                     }

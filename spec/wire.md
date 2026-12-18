@@ -109,6 +109,17 @@ only on a connection whose `agreed` minor is at least `4`. A minor `4`
 build without punch support answers it with `RESET REFUSED_STREAM`, as for
 any unknown engine stream, and the caller stays where it is.
 
+**Reserved for minor `5` (not spoken yet).** `AUTHORIZED` key 4, `role`
+(text, a valid role name): a host that agreed minor `5` or later sends
+`AUTHORIZED {state: live, role}` naming the role of the live grant step 2
+bound the connection to, so a caller (an account client app included)
+learns its role, and whether it may open `mousse-punch` (owner only), from
+the authenticated handshake. Key 4 is valid only with `state: live` and
+without key 2; below minor `5` it is an unknown field, so a host there
+sends plain `AUTHORIZED {state: live}`. This build decodes it but still
+advertises minor `4`; raising the minor (which also stops speaking minor
+`3`) is a separate step.
+
 **Only the first `HELLO` counts.** The peer's first `HELLO` on a connection
 fixes `agreed` or closes the connection. A later `HELLO` on the same
 connection has no effect, whatever its fields hold: it is ignored, not

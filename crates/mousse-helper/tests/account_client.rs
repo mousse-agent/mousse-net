@@ -75,10 +75,9 @@ impl PlusKeyStore for MemKeys {
 }
 
 /// The account's computer: a helper with account access on relay 0,
-/// signed in, with a handle admitted. With `allow`, it lets every account
-/// phone in as a client with no card (`account_auto_allow`); otherwise
-/// each phone waits for Allow.
-fn computer(fleet: &Fleet, end: &Endpoint, clock: bool, allow: bool) -> App {
+/// signed in, with a handle admitted. Every account phone waits for one
+/// explicit Allow ([`answer`]).
+fn computer(fleet: &Fleet, end: &Endpoint, clock: bool) -> App {
     let url = fleet.plus.url();
     let mut env: Vec<(&str, &str)> = ENV.to_vec();
     env.push(("PLUS_URL", &url));
@@ -103,10 +102,6 @@ fn computer(fleet: &Fleet, end: &Endpoint, clock: bool, allow: bool) -> App {
     fleet.until("a handle admitted on relay 0", |f| {
         f.handles_on(0).len() == 1
     });
-    if allow {
-        let set = app.call("account.auto_allow", json!({"role": "client"}));
-        assert_eq!(set["autoAllow"], "client");
-    }
     app
 }
 
@@ -297,9 +292,12 @@ fn until(what: &str, mut ok: impl FnMut() -> bool) {
 fn an_account_phone_reaches_the_computer_with_no_pairing_and_loses_it_when_unlinked() {
     let fleet = Fleet::start(1);
     let end = Endpoint::init("account-client-unlink");
-    let app = computer(&fleet, &end, false, true);
+    let mut app = computer(&fleet, &end, false);
     let desk = identity_of(&app);
     let phone = phone(&fleet);
+    // Listed once it syncs; let in by one explicit Allow.
+    phone.view_with(&identity_of(&app));
+    answer(&mut app, &phone.identity, true);
     let (access, conn) = phone.reach(&desk);
     // The route is the computer's own hosted relay, and the caller key the
     // one derived for this pair.
@@ -324,7 +322,7 @@ fn an_account_phone_reaches_the_computer_with_no_pairing_and_loses_it_when_unlin
 fn an_account_phone_waits_for_allow_on_the_computer() {
     let fleet = Fleet::start(1);
     let end = Endpoint::init("account-client-allow");
-    let mut app = computer(&fleet, &end, false, false);
+    let mut app = computer(&fleet, &end, false);
     let desk = identity_of(&app);
     let route = route_of(&mut app);
     let phone = phone(&fleet);
@@ -366,7 +364,7 @@ fn an_account_phone_waits_for_allow_on_the_computer() {
 fn an_account_phone_the_owner_blocked_is_not_authorized() {
     let fleet = Fleet::start(1);
     let end = Endpoint::init("account-client-block");
-    let mut app = computer(&fleet, &end, false, false);
+    let mut app = computer(&fleet, &end, false);
     let desk = identity_of(&app);
     let route = route_of(&mut app);
     let phone = phone(&fleet);
@@ -385,10 +383,13 @@ fn an_account_phone_the_owner_blocked_is_not_authorized() {
 fn each_way_an_allowed_phone_fails_to_dial_is_its_own_outcome() {
     let mut fleet = Fleet::start(1);
     let end = Endpoint::init("account-client-outcomes");
-    let mut app = computer(&fleet, &end, false, true);
+    let mut app = computer(&fleet, &end, false);
     let desk = identity_of(&app);
     let route = route_of(&mut app);
     let phone = phone(&fleet);
+    // Listed once it syncs; let in by one explicit Allow.
+    phone.view_with(&identity_of(&app));
+    answer(&mut app, &phone.identity, true);
     let (access, conn) = phone.reach(&desk);
     drop(conn);
 
@@ -421,9 +422,12 @@ fn each_way_an_allowed_phone_fails_to_dial_is_its_own_outcome() {
 fn an_account_phone_loses_the_computer_when_the_account_is_closed() {
     let fleet = Fleet::start(1);
     let end = Endpoint::init("account-client-close");
-    let app = computer(&fleet, &end, false, true);
+    let mut app = computer(&fleet, &end, false);
     let desk = identity_of(&app);
     let phone = phone(&fleet);
+    // Listed once it syncs; let in by one explicit Allow.
+    phone.view_with(&identity_of(&app));
+    answer(&mut app, &phone.identity, true);
     let (access, conn) = phone.reach(&desk);
     fleet.plus.delete_account(STANDIN_ACCOUNT);
     phone.shut_out(&access, conn);
@@ -434,9 +438,12 @@ fn an_account_phone_loses_the_computer_when_the_list_expires() {
     let fleet = Fleet::start(1);
     fleet.plus.set_account_list_secs(60);
     let end = Endpoint::init("account-client-expiry");
-    let mut app = computer(&fleet, &end, true, true);
+    let mut app = computer(&fleet, &end, true);
     let desk = identity_of(&app);
     let phone = phone(&fleet);
+    // Listed once it syncs; let in by one explicit Allow.
+    phone.view_with(&identity_of(&app));
+    answer(&mut app, &phone.identity, true);
     let (access, conn) = phone.reach(&desk);
     // Plus goes quiet; the computer's 60 s run out on its monotonic clock.
     fleet.plus.refuse_all(Some("internal"));
@@ -450,9 +457,12 @@ fn an_account_phone_loses_the_computer_when_the_list_expires() {
 fn an_account_phone_refuses_an_older_list_served_again() {
     let fleet = Fleet::start(1);
     let end = Endpoint::init("account-client-replay");
-    let app = computer(&fleet, &end, false, true);
+    let mut app = computer(&fleet, &end, false);
     let desk = identity_of(&app);
     let phone = phone(&fleet);
+    // Listed once it syncs; let in by one explicit Allow.
+    phone.view_with(&identity_of(&app));
+    answer(&mut app, &phone.identity, true);
     let first = phone.view_with(&desk);
     let old = fleet.plus.account_list(STANDIN_ACCOUNT);
     // The account changes (another phone joins): a newer list.
@@ -478,9 +488,12 @@ fn an_account_phone_refuses_an_older_list_served_again() {
 fn an_account_phone_refuses_a_slot_manifest_the_computer_did_not_sign() {
     let fleet = Fleet::start(1);
     let end = Endpoint::init("account-client-forged");
-    let app = computer(&fleet, &end, false, true);
+    let mut app = computer(&fleet, &end, false);
     let desk = identity_of(&app);
     let phone = phone(&fleet);
+    // Listed once it syncs; let in by one explicit Allow.
+    phone.view_with(&identity_of(&app));
+    answer(&mut app, &phone.identity, true);
     let access = phone.access(&desk);
     let view = phone.view_with(&desk);
     let computer = view
@@ -514,9 +527,12 @@ fn an_account_phone_refuses_a_slot_manifest_the_computer_did_not_sign() {
 fn an_account_phone_refuses_an_older_slot_manifest_served_again() {
     let fleet = Fleet::start(1);
     let end = Endpoint::init("account-client-rollback");
-    let app = computer(&fleet, &end, false, true);
+    let mut app = computer(&fleet, &end, false);
     let desk = identity_of(&app);
     let phone = phone(&fleet);
+    // Listed once it syncs; let in by one explicit Allow.
+    phone.view_with(&identity_of(&app));
+    answer(&mut app, &phone.identity, true);
     let first = phone.access(&desk);
     let view = phone.view_with(&desk);
     let statement = &view

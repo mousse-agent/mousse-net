@@ -126,6 +126,7 @@ impl Traffic {
             }
             ControlMessage::Authorized { .. }
             | ControlMessage::AuthorizedDirect { .. }
+            | ControlMessage::AuthorizedRole { .. }
             | ControlMessage::Paired { .. } => Traffic::HostOnly,
         }
     }
@@ -493,6 +494,9 @@ impl CallerTraffic {
         match message {
             ControlMessage::Hello { .. } => CallerTraffic::Hello,
             ControlMessage::Authorized { state } => CallerTraffic::Authorized(*state),
+            ControlMessage::AuthorizedRole { .. } => {
+                CallerTraffic::Authorized(AuthorizedState::Live)
+            }
             ControlMessage::AuthorizedDirect { .. } => {
                 CallerTraffic::Authorized(AuthorizedState::JoinOnly)
             }

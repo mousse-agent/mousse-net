@@ -251,10 +251,12 @@ struct GrantFile {
     /// only account state kept here. An older helper ignores them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     account_choices: Vec<AccountChoiceRecord>,
-    /// `account_auto_allow`: the role every account phone gets without a
-    /// choice; absent: each asks.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    account_auto_allow: Option<String>,
+    /// The removed `account_auto_allow` setting of older helpers. Read
+    /// only to strip it: never written, and a file that still has it is
+    /// saved again without it at load ([`GrantStore::load`]), so a phone it
+    /// allowed with no choice waits for one explicit Allow.
+    #[serde(default, skip_serializing)]
+    account_auto_allow: Option<serde_json::Value>,
     /// `account_accept_shared` (§16): whether approvals from the account's
     /// other computers allow a phone here. Absent means `true` (the
     /// default); only `false` is written. An older helper ignores it.
@@ -278,6 +280,11 @@ struct AccountChoiceRecord {
     /// Allow not shared. An older helper ignores it and drops it on save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     intent: Option<String>,
+    /// The id of the grant this choice holds (kept across restarts and
+    /// lists, so the app's grant check stays stable). Absent until its
+    /// first grant, and in files of older helpers, which drop it on save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grant: Option<u64>,
 }
 
 /// An enrollment the host is saving.
@@ -396,9 +403,10 @@ fn file_of(table: &GrantTable) -> GrantFile {
                 chosen_at: c.chosen_at.secs(),
                 via: c.via.map(|v| hex(&v.0)),
                 intent: c.intent.map(|i| hex(&i)),
+                grant: c.grant.map(|g| g.0),
             })
             .collect(),
-        account_auto_allow: table.account_auto_allow().map(|r| r.as_str().to_owned()),
+        account_auto_allow: None,
         account_accept_shared: (!table.account_accept_shared()).then_some(false),
     }
 }
@@ -483,6 +491,13 @@ impl GrantStore {
                 crate::private::sync_dir(dir).map_err(|e| store_err(dir, e))?;
             }
         }
+        // A file from before `account_auto_allow` was removed: strip it now,
+        // atomically, unless an enrollment's table is in force (its own
+        // save drops the field).
+        let legacy = pending.as_ref().is_none_or(|p| p.in_force.is_none())
+            && current
+                .as_ref()
+                .is_some_and(|c| c.account_auto_allow.is_some());
         let (file, origin) = match pending.and_then(|p| p.in_force) {
             Some(mut held) => {
                 // Ids are never given out twice, also not those of the
@@ -497,7 +512,11 @@ impl GrantStore {
                 None => return Ok(GrantTable::new()),
             },
         };
-        table_of(file, origin)
+        let table = table_of(file, origin)?;
+        if legacy {
+            self.save(&table)?;
+        }
+        Ok(table)
     }
 
     /// Save the table atomically.
@@ -666,19 +685,16 @@ fn table_of(file: GrantFile, origin: &Path) -> Result<GrantTable, NetError> {
                         .ok_or_else(|| bad("account choice intent"))?,
                 ),
             },
+            grant: c.grant.map(GrantId),
         });
     }
-    let auto_allow = match file.account_auto_allow {
-        Some(role) => Some(Role::new(&role).map_err(|_| bad("account auto-allow role"))?),
-        None => None,
-    };
     let mut table = GrantTable::restore(grants, denials, file.next_grant_id)
         .map_err(|e| NetError::Store(format!("{}: {e}", origin.display())))?;
     table
         .restore_provisional(provisional)
         .map_err(|e| NetError::Store(format!("{}: {e}", origin.display())))?;
     table
-        .restore_account(choices, auto_allow)
+        .restore_account(choices)
         .map_err(|e| NetError::Store(format!("{}: {e}", origin.display())))?;
     table.set_account_accept_shared(file.account_accept_shared.unwrap_or(true));
     Ok(table)
@@ -1440,6 +1456,26 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A `grants.json` of an older helper with `account_auto_allow` loads,
+    /// and is saved again at once without it: nothing allows an account
+    /// phone but an explicit Allow.
+    #[test]
+    fn a_legacy_auto_allow_setting_is_stripped_at_load() {
+        let dir = temp_dir("legacy-auto-allow");
+        let store = GrantStore::in_dir(&dir);
+        store.save(&GrantTable::new()).unwrap();
+        let path = dir.join("grants.json");
+        let mut file: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        file["account_auto_allow"] = serde_json::json!("owner");
+        fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        let loaded = store.load().unwrap();
+        assert!(loaded.account_choices().next().is_none());
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("account_auto_allow"), "{text}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn hex_round_trips_and_rejects_junk() {
         assert_eq!(hex(&[0x00, 0xab, 0xff]), "00abff");
@@ -1503,8 +1539,11 @@ mod tests {
             members_digest: [0; 32],
         };
         let mut table = GrantTable::new();
-        table.set_account_auto_allow(Some(Role::owner()), UnixTime(200));
         table.sync_account(&list, &me, UnixTime(200));
+        let ps = phone.statement();
+        let gid = table
+            .allow_account(&ps.identity, &ps.endpoint, Role::owner(), UnixTime(200))
+            .unwrap();
         assert!(table
             .live_grant(&phone.statement().identity, UnixTime(200))
             .is_some());
@@ -1513,8 +1552,8 @@ mod tests {
         assert!(loaded
             .live_grant(&phone.statement().identity, UnixTime(200))
             .is_none());
-        // The setting is kept, the grant is not.
-        assert_eq!(loaded.account_auto_allow(), Some(&Role::owner()));
+        // The choice is kept with its grant id, the grant is not.
+        assert_eq!(loaded.account_choices().next().unwrap().grant, Some(gid));
         assert_eq!(loaded.next_grant_id(), table.next_grant_id());
         // Approvals from other computers are accepted by default, and the
         // key is written only when they are not (§16).
