@@ -2145,8 +2145,8 @@ impl Puncher {
             Err(NetError::StreamReset(ErrorCode::RefusedStream)) => {
                 return Err(PunchError::HostDisabled)
             }
-            // The host kept the stream open and never answered: nothing
-            // was pinged, so this is the neutral timeout.
+            // Without the host's relayed pin there is no authenticated
+            // target to dial, even if a punch ping came through.
             Err(NetError::Timeout(NO_MESSAGE_IN_TIME)) => return Err(PunchError::TimedOut),
             Err(e) => return Err(e.into()),
         };

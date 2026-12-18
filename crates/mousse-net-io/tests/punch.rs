@@ -2270,9 +2270,9 @@ async fn a_route_from_another_interface_gives_pings_without_acks() {
     let phone_side = report_of(&phone_reports, Leg::Caller, mac.host.identity(), 0).await;
     let st = &phone_side.stats;
     assert_eq!(st.targets, 1, "{phone_side}");
-    // Every wave went to the Mac's candidate, no ping-back: the Mac's
-    // pings came from where it said it was.
-    assert_eq!(st.pings_sent, 7, "{phone_side}");
+    // Every wave went to the Mac's candidate. A ping ahead of the relay
+    // answer can also elicit one ping-back to that same address.
+    assert!((7..=8).contains(&st.pings_sent), "{phone_side}");
     assert!(
         st.pings_in >= 1 && st.pings_in_by.lan == st.pings_in,
         "{phone_side}"
