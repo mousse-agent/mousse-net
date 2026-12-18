@@ -34,10 +34,10 @@ pub const INITIAL_CREDIT: u32 = 262_144;
 /// The maximum granted window per stream direction (1 MiB).
 pub const MAX_CREDIT: u64 = 1 << 20;
 
-// Grow on a sustained receive run, after the app has drained more than
-// one read-ahead batch. A gap starts a new run.
+// An application that only reads one batch ahead keeps its original window.
 const GROW_AFTER_BYTES: u64 = INITIAL_CREDIT as u64 / 2;
-const GROW_DATA_GAP_MS: u64 = 30;
+// Increase the window in proportion to the credit the app returns.
+const GROWTH_PER_RETURN: u64 = 4;
 
 // Make the first complete DATA frame fit the initial congestion window
 // even after TLS and transport overhead. Full chunks resume immediately.
@@ -208,9 +208,7 @@ struct Stream {
     recv_unreleased: u64,
     /// Released bytes not yet returned as credit.
     recv_to_credit: u64,
-    /// Payload received in the current run, including bytes already read.
-    recv_run: u64,
-    last_recv_data: Option<Millis>,
+    recv_consumed: u64,
     /// The receive window reserved from the connection budget.
     recv_reserved: u64,
     peer_fin: bool,
@@ -234,8 +232,7 @@ impl Stream {
             recv_window: u64::from(INITIAL_CREDIT),
             recv_unreleased: 0,
             recv_to_credit: 0,
-            recv_run: 0,
-            last_recv_data: None,
+            recv_consumed: 0,
             recv_reserved: u64::from(INITIAL_CREDIT),
             peer_fin: false,
             peer_initiated,
@@ -468,12 +465,14 @@ impl Mux {
             self.receive_reserved -= n;
             return;
         }
+        s.recv_consumed = s.recv_consumed.saturating_add(n);
         s.recv_to_credit += n;
         if s.recv_to_credit >= self.credit_return {
             let returned = s.recv_to_credit;
-            let drained = s.recv_run.saturating_sub(s.recv_unreleased);
-            let granted = if drained >= GROW_AFTER_BYTES {
-                (MAX_CREDIT - s.recv_reserved).min(free)
+            let granted = if s.recv_consumed >= GROW_AFTER_BYTES {
+                (MAX_CREDIT - s.recv_reserved)
+                    .min(free)
+                    .min(returned * GROWTH_PER_RETURN)
             } else {
                 0
             };
@@ -493,8 +492,6 @@ impl Mux {
     pub fn discard(&mut self, stream: StreamId, n: u64) {
         if let Some(s) = self.streams.get_mut(&stream.0) {
             let n = n.min(s.recv_unreleased);
-            let older = s.recv_unreleased.saturating_sub(s.recv_run);
-            s.recv_run -= n.saturating_sub(older);
             s.recv_unreleased -= n;
             if s.peer_fin {
                 s.recv_reserved -= n;
@@ -694,13 +691,6 @@ impl Mux {
                 }
                 s.recv_window -= len;
                 s.recv_unreleased += len;
-                if s.last_recv_data
-                    .is_some_and(|last| now.since(last) >= GROW_DATA_GAP_MS)
-                {
-                    s.recv_run = 0;
-                }
-                s.last_recv_data = Some(now);
-                s.recv_run = s.recv_run.saturating_add(len);
                 events.push(MuxEvent::Data {
                     stream,
                     bytes: payload,
@@ -1113,7 +1103,7 @@ mod tests {
     fn draining_streams_share_the_receive_budget_before_grants_go_out() {
         let initial = u64::from(INITIAL_CREDIT);
         let batch = Limits::DEFAULT.credit_return_bytes();
-        let budget = MAX_CREDIT + initial + batch;
+        let budget = 2 * initial + (GROWTH_PER_RETURN + 1) * batch;
         let mut c = Mux::new(MuxRole::Caller, Millis(0));
         let mut h = Mux::with_receive_budget(MuxRole::Host, Millis(0), &Limits::DEFAULT, budget);
         let a = c.open_stream(PriorityClass::Bulk, "a").unwrap();
@@ -1137,7 +1127,7 @@ mod tests {
         );
 
         pump(&mut h, &mut c, Millis(0));
-        assert_eq!(c.send_credit(a), Some(2 * batch + MAX_CREDIT - initial));
+        assert_eq!(c.send_credit(a), Some((2 + GROWTH_PER_RETURN) * batch));
         assert_eq!(c.send_credit(b), Some(3 * batch));
         for id in [a, b] {
             assert_eq!(c.streams[&id.0].unreturned, initial - 2 * batch);
@@ -1154,27 +1144,27 @@ mod tests {
     }
 
     #[test]
-    fn credit_growth_requires_draining_a_sustained_receive_run() {
+    fn a_draining_stream_grows_its_reservation_in_steps_to_the_cap() {
         let (mut c, mut h) = pair();
         let batch = Limits::DEFAULT.credit_return_bytes();
+        let initial = u64::from(INITIAL_CREDIT);
         let stream = c.open_stream(PriorityClass::Bulk, "file").unwrap();
         let data = vec![0; batch as usize];
-        c.send(stream, &data).unwrap();
-        pump(&mut c, &mut h, Millis(0));
-        c.send(stream, &data).unwrap();
-        pump(&mut c, &mut h, Millis(GROW_DATA_GAP_MS));
-        h.release(stream, 2 * batch);
-        assert_eq!(h.receive_reserved, u64::from(INITIAL_CREDIT));
-        pump(&mut h, &mut c, Millis(GROW_DATA_GAP_MS));
-
-        c.send(stream, &data).unwrap();
-        pump(&mut c, &mut h, Millis(GROW_DATA_GAP_MS + 1));
-        h.release(stream, batch);
-        assert_eq!(h.receive_reserved, MAX_CREDIT);
+        for returned_batches in 1..=5_u64 {
+            let now = Millis(returned_batches);
+            c.send(stream, &data).unwrap();
+            pump(&mut c, &mut h, now);
+            h.release(stream, batch);
+            let granted = (returned_batches - 1) * batch * GROWTH_PER_RETURN;
+            let reserved = (initial + granted).min(MAX_CREDIT);
+            assert_eq!(h.receive_reserved, reserved);
+            pump(&mut h, &mut c, now);
+            assert_eq!(c.send_credit(stream), Some(reserved));
+        }
     }
 
     #[test]
-    fn discarded_bytes_do_not_qualify_a_receive_run_for_growth() {
+    fn discarded_bytes_do_not_qualify_a_stream_for_growth() {
         let (mut c, mut h) = pair();
         let batch = Limits::DEFAULT.credit_return_bytes();
         let stream = c.open_stream(PriorityClass::Bulk, "file").unwrap();

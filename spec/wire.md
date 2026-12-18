@@ -843,10 +843,10 @@ An unknown error code in `RESET` or `GOAWAY` is not a frame error; treat it as
   streams, MUST stay within the receiver's connection budget. An `OPEN`
   that cannot be reserved receives `RESET REFUSED_STREAM`.
 - By default, `mousse-net-core` returns credit in batches of at least 65 536
-  bytes consumed by the application. Once it has read 131 072 bytes
-  delivered in a run with less than 30 ms between DATA frames on that
-  stream, these returns may include extra credit from the free connection
-  budget up to the stream limit. No credit is sent after the peer's `FIN`.
+  bytes consumed by the application. After the application has consumed
+  131 072 bytes on a stream, each return may grant up to four extra bytes
+  per byte returned, subject to the stream limit and free connection budget.
+  No credit is sent after the peer's `FIN`.
 
 ### 9.4 Priority, keepalive and closing
 
