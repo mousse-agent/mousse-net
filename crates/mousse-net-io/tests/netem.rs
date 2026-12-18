@@ -268,3 +268,179 @@ async fn mux_transfer() {
     }
     host.stop().await;
 }
+
+/// An on-link address in the namespace, so the release build uses the
+/// same candidate checks as a physical LAN.
+const PUNCH_IP: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
+
+fn real_puncher() -> Arc<mousse_net_io::punch::Puncher> {
+    use mousse_net_core::punch::{Candidate, LanInterface, LanScope};
+    use mousse_net_io::punch::{Ports, Puncher};
+    let (socket, inbound) = Socket::new(SocketConfig {
+        v4: (PUNCH_IP, 0).into(),
+        ..SocketConfig::default()
+    });
+    Puncher::start(
+        socket,
+        inbound.punch,
+        Arc::new(mousse_net_io::SystemClock::new()),
+        Arc::new(|ports: Ports| {
+            let port = ports.v4.expect("bench LAN UDP socket");
+            (
+                vec![Candidate::new((PUNCH_IP, port).into())],
+                LanScope {
+                    lan_way: true,
+                    interfaces: vec![LanInterface {
+                        addr: PUNCH_IP.into(),
+                        prefix: 24,
+                    }],
+                    loopback: false,
+                },
+            )
+        }),
+    )
+}
+
+async fn punch_relay(host: Host, puncher: Arc<mousse_net_io::punch::Puncher>) -> SocketAddr {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    puncher.serve_host(
+        host.clone(),
+        Arc::new(|conn| {
+            tokio::spawn(serve(conn));
+        }),
+    );
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = accept_tcp(&listener).await {
+            let host = host.clone();
+            let puncher = puncher.clone();
+            tokio::spawn(async move {
+                let conn = Arc::new(host.accept_relay(tcp).await.unwrap());
+                while let Some(stream) = conn.accept_stream().await {
+                    assert_eq!(stream.label(), mousse_net_core::punch::PUNCH_LABEL);
+                    let (host, conn, puncher) = (host.clone(), conn.clone(), puncher.clone());
+                    tokio::spawn(async move { puncher.serve_punch(&host, &conn, stream).await });
+                }
+            });
+        }
+    });
+    addr
+}
+
+fn millis(d: Duration) -> f64 {
+    d.as_secs_f64() * 1_000.0
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "run through tools/netem-bench.sh with NETEM_TEST=mux_connect"]
+async fn mux_connect() {
+    use mousse_net_io::pipe::BoxPipe;
+    use mousse_net_io::upgrade::round_trip;
+
+    let trials = std::env::var("NETEM_TRIALS")
+        .unwrap_or_else(|_| "5".into())
+        .parse::<usize>()
+        .unwrap();
+    let paths = std::env::var("NETEM_PATHS").unwrap_or_else(|_| "tcp,wss,quic".into());
+    let paths: Vec<_> = paths.split(',').collect();
+    let rtt = std::env::var("NETEM_RTT").unwrap();
+    let loss = std::env::var("NETEM_LOSS").unwrap();
+    let mut host = TestHost::start(new_signer()).await;
+    let caller = Arc::new(new_caller(new_signer()));
+    let paired = pair(&caller, &mut host, "netem-connect").await;
+    paired.close(ErrorCode::Cancelled);
+    paired.closed().await;
+
+    let tcp = route_from_addr(listen(host.host.clone(), None).await);
+    let wss_addr = listen(host.host.clone(), Some(tls_acceptor())).await;
+    let wss = ws::WsTarget::parse(&format!("wss://{wss_addr}/mousse-net/1")).unwrap();
+    let caller_punch = real_puncher();
+    let relay_addr = punch_relay(host.host.clone(), real_puncher()).await;
+    let relay_route = route_from_addr(relay_addr);
+
+    for trial in 0..trials {
+        for offset in 0..paths.len() {
+            let path = paths[(trial + offset) % paths.len()];
+            tokio::time::timeout(WAIT, async {
+                let started = Instant::now();
+                let mut relay_ms = 0.0;
+                let mut tcp_ms = 0.0;
+                let mut exchange_ms = 0.0;
+                let mut candidates_ms = 0.0;
+                let mut reach_ms = 0.0;
+                let mut pings = 0;
+                let mut dials = 0;
+                let mut lost = 0;
+                let (conn, outer_ms, inner_ms, hello_ms) = if path == "quic" {
+                    // Measure cold relay setup separately. Its leg is
+                    // loopback TCP, with the actual relay listener gate.
+                    let relay = caller
+                        .dial(connect_tcp(&relay_route).await.unwrap(), host.identity())
+                        .await
+                        .unwrap();
+                    relay_ms = millis(started.elapsed());
+                    let (conn, reached) = caller_punch
+                        .punch(&caller, &relay, host.identity())
+                        .await
+                        .unwrap();
+                    let timing = reached.timing;
+                    candidates_ms = millis(timing.candidates);
+                    exchange_ms = millis(timing.exchange);
+                    reach_ms = millis(timing.reachability);
+                    pings = timing.pings;
+                    dials = timing.dials;
+                    lost = timing.lost_packets;
+                    (
+                        conn,
+                        millis(timing.outer_tls),
+                        millis(timing.inner_tls),
+                        millis(timing.hello),
+                    )
+                } else {
+                    let (pipe, outer): (BoxPipe, f64) = match path {
+                        "tcp" => {
+                            let pipe = connect_tcp(&tcp).await.unwrap();
+                            tcp_ms = millis(started.elapsed());
+                            (Box::new(pipe), 0.0)
+                        }
+                        "wss" => {
+                            let (pipe, timing) = ws::dial_timed(&wss, wss_addr, &IoLimits::DEFAULT)
+                                .await
+                                .unwrap();
+                            tcp_ms = millis(timing.tcp);
+                            exchange_ms = millis(timing.upgrade);
+                            (Box::new(pipe), millis(timing.tls))
+                        }
+                        _ => panic!("unknown transport {path}"),
+                    };
+                    let inner = Instant::now();
+                    let passed = caller.step1(pipe, host.identity()).await.unwrap();
+                    let hello = Instant::now();
+                    let conn = caller.dial_passed(passed).await.unwrap();
+                    (conn, outer, millis(hello - inner), millis(hello.elapsed()))
+                };
+                let ready_ms = millis(started.elapsed());
+                let mut proof_ms = 0.0;
+                if path == "quic" {
+                    let proof = Instant::now();
+                    assert!(round_trip(&conn, Duration::from_secs(3)).await.is_some());
+                    proof_ms = millis(proof.elapsed());
+                    caller.reopened(&conn).unwrap();
+                }
+                let response_start = Instant::now();
+                let (response_ms, _) = transfer(&conn, 1).await;
+                let total_ms = millis(response_start - started) + response_ms;
+                let ready_ms = ready_ms - relay_ms;
+                let warm_ms = total_ms - relay_ms;
+                println!(
+                    "CONNECT,{rtt},{loss},{path},{trial},{relay_ms:.3},{tcp_ms:.3},{candidates_ms:.3},{exchange_ms:.3},{reach_ms:.3},{pings},{dials},{lost},{outer_ms:.3},{inner_ms:.3},{hello_ms:.3},{proof_ms:.3},{ready_ms:.3},{response_ms:.3},{warm_ms:.3},{total_ms:.3}"
+                );
+                conn.close(ErrorCode::Cancelled);
+                conn.closed().await;
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{path} trial {trial} timed out"));
+        }
+    }
+    host.stop().await;
+}

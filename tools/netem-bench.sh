@@ -18,7 +18,7 @@ openssl pkcs8 -topk8 -nocrypt -in "$scratch/server.key" -outform DER -out "$scra
 export SSL_CERT_FILE="$scratch/ca.pem" NETEM_CERT="$scratch/server.der" NETEM_KEY="$scratch/server-key.der"
 
 cargo test --release --locked -p mousse-net-io --features quic --test netem \
-    --no-run --message-format=json > "$scratch/build.json"
+    --no-run --message-format=json-render-diagnostics > "$scratch/build.json"
 binary=$(python3 - "$scratch/build.json" <<'PY'
 import json
 import sys
@@ -34,15 +34,21 @@ with open(sys.argv[1]) as messages:
 PY
 )
 
-printf '%s\n' 'NETEM,rtt_ms,loss_pct,path,controller,trial,bytes,ttfb_ms,MB_per_s'
+NETEM_TEST=${NETEM_TEST:-mux_transfer}
+case "$NETEM_TEST" in
+    mux_transfer) printf '%s\n' 'NETEM,rtt_ms,loss_pct,path,controller,trial,bytes,ttfb_ms,MB_per_s' ;;
+    mux_connect) printf '%s\n' 'CONNECT,rtt_ms,loss_pct,path,trial,relay_ms,tcp_ms,candidates_ms,exchange_ms,reachability_ms,pings,dials,outer_lost_packets,outer_tls_ms,inner_tls_ms,hello_ms,proof_ms,authorized_warm_ms,request_ms,first_byte_warm_ms,first_byte_cold_ms' ;;
+    *) printf 'Unknown NETEM_TEST %s\n' "$NETEM_TEST" >&2; exit 1 ;;
+esac
 for rtt in ${NETEM_RTTS:-0 40 100}; do
     for loss in ${NETEM_LOSSES:-0 1}; do
         NETEM_RTT="$rtt" NETEM_LOSS="$loss" unshare -rn sh -ec '
             ip link set lo mtu 1500 up
+            if test "$2" = mux_connect; then ip address add 10.77.0.1/24 dev lo; fi
             ethtool -K lo tso off gso off gro off tx-udp-segmentation off
             tc qdisc add dev lo root netem limit 30000 delay "$((NETEM_RTT / 2))ms" \
                 loss random "$NETEM_LOSS%" seed "$((41 + NETEM_RTT / 20 + NETEM_LOSS))"
-            "$1" --ignored --exact mux_transfer --nocapture
-        ' netem "$binary"
+            "$1" --ignored --exact "$2" --nocapture
+        ' netem "$binary" "$NETEM_TEST"
     done
 done

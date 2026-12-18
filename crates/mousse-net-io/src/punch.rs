@@ -39,7 +39,7 @@ use mousse_net_core::ErrorCode;
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinSet;
 
-use crate::caller::{Caller, Step1};
+use crate::caller::Caller;
 use crate::clock::Clock;
 use crate::conn::{Connection, MuxStream, StreamReader, StreamWriter};
 use crate::error::NetError;
@@ -73,6 +73,31 @@ pub type ViewFn = Arc<dyn Fn(Ports) -> (Vec<Candidate>, LanScope) + Send + Sync>
 pub struct Reached {
     /// The host tuple the QUIC path runs to.
     pub addr: SocketAddr,
+    /// Timings for the winning path and work spent finding it.
+    pub timing: PunchTiming,
+}
+
+/// Timings on the caller of a successful punch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PunchTiming {
+    /// Local candidate collection, including relay observation.
+    pub candidates: Duration,
+    /// Offer write through receipt of the answer.
+    pub exchange: Duration,
+    /// From the answer to the start of the winning QUIC dial.
+    pub reachability: Duration,
+    /// The winning outer QUIC handshake and opening stream zero.
+    pub outer_tls: Duration,
+    /// The inner pinned TLS handshake on stream zero.
+    pub inner_tls: Duration,
+    /// From inner TLS to live authorization, including any tuple wait.
+    pub hello: Duration,
+    /// Punch pings sent before starting the winning dial.
+    pub pings: usize,
+    /// QUIC dials started across candidates in this attempt.
+    pub dials: usize,
+    /// QUIC packets declared lost before inner TLS finished.
+    pub lost_packets: u64,
 }
 
 /// Why a punch did not give a direct path.
@@ -2055,8 +2080,10 @@ impl Puncher {
             return Err(PunchError::Unsupported);
         }
         let lan_generation = self.socket.generation();
+        let gather_started = Instant::now();
         let (candidates, view, observed, observe_ms) =
             self.local_view(Leg::Caller, relayed.id()).await;
+        let candidate_time = gather_started.elapsed();
         diag.observe_ms = observe_ms;
         diag.started = true;
         (diag.label, diag.try_no) = self.next_try(pin);
@@ -2082,6 +2109,7 @@ impl Puncher {
         lock(&self.callers).insert(id, tx);
         let _forget = Forget(self, id);
 
+        let offer_started = Instant::now();
         let stream = relayed
             .open_stream(PriorityClass::Interactive, PUNCH_LABEL)
             .await?;
@@ -2106,6 +2134,8 @@ impl Puncher {
             Err(NetError::Timeout(NO_MESSAGE_IN_TIME)) => return Err(PunchError::TimedOut),
             Err(e) => return Err(e.into()),
         };
+        let answered_at = Instant::now();
+        let exchange = answered_at - offer_started;
         diag.answered = true;
         match answer.status {
             AnswerStatus::Disabled => return Err(PunchError::HostDisabled),
@@ -2137,13 +2167,13 @@ impl Puncher {
 
         // The tuples race through the outer handshake and inner step 1
         // only; the winner alone is registered with the caller.
-        let mut connects: JoinSet<Option<(Step1<QuicPipe>, Reached)>> = JoinSet::new();
+        let mut connects = JoinSet::new();
+        let mut dials = 0;
         // Tuples past step 1, authorized one at a time (the session keeps
         // one candidate path), each within its own short wait so a stalled
         // loser cannot hold up the next.
-        let mut passed_queue: std::collections::VecDeque<(Step1<QuicPipe>, Reached)> =
-            std::collections::VecDeque::new();
-        let mut authorizing: Option<(Authorizing, Reached, tokio::time::Instant)> = None;
+        let mut passed_queue = std::collections::VecDeque::new();
+        let mut authorizing: Option<(Authorizing, Reached, tokio::time::Instant, Instant)> = None;
         let mut tried: Vec<SocketAddr> = Vec::new();
         // Whether any ping left the socket: only then can "no reply" be said.
         let mut pinged = false;
@@ -2173,6 +2203,8 @@ impl Puncher {
                     .as_mut()
                     .map_or_else(|| vec![Duration::ZERO], |hook| hook(to));
                 for delay in delays {
+                    dials += 1;
+                    let pings = diag.stats.pings_sent;
                     let (caller, endpoint, config, socket) = (
                         caller.clone(),
                         endpoint.clone(),
@@ -2183,6 +2215,7 @@ impl Puncher {
                         if !delay.is_zero() {
                             tokio::time::sleep(delay).await;
                         }
+                        let outer_started = Instant::now();
                         let quic = endpoint
                             .connect_with(config, to, QUIC_SERVER_NAME)
                             .ok()?
@@ -2192,10 +2225,24 @@ impl Puncher {
                         let rx = watched.clone();
                         let probe =
                             crate::conn::quic_probe(&quic).with_last_rx(move || rx.last_rx_age());
+                        let wire = quic.clone();
                         let pipe = QuicPipe::open(quic).await.ok()?;
+                        let inner_started = Instant::now();
                         let passed = caller.step1(pipe, pin).await.ok()?.with_probe(probe);
+                        let inner_finished = Instant::now();
                         watched.set_conn_id(passed.conn_id());
-                        Some((passed, Reached { addr: to }))
+                        let timing = PunchTiming {
+                            candidates: candidate_time,
+                            exchange,
+                            reachability: outer_started - answered_at,
+                            outer_tls: inner_started - outer_started,
+                            inner_tls: inner_finished - inner_started,
+                            hello: Duration::ZERO,
+                            pings,
+                            dials: 0,
+                            lost_packets: wire.stats().path.lost_packets,
+                        };
+                        Some((passed, Reached { addr: to, timing }, inner_finished))
                     });
                 }
             }
@@ -2213,7 +2260,7 @@ impl Puncher {
                 return Err(PunchError::Disabled);
             }
             if authorizing.is_none() {
-                if let Some((passed, reached)) = passed_queue.pop_front() {
+                if let Some((passed, reached, finished)) = passed_queue.pop_front() {
                     // Authorization counts against the attempt's hard
                     // deadline too, and each tuple gets its own share.
                     let spent = self.now().ms().saturating_sub(since.ms());
@@ -2240,13 +2287,15 @@ impl Puncher {
                         .await
                         .unwrap_or_else(|_| Err(NetError::Refused(AUTHORIZE_STALLED.into())))
                     });
-                    authorizing = Some((f, reached, tokio::time::Instant::now()));
+                    authorizing = Some((f, reached, tokio::time::Instant::now(), finished));
                 }
             }
             let cut_at = authorizing
                 .as_ref()
                 .filter(|_| !passed_queue.is_empty())
-                .map(|(_, _, started)| *started + Duration::from_millis(AUTHORIZE_TUPLE_WAIT_MS));
+                .map(|(_, _, started, _)| {
+                    *started + Duration::from_millis(AUTHORIZE_TUPLE_WAIT_MS)
+                });
             let now = self.now();
             let sleep = attempt.next_wake().map_or(Duration::from_millis(50), |w| {
                 Duration::from_millis(w.ms().saturating_sub(now.ms()).max(1))
@@ -2270,11 +2319,11 @@ impl Puncher {
                 }
                 result = async {
                     match authorizing.as_mut() {
-                        Some((f, _, _)) => f.as_mut().await,
+                        Some((f, _, _, _)) => f.as_mut().await,
                         None => std::future::pending().await,
                     }
                 } => {
-                    let Some((_, reached, _)) = authorizing.take() else { continue };
+                    let Some((_, mut reached, _, finished)) = authorizing.take() else { continue };
                     let conn = match result {
                         Ok(conn) => conn,
                         // The host took another tuple, or this one stalled:
@@ -2294,6 +2343,8 @@ impl Puncher {
                             drop(conn);
                             return Err(PunchError::TimedOut);
                         }
+                        reached.timing.hello = finished.elapsed();
+                        reached.timing.dials = dials;
                         return Ok((conn, reached));
                     }
                 }
