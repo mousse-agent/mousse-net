@@ -355,8 +355,19 @@ impl Shared {
 /// The posting worker: runs while the helper runs.
 pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
     let mut backoff = Backoff::new(&super::settings());
-    loop {
-        let pause = match post_all(&engine, &plus, &account).await {
+    while plus.wait_linked().await {
+        let Some(gen) = plus.link_generation() else {
+            continue;
+        };
+        let posted = tokio::select! {
+            biased;
+            () = plus.link_ended(gen) => continue,
+            posted = post_all(&engine, &plus, &account, gen) => posted,
+        };
+        if plus.link_generation() != Some(gen) {
+            continue;
+        }
+        let pause = match posted {
             Ok(()) => {
                 backoff.reset();
                 IDLE
@@ -369,6 +380,7 @@ pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
         tokio::select! {
             () = account.shared.wake.notified() => {}
             () = tokio::time::sleep(pause) => {}
+            () = plus.link_ended(gen) => {}
         }
     }
 }
@@ -398,9 +410,7 @@ fn outcome(answer: Result<(), Failure>, engine: &Engine, shared: &Shared) -> Out
             }
             Outcome::Done(Some("unsupported".into()))
         }
-        // Not linked (or the link moved on), unreachable, busy: kept until
-        // Plus answers.
-        Err(e) if e.is_transient() || e.is_signed_out() => Outcome::Retry(e),
+        Err(e) if e.is_transient() => Outcome::Retry(e),
         Err(e) if e.word() == "invalid" => Outcome::Stale,
         Err(e) => Outcome::Done(Some(e.word())),
     }
@@ -573,13 +583,18 @@ fn ready(engine: &Engine, account: &Account, o: &Outgoing, force: bool) -> Ready
 }
 
 /// Post every approval queued for the link held now, then the label.
-async fn post_all(engine: &Engine, plus: &Plus, account: &Account) -> Result<(), Failure> {
+async fn post_all(
+    engine: &Engine,
+    plus: &Plus,
+    account: &Account,
+    gen: u64,
+) -> Result<(), Failure> {
     let shared = &*account.shared;
     let Some(link) = plus.endpoint_id() else {
         return Ok(());
     };
     let link_hex = hex(&link);
-    let still = || plus.endpoint_id() == Some(link);
+    let still = || plus.link_generation() == Some(gen);
     // An approval signed under another link names that link as its
     // approver: Plus would refuse it from this one.
     let stale: Vec<Outgoing> = {
@@ -631,6 +646,9 @@ async fn post_all(engine: &Engine, plus: &Plus, account: &Account) -> Result<(),
             Ready::Resigned | Ready::Wait => continue,
         };
         let answer = plus.account_approval_for(link, &still, id, &envelope).await;
+        if !still() {
+            return Ok(());
+        }
         match outcome(answer, engine, shared) {
             Outcome::Done(error) => drop_entry(error),
             Outcome::Stale if !o.resigned => match ready(engine, account, &o, true) {
@@ -651,6 +669,9 @@ async fn post_all(engine: &Engine, plus: &Plus, account: &Account) -> Result<(),
         let answer = plus
             .account_label_for(link, &still, random_bytes::<16>(), &label)
             .await;
+        if !still() {
+            return Ok(());
+        }
         let done = match outcome(answer, engine, shared) {
             Outcome::Done(error) => error,
             Outcome::Stale => Some("invalid".into()),
