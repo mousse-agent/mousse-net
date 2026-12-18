@@ -184,6 +184,10 @@ fn an_account_phone_is_allowed_with_each_role_and_kept_across_restarts() {
     wait_grant(&mut app, &client_phone, "edited phone after restart", |g| {
         g.is_some_and(|g| g["role"] == "owner")
     });
+    assert_eq!(
+        grant_of(&mut app, &client_phone).unwrap()["grant"],
+        g["grant"]
+    );
     assert!(pending(&mut app).is_empty());
     assert!(app.events("approval").is_empty());
 }

@@ -2658,6 +2658,7 @@ where
                 .collect()
         };
         let before = accounted(&inner.grants);
+        let choices: Vec<_> = inner.grants.account_choices().cloned().collect();
         let events = inner.grants.sync_account(list, me, now);
         let after = accounted(&inner.grants);
         let joined = after
@@ -2666,7 +2667,7 @@ where
             .map(|(id, _)| *id)
             .collect();
         inner.apply_grant_events(events);
-        let saved = if before != after {
+        let saved = if before != after || inner.grants.account_choices().ne(&choices) {
             inner.persist()
         } else {
             Ok(())
@@ -3883,10 +3884,11 @@ mod tests {
             AccountId, AccountKind, EndpointId, ListMember, Me, MemberStatement, Order,
             SignedMember, VerifiedList,
         };
+        let dir = fresh_dir("shared-approval-choice");
         let clock = Arc::new(ManualClock::new());
         let config = HostConfig {
             name: "desk".into(),
-            state_dir: None,
+            state_dir: Some(dir.clone()),
             owner: OwnerRef([1; OwnerRef::LEN]),
             limits: Limits::DEFAULT,
             clock: clock.clone(),
@@ -3988,6 +3990,20 @@ mod tests {
         assert!(granted(&host));
         let choice = host.account_choice(&phone).unwrap();
         assert_eq!(choice.via, Some(approver));
+
+        // Expiry preserves the choice. The next list drops it even though
+        // the phone no longer has a live grant to remove.
+        host.drop_account(false).unwrap();
+        let store = GrantStore::in_dir(&dir);
+        assert_eq!(
+            store.load().unwrap().account_choices().next(),
+            Some(&choice)
+        );
+        let mut departed = list_of(3, 3);
+        departed.members.remove(1);
+        host.sync_account(&departed, &me, ahead()).2.unwrap();
+        assert!(store.load().unwrap().account_choices().next().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
