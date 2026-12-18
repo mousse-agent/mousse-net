@@ -9,9 +9,8 @@
 //!   the host shares no version with this computer); the caller tries again
 //!   later, until the old path's deadline.
 //! - **Network changes.** The watcher reports interface changes and wakes
-//!   (a jump of the monotonic clock). Either way every connection must
-//!   answer a `PING` within `WAKE_PING_MS` or it is closed as dead, the
-//!   browse cache is dropped, and every paired host without a path is
+//!   (a jump of the monotonic clock). Each connection driver rechecks its
+//!   path, the browse cache is dropped, and every paired host without a path is
 //!   dialled again at once, its backoff reset, and every host reached off
 //!   the LAN is probed on it again soon. (`serve` also announces the mDNS
 //!   record again.)

@@ -39,10 +39,10 @@ use mousse_net_io::punch::{Leg, Ports, PunchError, PunchReport, Puncher, ViewFn}
 use mousse_net_io::quic::{CloseSummary, Socket, SocketConfig};
 use mousse_net_io::store::short_id;
 use mousse_net_io::upgrade::{
-    direct_wins, jitter, round_trip, FlapLimits, PathFlaps, PathKind, PunchBudgets, PunchLimits,
+    jitter, round_trip, FlapLimits, PathFlaps, PathKind, PunchBudgets, PunchLimits,
 };
 use mousse_net_io::watch::NetChange;
-use mousse_net_io::{Connection, RouteClass};
+use mousse_net_io::{Connection, NetError, RouteClass};
 use serde_json::json;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -550,7 +550,7 @@ fn relayed(shared: &Shared, pin: &IdentityPublicKey, relay: u64) -> Option<Arc<C
     let direct = core
         .conns
         .values()
-        .any(|e| !e.inbound && e.identity == *pin && e.via.is_none());
+        .any(|e| !e.inbound && e.identity == *pin && e.via.is_none() && !e.conn.is_closing());
     if direct {
         return None;
     }
@@ -823,6 +823,19 @@ async fn attempt(
     if !punches_for(&record.role) {
         return Tried::Stop;
     }
+    if self::relayed(shared, &pin, relay).is_none() {
+        return Tried::Stop;
+    }
+    // If the explicit route became reachable since the relay connected,
+    // publish it before spending the punch budget.
+    match paths::preferred_tunnel(shared, &record, pin).await {
+        Some(Ok((conn, used))) => {
+            paths::switch_to(shared, pin, relay, (gen, None), conn, &used, &record);
+            return Tried::Stop;
+        }
+        Some(Err(NetError::Closed(_) | NetError::Version { .. })) => return Tried::Stop,
+        _ => {}
+    }
     let net_gen = shared.net_gen();
     let (conn, reached) = match puncher.punch(&shared.caller, relayed, pin).await {
         Ok(won) => won,
@@ -844,14 +857,9 @@ async fn attempt(
         }
     };
     let within = ms(crate::limits::get().net.io().wake_ping_ms());
-    let margin = ms(shared.limits.punch_switch_margin_ms());
-    let direct = round_trip(&conn, within).await;
-    let through = round_trip(relayed, within).await;
-    if !direct_wins(direct, through, margin) {
-        applog::line(format!(
-            "kept the relay to {}: QUIC answers in {direct:?}, the relay in {through:?}",
-            short_id(&pin)
-        ));
+    // Step 1 and HELLO are followed by three fresh round trips on the
+    // candidate. Keep the relay current throughout that proof.
+    if round_trip(&conn, within).await.is_none() || conn.is_closing() {
         paths::direct_missed(
             shared,
             &pin,
@@ -859,18 +867,17 @@ async fn attempt(
             net_gen,
             paths::DirectMiss {
                 kind: "quic",
-                why: paths::kept_why(direct).into(),
-                reason: paths::kept_reason("direct QUIC", direct),
-                direct,
-                relay: through,
+                why: "no_answer".into(),
+                reason: paths::kept_reason("direct QUIC", None),
+                direct: None,
+                relay: None,
                 route: Some(json!({"kind": "quic", "class": "quic"})),
             },
         );
         conn.close(ErrorCode::NoError);
         return Tried::Failed;
     }
-    if relayed_route(shared, relay).is_none() {
-        // The relayed path went meanwhile: the keeper redials.
+    if self::relayed(shared, &pin, relay).is_none() || shared.net_gen() != net_gen {
         conn.close(ErrorCode::Cancelled);
         return Tried::Stop;
     }

@@ -460,7 +460,7 @@ pub(super) fn approvals_changed(shared: &Shared, identity: &IdentityPublicKey) {
 /// How a dial reached its host.
 enum Via {
     Local(Reached),
-    Relay(mousse_net_core::relay_endpoint::RelayRoute),
+    Relay(super::relay::Candidate),
 }
 
 /// Reach `record`'s host. Relay first: a host with a relay route is
@@ -473,6 +473,13 @@ enum Via {
 /// host itself ends it.
 async fn reach(shared: &Shared, record: &PeerRecord) -> Result<(Connection, Via), NetError> {
     let pin = record.pin()?;
+    if let Some(result) = preferred_tunnel(shared, record, pin).await {
+        match result {
+            Ok((conn, reached)) => return Ok((conn, Via::Local(reached))),
+            Err(e @ (NetError::Closed(_) | NetError::Version { .. })) => return Err(e),
+            Err(_) => {}
+        }
+    }
     let mut searched = None;
     // Whether the relay routes were tried just now.
     let mut skip_relay = false;
@@ -511,6 +518,51 @@ async fn reach(shared: &Shared, record: &PeerRecord) -> Result<(Connection, Via)
         }
         read_slot = true;
     }
+}
+
+/// An approved WSS route gets its own attempt before any relay or punch
+/// can become current. Try LAN TCP first even if the stored tunnel is the
+/// last path that worked.
+pub(super) async fn preferred_tunnel(
+    shared: &Shared,
+    record: &PeerRecord,
+    pin: IdentityPublicKey,
+) -> Option<Result<(Connection, Reached), NetError>> {
+    let policy = shared.caller.addr_policy();
+    let search = local_search(shared, record, &pin);
+    let (mut lan, tunnels) = preferred_routes(policy, search.candidates);
+    if tunnels.is_empty() {
+        return None;
+    }
+    if !search.lan_demoted {
+        lan.later = search.later;
+        if !lan.candidates.is_empty() || lan.later.is_some() {
+            match shared.caller.search(lan, pin).await {
+                ok @ Ok(_) => return Some(ok),
+                Err(e @ (NetError::Closed(_) | NetError::Version { .. })) => return Some(Err(e)),
+                Err(_) => {}
+            }
+        }
+    }
+    Some(shared.caller.search(Search::of(tunnels), pin).await)
+}
+
+fn preferred_routes(policy: &AddrPolicy, routes: Vec<LocalRoute>) -> (Search, Vec<LocalRoute>) {
+    let mut lan = Vec::new();
+    let mut tunnels = Vec::new();
+    for route in routes {
+        if policy.automatic(&route) {
+            lan.push(route);
+        } else if matches!(route, LocalRoute::Wss { .. }) {
+            tunnels.push(route);
+        }
+    }
+    (Search::of(lan), tunnels)
+}
+
+/// Local paths that keep priority over either relayed or punched traffic.
+pub(super) fn prefers_local(used: &Reached) -> bool {
+    used.class == mousse_net_io::RouteClass::Lan || matches!(used.route, LocalRoute::Wss { .. })
 }
 
 /// Reach `record`'s host on its own routes: the stored candidates, with
@@ -665,7 +717,7 @@ async fn relay_first(shared: &Shared, record: &PeerRecord, pin: IdentityPublicKe
             Woke::Relay(mut tries, Ok(relayed)) => {
                 // The search's tries end here.
                 let restart = local.take().is_some() || local_at.take().is_some();
-                let route = relayed.route().clone();
+                let route = relayed.candidate().clone();
                 match super::relay::admit(shared, relayed).await {
                     Ok(conn) => return Raced::Up(Box::new((conn, Via::Relay(route)))),
                     Err(e) => {
@@ -880,6 +932,21 @@ fn outbound(shared: &Shared, pin: &IdentityPublicKey) -> Vec<u64> {
     out
 }
 
+/// The active tunnel, including an owner's loopback WebSocket tunnel.
+pub(super) fn live_tunnel(shared: &Shared, pin: &IdentityPublicKey) -> Option<u64> {
+    super::lock(&shared.core)
+        .conns
+        .iter()
+        .find(|(_, e)| {
+            !e.inbound
+                && !e.reopen
+                && e.identity == *pin
+                && e.class.as_deref() == Some("tunnel")
+                && !e.conn.is_closing()
+        })
+        .map(|(no, _)| *no)
+}
+
 /// The role the stored record of `pin` names, as `conn.up` shows it.
 pub(super) fn stored_role(shared: &Shared, pin: &IdentityPublicKey) -> Value {
     find_peer(shared, pin)
@@ -939,6 +1006,12 @@ pub async fn dial(
         return Err(DialError::Paused);
     }
     let record = find_peer(shared, &pin)?;
+    if let Some(conn) = live_tunnel(shared, &pin) {
+        return Ok(Dialled {
+            conn,
+            already: true,
+        });
+    }
     let reached = reach(shared, &record).await;
     shared
         .keep
@@ -957,14 +1030,14 @@ pub async fn dial(
             ));
             (route_json(&used), None)
         }
-        Via::Relay(route) => {
+        Via::Relay(candidate) => {
             applog::line(format!(
                 "connected {} (out) through relay {} conn_id={}",
                 short_id(&pin),
-                route.endpoint,
+                candidate.route.endpoint,
                 conn.conn_id()
             ));
-            (super::relay::route_json(&route, false), Some(route))
+            (candidate.route_json(), Some(candidate.route))
         }
     };
     let fields = json!({"dir": "out", "role": role, "route": route});
@@ -1045,7 +1118,14 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
             if candidate_waiting(&shared, &pin) {
                 None
             } else {
-                Some(reach_local_tried(&shared, &record).await)
+                let tried = match preferred_tunnel(&shared, &record, pin).await {
+                    Some(ok @ Ok(_)) => ok.map_err(|e| (e, None)),
+                    Some(Err(e @ (NetError::Closed(_) | NetError::Version { .. }))) => {
+                        Err((e, None))
+                    }
+                    _ => reach_local_tried(&shared, &record).await,
+                };
+                Some(tried)
             }
         };
         let Some(tried) = tried else {
@@ -1054,12 +1134,11 @@ async fn upgrade(shared: Arc<Shared>, pin: IdentityPublicKey, relay: u64, gen: u
         };
         match tried {
             Ok((conn, used)) => {
-                // A LAN path that passed step 1 wins without a race.
-                if used.class == mousse_net_io::RouteClass::Lan {
+                let within = crate::limits::ms(crate::limits::get().net.io().wake_ping_ms());
+                if prefers_local(&used) {
                     switch_to(&shared, pin, relay, (gen, None), conn, &used, &record);
                     return;
                 }
-                let within = crate::limits::ms(crate::limits::get().net.io().wake_ping_ms());
                 let direct = round_trip(&conn, within).await;
                 let through = round_trip(&relayed, within).await;
                 if direct_wins(direct, through, margin) {
@@ -1938,5 +2017,35 @@ mod kept_tests {
         assert_ne!(kept_why(None), "no_answer");
         assert!(kept_reason("direct QUIC", None).contains("did not answer pings"));
         assert!(kept_reason("tcp://10.0.0.2:1", measured).contains("slower"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approved_wss_and_lan_are_preferred_before_the_fallback_race() {
+        let policy = AddrPolicy::default();
+        let wss = LocalRoute::parse("wss://tunnel.example/mousse-net/1").unwrap();
+        let lan = LocalRoute::parse("tcp://192.168.1.10:1234").unwrap();
+        let public = LocalRoute::parse("tcp://8.8.8.8:1234").unwrap();
+        let (first, second) = preferred_routes(&policy, vec![wss.clone(), public, lan.clone()]);
+        assert_eq!(first.candidates, vec![lan]);
+        assert_eq!(second, vec![wss]);
+    }
+
+    #[test]
+    fn a_live_wss_outranks_faster_relay_and_unproven_quic() {
+        let reached = Reached {
+            route: LocalRoute::parse("wss://tunnel.example/mousse-net/1").unwrap(),
+            class: mousse_net_io::RouteClass::Tunnel,
+        };
+        assert!(prefers_local(&reached));
+        assert!(!direct_wins(
+            Some(Duration::from_millis(100)),
+            Some(Duration::from_millis(1)),
+            Duration::ZERO,
+        ));
     }
 }
