@@ -234,7 +234,16 @@ pub async fn run<C: HostedCell>(rt: Arc<C>, link: PlusLink, mut stop: watch::Rec
     loop {
         if deadline.is_none() && stop_asked(&stop) {
             rt.with_hosted(|h, now| h.stop(now));
-            deadline = Some(rt.now().mono.plus(limits.final_report_wait_ms()));
+            let wait = limits.final_report_wait_ms();
+            if wait == 0 {
+                // No final report wait: stop at once, nothing is posted.
+                (link.log)("plus: stopping snapshot not stored in time");
+                return;
+            }
+            // The monotonic clock reads whole milliseconds, truncated, so the
+            // read can be up to 1 ms behind the real instant. One extra
+            // millisecond makes a positive wait never end before its bound.
+            deadline = Some(rt.now().mono.plus(wait + 1));
         }
         if let Some(d) = deadline {
             if rt.with_hosted(|h, _| h.stop_reported()) {
@@ -264,7 +273,27 @@ pub async fn run<C: HostedCell>(rt: Arc<C>, link: PlusLink, mut stop: watch::Rec
         };
         let env = SignedEnvelope::sign(part.encode(), &link.report_key).encode();
         let sent = rt.now().mono;
-        let failed = match link.http.post(REPORT_PATH, &env).await {
+        // While stopping, the post itself is bounded by the stop deadline.
+        let posted = match deadline {
+            Some(d) => {
+                match tokio::time::timeout(ms_until(sent, d), link.http.post(REPORT_PATH, &env))
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(_) => {
+                        (link.log)("plus: stopping snapshot not stored in time");
+                        return;
+                    }
+                }
+            }
+            // A stop while a report is in flight takes over at once: the
+            // loop then starts the bounded stop wait.
+            None => tokio::select! {
+                r = link.http.post(REPORT_PATH, &env) => r,
+                _ = stop.changed() => continue,
+            },
+        };
+        let failed = match posted {
             Ok(body) => match ReportAnswer::decode(&body) {
                 Ok(a) => {
                     rt.with_hosted(|h, now| h.report_answered(part.sequence, &a, sent, now));
