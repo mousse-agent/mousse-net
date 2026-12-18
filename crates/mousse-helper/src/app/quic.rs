@@ -102,27 +102,25 @@ impl Quic {
                 .set_close_sink(Some(Arc::new(|s: &CloseSummary| {
                     applog::line(s.to_string());
                 })));
-            for (family, ipv6) in [("IPv4", false), ("IPv6", true)] {
-                match puncher.socket().buffer_sizes(ipv6) {
-                    Ok((receive, send)) => applog::line(format!(
-                        "direct QUIC {family} UDP buffers: receive={receive} send={send} bytes"
-                    )),
-                    Err(error) => applog::line(format!(
-                        "direct QUIC {family} UDP buffers unavailable: {error}"
-                    )),
-                }
-            }
             #[cfg(debug_assertions)]
             test_cut_file(puncher.socket().clone());
             puncher
         });
         match &puncher {
             None => applog::line("direct QUIC off: MOUSSE_NET_QUIC=0 (kill switch), no UDP socket"),
-            Some(_) => applog::line(format!(
-                "direct QUIC on; local network {}; {}",
-                if limits.quic_lan() == 1 { "on" } else { "off" },
-                view_summary(&interfaces()),
-            )),
+            Some(puncher) => {
+                let buffers = |ipv6| match puncher.socket().buffer_sizes(ipv6) {
+                    Ok((receive, send)) => format!("receive={receive} send={send} bytes"),
+                    Err(error) => format!("unavailable ({error})"),
+                };
+                applog::line(format!(
+                    "direct QUIC on; local network {}; {}; UDP buffers IPv4 {}, IPv6 {}",
+                    if limits.quic_lan() == 1 { "on" } else { "off" },
+                    view_summary(&interfaces()),
+                    buffers(false),
+                    buffers(true),
+                ));
+            }
         }
         Self {
             puncher,
