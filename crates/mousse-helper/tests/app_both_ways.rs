@@ -116,19 +116,19 @@ fn removing_the_grant_cuts_the_hosts_calls_and_keeps_the_connection() {
     );
 }
 
-/// A peer one minor back, as the build before Pair with IP, pairs and
-/// connects at minor 3, and the connection still carries calls both ways.
+/// A peer one minor back pairs and connects at minor 4, and the
+/// connection still carries calls both ways.
 #[test]
-fn a_minor_3_peer_connects_and_calls_go_both_ways() {
+fn a_minor_4_peer_connects_and_calls_go_both_ways() {
     let (_ae, _be) = (Endpoint::init("bya"), Endpoint::init("byb"));
     let mut a = _ae.app("hostA", &[]);
     a.hello();
-    // B speaks minor 3, as a peer from before Pair with IP.
+    // B speaks minor 4, as a peer from before grant roles in AUTHORIZED.
     let mut b = _be.app_raw(
         "peerB",
         &[],
         0,
-        &[("MOUSSE_NET_TEST_HELLO_MINOR", Path::new("3"))],
+        &[("MOUSSE_NET_TEST_HELLO_MINOR", Path::new("4"))],
     );
     b.hello();
     let (j, _) = paired(&mut a, &mut b);

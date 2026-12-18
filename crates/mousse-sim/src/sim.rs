@@ -515,11 +515,9 @@ mod tests {
     use mousse_net_core::control::{AuthorizedState, DIRECT_MINOR_VERSION};
     use mousse_net_core::pairing::{DirectLookup, InvitationId};
 
-    // The simulation speaks the Pair with IP minor.
-    const _: () = assert!(VersionSupport::LOCAL.minor == DIRECT_MINOR_VERSION);
+    const _: () = assert!(VersionSupport::LOCAL.oldest_minor <= DIRECT_MINOR_VERSION);
 
-    /// At the simulation's minor, Pair with IP's messages decode and reach
-    /// the gates, as on a real minor-4 connection.
+    /// At the current minor, Pair with IP's messages still decode.
     #[test]
     fn messages_of_the_pair_with_ip_minor_decode() {
         let direct = [

@@ -40,7 +40,10 @@ use std::time::Duration;
 
 use mousse_net_core::authz::{Traffic, Verdict};
 use mousse_net_core::conn_id::ConnId;
-use mousse_net_core::control::{ControlMessage, HelloOutcome, HelloState, VersionSupport};
+use mousse_net_core::control::{
+    AuthorizedState, ControlMessage, HelloOutcome, HelloState, VersionSupport, ROLE_MINOR_VERSION,
+};
+use mousse_net_core::grants::Role as GrantRole;
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::{
     decode_frame, frame_type, Frame, Mux, MuxEvent, MuxRole, PriorityClass, StreamError, StreamId,
@@ -860,6 +863,20 @@ pub struct LivePermit<'a> {
     _gate: MutexGuard<'a, ()>,
 }
 
+#[derive(Default)]
+struct PeerHandshake {
+    hello: OnceLock<(u64, Instant)>,
+    granted_role: Mutex<Option<GrantRole>>,
+}
+
+impl PeerHandshake {
+    fn role(&self) -> MutexGuard<'_, Option<GrantRole>> {
+        self.granted_role
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// A handle to a running connection. Dropping it closes the connection with
 /// `NO_ERROR`.
 pub struct Connection {
@@ -873,9 +890,8 @@ pub struct Connection {
     incoming: tokio::sync::Mutex<mpsc::UnboundedReceiver<MuxStream>>,
     /// The minor version both sides agreed, once the peer's `HELLO` came.
     minor: watch::Receiver<Option<u64>>,
-    /// The newest minor version the peer's first `HELLO` named, whether or
-    /// not it was accepted, and when that `HELLO` was read.
-    peer_hello: Arc<OnceLock<(u64, Instant)>>,
+    /// The peer's first `HELLO` and the caller's granted role.
+    peer_handshake: Arc<PeerHandshake>,
     /// Set by [`Connection::close`] at once and by the driver when the
     /// connection starts to close for any reason.
     shutting: Arc<Liveness>,
@@ -941,18 +957,34 @@ impl Connection {
         *self.minor.borrow()
     }
 
+    /// The role the authenticated host granted this caller, available
+    /// after a successful dial at minor 5 or later. Inbound connections
+    /// and older peers return `None`.
+    pub fn granted_role(&self) -> Option<GrantRole> {
+        self.peer_handshake.role().clone()
+    }
+
+    /// Whether the host's grant permits this caller to request Direct QUIC.
+    /// `None` means the host supplied no role.
+    pub fn can_punch(&self) -> Option<bool> {
+        self.peer_handshake
+            .role()
+            .as_ref()
+            .map(|role| role.as_str() == GrantRole::OWNER)
+    }
+
     /// The newest minor version the peer's first `HELLO` named, once it
     /// arrived, also when no version was agreed. Set before the connection
     /// reads as closed, so a connection that closed with
     /// `UNSUPPORTED_VERSION` after that `HELLO` always has it.
     pub fn peer_minor(&self) -> Option<u64> {
-        self.peer_hello.get().map(|(minor, _)| *minor)
+        self.peer_handshake.hello.get().map(|(minor, _)| *minor)
     }
 
     /// When the peer's first `HELLO` was read: on a connection that agreed
     /// a version, when that became known.
     pub fn hello_at(&self) -> Option<Instant> {
-        self.peer_hello.get().map(|(_, at)| *at)
+        self.peer_handshake.hello.get().map(|(_, at)| *at)
     }
 
     /// The error for a connection that closed with `reason` before it
@@ -1244,7 +1276,7 @@ pub(crate) fn spawn<P: Pipe>(
     let (closing_tx, _) = watch::channel(false);
     let (accept_tx, accept_rx) = mpsc::unbounded_channel();
     let (minor, minor_rx) = watch::channel(None);
-    let peer_hello = Arc::new(OnceLock::new());
+    let peer_handshake = Arc::new(PeerHandshake::default());
     let shutting = Arc::new(Liveness::default());
     let connection = Connection {
         id: start.conn,
@@ -1256,7 +1288,7 @@ pub(crate) fn spawn<P: Pipe>(
         status: status_rx,
         incoming: tokio::sync::Mutex::new(accept_rx),
         minor: minor_rx,
-        peer_hello: peer_hello.clone(),
+        peer_handshake: peer_handshake.clone(),
         shutting: shutting.clone(),
         probe: start.probe.clone().map(Box::new),
     };
@@ -1289,7 +1321,7 @@ pub(crate) fn spawn<P: Pipe>(
         ping_generation: None,
         hello: HelloState::new(local_version()),
         minor,
-        peer_hello,
+        peer_handshake,
         own_hello_out: false,
         peer: start.peer,
         conn_id: start.conn_id,
@@ -1334,9 +1366,8 @@ struct Driver {
     hello: HelloState,
     /// Where the agreed minor version is published for the handle.
     minor: watch::Sender<Option<u64>>,
-    /// Where the minor version the peer's first `HELLO` named, and when it
-    /// was read, are kept for the handle.
-    peer_hello: Arc<OnceLock<(u64, Instant)>>,
+    /// Where the peer's first `HELLO` and the granted role are published.
+    peer_handshake: Arc<PeerHandshake>,
     /// This side's own `HELLO`, the mux's first frame, has gone to the
     /// writer. Closing drops what the mux still holds.
     own_hello_out: bool,
@@ -1760,6 +1791,15 @@ impl Driver {
         }
     }
 
+    fn encode_control(&self, message: ControlMessage) -> Vec<u8> {
+        match message {
+            ControlMessage::AuthorizedRole { role } => {
+                ControlMessage::authorized_live(&role, self.hello.agreed().unwrap_or(0)).encode()
+            }
+            other => other.encode(),
+        }
+    }
+
     fn apply(&mut self, out: Outbox) {
         match out.close {
             // A step that ends the connection sends its own messages first,
@@ -1767,7 +1807,7 @@ impl Driver {
             // what it has queued, so these wait outside it.
             Some(_) if !self.mux.is_closing() => {
                 for message in out.control {
-                    let payload = message.encode();
+                    let payload = self.encode_control(message);
                     if !payload.is_empty() && payload.len() <= MAX_CONTROL_PAYLOAD {
                         self.before_close
                             .push_back(Frame::Control { payload }.encode());
@@ -1777,7 +1817,7 @@ impl Driver {
             Some(_) => {}
             None => {
                 for message in out.control {
-                    let _ = self.mux.send_control(message.encode());
+                    let _ = self.mux.send_control(self.encode_control(message));
                 }
             }
         }
@@ -1842,7 +1882,7 @@ impl Driver {
             Cmd::Release(stream, n) => self.mux.release(stream, n),
             Cmd::Control(message) => {
                 if self.refuse_if_expired().is_none() {
-                    let _ = self.mux.send_control(message.encode());
+                    let _ = self.mux.send_control(self.encode_control(message));
                 }
             }
             Cmd::Close(code) => self.close(code),
@@ -2076,7 +2116,7 @@ impl Driver {
                 // Kept before the verdict, so whoever sees the close can
                 // tell how new the peer is. Only the first `HELLO` sets it.
                 let at = Instant::now();
-                let _ = self.peer_hello.set((*minor_version, at));
+                let _ = self.peer_handshake.hello.set((*minor_version, at));
                 let outcome = self.hello.on_hello(*major_version, *minor_version);
                 if outcome != HelloOutcome::Ignored {
                     // Reported whatever follows: authorization, publication.
@@ -2231,6 +2271,33 @@ impl Driver {
                     return;
                 }
                 let mut out = Outbox::default();
+                // Store the grant before the caller's role can publish
+                // Live. Pairing still consumes the same live notice.
+                let message = match message {
+                    ControlMessage::AuthorizedRole { role } => {
+                        *self.peer_handshake.role() = Some(role);
+                        ControlMessage::Authorized {
+                            state: AuthorizedState::Live,
+                        }
+                    }
+                    ControlMessage::Paired { ref role, .. }
+                        if self
+                            .hello
+                            .agreed()
+                            .is_some_and(|minor| minor >= ROLE_MINOR_VERSION) =>
+                    {
+                        *self.peer_handshake.role() = Some(role.clone());
+                        message
+                    }
+                    ControlMessage::Authorized {
+                        state: AuthorizedState::JoinOnly,
+                    }
+                    | ControlMessage::AuthorizedDirect { .. } => {
+                        *self.peer_handshake.role() = None;
+                        message
+                    }
+                    other => other,
+                };
                 self.role.on_control(message, &mut out);
                 self.apply(out);
             }

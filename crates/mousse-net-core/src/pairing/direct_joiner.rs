@@ -1300,7 +1300,12 @@ impl<F: CodeExchangeFactory> DirectJoinerPairing<F> {
                 self.commit_pending(actions)
             }
             (None, _) => {
-                let end = DirectEnd::Closed(code);
+                let end = match (self.state, code) {
+                    (DirectJoinerState::AwaitingHello, Some(ErrorCode::UnsupportedVersion)) => {
+                        DirectEnd::NeedsUpdate
+                    }
+                    _ => DirectEnd::Closed(code),
+                };
                 self.state = DirectJoinerState::Ended(end);
                 actions.push(DirectJoinerAction::Ended(end));
                 actions

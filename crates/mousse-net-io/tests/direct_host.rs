@@ -2,7 +2,7 @@
 //! real TCP and TLS on loopback, against a scripted joiner that speaks the
 //! wire messages itself with the real code exchange.
 //!
-//! Both sides speak this build's minor, 4, the one that adds Pair with IP.
+//! The scripted joiner speaks minor 4, the first with Pair with IP.
 //!
 //! What each test pins, and the must-fail control that breaks it:
 //!
@@ -69,7 +69,7 @@ use tokio::task::JoinHandle;
 const HOLD_MS: u64 = Limits::DEFAULT.core().direct_miss_hold_ms();
 
 // This build speaks the Pair with IP minor.
-const _: () = assert!(VersionSupport::LOCAL.minor == DIRECT_MINOR_VERSION);
+const _: () = assert!(VersionSupport::LOCAL.oldest_minor <= DIRECT_MINOR_VERSION);
 
 // ---------------------------------------------------------------------------
 // The host: a TCP listener that admits each connection as serve.rs does
@@ -287,8 +287,9 @@ impl Joiner {
         match peer.next().await {
             Got::Control(ControlMessage::Hello { minor_version, .. }) => {
                 assert_eq!(
-                    minor_version, DIRECT_MINOR_VERSION,
-                    "the host speaks minor 4"
+                    minor_version,
+                    VersionSupport::LOCAL.minor,
+                    "the host speaks the current minor"
                 );
             }
             other => panic!("expected the host's HELLO, got {other:?}"),

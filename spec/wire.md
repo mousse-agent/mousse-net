@@ -38,7 +38,7 @@ The code exchange used by "Send link" pairing (CPace) is specified in
 | Name | Value | Where |
 |---|---|---|
 | Major protocol version | `1` | Session certificate (record and extension), pairing ticket, `HELLO` |
-| Minor protocol version | `4` | `HELLO` |
+| Minor protocol version | `5` | `HELLO` |
 | TLS ALPN | `mousse/1` | TLS ClientHello and ServerHello |
 
 - A peer MUST reject a certificate or ticket whose major version it does not
@@ -109,25 +109,22 @@ only on a connection whose `agreed` minor is at least `4`. A minor `4`
 build without punch support answers it with `RESET REFUSED_STREAM`, as for
 any unknown engine stream, and the caller stays where it is.
 
-**Reserved for minor `5` (not spoken yet).** `AUTHORIZED` key 4, `role`
-(text, a valid role name): a host that agreed minor `5` or later sends
-`AUTHORIZED {state: live, role}` naming the role of the live grant step 2
-bound the connection to, so a caller (an account client app included)
-learns its role, and whether it may open `mousse-punch` (owner only), from
-the authenticated handshake. Key 4 is valid only with `state: live` and
-without key 2; below minor `5` it is an unknown field, so a host there
-sends plain `AUTHORIZED {state: live}`. This build decodes it but still
-advertises minor `4`; raising the minor (which also stops speaking minor
-`3`) is a separate step.
+Minor `5` adds `AUTHORIZED` key 4, `role` (text, a valid role name).
+A host that agreed minor `5` sends `AUTHORIZED {state: live, role}`
+with the role of the grant bound to the connection. A caller learns its
+role from the authenticated handshake. The `owner` role permits it to
+request `mousse-punch`. Key 4 is valid only with `state: live` and without
+key 2. A minor `5` peer speaks minors `4` and `5`. At agreed minor `4`
+the host sends plain `AUTHORIZED {state: live}`. A minor `3` peer is
+refused with `UNSUPPORTED_VERSION`.
 
 **Only the first `HELLO` counts.** The peer's first `HELLO` on a connection
 fixes `agreed` or closes the connection. A later `HELLO` on the same
-connection has no effect, whatever its fields hold: it is ignored, not
-negotiated again and not an error. A side does not wait for the peer's
-`HELLO` before sending its own next messages (section 8), with one
-exception: a Pair with IP joiner waits for the host's `HELLO` before it
-sends `JOIN_DIRECT`, because it needs `agreed`. If `agreed` is below `4` it
-closes with `UNSUPPORTED_VERSION` (the host runs an older version). Vectors:
+connection is ignored. Each side sends its own `HELLO` immediately.
+A minor `5` host waits for the caller's `HELLO` before sending the live
+authorization so it can choose the right format. A Pair with IP joiner
+waits for the host's `HELLO` before it sends `JOIN_DIRECT`. If `agreed`
+is below `4` it closes with `UNSUPPORTED_VERSION`. Vectors:
 `hello.json` `cases` and `repeated`.
 
 Since a peer speaks only its newest minor and the one before it, a side
@@ -595,14 +592,17 @@ the TLS client and the **host** is the TLS server.
    message, such as `JOIN_PROOF`.
 2. The host runs **step 2** for the peer identity from step 1, as soon as
    the connection starts and before it reads any control message from the
-   caller. It sends nothing to say that it awaits a proof:
+   caller. A minor `5` host sends the live authorization after it reads
+   the caller's `HELLO`. It sends nothing to say that it awaits a proof:
    - identity denied: close with `NOT_AUTHORIZED`;
    - a provisional grant (Pair with IP, 10.9), whether or not the identity
      also holds a grant: bind the connection to the provisional grant and
-     send `AUTHORIZED {state: live}`. Its first stream frame commits that
+     send `AUTHORIZED {state: live}` with the role as defined for the agreed
+     minor. Its first stream frame commits that
      grant (8.1);
    - a live grant: bind the connection to it and send
-     `AUTHORIZED {state: live}`;
+     `AUTHORIZED {state: live}` with the role as defined for the agreed minor
+     (section 2);
    - otherwise: wait for a `JOIN_PROOF`. If none arrives within **10 s**,
      close with `NOT_AUTHORIZED`.
 3. The host answers a `JOIN_PROOF` (10.3) with one `AUTHORIZED` or a close:
@@ -1972,7 +1972,7 @@ extra keys and field rule failures close the connection with
 | Type | Name | Direction | Fields |
 |---|---|---|---|
 | 1 | `HELLO` | both, first | `1`: uint major version, `2`: uint newest minor version (section 2) |
-| 2 | `AUTHORIZED` | host → caller | `1`: uint state, `1` live or `2` join-only. Sent at step 2, and once more as the answer to a `JOIN_PROOF` on a live connection (section 8). Authorizes the caller on the host only (section 8, step 5). From minor `4`, in answer to a `JOIN_DIRECT` only: `2`?: bytes invitation id (16), only with join-only; `3`?: uint `1`, not received (the host has no request from this identity), only with key `2` and only in answer to a `JOIN_DIRECT` with a receipt |
+| 2 | `AUTHORIZED` | host → caller | `1`: uint state, `1` live or `2` join-only. Sent at step 2, and once more as the answer to a `JOIN_PROOF` on a live connection (section 8). Authorizes the caller on the host only (section 8, step 5). From minor `4`, in answer to a `JOIN_DIRECT` only: `2`?: bytes invitation id (16), only with join-only; `3`?: uint `1`, not received (the host has no request from this identity), only with key `2` and only in answer to a `JOIN_DIRECT` with a receipt. From minor `5`: `4`?: text role, only with live and without key `2` |
 | 3 | `JOIN_PROOF` | caller → host | `1`: bytes invitation id (16), `2`: bytes mac (32), `3`: text joiner name (1–128 bytes, not covered by the MAC) |
 | 4 | `CODE_EXCHANGE` | both | `1`: bytes attempt id (16), `2`: bytes payload (1–1024) |
 | 5 | `CODE_ABORT` | both | `1`: bytes attempt id (16), `2`: uint error code (at most 65 535; unknown codes read as `INTERNAL_ERROR`) |

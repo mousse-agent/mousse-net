@@ -600,6 +600,33 @@ where
         }
     }
 
+    fn live_authorization(&self, conn: ConnectionId) -> Option<ControlMessage> {
+        let GateState::Live { grant } = self.gates.get(&conn)?.state() else {
+            return None;
+        };
+        let grant = self
+            .grants
+            .get(*grant)
+            .or_else(|| self.grants.provisional(*grant))?;
+        Some(ControlMessage::AuthorizedRole {
+            role: grant.role.clone(),
+        })
+    }
+
+    fn send_control(&self, conn: ConnectionId, message: ControlMessage) {
+        let message = if matches!(
+            message,
+            ControlMessage::Authorized {
+                state: AuthorizedState::Live
+            }
+        ) {
+            self.live_authorization(conn).unwrap_or(message)
+        } else {
+            message
+        };
+        self.send(conn, Cmd::Control(message));
+    }
+
     fn close_conn(&mut self, conn: ConnectionId, code: ErrorCode) {
         if let Some(gate) = self.gates.get_mut(&conn) {
             gate.close(code);
@@ -972,7 +999,7 @@ where
         let mut persist = false;
         while let Some(action) = queue.pop_front() {
             match action {
-                HostAction::Send { conn, message } => self.send(conn, Cmd::Control(message)),
+                HostAction::Send { conn, message } => self.send_control(conn, message),
                 HostAction::Close { conn, code } => {
                     // Control (tests only): a join-only connection stays
                     // when its invitation ends.
@@ -1077,7 +1104,7 @@ where
         let mut persist = false;
         for action in actions {
             match action {
-                DirectHostAction::Send { conn, message } => self.send(conn, Cmd::Control(message)),
+                DirectHostAction::Send { conn, message } => self.send_control(conn, message),
                 DirectHostAction::Close { conn, code } => {
                     self.holds.remove(&conn);
                     self.close_conn(conn, code);
@@ -3366,15 +3393,17 @@ where
     fn on_start(&mut self, out: &mut Outbox) {
         let inner = lock(&self.shared);
         match inner.gates.get(&self.conn).map(|g| g.state()) {
-            Some(GateState::Live { .. }) => {
-                out.control.push(ControlMessage::Authorized {
-                    state: AuthorizedState::Live,
-                });
-                out.status = Some(ConnStatus::Live);
-            }
+            Some(GateState::Live { .. }) => out.status = Some(ConnStatus::Live),
             Some(GateState::Closed(code)) => out.close = Some(*code),
             Some(_) => {}
             None => out.close = Some(ErrorCode::InternalError),
+        }
+    }
+
+    fn on_hello(&mut self, _minor: u64, out: &mut Outbox) {
+        let inner = lock(&self.shared);
+        if let Some(message) = inner.live_authorization(self.conn) {
+            out.control.push(message);
         }
     }
 
@@ -3496,11 +3525,11 @@ where
                 match slot {
                     Some(slot) => repair_slot = slot,
                     None => {
-                        inner.send(
+                        inner.send_control(
                             self.conn,
-                            Cmd::Control(ControlMessage::Authorized {
+                            ControlMessage::Authorized {
                                 state: AuthorizedState::Live,
-                            }),
+                            },
                         );
                         return;
                     }
