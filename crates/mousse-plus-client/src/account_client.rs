@@ -16,8 +16,7 @@
 //! ([`ComputerAccess::dial`] does it with a [`Caller`]).
 //!
 //! Each computer asks its owner once before an account phone gets in
-//! (§15): until the owner taps Allow there (or turns on that computer's
-//! `account_auto_allow`), the computer refuses the phone with
+//! (§15): until the owner taps Allow there, the computer refuses the phone with
 //! `AWAITING_APPROVAL`, which [`ComputerAccess::dial`] returns as
 //! [`DialError::AwaitingApproval`]. The app shows "Waiting for Allow on
 //! <computer>" and dials again later; nothing else is wrong.

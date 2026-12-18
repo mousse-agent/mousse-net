@@ -154,8 +154,7 @@ fn a_new_key_chain_stops_account_access_until_signing_in_again() {
     assert_eq!(status["state"], "key_changed", "{status}");
 }
 
-/// On by default: with no setting, an account phone shows and (with
-/// auto-allow on here) gets in.
+/// On by default: an account phone can be explicitly allowed.
 #[test]
 fn account_access_is_on_by_default() {
     let standin = PlusStandIn::start();
@@ -875,7 +874,6 @@ fn an_old_expiry_never_overwrites_a_new_bindings_status() {
         ],
     );
     app.hello();
-    auto_allow(&mut app);
     let link = app.call("plus.link.start", json!({}));
     standin
         .approve(

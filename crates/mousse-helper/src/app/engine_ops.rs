@@ -82,7 +82,7 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
     }
     if op.starts_with("account.") {
         // Account trust (docs/account-trust-design.md §8.2, §15). Every
-        // account device needs one explicit Allow: there is no auto-allow.
+        // account device needs one explicit Allow.
         let mut v = match (shared.engine.account(), op) {
             (Some(_), "account.unblock") => return account_unblock(shared, id, map),
             (Some(a), "account.label") => return account_label(shared, a, id, map),
@@ -238,8 +238,7 @@ fn account_accept_shared(shared: &Arc<Shared>, id: Value, map: &Map<String, Valu
 
 /// `account.unblock {identity}` (account trust §15): lift this computer's
 /// block of an account phone. A phone on the current list is asked again
-/// at once (pending, with a new `approval` card; with auto-allow on it
-/// holds its grant as the list gives it). Answers `{unblocked}`: `false`
+/// at once (pending, with a new `approval` card). Answers `{unblocked}`: `false`
 /// when it was not blocked (nothing changed). `bad_request` without a hex
 /// identity, `store_failed` when lifted but not saved, `account_off` while
 /// account access is off.

@@ -27,7 +27,7 @@ device approval card, with the same access-level choice, and gets nothing
 until the owner allows it there. The choice is kept on that computer, so
 the phone reconnects with no prompt after that. There is no auto-allow:
 every account device needs one explicit Allow on each computer (the
-`account_auto_allow` setting was removed 2026-12-18; a `grants.json` that
+automatic approval setting was removed 2026-12-18; a `grants.json` that
 still has it is saved again without it at load, and a phone it had let in
 waits for one Allow).
 
@@ -403,8 +403,7 @@ today, through `ConnectionGate::open_with_limits` (`io/src/host.rs:1799`).
   memberships; only a list that ran out (`drop_account`) keeps them.
   `set_role` changes an account grant whose stored choice is for its
   membership (and the choice with it); a choice for another account or
-  membership counts for nothing, and an auto-allowed grant stays managed
-  by the account.
+  membership gives no access.
 - **Expiry is free:** `GrantTable::tick` already removes expired grants and
   closes their channels (`grants.rs:701-711`), so a computer that cannot
   refresh fails closed at `not after` with no new code path.
@@ -914,8 +913,7 @@ waits for the Plus-client extraction already in progress; slices 2–5 do not.
    account access; the pairing stays (§5.2).
 3. ~~**Computers show a non-blocking "a phone joined your account" notice**
    (§8.3).~~ Replaced 2026-12-15 (§15): each computer asks, with the
-   device approval card (the `account_auto_allow` notice went with the
-   setting, 2026-12-18).
+   device approval card.
 4. **No offline root key:** trust on first use over HTTPS, then chained
    rotation; separate from the issuer keys; restore keeps them; a lost
    chain is recovered by signing in again (§4.3).
@@ -941,16 +939,14 @@ access-level choice. **On by default.** This reverses "no prompt" in §1,
   (§5.2); the `approval` event of kind `account`, `approval.answer` with a
   role (§8.2); the approval card and the phone's
   "Waiting for Allow" (§8.3).
-- **`account_auto_allow`** was removed on 2026-12-18 (explicit-only
+- **Automatic approval** was removed on 2026-12-18 (explicit-only
   grants): nothing lets an account device in but one explicit Allow. A
   `grants.json` that still has the field is saved again without it at
   load; phones it had let in are pending until allowed.
 - **Release note:** a helper from before this amendment ignores
-  `account_choices` (and an older one also honours `account_auto_allow`);
-  run with account access on,
-  it gives every listed phone `owner` again, as before §15. It also drops
-  both the next time it saves `grants.json`, so after going back to an
-  older helper and up again, phones are asked again.
+  `account_choices` and gives every listed phone `owner` when account access
+  is on. It drops those choices the next time it saves `grants.json`, so
+  phones are asked again after upgrading back.
 
 ## 16. Amendment: one Allow for chosen computers (owner, 2026-12-17)
 

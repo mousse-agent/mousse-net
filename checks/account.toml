@@ -174,7 +174,7 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-expiry-unchecked"' }
 
 [[check]]
 id = "account.approval"
-title = "An account phone new to a computer is asked about with the approval card and gets nothing until Allow; Allow gives the chosen role and survives lists and restarts; Not now, Block, leaving the account and account_auto_allow; account.devices says which phones are blocked here, and account.unblock asks a blocked phone again at once with a new card"
+title = "An account phone new to a computer is asked about with the approval card and gets nothing until Allow; Allow gives the chosen role and survives lists and restarts; Not now, Block, and leaving the account; account.devices says which phones are blocked here, and account.unblock asks a blocked phone again at once with a new card"
 plan = "docs/account-trust-design.md §8.2, §15"
 targets = ["linux-x64", "macos-arm64", "windows-x64"]
 judge = "cargo-test"

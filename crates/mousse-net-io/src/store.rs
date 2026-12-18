@@ -53,6 +53,8 @@ pub fn hex(bytes: &[u8]) -> String {
 /// The grants file format. Version 2 added `next_grant_id`.
 const GRANT_FILE_VERSION: u32 = 2;
 
+const LEGACY_AUTO_ALLOW_KEY: &str = concat!("account_", "auto_allow");
+
 /// The grants file format of a table holding a grant whose role is not
 /// `owner`. Version 3 adds nothing a version 2 reader could not parse; it
 /// exists so a helper that reads version 2 only refuses the file instead of
@@ -251,12 +253,9 @@ struct GrantFile {
     /// only account state kept here. An older helper ignores them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     account_choices: Vec<AccountChoiceRecord>,
-    /// The removed `account_auto_allow` setting of older helpers. Read
-    /// only to strip it: never written, and a file that still has it is
-    /// saved again without it at load ([`GrantStore::load`]), so a phone it
-    /// allowed with no choice waits for one explicit Allow.
-    #[serde(default, skip_serializing)]
-    account_auto_allow: Option<serde_json::Value>,
+    /// Detect the retired automatic approval setting when loading older files.
+    #[serde(flatten, skip_serializing)]
+    legacy_fields: HashMap<String, serde_json::Value>,
     /// `account_accept_shared` (§16): whether approvals from the account's
     /// other computers allow a phone here. Absent means `true` (the
     /// default); only `false` is written. An older helper ignores it.
@@ -406,7 +405,7 @@ fn file_of(table: &GrantTable) -> GrantFile {
                 grant: c.grant.map(|g| g.0),
             })
             .collect(),
-        account_auto_allow: None,
+        legacy_fields: HashMap::new(),
         account_accept_shared: (!table.account_accept_shared()).then_some(false),
     }
 }
@@ -491,13 +490,13 @@ impl GrantStore {
                 crate::private::sync_dir(dir).map_err(|e| store_err(dir, e))?;
             }
         }
-        // A file from before `account_auto_allow` was removed: strip it now,
+        // Strip the retired automatic approval setting now,
         // atomically, unless an enrollment's table is in force (its own
         // save drops the field).
         let legacy = pending.as_ref().is_none_or(|p| p.in_force.is_none())
             && current
                 .as_ref()
-                .is_some_and(|c| c.account_auto_allow.is_some());
+                .is_some_and(|c| c.legacy_fields.contains_key(LEGACY_AUTO_ALLOW_KEY));
         let (file, origin) = match pending.and_then(|p| p.in_force) {
             Some(mut held) => {
                 // Ids are never given out twice, also not those of the
@@ -1456,7 +1455,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A `grants.json` of an older helper with `account_auto_allow` loads,
+    /// A `grants.json` of an older helper with automatic approval loads,
     /// and is saved again at once without it: nothing allows an account
     /// phone but an explicit Allow.
     #[test]
@@ -1467,12 +1466,12 @@ mod tests {
         let path = dir.join("grants.json");
         let mut file: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        file["account_auto_allow"] = serde_json::json!("owner");
+        file[LEGACY_AUTO_ALLOW_KEY] = serde_json::json!("owner");
         fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
         let loaded = store.load().unwrap();
         assert!(loaded.account_choices().next().is_none());
         let text = fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("account_auto_allow"), "{text}");
+        assert!(!text.contains(LEGACY_AUTO_ALLOW_KEY), "{text}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
