@@ -202,6 +202,16 @@ async fn mux_transfer() {
         .unwrap();
     let routes = std::env::var("NETEM_PATHS").unwrap_or_else(|_| "tcp,wss,quic".into());
     let routes: Vec<_> = routes.split(',').collect();
+    let only = std::env::var("NETEM_SIZE_BYTES").ok().map(|size| {
+        let size = size
+            .parse::<usize>()
+            .expect("NETEM_SIZE_BYTES is a byte count");
+        assert!(
+            SIZES.contains(&size),
+            "NETEM_SIZE_BYTES must be 262144 or 4194304"
+        );
+        size
+    });
     let rtt = std::env::var("NETEM_RTT").unwrap();
     let loss = std::env::var("NETEM_LOSS").unwrap();
     let controller = std::env::var("NETEM_CC").unwrap_or_else(|_| "cubic".into());
@@ -220,6 +230,9 @@ async fn mux_transfer() {
 
     for trial in 0..trials {
         for (order, size) in SIZES.into_iter().enumerate() {
+            if only.is_some_and(|only| only != size) {
+                continue;
+            }
             for offset in 0..routes.len() {
                 let path = routes[(trial + offset + order) % routes.len()];
                 tokio::time::timeout(WAIT, async {

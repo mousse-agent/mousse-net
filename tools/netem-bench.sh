@@ -42,12 +42,13 @@ case "$NETEM_TEST" in
 esac
 for rtt in ${NETEM_RTTS:-0 40 100}; do
     for loss in ${NETEM_LOSSES:-0 1}; do
-        NETEM_RTT="$rtt" NETEM_LOSS="$loss" unshare -rn sh -ec '
+        seed=${NETEM_SEED:-$((41 + rtt / 20 + loss))}
+        NETEM_RTT="$rtt" NETEM_LOSS="$loss" NETEM_SEED="$seed" unshare -rn sh -ec '
             ip link set lo mtu 1500 up
             if test "$2" = mux_connect; then ip address add 10.77.0.1/24 dev lo; fi
             ethtool -K lo tso off gso off gro off tx-udp-segmentation off
             tc qdisc add dev lo root netem limit 30000 delay "$((NETEM_RTT / 2))ms" \
-                loss random "$NETEM_LOSS%" seed "$((41 + NETEM_RTT / 20 + NETEM_LOSS))"
+                loss random "$NETEM_LOSS%" seed "$NETEM_SEED"
             "$1" --ignored --exact "$2" --nocapture
         ' netem "$binary" "$NETEM_TEST"
     done
