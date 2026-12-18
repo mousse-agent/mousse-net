@@ -648,7 +648,9 @@ pub(crate) async fn join_routes<C: CodeEntry>(
 /// helper at once at that point, as a crash would.
 /// `MOUSSE_HELPER_TEST_HOLD=<point>=<file>` holds it there instead: it
 /// creates `<file>` and waits until the test deletes it (60 s at most).
-pub(crate) fn crash_point(point: &str) {
+/// Returns whether it held there; see [`HoldDone`].
+pub(crate) fn crash_point(point: &str) -> bool {
+    let mut held = false;
     #[cfg(debug_assertions)]
     {
         if std::env::var("MOUSSE_HELPER_TEST_CRASH").as_deref() == Ok(point) {
@@ -658,6 +660,7 @@ pub(crate) fn crash_point(point: &str) {
             if let Some(file) = hold.strip_prefix(point).and_then(|r| r.strip_prefix('=')) {
                 let file = Path::new(file);
                 if std::fs::write(file, point).is_ok() {
+                    held = true;
                     let wait = || {
                         let until = std::time::Instant::now() + Duration::from_secs(60);
                         while file.exists() && std::time::Instant::now() < until {
@@ -680,6 +683,32 @@ pub(crate) fn crash_point(point: &str) {
         }
     }
     let _ = point;
+    held
+}
+
+/// Test hook (debug builds): once dropped, the work held at `point` by
+/// `MOUSSE_HELPER_TEST_HOLD=<point>=<file>` is over, and `<file>.done` says
+/// so. Only the held run writes it, so a test waits for exactly that one.
+pub(crate) struct HoldDone(Option<&'static str>);
+
+impl HoldDone {
+    /// For a run that `held` (the result of [`crash_point`]) at `point`.
+    pub(crate) fn new(point: &'static str, held: bool) -> Self {
+        Self(held.then_some(point))
+    }
+}
+
+impl Drop for HoldDone {
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        if let Some(point) = self.0 {
+            if let Ok(hold) = std::env::var("MOUSSE_HELPER_TEST_HOLD") {
+                if let Some(file) = hold.strip_prefix(point).and_then(|r| r.strip_prefix('=')) {
+                    let _ = std::fs::write(format!("{file}.done"), point);
+                }
+            }
+        }
+    }
 }
 
 /// The end of an app's "Send link" join (Phase 1b §5.4 and §3.6). The

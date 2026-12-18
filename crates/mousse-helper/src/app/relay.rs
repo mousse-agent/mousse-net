@@ -1645,7 +1645,8 @@ pub async fn ensure_keys(shared: &Arc<Shared>, conn: &Connection) {
         Ok(Err(e)) => return failed(e),
         Err(_) => return failed("no answer in time".into()),
     };
-    crate::peer::crash_point("keys-answered");
+    let held = crate::peer::crash_point("keys-answered");
+    let _done = crate::peer::HoldDone::new("keys-answered", held);
     let Ok(secret) = decode_keys_answer(&answer) else {
         return failed("malformed answer".into());
     };
