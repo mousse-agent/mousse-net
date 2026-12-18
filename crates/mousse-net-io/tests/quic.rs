@@ -166,6 +166,90 @@ async fn step1_and_a_mux_stream_run_over_quic() {
     host.stop().await;
 }
 
+/// The socket traces the path in memory (last receive, largest GSO
+/// batch) and, when the QUIC connection closes, records one summary
+/// tagged with the inner session's `conn_id`, handed to its sink.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_quic_connection_leaves_one_summary_tagged_with_its_conn_id() {
+    let mut host = TestHost::start(new_signer()).await;
+    let caller = new_caller(new_signer());
+    drop(pair(&caller, &mut host, "laptop").await);
+    let caller_key = OuterKey::generate();
+    let qhost = quic_host(&host, caller_key.pin());
+    let socket = loopback_socket();
+    let sunk = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let into = sunk.clone();
+    socket.set_close_sink(Some(Arc::new(
+        move |s: &mousse_net_io::quic::CloseSummary| {
+            into.lock().unwrap().push(s.clone());
+        },
+    )));
+    punch_both(&socket, &qhost);
+
+    // A QUIC connection that ends before its inner handshake still leaves
+    // a summary, untagged.
+    let early = quic_connect(&socket, &caller_key, qhost.key.pin(), qhost.addr)
+        .await
+        .unwrap();
+    let _ = socket.watch_close(&early, "direct-out");
+    early.close(0u32.into(), b"gone early");
+    within("the early summary", async {
+        while sunk.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let first = sunk.lock().unwrap().remove(0);
+    assert_eq!(first.conn_id, None);
+    assert!(first.to_string().contains("conn_id=- "), "{first}");
+
+    let quic = quic_connect(&socket, &caller_key, qhost.key.pin(), qhost.addr)
+        .await
+        .unwrap();
+    let watch = socket.watch_close(&quic, "direct-out");
+    let pipe = QuicPipe::open(quic).await.unwrap();
+    let conn = within("dial over quic", caller.dial(pipe, host.identity()))
+        .await
+        .unwrap();
+    watch.set_conn_id(conn.conn_id());
+    let mut stream = open_echo(&conn).await;
+    assert_echo(&mut stream, &vec![0x5a; 200_000]).await;
+    let trace = socket.remote_trace(qhost.addr).expect("the path is traced");
+    assert!(trace.last_rx_at.is_some());
+    assert!(trace.max_gso_segments >= 1, "{trace:?}");
+    assert!(watch.last_rx_age().is_some());
+    assert_eq!(socket.recent_closes().len(), 1);
+
+    let id = conn.conn_id().to_string();
+    conn.close(mousse_net_core::codes::ErrorCode::NoError);
+    drop(stream);
+    within("one close summary", async {
+        while sunk.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let got = sunk.lock().unwrap().clone();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].conn_id.map(|c| c.to_string()), Some(id.clone()));
+    assert_eq!(got[0].path_kind, "direct-out");
+    assert_eq!(got[0].remote, qhost.addr);
+    assert!(
+        got[0].sent_packets > 0 && got[0].last_rx_age.is_some(),
+        "{:?}",
+        got[0]
+    );
+    let kept = socket.recent_closes();
+    assert_eq!(kept.len(), 2);
+    assert!(
+        kept[1].contains(&format!("conn_id={id} path=direct-out")),
+        "{kept:?}"
+    );
+
+    qhost.task.abort();
+    host.stop().await;
+}
+
 /// A caller that pinned another host key fails the outer handshake; so
 /// does a caller key the host never armed. Fails under
 /// `quic-skip-outer-pin`.

@@ -36,7 +36,7 @@ use mousse_net_core::punch::{
 };
 use mousse_net_core::ErrorCode;
 use mousse_net_io::punch::{Leg, Ports, PunchError, PunchReport, Puncher, ViewFn};
-use mousse_net_io::quic::{Socket, SocketConfig};
+use mousse_net_io::quic::{CloseSummary, Socket, SocketConfig};
 use mousse_net_io::store::short_id;
 use mousse_net_io::upgrade::{
     direct_wins, jitter, round_trip, FlapLimits, PathFlaps, PathKind, PunchBudgets, PunchLimits,
@@ -97,6 +97,11 @@ impl Quic {
             puncher.set_report_sink(Some(Arc::new(|r: PunchReport| {
                 applog::line(report_line(&r));
             })));
+            puncher
+                .socket()
+                .set_close_sink(Some(Arc::new(|s: &CloseSummary| {
+                    applog::line(s.to_string());
+                })));
             #[cfg(debug_assertions)]
             test_cut_file(puncher.socket().clone());
             puncher

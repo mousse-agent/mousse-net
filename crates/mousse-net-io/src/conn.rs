@@ -148,6 +148,7 @@ impl PathStats {
 pub struct PathProbe {
     stats: Arc<dyn Fn() -> PathStats + Send + Sync>,
     close: Option<Arc<dyn Fn(u32, &'static str) + Send + Sync>>,
+    last_rx: Option<Arc<dyn Fn() -> Option<Duration> + Send + Sync>>,
 }
 
 impl fmt::Debug for PathProbe {
@@ -162,6 +163,7 @@ impl PathProbe {
         Self {
             stats: Arc::new(stats),
             close: None,
+            last_rx: None,
         }
     }
 
@@ -169,6 +171,20 @@ impl PathProbe {
     pub fn with_close(mut self, close: impl Fn(u32, &'static str) + Send + Sync + 'static) -> Self {
         self.close = Some(Arc::new(close));
         self
+    }
+
+    /// Also reads how long ago the path last received a datagram.
+    pub fn with_last_rx(
+        mut self,
+        last_rx: impl Fn() -> Option<Duration> + Send + Sync + 'static,
+    ) -> Self {
+        self.last_rx = Some(Arc::new(last_rx));
+        self
+    }
+
+    /// How long ago the path last received a datagram, if known.
+    pub fn last_rx_age(&self) -> Option<Duration> {
+        self.last_rx.as_ref().and_then(|f| f())
     }
 
     /// The counters now.
@@ -864,6 +880,9 @@ pub struct Connection {
     /// Set by [`Connection::close`] at once and by the driver when the
     /// connection starts to close for any reason.
     shutting: Arc<Liveness>,
+    /// A direct QUIC path's counters, read synchronously (boxed: most
+    /// connections have none).
+    probe: Option<Box<PathProbe>>,
 }
 
 impl fmt::Debug for Connection {
@@ -886,6 +905,18 @@ impl Connection {
     /// The negotiated key exchange group.
     pub fn kx_group(&self) -> &str {
         &self.kx_group
+    }
+
+    /// On a direct QUIC path: how long ago it last received a datagram,
+    /// read now (for a close note that must not wait on the close
+    /// summary). `None` on other paths or before any receive.
+    pub fn last_rx_age(&self) -> Option<Duration> {
+        self.probe.as_deref().and_then(PathProbe::last_rx_age)
+    }
+
+    /// On a direct QUIC path: its transport counters now.
+    pub fn path_stats(&self) -> Option<PathStats> {
+        self.probe.as_deref().map(PathProbe::stats)
     }
 
     /// The session's log id: 8 hex digits, the same at both ends, from the
@@ -1223,6 +1254,7 @@ pub(crate) fn spawn<P: Pipe>(
         minor: minor_rx,
         peer_hello: peer_hello.clone(),
         shutting: shutting.clone(),
+        probe: start.probe.clone().map(Box::new),
     };
     let mut mux = Mux::with_limits(
         start.side,

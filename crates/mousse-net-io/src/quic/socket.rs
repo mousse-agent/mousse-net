@@ -28,7 +28,40 @@ use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Endpoint, Runtime, ServerConfig, TokioRuntime, UdpPoller};
 use tokio::sync::{mpsc, watch};
 
+use mousse_net_core::conn_id::ConnId;
+
 use super::outer::endpoint_config;
+use super::trace::{CloseRing, CloseSummary, PathTrace, RemoteTrace};
+
+/// One watched QUIC connection ([`Socket::watch_close`]): names its inner
+/// session once known, and reads its path's last receive synchronously.
+#[derive(Clone, Debug)]
+pub struct QuicWatch {
+    socket: std::sync::Weak<Socket>,
+    remote: SocketAddr,
+    conn_id: Arc<std::sync::OnceLock<ConnId>>,
+}
+
+impl QuicWatch {
+    /// The inner session's id, for the close summary (first one wins).
+    pub fn set_conn_id(&self, id: ConnId) {
+        let _ = self.conn_id.set(id);
+    }
+
+    /// How long ago a QUIC datagram last came from the path's remote
+    /// address; `None` when none has, or the socket is gone.
+    pub fn last_rx_age(&self) -> Option<std::time::Duration> {
+        let socket = self.socket.upgrade()?;
+        socket
+            .trace
+            .get(self.remote)?
+            .last_rx_at
+            .map(|at| at.elapsed())
+    }
+}
+
+/// Where each QUIC connection's close summary goes.
+pub type CloseSink = Arc<dyn Fn(&CloseSummary) + Send + Sync>;
 
 /// Byte 0 of a relay observation datagram.
 pub const OBSERVE_BYTE: u8 = 0x01;
@@ -139,6 +172,8 @@ struct Demux {
     gate: Arc<Gate>,
     observe: mpsc::Sender<Datagram>,
     punch: mpsc::Sender<Datagram>,
+    /// Last receive and largest GSO batch per remote address.
+    trace: Arc<PathTrace>,
     /// Tests: every send is dropped, as through a UDP black hole.
     #[cfg(debug_assertions)]
     cut: Arc<std::sync::atomic::AtomicBool>,
@@ -162,6 +197,7 @@ impl Demux {
         let stride = if stride == 0 { len } else { stride };
         let mut read = 0;
         let mut write = 0;
+        let mut quic_rx = false;
         while read < len {
             let end = len.min(read.saturating_add(stride));
             let seg_len = end - read;
@@ -173,6 +209,7 @@ impl Demux {
                 Lane::Quic if !is_long_header(buf[read]) || self.gate.allows(from) => {
                     buf.copy_within(read..end, write);
                     write += seg_len;
+                    quic_rx = true;
                 }
                 Lane::Observe => {
                     let _ = self.observe.try_send(Datagram {
@@ -189,6 +226,9 @@ impl Demux {
                 Lane::Quic | Lane::Drop => {}
             }
             read = end;
+        }
+        if quic_rx {
+            self.trace.received(from, Instant::now());
         }
         write
     }
@@ -255,7 +295,13 @@ impl AsyncUdpSocket for Demux {
                 sent.push_back(seg.to_vec());
             }
         }
-        self.inner.try_send(transmit)
+        self.inner.try_send(transmit)?;
+        // Counted only once the send went out.
+        let segments = transmit
+            .segment_size
+            .map_or(1, |size| transmit.contents.len().div_ceil(size.max(1)));
+        self.trace.sent(to, segments);
+        Ok(())
     }
 
     fn poll_recv(
@@ -389,6 +435,13 @@ pub struct Socket {
     /// Bumped when a family may have become usable: a bind, a network
     /// change, a resume. Accept loops wait on it instead of polling.
     changed: watch::Sender<u64>,
+    /// Last receive and largest GSO batch per remote address, across
+    /// rebinds.
+    trace: Arc<PathTrace>,
+    /// The most recent QUIC close summaries, bounded.
+    closes: Mutex<CloseRing>,
+    /// Where each close summary also goes, if anywhere.
+    close_sink: RwLock<Option<CloseSink>>,
     #[cfg(debug_assertions)]
     cut: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(debug_assertions)]
@@ -423,6 +476,99 @@ fn bind_family(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
 }
 
 impl Socket {
+    /// What this socket saw of `remote`: its last QUIC receive and the
+    /// largest GSO batch sent to it.
+    pub fn remote_trace(&self, remote: SocketAddr) -> Option<RemoteTrace> {
+        self.trace.get(remote)
+    }
+
+    /// Send every later close summary to `sink` too (a log line, say).
+    pub fn set_close_sink(&self, sink: Option<CloseSink>) {
+        *self.close_sink.write().unwrap_or_else(|e| e.into_inner()) = sink;
+    }
+
+    /// The most recent close summaries, oldest first (in memory only).
+    pub fn recent_closes(&self) -> Vec<String> {
+        self.closes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lines()
+    }
+
+    /// The summary of `quic`, which ended with `reason`, from its counters
+    /// and this socket's trace of its remote address.
+    pub fn summarize(
+        &self,
+        quic: &quinn::Connection,
+        conn_id: Option<ConnId>,
+        path_kind: &'static str,
+        reason: String,
+    ) -> CloseSummary {
+        let remote = quic.remote_address();
+        let trace = self.trace.get(remote);
+        let stats = quic.stats();
+        CloseSummary {
+            conn_id,
+            path_kind,
+            remote,
+            last_rx_age: trace.and_then(|t| t.last_rx_at).map(|at| at.elapsed()),
+            max_gso_segments: trace.map_or(0, |t| t.max_gso_segments),
+            rtt: stats.path.rtt,
+            cwnd: stats.path.cwnd,
+            sent_packets: stats.path.sent_packets,
+            lost_packets: stats.path.lost_packets,
+            mtu: stats.path.current_mtu,
+            reason,
+        }
+    }
+
+    /// Keep `summary` in the ring and hand it to the sink.
+    pub fn record_close(&self, summary: &CloseSummary) {
+        self.closes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(summary.to_string());
+        let sink = self
+            .close_sink
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(sink) = sink {
+            sink(summary);
+        }
+    }
+
+    /// Trace `quic`'s remote address from now on and, when `quic` closes
+    /// or is refused (before the inner handshake too), record one summary
+    /// for it. The inner session's id joins it through
+    /// [`QuicWatch::set_conn_id`]; a close before that is tagged
+    /// `conn_id=-`. Needs a tokio runtime.
+    pub fn watch_close(
+        self: &Arc<Self>,
+        quic: &quinn::Connection,
+        path_kind: &'static str,
+    ) -> QuicWatch {
+        let remote = quic.remote_address();
+        let traced = self.trace.track(remote);
+        let watch = QuicWatch {
+            socket: Arc::downgrade(self),
+            remote,
+            conn_id: Arc::default(),
+        };
+        let (me, id, quic) = (Arc::downgrade(self), watch.conn_id.clone(), quic.clone());
+        tokio::spawn(async move {
+            let reason = quic.closed().await;
+            if let Some(me) = me.upgrade() {
+                let summary = me.summarize(&quic, id.get().copied(), path_kind, reason.to_string());
+                me.record_close(&summary);
+                if traced {
+                    me.trace.untrack(remote);
+                }
+            }
+        });
+        watch
+    }
+
     /// A socket that binds on first use, and the receiving ends of its
     /// side channels.
     pub fn new(config: SocketConfig) -> (Arc<Self>, Inbound) {
@@ -438,6 +584,9 @@ impl Socket {
             send_filter: Arc::default(),
             generation: Default::default(),
             changed: watch::channel(0).0,
+            trace: Arc::default(),
+            closes: Mutex::default(),
+            close_sink: RwLock::new(None),
             #[cfg(debug_assertions)]
             cut: Arc::default(),
             #[cfg(debug_assertions)]
@@ -486,6 +635,7 @@ impl Socket {
             gate: self.gate.clone(),
             observe: self.observe.clone(),
             punch: self.punch.clone(),
+            trace: self.trace.clone(),
             #[cfg(debug_assertions)]
             cut: self.cut.clone(),
             #[cfg(debug_assertions)]
@@ -888,6 +1038,7 @@ mod tests {
                 gate: Arc::default(),
                 observe,
                 punch,
+                trace: Arc::default(),
                 #[cfg(debug_assertions)]
                 cut: Arc::default(),
                 #[cfg(debug_assertions)]

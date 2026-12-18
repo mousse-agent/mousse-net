@@ -1935,7 +1935,12 @@ impl Puncher {
                     let deadline = admitted.tag().deadline;
                     let registered = tokio::time::timeout_at(deadline.into(), async {
                         let (quic, expect, slot, hold) = admitted.accept().await.ok()?;
-                        let probe = crate::conn::quic_probe(&quic);
+                        // Watched from here: a close before the inner
+                        // handshake still leaves a summary (`conn_id=-`).
+                        let watched = me.upgrade()?.socket.watch_close(&quic, "direct-in");
+                        let rx = watched.clone();
+                        let probe =
+                            crate::conn::quic_probe(&quic).with_last_rx(move || rx.last_rx_age());
                         let pipe = QuicPipe::accept(quic).await.ok()?;
                         // Still armed: not expired, won, disarmed or cancelled.
                         let live = me.upgrade().is_some_and(|this| {
@@ -1984,10 +1989,11 @@ impl Puncher {
                             )
                             .await
                             .ok()?;
-                        Some((conn, expect, hold))
+                        Some((conn, expect, hold, watched))
                     })
                     .await;
-                    if let Ok(Some((conn, expect, hold))) = registered {
+                    if let Ok(Some((conn, expect, hold, watched))) = registered {
+                        watched.set_conn_id(conn.conn_id());
                         if let Some(this) = me.upgrade() {
                             if let Some(hook) = lock(&this.hooks).before_retire.as_mut() {
                                 hook();
@@ -2167,8 +2173,12 @@ impl Puncher {
                     .as_mut()
                     .map_or_else(|| vec![Duration::ZERO], |hook| hook(to));
                 for delay in delays {
-                    let (caller, endpoint, config) =
-                        (caller.clone(), endpoint.clone(), config.clone());
+                    let (caller, endpoint, config, socket) = (
+                        caller.clone(),
+                        endpoint.clone(),
+                        config.clone(),
+                        self.socket.clone(),
+                    );
                     connects.spawn(async move {
                         if !delay.is_zero() {
                             tokio::time::sleep(delay).await;
@@ -2178,9 +2188,13 @@ impl Puncher {
                             .ok()?
                             .await
                             .ok()?;
-                        let probe = crate::conn::quic_probe(&quic);
+                        let watched = socket.watch_close(&quic, "direct-out");
+                        let rx = watched.clone();
+                        let probe =
+                            crate::conn::quic_probe(&quic).with_last_rx(move || rx.last_rx_age());
                         let pipe = QuicPipe::open(quic).await.ok()?;
                         let passed = caller.step1(pipe, pin).await.ok()?.with_probe(probe);
+                        watched.set_conn_id(passed.conn_id());
                         Some((passed, Reached { addr: to }))
                     });
                 }
