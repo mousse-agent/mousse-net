@@ -188,6 +188,14 @@ enum Slot {
 
 /// The ping schedule and packet handling one side runs.
 #[derive(Debug)]
+struct SentPing {
+    to: SocketAddr,
+    nonce: [u8; PUNCH_NONCE_LEN],
+    at: Millis,
+    rtt_ms: Option<u64>,
+}
+
+#[derive(Debug)]
 struct Pinger {
     role: PunchRole,
     attempt: PunchAttemptId,
@@ -202,8 +210,8 @@ struct Pinger {
     schedule: Vec<(u64, Slot)>,
     next: usize,
     start: Option<Millis>,
-    /// Every ping sent: where to (normalized) and its nonce.
-    sent: Vec<(SocketAddr, [u8; PUNCH_NONCE_LEN])>,
+    /// Every ping sent, with a normalized destination.
+    sent: Vec<SentPing>,
     sent_advertised: usize,
     sent_learned: usize,
     /// Pings sent to each learned slot, ping-back included.
@@ -341,6 +349,7 @@ impl Pinger {
         rng: &mut R,
         to: SocketAddr,
         learned: bool,
+        now: Millis,
     ) -> Option<Transmit> {
         if learned {
             if !within(self.sent_learned, MAX_LEARNED_PINGS) {
@@ -355,7 +364,12 @@ impl Pinger {
         }
         let mut nonce = [0u8; PUNCH_NONCE_LEN];
         rng.fill_bytes(&mut nonce);
-        self.sent.push((normalize(to), nonce));
+        self.sent.push(SentPing {
+            to: normalize(to),
+            nonce,
+            at: now,
+            rtt_ms: None,
+        });
         self.sent_by.add(to);
         Some(Transmit {
             to,
@@ -374,12 +388,12 @@ impl Pinger {
             }
             self.next += 1;
             let sent = match slot {
-                Slot::Advertised(i) => self.ping(rng, self.targets[i], false),
+                Slot::Advertised(i) => self.ping(rng, self.targets[i], false, now),
                 Slot::Learned(j) => {
                     // Seven pings per learned tuple, its ping-back included.
                     let per_tuple = self.learned_sent.get(j).copied().unwrap_or(0);
                     if within(per_tuple, PING_WAVES_MS.len()) {
-                        let sent = self.ping(rng, self.learned[j], true);
+                        let sent = self.ping(rng, self.learned[j], true, now);
                         if sent.is_some() {
                             self.learned_sent[j] += 1;
                         }
@@ -486,7 +500,7 @@ impl Pinger {
                     || self.targets.contains(&source)
                     || self.learned.contains(&source);
                 if !known && self.learn_source(source, now) {
-                    outcome.ping_back = self.ping(rng, from, true);
+                    outcome.ping_back = self.ping(rng, from, true, now);
                     if outcome.ping_back.is_some() {
                         if let Some(n) = self.learned_sent.last_mut() {
                             *n += 1;
@@ -496,14 +510,19 @@ impl Pinger {
             }
             PacketKind::Ack => {
                 let from = normalize(from);
-                if !self.sent.contains(&(from, packet.nonce)) {
+                let Some(sent) = self
+                    .sent
+                    .iter_mut()
+                    .find(|ping| ping.to == from && ping.nonce == packet.nonce)
+                else {
                     self.acks_unmatched = self.acks_unmatched.saturating_add(1);
                     return outcome;
-                }
+                };
                 self.acks_in = self.acks_in.saturating_add(1);
                 self.acks_in_by.add(from);
                 if !self.working.contains(&from) && self.working.len() < self.learn_cap {
                     self.working.push(from);
+                    sent.rtt_ms = Some(now.since(sent.at));
                     outcome.learned = Some(from);
                 }
             }
@@ -598,12 +617,20 @@ impl CallerAttempt {
         self.host_pin.as_ref()
     }
 
-    /// The working tuples learned so far, first first, at most
-    /// [`MAX_WORKING`]: the QUIC connect targets. The driver runs at most
+    /// The QUIC connect targets in the order they answered. At most [`MAX_WORKING`]. The driver runs at most
     /// [`MAX_PARALLEL_CONNECTS`] handshakes at a time and takes the next
     /// one when a handshake fails.
     pub fn working(&self) -> &[SocketAddr] {
         &self.pinger.working
+    }
+
+    /// RTT in milliseconds of the first matching ACK received on this tuple.
+    pub fn punch_rtt_ms(&self, to: SocketAddr) -> Option<u64> {
+        self.pinger
+            .sent
+            .iter()
+            .filter(|ping| ping.to == to)
+            .find_map(|ping| ping.rtt_ms)
     }
 
     /// The targets this attempt pings (the host's accepted candidates).
@@ -1526,6 +1553,7 @@ mod tests {
         let got = caller.on_datagram(&mut r, addr("9.9.9.9:4000"), &ack.packet, Millis(40));
         assert_eq!(got.learned, Some(addr("9.9.9.9:4000")));
         assert_eq!(caller.working(), [addr("9.9.9.9:4000")]);
+        assert_eq!(caller.punch_rtt_ms(addr("9.9.9.9:4000")), Some(10));
 
         // The caller acks the ping-back; the host learns the real port.
         let reply = caller

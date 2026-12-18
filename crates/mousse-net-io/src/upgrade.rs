@@ -25,11 +25,12 @@ pub fn direct_wins(direct: Option<Duration>, relayed: Option<Duration>, margin: 
     }
 }
 
-/// The best of three `PING` round trips on `conn`, each answered within
-/// `within`, or `None` if it did not answer.
+/// One mux round trip proves a QUIC candidate can carry traffic. On other
+/// paths use the best of three to sample RTT. Each reply is due within `within`.
 pub async fn round_trip(conn: &Connection, within: Duration) -> Option<Duration> {
     let mut best: Option<Duration> = None;
-    for _ in 0..3 {
+    let samples = if conn.path_stats().is_some() { 1 } else { 3 };
+    for _ in 0..samples {
         let start = Instant::now();
         if !conn.ping(within).await {
             return None;

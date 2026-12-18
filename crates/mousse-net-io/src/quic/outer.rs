@@ -443,10 +443,22 @@ pub fn transport() -> quinn::TransportConfig {
 
 /// The QUIC client config for one attempt.
 pub fn client_config(own: &OuterKey, host: OuterPin) -> Result<quinn::ClientConfig, OuterError> {
+    client_config_with_rtt(own, host, Duration::from_millis(100))
+}
+
+/// Seed handshake loss recovery with the authenticated round trip on this tuple.
+pub(crate) fn client_config_with_rtt(
+    own: &OuterKey,
+    host: OuterPin,
+    punch_rtt: Duration,
+) -> Result<quinn::ClientConfig, OuterError> {
     let tls = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls(own, host)?)
         .map_err(|e| OuterError(e.to_string()))?;
     let mut config = quinn::ClientConfig::new(Arc::new(tls));
-    config.transport_config(Arc::new(transport()));
+    let mut transport = transport();
+    // Keep a floor for timer granularity and the usual upper bound.
+    transport.initial_rtt(punch_rtt.clamp(Duration::from_millis(10), Duration::from_millis(100)));
+    config.transport_config(Arc::new(transport));
     Ok(config)
 }
 

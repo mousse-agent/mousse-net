@@ -44,7 +44,7 @@ use crate::clock::Clock;
 use crate::conn::{Connection, MuxStream, StreamReader, StreamWriter};
 use crate::error::NetError;
 use crate::host::Host;
-use crate::quic::outer::{client_config, server_config, QUIC_SERVER_NAME};
+use crate::quic::outer::{client_config_with_rtt, server_config, QUIC_SERVER_NAME};
 use crate::quic::{Admission, Datagram, OuterKey, OuterPin, OuterPins, QuicPipe, Socket};
 use crate::relay::{ObserveToken, Observer};
 use crate::rng::os_rng;
@@ -2124,7 +2124,23 @@ impl Puncher {
             return Err(write_refusal(e, peer_reset(&reader).await));
         }
         writer.finish();
-        let answer = match read_message(&mut reader, PUNCH_MESSAGE_WAIT).await {
+        // UDP can get here before the relayed answer. Service pings while
+        // waiting for the pin, without restarting a partially read answer.
+        let answer = {
+            let read = read_message(&mut reader, PUNCH_MESSAGE_WAIT);
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    result = &mut read => break result,
+                    Some(d) = rx.recv() => {
+                        let out = attempt.on_datagram(&mut os_rng(), d.from, &d.bytes, self.now());
+                        diag.stats = attempt.stats();
+                        self.send_outcome(out).await;
+                    }
+                }
+            }
+        };
+        let answer = match answer {
             Ok(bytes) => Answer::decode(&bytes).map_err(|e| NetError::Refused(e.to_string()))?,
             Err(NetError::StreamReset(ErrorCode::RefusedStream)) => {
                 return Err(PunchError::HostDisabled)
@@ -2195,7 +2211,12 @@ impl Puncher {
                     to,
                     Instant::now() + Duration::from_millis(ATTEMPT_DEADLINE_MS),
                 );
-                let Ok(config) = client_config(&key, host_pin) else {
+                let Some(rtt_ms) = attempt.punch_rtt_ms(to) else {
+                    continue;
+                };
+                let Ok(config) =
+                    client_config_with_rtt(&key, host_pin, Duration::from_millis(rtt_ms))
+                else {
                     continue;
                 };
                 let delays = lock(&self.hooks)

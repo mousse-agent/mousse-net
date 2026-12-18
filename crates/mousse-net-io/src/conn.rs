@@ -1575,12 +1575,19 @@ impl Driver {
         if let Some(frame) = self.before_close.pop_front() {
             return Some(frame);
         }
-        let frame = self
-            .mux
-            .poll_transmit_with_transport(self.clock.mono(), self.watchdog.is_some());
+        let frame = self.mux.poll_transmit_with_transport(
+            self.clock.mono(),
+            self.watchdog.is_some(),
+            self.requested_ping(),
+        );
         // The first `HELLO` is queued before anything else.
         self.own_hello_out |= frame.is_some();
         frame
+    }
+
+    fn requested_ping(&self) -> Option<[u8; 8]> {
+        self.ping_generation
+            .filter(|_| self.pings.iter().any(|reply| !reply.is_closed()))
     }
 
     /// Close with `UNSUPPORTED_VERSION`. The peer learns this side's newest
@@ -1642,7 +1649,8 @@ impl Driver {
             return;
         }
         let timeout = if transport_busy {
-            self.mux.on_timeout_with_transport(mono, true)
+            self.mux
+                .on_timeout_with_transport(mono, true, self.requested_ping())
         } else {
             self.mux.on_timeout(mono)
         };
@@ -2320,6 +2328,7 @@ impl Driver {
                     self.watchdog = None;
                 }
                 if self.ping_generation == self.mux.last_pong() {
+                    self.ping_generation = None;
                     for reply in self.pings.drain(..) {
                         let _ = reply.send(());
                     }
@@ -3387,6 +3396,24 @@ mod tests {
         fn send(&self) {
             self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_requested_quic_ping_follows_pending_writes_without_waiting_for_transport_acks() {
+        let path = FakePath::default();
+        let (conn, mut peer, _valve) = quic_path(&path).await;
+        let stream = conn
+            .open_stream(PriorityClass::Interactive, "rpc")
+            .await
+            .unwrap();
+        path.send();
+        stream.writer.write(b"before ping").await.unwrap();
+
+        let ping = tokio::spawn(async move { conn.ping(Duration::from_millis(100)).await });
+        assert!(peer.read_until(|f| matches!(f, Frame::Ping { .. })).await);
+        assert_eq!(data_of(&peer.frames), [b"before ping".as_slice()]);
+        peer.flush().await;
+        assert!(ping.await.unwrap());
     }
 
     const DEAD_PATH_MS: u64 = 500;

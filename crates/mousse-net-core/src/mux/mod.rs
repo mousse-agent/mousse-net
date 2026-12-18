@@ -786,15 +786,17 @@ impl Mux {
     /// The next frame to write, if any. Control frames first, then
     /// interactive streams, then bulk; round-robin within a class.
     pub fn poll_transmit(&mut self, now: Millis) -> Option<Vec<u8>> {
-        self.poll_transmit_with_transport(now, false)
+        self.poll_transmit_with_transport(now, false, None)
     }
 
-    /// As [`Mux::poll_transmit`], deferring challenges while the
-    /// transport still has writes in flight.
+    /// As [`Mux::poll_transmit`], deferring automatic challenges while the
+    /// transport still has writes in flight. An explicit challenge can
+    /// follow those writes into the ordered transport.
     pub fn poll_transmit_with_transport(
         &mut self,
         now: Millis,
         in_flight: bool,
+        requested_ping: Option<[u8; 8]>,
     ) -> Option<Vec<u8>> {
         if self.goaway_sent {
             return None;
@@ -810,7 +812,7 @@ impl Mux {
                 .next_stream_frame(PriorityClass::Interactive, now)
                 .or_else(|| self.next_stream_frame(PriorityClass::Bulk, now))
                 .or_else(|| {
-                    if in_flight || self.has_outbound() {
+                    if (in_flight && self.pending_ping != requested_ping) || self.has_outbound() {
                         return None;
                     }
                     self.pending_ping
@@ -968,7 +970,7 @@ impl Mux {
 
     /// Run timers while there is no external transport activity.
     pub fn on_timeout(&mut self, now: Millis) -> Result<(), MuxError> {
-        self.on_timeout_with_transport(now, false)
+        self.on_timeout_with_transport(now, false, None)
     }
 
     /// Defer mux probes while outbound transport progress is being watched.
@@ -976,6 +978,7 @@ impl Mux {
         &mut self,
         now: Millis,
         in_flight: bool,
+        requested_ping: Option<[u8; 8]>,
     ) -> Result<(), MuxError> {
         if self.is_closing() {
             return Ok(());
@@ -985,7 +988,9 @@ impl Mux {
             // single QUIC stream. Probe again once ACKs settle the writes.
             if let Liveness::Probing { since, .. } = self.liveness {
                 self.liveness = Liveness::Waiting { since, from: now };
-                self.outstanding_ping = None;
+                if self.outstanding_ping.map(|(opaque, _)| opaque) != requested_ping {
+                    self.outstanding_ping = None;
+                }
             }
             self.wake_probe_sent = false;
             self.last_received = now;
@@ -1437,13 +1442,13 @@ mod tests {
             },
         ] {
             assert_eq!(
-                m.poll_transmit_with_transport(Millis(1), true),
+                m.poll_transmit_with_transport(Millis(1), true, None),
                 Some(expected.encode())
             );
         }
-        assert_eq!(m.poll_transmit_with_transport(Millis(2), true), None);
+        assert_eq!(m.poll_transmit_with_transport(Millis(2), true, None), None);
         assert_eq!(
-            m.poll_transmit_with_transport(Millis(3), false),
+            m.poll_transmit_with_transport(Millis(3), false, None),
             Some(Frame::Ping { opaque }.encode())
         );
     }
