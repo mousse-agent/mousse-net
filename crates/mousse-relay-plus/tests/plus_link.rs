@@ -324,6 +324,31 @@ async fn a_stop_waits_no_longer_than_the_final_report_wait_when_plus_is_down() {
     assert!(!r.rt.with(|h, _| h.stop_reported()));
 }
 
+/// A final report wait of 0 stops at once: no stopping snapshot is posted,
+/// even to a Plus that would take seconds to answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zero_final_report_wait_stops_at_once() {
+    let plus = TestIssuerStandIn::start(11).await;
+    let lim = limits()
+        .with_overrides(&[("RELAY_FINAL_REPORT_WAIT_MS", 0)])
+        .unwrap();
+    let r = start(&plus, lim, 1);
+    wait_for("boot", || r.rt.with(|h, _| h.clock().is_set())).await;
+    plus.set_delay_ms(5_000);
+    let asked = Instant::now();
+    r.stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), r.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        asked.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert!(!r.rt.with(|h, _| h.stop_reported()));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_answer_sets_no_clock_and_no_lease_is_taken_until_a_quick_one() {
     let plus = TestIssuerStandIn::start(8).await;

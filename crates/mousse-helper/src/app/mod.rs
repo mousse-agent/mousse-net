@@ -560,6 +560,7 @@ impl App {
         tokio::spawn(paths::keep_connected(shared.clone(), kicks));
         tokio::spawn(changes::forward_renewals(shared.clone()));
         tokio::spawn(watch_served(shared.clone()));
+        tokio::spawn(engine_ops::forward_asks(shared.clone()));
         // Phase 4's mailbox reads pair secrets and the manifest from here.
         shared
             .engine
@@ -632,8 +633,9 @@ impl App {
             fields["role"] = json!(g.role.as_str());
         }
         let shown = route_words(&fields["route"]);
+        let conn_id = conn.conn_id();
         let no = self.shared.add_conn(conn, true, fields).ok()?;
-        applog::line(format!("connected {peer} (in) {shown}"));
+        applog::line(format!("connected {peer} (in) {shown} conn_id={conn_id}"));
         Some(no)
     }
 
@@ -1030,7 +1032,11 @@ impl Shared {
                 tokio::spawn(async move { relay::drop_companion(&shared, no).await });
             }
         }
-        applog::line(format!("closed {}: {reason}", short_id(&entry.identity)));
+        applog::line(format!(
+            "closed {}: {reason} conn_id={}",
+            short_id(&entry.identity),
+            entry.conn.conn_id()
+        ));
     }
 
     /// A new stream on connection `no`. Returns its handle, or `None` if

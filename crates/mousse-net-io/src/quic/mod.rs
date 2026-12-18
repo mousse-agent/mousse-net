@@ -17,9 +17,13 @@ mod admit;
 pub mod outer;
 mod pipe;
 pub mod socket;
+pub mod trace;
 
 pub use admit::{Admission, Admitted, SourceHold};
 pub use outer::{OuterKey, OuterPin, OuterPins};
 pub use pipe::{describe_lost, QuicPipe};
 pub use quinn;
-pub use socket::{Datagram, Inbound, Rebound, Socket, SocketConfig, SocketError};
+pub use socket::{
+    CloseSink, Datagram, Inbound, QuicWatch, Rebound, Socket, SocketConfig, SocketError,
+};
+pub use trace::{CloseSummary, RemoteTrace};

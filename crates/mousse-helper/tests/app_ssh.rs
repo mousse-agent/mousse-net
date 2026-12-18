@@ -833,7 +833,17 @@ fn the_pipe_ends_when_the_helper_closes() {
     let fx = Fx::new("ending");
     let r = fx.remote("b", RemoteOpts::default());
     fx.hosts(&[("box", r.port())]);
-    let (_a_end, mut a) = fx.caller("endinga", &[]);
+    // A's own liveness probe must not close the path inside the bound
+    // below, or a pipe that outlives its helper would go unnoticed (the
+    // `pipe-outlives-helper` control passed at ~5 s through the default
+    // 1 s probe plus 4 s pong wait). Only the pipe ending may close it.
+    let (_a_end, mut a) = fx.caller(
+        "endinga",
+        &[
+            ("LIVENESS_CALL_PROBE_MS", "15000"),
+            ("LIVENESS_PONG_WAIT_MS", "30000"),
+        ],
+    );
     let (b_end, mut b, _) = host_for(&mut a, "endingb");
     r.publish(&[(SEL, &b_end.dir, true)]);
     let route = resolve(&mut a, "box");

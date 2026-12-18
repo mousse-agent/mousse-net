@@ -177,6 +177,7 @@ pub mod account;
 pub mod authz;
 pub mod cbor;
 pub mod codes;
+pub mod conn_id;
 pub mod control;
 pub mod cpace;
 pub mod grants;
@@ -209,7 +210,7 @@ pub const PROTOCOL_VERSION: u64 = 1;
 /// Minor protocol version this build speaks. Peers exchange it in `HELLO`
 /// and use the lower of the two. The current and previous minor versions are
 /// supported.
-pub const PROTOCOL_MINOR_VERSION: u64 = 4;
+pub const PROTOCOL_MINOR_VERSION: u64 = 5;
 
 /// The minor version from which a caller passes application streams its
 /// host opens to its application, which serves them under the caller's own

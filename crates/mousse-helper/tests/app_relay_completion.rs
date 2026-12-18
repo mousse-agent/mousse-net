@@ -896,10 +896,11 @@ fn a_stalled_older_keys_exchange_does_not_overwrite_a_newer_pair_secret() {
     entry["pair_secret"] = json!(newer_secret);
     std::fs::write(&path, serde_json::to_vec_pretty(&peers_file).unwrap()).unwrap();
 
-    // Release the stalled exchange and let it finish.
-    // With the fix it writes nothing to wait for, so give it time.
+    // Release the stalled exchange and wait until that exchange (the
+    // held one, not any other) has finished: the hook marks it done.
+    let done = a_end.dir.join("held-keys.done");
     std::fs::remove_file(&file).unwrap();
-    std::thread::sleep(Duration::from_millis(1_000));
+    wait_until("the released keys exchange finished", || done.exists());
     // Verify a normal op completes and the newer pair secret stayed intact.
     let _ = a.call("peers.list", json!({}));
     let after = relay_link::relay_peer(&a.dir, &b_id);

@@ -99,3 +99,104 @@ async fn a_caller_below_the_hosts_oldest_minor_never_goes_live() {
         ]
     );
 }
+
+#[tokio::test]
+async fn minor_5_dials_expose_the_role_of_the_authenticated_grant() {
+    use mousse_net_core::grants::Role;
+
+    let host = TestHost::start(new_signer()).await;
+    for (role, can_punch) in [(Role::new("view").unwrap(), false), (Role::owner(), true)] {
+        let signer = new_signer();
+        host.host
+            .add_grant_as(
+                signer.public_key(),
+                "caller".into(),
+                None,
+                Some(role.clone()),
+            )
+            .unwrap();
+        let (hosts, callers) = tokio::io::duplex(1 << 16);
+        let caller = new_caller_with_clock(signer, host.clock.clone());
+        let (accepted, dialled) = within("minor 5 handshake", async {
+            tokio::join!(
+                host.host.accept(hosts),
+                caller.dial(callers, host.identity())
+            )
+        })
+        .await;
+        let accepted = accepted.unwrap();
+        let dialled = dialled.unwrap();
+        assert_eq!(accepted.minor(), Some(5));
+        assert_eq!(accepted.granted_role(), None);
+        assert_eq!(dialled.minor(), Some(5));
+        assert_eq!(dialled.granted_role(), Some(role));
+        assert_eq!(dialled.can_punch(), Some(can_punch));
+    }
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_minor_4_caller_receives_plain_authorized_from_a_minor_5_host() {
+    let host = TestHost::start(new_signer()).await;
+    let signer = new_signer();
+    host.host
+        .add_grant(signer.public_key(), "caller".into(), None)
+        .unwrap();
+    let cert = CertManager::new(signer, host.clock.clone())
+        .current()
+        .unwrap();
+    let (hosts, callers) = tokio::io::duplex(1 << 16);
+    let (accepted, connected) = within("minor 4 TLS", async {
+        tokio::join!(
+            host.host.accept(hosts),
+            tls::connect(
+                callers,
+                &cert,
+                host.identity(),
+                host.clock.clone(),
+                TlsPolicy::default()
+            ),
+        )
+    })
+    .await;
+    let accepted = accepted.unwrap();
+    let (mut pipe, _) = connected.unwrap();
+    let mut mux = Mux::new(MuxRole::Caller, host.clock.mono());
+    mux.send_control(
+        ControlMessage::Hello {
+            major_version: VersionSupport::LOCAL.major,
+            minor_version: 4,
+        }
+        .encode(),
+    )
+    .unwrap();
+    while let Some(frame) = mux.poll_transmit(host.clock.mono()) {
+        pipe.write_all(&frame).await.unwrap();
+    }
+    pipe.flush().await.unwrap();
+
+    let mut messages = Vec::new();
+    let mut buf = [0; 4096];
+    while messages.len() < 2 {
+        let count = within("host authorization", pipe.read(&mut buf))
+            .await
+            .unwrap();
+        assert_ne!(count, 0);
+        for event in mux.receive(&buf[..count], host.clock.mono()).unwrap() {
+            if let MuxEvent::Control(bytes) = event {
+                messages.push(ControlMessage::decode_at(&bytes, 4).unwrap());
+            }
+        }
+    }
+    assert_eq!(accepted.minor(), Some(4));
+    assert_eq!(
+        messages,
+        [
+            ControlMessage::hello(),
+            ControlMessage::Authorized {
+                state: AuthorizedState::Live
+            },
+        ]
+    );
+    host.stop().await;
+}

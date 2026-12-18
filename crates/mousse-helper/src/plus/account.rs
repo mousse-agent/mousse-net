@@ -1400,8 +1400,19 @@ pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
         });
     }
     loop {
+        plus.while_unlinked(|| sign_out(&engine, &account));
+        if !plus.wait_linked().await {
+            return;
+        }
+        let Some(gen) = plus.link_generation() else {
+            continue;
+        };
         let started = Instant::now();
-        let next = match round(&engine, &plus, &account).await {
+        let answer = round(&engine, &plus, &account).await;
+        if plus.link_generation() != Some(gen) {
+            continue;
+        }
+        let next = match answer {
             Ok(next) => {
                 backoff.reset();
                 next
@@ -1409,10 +1420,6 @@ pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
             // The link moved on while the round waited: start again under
             // the link held now.
             Err(e) if is_moved(&e) => Next::Again(true),
-            Err(e) if e.is_signed_out() => {
-                sign_out(&engine, &account);
-                Next::Wait(poll)
-            }
             Err(e) if e.is_unsupported() => {
                 account.set_state(State::Unsupported);
                 Next::Wait(unsupported)
@@ -1427,7 +1434,10 @@ pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
             Next::Again(changed) => pause_after(changed, started.elapsed(), poll),
             Next::Wait(d) => d,
         };
-        tokio::time::sleep(wait).await;
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = plus.link_ended(gen) => {}
+        }
     }
 }
 
@@ -1553,13 +1563,12 @@ fn expire(engine: &Engine, account: &Account, epoch: u64, deadline: (u64, u64)) 
     if !ended {
         return;
     }
-    {
-        let mut t = account.timing();
-        if t.epoch != epoch || t.deadline != Some(deadline) {
-            return;
-        }
-        t.installed = None;
+    status_pause_for_tests();
+    let mut timing = account.timing();
+    if timing.epoch != epoch || timing.deadline != Some(deadline) {
+        return;
     }
+    timing.installed = None;
     *account.view.lock().unwrap_or_else(|e| e.into_inner()) = None;
     applog::line("account trust: the device list ran out on the monotonic clock");
     let mut s = account.status.lock().unwrap_or_else(|e| e.into_inner());
@@ -1569,11 +1578,29 @@ fn expire(engine: &Engine, account: &Account, epoch: u64, deadline: (u64, u64)) 
     s.not_after = None;
 }
 
+// Pause after the host expires the grants and before publishing the status.
+fn status_pause_for_tests() {
+    #[cfg(debug_assertions)]
+    if let Some(marker) = std::env::var_os("MOUSSE_HELPER_TEST_ACCOUNT_STATUS_PAUSE") {
+        let marker = PathBuf::from(marker);
+        if marker.exists() {
+            let _ = std::fs::write(marker.with_extension("reached"), b"");
+        }
+        let until = Instant::now() + Duration::from_secs(20);
+        while marker.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 /// This computer's account grants end (signed out, unlinked, account
 /// closed, a new key chain): every account grant goes now.
 fn leave(engine: &Engine, account: &Account, state: State) {
     drop_grants(engine, account, true);
     let mut s = account.status.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(state, State::SignedOut) {
+        s.account = None;
+    }
     s.state = state;
     s.members.clear();
     s.order = None;
@@ -1902,6 +1929,10 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
             // up the next list (and so the next revocation).
             account.provision.notify_one();
             if installed {
+                let timing = account.timing();
+                if timing.epoch != bound.epoch || timing.installed.is_none() {
+                    return Err(moved());
+                }
                 // Approvals are fetched on their own worker: never in the
                 // way of the next list (and so the next revocation).
                 let mut view = account.view.lock().unwrap_or_else(|e| e.into_inner());
@@ -1961,23 +1992,25 @@ async fn first_use(bound: &Bound<'_>) -> Result<KeyPin, Failure> {
 /// from the list polling.
 async fn provision(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
     let mut backoff = Backoff::new(&super::settings());
-    loop {
-        match sync_slots(&engine, &plus, &account).await {
+    while plus.wait_linked().await {
+        let Some(gen) = plus.link_generation() else {
+            continue;
+        };
+        let wait = match sync_slots(&engine, &plus, &account).await {
             Ok(()) => {
                 backoff.reset();
-                tokio::select! {
-                    _ = account.provision.notified() => {}
-                    // A manifest change (a relay rotation) needs new slots.
-                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-                }
+                // A manifest change (a relay rotation) needs new slots.
+                Duration::from_secs(30)
             }
             Err(e) => {
                 applog::line(format!("account trust: directory slots: {e}"));
-                tokio::select! {
-                    _ = account.provision.notified() => {}
-                    _ = tokio::time::sleep(e.retry_after().unwrap_or_else(|| backoff.next())) => {}
-                }
+                e.retry_after().unwrap_or_else(|| backoff.next())
             }
+        };
+        tokio::select! {
+            () = account.provision.notified() => {}
+            () = tokio::time::sleep(wait) => {}
+            () = plus.link_ended(gen) => {}
         }
     }
 }
@@ -2324,6 +2357,10 @@ fn apply(
         })
         .collect();
     {
+        let timing = account.timing();
+        if timing.epoch != epoch || !still() {
+            return false;
+        }
         let mut s = account.status.lock().unwrap_or_else(|e| e.into_inner());
         s.state = State::Active;
         s.order = Some(list.order);
@@ -2357,10 +2394,14 @@ fn apply(
 /// other failure waits for the next turn.
 async fn fetch_shared(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
     let every = Duration::from_secs(crate::limits::helper().plus_account_poll_secs() * 6);
-    loop {
+    while plus.wait_linked().await {
+        let Some(gen) = plus.link_generation() else {
+            continue;
+        };
         tokio::select! {
             () = account.fetch.notified() => {}
             () = tokio::time::sleep(every) => {}
+            () = plus.link_ended(gen) => continue,
         }
         let view = {
             let mut view = account.view.lock().unwrap_or_else(|e| e.into_inner());
@@ -2381,7 +2422,11 @@ async fn fetch_shared(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account
             continue;
         }
         let endpoint = me.endpoint.0;
-        let still = || plus.endpoint_id() == Some(endpoint) && engine.host.account_epoch() == epoch;
+        let still = || {
+            plus.link_generation() == Some(gen)
+                && plus.endpoint_id() == Some(endpoint)
+                && engine.host.account_epoch() == epoch
+        };
         match plus.account_approvals_for(endpoint, &still).await {
             Ok(a) => {
                 shared.set_supported(true);

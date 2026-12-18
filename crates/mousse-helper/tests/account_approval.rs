@@ -1,9 +1,9 @@
 //! Account phones need Allow on each computer (docs/account-trust-design.md
 //! §15), against the Plus stand-in: a phone new to this computer is asked
 //! about with the device approval card, gets the chosen role, and keeps it
-//! across lists and restarts; "Not now", Block, leaving the account and
-//! `account_auto_allow` do what the design says. These run with account
-//! access at its default (on).
+//! across lists and restarts; "Not now", Block and leaving the account do
+//! what the design says, and nothing grants a phone without one Allow.
+//! These run with account access at its default (on).
 
 #[path = "common/account_device.rs"]
 mod account_device;
@@ -184,6 +184,10 @@ fn an_account_phone_is_allowed_with_each_role_and_kept_across_restarts() {
     wait_grant(&mut app, &client_phone, "edited phone after restart", |g| {
         g.is_some_and(|g| g["role"] == "owner")
     });
+    assert_eq!(
+        grant_of(&mut app, &client_phone).unwrap()["grant"],
+        g["grant"]
+    );
     assert!(pending(&mut app).is_empty());
     assert!(app.events("approval").is_empty());
 }
@@ -362,40 +366,34 @@ fn an_allowed_phone_that_leaves_loses_access_and_asks_again() {
     assert!(grant_of(&mut app, &phone.identity).is_none());
 }
 
-/// `account_auto_allow` grants its role with no card; off again, a phone
-/// with no choice asks.
+/// There is no auto-allow (account trust §15): the old op is unknown,
+/// status shows no setting, and a new phone gets no grant until Allow.
 #[test]
-fn auto_allow_grants_its_role_without_a_card() {
+fn every_account_phone_waits_for_one_explicit_allow() {
     let standin = PlusStandIn::start();
-    let end = Endpoint::init("account-auto");
+    let end = Endpoint::init("account-explicit");
     let mut app = computer(&end, &standin);
-    let set = app.call("account.auto_allow", json!({"role": "client"}));
-    assert_eq!(set["autoAllow"], "client");
-    assert_eq!(app.call("account.status", json!({}))["autoAllow"], "client");
+    let set = app.request("account.auto_allow", json!({"role": "client"}));
+    assert_eq!(set["error"], "unknown_op", "{set}");
+    assert!(app
+        .call("account.status", json!({}))
+        .get("autoAllow")
+        .is_none());
     let phone = device(&standin, AccountKind::ClientApp).identity;
-    wait_grant(&mut app, &phone, "auto-allowed", |g| {
-        g.is_some_and(|g| g["source"] == "account" && g["role"] == "client")
-    });
-    assert!(app.events("approval").is_empty());
-    // Off: the phone has no choice, so it asks at the next list.
-    let off = app.call("account.auto_allow", json!({"role": null}));
-    assert!(off["autoAllow"].is_null());
     asked(&app, &phone);
-    wait_grant(&mut app, &phone, "access ends", |g| g.is_none());
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(grant_of(&mut app, &phone).is_none());
 }
 
-/// With account access off, `account.auto_allow` is refused and status
-/// shows no setting.
+/// With account access off, the account ops are refused and status shows
+/// the access off.
 #[test]
-fn auto_allow_is_refused_with_account_access_off() {
+fn account_ops_are_refused_with_account_access_off() {
     let end = Endpoint::init("account-off");
     let mut app = end.app("account", &[]);
     app.hello();
     let status = app.call("account.status", json!({}));
     assert_eq!(status["state"], "off");
-    assert!(status.get("autoAllow").is_none(), "{status}");
-    let set = app.request("account.auto_allow", json!({"role": "owner"}));
-    assert_eq!(set["error"], "account_off", "{set}");
     let unblock = app.request("account.unblock", json!({"identity": "00"}));
     assert_eq!(unblock["error"], "account_off", "{unblock}");
 }

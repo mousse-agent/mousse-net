@@ -2,7 +2,7 @@
 //! §1.4 steps 8 and 9, §1.6). The check `pair-with-ip.helper` runs this
 //! file.
 //!
-//! Two helpers on loopback. Pair with IP needs wire minor 4, this build's;
+//! Two helpers on loopback. Pair with IP needs wire minor 4 or later;
 //! a helper lowered to minor 3 (`MOUSSE_NET_TEST_HELLO_MINOR=3`, as an
 //! older build) answers every Pair with IP operation `unsupported`. A debug
 //! helper takes loopback as a local network address, so the `lan` way
@@ -20,7 +20,7 @@ const MINOR3: &[(&str, &str)] = &[("TEST_HELLO_MINOR", "3")];
 /// The same for a CLI command.
 const CLI_MINOR3: &[(&str, &str)] = &[("MOUSSE_NET_TEST_HELLO_MINOR", "3")];
 
-/// A host A and a joiner B at minor 4. Apps drop before their directories.
+/// A host A and a joiner B at the current minor. Apps drop before their directories.
 struct Rig {
     a: App,
     b: App,
@@ -484,10 +484,10 @@ fn at_minor_3_every_pair_with_ip_op_is_unsupported() {
 }
 
 /// A 1.2 app learns Pair with IP and its name dialling from `hello`: both
-/// features are listed at minor 4, and neither by a helper lowered to
+/// features are listed from minor 4, and neither by a helper lowered to
 /// minor 3, which answers the ops `unsupported`.
 #[test]
-fn hello_lists_pair_with_ip_only_at_minor_4() {
+fn hello_lists_pair_with_ip_from_minor_4() {
     let end = Endpoint::init("pip-feat");
     for (env, listed) in [(&[][..], true), (MINOR3, false)] {
         let mut a = end.app("hostA", env);
@@ -504,10 +504,10 @@ fn hello_lists_pair_with_ip_only_at_minor_4() {
     }
 }
 
-/// At minor 4 a ticket invitation's approval is the 1.1 one: no `kind`,
+/// A ticket invitation's approval is the 1.1 one: no `kind`,
 /// `state` or `decision`, and one answer ends it.
 #[test]
-fn ticket_approvals_are_unchanged_at_minor_4() {
+fn ticket_approvals_are_unchanged() {
     let mut r = rig("pip-tkt", &[]);
     let joined = pair_apps(&mut r.a, &mut r.b);
     for field in ["kind", "state", "decision", "answer_by"] {
@@ -562,7 +562,7 @@ fn the_cli_pairs_with_the_code_typed_at_a_prompt() {
     drop(serve);
 }
 
-/// A host A and a joiner B at minor 4, B with `b_env` besides.
+/// A host A and a joiner B at the current minor, with extra settings for B.
 fn rig_with(tag: &str, b_env: &[(&str, &str)]) -> Rig {
     let a_end = Endpoint::init(&format!("{tag}a"));
     let b_end = Endpoint::init(&format!("{tag}b"));

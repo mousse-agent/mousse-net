@@ -473,6 +473,12 @@ impl<P> Step1<P> {
         self.probe = Some(probe);
         self
     }
+
+    /// The inner session's log id, as
+    /// [`Connection::conn_id`](crate::Connection::conn_id) once admitted.
+    pub fn conn_id(&self) -> mousse_net_core::conn_id::ConnId {
+        self.handshake.conn_id
+    }
 }
 
 /// A search that found its host ([`Caller::search_step1`]): the candidate
@@ -1191,6 +1197,7 @@ where
                 conn,
                 peer: handshake.peer.identity,
                 kx_group: handshake.kx_group,
+                conn_id: handshake.conn_id,
                 deadline,
                 clock: self.clock.clone(),
                 limits: self.limits,

@@ -400,6 +400,7 @@ impl Raw {
                     Ok(ControlMessage::Authorized { state }) => {
                         return Ok(format!("{state:?}").to_lowercase())
                     }
+                    Ok(ControlMessage::AuthorizedRole { .. }) => return Ok("live".into()),
                     Ok(_) => {}
                     Err(e) => return Err(format!("bad control {e:?}")),
                 },
@@ -471,6 +472,7 @@ fn control_word(m: &ControlMessage) -> String {
     match m {
         ControlMessage::Hello { .. } => "hello".into(),
         ControlMessage::Authorized { state } => format!("authorized:{state:?}").to_lowercase(),
+        ControlMessage::AuthorizedRole { .. } => "authorized:live".into(),
         other => format!("{other:?}"),
     }
 }

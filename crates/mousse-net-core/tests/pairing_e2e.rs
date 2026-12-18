@@ -108,7 +108,9 @@ fn type_name(m: &ControlMessage) -> &'static str {
         ControlMessage::CodeAbort { .. } => "CODE_ABORT",
         ControlMessage::Paired { .. } => "PAIRED",
         ControlMessage::JoinDirect { .. } => "JOIN_DIRECT",
-        ControlMessage::AuthorizedDirect { .. } => "AUTHORIZED",
+        ControlMessage::AuthorizedDirect { .. } | ControlMessage::AuthorizedRole { .. } => {
+            "AUTHORIZED"
+        }
     }
 }
 

@@ -143,6 +143,33 @@ struct OpenInvite {
     expires_at: u64,
 }
 
+/// The registration or trusted directory that identified a relay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelaySource {
+    MousseId,
+    UserConfigured,
+}
+
+impl RelaySource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::MousseId => "mousse_id",
+            Self::UserConfigured => "user_configured",
+        }
+    }
+}
+
+struct FleetRelay {
+    key: PublicKey,
+    region: String,
+    endpoints: Vec<String>,
+}
+
+struct FleetSnapshot {
+    endpoint: [u8; 16],
+    by_id: HashMap<RelayId, FleetRelay>,
+}
+
 /// The relay side of one app channel.
 pub struct State {
     seed: Result<Zeroizing<[u8; 32]>, String>,
@@ -167,6 +194,8 @@ pub struct State {
     sessions: Mutex<HashMap<String, HashSet<u64>>>,
     /// The hosted relays' registrations (Phase 4).
     hosted: Mutex<hosted::Runtime>,
+    fleet: Mutex<Option<FleetSnapshot>>,
+    fleet_refresh: tokio::sync::Mutex<Option<([u8; 16], tokio::time::Instant)>>,
 }
 
 fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -187,6 +216,7 @@ fn now() -> u64 {
 
 impl State {
     pub fn new(info: &AppInfo) -> Self {
+        mousse_net_io::conn::set_stream_refusal_log(applog::line);
         let seed = info.relay_seed.clone();
         if let Err(e) = &seed {
             applog::line(format!("relays are off: the relay seed failed ({e})"));
@@ -209,6 +239,8 @@ impl State {
             bulk: tokio::sync::Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             hosted: Mutex::new(hosted::Runtime::default()),
+            fleet: Mutex::new(None),
+            fleet_refresh: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -416,6 +448,8 @@ fn status_json(shared: &Shared, relay: &OwnRelay) -> Value {
     let granted = listed_callers(shared).0.len().min(listed);
     json!({
         "id": relay.relay,
+        "relay_key": relay.relay_key,
+        "relay_source": RelaySource::UserConfigured.as_str(),
         "endpoint": relay.endpoint,
         "destination": destination,
         "state": st.state,
@@ -467,6 +501,8 @@ pub async fn run(shared: Arc<Shared>) {
     rebuild_manifest(&shared);
     let mut removals = shared.removal.removed();
     let mut tick = tokio::time::interval(crate::limits::ms(limits().via_relay_check_ms()));
+    let mut fleet = tokio::time::interval(Duration::from_secs(limits().plus_fleet_refresh_secs()));
+    fleet.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             changed = removals.changed() => {
@@ -475,12 +511,81 @@ pub async fn run(shared: Arc<Shared>) {
                 }
                 on_removal(&shared).await;
             }
+            _ = fleet.tick() => {
+                tokio::spawn(refresh_fleet(shared.clone()));
+            }
             _ = tick.tick() => {
+                // The helper can become linked between fleet ticks.
+                if let Some(endpoint) = fleet_endpoint(&shared) {
+                    if shared.relay.fleet_refresh.try_lock().is_ok_and(|last|
+                        last.is_none_or(|(previous, _)| previous != endpoint))
+                    {
+                        tokio::spawn(refresh_fleet(shared.clone()));
+                    }
+                }
                 refresh_allow(&shared);
                 end_overlaps(&shared);
                 renew_manifest(&shared);
             }
         }
+    }
+}
+
+fn fleet_endpoint(shared: &Shared) -> Option<[u8; 16]> {
+    shared.engine.plus()?.endpoint_id()
+}
+
+fn with_fleet<T>(shared: &Shared, read: impl FnOnce(&FleetSnapshot) -> T) -> Option<T> {
+    let endpoint = fleet_endpoint(shared)?;
+    let fleet = guard(&shared.relay.fleet);
+    fleet
+        .as_ref()
+        .filter(|fleet| fleet.endpoint == endpoint)
+        .map(read)
+}
+
+async fn refresh_fleet(shared: Arc<Shared>) {
+    let Some(plus) = shared.engine.plus() else {
+        return;
+    };
+    let Some(endpoint) = plus.endpoint_id() else {
+        return;
+    };
+    let Ok(mut last) = shared.relay.fleet_refresh.try_lock() else {
+        return;
+    };
+    let now = tokio::time::Instant::now();
+    let refresh = Duration::from_secs(limits().plus_fleet_refresh_secs());
+    if last.is_some_and(|(previous, at)| previous == endpoint && now < at + refresh) {
+        return;
+    }
+    *last = Some((endpoint, now));
+    if let Ok(rows) = plus.relays().await {
+        let by_id = rows
+            .into_iter()
+            .filter_map(|(key, region, endpoints)| {
+                let key = PublicKey::from_sec1(&key).ok()?;
+                Some((
+                    RelayId::of(&key),
+                    FleetRelay {
+                        key,
+                        region,
+                        endpoints,
+                    },
+                ))
+            })
+            .collect();
+        if plus.endpoint_id() == Some(endpoint) {
+            *guard(&shared.relay.fleet) = Some(FleetSnapshot { endpoint, by_id });
+        }
+    }
+}
+
+fn route_source(shared: &Shared, relay: &RelayId, configured: bool) -> Option<RelaySource> {
+    if with_fleet(shared, |fleet| fleet.by_id.contains_key(relay)).unwrap_or(false) {
+        Some(RelaySource::MousseId)
+    } else {
+        configured.then_some(RelaySource::UserConfigured)
     }
 }
 
@@ -689,9 +794,9 @@ async fn hold(
             }
             Some(event) = events.recv() => match event {
                 TargetEvent::Incoming { circuit, class, caller, pipe } => {
-                    tokio::spawn(accept_incoming(
+                    tokio::spawn(accept_incoming_with_source(
                         shared.clone(),
-                        relay.to_owned(),
+                        (relay.to_owned(), RelaySource::UserConfigured),
                         salt.to_owned(),
                         circuit,
                         caller.is_none(),
@@ -768,10 +873,32 @@ fn note_relay_key(shared: &Arc<Shared>, relay: &str, key: Option<PublicKey>) {
     }
 }
 
-/// A spliced circuit: the host side of a peer session runs on it.
+/// A spliced circuit from a managed registration.
 async fn accept_incoming(
     shared: Arc<Shared>,
     relay: String,
+    salt: String,
+    circuit: [u8; 16],
+    join: bool,
+    class: Class,
+    pipe: Box<WsPipe>,
+) {
+    accept_incoming_with_source(
+        shared,
+        (relay, RelaySource::MousseId),
+        salt,
+        circuit,
+        join,
+        class,
+        pipe,
+    )
+    .await;
+}
+
+/// A spliced circuit from a registration pinned to this relay identity.
+async fn accept_incoming_with_source(
+    shared: Arc<Shared>,
+    (relay, source): (String, RelaySource),
     salt: String,
     circuit: [u8; 16],
     join: bool,
@@ -845,7 +972,13 @@ async fn accept_incoming(
     let no = app
         .inbound_on(
             conn,
-            json!({"kind": "relay", "class": class, "destination": destination}),
+            json!({
+                "kind": "relay",
+                "class": class,
+                "destination": destination,
+                "relay": relay,
+                "relay_source": source.as_str(),
+            }),
         )
         .await;
     guard(&shared.relay.join_circuits).remove(&id);
@@ -1645,7 +1778,8 @@ pub async fn ensure_keys(shared: &Arc<Shared>, conn: &Connection) {
         Ok(Err(e)) => return failed(e),
         Err(_) => return failed("no answer in time".into()),
     };
-    crate::peer::crash_point("keys-answered");
+    let held = crate::peer::crash_point("keys-answered");
+    let _done = crate::peer::HoldDone::new("keys-answered", held);
     let Ok(secret) = decode_keys_answer(&answer) else {
         return failed("malformed answer".into());
     };
@@ -1951,6 +2085,22 @@ fn stored_manifest(entry: &PeerRelay, pin: &IdentityPublicKey) -> Option<Manifes
 #[derive(Clone, Debug)]
 pub struct Candidate {
     pub route: RelayRoute,
+    source: Option<RelaySource>,
+}
+
+impl Candidate {
+    fn new(shared: &Shared, route: RelayRoute, configured: bool) -> Self {
+        let source = route_source(shared, &route.relay, configured);
+        Self { route, source }
+    }
+
+    pub(super) fn route_json(&self) -> Value {
+        let mut value = route_json(&self.route, false);
+        if let Some(source) = self.source {
+            value["relay_source"] = json!(source.as_str());
+        }
+        value
+    }
 }
 
 /// The relay routes to try for `pin`, approved and in order: the fresh
@@ -1962,6 +2112,11 @@ pub fn candidates(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
     let t = now();
     let mut fresh = Vec::new();
     let mut stale = Vec::new();
+    let configured: HashSet<_> = entry
+        .ticket_routes
+        .iter()
+        .filter_map(|hint| RelayRoute::parse_hint(hint).map(|route| route.relay))
+        .collect();
     if let Some(m) = stored_manifest(&entry, pin) {
         let is_stale = m.is_stale(t);
         for r in &m.routes {
@@ -1971,12 +2126,14 @@ pub fn candidates(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
                 if !ok {
                     continue;
                 }
+                let is_configured = configured.contains(&route.relay);
+                let candidate = Candidate::new(shared, route, is_configured);
                 if is_stale {
                     if !cfg!(mousse_control = "stale-manifest-dropped") {
-                        stale.push(Candidate { route });
+                        stale.push(candidate);
                     }
                 } else {
-                    fresh.push(Candidate { route });
+                    fresh.push(candidate);
                 }
             }
         }
@@ -1986,7 +2143,7 @@ pub fn candidates(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
             if approved(shared, pin, &route.endpoint.destination())
                 && !fresh.iter().any(|c| c.route == route)
             {
-                fresh.push(Candidate { route });
+                fresh.push(Candidate::new(shared, route, true));
             }
         }
     }
@@ -2001,7 +2158,7 @@ pub fn candidates(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
 /// the key before this device stored the pair secret, and then holds the
 /// tag no more. Nothing is admitted into the host's session here.
 struct RouteTries {
-    route: RelayRoute,
+    candidate: Candidate,
     class: Class,
     key: Arc<RelayClientKey>,
     join_tag: Option<Zeroizing<[u8; 32]>>,
@@ -2014,9 +2171,10 @@ impl RouteTries {
     async fn new(
         shared: &Shared,
         pin: &IdentityPublicKey,
-        route: &RelayRoute,
+        candidate: Candidate,
         class: Class,
     ) -> Result<Self, NetError> {
+        let route = &candidate.route;
         // Every dial, a bulk companion's too, needs the approval as it is now.
         let destination = route.endpoint.destination();
         if !cfg!(mousse_control = "manifest-unapproved") && !approved(shared, pin, &destination) {
@@ -2035,7 +2193,7 @@ impl RouteTries {
             return Err(NetError::Relay(RelayError::Unreachable));
         }
         Ok(Self {
-            route: route.clone(),
+            candidate,
             class,
             key,
             join_tag,
@@ -2051,7 +2209,7 @@ impl RouteTries {
         pin: &IdentityPublicKey,
     ) -> Option<Result<RelayPassed, NetError>> {
         let addr = self.addrs.next()?;
-        let route = &self.route;
+        let route = &self.candidate.route;
         // With direct QUIC on, offer relay v2 so the leg gets an observe
         // token for the punch (§2).
         let called = mousse_net_io::relay::dial_call_as(
@@ -2091,7 +2249,7 @@ impl RouteTries {
             passed,
             token,
             started,
-            route: self.route.clone(),
+            candidate: self.candidate.clone(),
         }))
     }
 }
@@ -2104,13 +2262,13 @@ pub struct RelayPassed {
     /// The leg's observe token, for the punch.
     token: Option<mousse_net_io::relay::ObserveToken>,
     started: tokio::time::Instant,
-    route: RelayRoute,
+    candidate: Candidate,
 }
 
 impl RelayPassed {
-    /// The relay route it came through.
-    pub fn route(&self) -> &RelayRoute {
-        &self.route
+    /// The relay route that passed the handshake.
+    pub fn candidate(&self) -> &Candidate {
+        &self.candidate
     }
 }
 
@@ -2159,7 +2317,13 @@ pub async fn dial_route(
     route: &RelayRoute,
     class: Class,
 ) -> Result<Connection, NetError> {
-    let mut tries = RouteTries::new(shared, pin, route, class).await?;
+    let mut tries = RouteTries::new(
+        shared,
+        pin,
+        Candidate::new(shared, route.clone(), false),
+        class,
+    )
+    .await?;
     let mut last = NetError::Relay(RelayError::Unreachable);
     while let Some(tried) = tries.next(shared, pin).await {
         let done = match tried {
@@ -2213,7 +2377,7 @@ impl RelayTries {
                         .take()
                         .unwrap_or(NetError::Relay(RelayError::Unreachable)));
                 };
-                match RouteTries::new(shared, pin, &c.route, Class::Interactive).await {
+                match RouteTries::new(shared, pin, c, Class::Interactive).await {
                     Ok(tries) => {
                         self.current = Some(tries);
                         self.route_last = NetError::Relay(RelayError::Unreachable);
@@ -2267,13 +2431,13 @@ impl RelayTries {
 pub async fn reach(
     shared: &Shared,
     pin: &IdentityPublicKey,
-) -> Result<(Connection, RelayRoute), NetError> {
+) -> Result<(Connection, Candidate), NetError> {
     let mut tries = RelayTries::new(shared, pin);
     loop {
         let relayed = tries.next(shared, pin).await?;
-        let route = relayed.route.clone();
+        let candidate = relayed.candidate().clone();
         match admit(shared, relayed).await {
-            Ok(conn) => return Ok((conn, route)),
+            Ok(conn) => return Ok((conn, candidate)),
             Err(e) => tries.failed(e)?,
         }
     }
@@ -2670,21 +2834,31 @@ pub fn peer_json(shared: &Shared, pin: &IdentityPublicKey) -> Value {
     let mut seen = HashSet::new();
     let approvals = approvals(shared);
     let pin_hex = hex(pin.as_bytes());
+    let tickets: Vec<_> = entry
+        .ticket_routes
+        .iter()
+        .filter_map(|r| RelayRoute::parse_hint(r))
+        .collect();
     let mut push = |destination: String, relay: &RelayId, from: &str| {
-        if !seen.insert(destination.clone()) {
+        if !seen.insert((destination.clone(), *relay)) {
             return;
         }
         let source = approvals
             .iter()
             .find(|a| a.identity == pin_hex && a.destination == destination)
             .map(|a| a.source.clone());
-        routes.push(json!({
+        let mut route = json!({
             "destination": destination,
             "relay": hex(&relay.0),
             "from": from,
             "approved": approved(shared, pin, &destination),
             "source": source,
-        }));
+        });
+        let configured = tickets.iter().any(|ticket| ticket.relay == *relay);
+        if let Some(relay_source) = route_source(shared, relay, configured) {
+            route["relay_source"] = json!(relay_source.as_str());
+        }
+        routes.push(route);
     };
     if let Some(m) = &manifest {
         for r in &m.routes {
@@ -2693,10 +2867,8 @@ pub fn peer_json(shared: &Shared, pin: &IdentityPublicKey) -> Value {
             }
         }
     }
-    for hint in &entry.ticket_routes {
-        if let Some(r) = RelayRoute::parse_hint(hint) {
-            push(r.endpoint.destination(), &r.relay, "ticket");
-        }
+    for route in &tickets {
+        push(route.endpoint.destination(), &route.relay, "ticket");
     }
     json!({
         "routes": routes,
@@ -2713,6 +2885,29 @@ fn str_field<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     map.get(key).and_then(Value::as_str)
 }
 
+fn list_json(shared: &Shared, id: &Value) -> Value {
+    let relays = shared.relay.files.relays().unwrap_or_default().relays;
+    let list: Vec<Value> = relays.iter().map(|r| status_json(shared, r)).collect();
+    let mut managed = with_fleet(shared, |fleet| {
+        fleet
+            .by_id
+            .iter()
+            .map(|(id, relay)| {
+                json!({
+                    "id": hex(&id.0),
+                    "relay_key": hex(relay.key.as_bytes()),
+                    "relay_source": RelaySource::MousseId.as_str(),
+                    "region": relay.region,
+                    "endpoints": relay.endpoints,
+                })
+            })
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    managed.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    json!({"re": id, "relays": list, "managed_relays": managed, "available": shared.relay.seed().is_ok()})
+}
+
 /// Answer one request in [`OPS`].
 pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, Value>) {
     let reply = match op {
@@ -2724,9 +2919,15 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
             _ => error(&id, "bad_link", "That isn't a relay link"),
         },
         "relay.list" => {
-            let relays = shared.relay.files.relays().unwrap_or_default().relays;
-            let list: Vec<Value> = relays.iter().map(|r| status_json(shared, r)).collect();
-            json!({"re": id, "relays": list, "available": shared.relay.seed().is_ok()})
+            if fleet_endpoint(shared).is_some() && with_fleet(shared, |_| ()).is_none() {
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    refresh_fleet(shared.clone()).await;
+                    shared.event(list_json(&shared, &id));
+                });
+                return;
+            }
+            list_json(shared, &id)
         }
         "relay.remove" => match str_field(map, "relay") {
             Some(relay) => remove_relay(shared, &id, relay),

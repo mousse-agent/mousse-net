@@ -494,6 +494,9 @@ pub async fn run_funded(
     events: mpsc::UnboundedSender<Json>,
     clock: Arc<dyn mousse_net_io::Clock>,
 ) {
+    let Some(gen) = plus.link_generation() else {
+        return;
+    };
     let mut book = Book::new();
     book.set_funded(funded);
     book.adopt(held.adopted);
@@ -526,7 +529,7 @@ pub async fn run_funded(
                     let got = got.clone();
                     tokio::spawn(async move {
                         let r = plus
-                            .lease(&reg.relay_id, &reg.boot_id, &reg.handle, class)
+                            .lease_for(gen, &reg.relay_id, &reg.boot_id, &reg.handle, class)
                             .await;
                         let _ = got.send((class, r));
                     });
@@ -582,7 +585,7 @@ pub async fn run_funded(
                     let plus = plus.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(wait).await;
-                        let r = plus.lease(&reg.relay_id, &reg.boot_id, &reg.handle, class).await;
+                        let r = plus.lease_for(gen, &reg.relay_id, &reg.boot_id, &reg.handle, class).await;
                         let _ = got.send((class, r));
                     });
                 }
@@ -596,6 +599,12 @@ pub async fn run_funded(
                     "bulk": book.view(Class::Bulk, clock.now().secs()),
                 }));
             }
+            () = plus.link_ended(gen) => {
+                for ids in book.held_ids().chunks(mousse_net_core::relay::msg::RELEASE_MAX) {
+                    let _ = commands.send(RelayCommand::Release(ids.to_vec()));
+                }
+                return;
+            },
             () = commands.closed() => return,
         }
     }

@@ -773,7 +773,7 @@ pub async fn run(
     // background work starts below, once the relay client's pairings are
     // there.
     // Account access off (or no Plus): nothing of it may wait for a later
-    // turn-on, so stored approvals and the auto-allow setting go now
+    // turn-on, so stored approvals go now
     // (docs/account-trust-design.md §15).
     let account_on = plus.is_some() && crate::limits::helper().account_access() == 1;
     if !account_on {

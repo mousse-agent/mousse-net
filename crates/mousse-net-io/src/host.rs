@@ -40,7 +40,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use mousse_net_core::account::{AccountKind, Me, VerifiedList};
+use mousse_net_core::account::{Me, VerifiedList};
 use mousse_net_core::authz::{ConnectionGate, GateState, Traffic, Verdict};
 use mousse_net_core::control::{AuthorizedState, ControlMessage};
 use mousse_net_core::grants::{
@@ -59,7 +59,7 @@ use mousse_net_core::pairing::{
 use mousse_net_core::removal::{self, Decision, Journaled, RemovalId, SignedRemoval};
 use mousse_net_core::{ConnectionId, ErrorCode, Millis, UnixTime};
 use rand_core::CryptoRng;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::admission::StreamAdmission;
 use crate::certs::CertManager;
@@ -486,6 +486,8 @@ struct Inner<F: CodeExchangeFactory> {
     events: mpsc::UnboundedSender<HostEvent>,
     /// Bumped on every change to the grant table ([`Host::grants_changed`]).
     grants_gen: watch::Sender<u64>,
+    /// A device waiting for Allow dialed again ([`Host::account_asked_again`]).
+    account_asks: broadcast::Sender<PendingAccount>,
     /// Run under this lock whenever the grant table changes (Phase 7: the
     /// puncher disarms attempts whose grant is gone or no longer owner).
     grant_hook: Option<GrantHook>,
@@ -596,6 +598,33 @@ where
         if let Some(tx) = self.conns.get(&conn) {
             let _ = tx.send(cmd);
         }
+    }
+
+    fn live_authorization(&self, conn: ConnectionId) -> Option<ControlMessage> {
+        let GateState::Live { grant } = self.gates.get(&conn)?.state() else {
+            return None;
+        };
+        let grant = self
+            .grants
+            .get(*grant)
+            .or_else(|| self.grants.provisional(*grant))?;
+        Some(ControlMessage::AuthorizedRole {
+            role: grant.role.clone(),
+        })
+    }
+
+    fn send_control(&self, conn: ConnectionId, message: ControlMessage) {
+        let message = if matches!(
+            message,
+            ControlMessage::Authorized {
+                state: AuthorizedState::Live
+            }
+        ) {
+            self.live_authorization(conn).unwrap_or(message)
+        } else {
+            message
+        };
+        self.send(conn, Cmd::Control(message));
     }
 
     fn close_conn(&mut self, conn: ConnectionId, code: ErrorCode) {
@@ -970,7 +999,7 @@ where
         let mut persist = false;
         while let Some(action) = queue.pop_front() {
             match action {
-                HostAction::Send { conn, message } => self.send(conn, Cmd::Control(message)),
+                HostAction::Send { conn, message } => self.send_control(conn, message),
                 HostAction::Close { conn, code } => {
                     // Control (tests only): a join-only connection stays
                     // when its invitation ends.
@@ -1075,7 +1104,7 @@ where
         let mut persist = false;
         for action in actions {
             match action {
-                DirectHostAction::Send { conn, message } => self.send(conn, Cmd::Control(message)),
+                DirectHostAction::Send { conn, message } => self.send_control(conn, message),
                 DirectHostAction::Close { conn, code } => {
                     self.holds.remove(&conn);
                     self.close_conn(conn, code);
@@ -1743,6 +1772,7 @@ where
                 kinds: HashMap::new(),
                 events,
                 grants_gen: watch::channel(0).0,
+                account_asks: broadcast::channel(16).0,
                 grant_hook: None,
             }),
             certs: CertManager::with_limits(signer, config.clock.clone(), &config.limits),
@@ -1868,6 +1898,16 @@ where
             let inner = &mut *inner;
             // An account grant past its monotonic deadline lets nothing in.
             inner.enforce_account_deadline(self.shared.clock.mono());
+            // A computer of the account dialing with no grant ("Your
+            // devices" Connect) asks the owner, as a listed phone does; a
+            // device already waiting that dials again re-opens its card
+            // (rate-limited in the table).
+            let now = self.shared.clock.now();
+            if inner.grants.request_account(&peer, now) {
+                inner.bump_grants();
+            } else if let Some(p) = inner.grants.note_account_ask(&peer, now) {
+                let _ = inner.account_asks.send(p);
+            }
             let mut gate = ConnectionGate::open_with_limits(
                 conn,
                 peer,
@@ -1943,6 +1983,7 @@ where
                 conn,
                 peer,
                 kx_group: handshake.kx_group,
+                conn_id: handshake.conn_id,
                 deadline,
                 clock: self.shared.clock.clone(),
                 limits: self.shared.limits,
@@ -2644,6 +2685,7 @@ where
                 .collect()
         };
         let before = accounted(&inner.grants);
+        let choices: Vec<_> = inner.grants.account_choices().cloned().collect();
         let events = inner.grants.sync_account(list, me, now);
         let after = accounted(&inner.grants);
         let joined = after
@@ -2652,7 +2694,7 @@ where
             .map(|(id, _)| *id)
             .collect();
         inner.apply_grant_events(events);
-        let saved = if before != after {
+        let saved = if before != after || inner.grants.account_choices().ne(&choices) {
             inner.persist()
         } else {
             Ok(())
@@ -2684,8 +2726,7 @@ where
         let backed = |g: &Grant| {
             list.members.iter().any(|m| {
                 let s = m.member.statement();
-                s.kind == AccountKind::ClientApp
-                    && s.identity != me.identity
+                s.identity != me.identity
                     && s.identity == g.identity
                     && g.source
                         == GrantSource::Account {
@@ -2720,6 +2761,14 @@ where
             .account_pending()
             .cloned()
             .collect()
+    }
+
+    /// Devices waiting for Allow here that dialed again, each at most once
+    /// every [`mousse_net_core::grants::ACCOUNT_ASK_QUIET_SECS`], with
+    /// `asked_at` moved to that dial: the app re-opens the owner's card
+    /// (`approval.asked_again`).
+    pub fn account_asked_again(&self) -> broadcast::Receiver<PendingAccount> {
+        lock(&self.shared).account_asks.subscribe()
     }
 
     /// The owner allows the pending account phone `identity` here with
@@ -2841,25 +2890,8 @@ where
         inner.persist()
     }
 
-    /// `account_auto_allow` (§15): the role every listed client app gets
-    /// without a choice, or `None` (each asks).
-    pub fn account_auto_allow(&self) -> Option<Role> {
-        lock(&self.shared).grants.account_auto_allow().cloned()
-    }
-
-    /// Set `account_auto_allow` and save it. It applies at once to the
-    /// current list: pending phones get the role; auto-allowed grants take
-    /// the new role or, turned off, end (their connections close) and ask.
-    pub fn set_account_auto_allow(&self, role: Option<Role>) -> Result<(), NetError> {
-        let mut inner = lock(&self.shared);
-        let now = self.shared.clock.now();
-        let events = inner.grants.set_account_auto_allow(role, now);
-        inner.apply_grant_events(events);
-        inner.persist()
-    }
-
-    /// Account access is off on this computer: every account grant, the
-    /// owner's account choices and `account_auto_allow` go, in one save
+    /// Account access is off on this computer: every account grant and the
+    /// owner's account choices go, in one save
     /// (none when there was nothing). Turned on again, every phone asks.
     pub fn clear_account_state(&self) -> Result<(), NetError> {
         let mut inner = lock(&self.shared);
@@ -2928,9 +2960,8 @@ where
         inner.persist()
     }
 
-    /// Lift a denial. Grants nothing, except as account auto-allow would:
-    /// an account phone on the current list is pending again at once
-    /// ([`GrantTable::undeny`]). An error means the change was not saved.
+    /// Lift a denial. Grants nothing: an account phone on the current list
+    /// is pending again at once ([`GrantTable::undeny`]). An error means the change was not saved.
     pub fn undeny(&self, identity: &IdentityPublicKey) -> Result<bool, NetError> {
         let mut inner = lock(&self.shared);
         let now = self.shared.clock.now();
@@ -3362,15 +3393,17 @@ where
     fn on_start(&mut self, out: &mut Outbox) {
         let inner = lock(&self.shared);
         match inner.gates.get(&self.conn).map(|g| g.state()) {
-            Some(GateState::Live { .. }) => {
-                out.control.push(ControlMessage::Authorized {
-                    state: AuthorizedState::Live,
-                });
-                out.status = Some(ConnStatus::Live);
-            }
+            Some(GateState::Live { .. }) => out.status = Some(ConnStatus::Live),
             Some(GateState::Closed(code)) => out.close = Some(*code),
             Some(_) => {}
             None => out.close = Some(ErrorCode::InternalError),
+        }
+    }
+
+    fn on_hello(&mut self, _minor: u64, out: &mut Outbox) {
+        let inner = lock(&self.shared);
+        if let Some(message) = inner.live_authorization(self.conn) {
+            out.control.push(message);
         }
     }
 
@@ -3492,11 +3525,11 @@ where
                 match slot {
                     Some(slot) => repair_slot = slot,
                     None => {
-                        inner.send(
+                        inner.send_control(
                             self.conn,
-                            Cmd::Control(ControlMessage::Authorized {
+                            ControlMessage::Authorized {
                                 state: AuthorizedState::Live,
-                            }),
+                            },
                         );
                         return;
                     }
@@ -3739,6 +3772,24 @@ mod tests {
         }
     }
 
+    /// Tests: the owner allowed `phone` here as `owner` (a stored choice).
+    fn choose(host: &Host, phone: &mousse_net_core::account::SignedMember) {
+        let s = phone.statement();
+        lock(&host.shared)
+            .grants
+            .restore_account(vec![mousse_net_core::grants::AccountChoice {
+                identity: s.identity,
+                account: s.account,
+                endpoint: s.endpoint,
+                role: Role::owner(),
+                chosen_at: host.shared.clock.now(),
+                via: None,
+                intent: None,
+                grant: None,
+            }])
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn account_grants_past_their_deadline_are_never_installed() {
         use mousse_net_core::account::{
@@ -3757,7 +3808,6 @@ mod tests {
         };
         let key = Arc::new(SoftwareKey::generate(&mut os_rng()));
         let (host, _events) = Host::new(key, config, CpaceExchangeFactory).unwrap();
-        host.set_account_auto_allow(Some(Role::owner())).unwrap();
         let member = |k: &SoftwareKey, e: u8, kind| {
             let st = MemberStatement {
                 account: AccountId([5; 16]),
@@ -3830,7 +3880,8 @@ mod tests {
             .grants()
             .iter()
             .any(|g| g.identity == phone_key.public_key()));
-        // A deadline ahead: installed with it.
+        // A deadline ahead, the phone allowed here: installed with it.
+        choose(&host, &list.members[1].member);
         let (accepted, joined, _) = host.sync_account(&list, &me, Some(ahead));
         assert!(accepted);
         assert_eq!(joined, vec![phone_key.public_key()]);
@@ -3862,10 +3913,11 @@ mod tests {
             AccountId, AccountKind, EndpointId, ListMember, Me, MemberStatement, Order,
             SignedMember, VerifiedList,
         };
+        let dir = fresh_dir("shared-approval-choice");
         let clock = Arc::new(ManualClock::new());
         let config = HostConfig {
             name: "desk".into(),
-            state_dir: None,
+            state_dir: Some(dir.clone()),
             owner: OwnerRef([1; OwnerRef::LEN]),
             limits: Limits::DEFAULT,
             clock: clock.clone(),
@@ -3967,6 +4019,20 @@ mod tests {
         assert!(granted(&host));
         let choice = host.account_choice(&phone).unwrap();
         assert_eq!(choice.via, Some(approver));
+
+        // Expiry preserves the choice. The next list drops it even though
+        // the phone no longer has a live grant to remove.
+        host.drop_account(false).unwrap();
+        let store = GrantStore::in_dir(&dir);
+        assert_eq!(
+            store.load().unwrap().account_choices().next(),
+            Some(&choice)
+        );
+        let mut departed = list_of(3, 3);
+        departed.members.remove(1);
+        host.sync_account(&departed, &me, ahead()).2.unwrap();
+        assert!(store.load().unwrap().account_choices().next().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -3987,7 +4053,6 @@ mod tests {
         };
         let key = Arc::new(SoftwareKey::generate(&mut os_rng()));
         let (host, _events) = Host::new(key, config, CpaceExchangeFactory).unwrap();
-        host.set_account_auto_allow(Some(Role::owner())).unwrap();
         let member = |k: &SoftwareKey, e: u8, kind| {
             let st = MemberStatement {
                 account: AccountId([5; 16]),
@@ -4032,6 +4097,7 @@ mod tests {
                 .collect(),
             members_digest: [0; 32],
         };
+        choose(&host, &list.members[1].member);
         host.sync_account(&list, &me, None).2.unwrap();
         let has = |h: &Host| {
             h.grants()

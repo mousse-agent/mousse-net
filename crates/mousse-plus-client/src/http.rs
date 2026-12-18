@@ -100,6 +100,8 @@ impl std::fmt::Display for TransportError {
 pub struct Response {
     /// The status code.
     pub status: u16,
+    /// Retry-After delay in seconds, when supplied by Plus.
+    pub retry_after: Option<u64>,
     /// The body.
     pub body: Vec<u8>,
 }
@@ -223,6 +225,18 @@ impl Transport {
         authorization: Option<&str>,
         extra: Duration,
     ) -> Result<Response, TransportError> {
+        self.request_with_gated(path, send, authorization, extra, None)
+            .await
+    }
+
+    pub(crate) async fn request_with_gated(
+        &self,
+        path: &str,
+        send: Sending<'_>,
+        authorization: Option<&str>,
+        extra: Duration,
+        gate: Option<Gate<'_>>,
+    ) -> Result<Response, TransportError> {
         if send.body.len() > send.max {
             return Err(TransportError::TooLarge);
         }
@@ -232,7 +246,7 @@ impl Transport {
             Some((send.body, send.content_type)),
             authorization,
             0,
-            None,
+            gate,
         );
         match tokio::time::timeout(self.timeout + extra, exchange).await {
             Ok(r) => r,
@@ -366,6 +380,7 @@ fn parse(buf: &[u8], eof: bool, answer_max: usize) -> Result<Option<Response>, T
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| bad("no status"))?;
     let mut length = None;
+    let mut retry_after = None;
     let mut chunked = false;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
@@ -374,6 +389,8 @@ fn parse(buf: &[u8], eof: bool, answer_max: usize) -> Result<Option<Response>, T
         let value = value.trim();
         if name.eq_ignore_ascii_case("content-length") {
             length = Some(value.parse::<usize>().map_err(|_| bad("content-length"))?);
+        } else if name.eq_ignore_ascii_case("retry-after") {
+            retry_after = value.parse().ok();
         } else if name.eq_ignore_ascii_case("transfer-encoding")
             && value.to_ascii_lowercase().contains("chunked")
         {
@@ -407,7 +424,11 @@ fn parse(buf: &[u8], eof: bool, answer_max: usize) -> Result<Option<Response>, T
     if body.len() > answer_max {
         return Err(bad("answer too large"));
     }
-    Ok(Some(Response { status, body }))
+    Ok(Some(Response {
+        status,
+        retry_after,
+        body,
+    }))
 }
 
 /// A whole chunked body, or `None` while more is needed. A chunk size past

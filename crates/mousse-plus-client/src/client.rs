@@ -24,9 +24,10 @@ use mousse_net_io::Clock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
 use sha2::{Digest, Sha256};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
 
-use super::http::{Origin, Transport, TransportError};
+use super::http::{Origin, Response, Transport, TransportError};
 use super::link_return;
 use super::proto::{
     self, AdmissionToken, Answer, BadAnswer, Block, Class, ClassCode, PlusError, PlusSigner,
@@ -86,6 +87,8 @@ pub enum Failure {
     Transport(TransportError),
     /// Plus answered with an error.
     Plus(PlusError),
+    /// The signed token request was outside Plus's clock window.
+    ClockSkew { server_time: Option<u64> },
     /// Plus answered something this build cannot read.
     Bad(String),
     /// No link through the browser is waiting for a code.
@@ -138,6 +141,7 @@ impl Failure {
             Failure::Plus(e) if e.code.is_empty() => "plus_error".into(),
             Failure::Plus(e) => e.code.clone(),
             Failure::Bad(_) => "bad_answer".into(),
+            Failure::ClockSkew { .. } => "clock_skew".into(),
             Failure::Local(..) => "local".into(),
             Failure::NoLink => "no_link".into(),
             Failure::BadCode => "bad_code".into(),
@@ -160,11 +164,10 @@ impl Failure {
         matches!(self, Failure::Plus(e) if e.code == "version" || (e.status == 404 && e.code == "not_found"))
     }
 
-    /// Whether this endpoint is no longer linked: never linked, or Plus
-    /// refused its credential even after a fresh token (unlinked, or the
-    /// account was closed).
+    /// Whether this endpoint is signed out or Plus verified its revocation.
     pub fn is_signed_out(&self) -> bool {
-        matches!(self, Failure::NotLinked) || matches!(self, Failure::Plus(e) if e.status == 401)
+        matches!(self, Failure::NotLinked)
+            || matches!(self, Failure::Plus(e) if e.status == 401 && e.code == "unlinked")
     }
 
     /// Plus's own `retry after`, if it gave one.
@@ -184,6 +187,15 @@ impl std::fmt::Display for Failure {
             Failure::Transport(e) => write!(f, "{e}"),
             Failure::Plus(e) => write!(f, "{e}"),
             Failure::Bad(e) => write!(f, "{e}"),
+            Failure::ClockSkew {
+                server_time: Some(time),
+            } => write!(
+                f,
+                "Plus refused the request because of clock skew (server time {time})"
+            ),
+            Failure::ClockSkew { server_time: None } => {
+                f.write_str("Plus refused the request because of clock skew")
+            }
             Failure::Local(_, e) => f.write_str(e),
             Failure::NoLink => f.write_str("no sign-in through the browser is waiting for a code"),
             Failure::BadCode => f.write_str("that is not a sign-in code"),
@@ -274,6 +286,10 @@ struct PlusFile {
     origin: String,
     #[serde(default)]
     endpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    revoked: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    rotate_key: bool,
     #[serde(default)]
     link: Option<StoredLink>,
     /// The last link result the app should see (`approved`, `denied`,
@@ -301,6 +317,88 @@ struct PlusFile {
     /// The same for admission tokens, by `relay|registration key`.
     #[serde(default)]
     admission_requests: BTreeMap<String, String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl PlusFile {
+    fn endpoint(&self) -> Option<[u8; 16]> {
+        unhex(self.endpoint_id.as_deref()?).ok()?.try_into().ok()
+    }
+
+    fn clear_account(&mut self) {
+        self.account = None;
+        self.usage = None;
+        self.profile = None;
+        self.fetched_at = 0;
+        self.linked_account = None;
+        self.lease_requests.clear();
+        self.admission_requests.clear();
+    }
+}
+
+enum LinkState {
+    SignedOut,
+    Linking,
+    Linked(Linked),
+    Revoked,
+}
+
+impl LinkState {
+    fn from_file(file: &PlusFile) -> Self {
+        if file.revoked {
+            Self::Revoked
+        } else if let Some(endpoint) = file.endpoint() {
+            Self::Linked(Linked {
+                endpoint,
+                refresh: Arc::default(),
+            })
+        } else if file.link.is_some() {
+            Self::Linking
+        } else {
+            Self::SignedOut
+        }
+    }
+
+    /// The name `plus.status` gives this state (`link_state`).
+    fn name(&self) -> &'static str {
+        match self {
+            Self::SignedOut => "signed_out",
+            Self::Linking => "linking",
+            Self::Linked(_) => "linked",
+            Self::Revoked => "revoked",
+        }
+    }
+}
+
+struct Link {
+    gen: u64,
+    state: LinkState,
+}
+
+#[derive(Clone)]
+struct Linked {
+    endpoint: [u8; 16],
+    refresh: Arc<tokio::sync::Mutex<Refresh>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Binding {
+    gen: u64,
+    endpoint: [u8; 16],
+}
+
+#[derive(Default)]
+struct Refresh {
+    token: Option<(Arc<str>, u64)>,
+    blocked: Option<(Failure, Option<Instant>)>,
+}
+
+struct RetiredLink {
+    endpoint: [u8; 16],
+    key: Arc<dyn PlusSigner>,
 }
 
 /// What loading the Plus key found.
@@ -340,9 +438,8 @@ pub struct Plus {
     key: Mutex<Option<Arc<dyn PlusSigner>>>,
     settings: Settings,
     log: Log,
-    /// The bearer token, with the endpoint it was minted for and its
-    /// expiry.
-    token: Mutex<Option<([u8; 16], String, u64)>>,
+    link: watch::Sender<Link>,
+    cleanup: Mutex<Option<tokio::task::AbortHandle>>,
     file: Mutex<()>,
     events: mpsc::UnboundedSender<Json>,
     /// A poll task runs (`.0`), and a link was started while it was
@@ -359,9 +456,8 @@ pub struct Plus {
     link_kind: Mutex<Option<u64>>,
     /// Told before the link changes (approval, unlink, a forgotten link).
     link_hook: Mutex<Option<LinkHook>>,
-    /// Every change of the link held (approval, unlink, forgetting) runs
-    /// under this lock: the check of which link is held, the hook and the
-    /// change, as one step.
+    /// Serializes link transitions and publication of data tied to a link.
+    /// The change hook runs while the old generation is still visible.
     link_mutation: Mutex<()>,
     /// Called at named points of a link change (tests: to make another
     /// change happen right there).
@@ -462,7 +558,11 @@ impl Plus {
             key: Mutex::new(None),
             settings,
             log,
-            token: Mutex::new(None),
+            link: watch::Sender::new(Link {
+                gen: 0,
+                state: LinkState::SignedOut,
+            }),
+            cleanup: Mutex::default(),
             file: Mutex::new(()),
             events,
             polling: Mutex::new((false, false)),
@@ -480,6 +580,8 @@ impl Plus {
             handoff: Mutex::new(None),
             wake: tokio::sync::Notify::new(),
         });
+        plus.link
+            .send_modify(|link| link.state = LinkState::from_file(&plus.load()));
         Ok(Some(plus))
     }
 
@@ -534,6 +636,15 @@ impl Plus {
         // the flag and writes nothing, so a client opened on the folder
         // after this returns is never overwritten by this one.
         drop(self.file.lock().unwrap_or_else(|e| e.into_inner()));
+        self.link.send_modify(|_| {});
+        if let Some(task) = self
+            .cleanup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            task.abort();
+        }
         *self.polling.lock().unwrap_or_else(|e| e.into_inner()) = (false, false);
         self.stop_return(None);
     }
@@ -653,6 +764,9 @@ impl Plus {
         if let Some(k) = slot.as_ref() {
             return Ok(k.clone());
         }
+        if self.load().rotate_key {
+            return self.rotate_key(&mut slot);
+        }
         let key = self.key_from(self.keys.load())?;
         *slot = Some(key.clone());
         Ok(key)
@@ -737,25 +851,78 @@ impl Plus {
         }
     }
 
+    // Call with link_mutation held. Linked work is fenced by the generation,
+    // even when Plus approves the same endpoint again.
+    fn publish_link(&self, state: LinkState) {
+        self.link.send_modify(|link| {
+            link.gen = link.gen.checked_add(1).expect("link generation exhausted");
+            link.state = state;
+        });
+    }
+
+    fn clear_link(&self, rotate: bool) -> Result<(), Failure> {
+        self.link_changing();
+        let saved = self.update_checked(|file| {
+            file.endpoint_id = None;
+            file.link = None;
+            file.link_result = None;
+            file.revoked = false;
+            file.rotate_key |= rotate;
+            file.clear_account();
+            Some(())
+        });
+        match saved {
+            Ok(_) => {}
+            Err((e, true)) => (self.log)(&format!("Plus sign-out: {e}")),
+            Err((e, false)) => return Err(e),
+        }
+        self.stop_return(None);
+        Ok(())
+    }
+
     /// Forget the link made with a lost key.
     fn forget_link(&self) -> Result<(), Failure> {
         let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
-        self.link_changing();
-        *self.token.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.stop_return(None);
-        self.update(|f| {
-            f.endpoint_id = None;
-            f.link = None;
-            f.account = None;
-            f.profile = None;
-            f.usage = None;
-            f.link_result = None;
-            f.linked_account = None;
-            f.lease_requests.clear();
-            f.admission_requests.clear();
-        })?;
+        self.clear_link(false)?;
+        self.publish_link(LinkState::SignedOut);
         self.event(json!({"ev": "plus.link", "state": "unlinked"}));
         Ok(())
+    }
+
+    fn rotate_key(
+        &self,
+        slot: &mut Option<Arc<dyn PlusSigner>>,
+    ) -> Result<Arc<dyn PlusSigner>, Failure> {
+        *slot = None;
+        let key = self.update(|file| -> Result<Arc<dyn PlusSigner>, Failure> {
+            self.keys
+                .set_aside(self.now())
+                .map_err(|e| Failure::local("plus_key_set_aside", format!("Plus key: {e}")))?;
+            let key = self
+                .keys
+                .create(true)
+                .map_err(|e| Failure::local("plus_key_create", format!("Plus key: {e}")))?;
+            file.rotate_key = false;
+            Ok(key)
+        })??;
+        *slot = Some(key.clone());
+        Ok(key)
+    }
+
+    fn revoke(&self, binding: Binding) {
+        let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.holds(binding) {
+            return;
+        }
+        self.link_changing();
+        if let Err(e) = self.update(|file| {
+            file.revoked = true;
+            file.clear_account();
+        }) {
+            (self.log)(&format!("Plus revocation: {e}"));
+        }
+        self.publish_link(LinkState::Revoked);
+        self.event(json!({"ev": "plus.link", "state": "unlinked", "already_unlinked": true}));
     }
 
     fn note_reached(&self, reached: bool) {
@@ -825,58 +992,186 @@ impl Plus {
         self.note_reached(response.is_ok());
         let response = response.map_err(Failure::Transport)?;
         if !(200..300).contains(&response.status) {
-            return Err(Failure::Plus(PlusError::from_body(
-                response.status,
-                &response.body,
-            )));
+            return Err(Self::response_error(&response));
         }
         Ok(Answer::decode(&response.body)?)
     }
 
-    fn linked_id(&self) -> Result<[u8; 16], Failure> {
-        let file = self.load();
-        let id = file.endpoint_id.ok_or(Failure::NotLinked)?;
-        unhex(&id)
-            .ok()
-            .and_then(|b| b.try_into().ok())
-            .ok_or_else(|| Failure::local("state", "stored endpoint id"))
+    fn response_error(response: &Response) -> Failure {
+        let mut error = PlusError::from_body(response.status, &response.body);
+        if error.status == 400 && error.code == "clock_skew" {
+            return Failure::ClockSkew {
+                server_time: Answer::decode(&response.body)
+                    .ok()
+                    .and_then(|answer| answer.opt_uint(3)),
+            };
+        }
+        if response.status == 429 {
+            error.retry_after = response.retry_after.or(error.retry_after);
+        }
+        Failure::Plus(error)
     }
 
-    /// A bearer token for the linked endpoint; with `only`, for that
-    /// endpoint and no other (`NotLinked` once the link has moved on).
-    async fn token(&self, fresh: bool, only: Option<[u8; 16]>) -> Result<String, Failure> {
-        let now = self.now();
-        let linked = self.linked_id()?;
-        if only.is_some_and(|e| e != linked) {
+    fn linked(&self) -> Result<(Binding, Linked), Failure> {
+        let link = self.link.borrow();
+        match &link.state {
+            LinkState::Linked(linked) => Ok((
+                Binding {
+                    gen: link.gen,
+                    endpoint: linked.endpoint,
+                },
+                linked.clone(),
+            )),
+            _ => Err(Failure::NotLinked),
+        }
+    }
+
+    fn linked_id(&self) -> Result<[u8; 16], Failure> {
+        self.linked().map(|(binding, _)| binding.endpoint)
+    }
+
+    fn holds(&self, binding: Binding) -> bool {
+        !self.is_closed() && self.link_generation() == Some(binding.gen)
+    }
+
+    /// The current linked generation, for work bound to this link.
+    pub fn link_generation(&self) -> Option<u64> {
+        let link = self.link.borrow();
+        (!self.is_closed() && matches!(link.state, LinkState::Linked(_))).then_some(link.gen)
+    }
+
+    /// Run a local sign-out action only while no linked generation is held.
+    pub fn while_unlinked(&self, action: impl FnOnce()) {
+        let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_closed() && !self.is_linked() {
+            action();
+        }
+    }
+
+    /// Park a poller until a link is available. Returns false on close.
+    pub async fn wait_linked(&self) -> bool {
+        self.wait_for_link(|link| matches!(link.state, LinkState::Linked(_)))
+            .await;
+        !self.is_closed()
+    }
+
+    /// Resolves when work bound to `gen` should stop.
+    pub async fn link_ended(&self, gen: u64) {
+        self.wait_for_link(|link| link.gen != gen || !matches!(link.state, LinkState::Linked(_)))
+            .await;
+    }
+
+    async fn wait_for_link(&self, condition: impl Fn(&Link) -> bool) {
+        let mut link = self.link.subscribe();
+        let _ = link
+            .wait_for(|link| self.is_closed() || condition(link))
+            .await;
+    }
+
+    async fn mint_token(
+        &self,
+        endpoint: [u8; 16],
+        key: &dyn PlusSigner,
+        gate: crate::http::Gate<'_>,
+    ) -> Result<(Arc<str>, u64), Failure> {
+        let body = proto::token_request(
+            key,
+            &endpoint,
+            &self.transport.origin().text,
+            self.now(),
+            &random_bytes::<16>(),
+        )
+        .map_err(|e| Failure::local("plus_key_sign", format!("Plus key: {e}")))?;
+        let answer = self
+            .call_gated(
+                "/v1/token",
+                Some(&body),
+                None,
+                0,
+                Duration::ZERO,
+                Some(gate),
+            )
+            .await?;
+        Ok((answer.text(1)?.into(), answer.uint(2)?))
+    }
+
+    async fn token(
+        &self,
+        binding: Binding,
+        linked: &Linked,
+        rejected: Option<&Arc<str>>,
+    ) -> Result<Arc<str>, Failure> {
+        let mut refresh = linked.refresh.lock().await;
+        let open = || self.holds(binding);
+        if !open() {
             return Err(Failure::NotLinked);
         }
-        if !fresh {
-            if let Some((ep, t, exp)) = self.token.lock().unwrap_or_else(|e| e.into_inner()).clone()
-            {
-                if ep == linked && now < exp {
-                    return Ok(t);
-                }
+        if let Some((token, expires)) = refresh.token.as_ref() {
+            if self.now() < *expires && rejected.is_none_or(|old| !Arc::ptr_eq(old, token)) {
+                return Ok(token.clone());
             }
         }
-        // The key first: a lost one unlinks.
-        let key = self.key()?;
-        let endpoint = linked;
-        let nonce = random_bytes::<16>();
-        let body =
-            proto::token_request(&*key, &endpoint, &self.transport.origin().text, now, &nonce)
-                .map_err(|e| Failure::local("plus_key_sign", format!("Plus key: {e}")))?;
-        let answer = self.call("/v1/token", Some(&body), None).await?;
-        let token = answer.text(1)?;
-        let expires = answer.uint(2)?;
-        *self.token.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((endpoint, token.clone(), expires));
-        if only.is_some() && self.linked_id().ok() != Some(endpoint) {
+        refresh.token = None;
+        if let Some((error, until)) = &refresh.blocked {
+            if until.is_none_or(|deadline| Instant::now() < deadline) {
+                let mut error = error.clone();
+                if let (Some(deadline), Failure::Plus(e)) = (until, &mut error) {
+                    if e.status == 429 {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        e.retry_after = Some(left.as_secs() + u64::from(left.subsec_nanos() > 0));
+                    }
+                }
+                return Err(error);
+            }
+        }
+        refresh.blocked = None;
+        let answer = async {
+            let key = self.key()?;
+            let mut answer = self.mint_token(binding.endpoint, &*key, &open).await;
+            if matches!(&answer, Err(Failure::Plus(e)) if e.status == 409 && e.code == "replay")
+                && open()
+            {
+                answer = self.mint_token(binding.endpoint, &*key, &open).await;
+            }
+            answer
+        }
+        .await;
+        if !open() {
             return Err(Failure::NotLinked);
         }
-        Ok(token)
+        match answer {
+            Ok((token, expires)) => {
+                refresh.token = Some((token.clone(), expires));
+                Ok(token)
+            }
+            Err(e) => {
+                if matches!(&e, Failure::Plus(e) if e.status == 401 && e.code == "unlinked") {
+                    self.revoke(binding);
+                } else {
+                    let delay = match &e {
+                        Failure::Plus(e)
+                            if (e.status == 401 && e.code == "unauthorized")
+                                || (e.status == 400 && e.code == "wrong_audience") =>
+                        {
+                            None
+                        }
+                        Failure::Plus(e) if e.status == 409 && e.code == "replay" => {
+                            return Err(Failure::Plus(e.clone()))
+                        }
+                        _ => Some(
+                            e.retry_after()
+                                .unwrap_or(Duration::from_secs(1))
+                                .max(Duration::from_secs(1)),
+                        ),
+                    };
+                    refresh.blocked =
+                        Some((e.clone(), delay.and_then(|d| Instant::now().checked_add(d))));
+                }
+                Err(e)
+            }
+        }
     }
 
-    /// A request with a bearer token; a refused token is renewed once.
     async fn bearer(&self, path: &str, body: Option<&[u8]>) -> Result<Answer, Failure> {
         self.bearer_at(path, body, 0, Duration::ZERO).await
     }
@@ -907,38 +1202,36 @@ impl Plus {
         extra: Duration,
         bound: Option<([u8; 16], &(dyn Fn() -> bool + Sync))>,
     ) -> Result<Answer, Failure> {
-        let only = bound.map(|(endpoint, _)| endpoint);
-        let open = || match bound {
-            Some((endpoint, fence)) => self.linked_id().ok() == Some(endpoint) && fence(),
-            None => true,
+        let (binding, linked) = self.linked()?;
+        let open = || {
+            self.holds(binding)
+                && bound.is_none_or(|(endpoint, fence)| endpoint == binding.endpoint && fence())
         };
-        let still = || {
-            if open() {
-                Ok(())
-            } else {
-                Err(Failure::NotLinked)
+        if !open() {
+            return Err(Failure::NotLinked);
+        }
+        let mut rejected = None;
+        loop {
+            let token = self.token(binding, &linked, rejected.as_ref()).await?;
+            if !open() {
+                return Err(Failure::NotLinked);
             }
-        };
-        // Asked again by the transport once connected, right before the
-        // request is written.
-        let gate: Option<crate::http::Gate<'_>> = bound.map(|_| &open as _);
-        still()?;
-        let token = self.token(false, only).await?;
-        still()?;
-        let auth = format!("Bearer {token}");
-        match self
-            .call_gated(path, body, Some(&auth), minor, extra, gate)
-            .await
-        {
-            Err(Failure::Plus(e)) if e.status == 401 => {
-                still()?;
-                let token = self.token(true, only).await?;
-                still()?;
-                let auth = format!("Bearer {token}");
-                self.call_gated(path, body, Some(&auth), minor, extra, gate)
-                    .await
+            let auth = format!("Bearer {token}");
+            let answer = self
+                .call_gated(path, body, Some(&auth), minor, extra, Some(&open))
+                .await;
+            if !self.holds(binding) {
+                return Err(Failure::NotLinked);
             }
-            other => other,
+            match answer {
+                Err(Failure::Plus(e)) if e.status == 401 && rejected.is_none() => {
+                    rejected = Some(token);
+                    if !open() {
+                        return Err(Failure::NotLinked);
+                    }
+                }
+                other => return other,
+            }
         }
     }
 
@@ -947,10 +1240,13 @@ impl Plus {
     /// What the app shows at once: the cached state.
     pub fn status(&self) -> Json {
         let file = self.load();
+        let linked = self.is_linked() && file.endpoint_id.is_some() && !file.revoked;
         let outage = *self.outage.lock().unwrap_or_else(|e| e.into_inner());
+        let link_state = self.link.borrow().state.name();
         json!({
-            "url": self.transport.origin().text,
-            "linked": file.endpoint_id.is_some(),
+            "url": self.origin(),
+            "linked": linked,
+            "link_state": link_state,
             "link": file.link.as_ref().map(|l| json!({
                 "user_code": l.user_code,
                 "verify_url": l.verify_url,
@@ -958,12 +1254,12 @@ impl Plus {
                 "browser_url": l.browser_url,
             })),
             "link_result": file.link_result,
-            "linked_account": file.linked_account,
-            "account": file.account,
-            "usage": file.usage,
-            "fetched_at": file.fetched_at,
+            "linked_account": linked.then_some(file.linked_account).flatten(),
+            "account": linked.then_some(file.account).flatten(),
+            "usage": linked.then_some(file.usage).flatten(),
+            "fetched_at": if linked { file.fetched_at } else { 0 },
             "unreachable_since": outage,
-            "profile": file.profile,
+            "profile": linked.then_some(file.profile).flatten(),
         })
     }
 
@@ -1048,11 +1344,23 @@ impl Plus {
         // `change_codes`): a code taken for a newer start is never cleared
         // by an older one.
         {
+            let current_key = self.key.lock().unwrap_or_else(|e| e.into_inner());
+            if current_key
+                .as_ref()
+                .is_none_or(|current| !Arc::ptr_eq(current, &key))
+            {
+                return Err(Failure::NotLinked);
+            }
+            let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
             let mut slot = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
             self.update(|f| {
                 f.link = Some(link.clone());
                 f.link_result = None;
             })?;
+            if matches!(self.link.borrow().state, LinkState::SignedOut) {
+                self.link
+                    .send_modify(|link| link.state = LinkState::Linking);
+            }
             self.hook("start_stored");
             *slot = None;
         }
@@ -1381,6 +1689,7 @@ impl Plus {
         // Under the handoff lock, as a start: the codes known in memory go
         // with the link they belong to.
         let ended = {
+            let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
             let mut slot = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
             let mut taken = None;
             let ended = match self.update_checked(|f| {
@@ -1400,6 +1709,13 @@ impl Plus {
                 Err((e, false)) => return Err(e),
             };
             *slot = None;
+            self.link.send_if_modified(|link| {
+                if matches!(link.state, LinkState::Linking) {
+                    link.state = LinkState::SignedOut;
+                    return true;
+                }
+                false
+            });
             ended
         };
         self.hook("cancel_stored");
@@ -1454,7 +1770,8 @@ impl Plus {
         // wrong code each time it reads it, so a stale code whose answers
         // are lost must not spend the five wrong tries while another waits.
         let mut unanswered: Option<(String, String, u32)> = None;
-        loop {
+        while !self.is_closed() {
+            let gen = self.link.borrow().gen;
             let Some(link) = self.load().link else {
                 return false;
             };
@@ -1516,7 +1833,15 @@ impl Plus {
             // A code that comes back may cut the wait short only after a
             // plain pending answer, never a retry-after or a backoff.
             let mut early = false;
-            let wait = match self.call("/v1/link/poll", Some(&body), None).await {
+            let open = || !self.is_closed() && self.link.borrow().gen == gen;
+            let answer = tokio::select! {
+                answer = self.call_gated("/v1/link/poll", Some(&body), None, 0, Duration::ZERO, Some(&open)) => answer,
+                () = self.wait_for_link(|link| link.gen != gen) => continue,
+            };
+            if !open() {
+                continue;
+            }
+            let wait = match answer {
                 // No state: not an answer about the code, which is sent again.
                 Ok(answer) if answer.uint(1).is_err() => {
                     (self.log)("Plus link poll: an answer with no state");
@@ -1538,12 +1863,12 @@ impl Plus {
                             let endpoint = answer.fixed::<16>(2).ok();
                             let account = linked_account(&answer);
                             Some(
-                                self.settle_link(&link.id, "approved", endpoint, account)
+                                self.settle_link(gen, &link.id, "approved", endpoint, account)
                                     .await,
                             )
                         }
-                        2 => Some(self.settle_link(&link.id, "denied", None, None).await),
-                        _ => Some(self.settle_link(&link.id, "expired", None, None).await),
+                        2 => Some(self.settle_link(gen, &link.id, "denied", None, None).await),
+                        _ => Some(self.settle_link(gen, &link.id, "expired", None, None).await),
                     };
                     match settled {
                         // The link polled was replaced meanwhile: poll the
@@ -1556,7 +1881,7 @@ impl Plus {
                     }
                 }
                 Err(Failure::Plus(e)) if e.code == "not_found" => {
-                    match self.settle_link(&link.id, "gone", None, None).await {
+                    match self.settle_link(gen, &link.id, "gone", None, None).await {
                         Settled::Superseded => continue,
                         _ => return false,
                     }
@@ -1594,11 +1919,13 @@ impl Plus {
             // faster than the poll interval.
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
+                () = self.wait_for_link(|link| link.gen != gen) => {}
                 _ = self.wake.notified(), if early => {
                     tokio::time::sleep_until(polled + ms(link.poll_ms.max(1))).await;
                 }
             }
         }
+        false
     }
 
     /// Store the result of the pending link `id`, trying again after a
@@ -1607,6 +1934,7 @@ impl Plus {
     /// until it is saved).
     async fn settle_link(
         &self,
+        gen: u64,
         id: &str,
         result: &str,
         endpoint: Option<[u8; 16]>,
@@ -1614,7 +1942,7 @@ impl Plus {
     ) -> Settled {
         let mut backoff = Backoff::new(&self.settings);
         loop {
-            match self.finish_link(id, result, endpoint, account.as_deref()) {
+            match self.finish_link(gen, id, result, endpoint, account.as_deref()) {
                 Finished::Saved(settled) => return settled,
                 Finished::Superseded => return Settled::Superseded,
                 Finished::NotSaved => tokio::time::sleep(backoff.next()).await,
@@ -1635,12 +1963,16 @@ impl Plus {
     /// person made in their own account.
     fn finish_link(
         &self,
+        gen: u64,
         id: &str,
         result: &str,
         endpoint: Option<[u8; 16]>,
         account: Option<&str>,
     ) -> Finished {
         let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        if self.link.borrow().gen != gen {
+            return Finished::Superseded;
+        }
         // Whoever binds work to the link hears of it first, and only when
         // this result changes the endpoint held (stored or adopted).
         if let Some(ep) = endpoint {
@@ -1669,9 +2001,8 @@ impl Plus {
             if let Some(ep) = endpoint {
                 // Another endpoint (maybe another account): the profile
                 // kept was the old link's.
-                if f.endpoint_id.as_deref() != Some(&hex(&ep)) {
-                    f.profile = None;
-                }
+                f.clear_account();
+                f.revoked = false;
                 f.endpoint_id = Some(hex(&ep));
                 f.linked_account = account.map(str::to_owned);
             }
@@ -1700,6 +2031,21 @@ impl Plus {
         if settled == Settled::Adopted {
             (self.log)("Plus link: a replaced link was approved; this device is linked by it");
         }
+        if let Some(endpoint) = endpoint {
+            self.publish_link(LinkState::Linked(Linked {
+                endpoint,
+                refresh: Arc::default(),
+            }));
+        } else {
+            self.link.send_if_modified(|link| {
+                if matches!(link.state, LinkState::Linking) {
+                    link.state = LinkState::SignedOut;
+                    return true;
+                }
+                false
+            });
+        }
+        drop(_change);
         self.hook("result_stored");
         // Only what belonged to the link ended here: a link started after
         // this result keeps its codes and listener.
@@ -1710,6 +2056,11 @@ impl Plus {
             }
             drop(slot);
             self.stop_return(Some(ended));
+        }
+        let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        let published = if endpoint.is_some() { gen + 1 } else { gen };
+        if self.link.borrow().gen != published {
+            return Finished::Superseded;
         }
         (self.log)(&format!("Plus link: {result}"));
         let mut event = json!({"ev": "plus.link", "state": result});
@@ -1725,8 +2076,15 @@ impl Plus {
     /// `GET /v1/account` and `GET /v1/usage`, cached on disk; then a
     /// `plus.status` event.
     pub async fn refresh(&self) -> Result<Json, Failure> {
-        let account = self.bearer("/v1/account", None).await?;
-        let usage = self.bearer("/v1/usage", None).await?;
+        let (binding, _) = self.linked()?;
+        let still = || self.holds(binding);
+        let bound = Some((binding.endpoint, &still as _));
+        let account = self
+            .bearer_bound("/v1/account", None, 0, Duration::ZERO, bound)
+            .await?;
+        let usage = self
+            .bearer_bound("/v1/usage", None, 0, Duration::ZERO, bound)
+            .await?;
         let account = json!({
             "plan": match account.opt_uint(1) {
                 Some(1) => "active",
@@ -1760,6 +2118,10 @@ impl Plus {
             })),
         });
         let now = self.now();
+        let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        if !still() {
+            return Err(Failure::NotLinked);
+        }
         self.update(|f| {
             f.account = Some(account);
             f.usage = Some(usage);
@@ -1773,110 +2135,179 @@ impl Plus {
     }
 
     async fn refresh_with_retry(&self) -> Result<Json, Failure> {
+        let gen = self.link_generation().ok_or(Failure::NotLinked)?;
         let mut backoff = Backoff::new(&self.settings);
         loop {
             match self.refresh().await {
                 Err(e) if e.is_transient() => {
-                    tokio::time::sleep(e.retry_after().unwrap_or_else(|| backoff.next())).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(e.retry_after().unwrap_or_else(|| backoff.next())) => {}
+                        _ = self.link_ended(gen) => return Err(Failure::NotLinked),
+                    }
                 }
                 other => return other,
             }
         }
     }
 
-    /// `plus.unlink`: Plus stops serving this endpoint. Its slots and inbox
-    /// go at Plus; grants and pins here are untouched.
-    ///
-    /// Bound to the link it started with: sent with that link's bearer,
-    /// and here it clears that link only, if it is still the one held when
-    /// Plus answers (a newer link approved meanwhile stays, its binding
-    /// untouched).
-    ///
-    /// Already unlinked at Plus (from the website, or the account closed):
-    /// Plus refuses the endpoint's credential (`unauthorized`, 401, also
-    /// with a fresh token) or no longer knows it (`not_found`). Signing out
-    /// is then done here too: the local link is cleared the same way and
-    /// the answer is success, with `already_unlinked` in the `plus.link`
-    /// event. Without that a device unlinked on the website could never
-    /// sign out. (A 401 from a clock far off also reads this way; the
-    /// device is signed out here either way, and the website still lists
-    /// it to unlink.)
-    pub async fn unlink(&self) -> Result<(), Failure> {
-        if self.is_closed() {
-            return Err(Self::closed_failure());
-        }
-        let start = self.linked_id()?;
-        let body = proto::unlink_request(&random_bytes::<16>());
-        let always = || true;
-        let answered = self
-            .bearer_bound(
-                "/v1/endpoint/unlink",
-                Some(&body),
-                0,
-                Duration::ZERO,
-                Some((start, &always)),
-            )
-            .await;
-        let already = match answered {
-            Ok(_) => false,
-            Err(e) if Self::unlinked_at_plus(&e) => {
-                (self.log)(&format!("Plus unlink: already unlinked at Plus ({e})"));
-                true
-            }
-            Err(e) => return Err(e),
-        };
-        let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
-        if self.linked_id().ok() != Some(start) {
-            return Ok(());
-        }
-        self.link_changing();
-        *self.token.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let saved = self.update(|f| {
-            f.endpoint_id = None;
-            f.account = None;
-            f.profile = None;
-            f.usage = None;
-            f.link_result = None;
-            f.linked_account = None;
-            f.lease_requests.clear();
-            f.admission_requests.clear();
-        });
-        self.hook("unlink_saved");
-        match saved {
-            Ok(()) => {}
-            // Closed while Plus answered: Plus has unlinked, but this
-            // client may write nothing any more (a client opened after the
-            // close may own the folder). Said plainly: the folder still
-            // holds the link, and a client opened on it finds Plus refusing
-            // it as signed out (401).
-            // Keyed on the refusal the save gave, not on the flag read
-            // now: a save that failed for another reason keeps it.
-            Err(e) if e.local_code() == Some("closed") => {
-                return Err(Failure::local(
-                    "unlinked_not_saved",
-                    "Plus unlinked this device, but the client was closed before it could save that; the folder still holds the link, which Plus now refuses",
-                ));
-            }
-            Err(e) => return Err(e),
-        }
-        let mut event = json!({"ev": "plus.link", "state": "unlinked"});
-        if already {
-            event["already_unlinked"] = json!(true);
-        }
-        self.event(event);
-        Ok(())
+    /// Sign out locally before contacting Plus. The remote request can only
+    /// use the retired credentials, even if a new link is already approved.
+    pub async fn unlink(self: &Arc<Self>) -> Result<(), Failure> {
+        self.unlink_with(|_, _| Ok(())).await
     }
 
-    /// Whether an unlink's refusal says Plus has unlinked this endpoint
-    /// already: its credential refused (401) or the endpoint unknown
-    /// (`not_found`).
-    fn unlinked_at_plus(e: &Failure) -> bool {
+    /// Sign out and run the caller's local cleanup for the old binding
+    /// before publishing SignedOut. The cleanup runs under the link lock.
+    pub async fn unlink_with(
+        self: &Arc<Self>,
+        prune: impl FnOnce(&str, Option<[u8; 16]>) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
         if cfg!(mousse_control = "unlink-refused-keeps-link") {
-            // Must-fail control (tests only): a refused unlink keeps the
-            // local link.
-            return false;
+            // Must-fail control: rely on the remote unlink and keep local state.
+            let body = proto::unlink_request(&random_bytes::<16>());
+            return self
+                .bearer("/v1/endpoint/unlink", Some(&body))
+                .await
+                .map(|_| ());
         }
-        matches!(e, Failure::Plus(p) if p.status == 401 || p.code == "unauthorized" || p.code == "not_found")
+        let (attempt, local) = {
+            let mut key = self.key.lock().unwrap_or_else(|e| e.into_inner());
+            let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_closed() {
+                return Err(Self::closed_failure());
+            }
+            let file = self.load();
+            if file.endpoint_id.is_none() && file.link.is_none() && !file.rotate_key {
+                return Ok(());
+            }
+            let old = (!file.revoked)
+                .then(|| {
+                    let endpoint = file.endpoint()?;
+                    let key = key.clone().or_else(|| match self.keys.load() {
+                        KeyLoad::Key(key) => Some(key),
+                        _ => None,
+                    })?;
+                    Some(RetiredLink { endpoint, key })
+                })
+                .flatten();
+            let (mut token, mut cooldown) = (None, None);
+            if let Ok((_, linked)) = self.linked() {
+                if let Ok(refresh) = linked.refresh.try_lock() {
+                    token = refresh
+                        .token
+                        .as_ref()
+                        .filter(|(_, expires)| self.now() < *expires)
+                        .map(|(token, _)| token.clone());
+                    if let Some((Failure::Plus(e), deadline)) = &refresh.blocked {
+                        if e.status == 429 {
+                            cooldown = *deadline;
+                        }
+                    }
+                }
+            }
+            let saved = self.clear_link(true);
+            self.hook("unlink_saved");
+            saved?;
+            let rotation = self.rotate_key(&mut key);
+            let pruned = prune(&file.origin, file.endpoint());
+            self.publish_link(LinkState::SignedOut);
+            let mut event = json!({"ev": "plus.link", "state": "unlinked"});
+            if file.revoked {
+                event["already_unlinked"] = json!(true);
+            }
+            self.event(event);
+            let attempt = old.map(|old| self.start_unlink(old, token, cooldown));
+            (attempt, rotation.and(pruned))
+        };
+        if let Some(attempt) = attempt {
+            let _ = attempt.await;
+        }
+        local
+    }
+
+    async fn try_unlink(&self, old: &RetiredLink, token: Option<Arc<str>>) -> Result<(), Failure> {
+        let open = || !self.is_closed();
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            let token = match token {
+                Some(token) => token,
+                None => self.mint_token(old.endpoint, &*old.key, &open).await?.0,
+            };
+            let body = proto::unlink_request(&random_bytes::<16>());
+            let auth = format!("Bearer {token}");
+            let response = self
+                .transport
+                .request_gated(
+                    "/v1/endpoint/unlink",
+                    Some(&body),
+                    Some(&auth),
+                    0,
+                    Duration::ZERO,
+                    Some(&open),
+                )
+                .await
+                .map_err(Failure::Transport)?;
+            if response.status == 200 {
+                Ok(())
+            } else {
+                Err(Self::response_error(&response))
+            }
+        })
+        .await;
+        result.unwrap_or(Err(Failure::Transport(TransportError::Timeout)))
+    }
+
+    fn start_unlink(
+        self: &Arc<Self>,
+        old: RetiredLink,
+        token: Option<Arc<str>>,
+        cooldown: Option<Instant>,
+    ) -> oneshot::Receiver<()> {
+        let (attempted, attempt) = oneshot::channel();
+        let mut cleanup = self.cleanup.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_closed() {
+            return attempt;
+        }
+        if let Some(task) = cleanup.take() {
+            task.abort();
+        }
+        let plus = Arc::downgrade(self);
+        let mut backoff = Backoff::new(&self.settings);
+        let task = tokio::spawn(async move {
+            let deadline = Instant::now() + Duration::from_secs(24 * 60 * 60);
+            let now = Instant::now();
+            let retry_after = if token.is_none() && cooldown.is_some_and(|until| until > now) {
+                cooldown.map(|until| until - now)
+            } else {
+                let Some(client) = plus.upgrade() else { return };
+                match client.try_unlink(&old, token).await {
+                    Ok(()) => return,
+                    Err(e) if e.is_signed_out() => return,
+                    Err(e) => {
+                        (client.log)(&format!("Plus unlink: {e}"));
+                        e.retry_after()
+                    }
+                }
+            };
+            let _ = attempted.send(());
+            let mut wait = retry_after.unwrap_or_else(|| backoff.next());
+            loop {
+                let next = Instant::now().checked_add(wait.max(Duration::from_millis(100)));
+                let next = next.unwrap_or(deadline).min(deadline);
+                tokio::time::sleep_until(next).await;
+                if next == deadline {
+                    return;
+                }
+                let Some(client) = plus.upgrade() else { return };
+                match tokio::time::timeout_at(deadline, client.try_unlink(&old, None)).await {
+                    Ok(Err(e)) if !e.is_signed_out() => {
+                        wait = e.retry_after().unwrap_or_else(|| backoff.next());
+                    }
+                    _ => return,
+                }
+            }
+        });
+        *cleanup = Some(task.abort_handle());
+        attempt
     }
 
     // ----- Mousse ID profile -----------------------------------------------
@@ -1886,8 +2317,17 @@ impl Plus {
     /// `plus.profile` event `{username, avatarUrl, revision}` when the
     /// revision differs from the one kept.
     pub async fn profile(&self) -> Result<proto::Profile, Failure> {
-        let start = self.linked_id()?;
-        let answer = self.bearer(proto::PROFILE_PATH, None).await?;
+        let (start, _) = self.linked()?;
+        let still = || self.holds(start);
+        let answer = self
+            .bearer_bound(
+                proto::PROFILE_PATH,
+                None,
+                0,
+                Duration::ZERO,
+                Some((start.endpoint, &still)),
+            )
+            .await?;
         let profile = proto::Profile::from_answer(&answer)?;
         self.keep_profile(start, &profile)?;
         Ok(profile)
@@ -1913,7 +2353,7 @@ impl Plus {
                 "a username is 3 to 24 of lowercase a-z, 0-9, _ . -, starting with a letter",
             ));
         }
-        let start = self.linked_id()?;
+        let (start, _) = self.linked()?;
         let body = proto::ProfileUpdate {
             username: username.map(str::to_owned),
             default_avatar: default_avatar.map(str::to_owned),
@@ -1921,11 +2361,14 @@ impl Plus {
         .encode();
         let answer = self
             .bearer_send(
-                "PUT",
+                start,
                 proto::PROFILE_PATH,
-                &body,
-                "application/cbor",
-                proto::REQUEST_MAX,
+                crate::http::Sending {
+                    method: "PUT",
+                    body: &body,
+                    content_type: "application/cbor",
+                    max: proto::REQUEST_MAX,
+                },
                 Duration::ZERO,
             )
             .await?;
@@ -1954,13 +2397,17 @@ impl Plus {
                 "a picture is a PNG, JPEG or WebP image",
             ));
         };
+        let (binding, _) = self.linked()?;
         let answer = self
             .bearer_send(
-                "POST",
+                binding,
                 proto::AVATAR_PATH,
-                image,
-                content_type,
-                proto::AVATAR_MAX,
+                crate::http::Sending {
+                    method: "POST",
+                    body: image,
+                    content_type,
+                    max: proto::AVATAR_MAX,
+                },
                 UPLOAD_EXTRA,
             )
             .await?;
@@ -1994,11 +2441,15 @@ impl Plus {
         Ok(proto::AvatarDefaults::from_answer(&answer)?.defaults)
     }
 
-    /// Keep `profile`, read under the link to `endpoint`, if that link is
+    /// Keep `profile`, read under `binding`, if that link is
     /// still held and its revision is at least the one kept (a late read
     /// never rolls back a newer one); a `plus.profile` event when its
     /// revision is new.
-    fn keep_profile(&self, endpoint: [u8; 16], profile: &proto::Profile) -> Result<(), Failure> {
+    fn keep_profile(&self, binding: Binding, profile: &proto::Profile) -> Result<(), Failure> {
+        let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.holds(binding) {
+            return Err(Failure::NotLinked);
+        }
         let kept = json!({
             "username": profile.username,
             "avatarUrl": profile.avatar_url,
@@ -2006,9 +2457,6 @@ impl Plus {
         });
         let mut new = false;
         self.update(|f| {
-            if f.endpoint_id.as_deref() != Some(hex(&endpoint).as_str()) {
-                return;
-            }
             let held = f.profile.as_ref().and_then(|p| p["revision"].as_u64());
             if held.is_some_and(|r| profile.revision < r) {
                 return;
@@ -2029,44 +2477,40 @@ impl Plus {
     /// answer body reads as an empty map.
     async fn bearer_send(
         &self,
-        method: &'static str,
+        binding: Binding,
         path: &str,
-        body: &[u8],
-        content_type: &'static str,
-        max: usize,
+        sending: crate::http::Sending<'_>,
         extra: Duration,
     ) -> Result<Answer, Failure> {
-        let send = |token: String| async move {
+        let (current, linked) = self.linked()?;
+        if current != binding {
+            return Err(Failure::NotLinked);
+        }
+        let open = || self.holds(binding);
+        let send = |token: Arc<str>| async move {
             let auth = format!("Bearer {token}");
             let response = self
                 .transport
-                .request_with(
-                    path,
-                    crate::http::Sending {
-                        method,
-                        body,
-                        content_type,
-                        max,
-                    },
-                    Some(&auth),
-                    extra,
-                )
+                .request_with_gated(path, sending, Some(&auth), extra, Some(&open))
                 .await;
+            if !open() || matches!(response, Err(TransportError::Withdrawn)) {
+                return Err(Failure::NotLinked);
+            }
             self.note_reached(response.is_ok());
             let response = response.map_err(Failure::Transport)?;
             if !(200..300).contains(&response.status) {
-                return Err(Failure::Plus(PlusError::from_body(
-                    response.status,
-                    &response.body,
-                )));
+                return Err(Self::response_error(&response));
             }
             if response.body.is_empty() {
                 return Ok(Answer::decode(&proto::map(vec![]))?);
             }
             Ok(Answer::decode(&response.body)?)
         };
-        match send(self.token(false, None).await?).await {
-            Err(Failure::Plus(e)) if e.status == 401 => send(self.token(true, None).await?).await,
+        let token = self.token(binding, &linked, None).await?;
+        match send(token.clone()).await {
+            Err(Failure::Plus(e)) if e.status == 401 => {
+                send(self.token(binding, &linked, Some(&token)).await?).await
+            }
             other => other,
         }
     }
@@ -2092,17 +2536,26 @@ impl Plus {
         relay_id: &[u8; 32],
         registration: &SoftwareKey,
     ) -> Result<AdmissionToken, Failure> {
-        let endpoint = self.linked_id()?;
+        let (binding, _) = self.linked()?;
         let key = format!(
             "{}|{}",
             hex(relay_id),
             hex(registration.public_key().as_bytes())
         );
-        let request_id = self.stored_request_id(&key, false)?;
-        let proof = proto::handle_proof(registration, relay_id, &endpoint);
+        let request_id = self.stored_request_id(binding, &key, false)?;
+        let proof = proto::handle_proof(registration, relay_id, &binding.endpoint);
         let body =
             proto::admission_request(&request_id, relay_id, &registration.public_key(), &proof);
-        let answer = self.bearer("/v1/relay-admission", Some(&body)).await?;
+        let still = || self.holds(binding);
+        let answer = self
+            .bearer_bound(
+                "/v1/relay-admission",
+                Some(&body),
+                0,
+                Duration::ZERO,
+                Some((binding.endpoint, &still)),
+            )
+            .await?;
         let token = AdmissionToken::parse(&answer.bytes(1)?)?;
         if &token.relay_id != relay_id
             || token.handle != proto::handle(relay_id, &registration.public_key())
@@ -2110,6 +2563,10 @@ impl Plus {
             return Err(Failure::Bad(
                 "admission token for another relay or handle".into(),
             ));
+        }
+        let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        if !still() {
+            return Err(Failure::NotLinked);
         }
         self.update(|f| {
             f.admission_requests.remove(&key);
@@ -2127,10 +2584,36 @@ impl Plus {
         handle: &[u8; 32],
         class: Class,
     ) -> Result<Block, Failure> {
+        let gen = self.link_generation().ok_or(Failure::NotLinked)?;
+        self.lease_for(gen, relay_id, boot_id, handle, class).await
+    }
+
+    /// Request a block only for the generation that owns this registration.
+    pub async fn lease_for(
+        &self,
+        gen: u64,
+        relay_id: &[u8; 32],
+        boot_id: &[u8; 16],
+        handle: &[u8; 32],
+        class: Class,
+    ) -> Result<Block, Failure> {
+        let (binding, _) = self.linked()?;
+        if binding.gen != gen {
+            return Err(Failure::NotLinked);
+        }
         let key = lease_key(relay_id, boot_id, handle, class);
-        let request_id = self.stored_request_id(&key, true)?;
+        let request_id = self.stored_request_id(binding, &key, true)?;
         let body = proto::lease_request(&request_id, relay_id, boot_id, handle, class);
-        let answer = self.bearer("/v1/lease", Some(&body)).await?;
+        let still = || self.holds(binding);
+        let answer = self
+            .bearer_bound(
+                "/v1/lease",
+                Some(&body),
+                0,
+                Duration::ZERO,
+                Some((binding.endpoint, &still)),
+            )
+            .await?;
         let block = Block::parse(&answer.bytes(1)?)?;
         if &block.relay_id != relay_id
             || &block.boot_id != boot_id
@@ -2141,6 +2624,10 @@ impl Plus {
                 "block for another relay, boot, handle or class".into(),
             ));
         }
+        let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        if !still() {
+            return Err(Failure::NotLinked);
+        }
         self.update(|f| {
             f.lease_requests.remove(&key);
         })?;
@@ -2149,7 +2636,16 @@ impl Plus {
 
     /// The stored request id for `key`, made and stored durably first if
     /// there is none.
-    fn stored_request_id(&self, key: &str, lease: bool) -> Result<[u8; 16], Failure> {
+    fn stored_request_id(
+        &self,
+        binding: Binding,
+        key: &str,
+        lease: bool,
+    ) -> Result<[u8; 16], Failure> {
+        let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.holds(binding) {
+            return Err(Failure::NotLinked);
+        }
         self.update(|f| {
             let ids = if lease {
                 &mut f.lease_requests
@@ -2172,15 +2668,24 @@ impl Plus {
         })
     }
 
+    /// Plus origin, for local data scoped to this service.
+    pub fn origin(&self) -> &str {
+        &self.transport.origin().text
+    }
+
     /// This endpoint's id as the local link records it, without asking
     /// Plus: `None` when not linked.
     pub fn endpoint_id(&self) -> Option<[u8; 16]> {
+        if self.is_closed() {
+            let file = self.load();
+            return if file.revoked { None } else { file.endpoint() };
+        }
         self.linked_id().ok()
     }
 
     /// Whether this endpoint is linked.
     pub fn is_linked(&self) -> bool {
-        self.load().endpoint_id.is_some()
+        self.endpoint_id().is_some()
     }
 
     /// A bearer `POST` for the directory and mailbox (E-L3).
@@ -2219,12 +2724,12 @@ impl Plus {
         body: &[u8],
         minor: u32,
     ) -> Result<(u16, Vec<u8>), Failure> {
-        let endpoint = self.linked_id()?;
-        let open = || self.linked_id().ok() == Some(endpoint);
+        let (binding, linked) = self.linked()?;
+        let open = || self.holds(binding);
         let gate: crate::http::Gate<'_> = &open;
-        let mut renewed = false;
+        let mut rejected = None;
         loop {
-            let token = self.token(renewed, Some(endpoint)).await?;
+            let token = self.token(binding, &linked, rejected.as_ref()).await?;
             let auth = format!("Bearer {token}");
             let response = self
                 .transport
@@ -2237,13 +2742,13 @@ impl Plus {
                     Some(gate),
                 )
                 .await;
-            if matches!(response, Err(TransportError::Withdrawn)) {
+            if !open() || matches!(response, Err(TransportError::Withdrawn)) {
                 return Err(Failure::NotLinked);
             }
             self.note_reached(response.is_ok());
             let response = response.map_err(Failure::Transport)?;
-            if response.status == 401 && !renewed {
-                renewed = true;
+            if response.status == 401 && rejected.is_none() {
+                rejected = Some(token);
                 continue;
             }
             return Ok((response.status, response.body));
@@ -2378,7 +2883,7 @@ mod tests {
     /// platform keystore does for a moment.
     #[cfg(feature = "standin")]
     struct FlakyKeys {
-        key: SoftwareKey,
+        key: Mutex<Option<SoftwareKey>>,
         failures: Arc<std::sync::atomic::AtomicUsize>,
     }
 
@@ -2406,18 +2911,21 @@ mod tests {
     #[cfg(feature = "standin")]
     impl PlusKeyStore for FlakyKeys {
         fn load(&self) -> KeyLoad {
-            KeyLoad::Key(Arc::new(FlakySigner(
-                self.key.clone(),
-                self.failures.clone(),
-            )))
+            match self.key.lock().unwrap().clone() {
+                Some(key) => KeyLoad::Key(Arc::new(FlakySigner(key, self.failures.clone()))),
+                None => KeyLoad::None,
+            }
         }
         fn has_set_aside(&self) -> bool {
             false
         }
         fn create(&self, _fresh: bool) -> Result<Arc<dyn PlusSigner>, String> {
-            Err("unused".into())
+            let key = SoftwareKey::generate(&mut mousse_net_io::rng::os_rng());
+            *self.key.lock().unwrap() = Some(key.clone());
+            Ok(Arc::new(FlakySigner(key, self.failures.clone())))
         }
         fn set_aside(&self, _now: u64) -> Result<(), String> {
+            self.key.lock().unwrap().take();
             Ok(())
         }
     }
@@ -2438,7 +2946,9 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let failures = Arc::new(AtomicUsize::new(0));
         let keys = FlakyKeys {
-            key: SoftwareKey::generate(&mut mousse_net_io::rng::os_rng()),
+            key: Mutex::new(Some(SoftwareKey::generate(
+                &mut mousse_net_io::rng::os_rng(),
+            ))),
             failures: failures.clone(),
         };
         let settings = Settings {
@@ -2493,7 +3003,9 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let keys = FlakyKeys {
-            key: SoftwareKey::generate(&mut mousse_net_io::rng::os_rng()),
+            key: Mutex::new(Some(SoftwareKey::generate(
+                &mut mousse_net_io::rng::os_rng(),
+            ))),
             failures: Arc::new(AtomicUsize::new(0)),
         };
         let settings = Settings {
@@ -2594,7 +3106,9 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let keys = FlakyKeys {
-            key: SoftwareKey::generate(&mut mousse_net_io::rng::os_rng()),
+            key: Mutex::new(Some(SoftwareKey::generate(
+                &mut mousse_net_io::rng::os_rng(),
+            ))),
             failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -2655,7 +3169,9 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let keys = FlakyKeys {
-            key: SoftwareKey::generate(&mut mousse_net_io::rng::os_rng()),
+            key: Mutex::new(Some(SoftwareKey::generate(
+                &mut mousse_net_io::rng::os_rng(),
+            ))),
             failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -2707,9 +3223,9 @@ mod tests {
         approved(&mut rx).await;
         assert_eq!(plus.endpoint_id(), Some(new));
         unlink.await.unwrap().unwrap();
-        // The new link stays, and only its approval ended a binding.
+        // The old binding ended before the new link was approved.
         assert_eq!(plus.endpoint_id(), Some(new));
-        assert_eq!(*seen.lock().unwrap(), vec![Some(old)]);
+        assert_eq!(*seen.lock().unwrap(), vec![Some(old), None]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2726,7 +3242,9 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let keys = FlakyKeys {
-            key: SoftwareKey::generate(&mut mousse_net_io::rng::os_rng()),
+            key: Mutex::new(Some(SoftwareKey::generate(
+                &mut mousse_net_io::rng::os_rng(),
+            ))),
             failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let settings = Settings {
@@ -2803,9 +3321,12 @@ mod tests {
         assert!(plus.return_listener().is_some());
         // Late results that keep nothing: the replaced link's denial, or an
         // approval without an endpoint id.
-        let late = plus.settle_link(&first.id, "denied", None, None).await;
+        let gen = plus.link.borrow().gen;
+        let late = plus.settle_link(gen, &first.id, "denied", None, None).await;
         assert_eq!(late, Settled::Superseded);
-        let late = plus.settle_link(&first.id, "approved", None, None).await;
+        let late = plus
+            .settle_link(gen, &first.id, "approved", None, None)
+            .await;
         assert_eq!(late, Settled::Superseded);
         assert!(link_events(&mut rx).is_empty());
         assert_eq!(plus.pending_link().unwrap().id, second.id);
@@ -2813,6 +3334,7 @@ mod tests {
         let ep = [7u8; 16];
         let late = plus
             .settle_link(
+                gen,
                 &first.id,
                 "approved",
                 Some(ep),
@@ -2833,7 +3355,7 @@ mod tests {
         assert_eq!(events[0]["linked_account"], "ana@example.com");
         // The same approval again (a repeated answer) changes nothing.
         let again = plus
-            .settle_link(&first.id, "approved", Some(ep), None)
+            .settle_link(gen, &first.id, "approved", Some(ep), None)
             .await;
         assert_eq!(again, Settled::Superseded);
         assert!(link_events(&mut rx).is_empty());
@@ -2845,8 +3367,9 @@ mod tests {
         plus.link_cancel().unwrap();
         let held = plus.endpoint_id();
         let ep = [8u8; 16];
+        let gen = plus.link.borrow().gen;
         let late = plus
-            .settle_link(&cancelled.id, "approved", Some(ep), None)
+            .settle_link(gen, &cancelled.id, "approved", Some(ep), None)
             .await;
         assert_eq!(late, Settled::Adopted);
         assert_eq!(plus.load().endpoint_id, Some(hex(&ep)));
@@ -2968,7 +3491,8 @@ mod tests {
         });
         let (p, id) = (plus.clone(), first.id.clone());
         let done = tokio::task::spawn_blocking(move || {
-            p.finish_link(&id, "approved", Some([7u8; 16]), None)
+            let gen = p.link.borrow().gen;
+            p.finish_link(gen, &id, "approved", Some([7u8; 16]), None)
         })
         .await
         .unwrap();
@@ -3022,7 +3546,8 @@ mod tests {
                 };
                 let (plus, id) = (p.upgrade().unwrap(), id.clone());
                 *f.lock().unwrap() = Some(std::thread::spawn(move || {
-                    plus.finish_link(&id, "denied", None, None);
+                    let gen = plus.link.borrow().gen;
+                    plus.finish_link(gen, &id, "denied", None, None);
                 }));
                 stored.recv().unwrap();
                 mode(&d, 0o555);
@@ -3111,7 +3636,7 @@ mod tests {
         assert_eq!(*plus.polling.lock().unwrap(), (true, true));
         // A late answer for another link cannot consume this one.
         assert_eq!(
-            plus.finish_link("obsolete", "denied", None, None),
+            plus.finish_link(0, "obsolete", "denied", None, None),
             Finished::Superseded
         );
         assert_eq!(plus.pending_link().unwrap().id, started.id);
@@ -3256,7 +3781,7 @@ mod tests {
                 &dir,
                 Arc::new(mousse_net_io::SystemClock::new()),
                 Box::new(FlakyKeys {
-                    key: key.clone(),
+                    key: Mutex::new(Some(key.clone())),
                     failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 }),
                 Settings {
@@ -3357,7 +3882,7 @@ mod tests {
         assert_eq!(standin.request_count("/v1/endpoint/unlink"), 0);
         assert!(plus.is_linked());
         let _ = fs::remove_dir_all(&dir);
-        // Closed while Plus answers: said, not saved.
+        // Close while Plus answers: local sign-out was already saved.
         let (plus, dir) = linked("lateunlink").await;
         standin.set_answer_delay_ms("/v1/endpoint/unlink", 500);
         let p = plus.clone();
@@ -3366,9 +3891,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         plus.close();
-        let e = unlink.await.unwrap().unwrap_err();
-        assert_eq!(e.local_code(), Some("unlinked_not_saved"));
-        assert!(plus.is_linked(), "a closed client wrote");
+        unlink.await.unwrap().unwrap();
+        assert!(!plus.is_linked());
+        assert!(plus.load().endpoint_id.is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3529,13 +4054,13 @@ mod tests {
         assert_eq!(next_event(&mut rx, "plus.profile").await["username"], "ada");
 
         // A late read of an older revision changes nothing.
-        let ep = plus.endpoint_id().unwrap();
+        let (binding, _) = plus.linked().unwrap();
         let newer = proto::Profile {
             username: Some("ada.new".into()),
             avatar_url: None,
             revision: set.revision + 5,
         };
-        plus.keep_profile(ep, &newer).unwrap();
+        plus.keep_profile(binding, &newer).unwrap();
         assert_eq!(
             next_event(&mut rx, "plus.profile").await["username"],
             "ada.new"
@@ -3545,10 +4070,10 @@ mod tests {
             avatar_url: None,
             revision: set.revision + 1,
         };
-        plus.keep_profile(ep, &late).unwrap();
+        plus.keep_profile(binding, &late).unwrap();
         assert_eq!(plus.status()["profile"]["username"], "ada.new");
         // The same revision again: kept, no event.
-        plus.keep_profile(ep, &newer).unwrap();
+        plus.keep_profile(binding, &newer).unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         while let Ok(ev) = rx.try_recv() {
             assert_ne!(ev["ev"], "plus.profile", "{ev}");
@@ -3591,55 +4116,243 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Unlinked on the website first: Plus refuses the endpoint's
-    /// credential (401), and signing out here still clears the link and
-    /// succeeds, saying it was already unlinked. The same when Plus no
-    /// longer knows the endpoint (`not_found`). Any other refusal keeps
-    /// the link.
+    #[cfg(feature = "standin")]
+    async fn linked_client(
+        standin: &crate::standin::PlusStandIn,
+        tag: &str,
+    ) -> (Arc<Plus>, mpsc::UnboundedReceiver<Json>, PathBuf) {
+        standin.set_link_poll_ms(10);
+        let (plus, mut rx, dir) = standin_client(standin, tag);
+        finish_sign_in(standin, &plus, &mut rx).await;
+        (plus, rx, dir)
+    }
+
+    #[cfg(feature = "standin")]
+    async fn finish_sign_in(
+        standin: &crate::standin::PlusStandIn,
+        plus: &Arc<Plus>,
+        rx: &mut mpsc::UnboundedReceiver<Json>,
+    ) {
+        let link = plus.link_start().await.unwrap();
+        standin.approve(&approval(&link)).unwrap();
+        assert_eq!(wait_link_event(rx).await["state"], "approved");
+        next_event(rx, "plus.status").await;
+    }
+
+    #[cfg(feature = "standin")]
+    async fn concurrent_refreshes(plus: &Arc<Plus>) -> Vec<Result<Json, Failure>> {
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let plus = plus.clone();
+            tasks.spawn(async move { plus.refresh().await });
+        }
+        let mut results = Vec::new();
+        while let Some(result) = tasks.join_next().await {
+            results.push(result.unwrap());
+        }
+        results
+    }
+
     #[cfg(feature = "standin")]
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unlink_after_the_website_unlinked_signs_out_here() {
         let standin = crate::standin::PlusStandIn::start();
-        standin.set_link_poll_ms(10);
-        standin.set_return_links(crate::standin::ReturnLinks::NoBrowserUrl);
-        let linked = |tag: &'static str| {
-            let standin = &standin;
-            async move {
-                let (plus, mut rx, dir) = standin_client(standin, tag);
-                let link = plus.link_start().await.unwrap();
-                standin.approve(&link.user_code).unwrap();
-                assert_eq!(wait_link_event(&mut rx).await["state"], "approved");
-                (plus, rx, dir)
-            }
-        };
-        // Unlinked on the website: 401, also with a fresh token.
-        let (plus, mut rx, dir) = linked("webunlink").await;
+        let (plus, mut rx, dir) = linked_client(&standin, "already-unlinked").await;
         standin.unlink_endpoint(plus.endpoint_id().unwrap());
         plus.unlink().await.unwrap();
         assert!(!plus.is_linked());
-        assert_eq!(plus.status()["linked"], false);
-        let ev = wait_link_event(&mut rx).await;
-        assert_eq!(ev["state"], "unlinked");
-        assert_eq!(ev["already_unlinked"], true);
+        assert_eq!(wait_link_event(&mut rx).await["state"], "unlinked");
+        assert!(plus.load().endpoint_id.is_none());
+        plus.close();
         let _ = fs::remove_dir_all(&dir);
-        // Plus no longer knows the endpoint.
-        let (plus, mut rx, dir) = linked("goneunlink").await;
+
+        let (plus, mut rx, dir) = linked_client(&standin, "unlink-not-found").await;
         standin.fail_next("/v1/endpoint/unlink", "not_found", 404, None);
         plus.unlink().await.unwrap();
         assert!(!plus.is_linked());
+        assert_eq!(wait_link_event(&mut rx).await["state"], "unlinked");
+        plus.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dashboard_unlink_revokes_one_binding_without_a_token_storm() {
+        let standin = crate::standin::PlusStandIn::start();
+        let (plus, mut rx, dir) = linked_client(&standin, "revoked").await;
+        standin.unlink_endpoint(plus.endpoint_id().unwrap());
+        let before = standin.request_count("/v1/token");
+        let results = concurrent_refreshes(&plus).await;
+        assert!(results
+            .iter()
+            .all(|r| r.as_ref().unwrap_err().is_signed_out()));
+        assert_eq!(standin.request_count("/v1/token") - before, 1);
+        assert!(matches!(plus.link.borrow().state, LinkState::Revoked));
+        assert!(plus.load().revoked);
+        assert!(!plus.is_linked());
+        assert_eq!(plus.status()["account"], Json::Null);
         assert_eq!(wait_link_event(&mut rx).await["already_unlinked"], true);
-        let _ = fs::remove_dir_all(&dir);
-        // Refused for another reason: still linked, and said.
-        let (plus, mut rx, dir) = linked("badunlink").await;
-        standin.fail_next("/v1/endpoint/unlink", "invalid", 400, None);
-        assert!(plus.unlink().await.is_err());
-        assert!(plus.is_linked());
-        // A plain unlink says nothing of before.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), plus.wait_linked())
+                .await
+                .is_err()
+        );
+        let accounts = standin.request_count("/v1/account");
+        concurrent_refreshes(&plus).await;
+        assert_eq!(standin.request_count("/v1/account"), accounts);
+        assert_eq!(standin.request_count("/v1/token") - before, 1);
         plus.unlink().await.unwrap();
-        let ev = wait_link_event(&mut rx).await;
-        assert_eq!(ev["state"], "unlinked");
-        assert!(ev.get("already_unlinked").is_none(), "{ev}");
+        assert!(matches!(plus.link.borrow().state, LinkState::SignedOut));
+        assert!(plus.load().endpoint_id.is_none());
+        plus.close();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn token_replay_retries_and_clock_skew_keeps_the_link() {
+        let standin = crate::standin::PlusStandIn::start();
+        let (plus, _, dir) = linked_client(&standin, "clock").await;
+        let (binding, linked) = plus.linked().unwrap();
+        let before = standin.request_count("/v1/token");
+        linked.refresh.lock().await.token = None;
+        standin.fail_next("/v1/token", "replay", 409, None);
+        plus.refresh().await.unwrap();
+        assert_eq!(standin.request_count("/v1/token") - before, 2);
+
+        linked.refresh.lock().await.token = None;
+        standin.fail_next("/v1/token", "clock_skew", 400, None);
+        let results = concurrent_refreshes(&plus).await;
+        assert!(results.iter().all(|r| matches!(
+            r,
+            Err(Failure::ClockSkew {
+                server_time: Some(_)
+            })
+        )));
+        assert_eq!(standin.request_count("/v1/token") - before, 3);
+        assert!(plus.holds(binding));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        plus.refresh().await.unwrap();
+        assert!(plus.holds(binding));
+        plus.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unauthorized_and_wrong_audience_are_shared_without_retrying() {
+        for (status, code) in [(401, "unauthorized"), (400, "wrong_audience")] {
+            let standin = crate::standin::PlusStandIn::start();
+            let (plus, _, dir) = linked_client(&standin, code).await;
+            let (binding, linked) = plus.linked().unwrap();
+            linked.refresh.lock().await.token = None;
+            let before = standin.request_count("/v1/token");
+            standin.fail_next("/v1/token", code, status, None);
+            let results = concurrent_refreshes(&plus).await;
+            assert!(results
+                .iter()
+                .all(|r| r.as_ref().unwrap_err().word() == code));
+            assert_eq!(standin.request_count("/v1/token") - before, 1);
+            assert!(plus.holds(binding));
+            plus.close();
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retry_after_is_shared_and_prefers_the_http_header() {
+        for header in [Some(1), None] {
+            let standin = crate::standin::PlusStandIn::start();
+            let (plus, _, dir) = linked_client(&standin, "cooldown").await;
+            let (_, linked) = plus.linked().unwrap();
+            linked.refresh.lock().await.token = None;
+            let before = standin.request_count("/v1/token");
+            standin.rate_limit_next("/v1/token", header, if header.is_some() { 60 } else { 1 });
+            let results = concurrent_refreshes(&plus).await;
+            assert!(results
+                .iter()
+                .all(|r| r.as_ref().unwrap_err().retry_after() == Some(Duration::from_secs(1))));
+            assert_eq!(standin.request_count("/v1/token") - before, 1);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(concurrent_refreshes(&plus).await.iter().all(Result::is_ok));
+            assert_eq!(standin.request_count("/v1/token") - before, 2);
+            plus.close();
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_refresh_cannot_publish_under_a_new_generation() {
+        let standin = crate::standin::PlusStandIn::start();
+        let (plus, mut rx, dir) = linked_client(&standin, "refresh-publication").await;
+        let (binding, _) = plus.linked().unwrap();
+        standin.set_answer_delay_ms("/v1/usage", 500);
+        let before = standin.request_count("/v1/usage");
+        let p = plus.clone();
+        let old = tokio::spawn(async move { p.refresh().await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while standin.request_count("/v1/usage") == before {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let link = plus.link_start().await.unwrap();
+        assert_eq!(standin.approve(&approval(&link)), Some(binding.endpoint));
+        assert_eq!(wait_link_event(&mut rx).await["state"], "approved");
+        assert_ne!(plus.link_generation(), Some(binding.gen));
+        assert!(matches!(old.await.unwrap(), Err(Failure::NotLinked)));
+        plus.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn local_unlink_can_relink_before_cleanup_of_the_old_endpoint() {
+        for rate_limited in [true, false] {
+            let standin = crate::standin::PlusStandIn::start();
+            let (plus, mut rx, dir) = linked_client(&standin, "unlink-relink").await;
+            let (binding, linked) = plus.linked().unwrap();
+            let key = plus.key().unwrap().public_key();
+            let posts = standin.request_count("/v1/endpoint/unlink");
+            if rate_limited {
+                standin.fail_next("/v1/endpoint/unlink", "rate_limited", 429, Some(1));
+            } else {
+                // The offline exchange never makes it to the unlink POST.
+                linked.refresh.lock().await.token = None;
+                standin.lose_next_answer("/v1/token");
+            }
+            plus.unlink().await.unwrap();
+            assert!(matches!(plus.link.borrow().state, LinkState::SignedOut));
+            assert!(plus.load().endpoint_id.is_none());
+            assert_ne!(plus.key().unwrap().public_key(), key);
+            assert_eq!(wait_link_event(&mut rx).await["state"], "unlinked");
+            assert_eq!(
+                standin.request_count("/v1/endpoint/unlink") - posts,
+                usize::from(rate_limited)
+            );
+
+            finish_sign_in(&standin, &plus, &mut rx).await;
+            let replacement = plus.endpoint_id().unwrap();
+            assert_ne!(replacement, binding.endpoint);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while standin.linked_endpoints().contains(&binding.endpoint) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(standin.linked_endpoints(), vec![replacement]);
+            assert_eq!(
+                standin.request_count("/v1/endpoint/unlink") - posts,
+                1 + usize::from(rate_limited)
+            );
+            plus.refresh().await.unwrap();
+            plus.close();
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// An unlink whose save failed for another reason keeps that reason,
@@ -3764,6 +4477,7 @@ mod tests {
 
     /// A Plus key store that has no key, refuses the first `refusals`
     /// creations, and loads as `load_fails` says.
+    #[cfg(feature = "standin")]
     struct RefusingKeys {
         key: SoftwareKey,
         refusals: Arc<std::sync::atomic::AtomicUsize>,
@@ -3771,6 +4485,7 @@ mod tests {
         load_fails: bool,
     }
 
+    #[cfg(feature = "standin")]
     impl PlusKeyStore for RefusingKeys {
         fn load(&self) -> KeyLoad {
             use std::sync::atomic::Ordering;

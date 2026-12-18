@@ -95,6 +95,57 @@ struct Outgoing {
     /// through new request ids and new signatures.
     #[serde(default)]
     intent: Option<String>,
+    /// The canonical digest of what this entry may say ([`intent_digest`]:
+    /// phone, account, approver, role, ticked computers and the Allow's
+    /// intent), hex. The envelope is checked against it before every post
+    /// and re-sign, so an entry whose signed body is not the very Allow it
+    /// was kept for is dropped, never posted; one kept before the digest
+    /// existed (absent) is dropped too. Local only: the signed approval
+    /// keeps its closed 8-field map.
+    #[serde(default)]
+    bound: Option<String>,
+}
+
+/// The domain of [`intent_digest`].
+const INTENT_DOMAIN: &[u8] = b"mousse-shared-allow-intent-v1";
+
+/// `SHA-256(domain ‖ intent ‖ account ‖ approver ‖ client endpoint ‖ client
+/// identity ‖ len(role) ‖ role ‖ count ‖ targets…)`: everything an approval
+/// says but its `issued at` (which a re-sign moves), bound to the Allow
+/// (`intent`) it shares. Fixed-width fields and length prefixes keep it
+/// unambiguous.
+pub fn intent_digest(intent: &[u8; 16], a: &Approval) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(INTENT_DOMAIN);
+    h.update(intent);
+    h.update(a.account.0);
+    h.update(a.approver.0);
+    h.update(a.client.0);
+    h.update(a.client_identity.as_bytes());
+    let role = a.role.as_str().as_bytes();
+    h.update((role.len() as u32).to_be_bytes());
+    h.update(role);
+    h.update((a.targets.len() as u32).to_be_bytes());
+    for t in &a.targets {
+        h.update(t.0);
+    }
+    h.finalize().into()
+}
+
+/// Whether entry `o` still says exactly the Allow it was kept for: its
+/// intent and digest are present, and `approval` hashes to that digest.
+fn bound_to(o: &Outgoing, approval: &Approval) -> bool {
+    let intent = o
+        .intent
+        .as_deref()
+        .and_then(|i| unhex(i).ok())
+        .and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok());
+    let bound = o.bound.as_deref().and_then(|b| unhex(b).ok());
+    match (intent, bound) {
+        (Some(intent), Some(bound)) => bound == intent_digest(&intent, approval),
+        _ => false,
+    }
 }
 
 /// Sharing state, held by [`super::account::Account`].
@@ -188,6 +239,7 @@ impl Shared {
         envelope: &[u8],
         intent: [u8; 16],
     ) -> Result<String, String> {
+        let approval = SignedApproval::own_approval(envelope).map_err(|e| e.to_string())?;
         let id = hex(&random_bytes::<16>());
         let entry = Outgoing {
             id: id.clone(),
@@ -196,6 +248,7 @@ impl Shared {
             envelope: hex(envelope),
             resigned: false,
             intent: Some(hex(&intent)),
+            bound: Some(hex(&intent_digest(&intent, &approval))),
         };
         if save_fails_for_tests() {
             return Err("save refused (test)".into());
@@ -302,8 +355,19 @@ impl Shared {
 /// The posting worker: runs while the helper runs.
 pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
     let mut backoff = Backoff::new(&super::settings());
-    loop {
-        let pause = match post_all(&engine, &plus, &account).await {
+    while plus.wait_linked().await {
+        let Some(gen) = plus.link_generation() else {
+            continue;
+        };
+        let posted = tokio::select! {
+            biased;
+            () = plus.link_ended(gen) => continue,
+            posted = post_all(&engine, &plus, &account, gen) => posted,
+        };
+        if plus.link_generation() != Some(gen) {
+            continue;
+        }
+        let pause = match posted {
             Ok(()) => {
                 backoff.reset();
                 IDLE
@@ -316,6 +380,7 @@ pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
         tokio::select! {
             () = account.shared.wake.notified() => {}
             () = tokio::time::sleep(pause) => {}
+            () = plus.link_ended(gen) => {}
         }
     }
 }
@@ -345,9 +410,7 @@ fn outcome(answer: Result<(), Failure>, engine: &Engine, shared: &Shared) -> Out
             }
             Outcome::Done(Some("unsupported".into()))
         }
-        // Not linked (or the link moved on), unreachable, busy: kept until
-        // Plus answers.
-        Err(e) if e.is_transient() || e.is_signed_out() => Outcome::Retry(e),
+        Err(e) if e.is_transient() => Outcome::Retry(e),
         Err(e) if e.word() == "invalid" => Outcome::Stale,
         Err(e) => Outcome::Done(Some(e.word())),
     }
@@ -451,6 +514,12 @@ fn ready(engine: &Engine, account: &Account, o: &Outgoing, force: bool) -> Ready
     let Ok(approval) = checked else {
         return Ready::Drop("local");
     };
+    // The signed body is the very Allow this entry was kept for (subject,
+    // account, approver, role, computers, intent); a legacy entry with no
+    // digest is dropped. Must-fail control (tests only): not checked.
+    if !cfg!(mousse_control = "account-shared-intent-unchecked") && !bound_to(o, &approval) {
+        return Ready::Drop("local");
+    }
     // This computer's own Allow of the phone, the very one this entry
     // shares: a later, different Allow of the same phone (another role,
     // other computers or none) never sends an older entry.
@@ -488,12 +557,21 @@ fn ready(engine: &Engine, account: &Account, o: &Outgoing, force: bool) -> Ready
         return Ready::Drop("local");
     };
     let envelope = signed.envelope().to_vec();
+    // The renewed body may name fewer computers (those that left): the
+    // digest follows it, still bound to the same intent.
+    let bound = o
+        .intent
+        .as_deref()
+        .and_then(|i| unhex(i).ok())
+        .and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
+        .map(|intent| hex(&intent_digest(&intent, signed.approval())));
     // A new body takes a new request id: Plus answers a reused one with
     // what it answered first.
     let renewed = Outgoing {
         id: hex(&random_bytes::<16>()),
         envelope: hex(&envelope),
         resigned: o.resigned || force,
+        bound,
         ..o.clone()
     };
     let _ = account.shared.change(|f| {
@@ -505,13 +583,18 @@ fn ready(engine: &Engine, account: &Account, o: &Outgoing, force: bool) -> Ready
 }
 
 /// Post every approval queued for the link held now, then the label.
-async fn post_all(engine: &Engine, plus: &Plus, account: &Account) -> Result<(), Failure> {
+async fn post_all(
+    engine: &Engine,
+    plus: &Plus,
+    account: &Account,
+    gen: u64,
+) -> Result<(), Failure> {
     let shared = &*account.shared;
     let Some(link) = plus.endpoint_id() else {
         return Ok(());
     };
     let link_hex = hex(&link);
-    let still = || plus.endpoint_id() == Some(link);
+    let still = || plus.link_generation() == Some(gen);
     // An approval signed under another link names that link as its
     // approver: Plus would refuse it from this one.
     let stale: Vec<Outgoing> = {
@@ -563,6 +646,9 @@ async fn post_all(engine: &Engine, plus: &Plus, account: &Account) -> Result<(),
             Ready::Resigned | Ready::Wait => continue,
         };
         let answer = plus.account_approval_for(link, &still, id, &envelope).await;
+        if !still() {
+            return Ok(());
+        }
         match outcome(answer, engine, shared) {
             Outcome::Done(error) => drop_entry(error),
             Outcome::Stale if !o.resigned => match ready(engine, account, &o, true) {
@@ -583,6 +669,9 @@ async fn post_all(engine: &Engine, plus: &Plus, account: &Account) -> Result<(),
         let answer = plus
             .account_label_for(link, &still, random_bytes::<16>(), &label)
             .await;
+        if !still() {
+            return Ok(());
+        }
         let done = match outcome(answer, engine, shared) {
             Outcome::Done(error) => error,
             Outcome::Stale => Some("invalid".into()),
@@ -778,5 +867,82 @@ mod tests {
             ..a.clone()
         };
         assert!(renewed(&elsewhere, &w.list(&[0, 1, 2, 3]), &me, now).is_none());
+    }
+
+    fn entry(intent: Option<[u8; 16]>, bound: Option<[u8; 32]>) -> Outgoing {
+        Outgoing {
+            id: hex(&[0; 16]),
+            request: "r".into(),
+            link: hex(&[1; 16]),
+            envelope: String::new(),
+            resigned: false,
+            intent: intent.map(|i| hex(&i)),
+            bound: bound.map(|b| hex(&b)),
+        }
+    }
+
+    #[test]
+    fn the_intent_digest_binds_every_field_but_the_issue_time() {
+        let w = World::new();
+        let a = w.approval();
+        let intent = [7; 16];
+        let d = intent_digest(&intent, &a);
+        let later = Approval {
+            issued_at: UnixTime(T + 1),
+            ..a.clone()
+        };
+        assert_eq!(intent_digest(&intent, &later), d);
+        assert_ne!(intent_digest(&[8; 16], &a), d, "intent");
+        let changed = [
+            Approval {
+                account: AccountId([6; 16]),
+                ..a.clone()
+            },
+            Approval {
+                approver: EndpointId([9; 16]),
+                ..a.clone()
+            },
+            Approval {
+                client: EndpointId([9; 16]),
+                ..a.clone()
+            },
+            Approval {
+                client_identity: w.keys[2].public_key(),
+                ..a.clone()
+            },
+            Approval {
+                role: Role::owner(),
+                ..a.clone()
+            },
+            Approval {
+                targets: vec![EndpointId([3; 16])],
+                ..a.clone()
+            },
+        ];
+        for c in &changed {
+            assert_ne!(intent_digest(&intent, c), d, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn only_an_entry_bound_to_its_very_allow_counts() {
+        let w = World::new();
+        let a = w.approval();
+        let intent = [7; 16];
+        let d = intent_digest(&intent, &a);
+        assert!(bound_to(&entry(Some(intent), Some(d)), &a));
+        // Legacy entries (no digest, or no intent) are dropped.
+        assert!(!bound_to(&entry(Some(intent), None), &a));
+        assert!(!bound_to(&entry(None, Some(d)), &a));
+        // A body that says something else (another role) is not its Allow.
+        let other = Approval {
+            role: Role::owner(),
+            ..a.clone()
+        };
+        assert!(!bound_to(&entry(Some(intent), Some(d)), &other));
+        // An older file without the field still reads (and is dropped).
+        let old = r#"{"id":"00","request":"r","link":"01","envelope":"","intent":"07"}"#;
+        let o: Outgoing = serde_json::from_str(old).unwrap();
+        assert!(o.bound.is_none());
     }
 }

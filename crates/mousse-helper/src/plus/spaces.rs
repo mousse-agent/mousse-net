@@ -5,7 +5,7 @@
 //! answers and error maps itself. The bearer never leaves the helper, the
 //! route is one of a closed set, and bodies are bounded and never logged.
 
-use super::{Failure, Plus};
+use super::Plus;
 
 /// The API minor the spaces routes need (`Mousse-Plus-Api: 1.2`).
 pub const SPACES_MINOR: u32 = 2;
@@ -119,7 +119,7 @@ pub async fn post(plus: &Plus, route: Route, body: &[u8]) -> Result<(u16, Vec<u8
     plus.post_bearer_raw(route.path(), body, SPACES_MINOR)
         .await
         .map_err(|e| match e {
-            Failure::NotLinked => SpacesError::NotLinked,
+            e if e.is_signed_out() => SpacesError::NotLinked,
             _ => SpacesError::Unavailable,
         })
 }

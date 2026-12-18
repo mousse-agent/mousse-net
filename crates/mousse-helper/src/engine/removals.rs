@@ -198,14 +198,102 @@ pub struct Intent {
 }
 
 #[derive(Serialize, Deserialize, Default)]
-struct AdminFile {
-    version: u32,
+struct Rows {
     #[serde(default)]
     lists: BTreeMap<String, StoredList>,
     #[serde(default)]
     items: Vec<Item>,
     #[serde(default)]
     intents: Vec<Intent>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct Scope {
+    origin: String,
+    endpoint_id: String,
+}
+
+impl Scope {
+    fn new(origin: &str, endpoint: [u8; 16]) -> Self {
+        Self {
+            origin: origin.into(),
+            endpoint_id: hex(&endpoint),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ScopedRows {
+    #[serde(flatten)]
+    scope: Scope,
+    #[serde(flatten)]
+    rows: Rows,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct AdminFile {
+    version: u32,
+    // Version 1 data is local: its Plus origin and endpoint are unknown.
+    #[serde(flatten)]
+    local: Rows,
+    #[serde(default)]
+    scopes: Vec<ScopedRows>,
+}
+
+impl AdminFile {
+    fn rows(&self, scope: Option<&Scope>) -> Option<&Rows> {
+        match scope {
+            Some(scope) => self
+                .scopes
+                .iter()
+                .find(|s| &s.scope == scope)
+                .map(|s| &s.rows),
+            None => Some(&self.local),
+        }
+    }
+
+    fn rows_mut(&mut self, scope: Option<Scope>) -> &mut Rows {
+        let Some(scope) = scope else {
+            return &mut self.local;
+        };
+        let index = self
+            .scopes
+            .iter()
+            .position(|s| s.scope == scope)
+            .unwrap_or_else(|| {
+                self.scopes.push(ScopedRows {
+                    scope,
+                    rows: Rows::default(),
+                });
+                self.scopes.len() - 1
+            });
+        &mut self.scopes[index].rows
+    }
+
+    fn prune_expired(&mut self, now: u64, max_age: u64) -> (bool, Vec<Value>) {
+        let mut events = Vec::new();
+        let mut pruned = false;
+        for rows in self.all_rows_mut() {
+            let len = rows.items.len();
+            rows.items.retain(|item| {
+                if item.issued_at.saturating_add(max_age) >= now {
+                    return true;
+                }
+                if open_state(&item.state) {
+                    let mut event = item_json(item);
+                    event["state"] = json!("expired");
+                    events.push(event);
+                }
+                false
+            });
+            pruned |= len != rows.items.len();
+        }
+        (pruned, events)
+    }
+
+    fn all_rows_mut(&mut self) -> impl Iterator<Item = &mut Rows> {
+        std::iter::once(&mut self.local).chain(self.scopes.iter_mut().map(|s| &mut s.rows))
+    }
 }
 
 /// The admin side's store.
@@ -231,18 +319,33 @@ impl AdminStore {
         }
     }
 
-    fn save(&self, file: &AdminFile) -> Result<(), String> {
-        let mut file_out = AdminFile {
-            version: 1,
-            lists: file.lists.clone(),
-            items: file.items.clone(),
-            intents: file.intents.clone(),
-        };
-        file_out
-            .intents
-            .retain(|i| !i.unknown.is_empty() || !i.asks.is_empty());
-        let bytes = serde_json::to_vec(&file_out).map_err(|e| e.to_string())?;
+    fn save(&self, file: &mut AdminFile) -> Result<(), String> {
+        file.version = 2;
+        for rows in file.all_rows_mut() {
+            rows.intents
+                .retain(|i| !i.unknown.is_empty() || !i.asks.is_empty());
+        }
+        file.scopes.retain(|s| {
+            !s.rows.lists.is_empty() || !s.rows.items.is_empty() || !s.rows.intents.is_empty()
+        });
+        let bytes = serde_json::to_vec(file).map_err(|e| e.to_string())?;
         write_atomic(&self.path, &bytes).map_err(|e| e.to_string())
+    }
+
+    fn unlink(&self, scope: Option<Scope>) -> Result<(), String> {
+        let mut file = self.load()?;
+        let local_count = file.local.items.len();
+        file.local.items.retain(|item| open_state(&item.state));
+        let local_changed = local_count != file.local.items.len();
+        let rows = file.rows_mut(scope);
+        let count = rows.items.len();
+        let had_lists = !rows.lists.is_empty();
+        rows.lists.clear();
+        rows.items.retain(|item| open_state(&item.state));
+        if local_changed || had_lists || count != rows.items.len() {
+            self.save(&mut file)?;
+        }
+        Ok(())
     }
 }
 
@@ -276,6 +379,22 @@ impl Engine {
         AdminStore::in_dir(&self.state_dir)
     }
 
+    fn admin_scope(&self) -> Option<Scope> {
+        let plus = self.plus()?;
+        Some(Scope::new(plus.origin(), plus.endpoint_id()?))
+    }
+
+    /// Remove the signed-out binding's completed history, keeping pending deliveries.
+    pub(crate) fn prune_unlinked_removals(
+        &self,
+        origin: &str,
+        endpoint: Option<[u8; 16]>,
+    ) -> Result<(), String> {
+        let _admin = self.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.admin()
+            .unlink(endpoint.map(|endpoint| Scope::new(origin, endpoint)))
+    }
+
     /// The hosts where this device has role `owner`: `(identity, name)`.
     pub fn owner_hosts(&self) -> Vec<(IdentityPublicKey, String)> {
         PeerStore::in_dir(&self.state_dir)
@@ -301,7 +420,8 @@ impl Engine {
             return;
         };
         let host_hex = hex(host.as_bytes());
-        file.lists.insert(
+        let rows = file.rows_mut(self.admin_scope());
+        rows.lists.insert(
             host_hex.clone(),
             StoredList {
                 grants: list
@@ -321,7 +441,7 @@ impl Engine {
         );
         let mut asks = Vec::new();
         let mut auto = Vec::new();
-        for intent in &mut file.intents {
+        for intent in &mut rows.intents {
             if !intent.unknown.contains(&host_hex) {
                 continue;
             }
@@ -352,7 +472,7 @@ impl Engine {
                 }
             }
         }
-        if store.save(&file).is_ok() {
+        if store.save(&mut file).is_ok() {
             for ask in asks {
                 self.event(ask);
             }
@@ -367,6 +487,8 @@ impl Engine {
     /// last list named for the device, or none ("Not known on <host>").
     pub fn removal_plan(&self, removed: &IdentityPublicKey) -> Result<Value, String> {
         let file = self.admin().load()?;
+        let scope = self.admin_scope();
+        let rows = file.rows(scope.as_ref());
         let removed = hex(removed.as_bytes());
         let hosts: Vec<Value> = self
             .owner_hosts()
@@ -374,7 +496,7 @@ impl Engine {
             .filter(|(h, _)| hex(h.as_bytes()) != removed)
             .map(|(h, name)| {
                 let host_hex = hex(h.as_bytes());
-                let list = file.lists.get(&host_hex);
+                let list = rows.and_then(|rows| rows.lists.get(&host_hex));
                 json!({
                     "host": host_hex,
                     "name": name,
@@ -401,6 +523,7 @@ impl Engine {
             let _admin = self.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
             let store = self.admin();
             let mut file = store.load()?;
+            let rows = file.rows_mut(self.admin_scope());
             let owner_hosts = self.owner_hosts();
             let removed_hex = hex(removed.as_bytes());
             for (host, grant) in confirmed {
@@ -413,7 +536,7 @@ impl Engine {
                 let host_hex = hex(host.as_bytes());
                 // One open removal per host and grant: a repeat confirm is
                 // the same removal.
-                if let Some(existing) = file.items.iter().find(|i| {
+                if let Some(existing) = rows.items.iter().find(|i| {
                     i.host == host_hex
                         && i.removed == removed_hex
                         && i.grant == grant.0
@@ -444,7 +567,7 @@ impl Engine {
                     result: None,
                     message: None,
                 };
-                file.items.push(item.clone());
+                rows.items.push(item.clone());
                 made.push(item);
             }
             // Owner hosts not confirmed whose last list did not name the
@@ -455,15 +578,15 @@ impl Engine {
                 .filter(|h| *h != removed_hex)
                 .filter(|h| !confirmed.iter().any(|(c, _)| hex(c.as_bytes()) == *h))
                 .filter(|h| {
-                    file.lists
+                    rows.lists
                         .get(h)
                         .and_then(|l| l.grant_for(&removed_hex))
                         .is_none()
                 })
                 .collect();
             if !unknown.is_empty() {
-                file.intents.retain(|i| i.removed != removed_hex);
-                file.intents.push(Intent {
+                rows.intents.retain(|i| i.removed != removed_hex);
+                rows.intents.push(Intent {
                     removed: removed_hex.clone(),
                     name: name.to_owned(),
                     unknown: unknown.clone(),
@@ -471,7 +594,7 @@ impl Engine {
                     at: now.secs(),
                 });
             }
-            store.save(&file)?;
+            store.save(&mut file)?;
             json!({
                 "removals": made.iter().map(item_json).collect::<Vec<_>>(),
                 "unknown": unknown,
@@ -498,7 +621,8 @@ impl Engine {
             let _admin = self.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
             let store = self.admin();
             let mut file = store.load()?;
-            let Some(intent) = file.intents.iter_mut().find(|i| i.removed == removed_hex) else {
+            let rows = file.rows_mut(self.admin_scope());
+            let Some(intent) = rows.intents.iter_mut().find(|i| i.removed == removed_hex) else {
                 return Err("nothing was asked for that device".into());
             };
             if !intent
@@ -511,7 +635,7 @@ impl Engine {
             intent.asks.retain(|a| a.0 != host_hex);
             intent.unknown.retain(|h| *h != host_hex);
             let name = intent.name.clone();
-            store.save(&file)?;
+            store.save(&mut file)?;
             name
         };
         if !yes {
@@ -524,7 +648,10 @@ impl Engine {
     pub fn removal_list(&self) -> Result<Value, String> {
         self.expire_old();
         let file = self.admin().load()?;
-        let asks: Vec<Value> = file
+        let scope = self.admin_scope();
+        let empty = Rows::default();
+        let rows = file.rows(scope.as_ref()).unwrap_or(&empty);
+        let asks: Vec<Value> = rows
             .intents
             .iter()
             .flat_map(|i| {
@@ -534,7 +661,7 @@ impl Engine {
             })
             .collect();
         Ok(json!({
-            "removals": file.items.iter().map(item_json).collect::<Vec<_>>(),
+            "removals": rows.items.iter().map(item_json).collect::<Vec<_>>(),
             "asks": asks,
         }))
     }
@@ -549,14 +676,8 @@ impl Engine {
         let Ok(mut file) = store.load() else {
             return;
         };
-        let mut events = Vec::new();
-        for item in &mut file.items {
-            if open_state(&item.state) && item.issued_at.saturating_add(max_age) < now {
-                item.state = "expired".into();
-                events.push(item_json(item));
-            }
-        }
-        if !events.is_empty() && store.save(&file).is_ok() {
+        let (pruned, events) = file.prune_expired(now, max_age);
+        if pruned && store.save(&mut file).is_ok() {
             for mut e in events {
                 e["ev"] = json!("removal.state");
                 self.event(e);
@@ -577,7 +698,11 @@ impl Engine {
         let Ok(mut file) = store.load() else {
             return;
         };
-        let Some(item) = file.items.iter_mut().find(|i| i.id == id) else {
+        let Some(item) = file
+            .all_rows_mut()
+            .flat_map(|rows| &mut rows.items)
+            .find(|i| i.id == id)
+        else {
             return;
         };
         if !open_state(&item.state) {
@@ -589,24 +714,24 @@ impl Engine {
             item.message = message;
         }
         let mut event = item_json(item);
-        if store.save(&file).is_ok() {
+        if store.save(&mut file).is_ok() {
             event["ev"] = json!("removal.state");
             self.event(event);
         }
     }
 
-    /// Every open removal, oldest first.
+    /// Open removals for mail in the current Plus binding.
     pub(super) fn all_open_items(&self) -> Vec<Item> {
         self.expire_old();
+        let scope = self.admin_scope();
         self.admin()
             .load()
-            .map(|f| {
-                f.items
-                    .into_iter()
-                    .filter(|i| open_state(&i.state))
-                    .collect()
-            })
+            .ok()
+            .map(|mut file| std::mem::take(&mut file.rows_mut(scope).items))
             .unwrap_or_default()
+            .into_iter()
+            .filter(|i| open_state(&i.state))
+            .collect()
     }
 
     /// After the mailbox and directory are in line with the grants: the
@@ -626,15 +751,19 @@ impl Engine {
     /// Open removals for `host`, oldest first.
     pub(super) fn open_items(&self, host: &IdentityPublicKey) -> Vec<Item> {
         let host_hex = hex(host.as_bytes());
-        self.admin()
+        self.expire_old();
+        let mut items: Vec<_> = self
+            .admin()
             .load()
-            .map(|f| {
-                f.items
-                    .into_iter()
+            .map(|mut file| {
+                file.all_rows_mut()
+                    .flat_map(|rows| std::mem::take(&mut rows.items))
                     .filter(|i| i.host == host_hex && open_state(&i.state))
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        items.sort_by_key(|i| i.issued_at);
+        items
     }
 
     fn wake_delivery(self: &Arc<Self>, item: &Item) {
@@ -762,5 +891,79 @@ impl std::fmt::Display for ApplyError {
             ApplyError::NotARemoval(e) => write!(f, "not a removal: {e}"),
             ApplyError::NotNow(e) => write!(f, "not decided now: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod admin_tests {
+    use super::*;
+
+    fn item(id: &str, state: &str, issued_at: u64) -> Item {
+        Item {
+            id: id.into(),
+            state: state.into(),
+            issued_at,
+            host: String::new(),
+            removed: String::new(),
+            name: String::new(),
+            grant: 1,
+            envelope: String::new(),
+            result: None,
+            message: None,
+        }
+    }
+
+    #[test]
+    fn unlink_prunes_only_completed_work_and_scopes_history_by_origin_and_endpoint() {
+        let dir =
+            std::env::temp_dir().join(format!("mousse-removals-{}", hex(&random_bytes::<16>())));
+        fs::create_dir_all(&dir).unwrap();
+        let store = AdminStore::in_dir(&dir);
+        let a = || Scope::new("https://a.example", [1; 16]);
+        let b = || Scope::new("https://a.example", [2; 16]);
+        let c = || Scope::new("https://b.example", [1; 16]);
+        fs::write(
+            &store.path,
+            serde_json::to_vec(&json!({
+                "version": 1, "items": [item("legacy", "sent", 20), item("legacy-done", "done", 20)]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut file = store.load().unwrap();
+        file.rows_mut(Some(a())).items =
+            vec![item("done", "done", 10), item("owed", "delivered", 20)];
+        file.rows_mut(Some(b()))
+            .items
+            .push(item("other-endpoint", "waiting", 20));
+        file.rows_mut(Some(c()))
+            .items
+            .push(item("other-origin", "done", 10));
+        store.save(&mut file).unwrap();
+
+        store.unlink(Some(a())).unwrap();
+        let mut file = store.load().unwrap();
+        assert_eq!(file.rows(Some(&a())).unwrap().items[0].id, "owed");
+        assert_eq!(file.rows(Some(&b())).unwrap().items[0].id, "other-endpoint");
+        assert_eq!(file.rows(Some(&c())).unwrap().items[0].id, "other-origin");
+        assert_eq!(
+            file.local
+                .items
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            ["legacy"]
+        );
+
+        let (pruned, events) = file.prune_expired(35, 20);
+        assert!(pruned);
+        assert!(events.is_empty());
+        assert!(file.rows(Some(&c())).unwrap().items.is_empty());
+        assert_eq!(file.rows(Some(&a())).unwrap().items.len(), 1);
+        assert_eq!(file.rows(Some(&b())).unwrap().items.len(), 1);
+        let (_, events) = file.prune_expired(41, 20);
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|e| e["state"] == "expired"));
+        fs::remove_dir_all(dir).unwrap();
     }
 }

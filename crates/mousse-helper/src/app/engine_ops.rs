@@ -41,7 +41,7 @@ use serde_json::{Map, Value};
 use super::{error, Shared};
 
 /// The ops handled here.
-pub const OPS: [&str; 22] = [
+pub const OPS: [&str; 21] = [
     "removal.plan",
     "removal.confirm",
     "removal.ask.answer",
@@ -60,7 +60,6 @@ pub const OPS: [&str; 22] = [
     "account.status",
     "account.devices",
     "account.pending",
-    "account.auto_allow",
     "account.unblock",
     "account.label",
     "account.accept_shared",
@@ -82,31 +81,17 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
         return plus_request(shared, id, op, map);
     }
     if op.starts_with("account.") {
-        // Account trust (docs/account-trust-design.md §8.2, §15).
-        let auto_allow = || {
-            shared
-                .engine
-                .host
-                .account_auto_allow()
-                .map(|r| r.as_str().to_owned())
-        };
+        // Account trust (docs/account-trust-design.md §8.2, §15). Every
+        // account device needs one explicit Allow.
         let mut v = match (shared.engine.account(), op) {
-            (Some(_), "account.auto_allow") => return account_auto_allow(shared, id, map),
             (Some(_), "account.unblock") => return account_unblock(shared, id, map),
             (Some(a), "account.label") => return account_label(shared, a, id, map),
             (Some(_), "account.accept_shared") => return account_accept_shared(shared, id, map),
-            (
-                None,
-                "account.auto_allow"
-                | "account.unblock"
-                | "account.label"
-                | "account.accept_shared",
-            ) => {
+            (None, "account.unblock" | "account.label" | "account.accept_shared") => {
                 return shared.event(error(&id, "account_off", "account access is off here"));
             }
             (Some(a), "account.status") => {
                 let mut v = a.status();
-                v["autoAllow"] = serde_json::json!(auto_allow());
                 v["acceptShared"] = serde_json::json!(shared.engine.host.account_accept_shared());
                 v
             }
@@ -180,35 +165,28 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
     shared.event(out);
 }
 
-/// `account.auto_allow {role | null}` (account trust §15): set the role
-/// every account phone gets here without being asked, or `null` (the
-/// default) to ask for each. Saved with the grants and applied at once:
-/// waiting phones are granted, or, turned off, auto-allowed phones end and
-/// ask. Answers `{autoAllow}`; `account_off` while account access is off.
-fn account_auto_allow(shared: &Arc<Shared>, id: Value, map: &Map<String, Value>) {
-    let role = match map.get("role") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(r)) => match mousse_net_core::grants::Role::new(r) {
-            Ok(role) => Some(role),
-            Err(e) => return shared.event(error(&id, "bad_request", e.to_string())),
-        },
-        Some(_) => {
-            return shared.event(error(&id, "bad_request", "role is a role name or null"));
+/// Raise `approval.asked_again {kind: "account", request, asked_at}` when a
+/// device waiting for Allow here dials again (the host lets one through at
+/// most every 30 s per device): the app re-opens that device's card. Runs
+/// for the helper's life.
+pub async fn forward_asks(shared: Arc<Shared>) {
+    let mut asks = shared.engine.host.account_asked_again();
+    loop {
+        let p = match asks.recv().await {
+            Ok(p) => p,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+        };
+        if shared.engine.account().is_none() {
+            continue;
         }
-    };
-    let out = match shared.engine.host.set_account_auto_allow(role.clone()) {
-        Ok(()) => serde_json::json!({
-            "re": id,
-            "autoAllow": role.map(|r| r.as_str().to_owned()),
-        }),
-        Err(e) => error(&id, "store_failed", e.to_string()),
-    };
-    shared.event(out);
-    // Applied at once: cards come or go, grants change.
-    if let Some(account) = shared.engine.account() {
-        account.announce(&shared.engine);
+        shared.event(serde_json::json!({
+            "ev": "approval.asked_again",
+            "kind": "account",
+            "request": crate::plus::account::Account::request_of(&p.identity, &p.endpoint),
+            "asked_at": p.asked_at.secs(),
+        }));
     }
-    shared.event(serde_json::json!({ "ev": "account" }));
 }
 
 /// `account.label {label}` (account trust §16): the name this computer
@@ -260,8 +238,7 @@ fn account_accept_shared(shared: &Arc<Shared>, id: Value, map: &Map<String, Valu
 
 /// `account.unblock {identity}` (account trust §15): lift this computer's
 /// block of an account phone. A phone on the current list is asked again
-/// at once (pending, with a new `approval` card; with auto-allow on it
-/// holds its grant as the list gives it). Answers `{unblocked}`: `false`
+/// at once (pending, with a new `approval` card). Answers `{unblocked}`: `false`
 /// when it was not blocked (nothing changed). `bad_request` without a hex
 /// identity, `store_failed` when lifted but not saved, `account_off` while
 /// account access is off.
@@ -389,7 +366,15 @@ fn plus_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, Val
                 }
                 Err(e) => failure(&id, &e),
             },
-            "plus.unlink" => match plus.unlink().await {
+            "plus.unlink" => match plus
+                .unlink_with(|origin, endpoint| {
+                    shared
+                        .engine
+                        .prune_unlinked_removals(origin, endpoint)
+                        .map_err(|e| crate::plus::Failure::local("state_file", e))
+                })
+                .await
+            {
                 Ok(()) => serde_json::json!({"re": id}),
                 Err(e) => failure(&id, &e),
             },

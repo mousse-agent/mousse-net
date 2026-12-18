@@ -122,7 +122,24 @@ pub async fn run(selector: &str) -> i32 {
     // arrives behind the request.
     let feed = tokio::spawn(async move {
         let mut stdin = tokio::io::stdin();
-        let _ = tokio::io::copy(&mut stdin, &mut to_helper).await;
+        if cfg!(mousse_control = "pipe-outlives-helper") {
+            // Control (tests only): stdin is read to its end even once the
+            // helper is gone, so a write to the closed IPC stream cannot
+            // end the feed and hide the planted defect below.
+            use tokio::io::AsyncReadExt;
+            let mut buf = [0u8; 8192];
+            let mut helper_gone = false;
+            while let Ok(n) = stdin.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if !helper_gone {
+                    helper_gone = to_helper.write_all(&buf[..n]).await.is_err();
+                }
+            }
+        } else {
+            let _ = tokio::io::copy(&mut stdin, &mut to_helper).await;
+        }
         // stdin ended: no more for the helper. Its side stays open until
         // the helper closes.
         let _ = to_helper.shutdown().await;

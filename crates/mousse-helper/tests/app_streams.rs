@@ -67,6 +67,18 @@ fn a_peer_opening_past_the_connection_cap_is_refused() {
     assert_eq!(stats["refused_streams"], 8, "{stats}");
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(p.a.events("stream.incoming").len(), 32);
+    let log = std::fs::read_to_string(p.a.dir.join("helper.log")).unwrap();
+    let refusals: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("stream refused"))
+        .collect();
+    assert_eq!(refusals.len(), 1, "{log}");
+    assert!(refusals[0].contains("class=Bulk room=App cap=STREAMS_PER_CONNECTION limit=32"));
+    assert!(
+        refusals[0].contains("endpoint_open=Some(32)"),
+        "{}",
+        refusals[0]
+    );
     p.a.assert_clean();
     p.b.assert_clean();
 }

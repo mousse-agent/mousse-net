@@ -198,10 +198,7 @@ fn a_token_is_issued_once_per_nonce() {
     assert_eq!(field_bytes(&answer, 4), ep);
 
     let (status, answer) = call(&plus, "/v1/token", None, Some(&body));
-    assert_eq!(
-        (status, error_code(&answer).as_str()),
-        (401, "unauthorized")
-    );
+    assert_eq!((status, error_code(&answer).as_str()), (409, "replay"));
 }
 
 #[test]

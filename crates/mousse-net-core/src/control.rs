@@ -15,6 +15,15 @@ use crate::{ErrorCode, PROTOCOL_MINOR_VERSION, PROTOCOL_VERSION};
 /// minor version.
 pub const DIRECT_MINOR_VERSION: u64 = 4;
 
+/// The minor version that adds `AUTHORIZED` key 4: the role of the live
+/// grant the host bound the connection to ([`ControlMessage::AuthorizedRole`]),
+/// so a caller learns what it may do here (an owner may also punch a direct
+/// QUIC path) from the authenticated handshake, account callers included,
+/// with no app-layer question. Not defined on a connection that agreed an
+/// older minor version: a host sends plain `AUTHORIZED {live}` there
+/// ([`ControlMessage::authorized_live`]).
+pub const ROLE_MINOR_VERSION: u64 = 5;
+
 /// Largest encoded control message, in bytes.
 pub const MAX_CONTROL_MESSAGE: usize = 16_384;
 
@@ -54,6 +63,13 @@ pub enum ControlMessage {
     Authorized {
         /// Live or join-only.
         state: AuthorizedState,
+    },
+    /// Type 2 with key 4 (minor [`ROLE_MINOR_VERSION`]), host to caller:
+    /// `AUTHORIZED {live}` naming the role of the grant the connection is
+    /// bound to.
+    AuthorizedRole {
+        /// Key 4: the grant's role.
+        role: Role,
     },
     /// Type 3, caller to host: proof of ticket possession bound to this TLS
     /// session.
@@ -117,6 +133,7 @@ impl fmt::Debug for ControlMessage {
                 minor_version,
             } => write!(f, "Hello({major_version}.{minor_version})"),
             ControlMessage::Authorized { state } => write!(f, "Authorized({state:?})"),
+            ControlMessage::AuthorizedRole { role } => write!(f, "Authorized(Live, {role:?})"),
             ControlMessage::JoinProof {
                 invitation, name, ..
             } => {
@@ -182,7 +199,9 @@ impl ControlMessage {
     pub fn type_number(&self) -> u64 {
         match self {
             ControlMessage::Hello { .. } => 1,
-            ControlMessage::Authorized { .. } | ControlMessage::AuthorizedDirect { .. } => 2,
+            ControlMessage::Authorized { .. }
+            | ControlMessage::AuthorizedDirect { .. }
+            | ControlMessage::AuthorizedRole { .. } => 2,
             ControlMessage::JoinProof { .. } => 3,
             ControlMessage::CodeExchange { .. } => 4,
             ControlMessage::CodeAbort { .. } => 5,
@@ -197,6 +216,7 @@ impl ControlMessage {
             ControlMessage::JoinDirect { .. } | ControlMessage::AuthorizedDirect { .. } => {
                 DIRECT_MINOR_VERSION
             }
+            ControlMessage::AuthorizedRole { .. } => ROLE_MINOR_VERSION,
             _ => 0,
         }
     }
@@ -219,6 +239,10 @@ impl ControlMessage {
                 entries.push((2, Value::Uint(*minor_version)));
             }
             ControlMessage::Authorized { state } => entries.push((1, Value::Uint(*state as u64))),
+            ControlMessage::AuthorizedRole { role } => {
+                entries.push((1, Value::Uint(AuthorizedState::Live as u64)));
+                entries.push((4, Value::Text(role.as_str().to_owned())));
+            }
             ControlMessage::JoinProof {
                 invitation,
                 mac,
@@ -273,12 +297,22 @@ impl ControlMessage {
     /// is rejected as a decoder of that version rejects it: `JOIN_DIRECT` as
     /// an unknown type, `AUTHORIZED` key 2 as an unknown field.
     pub fn decode_at(bytes: &[u8], agreed: u64) -> Result<Self, ControlError> {
+        // `AUTHORIZED` key 4 is an unknown field below its minor, whatever
+        // it holds: as a decoder of that version sees it.
+        if agreed < ROLE_MINOR_VERSION && bytes.len() <= MAX_CONTROL_MESSAGE {
+            if let Ok(mut f) = Fields::decode(bytes) {
+                if f.uint(0) == Ok(2) && f.optional(4).is_some() {
+                    return Err(FieldError::Unknown(4).into());
+                }
+            }
+        }
         let message = Self::decode(bytes)?;
         if message.defined_at(agreed) {
             return Ok(message);
         }
         Err(match message {
             ControlMessage::AuthorizedDirect { .. } => FieldError::Unknown(2).into(),
+            ControlMessage::AuthorizedRole { .. } => FieldError::Unknown(4).into(),
             other => ControlError::UnknownType(other.type_number()),
         })
     }
@@ -303,14 +337,31 @@ impl ControlMessage {
                 };
                 let invitation = optional_fixed::<16>(&mut f, 2)?;
                 let not_received = optional_flag(&mut f, 3)?;
-                match (invitation, state) {
-                    (None, _) if not_received => return Err(FieldError::Invalid(3).into()),
-                    (None, state) => ControlMessage::Authorized { state },
-                    (Some(_), AuthorizedState::Live) => return Err(FieldError::Invalid(2).into()),
-                    (Some(id), AuthorizedState::JoinOnly) => ControlMessage::AuthorizedDirect {
-                        invitation: InvitationId(id),
-                        not_received,
-                    },
+                let role = match f.optional(4) {
+                    None => None,
+                    Some(Value::Text(r)) => {
+                        Some(Role::new(&r).map_err(|_| FieldError::Invalid(4))?)
+                    }
+                    Some(_) => return Err(FieldError::WrongType(4).into()),
+                };
+                match (invitation, state, role) {
+                    (Some(_), _, Some(_)) | (None, AuthorizedState::JoinOnly, Some(_)) => {
+                        return Err(FieldError::Invalid(4).into())
+                    }
+                    (None, AuthorizedState::Live, Some(role)) if !not_received => {
+                        ControlMessage::AuthorizedRole { role }
+                    }
+                    (None, _, _) if not_received => return Err(FieldError::Invalid(3).into()),
+                    (None, state, _) => ControlMessage::Authorized { state },
+                    (Some(_), AuthorizedState::Live, _) => {
+                        return Err(FieldError::Invalid(2).into())
+                    }
+                    (Some(id), AuthorizedState::JoinOnly, None) => {
+                        ControlMessage::AuthorizedDirect {
+                            invitation: InvitationId(id),
+                            not_received,
+                        }
+                    }
                 }
             }
             3 => {
@@ -394,6 +445,27 @@ fn optional_flag(f: &mut Fields, key: u64) -> Result<bool, FieldError> {
 }
 
 impl ControlMessage {
+    /// The `AUTHORIZED {live}` a host sends for a connection bound to a
+    /// grant with `role`, on a connection that agreed minor `agreed`: with
+    /// the role from [`ROLE_MINOR_VERSION`] on, plain before.
+    pub fn authorized_live(role: &Role, agreed: u64) -> Self {
+        if agreed >= ROLE_MINOR_VERSION {
+            ControlMessage::AuthorizedRole { role: role.clone() }
+        } else {
+            ControlMessage::Authorized {
+                state: AuthorizedState::Live,
+            }
+        }
+    }
+
+    /// The role an `AUTHORIZED {live}` names, if it names one.
+    pub fn granted_role(&self) -> Option<&Role> {
+        match self {
+            ControlMessage::AuthorizedRole { role } => Some(role),
+            _ => None,
+        }
+    }
+
     /// The `HELLO` this build sends.
     pub fn hello() -> Self {
         ControlMessage::Hello {
@@ -671,6 +743,53 @@ mod tests {
         assert_eq!(
             ControlMessage::decode(&abort(65_536)),
             Err(ControlError::Field(FieldError::Invalid(2)))
+        );
+    }
+
+    #[test]
+    fn authorized_names_the_granted_role_from_the_role_minor_on() {
+        let role = Role::new("work").unwrap();
+        let named = ControlMessage::authorized_live(&role, ROLE_MINOR_VERSION);
+        assert_eq!(named.granted_role(), Some(&role));
+        let bytes = named.encode();
+        assert_eq!(ControlMessage::decode(&bytes).unwrap(), named);
+        assert_eq!(
+            ControlMessage::decode_at(&bytes, ROLE_MINOR_VERSION).unwrap(),
+            named
+        );
+        // An older connection never sees key 4: plain `AUTHORIZED {live}`
+        // is sent, and key 4 there is an unknown field.
+        let plain = ControlMessage::authorized_live(&role, ROLE_MINOR_VERSION - 1);
+        assert_eq!(
+            plain,
+            ControlMessage::Authorized {
+                state: AuthorizedState::Live
+            }
+        );
+        assert_eq!(plain.granted_role(), None);
+        assert_eq!(
+            ControlMessage::decode_at(&bytes, ROLE_MINOR_VERSION - 1),
+            Err(ControlError::Field(FieldError::Unknown(4)))
+        );
+        // Key 4 only with a live state and no invitation.
+        let bad = |entries: Vec<(u64, Value)>| {
+            ControlMessage::decode(&cbor::encode(&Value::Map(entries))).unwrap_err()
+        };
+        assert_eq!(
+            bad(vec![
+                (0, Value::Uint(2)),
+                (1, Value::Uint(2)),
+                (4, Value::Text("work".into()))
+            ]),
+            ControlError::Field(FieldError::Invalid(4))
+        );
+        assert_eq!(
+            bad(vec![
+                (0, Value::Uint(2)),
+                (1, Value::Uint(1)),
+                (4, Value::Uint(1))
+            ]),
+            ControlError::Field(FieldError::WrongType(4))
         );
     }
 }

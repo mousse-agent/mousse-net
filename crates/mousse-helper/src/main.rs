@@ -808,6 +808,7 @@ fn exit_when_stdin_closes() {
                     // Not `eprintln!`: it panics when stderr is a pipe
                     // to the app that is gone, and the process would stay.
                     let _ = writeln!(std::io::stderr(), "error: the app is gone");
+                    applog::flush(std::time::Duration::from_millis(500));
                     std::process::exit(3);
                 }
                 Ok(_) => {}
@@ -1380,6 +1381,8 @@ fn main() {
     if !app_mode {
         let _ = std::io::stdout().flush();
     }
+    // The log's last lines, bounded: a stuck disk must not hold the exit.
+    applog::flush(std::time::Duration::from_millis(500));
     // Exit now: a pending stdin read must not keep the process alive.
     std::process::exit(code)
 }

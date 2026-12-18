@@ -731,6 +731,35 @@ fn a_label_changed_while_posting_is_posted_again() {
     assert_eq!(standin.label_of(link).as_deref(), Some("Two"));
 }
 
+#[test]
+fn the_sharing_worker_parks_when_its_label_post_discovers_revocation() {
+    let standin = PlusStandIn::start();
+    let end = Endpoint::init("shared-label-revoked");
+    let mut app = computer(&end, &standin);
+    let link = standin.linked_endpoints()[0];
+    let route = "/v1/account/label";
+    app.call("account.label", json!({"label": "Before"}));
+    wait_for("the initial label posted", || {
+        (standin.label_of(link).as_deref() == Some("Before")).then_some(())
+    });
+    let labels = standin.request_count(route);
+    let tokens = standin.request_count("/v1/token");
+    standin.fail_next(route, "unauthorized", 401, None);
+    standin.fail_next("/v1/token", "unlinked", 401, None);
+    app.call("account.label", json!({"label": "Revoked"}));
+    app.event("plus.link", |m| {
+        m["state"] == "unlinked" && m["already_unlinked"] == true
+    });
+
+    // Even an explicit worker wake after revocation leaves it parked.
+    app.call("account.label", json!({"label": "While revoked"}));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(standin.request_count(route), labels + 1);
+    assert_eq!(standin.request_count("/v1/token"), tokens + 1);
+    let log = end.log();
+    assert!(!log.contains("account sharing:"), "{log}");
+}
+
 /// An approval a crash left behind before its Allow landed waits behind
 /// another one Plus keeps refusing for now; meanwhile the owner allows the
 /// same phone here differently (view, nothing ticked). That later Allow is

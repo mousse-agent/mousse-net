@@ -23,6 +23,8 @@ mod common;
 mod relay_fixture;
 #[path = "common/relay_link.rs"]
 mod relay_link;
+#[path = "common/tunnel.rs"]
+mod tunnel;
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -118,6 +120,7 @@ fn pump(mut from: TcpStream, mut to: TcpStream, delay: Duration) {
 /// with `delay`. B has just started again, so its first dial to A is the
 /// one under test.
 struct Fx {
+    _tunnels: Option<tunnel::Tunnels>,
     _relay: Relay,
     _a_end: Endpoint,
     _b_end: Endpoint,
@@ -141,6 +144,7 @@ fn setup(tag: &str, delay: Duration, class: Option<&'static str>) -> Fx {
 /// How a case differs from the plain one.
 #[derive(Default)]
 struct Case {
+    wss: bool,
     /// Added by the proxy to each chunk, both ways.
     delay: Duration,
     /// What B counts the proxy's route as, when not the LAN.
@@ -164,6 +168,7 @@ struct Case {
 
 fn setup_case(tag: &str, case: Case) -> Fx {
     let Case {
+        wss,
         delay,
         class,
         a_env,
@@ -203,7 +208,8 @@ fn setup_case(tag: &str, case: Case) -> Fx {
     let mut env = FAST.to_vec();
     env.extend_from_slice(&a_env);
     a = a_end.app("hostA", &env);
-    let port = a.hello()["port"].as_u64().unwrap();
+    let hello = a.hello();
+    let port = hello["port"].as_u64().unwrap();
     wait_until("A registered again", || {
         let list = a.call("relay.list", json!({}));
         list["relays"]
@@ -213,9 +219,18 @@ fn setup_case(tag: &str, case: Case) -> Fx {
             .all(|r| r["state"] == "registered")
     });
     let proxy = Proxy::to(port, delay);
+    let tunnels = wss.then(tunnel::Tunnels::new);
+    let tunnel = tunnels.as_ref().map(|tunnels| {
+        let pki = tunnel::Pki::new(tag);
+        let root = pki.root_file(&b_end.dir);
+        let port = hello["ws_port"].as_u64().unwrap() as u16;
+        let route = tunnel::route(tunnels.stand_in(&pki, port));
+        (root, route)
+    });
+    let route = tunnel.as_ref().map_or(&proxy.route, |(_, route)| route);
     b.call(
         "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [proxy.route]}),
+        json!({"identity": a.identity, "routes": [route]}),
     );
     b.kill();
     let map = class.map(|class| {
@@ -245,20 +260,18 @@ fn setup_case(tag: &str, case: Case) -> Fx {
         env.push(("TEST_CLASS_MAP", map));
     }
     env.extend_from_slice(&b_env);
-    b = match &interfaces {
-        Some(file) => {
-            env.push(("IFACE_POLL_MS", "100"));
-            b_end.app_raw(
-                "peerB",
-                &env,
-                0,
-                &[("MOUSSE_HELPER_INTERFACES_FILE", file.as_path())],
-            )
-        }
-        None => b_end.app("peerB", &env),
-    };
+    let mut files = Vec::new();
+    if let Some(file) = &interfaces {
+        env.push(("IFACE_POLL_MS", "100"));
+        files.push(("MOUSSE_HELPER_INTERFACES_FILE", file.as_path()));
+    }
+    if let Some((root, _)) = &tunnel {
+        files.push(("MOUSSE_NET_TEST_EXTRA_ROOT", root.as_path()));
+    }
+    b = b_end.app_raw("peerB", &env, 0, &files);
     b.hello();
     Fx {
+        _tunnels: tunnels,
         _relay: relay,
         _a_end: a_end,
         _b_end: b_end,
@@ -339,10 +352,106 @@ fn a_faster_direct_path_takes_over_with_streams_intact() {
 }
 
 #[test]
+fn a_healthy_wss_tunnel_is_used_before_relay_and_quic() {
+    let mut fx = setup_case(
+        "rf-wss",
+        Case {
+            wss: true,
+            a_env: vec![("QUIC", "1")],
+            b_env: vec![("QUIC", "1")],
+            ..Case::default()
+        },
+    );
+    let up = nth_up(&fx.b, 0);
+    assert_eq!(up["route"]["class"], "tunnel", "{up}");
+    assert!(up["route"]["address"]
+        .as_str()
+        .unwrap()
+        .starts_with("wss://"));
+    let conn = up["conn"].as_u64().unwrap();
+    carry(&mut fx.b, conn, &mut fx.a, b"through the explicit tunnel");
+    let dialled = fx.b.call("dial", json!({"identity": fx.a.identity}));
+    assert_eq!(dialled["conn"], conn, "{dialled}");
+    assert_eq!(dialled["already"], true);
+    assert!(fx.b.events("path.reopen").is_empty());
+}
+
+#[test]
+fn relay_list_keeps_distinct_verified_keys_with_the_same_endpoint() {
+    use common::plus_standin::PlusStandIn;
+    use mousse_net_core::{identity::SoftwareKey, relay::RelayId};
+    use mousse_net_io::store::hex;
+
+    let plus = PlusStandIn::start();
+    let a = SoftwareKey::from_secret_bytes(&[1; 32])
+        .unwrap()
+        .public_key();
+    let b = SoftwareKey::from_secret_bytes(&[2; 32])
+        .unwrap()
+        .public_key();
+    let keys = [a, b];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    plus.set_relays(
+        keys.iter()
+            .map(|key| (*key.as_bytes(), "test".into(), vec![endpoint.clone()]))
+            .collect(),
+    );
+    let end = Endpoint::init("relay-list-key");
+    let url = plus.url();
+    let mut host = end.app("relay-list-key", &[("PLUS_URL", &url)]);
+    host.hello();
+    let started = host.call("plus.link.start", json!({}));
+    plus.approve(
+        started["browser_url"]
+            .as_str()
+            .or(started["user_code"].as_str())
+            .unwrap(),
+    )
+    .unwrap();
+    host.event("plus.link", |m| m["state"] == "approved");
+    wait_until("both identities are listed", || {
+        let list = host.call("relay.list", json!({}));
+        let rows = list["managed_relays"].as_array().unwrap();
+        if rows.len() != 2 {
+            return false;
+        }
+        for key in &keys {
+            let row = rows
+                .iter()
+                .find(|row| row["id"] == hex(&RelayId::of(key).0))
+                .unwrap();
+            assert_eq!(row["relay_key"], hex(key.as_bytes()));
+            assert_eq!(row["relay_source"], "mousse_id");
+            assert_eq!(row["endpoints"], json!([endpoint]));
+        }
+        assert_eq!(list["relays"], json!([]));
+        true
+    });
+}
+
+#[test]
 fn a_slower_direct_path_does_not_take_over() {
     let mut fx = setup("rf3", Duration::from_millis(100), Some("tailnet"));
     let relayed = nth_up(&fx.b, 0);
     assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    let inbound = fx.a.event("conn.up", |event| {
+        event["dir"] == "in" && event["route"]["kind"] == "relay"
+    });
+    assert_eq!(
+        inbound["route"]["relay_source"], "user_configured",
+        "{inbound}"
+    );
+    assert_eq!(inbound["route"]["relay"], relayed["route"]["relay"]);
+    let list = fx.a.call("relay.list", json!({}));
+    assert!(
+        list["relays"].as_array().unwrap().iter().any(|relay| {
+            relay["id"] == relayed["route"]["relay"]
+                && relay["relay_source"] == "user_configured"
+                && relay["relay_key"].as_str().is_some()
+        }),
+        "{list}"
+    );
     let relayed = relayed["conn"].as_u64().unwrap();
     // The direct path is tried and measured, and the relay kept.
     let log = fx.b.dir.join("helper.log");

@@ -39,7 +39,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use mousse_net_core::authz::{Traffic, Verdict};
-use mousse_net_core::control::{ControlMessage, HelloOutcome, HelloState, VersionSupport};
+use mousse_net_core::conn_id::ConnId;
+use mousse_net_core::control::{
+    AuthorizedState, ControlMessage, HelloOutcome, HelloState, VersionSupport, ROLE_MINOR_VERSION,
+};
+use mousse_net_core::grants::Role as GrantRole;
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::{
     decode_frame, frame_type, Frame, Mux, MuxEvent, MuxRole, PriorityClass, StreamError, StreamId,
@@ -57,6 +61,14 @@ use crate::clock::Clock;
 use crate::error::NetError;
 use crate::limits::{ms, CoreLimits, Limits};
 use crate::pipe::Pipe;
+
+static STREAM_REFUSAL_LOG: OnceLock<fn(String)> = OnceLock::new();
+static STREAM_REFUSAL_LAST: Mutex<[Option<Instant>; 6]> = Mutex::new([None; 6]);
+
+/// Install the endpoint's log sink for rate-limited stream admission refusals.
+pub fn set_stream_refusal_log(sink: fn(String)) {
+    let _ = STREAM_REFUSAL_LOG.set(sink);
+}
 
 /// The driver's limits, from [`Limits`], as the types it uses.
 #[derive(Clone, Copy, Debug)]
@@ -81,6 +93,7 @@ pub(crate) struct DriverLimits {
     dead_path: Duration,
     /// The longest that window grows on a slow path.
     dead_path_max: Duration,
+    stream_caps: [u64; 6],
 }
 
 /// Counters a direct QUIC path reads from its transport (Phase 7 §5.3):
@@ -147,6 +160,7 @@ impl PathStats {
 pub struct PathProbe {
     stats: Arc<dyn Fn() -> PathStats + Send + Sync>,
     close: Option<Arc<dyn Fn(u32, &'static str) + Send + Sync>>,
+    last_rx: Option<Arc<dyn Fn() -> Option<Duration> + Send + Sync>>,
 }
 
 impl fmt::Debug for PathProbe {
@@ -161,6 +175,7 @@ impl PathProbe {
         Self {
             stats: Arc::new(stats),
             close: None,
+            last_rx: None,
         }
     }
 
@@ -168,6 +183,20 @@ impl PathProbe {
     pub fn with_close(mut self, close: impl Fn(u32, &'static str) + Send + Sync + 'static) -> Self {
         self.close = Some(Arc::new(close));
         self
+    }
+
+    /// Also reads how long ago the path last received a datagram.
+    pub fn with_last_rx(
+        mut self,
+        last_rx: impl Fn() -> Option<Duration> + Send + Sync + 'static,
+    ) -> Self {
+        self.last_rx = Some(Arc::new(last_rx));
+        self
+    }
+
+    /// How long ago the path last received a datagram, if known.
+    pub fn last_rx_age(&self) -> Option<Duration> {
+        self.last_rx.as_ref().and_then(|f| f())
     }
 
     /// The counters now.
@@ -250,29 +279,10 @@ struct Watchdog {
     progress: Instant,
     /// The next check.
     check: Instant,
-    /// When it last sent a PING to draw acknowledgements, while a write
-    /// waits.
-    pinged: Option<Instant>,
+    /// A mux frame other than a liveness PING went to the writer.
+    traffic: bool,
     /// Something was sent after the last acknowledgement.
     sent_since_ack: bool,
-    /// Data waited to go out when last looked at.
-    waiting: bool,
-}
-
-impl Watchdog {
-    /// Something is unanswered: sent since the last acknowledgement, or
-    /// waiting to go out.
-    fn pending(&self) -> bool {
-        self.sent_since_ack || self.waiting
-    }
-
-    /// Something becomes unanswered at `now`. After a quiet spell the
-    /// dead-path time counts from here, not from an older acknowledgement.
-    fn begin(&mut self, now: Instant) {
-        if !self.pending() {
-            self.progress = now;
-        }
-    }
 }
 
 /// The variable that makes a debug build speak an older newest minor
@@ -324,6 +334,14 @@ impl DriverLimits {
             rx_chunk: usize::try_from(io.rx_chunk_bytes()).unwrap_or(usize::MAX),
             dead_path: ms(io.quic_dead_path_ms()),
             dead_path_max: ms(io.quic_dead_path_max_ms()),
+            stream_caps: [
+                io.streams_per_connection(),
+                io.streams_per_endpoint(),
+                io.bot_streams_per_connection(),
+                io.bot_streams_per_endpoint(),
+                io.control_streams_per_connection(),
+                io.engine_streams_per_connection(),
+            ],
         }
     }
 }
@@ -498,6 +516,7 @@ pub(crate) enum Cmd {
     Code(PairingCode),
     /// Answered when the peer's next `PONG` arrives.
     Ping(oneshot::Sender<()>),
+    ProbeAfterChange(Duration),
     /// Answered once nothing queued before this command can still leave:
     /// the connection is closing (closing drops the mux's queue) and the
     /// writer has finished the frame it held, or the driver ended. Sent
@@ -844,24 +863,41 @@ pub struct LivePermit<'a> {
     _gate: MutexGuard<'a, ()>,
 }
 
+#[derive(Default)]
+struct PeerHandshake {
+    hello: OnceLock<(u64, Instant)>,
+    granted_role: Mutex<Option<GrantRole>>,
+}
+
+impl PeerHandshake {
+    fn role(&self) -> MutexGuard<'_, Option<GrantRole>> {
+        self.granted_role
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// A handle to a running connection. Dropping it closes the connection with
 /// `NO_ERROR`.
 pub struct Connection {
     id: ConnectionId,
     peer: IdentityPublicKey,
     kx_group: String,
+    conn_id: ConnId,
     deadline: UnixTime,
     cmd: mpsc::UnboundedSender<Cmd>,
     status: watch::Receiver<ConnStatus>,
     incoming: tokio::sync::Mutex<mpsc::UnboundedReceiver<MuxStream>>,
     /// The minor version both sides agreed, once the peer's `HELLO` came.
     minor: watch::Receiver<Option<u64>>,
-    /// The newest minor version the peer's first `HELLO` named, whether or
-    /// not it was accepted, and when that `HELLO` was read.
-    peer_hello: Arc<OnceLock<(u64, Instant)>>,
+    /// The peer's first `HELLO` and the caller's granted role.
+    peer_handshake: Arc<PeerHandshake>,
     /// Set by [`Connection::close`] at once and by the driver when the
     /// connection starts to close for any reason.
     shutting: Arc<Liveness>,
+    /// A direct QUIC path's counters, read synchronously (boxed: most
+    /// connections have none).
+    probe: Option<Box<PathProbe>>,
 }
 
 impl fmt::Debug for Connection {
@@ -886,6 +922,25 @@ impl Connection {
         &self.kx_group
     }
 
+    /// On a direct QUIC path: how long ago it last received a datagram,
+    /// read now (for a close note that must not wait on the close
+    /// summary). `None` on other paths or before any receive.
+    pub fn last_rx_age(&self) -> Option<Duration> {
+        self.probe.as_deref().and_then(PathProbe::last_rx_age)
+    }
+
+    /// On a direct QUIC path: its transport counters now.
+    pub fn path_stats(&self) -> Option<PathStats> {
+        self.probe.as_deref().map(PathProbe::stats)
+    }
+
+    /// The session's log id: 8 hex digits, the same at both ends, from the
+    /// inner handshake ([`ConnId`]). Every line about this connection
+    /// should carry it, so the two sides' logs can be matched.
+    pub fn conn_id(&self) -> ConnId {
+        self.conn_id
+    }
+
     /// The last second this connection may carry traffic: the earlier
     /// effective deadline of the two certificates.
     pub fn deadline(&self) -> UnixTime {
@@ -902,18 +957,34 @@ impl Connection {
         *self.minor.borrow()
     }
 
+    /// The role the authenticated host granted this caller, available
+    /// after a successful dial at minor 5 or later. Inbound connections
+    /// and older peers return `None`.
+    pub fn granted_role(&self) -> Option<GrantRole> {
+        self.peer_handshake.role().clone()
+    }
+
+    /// Whether the host's grant permits this caller to request Direct QUIC.
+    /// `None` means the host supplied no role.
+    pub fn can_punch(&self) -> Option<bool> {
+        self.peer_handshake
+            .role()
+            .as_ref()
+            .map(|role| role.as_str() == GrantRole::OWNER)
+    }
+
     /// The newest minor version the peer's first `HELLO` named, once it
     /// arrived, also when no version was agreed. Set before the connection
     /// reads as closed, so a connection that closed with
     /// `UNSUPPORTED_VERSION` after that `HELLO` always has it.
     pub fn peer_minor(&self) -> Option<u64> {
-        self.peer_hello.get().map(|(minor, _)| *minor)
+        self.peer_handshake.hello.get().map(|(minor, _)| *minor)
     }
 
     /// When the peer's first `HELLO` was read: on a connection that agreed
     /// a version, when that became known.
     pub fn hello_at(&self) -> Option<Instant> {
-        self.peer_hello.get().map(|(_, at)| *at)
+        self.peer_handshake.hello.get().map(|(_, at)| *at)
     }
 
     /// The error for a connection that closed with `reason` before it
@@ -1056,6 +1127,11 @@ impl Connection {
         matches!(tokio::time::timeout(within, rx).await, Ok(Ok(())))
     }
 
+    /// Ask the driver to check the path after a network change.
+    pub fn probe_after_change(&self, within: Duration) {
+        let _ = self.cmd.send(Cmd::ProbeAfterChange(within));
+    }
+
     /// Close with `code`. [`Connection::is_closing`] is true from now on.
     /// Waits for a [`LivePermit`] held elsewhere to be dropped.
     pub fn close(&self, code: ErrorCode) {
@@ -1119,6 +1195,8 @@ pub(crate) struct Start<P: Pipe> {
     pub conn: ConnectionId,
     pub peer: IdentityPublicKey,
     pub kx_group: String,
+    /// The session's log id, the same at both ends.
+    pub conn_id: ConnId,
     pub deadline: UnixTime,
     pub clock: Arc<dyn Clock>,
     pub limits: Limits,
@@ -1198,19 +1276,21 @@ pub(crate) fn spawn<P: Pipe>(
     let (closing_tx, _) = watch::channel(false);
     let (accept_tx, accept_rx) = mpsc::unbounded_channel();
     let (minor, minor_rx) = watch::channel(None);
-    let peer_hello = Arc::new(OnceLock::new());
+    let peer_handshake = Arc::new(PeerHandshake::default());
     let shutting = Arc::new(Liveness::default());
     let connection = Connection {
         id: start.conn,
         peer: start.peer,
         kx_group: start.kx_group.clone(),
+        conn_id: start.conn_id,
         deadline: start.deadline,
         cmd: cmd_tx.clone(),
         status: status_rx,
         incoming: tokio::sync::Mutex::new(accept_rx),
         minor: minor_rx,
-        peer_hello: peer_hello.clone(),
+        peer_handshake: peer_handshake.clone(),
         shutting: shutting.clone(),
+        probe: start.probe.clone().map(Box::new),
     };
     let mut mux = Mux::with_limits(
         start.side,
@@ -1238,11 +1318,13 @@ pub(crate) fn spawn<P: Pipe>(
         finished: Vec::new(),
         blocked: Vec::new(),
         pings: Vec::new(),
+        ping_generation: None,
         hello: HelloState::new(local_version()),
         minor,
-        peer_hello,
+        peer_handshake,
         own_hello_out: false,
         peer: start.peer,
+        conn_id: start.conn_id,
         inbound: start.side == MuxRole::Host,
         reason: None,
         before_close: VecDeque::new(),
@@ -1279,18 +1361,19 @@ struct Driver {
     blocked: Vec<(StreamId, oneshot::Sender<Result<(), NetError>>)>,
     /// Who waits for the next `PONG`.
     pings: Vec<oneshot::Sender<()>>,
+    ping_generation: Option<[u8; 8]>,
     /// The peer's `HELLO`s so far.
     hello: HelloState,
     /// Where the agreed minor version is published for the handle.
     minor: watch::Sender<Option<u64>>,
-    /// Where the minor version the peer's first `HELLO` named, and when it
-    /// was read, are kept for the handle.
-    peer_hello: Arc<OnceLock<(u64, Instant)>>,
+    /// Where the peer's first `HELLO` and the granted role are published.
+    peer_handshake: Arc<PeerHandshake>,
     /// This side's own `HELLO`, the mux's first frame, has gone to the
     /// writer. Closing drops what the mux still holds.
     own_hello_out: bool,
     /// The peer's identity, proven in step 1.
     peer: IdentityPublicKey,
+    conn_id: ConnId,
     /// The peer dialled this endpoint.
     inbound: bool,
     reason: Option<CloseReason>,
@@ -1371,9 +1454,10 @@ impl Driver {
             if slot.is_some() {
                 if let Some(frame) = self.next_frame() {
                     if let Some(tx) = slot.take() {
+                        let challenge = frame.get(4) == Some(&frame_type::PING);
+                        self.arm_watchdog(!challenge);
                         let _ = tx.send(frame);
                         self.writer_busy = true;
-                        self.arm_watchdog(true);
                     }
                 }
             }
@@ -1422,16 +1506,6 @@ impl Driver {
                         }
                         Ok(n) => {
                             inbuf.extend_from_slice(&buf[..n]);
-                            // The peer spoke, but only ACKs show that what
-                            // this side sent got through (the path may work
-                            // one way only): with nothing of ours
-                            // unanswered the watchdog sleeps, otherwise it
-                            // stays as it is.
-                            let unanswered = self.send_waiting()
-                                || self.watchdog.is_some_and(|dog| dog.sent_since_ack);
-                            if !unanswered {
-                                self.watchdog = None;
-                            }
                             // A read can win the race with a timer that is
                             // already due: the deadlines bound what is read.
                             self.enforce_deadlines();
@@ -1492,7 +1566,9 @@ impl Driver {
         if let Some(frame) = self.before_close.pop_front() {
             return Some(frame);
         }
-        let frame = self.mux.poll_transmit(self.clock.mono());
+        let frame = self
+            .mux
+            .poll_transmit_with_transport(self.clock.mono(), self.watchdog.is_some());
         // The first `HELLO` is queued before anything else.
         self.own_hello_out |= frame.is_some();
         frame
@@ -1523,7 +1599,7 @@ impl Driver {
         let mono = self.clock.mono();
         // Never later than the recheck.
         let mut wake = now + self.limits.recheck;
-        if let Some(t) = self.mux.poll_timeout() {
+        if let Some(t) = self.mux.poll_timeout_with_transport(self.transport_busy()) {
             wake = wake.min(now + Duration::from_millis(t.since(mono)));
         }
         if let Some(t) = self.role.wake_at() {
@@ -1551,11 +1627,17 @@ impl Driver {
             self.close(ErrorCode::CertExpired);
             return;
         }
+        let transport_busy = self.transport_busy();
         self.check_watchdog();
         if self.reason == Some(CloseReason::Unresponsive) {
             return;
         }
-        if let Err(e) = self.mux.on_timeout(mono) {
+        let timeout = if transport_busy {
+            self.mux.on_timeout_with_transport(mono, true)
+        } else {
+            self.mux.on_timeout(mono)
+        };
+        if let Err(e) = timeout {
             self.reason.get_or_insert(match e.liveness {
                 Some(_) => CloseReason::Unresponsive,
                 None => CloseReason::Local(e.code),
@@ -1584,44 +1666,32 @@ impl Driver {
         }
     }
 
-    /// A frame went to the writer: arm the watchdog of a direct QUIC path
-    /// if it sleeps.
-    fn arm_watchdog(&mut self, sent: bool) {
-        // Control (tests only): no watchdog, only the mux's liveness.
+    /// Arm before handing bytes to the writer so an early ACK is counted.
+    fn arm_watchdog(&mut self, traffic: bool) {
         if cfg!(mousse_control = "quic-no-dead-path") {
-            return;
-        }
-        if let Some(dog) = self.watchdog.as_mut() {
-            dog.begin(Instant::now());
-            if sent {
-                dog.sent_since_ack = true;
-            } else {
-                dog.waiting = true;
-            }
             return;
         }
         let Some(probe) = &self.probe else { return };
         let now = Instant::now();
-        self.watchdog = Some(Watchdog {
-            base: probe.stats(),
-            progress: now,
-            check: now + self.watchdog_tick(),
-            pinged: None,
-            sent_since_ack: sent,
-            waiting: !sent,
-        });
+        if let Some(dog) = &mut self.watchdog {
+            if !dog.sent_since_ack {
+                dog.progress = now;
+            }
+            dog.sent_since_ack = true;
+            dog.traffic |= traffic;
+        } else {
+            self.watchdog = Some(Watchdog {
+                base: probe.stats(),
+                progress: now,
+                check: now + self.watchdog_tick(),
+                traffic,
+                sent_since_ack: true,
+            });
+        }
     }
 
-    /// Stream data waits to go out: a writer is held back, the mux queues
-    /// bytes (for the peer's credit), or the writer is still writing a
-    /// frame.
-    fn send_waiting(&self) -> bool {
-        self.writer_busy
-            || !self.blocked.is_empty()
-            || self
-                .streams
-                .keys()
-                .any(|id| self.mux.queued(StreamId(*id)).is_some_and(|n| n > 0))
+    fn transport_busy(&self) -> bool {
+        self.watchdog.is_some_and(|dog| dog.traffic)
     }
 
     /// How often an armed watchdog reads the counters.
@@ -1647,42 +1717,30 @@ impl Driver {
         };
         let stats = probe.stats();
         let window = stats.dead_window(self.limits.dead_path, self.limits.dead_path_max);
-        // A write waits (the peer's credit, or a full queue): the path is
-        // not idle even when nothing goes out.
-        let waiting = self.send_waiting();
-        // The counters are read before the writer hands a frame to quinn,
-        // so a send can show up after the ACKs that answer it: what was
-        // sent since the last ACK is tracked apart.
+        // If sends stop and ACKs advance, the path has drained. A writer
+        // still waiting on Quinn must see continuing progress even if no
+        // further ACK-eliciting frames have been generated yet.
         if stats.acks > dog.base.acks {
-            if stats.sent == dog.base.sent && !waiting {
+            if stats.sent == dog.base.sent && !self.writer_busy {
                 self.watchdog = None;
                 return;
             }
             dog.progress = now;
             dog.sent_since_ack = false;
         } else if stats.sent > dog.base.sent {
-            // Quinn's own packets (retransmits, probes) answer nothing new
-            // on its side: the window keeps counting from the last ACK.
-            // Only a send this side starts after a quiet spell restarts it
-            // (`arm_watchdog`).
             dog.sent_since_ack = true;
+        } else if !dog.sent_since_ack
+            && !self.writer_busy
+            && now >= dog.progress + stats.rtt.max(self.watchdog_tick())
+        {
+            self.watchdog = None;
+            return;
         }
-        dog.waiting = waiting;
         dog.base = stats;
-        // While a write waits and nothing is in flight, a PING draws the
-        // acknowledgements that show the path still works.
-        if waiting && dog.pinged.is_none_or(|t| now >= t + window / 2) {
-            self.mux.ping();
-            dog.pinged = Some(now);
-            dog.sent_since_ack = true;
-        }
         let dead_at = dog.progress + window;
         if now >= dead_at {
             self.watchdog = None;
-            // Nothing sent since the last acknowledgement (or at all: a
-            // write that only waited, its stream since reset) and nothing
-            // waits: the path went quiet, not dead.
-            if !dog.sent_since_ack && !waiting {
+            if !dog.sent_since_ack && !self.writer_busy {
                 return;
             }
             self.reason.get_or_insert(CloseReason::Unresponsive);
@@ -1733,6 +1791,15 @@ impl Driver {
         }
     }
 
+    fn encode_control(&self, message: ControlMessage) -> Vec<u8> {
+        match message {
+            ControlMessage::AuthorizedRole { role } => {
+                ControlMessage::authorized_live(&role, self.hello.agreed().unwrap_or(0)).encode()
+            }
+            other => other.encode(),
+        }
+    }
+
     fn apply(&mut self, out: Outbox) {
         match out.close {
             // A step that ends the connection sends its own messages first,
@@ -1740,7 +1807,7 @@ impl Driver {
             // what it has queued, so these wait outside it.
             Some(_) if !self.mux.is_closing() => {
                 for message in out.control {
-                    let payload = message.encode();
+                    let payload = self.encode_control(message);
                     if !payload.is_empty() && payload.len() <= MAX_CONTROL_PAYLOAD {
                         self.before_close
                             .push_back(Frame::Control { payload }.encode());
@@ -1750,7 +1817,7 @@ impl Driver {
             Some(_) => {}
             None => {
                 for message in out.control {
-                    let _ = self.mux.send_control(message.encode());
+                    let _ = self.mux.send_control(self.encode_control(message));
                 }
             }
         }
@@ -1799,9 +1866,6 @@ impl Driver {
                 match self.mux.send(stream, &bytes) {
                     Ok(()) => {
                         self.blocked.push((stream, reply));
-                        // Data queued, even with no credit to send it:
-                        // the path is watched until it goes out.
-                        self.arm_watchdog(false);
                     }
                     Err(e) => {
                         let _ = reply.send(Err(stream_err(e)));
@@ -1818,7 +1882,7 @@ impl Driver {
             Cmd::Release(stream, n) => self.mux.release(stream, n),
             Cmd::Control(message) => {
                 if self.refuse_if_expired().is_none() {
-                    let _ = self.mux.send_control(message.encode());
+                    let _ = self.mux.send_control(self.encode_control(message));
                 }
             }
             Cmd::Close(code) => self.close(code),
@@ -1840,10 +1904,26 @@ impl Driver {
                 self.apply(out);
             }
             Cmd::Ping(reply) => {
-                // Closing: the reply drops, which answers false.
                 if !self.mux.is_closing() {
-                    self.mux.ping();
+                    self.pings.retain(|reply| !reply.is_closed());
+                    if self.pings.is_empty() {
+                        self.ping_generation = Some(self.mux.fresh_ping());
+                    }
                     self.pings.push(reply);
+                }
+            }
+            Cmd::ProbeAfterChange(within) => {
+                if !self.transport_busy() {
+                    // Discard any measurement from before the change.
+                    self.pings.clear();
+                    let within = self.probe.as_ref().map_or(within, |probe| {
+                        let stats = probe.stats();
+                        let window =
+                            stats.dead_window(self.limits.dead_path, self.limits.dead_path_max);
+                        within.max(window + Duration::from_millis(QUIC_PONG_MARGIN_MS))
+                    });
+                    let wait = within.as_millis().try_into().unwrap_or(u64::MAX);
+                    self.mux.probe_after_change(wait);
                 }
             }
             Cmd::Fence(reply) => {
@@ -2036,7 +2116,7 @@ impl Driver {
                 // Kept before the verdict, so whoever sees the close can
                 // tell how new the peer is. Only the first `HELLO` sets it.
                 let at = Instant::now();
-                let _ = self.peer_hello.set((*minor_version, at));
+                let _ = self.peer_handshake.hello.set((*minor_version, at));
                 let outcome = self.hello.on_hello(*major_version, *minor_version);
                 if outcome != HelloOutcome::Ignored {
                     // Reported whatever follows: authorization, publication.
@@ -2078,6 +2158,48 @@ impl Driver {
         self.role.check(traffic, message)
     }
 
+    fn log_stream_refusal(&self, room: Room, class: PriorityClass) {
+        let Some(log) = STREAM_REFUSAL_LOG.get() else {
+            return;
+        };
+        let admission = self.admit.admission();
+        let caps = self.limits.stream_caps;
+        let (index, cap, endpoint_open) = match room {
+            Room::App => {
+                let open = admission.open_streams();
+                if open as u64 >= caps[1] {
+                    (1, "STREAMS_PER_ENDPOINT", Some(open))
+                } else {
+                    (0, "STREAMS_PER_CONNECTION", Some(open))
+                }
+            }
+            Room::Bot => {
+                let open = admission.bot_streams();
+                if open as u64 >= caps[3] {
+                    (3, "BOT_STREAMS_PER_ENDPOINT", Some(open))
+                } else {
+                    (2, "BOT_STREAMS_PER_CONNECTION", Some(open))
+                }
+            }
+            Room::Control => (4, "CONTROL_STREAMS_PER_CONNECTION", None),
+            Room::Engine => (5, "OWN_STREAMS_PER_CONNECTION", None),
+        };
+        {
+            let mut last = STREAM_REFUSAL_LAST
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            if last[index].is_some_and(|at| now < at + Duration::from_secs(3)) {
+                return;
+            }
+            last[index] = Some(now);
+        }
+        log(format!(
+            "stream refused conn_id={} class={class:?} room={room:?} cap={cap} limit={} mux_streams={} endpoint_open={endpoint_open:?}",
+            self.conn_id, caps[index], self.permits.len(),
+        ));
+    }
+
     fn on_event(&mut self, event: MuxEvent) {
         match event {
             MuxEvent::StreamOpened {
@@ -2087,12 +2209,14 @@ impl Driver {
             } => {
                 // Admission: a stream past either cap of its room is
                 // refused before anything is queued for it (Phase 1a §2.2).
-                let permit = match Room::of(&label) {
+                let room = Room::of(&label);
+                let permit = match room {
                     Room::App => self.admit_peer_stream(),
                     room => self.admit.try_admit_in(room),
                 };
                 let Some(permit) = permit else {
                     self.admit.refused();
+                    self.log_stream_refusal(room, class);
                     let _ = self.mux.reset(stream, ErrorCode::RefusedStream);
                     return;
                 };
@@ -2147,12 +2271,46 @@ impl Driver {
                     return;
                 }
                 let mut out = Outbox::default();
+                // Store the grant before the caller's role can publish
+                // Live. Pairing still consumes the same live notice.
+                let message = match message {
+                    ControlMessage::AuthorizedRole { role } => {
+                        *self.peer_handshake.role() = Some(role);
+                        ControlMessage::Authorized {
+                            state: AuthorizedState::Live,
+                        }
+                    }
+                    ControlMessage::Paired { ref role, .. }
+                        if self
+                            .hello
+                            .agreed()
+                            .is_some_and(|minor| minor >= ROLE_MINOR_VERSION) =>
+                    {
+                        *self.peer_handshake.role() = Some(role.clone());
+                        message
+                    }
+                    ControlMessage::Authorized {
+                        state: AuthorizedState::JoinOnly,
+                    }
+                    | ControlMessage::AuthorizedDirect { .. } => {
+                        *self.peer_handshake.role() = None;
+                        message
+                    }
+                    other => other,
+                };
                 self.role.on_control(message, &mut out);
                 self.apply(out);
             }
             MuxEvent::Pong { .. } => {
-                for reply in self.pings.drain(..) {
-                    let _ = reply.send(());
+                // The peer read the challenge, and its reply has drained
+                // all earlier bytes in this direction of the QUIC stream.
+                if self.watchdog.is_some_and(|dog| !dog.traffic) {
+                    self.watchdog = None;
+                }
+                if self.ping_generation == self.mux.last_pong() {
+                    for reply in self.pings.drain(..) {
+                        let _ = reply.send(());
+                    }
                 }
             }
             MuxEvent::GoAway { code } => {
@@ -2486,6 +2644,41 @@ mod tests {
         connected_probed(deadline_in, limits, streams, None).await
     }
 
+    /// Both ends of one inner session get the same `conn_id`, from the
+    /// handshake; another session between the same two keys gets another.
+    #[tokio::test]
+    async fn both_ends_derive_the_same_conn_id_and_each_session_its_own() {
+        let clock = Arc::new(ManualClock::new());
+        let cert = |clock: Arc<ManualClock>| {
+            CertManager::new(Arc::new(SoftwareKey::generate(&mut os_rng())), clock)
+                .current()
+                .unwrap()
+        };
+        let (ours, theirs) = (cert(clock.clone()), cert(clock.clone()));
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let (a, b) = tokio::io::duplex(1 << 20);
+            let (connected, accepted) = tokio::join!(
+                tls::connect(
+                    a,
+                    &ours,
+                    *theirs.identity(),
+                    clock.clone(),
+                    TlsPolicy::default()
+                ),
+                tls::accept(b, &theirs, clock.clone(), TlsPolicy::default()),
+            );
+            let (_, caller) = connected.unwrap();
+            let (_, host) = accepted.unwrap();
+            assert_eq!(caller.conn_id, host.conn_id);
+            let shown = caller.conn_id.to_string();
+            assert_eq!(shown.len(), 8);
+            assert!(shown.bytes().all(|c| c.is_ascii_hexdigit()), "{shown}");
+            ids.push(caller.conn_id);
+        }
+        assert_ne!(ids[0], ids[1]);
+    }
+
     /// [`connected_limits`], watched by `probe` as a direct QUIC path.
     async fn connected_probed(
         deadline_in: u64,
@@ -2526,6 +2719,7 @@ mod tests {
                 conn: ConnectionId(1),
                 peer: handshake.peer.identity,
                 kx_group: handshake.kx_group,
+                conn_id: handshake.conn_id,
                 deadline: UnixTime(clock.now().0 + deadline_in),
                 clock: clock.clone(),
                 limits,
@@ -2596,6 +2790,41 @@ mod tests {
                 "wall: {wall}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn wake_uses_a_new_challenge_and_one_liveness_deadline() {
+        let (conn, mut peer, _valve, clock) = connected(3_600).await;
+        clock.freeze_mono();
+        let ping = conn.ping(Duration::from_millis(100));
+        let read = peer.read_until(|f| matches!(f, Frame::Ping { .. }));
+        let (answered, sent) = within("first challenge", async { tokio::join!(ping, read) }).await;
+        assert!(!answered && sent);
+        let Some(Frame::Ping { opaque: stale }) = peer.frames.last().cloned() else {
+            panic!("missing first challenge");
+        };
+
+        conn.probe_after_change(Duration::from_millis(500));
+        conn.probe_after_change(Duration::from_millis(500));
+        assert!(
+            within(
+                "wake challenge",
+                peer.read_until(|f| matches!(f, Frame::Ping { .. }))
+            )
+            .await
+        );
+        assert!(matches!(peer.frames.last(), Some(Frame::Ping { opaque }) if *opaque != stale));
+
+        peer.tls
+            .write_all(&Frame::Pong { opaque: stale }.encode())
+            .await
+            .unwrap();
+        peer.tls.flush().await.unwrap();
+        after_mono(&clock, 501).await;
+        assert_eq!(
+            within("wake close", conn.closed()).await,
+            CloseReason::Unresponsive
+        );
     }
 
     #[tokio::test]
@@ -3223,6 +3452,40 @@ mod tests {
             took < Duration::from_millis(DEAD_PATH_MS + 700),
             "closed after {took:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn quic_bulk_in_flight_uses_ack_progress_without_mux_pings() {
+        let path = FakePath::default();
+        let (conn, mut peer, valve, clock) = quic_path_limits(&path, liveness_limits()).await;
+        clock.freeze_mono();
+        let stream = conn.open_stream(PriorityClass::Bulk, "file").await.unwrap();
+        stream.writer.write(&vec![7; 128 << 10]).await.unwrap();
+        assert!(
+            within(
+                "first bulk frame",
+                peer.read_until(|f| matches!(f, Frame::Data { .. }))
+            )
+            .await
+        );
+
+        // Quinn is still draining the transfer. No return mux frames can
+        // reach this side, but the transport keeps acknowledging packets.
+        valve.close();
+        let writer = tokio::spawn(async move { stream.writer.write(&vec![8; 1 << 20]).await });
+        for _ in 0..4 {
+            path.send();
+            path.ack();
+            after_mono(&clock, 5_000).await;
+            assert!(!conn.is_closing(), "{:?}", conn.status());
+        }
+
+        // Remove ACK progress without changing the writer's backlog.
+        assert_eq!(
+            within("black-holed transfer closes", conn.closed()).await,
+            CloseReason::Unresponsive
+        );
+        writer.abort();
     }
 
     /// A slow path whose QUIC acknowledgements keep coming stays open well

@@ -242,7 +242,11 @@ pub struct Mux {
     last_sent: Millis,
     last_received: Millis,
     ping_counter: u64,
+    pending_ping: Option<[u8; 8]>,
     outstanding_ping: Option<([u8; 8], Millis)>,
+    last_pong: Option<[u8; 8]>,
+    wake_probe_ms: Option<u64>,
+    wake_probe_sent: bool,
     cursor: [u32; 2],
     closing: Option<ErrorCode>,
     goaway_sent: bool,
@@ -297,7 +301,11 @@ impl Mux {
             last_sent: now,
             last_received: now,
             ping_counter: 0,
+            pending_ping: None,
             outstanding_ping: None,
+            last_pong: None,
+            wake_probe_ms: None,
+            wake_probe_sent: false,
             cursor: [0, 0],
             closing: None,
             goaway_sent: false,
@@ -461,7 +469,7 @@ impl Mux {
         match action {
             Action::Nothing => Ok(()),
             Action::Ping => {
-                self.queue_ping();
+                self.fresh_ping();
                 Ok(())
             }
             Action::Fail(failure) => {
@@ -489,7 +497,16 @@ impl Mux {
                 Err(e) => return Err(self.fail(e.code())),
             };
             self.rx.drain(..used);
+            if let Frame::Pong { opaque } = &frame {
+                if self
+                    .outstanding_ping
+                    .is_none_or(|(expected, _)| expected != *opaque)
+                {
+                    continue;
+                }
+            }
             self.last_received = now;
+            self.wake_probe_sent = false;
             self.handle(frame, now, &mut events)?;
             // After the frame (one on a call's own stream answers it): a call
             // sent less than a probe wait ago still has nothing back, so the
@@ -600,6 +617,7 @@ impl Mux {
                 if let Some((expected, sent_at)) = self.outstanding_ping {
                     if expected == opaque {
                         self.outstanding_ping = None;
+                        self.last_pong = Some(opaque);
                         events.push(MuxEvent::Pong {
                             rtt_ms: now.since(sent_at),
                         });
@@ -654,6 +672,16 @@ impl Mux {
     /// The next frame to write, if any. Control frames first, then
     /// interactive streams, then bulk; round-robin within a class.
     pub fn poll_transmit(&mut self, now: Millis) -> Option<Vec<u8>> {
+        self.poll_transmit_with_transport(now, false)
+    }
+
+    /// As [`Mux::poll_transmit`], deferring challenges while the
+    /// transport still has writes in flight.
+    pub fn poll_transmit_with_transport(
+        &mut self,
+        now: Millis,
+        in_flight: bool,
+    ) -> Option<Vec<u8>> {
         if self.goaway_sent {
             return None;
         }
@@ -666,7 +694,15 @@ impl Mux {
             }
             None => self
                 .next_stream_frame(PriorityClass::Interactive)
-                .or_else(|| self.next_stream_frame(PriorityClass::Bulk)),
+                .or_else(|| self.next_stream_frame(PriorityClass::Bulk))
+                .or_else(|| {
+                    if in_flight || self.has_outbound() {
+                        return None;
+                    }
+                    self.pending_ping
+                        .take()
+                        .map(|opaque| (Frame::Ping { opaque }, false))
+                }),
         }?;
         if call {
             if let Some(s) = frame_stream(&frame).and_then(|id| self.streams.get_mut(&id.0)) {
@@ -680,6 +716,22 @@ impl Mux {
         }
         if let Frame::Ping { opaque } = frame {
             self.outstanding_ping = Some((opaque, now));
+            if let Some(wait) = self.wake_probe_ms.take() {
+                self.wake_probe_sent = true;
+                self.liveness = Liveness::Probing {
+                    probe: Probe::Quiet,
+                    since: now,
+                    deadline: now.plus(wait),
+                };
+            } else if let (false, Liveness::Probing { probe, since, .. }) =
+                (self.wake_probe_sent, self.liveness)
+            {
+                self.liveness = Liveness::Probing {
+                    probe,
+                    since,
+                    deadline: self.waits.deadline(now, self.queued_ahead()),
+                };
+            }
         }
         self.last_sent = now;
         Some(frame.encode())
@@ -712,69 +764,110 @@ impl Mux {
         Some((Frame::Fin { stream }, call))
     }
 
-    /// Ask the peer for a `PONG` now (to learn whether the path still
-    /// works, say after a wake). A `PING` already queued or unanswered
-    /// serves: its `PONG` is the answer, reported as [`MuxEvent::Pong`].
+    /// Ask the peer for a fresh `PONG` once queued writes have drained.
     pub fn ping(&mut self) {
-        if self.closing.is_some() {
-            return;
+        if !self.is_closing() && self.pending_ping.is_none() {
+            self.fresh_ping();
         }
-        self.queue_ping();
     }
 
-    /// What a `PING` sent now may wait behind: stream bytes the peer has not
-    /// yet returned as credit (see [`liveness`]).
+    /// Replace the previous challenge and return the generation to match.
+    pub fn fresh_ping(&mut self) -> [u8; 8] {
+        self.ping_counter += 1;
+        let generation = self.ping_counter.to_be_bytes();
+        self.outstanding_ping = None;
+        self.pending_ping = Some(generation);
+        generation
+    }
+
+    /// Generation of the last accepted `PONG`.
+    pub fn last_pong(&self) -> Option<[u8; 8]> {
+        self.last_pong
+    }
+
+    /// Probe after a wake using the usual liveness timer. Start its wait
+    /// when the challenge goes to the writer.
+    pub fn probe_after_change(&mut self, wait_ms: u64) {
+        if !self.is_closing() && self.wake_probe_ms.is_none() && !self.wake_probe_sent {
+            self.fresh_ping();
+            self.wake_probe_ms = Some(wait_ms);
+            self.liveness = Liveness::Heard;
+        }
+    }
+
+    /// Whether a frame can go ahead of a probe. Stream bytes waiting for
+    /// credit cannot enter the transport until the peer releases credit.
+    fn has_outbound(&self) -> bool {
+        !self.control.is_empty() || self.streams.values().any(Stream::ready)
+    }
+
+    /// Bytes in the pipe that can delay a probe on transports without
+    /// their own forward-progress check.
     fn queued_ahead(&self) -> Queued {
         Queued(self.streams.values().map(|s| s.unreturned).sum())
     }
 
-    /// Queue a `PING` unless one is queued or unanswered.
-    fn queue_ping(&mut self) {
-        if self.outstanding_ping.is_some()
-            || self.control.iter().any(|f| matches!(f, Frame::Ping { .. }))
-        {
-            return;
-        }
-        self.ping_counter += 1;
-        self.control.push_back(Frame::Ping {
-            opaque: self.ping_counter.to_be_bytes(),
-        });
-    }
-
     /// When [`Mux::on_timeout`] must next run.
     pub fn poll_timeout(&self) -> Option<Millis> {
-        if self.closing.is_some() {
-            return None;
-        }
-        let keepalive = self
-            .last_sent
-            .plus(self.keepalive_ms)
-            .min(self.last_received.plus(self.idle_timeout_ms));
-        Some(match self.liveness.wake_at(self.waits) {
-            Some(at) => keepalive.min(at),
-            None => keepalive,
-        })
+        self.poll_timeout_with_transport(false)
     }
 
-    /// Run timers: close after the idle timeout without hearing from the
-    /// peer, or when the peer sent nothing in time after a probe `PING`
-    /// ([`MuxError::liveness`]); probe a call that has waited for the
-    /// peer; queue a `PING` after the keepalive time without sending.
+    /// As [`Mux::poll_timeout`], accounting for writes in flight.
+    pub fn poll_timeout_with_transport(&self, in_flight: bool) -> Option<Millis> {
+        if self.is_closing() {
+            return None;
+        }
+        let idle = self.last_received.plus(self.idle_timeout_ms);
+        if in_flight {
+            return None;
+        }
+        if self.has_outbound() || self.pending_ping.is_some() {
+            return Some(idle);
+        }
+        let keepalive = self.last_sent.plus(self.keepalive_ms);
+        let wake = match self.liveness {
+            Liveness::Probing { deadline, .. } => deadline,
+            _ => self
+                .liveness
+                .wake_at(self.waits)
+                .map_or(keepalive, |at| at.min(keepalive)),
+        };
+        Some(wake.min(idle))
+    }
+
+    /// Run timers while there is no external transport activity.
     pub fn on_timeout(&mut self, now: Millis) -> Result<(), MuxError> {
-        if self.closing.is_some() {
+        self.on_timeout_with_transport(now, false)
+    }
+
+    /// Defer mux probes while outbound transport progress is being watched.
+    pub fn on_timeout_with_transport(
+        &mut self,
+        now: Millis,
+        in_flight: bool,
+    ) -> Result<(), MuxError> {
+        if self.is_closing() {
+            return Ok(());
+        }
+        if in_flight {
+            // A previous challenge may be stuck behind this transfer on the
+            // single QUIC stream. Probe again once ACKs settle the writes.
+            if let Liveness::Probing { since, .. } = self.liveness {
+                self.liveness = Liveness::Waiting { since, from: now };
+                self.outstanding_ping = None;
+            }
+            self.wake_probe_sent = false;
+            self.last_received = now;
             return Ok(());
         }
         if now.since(self.last_received) >= self.idle_timeout_ms {
             return Err(self.fail(ErrorCode::IdleTimeout));
         }
+        if self.has_outbound() || self.pending_ping.is_some() {
+            return Ok(());
+        }
         self.liveness_step(Step::Timer(now, self.queued_ahead()))?;
-        if now.since(self.last_sent) >= self.keepalive_ms
-            && !self.control.iter().any(|f| matches!(f, Frame::Ping { .. }))
-        {
-            self.ping_counter += 1;
-            self.control.push_back(Frame::Ping {
-                opaque: self.ping_counter.to_be_bytes(),
-            });
+        if now.since(self.last_sent) >= self.keepalive_ms {
             self.liveness_step(Step::Keepalive(now, self.queued_ahead()))?;
         }
         Ok(())
@@ -1003,7 +1096,7 @@ mod tests {
         assert_eq!(m.poll_timeout(), Some(Millis(5_000)));
         m.on_timeout(Millis(5_000)).unwrap();
         assert!(m.poll_transmit(Millis(5_000)).is_some());
-        assert_eq!(m.poll_timeout(), Some(Millis(10_000)));
+        assert_eq!(m.poll_timeout(), Some(Millis(30_000)));
         assert!(m.on_timeout(Millis(30_000)).is_err());
     }
 
@@ -1051,26 +1144,69 @@ mod tests {
     }
 
     #[test]
-    fn a_ping_asked_for_goes_out_once_and_its_pong_is_reported() {
+    fn a_new_ping_rejects_the_previous_generation() {
         let mut m = Mux::new(MuxRole::Caller, Millis(0));
-        m.ping();
-        m.ping();
-        let ping = m.poll_transmit(Millis(10)).unwrap();
-        let Frame::Ping { opaque } = decode_frame(&ping).unwrap().unwrap().0 else {
-            panic!("not a ping");
-        };
-        assert_eq!(m.poll_transmit(Millis(10)), None);
-        // Unanswered: asking again sends nothing more.
-        m.ping();
-        assert_eq!(m.poll_transmit(Millis(11)), None);
+        let stale = m.fresh_ping();
         assert_eq!(
-            m.receive(&Frame::Pong { opaque }.encode(), Millis(30))
-                .unwrap(),
-            vec![MuxEvent::Pong { rtt_ms: 20 }]
+            m.poll_transmit(Millis(10)),
+            Some(Frame::Ping { opaque: stale }.encode())
         );
-        // Answered: the next ask sends a new one.
-        m.ping();
-        assert!(m.poll_transmit(Millis(31)).is_some());
+        let current = m.fresh_ping();
+        assert_ne!(current, stale);
+        assert_eq!(
+            m.poll_transmit(Millis(20)),
+            Some(Frame::Ping { opaque: current }.encode())
+        );
+        assert!(m
+            .receive(&Frame::Pong { opaque: stale }.encode(), Millis(25))
+            .unwrap()
+            .is_empty());
+        assert_eq!(m.last_received, Millis(0));
+        assert_eq!(
+            m.receive(&Frame::Pong { opaque: current }.encode(), Millis(30))
+                .unwrap(),
+            vec![MuxEvent::Pong { rtt_ms: 10 }]
+        );
+        assert_eq!(m.last_pong(), Some(current));
+    }
+
+    #[test]
+    fn ping_waits_for_the_mux_queue_and_transport_to_drain() {
+        let mut m = Mux::new(MuxRole::Caller, Millis(0));
+        let stream = m.open_stream(PriorityClass::Bulk, "file").unwrap();
+        m.send(stream, b"bulk").unwrap();
+        let opaque = m.fresh_ping();
+        for expected in [
+            Frame::Open {
+                stream,
+                class: PriorityClass::Bulk,
+                label: "file".into(),
+            },
+            Frame::Data {
+                stream,
+                payload: b"bulk".to_vec(),
+            },
+        ] {
+            assert_eq!(
+                m.poll_transmit_with_transport(Millis(1), true),
+                Some(expected.encode())
+            );
+        }
+        assert_eq!(m.poll_transmit_with_transport(Millis(2), true), None);
+        assert_eq!(
+            m.poll_transmit_with_transport(Millis(3), false),
+            Some(Frame::Ping { opaque }.encode())
+        );
+    }
+
+    #[test]
+    fn a_new_ping_cannot_extend_the_wake_deadline() {
+        let mut m = Mux::new(MuxRole::Caller, Millis(0));
+        m.probe_after_change(500);
+        assert!(m.poll_transmit(Millis(0)).is_some());
+        m.fresh_ping();
+        assert!(m.poll_transmit(Millis(400)).is_some());
+        assert_eq!(m.poll_timeout(), Some(Millis(500)));
     }
 
     #[test]

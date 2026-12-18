@@ -46,6 +46,7 @@ fn until(what: &str, mut ok: impl FnMut() -> bool) {
 }
 
 fn relay_status(app: &mut App, identity: &str) -> Option<String> {
+    allow_waiting(app);
     let list = app.call("grants.list", json!({}));
     list["grants"]
         .as_array()
@@ -64,7 +65,6 @@ fn an_account_phone_gets_a_relay_entry_and_a_slot_and_loses_both_when_unlinked()
     env.push(("PLUS_URL", &url));
     let mut host = end.app("hostA", &env);
     host.hello();
-    auto_allow(&mut host);
     let started = host.call("plus.link.start", json!({}));
     fleet
         .plus
@@ -190,7 +190,6 @@ fn host_with(
     };
     let mut app = end.app_raw("hostA", &env, 0, &raw);
     app.hello();
-    auto_allow(&mut app);
     app
 }
 
@@ -430,13 +429,16 @@ fn one_stuck_deletion_does_not_hold_up_the_others() {
     let _ = &mut app;
 }
 
-/// Account phones get `owner` here without being asked, as before account
-/// approval (docs/account-trust-design.md §15); `account_approval.rs`
-/// tests the approval itself.
-fn auto_allow(app: &mut App) {
-    let reply = app.request("account.auto_allow", json!({"role": "owner"}));
-    // Refused where account access is off: nothing to set there.
-    if reply["error"] != "account_off" {
-        assert_eq!(reply["autoAllow"], "owner", "{reply}");
+/// Allow every account phone waiting here as `owner`: account grants need
+/// one explicit Allow (docs/account-trust-design.md §15); the approval
+/// itself is tested in `account_approval.rs`. Refusals (a card that ended
+/// meanwhile, account access off) are fine.
+fn allow_waiting(app: &mut App) {
+    let pending = app.request("account.pending", json!({}));
+    for p in pending["pending"].as_array().cloned().unwrap_or_default() {
+        let _ = app.request(
+            "approval.answer",
+            json!({"request": p["request"], "yes": true, "role": "owner"}),
+        );
     }
 }

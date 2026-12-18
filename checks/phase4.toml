@@ -201,7 +201,7 @@ env = { RUSTFLAGS = '--cfg mousse_control="pause-all-classes"' }
 
 [[check]]
 id = "phase4.plus-unlink"
-title = "A device unlinked on the website signs out: an unlink Plus refuses as signed out (401) or whose endpoint it no longer knows (not_found) clears the local link and succeeds, saying already_unlinked; any other refusal keeps the link"
+title = "A device signs out locally when Plus already unlinked it or refuses the unlink request"
 plan = "docs/phase34-design.md A.3 (Leaving a Plus URL, Signing out after the website unlinked)"
 targets = ["linux-x64"]
 min_tests = 1

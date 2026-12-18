@@ -403,6 +403,34 @@ async fn a_lost_plus_key_is_set_aside_and_plus_reads_as_not_linked() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// `plus.status` names the link state, so a cold start tells a revoked
+/// link from a signed-out one.
+#[tokio::test(flavor = "multi_thread")]
+async fn plus_status_names_signed_out_linked_and_revoked() {
+    use std::fs;
+    let standin = PlusStandIn::start();
+    let dir = temp_dir("pluslinkstate");
+    let (plus, _rx) = open(&standin, &dir);
+    assert_eq!(plus.status()["link_state"], "signed_out");
+    plus.close();
+    drop(plus);
+    let (plus, _rx) = linked(&standin, &dir).await;
+    assert_eq!(plus.status()["link_state"], "linked");
+    plus.close();
+    drop(plus);
+    // Plus revoked the link while the helper was down.
+    let path = dir.join(mousse_plus_client::PLUS_FILE);
+    let mut file: Json = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    file["revoked"] = Json::Bool(true);
+    fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    let (plus, _rx) = open(&standin, &dir);
+    let status = plus.status();
+    assert_eq!(status["link_state"], "revoked");
+    assert_eq!(status["linked"], false);
+    plus.close();
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A start cut short after the lost key was set aside but before the
 /// link was forgotten finishes the unlink on its next start.
 #[tokio::test(flavor = "multi_thread")]
@@ -425,6 +453,29 @@ async fn an_unlink_cut_short_after_the_set_aside_is_finished_next_time() {
     let event = rx.try_recv().unwrap();
     assert_eq!(event, json!({"ev": "plus.link", "state": "unlinked"}));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offline_unlink_persists_the_rotated_key() {
+    let mut standin = PlusStandIn::start();
+    let dir = temp_dir("plus-offline-unlink");
+    let (plus, rx) = linked(&standin, &dir).await;
+    account_refreshed(rx).await;
+    let old = plus.key().unwrap().public_key();
+    standin.stop();
+
+    plus.unlink().await.unwrap();
+    assert!(!plus.is_linked());
+    assert!(plus.status()["account"].is_null());
+    let fresh = plus.key().unwrap().public_key();
+    assert_ne!(fresh, old);
+    plus.close();
+
+    let (reopened, _rx) = open(&standin, &dir);
+    assert!(!reopened.is_linked());
+    assert_eq!(reopened.key().unwrap().public_key(), fresh);
+    reopened.close();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 // --- Account trust routes (docs/account-trust-design.md §4.4) --------------
