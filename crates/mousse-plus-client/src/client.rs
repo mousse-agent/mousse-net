@@ -361,6 +361,16 @@ impl LinkState {
             Self::SignedOut
         }
     }
+
+    /// The name `plus.status` gives this state (`link_state`).
+    fn name(&self) -> &'static str {
+        match self {
+            Self::SignedOut => "signed_out",
+            Self::Linking => "linking",
+            Self::Linked(_) => "linked",
+            Self::Revoked => "revoked",
+        }
+    }
 }
 
 struct Link {
@@ -1232,9 +1242,11 @@ impl Plus {
         let file = self.load();
         let linked = self.is_linked() && file.endpoint_id.is_some() && !file.revoked;
         let outage = *self.outage.lock().unwrap_or_else(|e| e.into_inner());
+        let link_state = self.link.borrow().state.name();
         json!({
             "url": self.origin(),
             "linked": linked,
+            "link_state": link_state,
             "link": file.link.as_ref().map(|l| json!({
                 "user_code": l.user_code,
                 "verify_url": l.verify_url,
