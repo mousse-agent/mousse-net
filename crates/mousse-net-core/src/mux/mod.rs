@@ -34,6 +34,9 @@ pub const INITIAL_CREDIT: u32 = 262_144;
 /// The maximum granted window per stream direction (1 MiB).
 pub const MAX_CREDIT: u64 = 1 << 20;
 
+// An application that only reads one batch ahead keeps its original window.
+const GROW_AFTER_BYTES: u64 = INITIAL_CREDIT as u64 / 2;
+
 // Make the first complete DATA frame fit the initial congestion window
 // even after TLS and transport overhead. Full chunks resume immediately.
 const FIRST_DATA_BYTES: usize = 4 * 1024;
@@ -203,6 +206,7 @@ struct Stream {
     recv_unreleased: u64,
     /// Released bytes not yet returned as credit.
     recv_to_credit: u64,
+    recv_consumed: u64,
     /// The receive window reserved from the connection budget.
     recv_reserved: u64,
     peer_fin: bool,
@@ -226,6 +230,7 @@ impl Stream {
             recv_window: u64::from(INITIAL_CREDIT),
             recv_unreleased: 0,
             recv_to_credit: 0,
+            recv_consumed: 0,
             recv_reserved: u64::from(INITIAL_CREDIT),
             peer_fin: false,
             peer_initiated,
@@ -458,10 +463,15 @@ impl Mux {
             self.receive_reserved -= n;
             return;
         }
+        s.recv_consumed = s.recv_consumed.saturating_add(n);
         s.recv_to_credit += n;
         if s.recv_to_credit >= self.credit_return {
             let returned = s.recv_to_credit;
-            let granted = (MAX_CREDIT - s.recv_reserved).min(free);
+            let granted = if s.recv_consumed >= GROW_AFTER_BYTES {
+                (MAX_CREDIT - s.recv_reserved).min(free)
+            } else {
+                0
+            };
             s.recv_to_credit = 0;
             s.recv_window += returned + granted;
             s.recv_reserved += granted;
@@ -1103,6 +1113,9 @@ mod tests {
         assert!(h.poll_transmit(Millis(0)).is_none());
         h.release(a, 1);
         h.release(b, batch);
+        assert_eq!(h.receive_reserved, 2 * initial);
+        h.release(a, batch);
+        h.release(b, batch);
         assert_eq!(h.receive_reserved, budget);
         assert_eq!(
             h.open_stream(PriorityClass::Interactive, "c"),
@@ -1110,10 +1123,10 @@ mod tests {
         );
 
         pump(&mut h, &mut c, Millis(0));
-        assert_eq!(c.send_credit(a), Some(batch + MAX_CREDIT - initial));
-        assert_eq!(c.send_credit(b), Some(2 * batch));
+        assert_eq!(c.send_credit(a), Some(2 * batch + MAX_CREDIT - initial));
+        assert_eq!(c.send_credit(b), Some(3 * batch));
         for id in [a, b] {
-            assert_eq!(c.streams[&id.0].unreturned, initial - batch);
+            assert_eq!(c.streams[&id.0].unreturned, initial - 2 * batch);
         }
         let refused = c.open_stream(PriorityClass::Interactive, "c").unwrap();
         assert!(pump(&mut c, &mut h, Millis(0)).is_empty());

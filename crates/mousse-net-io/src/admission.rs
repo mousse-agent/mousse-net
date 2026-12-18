@@ -1,21 +1,19 @@
 //! Stream admission: how many streams may be open, and how many received
 //! bytes wait in the engine's receive queues.
 //!
-//! Every stream gets 256 KiB of initial credit when it opens (wire.md 9.3),
-//! and the driver queues what arrives before anyone reads it. Bounding the
-//! open streams therefore bounds that queue: at most
-//! `STREAMS_PER_CONNECTION` streams on one connection and
-//! `STREAMS_PER_ENDPOINT` on all connections of one endpoint, both
-//! directions counted. A peer's open beyond either is refused with
-//! `RESET REFUSED_STREAM`; a local open beyond either fails with
+//! The app has `STREAMS_PER_CONNECTION` places on one connection and
+//! `STREAMS_PER_ENDPOINT` across all connections of an endpoint. Both
+//! locally and remotely opened streams count. The mux reserves its receive
+//! credit from a separate payload budget of 256 KiB per connection place
+//! (wire.md 9.3). A peer's open beyond a limit is refused with
+//! `RESET REFUSED_STREAM`. A local open fails with
 //! [`NetError::StreamLimit`](crate::NetError::StreamLimit).
 //!
 //! A stream holds its place until the mux is done with it **and** its
 //! reader is gone, so bytes still waiting in a finished stream's queue keep
 //! counting.
 //!
-//! Three kinds of stream have places of their own, apart from those caps,
-//! so app streams filling theirs never refuse them ([`Room`]): engine
+//! Three kinds of stream have separate places ([`Room`]): engine
 //! streams (labels starting `mousse-`, `OWN_STREAMS_PER_CONNECTION`), the
 //! app's control streams ([`CONTROL_LABELS`],
 //! `CONTROL_STREAMS_PER_CONNECTION`) and bot streams ([`BOT_LABELS`],

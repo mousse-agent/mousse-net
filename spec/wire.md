@@ -123,8 +123,8 @@ new grant (§9.1, §9.3). It refuses minor `5` and earlier at `HELLO`.
 **Only the first `HELLO` counts.** The peer's first `HELLO` on a connection
 fixes `agreed` or closes the connection. A later `HELLO` on the same
 connection is ignored. Each side sends its own `HELLO` immediately.
-A minor `5` host waits for the caller's `HELLO` before sending the live
-authorization so it can choose the right format. A Pair with IP joiner
+A host at minor `5` or later waits for the caller's `HELLO` before sending
+live authorization. A Pair with IP joiner
 waits for the host's `HELLO` before it sends `JOIN_DIRECT`. If `agreed`
 is below `4` it closes with `UNSUPPORTED_VERSION`. Vectors:
 `hello.json` `cases` and `repeated`.
@@ -804,7 +804,8 @@ An unknown error code in `RESET` or `GOAWAY` is not a frame error; treat it as
 - A stream starts with `OPEN`. `DATA` may follow at once.
 - `FIN` ends one direction. `DATA` or a second `FIN` after the peer's `FIN`
   is `STREAM_CLOSED`. A stream is gone when both sides have sent `FIN`.
-- `RESET` aborts both directions at once; queued data is dropped.
+- `RESET` aborts both directions and drops unsent data. The receiving
+  application may still have unread data from before the reset.
 - A frame for a stream id that was **never opened** is `PROTOCOL_ERROR`. A
   frame for a stream that was opened and is now gone is ignored (a normal
   race).
@@ -842,9 +843,10 @@ An unknown error code in `RESET` or `GOAWAY` is not a frame error; treat it as
   streams, MUST stay within the receiver's connection budget. An `OPEN`
   that cannot be reserved receives `RESET REFUSED_STREAM`.
 - By default, `mousse-net-core` returns credit in batches of at least 65 536
-  bytes consumed by the application. On each such batch, it may grant
-  extra credit from the free connection budget up to the stream limit.
-  No credit is sent after the peer's `FIN`.
+  bytes consumed by the application. Once the application has read 131 072
+  bytes on a stream, these returns may include extra credit from the free
+  connection budget up to the stream limit. No credit is sent after the
+  peer's `FIN`.
 
 ### 9.4 Priority, keepalive and closing
 

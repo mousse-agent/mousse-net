@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::*;
-use mousse_net_core::control::{AuthorizedState, ControlMessage, DirectRecovery, VersionSupport};
+use mousse_net_core::control::{ControlMessage, DirectRecovery, VersionSupport};
 use mousse_net_core::grants::{OwnerRef, Role};
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::{Mux, MuxEvent, MuxRole, PriorityClass};
@@ -565,8 +565,8 @@ async fn ordinary(host: &DirectHost, joiner: &Joiner) -> Peer {
     let mut peer = joiner.dial(host).await;
     assert_eq!(
         peer.control().await,
-        ControlMessage::Authorized {
-            state: AuthorizedState::Live
+        ControlMessage::AuthorizedRole {
+            role: Role::owner()
         }
     );
     peer
@@ -741,12 +741,12 @@ async fn a_granted_devices_lookup_takes_a_place_counted_against_its_source() {
 
     // Full: every place of 127.0.0.1 is taken.
     let mut peer = joiner.dial(&host).await;
-    assert!(matches!(
+    assert_eq!(
         peer.control().await,
-        ControlMessage::Authorized {
-            state: AuthorizedState::Live
+        ControlMessage::AuthorizedRole {
+            role: Role::owner()
         }
-    ));
+    );
     let held: Vec<_> = (0..per_source)
         .map(|_| host.host.admit(ListenerKind::Tcp, loopback).unwrap())
         .collect();
