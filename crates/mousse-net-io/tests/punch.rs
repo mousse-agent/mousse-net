@@ -163,6 +163,28 @@ async fn a_punch_gives_a_quic_path_that_carries_the_session() {
     s.host.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quic_initial_echoes_the_host_challenge_without_udp_acks() {
+    let s = setup().await;
+    // The caller can receive the host's challenge, but its standalone
+    // punch pings and ACKs never reach the host.
+    s.caller_punch
+        .socket()
+        .test_refuse(Some(std::io::ErrorKind::PermissionDenied));
+    let (conn, reached) = within(
+        "punch through the Initial",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reached.timing.dials, 1);
+    s.caller.reopened(&conn).unwrap();
+    let mut stream = open_echo(&conn).await;
+    assert_echo(&mut stream, b"authenticated Initial").await;
+    s.host.stop().await;
+}
+
 /// With the host's switch off the stream is refused. Fails under
 /// `punch-ignores-kill-switch`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

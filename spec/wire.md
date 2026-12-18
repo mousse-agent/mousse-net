@@ -2146,14 +2146,30 @@ unknown or expired attempt, or a bad MAC (compared in constant time).
   ping to the ack's source; otherwise it is dropped.
 - **Working tuple.** A tuple is working only after return routability:
   this side sent a ping with nonce N to tuple T, and a valid ack with
-  nonce N arrived from T. A ping alone never makes a tuple working, so a
-  replayed ping or ack cannot steer QUIC to another address. The caller
-  dials only working tuples (at most 3 handshakes at a time, the next
-  working tuple taking a failed one's place). The host lets a packet that
-  starts a new QUIC connection (long header) through only from a working
-  tuple of an armed attempt; short-header packets of established
-  connections always reach QUIC, which routes them by connection id and
-  validates a migrated path itself (RFC 9000).
+  nonce N arrived from T. The host can also accept the proof in the
+  caller's first Initial, as specified below. A ping alone never makes
+  a tuple working. The caller dials working tuples (at most 3 handshakes
+  at a time, the next working tuple taking a failed one's place). The
+  host lets new QUIC connections through only for working tuples of
+  armed attempts. Short-header packets reach QUIC, which matches their
+  connection id and validates migrated paths (RFC 9000).
+
+**Proof in the first QUIC Initial.** After receiving the relayed answer
+and a valid host ping from a candidate it kept from that answer, a caller
+MAY send one 1200-byte QUIC v1 Initial to that tuple before its own ping
+gets an ACK. Its destination connection ID is the first 16 bytes of
+`HMAC-SHA256(caller role key, "mousse-punch-v1 quic initial" ‖ host nonce)`.
+The host accepts it as an ACK only for a nonce it sent to that exact UDP
+source on a live attempt, under the same per-attempt tuple and admission
+limits. It checks this before passing the Initial into QUIC. The caller
+continues the small punch packets for NAT traversal and loss recovery.
+It can continue the QUIC handshake after either a matching punch ACK or
+authenticating the pinned outer TLS server. Until then, the early dial
+admits long-header replies from the challenged tuple only with the
+Initial's source CID as their destination CID. It sends at most one
+early Initial per attempt. An Initial without a valid proof cannot arm
+a source. The proof never substitutes for either TLS authentication
+step or the live grant check.
 
 Byte 0 (`0x02`) never has the QUIC fixed bit set, so punch packets and
 QUIC share one UDP socket.
@@ -2194,9 +2210,19 @@ for one, a packet from it for another live attempt is dropped.
 - The QUIC bit is not greased. Keep-alive every 20 s (so a NAT mapping
   or a briefly paused peer does not drop the path), idle timeout 60 s, initial RTT 100 ms, no unidirectional streams,
   no datagrams, at most 1 bidirectional stream, 1 MiB stream and
-  connection windows.
+  connection windows. A caller that measured a punched tuple's RTT may
+  seed loss recovery with that RTT clamped to 10–100 ms.
 - The caller opens bidirectional stream 0 and writes its inner TLS
   ClientHello at once; that stream carries the whole inner connection
   (section 8 on).
+
+The outer certificate proves control of an attempt-specific key pinned
+over the authenticated relay session. It does not prove possession of a
+valid identity-delegated session certificate on the UDP path. Outer
+key exchange is X25519. The inner session additionally enforces the
+X25519/ML-KEM-768 hybrid group, validates the identity and certificate
+window, and supplies the exporters used by the peer protocol (5.4–5.5).
+Both TLS handshakes are required. An Initial proof establishes return
+routability only.
 
 Vectors: `punch.json`.

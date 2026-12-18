@@ -30,7 +30,7 @@ use mousse_net_core::punch::attempt::{
 };
 use mousse_net_core::punch::{
     check_target, classify, peek_attempt, AddrClass, Answer, AnswerStatus, ArmRequest, ArmedInfo,
-    AttemptStatus, CallerAttempt, Candidate, HostPunch, LanScope, LocalView, Offer,
+    AttemptStatus, CallerAttempt, Candidate, HostPunch, InitialProof, LanScope, LocalView, Offer,
     OuterPin as CorePin, PacketOutcome, PingStats, PunchAttemptId, PunchFailure, Transmit,
     MAX_PUNCH_MESSAGE, PUNCH_LABEL, PUNCH_MIN_MINOR,
 };
@@ -905,6 +905,11 @@ impl Puncher {
             peers: Mutex::new(HashMap::new()),
             token_changes: watch::channel(0).0,
         });
+        let weak = Arc::downgrade(&me);
+        me.socket.set_initial_verifier(Arc::new(move |from, proof| {
+            weak.upgrade()
+                .is_some_and(|this| this.initial_datagram(from, proof))
+        }));
         tokio::spawn(Self::run_datagrams(Arc::downgrade(&me), punch));
         tokio::spawn(Self::run_host_timer(Arc::downgrade(&me)));
         me
@@ -1767,14 +1772,30 @@ impl Puncher {
         let out = st.punch.on_datagram(&mut os_rng(), d.from, &d.bytes, now);
         if let Some(learned) = out.learned {
             if let Some(info) = st.punch.punched(learned, now) {
-                if let Some((config, expect)) = st.attempts.get(&info.attempt) {
-                    let until = Instant::now() + Duration::from_millis(ARMED_EXPIRY_MS);
-                    self.socket.allow_source(learned, until);
-                    self.admission.arm(learned, config.clone(), expect.clone());
-                }
+                self.arm_source(&st, learned, info);
             }
         }
         out
+    }
+
+    fn arm_source(&self, st: &HostState, source: SocketAddr, info: ArmedInfo) -> bool {
+        let Some((config, expect)) = st.attempts.get(&info.attempt) else {
+            return false;
+        };
+        self.admission.arm(source, config.clone(), expect.clone());
+        self.socket.allow_source(source, expect.deadline);
+        true
+    }
+
+    fn initial_datagram(&self, from: SocketAddr, proof: InitialProof) -> bool {
+        if !self.enabled() && !cfg!(mousse_control = "punch-ignores-kill-switch") {
+            return false;
+        }
+        let mut st = lock(&self.host);
+        let Some(info) = st.punch.prove_initial(from, proof, self.now()) else {
+            return false;
+        };
+        self.arm_source(&st, from, info)
     }
 
     async fn run_datagrams(me: std::sync::Weak<Self>, mut rx: mpsc::Receiver<Datagram>) {
@@ -2191,39 +2212,69 @@ impl Puncher {
         let mut passed_queue = std::collections::VecDeque::new();
         let mut authorizing: Option<(Authorizing, Reached, tokio::time::Instant, Instant)> = None;
         let mut tried: Vec<SocketAddr> = Vec::new();
+        let punch_deadline = offer_started + PUNCH_MESSAGE_WAIT;
+        let mut early: Option<(SocketAddr, InitialProof)> = None;
+        let outer_authenticated = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Whether any ping left the socket: only then can "no reply" be said.
         let mut pinged = false;
         loop {
-            // Start QUIC to working tuples, at most 3 at a time.
-            for &to in attempt.working() {
+            // An ordinary ACK can lift the one-datagram limit while the
+            // early dial is still in flight.
+            if let Some((to, proof)) = early {
+                if attempt.working().contains(&to) {
+                    self.socket.allow_source(to, punch_deadline);
+                    self.socket.confirm_initial(to, proof);
+                }
+            }
+            let working = attempt.working().iter().map(|&to| (to, None));
+            let initial = if early.is_none() && self.socket.generation() == lan_generation {
+                attempt.initial_probe()
+            } else {
+                None
+            };
+            // Prefer working tuples and race at most one early Initial.
+            for (to, proof) in working.chain(initial.map(|(to, proof)| (to, Some(proof)))) {
                 if connects.len() >= MAX_PARALLEL_CONNECTS {
                     break;
                 }
                 if tried.contains(&to) {
                     continue;
                 }
-                tried.push(to);
                 let Ok(endpoint) = self.socket.endpoint_for(to) else {
                     continue;
                 };
-                // The host's handshake packets have long headers.
-                self.socket.allow_source(
-                    to,
-                    Instant::now() + Duration::from_millis(ATTEMPT_DEADLINE_MS),
-                );
-                let Some(rtt_ms) = attempt.punch_rtt_ms(to) else {
-                    continue;
-                };
-                let Ok(config) =
-                    client_config_with_rtt(&key, host_pin, Duration::from_millis(rtt_ms))
-                else {
+                let rtt = Duration::from_millis(attempt.punch_rtt_ms(to).unwrap_or(100));
+                let Ok(mut config) = client_config_with_rtt(&key, host_pin, rtt) else {
                     continue;
                 };
                 let delays = lock(&self.hooks)
                     .before_connect
                     .as_mut()
                     .map_or_else(|| vec![Duration::ZERO], |hook| hook(to));
+                let mut initial_probe = None;
+                if let Some(proof) = proof {
+                    // Never use a challenge CID for more than one dial.
+                    if delays.len() != 1 {
+                        continue;
+                    }
+                    let Some(probe) = self.socket.probe_initial(to, proof) else {
+                        continue;
+                    };
+                    initial_probe = Some(probe);
+                    early = Some((to, proof));
+                    config.initial_dst_cid_provider(Arc::new(move || {
+                        quinn::ConnectionId::new(&proof)
+                    }));
+                }
+                tried.push(to);
+                // Until the early Initial is answered, its source CID
+                // admits replies without opening the tuple to new dials.
+                if proof.is_none() {
+                    self.socket.allow_source(to, punch_deadline);
+                }
                 for delay in delays {
+                    let initial_probe = initial_probe.take();
+                    let outer_authenticated = outer_authenticated.clone();
                     dials += 1;
                     let pings = diag.stats.pings_sent;
                     let (caller, endpoint, config, socket) = (
@@ -2242,6 +2293,12 @@ impl Puncher {
                             .ok()?
                             .await
                             .ok()?;
+                        // The pinned server has proved its reachability.
+                        outer_authenticated.store(true, std::sync::atomic::Ordering::Relaxed);
+                        if initial_probe.is_some() {
+                            socket.allow_source(to, punch_deadline);
+                        }
+                        drop(initial_probe);
                         let watched = socket.watch_close(&quic, "direct-out");
                         let rx = watched.clone();
                         let probe =
@@ -2274,7 +2331,9 @@ impl Puncher {
                 pinged |= self.send(t).await;
             }
             if let AttemptStatus::Failed(why) = attempt.status() {
-                return Err(ended(why, pinged, !tried.is_empty()));
+                let answered = !attempt.working().is_empty()
+                    || outer_authenticated.load(std::sync::atomic::Ordering::Relaxed);
+                return Err(ended(why, pinged, answered));
             }
             // Switched off meanwhile: stop (the connects end with the set).
             if !self.enabled() && !cfg!(mousse_control = "punch-ignores-kill-switch") {

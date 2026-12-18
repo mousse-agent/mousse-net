@@ -1279,6 +1279,11 @@ fn punch_vectors() {
         unhex(&k["caller_key"])
     );
     assert_eq!(keys.key(PunchRole::Host).to_vec(), unhex(&k["host_key"]));
+    let proof = &doc["initial_proof"];
+    assert_eq!(
+        keys.initial_proof(&fixed(&proof["host_nonce"])).to_vec(),
+        unhex(&proof["destination_cid"])
+    );
 
     for case in list(&doc["packets"]["valid"]) {
         let name = s(&case["name"]);
