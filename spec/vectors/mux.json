@@ -72,8 +72,13 @@
       "result": "bad_payload"
     },
     {
-      "hex": "00000001020000000400000000",
+      "hex": "0000000102000000080000000000000000",
       "name": "credit_zero",
+      "result": "bad_payload"
+    },
+    {
+      "hex": "00000001020000000400000001",
+      "name": "credit_minor_5",
       "result": "bad_payload"
     },
     {
@@ -293,11 +298,12 @@
         "steps": [
           {
             "frame": {
-              "increment": 1,
+              "granted": 0,
+              "returned": 1,
               "stream": 2,
               "type": "credit"
             },
-            "hex": "00000002020000000400000001",
+            "hex": "0000000202000000080000000100000000",
             "result": "close:protocol_error"
           }
         ]
@@ -351,11 +357,12 @@
           },
           {
             "frame": {
-              "increment": 1,
+              "granted": 0,
+              "returned": 1,
               "stream": 1,
               "type": "credit"
             },
-            "hex": "00000001020000000400000001",
+            "hex": "0000000102000000080000000100000000",
             "result": []
           },
           {
@@ -450,11 +457,12 @@
     },
     {
       "frame": {
-        "increment": 65536,
+        "granted": 786432,
+        "returned": 65536,
         "stream": 3,
         "type": "credit"
       },
-      "hex": "00000003020000000400010000"
+      "hex": "00000003020000000800010000000c0000"
     },
     {
       "frame": {
@@ -487,10 +495,10 @@
     },
     {
       "frame": {
-        "payload": "a3000101010205",
+        "payload": "a3000101010206",
         "type": "control"
       },
-      "hex": "000000000700000007a3000101010205"
+      "hex": "000000000700000007a3000101010206"
     },
     {
       "frame": {

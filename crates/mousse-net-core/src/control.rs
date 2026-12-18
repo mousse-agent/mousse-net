@@ -487,11 +487,11 @@ pub struct VersionSupport {
 }
 
 impl VersionSupport {
-    /// What this build speaks: the current minor version and the one before.
+    /// What this build speaks. Minor 6 requires both peers to support it.
     pub const LOCAL: VersionSupport = VersionSupport {
         major: PROTOCOL_VERSION,
         minor: PROTOCOL_MINOR_VERSION,
-        oldest_minor: PROTOCOL_MINOR_VERSION.saturating_sub(1),
+        oldest_minor: PROTOCOL_MINOR_VERSION,
     };
 }
 

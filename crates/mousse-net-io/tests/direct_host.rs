@@ -2,7 +2,7 @@
 //! real TCP and TLS on loopback, against a scripted joiner that speaks the
 //! wire messages itself with the real code exchange.
 //!
-//! The scripted joiner speaks minor 4, the first with Pair with IP.
+//! The scripted joiner speaks the current minor.
 //!
 //! What each test pins, and the must-fail control that breaks it:
 //!
@@ -39,9 +39,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::*;
-use mousse_net_core::control::{
-    AuthorizedState, ControlMessage, DirectRecovery, VersionSupport, DIRECT_MINOR_VERSION,
-};
+use mousse_net_core::control::{AuthorizedState, ControlMessage, DirectRecovery, VersionSupport};
 use mousse_net_core::grants::{OwnerRef, Role};
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::{Mux, MuxEvent, MuxRole, PriorityClass};
@@ -67,9 +65,6 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 const HOLD_MS: u64 = Limits::DEFAULT.core().direct_miss_hold_ms();
-
-// This build speaks the Pair with IP minor.
-const _: () = assert!(VersionSupport::LOCAL.oldest_minor <= DIRECT_MINOR_VERSION);
 
 // ---------------------------------------------------------------------------
 // The host: a TCP listener that admits each connection as serve.rs does
@@ -271,7 +266,7 @@ impl Joiner {
         let mut mux = Mux::new(MuxRole::Caller, self.clock.mono());
         let hello = ControlMessage::Hello {
             major_version: VersionSupport::LOCAL.major,
-            minor_version: DIRECT_MINOR_VERSION,
+            minor_version: VersionSupport::LOCAL.minor,
         };
         mux.send_control(hello.encode()).unwrap();
         let mut peer = Peer {

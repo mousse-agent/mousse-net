@@ -31,9 +31,8 @@ use crate::ErrorCode;
 /// Both sides assume it, so it is a protocol constant, not a limit.
 pub const INITIAL_CREDIT: u32 = 262_144;
 
-/// A stream's available send credit may never exceed this (1 GiB). The peer
-/// enforces it too, so it is a protocol constant, not a limit.
-pub const MAX_CREDIT: u64 = 1 << 30;
+/// The maximum granted window per stream direction (1 MiB).
+pub const MAX_CREDIT: u64 = 1 << 20;
 
 // Make the first complete DATA frame fit the initial congestion window
 // even after TLS and transport overhead. Full chunks resume immediately.
@@ -166,6 +165,8 @@ pub enum StreamError {
     BadLabel,
     /// Stream ids are used up; open a new connection.
     IdsExhausted,
+    /// No receive budget for the initial credit.
+    StreamLimit,
     /// A control message is larger than the limit.
     TooLarge,
 }
@@ -178,6 +179,7 @@ impl fmt::Display for StreamError {
             StreamError::Closing => "connection is closing",
             StreamError::BadLabel => "bad stream label",
             StreamError::IdsExhausted => "stream ids exhausted",
+            StreamError::StreamLimit => "stream limit reached",
             StreamError::TooLarge => "message too large",
         })
     }
@@ -201,6 +203,8 @@ struct Stream {
     recv_unreleased: u64,
     /// Released bytes not yet returned as credit.
     recv_to_credit: u64,
+    /// The receive window reserved from the connection budget.
+    recv_reserved: u64,
     peer_fin: bool,
     peer_initiated: bool,
     /// Bytes sent the peer has not yet returned as credit.
@@ -222,6 +226,7 @@ impl Stream {
             recv_window: u64::from(INITIAL_CREDIT),
             recv_unreleased: 0,
             recv_to_credit: 0,
+            recv_reserved: u64::from(INITIAL_CREDIT),
             peer_fin: false,
             peer_initiated,
             unreturned: 0,
@@ -266,6 +271,10 @@ pub struct Mux {
     max_peer_streams: usize,
     send_chunk: usize,
     credit_return: u64,
+    receive_budget: u64,
+    receive_reserved: u64,
+    /// Unread data can outlive the mux stream on its application reader.
+    retired_unread: BTreeMap<u32, u64>,
     /// The transport checks the path itself ([`Mux::set_transport_watched`]).
     transport_watched: bool,
 }
@@ -297,6 +306,23 @@ impl Mux {
     /// [`Mux::new`] with other limits (keepalive, idle timeout, liveness
     /// waits, peer streams, send chunk and credit return).
     pub fn with_limits(role: MuxRole, now: Millis, limits: &Limits) -> Self {
+        Self::with_receive_budget(
+            role,
+            now,
+            limits,
+            limits
+                .max_peer_streams()
+                .saturating_mul(u64::from(INITIAL_CREDIT)),
+        )
+    }
+
+    /// Set the receive payload budget across both locally and remotely opened streams.
+    pub fn with_receive_budget(
+        role: MuxRole,
+        now: Millis,
+        limits: &Limits,
+        receive_budget: u64,
+    ) -> Self {
         Self {
             role,
             next_local_id: match role {
@@ -326,6 +352,9 @@ impl Mux {
             max_peer_streams: usize::try_from(limits.max_peer_streams()).unwrap_or(usize::MAX),
             send_chunk: usize::try_from(limits.send_chunk_bytes()).unwrap_or(usize::MAX),
             credit_return: limits.credit_return_bytes(),
+            receive_budget,
+            receive_reserved: 0,
+            retired_unread: BTreeMap::new(),
             transport_watched: false,
         }
     }
@@ -361,9 +390,12 @@ impl Mux {
         if label.is_empty() || label.len() > MAX_LABEL_LEN {
             return Err(StreamError::BadLabel);
         }
+        if self.free_receive_budget() < u64::from(INITIAL_CREDIT) {
+            return Err(StreamError::StreamLimit);
+        }
         let id = self.next_local_id;
         self.next_local_id = id.checked_add(2).ok_or(StreamError::IdsExhausted)?;
-        self.streams.insert(id, Stream::new(class, false));
+        self.insert_stream(id, class, false);
         self.control.push_back(Frame::Open {
             stream: StreamId(id),
             class,
@@ -403,9 +435,9 @@ impl Mux {
 
     /// Abort a stream in both directions. Queued bytes are dropped.
     pub fn reset(&mut self, stream: StreamId, code: ErrorCode) -> Result<(), StreamError> {
-        self.streams
-            .remove(&stream.0)
-            .ok_or(StreamError::UnknownStream)?;
+        if !self.retire(stream) {
+            return Err(StreamError::UnknownStream);
+        }
         self.control.push_back(Frame::Reset { stream, code });
         Ok(())
     }
@@ -414,18 +446,79 @@ impl Mux {
     /// peer as credit. Credit is batched: a `CREDIT` frame goes out once
     /// [`Limits::credit_return_bytes`] are released.
     pub fn release(&mut self, stream: StreamId, n: u64) {
+        let free = self.free_receive_budget();
         let Some(s) = self.streams.get_mut(&stream.0) else {
+            self.release_retired(stream, n);
             return;
         };
         let n = n.min(s.recv_unreleased);
         s.recv_unreleased -= n;
-        s.recv_to_credit += n;
-        if s.recv_to_credit >= self.credit_return && !s.peer_fin {
-            let increment = s.recv_to_credit.min(u64::from(u32::MAX)) as u32;
-            s.recv_to_credit -= u64::from(increment);
-            s.recv_window += u64::from(increment);
-            self.control.push_back(Frame::Credit { stream, increment });
+        if s.peer_fin {
+            s.recv_reserved -= n;
+            self.receive_reserved -= n;
+            return;
         }
+        s.recv_to_credit += n;
+        if s.recv_to_credit >= self.credit_return {
+            let returned = s.recv_to_credit;
+            let granted = (MAX_CREDIT - s.recv_reserved).min(free);
+            s.recv_to_credit = 0;
+            s.recv_window += returned + granted;
+            s.recv_reserved += granted;
+            self.receive_reserved += granted;
+            self.control.push_back(Frame::Credit {
+                stream,
+                returned: returned as u32,
+                granted: granted as u32,
+            });
+        }
+    }
+
+    /// Drop received bytes without granting the sender more credit.
+    pub fn discard(&mut self, stream: StreamId, n: u64) {
+        if let Some(s) = self.streams.get_mut(&stream.0) {
+            let n = n.min(s.recv_unreleased);
+            s.recv_unreleased -= n;
+            if s.peer_fin {
+                s.recv_reserved -= n;
+                self.receive_reserved -= n;
+            }
+        } else {
+            self.release_retired(stream, n);
+        }
+    }
+
+    fn release_retired(&mut self, stream: StreamId, n: u64) {
+        if let Some(unread) = self.retired_unread.get_mut(&stream.0) {
+            let n = n.min(*unread);
+            *unread -= n;
+            self.receive_reserved -= n;
+            if *unread == 0 {
+                self.retired_unread.remove(&stream.0);
+            }
+        }
+    }
+
+    fn free_receive_budget(&self) -> u64 {
+        self.receive_budget - self.receive_reserved
+    }
+
+    fn insert_stream(&mut self, id: u32, class: PriorityClass, peer_initiated: bool) {
+        let stream = Stream::new(class, peer_initiated);
+        self.receive_reserved += stream.recv_reserved;
+        self.streams.insert(id, stream);
+    }
+
+    fn retire(&mut self, stream: StreamId) -> bool {
+        let Some(s) = self.streams.remove(&stream.0) else {
+            return false;
+        };
+        self.receive_reserved -= s.recv_reserved - s.recv_unreleased;
+        if s.recv_unreleased > 0 {
+            self.retired_unread.insert(stream.0, s.recv_unreleased);
+        }
+        self.drop_queued_credit(stream);
+        true
     }
 
     /// Bytes that may be sent on `stream` right now without waiting.
@@ -553,14 +646,16 @@ impl Mux {
                 }
                 self.highest_peer_id = stream.0;
                 let open_by_peer = self.streams.values().filter(|s| s.peer_initiated).count();
-                if open_by_peer >= self.max_peer_streams {
+                if open_by_peer >= self.max_peer_streams
+                    || self.free_receive_budget() < u64::from(INITIAL_CREDIT)
+                {
                     self.control.push_back(Frame::Reset {
                         stream,
                         code: ErrorCode::RefusedStream,
                     });
                     return Ok(());
                 }
-                self.streams.insert(stream.0, Stream::new(class, true));
+                self.insert_stream(stream.0, class, true);
                 events.push(MuxEvent::StreamOpened {
                     stream,
                     class,
@@ -587,15 +682,23 @@ impl Mux {
                     bytes: payload,
                 });
             }
-            Frame::Credit { stream, increment } => {
+            Frame::Credit {
+                stream,
+                returned,
+                granted,
+            } => {
                 self.check_known(stream)?;
                 if let Some(s) = self.streams.get_mut(&stream.0) {
-                    s.awaiting_since = None;
-                    s.unreturned = s.unreturned.saturating_sub(u64::from(increment));
-                    s.send_credit += u64::from(increment);
-                    if s.send_credit > MAX_CREDIT {
+                    let returned = u64::from(returned);
+                    let granted = u64::from(granted);
+                    if returned > s.unreturned
+                        || s.send_credit + s.unreturned + granted > MAX_CREDIT
+                    {
                         return Err(self.fail(ErrorCode::FlowControl));
                     }
+                    s.awaiting_since = None;
+                    s.unreturned -= returned;
+                    s.send_credit += returned + granted;
                 }
             }
             Frame::Fin { stream } => {
@@ -606,10 +709,11 @@ impl Mux {
                     }
                     s.peer_fin = true;
                     s.awaiting_since = None;
-                    let done = s.done();
+                    self.receive_reserved -= s.recv_reserved - s.recv_unreleased;
+                    s.recv_reserved = s.recv_unreleased;
                     events.push(MuxEvent::Finished { stream });
-                    if done {
-                        self.streams.remove(&stream.0);
+                    if s.done() {
+                        self.retire(stream);
                     }
                     // No credit goes out after the peer's FIN, even if it
                     // was queued before the FIN arrived.
@@ -618,7 +722,7 @@ impl Mux {
             }
             Frame::Reset { stream, code } => {
                 self.check_known(stream)?;
-                if self.streams.remove(&stream.0).is_some() {
+                if self.retire(stream) {
                     events.push(MuxEvent::Reset { stream, code });
                 }
             }
@@ -786,7 +890,7 @@ impl Mux {
         }
         s.fin_sent = true;
         if s.done() {
-            self.streams.remove(&pick);
+            self.retire(stream);
         }
         Some((Frame::Fin { stream }, call))
     }
@@ -974,6 +1078,100 @@ mod tests {
         pump(&mut h, &mut c, Millis(2));
         let events = pump(&mut c, &mut h, Millis(3));
         assert!(matches!(&events[..], [MuxEvent::Data { bytes, .. }] if bytes.len() == 1000));
+    }
+
+    #[test]
+    fn draining_streams_share_the_receive_budget_before_grants_go_out() {
+        let initial = u64::from(INITIAL_CREDIT);
+        let batch = Limits::DEFAULT.credit_return_bytes();
+        let budget = MAX_CREDIT + initial + batch;
+        let mut c = Mux::new(MuxRole::Caller, Millis(0));
+        let mut h = Mux::with_receive_budget(MuxRole::Host, Millis(0), &Limits::DEFAULT, budget);
+        let a = c.open_stream(PriorityClass::Bulk, "a").unwrap();
+        let b = c.open_stream(PriorityClass::Bulk, "b").unwrap();
+        for id in [a, b] {
+            c.send(id, &vec![0; initial as usize]).unwrap();
+        }
+        pump(&mut c, &mut h, Millis(0));
+        assert_eq!(h.receive_reserved, 2 * initial);
+        h.release(a, batch - 1);
+        assert!(h.poll_transmit(Millis(0)).is_none());
+        h.release(a, 1);
+        h.release(b, batch);
+        assert_eq!(h.receive_reserved, budget);
+        assert_eq!(
+            h.open_stream(PriorityClass::Interactive, "c"),
+            Err(StreamError::StreamLimit)
+        );
+
+        pump(&mut h, &mut c, Millis(0));
+        assert_eq!(c.send_credit(a), Some(batch + MAX_CREDIT - initial));
+        assert_eq!(c.send_credit(b), Some(2 * batch));
+        for id in [a, b] {
+            assert_eq!(c.streams[&id.0].unreturned, initial - batch);
+        }
+        let refused = c.open_stream(PriorityClass::Interactive, "c").unwrap();
+        assert!(pump(&mut c, &mut h, Millis(0)).is_empty());
+        assert_eq!(
+            pump(&mut h, &mut c, Millis(0)),
+            [MuxEvent::Reset {
+                stream: refused,
+                code: ErrorCode::RefusedStream
+            }]
+        );
+    }
+
+    #[test]
+    fn unread_bytes_keep_their_reservation_after_fin_or_reset() {
+        let initial = u64::from(INITIAL_CREDIT);
+        for reset in [true, false] {
+            let mut c = Mux::new(MuxRole::Caller, Millis(0));
+            let mut h =
+                Mux::with_receive_budget(MuxRole::Host, Millis(0), &Limits::DEFAULT, initial);
+            let id = c.open_stream(PriorityClass::Bulk, "file").unwrap();
+            c.send(id, &[0; 1024]).unwrap();
+            pump(&mut c, &mut h, Millis(0));
+            if reset {
+                c.reset(id, ErrorCode::Cancelled).unwrap();
+                pump(&mut c, &mut h, Millis(0));
+            } else {
+                c.finish(id).unwrap();
+                pump(&mut c, &mut h, Millis(0));
+                h.finish(id).unwrap();
+                pump(&mut h, &mut c, Millis(0));
+            }
+            assert!(!h.has_stream(id));
+            assert_eq!(h.receive_reserved, 1024);
+            assert_eq!(
+                h.open_stream(PriorityClass::Bulk, "next"),
+                Err(StreamError::StreamLimit)
+            );
+            h.release(id, 1);
+            h.discard(id, 1023);
+            assert_eq!(h.receive_reserved, 0);
+            assert!(h.poll_transmit(Millis(0)).is_none());
+            assert!(h.open_stream(PriorityClass::Bulk, "next").is_ok());
+        }
+    }
+
+    #[test]
+    fn credit_cannot_ack_unsent_data_or_grow_past_the_stream_cap() {
+        let initial = u64::from(INITIAL_CREDIT);
+        for (returned, granted) in [(2, 0), (1, (MAX_CREDIT - initial + 1) as u32)] {
+            let (mut c, mut h) = pair();
+            let stream = c.open_stream(PriorityClass::Bulk, "file").unwrap();
+            c.send(stream, &[0]).unwrap();
+            pump(&mut c, &mut h, Millis(0));
+            let credit = Frame::Credit {
+                stream,
+                returned,
+                granted,
+            };
+            assert_eq!(
+                c.receive(&credit.encode(), Millis(1)).unwrap_err().code,
+                ErrorCode::FlowControl
+            );
+        }
     }
 
     #[test]

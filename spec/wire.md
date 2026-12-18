@@ -38,7 +38,7 @@ The code exchange used by "Send link" pairing (CPace) is specified in
 | Name | Value | Where |
 |---|---|---|
 | Major protocol version | `1` | Session certificate (record and extension), pairing ticket, `HELLO` |
-| Minor protocol version | `5` | `HELLO` |
+| Minor protocol version | `6` | `HELLO` |
 | TLS ALPN | `mousse/1` | TLS ClientHello and ServerHello |
 
 - A peer MUST reject a certificate or ticket whose major version it does not
@@ -70,9 +70,8 @@ The code exchange used by "Send link" pairing (CPace) is specified in
   including a Pair with IP recovery, is pinned.
 
 **Minor version negotiation.** Each side speaks one major version and a
-range of minor versions, from its oldest to its newest. An implementation
-speaks its current minor version and the one before it (oldest = current −
-1, or 0). Each side sends `HELLO {1: major, 2: newest minor}` (section 11).
+range of minor versions, from its oldest to its newest. Minor `6` speaks only
+minor `6`. Builds through minor `5` also spoke the previous minor. Each side sends `HELLO {1: major, 2: newest minor}` (section 11).
 When the peer's `HELLO` arrives, each side decides on its own:
 
 1. If the peer's major version is not its own, close with
@@ -117,6 +116,9 @@ request `mousse-punch`. Key 4 is valid only with `state: live` and without
 key 2. A minor `5` peer speaks minors `4` and `5`. At agreed minor `4`
 the host sends plain `AUTHORIZED {state: live}`. A minor `3` peer is
 refused with `UNSUPPORTED_VERSION`.
+
+Minor `6` changes the `CREDIT` frame to distinguish returned bytes from a
+new grant (§9.1, §9.3). It refuses minor `5` and earlier at `HELLO`.
 
 **Only the first `HELLO` counts.** The peer's first `HELLO` on a connection
 fixes `agreed` or closes the connection. A later `HELLO` on the same
@@ -763,7 +765,7 @@ header followed by a payload:
 |---|---|---|---|
 | 0 | `DATA` | ≠ 0 | 1 to 65 536 bytes of stream data |
 | 1 | `OPEN` | ≠ 0 | canonical CBOR `{1: class, 2: label}`, at most 256 bytes |
-| 2 | `CREDIT` | ≠ 0 | uint32 increment, ≥ 1 |
+| 2 | `CREDIT` | ≠ 0 | uint32 returned, uint32 granted (both big-endian, at least one nonzero) |
 | 3 | `FIN` | ≠ 0 | empty |
 | 4 | `RESET` | ≠ 0 | uint16 error code |
 | 5 | `PING` | 0 | 8 opaque bytes |
@@ -786,7 +788,7 @@ answer for the same bytes:
 4. Stream id 0 for a stream type, or non-zero for `PING`, `PONG`, `CONTROL`,
    `GOAWAY`: close with `PROTOCOL_ERROR`.
 5. Payload incomplete: wait for more.
-6. Payload rules from the table (sizes, `CREDIT` ≥ 1, `OPEN` record, label
+6. Payload rules from the table (sizes, nonzero `CREDIT`, `OPEN` record, label
    length, class, canonical CBOR): close with `PROTOCOL_ERROR`.
 
 An unknown error code in `RESET` or `GOAWAY` is not a frame error; treat it as
@@ -810,13 +812,14 @@ An unknown error code in `RESET` or `GOAWAY` is not a frame error; treat it as
   `OPEN` is answered with `RESET REFUSED_STREAM`; the connection stays up.
 - A side may keep fewer, counting its own streams too (the reference
   implementation keeps 32 per connection and 128 per endpoint, to bound
-  the initial credit it has granted. Its engine streams have 4 places per
+  its receive credit. Its engine streams have 4 places per
   connection of their own, its application's control streams
   (`mousse.hello`, open as long as the connection) 4 per connection, and
   its application's bot streams 16 per connection and 64 per endpoint,
   each counted apart from the 32 and the 128 and from each other, so none
   waits behind the rest or takes their places. Its limit on streams
-  opened by its peer, above, holds all of a connection's places: 56). It
+  opened by its peer covers all 56 places. The default receive budget is
+  56 initial windows, or 14 MiB). It
   answers an `OPEN` past its own
   limit the same way: `RESET REFUSED_STREAM`, connection up. A sender that
   gets `REFUSED_STREAM` may open the stream again once one of its streams
@@ -826,13 +829,22 @@ An unknown error code in `RESET` or `GOAWAY` is not a frame error; treat it as
 
 - Each direction of each stream starts with **262 144 bytes** of credit.
   Only `DATA` payload bytes count.
-- The receiver returns credit with `CREDIT` as the application consumes data.
-  `mousse-net-core` sends a `CREDIT` once at least 65 536 consumed bytes have
-  not been returned yet.
-- A sender MUST NOT exceed its credit; a receiver that gets more `DATA` than
-  the credit it granted closes with `FLOW_CONTROL`.
-- Available send credit above 2^30 bytes is `FLOW_CONTROL`.
-- No credit is returned after the peer's `FIN`.
+- A `CREDIT` frame adds `returned + granted` to the sender's available
+  credit. Only `returned` acknowledges consumption of previously sent
+  `DATA`. Returning more than the bytes sent and still unreturned closes
+  with `FLOW_CONTROL`.
+- Available credit plus sent, unreturned bytes MUST NOT exceed **1 048 576
+  bytes** in either direction of a stream. A grant above that bound, or
+  `DATA` beyond the receiver's available credit, closes with `FLOW_CONTROL`.
+- The receiver reserves the initial window before opening or accepting a
+  stream and reserves extra credit before granting it. The sum of
+  reservations across the connection, including unread data on retired
+  streams, MUST stay within the receiver's connection budget. An `OPEN`
+  that cannot be reserved receives `RESET REFUSED_STREAM`.
+- By default, `mousse-net-core` returns credit in batches of at least 65 536
+  bytes consumed by the application. On each such batch, it may grant
+  extra credit from the free connection budget up to the stream limit.
+  No credit is sent after the peer's `FIN`.
 
 ### 9.4 Priority, keepalive and closing
 
