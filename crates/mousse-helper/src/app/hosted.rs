@@ -860,7 +860,16 @@ async fn registration(
         }
         let Some(tk) = token.clone() else { continue };
         current_endpoints(&shared, &mut relay);
-        match register(&shared, &relay, id, reg_key.clone(), tk.envelope.clone(), start).await {
+        match register(
+            &shared,
+            &relay,
+            id,
+            reg_key.clone(),
+            tk.envelope.clone(),
+            start,
+        )
+        .await
+        {
             Ok(link) => {
                 wait = first_wait;
                 guard(&shared.relay.hosted).tried.insert(salt.clone());
@@ -1260,10 +1269,7 @@ mod tests {
         sync_endpoints(&mut relay, &updated);
         assert_eq!(
             relay.endpoints,
-            vec![
-                "208.84.103.64:7443",
-                "wss://front.example:443/relay-a",
-            ]
+            vec!["208.84.103.64:7443", "wss://front.example:443/relay-a",]
         );
         assert_eq!(relay.region, "us");
 
@@ -1276,10 +1282,7 @@ mod tests {
         sync_endpoints(&mut relay, &empty);
         assert_eq!(
             relay.endpoints,
-            vec![
-                "208.84.103.64:7443",
-                "wss://front.example:443/relay-a",
-            ]
+            vec!["208.84.103.64:7443", "wss://front.example:443/relay-a",]
         );
     }
 

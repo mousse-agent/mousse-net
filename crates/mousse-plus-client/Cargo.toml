@@ -33,3 +33,5 @@ zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "test-util"] }
+tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
+futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }

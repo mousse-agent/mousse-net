@@ -1896,6 +1896,7 @@ dependencies = [
 name = "mousse-plus-client"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "mousse-net-core",
  "mousse-net-io",
  "rustls",
@@ -1905,6 +1906,7 @@ dependencies = [
  "sha2 0.11.1",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "zeroize",
 ]
 

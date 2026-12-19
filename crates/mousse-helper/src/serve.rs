@@ -506,8 +506,9 @@ pub async fn run(
     // its background work once attached.
     // Plus judges every signed request and token on its own clock, so the
     // client keeps wall time even where a test moves the helper's clock.
-    let plus = crate::plus::Plus::open(
+    let plus = crate::plus::Plus::open_with_front(
         crate::limits::settings().plus_url.as_deref(),
+        crate::limits::settings().plus_front_url.as_deref(),
         endpoint.dir(),
         Arc::new(mousse_net_io::SystemClock::new()),
         Box::new(crate::plus::keys::HelperPlusKeys::new(

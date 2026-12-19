@@ -34,7 +34,7 @@ const APP_HELPER_PATH: &str = "HELPER";
 /// the same environment and are not the helper's.
 const RELAY_PREFIX: &str = "RELAY_";
 /// After [`ENV_PREFIX`]: settings that are not limits ([`settings`]).
-const SETTINGS: [&str; 1] = ["PLUS_URL"];
+const SETTINGS: [&str; 2] = ["PLUS_URL", "PLUS_FRONT_URL"];
 
 mousse_net_core::define_limits! {
     /// The helper's own limits.
@@ -400,6 +400,10 @@ pub struct Settings {
     /// no path. Unset: no Plus. Debug builds also take `http://` on a
     /// loopback address, for the test stand-in.
     pub plus_url: Option<String>,
+    /// `MOUSSE_NET_PLUS_FRONT_URL`: optional WSS front URL to fall back to
+    /// when direct TCP/TLS to Plus fails to connect. Unset: defaults to
+    /// [`mousse_plus_client::DEFAULT_PLUS_FRONT_URL`]. Empty string: disabled.
+    pub plus_front_url: Option<String>,
 }
 
 impl Settings {
@@ -416,12 +420,32 @@ impl Settings {
                 Some(check_plus_url(&text).map_err(|why| format!("{key}={text:?}: {why}"))?)
             }
         };
-        Ok(Self { plus_url })
+        let front_key = format!("{ENV_PREFIX}PLUS_FRONT_URL");
+        let plus_front_url = match var(&front_key) {
+            None => Some(mousse_plus_client::DEFAULT_PLUS_FRONT_URL.to_owned()),
+            Some(raw) => {
+                let text = raw
+                    .into_string()
+                    .map_err(|_| format!("{front_key} is not valid text"))?;
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(
+                        check_plus_front_url(&text)
+                            .map_err(|why| format!("{front_key}={text:?}: {why}"))?,
+                    )
+                }
+            }
+        };
+        Ok(Self {
+            plus_url,
+            plus_front_url,
+        })
     }
 }
 
 /// A Plus URL (`MOUSSE_NET_PLUS_URL`): the shared client's rule.
-pub use mousse_plus_client::check_plus_url;
+pub use mousse_plus_client::{check_plus_front_url, check_plus_url};
 
 static SETTINGS_READ: OnceLock<Settings> = OnceLock::new();
 
@@ -753,6 +777,24 @@ mod tests {
             (k == "MOUSSE_NET_PLUS_URL").then(|| OsString::from("plus.example"))
         });
         assert!(bad.unwrap_err().contains("MOUSSE_NET_PLUS_URL"));
+        // Front URL defaults to the deployed Worker, "" disables it, and invalid fails.
+        let defaults = Settings::from_vars(|_| None).unwrap();
+        assert_eq!(
+            defaults.plus_front_url.as_deref(),
+            Some(mousse_plus_client::DEFAULT_PLUS_FRONT_URL)
+        );
+        let disabled =
+            Settings::from_vars(|k| (k == "MOUSSE_NET_PLUS_FRONT_URL").then(|| OsString::from("")))
+                .unwrap();
+        assert_eq!(disabled.plus_front_url, None);
+        let bad_front = Settings::from_vars(|k| {
+            (k == "MOUSSE_NET_PLUS_FRONT_URL").then(|| OsString::from("https://front.example/plus"))
+        });
+        assert!(bad_front.unwrap_err().contains("MOUSSE_NET_PLUS_FRONT_URL"));
+        assert!(
+            Limits::unknown_names([OsString::from("MOUSSE_NET_PLUS_FRONT_URL")].into_iter())
+                .is_empty()
+        );
     }
 
     #[test]

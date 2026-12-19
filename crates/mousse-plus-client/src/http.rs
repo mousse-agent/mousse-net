@@ -5,13 +5,129 @@
 //! Debug builds also speak plain HTTP to a loopback origin, for the test
 //! stand-in; [`crate::check_plus_url`] refuses it everywhere else.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use mousse_net_io::pipe::ws::{self, Outer, WsPipe};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
 use super::proto::{API_HEADER, API_VERSION, REQUEST_MAX};
+
+/// How long to stay on the WSS front before re-checking direct TCP/TLS.
+const DIRECT_RECHECK_INTERVAL: Duration = Duration::from_secs(300);
+
+/// A parsed WebSocket front URL for reaching Plus (`wss://host[:port]/path`,
+/// or `ws://` on loopback in debug builds).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrontUrl {
+    /// Original URL text.
+    pub text: String,
+    tls: bool,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+impl FrontUrl {
+    /// Parse a URL [`crate::check_plus_front_url`] accepted.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = crate::check_plus_front_url(text)?;
+        let (scheme, rest) = text.split_once("://").ok_or("no scheme")?;
+        let (authority, path_rest) = rest.split_once('/').ok_or("no path")?;
+        let tls = scheme == "wss";
+        let default = if tls { 443 } else { 80 };
+        let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+            let (h, after) = v6.split_once(']').ok_or("bad IPv6 address")?;
+            let port = match after.strip_prefix(':') {
+                Some(p) => p.parse().map_err(|_| "bad port")?,
+                None => default,
+            };
+            (h.to_owned(), port)
+        } else {
+            match authority.rsplit_once(':') {
+                Some((h, p)) => (h.to_owned(), p.parse().map_err(|_| "bad port")?),
+                None => (authority.to_owned(), default),
+            }
+        };
+        let path = format!("/{path_rest}");
+        Ok(Self {
+            text,
+            tls,
+            host,
+            port,
+            path,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Path {
+    Direct,
+    Front,
+}
+
+struct PathState {
+    prefer_front: bool,
+    last_direct_check: Option<Instant>,
+}
+
+enum Conn {
+    Plain(TcpStream),
+    DirectTls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    FrontPlain(Box<WsPipe<Outer>>),
+    FrontTls(Box<tokio_rustls::client::TlsStream<WsPipe<Outer>>>),
+}
+
+impl AsyncRead for Conn {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::DirectTls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::FrontPlain(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::FrontTls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Conn {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::DirectTls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            Self::FrontPlain(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            Self::FrontTls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::DirectTls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Self::FrontPlain(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Self::FrontTls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::DirectTls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Self::FrontPlain(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Self::FrontTls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
 
 /// A Plus origin, parsed.
 #[derive(Clone, Debug)]
@@ -110,6 +226,8 @@ pub struct Response {
 pub struct Transport {
     origin: Origin,
     tls: Option<Arc<rustls::ClientConfig>>,
+    front: Option<FrontUrl>,
+    path_state: Mutex<PathState>,
     timeout: Duration,
     answer_max: usize,
 }
@@ -142,16 +260,34 @@ pub struct Sending<'a> {
 }
 
 impl Transport {
-    /// A transport for `origin`.
+    /// A transport for `origin` with no WSS front fallback.
     pub fn new(origin: Origin, settings: &crate::Settings) -> Result<Self, String> {
+        Self::new_with_front(origin, settings, None)
+    }
+
+    /// A transport for `origin` with an optional WSS front fallback.
+    ///
+    /// A `wss://` front is ignored for plain `http://` loopback origins so
+    /// tests against a local HTTP stand-in never dial the public Worker.
+    pub fn new_with_front(
+        origin: Origin,
+        settings: &crate::Settings,
+        front: Option<FrontUrl>,
+    ) -> Result<Self, String> {
         let tls = if origin.tls {
             Some(tls_config()?)
         } else {
             None
         };
+        let front = front.filter(|f| origin.tls || !f.tls);
         Ok(Self {
             origin,
             tls,
+            front,
+            path_state: Mutex::new(PathState {
+                prefer_front: false,
+                last_direct_check: None,
+            }),
             timeout: crate::ms(settings.timeout_ms),
             answer_max: settings.answer_max_bytes as usize,
         })
@@ -267,14 +403,93 @@ impl Transport {
             Some((b, t)) => (Some(b), t),
             None => (None, ""),
         };
+        let request = self.head(path, method, body, content_type, authorization, minor);
+        // Only the connect/TLS phase may fall back. Once `send` runs, a
+        // request might already be on the wire, so a lost reply is never
+        // retried blindly.
+        let conn = self.connect_with_fallback().await?;
+        send(conn, &request, body, self.answer_max, gate).await
+    }
+
+    fn pick_order(&self) -> (Path, Option<Path>) {
+        let Some(_) = &self.front else {
+            return (Path::Direct, None);
+        };
+        let mut state = self.path_state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.prefer_front {
+            let recheck_due = state
+                .last_direct_check
+                .is_none_or(|t| t.elapsed() >= DIRECT_RECHECK_INTERVAL);
+            if recheck_due {
+                state.last_direct_check = Some(Instant::now());
+                (Path::Direct, Some(Path::Front))
+            } else {
+                (Path::Front, Some(Path::Direct))
+            }
+        } else {
+            (Path::Direct, Some(Path::Front))
+        }
+    }
+
+    fn record_connected(&self, path: Path) {
+        let mut state = self.path_state.lock().unwrap_or_else(|e| e.into_inner());
+        match path {
+            Path::Direct => {
+                state.prefer_front = false;
+                state.last_direct_check = None;
+            }
+            Path::Front => {
+                state.prefer_front = true;
+                if state.last_direct_check.is_none() {
+                    state.last_direct_check = Some(Instant::now());
+                }
+            }
+        }
+    }
+
+    fn first_connect_timeout(&self) -> Duration {
+        (self.timeout / 2)
+            .max(Duration::from_millis(200))
+            .min(Duration::from_secs(5))
+    }
+
+    async fn connect_with_fallback(&self) -> Result<Conn, TransportError> {
+        let (first, second) = self.pick_order();
+        let Some(second) = second else {
+            return self.connect_path(first).await;
+        };
+        let first_try =
+            tokio::time::timeout(self.first_connect_timeout(), self.connect_path(first))
+                .await
+                .unwrap_or(Err(TransportError::Timeout));
+        match first_try {
+            Ok(conn) => {
+                self.record_connected(first);
+                Ok(conn)
+            }
+            Err(_) => {
+                let conn = self.connect_path(second).await?;
+                self.record_connected(second);
+                Ok(conn)
+            }
+        }
+    }
+
+    async fn connect_path(&self, path: Path) -> Result<Conn, TransportError> {
+        match path {
+            Path::Direct => self.connect_direct().await,
+            Path::Front => self.connect_front().await,
+        }
+    }
+
+    async fn connect_direct(&self) -> Result<Conn, TransportError> {
         let io = |e: std::io::Error| TransportError::Io(e.to_string());
         let tcp = TcpStream::connect((self.origin.host.as_str(), self.origin.port))
             .await
             .map_err(io)?;
         let _ = tcp.set_nodelay(true);
-        let request = self.head(path, method, body, content_type, authorization, minor);
         match &self.tls {
-            None => send(tcp, &request, body, self.answer_max, gate).await,
+            None => Ok(Conn::Plain(tcp)),
             Some(config) => {
                 let name = rustls::pki_types::ServerName::try_from(self.origin.host.clone())
                     .map_err(|e| TransportError::Io(e.to_string()))?;
@@ -282,7 +497,56 @@ impl Transport {
                     .connect(name, tcp)
                     .await
                     .map_err(io)?;
-                send(stream, &request, body, self.answer_max, gate).await
+                Ok(Conn::DirectTls(Box::new(stream)))
+            }
+        }
+    }
+
+    async fn connect_front(&self) -> Result<Conn, TransportError> {
+        let front = self
+            .front
+            .as_ref()
+            .ok_or_else(|| TransportError::Io("no Plus front configured".into()))?;
+        let io = |e: std::io::Error| TransportError::Io(e.to_string());
+        let addrs: Vec<_> = tokio::net::lookup_host((front.host.as_str(), front.port))
+            .await
+            .map_err(io)?
+            .collect();
+        if addrs.is_empty() {
+            return Err(TransportError::Io("front host did not resolve".into()));
+        }
+        let mut last_err = None;
+        let mut pipe = None;
+        for addr in addrs {
+            match ws::dial_front_ws(
+                &front.host,
+                addr,
+                &front.path,
+                front.tls,
+                ws::front_config(),
+            )
+            .await
+            {
+                Ok(p) => {
+                    pipe = Some(p);
+                    break;
+                }
+                Err(e) => last_err = Some(TransportError::Io(e.to_string())),
+            }
+        }
+        let pipe = pipe.ok_or_else(|| {
+            last_err.unwrap_or_else(|| TransportError::Io("front unreachable".into()))
+        })?;
+        match &self.tls {
+            None => Ok(Conn::FrontPlain(Box::new(pipe))),
+            Some(config) => {
+                let name = rustls::pki_types::ServerName::try_from(self.origin.host.clone())
+                    .map_err(|e| TransportError::Io(e.to_string()))?;
+                let stream = tokio_rustls::TlsConnector::from(config.clone())
+                    .connect(name, pipe)
+                    .await
+                    .map_err(io)?;
+                Ok(Conn::FrontTls(Box::new(stream)))
             }
         }
     }
@@ -554,5 +818,171 @@ mod tests {
         assert_eq!(o.authority(), "plus.example:8443");
         let o = Origin::parse("https://plus.example").unwrap();
         assert_eq!((o.port, o.authority()), (443, "plus.example".to_string()));
+    }
+
+    #[test]
+    fn front_urls_parse_and_validate() {
+        let f = FrontUrl::parse("wss://mousse-relay-front.example/plus").unwrap();
+        assert_eq!(f.host, "mousse-relay-front.example");
+        assert_eq!(f.port, 443);
+        assert_eq!(f.path, "/plus");
+        assert!(f.tls);
+        let f = FrontUrl::parse("wss://front.example:8443/a/b").unwrap();
+        assert_eq!(
+            (f.host.as_str(), f.port, f.path.as_str()),
+            ("front.example", 8443, "/a/b")
+        );
+        assert!(FrontUrl::parse("wss://front.example").is_err());
+        assert!(FrontUrl::parse("wss://front.example/").is_err());
+        assert!(FrontUrl::parse("wss://front.example/plus?x=1").is_err());
+        assert!(FrontUrl::parse("wss://front.example:99999/plus").is_err());
+        assert!(FrontUrl::parse("wss://front.example:abc/plus").is_err());
+        assert!(FrontUrl::parse("wss://[::1/plus").is_err());
+        assert!(FrontUrl::parse("ws://front.example/plus").is_err());
+        assert_eq!(
+            FrontUrl::parse("ws://127.0.0.1:9000/plus").is_ok(),
+            cfg!(debug_assertions)
+        );
+        if cfg!(debug_assertions) {
+            let v6 = FrontUrl::parse("ws://[::1]:9000/plus").unwrap();
+            assert_eq!(
+                (v6.host.as_str(), v6.port, v6.path.as_str()),
+                ("::1", 9000, "/plus")
+            );
+            let origin = Origin::parse("http://127.0.0.1:9001").unwrap();
+            let wss_front = FrontUrl::parse("wss://front.example/plus").unwrap();
+            let t = Transport::new_with_front(origin, &crate::Settings::default(), Some(wss_front))
+                .unwrap();
+            assert!(
+                t.front.is_none(),
+                "wss front must be ignored for plain http origin"
+            );
+        }
+    }
+
+    /// Spawn a local `ws://` front server that pipes binary frames to a
+    /// fresh HTTP/1.1 responder returning `body`. Returns `(front_url, hit_count)`.
+    async fn spawn_ws_front(
+        body: &'static [u8],
+    ) -> (FrontUrl, Arc<std::sync::atomic::AtomicUsize>) {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                    let mut req = Vec::new();
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if let Message::Binary(data) = msg {
+                            req.extend_from_slice(&data);
+                            if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                    let reply =
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    let mut out = reply.into_bytes();
+                    out.extend_from_slice(body);
+                    let _ = ws.send(Message::Binary(out.into())).await;
+                    let _ = ws.close(None).await;
+                });
+            }
+        });
+        let front = FrontUrl::parse(&format!("ws://127.0.0.1:{port}/plus")).unwrap();
+        (front, hits)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn falls_back_to_front_sticks_and_rechecks_direct() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // A port nothing listens on initially.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let (front, front_hits) = spawn_ws_front(b"via-front").await;
+        let origin = Origin::parse(&format!("http://127.0.0.1:{dead_port}")).unwrap();
+        let transport =
+            Transport::new_with_front(origin, &crate::Settings::default(), Some(front)).unwrap();
+
+        // 1. Direct fails -> falls back to front and succeeds.
+        let r = transport.request("/v1/relays", None, None).await.unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, b"via-front");
+        assert_eq!(front_hits.load(Ordering::SeqCst), 1);
+        assert!(transport.path_state.lock().unwrap().prefer_front);
+
+        // 2. Now bring direct back up; while inside DIRECT_RECHECK_INTERVAL,
+        // the transport stays on front.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", dead_port))
+            .await
+            .unwrap();
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let direct_hits_bg = direct_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                direct_hits_bg.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nvia-direct")
+                        .await;
+                });
+            }
+        });
+
+        let r = transport.request("/v1/relays", None, None).await.unwrap();
+        assert_eq!(r.body, b"via-front");
+        assert_eq!(front_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 0);
+
+        // 3. After DIRECT_RECHECK_INTERVAL elapses, direct is tried again
+        // and becomes preferred once it succeeds.
+        transport.path_state.lock().unwrap().last_direct_check =
+            Some(Instant::now() - DIRECT_RECHECK_INTERVAL - Duration::from_secs(1));
+        let r = transport.request("/v1/relays", None, None).await.unwrap();
+        assert_eq!(r.body, b"via-direct");
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(front_hits.load(Ordering::SeqCst), 2);
+        assert!(!transport.path_state.lock().unwrap().prefer_front);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lost_reply_after_send_never_replays_on_front() {
+        use std::sync::atomic::Ordering;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                // Drop without replying after receiving the request bytes.
+                drop(s);
+            }
+        });
+
+        let (front, front_hits) = spawn_ws_front(b"should-not-happen").await;
+        let origin = Origin::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let transport =
+            Transport::new_with_front(origin, &crate::Settings::default(), Some(front)).unwrap();
+
+        let r = transport
+            .request("/v1/dir/write", Some(b"payload"), None)
+            .await;
+        assert!(matches!(r, Err(TransportError::Io(_))), "{r:?}");
+        assert_eq!(
+            front_hits.load(Ordering::SeqCst),
+            0,
+            "must not blindly replay after request bytes were written"
+        );
     }
 }
