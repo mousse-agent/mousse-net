@@ -2,7 +2,8 @@
 
 Status: **agreed** (owner, 2026-12-14; decisions in §14), **amended**
 2026-12-15: account phones need Allow on each computer (§15), and
-2026-12-17: one Allow can cover chosen computers (§16). It amends
+2026-12-17: one Allow can cover chosen computers (§16). On 2026-12-19,
+§17 adds automatic computer links. This design amends
 `phase34-design.md` (A.1, A.2, A.3, B.12, B.16, Decision 1); the amended
 text is in that doc. §4 is the wire spec Plus builds against.
 
@@ -26,24 +27,24 @@ account phone gets access: the phone shows on that computer's existing
 device approval card, with the same access-level choice, and gets nothing
 until the owner allows it there. The choice is kept on that computer, so
 the phone reconnects with no prompt after that. There is no auto-allow:
-every account device needs one explicit Allow on each computer (the
+every account phone needs one explicit Allow on each computer (the
 automatic approval setting was removed 2026-12-18; a `grants.json` that
 still has it is saved again without it at load, and a phone it had let in
 waits for one Allow).
 
-**One direction only.** A second **computer** signed in to the same account
-gets nothing from the account: computer to computer stays on pairing.
-Computers never discover each other through the account.
+**Computers connect both ways.** Computers signed in to the same Mousse ID
+can discover one another and exchange work without pairing. Each computer
+enforces its own access limits and can turn automatic linking off (§17).
 
 **What it reverses.** phase34 A.1 said Plus may never add a grant, and that
 unlinking "only stops Plus services" (`phase34-design.md:62-68`, the same
 words in the private plan, `mousse-plus docs/plus-plan.md:183-189`). The code
 says the same (`helper/src/plus/client.rs:8-9`, `core/src/pairmail.rs:15-17`).
 From this design on, **Plus is a trust anchor for exactly one thing:** the
-signed account device list, from which a computer grants full access to the
-account's client apps. Everything else in A.1 still holds: Plus never reads
+signed account device list. The receiving computer decides access under
+§§15–17. Everything else in A.1 still holds: Plus never reads
 directory or mailbox contents, never names an account to a relay, never
-signs a manifest or a removal, and never grants anything between computers.
+signs a manifest or a removal, or chooses the permissions on a computer.
 
 **Correction to the brief.** Helpers and phones pin **no** Plus key today.
 Only relays pin issuer keys (`mousse-relay-plus/src/issuers.rs:1-30`,
@@ -86,12 +87,12 @@ Each linked endpoint declares a **kind**: `0` client app, `1` computer.
   itself a client would gain only what any phone on the account already
   has. The builds fix the kind: `mousse-helper` always declares computer,
   `mousse-phone-net` always client. Nothing else is trusted for it.
-- Computers grant **only** to kind 0 entries; clients discover **only**
+- Computers can grant to both kinds under §§15–17. Clients discover only
   kind 1 entries. A list naming one identity key twice, or one endpoint
   twice, is invalid.
 - Naming: in code this is `AccountKind::{ClientApp, Computer}`. It is not
   the grant role `client` (`core/src/grants.rs:41-45`, a restricted browser
-  device). An account grant has role `owner` (full access).
+  device). An automatic computer grant starts at `work`.
 
 ## 4. Wire spec (normative for Plus and both clients)
 
@@ -519,7 +520,7 @@ today, through `ConnectionGate::open_with_limits` (`io/src/host.rs:1799`).
 |---|---|
 | Plus cannot reach a computer that is not signed in to the account | With no link there is no stored account id and no self statement; step 6 fails for every list. A computer signed in to account B checks step 3. |
 | Plus cannot put a real device into another account | Every member statement is signed by that device's identity key and names its account (step 5). Plus can add only keys it holds. |
-| Plus cannot make one computer trust another, except as §16 allows | Computers grant only kind 0 (§3); P3, control `account-grants-computer`. Since §16 a computer trusts another computer of the same verified list **only** to allow a client app of that list that is pending here, never for a grant to that computer itself, and never past a local block, a pairing or a choice stored here; controls `account-approval-unsigned`, `account-shared-setting-ignored`, `account-shared-list-unchecked`. |
+| Account computer grants require local automatic access or an explicit choice | §17 and control `account-grants-computer`. Shared phone approvals cannot change this policy. |
 | A relay operator cannot | Relays see caller-key fingerprints and ciphertext only; lists never pass a relay; the peer TLS pin is checked inside. |
 | A replayed or stale list cannot | Order check (step 4) against the stored order; `not after` (step 2); expiry in the grant table. |
 | A restore cannot bring access back | Restored rows never include an unlinked endpoint; the epoch rises so new lists outrank old ones. |
@@ -844,7 +845,7 @@ control build fails its tests.
 | `account-old-order` | `account.records` | an older or contradicting list is accepted (step 4) |
 | `account-skip-self` | `account.records` | a list without this device grants (step 6) |
 | `account-shared-caller-key` | `account.records` | one caller key for every computer |
-| `account-grants-computer` | `account.grants` | kind 1 members get grants |
+| `account-grants-computer` | `account.grants` | kind 1 members get automatic grants while disabled |
 | `account-keep-removed` | `account.grants` | a phone that left the list keeps its grant |
 | `account-ignore-expiry` | `account.grants` | account grants never expire |
 | `account-replaces-paired` | `account.grants` | the account replaces a pairing |
@@ -977,10 +978,8 @@ identity key and verified against that computer's signed member statement
 in the verified list. But Plus (or a stolen account signing key) could
 insert a fake *computer* member and approve phones from it. This is the
 exposure §6.1 accepted before §15; the per-computer setting lets a
-computer opt out. §6.2's row "Plus cannot make one computer trust another"
-is narrowed: a computer trusts another computer of the same verified list
-**only** for allowing a pending client app of that list, never for a grant
-to that computer itself, and never past a local block or pairing.
+computer opt out. A shared approval can only allow a pending client app of that list.
+Computer access is decided separately under §17.
 
 ### 16.2 Wire (canonical CBOR, as §4)
 
@@ -1103,3 +1102,69 @@ three routes' bodies, refusals) and `spec/vectors/plus.json` (requests).
 - **Ops and events:** §8.2.
 - **Release note:** an older helper ignores `account_accept_shared`,
   `via` and `intent` in `grants.json` and drops them on its next save.
+
+
+## 17. Automatic links between computers (2026-12-19)
+
+A manual invitation requires both computers to be reachable at the same
+time. Signing in already supplies a verified account list and proof of
+each device key. Reuse that list for two independent, expiring grants.
+A permanent pairing would survive sign-out. Trusting an account label or
+a relay address would let either one confer access without the device key.
+
+### Membership and lifetime
+
+A supporting desktop starts its helper with `MOUSSE_NET_ACCOUNT_COMPUTERS=1`
+when **Connect automatically to my other computers** is on (the desktop
+default). The helper defaults to off for older callers. Changing the setting
+restarts the helper and closes its paths. The existing account-access switch
+and the first-hello grant-role requirement still apply.
+
+Only another computer on the verified list qualifies. Each connection
+authenticates its pinned identity. Sign-in therefore authorizes work by a
+newly linked computer. The kind is a claim checked against the approved
+link, not hardware attestation. A signed-in phone still needs Allow.
+A local block or an existing manual pairing takes precedence. A manual
+pairing retains its own access and lifetime.
+
+A computer grant lives in memory until the list expires, the binding ends,
+or the peer disappears. A change of endpoint or agreement key replaces the
+grant. Sign-out cuts off local account access immediately. Other hosts
+revoke on receipt of the signed removal. A disconnected host cannot observe
+a remote removal instantly and fails closed at the existing list deadline.
+A restart requires online verification. Outbound connections and pending
+dials follow the same grant generation.
+
+### Discovery and routes
+
+Each direction uses §7.1 with the calling computer in the client position.
+The ordered identities, agreement keys and endpoint ids give each direction
+its own directory slot and relay caller key. Both machines publish their
+signed manifests. A peer needs no stored pairing or invitation. The existing
+path selector tries discovered direct routes and the Plus relay. Automatic
+destination approval requires the local Plus fleet and respects removed
+routes. A disabled computer stops publishing updates and keeps its slot
+record because Plus retires deleted slot ids permanently. Removal from the
+list retires the slot. Neither the slot nor its contents grant access.
+
+### Desktop contract
+
+The helper advertises `account-computers`. An automatic entry in
+`grants.list` has source `account` and a `computer_binding` digest of the
+account, local and remote endpoints, peer identity and agreement key. A
+fresh binding starts at role `work`. The receiving desktop must install
+the local policy before accepting work, require the computer proof on first
+hello, and preserve unrelated manual pairings. Default maximum permission
+is Accept edits. Bypass requests cannot run at that level. Bot access,
+including tools and runners, starts off. Only local controls for that
+computer may raise those limits. Devices shows **Your computer (Mousse ID)**
+and the current limits. New bindings cannot inherit earlier elevations.
+
+### Verification
+
+Run `cargo test -p mousse-net-core account` and
+`cargo test -p mousse-helper --test account_relay automatic_computers`.
+The second test uses two helpers, a Plus stand-in and a hosted relay
+with direct QUIC disabled. It exchanges data both ways and checks sign-out.
+Desktop receiver and two-machine nightly checks are tracked in
+[mousse #3397](https://github.com/mousse-agent/mousse/issues/3397).
