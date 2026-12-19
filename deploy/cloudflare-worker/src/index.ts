@@ -30,13 +30,14 @@ export default {
     let host: string;
     let portRaw: string;
     let label: string;
+    const plusHost = env.PLUS_HOST?.trim();
     if (url.pathname === `/${env.FRONT_PATH}`) {
       host = env.RELAY_HOST;
       portRaw = env.RELAY_PORT;
       label = "relay";
-    } else if (url.pathname === "/plus" && env.PLUS_HOST) {
-      host = env.PLUS_HOST;
-      portRaw = env.PLUS_PORT ?? "443";
+    } else if (url.pathname === "/plus" && plusHost) {
+      host = plusHost;
+      portRaw = env.PLUS_PORT?.trim() || "443";
       label = "plus";
     } else {
       return new Response("not found\n", { status: 404 });

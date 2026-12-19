@@ -75,9 +75,11 @@ test("another path is refused", async () => {
   await assert.rejects(open(`${await front(port)}/other`), /status 404/);
 });
 
-test("/plus is refused when PLUS_HOST is unset", async () => {
+test("/plus is refused when PLUS_HOST is unset or blank", async () => {
   const port = await listen(net.createServer((s) => s.end()));
   await assert.rejects(open(`${await front(port)}/plus`), /status 404/);
+  const blank = await front(port, { PLUS_HOST: { type: "plain_text", value: "   " } });
+  await assert.rejects(open(`${blank}/plus`), /status 404/);
 });
 
 test("/plus pipes bytes to PLUS_HOST:PLUS_PORT", async () => {
