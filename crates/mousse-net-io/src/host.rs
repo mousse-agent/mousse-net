@@ -2663,6 +2663,20 @@ where
         epoch: u64,
         still: &dyn Fn() -> bool,
     ) -> (bool, Vec<IdentityPublicKey>, Result<(), NetError>) {
+        self.sync_account_for_peers(list, me, deadline, epoch, still, &|_| false)
+    }
+
+    /// As sync_account_if, also linking computers allowed by the local
+    /// app. The predicate is a snapshot, with no I/O under the host lock.
+    pub fn sync_account_for_peers(
+        &self,
+        list: &VerifiedList,
+        me: &Me,
+        deadline: Option<Millis>,
+        epoch: u64,
+        still: &dyn Fn() -> bool,
+        automatic: &dyn Fn(&IdentityPublicKey) -> bool,
+    ) -> (bool, Vec<IdentityPublicKey>, Result<(), NetError>) {
         let mut inner = lock(&self.shared);
         if self.shared.account_epoch.load(Ordering::SeqCst) != epoch || !still() {
             return (false, Vec::new(), Ok(()));
@@ -2686,7 +2700,9 @@ where
         };
         let before = accounted(&inner.grants);
         let choices: Vec<_> = inner.grants.account_choices().cloned().collect();
-        let events = inner.grants.sync_account(list, me, now);
+        let events = inner
+            .grants
+            .sync_account_with_computers(list, me, now, automatic);
         let after = accounted(&inner.grants);
         let joined = after
             .iter()
@@ -2728,12 +2744,11 @@ where
                 let s = m.member.statement();
                 s.identity != me.identity
                     && s.identity == g.identity
-                    && g.source
-                        == GrantSource::Account {
-                            account: s.account,
-                            endpoint: s.endpoint,
-                            agreement: s.agreement,
-                        }
+                    && s.account == me.account
+                    && matches!(g.source, GrantSource::Account { account, endpoint, agreement, automatic }
+                        if account == s.account && endpoint == s.endpoint && agreement == s.agreement
+                        && automatic.is_none_or(|local| local == me.endpoint
+                            && s.kind == mousse_net_core::account::AccountKind::Computer))
             })
         };
         let gone: Vec<GrantId> = inner
@@ -2975,7 +2990,7 @@ where
     /// the invitation of the pairing this answers, kept as the grant's
     /// enrollment receipt.
     ///
-    /// Idempotent: if the identity already holds a live grant, that grant
+    /// Idempotent: if the identity already holds a non-automatic live grant, it
     /// is returned with `true` and nothing changes (its connections stay
     /// up), apart from saving a table whose last save failed. An error
     /// after the grant was added means it is in effect now but was not
@@ -2990,8 +3005,9 @@ where
     }
 
     /// [`Host::add_grant`] with the role of a new grant (`None`: owner, as
-    /// [`Host::add_grant`]). An existing live grant is returned as it is,
-    /// with its own role: it is never widened or narrowed here.
+    /// [`Host::add_grant`]). An automatic computer grant cannot satisfy
+    /// manual pairing: the reverse grant must survive sign-out. Any other
+    /// existing live grant is returned with its own role.
     pub fn add_grant_as(
         &self,
         identity: IdentityPublicKey,
@@ -3001,7 +3017,20 @@ where
     ) -> Result<(Grant, bool), NetError> {
         let now = self.shared.clock.now();
         let mut inner = lock(&self.shared);
-        if let Some(grant) = inner.grants.live_grant(&identity, now).cloned() {
+        if let Some(grant) = inner
+            .grants
+            .live_grant(&identity, now)
+            .filter(|g| {
+                !matches!(
+                    g.source,
+                    GrantSource::Account {
+                        automatic: Some(_),
+                        ..
+                    }
+                )
+            })
+            .cloned()
+        {
             if inner.unsaved {
                 inner.persist()?;
             }

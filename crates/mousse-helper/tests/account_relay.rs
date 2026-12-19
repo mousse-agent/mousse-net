@@ -189,11 +189,23 @@ fn host_with(
         Vec::new()
     };
     let mut app = end.app_raw("hostA", &env, 0, &raw);
-    app.hello();
+    if extra.contains(&("ACCOUNT_COMPUTERS", "1")) {
+        let reply = app.call(
+            "hello",
+            json!({"proto":[1,2], "name":"hostA","features":["grant-roles"]}),
+        );
+        app.identity = reply["identity"].as_str().unwrap().to_owned();
+    } else {
+        app.hello();
+    }
     app
 }
 
 fn sign_in(app: &mut App, fleet: &Fleet) {
+    sign_in_count(app, fleet, 1)
+}
+
+fn sign_in_count(app: &mut App, fleet: &Fleet, count: usize) {
     let started = app.call("plus.link.start", json!({}));
     fleet
         .plus
@@ -206,8 +218,168 @@ fn sign_in(app: &mut App, fleet: &Fleet) {
         .unwrap();
     app.event("plus.link", |m| m["state"] == "approved");
     fleet.until("a handle admitted on relay 0", |f| {
-        f.handles_on(0).len() == 1
+        f.handles_on(0).len() == count
     });
+}
+
+// No pairing, route hints, QUIC, relay approval or phone Allow.
+#[test]
+fn automatic_computers_use_the_hosted_relay_until_sign_out() {
+    let fleet = Fleet::start(1);
+    let left = Endpoint::init("account-left");
+    let right = Endpoint::init("account-right");
+    let opts = [("ACCOUNT_COMPUTERS", "1")];
+    let mut a = host_with(&fleet, &left, true, false, &opts);
+    let mut b = host_with(&fleet, &right, true, false, &opts);
+    sign_in(&mut a, &fleet);
+    sign_in_count(&mut b, &fleet, 2);
+    {
+        let (app, peer) = (&mut a, b.identity.clone());
+        app.event("account", |_| true);
+        until("verified roster includes other computer", || {
+            app.call("account.devices", json!({}))["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["identity"] == peer)
+        });
+        let grants = app.call("grants.list", json!({}));
+        let grant = grants["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["identity"] == peer)
+            .expect("automatic computer grant");
+        assert_eq!(grant["role"], "work");
+        assert_eq!(grant["source"], "account");
+        assert_eq!(grant["computer_binding"].as_str().unwrap().len(), 64);
+    }
+    fn exchange(from: &mut App, to: &mut App) -> Value {
+        let up = from.event("conn.up", |m| {
+            m["dir"] == "out" && m["identity"] == to.identity
+        });
+        assert_eq!(up["route"]["kind"], "relay", "{up}");
+        let h = from.open(up["conn"].as_u64().unwrap(), "mousse.rpc", "interactive");
+        from.send(h, b"hello", true);
+        let incoming = to.event("stream.incoming", |_| true);
+        let handle = incoming["handle"].as_u64().unwrap() as u32;
+        to.accept(handle);
+        to.credit(handle, 1 << 20);
+        assert_eq!(to.until_fin(handle, WAIT), b"hello");
+        up["conn"].clone()
+    }
+    let ab = exchange(&mut a, &mut b);
+    let ba = exchange(&mut b, &mut a);
+    a.call("plus.unlink", json!({}));
+    a.event("conn.down", |m| m["conn"] == ab);
+    b.event("conn.down", |m| m["conn"] == ba);
+    until("both computers revoke", || {
+        [&mut a, &mut b].iter_mut().all(|app| {
+            app.call("grants.list", json!({}))["grants"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        })
+    });
+}
+
+#[test]
+fn automatic_computer_manual_pairback_survives_sign_out() {
+    let fleet = Fleet::start(1);
+    let left = Endpoint::init("manual-left");
+    let right = Endpoint::init("manual-right");
+    let opts = [("ACCOUNT_COMPUTERS", "1")];
+    let mut a = host_with(&fleet, &left, true, false, &opts);
+    let mut b = host_with(&fleet, &right, true, false, &opts);
+    sign_in(&mut a, &fleet);
+    sign_in_count(&mut b, &fleet, 2);
+    a.event("conn.up", |m| m["dir"] == "in");
+    let fields =
+        json!({"identity": b.identity, "name": "Desk", "receipt": "ab".repeat(16), "role": "view"});
+    let added = a.call("grant.add", fields.clone());
+    assert_eq!(added["already"], false, "{added}");
+    assert_eq!(added["role"], "view");
+    assert_eq!(a.call("grant.add", fields)["already"], true);
+    a.call("plus.unlink", json!({}));
+    let grant = &a.call("grants.list", json!({}))["grants"][0];
+    assert_eq!(grant["source"], "paired");
+    assert_eq!(grant["grant"], added["grant"]);
+    assert_eq!(grant["receipt"], "ab".repeat(16));
+}
+
+#[test]
+fn automatic_computer_retries_a_lan_refusal_until_the_peer_is_ready() {
+    let fleet = Fleet::start(1);
+    let left = Endpoint::init("lan-left");
+    let right = Endpoint::init("lan-right");
+    // B registered its membership, then restarted before it could load A's.
+    let mut b = host(&fleet, &right, true, false);
+    sign_in(&mut b, &fleet);
+    b.kill();
+    let mut b = right.app(
+        "hostB",
+        &[("JOIN_PROOF_WAIT_MS", "1000"), ("ACCOUNT_ACCESS", "0")],
+    );
+    b.hello();
+    let browse = left.dir.join("browse.txt");
+    std::fs::write(&browse, route_of(&mut b).trim_start_matches("tcp://")).unwrap();
+    let url = fleet.plus.url();
+    let mut env = ENV.to_vec();
+    env.extend([("PLUS_URL", url.as_str()), ("ACCOUNT_COMPUTERS", "1")]);
+    let mut a = left.app_with("caller", &env, 0, Some(&browse));
+    let hello = a.call("hello", json!({"proto":[1,2],"features":["grant-roles"]}));
+    a.identity = hello["identity"].as_str().unwrap().to_owned();
+    let started = a.call("plus.link.start", json!({}));
+    fleet
+        .plus
+        .approve(
+            started["browser_url"]
+                .as_str()
+                .or(started["user_code"].as_str())
+                .unwrap(),
+        )
+        .unwrap();
+    let failed = a.event("dial.failed", |m| {
+        m["identity"] == b.identity && m["why"] == "not_authorized"
+    });
+    assert!(failed["retry_ms"].is_number(), "{failed}");
+    b.call("grant.add", json!({"identity":a.identity,"name":"caller"}));
+    let up = a.event("conn.up", |m| {
+        m["dir"] == "out" && m["identity"] == b.identity
+    });
+    assert_eq!(up["route"]["kind"], "tcp");
+}
+
+#[test]
+fn automatic_computer_removed_relay_stays_removed() {
+    let fleet = Fleet::start(1);
+    let left = Endpoint::init("remove-left");
+    let right = Endpoint::init("remove-right");
+    let opts = [("ACCOUNT_COMPUTERS", "1")];
+    let mut a = host_with(&fleet, &left, true, false, &opts);
+    let mut b = host_with(&fleet, &right, true, false, &opts);
+    sign_in(&mut a, &fleet);
+    sign_in_count(&mut b, &fleet, 2);
+    let dest = fleet.destination(0);
+    let up = a.event("conn.up", |m| m["dir"] == "out");
+    let other = b.event("conn.up", |m| m["dir"] == "out");
+    let removed = a.request(
+        "peer.route.remove",
+        json!({"identity": b.identity, "destination": dest}),
+    );
+    let stopped = b.call(
+        "peer.relay.disallow",
+        json!({"identity": a.identity, "destination": dest}),
+    );
+    assert_eq!(stopped["changed"], true, "{stopped}");
+    assert_eq!(removed["removed"], dest, "{removed}");
+    a.event("conn.down", |m| m["conn"] == up["conn"]);
+    b.event("conn.down", |m| m["conn"] == other["conn"]);
+    let peers = [b.identity.clone(), a.identity.clone()];
+    for (app, peer) in [&mut a, &mut b].into_iter().zip(peers) {
+        let reply = app.request("dial", json!({"identity": peer}));
+        assert_eq!(reply["error"], "unreachable", "{reply}");
+    }
 }
 
 /// The phone's pair secret with the account's computer.

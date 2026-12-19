@@ -347,7 +347,10 @@ fn approvals(shared: &Shared) -> Vec<Approval> {
 /// Whether `destination` is approved for the host `pin`: an entry for that
 /// host, or the owner's own relay (approved by pasting its link).
 fn approved(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> bool {
-    let list = approvals(shared);
+    let Ok(list) = ApprovalStore::in_dir(&shared.info.state_dir).load() else {
+        return false;
+    };
+    let account = super::paths::automatic(shared, pin);
     let pin = hex(pin.as_bytes());
     let me = hex(shared.info.identity.as_bytes());
     // A relay the owner removed for this host stays removed, whatever a
@@ -360,6 +363,21 @@ fn approved(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> bool
         .any(|a| a.destination == destination && a.identity == pin && removed(a))
     {
         return false;
+    }
+    // Automatic trust covers only endpoints independently listed by
+    // this binding's Plus fleet, and never a removed destination.
+    if account
+        && with_fleet(shared, |fleet| {
+            fleet.by_id.values().any(|r| {
+                r.endpoints
+                    .iter()
+                    .filter_map(|e| RelayEndpoint::parse(e))
+                    .any(|e| e.destination() == destination)
+            })
+        })
+        .unwrap_or(false)
+    {
+        return true;
     }
     let exact = list.iter().any(|a| {
         a.destination == destination
@@ -404,15 +422,34 @@ fn add_approval(
 /// `identity`, and take it out of that host's link completion records, so
 /// no replay of one approves it again until the owner does. Under the
 /// peers lock. Whether there was an approval.
-fn disallow(shared: &Shared, identity: &str, destination: &str) -> Result<bool, String> {
+fn disallow(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> Result<bool, String> {
+    let account = super::paths::automatic(shared, pin);
+    let identity = hex(pin.as_bytes());
     let peers = PeerStore::in_dir(&shared.info.state_dir);
     let held = peers.lock().map_err(|e| e.to_string())?;
     CompletionStore::in_dir(&shared.info.state_dir)
-        .drop_destination(&held, identity, destination)
+        .drop_destination(&held, &identity, destination)
         .map_err(|e| e.to_string())?;
     ApprovalStore::in_dir(&shared.info.state_dir)
         .update(&held, |list| {
-            list.retain(|a| !(a.identity == identity && a.destination == destination))
+            // Fleet approval is implicit, so deleting a stored approval
+            // alone would let the next dial put the route back.
+            let same = |a: &Approval| a.identity == identity && a.destination == destination;
+            if list
+                .iter()
+                .any(|a| same(a) && a.source == mousse_net_io::store::APPROVAL_SOURCE_REMOVED)
+            {
+                return;
+            }
+            list.retain(|a| !same(a));
+            if account {
+                list.push(Approval {
+                    identity,
+                    destination: destination.into(),
+                    source: mousse_net_io::store::APPROVAL_SOURCE_REMOVED.into(),
+                    at: now(),
+                });
+            }
         })
         .map_err(|e| e.to_string())
 }
@@ -1025,7 +1062,7 @@ fn close_sessions(shared: &Shared, relay: &str) {
 
 /// Close the outbound paths to `pin` through `destination`; their bulk
 /// companions go with them.
-fn close_relay_paths(shared: &Shared, pin: &IdentityPublicKey, destination: &str) {
+pub(super) fn close_relay_paths(shared: &Shared, pin: &IdentityPublicKey, destination: &str) {
     let conns: Vec<Arc<Connection>> = super::lock(&shared.core)
         .conns
         .values()
@@ -1544,6 +1581,9 @@ impl crate::engine::mailbox::PairSource for Pairs {
 
 /// Caller: the pair secret the host `pin` sent on `mousse-keys`.
 fn caller_pair_secret(shared: &Shared, pin: &IdentityPublicKey) -> Option<PairSecret> {
+    if super::paths::automatic(shared, pin) {
+        return shared.engine.account()?.outgoing(pin);
+    }
     let key = hex(pin.as_bytes());
     let file = shared.relay.files.peers().ok()?;
     let entry = file.peers.iter().find(|p| p.identity == key)?;
@@ -1714,6 +1754,16 @@ fn update_peer(
 
 /// This device's caller key for the host `pin` (one per pairing).
 fn caller_key(shared: &Shared, pin: &IdentityPublicKey) -> Result<Arc<RelayClientKey>, String> {
+    if super::paths::automatic(shared, pin) {
+        let pair = shared
+            .engine
+            .account()
+            .and_then(|a| a.outgoing(pin))
+            .ok_or("computer link ended")?;
+        return Ok(Arc::new(RelayClientKey::new(
+            mousse_net_core::account::caller_key(&pair),
+        )));
+    }
     if cfg!(mousse_control = "shared-caller-key") {
         // The control build uses one caller key for every host.
         return shared.relay.key(CALLER_KEY_INFO, "");
@@ -1748,6 +1798,9 @@ pub async fn ensure_keys(shared: &Arc<Shared>, conn: &Connection) {
         return;
     }
     let pin = *conn.peer();
+    if super::paths::automatic(shared, &pin) {
+        return;
+    }
     let failed = |why: String| {
         applog::line(format!(
             "sending the caller key to {} failed: {why}",
@@ -1994,6 +2047,9 @@ fn issue_manifest(shared: &Arc<Shared>, routes: Vec<ManifestRoute>) {
     broadcast_manifest(shared);
     // Every pairing's directory slot carries the new manifest (§B.12).
     shared.engine.mail_kick();
+    if let Some(account) = shared.engine.account() {
+        account.manifest_changed();
+    }
 }
 
 /// Caller: the host sent its manifest. Kept if it is signed by the pin and
@@ -2969,7 +3025,7 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
                         add_approval(shared, &key, &destination, APPROVAL_SOURCE_MANIFEST)
                             .map(|()| true)
                     } else {
-                        disallow(shared, &key, &destination)
+                        disallow(shared, &pin, &destination)
                     };
                     match done {
                         Ok(changed) => {
@@ -3430,6 +3486,7 @@ mod tests {
         };
         assert!(keys_allowed(&grant(GrantSource::Local)));
         assert!(!keys_allowed(&grant(GrantSource::Account {
+            automatic: None,
             account: AccountId([1; 16]),
             endpoint: EndpointId([2; 16]),
             agreement: key,

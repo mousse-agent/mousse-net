@@ -177,6 +177,8 @@ struct Ticket {
 struct ClientPair {
     identity: IdentityPublicKey,
     secret: PairSecret,
+    // Opposite direction, for a computer calling its peer (§17).
+    outbound: Option<PairSecret>,
     caller: [u8; 32],
 }
 
@@ -1086,6 +1088,24 @@ impl Account {
             .map(|p| p.caller)
     }
 
+    /// A hosted registration can finish after the first verified list.
+    /// Publish its manifest without waiting for another list to arrive.
+    pub fn manifest_changed(&self) {
+        self.provision.notify_one();
+    }
+
+    /// In-memory caller material. A live matching automatic grant is
+    /// required separately on each use.
+    pub fn outgoing(&self, identity: &IdentityPublicKey) -> Option<PairSecret> {
+        self.pairs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|p| p.identity == *identity)?
+            .outbound
+            .clone()
+    }
+
     /// The pair material of `clients`, as the verified list named them.
     fn pairs_for(&self, me: &Me, clients: &[MemberStatement]) -> Result<Vec<ClientPair>, Failure> {
         let agreement = self.agreement()?;
@@ -1106,6 +1126,11 @@ impl Account {
                 let caller = caller_key(&secret).public_key().fingerprint();
                 Some(ClientPair {
                     identity: c.identity,
+                    outbound: if c.kind == AccountKind::Computer {
+                        Some(pair_secret(&agreement, &computer, c).ok()?)
+                    } else {
+                        None
+                    },
                     secret,
                     caller,
                 })
@@ -1898,7 +1923,7 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
                 .members
                 .iter()
                 .map(|m| m.member.statement())
-                .filter(|s| s.kind == AccountKind::ClientApp && s.identity != me.identity)
+                .filter(|s| s.identity != me.identity)
                 .cloned()
                 .collect();
             if let Err(e) = account.update(|f| f.checkpoint = Some(checkpoint)) {
@@ -2061,6 +2086,21 @@ async fn sync_slots(engine: &Engine, plus: &Plus, account: &Account) -> Result<(
     if let Some(manifest) = engine.manifest() {
         let digest = hex(&Sha256::digest(&manifest));
         for (slot, pair) in wanted {
+            // Retain a disabled computer's slot without publishing updates.
+            // Deleting it would permanently retire this binding's slot id.
+            if pair.outbound.is_some()
+                && !engine.host.live_grant(&pair.identity).is_some_and(|g| {
+                    matches!(
+                        g.source,
+                        mousse_net_core::grants::GrantSource::Account {
+                            automatic: Some(_),
+                            ..
+                        }
+                    )
+                })
+            {
+                continue;
+            }
             if let Err(e) = write_slot(&fence, slot, pair, &manifest, &digest).await {
                 applog::line(format!("account trust: writing a slot: {e}"));
                 failed.get_or_insert(e);
@@ -2319,9 +2359,23 @@ fn apply(
         }
         ok
     };
+    // A one-way manual pairing also wins. If we cannot read the peer
+    // store we cannot prove that this identity is unpaired.
+    let manual = (crate::limits::helper().account_computers() == 1)
+        .then(|| {
+            mousse_net_io::store::PeerStore::in_dir(&engine.state_dir)
+                .load()
+                .ok()
+        })
+        .flatten();
+    let automatic = |pin: &IdentityPublicKey| {
+        manual
+            .as_ref()
+            .is_some_and(|rows| !rows.iter().any(|p| p.identity == hex(pin.as_bytes())))
+    };
     let (accepted, joined, saved) = engine
         .host
-        .sync_account_if(list, me, deadline, epoch, &checked);
+        .sync_account_for_peers(list, me, deadline, epoch, &checked, &automatic);
     // Only a list the host took counts as installed (for the next poll's
     // half-life), and only in the binding it was taken under: a binding
     // that ended after the host answered keeps nothing of it.

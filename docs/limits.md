@@ -161,6 +161,7 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_HANDLE_ROTATE_SECS` | 1209600 | 172800 to 7776000 | Hosted relays: a new registration key (handle) this often. At least twice `MANIFEST_OVERLAP_SECS`, so at most two handles per relay are live; startup refuses otherwise. |
 | `MOUSSE_NET_PLUS_FLEET_REFRESH_SECS` | 3600 | 60 to 86400 | Hosted relays: how often the relay fleet is read from Plus; also at once when this host's relay cannot be reached. |
 | `MOUSSE_NET_PLUS_SLOT_READ_SECS` | 300 | 10 to 86400 | Caller: the least time between two reads of one host's directory slot when no route reaches it (the slot's manifest brings rotated or moved routes). |
+| `MOUSSE_NET_ACCOUNT_COMPUTERS` | 0 | 0 to 1 | Automatic links to verified computers on this account (§17). Enabled by supporting desktops unless switched off in Devices. |
 | `MOUSSE_NET_ACCOUNT_ACCESS` | 1 | 0 to 1 | Account trust (`docs/account-trust-design.md`): the client apps on this computer's Mousse Plus account can reach it once the owner allows each one here (§15). On by default; 0 turns it off (tests, support), which also forgets the stored approvals. |
 | `MOUSSE_NET_PLUS_ACCOUNT_POLL_SECS` | 5 | 1 to 60 | Account trust: wait before asking for the account's device list again when Plus answers at once instead of holding the request. |
 | `MOUSSE_NET_PLUS_ACCOUNT_UNSUPPORTED_SECS` | 21600 | 60 to 86400 | Account trust: wait before asking a Plus that does not serve account trust again. |

@@ -375,6 +375,8 @@ struct Core {
     /// reads it before it starts and publishes its path only if it has not
     /// changed, so no path to a forgotten peer comes up after the forget.
     peer_gen: HashMap<IdentityPublicKey, u64>,
+    // Active automatic caller pins. Never written to the pairing store.
+    automatic: HashMap<IdentityPublicKey, GrantId>,
     /// Per peer, how often a join to it was made void: by `peer.forget`,
     /// or by a removal of its grant here, which keeps the peer and its
     /// paths. A join reads it before it starts and stores the peer only if
@@ -504,6 +506,7 @@ impl App {
                 peak_buffered: 0,
                 ending: None,
                 peer_gen: HashMap::new(),
+                automatic: HashMap::new(),
                 join_gen: HashMap::new(),
                 join_seq: 0,
                 join_voided: HashMap::new(),
@@ -898,7 +901,11 @@ impl Shared {
                 return Err(Stale::Paused);
             }
             if let Some(gen) = gen {
-                if core.peer_gen.get(&identity).copied().unwrap_or(0) != gen {
+                if core.peer_gen.get(&identity).copied().unwrap_or(0) != gen
+                    || core.automatic.get(&identity).is_some_and(|id| {
+                        self.host.live_grant(&identity).is_none_or(|g| g.id != *id)
+                    })
+                {
                     drop(core);
                     conn.close(ErrorCode::Cancelled);
                     applog::line(format!(
@@ -1466,6 +1473,7 @@ impl Shared {
             // Account trust (docs/account-trust-design.md §8.2), when on.
             if let Some(account) = self.engine.account() {
                 features.push("account-access");
+                features.push("account-computers");
                 // One Allow for chosen computers (§16): until Plus is known
                 // not to serve it (ops then answer `unsupported`).
                 if account.shared.supported() != Some(false) {
@@ -1906,6 +1914,7 @@ fn cut_role(
 /// for has reset them already, before its reply ([`reset_unserved`]).
 async fn watch_served(shared: Arc<Shared>) {
     let mut grants = shared.host.grants_changed();
+    paths::sync_automatic(&shared);
     let mut pause = shared.removal.watch();
     loop {
         tokio::select! {
@@ -1916,6 +1925,7 @@ async fn watch_served(shared: Arc<Shared>) {
         if cfg!(debug_assertions) && !unserved(&shared, &lock(&shared.core)).is_empty() {
             crate::peer::crash_point("served-reset");
         }
+        paths::sync_automatic(&shared);
         reset_unserved(&shared);
     }
 }

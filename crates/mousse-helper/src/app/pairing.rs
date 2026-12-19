@@ -57,7 +57,7 @@
 //!   reports it done; the tag only before the host's keys arrive, before
 //!   it expires and from the host's newest record.
 //! - **Grants:** `grants.list` (each with its role revision), `grant.add
-//!   {role?}` (idempotent; an existing grant keeps its role),
+//!   {role?}` (idempotent; a manual grant replaces automatic computer access),
 //!   `grant.set_role` (an in-place role edit, see [`roles`]),
 //!   `grant.remove` (journaled, see [`crate::revoke`]); events
 //!   `grant.closed`, `grant.role_changed`, `store.failed`, `net.paused`
@@ -213,10 +213,10 @@ fn request_id(req: &ApprovalRequest) -> String {
 }
 
 fn grant_json(shared: &Shared, g: &Grant) -> Value {
-    json!({
+    let mut row = json!({
         "relay": super::relay::grant_status(shared, g.id.0),
         "grant": g.id.0,
-        // `account`: a client app on this computer's Plus account
+        // `account`: a device on this computer's Plus account
         // (docs/account-trust-design.md §8.2); `paired` otherwise.
         "source": match g.source {
             mousse_net_core::grants::GrantSource::Local => "paired",
@@ -231,7 +231,25 @@ fn grant_json(shared: &Shared, g: &Grant) -> Value {
         "receipt": g.enrolled_by.as_ref().map(invitation_hex),
         "connections": shared.host.connections_for(g.id),
         "version_refusal": version_refusal(shared, &hex(g.identity.as_bytes())),
-    })
+    });
+    if let mousse_net_core::grants::GrantSource::Account {
+        account,
+        endpoint,
+        agreement,
+        automatic: Some(local),
+    } = g.source
+    {
+        use sha2::{Digest, Sha256};
+        let mut binding = Sha256::new();
+        binding.update(b"mousse-account-computer-binding-v1");
+        binding.update(account.0);
+        binding.update(local.0);
+        binding.update(endpoint.0);
+        binding.update(g.identity.as_bytes());
+        binding.update(agreement.as_bytes());
+        row["computer_binding"] = json!(hex(&binding.finalize()));
+    }
+    row
 }
 
 /// The device's last refusal for version (`docs/pair-with-ip-design.md`
@@ -1268,7 +1286,7 @@ fn add_grant(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
         Err(e) => return error(id, "bad_request", e),
     };
     // Absent: owner for a new grant, as before roles could be chosen. An
-    // existing grant comes back with its own role.
+    // existing non-automatic grant comes back with its own role.
     match shared
         .host
         .add_grant_as(identity, name.to_owned(), receipt, role)
