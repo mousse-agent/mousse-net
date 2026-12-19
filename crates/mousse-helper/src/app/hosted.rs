@@ -1149,13 +1149,22 @@ pub async fn from_slot(shared: &Shared, pin: &IdentityPublicKey) -> bool {
         return false;
     };
     let key = hex(pin.as_bytes());
+    // The first lookup often races the other computer publishing its
+    // slot. Retry at the account poll cadence until a manifest arrives.
+    let interval = if super::super::paths::automatic(shared, pin)
+        && super::peer_entry(shared, pin).is_ok_and(|p| p.manifest.is_none())
+    {
+        limits().plus_account_poll_secs()
+    } else {
+        limits().plus_slot_read_secs()
+    };
     let t = now();
     {
         let mut rt = guard(&shared.relay.hosted);
         if rt
             .slot_reads
             .get(&key)
-            .is_some_and(|at| t < at.saturating_add(limits().plus_slot_read_secs()))
+            .is_some_and(|at| t < at.saturating_add(interval))
         {
             return false;
         }

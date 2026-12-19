@@ -103,8 +103,8 @@ pub fn key_id(key: &PublicKey) -> KeyId {
     id
 }
 
-/// What a device is on its account (§3). Computers grant only to client
-/// apps; client apps discover only computers.
+/// What a device is on its account (§3). Computer links use §17. Client
+/// apps still need an explicit Allow (§15).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AccountKind {
     /// A phone or other client app (0).

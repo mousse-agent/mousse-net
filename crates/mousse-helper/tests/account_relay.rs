@@ -189,11 +189,23 @@ fn host_with(
         Vec::new()
     };
     let mut app = end.app_raw("hostA", &env, 0, &raw);
-    app.hello();
+    if extra.contains(&("ACCOUNT_COMPUTERS", "1")) {
+        let reply = app.call(
+            "hello",
+            json!({"proto":[1,2], "name":"hostA","features":["grant-roles"]}),
+        );
+        app.identity = reply["identity"].as_str().unwrap().to_owned();
+    } else {
+        app.hello();
+    }
     app
 }
 
 fn sign_in(app: &mut App, fleet: &Fleet) {
+    sign_in_count(app, fleet, 1)
+}
+
+fn sign_in_count(app: &mut App, fleet: &Fleet, count: usize) {
     let started = app.call("plus.link.start", json!({}));
     fleet
         .plus
@@ -206,7 +218,68 @@ fn sign_in(app: &mut App, fleet: &Fleet) {
         .unwrap();
     app.event("plus.link", |m| m["state"] == "approved");
     fleet.until("a handle admitted on relay 0", |f| {
-        f.handles_on(0).len() == 1
+        f.handles_on(0).len() == count
+    });
+}
+
+// No pairing, route hints, QUIC, relay approval or phone Allow.
+#[test]
+fn automatic_computers_use_the_hosted_relay_until_sign_out() {
+    let fleet = Fleet::start(1);
+    let left = Endpoint::init("account-left");
+    let right = Endpoint::init("account-right");
+    let opts = [("ACCOUNT_COMPUTERS", "1")];
+    let mut a = host_with(&fleet, &left, true, false, &opts);
+    let mut b = host_with(&fleet, &right, true, false, &opts);
+    sign_in(&mut a, &fleet);
+    sign_in_count(&mut b, &fleet, 2);
+    {
+        let (app, peer) = (&mut a, b.identity.clone());
+        app.event("account", |_| true);
+        until("verified roster includes other computer", || {
+            app.call("account.devices", json!({}))["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["identity"] == peer)
+        });
+        let grants = app.call("grants.list", json!({}));
+        let grant = grants["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["identity"] == peer)
+            .expect("automatic computer grant");
+        assert_eq!(grant["role"], "work");
+        assert_eq!(grant["source"], "account");
+        assert_eq!(grant["computer_binding"].as_str().unwrap().len(), 64);
+    }
+    fn exchange(from: &mut App, to: &mut App) -> Value {
+        let up = from.event("conn.up", |m| {
+            m["dir"] == "out" && m["identity"] == to.identity
+        });
+        assert_eq!(up["route"]["kind"], "relay", "{up}");
+        let h = from.open(up["conn"].as_u64().unwrap(), "mousse.rpc", "interactive");
+        from.send(h, b"hello", true);
+        let incoming = to.event("stream.incoming", |_| true);
+        let handle = incoming["handle"].as_u64().unwrap() as u32;
+        to.accept(handle);
+        to.credit(handle, 1 << 20);
+        assert_eq!(to.until_fin(handle, WAIT), b"hello");
+        up["conn"].clone()
+    }
+    let ab = exchange(&mut a, &mut b);
+    let ba = exchange(&mut b, &mut a);
+    a.call("plus.unlink", json!({}));
+    a.event("conn.down", |m| m["conn"] == ab);
+    b.event("conn.down", |m| m["conn"] == ba);
+    until("both computers revoke", || {
+        [&mut a, &mut b].iter_mut().all(|app| {
+            app.call("grants.list", json!({}))["grants"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        })
     });
 }
 

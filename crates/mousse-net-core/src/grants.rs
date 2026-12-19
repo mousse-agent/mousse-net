@@ -681,8 +681,8 @@ impl GrantTable {
         if self.denials.contains_key(&grant.identity) {
             return Err(GrantError::Denied);
         }
-        // An account grant changes here only when the owner chose it here
-        // (§15); the choice follows the edit.
+        // An explicit Allow follows the edit. An automatic computer role
+        // lives only with this binding and has no durable Allow.
         let chosen = self
             .account_choices
             .get_mut(&grant.identity)
@@ -937,7 +937,7 @@ impl GrantTable {
     /// this account's phones that left it. Local grants are never touched:
     /// a pairing wins.
     pub fn sync_account(&mut self, list: &VerifiedList, me: &Me, now: UnixTime) -> Vec<GrantEvent> {
-        self.sync_account_with_computers(list, me, now, false)
+        self.sync_account_with_computers(list, me, now, &|_| false)
     }
 
     /// As sync_account, with automatic access for other computers only
@@ -947,7 +947,7 @@ impl GrantTable {
         list: &VerifiedList,
         me: &Me,
         now: UnixTime,
-        automatic: bool,
+        automatic: &dyn Fn(&IdentityPublicKey) -> bool,
     ) -> Vec<GrantEvent> {
         let mut events = Vec::new();
         let expires_at = if cfg!(mousse_control = "account-ignore-expiry") {
@@ -984,10 +984,10 @@ impl GrantTable {
                     .account_choices
                     .get(&s.identity)
                     .is_some_and(|c| c.account == s.account && c.endpoint == s.endpoint);
-                let auto = automatic
-                    && me.kind == AccountKind::Computer
+                let auto = me.kind == AccountKind::Computer
                     && s.kind == AccountKind::Computer
-                    && !chosen;
+                    && !chosen
+                    && automatic(&s.identity);
                 let wanted = auto
                     || s.kind == AccountKind::ClientApp
                     || chosen
@@ -1923,7 +1923,7 @@ mod account_tests {
         let other = id(&w.other_computer);
         let all = list(&[&w.me, &w.phone, &w.other_computer], 1);
         let mut t = GrantTable::new();
-        t.sync_account_with_computers(&all, &me, NOW, true);
+        t.sync_account_with_computers(&all, &me, NOW, &|_| true);
         let g = t.live_grant(&other, NOW).expect("automatic computer");
         let gid = g.id;
         assert_eq!(g.role.as_str(), "work");
@@ -1934,22 +1934,36 @@ mod account_tests {
         assert!(t.is_account_pending(&id(&w.phone)));
         assert!(!t.is_account_pending(&other));
         t.set_role(gid, 1, Role::owner(), NOW).unwrap();
-        t.sync_account_with_computers(&all, &me, NOW, true);
+        t.sync_account_with_computers(&all, &me, NOW, &|_| true);
         assert_eq!(t.live_grant(&other, NOW).unwrap().role, Role::owner());
         assert_eq!(t.account_choices().count(), 0);
-        t.sync_account_with_computers(&all, &me, NOW, false);
+        t.bind(ConnectionId(7), gid, NOW).unwrap();
+        let revoked = t.sync_account_with_computers(&all, &me, NOW, &|_| false);
+        assert_eq!(
+            revoked,
+            vec![GrantEvent::CloseChannels {
+                grant: gid,
+                channels: vec![ConnectionId(7)],
+                code: ErrorCode::GrantRevoked
+            }]
+        );
         assert!(t.live_grant(&other, NOW).is_none());
-        t.sync_account_with_computers(&all, &me, NOW, true);
+        t.sync_account_with_computers(&all, &me, NOW, &|_| true);
         assert_eq!(t.live_grant(&other, NOW).unwrap().role.as_str(), "work");
-        t.sync_account_with_computers(&list(&[&w.me], 2), &me, NOW, true);
+        let current = t.live_grant(&other, NOW).unwrap().id;
+        let mut rebound = me.clone();
+        rebound.endpoint = EndpointId([42; 16]);
+        t.sync_account_with_computers(&all, &rebound, NOW, &|_| true);
+        assert_ne!(t.live_grant(&other, NOW).unwrap().id, current);
+        t.sync_account_with_computers(&list(&[&w.me], 2), &me, NOW, &|_| true);
         assert!(t.live_grant(&other, NOW).is_none());
         t.deny(other, NOW);
-        t.sync_account_with_computers(&all, &me, NOW, true);
+        t.sync_account_with_computers(&all, &me, NOW, &|_| true);
         assert!(t.live_grant(&other, NOW).is_none());
     }
 
     #[test]
-    fn client_apps_get_owner_grants_and_computers_get_none() {
+    fn without_automatic_access_the_account_only_grants_the_allowed_phone() {
         // Control `account-grants-computer` gives the other computer one.
         let w = world();
         let mut t = allowed_table(&w.phone);

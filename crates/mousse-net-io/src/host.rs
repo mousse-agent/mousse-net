@@ -2663,6 +2663,20 @@ where
         epoch: u64,
         still: &dyn Fn() -> bool,
     ) -> (bool, Vec<IdentityPublicKey>, Result<(), NetError>) {
+        self.sync_account_for_peers(list, me, deadline, epoch, still, &|_| false)
+    }
+
+    /// As sync_account_if, also linking computers allowed by the local
+    /// app. The predicate is a snapshot, with no I/O under the host lock.
+    pub fn sync_account_for_peers(
+        &self,
+        list: &VerifiedList,
+        me: &Me,
+        deadline: Option<Millis>,
+        epoch: u64,
+        still: &dyn Fn() -> bool,
+        automatic: &dyn Fn(&IdentityPublicKey) -> bool,
+    ) -> (bool, Vec<IdentityPublicKey>, Result<(), NetError>) {
         let mut inner = lock(&self.shared);
         if self.shared.account_epoch.load(Ordering::SeqCst) != epoch || !still() {
             return (false, Vec::new(), Ok(()));
@@ -2686,7 +2700,9 @@ where
         };
         let before = accounted(&inner.grants);
         let choices: Vec<_> = inner.grants.account_choices().cloned().collect();
-        let events = inner.grants.sync_account(list, me, now);
+        let events = inner
+            .grants
+            .sync_account_with_computers(list, me, now, automatic);
         let after = accounted(&inner.grants);
         let joined = after
             .iter()

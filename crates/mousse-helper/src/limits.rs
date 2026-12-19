@@ -139,6 +139,8 @@ mousse_net_core::define_limits! {
         plus_profile_secs = "PLUS_PROFILE_SECS": 900, [5, 86_400];
         /// Account trust (docs/account-trust-design.md): 1 lets the client apps on this computer's Mousse Plus account in once the owner allows each one here (§15), with no pairing. On by default; 0 turns it off (tests, support).
         account_access = "ACCOUNT_ACCESS": 1, [0, 1];
+        /// A desktop that enforces computer access policy opts in for this helper run.
+        account_computers = "ACCOUNT_COMPUTERS": 0, [0, 1];
         /// Account trust: wait before asking for the account's device list again when Plus answers at once instead of holding the request.
         plus_account_poll_secs = "PLUS_ACCOUNT_POLL_SECS": 5, [1, 60];
         /// Account trust: wait before asking a Plus that does not serve account trust again.

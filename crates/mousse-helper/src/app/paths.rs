@@ -857,6 +857,70 @@ pub(super) fn stored_role(shared: &Shared, pin: &IdentityPublicKey) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// Mirror only the identities of live computer grants. Their grant ids
+/// fence paths opened under a previous sign-in, including renewals.
+pub(super) fn sync_automatic(shared: &Shared) {
+    use mousse_net_core::grants::GrantSource;
+    if shared.limits.account_computers() == 0 {
+        return;
+    }
+    let current: HashMap<_, _> = shared
+        .host
+        .grants()
+        .into_iter()
+        .filter(|g| {
+            matches!(
+                g.source,
+                GrantSource::Account {
+                    automatic: Some(_),
+                    ..
+                }
+            )
+        })
+        .map(|g| (g.identity, g.id))
+        .collect();
+    let mut core = super::lock(&shared.core);
+    if core.automatic == current {
+        return;
+    }
+    let old = std::mem::replace(&mut core.automatic, current);
+    for (pin, id) in &old {
+        if core.automatic.get(pin) != Some(id) {
+            *core.peer_gen.entry(*pin).or_default() += 1;
+            for path in core
+                .conns
+                .values()
+                .filter(|p| !p.inbound && p.identity == *pin)
+            {
+                path.conn.close(mousse_net_core::ErrorCode::Cancelled);
+            }
+        }
+    }
+    let added: Vec<_> = core
+        .automatic
+        .iter()
+        .filter(|(pin, id)| old.get(*pin) != Some(*id))
+        .map(|(pin, _)| *pin)
+        .collect();
+    drop(core);
+    for pin in added {
+        shared.keep.kick(Kick::Reset(Some(pin)));
+    }
+}
+
+pub(super) fn automatic(shared: &Shared, pin: &IdentityPublicKey) -> bool {
+    shared.limits.account_computers() == 1
+        && shared.host.live_grant(pin).is_some_and(|g| {
+            matches!(
+                g.source,
+                mousse_net_core::grants::GrantSource::Account {
+                    automatic: Some(_),
+                    ..
+                }
+            )
+        })
+}
+
 pub(super) fn find_peer(shared: &Shared, pin: &IdentityPublicKey) -> Result<PeerRecord, DialError> {
     let key = hex(pin.as_bytes());
     PeerStore::in_dir(&shared.info.state_dir)
@@ -864,6 +928,20 @@ pub(super) fn find_peer(shared: &Shared, pin: &IdentityPublicKey) -> Result<Peer
         .map_err(|e| DialError::NoPeer(e.to_string()))?
         .into_iter()
         .find(|p| p.identity == key)
+        .or_else(|| {
+            let grant = super::lock(&shared.core).automatic.get(pin).copied()?;
+            let g = shared.host.live_grant(pin).filter(|g| g.id == grant)?;
+            Some(PeerRecord {
+                identity: key,
+                name: g.name,
+                role: "work".into(),
+                routes: vec![],
+                addresses: vec![],
+                offered: vec![],
+                last_route: None,
+                paired_at: g.granted_at.secs(),
+            })
+        })
         .ok_or_else(|| DialError::NoPeer("not paired with that identity".into()))
 }
 
@@ -1473,7 +1551,9 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
             let peers = PeerStore::in_dir(&shared.info.state_dir)
                 .load()
                 .unwrap_or_default();
-            let pins: Vec<IdentityPublicKey> = peers.iter().filter_map(|p| p.pin().ok()).collect();
+            let mut pins: Vec<IdentityPublicKey> =
+                peers.iter().filter_map(|p| p.pin().ok()).collect();
+            pins.extend(super::lock(&shared.core).automatic.keys().copied());
             hosts.retain(|pin, r| r.dialling() || pins.contains(pin));
             for pin in pins {
                 let state = *hosts.entry(pin).or_insert(DialState::new(now, waits));
