@@ -471,6 +471,42 @@ async fn read_fleet(shared: &Shared, plus: &Plus) {
     }
 }
 
+fn sync_endpoints(relay: &mut HostedRelay, fleet: &[FleetRelay]) {
+    if let Some(f) = fleet.iter().find(|f| f.relay == relay.relay) {
+        if relay.endpoints != f.endpoints {
+            relay.endpoints = f.endpoints.clone();
+        }
+        if relay.region != f.region {
+            relay.region = f.region.clone();
+        }
+    }
+}
+
+fn current_endpoints(shared: &Shared, relay: &mut HostedRelay) {
+    if let Some(f) = guard(&shared.relay.hosted)
+        .fleet
+        .as_ref()
+        .and_then(|list| list.iter().find(|f| f.relay == relay.relay))
+    {
+        if relay.endpoints != f.endpoints {
+            relay.endpoints = f.endpoints.clone();
+        }
+        if relay.region != f.region {
+            relay.region = f.region.clone();
+        }
+    }
+}
+
+fn endpoint_order(all: &[RelayEndpoint], start: usize) -> Vec<RelayEndpoint> {
+    if all.is_empty() {
+        return Vec::new();
+    }
+    let mut ordered = all.to_vec();
+    let mid = start % ordered.len();
+    ordered.rotate_left(mid);
+    ordered
+}
+
 fn new_relay(f: &FleetRelay, t: u64) -> HostedRelay {
     HostedRelay {
         relay: f.relay.clone(),
@@ -516,6 +552,13 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
         let mut rt = guard(&shared.relay.hosted);
         if file.home.is_none() {
             file.home = fleet.first().map(|f| new_relay(f, t));
+        }
+        // Keep stored endpoints and region in step with the refreshed fleet.
+        if let Some(home) = file.home.as_mut() {
+            sync_endpoints(home, &fleet);
+        }
+        if let Some(staged) = file.staged.as_mut() {
+            sync_endpoints(staged, &fleet);
         }
         // A move staged before a restart carries on where it was.
         if rt.moving.is_none() {
@@ -774,7 +817,7 @@ fn start_run(
 async fn registration(
     shared: Arc<Shared>,
     plus: Arc<Plus>,
-    relay: HostedRelay,
+    mut relay: HostedRelay,
     salt: String,
     key: SoftwareKey,
     mut role: watch::Receiver<Role>,
@@ -784,6 +827,7 @@ async fn registration(
     let first_wait = crate::limits::ms(h.via_relay_retry_first_ms());
     let longest = crate::limits::ms(h.via_relay_retry_max_ms());
     let mut wait = first_wait;
+    let mut start = 0usize;
     let reg_key = Arc::new(RelayClientKey::new(key.clone()));
     let id = fixed::<32>(&relay.relay).map(RelayId);
     let kept = leases_load(&shared).handles.get(&salt).cloned();
@@ -824,7 +868,8 @@ async fn registration(
             }
         }
         let Some(tk) = token.clone() else { continue };
-        match register(&shared, &relay, id, reg_key.clone(), tk.envelope.clone()).await {
+        current_endpoints(&shared, &mut relay);
+        match register(&shared, &relay, id, reg_key.clone(), tk.envelope.clone(), start).await {
             Ok(link) => {
                 wait = first_wait;
                 guard(&shared.relay.hosted).tried.insert(salt.clone());
@@ -849,6 +894,9 @@ async fn registration(
                 {
                     break;
                 }
+                // Rotate the starting endpoint so a flaky direct link falls
+                // back to a front on reconnect instead of flapping forever.
+                start = start.wrapping_add(1);
                 // Closed unfunded past the token's window: a new token.
                 if matches!(end, RelayError::Closed(Some(4004))) {
                     token = None;
@@ -902,15 +950,16 @@ async fn register(
     id: RelayId,
     key: Arc<RelayClientKey>,
     token: Vec<u8>,
+    start: usize,
 ) -> Result<TargetLink, RelayError> {
     let threshold = u8::try_from(limits().plus_prefetch_percent()).unwrap_or(50);
     let mut last = RelayError::Unreachable;
     let all = endpoints(relay);
-    for endpoint in &all {
+    for endpoint in endpoint_order(&all, start) {
         // A Plus relay is a peer-supplied destination for nobody: the host
         // registers there, so only public or tailnet addresses (debug
         // builds also take loopback).
-        let addrs = match resolve(shared.caller.addr_policy(), endpoint, false).await {
+        let addrs = match resolve(shared.caller.addr_policy(), &endpoint, false).await {
             Ok(mut a) => {
                 super::with_udp_ip(shared.caller.addr_policy(), &mut a, &all).await;
                 a
@@ -1180,5 +1229,62 @@ pub async fn from_slot(shared: &Shared, pin: &IdentityPublicKey) -> bool {
             applog::line(format!("no manifest from the directory slot: {e}"));
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_endpoints_updates_matching_relay_only() {
+        let mut relay = HostedRelay {
+            relay: "aa".into(),
+            relay_key: "bb".into(),
+            endpoints: vec!["208.84.103.64:7443".into()],
+            region: "old".into(),
+            salt: "cc".into(),
+            since: 1,
+            old: Vec::new(),
+        };
+        let other = vec![FleetRelay {
+            relay: "ff".into(),
+            relay_key: "00".into(),
+            region: "other".into(),
+            endpoints: vec!["198.51.100.1:7443".into()],
+        }];
+        sync_endpoints(&mut relay, &other);
+        assert_eq!(relay.endpoints, vec!["208.84.103.64:7443"]);
+        assert_eq!(relay.region, "old");
+
+        let updated = vec![FleetRelay {
+            relay: "aa".into(),
+            relay_key: "bb".into(),
+            region: "us".into(),
+            endpoints: vec![
+                "208.84.103.64:7443".into(),
+                "wss://front.example:443/relay-a".into(),
+            ],
+        }];
+        sync_endpoints(&mut relay, &updated);
+        assert_eq!(
+            relay.endpoints,
+            vec![
+                "208.84.103.64:7443",
+                "wss://front.example:443/relay-a",
+            ]
+        );
+        assert_eq!(relay.region, "us");
+    }
+
+    #[test]
+    fn endpoint_order_rotates_starting_endpoint() {
+        let direct = RelayEndpoint::parse("208.84.103.64:7443").unwrap();
+        let front = RelayEndpoint::parse("wss://front.example:443/relay-a").unwrap();
+        let all = vec![direct.clone(), front.clone()];
+        assert_eq!(endpoint_order(&all, 0), vec![direct.clone(), front.clone()]);
+        assert_eq!(endpoint_order(&all, 1), vec![front.clone(), direct.clone()]);
+        assert_eq!(endpoint_order(&all, 2), vec![direct, front]);
+        assert!(endpoint_order(&[], 3).is_empty());
     }
 }
