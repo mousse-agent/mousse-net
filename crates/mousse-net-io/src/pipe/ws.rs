@@ -704,7 +704,7 @@ pub async fn dial_front_ws(
     secure: bool,
     ws_config: WebSocketConfig,
 ) -> Result<WsPipe<Outer>, NetError> {
-    if !secure && !(cfg!(debug_assertions) && addr.ip().is_loopback()) {
+    if !(secure || cfg!(debug_assertions) && addr.ip().is_loopback()) {
         return Err(NetError::Refused(format!(
             "plain ws front goes only to loopback in debug builds, not {addr}"
         )));
