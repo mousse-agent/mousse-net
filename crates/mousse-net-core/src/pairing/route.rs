@@ -12,7 +12,7 @@ use core::str::FromStr;
 /// Schemes kept for transports that are not defined on the wire. Hints with
 /// them are skipped: `ssh` and plain `ws` are owner-entered only (Phase 1b
 /// §1.1), never read from a ticket.
-pub const RESERVED_SCHEMES: [&str; 3] = ["ssh", "ws", "relay"];
+pub const RESERVED_SCHEMES: [&str; 4] = ["ssh", "ws", "relay", "relay+wss"];
 
 /// Every `wss` path ends with this.
 pub const WSS_PATH_SUFFIX: &str = "/mousse-net/1";

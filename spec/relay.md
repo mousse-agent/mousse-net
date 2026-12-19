@@ -826,3 +826,24 @@ of a probe it sent. The secret and the MAC key are zeroized when the leg
 ends and are never logged. On the relay the encoded `SPLICED` that
 carries it is held in a zeroizing buffer up to the WebSocket send and is
 shown only by its length in debug output.
+
+## 16. WebSocket fronts
+
+A relay can also be reached through a front: a proxy, named by DNS, that
+takes a WebSocket and pipes the payload of each binary message to the
+relay's TCP port, and the relay's bytes back as binary messages. The
+front needs no relay code and sees only ciphertext.
+
+- Endpoint text: `wss://<dns name>[:<port>]/<segment>`, the port 443 when
+  left out, the segment 1 to 64 of `A-Za-z0-9._~-`. An IP literal is not
+  a front.
+- The client opens TLS to the front, checked against the platform's
+  roots for that name, and upgrades `GET /<segment>` with no subprotocol.
+  The response's subprotocol, if any, is ignored.
+- Inside the front's WebSocket it runs the relay connection of 2 as over
+  TCP: the relay's TLS, pinned to the relay id, then the relay upgrade.
+  A wrong relay key still fails before any relay message.
+- The client offers only `mousse-relay.1` through a front: the relay's IP
+  is not known there, so it has no UDP address to observe on (15).
+- The relay sees every fronted connection from the front's address, so
+  its per-IP limits (13) count the front as one client.
