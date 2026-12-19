@@ -57,7 +57,7 @@
 //!   reports it done; the tag only before the host's keys arrive, before
 //!   it expires and from the host's newest record.
 //! - **Grants:** `grants.list` (each with its role revision), `grant.add
-//!   {role?}` (idempotent; an existing grant keeps its role),
+//!   {role?}` (idempotent; a manual grant replaces automatic computer access),
 //!   `grant.set_role` (an in-place role edit, see [`roles`]),
 //!   `grant.remove` (journaled, see [`crate::revoke`]); events
 //!   `grant.closed`, `grant.role_changed`, `store.failed`, `net.paused`
@@ -1286,7 +1286,7 @@ fn add_grant(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
         Err(e) => return error(id, "bad_request", e),
     };
     // Absent: owner for a new grant, as before roles could be chosen. An
-    // existing grant comes back with its own role.
+    // existing non-automatic grant comes back with its own role.
     match shared
         .host
         .add_grant_as(identity, name.to_owned(), receipt, role)

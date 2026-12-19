@@ -422,15 +422,34 @@ fn add_approval(
 /// `identity`, and take it out of that host's link completion records, so
 /// no replay of one approves it again until the owner does. Under the
 /// peers lock. Whether there was an approval.
-fn disallow(shared: &Shared, identity: &str, destination: &str) -> Result<bool, String> {
+fn disallow(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> Result<bool, String> {
+    let account = super::paths::automatic(shared, pin);
+    let identity = hex(pin.as_bytes());
     let peers = PeerStore::in_dir(&shared.info.state_dir);
     let held = peers.lock().map_err(|e| e.to_string())?;
     CompletionStore::in_dir(&shared.info.state_dir)
-        .drop_destination(&held, identity, destination)
+        .drop_destination(&held, &identity, destination)
         .map_err(|e| e.to_string())?;
     ApprovalStore::in_dir(&shared.info.state_dir)
         .update(&held, |list| {
-            list.retain(|a| !(a.identity == identity && a.destination == destination))
+            // Fleet approval is implicit, so deleting a stored approval
+            // alone would let the next dial put the route back.
+            let same = |a: &Approval| a.identity == identity && a.destination == destination;
+            if list
+                .iter()
+                .any(|a| same(a) && a.source == mousse_net_io::store::APPROVAL_SOURCE_REMOVED)
+            {
+                return;
+            }
+            list.retain(|a| !same(a));
+            if account {
+                list.push(Approval {
+                    identity,
+                    destination: destination.into(),
+                    source: mousse_net_io::store::APPROVAL_SOURCE_REMOVED.into(),
+                    at: now(),
+                });
+            }
         })
         .map_err(|e| e.to_string())
 }
@@ -1043,7 +1062,7 @@ fn close_sessions(shared: &Shared, relay: &str) {
 
 /// Close the outbound paths to `pin` through `destination`; their bulk
 /// companions go with them.
-fn close_relay_paths(shared: &Shared, pin: &IdentityPublicKey, destination: &str) {
+pub(super) fn close_relay_paths(shared: &Shared, pin: &IdentityPublicKey, destination: &str) {
     let conns: Vec<Arc<Connection>> = super::lock(&shared.core)
         .conns
         .values()
@@ -3006,7 +3025,7 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
                         add_approval(shared, &key, &destination, APPROVAL_SOURCE_MANIFEST)
                             .map(|()| true)
                     } else {
-                        disallow(shared, &key, &destination)
+                        disallow(shared, &pin, &destination)
                     };
                     match done {
                         Ok(changed) => {

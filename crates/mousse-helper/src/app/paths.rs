@@ -585,8 +585,9 @@ pub fn remove_route(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Va
     let dir = &shared.info.state_dir;
     let at = crate::peer::now_secs();
     let store = PeerStore::in_dir(dir);
+    let account = automatic(shared, &identity);
     let changed = store.lock().and_then(|held| {
-        if !held.load()?.iter().any(|p| p.identity == key) {
+        if !account && !held.load()?.iter().any(|p| p.identity == key) {
             return Ok(false);
         }
         ApprovalStore::in_dir(dir).update(&held, |list| {
@@ -613,6 +614,9 @@ pub fn remove_route(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Va
         Ok(false) => error(id, "no_peer", "not paired with that identity"),
         Ok(true) => {
             approvals_changed(shared, &identity);
+            if account {
+                super::relay::close_relay_paths(shared, &identity, &destination);
+            }
             shared.keep.kick(Kick::Reset(Some(identity)));
             json!({"re": id, "removed": destination})
         }
@@ -1515,14 +1519,17 @@ impl DialState {
 /// itself refused this device, or an SSH login failed in a way only the
 /// owner can fix (`auth_denied`, `host_key_changed`, `host_key_unknown`;
 /// Phase 1b §1.4). Repeated denied logins trip fail2ban and `ufw limit`.
-fn refused(e: &NetError) -> bool {
+fn refused(e: &NetError, shared: &Shared, pin: &IdentityPublicKey) -> bool {
     if let NetError::Ssh { reason, .. } = e {
         return reason.needs_owner();
     }
+    // The other computer may still be loading its roster. While our
+    // automatic grant is live, use the bounded retry delay: its id need
+    // not change when the other computer becomes ready.
     matches!(
         crate::peer::reason_of(e).as_str(),
         "not_authorized" | "grant_revoked"
-    )
+    ) && !automatic(shared, pin)
 }
 
 /// Keep one outbound path to every paired host (§6). Runs from the first
@@ -1620,7 +1627,7 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
                 let Some(state) = hosts.get(&pin).copied() else { continue };
                 let end = match &result {
                     Ok(()) => DialEnd::Up,
-                    Err(e) if refused(e) => DialEnd::Refused,
+                    Err(e) if refused(e, &shared, &pin) => DialEnd::Refused,
                     Err(NetError::Version { .. }) => DialEnd::Version,
                     Err(_) => DialEnd::Failed,
                 };

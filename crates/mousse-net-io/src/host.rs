@@ -2990,7 +2990,7 @@ where
     /// the invitation of the pairing this answers, kept as the grant's
     /// enrollment receipt.
     ///
-    /// Idempotent: if the identity already holds a live grant, that grant
+    /// Idempotent: if the identity already holds a non-automatic live grant, it
     /// is returned with `true` and nothing changes (its connections stay
     /// up), apart from saving a table whose last save failed. An error
     /// after the grant was added means it is in effect now but was not
@@ -3005,8 +3005,9 @@ where
     }
 
     /// [`Host::add_grant`] with the role of a new grant (`None`: owner, as
-    /// [`Host::add_grant`]). An existing live grant is returned as it is,
-    /// with its own role: it is never widened or narrowed here.
+    /// [`Host::add_grant`]). An automatic computer grant cannot satisfy
+    /// manual pairing: the reverse grant must survive sign-out. Any other
+    /// existing live grant is returned with its own role.
     pub fn add_grant_as(
         &self,
         identity: IdentityPublicKey,
@@ -3016,7 +3017,20 @@ where
     ) -> Result<(Grant, bool), NetError> {
         let now = self.shared.clock.now();
         let mut inner = lock(&self.shared);
-        if let Some(grant) = inner.grants.live_grant(&identity, now).cloned() {
+        if let Some(grant) = inner
+            .grants
+            .live_grant(&identity, now)
+            .filter(|g| {
+                !matches!(
+                    g.source,
+                    GrantSource::Account {
+                        automatic: Some(_),
+                        ..
+                    }
+                )
+            })
+            .cloned()
+        {
             if inner.unsaved {
                 inner.persist()?;
             }
