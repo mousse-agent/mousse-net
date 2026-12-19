@@ -839,7 +839,8 @@ front needs no relay code and sees only ciphertext.
   a front.
 - The client opens TLS to the front, checked against the platform's
   roots for that name, and upgrades `GET /<segment>` with no subprotocol.
-  The response's subprotocol, if any, is ignored.
+  The response's subprotocol, if any, is ignored. Message boundaries
+  carry no meaning either way; a client takes messages of up to 1 MiB.
 - Inside the front's WebSocket it runs the relay connection of 2 as over
   TCP: the relay's TLS, pinned to the relay id, then the relay upgrade.
   A wrong relay key still fails before any relay message.

@@ -108,11 +108,16 @@ impl AsyncWrite for RelayIo {
     }
 }
 
-/// The front's WebSocket limits: room for a full TLS record per message.
+/// Largest message from a front. Its message boundaries mean nothing (it
+/// may send whatever one socket read gave it), and the bytes go straight
+/// into the relay's TLS, which bounds its own records.
+pub const FRONT_MESSAGE_MAX: usize = 1024 * 1024;
+
+/// The front's WebSocket limits.
 fn front_ws_config() -> WebSocketConfig {
     WebSocketConfig::default()
-        .max_message_size(Some(WS_MESSAGE_MAX + 1024))
-        .max_frame_size(Some(WS_MESSAGE_MAX + 1024))
+        .max_message_size(Some(FRONT_MESSAGE_MAX))
+        .max_frame_size(Some(FRONT_MESSAGE_MAX))
 }
 
 /// The WebSocket limits on every relay connection.
@@ -275,6 +280,8 @@ impl RelayLink<ClientTls> {
                 RelayIo::Tcp(tcp)
             }
         };
+        // Through a front this is the front's name. The relay's verifier
+        // (`RelayPin`) checks only the pinned key and ignores the name.
         let name = match &addr.name {
             Some(name) => {
                 ServerName::try_from(name.clone()).map_err(|e| RelayError::Tls(e.to_string()))?
