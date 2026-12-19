@@ -513,17 +513,63 @@ pub(super) async fn attempt(
     if !punches_for(&record.role) {
         return Tried::Failed;
     }
-    let relayed = match self::relayed(shared, &pin, from) {
-        Some(conn) if on == Way::Relay => conn,
-        _ => {
-            paths::direct_missed(
-                shared,
-                &pin,
-                from,
-                net_gen,
-                miss("needs_relay", NEEDS_RELAY),
-            );
-            return Tried::Failed;
+    // One path change at a time: the keeper's dials, renewals and the
+    // climb's own searches. Taken before a setup leg opens, which is no
+    // path of its own.
+    let Ok(_dial) = shared.keep.lock_for(pin).try_lock_owned() else {
+        return Tried::Later;
+    };
+    let Some(_turn) = shared.caller.try_path_turn(&pin) else {
+        return Tried::Later;
+    };
+    // On the relay, its own session carries the punch. On a cheaper path (a
+    // tunnel, say) a relay leg is opened only to set the punch up, and closed
+    // once it ends: it is never published, so nothing else rides it.
+    let (relayed, setup_leg) = if on == Way::Relay {
+        match self::relayed(shared, &pin, from) {
+            Some(conn) => (conn, None),
+            None => return Tried::Later,
+        }
+    } else if super::relay::candidates(shared, &pin).is_empty() {
+        paths::direct_missed(
+            shared,
+            &pin,
+            from,
+            net_gen,
+            miss("needs_relay", NEEDS_RELAY),
+        );
+        return Tried::Failed;
+    } else {
+        // On a caller of its own, so the leg is never a candidate path of
+        // the helper's caller (the QUIC path is).
+        let mut side = mousse_net_io::Caller::new(
+            shared.info.signer.clone(),
+            shared.caller.clock(),
+            crate::limits::get().net,
+        );
+        side.use_addr_policy(shared.caller.addr_policy().clone());
+        match super::relay::setup_leg(shared, &side, &pin).await {
+            Ok(conn) => {
+                let conn = Arc::new(conn);
+                (conn.clone(), Some(SetupLeg(conn)))
+            }
+            Err(e) => {
+                applog::line(format!(
+                    "no relay leg to set up direct QUIC to {}: {e}",
+                    short_id(&pin)
+                ));
+                return Tried::Failed;
+            }
+        }
+    };
+    let from_up = |shared: &Shared| {
+        if setup_leg.is_some() {
+            super::lock(&shared.core)
+                .conns
+                .get(&from)
+                .is_some_and(|e| !e.conn.is_closing())
+        } else {
+            self::relayed(shared, &pin, from).is_some()
         }
     };
     // Live: the host's `HELLO` came back on the relayed session. Must-fail
@@ -531,14 +577,6 @@ pub(super) async fn attempt(
     if !cfg!(mousse_control = "punch-races-dial") && relayed.hello_minor().await.is_none() {
         return Tried::Failed;
     }
-    // One path change at a time: the keeper's dials, renewals and the
-    // climb's own searches.
-    let Ok(_dial) = shared.keep.lock_for(pin).try_lock_owned() else {
-        return Tried::Later;
-    };
-    let Some(_turn) = shared.caller.try_path_turn(&pin) else {
-        return Tried::Later;
-    };
     let (conn, reached) = match puncher.punch(&shared.caller, &relayed, pin).await {
         Ok(won) => won,
         Err(e @ PunchError::Busy(_)) => {
@@ -569,7 +607,7 @@ pub(super) async fn attempt(
         conn.close(ErrorCode::NoError);
         return Tried::Failed;
     }
-    if self::relayed(shared, &pin, from).is_none() || shared.net_gen() != net_gen {
+    if !from_up(shared) || shared.net_gen() != net_gen {
         conn.close(ErrorCode::Cancelled);
         return Tried::Later;
     }
@@ -602,6 +640,16 @@ pub(super) async fn attempt(
         }
     }
     Tried::Moved(no)
+}
+
+/// A relay leg opened only to set up a punch: closed when the attempt ends,
+/// however it ends.
+struct SetupLeg(Arc<Connection>);
+
+impl Drop for SetupLeg {
+    fn drop(&mut self) {
+        self.0.close(ErrorCode::NoError);
+    }
 }
 
 /// The relay route of the relayed path `relay`, while it is up.

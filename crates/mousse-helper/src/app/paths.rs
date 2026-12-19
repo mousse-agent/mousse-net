@@ -564,7 +564,7 @@ async fn reach(shared: &Shared, record: &PeerRecord) -> Result<(Connection, Via)
 /// route) from bringing it back, restarts included. Only setting it again
 /// with `peer.addresses.set` lifts it. `destination` is canonical, as
 /// `approvals.list` shows it (`"quic"` for direct QUIC).
-pub fn remove_route(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
+pub fn remove_route(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Value {
     let identity = match map
         .get("identity")
         .and_then(Value::as_str)
@@ -617,8 +617,99 @@ pub fn remove_route(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Va
             if account {
                 super::relay::close_relay_paths(shared, &identity, &destination);
             }
+            tokio::spawn(move_off(shared.clone(), identity, destination.clone()));
             shared.keep.kick(Kick::Reset(Some(identity)));
             json!({"re": id, "removed": destination})
+        }
+    }
+}
+
+/// Move `pin`'s live paths off the removed route `destination`: dial its
+/// other routes (the removed one is never a candidate any more) and hand each
+/// path over as any cheaper path is (`path.reopen`), so the computer stays
+/// reachable. With no other route, the path on the removed route closes.
+async fn move_off(shared: Arc<Shared>, pin: IdentityPublicKey, destination: String) {
+    let on_removed: Vec<u64> = super::lock(&shared.core)
+        .conns
+        .iter()
+        .filter(|(_, e)| !e.inbound && e.identity == pin && !e.conn.is_closing())
+        .filter(|(_, e)| {
+            if destination == QUIC_ROUTE {
+                e.quic
+            } else {
+                e.address.as_deref() == Some(destination.as_str())
+                    || e.via
+                        .as_ref()
+                        .is_some_and(|via| via.endpoint.destination() == destination)
+            }
+        })
+        .map(|(no, _)| *no)
+        .collect();
+    if on_removed.is_empty() {
+        return;
+    }
+    let gen = shared.peer_gen(&pin);
+    let reached = match find_peer(&shared, &pin) {
+        Ok(record) => {
+            let lock = shared.keep.lock_for(pin);
+            let _turn = lock.lock().await;
+            reach(&shared, &record).await.map(|r| (r, record))
+        }
+        Err(_) => Err(NetError::Refused("not paired".into())),
+    };
+    let close = |shared: &Shared| {
+        let core = super::lock(&shared.core);
+        for no in &on_removed {
+            if let Some(e) = core.conns.get(no) {
+                e.conn.close(mousse_net_core::ErrorCode::Cancelled);
+            }
+        }
+    };
+    let from = on_removed[0];
+    let moved = match reached {
+        Ok(((conn, Via::Local(used)), record)) => {
+            let no = switch_to(&shared, pin, from, (gen, None), conn, &used, &record);
+            if let Some(no) = no {
+                super::select::start(&shared, pin, no, gen);
+            }
+            no
+        }
+        Ok(((conn, Via::Relay(candidate)), record)) => {
+            let shown = candidate.route.endpoint.to_string();
+            let no = announce(
+                &shared,
+                pin,
+                from,
+                (gen, None),
+                conn,
+                candidate.route_json(),
+                &shown,
+                &record,
+            );
+            if let Some(no) = no {
+                shared.set_via(no, candidate.route);
+                super::select::start(&shared, pin, no, gen);
+            }
+            no
+        }
+        Err(e) => {
+            applog::line(format!(
+                "no other route to {} after removing {destination}: {e}",
+                short_id(&pin)
+            ));
+            None
+        }
+    };
+    if moved.is_none() {
+        close(&shared);
+    } else if on_removed.len() > 1 {
+        // The one handed over closes once the app moved; any other on the
+        // removed route closes now.
+        let core = super::lock(&shared.core);
+        for no in &on_removed[1..] {
+            if let Some(e) = core.conns.get(no) {
+                e.conn.close(mousse_net_core::ErrorCode::Cancelled);
+            }
         }
     }
 }
@@ -1225,7 +1316,7 @@ pub fn set_addresses(shared: &Shared, id: &Value, map: &Map<String, Value>) -> V
             let mut out = Vec::with_capacity(list.len());
             for entry in list {
                 match entry {
-                    Value::String(way) if way == "quic" => quic = true,
+                    Value::String(way) if way == "quic" || way == QUIC_ROUTE => quic = true,
                     Value::Object(fields) => match shared.ssh.bind(fields) {
                         Ok(uri) => out.push(Value::String(uri)),
                         Err(f) => return error(id, f.error, f.reason),

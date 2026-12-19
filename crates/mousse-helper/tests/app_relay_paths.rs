@@ -903,3 +903,86 @@ fn a_relay_link_record_from_before_still_replays() {
     assert_eq!(peer_of(&mut a, &b_id)["name"], "hostB");
     assert!(relay_link::relay_peer(&a.dir, &b_id)["join_tag"].is_null());
 }
+
+/// QUIC with a tunnel and a relay (the owner's Plus setup, here with QUIC
+/// added): on the tunnel, a relay leg is opened only to set up the punch and
+/// closed after it. The host moves to QUIC, and no path is ever published on
+/// the relay, so no data rides it.
+#[test]
+fn on_a_tunnel_quic_is_set_up_through_a_relay_leg_that_carries_nothing() {
+    let mut fx = setup_case(
+        "rf-tq",
+        Case {
+            wss: true,
+            a_env: vec![("QUIC", "1")],
+            b_env: vec![("QUIC", "1")],
+            ..Case::default()
+        },
+    );
+    let a_id = fx.a.identity.clone();
+    let up = nth_up(&fx.b, 0);
+    assert_eq!(up["route"]["class"], "tunnel", "{up}");
+    let tunnel = up["route"]["address"].as_str().unwrap().to_owned();
+    let added = fx.b.call(
+        "peer.addresses.set",
+        json!({"identity": a_id, "routes": [tunnel, "quic"]}),
+    );
+    assert!(added.get("error").is_none(), "{added}");
+    let reopen = fx.b.event("path.reopen", |m| m["from"] == up["conn"]);
+    let quic = fx.b.event("conn.up", |m| m["conn"] == reopen["conn"]);
+    assert_eq!(quic["route"]["kind"], "quic", "{quic}");
+    let relayed: Vec<Value> = outs(&fx.b)
+        .into_iter()
+        .filter(|m| m["route"]["kind"] == "relay")
+        .collect();
+    assert!(
+        relayed.is_empty(),
+        "a relayed path was published: {relayed:?}"
+    );
+}
+
+/// Removing the route a live path runs on moves the host to another route
+/// (`path.reopen`) instead of leaving it on the removed one.
+#[test]
+fn removing_the_route_in_use_moves_the_live_path_off_it() {
+    let mut fx = setup("rf-mv", Duration::ZERO, None);
+    let a_id = fx.a.identity.clone();
+    let up = nth_up(&fx.b, 0);
+    assert_eq!(up["route"]["kind"], "tcp", "{up}");
+    let removed = fx.b.call(
+        "peer.route.remove",
+        json!({"identity": a_id, "destination": fx.proxy.route}),
+    );
+    assert!(removed.get("error").is_none(), "{removed}");
+    let reopen = fx.b.event("path.reopen", |m| m["from"] == up["conn"]);
+    let next = fx.b.event("conn.up", |m| m["conn"] == reopen["conn"]);
+    assert_eq!(next["route"]["kind"], "relay", "{next}");
+}
+
+/// Adding a removed relay again (`peer.relay.allow`) lifts its tombstone.
+#[test]
+fn allowing_a_removed_relay_again_lifts_its_tombstone() {
+    let mut fx = setup("rf-ra", Duration::ZERO, None);
+    let a_id = fx.a.identity.clone();
+    let destination = fx._relay.destination();
+    fx.b.call(
+        "peer.route.remove",
+        json!({"identity": a_id, "destination": destination}),
+    );
+    let approvals = |b: &mut App| {
+        b.call("approvals.list", json!({"identity": a_id}))["approvals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["destination"] == destination.as_str())
+            .map(|a| a["source"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(approvals(&mut fx.b), ["removed"]);
+    let allowed = fx.b.call(
+        "peer.relay.allow",
+        json!({"identity": a_id, "destination": destination}),
+    );
+    assert!(allowed.get("error").is_none(), "{allowed}");
+    assert_eq!(approvals(&mut fx.b), ["manifest"]);
+}

@@ -33,12 +33,57 @@ pub fn settings() -> mousse_plus_client::Settings {
 pub async fn keep_profile(plus: std::sync::Arc<Plus>) {
     let every = std::time::Duration::from_secs(crate::limits::helper().plus_profile_secs());
     loop {
+        let mut wait = every;
         if plus.is_linked() {
-            if let Err(e) = plus.profile().await {
-                crate::applog::line(format!("Plus profile: {e}"));
+            let (next, line) = after_profile(plus.profile().await.map(|_| ()), every);
+            if let Some(line) = line {
+                crate::applog::line(line);
             }
+            wait = next;
         }
-        tokio::time::sleep(every).await;
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// How long a helper whose Plus has no profile for it waits before asking
+/// again (a new link starts it over: the client reads the profile itself).
+const NO_PROFILE_WAIT: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// After a profile read: when to read again, and what to log. No profile
+/// here (Plus answers 404, or serves no profiles) is the normal case, not an
+/// error: nothing is logged, and the next look is a day later.
+fn after_profile(
+    read: Result<(), Failure>,
+    every: std::time::Duration,
+) -> (std::time::Duration, Option<String>) {
+    match read {
+        Ok(()) => (every, None),
+        Err(e) if e.is_unsupported() => (NO_PROFILE_WAIT.max(every), None),
+        Err(e) => (every, Some(format!("Plus profile: {e}"))),
+    }
+}
+
+#[cfg(test)]
+mod profile_wait_tests {
+    use super::*;
+
+    fn plus(status: u16, code: &str) -> Failure {
+        Failure::Plus(proto::PlusError {
+            status,
+            code: code.into(),
+            retry_after: None,
+        })
+    }
+
+    #[test]
+    fn no_profile_is_quiet_and_checked_rarely() {
+        let every = std::time::Duration::from_secs(900);
+        let (wait, line) = after_profile(Err(plus(404, "not_found")), every);
+        assert_eq!(line, None);
+        assert!(wait >= std::time::Duration::from_secs(24 * 3600));
+        let (wait, line) = after_profile(Err(plus(500, "internal")), every);
+        assert_eq!(wait, every);
+        assert!(line.is_some());
     }
 }
 
