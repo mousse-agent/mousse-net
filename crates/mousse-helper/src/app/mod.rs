@@ -312,6 +312,9 @@ struct ConnEntry {
     via: Option<mousse_net_core::relay_endpoint::RelayRoute>,
     /// The class of its route as `conn.up` named it (`lan`, `tailnet`, ...).
     class: Option<String>,
+    /// The exact route it was dialled on, as `conn.up` named it (`address`,
+    /// or a relay's `destination`).
+    address: Option<String>,
     /// A direct QUIC path (`conn.up`'s route kind `quic`).
     quic: bool,
     /// The QUIC network generation when it was published: a path that ends
@@ -943,6 +946,11 @@ impl Shared {
                     via: None,
                     class: fields
                         .pointer("/route/class")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    address: fields
+                        .pointer("/route/address")
+                        .or_else(|| fields.pointer("/route/destination"))
                         .and_then(Value::as_str)
                         .map(str::to_owned),
                     quic: fields.pointer("/route/kind").and_then(Value::as_str)

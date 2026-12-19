@@ -114,12 +114,21 @@ pub fn ways(shared: &Shared, record: &PeerRecord, local: &Search) -> Vec<Way> {
         ways.push(Way::Relay);
     }
     let plus = relays.iter().any(super::relay::Candidate::is_mousse_id);
-    if plus || paths::quic_added(shared, record) {
+    // A removed QUIC route stays removed, on a Plus computer too.
+    let quic_removed =
+        paths::Allowed::load(&shared.info.state_dir).removed(&record.identity, paths::QUIC_ROUTE);
+    if quic_way(plus, paths::quic_added(shared, record), quic_removed) {
         ways.push(Way::Quic);
     }
     ways.sort();
     ways.dedup();
     ways
+}
+
+/// Whether direct QUIC is one of a host's ways: automatic on a Plus
+/// computer, or added by the owner, and never once the owner removed it.
+fn quic_way(plus: bool, added: bool, removed: bool) -> bool {
+    (plus || added) && !removed
 }
 
 /// [`ways`] for `record`'s host now.
@@ -380,4 +389,18 @@ async fn try_cheaper(
 /// handshake already crossed the path both ways, so no extra round trip.
 pub async fn proven(conn: &mousse_net_io::Connection) -> bool {
     conn.hello_minor().await.is_some() && !conn.is_closing()
+}
+
+#[cfg(test)]
+mod quic_way_tests {
+    use super::quic_way;
+
+    #[test]
+    fn a_removed_quic_route_stays_removed_on_a_plus_computer() {
+        assert!(quic_way(true, false, false));
+        assert!(quic_way(false, true, false));
+        assert!(!quic_way(true, false, true));
+        assert!(!quic_way(false, true, true));
+        assert!(!quic_way(false, false, false));
+    }
 }

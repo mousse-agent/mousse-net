@@ -866,6 +866,11 @@ where
         self.clock.now()
     }
 
+    /// This caller's clock.
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        self.clock.clone()
+    }
+
     /// The refusals a join of `ticket` would give before dialling, from
     /// the ticket and its stored flow record: an in-person ticket that did
     /// not come from the in-app scanner, this device's own ticket, a name

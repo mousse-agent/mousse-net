@@ -418,6 +418,34 @@ fn add_approval(
         .map_err(|e| e.to_string())
 }
 
+/// `peer.relay.allow`: the owner adds this relay route, which lifts a
+/// removal tombstone for it (as setting an address again does).
+fn allow_again(shared: &Shared, identity: &str, destination: &str) -> Result<(), String> {
+    let peers = PeerStore::in_dir(&shared.info.state_dir);
+    let held = peers.lock().map_err(|e| e.to_string())?;
+    ApprovalStore::in_dir(&shared.info.state_dir)
+        .update(&held, |list| {
+            list.retain(|a| {
+                !(a.identity == identity
+                    && a.destination == destination
+                    && a.source == mousse_net_io::store::APPROVAL_SOURCE_REMOVED)
+            });
+            if !list
+                .iter()
+                .any(|a| a.identity == identity && a.destination == destination)
+            {
+                list.push(Approval {
+                    identity: identity.into(),
+                    destination: destination.into(),
+                    source: APPROVAL_SOURCE_MANIFEST.into(),
+                    at: now(),
+                });
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// `peer.relay.disallow`: drop the approval of `destination` for
 /// `identity`, and take it out of that host's link completion records, so
 /// no replay of one approves it again until the owner does. Under the
@@ -2361,6 +2389,35 @@ pub async fn admit(shared: &Shared, relayed: RelayPassed) -> Result<Connection, 
     }
 }
 
+/// A relay leg to `pin` on `caller`, a caller apart from the helper's:
+/// no path of its own and no candidate of the helper's caller, for setting
+/// up a punch while a cheaper path carries the host.
+pub async fn setup_leg(
+    shared: &Shared,
+    caller: &mousse_net_io::Caller,
+    pin: &IdentityPublicKey,
+) -> Result<Connection, NetError> {
+    let mut tries = RelayTries::new(shared, pin);
+    loop {
+        let relayed = tries.next(shared, pin).await?;
+        let left = dial_within().saturating_sub(relayed.started.elapsed());
+        let admitted = match tokio::time::timeout(left, caller.dial_passed(relayed.passed)).await {
+            Ok(Ok(conn)) => {
+                if let (Some(puncher), Some(token)) = (shared.quic.puncher(), relayed.token) {
+                    puncher.set_token(mousse_net_io::punch::Leg::Caller, conn.id(), token);
+                }
+                Ok(conn)
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(NetError::Timeout("peer TLS through the relay")),
+        };
+        match admitted {
+            Ok(conn) => return Ok(conn),
+            Err(e) => tries.failed(e)?,
+        }
+    }
+}
+
 /// Whether `e` ends a relay route's tries: the pinned host itself shares
 /// no version with this computer, which another address of the relay
 /// does not change.
@@ -3022,8 +3079,7 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
                 (Some(Ok(pin)), Some(destination)) => {
                     let key = hex(pin.as_bytes());
                     let done = if op == "peer.relay.allow" {
-                        add_approval(shared, &key, &destination, APPROVAL_SOURCE_MANIFEST)
-                            .map(|()| true)
+                        allow_again(shared, &key, &destination).map(|()| true)
                     } else {
                         disallow(shared, &pin, &destination)
                     };
