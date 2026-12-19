@@ -903,7 +903,7 @@ impl Shared {
             if let Some(gen) = gen {
                 if core.peer_gen.get(&identity).copied().unwrap_or(0) != gen
                     || core.automatic.get(&identity).is_some_and(|id| {
-                        !self.host.live_grant(&identity).is_some_and(|g| g.id == *id)
+                        self.host.live_grant(&identity).is_none_or(|g| g.id != *id)
                     })
                 {
                     drop(core);
