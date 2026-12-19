@@ -30,13 +30,30 @@ pub const CALLER_KEY_INFO: &str = "mousse-relay-caller-key-v1";
 /// HKDF info of a pair secret derived from the relay seed.
 pub const PAIR_SECRET_INFO: &str = "mousse-pair-secret-v1";
 
-/// Where a relay listens: `host:port`, with the `tcp` hint rules.
+/// Where a relay listens: `host:port`, with the `tcp` hint rules, or
+/// `wss://<dns name>[:port]/<segment>`: a WebSocket front (a proxy that
+/// pipes each binary message's bytes to the relay's TCP port and back).
+/// Through a front the relay's own pinned TLS runs inside the WebSocket,
+/// so the front sees only ciphertext.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RelayEndpoint {
     /// IP literal or lower-case DNS name.
     pub host: EndpointHost,
     /// TCP port.
     pub port: u16,
+    /// The front's path segment, without the slash; `None` for `host:port`.
+    pub front: Option<String>,
+}
+
+/// Scheme of a relay behind a WebSocket front.
+pub const FRONT_SCHEME: &str = "wss";
+
+/// Whether `seg` is a front path segment: 1 to 64 of `A-Za-z0-9._~-`.
+fn front_segment_ok(seg: &str) -> bool {
+    (1..=64).contains(&seg.len())
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
 }
 
 /// The host of a [`RelayEndpoint`].
@@ -57,8 +74,36 @@ impl RelayEndpoint {
         if text.len() > RELAY_HINT_MAX {
             return None;
         }
+        if let Some(rest) = text.strip_prefix("wss://") {
+            return Self::parse_front(rest);
+        }
         match Route::parse(&format!("tcp://{text}")) {
             Ok(Route::Tcp { host, port }) => Some(Self::from_route_host(host, port)),
+            _ => None,
+        }
+    }
+
+    /// `<dns name>[:port]/<segment>`; the port is 443 when left out. A
+    /// front is named by DNS only, so its TLS name can be checked.
+    fn parse_front(rest: &str) -> Option<Self> {
+        let (authority, seg) = rest.split_once('/')?;
+        if !front_segment_ok(seg) {
+            return None;
+        }
+        let with_port = if authority.contains(':') {
+            authority.to_string()
+        } else {
+            format!("{authority}:443")
+        };
+        match Route::parse(&format!("tcp://{with_port}")) {
+            Ok(Route::Tcp {
+                host: RouteHost::Dns(name),
+                port,
+            }) => Some(Self {
+                host: EndpointHost::Dns(name),
+                port,
+                front: Some(seg.to_string()),
+            }),
             _ => None,
         }
     }
@@ -66,6 +111,7 @@ impl RelayEndpoint {
     /// From a route host and port (an enrollment link's).
     pub fn from_route_host(host: RouteHost, port: u16) -> Self {
         Self {
+            front: None,
             host: match host {
                 RouteHost::Ipv4(ip) => EndpointHost::Ipv4(ip),
                 RouteHost::Ipv6(ip) => EndpointHost::Ipv6(ip),
@@ -84,25 +130,44 @@ impl RelayEndpoint {
         }
     }
 
-    /// The approved destination: `relay://<lower-case host>:<port>`.
+    /// The approved destination: `relay://<lower-case host>:<port>`, or
+    /// `relay+wss://<host>:<port>/<segment>` behind a front.
     pub fn destination(&self) -> String {
-        format!("{RELAY_SCHEME}://{self}")
+        match &self.front {
+            None => format!("{RELAY_SCHEME}://{self}"),
+            Some(seg) => format!("{RELAY_SCHEME}+{FRONT_SCHEME}://{}/{seg}", self.authority()),
+        }
     }
 
     /// Parse a destination written by [`RelayEndpoint::destination`].
     pub fn from_destination(text: &str) -> Option<Self> {
-        let rest = text.strip_prefix("relay://")?;
-        let ep = Self::parse(rest)?;
+        let ep = if let Some(rest) = text.strip_prefix("relay+wss://") {
+            Self::parse_front(rest)?
+        } else {
+            let rest = text.strip_prefix("relay://")?;
+            if rest.contains('/') {
+                return None;
+            }
+            Self::parse(rest)?
+        };
         (ep.destination() == text).then_some(ep)
+    }
+
+    /// `host:port`, an IPv6 address in brackets.
+    pub fn authority(&self) -> String {
+        match &self.host {
+            EndpointHost::Ipv4(ip) => format!("{ip}:{}", self.port),
+            EndpointHost::Ipv6(ip) => format!("[{ip}]:{}", self.port),
+            EndpointHost::Dns(name) => format!("{name}:{}", self.port),
+        }
     }
 }
 
 impl fmt::Display for RelayEndpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.host {
-            EndpointHost::Ipv4(ip) => write!(f, "{ip}:{}", self.port),
-            EndpointHost::Ipv6(ip) => write!(f, "[{ip}]:{}", self.port),
-            EndpointHost::Dns(name) => write!(f, "{name}:{}", self.port),
+        match &self.front {
+            None => f.write_str(&self.authority()),
+            Some(seg) => write!(f, "{FRONT_SCHEME}://{}/{seg}", self.authority()),
         }
     }
 }
@@ -122,10 +187,11 @@ pub struct RelayRoute {
 
 impl RelayRoute {
     /// The hint text.
+    /// Behind a front: `relay+wss://<host>:<port>/<segment>/<relay id>/<handle>`.
     pub fn to_hint(&self) -> String {
         format!(
-            "{RELAY_SCHEME}://{}/{}/{}",
-            self.endpoint,
+            "{}/{}/{}",
+            self.endpoint.destination(),
             base64url::encode(&self.relay.0),
             base64url::encode(&self.handle)
         )
@@ -136,9 +202,17 @@ impl RelayRoute {
         if text.len() > RELAY_HINT_MAX {
             return None;
         }
-        let rest = text.strip_prefix("relay://")?;
+        let (front, rest) = match text.strip_prefix("relay+wss://") {
+            Some(rest) => (true, rest),
+            None => (false, text.strip_prefix("relay://")?),
+        };
         let mut parts = rest.split('/');
-        let endpoint = RelayEndpoint::parse(parts.next()?)?;
+        let authority = parts.next()?;
+        let endpoint = if front {
+            RelayEndpoint::parse_front(&format!("{authority}/{}", parts.next()?))?
+        } else {
+            RelayEndpoint::parse(authority)?
+        };
         let relay = <[u8; 32]>::try_from(base64url::decode(parts.next()?).ok()?.as_slice()).ok()?;
         let handle =
             <[u8; 32]>::try_from(base64url::decode(parts.next()?).ok()?.as_slice()).ok()?;
@@ -237,6 +311,40 @@ mod tests {
         assert_eq!(v6.destination(), "relay://[2001:db8::1]:7000");
         assert_eq!(v6.host_text(), "2001:db8::1");
         assert!(RelayRoute::parse_hint("relay://relay.example:443/AA/BB").is_none());
+    }
+
+    #[test]
+    fn front_endpoints_round_trip_as_text_destinations_and_hints() {
+        let ep = RelayEndpoint::parse("wss://B.Example/relay-1").unwrap();
+        assert_eq!(ep.port, 443);
+        assert_eq!(ep.front.as_deref(), Some("relay-1"));
+        assert_eq!(ep.to_string(), "wss://b.example:443/relay-1");
+        assert_eq!(RelayEndpoint::parse(&ep.to_string()), Some(ep.clone()));
+        assert_eq!(ep.destination(), "relay+wss://b.example:443/relay-1");
+        assert_eq!(
+            RelayEndpoint::from_destination(&ep.destination()),
+            Some(ep.clone())
+        );
+        let r = RelayRoute {
+            endpoint: ep.clone(),
+            relay: RelayId([3; 32]),
+            handle: [4; 32],
+        };
+        assert_eq!(RelayRoute::parse_hint(&r.to_hint()), Some(r));
+        for bad in [
+            "wss://b.example",
+            "wss://b.example/",
+            "wss://b.example/a/b",
+            "wss://b.example/a?b",
+            "wss://203.0.113.7/a",
+            "ws://b.example/a",
+        ] {
+            assert_eq!(RelayEndpoint::parse(bad), None, "{bad}");
+        }
+        assert_eq!(
+            RelayEndpoint::from_destination("relay://b.example:443/a"),
+            None
+        );
     }
 
     #[test]
