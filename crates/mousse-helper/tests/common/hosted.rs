@@ -219,6 +219,7 @@ fn start_relay(
                 addr,
                 name: None,
                 front: None,
+                udp_ip: None,
             },
             id,
             WAIT,

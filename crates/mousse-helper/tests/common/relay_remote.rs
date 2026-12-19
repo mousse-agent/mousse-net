@@ -263,6 +263,7 @@ impl TestRelay {
             addr: self.front,
             name: None,
             front: None,
+            udp_ip: None,
         };
         self.rt
             .block_on(dial_call(

@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -57,6 +57,9 @@ pub struct RelayAddr {
     /// `name` are then the front's, and the relay's TLS runs inside the
     /// front's WebSocket.
     pub front: Option<String>,
+    /// Through a front, the relay's own IP when known (from a direct
+    /// endpoint of the same relay): its UDP observation port is there.
+    pub udp_ip: Option<IpAddr>,
 }
 
 /// The byte stream under the relay's TLS: TCP to the relay, or a
@@ -221,6 +224,8 @@ pub struct RelayLink<S = ClientTls> {
     udp_port: Option<u16>,
     /// The relay's address (its UDP port is on the same IP).
     peer: SocketAddr,
+    /// The relay's IP for UDP when `peer` is a front's.
+    udp_ip: Option<IpAddr>,
 }
 
 impl<S> fmt::Debug for RelayLink<S> {
@@ -260,9 +265,10 @@ impl RelayLink<ClientTls> {
         relay: RelayId,
         observe: bool,
     ) -> Result<Self, RelayError> {
-        // Through a front the relay's IP is not known, so there is no UDP
-        // address to observe on: speak version 1.
-        let observe = observe && addr.front.is_none();
+        // Through a front the relay's IP is known only from a direct
+        // endpoint of the same relay; without it there is no UDP address to
+        // observe on, so speak version 1.
+        let observe = observe && (addr.front.is_none() || addr.udp_ip.is_some());
         let io = match (&addr.front, &addr.name) {
             (Some(segment), Some(front)) => RelayIo::Front(Box::new(
                 crate::pipe::ws::dial_front(front, addr.addr, segment, front_ws_config())
@@ -353,6 +359,7 @@ impl RelayLink<ClientTls> {
             version,
             udp_port: None,
             peer: addr.addr,
+            udp_ip: addr.udp_ip,
         };
         match link.recv().await? {
             RelayMessage::Hello {
@@ -413,7 +420,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RelayLink<S> {
     /// The relay's UDP observation address (version 2 only).
     pub fn udp_addr(&self) -> Option<SocketAddr> {
         self.udp_port
-            .map(|port| SocketAddr::new(self.peer.ip(), port))
+            .map(|port| SocketAddr::new(self.udp_ip.unwrap_or(self.peer.ip()), port))
     }
 
     /// The leg's observe token from a `SPLICED` observe `secret`.

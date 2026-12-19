@@ -181,6 +181,7 @@ impl Phone {
                     addr: SocketAddr::new(ip, route.endpoint.port),
                     name: None,
                     front: None,
+                    udp_ip: None,
                 };
                 let pipe = match dial_call(
                     &addr,
