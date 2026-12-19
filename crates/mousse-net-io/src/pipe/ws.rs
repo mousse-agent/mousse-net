@@ -675,6 +675,49 @@ pub async fn dial_timed(
     }
 }
 
+/// Open a relay's WebSocket front (`relay.md` 16): TCP to `addr`, TLS
+/// to `name` checked by the platform verifier, then a WebSocket upgrade of
+/// `/<segment>` with no subprotocol. The front only pipes bytes: the
+/// relay's own pinned TLS runs inside, so nothing here is trusted beyond
+/// reaching the relay.
+pub async fn dial_front(
+    name: &str,
+    addr: SocketAddr,
+    segment: &str,
+    ws_config: WebSocketConfig,
+) -> Result<WsPipe<Outer>, NetError> {
+    super::test_egress::check_ip(addr.ip(), addr.port())?;
+    let tcp = TcpStream::connect(addr).await?;
+    tcp.set_nodelay(true)?;
+    let server = ServerName::try_from(name.to_string())
+        .map_err(|e| NetError::Refused(format!("front TLS name: {e}")))?;
+    let tls = tokio_rustls::TlsConnector::from(outer_tls()?)
+        .connect(server, tcp)
+        .await?;
+    let host = if addr.port() == 443 {
+        name.to_string()
+    } else {
+        format!("{name}:{}", addr.port())
+    };
+    let request = format!("wss://{host}/{segment}")
+        .into_client_request()
+        .map_err(|e| NetError::Refused(format!("front request: {e}")))?;
+    match tokio_tungstenite::client_async_with_config(
+        request,
+        Outer::Tls(Box::new(tls)),
+        Some(ws_config),
+    )
+    .await
+    {
+        Ok((ws, _)) => Ok(WsPipe::new(ws)),
+        Err(WsError::Http(response)) => Err(NetError::Refused(format!(
+            "front upgrade refused: {}",
+            response.status().as_u16()
+        ))),
+        Err(e) => Err(NetError::Refused(format!("front upgrade: {e}"))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

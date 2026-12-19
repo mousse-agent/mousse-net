@@ -82,6 +82,7 @@ impl TestRelay {
         RelayAddr {
             addr: self.running().local_addr,
             name: None,
+            front: None,
         }
     }
 

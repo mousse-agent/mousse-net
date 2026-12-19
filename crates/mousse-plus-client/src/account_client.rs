@@ -1192,6 +1192,7 @@ async fn resolve(policy: &AddrPolicy, endpoint: &RelayEndpoint) -> Result<Vec<Re
         .map(|addr| RelayAddr {
             addr,
             name: name.clone(),
+            front: endpoint.front.clone(),
         })
         .collect();
     if out.is_empty() {

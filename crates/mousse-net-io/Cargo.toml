@@ -84,3 +84,5 @@ harness = false
 mousse-relay = { path = "../mousse-relay" }
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "time", "test-util"] }
 rand_chacha = "=0.10.0"
+# The TLS-terminating WebSocket front stand-in in tests/relay_front.rs.
+rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs"] }

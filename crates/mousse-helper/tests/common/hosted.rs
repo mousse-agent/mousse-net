@@ -215,7 +215,11 @@ fn start_relay(
     // The relay's boot is known at Plus (its boot record): blocks name it.
     let boot = rt
         .block_on(RelayLink::connect(
-            &RelayAddr { addr, name: None },
+            &RelayAddr {
+                addr,
+                name: None,
+                front: None,
+            },
             id,
             WAIT,
         ))
