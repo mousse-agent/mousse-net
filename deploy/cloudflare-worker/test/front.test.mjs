@@ -25,13 +25,14 @@ async function listen(server) {
   return server.address().port;
 }
 
-async function front(port) {
+async function front(port, extraBindings = {}) {
   const worker = await unstable_startWorker({
     config: new URL("../wrangler.toml", import.meta.url).pathname.replace(/^\/(\w:)/, "$1"),
     bindings: {
       RELAY_HOST: { type: "plain_text", value: "127.0.0.1" },
       RELAY_PORT: { type: "plain_text", value: String(port) },
       FRONT_PATH: { type: "plain_text", value: "relay" },
+      ...extraBindings,
     },
     dev: { server: { port: 0 }, inspector: false },
   });
@@ -72,6 +73,38 @@ test("bytes pass through unchanged both ways", async () => {
 test("another path is refused", async () => {
   const port = await listen(net.createServer((s) => s.end()));
   await assert.rejects(open(`${await front(port)}/other`), /status 404/);
+});
+
+test("/plus is refused when PLUS_HOST is unset or blank", async () => {
+  const port = await listen(net.createServer((s) => s.end()));
+  await assert.rejects(open(`${await front(port)}/plus`), /status 404/);
+  const blank = await front(port, { PLUS_HOST: { type: "plain_text", value: "   " } });
+  await assert.rejects(open(`${blank}/plus`), /status 404/);
+});
+
+test("/plus pipes bytes to PLUS_HOST:PLUS_PORT", async () => {
+  const relayPort = await listen(net.createServer((s) => s.end()));
+  const plusPort = await listen(net.createServer((s) => {
+    s.on("data", (chunk) => s.write(Buffer.concat([Buffer.from("plus:"), chunk])));
+  }));
+  const base = await front(relayPort, {
+    PLUS_HOST: { type: "plain_text", value: "127.0.0.1" },
+    PLUS_PORT: { type: "plain_text", value: String(plusPort) },
+  });
+  const ws = await open(`${base}/plus`);
+  const reply = new Promise((r) => ws.once("message", r));
+  ws.send(Buffer.from("hello"));
+  assert.equal((await reply).toString(), "plus:hello");
+  ws.close();
+});
+
+test("/plus returns 500 when PLUS_PORT is invalid", async () => {
+  const port = await listen(net.createServer((s) => s.end()));
+  const base = await front(port, {
+    PLUS_HOST: { type: "plain_text", value: "127.0.0.1" },
+    PLUS_PORT: { type: "plain_text", value: "not-a-port" },
+  });
+  await assert.rejects(open(`${base}/plus`), /status 500/);
 });
 
 test("a relay's TLS runs through the front", { skip: !process.env.MOUSSE_RELAY_BIN }, async () => {

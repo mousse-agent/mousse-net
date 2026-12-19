@@ -15,6 +15,10 @@ export interface Env {
   RELAY_PORT: string;
   /** The path segment clients use: `wss://<worker host>/<FRONT_PATH>`. */
   FRONT_PATH: string;
+  /** Optional Plus API host name or IP served at `/plus`. */
+  PLUS_HOST?: string;
+  /** Optional Plus API TCP port (defaults to 443 when `PLUS_HOST` is set). */
+  PLUS_PORT?: string;
 }
 
 /** Most client bytes queued toward the relay before the link is closed. */
@@ -23,21 +27,33 @@ const PENDING_MAX = 2 * 1024 * 1024;
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname !== `/${env.FRONT_PATH}`) {
+    let host: string;
+    let portRaw: string;
+    let label: string;
+    const plusHost = env.PLUS_HOST?.trim();
+    if (url.pathname === `/${env.FRONT_PATH}`) {
+      host = env.RELAY_HOST;
+      portRaw = env.RELAY_PORT;
+      label = "relay";
+    } else if (url.pathname === "/plus" && plusHost) {
+      host = plusHost;
+      portRaw = env.PLUS_PORT?.trim() || "443";
+      label = "plus";
+    } else {
       return new Response("not found\n", { status: 404 });
     }
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("expected a WebSocket upgrade\n", { status: 426 });
     }
-    const port = Number(env.RELAY_PORT);
+    const port = Number(portRaw);
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      return new Response("relay port not set\n", { status: 500 });
+      return new Response(`${label} port not set\n`, { status: 500 });
     }
     let socket: Socket;
     try {
-      socket = connect({ hostname: env.RELAY_HOST, port });
+      socket = connect({ hostname: host, port });
     } catch {
-      return new Response("relay unreachable\n", { status: 502 });
+      return new Response(`${label} unreachable\n`, { status: 502 });
     }
 
     const pair = new WebSocketPair();

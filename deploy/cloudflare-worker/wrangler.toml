@@ -9,3 +9,5 @@ workers_dev = true
 RELAY_HOST = "relay.example"
 RELAY_PORT = "443"
 FRONT_PATH = "relay"
+PLUS_HOST = ""
+PLUS_PORT = "443"

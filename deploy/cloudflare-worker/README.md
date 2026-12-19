@@ -8,6 +8,10 @@ id, runs inside, so the Worker sees only ciphertext.
 
 - Set `RELAY_HOST`, `RELAY_PORT` and `FRONT_PATH` in `wrangler.toml`, then
   `npm ci && npx wrangler deploy`.
+- Optionally set `PLUS_HOST` and `PLUS_PORT` (default `443`) to also serve
+  `/plus` for the Plus API (`wss://<worker host>/plus`). The client runs
+  its own WebPKI TLS session inside the WebSocket, so the Worker sees only
+  ciphertext. When `PLUS_HOST` is unset, `/plus` returns 404.
 - List the front as another endpoint of the same relay, for example
   `wss://mousse-relay-front.<account>.workers.dev/relay`. Clients try a
   relay's endpoints in order and keep the first that works.
