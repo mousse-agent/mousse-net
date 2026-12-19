@@ -148,9 +148,10 @@ type InitialVerifier = Arc<dyn Fn(SocketAddr, InitialProof) -> bool + Send + Syn
 struct Probe {
     proof: InitialProof,
     reply_cid: Option<quinn::ConnectionId>,
+    replied: bool,
 }
 
-/// Limits an early dial to one client Initial until the tuple is proved.
+/// Limits an early dial to proof Initials until the tuple replies.
 pub(crate) struct InitialProbe {
     gate: Arc<Gate>,
     to: SocketAddr,
@@ -185,11 +186,15 @@ fn source_cid(packet: &[u8]) -> Option<quinn::ConnectionId> {
     Some(quinn::ConnectionId::new(cid.get(..len)?))
 }
 
+fn is_v1_initial(packet: &[u8]) -> bool {
+    packet.first().is_some_and(|byte| byte & 0xf0 == 0xc0)
+        && packet.get(1..5) == Some(&1u32.to_be_bytes())
+}
+
 /// QUIC v1 long-header Initial and the fixed-size proof CID.
 fn initial_proof(packet: &[u8]) -> Option<InitialProof> {
     if packet.len() < MIN_INITIAL_BYTES
-        || packet[0] & 0xf0 != 0xc0
-        || packet[1..5] != 1u32.to_be_bytes()
+        || !is_v1_initial(packet)
         || usize::from(packet[5]) != size_of::<InitialProof>()
     {
         return None;
@@ -217,10 +222,17 @@ impl Gate {
         let Some(cid) = destination_cid(packet) else {
             return false;
         };
-        self.probes()
-            .get(&from)
-            .and_then(|probe| probe.reply_cid)
-            .is_some_and(|expected| &*expected == cid)
+        let mut probes = self.probes();
+        let Some(probe) = probes.get_mut(&from) else {
+            return false;
+        };
+        if !probe.reply_cid.is_some_and(|expected| &*expected == cid) {
+            return false;
+        }
+        if is_v1_initial(packet) && source_cid(packet).is_some() {
+            probe.replied = true;
+        }
+        true
     }
 
     fn allows(&self, from: SocketAddr) -> bool {
@@ -254,6 +266,8 @@ struct Demux {
     /// Tests: every send is dropped, as through a UDP black hole.
     #[cfg(debug_assertions)]
     cut: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(debug_assertions)]
+    drop_initial: Arc<std::sync::atomic::AtomicBool>,
     /// Tests: the last QUIC datagrams sent, for replay.
     #[cfg(debug_assertions)]
     sent: Arc<Mutex<std::collections::VecDeque<Vec<u8>>>>,
@@ -271,6 +285,13 @@ impl Demux {
     fn send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
         #[cfg(debug_assertions)]
         {
+            if initial_proof(transmit.contents).is_some()
+                && self
+                    .drop_initial
+                    .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                return Ok(());
+            }
             let via = self
                 .send_via
                 .lock()
@@ -328,8 +349,8 @@ impl Demux {
                 Lane::Quic
                     if !is_long_header(buf[read])
                         || self.verifies_initial(from, &buf[read..end])
-                        || self.gate.allows(from)
-                        || self.gate.allows_probe_reply(from, &buf[read..end]) =>
+                        || self.gate.allows_probe_reply(from, &buf[read..end])
+                        || self.gate.allows(from) =>
                 {
                     buf.copy_within(read..end, write);
                     write += seg_len;
@@ -410,12 +431,17 @@ impl AsyncUdpSocket for Demux {
             .first()
             .filter(|b| is_long_header(**b))
             .map(|_| self.gate.probes());
-        let probe = probes.as_mut().and_then(|probes| probes.get_mut(&to));
+        let probe = probes
+            .as_mut()
+            .and_then(|probes| probes.get_mut(&to))
+            .filter(|probe| !probe.replied);
         let mut reply_cid = None;
         if let Some(probe) = &probe {
             reply_cid = source_cid(transmit.contents);
-            if probe.reply_cid.is_some()
-                || reply_cid.is_none()
+            if reply_cid.is_none()
+                || probe
+                    .reply_cid
+                    .is_some_and(|expected| Some(expected) != reply_cid)
                 || transmit.contents.len() != MIN_INITIAL_BYTES
                 || transmit
                     .segment_size
@@ -594,6 +620,8 @@ pub struct Socket {
     #[cfg(debug_assertions)]
     cut: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(debug_assertions)]
+    drop_initial: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(debug_assertions)]
     sent: Arc<Mutex<std::collections::VecDeque<Vec<u8>>>>,
     /// Tests: the error every raw punch send fails with, as when the OS
     /// refuses this program the destination.
@@ -742,6 +770,8 @@ impl Socket {
             #[cfg(debug_assertions)]
             cut: Arc::default(),
             #[cfg(debug_assertions)]
+            drop_initial: Arc::default(),
+            #[cfg(debug_assertions)]
             sent: Arc::default(),
             #[cfg(debug_assertions)]
             refuse: Mutex::new(None),
@@ -791,6 +821,8 @@ impl Socket {
             trace: self.trace.clone(),
             #[cfg(debug_assertions)]
             cut: self.cut.clone(),
+            #[cfg(debug_assertions)]
+            drop_initial: self.drop_initial.clone(),
             #[cfg(debug_assertions)]
             sent: self.sent.clone(),
             #[cfg(debug_assertions)]
@@ -926,6 +958,7 @@ impl Socket {
             Probe {
                 proof,
                 reply_cid: None,
+                replied: false,
             },
         );
         Some(InitialProbe {
@@ -1081,6 +1114,13 @@ impl Socket {
     #[cfg(debug_assertions)]
     pub fn test_cut(&self, on: bool) {
         self.cut.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Tests (debug builds only): lose the next proof Initial on the wire.
+    #[cfg(debug_assertions)]
+    pub fn test_drop_initial(&self) {
+        self.drop_initial
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Tests (debug builds only): make every raw punch send fail with
@@ -1239,6 +1279,8 @@ mod tests {
                 trace: Arc::default(),
                 #[cfg(debug_assertions)]
                 cut: Arc::default(),
+                #[cfg(debug_assertions)]
+                drop_initial: Arc::default(),
                 #[cfg(debug_assertions)]
                 sent: Arc::default(),
                 #[cfg(debug_assertions)]

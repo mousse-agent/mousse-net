@@ -843,11 +843,16 @@ An unknown error code in `RESET` or `GOAWAY` is not a frame error; treat it as
   reservations across the connection, including unread data on retired
   streams, MUST stay within the receiver's connection budget. An `OPEN`
   that cannot be reserved receives `RESET REFUSED_STREAM`.
+- The socket driver divides that budget among App, Bot, Control and Engine.
+  Each room gets 256 KiB per configured connection place. An initial
+  reservation or growth in one room cannot spend another room's budget.
 - By default, `mousse-net-core` returns credit in batches of at least 65 536
   bytes consumed by the application. After the application has consumed
   131 072 bytes on a stream, each return may grant up to four extra bytes
   per byte returned, subject to the stream limit and free connection budget.
-  No credit is sent after the peer's `FIN`.
+  A second without DATA makes the stream requalify for growth. Already
+  granted credit stays reserved. The receiver still returns consumed
+  credit while idle and sends no credit after the peer's `FIN`.
 
 ### 9.4 Priority, keepalive and closing
 
@@ -2157,20 +2162,21 @@ unknown or expired attempt, or a bad MAC (compared in constant time).
 
 **Proof in the first QUIC Initial.** After receiving the relayed answer
 and a valid host ping from a candidate it kept from that answer, a caller
-MAY send one 1200-byte QUIC v1 Initial to that tuple before its own ping
+MAY start one early dial with a 1200-byte QUIC v1 Initial before its own ping
 gets an ACK. Its destination connection ID is the first 16 bytes of
 `HMAC-SHA256(caller role key, "mousse-punch-v1 quic initial" ‖ host nonce)`.
 The host accepts it as an ACK only for a nonce it sent to that exact UDP
 source on a live attempt, under the same per-attempt tuple and admission
 limits. It checks this before passing the Initial into QUIC. The caller
 continues the small punch packets for NAT traversal and loss recovery.
-It can continue the QUIC handshake after either a matching punch ACK or
-authenticating the pinned outer TLS server. Until then, the early dial
-admits long-header replies from the challenged tuple only with the
-Initial's source CID as their destination CID. It sends at most one
-early Initial per attempt. An Initial without a valid proof cannot arm
-a source. The proof never substitutes for either TLS authentication
-step or the live grant check.
+QUIC loss recovery may retransmit the proof Initial with the same
+source and destination CIDs. A matching punch ACK or a server Initial
+echoing the caller's source CID from that tuple lets the caller send the
+rest of the handshake. Until the tuple gets a matching punch ACK or the
+server authenticates, incoming long-header packets must still match the
+caller's source CID. An Initial without a valid proof cannot arm a
+source. The proof never substitutes for either TLS authentication step
+or the live grant check.
 
 Byte 0 (`0x02`) never has the QUIC fixed bit set, so punch packets and
 QUIC share one UDP socket.
