@@ -783,19 +783,18 @@ mod tests {
             defaults.plus_front_url.as_deref(),
             Some(mousse_plus_client::DEFAULT_PLUS_FRONT_URL)
         );
-        let disabled = Settings::from_vars(|k| {
-            (k == "MOUSSE_NET_PLUS_FRONT_URL").then(|| OsString::from(""))
-        })
-        .unwrap();
+        let disabled =
+            Settings::from_vars(|k| (k == "MOUSSE_NET_PLUS_FRONT_URL").then(|| OsString::from("")))
+                .unwrap();
         assert_eq!(disabled.plus_front_url, None);
         let bad_front = Settings::from_vars(|k| {
             (k == "MOUSSE_NET_PLUS_FRONT_URL").then(|| OsString::from("https://front.example/plus"))
         });
-        assert!(bad_front
-            .unwrap_err()
-            .contains("MOUSSE_NET_PLUS_FRONT_URL"));
-        assert!(Limits::unknown_names([OsString::from("MOUSSE_NET_PLUS_FRONT_URL")].into_iter())
-            .is_empty());
+        assert!(bad_front.unwrap_err().contains("MOUSSE_NET_PLUS_FRONT_URL"));
+        assert!(
+            Limits::unknown_names([OsString::from("MOUSSE_NET_PLUS_FRONT_URL")].into_iter())
+                .is_empty()
+        );
     }
 
     #[test]

@@ -458,9 +458,10 @@ impl Transport {
         let Some(second) = second else {
             return self.connect_path(first).await;
         };
-        let first_try = tokio::time::timeout(self.first_connect_timeout(), self.connect_path(first))
-            .await
-            .unwrap_or(Err(TransportError::Timeout));
+        let first_try =
+            tokio::time::timeout(self.first_connect_timeout(), self.connect_path(first))
+                .await
+                .unwrap_or(Err(TransportError::Timeout));
         match first_try {
             Ok(conn) => {
                 self.record_connected(first);
@@ -512,9 +513,15 @@ impl Transport {
             .map_err(io)?
             .next()
             .ok_or_else(|| TransportError::Io("front host did not resolve".into()))?;
-        let pipe = ws::dial_front_ws(&front.host, addr, &front.path, front.tls, ws::front_config())
-            .await
-            .map_err(|e| TransportError::Io(e.to_string()))?;
+        let pipe = ws::dial_front_ws(
+            &front.host,
+            addr,
+            &front.path,
+            front.tls,
+            ws::front_config(),
+        )
+        .await
+        .map_err(|e| TransportError::Io(e.to_string()))?;
         match &self.tls {
             None => Ok(Conn::FrontPlain(Box::new(pipe))),
             Some(config) => {
@@ -806,7 +813,10 @@ mod tests {
         assert_eq!(f.path, "/plus");
         assert!(f.tls);
         let f = FrontUrl::parse("wss://front.example:8443/a/b").unwrap();
-        assert_eq!((f.host.as_str(), f.port, f.path.as_str()), ("front.example", 8443, "/a/b"));
+        assert_eq!(
+            (f.host.as_str(), f.port, f.path.as_str()),
+            ("front.example", 8443, "/a/b")
+        );
         assert!(FrontUrl::parse("wss://front.example").is_err());
         assert!(FrontUrl::parse("wss://front.example/").is_err());
         assert!(FrontUrl::parse("wss://front.example/plus?x=1").is_err());
@@ -844,10 +854,8 @@ mod tests {
                             }
                         }
                     }
-                    let reply = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-                        body.len()
-                    );
+                    let reply =
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
                     let mut out = reply.into_bytes();
                     out.extend_from_slice(body);
                     let _ = ws.send(Message::Binary(out.into())).await;
