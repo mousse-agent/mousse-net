@@ -844,7 +844,10 @@ front needs no relay code and sees only ciphertext.
 - Inside the front's WebSocket it runs the relay connection of 2 as over
   TCP: the relay's TLS, pinned to the relay id, then the relay upgrade.
   A wrong relay key still fails before any relay message.
-- The client offers only `mousse-relay.1` through a front: the relay's IP
-  is not known there, so it has no UDP address to observe on (15).
+- Through a front the relay's IP is not known from the connection. When
+  the same relay is also listed with a direct endpoint whose host is (or
+  resolves to) an IPv4 address, the client offers version 2 and observes
+  on that IP and the port `RELAY_HELLO` gives (15). Otherwise it offers
+  only `mousse-relay.1`.
 - The relay sees every fronted connection from the front's address, so
   its per-IP limits (13) count the front as one client.

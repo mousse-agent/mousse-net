@@ -139,7 +139,7 @@ async fn start_front(relay: SocketAddr) -> SocketAddr {
     addr
 }
 
-async fn start_relay() -> (StateDir, Running) {
+async fn start_relay(udp_port: u16) -> (StateDir, Running) {
     let path = temp_dir("front-relay");
     let dir = StateDir::init(&path, "127.0.0.1:443", &mut mousse_relay::os_rng()).unwrap();
     let limits = RelayLimits::DEFAULT
@@ -150,7 +150,7 @@ async fn start_relay() -> (StateDir, Running) {
         listen: "127.0.0.1:0".parse().unwrap(),
         limits,
         hosted: None,
-        udp_port: Some(0),
+        udp_port: Some(udp_port),
     })
     .await
     .unwrap();
@@ -162,12 +162,13 @@ fn via(front: SocketAddr) -> RelayAddr {
         addr: front,
         name: Some("localhost".into()),
         front: Some(SEGMENT.into()),
+        udp_ip: None,
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_target_registers_through_a_front_on_version_1() {
-    let (dir, relay) = start_relay().await;
+    let (dir, relay) = start_relay(0).await;
     let front = start_front(relay.local_addr).await;
     let link = within(
         "link",
@@ -201,7 +202,7 @@ async fn a_target_registers_through_a_front_on_version_1() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_relay_key_is_pinned_through_the_front() {
-    let (_dir, relay) = start_relay().await;
+    let (_dir, relay) = start_relay(0).await;
     let front = start_front(relay.local_addr).await;
     let err = within(
         "link",
@@ -216,4 +217,32 @@ async fn the_relay_key_is_pinned_through_the_front() {
         .await
         .expect_err("the front refuses another path");
     assert!(matches!(err, RelayError::Upgrade(_)), "{err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_the_relays_own_ip_a_fronted_link_observes_there() {
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = udp.local_addr().unwrap().port();
+    drop(udp);
+    let (_dir, relay) = start_relay(port).await;
+    let observe_at = relay.udp_addr.expect("observation on");
+    let front = start_front(relay.local_addr).await;
+    let mut addr = via(front);
+    addr.udp_ip = Some(observe_at.ip());
+    let link = within(
+        "link",
+        RelayLink::connect_as(&addr, relay.relay_id, WAIT, true),
+    )
+    .await
+    .expect("linked through the front");
+    assert_eq!(link.version(), 2);
+    assert_eq!(link.udp_addr(), Some(observe_at));
+    // Without it: version 1, as before.
+    let link = within(
+        "link",
+        RelayLink::connect_as(&via(front), relay.relay_id, WAIT, true),
+    )
+    .await
+    .expect("linked through the front");
+    assert_eq!((link.version(), link.udp_addr()), (1, None));
 }

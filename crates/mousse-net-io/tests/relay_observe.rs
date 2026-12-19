@@ -83,6 +83,7 @@ impl TestRelay {
             addr: self.running().local_addr,
             name: None,
             front: None,
+            udp_ip: None,
         }
     }
 

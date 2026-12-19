@@ -322,12 +322,59 @@ async fn resolve(
             addr,
             name: name.clone(),
             front: endpoint.front.clone(),
+            udp_ip: None,
         });
     }
     match (out.is_empty(), fence) {
         (true, Some(e)) => Err(e),
         _ => Ok(out),
     }
+}
+
+/// Through a front, the relay's own IPv4 address (relay observation is
+/// IPv4 only): the first one any direct endpoint among `endpoints` (the same
+/// relay's) gives, classed by `policy` as a relay address is. Each fronted
+/// address then observes there (`relay.md` 16). The lookups share one
+/// dial-length bound; without an answer the link speaks version 1.
+pub(super) async fn with_udp_ip(
+    policy: &AddrPolicy,
+    addrs: &mut [RelayAddr],
+    endpoints: &[RelayEndpoint],
+) {
+    if addrs.iter().all(|a| a.front.is_none()) {
+        return;
+    }
+    let find = async {
+        for direct in endpoints.iter().filter(|e| e.front.is_none()) {
+            if let Ok(found) = resolve(policy, direct, false).await {
+                if let Some(a) = found.iter().find(|a| a.addr.is_ipv4()) {
+                    return Some(a.addr.ip());
+                }
+            }
+        }
+        None
+    };
+    let ip = tokio::time::timeout(dial_within(), find)
+        .await
+        .ok()
+        .flatten();
+    for a in addrs.iter_mut().filter(|a| a.front.is_some()) {
+        a.udp_ip = ip;
+    }
+}
+
+/// The endpoints this binding's Plus fleet lists for `relay`.
+fn fleet_endpoints(shared: &Shared, relay: &RelayId) -> Vec<RelayEndpoint> {
+    with_fleet(shared, |fleet| {
+        fleet.by_id.get(relay).map(|r| {
+            r.endpoints
+                .iter()
+                .filter_map(|e| RelayEndpoint::parse(e))
+                .collect()
+        })
+    })
+    .flatten()
+    .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -2290,7 +2337,13 @@ impl RouteTries {
             .tag_is_current()
             .then(|| open_secret(shared, pin, SEALED_JOIN_TAG, entry.join_tag.as_deref()))
             .flatten();
-        let addrs = resolve(shared.caller.addr_policy(), &route.endpoint, false).await?;
+        let mut addrs = resolve(shared.caller.addr_policy(), &route.endpoint, false).await?;
+        with_udp_ip(
+            shared.caller.addr_policy(),
+            &mut addrs,
+            &fleet_endpoints(shared, &route.relay),
+        )
+        .await;
         if addrs.is_empty() {
             return Err(NetError::Relay(RelayError::Unreachable));
         }
@@ -3516,6 +3569,38 @@ fn end_overlaps(shared: &Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fronted_address_takes_the_relays_direct_ipv4() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let front = RelayEndpoint::parse("wss://front.example/relay-a").unwrap();
+        let fronted = || RelayAddr {
+            addr: "192.0.2.1:443".parse().unwrap(),
+            name: Some("front.example".into()),
+            front: Some("relay-a".into()),
+            udp_ip: None,
+        };
+        let pick = |list: &[&str]| {
+            let eps: Vec<RelayEndpoint> = std::iter::once(front.clone())
+                .chain(list.iter().map(|e| RelayEndpoint::parse(e).unwrap()))
+                .collect();
+            let mut addrs = vec![fronted()];
+            rt.block_on(with_udp_ip(&AddrPolicy::release(), &mut addrs, &eps));
+            addrs[0].udp_ip
+        };
+        assert_eq!(pick(&["9.9.9.9:7000"]), Some("9.9.9.9".parse().unwrap()));
+        assert_eq!(pick(&[]), None);
+        assert_eq!(
+            pick(&["[2606:4700::1111]:7000", "1.1.1.1:7000"]),
+            Some("1.1.1.1".parse().unwrap())
+        );
+        // A LAN address is not a relay address for this.
+        assert_eq!(pick(&["192.168.1.5:7000"]), None);
+        assert_eq!(pick(&["[2606:4700::1111]:7000"]), None);
+    }
 
     /// `mousse-keys` enrolls keys for pairing grants only; an account
     /// grant's are derived (docs/account-trust-design.md §7.1).

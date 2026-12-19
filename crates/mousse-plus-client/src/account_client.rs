@@ -1193,6 +1193,7 @@ async fn resolve(policy: &AddrPolicy, endpoint: &RelayEndpoint) -> Result<Vec<Re
             addr,
             name: name.clone(),
             front: endpoint.front.clone(),
+            udp_ip: None,
         })
         .collect();
     if out.is_empty() {
