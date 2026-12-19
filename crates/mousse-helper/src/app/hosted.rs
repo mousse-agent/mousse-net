@@ -473,7 +473,7 @@ async fn read_fleet(shared: &Shared, plus: &Plus) {
 
 fn sync_endpoints(relay: &mut HostedRelay, fleet: &[FleetRelay]) {
     if let Some(f) = fleet.iter().find(|f| f.relay == relay.relay) {
-        if relay.endpoints != f.endpoints {
+        if !f.endpoints.is_empty() && relay.endpoints != f.endpoints {
             relay.endpoints = f.endpoints.clone();
         }
         if relay.region != f.region {
@@ -483,17 +483,8 @@ fn sync_endpoints(relay: &mut HostedRelay, fleet: &[FleetRelay]) {
 }
 
 fn current_endpoints(shared: &Shared, relay: &mut HostedRelay) {
-    if let Some(f) = guard(&shared.relay.hosted)
-        .fleet
-        .as_ref()
-        .and_then(|list| list.iter().find(|f| f.relay == relay.relay))
-    {
-        if relay.endpoints != f.endpoints {
-            relay.endpoints = f.endpoints.clone();
-        }
-        if relay.region != f.region {
-            relay.region = f.region.clone();
-        }
+    if let Some(fleet) = guard(&shared.relay.hosted).fleet.as_deref() {
+        sync_endpoints(relay, fleet);
     }
 }
 
@@ -1275,6 +1266,21 @@ mod tests {
             ]
         );
         assert_eq!(relay.region, "us");
+
+        let empty = vec![FleetRelay {
+            relay: "aa".into(),
+            relay_key: "bb".into(),
+            region: "us".into(),
+            endpoints: Vec::new(),
+        }];
+        sync_endpoints(&mut relay, &empty);
+        assert_eq!(
+            relay.endpoints,
+            vec![
+                "208.84.103.64:7443",
+                "wss://front.example:443/relay-a",
+            ]
+        );
     }
 
     #[test]
