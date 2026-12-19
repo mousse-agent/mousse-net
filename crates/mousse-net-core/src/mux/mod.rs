@@ -564,17 +564,14 @@ impl Mux {
             self.receive_reserved[s.budget] -= n;
             return;
         }
-        if s.last_recv_data
-            .is_some_and(|at| now.since(at) < GROWTH_IDLE_MS)
-        {
-            s.recv_consumed = s.recv_consumed.saturating_add(n);
-        } else {
-            s.recv_consumed = 0;
-        }
+        s.recv_consumed = s.recv_consumed.saturating_add(n);
         s.recv_to_credit += n;
         if s.recv_to_credit >= self.credit_return {
             let returned = s.recv_to_credit;
-            let granted = if s.recv_consumed >= GROW_AFTER_BYTES {
+            let active = s
+                .last_recv_data
+                .is_some_and(|at| now.since(at) < GROWTH_IDLE_MS);
+            let granted = if active && s.recv_consumed >= GROW_AFTER_BYTES {
                 let free = self.receive_budget[s.budget] - self.receive_reserved[s.budget];
                 (MAX_CREDIT - s.recv_reserved)
                     .min(free)
@@ -817,11 +814,6 @@ impl Mux {
                 s.recv_window -= len;
                 s.recv_unreleased += len;
                 if len > 0 {
-                    if s.last_recv_data
-                        .is_some_and(|at| now.since(at) >= GROWTH_IDLE_MS)
-                    {
-                        s.recv_consumed = 0;
-                    }
                     s.last_recv_data = Some(now);
                 }
                 events.push(MuxEvent::Data {
@@ -1316,7 +1308,7 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_stream_returns_consumed_credit_and_must_requalify_for_growth() {
+    fn an_idle_stream_returns_consumed_credit_and_resumes_growth_with_new_data() {
         let (mut c, mut h) = pair();
         let batch = Limits::DEFAULT.credit_return_bytes();
         let initial = u64::from(INITIAL_CREDIT);
@@ -1331,13 +1323,14 @@ mod tests {
         h.release_at(stream, batch, now);
         pump(&mut h, &mut c, now);
         assert_eq!(c.send_credit(stream), Some(initial));
-        for expected in [initial, initial + GROWTH_PER_RETURN * batch] {
-            c.send(stream, &data).unwrap();
-            pump(&mut c, &mut h, now);
-            h.release_at(stream, batch, now);
-            pump(&mut h, &mut c, now);
-            assert_eq!(c.send_credit(stream), Some(expected));
-        }
+        c.send(stream, &data).unwrap();
+        pump(&mut c, &mut h, now);
+        h.release_at(stream, batch, now);
+        pump(&mut h, &mut c, now);
+        assert_eq!(
+            c.send_credit(stream),
+            Some(initial + GROWTH_PER_RETURN * batch)
+        );
     }
 
     #[test]

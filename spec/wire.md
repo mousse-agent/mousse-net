@@ -850,7 +850,7 @@ An unknown error code in `RESET` or `GOAWAY` is not a frame error; treat it as
   bytes consumed by the application. After the application has consumed
   131 072 bytes on a stream, each return may grant up to four extra bytes
   per byte returned, subject to the stream limit and free connection budget.
-  A second without DATA makes the stream requalify for growth. Already
+  A second without DATA pauses extra grants until DATA resumes. Already
   granted credit stays reserved. The receiver still returns consumed
   credit while idle and sends no credit after the peer's `FIN`.
 

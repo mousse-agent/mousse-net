@@ -226,7 +226,7 @@ impl Gate {
         let Some(probe) = probes.get_mut(&from) else {
             return false;
         };
-        if !probe.reply_cid.is_some_and(|expected| &*expected == cid) {
+        if probe.reply_cid.is_none_or(|expected| &*expected != cid) {
             return false;
         }
         if is_v1_initial(packet) && source_cid(packet).is_some() {
