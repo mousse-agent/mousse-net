@@ -332,26 +332,32 @@ async fn resolve(
 }
 
 /// Through a front, the relay's own IPv4 address (relay observation is
-/// IPv4 only): the first direct endpoint among `endpoints`, which list the
-/// same relay. Each fronted address then observes there (`relay.md` 16).
-pub(super) async fn with_udp_ip(addrs: &mut [RelayAddr], endpoints: &[RelayEndpoint]) {
+/// IPv4 only): the first one any direct endpoint among `endpoints` (the same
+/// relay's) gives, classed by `policy` as a relay address is. Each fronted
+/// address then observes there (`relay.md` 16). The lookups share one
+/// dial-length bound; without an answer the link speaks version 1.
+pub(super) async fn with_udp_ip(
+    policy: &AddrPolicy,
+    addrs: &mut [RelayAddr],
+    endpoints: &[RelayEndpoint],
+) {
     if addrs.iter().all(|a| a.front.is_none()) {
         return;
     }
-    let Some(direct) = endpoints.iter().find(|e| e.front.is_none()) else {
-        return;
-    };
-    let ip = match &direct.host {
-        mousse_net_core::relay_endpoint::EndpointHost::Ipv4(ip) => Some(IpAddr::V4(*ip)),
-        mousse_net_core::relay_endpoint::EndpointHost::Ipv6(_) => None,
-        mousse_net_core::relay_endpoint::EndpointHost::Dns(name) => {
-            tokio::net::lookup_host((name.as_str(), direct.port))
-                .await
-                .ok()
-                .and_then(|mut all| all.find(|a| a.is_ipv4()))
-                .map(|a| a.ip())
+    let find = async {
+        for direct in endpoints.iter().filter(|e| e.front.is_none()) {
+            if let Ok(found) = resolve(policy, direct, false).await {
+                if let Some(a) = found.iter().find(|a| a.addr.is_ipv4()) {
+                    return Some(a.addr.ip());
+                }
+            }
         }
+        None
     };
+    let ip = tokio::time::timeout(dial_within(), find)
+        .await
+        .ok()
+        .flatten();
     for a in addrs.iter_mut().filter(|a| a.front.is_some()) {
         a.udp_ip = ip;
     }
@@ -2332,7 +2338,12 @@ impl RouteTries {
             .then(|| open_secret(shared, pin, SEALED_JOIN_TAG, entry.join_tag.as_deref()))
             .flatten();
         let mut addrs = resolve(shared.caller.addr_policy(), &route.endpoint, false).await?;
-        with_udp_ip(&mut addrs, &fleet_endpoints(shared, &route.relay)).await;
+        with_udp_ip(
+            shared.caller.addr_policy(),
+            &mut addrs,
+            &fleet_endpoints(shared, &route.relay),
+        )
+        .await;
         if addrs.is_empty() {
             return Err(NetError::Relay(RelayError::Unreachable));
         }
@@ -3562,6 +3573,7 @@ mod tests {
     #[test]
     fn a_fronted_address_takes_the_relays_direct_ipv4() {
         let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
             .unwrap();
         let front = RelayEndpoint::parse("wss://front.example/relay-a").unwrap();
@@ -3576,15 +3588,18 @@ mod tests {
                 .chain(list.iter().map(|e| RelayEndpoint::parse(e).unwrap()))
                 .collect();
             let mut addrs = vec![fronted()];
-            rt.block_on(with_udp_ip(&mut addrs, &eps));
+            rt.block_on(with_udp_ip(&AddrPolicy::release(), &mut addrs, &eps));
             addrs[0].udp_ip
         };
-        assert_eq!(
-            pick(&["203.0.113.5:7000"]),
-            Some("203.0.113.5".parse().unwrap())
-        );
+        assert_eq!(pick(&["9.9.9.9:7000"]), Some("9.9.9.9".parse().unwrap()));
         assert_eq!(pick(&[]), None);
-        assert_eq!(pick(&["[2001:db8::5]:7000"]), None);
+        assert_eq!(
+            pick(&["[2606:4700::1111]:7000", "1.1.1.1:7000"]),
+            Some("1.1.1.1".parse().unwrap())
+        );
+        // A LAN address is not a relay address for this.
+        assert_eq!(pick(&["192.168.1.5:7000"]), None);
+        assert_eq!(pick(&["[2606:4700::1111]:7000"]), None);
     }
 
     /// `mousse-keys` enrolls keys for pairing grants only; an account

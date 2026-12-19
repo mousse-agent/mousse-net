@@ -912,7 +912,7 @@ async fn register(
         // builds also take loopback).
         let addrs = match resolve(shared.caller.addr_policy(), endpoint, false).await {
             Ok(mut a) => {
-                super::with_udp_ip(&mut a, &all).await;
+                super::with_udp_ip(shared.caller.addr_policy(), &mut a, &all).await;
                 a
             }
             Err(e) => {
