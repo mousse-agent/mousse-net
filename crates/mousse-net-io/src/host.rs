@@ -2728,12 +2728,11 @@ where
                 let s = m.member.statement();
                 s.identity != me.identity
                     && s.identity == g.identity
-                    && g.source
-                        == GrantSource::Account {
-                            account: s.account,
-                            endpoint: s.endpoint,
-                            agreement: s.agreement,
-                        }
+                    && s.account == me.account
+                    && matches!(g.source, GrantSource::Account { account, endpoint, agreement, automatic }
+                        if account == s.account && endpoint == s.endpoint && agreement == s.agreement
+                        && automatic.is_none_or(|local| local == me.endpoint
+                            && s.kind == mousse_net_core::account::AccountKind::Computer))
             })
         };
         let gone: Vec<GrantId> = inner

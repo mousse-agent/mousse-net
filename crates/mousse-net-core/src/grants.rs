@@ -115,19 +115,21 @@ impl fmt::Debug for OwnerRef {
 pub enum GrantSource {
     /// Approved on this endpoint (pairing or a local action).
     Local,
-    /// A client app on this computer's Mousse Plus account, from a verified
+    /// A device on this computer's Mousse Plus account, from a verified
     /// device list (`docs/account-trust-design.md` §5.2). Only
     /// [`GrantTable::sync_account`] makes, changes or removes these; they
     /// are never stored with local grants, and expire with the list.
     Account {
         /// The account.
         account: AccountId,
-        /// The client app's endpoint on it.
+        /// The remote endpoint on it.
         endpoint: EndpointId,
         /// The agreement key its statement names: a new one is a new
         /// grant, and the old one's sessions close
         /// ([`GrantTable::sync_account`]).
         agreement: crate::identity::PublicKey,
+        /// The local endpoint for an automatic computer link. Never a stored Allow.
+        automatic: Option<EndpointId>,
     },
 }
 
@@ -266,7 +268,7 @@ pub struct AccountChoice {
 impl AccountChoice {
     /// Whether this choice is for the membership `source` names.
     pub fn matches(&self, source: &GrantSource) -> bool {
-        matches!(source, GrantSource::Account { account, endpoint, .. }
+        matches!(source, GrantSource::Account { account, endpoint, automatic: None, .. }
             if *account == self.account && *endpoint == self.endpoint)
     }
 }
@@ -685,7 +687,14 @@ impl GrantTable {
             .account_choices
             .get_mut(&grant.identity)
             .filter(|c| c.matches(&grant.source));
-        if grant.source != GrantSource::Local && chosen.is_none() {
+        if matches!(
+            grant.source,
+            GrantSource::Account {
+                automatic: None,
+                ..
+            }
+        ) && chosen.is_none()
+        {
             return Err(GrantError::ManagedByAccount);
         }
         // Must-fail control (tests only): a stale edit is applied.
@@ -782,6 +791,7 @@ impl GrantTable {
                     account,
                     endpoint,
                     agreement,
+                    ..
                 } => Some(PendingAccount {
                     identity,
                     account,
@@ -927,6 +937,18 @@ impl GrantTable {
     /// this account's phones that left it. Local grants are never touched:
     /// a pairing wins.
     pub fn sync_account(&mut self, list: &VerifiedList, me: &Me, now: UnixTime) -> Vec<GrantEvent> {
+        self.sync_account_with_computers(list, me, now, false)
+    }
+
+    /// As sync_account, with automatic access for other computers only
+    /// when the receiving app enforces the account computer policy (§17).
+    pub fn sync_account_with_computers(
+        &mut self,
+        list: &VerifiedList,
+        me: &Me,
+        now: UnixTime,
+        automatic: bool,
+    ) -> Vec<GrantEvent> {
         let mut events = Vec::new();
         let expires_at = if cfg!(mousse_control = "account-ignore-expiry") {
             // Must-fail control (tests only): account grants never expire.
@@ -962,7 +984,12 @@ impl GrantTable {
                     .account_choices
                     .get(&s.identity)
                     .is_some_and(|c| c.account == s.account && c.endpoint == s.endpoint);
-                let wanted = s.kind == AccountKind::ClientApp
+                let auto = automatic
+                    && me.kind == AccountKind::Computer
+                    && s.kind == AccountKind::Computer
+                    && !chosen;
+                let wanted = auto
+                    || s.kind == AccountKind::ClientApp
                     || chosen
                     || self.account_requested.contains(&s.identity)
                     || cfg!(mousse_control = "account-grants-computer");
@@ -989,6 +1016,7 @@ impl GrantTable {
                     account: s.account,
                     endpoint: s.endpoint,
                     agreement: s.agreement,
+                    automatic: auto.then_some(me.endpoint),
                 };
                 let existing = self.by_identity.get(&s.identity).copied();
                 if let Some(id) = existing {
@@ -1003,8 +1031,18 @@ impl GrantTable {
                     .get(&s.identity)
                     .filter(|c| c.account == s.account && c.endpoint == s.endpoint)
                     .map(|c| c.role.clone())
-                    // Must-fail control (tests only): computers trust each
-                    // other through Plus with no Allow.
+                    // Keep local edits for this exact live binding. An
+                    // automatic role never becomes a durable phone choice.
+                    .or_else(|| {
+                        auto.then(|| {
+                            existing
+                                .and_then(|id| self.grants.get(&id))
+                                .filter(|g| g.source == source && g.is_live(now))
+                                .map(|g| g.role.clone())
+                                .unwrap_or_else(|| Role::new("work").expect("valid role"))
+                        })
+                    })
+                    // Must-fail control: grant even when switched off.
                     .or_else(|| {
                         (s.kind == AccountKind::Computer
                             && cfg!(mousse_control = "account-grants-computer"))
@@ -1241,6 +1279,7 @@ impl GrantTable {
             account: p.account,
             endpoint: p.endpoint,
             agreement: p.agreement,
+            automatic: None,
         };
         Ok(self.insert_account_grant(p.identity, name, role, source, now, expires_at))
     }
@@ -1875,6 +1914,38 @@ mod account_tests {
         }])
         .unwrap();
         t
+    }
+
+    #[test]
+    fn automatic_computer_grants_are_limited_to_the_current_binding() {
+        let w = world();
+        let me = me_of(&w.me);
+        let other = id(&w.other_computer);
+        let all = list(&[&w.me, &w.phone, &w.other_computer], 1);
+        let mut t = GrantTable::new();
+        t.sync_account_with_computers(&all, &me, NOW, true);
+        let g = t.live_grant(&other, NOW).expect("automatic computer");
+        let gid = g.id;
+        assert_eq!(g.role.as_str(), "work");
+        assert_eq!(g.expires_at, Some(NOT_AFTER));
+        assert!(t.live_grant(&other, NOT_AFTER).is_none());
+        assert!(t.live_grant(&me.identity, NOW).is_none());
+        assert!(t.live_grant(&id(&w.phone), NOW).is_none());
+        assert!(t.is_account_pending(&id(&w.phone)));
+        assert!(!t.is_account_pending(&other));
+        t.set_role(gid, 1, Role::owner(), NOW).unwrap();
+        t.sync_account_with_computers(&all, &me, NOW, true);
+        assert_eq!(t.live_grant(&other, NOW).unwrap().role, Role::owner());
+        assert_eq!(t.account_choices().count(), 0);
+        t.sync_account_with_computers(&all, &me, NOW, false);
+        assert!(t.live_grant(&other, NOW).is_none());
+        t.sync_account_with_computers(&all, &me, NOW, true);
+        assert_eq!(t.live_grant(&other, NOW).unwrap().role.as_str(), "work");
+        t.sync_account_with_computers(&list(&[&w.me], 2), &me, NOW, true);
+        assert!(t.live_grant(&other, NOW).is_none());
+        t.deny(other, NOW);
+        t.sync_account_with_computers(&all, &me, NOW, true);
+        assert!(t.live_grant(&other, NOW).is_none());
     }
 
     #[test]

@@ -3430,6 +3430,7 @@ mod tests {
         };
         assert!(keys_allowed(&grant(GrantSource::Local)));
         assert!(!keys_allowed(&grant(GrantSource::Account {
+            automatic: None,
             account: AccountId([1; 16]),
             endpoint: EndpointId([2; 16]),
             agreement: key,

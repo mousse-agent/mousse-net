@@ -451,6 +451,21 @@ fn a_list_signed_by_the_previous_key_counts_until_its_time() {
 // --- Pair material -----------------------------------------------------------
 
 #[test]
+fn automatic_computer_slots_match_only_in_the_same_direction() {
+    let a = computer();
+    let b = Device::new(0x50, ACCOUNT, 0x05, AccountKind::Computer);
+    let (caller, host) = (a.signed.statement(), b.signed.statement());
+    let ab = pair_secret(&a.agreement, caller, host).expect("computer caller");
+    let ba = pair_secret(&b.agreement, host, caller).unwrap();
+    assert_ne!(ab.slot_id(), ba.slot_id());
+    assert_eq!(
+        ab.slot_id(),
+        pair_secret(&b.agreement, caller, host).unwrap().slot_id()
+    );
+    assert!(pair_secret(&a.agreement, caller, caller).is_err());
+}
+
+#[test]
 fn both_sides_derive_the_same_pair_secret_and_caller_key() {
     let (c, p) = (computer(), phone());
     let (cs, ps) = (c.signed.statement(), p.signed.statement());

@@ -1341,7 +1341,7 @@ pub enum PairError {
 impl fmt::Display for PairError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            PairError::WrongKinds => "pair material needs a client app and a computer",
+            PairError::WrongKinds => "pair material needs a distinct caller and computer",
             PairError::OtherAccount => "the two members are on different accounts",
             PairError::NotOurs => "the agreement key is neither member's",
         })
@@ -1350,14 +1350,17 @@ impl fmt::Display for PairError {
 
 impl std::error::Error for PairError {}
 
-/// The account pair secret of a client app and a computer (§7.1). `own`
+/// The directional account pair secret of a caller and a computer (§7.1, §17). `own`
 /// is either side's agreement key; both sides get the same secret.
 pub fn pair_secret(
     own: &AgreementKey,
     client: &MemberStatement,
     computer: &MemberStatement,
 ) -> Result<PairSecret, PairError> {
-    if client.kind != AccountKind::ClientApp || computer.kind != AccountKind::Computer {
+    if computer.kind != AccountKind::Computer
+        || client.identity == computer.identity
+        || client.endpoint == computer.endpoint
+    {
         return Err(PairError::WrongKinds);
     }
     if client.account != computer.account {
