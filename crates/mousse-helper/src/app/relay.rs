@@ -322,12 +322,53 @@ async fn resolve(
             addr,
             name: name.clone(),
             front: endpoint.front.clone(),
+            udp_ip: None,
         });
     }
     match (out.is_empty(), fence) {
         (true, Some(e)) => Err(e),
         _ => Ok(out),
     }
+}
+
+/// Through a front, the relay's own IPv4 address (relay observation is
+/// IPv4 only): the first direct endpoint among `endpoints`, which list the
+/// same relay. Each fronted address then observes there (`relay.md` 16).
+pub(super) async fn with_udp_ip(addrs: &mut [RelayAddr], endpoints: &[RelayEndpoint]) {
+    if addrs.iter().all(|a| a.front.is_none()) {
+        return;
+    }
+    let Some(direct) = endpoints.iter().find(|e| e.front.is_none()) else {
+        return;
+    };
+    let ip = match &direct.host {
+        mousse_net_core::relay_endpoint::EndpointHost::Ipv4(ip) => Some(IpAddr::V4(*ip)),
+        mousse_net_core::relay_endpoint::EndpointHost::Ipv6(_) => None,
+        mousse_net_core::relay_endpoint::EndpointHost::Dns(name) => {
+            tokio::net::lookup_host((name.as_str(), direct.port))
+                .await
+                .ok()
+                .and_then(|mut all| all.find(|a| a.is_ipv4()))
+                .map(|a| a.ip())
+        }
+    };
+    for a in addrs.iter_mut().filter(|a| a.front.is_some()) {
+        a.udp_ip = ip;
+    }
+}
+
+/// The endpoints this binding's Plus fleet lists for `relay`.
+fn fleet_endpoints(shared: &Shared, relay: &RelayId) -> Vec<RelayEndpoint> {
+    with_fleet(shared, |fleet| {
+        fleet.by_id.get(relay).map(|r| {
+            r.endpoints
+                .iter()
+                .filter_map(|e| RelayEndpoint::parse(e))
+                .collect()
+        })
+    })
+    .flatten()
+    .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -2290,7 +2331,8 @@ impl RouteTries {
             .tag_is_current()
             .then(|| open_secret(shared, pin, SEALED_JOIN_TAG, entry.join_tag.as_deref()))
             .flatten();
-        let addrs = resolve(shared.caller.addr_policy(), &route.endpoint, false).await?;
+        let mut addrs = resolve(shared.caller.addr_policy(), &route.endpoint, false).await?;
+        with_udp_ip(&mut addrs, &fleet_endpoints(shared, &route.relay)).await;
         if addrs.is_empty() {
             return Err(NetError::Relay(RelayError::Unreachable));
         }
@@ -3516,6 +3558,34 @@ fn end_overlaps(shared: &Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fronted_address_takes_the_relays_direct_ipv4() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let front = RelayEndpoint::parse("wss://front.example/relay-a").unwrap();
+        let fronted = || RelayAddr {
+            addr: "192.0.2.1:443".parse().unwrap(),
+            name: Some("front.example".into()),
+            front: Some("relay-a".into()),
+            udp_ip: None,
+        };
+        let pick = |list: &[&str]| {
+            let eps: Vec<RelayEndpoint> = std::iter::once(front.clone())
+                .chain(list.iter().map(|e| RelayEndpoint::parse(e).unwrap()))
+                .collect();
+            let mut addrs = vec![fronted()];
+            rt.block_on(with_udp_ip(&mut addrs, &eps));
+            addrs[0].udp_ip
+        };
+        assert_eq!(
+            pick(&["203.0.113.5:7000"]),
+            Some("203.0.113.5".parse().unwrap())
+        );
+        assert_eq!(pick(&[]), None);
+        assert_eq!(pick(&["[2001:db8::5]:7000"]), None);
+    }
 
     /// `mousse-keys` enrolls keys for pairing grants only; an account
     /// grant's are derived (docs/account-trust-design.md §7.1).

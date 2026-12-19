@@ -905,12 +905,16 @@ async fn register(
 ) -> Result<TargetLink, RelayError> {
     let threshold = u8::try_from(limits().plus_prefetch_percent()).unwrap_or(50);
     let mut last = RelayError::Unreachable;
-    for endpoint in endpoints(relay) {
+    let all = endpoints(relay);
+    for endpoint in &all {
         // A Plus relay is a peer-supplied destination for nobody: the host
         // registers there, so only public or tailnet addresses (debug
         // builds also take loopback).
-        let addrs = match resolve(shared.caller.addr_policy(), &endpoint, false).await {
-            Ok(a) => a,
+        let addrs = match resolve(shared.caller.addr_policy(), endpoint, false).await {
+            Ok(mut a) => {
+                super::with_udp_ip(&mut a, &all).await;
+                a
+            }
             Err(e) => {
                 last = e;
                 continue;
