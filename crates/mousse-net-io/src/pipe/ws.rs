@@ -686,29 +686,53 @@ pub async fn dial_front(
     segment: &str,
     ws_config: WebSocketConfig,
 ) -> Result<WsPipe<Outer>, NetError> {
+    dial_front_ws(name, addr, &format!("/{segment}"), true, ws_config).await
+}
+
+/// Default WebSocket framing settings for a front pipe (no write buffer;
+/// inner TLS handles its own batching).
+pub fn front_config() -> WebSocketConfig {
+    WebSocketConfig::default().write_buffer_size(0)
+}
+
+/// Dial a WebSocket front at `path` (starting with `/`) on `addr`.
+/// Plain `ws://` is permitted only on loopback in debug builds (for tests).
+pub async fn dial_front_ws(
+    name: &str,
+    addr: SocketAddr,
+    path: &str,
+    secure: bool,
+    ws_config: WebSocketConfig,
+) -> Result<WsPipe<Outer>, NetError> {
+    if !secure && !(cfg!(debug_assertions) && addr.ip().is_loopback()) {
+        return Err(NetError::Refused(format!(
+            "plain ws front goes only to loopback in debug builds, not {addr}"
+        )));
+    }
     super::test_egress::check_ip(addr.ip(), addr.port())?;
     let tcp = TcpStream::connect(addr).await?;
     tcp.set_nodelay(true)?;
-    let server = ServerName::try_from(name.to_string())
-        .map_err(|e| NetError::Refused(format!("front TLS name: {e}")))?;
-    let tls = tokio_rustls::TlsConnector::from(outer_tls()?)
-        .connect(server, tcp)
-        .await?;
-    let host = if addr.port() == 443 {
+    let outer = if secure {
+        let server = ServerName::try_from(name.to_string())
+            .map_err(|e| NetError::Refused(format!("front TLS name: {e}")))?;
+        let tls = tokio_rustls::TlsConnector::from(outer_tls()?)
+            .connect(server, tcp)
+            .await?;
+        Outer::Tls(Box::new(tls))
+    } else {
+        Outer::Plain(tcp)
+    };
+    let scheme = if secure { "wss" } else { "ws" };
+    let default_port = if secure { 443 } else { 80 };
+    let host = if addr.port() == default_port {
         name.to_string()
     } else {
         format!("{name}:{}", addr.port())
     };
-    let request = format!("wss://{host}/{segment}")
+    let request = format!("{scheme}://{host}{path}")
         .into_client_request()
         .map_err(|e| NetError::Refused(format!("front request: {e}")))?;
-    match tokio_tungstenite::client_async_with_config(
-        request,
-        Outer::Tls(Box::new(tls)),
-        Some(ws_config),
-    )
-    .await
-    {
+    match tokio_tungstenite::client_async_with_config(request, outer, Some(ws_config)).await {
         Ok((ws, _)) => Ok(WsPipe::new(ws)),
         Err(WsError::Http(response)) => Err(NetError::Refused(format!(
             "front upgrade refused: {}",
