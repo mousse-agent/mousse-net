@@ -165,18 +165,32 @@ async fn a_punch_gives_a_quic_path_that_carries_the_session() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_quic_initial_echoes_the_host_challenge_without_udp_acks() {
+    initial_without_udp_acks(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_quic_initial_is_retransmitted_without_udp_acks() {
+    initial_without_udp_acks(true).await;
+}
+
+async fn initial_without_udp_acks(drop_initial: bool) {
     let s = setup().await;
-    // The caller can receive the host's challenge, but its standalone
-    // punch pings and ACKs never reach the host.
-    s.caller_punch
-        .socket()
-        .test_refuse(Some(std::io::ErrorKind::PermissionDenied));
-    let (conn, reached) = within(
-        "punch through the Initial",
+    if drop_initial {
+        s.host_punch.test_drop_acks();
+        s.caller_punch.socket().test_drop_initial();
+    } else {
+        // The host has to prove the tuple from the Initial alone.
+        s.caller_punch
+            .socket()
+            .test_refuse(Some(std::io::ErrorKind::PermissionDenied));
+    }
+    let (conn, reached) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
         s.caller_punch
             .punch(&s.caller, &s.relayed, s.host.identity()),
     )
     .await
+    .expect("the Initial path should complete within normal QUIC recovery time")
     .unwrap();
     assert_eq!(reached.timing.dials, 1);
     s.caller.reopened(&conn).unwrap();

@@ -538,6 +538,8 @@ struct Expect {
 /// Test hooks (debug builds only set them).
 #[derive(Default)]
 struct Hooks {
+    #[cfg(debug_assertions)]
+    drop_acks: bool,
     /// Runs inside the critical section that checks the grant and arms.
     in_arm: Option<Box<dyn FnMut() + Send>>,
     /// Runs after the caller's authorization returned, before it is used.
@@ -1271,6 +1273,13 @@ impl Puncher {
         }
     }
 
+    /// Tests: lose the punch ACKs sent by this endpoint.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn test_drop_acks(&self) {
+        lock(&self.hooks).drop_acks = true;
+    }
+
     /// Tests: run `hook` inside the critical section that checks an
     /// offer's grant and arms it. Debug builds only.
     #[cfg(any(test, debug_assertions))]
@@ -1506,7 +1515,10 @@ impl Puncher {
     }
 
     async fn send_outcome(&self, out: PacketOutcome) {
-        for t in [out.reply, out.ping_back].into_iter().flatten() {
+        let reply = out.reply;
+        #[cfg(debug_assertions)]
+        let reply = reply.filter(|_| !lock(&self.hooks).drop_acks);
+        for t in [reply, out.ping_back].into_iter().flatten() {
             self.send(t).await;
         }
     }
@@ -2218,7 +2230,7 @@ impl Puncher {
         // Whether any ping left the socket: only then can "no reply" be said.
         let mut pinged = false;
         loop {
-            // An ordinary ACK can lift the one-datagram limit while the
+            // An ordinary ACK can lift the Initial-only limit while the
             // early dial is still in flight.
             if let Some((to, proof)) = early {
                 if attempt.working().contains(&to) {
@@ -2232,7 +2244,7 @@ impl Puncher {
             } else {
                 None
             };
-            // Prefer working tuples and race at most one early Initial.
+            // Prefer working tuples and race at most one early dial.
             for (to, proof) in working.chain(initial.map(|(to, proof)| (to, Some(proof)))) {
                 if connects.len() >= MAX_PARALLEL_CONNECTS {
                     break;

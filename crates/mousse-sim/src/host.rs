@@ -353,7 +353,7 @@ impl HostDev {
             MuxEvent::Finished { .. } | MuxEvent::Reset { .. } => {
                 self.stream_allowed(sim, conn);
             }
-            MuxEvent::Pong { .. } => {}
+            MuxEvent::Pong { .. } | MuxEvent::StreamRefused { .. } => {}
             MuxEvent::GoAway { code } => {
                 sim.say(
                     self.id,

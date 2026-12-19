@@ -45,9 +45,10 @@ use mousse_net_core::control::{
 };
 use mousse_net_core::grants::Role as GrantRole;
 use mousse_net_core::identity::IdentityPublicKey;
+pub use mousse_net_core::mux::ENGINE_LABEL_PREFIX;
 use mousse_net_core::mux::{
-    decode_frame, frame_type, Frame, Mux, MuxEvent, MuxRole, PriorityClass, StreamError, StreamId,
-    MAX_CONTROL_PAYLOAD,
+    decode_frame, frame_type, Frame, Mux, MuxEvent, MuxRole, OpenRefusal, PriorityClass,
+    StreamError, StreamId, INITIAL_CREDIT, MAX_CONTROL_PAYLOAD,
 };
 use mousse_net_core::pairing::{PairedHost, PairingCode};
 use mousse_net_core::{ConnectionId, ErrorCode, Millis, UnixTime};
@@ -93,7 +94,6 @@ pub(crate) struct DriverLimits {
     dead_path: Duration,
     /// The longest that window grows on a slow path.
     dead_path_max: Duration,
-    stream_caps: [u64; 6],
 }
 
 /// Counters a direct QUIC path reads from its transport (Phase 7 §5.3):
@@ -334,14 +334,6 @@ impl DriverLimits {
             rx_chunk: usize::try_from(io.rx_chunk_bytes()).unwrap_or(usize::MAX),
             dead_path: ms(io.quic_dead_path_ms()),
             dead_path_max: ms(io.quic_dead_path_max_ms()),
-            stream_caps: [
-                io.streams_per_connection(),
-                io.streams_per_endpoint(),
-                io.bot_streams_per_connection(),
-                io.bot_streams_per_endpoint(),
-                io.control_streams_per_connection(),
-                io.engine_streams_per_connection(),
-            ],
         }
     }
 }
@@ -1219,14 +1211,9 @@ pub(crate) fn channel() -> (mpsc::UnboundedSender<Cmd>, mpsc::UnboundedReceiver<
     mpsc::unbounded_channel()
 }
 
-/// Labels of engine-owned streams (wire.md 9.5). They have their own
-/// places, apart from the app's stream caps.
-pub const ENGINE_LABEL_PREFIX: &str = "mousse-";
-
 /// The mux limits of a connection admitted by `streams`: `MAX_PEER_STREAMS`
 /// raised, where it is lower, to every place `streams` gives a connection
-/// (app, bot and engine), so the mux never refuses a peer's open before its
-/// room's cap is looked at. A caller or host may take its admission from
+/// (app, bot, control and engine). A caller or host may take its admission from
 /// another configuration ([`Caller::use_stream_admission`],
 /// [`HostConfig::streams`]); this is where the two meet. Memory stays
 /// bounded: those places are, and the mux holds no stream they refuse.
@@ -1299,13 +1286,17 @@ pub(crate) fn spawn<P: Pipe>(
         shutting: shutting.clone(),
         probe: start.probe.clone().map(Box::new),
     };
-    let mut mux = Mux::with_receive_budget(
-        start.side,
-        start.clock.mono(),
-        &mux_limits(&start.limits, &start.streams),
-        (start.streams.places_per_connection() as u64)
-            .saturating_mul(u64::from(mousse_net_core::mux::INITIAL_CREDIT)),
-    );
+    let now = start.clock.mono();
+    let core_limits = mux_limits(&start.limits, &start.streams);
+    let budgets = start
+        .streams
+        .places_per_room()
+        .map(|places| places as u64 * u64::from(INITIAL_CREDIT));
+    let mut mux = if cfg!(mousse_control = "no-stream-cap") {
+        Mux::with_receive_budget(start.side, now, &core_limits, budgets.into_iter().sum())
+    } else {
+        Mux::with_room_receive_budgets(start.side, now, &core_limits, budgets)
+    };
     if start.probe.is_some() {
         mux.set_pong_wait_ms(quic_pong_wait_ms(&start.limits));
         mux.set_transport_watched();
@@ -1848,6 +1839,7 @@ impl Driver {
                 label,
                 reply,
             } => {
+                let room = Room::of(&label);
                 let result = if let Some(e) = self.refuse_if_expired() {
                     Err(e)
                 } else if self.mux.is_closing() {
@@ -1856,12 +1848,19 @@ impl Driver {
                     ))
                 } else if !self.role.may_open() {
                     Err(NetError::Refused("the connection is not authorized".into()))
-                } else if let Some(permit) = self.admit.try_admit_in(Room::of(&label)) {
-                    self.mux
-                        .open_stream(class, &label)
-                        .map(|id| self.new_stream(id, class, label, permit))
-                        .map_err(stream_err)
+                } else if let Some(permit) = self.admit.try_admit_in(room) {
+                    match self.mux.open_stream(class, &label) {
+                        Ok(id) => Ok(self.new_stream(id, class, label, permit)),
+                        Err(error) => {
+                            drop(permit);
+                            if error == StreamError::StreamLimit {
+                                self.log_stream_refusal(room, class, "receive_budget");
+                            }
+                            Err(stream_err(error))
+                        }
+                    }
                 } else {
+                    self.log_stream_refusal(room, class, "places");
                     Err(NetError::StreamLimit)
                 };
                 let _ = reply.send(result);
@@ -1891,7 +1890,7 @@ impl Driver {
                 let _ = self.mux.reset(stream, code);
                 self.streams.remove(&stream.0);
             }
-            Cmd::Release(stream, n) => self.mux.release(stream, n),
+            Cmd::Release(stream, n) => self.mux.release_at(stream, n, self.clock.mono()),
             Cmd::Discard(stream, n) => self.mux.discard(stream, n),
             Cmd::Control(message) => {
                 if self.refuse_if_expired().is_none() {
@@ -2171,31 +2170,32 @@ impl Driver {
         self.role.check(traffic, message)
     }
 
-    fn log_stream_refusal(&self, room: Room, class: PriorityClass) {
+    fn log_stream_refusal(&self, room: Room, class: PriorityClass, cause: &str) {
         let Some(log) = STREAM_REFUSAL_LOG.get() else {
             return;
         };
         let admission = self.admit.admission();
-        let caps = self.limits.stream_caps;
-        let (index, cap, endpoint_open) = match room {
+        let endpoint_cap = admission.endpoint_cap(room);
+        let room_cap = admission.places_per_room()[room as usize];
+        let (index, cap, limit, endpoint_open) = match room {
             Room::App => {
                 let open = admission.open_streams();
-                if open as u64 >= caps[1] {
-                    (1, "STREAMS_PER_ENDPOINT", Some(open))
+                if let Some(limit) = endpoint_cap.filter(|limit| open >= *limit) {
+                    (1, "STREAMS_PER_ENDPOINT", limit, Some(open))
                 } else {
-                    (0, "STREAMS_PER_CONNECTION", Some(open))
+                    (0, "STREAMS_PER_CONNECTION", room_cap, Some(open))
                 }
             }
             Room::Bot => {
                 let open = admission.bot_streams();
-                if open as u64 >= caps[3] {
-                    (3, "BOT_STREAMS_PER_ENDPOINT", Some(open))
+                if let Some(limit) = endpoint_cap.filter(|limit| open >= *limit) {
+                    (3, "BOT_STREAMS_PER_ENDPOINT", limit, Some(open))
                 } else {
-                    (2, "BOT_STREAMS_PER_CONNECTION", Some(open))
+                    (2, "BOT_STREAMS_PER_CONNECTION", room_cap, Some(open))
                 }
             }
-            Room::Control => (4, "CONTROL_STREAMS_PER_CONNECTION", None),
-            Room::Engine => (5, "OWN_STREAMS_PER_CONNECTION", None),
+            Room::Control => (4, "CONTROL_STREAMS_PER_CONNECTION", room_cap, None),
+            Room::Engine => (5, "OWN_STREAMS_PER_CONNECTION", room_cap, None),
         };
         {
             let mut last = STREAM_REFUSAL_LAST
@@ -2207,9 +2207,11 @@ impl Driver {
             }
             last[index] = Some(now);
         }
+        let (reserved, budget) = self.mux.receive_occupancy(room);
+        let room_open = self.admit.room_open(room);
         log(format!(
-            "stream refused conn_id={} class={class:?} room={room:?} cap={cap} limit={} mux_streams={} endpoint_open={endpoint_open:?}",
-            self.conn_id, caps[index], self.permits.len(),
+            "stream refused conn_id={} class={class:?} room={room:?} cap={cap} limit={limit} mux_streams={} endpoint_open={endpoint_open:?} cause={cause} room_open={room_open} receive_reserved={reserved} receive_budget={budget}",
+            self.conn_id, self.permits.len(),
         ));
     }
 
@@ -2229,15 +2231,29 @@ impl Driver {
                 };
                 let Some(permit) = permit else {
                     self.admit.refused();
-                    self.log_stream_refusal(room, class);
+                    self.log_stream_refusal(room, class, "places");
                     let _ = self.mux.reset(stream, ErrorCode::RefusedStream);
                     return;
                 };
                 let s = self.new_stream(stream, class, label, permit);
                 if self.accept.send(s).is_err() {
                     self.streams.remove(&stream.0);
+                    self.admit.refused();
+                    self.log_stream_refusal(room, class, "receiver_closed");
                     let _ = self.mux.reset(stream, ErrorCode::RefusedStream);
                 }
+            }
+            MuxEvent::StreamRefused {
+                class,
+                room,
+                reason,
+            } => {
+                self.admit.refused();
+                let cause = match reason {
+                    OpenRefusal::ReceiveBudget => "receive_budget",
+                    OpenRefusal::PeerLimit => "peer_limit",
+                };
+                self.log_stream_refusal(room, class, cause);
             }
             MuxEvent::Data { stream, bytes } => {
                 let chunk = self.limits.rx_chunk;
@@ -3293,6 +3309,90 @@ mod tests {
             )
             .await
         );
+    }
+
+    #[tokio::test]
+    async fn grown_app_streams_leave_credit_for_all_other_rooms() {
+        let admission = StreamAdmission::new(&Limits::DEFAULT);
+        let (conn, mut peer, _valve, _clock) = connected_with(3_600, admission.clone()).await;
+        for _ in 0..14 {
+            peer.mux
+                .open_stream(PriorityClass::Bulk, "mousse.blob")
+                .unwrap();
+        }
+        peer.flush().await;
+        let mut app = Vec::new();
+        for _ in 0..14 {
+            app.push(within("App open", conn.accept_stream()).await.unwrap());
+        }
+        let data = vec![0; 64 * 1024];
+        for stream in &mut app {
+            let id = stream.id();
+            for _ in 0..4 {
+                peer.mux.send(id, &data).unwrap();
+                peer.flush().await;
+                let mut read = 0;
+                while read < data.len() {
+                    read += within("App DATA", stream.reader.read())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .len();
+                }
+                assert!(
+                    within(
+                        "App credit",
+                        peer.read_until(|f| matches!(
+                            f, Frame::Credit { stream, .. } if *stream == id
+                        ))
+                    )
+                    .await
+                );
+            }
+        }
+        assert!(
+            peer.mux.send_credit(app[0].id()).unwrap()
+                > u64::from(mousse_net_core::mux::INITIAL_CREDIT)
+        );
+        for label in ["mousse.botrpc", "mousse.hello", "mousse-punch"] {
+            let local = conn
+                .open_stream(PriorityClass::Interactive, label)
+                .await
+                .unwrap();
+            let id = local.id();
+            assert!(
+                within(
+                    "local room open",
+                    peer.read_until(|f| matches!(
+                        f, Frame::Open { stream, .. } if *stream == id
+                    ))
+                )
+                .await
+            );
+            peer.mux
+                .open_stream(PriorityClass::Interactive, label)
+                .unwrap();
+            peer.flush().await;
+            let incoming = within("peer room open", conn.accept_stream())
+                .await
+                .unwrap();
+            assert_eq!(incoming.label(), label);
+        }
+        let extra = peer
+            .mux
+            .open_stream(PriorityClass::Bulk, "mousse.blob")
+            .unwrap();
+        peer.flush().await;
+        assert!(
+            within(
+                "App receive budget refusal",
+                peer.read_until(|f| matches!(
+                    f, Frame::Reset { stream, code: ErrorCode::RefusedStream } if *stream == extra
+                ))
+            )
+            .await
+        );
+        assert_eq!(admission.refused_streams(), 1);
     }
 
     /// A peer splitting its data into one-byte DATA frames while nobody

@@ -33,53 +33,9 @@ use mousse_net_core::identity::IdentityPublicKey;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use crate::conn::ENGINE_LABEL_PREFIX;
+pub use mousse_net_core::mux::{Room, BOT_LABELS, CONTROL_LABELS};
+
 use crate::limits::Limits;
-
-/// Labels of bot streams: a bot's feed and chat subscriptions
-/// (`mousse.botsub`), its calls (`mousse.botrpc`) and its live browser view
-/// (`mousse.botview`). They take places of their own
-/// (`BOT_STREAMS_PER_CONNECTION`, `BOT_STREAMS_PER_ENDPOINT`), so thread
-/// traffic filling the app's caps never refuses a bot's chat, call or view.
-pub const BOT_LABELS: [&str; 3] = ["mousse.botsub", "mousse.botrpc", "mousse.botview"];
-
-/// Labels of the app's control streams: `mousse.hello`, which carries the
-/// app hello, pairing back and the reverse-access exchange, and stays open
-/// as long as the connection. They take places of their own
-/// (`CONTROL_STREAMS_PER_CONNECTION`), so a connection's own hello never
-/// holds one of the places its calls need.
-pub const CONTROL_LABELS: [&str; 1] = ["mousse.hello"];
-
-/// Which places a stream takes, from its label.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Room {
-    /// The app's: `STREAMS_PER_CONNECTION` and `STREAMS_PER_ENDPOINT`.
-    App,
-    /// Bot streams' ([`BOT_LABELS`]): `BOT_STREAMS_PER_CONNECTION` and
-    /// `BOT_STREAMS_PER_ENDPOINT`.
-    Bot,
-    /// The app's control streams' ([`CONTROL_LABELS`]):
-    /// `CONTROL_STREAMS_PER_CONNECTION`.
-    Control,
-    /// Engine streams' (labels starting `mousse-`):
-    /// `OWN_STREAMS_PER_CONNECTION`.
-    Engine,
-}
-
-impl Room {
-    /// The room of a stream labelled `label`.
-    pub fn of(label: &str) -> Self {
-        if label.starts_with(ENGINE_LABEL_PREFIX) {
-            Self::Engine
-        } else if BOT_LABELS.contains(&label) {
-            Self::Bot
-        } else if CONTROL_LABELS.contains(&label) {
-            Self::Control
-        } else {
-            Self::App
-        }
-    }
-}
 
 /// Places taken on all connections of one endpoint.
 #[derive(Debug, Default)]
@@ -160,10 +116,26 @@ impl StreamAdmission {
     /// mux must keep at least this many peer streams, or it would refuse an
     /// open before its room is looked at.
     pub fn places_per_connection(&self) -> usize {
-        self.per_connection
-            .saturating_add(self.bot_per_connection)
-            .saturating_add(self.control_per_connection)
-            .saturating_add(self.engine_per_connection)
+        self.places_per_room()
+            .into_iter()
+            .fold(0, usize::saturating_add)
+    }
+
+    pub(crate) fn places_per_room(&self) -> [usize; 4] {
+        [
+            self.per_connection,
+            self.bot_per_connection,
+            self.control_per_connection,
+            self.engine_per_connection,
+        ]
+    }
+
+    pub(crate) fn endpoint_cap(&self, room: Room) -> Option<usize> {
+        match room {
+            Room::App => Some(self.per_endpoint),
+            Room::Bot => Some(self.bot_per_endpoint),
+            Room::Control | Room::Engine => None,
+        }
     }
 
     /// Every connection's version decision from now on, in the order they
@@ -272,6 +244,16 @@ pub(crate) struct ConnStreams {
 }
 
 impl ConnStreams {
+    pub(crate) fn room_open(&self, room: Room) -> usize {
+        match room {
+            Room::App => &self.open,
+            Room::Bot => &self.bot_open,
+            Room::Control => &self.control_open,
+            Room::Engine => &self.engine_open,
+        }
+        .load(Ordering::Relaxed)
+    }
+
     /// A place in `room`, if its caps allow it.
     pub(crate) fn try_admit_in(&self, room: Room) -> Option<Arc<StreamPermit>> {
         match room {
