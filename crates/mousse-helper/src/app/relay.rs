@@ -321,6 +321,7 @@ async fn resolve(
         out.push(RelayAddr {
             addr,
             name: name.clone(),
+            front: endpoint.front.clone(),
         });
     }
     match (out.is_empty(), fence) {

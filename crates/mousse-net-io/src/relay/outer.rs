@@ -53,6 +53,66 @@ pub struct RelayAddr {
     pub addr: SocketAddr,
     /// The DNS name it was resolved from, if any.
     pub name: Option<String>,
+    /// The WebSocket front's path segment (`relay.md` 16): `addr` and
+    /// `name` are then the front's, and the relay's TLS runs inside the
+    /// front's WebSocket.
+    pub front: Option<String>,
+}
+
+/// The byte stream under the relay's TLS: TCP to the relay, or a
+/// WebSocket front's binary messages.
+pub enum RelayIo {
+    /// Straight to the relay.
+    Tcp(TcpStream),
+    /// Through a front.
+    Front(Box<crate::pipe::ws::WsPipe<crate::pipe::ws::Outer>>),
+}
+
+impl AsyncRead for RelayIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Front(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for RelayIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Front(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Self::Front(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Front(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+/// The front's WebSocket limits: room for a full TLS record per message.
+fn front_ws_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(WS_MESSAGE_MAX + 1024))
+        .max_frame_size(Some(WS_MESSAGE_MAX + 1024))
 }
 
 /// The WebSocket limits on every relay connection.
@@ -138,7 +198,7 @@ fn client_config(pin: RelayId) -> Result<Arc<ClientConfig>, RelayError> {
     Ok(Arc::new(config))
 }
 
-type ClientTls = tokio_rustls::client::TlsStream<TcpStream>;
+type ClientTls = tokio_rustls::client::TlsStream<RelayIo>;
 
 /// One outer connection to a relay, before it is spliced: relay messages
 /// one per WebSocket message.
@@ -195,10 +255,26 @@ impl RelayLink<ClientTls> {
         relay: RelayId,
         observe: bool,
     ) -> Result<Self, RelayError> {
-        let tcp = TcpStream::connect(addr.addr)
-            .await
-            .map_err(RelayError::Io)?;
-        tcp.set_nodelay(true).map_err(RelayError::Io)?;
+        // Through a front the relay's IP is not known, so there is no UDP
+        // address to observe on: speak version 1.
+        let observe = observe && addr.front.is_none();
+        let io = match (&addr.front, &addr.name) {
+            (Some(segment), Some(front)) => RelayIo::Front(Box::new(
+                crate::pipe::ws::dial_front(front, addr.addr, segment, front_ws_config())
+                    .await
+                    .map_err(|e| RelayError::Upgrade(e.to_string()))?,
+            )),
+            (Some(_), None) => {
+                return Err(RelayError::Upgrade("a relay front needs a DNS name".into()))
+            }
+            (None, _) => {
+                let tcp = TcpStream::connect(addr.addr)
+                    .await
+                    .map_err(RelayError::Io)?;
+                tcp.set_nodelay(true).map_err(RelayError::Io)?;
+                RelayIo::Tcp(tcp)
+            }
+        };
         let name = match &addr.name {
             Some(name) => {
                 ServerName::try_from(name.clone()).map_err(|e| RelayError::Tls(e.to_string()))?
@@ -206,7 +282,7 @@ impl RelayLink<ClientTls> {
             None => ServerName::IpAddress(addr.addr.ip().into()),
         };
         let tls = TlsConnector::from(client_config(relay)?)
-            .connect(name, tcp)
+            .connect(name, io)
             .await
             .map_err(|e| {
                 let text = e.to_string();

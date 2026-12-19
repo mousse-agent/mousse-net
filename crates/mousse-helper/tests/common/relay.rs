@@ -218,6 +218,7 @@ impl TestRelay {
         let addr = RelayAddr {
             addr: self.front,
             name: None,
+            front: None,
         };
         self.rt
             .block_on(dial_call(
