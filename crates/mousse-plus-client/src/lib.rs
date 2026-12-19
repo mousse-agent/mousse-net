@@ -89,6 +89,24 @@ pub fn check_plus_front_url(text: &str) -> Result<String, String> {
     if path.is_empty() || path.contains(['?', '#', ' ']) {
         return Err("needs a non-empty path without query or fragment".into());
     }
+    // Validate IPv6 brackets and optional port upfront so startup env checks
+    // reject malformed authorities immediately.
+    if let Some(v6) = authority.strip_prefix('[') {
+        let (h, after) = v6.split_once(']').ok_or("bad IPv6 address")?;
+        if h.is_empty() {
+            return Err("invalid host".into());
+        }
+        if let Some(p) = after.strip_prefix(':') {
+            p.parse::<u16>().map_err(|_| "bad port")?;
+        } else if !after.is_empty() {
+            return Err("invalid host".into());
+        }
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return Err("invalid host".into());
+        }
+        p.parse::<u16>().map_err(|_| "bad port")?;
+    }
     match scheme {
         "wss" => Ok(text.to_owned()),
         "ws" if cfg!(debug_assertions) && is_loopback_authority(authority) => Ok(text.to_owned()),

@@ -508,20 +508,35 @@ impl Transport {
             .as_ref()
             .ok_or_else(|| TransportError::Io("no Plus front configured".into()))?;
         let io = |e: std::io::Error| TransportError::Io(e.to_string());
-        let addr = tokio::net::lookup_host((front.host.as_str(), front.port))
+        let addrs: Vec<_> = tokio::net::lookup_host((front.host.as_str(), front.port))
             .await
             .map_err(io)?
-            .next()
-            .ok_or_else(|| TransportError::Io("front host did not resolve".into()))?;
-        let pipe = ws::dial_front_ws(
-            &front.host,
-            addr,
-            &front.path,
-            front.tls,
-            ws::front_config(),
-        )
-        .await
-        .map_err(|e| TransportError::Io(e.to_string()))?;
+            .collect();
+        if addrs.is_empty() {
+            return Err(TransportError::Io("front host did not resolve".into()));
+        }
+        let mut last_err = None;
+        let mut pipe = None;
+        for addr in addrs {
+            match ws::dial_front_ws(
+                &front.host,
+                addr,
+                &front.path,
+                front.tls,
+                ws::front_config(),
+            )
+            .await
+            {
+                Ok(p) => {
+                    pipe = Some(p);
+                    break;
+                }
+                Err(e) => last_err = Some(TransportError::Io(e.to_string())),
+            }
+        }
+        let pipe = pipe.ok_or_else(|| {
+            last_err.unwrap_or_else(|| TransportError::Io("front unreachable".into()))
+        })?;
         match &self.tls {
             None => Ok(Conn::FrontPlain(Box::new(pipe))),
             Some(config) => {
@@ -820,11 +835,29 @@ mod tests {
         assert!(FrontUrl::parse("wss://front.example").is_err());
         assert!(FrontUrl::parse("wss://front.example/").is_err());
         assert!(FrontUrl::parse("wss://front.example/plus?x=1").is_err());
+        assert!(FrontUrl::parse("wss://front.example:99999/plus").is_err());
+        assert!(FrontUrl::parse("wss://front.example:abc/plus").is_err());
+        assert!(FrontUrl::parse("wss://[::1/plus").is_err());
         assert!(FrontUrl::parse("ws://front.example/plus").is_err());
         assert_eq!(
             FrontUrl::parse("ws://127.0.0.1:9000/plus").is_ok(),
             cfg!(debug_assertions)
         );
+        if cfg!(debug_assertions) {
+            let v6 = FrontUrl::parse("ws://[::1]:9000/plus").unwrap();
+            assert_eq!(
+                (v6.host.as_str(), v6.port, v6.path.as_str()),
+                ("::1", 9000, "/plus")
+            );
+            let origin = Origin::parse("http://127.0.0.1:9001").unwrap();
+            let wss_front = FrontUrl::parse("wss://front.example/plus").unwrap();
+            let t = Transport::new_with_front(origin, &crate::Settings::default(), Some(wss_front))
+                .unwrap();
+            assert!(
+                t.front.is_none(),
+                "wss front must be ignored for plain http origin"
+            );
+        }
     }
 
     /// Spawn a local `ws://` front server that pipes binary frames to a

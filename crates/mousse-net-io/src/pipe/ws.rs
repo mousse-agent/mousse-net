@@ -724,10 +724,15 @@ pub async fn dial_front_ws(
     };
     let scheme = if secure { "wss" } else { "ws" };
     let default_port = if secure { 443 } else { 80 };
-    let host = if addr.port() == default_port {
-        name.to_string()
+    let authority_host = if name.contains(':') && !name.starts_with('[') {
+        format!("[{name}]")
     } else {
-        format!("{name}:{}", addr.port())
+        name.to_string()
+    };
+    let host = if addr.port() == default_port {
+        authority_host
+    } else {
+        format!("{authority_host}:{}", addr.port())
     };
     let request = format!("{scheme}://{host}{path}")
         .into_client_request()
