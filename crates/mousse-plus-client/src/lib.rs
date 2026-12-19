@@ -71,6 +71,32 @@ pub fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
+/// Default Cloudflare Worker front for reaching Plus API when direct TCP/TLS fails.
+pub const DEFAULT_PLUS_FRONT_URL: &str = "wss://mousse-relay-front.bvsrao365.workers.dev/plus";
+
+/// A Plus front URL: `wss://host[:port]/path` (at least one path segment).
+/// Debug builds also take `ws://` to a loopback host, for tests.
+pub fn check_plus_front_url(text: &str) -> Result<String, String> {
+    let (scheme, rest) = text
+        .split_once("://")
+        .ok_or_else(|| "needs wss://host/path".to_string())?;
+    let (authority, path) = rest
+        .split_once('/')
+        .ok_or_else(|| "needs a path such as /plus".to_string())?;
+    if authority.is_empty() || authority.contains(['?', '#', '@', ' ']) {
+        return Err("invalid host".into());
+    }
+    if path.is_empty() || path.contains(['?', '#', ' ']) {
+        return Err("needs a non-empty path without query or fragment".into());
+    }
+    match scheme {
+        "wss" => Ok(text.to_owned()),
+        "ws" if cfg!(debug_assertions) && is_loopback_authority(authority) => Ok(text.to_owned()),
+        "ws" => Err("must use wss (ws only on loopback, in debug builds)".into()),
+        _ => Err("must use wss".into()),
+    }
+}
+
 /// A Plus URL: an `https://host[:port]` origin with no path. Debug builds
 /// also take `http://` to a loopback host, for the test stand-in.
 pub fn check_plus_url(text: &str) -> Result<String, String> {

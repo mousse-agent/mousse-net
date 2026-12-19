@@ -546,10 +546,29 @@ impl Plus {
         log: Log,
         events: mpsc::UnboundedSender<Json>,
     ) -> Result<Option<Arc<Self>>, String> {
+        Self::open_with_front(url, None, dir, clock, keys, settings, log, events)
+    }
+
+    /// As [`Self::open`], with an optional WebSocket front URL for falling
+    /// back when direct TCP/TLS to Plus fails during connect/handshake.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_front(
+        url: Option<&str>,
+        front_url: Option<&str>,
+        dir: &Path,
+        clock: Arc<dyn Clock>,
+        keys: Box<dyn PlusKeyStore>,
+        settings: Settings,
+        log: Log,
+        events: mpsc::UnboundedSender<Json>,
+    ) -> Result<Option<Arc<Self>>, String> {
         let Some(url) = url else {
             return Ok(None);
         };
-        let transport = Transport::new(Origin::parse(url)?, &settings)?;
+        let front = front_url
+            .map(crate::http::FrontUrl::parse)
+            .transpose()?;
+        let transport = Transport::new_with_front(Origin::parse(url)?, &settings, front)?;
         let plus = Arc::new(Self {
             dir: dir.to_path_buf(),
             transport,
