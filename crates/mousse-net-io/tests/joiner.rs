@@ -561,3 +561,62 @@ async fn a_search_that_cannot_start_is_not_nothing_to_try() {
     assert!(matches!(err, NetError::Signer(_)), "{err}");
     assert_eq!(tried, None);
 }
+
+/// A host that refuses one route with `ROUTE_NOT_ALLOWED` (the device's
+/// grant does not allow that way) is not refusing the device: the search
+/// skips that route's way and gets in on the next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_route_the_grant_does_not_allow_is_skipped_not_the_host() {
+    // Control `route-refusal-ends-search` ends the search at the refusal.
+    use mousse_net_core::route_select::{Way, WaySet};
+    use mousse_net_io::caller::{route_refused, Search};
+    use mousse_net_io::pipe::{AddrPolicy, LocalRoute};
+    let mut host = TestHost::start(new_signer()).await;
+    let mut caller = new_caller(new_signer());
+    drop(pair(&caller, &mut host, "laptop").await);
+    let g = host.host.grants()[0].clone();
+    host.host
+        .set_ways(g.id, g.revision, WaySet::only(Way::Tailscale))
+        .unwrap();
+    // A second listener of the same host, whose connections come in on the
+    // tailnet.
+    let tail = tokio::net::TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let tail_addr = tail.local_addr().unwrap();
+    let accepting = host.host.clone();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = tail.accept().await {
+            let accepting = accepting.clone();
+            tokio::spawn(async move {
+                if let Ok(conn) = accepting.accept(tcp, Way::Tailscale).await {
+                    serve_echo(conn, Arc::new(std::sync::atomic::AtomicUsize::new(0))).await;
+                }
+            });
+        }
+    });
+    caller.use_addr_policy(
+        AddrPolicy::debug()
+            .with_class_map(&format!("{}=tailnet", tail_addr.port()))
+            .unwrap(),
+    );
+    let lan = LocalRoute::from_route(host.route()).unwrap();
+    let tailnet =
+        LocalRoute::from_route(parse_route(&format!("tcp://{tail_addr}")).unwrap()).unwrap();
+    // The LAN alone: refused, and only that route.
+    let err = within(
+        "search",
+        caller.search(Search::of(vec![lan.clone()]), host.identity()),
+    )
+    .await
+    .unwrap_err();
+    assert!(route_refused(&err), "{err}");
+    // The LAN first (its head start), then the tailnet, which gets in.
+    let (conn, reached) = within(
+        "search",
+        caller.search(Search::of(vec![lan, tailnet.clone()]), host.identity()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reached.route, tailnet);
+    open_echo(&conn).await;
+    host.stop().await;
+}

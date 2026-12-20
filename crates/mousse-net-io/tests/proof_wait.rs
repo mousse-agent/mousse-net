@@ -225,7 +225,11 @@ async fn proof_at(host: &TestHost, elapsed: u64) -> ErrorCode {
         .unwrap();
     let (hosts, callers) = tokio::io::duplex(1 << 16);
     let accepting = host.host.clone();
-    let accept = tokio::spawn(async move { accepting.accept(hosts).await });
+    let accept = tokio::spawn(async move {
+        accepting
+            .accept(hosts, mousse_net_core::route_select::Way::Lan)
+            .await
+    });
     let (stream, _) = tls::connect(
         callers,
         &cert,

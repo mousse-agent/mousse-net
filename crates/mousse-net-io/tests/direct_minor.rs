@@ -30,7 +30,11 @@ async fn a_join_direct_on_a_minor_3_connection_is_a_protocol_error() {
         .unwrap();
     let (hosts, callers) = tokio::io::duplex(1 << 16);
     let accepting = host.host.clone();
-    let accept = tokio::spawn(async move { accepting.accept(hosts).await });
+    let accept = tokio::spawn(async move {
+        accepting
+            .accept(hosts, mousse_net_core::route_select::Way::Lan)
+            .await
+    });
     let (stream, _) = tls::connect(
         callers,
         &cert,

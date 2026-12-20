@@ -82,7 +82,10 @@ fn quic_host_with(host: &TestHost, caller_pin: OuterPin, hold: bool) -> QuicHost
                     let Ok(pipe) = QuicPipe::accept(conn).await else {
                         return;
                     };
-                    if let Ok(conn) = inner.accept_admitted(pipe, slot).await {
+                    if let Ok(conn) = inner
+                        .accept_admitted(pipe, slot, mousse_net_core::route_select::Way::Quic)
+                        .await
+                    {
                         serve_echo(conn, Arc::new(AtomicUsize::new(0))).await;
                     }
                 });
@@ -128,6 +131,7 @@ async fn step1_and_a_mux_stream_run_over_quic() {
     let mut host = TestHost::start(new_signer()).await;
     let caller = new_caller(new_signer());
     drop(pair(&caller, &mut host, "laptop").await);
+    allow_every_way(&host.host);
 
     let caller_key = OuterKey::generate();
     let qhost = quic_host(&host, caller_key.pin());
@@ -174,6 +178,7 @@ async fn a_closed_quic_connection_leaves_one_summary_tagged_with_its_conn_id() {
     let mut host = TestHost::start(new_signer()).await;
     let caller = new_caller(new_signer());
     drop(pair(&caller, &mut host, "laptop").await);
+    allow_every_way(&host.host);
     let caller_key = OuterKey::generate();
     let qhost = quic_host(&host, caller_key.pin());
     let socket = loopback_socket();
@@ -377,6 +382,7 @@ async fn a_source_is_bound_to_its_attempts_key() {
     let mut host = TestHost::start(new_signer()).await;
     let caller = new_caller(new_signer());
     drop(pair(&caller, &mut host, "laptop").await);
+    allow_every_way(&host.host);
     let key_a = OuterKey::generate();
     let key_b = OuterKey::generate();
     let qhost = quic_host(&host, key_a.pin());

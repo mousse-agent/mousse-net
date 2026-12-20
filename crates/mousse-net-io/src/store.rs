@@ -29,10 +29,11 @@ use std::sync::{Arc, Mutex};
 
 use mousse_net_core::account::{AccountId, EndpointId};
 use mousse_net_core::grants::{
-    AccountChoice, Denial, Grant, GrantId, GrantSource, GrantTable, OwnerRef, Role,
+    AccountChoice, ComputerWays, Denial, Grant, GrantId, GrantSource, GrantTable, OwnerRef, Role,
 };
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::pairing::{InvitationId, JoinerRecord};
+use mousse_net_core::route_select::WaySet;
 use mousse_net_core::UnixTime;
 use serde::{Deserialize, Serialize};
 
@@ -216,6 +217,16 @@ struct GrantRecord {
     /// written before roles could be edited, and for revision 1.
     #[serde(default = "first_revision", skip_serializing_if = "is_first_revision")]
     revision: u64,
+    /// The ways the device may come in on (`Way::name`s, in order).
+    /// Absent in files written before grants had ways: such a grant loads
+    /// with every way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ways: Option<Vec<String>>,
+}
+
+/// The ways of a stored list; `None` when it is not a valid one.
+fn ways_of(names: &[String]) -> Option<WaySet> {
+    WaySet::from_names(names.iter().map(String::as_str)).ok()
 }
 
 fn first_revision() -> u64 {
@@ -253,6 +264,11 @@ struct GrantFile {
     /// only account state kept here. An older helper ignores them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     account_choices: Vec<AccountChoiceRecord>,
+    /// The owner's ways for automatic links to the account's other
+    /// computers ([`mousse_net_core::grants::ComputerWays`]). Absent when
+    /// there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    computer_ways: Vec<ComputerWaysRecord>,
     /// Detect the retired automatic approval setting when loading older files.
     #[serde(flatten, skip_serializing)]
     legacy_fields: HashMap<String, serde_json::Value>,
@@ -284,6 +300,19 @@ struct AccountChoiceRecord {
     /// first grant, and in files of older helpers, which drop it on save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grant: Option<u64>,
+    /// The ways the phone may come in on here. Absent in files written
+    /// before choices had ways: the phone default (lan, quic, relay).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ways: Option<Vec<String>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ComputerWaysRecord {
+    identity: String,
+    account: String,
+    /// The other computer's endpoint on the account.
+    endpoint: String,
+    ways: Vec<String>,
 }
 
 /// An enrollment the host is saving.
@@ -403,6 +432,16 @@ fn file_of(table: &GrantTable) -> GrantFile {
                 via: c.via.map(|v| hex(&v.0)),
                 intent: c.intent.map(|i| hex(&i)),
                 grant: c.grant.map(|g| g.0),
+                ways: Some(names_of(c.ways)),
+            })
+            .collect(),
+        computer_ways: table
+            .computer_ways()
+            .map(|c| ComputerWaysRecord {
+                identity: hex(c.identity.as_bytes()),
+                account: hex(&c.account.0),
+                endpoint: hex(&c.endpoint.0),
+                ways: names_of(c.ways),
             })
             .collect(),
         legacy_fields: HashMap::new(),
@@ -590,7 +629,12 @@ fn record_of(g: &Grant) -> GrantRecord {
         enrolled_by: g.enrolled_by.map(|i| hex(&i.0)),
         direct: g.direct,
         revision: g.revision,
+        ways: Some(names_of(g.ways)),
     }
+}
+
+fn names_of(ways: WaySet) -> Vec<String> {
+    ways.names().into_iter().map(str::to_owned).collect()
 }
 
 /// The table in `file`, read from `origin`.
@@ -612,6 +656,11 @@ fn table_of(file: GrantFile, origin: &Path) -> Result<GrantTable, NetError> {
             identity: identity_from_hex(&g.identity)?,
             name: g.name,
             role: Role::new(&g.role).map_err(|_| bad("role"))?,
+            ways: match &g.ways {
+                // A grant stored before grants had ways: every way.
+                None => WaySet::ALL,
+                Some(names) => ways_of(names).ok_or_else(|| bad("grant ways"))?,
+            },
             // Revision 0 is refused by `GrantTable::restore`.
             revision: g.revision,
             source: GrantSource::Local,
@@ -665,6 +714,11 @@ fn table_of(file: GrantFile, origin: &Path) -> Result<GrantTable, NetError> {
                     .ok_or_else(|| bad("account choice endpoint"))?,
             ),
             role: Role::new(&c.role).map_err(|_| bad("account choice role"))?,
+            ways: match &c.ways {
+                // A choice stored before choices had ways: the default.
+                None => WaySet::ACCOUNT_PHONE,
+                Some(names) => ways_of(names).ok_or_else(|| bad("account choice ways"))?,
+            },
             chosen_at: UnixTime(c.chosen_at),
             via: match c.via {
                 None => None,
@@ -694,6 +748,19 @@ fn table_of(file: GrantFile, origin: &Path) -> Result<GrantTable, NetError> {
         .map_err(|e| NetError::Store(format!("{}: {e}", origin.display())))?;
     table
         .restore_account(choices)
+        .map_err(|e| NetError::Store(format!("{}: {e}", origin.display())))?;
+    let mut computer_ways = Vec::with_capacity(file.computer_ways.len());
+    for c in file.computer_ways {
+        let id16 = |text: &str| -> Option<[u8; 16]> { unhex(text).ok()?.try_into().ok() };
+        computer_ways.push(ComputerWays {
+            identity: identity_from_hex(&c.identity)?,
+            account: AccountId(id16(&c.account).ok_or_else(|| bad("computer ways account"))?),
+            endpoint: EndpointId(id16(&c.endpoint).ok_or_else(|| bad("computer ways endpoint"))?),
+            ways: ways_of(&c.ways).ok_or_else(|| bad("computer ways"))?,
+        });
+    }
+    table
+        .restore_computer_ways(computer_ways)
         .map_err(|e| NetError::Store(format!("{}: {e}", origin.display())))?;
     table.set_account_accept_shared(file.account_accept_shared.unwrap_or(true));
     Ok(table)
@@ -1437,16 +1504,27 @@ mod tests {
             identity,
             name: "phone".into(),
             role: Role::new("viewer").unwrap(),
+            ways: mousse_net_core::route_select::WaySet::ALL,
             authorizing_owner: OwnerRef::from_bytes([7; 16]),
             expires_at: None,
             enrolled_by: Some(InvitationId([9; 16])),
         };
         let (committed, _) = table
-            .add_provisional(direct(a), mousse_net_core::ConnectionId(1), UnixTime(100))
+            .add_provisional(
+                direct(a),
+                mousse_net_core::ConnectionId(1),
+                mousse_net_core::route_select::Way::Lan,
+                UnixTime(100),
+            )
             .unwrap();
         table.commit(committed, UnixTime(100)).unwrap();
         let (provisional, _) = table
-            .add_provisional(direct(b), mousse_net_core::ConnectionId(2), UnixTime(100))
+            .add_provisional(
+                direct(b),
+                mousse_net_core::ConnectionId(2),
+                mousse_net_core::route_select::Way::Lan,
+                UnixTime(100),
+            )
             .unwrap();
         store.save(&table).unwrap();
         let back = store.load().unwrap();
@@ -1614,6 +1692,88 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Ways are stored with grants, account choices and automatic
+    /// computer links. A file from before ways loads its grants with every
+    /// way and its account choices with the phone default.
+    #[test]
+    fn ways_survive_a_save_and_load_and_old_files_get_defaults() {
+        use mousse_net_core::account::{AccountId, EndpointId};
+        use mousse_net_core::route_select::{Way, WaySet};
+        let dir = temp_dir("ways");
+        let store = GrantStore::in_dir(&dir);
+        let phone = SoftwareKey::generate(&mut os_rng()).public_key();
+        let computer = SoftwareKey::generate(&mut os_rng()).public_key();
+        let laptop = SoftwareKey::generate(&mut os_rng()).public_key();
+        let tunnel = WaySet::only(Way::Tunnel);
+        let edited = WaySet::of(&[Way::Lan, Way::Tunnel, Way::Relay]);
+        let mut table = GrantTable::new();
+        let (gid, _) = table
+            .add(
+                NewGrant {
+                    identity: laptop,
+                    name: "laptop".into(),
+                    role: Role::owner(),
+                    ways: tunnel,
+                    authorizing_owner: OwnerRef::from_bytes([7; 16]),
+                    expires_at: None,
+                    enrolled_by: None,
+                },
+                UnixTime(100),
+            )
+            .unwrap();
+        table
+            .restore_account(vec![AccountChoice {
+                identity: phone,
+                account: AccountId([1; 16]),
+                endpoint: EndpointId([2; 16]),
+                role: Role::owner(),
+                ways: edited,
+                chosen_at: UnixTime(100),
+                via: None,
+                intent: None,
+                grant: None,
+            }])
+            .unwrap();
+        table
+            .restore_computer_ways(vec![ComputerWays {
+                identity: computer,
+                account: AccountId([1; 16]),
+                endpoint: EndpointId([3; 16]),
+                ways: WaySet::of(&[Way::Lan, Way::Ssh]),
+            }])
+            .unwrap();
+        store.save(&table).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.get(gid).unwrap().ways, tunnel);
+        assert_eq!(loaded.account_choices().next().unwrap().ways, edited);
+        assert_eq!(
+            loaded.computer_ways().next().unwrap().ways,
+            WaySet::of(&[Way::Lan, Way::Ssh])
+        );
+        let text = fs::read_to_string(dir.join("grants.json")).unwrap();
+        let mut file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(file["grants"][0]["ways"], serde_json::json!(["tunnel"]));
+        // An older file: no ways anywhere.
+        for g in file["grants"].as_array_mut().unwrap() {
+            g.as_object_mut().unwrap().remove("ways");
+        }
+        for c in file["account_choices"].as_array_mut().unwrap() {
+            c.as_object_mut().unwrap().remove("ways");
+        }
+        fs::write(dir.join("grants.json"), file.to_string()).unwrap();
+        let old = store.load().unwrap();
+        assert_eq!(old.get(gid).unwrap().ways, WaySet::ALL);
+        assert_eq!(
+            old.account_choices().next().unwrap().ways,
+            WaySet::ACCOUNT_PHONE
+        );
+        // A list that is not one of ways is refused.
+        file["grants"][0]["ways"] = serde_json::json!(["wifi"]);
+        fs::write(dir.join("grants.json"), file.to_string()).unwrap();
+        assert!(store.load().is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn grants_survive_a_save_and_load() {
         let dir = temp_dir("grants");
@@ -1628,6 +1788,7 @@ mod tests {
                     identity: a,
                     name: "laptop".into(),
                     role: Role::owner(),
+                    ways: mousse_net_core::route_select::WaySet::ALL,
                     authorizing_owner: OwnerRef::from_bytes([7; 16]),
                     expires_at: Some(UnixTime(9_999)),
                     enrolled_by: Some(InvitationId([9; 16])),
@@ -1695,6 +1856,7 @@ mod tests {
             identity,
             name: "tablet".into(),
             role: Role::new(role).unwrap(),
+            ways: mousse_net_core::route_select::WaySet::ALL,
             authorizing_owner: OwnerRef::from_bytes([1; 16]),
             expires_at: None,
             enrolled_by: None,
@@ -1823,6 +1985,7 @@ mod tests {
             identity,
             name: "phone".into(),
             role: Role::owner(),
+            ways: mousse_net_core::route_select::WaySet::ALL,
             authorizing_owner: OwnerRef::from_bytes([1; 16]),
             expires_at: None,
             enrolled_by: None,
@@ -2017,6 +2180,7 @@ mod tests {
             identity,
             name: name.into(),
             role: Role::owner(),
+            ways: mousse_net_core::route_select::WaySet::ALL,
             authorizing_owner: OwnerRef::from_bytes([1; 16]),
             expires_at: None,
             enrolled_by: Some(InvitationId([invitation; 16])),

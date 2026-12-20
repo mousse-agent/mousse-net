@@ -61,7 +61,16 @@ impl QuicListener {
                     tokio::spawn(async move {
                         let (conn, (), slot, _hold) = admitted.accept().await.unwrap();
                         let pipe = QuicPipe::accept(conn).await.unwrap();
-                        serve(host.accept_admitted(pipe, slot).await.unwrap()).await;
+                        serve(
+                            host.accept_admitted(
+                                pipe,
+                                slot,
+                                mousse_net_core::route_select::Way::Lan,
+                            )
+                            .await
+                            .unwrap(),
+                        )
+                        .await;
                     });
                 }
             }
@@ -113,9 +122,13 @@ async fn listen(host: Host, tls: Option<TlsAcceptor>) -> SocketAddr {
                     let pipe = ws::accept(outer, &IoLimits::DEFAULT, || false)
                         .await
                         .unwrap();
-                    host.accept(pipe).await.unwrap()
+                    host.accept(pipe, mousse_net_core::route_select::Way::Lan)
+                        .await
+                        .unwrap()
                 } else {
-                    host.accept(tcp).await.unwrap()
+                    host.accept(tcp, mousse_net_core::route_select::Way::Lan)
+                        .await
+                        .unwrap()
                 };
                 serve(conn).await;
             });

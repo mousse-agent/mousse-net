@@ -165,6 +165,7 @@ impl TestHost {
                 DirectInvitationParams {
                     role: Role::owner(),
                     authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
+                    way: mousse_net_core::route_select::Way::Lan,
                     grant_expires_at: None,
                 },
                 now(&clock),
@@ -380,7 +381,14 @@ async fn serve(
         let conn = st.next_conn;
         st.next_conn += 1;
         let t = now(&clock);
-        let gate = ConnectionGate::open(ConnectionId(conn), peer, &mut st.grants, t, clock.mono());
+        let gate = ConnectionGate::open(
+            ConnectionId(conn),
+            peer,
+            mousse_net_core::authz::Arrival::on(mousse_net_core::route_select::Way::Lan),
+            &mut st.grants,
+            t,
+            clock.mono(),
+        );
         let live = matches!(gate.state(), mousse_net_core::authz::GateState::Live { .. });
         st.conns.insert(
             conn,
@@ -501,6 +509,7 @@ fn on_message(
             &lookup,
             &name,
             recovery,
+            mousse_net_core::route_select::Way::Lan,
             &mut st.grants,
             t,
         ),

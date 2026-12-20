@@ -113,13 +113,15 @@ async fn current_dials_expose_the_role_of_the_authenticated_grant() {
                 "caller".into(),
                 None,
                 Some(role.clone()),
+                mousse_net_core::route_select::WaySet::ALL,
             )
             .unwrap();
         let (hosts, callers) = tokio::io::duplex(1 << 16);
         let caller = new_caller_with_clock(signer, host.clock.clone());
         let (accepted, dialled) = within("current handshake", async {
             tokio::join!(
-                host.host.accept(hosts),
+                host.host
+                    .accept(hosts, mousse_net_core::route_select::Way::Lan),
                 caller.dial(callers, host.identity())
             )
         })
@@ -140,7 +142,12 @@ async fn a_minor_5_caller_is_refused_before_authorization() {
     let host = TestHost::start(new_signer()).await;
     let signer = new_signer();
     host.host
-        .add_grant(signer.public_key(), "caller".into(), None)
+        .add_grant(
+            signer.public_key(),
+            "caller".into(),
+            None,
+            mousse_net_core::route_select::WaySet::ALL,
+        )
         .unwrap();
     let cert = CertManager::new(signer, host.clock.clone())
         .current()
@@ -148,7 +155,8 @@ async fn a_minor_5_caller_is_refused_before_authorization() {
     let (hosts, callers) = tokio::io::duplex(1 << 16);
     let (accepted, connected) = within("minor 5 TLS", async {
         tokio::join!(
-            host.host.accept(hosts),
+            host.host
+                .accept(hosts, mousse_net_core::route_select::Way::Lan),
             tls::connect(
                 callers,
                 &cert,

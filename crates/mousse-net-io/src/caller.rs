@@ -575,6 +575,37 @@ pub fn route_rank(policy: &AddrPolicy, route: &LocalRoute) -> Option<usize> {
     route_way(policy, route).map(way_rank)
 }
 
+/// Whether `e` is a host refusing the route it was reached on, and only
+/// that route (`ROUTE_NOT_ALLOWED`: its grant for this device does not
+/// allow that way). A dialer skips the route and tries its next one; the
+/// host itself is not refusing the device.
+pub fn route_refused(e: &NetError) -> bool {
+    matches!(
+        e,
+        NetError::Closed(CloseReason::Peer(ErrorCode::RouteNotAllowed))
+    )
+}
+
+/// After a host refused the route `reached` with `ROUTE_NOT_ALLOWED`: the
+/// candidates of `all` left to try, without that route and every other of
+/// its way. `None` when nothing is left. Must-fail control
+/// (`route-refusal-ends-search`): the refusal ends the search.
+fn after_refusal(
+    policy: &AddrPolicy,
+    all: Vec<LocalRoute>,
+    reached: &Reached,
+) -> Option<Vec<LocalRoute>> {
+    if cfg!(mousse_control = "route-refusal-ends-search") {
+        return None;
+    }
+    let way = reached.class.way();
+    let rest: Vec<LocalRoute> = all
+        .into_iter()
+        .filter(|r| *r != reached.route && route_way(policy, r) != Some(way))
+        .collect();
+    (!rest.is_empty()).then_some(rest)
+}
+
 /// Whether `route` is a LAN candidate as far as is known without a lookup.
 pub fn is_lan_route(policy: &AddrPolicy, route: &LocalRoute) -> bool {
     route_way(policy, route) == Some(Way::Lan)
@@ -1343,14 +1374,35 @@ where
     /// one (a clock problem) first. The first candidate to pass step 1 is
     /// the pinned host: the other tries end, and if the host then refuses
     /// (for example `NOT_AUTHORIZED`) the refusal is returned and no
-    /// further candidate is tried.
+    /// further candidate is tried. A refusal of the route alone
+    /// (`ROUTE_NOT_ALLOWED`, [`route_refused`]) is not the host's answer:
+    /// the search goes on with the candidates of other ways, and returns
+    /// that refusal only when none of them gets through.
     pub async fn search(
         &self,
         search: Search,
         pin: IdentityPublicKey,
     ) -> Result<(Connection, Reached), NetError> {
-        let found = self.search_step1(search, pin).await?;
-        self.search_passed(found).await
+        let mut search = search;
+        let mut refused: Option<NetError> = None;
+        loop {
+            let all = search.candidates.clone();
+            let found = match self.search_step1(search, pin).await {
+                Ok(found) => found,
+                Err(e) => return Err(refused.unwrap_or(e)),
+            };
+            let reached = found.reached.clone();
+            match self.search_passed(found).await {
+                Err(e) if route_refused(&e) => {
+                    match after_refusal(&self.opener.addrs, all, &reached) {
+                        Some(rest) => search = Search::of(rest),
+                        None => return Err(e),
+                    }
+                    refused = Some(e);
+                }
+                other => return other,
+            }
+        }
     }
 
     /// [`Caller::search`], and on failure how many candidates the search
@@ -1362,20 +1414,44 @@ where
         pin: IdentityPublicKey,
     ) -> Result<(Connection, Reached), (NetError, Option<usize>)> {
         let gen = self.route_generation(&pin);
-        let mut tried = None;
-        let (passed, reached, taken) = self
-            .race_step1_tried(search, pin, &mut tried)
-            .await
-            .map_err(|e| (e, tried))?;
-        let found = Found {
-            passed,
-            reached,
-            taken,
-            gen,
-        };
-        self.search_passed(found)
-            .await
-            .map_err(|e| (e, Some(tried.unwrap_or(0).max(1))))
+        let mut search = search;
+        let mut refused: Option<(NetError, usize)> = None;
+        loop {
+            let all = search.candidates.clone();
+            let mut tried = None;
+            let (passed, reached, taken) =
+                match self.race_step1_tried(search, pin, &mut tried).await {
+                    Ok(found) => found,
+                    Err(e) => {
+                        return Err(match refused {
+                            Some((first, before)) => (first, Some(before + tried.unwrap_or(0))),
+                            None => (e, tried),
+                        })
+                    }
+                };
+            let found = Found {
+                passed,
+                reached: reached.clone(),
+                taken,
+                gen,
+            };
+            let count = tried.unwrap_or(0).max(1);
+            match self.search_passed(found).await {
+                Err(e) if route_refused(&e) => {
+                    let before = refused.as_ref().map_or(0, |(_, n)| *n);
+                    match after_refusal(&self.opener.addrs, all, &reached) {
+                        Some(rest) => search = Search::of(rest),
+                        None => return Err((e, Some(before + count))),
+                    }
+                    refused = Some((e, before + count));
+                }
+                Err(e) => {
+                    let before = refused.as_ref().map_or(0, |(_, n)| *n);
+                    return Err((e, Some(before + count)));
+                }
+                Ok(ok) => return Ok(ok),
+            }
+        }
     }
 
     /// [`Caller::search`] up to step 1: the first candidate to pass it,
@@ -1476,9 +1552,27 @@ where
         search: Search,
         pin: IdentityPublicKey,
     ) -> Result<(Connection, Reached, Vec<LocalRoute>), NetError> {
-        let (passed, reached, taken) = self.race_step1(search, pin).await?;
-        let conn = self.settle_passed(passed).await?;
-        Ok((conn, reached, taken))
+        let mut search = search;
+        let mut refused: Option<NetError> = None;
+        loop {
+            let all = search.candidates.clone();
+            let (passed, reached, taken) = match self.race_step1(search, pin).await {
+                Ok(found) => found,
+                Err(e) => return Err(refused.unwrap_or(e)),
+            };
+            match self.settle_passed(passed).await {
+                Ok(conn) => return Ok((conn, reached, taken)),
+                // Only this route is refused: the others of other ways.
+                Err(e) if route_refused(&e) => {
+                    match after_refusal(&self.opener.addrs, all, &reached) {
+                        Some(rest) => search = Search::of(rest),
+                        None => return Err(e),
+                    }
+                    refused = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// The race of [`Caller::race`] up to step 1: the first candidate to

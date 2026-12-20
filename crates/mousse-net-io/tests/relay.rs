@@ -175,7 +175,10 @@ impl Target {
                             let host = host.clone();
                             let accepted = accepted.clone();
                             tokio::spawn(async move {
-                                if let Ok(conn) = host.accept(pipe).await {
+                                if let Ok(conn) = host
+                                    .accept(pipe, mousse_net_core::route_select::Way::Lan)
+                                    .await
+                                {
                                     accepted.fetch_add(1, Ordering::SeqCst);
                                     serve_echo(conn, Arc::new(AtomicUsize::new(0))).await;
                                 }
