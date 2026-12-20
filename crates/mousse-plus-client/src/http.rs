@@ -5,10 +5,11 @@
 //! Plus may answer on several addresses (hosted Plus runs on more than one
 //! machine). Each request looks the host up (a short cache), and races its
 //! addresses through one [`EndpointPool`] per origin: ready is the TLS
-//! handshake done. A request that fails with a transport error before any
-//! answer byte, or that a proxy answers 502, 503 or 504 (Plus behind it is
-//! down), is sent once more on the next address, when there is one; Plus
-//! write calls carry request ids, so a repeat is safe.
+//! handshake done. An address that fails, stalls past its time or whose
+//! proxy answers 502, 503 or 504 (Plus behind it is down) cools off. A
+//! request marked [`Replay::Safe`] (a read, or a write Plus dedupes by its
+//! request id) is then sent once more on the next address, when there is
+//! one; a [`Replay::Never`] request is not, once its bytes went out.
 //!
 //! Debug builds also speak plain HTTP to a loopback origin, for the test
 //! stand-in; [`crate::check_plus_url`] refuses it everywhere else. There
@@ -209,6 +210,16 @@ pub struct Sending<'a> {
     pub max: usize,
 }
 
+/// Whether a request may be sent again on another address once its bytes
+/// went out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replay {
+    /// A read, or a write that carries a request id Plus dedupes.
+    Safe,
+    /// A write Plus would carry out twice (`/v1/link/start`, a deposit).
+    Never,
+}
+
 /// How one send on one connection failed.
 struct SendFailed {
     error: TransportError,
@@ -257,8 +268,9 @@ impl Transport {
         path: &str,
         body: Option<&[u8]>,
         authorization: Option<&str>,
+        replay: Replay,
     ) -> Result<Response, TransportError> {
-        self.request_at(path, body, authorization, 0, Duration::ZERO)
+        self.request_at(path, body, authorization, 0, Duration::ZERO, replay)
             .await
     }
 
@@ -272,14 +284,16 @@ impl Transport {
         authorization: Option<&str>,
         minor: u32,
         extra: Duration,
+        replay: Replay,
     ) -> Result<Response, TransportError> {
-        self.request_gated(path, body, authorization, minor, extra, None)
+        self.request_gated(path, body, authorization, minor, extra, None, replay)
             .await
     }
 
     /// [`Transport::request_at`] with a `gate`, asked after the connection
     /// (and TLS) is set up, right before the request is written: when it
     /// says no, nothing is written and the answer is `Withdrawn`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn request_gated(
         &self,
         path: &str,
@@ -288,21 +302,31 @@ impl Transport {
         minor: u32,
         extra: Duration,
         gate: Option<Gate<'_>>,
+        replay: Replay,
     ) -> Result<Response, TransportError> {
         if body.is_some_and(|b| b.len() > REQUEST_MAX) {
             return Err(TransportError::TooLarge);
         }
         let method = if body.is_some() { "POST" } else { "GET" };
         let body = body.map(|b| (b, "application/cbor"));
-        self.exchange(extra, path, method, body, authorization, minor, gate)
-            .await
+        self.exchange(
+            extra,
+            path,
+            method,
+            body,
+            authorization,
+            minor,
+            gate,
+            replay,
+        )
+        .await
     }
 
     /// `method` `path` with `body` of `content_type` (up to `max` bytes),
     /// at API 1.0, allowing `extra` beyond the usual time limit (a large
     /// upload): for the routes that are not a `GET` or a CBOR `POST`
     /// (`PUT /v1/account/profile`, the raw image of `POST
-    /// /v1/account/avatar`).
+    /// /v1/account/avatar`). These are never sent again once written.
     pub async fn request_with(
         &self,
         path: &str,
@@ -333,6 +357,7 @@ impl Transport {
             authorization,
             0,
             gate,
+            Replay::Never,
         )
         .await
     }
@@ -347,6 +372,7 @@ impl Transport {
         authorization: Option<&str>,
         minor: u32,
         gate: Option<Gate<'_>>,
+        replay: Replay,
     ) -> Result<Response, TransportError> {
         let (body, content_type) = match body {
             Some((b, t)) => (Some(b), t),
@@ -354,65 +380,77 @@ impl Transport {
         };
         let request = self.head(path, method, body, content_type, authorization, minor);
         let deadline = Instant::now() + self.timeout + extra;
-        let exchange = async {
-            let addrs = self.addresses().await?;
-            let mut failed: Option<SocketAddr> = None;
-            for round in 0..2 {
-                let left: Vec<SocketAddr> = match failed {
-                    Some(f) => addrs.iter().copied().filter(|a| *a != f).collect(),
-                    None => addrs.clone(),
-                };
-                let budget = deadline.saturating_duration_since(Instant::now());
-                let won = self
-                    .pool
-                    .race(left, budget, |addr| self.connect(addr))
-                    .await
-                    .map_err(|e| {
-                        self.forget_lookup();
-                        e.last().cloned().unwrap_or(TransportError::Timeout)
-                    })?;
-                match send(won.conn, &request, body, self.answer_max, gate).await {
-                    // A proxy in front of a Plus that is down or restarting
-                    // (502, 503, 504): that address failed, as a transport
-                    // error would.
-                    Ok(response) if matches!(response.status, 502..=504) => {
-                        self.pool.ended(&won.target, won.established, Ended::Failed);
-                        if round == 1 || addrs.len() < 2 {
-                            return Ok(response);
-                        }
-                        (self.log)(&format!(
-                            "Plus at {} answered {}; sending the request once more",
-                            won.target, response.status
-                        ));
-                        failed = Some(won.target);
-                    }
-                    Ok(response) => {
-                        self.pool.ended(&won.target, won.established, Ended::Closed);
+        let addrs = tokio::time::timeout_at(deadline, self.addresses())
+            .await
+            .unwrap_or(Err(TransportError::Timeout))?;
+        let mut failed: Option<SocketAddr> = None;
+        for round in 0..2 {
+            let left: Vec<SocketAddr> = match failed {
+                Some(f) => addrs.iter().copied().filter(|a| *a != f).collect(),
+                None => addrs.clone(),
+            };
+            // Sent again on another address if this one fails: then this
+            // one gets half the usual time, so a stall leaves time for the
+            // next.
+            let again = round == 0 && replay == Replay::Safe && left.len() > 1;
+            let budget = deadline.saturating_duration_since(Instant::now());
+            let won = self
+                .pool
+                .race(left, budget, |addr| self.connect(addr))
+                .await
+                .map_err(|e| {
+                    self.forget_lookup();
+                    e.last().cloned().unwrap_or(TransportError::Timeout)
+                })?;
+            let until = match again {
+                true => deadline.min(Instant::now() + self.timeout / 2 + extra),
+                false => deadline,
+            };
+            let sent = tokio::time::timeout_at(
+                until,
+                send(won.conn, &request, body, self.answer_max, gate),
+            )
+            .await
+            .unwrap_or(Err(SendFailed {
+                error: TransportError::Timeout,
+                answered: false,
+            }));
+            match sent {
+                // A proxy in front of a Plus that is down or restarting
+                // (502, 503, 504): that address failed, as a transport
+                // error would.
+                Ok(response) if matches!(response.status, 502..=504) => {
+                    self.pool.ended(&won.target, won.established, Ended::Failed);
+                    if !again {
                         return Ok(response);
                     }
-                    Err(f) => {
-                        let transport = matches!(f.error, TransportError::Io(_));
-                        if transport {
-                            self.pool.ended(&won.target, won.established, Ended::Failed);
-                        }
-                        // Once more only where there is another address:
-                        // with one, the caller's own retry decides.
-                        if !transport || f.answered || round == 1 || addrs.len() < 2 {
-                            return Err(f.error);
-                        }
-                        (self.log)(&format!(
-                            "Plus request to {} failed before an answer; sending it once more",
-                            won.target
-                        ));
-                        failed = Some(won.target);
+                    (self.log)(&format!(
+                        "Plus at {} answered {}; sending the request once more",
+                        won.target, response.status
+                    ));
+                }
+                Ok(response) => {
+                    self.pool.ended(&won.target, won.established, Ended::Closed);
+                    return Ok(response);
+                }
+                Err(f) => {
+                    let failure =
+                        matches!(f.error, TransportError::Io(_) | TransportError::Timeout);
+                    if failure {
+                        self.pool.ended(&won.target, won.established, Ended::Failed);
                     }
+                    if !failure || !again || f.answered {
+                        return Err(f.error);
+                    }
+                    (self.log)(&format!(
+                        "Plus request to {} failed before an answer; sending it once more",
+                        won.target
+                    ));
                 }
             }
-            Err(TransportError::Timeout)
-        };
-        tokio::time::timeout_at(deadline, exchange)
-            .await
-            .unwrap_or(Err(TransportError::Timeout))
+            failed = Some(won.target);
+        }
+        Err(TransportError::Timeout)
     }
 
     /// The origin host's addresses: an IP literal as is, a name looked up
@@ -741,6 +779,7 @@ mod tests {
                 0,
                 Duration::ZERO,
                 Some(&gate),
+                Replay::Never,
             )
             .await;
         assert!(matches!(r, Err(TransportError::Withdrawn)), "{r:?}");
@@ -785,6 +824,9 @@ mod tests {
         Partial,
         /// Answers 502, as a proxy does when Plus behind it is down.
         BadGateway,
+        /// Reads the request and then answers nothing, keeping the
+        /// connection open (Plus stalled behind a proxy that took TLS).
+        Hang,
     }
 
     /// A Plus stand-in on one address.
@@ -832,6 +874,9 @@ mod tests {
 
     async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, mode: Mode, body: &str) {
         read_request(&mut s).await;
+        if mode == Mode::Hang {
+            std::future::pending::<()>().await;
+        }
         let out = match mode {
             Mode::Answer => format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
@@ -839,7 +884,7 @@ mod tests {
             ),
             Mode::Partial => "HTTP/1.1 2".to_owned(),
             Mode::BadGateway => "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".to_owned(),
-            Mode::Drop | Mode::Stall => String::new(),
+            Mode::Drop | Mode::Stall | Mode::Hang => String::new(),
         };
         let _ = s.write_all(out.as_bytes()).await;
         let _ = s.shutdown().await;
@@ -923,11 +968,17 @@ mod tests {
         let one = stand_in(l1, Mode::Answer, "one", None).await;
         let two = stand_in(l2, Mode::Answer, "two", None).await;
         let t = transport(&format!("http://localhost:{port}"), port);
-        let r = t.request("/v1/relays", None, None).await.unwrap();
+        let r = t
+            .request("/v1/relays", None, None, Replay::Safe)
+            .await
+            .unwrap();
         assert_eq!(r.body, b"one");
         one.kill().await;
         let t0 = Instant::now();
-        let r = t.request("/v1/relays", None, None).await.unwrap();
+        let r = t
+            .request("/v1/relays", None, None, Replay::Safe)
+            .await
+            .unwrap();
         assert_eq!(r.body, b"two");
         assert!(
             t0.elapsed() < mousse_net_io::pool::STAGGER,
@@ -935,7 +986,10 @@ mod tests {
             t0.elapsed()
         );
         assert!(degraded(&t, addrs(port)[0]));
-        let r = t.request("/v1/relays", None, None).await.unwrap();
+        let r = t
+            .request("/v1/relays", None, None, Replay::Safe)
+            .await
+            .unwrap();
         assert_eq!(r.body, b"two");
         assert_eq!(two.hits(), 2);
     }
@@ -954,14 +1008,20 @@ mod tests {
         let mut t = transport(&format!("https://plus.test:{port}"), port);
         t.tls = Some(root);
         let t0 = Instant::now();
-        let r = t.request("/v1/relays", None, None).await.unwrap();
+        let r = t
+            .request("/v1/relays", None, None, Replay::Safe)
+            .await
+            .unwrap();
         let took = t0.elapsed();
         assert_eq!(r.body, b"two");
         assert!(took >= STAGGER, "{took:?}");
         assert!(took < STAGGER + Duration::from_millis(500), "{took:?}");
         assert!(degraded(&t, addrs(port)[0]));
         let t1 = Instant::now();
-        let r = t.request("/v1/relays", None, None).await.unwrap();
+        let r = t
+            .request("/v1/relays", None, None, Replay::Safe)
+            .await
+            .unwrap();
         assert_eq!(r.body, b"two");
         assert!(t1.elapsed() < STAGGER, "{:?}", t1.elapsed());
         assert_eq!(stalled.hits(), 1);
@@ -977,7 +1037,7 @@ mod tests {
         let two = stand_in(l2, Mode::Answer, "two", None).await;
         let t = transport(&format!("http://localhost:{port}"), port);
         let r = t
-            .request("/v1/lease", Some(b"request id 1"), None)
+            .request("/v1/lease", Some(b"request id 1"), None, Replay::Safe)
             .await
             .unwrap();
         assert_eq!(r.body, b"two");
@@ -988,7 +1048,9 @@ mod tests {
         let partial = stand_in(l1, Mode::Partial, "one", None).await;
         let two = stand_in(l2, Mode::Answer, "two", None).await;
         let t = transport(&format!("http://localhost:{port}"), port);
-        let r = t.request("/v1/lease", Some(b"request id 2"), None).await;
+        let r = t
+            .request("/v1/lease", Some(b"request id 2"), None, Replay::Safe)
+            .await;
         assert!(matches!(r, Err(TransportError::Io(_))), "{r:?}");
         assert_eq!((partial.hits(), two.hits()), (1, 0));
     }
@@ -1004,7 +1066,7 @@ mod tests {
         let two = stand_in(l2, Mode::Answer, "two", None).await;
         let t = transport(&format!("http://localhost:{port}"), port);
         let r = t
-            .request("/v1/lease", Some(b"request id 3"), None)
+            .request("/v1/lease", Some(b"request id 3"), None, Replay::Safe)
             .await
             .unwrap();
         assert_eq!((r.status, r.body.as_slice()), (200, &b"two"[..]));
@@ -1021,8 +1083,73 @@ mod tests {
             crate::system_resolver(),
         )
         .unwrap();
-        let r = t.request("/v1/relays", None, None).await.unwrap();
+        let r = t
+            .request("/v1/relays", None, None, Replay::Safe)
+            .await
+            .unwrap();
         assert_eq!(r.status, 502);
+    }
+
+    /// An address that takes TLS and then answers nothing: a request that
+    /// may be sent again gives it half the usual time, then the other
+    /// address answers, all within the request's time; the stalled one
+    /// cools off, so the next request goes straight to the other.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_stall_after_tls_cools_the_address_off_and_a_safe_request_moves_on() {
+        let (root, server) = test_pki("plus.test");
+        let (l1, l2, port) = two_listeners().await;
+        let stalled = stand_in(l1, Mode::Hang, "one", Some(server.clone())).await;
+        let _two = stand_in(l2, Mode::Answer, "two", Some(server)).await;
+        let mut t = transport(&format!("https://plus.test:{port}"), port);
+        t.tls = Some(root);
+        t.timeout = Duration::from_secs(2);
+        let t0 = Instant::now();
+        let r = t
+            .request("/v1/relays", None, None, Replay::Safe)
+            .await
+            .unwrap();
+        let took = t0.elapsed();
+        assert_eq!(r.body, b"two");
+        assert!(took >= Duration::from_secs(1), "{took:?}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert!(degraded(&t, addrs(port)[0]));
+        let t1 = Instant::now();
+        let r = t
+            .request("/v1/relays", None, None, Replay::Safe)
+            .await
+            .unwrap();
+        assert_eq!(r.body, b"two");
+        assert!(
+            t1.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            t1.elapsed()
+        );
+        assert_eq!(stalled.hits(), 1);
+    }
+
+    /// A write Plus would carry out twice is not sent again once written:
+    /// its error comes back, the address that lost it cools off, and the
+    /// next request goes to the other address.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_write_that_is_not_safe_to_repeat_is_never_sent_twice() {
+        let (l1, l2, port) = two_listeners().await;
+        let dropping = stand_in(l1, Mode::Drop, "one", None).await;
+        let two = stand_in(l2, Mode::Answer, "two", None).await;
+        let t = transport(&format!("http://localhost:{port}"), port);
+        let r = t
+            .request("/v1/link/start", Some(b"start"), None, Replay::Never)
+            .await;
+        assert!(matches!(r, Err(TransportError::Io(_))), "{r:?}");
+        assert_eq!((dropping.hits(), two.hits()), (1, 0));
+        assert!(degraded(&t, addrs(port)[0]));
+        let r = t
+            .request("/v1/link/start", Some(b"start"), None, Replay::Never)
+            .await
+            .unwrap();
+        assert_eq!(r.body, b"two");
+        assert_eq!((dropping.hits(), two.hits()), (1, 1));
     }
 
     /// A test CA and a server config for `name` signed by it; the client

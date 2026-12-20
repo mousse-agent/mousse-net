@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use super::http::{Origin, Response, Transport, TransportError};
+use super::http::{Origin, Replay, Response, Transport, TransportError};
 use super::link_return;
 use super::proto::{
     self, AdmissionToken, Answer, BadAnswer, Block, Class, ClassCode, PlusError, PlusSigner,
@@ -1041,8 +1041,10 @@ impl Plus {
         path: &str,
         body: Option<&[u8]>,
         auth: Option<&str>,
+        replay: Replay,
     ) -> Result<Answer, Failure> {
-        self.call_at(path, body, auth, 0, Duration::ZERO).await
+        self.call_at(path, body, auth, 0, Duration::ZERO, replay)
+            .await
     }
 
     /// [`Plus::call`] at API minor `minor`, with `extra` time for a
@@ -1054,13 +1056,16 @@ impl Plus {
         auth: Option<&str>,
         minor: u32,
         extra: Duration,
+        replay: Replay,
     ) -> Result<Answer, Failure> {
-        self.call_gated(path, body, auth, minor, extra, None).await
+        self.call_gated(path, body, auth, minor, extra, None, replay)
+            .await
     }
 
     /// [`Plus::call_at`] with a transport gate (asked right before the
     /// request is written); a withdrawn request is `NotLinked` and says
     /// nothing about whether Plus can be reached.
+    #[allow(clippy::too_many_arguments)]
     async fn call_gated(
         &self,
         path: &str,
@@ -1069,10 +1074,11 @@ impl Plus {
         minor: u32,
         extra: Duration,
         gate: Option<crate::http::Gate<'_>>,
+        replay: Replay,
     ) -> Result<Answer, Failure> {
         let response = self
             .transport
-            .request_gated(path, body, auth, minor, extra, gate)
+            .request_gated(path, body, auth, minor, extra, gate, replay)
             .await;
         if matches!(response, Err(TransportError::Withdrawn)) {
             return Err(Failure::NotLinked);
@@ -1178,6 +1184,7 @@ impl Plus {
                 0,
                 Duration::ZERO,
                 Some(gate),
+                Replay::Never,
             )
             .await?;
         Ok((answer.text(1)?.into(), answer.uint(2)?))
@@ -1260,8 +1267,13 @@ impl Plus {
         }
     }
 
-    async fn bearer(&self, path: &str, body: Option<&[u8]>) -> Result<Answer, Failure> {
-        self.bearer_at(path, body, 0, Duration::ZERO).await
+    async fn bearer(
+        &self,
+        path: &str,
+        body: Option<&[u8]>,
+        replay: Replay,
+    ) -> Result<Answer, Failure> {
+        self.bearer_at(path, body, 0, Duration::ZERO, replay).await
     }
 
     /// [`Plus::bearer`] at API minor `minor`, with `extra` time for a
@@ -1273,8 +1285,10 @@ impl Plus {
         body: Option<&[u8]>,
         minor: u32,
         extra: Duration,
+        replay: Replay,
     ) -> Result<Answer, Failure> {
-        self.bearer_bound(path, body, minor, extra, None).await
+        self.bearer_bound(path, body, minor, extra, None, replay)
+            .await
     }
 
     /// [`Plus::bearer_at`], bound (when `bound` is given) to one endpoint
@@ -1289,6 +1303,7 @@ impl Plus {
         minor: u32,
         extra: Duration,
         bound: Option<([u8; 16], &(dyn Fn() -> bool + Sync))>,
+        replay: Replay,
     ) -> Result<Answer, Failure> {
         let (binding, linked) = self.linked()?;
         let open = || {
@@ -1306,7 +1321,7 @@ impl Plus {
             }
             let auth = format!("Bearer {token}");
             let answer = self
-                .call_gated(path, body, Some(&auth), minor, extra, Some(&open))
+                .call_gated(path, body, Some(&auth), minor, extra, Some(&open), replay)
                 .await;
             if !self.holds(binding) {
                 return Err(Failure::NotLinked);
@@ -1480,7 +1495,14 @@ impl Plus {
         if let Some(kind) = kind {
             let body = proto::link_start(plus_key, platform, Some(kind), returning);
             match self
-                .call_at("/v1/link/start", Some(&body), None, 1, Duration::ZERO)
+                .call_at(
+                    "/v1/link/start",
+                    Some(&body),
+                    None,
+                    1,
+                    Duration::ZERO,
+                    Replay::Never,
+                )
                 .await
             {
                 Err(e) if e.is_unsupported() => {}
@@ -1488,7 +1510,8 @@ impl Plus {
             }
         }
         let body = proto::link_start(plus_key, platform, None, returning);
-        self.call("/v1/link/start", Some(&body), None).await
+        self.call("/v1/link/start", Some(&body), None, Replay::Never)
+            .await
     }
 
     /// Key 6 of a `link/start` answer, the browser URL: `https://`, or
@@ -1924,7 +1947,7 @@ impl Plus {
             let mut early = false;
             let open = || !self.is_closed() && self.link.borrow().gen == gen;
             let answer = tokio::select! {
-                answer = self.call_gated("/v1/link/poll", Some(&body), None, 0, Duration::ZERO, Some(&open)) => answer,
+                answer = self.call_gated("/v1/link/poll", Some(&body), None, 0, Duration::ZERO, Some(&open), Replay::Never) => answer,
                 () = self.wait_for_link(|link| link.gen != gen) => continue,
             };
             if !open() {
@@ -2169,10 +2192,10 @@ impl Plus {
         let still = || self.holds(binding);
         let bound = Some((binding.endpoint, &still as _));
         let account = self
-            .bearer_bound("/v1/account", None, 0, Duration::ZERO, bound)
+            .bearer_bound("/v1/account", None, 0, Duration::ZERO, bound, Replay::Safe)
             .await?;
         let usage = self
-            .bearer_bound("/v1/usage", None, 0, Duration::ZERO, bound)
+            .bearer_bound("/v1/usage", None, 0, Duration::ZERO, bound, Replay::Safe)
             .await?;
         let account = json!({
             "plan": match account.opt_uint(1) {
@@ -2255,7 +2278,7 @@ impl Plus {
             // Must-fail control: rely on the remote unlink and keep local state.
             let body = proto::unlink_request(&random_bytes::<16>());
             return self
-                .bearer("/v1/endpoint/unlink", Some(&body))
+                .bearer("/v1/endpoint/unlink", Some(&body), Replay::Safe)
                 .await
                 .map(|_| ());
         }
@@ -2332,6 +2355,7 @@ impl Plus {
                     0,
                     Duration::ZERO,
                     Some(&open),
+                    Replay::Safe,
                 )
                 .await
                 .map_err(Failure::Transport)?;
@@ -2415,6 +2439,7 @@ impl Plus {
                 0,
                 Duration::ZERO,
                 Some((start.endpoint, &still)),
+                Replay::Safe,
             )
             .await?;
         let profile = proto::Profile::from_answer(&answer)?;
@@ -2520,13 +2545,17 @@ impl Plus {
                 suggestion: None,
             });
         }
-        let answer = self.bearer(&proto::username_check_path(name), None).await?;
+        let answer = self
+            .bearer(&proto::username_check_path(name), None, Replay::Safe)
+            .await?;
         Ok(proto::UsernameCheck::from_answer(&answer)?)
     }
 
     /// `GET /v1/avatars/defaults`: the pictures a profile may pick by id.
     pub async fn avatar_defaults(&self) -> Result<Vec<proto::AvatarDefault>, Failure> {
-        let answer = self.bearer(proto::AVATAR_DEFAULTS_PATH, None).await?;
+        let answer = self
+            .bearer(proto::AVATAR_DEFAULTS_PATH, None, Replay::Safe)
+            .await?;
         Ok(proto::AvatarDefaults::from_answer(&answer)?.defaults)
     }
 
@@ -2609,7 +2638,7 @@ impl Plus {
     /// The fleet (`GET /v1/relays`): `(identity key, region, endpoints)`.
     /// An entry whose key is not 65 bytes is skipped.
     pub async fn relays(&self) -> Result<Vec<proto::FleetEntry>, Failure> {
-        let answer = self.bearer("/v1/relays", None).await?;
+        let answer = self.bearer("/v1/relays", None, Replay::Safe).await?;
         Ok(proto::FleetAnswer::from_answer(&answer)?.relays)
     }
 
@@ -2639,6 +2668,7 @@ impl Plus {
                 0,
                 Duration::ZERO,
                 Some((binding.endpoint, &still)),
+                Replay::Safe,
             )
             .await?;
         let token = AdmissionToken::parse(&answer.bytes(1)?)?;
@@ -2697,6 +2727,7 @@ impl Plus {
                 0,
                 Duration::ZERO,
                 Some((binding.endpoint, &still)),
+                Replay::Safe,
             )
             .await?;
         let block = Block::parse(&answer.bytes(1)?)?;
@@ -2773,9 +2804,15 @@ impl Plus {
         self.endpoint_id().is_some()
     }
 
-    /// A bearer `POST` for the directory and mailbox (E-L3).
-    pub async fn post_bearer(&self, path: &str, body: &[u8]) -> Result<Answer, Failure> {
-        self.bearer(path, Some(body)).await
+    /// A bearer `POST` for the directory and mailbox (E-L3); `replay` says
+    /// whether it may be sent again on another Plus address once written.
+    pub async fn post_bearer(
+        &self,
+        path: &str,
+        body: &[u8],
+        replay: Replay,
+    ) -> Result<Answer, Failure> {
+        self.bearer(path, Some(body), replay).await
     }
 
     /// [`Plus::post_bearer`] for `endpoint` only, while `still` holds: the
@@ -2790,10 +2827,18 @@ impl Plus {
         endpoint: [u8; 16],
         path: &str,
         body: &[u8],
+        replay: Replay,
         still: &(dyn Fn() -> bool + Sync),
     ) -> Result<Answer, Failure> {
-        self.bearer_bound(path, Some(body), 0, Duration::ZERO, Some((endpoint, still)))
-            .await
+        self.bearer_bound(
+            path,
+            Some(body),
+            0,
+            Duration::ZERO,
+            Some((endpoint, still)),
+            replay,
+        )
+        .await
     }
 
     /// A bearer `POST` of `body` to `path` at API minor `minor`, for the
@@ -2825,6 +2870,7 @@ impl Plus {
                     minor,
                     Duration::ZERO,
                     Some(gate),
+                    Replay::Never,
                 )
                 .await;
             if !open() || matches!(response, Err(TransportError::Withdrawn)) {
@@ -2842,7 +2888,7 @@ impl Plus {
 
     /// An anonymous `POST` (directory reads).
     pub async fn post_anonymous(&self, path: &str, body: &[u8]) -> Result<Answer, Failure> {
-        self.call(path, Some(body), None).await
+        self.call(path, Some(body), None, Replay::Safe).await
     }
 
     /// A `POST` with a deposit token.
@@ -2853,7 +2899,8 @@ impl Plus {
         token: &[u8; 32],
     ) -> Result<Answer, Failure> {
         let auth = format!("Deposit {}", base64url(token));
-        self.call(path, Some(body), Some(&auth)).await
+        self.call(path, Some(body), Some(&auth), Replay::Never)
+            .await
     }
 }
 
@@ -3137,20 +3184,20 @@ mod tests {
         let mut other = me;
         other[0] ^= 1;
         let r = plus
-            .post_bearer_for(other, "/v1/dir/list", &list, &always)
+            .post_bearer_for(other, "/v1/dir/list", &list, Replay::Safe, &always)
             .await;
         assert!(matches!(r, Err(Failure::NotLinked)), "{:?}", r.err());
         assert_eq!(standin.request_count("/v1/token"), tokens);
         assert_eq!(standin.request_count("/v1/dir/list"), 0);
         // Its own endpoint: sent.
-        plus.post_bearer_for(me, "/v1/dir/list", &list, &always)
+        plus.post_bearer_for(me, "/v1/dir/list", &list, Replay::Safe, &always)
             .await
             .unwrap();
         assert_eq!(standin.request_count("/v1/dir/list"), 1);
         // The fence gone before the call: nothing sent.
         let never = || false;
         let r = plus
-            .post_bearer_for(me, "/v1/dir/list", &list, &never)
+            .post_bearer_for(me, "/v1/dir/list", &list, Replay::Safe, &never)
             .await;
         assert!(matches!(r, Err(Failure::NotLinked)), "{:?}", r.err());
         assert_eq!(standin.request_count("/v1/dir/list"), 1);
@@ -3171,7 +3218,9 @@ mod tests {
         // Open for the first request's three looks (before and after its
         // token, and at write time), closed from the renewal on.
         let once = || asked.fetch_add(1, Ordering::SeqCst) < 3;
-        let r = plus.post_bearer_for(me, "/v1/dir/list", &list, &once).await;
+        let r = plus
+            .post_bearer_for(me, "/v1/dir/list", &list, Replay::Safe, &once)
+            .await;
         assert!(r.is_err());
         assert_eq!(standin.request_count("/v1/dir/list"), 2);
         let _ = fs::remove_dir_all(&dir);

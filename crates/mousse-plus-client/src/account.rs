@@ -7,7 +7,7 @@ use std::time::Duration;
 use mousse_net_core::cbor::Value;
 
 use crate::client::{Failure, Plus};
-use crate::http::Gate;
+use crate::http::{Gate, Replay};
 use crate::proto;
 
 /// The API minor that serves account trust.
@@ -21,7 +21,13 @@ impl Plus {
     /// own endpoint id (key 4).
     pub async fn account_ids(&self) -> Result<([u8; 16], [u8; 16]), Failure> {
         let answer = self
-            .bearer_at("/v1/account", None, ACCOUNT_MINOR, Duration::ZERO)
+            .bearer_at(
+                "/v1/account",
+                None,
+                ACCOUNT_MINOR,
+                Duration::ZERO,
+                Replay::Safe,
+            )
             .await?;
         Ok((answer.fixed::<16>(6)?, answer.fixed::<16>(4)?))
     }
@@ -35,6 +41,7 @@ impl Plus {
                 None,
                 ACCOUNT_MINOR,
                 Duration::ZERO,
+                Replay::Safe,
             )
             .await?;
         answer
@@ -85,6 +92,7 @@ impl Plus {
             ACCOUNT_MINOR,
             Duration::ZERO,
             bound,
+            Replay::Safe,
         )
         .await?;
         Ok(())
@@ -129,6 +137,7 @@ impl Plus {
                 ACCOUNT_MINOR,
                 Duration::from_secs(wait),
                 bound,
+                Replay::Safe,
             )
             .await?;
         Ok(answer.bytes(1)?)
@@ -172,6 +181,7 @@ impl Plus {
             ACCOUNT_MINOR,
             Duration::ZERO,
             bound,
+            Replay::Safe,
         )
         .await?;
         Ok(())
@@ -208,6 +218,7 @@ impl Plus {
                 ACCOUNT_MINOR,
                 Duration::ZERO,
                 bound,
+                Replay::Safe,
             )
             .await?;
         Approvals::read(&answer)
@@ -252,6 +263,7 @@ impl Plus {
             ACCOUNT_MINOR,
             Duration::ZERO,
             bound,
+            Replay::Safe,
         )
         .await?;
         Ok(())
