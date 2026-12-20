@@ -6,8 +6,9 @@
 //! machine). Each request looks the host up (a short cache), and races its
 //! addresses through one [`EndpointPool`] per origin: ready is the TLS
 //! handshake done. A request that fails with a transport error before any
-//! answer byte is sent once more on the next address, when there is one;
-//! Plus write calls carry request ids, so a repeat is safe.
+//! answer byte, or that a proxy answers 502, 503 or 504 (Plus behind it is
+//! down), is sent once more on the next address, when there is one; Plus
+//! write calls carry request ids, so a repeat is safe.
 //!
 //! Debug builds also speak plain HTTP to a loopback origin, for the test
 //! stand-in; [`crate::check_plus_url`] refuses it everywhere else. There
@@ -371,6 +372,20 @@ impl Transport {
                         e.last().cloned().unwrap_or(TransportError::Timeout)
                     })?;
                 match send(won.conn, &request, body, self.answer_max, gate).await {
+                    // A proxy in front of a Plus that is down or restarting
+                    // (502, 503, 504): that address failed, as a transport
+                    // error would.
+                    Ok(response) if matches!(response.status, 502..=504) => {
+                        self.pool.ended(&won.target, won.established, Ended::Failed);
+                        if round == 1 || addrs.len() < 2 {
+                            return Ok(response);
+                        }
+                        (self.log)(&format!(
+                            "Plus at {} answered {}; sending the request once more",
+                            won.target, response.status
+                        ));
+                        failed = Some(won.target);
+                    }
                     Ok(response) => {
                         self.pool.ended(&won.target, won.established, Ended::Closed);
                         return Ok(response);
@@ -768,6 +783,8 @@ mod tests {
         Drop,
         /// Reads the request, sends half a status line and closes.
         Partial,
+        /// Answers 502, as a proxy does when Plus behind it is down.
+        BadGateway,
     }
 
     /// A Plus stand-in on one address.
@@ -821,6 +838,7 @@ mod tests {
                 body.len()
             ),
             Mode::Partial => "HTTP/1.1 2".to_owned(),
+            Mode::BadGateway => "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".to_owned(),
             Mode::Drop | Mode::Stall => String::new(),
         };
         let _ = s.write_all(out.as_bytes()).await;
@@ -973,6 +991,38 @@ mod tests {
         let r = t.request("/v1/lease", Some(b"request id 2"), None).await;
         assert!(matches!(r, Err(TransportError::Io(_))), "{r:?}");
         assert_eq!((partial.hits(), two.hits()), (1, 0));
+    }
+
+    /// A proxy whose Plus is down answers 502: that address cools off and
+    /// the request is answered by the other; with only that address, the
+    /// 502 is the answer.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_bad_gateway_answer_moves_the_request_to_the_next_address() {
+        let (l1, l2, port) = two_listeners().await;
+        let proxy = stand_in(l1, Mode::BadGateway, "one", None).await;
+        let two = stand_in(l2, Mode::Answer, "two", None).await;
+        let t = transport(&format!("http://localhost:{port}"), port);
+        let r = t
+            .request("/v1/lease", Some(b"request id 3"), None)
+            .await
+            .unwrap();
+        assert_eq!((r.status, r.body.as_slice()), (200, &b"two"[..]));
+        assert_eq!((proxy.hits(), two.hits()), (1, 1));
+        assert!(degraded(&t, addrs(port)[0]));
+
+        let lone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = lone.local_addr().unwrap().port();
+        let _proxy = stand_in(lone, Mode::BadGateway, "one", None).await;
+        let origin = Origin::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let t = Transport::new(
+            origin,
+            &crate::Settings::default(),
+            crate::system_resolver(),
+        )
+        .unwrap();
+        let r = t.request("/v1/relays", None, None).await.unwrap();
+        assert_eq!(r.status, 502);
     }
 
     /// A test CA and a server config for `name` signed by it; the client
