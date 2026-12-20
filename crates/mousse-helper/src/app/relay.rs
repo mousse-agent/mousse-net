@@ -402,9 +402,9 @@ fn approvals(shared: &Shared) -> Vec<Approval> {
         .unwrap_or_default()
 }
 
-/// Whether `destination` is approved for the host `pin`: an entry for that
-/// host, or the owner's own relay (approved by pasting its link).
-fn approved(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> bool {
+/// Whether `destination` is approved for `pin` by a peer-specific approval,
+/// the owner's relay enrollment, or the automatic account relay policy.
+pub(super) fn approved(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> bool {
     let Ok(list) = ApprovalStore::in_dir(&shared.info.state_dir).load() else {
         return false;
     };

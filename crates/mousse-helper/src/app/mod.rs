@@ -919,11 +919,16 @@ impl Shared {
         let identity = *conn.peer();
         // Pairing mutations take the peer store before the core lock.
         // Recheck and remember the reached route before announcing it.
-        let peers = path
-            .last_route
-            .as_ref()
-            .map(|_| PeerStore::in_dir(&self.info.state_dir));
+        let peers = (path.last_route.is_some() || path.via.is_some())
+            .then(|| PeerStore::in_dir(&self.info.state_dir));
         let held = peers.as_ref().and_then(|store| store.lock().ok());
+        // Relay approval can consult account state. Check it before taking
+        // the core lock, with approval edits blocked until publication.
+        let relay_approved = path.via.as_ref().is_none_or(|route| {
+            held.is_some()
+                && (cfg!(mousse_control = "manifest-unapproved")
+                    || relay::approved(self, &identity, &route.endpoint.destination()))
+        });
         let no = {
             let mut core = lock(&self.core);
             // Checked under the lock `watch_pause` closes connections
@@ -972,17 +977,18 @@ impl Shared {
                 ));
                 return Err(Stale::Rerouted);
             }
-            // Grant removal can drop explicit approvals without fencing
-            // an independent outbound dial. Recheck its exact local route.
-            if path.last_route.is_some_and(|route| {
-                !held
-                    .as_ref()
-                    .is_some_and(|held| paths::record_reached_route(self, held, &identity, route))
-            }) {
+            // Grant removal can drop approvals without fencing an outbound dial.
+            if !relay_approved
+                || path.last_route.is_some_and(|route| {
+                    !held.as_ref().is_some_and(|held| {
+                        paths::record_reached_route(self, held, &identity, route)
+                    })
+                })
+            {
                 drop(core);
                 conn.close(ErrorCode::Cancelled);
                 applog::line(format!(
-                    "closed a new path to {}: its local route is no longer approved",
+                    "closed a new path to {}: its route is no longer approved",
                     short_id(&identity)
                 ));
                 return Err(Stale::Rerouted);

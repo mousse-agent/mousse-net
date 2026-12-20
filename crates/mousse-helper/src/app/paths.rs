@@ -529,7 +529,10 @@ pub(super) fn publish_reached(
     let route = via.json();
     let (last_route, relay) = match via {
         Via::Local(used) => (Some(used.route), None),
-        Via::Relay(candidate) => (None, Some(candidate.route)),
+        Via::Relay(candidate) => {
+            crate::peer::crash_point("relay-publish");
+            (None, Some(candidate.route))
+        }
     };
     let role = super::pairing::role_text(&record.role);
     let fields = json!({"dir": "out", "role": role, "route": route});

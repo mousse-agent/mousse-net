@@ -727,6 +727,80 @@ fn a_grant_removal_rejects_a_dial_that_lost_its_route_approval() {
     assert!(rtt["ms"].is_u64(), "{rtt}");
 }
 
+/// The same completed relay dial loses its peer-specific approval in both
+/// cases. Only enrollment of the relay here leaves independent approval.
+fn held_relay_dial_after_grant_removal(tag: &str, own_relay: bool) {
+    let mut host = RelayHost::start(tag);
+    let a_end = Endpoint::init(&format!("{tag}-a"));
+    let file = a_end.dir.join("held");
+    let hold = format!("relay-publish={}", file.display());
+    let mut a = host.joiner(
+        &a_end,
+        &[],
+        &[("MOUSSE_HELPER_TEST_HOLD", Path::new(&hold))],
+    );
+    if own_relay {
+        let enrolled = a.call("relay.enroll", json!({"link": host.relay.link()}));
+        assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
+    }
+    let b_id = host.b.identity.clone();
+    let destination = host.destination();
+    let grant = a.call("grant.add", json!({"identity": b_id, "name": "hostB"}))["grant"].clone();
+    let link = host.link();
+    let first = joined_via_relay(&mut a, &host, &link);
+    assert!(approved_here(&a, &host));
+    a.call(
+        "path.preference",
+        json!({"identity": b_id, "preference": {"way": "relay", "destination": destination}}),
+    );
+
+    let dial = a.start("dial", json!({"identity": b_id}));
+    held(&file);
+    let connections = a.events("conn.up");
+    let handoffs = a.events("path.reopen");
+    let removed = a.call("grant.remove", json!({"grant": grant}));
+    assert_eq!(removed["removed"], true, "{removed}");
+    assert!(!approved_here(&a, &host));
+    assert_eq!(
+        relay_link::approvals(&a.dir).iter().any(|approval| {
+            approval["identity"] == a.identity.as_str()
+                && approval["destination"] == destination
+                && approval["source"] == "owner"
+        }),
+        own_relay,
+    );
+    std::fs::remove_file(&file).unwrap();
+
+    let reply = a.reply(dial);
+    if own_relay {
+        let conn = reply["conn"]
+            .as_u64()
+            .expect("the owner approval still applies");
+        let up = a.event("conn.up", |event| event["conn"] == conn);
+        assert_eq!(up["route"]["destination"], destination, "{up}");
+        assert_eq!(up["selectedPath"], true, "{up}");
+    } else {
+        assert_eq!(
+            reply["reason"], "refused: peer or routes changed while the path opened",
+            "{reply}"
+        );
+        assert_eq!(a.events("conn.up"), connections);
+        assert_eq!(a.events("path.reopen"), handoffs);
+        let rtt = a.call("conn.rtt", json!({"conn": first}));
+        assert!(rtt["ms"].is_u64(), "{rtt}");
+    }
+}
+
+#[test]
+fn a_grant_removal_rejects_a_held_relay_dial_with_no_remaining_approval() {
+    held_relay_dial_after_grant_removal("rc-rm-relay", false);
+}
+
+#[test]
+fn a_grant_removal_keeps_a_held_relay_dial_approved_by_own_enrollment() {
+    held_relay_dial_after_grant_removal("rc-rm-own-relay", true);
+}
+
 #[test]
 fn a_grant_removal_lets_a_relayed_connection_upgrade_to_direct() {
     let env = relay_link::FAST;
