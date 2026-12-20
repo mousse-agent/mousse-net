@@ -1725,7 +1725,7 @@ impl Puncher {
             return Some(host.grant_of(conn).map_or(GrantId(0), |g| g.id));
         }
         host.grant_of(conn)
-            .filter(|g| crate::host::punch_allowed(g))
+            .filter(crate::host::punch_allowed)
             .map(|g| g.id)
     }
 
