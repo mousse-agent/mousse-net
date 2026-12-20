@@ -1,0 +1,31 @@
+# Inbound ways: each grant names the ways its device may come in on (lan,
+# tailnet, public, quic, tunnel, ssh, relay), and the engine refuses any
+# other with ROUTE_NOT_ALLOWED (spec/wire.md §7, §8, §10.8, §10.9, §14).
+#
+# Owner check: `mousse-check grant-ways` shows PASS in every target cell,
+# with no INCOMPLETE. Format: checks/README.md.
+
+phase = "grant-ways"
+title = "Per-device inbound ways enforced by the engine"
+plan = "spec/wire.md §7 (ways), §8 (step 2) and §10.8 (an invitation's way)"
+
+[defer]
+
+[[check]]
+id = "grant-ways.engine"
+title = "A grant lets its device in on its ways only: step 2 refuses another way with ROUTE_NOT_ALLOWED and never binds it (unless an invitation of that way is open, then only a pairing gets in); an invitation pairs over its own way, refuses a joiner on another before any grant changes, and grants that way alone; a ways edit closes only the grant's connections on a way taken away; a punch needs quic in the grant's ways and its refusal leaves the relay connection up; a dialer refused one route goes on with its other ways"
+plan = "spec/wire.md §7, §8, §10.8, §14"
+targets = ["windows-x64", "macos-arm64", "linux-x64"]
+min_tests = 780
+local = [
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-net-core", "-p", "mousse-net-io", "--features", "mousse-net-io/quic", "--lib", "--test", "punch", "--test", "joiner", "--test", "vectors", "--no-fail-fast"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-net-core", "-p", "mousse-net-io", "--features", "mousse-net-io/quic", "--lib", "--test", "punch", "--test", "joiner", "--test", "vectors", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-net-core", "-p", "mousse-net-io", "--features", "mousse-net-io/quic", "--lib", "--test", "punch", "--test", "joiner", "--test", "vectors", "--no-fail-fast"] },
+]
+control = [
+  { name = "grant-ways-ignored", breaks = "a grant lets its device in on every way, whatever its ways", env = { RUSTFLAGS = '--cfg mousse_control="grant-ways-ignored"' } },
+  { name = "ways-edit-keeps-connections", breaks = "a ways edit leaves the grant's connections on a way it took away up", env = { RUSTFLAGS = '--cfg mousse_control="ways-edit-keeps-connections"' } },
+  { name = "invite-way-unchecked", breaks = "a joiner pairs over any way, whatever the invitation's way, and replaces its old grant", env = { RUSTFLAGS = '--cfg mousse_control="invite-way-unchecked"' } },
+  { name = "punch-ignores-ways", breaks = "a punch is armed for an owner grant whose ways leave out quic", env = { RUSTFLAGS = '--cfg mousse_control="punch-ignores-ways"' } },
+  { name = "route-refusal-ends-search", breaks = "a dialer takes ROUTE_NOT_ALLOWED as the host's answer and stops instead of trying its other ways", env = { RUSTFLAGS = '--cfg mousse_control="route-refusal-ends-search"' } },
+]
