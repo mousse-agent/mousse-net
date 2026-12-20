@@ -260,6 +260,32 @@ pub struct Sending<'a> {
     pub max: usize,
 }
 
+async fn stagger_connect<T, E>(
+    delay: Duration,
+    first: impl std::future::Future<Output = Result<T, E>>,
+    second: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<(bool, T), E> {
+    tokio::pin!(first, second);
+    tokio::select! {
+        biased;
+        result = &mut first => return match result {
+            Ok(conn) => Ok((true, conn)),
+            Err(_) => second.await.map(|conn| (false, conn)),
+        },
+        _ = tokio::time::sleep(delay) => {}
+    }
+    tokio::select! {
+        result = &mut first => match result {
+            Ok(conn) => Ok((true, conn)),
+            Err(_) => second.await.map(|conn| (false, conn)),
+        },
+        result = &mut second => match result {
+            Ok(conn) => Ok((false, conn)),
+            Err(_) => first.await.map(|conn| (true, conn)),
+        },
+    }
+}
+
 impl Transport {
     /// A transport for `origin` with no WSS front fallback.
     pub fn new(origin: Origin, settings: &crate::Settings) -> Result<Self, String> {
@@ -465,35 +491,19 @@ impl Transport {
         }
     }
 
-    fn first_connect_timeout(&self) -> Duration {
-        (self.timeout / 2)
-            .max(Duration::from_millis(200))
-            .min(Duration::from_secs(5))
-    }
-
     async fn connect_with_fallback(&self) -> Result<(Path, Conn), TransportError> {
         let (first, second) = self.pick_order();
         let Some(second) = second else {
             return self.connect_path(first).await.map(|conn| (first, conn));
         };
-        let first_try =
-            tokio::time::timeout(self.first_connect_timeout(), self.connect_path(first))
-                .await
-                .unwrap_or(Err(TransportError::Timeout));
-        match first_try {
-            Ok(conn) => {
-                self.record_connected(first);
-                Ok((first, conn))
-            }
-            Err(_) => {
-                (self.log)(&format!(
-                    "Plus connect failed via {first:?}, trying {second:?} immediately"
-                ));
-                let conn = self.connect_path(second).await?;
-                self.record_connected(second);
-                Ok((second, conn))
-            }
-        }
+        // Only race connection setup. The winning connection alone carries
+        // the request, including for mutations whose reply may be lost.
+        let delay = (self.timeout / 3).min(Duration::from_millis(750));
+        let (path, conn) =
+            stagger_connect(delay, self.connect_path(first), self.connect_path(second)).await?;
+        let winner = if path { first } else { second };
+        self.record_connected(winner);
+        Ok((winner, conn))
     }
 
     async fn connect_path(&self, path: Path) -> Result<Conn, TransportError> {
@@ -785,6 +795,24 @@ mod tests {
 
     /// The gate is asked once the connection is up, right before the
     /// request is written: closed by then, not a byte goes out.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_direct_starts_front_early_and_failed_front_keeps_direct_alive() {
+        let start = tokio::time::Instant::now();
+        let delay = Duration::from_millis(750);
+        let result =
+            stagger_connect(delay, std::future::pending(), async { Ok::<_, ()>(42) }).await;
+        assert_eq!(result, Ok((false, 42)));
+        assert_eq!(start.elapsed(), delay);
+        let slow = async {
+            tokio::time::sleep(delay * 2).await;
+            Ok(7)
+        };
+        assert_eq!(
+            stagger_connect(delay, slow, async { Err(()) }).await,
+            Ok((true, 7))
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_gate_closed_while_connecting_sends_nothing() {
         use std::sync::atomic::{AtomicBool, Ordering};
