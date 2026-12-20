@@ -291,6 +291,19 @@ async fn climb(shared: Arc<Shared>, pin: IdentityPublicKey, gen: u64) {
                 };
             }
         }
+        if preferred.is_none()
+            && callback_pauses_upgrade(
+                false,
+                on,
+                paths::callback_ready(&shared, &super::lock(&shared.core), &pin),
+            )
+        {
+            tokio::select! {
+                () = &mut wake => {}
+                _ = current.closed() => {}
+            }
+            continue;
+        }
         let local = paths::local_search(&shared, &record, &pin);
         let mut ways = ways(&shared, &record, &local);
         // The live path's own way counts while it is up, even when what
@@ -464,9 +477,16 @@ pub async fn proven(conn: &mousse_net_io::Connection) -> bool {
     conn.hello_minor().await.is_some() && !conn.is_closing()
 }
 
+/// Whether an inbound direct path that already carries callbacks should pause
+/// background upgrade dials while this computer's outbound path is on a relay.
+fn callback_pauses_upgrade(has_preference: bool, on: Way, callback_ready: bool) -> bool {
+    !has_preference && on == Way::Relay && callback_ready
+}
+
 #[cfg(test)]
 mod quic_way_tests {
-    use super::quic_way;
+    use super::{callback_pauses_upgrade, quic_way};
+    use mousse_net_core::route_select::Way;
 
     #[test]
     fn a_removed_quic_route_stays_removed_on_a_plus_computer() {
@@ -475,6 +495,14 @@ mod quic_way_tests {
         assert!(!quic_way(true, false, true));
         assert!(!quic_way(false, true, true));
         assert!(!quic_way(false, false, false));
+    }
+
+    #[test]
+    fn an_inbound_direct_callback_pauses_relay_upgrade_dials() {
+        assert!(callback_pauses_upgrade(false, Way::Relay, true));
+        assert!(!callback_pauses_upgrade(true, Way::Relay, true));
+        assert!(!callback_pauses_upgrade(false, Way::Relay, false));
+        assert!(!callback_pauses_upgrade(false, Way::Lan, true));
     }
 }
 

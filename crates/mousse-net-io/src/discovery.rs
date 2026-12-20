@@ -262,7 +262,11 @@ impl CachedBrowse {
             }
         }
         let found = self.source.browse(self.wait).await?;
-        *cache = Some((self.clock.mono(), found.clone()));
+        if found.is_empty() {
+            *cache = None;
+        } else {
+            *cache = Some((self.clock.mono(), found.clone()));
+        }
         Ok(found)
     }
 
@@ -314,6 +318,34 @@ mod tests {
         cache.forget().await;
         assert_ne!(cache.addresses().await.unwrap(), second);
         assert_eq!(source.0.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    struct EmptyThenOne(std::sync::atomic::AtomicUsize);
+
+    impl BrowseSource for EmptyThenOne {
+        fn browse(&self, _wait: Duration) -> BrowseFuture<'_> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if n == 0 {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![SocketAddr::from(([192, 168, 1, 9], 46603))])
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_browse_results_are_not_cached() {
+        let clock = Arc::new(crate::clock::ManualClock::new());
+        clock.freeze_mono();
+        let source = Arc::new(EmptyThenOne(Default::default()));
+        let cache = CachedBrowse::new(source.clone(), clock.clone(), &IoLimits::DEFAULT);
+        assert!(cache.addresses().await.unwrap().is_empty());
+        assert!(cache.cached().is_none());
+        let found = cache.addresses().await.unwrap();
+        assert_eq!(found, vec![SocketAddr::from(([192, 168, 1, 9], 46603))]);
+        assert_eq!(source.0.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]
