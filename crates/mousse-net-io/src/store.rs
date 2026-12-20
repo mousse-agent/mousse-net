@@ -402,7 +402,12 @@ fn file_of(table: &GrantTable) -> GrantFile {
             g.source == GrantSource::Local || cfg!(mousse_control = "account-grants-stored")
         })
     };
-    let restricted = local().any(|g| g.role.as_str() != Role::OWNER || g.revision > 1);
+    // A grant on fewer than every way, provisional or not, is restricted
+    // too: an older helper has no ways, and would serve it on every way and
+    // drop its ways on its next save.
+    let restricted = local()
+        .chain(table.provisional_grants())
+        .any(|g| g.role.as_str() != Role::OWNER || g.revision > 1 || g.ways != WaySet::ALL);
     // Must-fail control (tests only): the version is not raised, so an
     // older helper loads a restricted grant and serves it as owner.
     let version = if restricted && !cfg!(mousse_control = "restricted-store-readable-by-old-helper")
@@ -1982,6 +1987,60 @@ mod tests {
         let loaded = store.load().unwrap();
         let g = loaded.get(id).unwrap();
         assert_eq!((g.role.as_str(), g.revision), ("viewer", 2));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An owner grant at revision 1 that allows fewer than every way (a
+    /// pairing's one way, say), committed or provisional, makes the file
+    /// one an older helper refuses: it has no ways, and would serve the
+    /// grant on every way. Its ways come back.
+    #[test]
+    fn a_grant_on_fewer_ways_makes_the_file_unreadable_by_an_older_helper() {
+        // Control `restricted-store-readable-by-old-helper` keeps version 2.
+        use mousse_net_core::route_select::{Way, WaySet};
+        let dir = temp_dir("narrow-ways");
+        let store = GrantStore::in_dir(&dir);
+        let mut table = GrantTable::new();
+        let (id, _) = table
+            .add(
+                NewGrant {
+                    identity: SoftwareKey::generate(&mut os_rng()).public_key(),
+                    name: "phone".into(),
+                    role: Role::owner(),
+                    ways: WaySet::only(Way::Tunnel),
+                    authorizing_owner: OwnerRef::from_bytes([1; 16]),
+                    expires_at: None,
+                    enrolled_by: None,
+                },
+                UnixTime(1),
+            )
+            .unwrap();
+        store.save(&table).unwrap();
+        assert!(!version_2_loader_accepts(&dir));
+        assert_eq!(
+            store.load().unwrap().get(id).unwrap().ways,
+            WaySet::only(Way::Tunnel)
+        );
+        // A provisional grant alone (Pair with IP over the LAN).
+        let mut table = GrantTable::new();
+        table
+            .add_provisional(
+                NewGrant {
+                    identity: SoftwareKey::generate(&mut os_rng()).public_key(),
+                    name: "laptop".into(),
+                    role: Role::owner(),
+                    ways: WaySet::only(Way::Lan),
+                    authorizing_owner: OwnerRef::from_bytes([1; 16]),
+                    expires_at: None,
+                    enrolled_by: Some(InvitationId([3; 16])),
+                },
+                mousse_net_core::ConnectionId(1),
+                Way::Lan,
+                UnixTime(1),
+            )
+            .unwrap();
+        store.save(&table).unwrap();
+        assert!(!version_2_loader_accepts(&dir));
         fs::remove_dir_all(&dir).unwrap();
     }
 
