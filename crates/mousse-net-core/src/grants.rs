@@ -8,7 +8,12 @@
 //!
 //! - A grant is the only source of a device's role on this endpoint.
 //! - Every live channel (an authorized connection) is bound to the grant that
-//!   authorized it. Removing or expiring a grant closes those channels at once.
+//!   authorized it, with the way it came in on. Removing or expiring a grant
+//!   closes those channels at once.
+//! - A grant lets its device in on its [`Grant::ways`] only: a channel on any
+//!   other way is never bound to it ([`GrantError::RouteNotAllowed`]), and an
+//!   edit that takes a way away closes the channels on that way
+//!   ([`GrantTable::set_ways`]).
 //! - A local denial covers the whole endpoint and always wins: it removes the
 //!   identity's grant, closes its channels, and blocks new grants until it is
 //!   lifted locally. Nothing else clears it.
@@ -26,6 +31,7 @@ use sha2::{Digest, Sha256};
 use crate::account::{AccountId, AccountKind, EndpointId, Me, VerifiedList};
 use crate::identity::IdentityPublicKey;
 use crate::pairing::InvitationId;
+use crate::route_select::{Way, WaySet};
 use crate::time::UnixTime;
 use crate::{ConnectionId, ErrorCode};
 
@@ -180,10 +186,15 @@ pub struct Grant {
     pub name: String,
     /// The role on this endpoint.
     pub role: Role,
+    /// The ways the device may come in on: never empty. A connection on
+    /// any other way is refused with `ROUTE_NOT_ALLOWED`. Set by how the
+    /// grant was made (the pairing's way, the Plus default...) and edited
+    /// with [`GrantTable::set_ways`].
+    pub ways: WaySet,
     /// Local, never sent: 1 for a new grant (and for one stored before
-    /// revisions were kept), one higher after each role edit
-    /// ([`GrantTable::set_role`]). An edit names the revision it read, so a
-    /// stale edit is refused.
+    /// revisions were kept), one higher after each role or ways edit
+    /// ([`GrantTable::set_role`], [`GrantTable::set_ways`]). An edit names
+    /// the revision it read, so a stale edit is refused.
     pub revision: u64,
     /// Where the grant came from.
     pub source: GrantSource,
@@ -223,6 +234,8 @@ pub struct NewGrant {
     pub name: String,
     /// The role on this endpoint.
     pub role: Role,
+    /// The ways the device may come in on; not empty.
+    pub ways: WaySet,
     /// The profile that authorized it.
     pub authorizing_owner: OwnerRef,
     /// Optional expiry.
@@ -247,6 +260,10 @@ pub struct AccountChoice {
     pub endpoint: EndpointId,
     /// The role it gets here.
     pub role: Role,
+    /// The ways it may come in on here: [`WaySet::ACCOUNT_PHONE`] when
+    /// allowed, then whatever [`GrantTable::set_ways`] made it. Kept with
+    /// the choice, so an edit outlives restarts and new agreement keys.
+    pub ways: WaySet,
     /// When it was allowed.
     pub chosen_at: UnixTime,
     /// The other computer of the account whose approval allowed it here
@@ -271,6 +288,24 @@ impl AccountChoice {
         matches!(source, GrantSource::Account { account, endpoint, automatic: None, .. }
             if *account == self.account && *endpoint == self.endpoint)
     }
+}
+
+/// The ways the owner chose here for an automatic link to another computer
+/// of the account ([`GrantTable::set_ways`] on its grant). Without one the
+/// link gets [`WaySet::ACCOUNT_COMPUTER`]. Kept by the caller with the
+/// account choices ([`GrantTable::computer_ways`]), so an edit outlives
+/// restarts and new agreement keys; it ends when the computer leaves the
+/// account's list, or with the account binding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComputerWays {
+    /// The other computer's identity key.
+    pub identity: IdentityPublicKey,
+    /// The account.
+    pub account: AccountId,
+    /// The other computer's endpoint on the account.
+    pub endpoint: EndpointId,
+    /// The ways it may come in on here.
+    pub ways: WaySet,
 }
 
 /// A client app on the account's current list that has no grant here yet:
@@ -320,7 +355,9 @@ pub enum GrantEvent {
         channels: Vec<ConnectionId>,
         /// [`ErrorCode::GrantRevoked`] when the grant is gone;
         /// [`ErrorCode::Cancelled`] when its role was edited in place and
-        /// the channels must authorize again under the new role.
+        /// the channels must authorize again under the new role;
+        /// [`ErrorCode::RouteNotAllowed`] when its ways were edited and
+        /// these channels' way is no longer one of them.
         code: ErrorCode,
     },
 }
@@ -336,6 +373,21 @@ pub struct RoleEdit {
     /// at the expected revision, and nothing happened.
     pub changed: bool,
     /// The channels to close (with `CANCELLED`) because the role changed.
+    pub events: Vec<GrantEvent>,
+}
+
+/// What [`GrantTable::set_ways`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaysEdit {
+    /// The grant's ways now.
+    pub ways: WaySet,
+    /// The grant's revision now.
+    pub revision: u64,
+    /// Whether the ways changed. `false`: the grant already had them at
+    /// the expected revision, and nothing happened.
+    pub changed: bool,
+    /// The channels to close (with `ROUTE_NOT_ALLOWED`): those on a way
+    /// the edit took away. The grant's other channels stay.
     pub events: Vec<GrantEvent>,
 }
 
@@ -363,6 +415,10 @@ pub enum GrantError {
     /// The grant comes from the Plus account; only the account list changes
     /// it (unlink it there, or deny it here).
     ManagedByAccount,
+    /// The channel came in on a way the grant does not allow.
+    RouteNotAllowed,
+    /// A grant needs at least one way.
+    NoWays,
 }
 
 impl fmt::Display for GrantError {
@@ -378,11 +434,21 @@ impl fmt::Display for GrantError {
             GrantError::ManagedByAccount => "the grant comes from the Plus account",
             GrantError::RevisionConflict => "the grant changed since that revision",
             GrantError::RevisionOverflow => "the grant's revision cannot grow any more",
+            GrantError::RouteNotAllowed => "the grant does not allow this way in",
+            GrantError::NoWays => "a grant needs at least one way",
         })
     }
 }
 
 impl std::error::Error for GrantError {}
+
+/// Whether a grant with `ways` lets a channel in on `way`: the one way
+/// check, at step 2 ([`crate::authz`]), at binding and before a pairing
+/// enrolls or replaces a grant.
+pub fn allows(ways: WaySet, way: Way) -> bool {
+    // Must-fail control (tests only): every way is let in.
+    ways.contains(way) || cfg!(mousse_control = "grant-ways-ignored")
+}
 
 /// Longest display name, in bytes. Room for "<computer> (<profile>)".
 pub const MAX_NAME_LEN: usize = 128;
@@ -411,10 +477,14 @@ pub struct GrantTable {
     provisional: BTreeMap<GrantId, Grant>,
     provisional_by_identity: BTreeMap<IdentityPublicKey, GrantId>,
     denials: BTreeMap<IdentityPublicKey, UnixTime>,
-    bindings: BTreeMap<ConnectionId, GrantId>,
+    /// Each bound channel: its grant, and the way it came in on.
+    bindings: BTreeMap<ConnectionId, (GrantId, Way)>,
     next_id: u64,
     /// The owner's account choices, by identity (stored by the caller).
     account_choices: BTreeMap<IdentityPublicKey, AccountChoice>,
+    /// The owner's ways for automatic computer links, by identity (stored
+    /// by the caller).
+    computer_ways: BTreeMap<IdentityPublicKey, ComputerWays>,
     /// Listed client apps waiting for Allow (rebuilt from each list).
     account_pending: BTreeMap<IdentityPublicKey, PendingAccount>,
     /// Listed client apps denied here (rebuilt from each list, and kept
@@ -462,7 +532,7 @@ impl GrantTable {
             table.denials.insert(d.identity, d.denied_at);
         }
         for g in grants {
-            if g.id.0 >= next_grant_id || g.revision == 0 {
+            if g.id.0 >= next_grant_id || g.revision == 0 || g.ways.is_empty() {
                 return Err(GrantError::Inconsistent);
             }
             if table.denials.contains_key(&g.identity) {
@@ -488,6 +558,9 @@ impl GrantTable {
             return Err(GrantError::Denied);
         }
         validate_name(&new.name)?;
+        if new.ways.is_empty() {
+            return Err(GrantError::NoWays);
+        }
         let mut events = Vec::new();
         if let Some(old) = self.by_identity.get(&new.identity).copied() {
             events.extend(self.remove(old));
@@ -501,6 +574,7 @@ impl GrantTable {
             identity: new.identity,
             name: new.name,
             role: new.role,
+            ways: new.ways,
             revision: 1,
             source: GrantSource::Local,
             authorizing_owner: new.authorizing_owner,
@@ -516,12 +590,14 @@ impl GrantTable {
     }
 
     /// Pair with IP enrollment (wire.md 10.9): add a provisional grant made
-    /// by the direct invitation `new.enrolled_by`, and bind `conn` to it.
+    /// by the direct invitation `new.enrolled_by`, and bind `conn`, which
+    /// came in on `way`, to it.
     ///
     /// Everything that can fail is checked first, and a failure changes
     /// nothing: a denial ([`GrantError::Denied`]), the name, a missing
-    /// receipt ([`GrantError::Inconsistent`]) and an expiry that is not
-    /// ahead of `now` ([`GrantError::Expired`]). The identity's grant, if
+    /// receipt ([`GrantError::Inconsistent`]), an expiry that is not
+    /// ahead of `now` ([`GrantError::Expired`]) and a way the new grant
+    /// does not allow ([`GrantError::RouteNotAllowed`]). The identity's grant, if
     /// any, and the connections bound to it stay; an older provisional grant
     /// of the identity is replaced (its connections close). `conn` is
     /// unbound from whatever it was bound to.
@@ -529,6 +605,7 @@ impl GrantTable {
         &mut self,
         new: NewGrant,
         conn: ConnectionId,
+        way: Way,
         now: UnixTime,
     ) -> Result<(GrantId, Vec<GrantEvent>), GrantError> {
         if self.denials.contains_key(&new.identity) {
@@ -540,6 +617,12 @@ impl GrantTable {
         }
         if new.expires_at.is_some_and(|t| now >= t) {
             return Err(GrantError::Expired);
+        }
+        if new.ways.is_empty() {
+            return Err(GrantError::NoWays);
+        }
+        if !allows(new.ways, way) {
+            return Err(GrantError::RouteNotAllowed);
         }
         // Detach the enrolling connection first: removing an older
         // provisional grant must not close the connection being enrolled.
@@ -555,6 +638,7 @@ impl GrantTable {
             identity: new.identity,
             name: new.name,
             role: new.role,
+            ways: new.ways,
             revision: 1,
             source: GrantSource::Local,
             authorizing_owner: new.authorizing_owner,
@@ -566,7 +650,7 @@ impl GrantTable {
         };
         self.provisional_by_identity.insert(grant.identity, id);
         self.provisional.insert(id, grant);
-        self.bindings.insert(conn, id);
+        self.bindings.insert(conn, (id, way));
         Ok((id, events))
     }
 
@@ -639,6 +723,7 @@ impl GrantTable {
         for g in grants {
             if g.id.0 >= self.next_id
                 || g.revision == 0
+                || g.ways.is_empty()
                 || !g.direct
                 || g.enrolled_by.is_none()
                 || self.grants.contains_key(&g.id)
@@ -722,30 +807,143 @@ impl GrantTable {
                 choice.role = role.clone();
             }
         }
-        let channels: Vec<ConnectionId> = self
-            .bindings
-            .iter()
-            .filter(|(_, g)| **g == id)
-            .map(|(c, _)| *c)
-            .collect();
-        for c in &channels {
-            self.bindings.remove(c);
-        }
-        let events = if channels.is_empty() {
-            Vec::new()
-        } else {
-            vec![GrantEvent::CloseChannels {
-                grant: id,
-                channels,
-                code: ErrorCode::Cancelled,
-            }]
-        };
+        let events = self.unbind_where(id, ErrorCode::Cancelled, |_| true);
         Ok(RoleEdit {
             role,
             revision,
             changed: true,
             events,
         })
+    }
+
+    /// Edit a live grant's ways in place, if its revision is still
+    /// `expected_revision`. Everything else about the grant stays. A change
+    /// raises the revision by one and closes, with `ROUTE_NOT_ALLOWED`,
+    /// only the grant's channels on a way the edit took away: its other
+    /// channels stay bound and live. For a Plus phone the account choice
+    /// takes the new ways, and for an automatic computer link the stored
+    /// [`ComputerWays`]: both outlive restarts and new agreement keys.
+    ///
+    /// The same ways at the expected revision change nothing
+    /// (`changed: false`). Another revision is
+    /// [`GrantError::RevisionConflict`], whatever the ways; an empty set is
+    /// [`GrantError::NoWays`].
+    pub fn set_ways(
+        &mut self,
+        id: GrantId,
+        expected_revision: u64,
+        ways: WaySet,
+        now: UnixTime,
+    ) -> Result<WaysEdit, GrantError> {
+        let grant = self
+            .grants
+            .get_mut(&id)
+            .filter(|g| g.is_live(now))
+            .ok_or(GrantError::UnknownGrant)?;
+        if self.denials.contains_key(&grant.identity) {
+            return Err(GrantError::Denied);
+        }
+        if ways.is_empty() {
+            return Err(GrantError::NoWays);
+        }
+        let chosen = self
+            .account_choices
+            .get_mut(&grant.identity)
+            .filter(|c| c.matches(&grant.source));
+        if matches!(
+            grant.source,
+            GrantSource::Account {
+                automatic: None,
+                ..
+            }
+        ) && chosen.is_none()
+        {
+            return Err(GrantError::ManagedByAccount);
+        }
+        // Must-fail control (tests only): a stale edit is applied.
+        if grant.revision != expected_revision
+            && !cfg!(mousse_control = "role-edit-ignores-revision")
+        {
+            return Err(GrantError::RevisionConflict);
+        }
+        if grant.ways == ways {
+            return Ok(WaysEdit {
+                ways,
+                revision: grant.revision,
+                changed: false,
+                events: Vec::new(),
+            });
+        }
+        let revision = grant
+            .revision
+            .checked_add(1)
+            .ok_or(GrantError::RevisionOverflow)?;
+        grant.ways = ways;
+        grant.revision = revision;
+        match grant.source {
+            GrantSource::Local => {}
+            GrantSource::Account {
+                automatic: None, ..
+            } => {
+                if let Some(choice) = chosen {
+                    choice.ways = ways;
+                }
+            }
+            GrantSource::Account {
+                account, endpoint, ..
+            } => {
+                self.computer_ways.insert(
+                    grant.identity,
+                    ComputerWays {
+                        identity: grant.identity,
+                        account,
+                        endpoint,
+                        ways,
+                    },
+                );
+            }
+        }
+        // Must-fail control (tests only): the channels on a way taken away
+        // stay up.
+        let events = if cfg!(mousse_control = "ways-edit-keeps-connections") {
+            Vec::new()
+        } else {
+            self.unbind_where(id, ErrorCode::RouteNotAllowed, |way| !ways.contains(way))
+        };
+        Ok(WaysEdit {
+            ways,
+            revision,
+            changed: true,
+            events,
+        })
+    }
+
+    /// Unbind the channels of grant `id` whose way `close` picks, and ask
+    /// for them to close with `code`.
+    fn unbind_where(
+        &mut self,
+        id: GrantId,
+        code: ErrorCode,
+        close: impl Fn(Way) -> bool,
+    ) -> Vec<GrantEvent> {
+        let channels: Vec<ConnectionId> = self
+            .bindings
+            .iter()
+            .filter(|(_, (g, way))| *g == id && close(*way))
+            .map(|(c, _)| *c)
+            .collect();
+        for c in &channels {
+            self.bindings.remove(c);
+        }
+        if channels.is_empty() {
+            Vec::new()
+        } else {
+            vec![GrantEvent::CloseChannels {
+                grant: id,
+                channels,
+                code,
+            }]
+        }
     }
 
     /// Remove a grant, provisional or not, and close every channel bound to
@@ -758,24 +956,7 @@ impl GrantTable {
         } else {
             return Vec::new();
         }
-        let channels: Vec<ConnectionId> = self
-            .bindings
-            .iter()
-            .filter(|(_, g)| **g == id)
-            .map(|(c, _)| *c)
-            .collect();
-        for c in &channels {
-            self.bindings.remove(c);
-        }
-        if channels.is_empty() {
-            Vec::new()
-        } else {
-            vec![GrantEvent::CloseChannels {
-                grant: id,
-                channels,
-                code: ErrorCode::GrantRevoked,
-            }]
-        }
+        self.unbind_where(id, ErrorCode::GrantRevoked, |_| true)
     }
 
     /// Deny an identity on the whole endpoint: removes its grant, closes its channels and
@@ -784,6 +965,7 @@ impl GrantTable {
         self.denials.entry(identity).or_insert(now);
         // An account phone blocked here asks again after an undeny.
         self.account_choices.remove(&identity);
+        self.computer_ways.remove(&identity);
         let listed = self.account_pending.remove(&identity).or_else(|| {
             let g = &self.grants[self.by_identity.get(&identity)?];
             match g.source {
@@ -863,12 +1045,14 @@ impl GrantTable {
         self.grants.get(&id)
     }
 
-    /// Bind a channel to the grant that authorized it, or to a provisional
-    /// grant. The grant must be live.
+    /// Bind a channel that came in on `way` to the grant that authorized
+    /// it, or to a provisional grant. The grant must be live and allow
+    /// `way` ([`GrantError::RouteNotAllowed`]).
     pub fn bind(
         &mut self,
         channel: ConnectionId,
         id: GrantId,
+        way: Way,
         now: UnixTime,
     ) -> Result<(), GrantError> {
         if self.bindings.contains_key(&channel) {
@@ -883,7 +1067,10 @@ impl GrantTable {
         if self.denials.contains_key(&grant.identity) {
             return Err(GrantError::Denied);
         }
-        self.bindings.insert(channel, id);
+        if !allows(grant.ways, way) {
+            return Err(GrantError::RouteNotAllowed);
+        }
+        self.bindings.insert(channel, (id, way));
         Ok(())
     }
 
@@ -894,14 +1081,19 @@ impl GrantTable {
 
     /// The grant a channel is bound to.
     pub fn binding(&self, channel: ConnectionId) -> Option<GrantId> {
-        self.bindings.get(&channel).copied()
+        self.bindings.get(&channel).map(|(g, _)| *g)
+    }
+
+    /// The way a bound channel came in on.
+    pub fn binding_way(&self, channel: ConnectionId) -> Option<Way> {
+        self.bindings.get(&channel).map(|(_, w)| *w)
     }
 
     /// The channels bound to a grant.
     pub fn channels(&self, id: GrantId) -> Vec<ConnectionId> {
         self.bindings
             .iter()
-            .filter(|(_, g)| **g == id)
+            .filter(|(_, (g, _))| *g == id)
             .map(|(c, _)| *c)
             .collect()
     }
@@ -933,9 +1125,15 @@ impl GrantTable {
     /// "Your devices"): other computers are never asked about.
     ///
     /// Account grants of anyone else, or of another account, are removed
-    /// and their channels closed; a valid list also ends the choices of
-    /// this account's phones that left it. Local grants are never touched:
-    /// a pairing wins.
+    /// and their channels closed; a valid list also ends the choices (and
+    /// [`ComputerWays`]) of this account's devices that left it.
+    ///
+    /// A local grant (a pairing) wins over a listed device the owner has
+    /// not allowed here. A device with a confirmed choice, or an automatic
+    /// computer link, gets the account grant instead: its local grant is
+    /// replaced (its channels close), so its ways are the account's, not
+    /// the one way it once paired over. From then on its access follows
+    /// the account list: leaving the account ends it.
     pub fn sync_account(&mut self, list: &VerifiedList, me: &Me, now: UnixTime) -> Vec<GrantEvent> {
         self.sync_account_with_computers(list, me, now, &|_| false)
     }
@@ -1018,14 +1216,37 @@ impl GrantTable {
                     agreement: s.agreement,
                     automatic: auto.then_some(me.endpoint),
                 };
-                let existing = self.by_identity.get(&s.identity).copied();
-                if let Some(id) = existing {
-                    if self.grants[&id].source == GrantSource::Local
-                        && !cfg!(mousse_control = "account-replaces-paired")
-                    {
-                        continue;
-                    }
+                let mut existing = self.by_identity.get(&s.identity).copied();
+                let local = existing.filter(|id| self.grants[id].source == GrantSource::Local);
+                // A confirmed choice or an automatic link takes over a
+                // pairing; a device not allowed here leaves it alone.
+                // Must-fail control (tests only): the account replaces
+                // any pairing.
+                let replaces = chosen || auto || cfg!(mousse_control = "account-replaces-paired");
+                if local.is_some() && !replaces {
+                    continue;
                 }
+                if let Some(id) = local {
+                    events.extend(self.remove(id));
+                    existing = None;
+                }
+                let ways = self
+                    .account_choices
+                    .get(&s.identity)
+                    .filter(|c| c.account == s.account && c.endpoint == s.endpoint)
+                    .map(|c| c.ways)
+                    .unwrap_or_else(|| {
+                        if auto {
+                            self.computer_ways
+                                .get(&s.identity)
+                                .filter(|o| o.account == s.account && o.endpoint == s.endpoint)
+                                .map_or(WaySet::ACCOUNT_COMPUTER, |o| o.ways)
+                        } else if s.kind == AccountKind::Computer {
+                            WaySet::ACCOUNT_COMPUTER
+                        } else {
+                            WaySet::ACCOUNT_PHONE
+                        }
+                    });
                 let role = self
                     .account_choices
                     .get(&s.identity)
@@ -1069,7 +1290,7 @@ impl GrantTable {
                 keep.insert(s.identity);
                 if let Some(id) = existing {
                     let grant = self.grants.get_mut(&id).expect("indexed grant");
-                    if grant.source == source && grant.role == role {
+                    if grant.source == source && grant.role == role && grant.ways == ways {
                         grant.expires_at = expires_at;
                         continue;
                     }
@@ -1087,7 +1308,7 @@ impl GrantTable {
                 self.insert_account_grant(
                     s.identity,
                     account_name(&m.platform),
-                    role,
+                    (role, ways),
                     source,
                     now,
                     expires_at,
@@ -1105,6 +1326,8 @@ impl GrantTable {
                 })
                 .collect();
             self.account_choices
+                .retain(|id, c| c.account != me.account || listed.contains(&(*id, c.endpoint)));
+            self.computer_ways
                 .retain(|id, c| c.account != me.account || listed.contains(&(*id, c.endpoint)));
             // A computer's request ends when it leaves the list.
             self.account_requested
@@ -1133,7 +1356,7 @@ impl GrantTable {
         &mut self,
         identity: IdentityPublicKey,
         name: String,
-        role: Role,
+        (role, ways): (Role, WaySet),
         source: GrantSource,
         now: UnixTime,
         expires_at: Option<UnixTime>,
@@ -1169,6 +1392,7 @@ impl GrantTable {
                 identity,
                 name,
                 role,
+                ways,
                 revision: 1,
                 source,
                 authorizing_owner: account_owner(&account),
@@ -1254,6 +1478,13 @@ impl GrantTable {
         }
         let p = p.clone();
         let name = account_name(&p.platform);
+        // A phone gets the phone's default ways; a computer that asked to
+        // connect ("Your devices") a computer's.
+        let ways = if self.account_computers.contains_key(identity) {
+            WaySet::ACCOUNT_COMPUTER
+        } else {
+            WaySet::ACCOUNT_PHONE
+        };
         let expires_at = if cfg!(mousse_control = "account-ignore-expiry") {
             None
         } else {
@@ -1266,6 +1497,7 @@ impl GrantTable {
                 account: p.account,
                 endpoint: p.endpoint,
                 role: role.clone(),
+                ways,
                 chosen_at: now,
                 via,
                 intent,
@@ -1281,7 +1513,7 @@ impl GrantTable {
             agreement: p.agreement,
             automatic: None,
         };
-        Ok(self.insert_account_grant(p.identity, name, role, source, now, expires_at))
+        Ok(self.insert_account_grant(p.identity, name, (role, ways), source, now, expires_at))
     }
 
     /// Listed client apps waiting for the owner's Allow here (§15).
@@ -1366,7 +1598,7 @@ impl GrantTable {
             c.grant = c
                 .grant
                 .filter(|id| id.0 < self.next_id && !self.grants.contains_key(id));
-            if self.account_choices.contains_key(&c.identity) {
+            if self.account_choices.contains_key(&c.identity) || c.ways.is_empty() {
                 return Err(GrantError::Inconsistent);
             }
             if self.denials.contains_key(&c.identity) {
@@ -1375,6 +1607,27 @@ impl GrantTable {
             self.account_choices.insert(c.identity, c);
         }
         Ok(())
+    }
+
+    /// Put back the stored [`ComputerWays`] after [`GrantTable::restore`].
+    /// One of a denied identity is dropped; two for one identity, or an
+    /// empty set, are [`GrantError::Inconsistent`].
+    pub fn restore_computer_ways(&mut self, ways: Vec<ComputerWays>) -> Result<(), GrantError> {
+        for w in ways {
+            if self.computer_ways.contains_key(&w.identity) || w.ways.is_empty() {
+                return Err(GrantError::Inconsistent);
+            }
+            if self.denials.contains_key(&w.identity) {
+                continue;
+            }
+            self.computer_ways.insert(w.identity, w);
+        }
+        Ok(())
+    }
+
+    /// The owner's ways for automatic computer links, for persistence.
+    pub fn computer_ways(&self) -> impl Iterator<Item = &ComputerWays> {
+        self.computer_ways.values()
     }
 
     /// Remove every account grant and close its channels: this device is
@@ -1402,6 +1655,7 @@ impl GrantTable {
     /// it may be another account, or the same one with new memberships.
     pub fn forget_account(&mut self) -> Vec<GrantEvent> {
         self.account_choices.clear();
+        self.computer_ways.clear();
         self.drop_account()
     }
 
@@ -1411,6 +1665,7 @@ impl GrantTable {
     /// there to clear (so the caller saves only then).
     pub fn clear_account(&mut self) -> (bool, Vec<GrantEvent>) {
         let had = self.account_choices.values().next().is_some()
+            || !self.computer_ways.is_empty()
             || !self.account_pending.is_empty()
             || self.grants.values().any(|g| g.source != GrantSource::Local);
         (had, self.forget_account())
@@ -1464,6 +1719,7 @@ mod tests {
             identity: id(seed),
             name: format!("device {seed}"),
             role: Role::owner(),
+            ways: WaySet::ALL,
             authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
             expires_at,
             enrolled_by: None,
@@ -1477,9 +1733,9 @@ mod tests {
         let mut t = GrantTable::new();
         let (a, _) = t.add(new_grant(1, None), NOW).unwrap();
         let (b, _) = t.add(new_grant(2, None), NOW).unwrap();
-        t.bind(ConnectionId(10), a, NOW).unwrap();
-        t.bind(ConnectionId(11), a, NOW).unwrap();
-        t.bind(ConnectionId(12), b, NOW).unwrap();
+        t.bind(ConnectionId(10), a, Way::Lan, NOW).unwrap();
+        t.bind(ConnectionId(11), a, Way::Lan, NOW).unwrap();
+        t.bind(ConnectionId(12), b, Way::Lan, NOW).unwrap();
         let events = t.remove(a);
         assert_eq!(
             events,
@@ -1497,7 +1753,7 @@ mod tests {
     fn expiry_closes_channels_at_the_expiry_second() {
         let mut t = GrantTable::new();
         let (a, _) = t.add(new_grant(1, Some(UnixTime(2_000))), NOW).unwrap();
-        t.bind(ConnectionId(1), a, NOW).unwrap();
+        t.bind(ConnectionId(1), a, Way::Lan, NOW).unwrap();
         assert!(t.tick(UnixTime(1_999)).is_empty());
         assert!(t.live_grant(&id(1), UnixTime(1_999)).is_some());
         assert!(t.live_grant(&id(1), UnixTime(2_000)).is_none());
@@ -1509,7 +1765,7 @@ mod tests {
     fn local_denial_wins_over_existing_and_new_grants() {
         let mut t = GrantTable::new();
         let (a, _) = t.add(new_grant(1, None), NOW).unwrap();
-        t.bind(ConnectionId(1), a, NOW).unwrap();
+        t.bind(ConnectionId(1), a, Way::Lan, NOW).unwrap();
         let events = t.deny(id(1), NOW);
         assert_eq!(events.len(), 1);
         assert!(t.live_grant(&id(1), NOW).is_none());
@@ -1575,7 +1831,7 @@ mod tests {
     fn regranting_replaces_the_old_grant_and_closes_its_channels() {
         let mut t = GrantTable::new();
         let (a, _) = t.add(new_grant(1, None), NOW).unwrap();
-        t.bind(ConnectionId(5), a, NOW).unwrap();
+        t.bind(ConnectionId(5), a, Way::Lan, NOW).unwrap();
         let (b, events) = t.add(new_grant(1, None), NOW).unwrap();
         assert_ne!(a, b);
         assert_eq!(events.len(), 1);
@@ -1593,8 +1849,8 @@ mod tests {
         new.enrolled_by = Some(InvitationId([7; 16]));
         let (a, _) = t.add(new, NOW).unwrap();
         let (b, _) = t.add(new_grant(2, None), NOW).unwrap();
-        t.bind(ConnectionId(10), a, NOW).unwrap();
-        t.bind(ConnectionId(11), b, NOW).unwrap();
+        t.bind(ConnectionId(10), a, Way::Lan, NOW).unwrap();
+        t.bind(ConnectionId(11), b, Way::Lan, NOW).unwrap();
         let before = t.get(a).cloned().unwrap();
         assert_eq!(before.revision, 1);
 
@@ -1648,7 +1904,7 @@ mod tests {
     fn the_same_role_at_the_current_revision_is_not_a_change() {
         let mut t = GrantTable::new();
         let (a, _) = t.add(new_grant(1, None), NOW).unwrap();
-        t.bind(ConnectionId(10), a, NOW).unwrap();
+        t.bind(ConnectionId(10), a, Way::Lan, NOW).unwrap();
         let edit = t.set_role(a, 1, Role::owner(), NOW).unwrap();
         assert!(!edit.changed);
         assert_eq!(edit.revision, 1);
@@ -1678,6 +1934,106 @@ mod tests {
         assert_eq!(t.get(a).map(|g| g.role.clone()), Some(Role::owner()));
     }
 
+    fn with_ways(seed: u8, ways: WaySet) -> NewGrant {
+        NewGrant {
+            ways,
+            ..new_grant(seed, None)
+        }
+    }
+
+    /// A channel on a way its grant does not allow is never bound, and a
+    /// grant needs at least one way.
+    #[test]
+    fn a_channel_on_a_way_the_grant_does_not_allow_is_never_bound() {
+        // Control `grant-ways-ignored` binds it.
+        let mut t = GrantTable::new();
+        let (a, _) = t.add(with_ways(1, WaySet::only(Way::Tunnel)), NOW).unwrap();
+        assert_eq!(
+            t.bind(ConnectionId(1), a, Way::Lan, NOW),
+            Err(GrantError::RouteNotAllowed)
+        );
+        assert_eq!(t.binding(ConnectionId(1)), None);
+        t.bind(ConnectionId(2), a, Way::Tunnel, NOW).unwrap();
+        assert_eq!(t.binding_way(ConnectionId(2)), Some(Way::Tunnel));
+        assert_eq!(
+            t.add(with_ways(2, WaySet::EMPTY), NOW).unwrap_err(),
+            GrantError::NoWays
+        );
+    }
+
+    /// A ways edit closes, with `ROUTE_NOT_ALLOWED`, only the grant's
+    /// channels on a way it took away; the grant's other channels and every
+    /// other grant's stay.
+    #[test]
+    fn a_ways_edit_closes_only_the_channels_on_a_removed_way() {
+        // Control `ways-edit-keeps-connections` leaves the tunnel channel.
+        let mut t = GrantTable::new();
+        let (a, _) = t.add(with_ways(1, WaySet::ALL), NOW).unwrap();
+        let (b, _) = t.add(with_ways(2, WaySet::ALL), NOW).unwrap();
+        t.bind(ConnectionId(10), a, Way::Lan, NOW).unwrap();
+        t.bind(ConnectionId(11), a, Way::Tunnel, NOW).unwrap();
+        t.bind(ConnectionId(12), b, Way::Tunnel, NOW).unwrap();
+        let before = t.get(a).cloned().unwrap();
+        let ways = WaySet::of(&[Way::Lan, Way::Relay]);
+        let edit = t.set_ways(a, 1, ways, UnixTime(1_500)).unwrap();
+        assert!(edit.changed);
+        assert_eq!(edit.revision, 2);
+        assert_eq!(
+            edit.events,
+            vec![GrantEvent::CloseChannels {
+                grant: a,
+                channels: vec![ConnectionId(11)],
+                code: ErrorCode::RouteNotAllowed
+            }]
+        );
+        assert_eq!(
+            t.get(a).cloned().unwrap(),
+            Grant {
+                ways,
+                revision: 2,
+                ..before
+            },
+            "only the ways and the revision change"
+        );
+        assert_eq!(t.binding(ConnectionId(10)), Some(a));
+        assert_eq!(t.binding(ConnectionId(11)), None);
+        assert_eq!(t.binding(ConnectionId(12)), Some(b));
+        // The same ways again: nothing changes.
+        let again = t.set_ways(a, 2, ways, NOW).unwrap();
+        assert!(!again.changed);
+        assert_eq!(again.revision, 2);
+        // A stale revision, an empty set, an unknown grant.
+        assert_eq!(
+            t.set_ways(a, 1, WaySet::ALL, NOW).unwrap_err(),
+            GrantError::RevisionConflict
+        );
+        assert_eq!(
+            t.set_ways(a, 2, WaySet::EMPTY, NOW).unwrap_err(),
+            GrantError::NoWays
+        );
+        assert_eq!(
+            t.set_ways(GrantId(99), 1, WaySet::ALL, NOW).unwrap_err(),
+            GrantError::UnknownGrant
+        );
+        // A later bind on the removed way is refused.
+        assert_eq!(
+            t.bind(ConnectionId(13), a, Way::Tunnel, NOW),
+            Err(GrantError::RouteNotAllowed)
+        );
+    }
+
+    #[test]
+    fn restore_refuses_a_grant_with_no_way() {
+        let mut t = GrantTable::new();
+        t.add(new_grant(1, None), NOW).unwrap();
+        let mut grants: Vec<Grant> = t.grants().cloned().collect();
+        grants[0].ways = WaySet::EMPTY;
+        assert_eq!(
+            GrantTable::restore(grants, Vec::new(), t.next_grant_id()).err(),
+            Some(GrantError::Inconsistent)
+        );
+    }
+
     #[test]
     fn restore_keeps_revisions_and_refuses_revision_zero() {
         let mut t = GrantTable::new();
@@ -1697,6 +2053,7 @@ mod tests {
     fn direct_grant(seed: u8, expires_at: Option<UnixTime>) -> NewGrant {
         NewGrant {
             role: role("viewer"),
+            ways: WaySet::ALL,
             enrolled_by: Some(InvitationId([3; 16])),
             ..new_grant(seed, expires_at)
         }
@@ -1709,10 +2066,10 @@ mod tests {
     fn a_provisional_grant_replaces_the_old_one_only_when_it_commits() {
         let mut t = GrantTable::new();
         let (old, _) = t.add(new_grant(1, None), NOW).unwrap();
-        t.bind(ConnectionId(1), old, NOW).unwrap();
-        t.bind(ConnectionId(2), old, NOW).unwrap();
+        t.bind(ConnectionId(1), old, Way::Lan, NOW).unwrap();
+        t.bind(ConnectionId(2), old, Way::Lan, NOW).unwrap();
         let (p, events) = t
-            .add_provisional(direct_grant(1, None), ConnectionId(2), NOW)
+            .add_provisional(direct_grant(1, None), ConnectionId(2), Way::Lan, NOW)
             .unwrap();
         assert!(events.is_empty());
         assert_eq!(t.live_grant(&id(1), NOW).map(|g| g.id), Some(old));
@@ -1748,15 +2105,20 @@ mod tests {
     fn a_failed_commit_keeps_the_old_grant_and_its_connections() {
         let mut t = GrantTable::new();
         let (old, _) = t.add(new_grant(1, None), NOW).unwrap();
-        t.bind(ConnectionId(1), old, NOW).unwrap();
+        t.bind(ConnectionId(1), old, Way::Lan, NOW).unwrap();
         assert_eq!(
-            t.add_provisional(direct_grant(1, Some(NOW)), ConnectionId(1), NOW)
+            t.add_provisional(direct_grant(1, Some(NOW)), ConnectionId(1), Way::Lan, NOW)
                 .err(),
             Some(GrantError::Expired)
         );
         assert_eq!(t.binding(ConnectionId(1)), Some(old));
         let (p, _) = t
-            .add_provisional(direct_grant(1, Some(UnixTime(2_000))), ConnectionId(2), NOW)
+            .add_provisional(
+                direct_grant(1, Some(UnixTime(2_000))),
+                ConnectionId(2),
+                Way::Lan,
+                NOW,
+            )
             .unwrap();
         assert_eq!(t.commit(p, UnixTime(2_000)), Err(GrantError::Expired));
         assert_eq!(
@@ -1777,11 +2139,11 @@ mod tests {
     fn a_new_provisional_grant_keeps_its_own_connection() {
         let mut t = GrantTable::new();
         let (first, _) = t
-            .add_provisional(direct_grant(1, None), ConnectionId(1), NOW)
+            .add_provisional(direct_grant(1, None), ConnectionId(1), Way::Lan, NOW)
             .unwrap();
-        t.bind(ConnectionId(2), first, NOW).unwrap();
+        t.bind(ConnectionId(2), first, Way::Lan, NOW).unwrap();
         let (second, events) = t
-            .add_provisional(direct_grant(1, None), ConnectionId(2), NOW)
+            .add_provisional(direct_grant(1, None), ConnectionId(2), Way::Lan, NOW)
             .unwrap();
         assert_eq!(
             events,
@@ -1800,7 +2162,7 @@ mod tests {
         let mut t = GrantTable::new();
         t.add(new_grant(1, None), NOW).unwrap();
         let (p, _) = t
-            .add_provisional(direct_grant(1, None), ConnectionId(1), NOW)
+            .add_provisional(direct_grant(1, None), ConnectionId(1), Way::Lan, NOW)
             .unwrap();
         let grants: Vec<Grant> = t.grants().cloned().collect();
         let provisional: Vec<Grant> = t.provisional_grants().cloned().collect();
@@ -1907,6 +2269,7 @@ mod account_tests {
             account: s.account,
             endpoint: s.endpoint,
             role: Role::owner(),
+            ways: WaySet::ACCOUNT_PHONE,
             chosen_at: NOW,
             via: None,
             intent: None,
@@ -1937,7 +2300,7 @@ mod account_tests {
         t.sync_account_with_computers(&all, &me, NOW, &|_| true);
         assert_eq!(t.live_grant(&other, NOW).unwrap().role, Role::owner());
         assert_eq!(t.account_choices().count(), 0);
-        t.bind(ConnectionId(7), gid, NOW).unwrap();
+        t.bind(ConnectionId(7), gid, Way::Lan, NOW).unwrap();
         let revoked = t.sync_account_with_computers(&all, &me, NOW, &|_| false);
         assert_eq!(
             revoked,
@@ -1989,7 +2352,7 @@ mod account_tests {
         let mut t = allowed_table(&w.phone);
         t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
         let gid = t.live_grant(&id(&w.phone), NOW).unwrap().id;
-        t.bind(ConnectionId(7), gid, NOW).unwrap();
+        t.bind(ConnectionId(7), gid, Way::Lan, NOW).unwrap();
         assert!(t
             .sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW)
             .is_empty());
@@ -2013,33 +2376,34 @@ mod account_tests {
         let mut t = allowed_table(&w.phone);
         t.sync_account(&list(&[&w.me, &w.phone], 1), &me_of(&w.me), NOW);
         let gid = t.live_grant(&id(&w.phone), NOW).unwrap().id;
-        t.bind(ConnectionId(7), gid, NOW).unwrap();
+        t.bind(ConnectionId(7), gid, Way::Lan, NOW).unwrap();
         assert_eq!(t.next_expiry(), Some(NOT_AFTER));
         assert_eq!(t.tick(NOT_AFTER).len(), 1);
         assert!(t.live_grant(&id(&w.phone), NOT_AFTER).is_none());
     }
 
+    fn local_phone(w: &World, ways: WaySet) -> NewGrant {
+        NewGrant {
+            identity: id(&w.phone),
+            name: "my phone".into(),
+            role: Role::owner(),
+            ways,
+            authorizing_owner: OwnerRef([9; 16]),
+            expires_at: None,
+            enrolled_by: None,
+        }
+    }
+
     #[test]
-    fn a_pairing_wins_over_the_account() {
+    fn a_pairing_wins_over_a_listed_phone_not_allowed_here() {
         // Control `account-replaces-paired` lets the account replace it.
         let w = world();
         let me = me_of(&w.me);
-        let mut t = allowed_table(&w.phone);
-        let (local, _) = t
-            .add(
-                NewGrant {
-                    identity: id(&w.phone),
-                    name: "my phone".into(),
-                    role: Role::owner(),
-                    authorizing_owner: OwnerRef([9; 16]),
-                    expires_at: None,
-                    enrolled_by: None,
-                },
-                NOW,
-            )
-            .unwrap();
+        let mut t = GrantTable::new();
+        let (local, _) = t.add(local_phone(&w, WaySet::ALL), NOW).unwrap();
         t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
         assert_eq!(t.live_grant(&id(&w.phone), NOW).unwrap().id, local);
+        assert!(!t.is_account_pending(&id(&w.phone)));
         // Unlinked from the account: the pairing stays.
         t.sync_account(&list(&[&w.me], 2), &me, NOW);
         assert_eq!(t.live_grant(&id(&w.phone), NOW).unwrap().id, local);
@@ -2047,33 +2411,112 @@ mod account_tests {
         assert!(t.live_grant(&id(&w.phone), NOW).is_some());
     }
 
+    /// A phone paired over the tunnel, then allowed on the account: the
+    /// account grant takes over, with the account's ways, so it is not
+    /// held to the one way it paired over. Its access follows the list
+    /// from then on.
     #[test]
-    fn pairing_an_account_phone_makes_its_grant_local() {
+    fn an_allowed_phone_takes_the_account_grant_over_its_pairing() {
+        let w = world();
+        let me = me_of(&w.me);
+        let mut t = allowed_table(&w.phone);
+        let (local, _) = t
+            .add(local_phone(&w, WaySet::only(Way::Tunnel)), NOW)
+            .unwrap();
+        t.bind(ConnectionId(4), local, Way::Tunnel, NOW).unwrap();
+        let events = t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
+        assert_eq!(
+            events,
+            vec![GrantEvent::CloseChannels {
+                grant: local,
+                channels: vec![ConnectionId(4)],
+                code: ErrorCode::GrantRevoked,
+            }]
+        );
+        let g = t.live_grant(&id(&w.phone), NOW).unwrap().clone();
+        assert_ne!(g.id, local);
+        assert!(matches!(g.source, GrantSource::Account { .. }));
+        assert_eq!(g.ways, WaySet::ACCOUNT_PHONE);
+        // A later pairing is replaced again at the next list.
+        t.add(local_phone(&w, WaySet::only(Way::Tunnel)), NOW)
+            .unwrap();
+        t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
+        assert!(matches!(
+            t.live_grant(&id(&w.phone), NOW).unwrap().source,
+            GrantSource::Account { .. }
+        ));
+        // Leaving the account ends it.
+        t.sync_account(&list(&[&w.me], 2), &me, NOW);
+        assert!(t.live_grant(&id(&w.phone), NOW).is_none());
+    }
+
+    /// A Plus phone's ways start at the phone default, and an edit is kept
+    /// with its choice: through a restart and a new agreement key.
+    #[test]
+    fn an_account_phones_ways_edit_outlives_a_restart_and_a_new_key() {
         let w = world();
         let me = me_of(&w.me);
         let mut t = allowed_table(&w.phone);
         t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
-        t.add(
-            NewGrant {
-                identity: id(&w.phone),
-                name: "my phone".into(),
-                role: Role::owner(),
-                authorizing_owner: OwnerRef([9; 16]),
-                expires_at: None,
-                enrolled_by: None,
-            },
-            NOW,
-        )
-        .unwrap();
+        let g = t.live_grant(&id(&w.phone), NOW).unwrap().clone();
+        assert_eq!(g.ways, WaySet::ACCOUNT_PHONE);
+        assert!(!g.ways.contains(Way::Tunnel));
+        let wanted = WaySet::of(&[Way::Lan, Way::Tunnel, Way::Relay]);
+        let edit = t.set_ways(g.id, g.revision, wanted, NOW).unwrap();
+        assert!(edit.changed);
+        assert_eq!(t.account_choices().next().unwrap().ways, wanted);
+        // A refresh keeps the grant as it is.
+        assert!(t
+            .sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW)
+            .is_empty());
+        assert_eq!(t.live_grant(&id(&w.phone), NOW).unwrap().id, g.id);
+        // A restart: the choice is all that is stored.
+        let choices: Vec<AccountChoice> = t.account_choices().cloned().collect();
+        let mut restarted = GrantTable::restore(Vec::new(), Vec::new(), t.next_grant_id()).unwrap();
+        restarted.restore_account(choices).unwrap();
+        restarted.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
         assert_eq!(
-            t.live_grant(&id(&w.phone), NOW).unwrap().source,
-            GrantSource::Local
+            restarted.live_grant(&id(&w.phone), NOW).unwrap().ways,
+            wanted
         );
-        t.sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW);
-        assert_eq!(
-            t.live_grant(&id(&w.phone), NOW).unwrap().source,
-            GrantSource::Local
-        );
+        // A new agreement key is a new grant, with the same ways.
+        let key = SoftwareKey::from_secret_bytes(&[2; 32]).unwrap();
+        let other = SoftwareKey::from_secret_bytes(&[77; 32]).unwrap();
+        let mut statement = w.phone.statement().clone();
+        statement.agreement = other.public_key();
+        let rekeyed = SignedMember::sign(statement, &key).unwrap();
+        restarted.sync_account(&list(&[&w.me, &rekeyed], 2), &me, NOW);
+        let after = restarted.live_grant(&id(&w.phone), NOW).unwrap();
+        assert_eq!(after.ways, wanted);
+    }
+
+    /// An automatic computer link gets every direct way, QUIC and the
+    /// relay, never the tunnel. An edit is kept apart from the grant, so it
+    /// outlives a restart; the computer leaving the list ends it.
+    #[test]
+    fn automatic_computer_ways_default_and_edits_are_kept() {
+        let w = world();
+        let me = me_of(&w.me);
+        let other = id(&w.other_computer);
+        let all = list(&[&w.me, &w.other_computer], 1);
+        let mut t = GrantTable::new();
+        t.sync_account_with_computers(&all, &me, NOW, &|_| true);
+        let g = t.live_grant(&other, NOW).unwrap().clone();
+        assert_eq!(g.ways, WaySet::ACCOUNT_COMPUTER);
+        assert!(!g.ways.contains(Way::Tunnel));
+        let wanted = WaySet::of(&[Way::Lan, Way::Ssh]);
+        t.set_ways(g.id, g.revision, wanted, NOW).unwrap();
+        let kept: Vec<ComputerWays> = t.computer_ways().cloned().collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].ways, wanted);
+        assert_eq!(t.account_choices().count(), 0);
+        let mut restarted = GrantTable::restore(Vec::new(), Vec::new(), t.next_grant_id()).unwrap();
+        restarted.restore_computer_ways(kept).unwrap();
+        restarted.sync_account_with_computers(&all, &me, NOW, &|_| true);
+        assert_eq!(restarted.live_grant(&other, NOW).unwrap().ways, wanted);
+        // It leaves the list: the edit goes with it.
+        restarted.sync_account_with_computers(&list(&[&w.me], 2), &me, NOW, &|_| true);
+        assert_eq!(restarted.computer_ways().count(), 0);
     }
 
     #[test]
@@ -2101,7 +2544,7 @@ mod account_tests {
         let mut t = allowed_table(&w.phone);
         t.sync_account(&list(&[&w.me, &w.phone], 1), &me_of(&w.me), NOW);
         let gid = t.live_grant(&id(&w.phone), NOW).unwrap().id;
-        t.bind(ConnectionId(3), gid, NOW).unwrap();
+        t.bind(ConnectionId(3), gid, Way::Lan, NOW).unwrap();
         assert_eq!(t.drop_account().len(), 1);
         assert!(t.live_grant(&id(&w.phone), NOW).is_none());
         assert_eq!(t.account_choices().count(), 1);
@@ -2135,12 +2578,13 @@ mod account_tests {
         // It waits like any device with no grant (it may pair), and a
         // connection that asks for anything else is told it awaits Allow.
         assert_eq!(
-            crate::authz::decide(&t, &id(&w.phone), NOW),
+            crate::authz::decide(&t, &id(&w.phone), crate::authz::Arrival::on(Way::Lan), NOW),
             crate::authz::Step2::AwaitJoinProof
         );
         let mut gate = crate::authz::ConnectionGate::open(
             ConnectionId(1),
             id(&w.phone),
+            crate::authz::Arrival::on(Way::Lan),
             &mut t,
             NOW,
             crate::time::Millis(0),
@@ -2152,6 +2596,7 @@ mod account_tests {
         let mut gate = crate::authz::ConnectionGate::open(
             ConnectionId(2),
             id(&w.phone),
+            crate::authz::Arrival::on(Way::Lan),
             &mut t,
             NOW,
             crate::time::Millis(0),
@@ -2164,6 +2609,7 @@ mod account_tests {
         let mut gate = crate::authz::ConnectionGate::open(
             ConnectionId(3),
             id(&w.phone),
+            crate::authz::Arrival::on(Way::Lan),
             &mut t,
             NOW,
             crate::time::Millis(0),
@@ -2176,7 +2622,14 @@ mod account_tests {
         // allowed meanwhile, the next connection will do (`CANCELLED`);
         // blocked meanwhile, `NOT_AUTHORIZED`.
         let waiting = |c: u64, t: &mut GrantTable, who: IdentityPublicKey| {
-            crate::authz::ConnectionGate::open(ConnectionId(c), who, t, NOW, crate::time::Millis(0))
+            crate::authz::ConnectionGate::open(
+                ConnectionId(c),
+                who,
+                crate::authz::Arrival::on(Way::Lan),
+                t,
+                NOW,
+                crate::time::Millis(0),
+            )
         };
         let mut allowed_meanwhile = waiting(4, &mut t, id(&w.phone));
         let mut blocked_meanwhile = waiting(5, &mut t, id(&phone2));
@@ -2209,7 +2662,7 @@ mod account_tests {
         assert_eq!(t.live_grant(&id(&phone2), NOW).unwrap().role, client());
         assert_eq!(t.account_pending().count(), 0);
         assert!(matches!(
-            crate::authz::decide(&t, &id(&phone2), NOW),
+            crate::authz::decide(&t, &id(&phone2), crate::authz::Arrival::on(Way::Lan), NOW),
             crate::authz::Step2::Live { .. }
         ));
         // The next list: same grants, nothing pending, no prompt.
@@ -2266,7 +2719,7 @@ mod account_tests {
         t.sync_account(&list(&[&w.me, &w.phone], 2), &me, NOW);
         assert!(!t.is_account_pending(&id(&w.phone)));
         assert_eq!(
-            crate::authz::decide(&t, &id(&w.phone), NOW),
+            crate::authz::decide(&t, &id(&w.phone), crate::authz::Arrival::on(Way::Lan), NOW),
             crate::authz::Step2::Close(ErrorCode::NotAuthorized)
         );
         t.undeny(&id(&w.phone), NOW);
@@ -2349,6 +2802,7 @@ mod account_tests {
                 identity: id(&w.phone),
                 name: "my phone".into(),
                 role: Role::owner(),
+                ways: WaySet::ALL,
                 authorizing_owner: OwnerRef([9; 16]),
                 expires_at: None,
                 enrolled_by: None,
@@ -2386,7 +2840,7 @@ mod account_tests {
                 NOW,
             )
             .unwrap();
-        t.bind(ConnectionId(5), gid, NOW).unwrap();
+        t.bind(ConnectionId(5), gid, Way::Lan, NOW).unwrap();
         let events = t.sync_account(&list(&[&w.me], 2), &me, NOW);
         assert_eq!(
             events,
@@ -2589,6 +3043,7 @@ mod account_tests {
             account: AccountId([0xb2; 16]),
             endpoint: w.phone.statement().endpoint,
             role: Role::owner(),
+            ways: WaySet::ACCOUNT_PHONE,
             chosen_at: NOW,
             via: None,
             intent: None,
@@ -2614,6 +3069,7 @@ mod account_tests {
                 identity: id(&w.phone),
                 name: "paired phone".into(),
                 role: Role::owner(),
+                ways: WaySet::ALL,
                 authorizing_owner: OwnerRef([9; 16]),
                 expires_at: None,
                 enrolled_by: None,
@@ -2623,7 +3079,7 @@ mod account_tests {
         .unwrap();
         assert!(!t.is_account_pending(&id(&w.phone)));
         assert!(matches!(
-            crate::authz::decide(&t, &id(&w.phone), NOW),
+            crate::authz::decide(&t, &id(&w.phone), crate::authz::Arrival::on(Way::Lan), NOW),
             crate::authz::Step2::Live { .. }
         ));
         t.allow_account(&id(&phone2), &phone2.statement().endpoint, client(), NOW)
@@ -2703,7 +3159,7 @@ mod account_key_change_tests {
         let ep = old.statement().endpoint;
         t.allow_account(&phone, &ep, Role::owner(), NOW).unwrap();
         let gid = t.live_grant(&phone, NOW).unwrap().id;
-        t.bind(ConnectionId(9), gid, NOW).unwrap();
+        t.bind(ConnectionId(9), gid, Way::Lan, NOW).unwrap();
         let events = t.sync_account(&list(&[&me_member, &new], 2), &me, NOW);
         assert_eq!(
             events,

@@ -10,6 +10,7 @@ use super::*;
 use crate::control::{AuthorizedState, ControlMessage};
 use crate::grants::{GrantEvent, GrantTable, OwnerRef, Role};
 use crate::identity::{IdentityPublicKey, SoftwareKey};
+use crate::route_select::{Way, WaySet};
 use crate::time::UnixTime;
 use crate::{ConnectionId, ErrorCode};
 
@@ -130,11 +131,16 @@ impl<F: CodeExchangeFactory + Clone> World<F> {
     }
 
     fn invite_as(&mut self, kind: InvitationKind, role: Role, owner: OwnerRef) -> Ticket {
+        self.invite_on(kind, role, owner, Way::Lan)
+    }
+
+    fn invite_on(&mut self, kind: InvitationKind, role: Role, owner: OwnerRef, way: Way) -> Ticket {
         let params = InvitationParams {
             kind,
             role,
             authorizing_owner: owner,
             routes: vec!["tcp://192.168.1.20:7443".into()],
+            way,
             grant_expires_at: None,
         };
         self.host.create(params, NOW, &mut self.rng).unwrap().ticket
@@ -160,6 +166,17 @@ impl<F: CodeExchangeFactory + Clone> World<F> {
         conn: u64,
         joiner_seed: u8,
     ) -> Vec<HostAction> {
+        self.connect_on(joiner, conn, joiner_seed, Way::Lan)
+    }
+
+    /// [`World::connect`] on a connection that came in on `way`.
+    fn connect_on(
+        &mut self,
+        joiner: &mut JoinerPairing<F>,
+        conn: u64,
+        joiner_seed: u8,
+        way: Way,
+    ) -> Vec<HostAction> {
         let exp = exporters(conn as u8);
         let proof = joiner.on_connected(exp, NOW).unwrap();
         let ControlMessage::JoinProof {
@@ -177,6 +194,7 @@ impl<F: CodeExchangeFactory + Clone> World<F> {
             &invitation,
             &mac,
             &name,
+            way,
             &self.grants,
             NOW,
         );
@@ -480,6 +498,7 @@ fn proof_with_a_wrong_secret_or_another_session_is_refused() {
         &invitation,
         &mac,
         &name,
+        crate::route_select::Way::Lan,
         &w.grants,
         NOW,
     );
@@ -498,6 +517,7 @@ fn proof_with_a_wrong_secret_or_another_session_is_refused() {
         &invitation,
         &mac,
         &name,
+        crate::route_select::Way::Lan,
         &w.grants,
         NOW,
     );
@@ -691,6 +711,7 @@ fn a_lost_paired_on_the_last_attempt_is_learned_on_reconnect() {
     let mut gate = crate::authz::ConnectionGate::open(
         ConnectionId(11),
         key(2),
+        crate::authz::Arrival::on(crate::route_select::Way::Lan),
         &mut grants,
         later,
         crate::time::Millis(0),
@@ -705,6 +726,7 @@ fn a_lost_paired_on_the_last_attempt_is_learned_on_reconnect() {
         &ticket.invitation,
         &mac,
         &name,
+        crate::route_select::Way::Lan,
         &grants,
         later,
     );
@@ -765,6 +787,7 @@ fn a_lost_confirmation_on_the_last_attempt_ends_after_reconnect() {
         &ticket.invitation,
         &mac,
         &name,
+        crate::route_select::Way::Lan,
         &w.grants,
         NOW,
     );
@@ -979,6 +1002,7 @@ fn a_device_never_pairs_with_itself() {
             &ticket.invitation,
             &mac,
             "me",
+            crate::route_select::Way::Lan,
             &w.grants,
             NOW
         ),
@@ -1073,6 +1097,7 @@ fn a_granted_device_can_pair_again_by_link() {
                 identity: key(2),
                 name: "old phone".into(),
                 role: Role::owner(),
+                ways: crate::route_select::WaySet::ALL,
                 authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
                 expires_at: None,
                 enrolled_by: None,
@@ -1081,12 +1106,26 @@ fn a_granted_device_can_pair_again_by_link() {
         )
         .unwrap();
     // Another connection of the same device, live under the old grant.
-    let other = ConnectionGate::open(ConnectionId(9), key(2), &mut w.grants, NOW, Millis(0));
+    let other = ConnectionGate::open(
+        ConnectionId(9),
+        key(2),
+        crate::authz::Arrival::on(crate::route_select::Way::Lan),
+        &mut w.grants,
+        NOW,
+        Millis(0),
+    );
     assert!(matches!(other.state(), GateState::Live { .. }));
 
     let ticket = w.invite(InvitationKind::SendLink);
     let mut j = w.joiner(&ticket, 2);
-    let mut gate = ConnectionGate::open(ConnectionId(10), key(2), &mut w.grants, NOW, Millis(0));
+    let mut gate = ConnectionGate::open(
+        ConnectionId(10),
+        key(2),
+        crate::authz::Arrival::on(crate::route_select::Way::Lan),
+        &mut w.grants,
+        NOW,
+        Millis(0),
+    );
     assert_eq!(gate.state(), &GateState::Live { grant: old });
     // Step 2's notice reaches the joiner: it waits for the answer.
     let exp = exporters(10);
@@ -1109,6 +1148,7 @@ fn a_granted_device_can_pair_again_by_link() {
         &invitation,
         &mac,
         &name,
+        crate::route_select::Way::Lan,
         &w.grants,
         NOW,
     );
@@ -1131,6 +1171,7 @@ fn a_granted_device_can_pair_again_by_link() {
     let mut gate = ConnectionGate::open(
         ConnectionId(10),
         key(2),
+        crate::authz::Arrival::on(crate::route_select::Way::Lan),
         &mut GrantTable::new(),
         NOW,
         Millis(0),
@@ -1158,6 +1199,75 @@ fn a_granted_device_can_pair_again_by_link() {
     )));
 }
 
+/// An invitation pairs over its own way only. A joiner on another way is
+/// refused with `ROUTE_NOT_ALLOWED` before anything changes: its old grant
+/// and that grant's connections stay. On the invitation's way it pairs, and
+/// the new grant allows that way alone.
+#[test]
+fn an_invitation_pairs_over_its_own_way_only() {
+    // Control `invite-way-unchecked` pairs the joiner over the LAN and
+    // replaces its old grant.
+    use crate::grants::NewGrant;
+    let mut w = world();
+    let (old, _) = w
+        .grants
+        .add(
+            NewGrant {
+                identity: key(2),
+                name: "old phone".into(),
+                role: Role::owner(),
+                ways: WaySet::only(Way::Lan),
+                authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
+                expires_at: None,
+                enrolled_by: None,
+            },
+            NOW,
+        )
+        .unwrap();
+    w.grants.bind(ConnectionId(9), old, Way::Lan, NOW).unwrap();
+    let ticket = w.invite_on(
+        InvitationKind::InPerson,
+        Role::owner(),
+        OwnerRef::from_bytes([0x51; 16]),
+        Way::Tunnel,
+    );
+    let mut j = w.joiner(&ticket, 2);
+    let actions = w.connect_on(&mut j, 10, 2, Way::Lan);
+    // Approved anyway (a control lets it through): the enrollment.
+    let _ = w
+        .host
+        .approve(&ticket.invitation, ConnectionId(10), &mut w.grants, NOW);
+    assert_eq!(
+        actions,
+        vec![HostAction::Close {
+            conn: ConnectionId(10),
+            code: ErrorCode::RouteNotAllowed
+        }]
+    );
+    assert_eq!(w.grants.live_grant(&key(2), NOW).map(|g| g.id), Some(old));
+    assert_eq!(w.grants.binding(ConnectionId(9)), Some(old));
+    assert_eq!(
+        w.host.status(&ticket.invitation),
+        Some(InvitationStatus::Open)
+    );
+
+    // Over the tunnel it pairs; the new grant is the tunnel's alone.
+    let mut j = w.joiner(&ticket, 2);
+    let actions = w.connect_on(&mut j, 11, 2, Way::Tunnel);
+    assert!(actions.contains(&HostAction::AdmittedJoinOnly {
+        conn: ConnectionId(11),
+        invitation: ticket.invitation
+    }));
+    w.host
+        .approve(&ticket.invitation, ConnectionId(11), &mut w.grants, NOW)
+        .unwrap();
+    let new = w.grants.live_grant(&key(2), NOW).unwrap();
+    assert_ne!(new.id, old);
+    assert_eq!(new.ways, WaySet::only(Way::Tunnel));
+    assert_eq!(w.grants.binding_way(ConnectionId(11)), Some(Way::Tunnel));
+    assert!(!w.host.open_on(Way::Tunnel, NOW));
+}
+
 #[test]
 fn a_proof_on_a_live_connection_that_opens_nothing_is_answered_live() {
     use crate::grants::NewGrant;
@@ -1168,6 +1278,7 @@ fn a_proof_on_a_live_connection_that_opens_nothing_is_answered_live() {
                 identity: key(2),
                 name: "phone".into(),
                 role: Role::owner(),
+                ways: crate::route_select::WaySet::ALL,
                 authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
                 expires_at: None,
                 enrolled_by: None,
@@ -1176,7 +1287,9 @@ fn a_proof_on_a_live_connection_that_opens_nothing_is_answered_live() {
         )
         .unwrap();
     let grant = w.grants.live_grant(&key(2), NOW).unwrap().id;
-    w.grants.bind(ConnectionId(10), grant, NOW).unwrap();
+    w.grants
+        .bind(ConnectionId(10), grant, crate::route_select::Way::Lan, NOW)
+        .unwrap();
     let ticket = w.invite(InvitationKind::SendLink);
     let mut forged = ticket.clone();
     forged.secret = TicketSecret::from_bytes([0; 16]);

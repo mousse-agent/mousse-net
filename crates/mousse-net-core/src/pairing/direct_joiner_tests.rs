@@ -302,6 +302,7 @@ fn a_host_abort_after_the_code_passed_keeps_the_pending_record() {
             DirectInvitationParams {
                 role: Role::owner(),
                 authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
+                way: crate::route_select::Way::Lan,
                 grant_expires_at: None,
             },
             T,
@@ -326,6 +327,7 @@ fn a_host_abort_after_the_code_passed_keeps_the_pending_record() {
         &lookup,
         &name,
         None,
+        crate::route_select::Way::Lan,
         &mut grants,
         T,
     );

@@ -47,11 +47,17 @@ pub enum ErrorCode {
     /// owner has not allowed here yet (account trust, 2026-12-15). It stays
     /// refused until allowed; an older peer reads this like any unknown code.
     AwaitingApproval = 18,
+    /// Step 2 or pairing: the peer's grant (or the invitation it pairs
+    /// with) does not allow the way this connection came in on (a LAN
+    /// address, the owner's tunnel, a relay...). Only this route is
+    /// refused: a dialing peer skips it and tries its next one, and the
+    /// grant is untouched.
+    RouteNotAllowed = 19,
 }
 
 impl ErrorCode {
     /// All codes, in numeric order.
-    pub const ALL: [ErrorCode; 19] = [
+    pub const ALL: [ErrorCode; 20] = [
         ErrorCode::NoError,
         ErrorCode::ProtocolError,
         ErrorCode::FrameTooLarge,
@@ -71,6 +77,7 @@ impl ErrorCode {
         ErrorCode::Cancelled,
         ErrorCode::InternalError,
         ErrorCode::AwaitingApproval,
+        ErrorCode::RouteNotAllowed,
     ];
 
     /// The numeric wire value.
@@ -106,6 +113,7 @@ impl ErrorCode {
             ErrorCode::Cancelled => "cancelled",
             ErrorCode::InternalError => "internal_error",
             ErrorCode::AwaitingApproval => "awaiting_approval",
+            ErrorCode::RouteNotAllowed => "route_not_allowed",
         }
     }
 }
@@ -123,6 +131,6 @@ mod tests {
             assert_eq!(usize::from(code.as_u16()), index);
             assert_eq!(ErrorCode::from_u16(code.as_u16()), Some(*code));
         }
-        assert_eq!(ErrorCode::from_u16(19), None);
+        assert_eq!(ErrorCode::from_u16(20), None);
     }
 }

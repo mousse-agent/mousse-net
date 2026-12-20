@@ -2507,6 +2507,7 @@ impl Replay {
             role: Role::owner(),
             authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
             routes: vec![ROUTE.into()],
+            way: crate::route_select::Way::Lan,
             grant_expires_at: None,
         };
         let ticket = host
@@ -2678,6 +2679,7 @@ impl Replay {
                     &invitation,
                     &mac,
                     &name,
+                    crate::route_select::Way::Lan,
                     &self.grants,
                     UnixTime(T),
                 );
@@ -2720,6 +2722,7 @@ impl Replay {
                     &invitation,
                     &mac,
                     &who,
+                    crate::route_select::Way::Lan,
                     &self.grants,
                     UnixTime(T),
                 );

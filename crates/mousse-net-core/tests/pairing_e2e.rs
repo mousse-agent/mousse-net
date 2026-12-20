@@ -304,6 +304,7 @@ impl World {
                     role: Role::new(step.get("role").map_or(ROLE, s)).expect("role"),
                     authorizing_owner: OwnerRef::from_bytes(AUTHORIZING_OWNER),
                     routes: vec![ROUTE.into()],
+                    way: mousse_net_core::route_select::Way::Lan,
                     grant_expires_at: None,
                 };
                 let created = self
@@ -360,6 +361,7 @@ impl World {
                             &invitation,
                             &mac,
                             &name,
+                            mousse_net_core::route_select::Way::Lan,
                             &self.grants,
                             now,
                         )
@@ -391,6 +393,7 @@ impl World {
                             identity: joiner_key(),
                             name: s(&step["name"]).into(),
                             role: Role::new(step.get("role").map_or(ROLE, s)).expect("role"),
+                            ways: mousse_net_core::route_select::WaySet::ALL,
                             authorizing_owner: OwnerRef::from_bytes(AUTHORIZING_OWNER),
                             expires_at: None,
                             enrolled_by: None,
@@ -492,6 +495,9 @@ impl World {
                     let gate = ConnectionGate::open(
                         ConnectionId(conn),
                         joiner_key(),
+                        mousse_net_core::authz::Arrival::on(
+                            mousse_net_core::route_select::Way::Lan,
+                        ),
                         &mut self.grants,
                         now,
                         Millis(0),

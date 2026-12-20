@@ -601,6 +601,7 @@ mod tests {
                     identity: who.public_key(),
                     name: "device".into(),
                     role,
+                    ways: crate::route_select::WaySet::ALL,
                     authorizing_owner: OwnerRef::from_bytes([owner; 16]),
                     expires_at: None,
                     enrolled_by: None,

@@ -71,6 +71,13 @@ pub use route::{
 };
 pub use ticket::{Ticket, TicketError, TicketSecret, MAX_ROUTES, MAX_ROUTE_LEN, TICKET_VERSION};
 
+/// Whether a joiner whose connection came in on `way` may pair with an
+/// invitation of the way `invited`: only over that way.
+fn way_fits(invited: crate::route_select::Way, way: crate::route_select::Way) -> bool {
+    // Must-fail control (tests only): the joiner's way is not looked at.
+    invited == way || cfg!(mousse_control = "invite-way-unchecked")
+}
+
 /// A 16-byte random invitation id, chosen by the host.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct InvitationId(pub [u8; 16]);

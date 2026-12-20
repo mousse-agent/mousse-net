@@ -391,6 +391,7 @@ fn authorization() {
                         identity: key(&ids[s(&g["identity"])]),
                         name: "device".into(),
                         role: Role::new(s(&g["role"])).expect("role"),
+                        ways: mousse_net_core::route_select::WaySet::ALL,
                         authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
                         expires_at: g["expires_at"].as_u64().map(UnixTime),
                         enrolled_by: None,
@@ -405,6 +406,7 @@ fn authorization() {
         let mut gate = ConnectionGate::open(
             ConnectionId(1),
             key(&ids[s(&case["peer"])]),
+            mousse_net_core::authz::Arrival::on(mousse_net_core::route_select::Way::Lan),
             &mut grants,
             now,
             Millis(0),
@@ -485,6 +487,7 @@ fn caller_gate() {
                         identity: key(&ids[s(&g["identity"])]),
                         name: "device".into(),
                         role: Role::new(s(&g["role"])).expect("role"),
+                        ways: mousse_net_core::route_select::WaySet::ALL,
                         authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
                         expires_at: g["expires_at"].as_u64().map(UnixTime),
                         enrolled_by: None,

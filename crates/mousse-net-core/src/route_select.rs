@@ -75,6 +75,11 @@ impl Way {
         }
     }
 
+    /// The way `name` names ([`Way::name`]), if any.
+    pub fn from_name(name: &str) -> Option<Way> {
+        Way::ALL.into_iter().find(|w| w.name() == name)
+    }
+
     fn index(self) -> usize {
         self as usize
     }
@@ -83,6 +88,122 @@ impl Way {
     /// punched through a live session.
     pub fn dialled(self) -> bool {
         self != Way::Quic
+    }
+}
+
+/// A set of ways: which ways a grant lets its device in on
+/// ([`crate::grants::Grant::ways`]). Listed, named and stored in
+/// [`Way::ALL`] order, with no duplicates.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct WaySet(u8);
+
+/// Why a list of way names is not a [`WaySet`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WaySetError {
+    /// The list is empty.
+    Empty,
+    /// A name is not one of [`Way::name`]'s.
+    Unknown(String),
+    /// A way is named twice.
+    Duplicate(&'static str),
+}
+
+impl std::fmt::Display for WaySetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("ways is empty"),
+            Self::Unknown(name) => write!(f, "unknown way {name:?}"),
+            Self::Duplicate(name) => write!(f, "way {name:?} is listed twice"),
+        }
+    }
+}
+
+impl WaySet {
+    /// No way at all.
+    pub const EMPTY: WaySet = WaySet(0);
+    /// Every way.
+    pub const ALL: WaySet = WaySet((1 << Way::ALL.len()) - 1);
+    /// An approved Plus phone (account choice): same Wi-Fi, direct QUIC
+    /// and the computer's relay. Never the owner's tunnel by default.
+    pub const ACCOUNT_PHONE: WaySet = WaySet::of(&[Way::Lan, Way::Quic, Way::Relay]);
+    /// An automatic link to another computer of the account: every
+    /// direct way, QUIC and the relay. Never the tunnel or SSH by default.
+    pub const ACCOUNT_COMPUTER: WaySet =
+        WaySet::of(&[Way::Lan, Way::Tailscale, Way::Public, Way::Quic, Way::Relay]);
+
+    /// The set of `ways`.
+    pub const fn of(ways: &[Way]) -> WaySet {
+        let mut bits = 0u8;
+        let mut i = 0;
+        while i < ways.len() {
+            bits |= 1 << (ways[i] as u8);
+            i += 1;
+        }
+        WaySet(bits)
+    }
+
+    /// The set holding `way` alone.
+    pub const fn only(way: Way) -> WaySet {
+        WaySet(1 << (way as u8))
+    }
+
+    /// Whether `way` is in the set.
+    pub const fn contains(self, way: Way) -> bool {
+        self.0 & (1 << (way as u8)) != 0
+    }
+
+    /// Whether the set is empty.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The set with `way` added.
+    pub const fn with(self, way: Way) -> WaySet {
+        WaySet(self.0 | (1 << (way as u8)))
+    }
+
+    /// The set without `way`.
+    pub const fn without(self, way: Way) -> WaySet {
+        WaySet(self.0 & !(1 << (way as u8)))
+    }
+
+    /// The ways, in [`Way::ALL`] order.
+    pub fn iter(self) -> impl Iterator<Item = Way> {
+        Way::ALL.into_iter().filter(move |w| self.contains(*w))
+    }
+
+    /// The ways' names, in [`Way::ALL`] order.
+    pub fn names(self) -> Vec<&'static str> {
+        self.iter().map(Way::name).collect()
+    }
+
+    /// The set of these way names: not empty, each a [`Way::name`], none
+    /// twice.
+    pub fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<WaySet, WaySetError> {
+        let mut set = WaySet::EMPTY;
+        for name in names {
+            let way = Way::from_name(name).ok_or_else(|| WaySetError::Unknown(name.to_owned()))?;
+            if set.contains(way) {
+                return Err(WaySetError::Duplicate(way.name()));
+            }
+            set = set.with(way);
+        }
+        if set.is_empty() {
+            return Err(WaySetError::Empty);
+        }
+        Ok(set)
+    }
+}
+
+impl std::fmt::Debug for WaySet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.names()).finish()
+    }
+}
+
+impl FromIterator<Way> for WaySet {
+    fn from_iter<I: IntoIterator<Item = Way>>(iter: I) -> Self {
+        iter.into_iter().fold(WaySet::EMPTY, WaySet::with)
     }
 }
 
@@ -359,6 +480,35 @@ mod tests {
 
     fn sel(link: Link, added: &[Way]) -> Selector {
         Selector::new(allowed(link, added, &[]), Backoff::DEFAULT)
+    }
+
+    #[test]
+    fn way_sets_name_their_ways_in_order_and_refuse_bad_lists() {
+        assert_eq!(WaySet::ALL.iter().collect::<Vec<_>>(), Way::ALL.to_vec());
+        assert_eq!(WaySet::ACCOUNT_PHONE.names(), ["lan", "quic", "relay"]);
+        assert_eq!(
+            WaySet::ACCOUNT_COMPUTER.names(),
+            ["lan", "tailnet", "public", "quic", "relay"]
+        );
+        assert!(!WaySet::ACCOUNT_PHONE.contains(Way::Tunnel));
+        assert!(!WaySet::ACCOUNT_COMPUTER.contains(Way::Tunnel));
+        // Any order in, `Way::ALL` order out.
+        let set = WaySet::from_names(["relay", "tunnel"]).unwrap();
+        assert_eq!(set.names(), ["tunnel", "relay"]);
+        assert_eq!(set, WaySet::of(&[Way::Tunnel, Way::Relay]));
+        assert_eq!(WaySet::from_names([]), Err(WaySetError::Empty));
+        assert_eq!(
+            WaySet::from_names(["lan", "lan"]),
+            Err(WaySetError::Duplicate("lan"))
+        );
+        assert_eq!(
+            WaySet::from_names(["wifi"]),
+            Err(WaySetError::Unknown("wifi".into()))
+        );
+        for way in Way::ALL {
+            assert_eq!(Way::from_name(way.name()), Some(way));
+            assert_eq!(WaySet::only(way).names(), [way.name()]);
+        }
     }
 
     #[test]

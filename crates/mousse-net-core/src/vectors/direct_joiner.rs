@@ -432,6 +432,7 @@ impl VHost {
                 DirectInvitationParams {
                     role: Role::owner(),
                     authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
+                    way: crate::route_select::Way::Lan,
                     grant_expires_at: None,
                 },
                 UnixTime(T),
@@ -738,6 +739,7 @@ impl World {
                 lookup,
                 name,
                 *recovery,
+                crate::route_select::Way::Lan,
                 &mut h.grants,
                 now,
             ),
@@ -1127,7 +1129,14 @@ impl World {
         // binds the connection and the host says AUTHORIZED {live} first.
         let i = self.host.expect("host");
         let (conn, now, joiner) = (ConnectionId(self.conn), self.now, self.joiner_key);
-        let gate = ConnectionGate::open(conn, joiner, &mut self.hosts[i].grants, now, Millis(0));
+        let gate = ConnectionGate::open(
+            conn,
+            joiner,
+            crate::authz::Arrival::on(crate::route_select::Way::Lan),
+            &mut self.hosts[i].grants,
+            now,
+            Millis(0),
+        );
         let live = matches!(gate.state(), GateState::Live { .. });
         self.host_gate = Some(gate);
         let mut inbox = Vec::new();
