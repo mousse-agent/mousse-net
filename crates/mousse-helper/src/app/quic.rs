@@ -247,7 +247,9 @@ fn interfaces() -> Vec<Iface> {
 /// The kernel's flags of each IPv6 address (Linux `/proc/net/if_inet6`);
 /// empty elsewhere, where no address is known to be temporary.
 fn v6_flags() -> std::collections::HashMap<std::net::Ipv6Addr, u32> {
-    let mut map = std::collections::HashMap::new();
+    let map = std::collections::HashMap::new();
+    #[cfg(target_os = "linux")]
+    let mut map = map;
     #[cfg(target_os = "linux")]
     for line in std::fs::read_to_string("/proc/net/if_inet6")
         .unwrap_or_default()
@@ -481,13 +483,13 @@ pub(super) fn punch_miss(e: &PunchError) -> paths::DirectMiss {
 pub const NEEDS_RELAY: &str =
     "Direct QUIC needs a relay route to find public addresses; add a relay route too";
 
-/// One attempt from the path `from` to `pin` (on `on`), published at peer
-/// generation `gen`.
+/// One attempt from the path `from` to `pin` (on `on`). Publish only if
+/// the peer and the route policy still match the climb's decision.
 pub(super) async fn attempt(
     shared: &Arc<Shared>,
     pin: IdentityPublicKey,
     from: u64,
-    gen: u64,
+    (gen, routes): (u64, super::RouteFence),
     on: Way,
     record: &PeerRecord,
 ) -> Tried {
@@ -615,8 +617,10 @@ pub(super) async fn attempt(
     let class = RouteClass::of_tcp(policy.class_of(reached.addr));
     let route = json!({"kind": "quic", "class": class.name()});
     let shown = format!("quic://{}", reached.addr);
-    let Some(no) = paths::announce(shared, pin, from, (gen, None), conn, route, &shown, record)
-    else {
+    let held = crate::peer::crash_point("quic-publish");
+    let _done = crate::peer::HoldDone::new("quic-publish", held);
+    let fence = (gen, routes, net_gen);
+    let Some(no) = paths::announce(shared, pin, from, fence, conn, route, &shown, record) else {
         return Tried::Later;
     };
     // Must-fail control (`punch-bulk-stays-on-relay`): bulk on the QUIC

@@ -21,10 +21,9 @@
 
 use std::sync::Arc;
 
-use mousse_net_core::ErrorCode;
 use mousse_net_io::store::{hex, short_id};
 use mousse_net_io::watch::{InterfaceSource, NetChange};
-use mousse_net_io::{Clock, ManualClock, PathEvent, SystemClock};
+use mousse_net_io::{Clock, ManualClock, SystemClock};
 use serde_json::{json, Map, Value};
 
 use super::{error, paths, Core, Shared};
@@ -32,85 +31,59 @@ use crate::applog;
 
 /// Take the caller's renewals for as long as the channel runs.
 pub async fn forward_renewals(shared: Arc<Shared>) {
-    let mut events = shared.caller.start_renewals();
-    while let Some(event) = events.recv().await {
-        match event {
-            PathEvent::Reopen {
-                pin,
-                from,
-                conn,
-                reached,
-            } => {
-                let identity = hex(pin.as_bytes());
-                if shared.removal.is_paused() {
-                    // Nothing new while networking is paused; the caller
-                    // asks again later.
-                    conn.close(ErrorCode::NoError);
-                    shared.event(json!({
+    let mut events = shared.caller.start_renewal_requests();
+    while let Some((pin, from)) = events.recv().await {
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            let gate = shared.keep.lock_for(pin);
+            let Ok(_dial) = gate.try_lock() else { return };
+            let Some(no) = paths::current_outbound(&shared, &pin) else {
+                return;
+            };
+            if super::lock(&shared.core)
+                .conns
+                .get(&no)
+                .is_none_or(|entry| entry.conn.id() != from)
+                || shared.removal.is_paused()
+            {
+                return;
+            }
+            let gen = shared.peer_gen(&pin);
+            let fence = (
+                gen,
+                super::RouteFence::Search(shared.caller.route_generation(&pin)),
+                shared.net_gen(),
+            );
+            let Ok(record) = paths::find_peer(&shared, &pin) else {
+                return;
+            };
+            let Some(_turn) = shared.caller.try_path_turn(&pin) else {
+                return;
+            };
+            match paths::reach(&shared, &record).await {
+                Ok((conn, via)) => {
+                    if let Some(next) =
+                        paths::publish_reached(&shared, &record, Some(no), fence, conn, via)
+                    {
+                        applog::line(format!("renewed path to {} (conn {next})", short_id(&pin)));
+                        super::select::start(&shared, pin, next, gen);
+                    }
+                }
+                Err(error) => {
+                    applog::line(format!("renewing {} failed: {error}", short_id(&pin)));
+                    let mut event = json!({
                         "ev": "path.renew_failed",
-                        "identity": identity,
-                        "why": "paused",
-                        "reason": "networking is paused",
-                    }));
-                    continue;
-                }
-                // The caller numbers its paths apart from the host, so an
-                // inbound connection can carry the same id: only this
-                // peer's outbound ones are candidates.
-                let from = super::lock(&shared.core)
-                    .conns
-                    .iter()
-                    .find(|(_, e)| !e.inbound && e.identity == pin && e.conn.id() == from)
-                    .map(|(no, _)| *no);
-                // A renewal that ends after its peer was forgotten opens
-                // nothing: read the generation, then the stored record.
-                let gen = shared.peer_gen(&pin);
-                if paths::find_peer(&shared, &pin).is_err() {
-                    conn.close(ErrorCode::Cancelled);
-                    applog::line(format!(
-                        "closed a renewed path to {}: not paired any more",
-                        short_id(&pin)
-                    ));
-                    continue;
-                }
-                let role = paths::stored_role(&shared, &pin);
-                // Every conn.up carries its route, a renewed path's too.
-                let route = paths::route_json(&reached);
-                let fields = json!({"dir": "out", "role": role, "route": route});
-                let Ok(no) = shared.add_outbound(conn, gen, fields) else {
-                    continue;
-                };
-                applog::line(format!("renewed path to {} (conn {no})", short_id(&pin)));
-                let mut core = super::lock(&shared.core);
-                // Gone already: conn.down said so, and there is nothing to
-                // reopen.
-                if let Some(entry) = core.conns.get_mut(&no) {
-                    entry.reopen = true;
-                    core.out.json(&json!({
-                        "ev": "path.reopen",
-                        "identity": identity,
-                        "from": from,
-                        "conn": no,
-                    }));
-                    shared.queued(&core);
+                        "identity": hex(pin.as_bytes()),
+                        "why": crate::peer::reason_of(&error),
+                        "reason": crate::peer::describe(&error),
+                    });
+                    if let mousse_net_io::NetError::Version { peer_minor, .. } = error {
+                        event["peer_minor"] = json!(peer_minor);
+                    }
+                    shared.event(event);
                 }
             }
-            PathEvent::RenewFailed { pin, error } => {
-                applog::line(format!("renewing {} failed: {error}", short_id(&pin)));
-                let mut event = json!({
-                    "ev": "path.renew_failed",
-                    "identity": hex(pin.as_bytes()),
-                    "why": crate::peer::reason_of(&error),
-                    "reason": crate::peer::describe(&error),
-                });
-                // Refused for version: the refusal itself is kept from the
-                // connection's own report (`super::watch_hellos`).
-                if let mousse_net_io::NetError::Version { peer_minor, .. } = error {
-                    event["peer_minor"] = json!(peer_minor);
-                }
-                shared.event(event);
-            }
-        }
+        });
     }
 }
 
@@ -127,7 +100,7 @@ pub fn reopened(shared: &Shared, core: &mut Core, id: &Value, map: &Map<String, 
     let Some(entry) = core.conns.get_mut(&no) else {
         return error(id, "no_conn", "no such connection");
     };
-    if entry.inbound || !entry.reopen {
+    if entry.inbound || !entry.reopen || entry.conn.is_closing() {
         return error(
             id,
             "not_renewed",
@@ -137,6 +110,7 @@ pub fn reopened(shared: &Shared, core: &mut Core, id: &Value, map: &Map<String, 
     match shared.caller.reopened(&entry.conn) {
         Ok(()) => {
             entry.reopen = false;
+            shared.select.wake.notify_waiters();
             json!({"re": id})
         }
         Err(e) => error(id, "not_renewed", e.to_string()),
@@ -169,6 +143,7 @@ pub async fn on_change(shared: Arc<Shared>, change: NetChange) {
     }
     // What failed on the last network says nothing about this one.
     shared.select.network_changed();
+    shared.select.wake.notify_waiters();
     shared.keep.kick(paths::Kick::Reset(None));
 }
 

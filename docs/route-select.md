@@ -51,8 +51,49 @@ route to find public addresses; add a relay route too".
   then announced (`path.reopen`); the old path closes only once the app
   moved. A failed try backs that way off and never touches the live path.
 - The live path dies: its way backs off and the rest are tried in cost
-  order. None works: the computer shows offline and the loop tries again as
-  each backoff ends.
+  order. After a desktop QUIC transport failure, the first recovery dial
+  tries the relay ahead of direct discovery. None works: the computer
+  shows offline and the loop tries again as each backoff ends.
 - A network change makes every way due again.
 
+Under Automatic, an inbound LAN, Tailscale, public TCP or direct QUIC
+connection can cover the keeper's outbound calls. This requires the
+desktop to confirm that its reverse app session is ready. Transport
+authentication and a two-way wire session alone do not prove the peer
+serves app calls back. Closing the connection or withdrawing readiness
+wakes the keeper immediately. The rule also applies while a keeper dial
+is in progress. Explicit route preferences and explicit helper dials
+still use their usual routing.
+
+The helper advertises the `path-callback` app-channel feature.
+`path.callback {conn, ready}` returns `{ready}`. Send `ready: true` after
+the reverse app session's hello succeeds on the inbound direct connection.
+Send `ready: false` if that session becomes unusable while the connection
+is open. The helper clears readiness automatically on `conn.down`.
+
 Both ends speak the newest wire minor only (`PROTOCOL_MINOR_VERSION`); nothing older is kept.
+
+## Desktop route preference
+
+The helper advertises the `path-choice` app-channel feature. The desktop
+keeps the pairing that requested activation associated with the returned
+connection number.
+
+- `path.try {identity, way, address?, destination?, activate}`. Use
+  `way: "lan"` for same-network discovery or an exact approved LAN address,
+  `way: "direct"` with a canonical approved address, or `way: "relay"` with
+  an approved relay destination. With `activate: false`, the reply contains
+  `{route, ms}`. The helper measures an authorized session on a separate
+  caller and closes it after measurement. With `activate: true`, the helper
+  saves the preference and the reply also contains `conn` on success.
+- `path.preference {identity}` returns `{preference}`. Pass a route target
+  as `preference` to set it, or pass `null` to clear it. The preference
+  belongs to this profile and peer identity. It survives a helper restart
+  or a failed path.
+- Dial and renewal try the preferred route before falling back to the
+  automatic order. While a fallback carries traffic, the helper retries
+  the preferred route. A replacement becomes current when the desktop
+  finishes the pairing's handoff and acknowledges `path.reopened`.
+
+Measured RTT is informational. The automatic order uses the costs above,
+including Direct QUIC when discovery through a relay is available.

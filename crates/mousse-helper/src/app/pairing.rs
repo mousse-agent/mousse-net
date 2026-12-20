@@ -1323,7 +1323,7 @@ fn remove_grant(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value 
     if let Some(what) = what.filter(|w| !w.still_granted) {
         // Its approvals go too (§1.3), with any completion record.
         let dropped = forget_completions(shared, &hex(what.identity.as_bytes()));
-        shared.forget_routes(&what.identity);
+        shared.clear_route_cache_after_grant_removal(&what.identity);
         if let Err(e) = dropped {
             // The grant is gone; the records naming its device stay fenced
             // and are dropped on a later removal or at start.
@@ -1438,6 +1438,7 @@ fn forget_peer(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
             core.void_joins(identity);
         }
         shared.select.forget(&identity);
+        super::path_choice::forget(shared, &identity);
         crate::peer::drop_completions(&shared.info.state_dir, &held, &key)
     });
     let direct = match updated {

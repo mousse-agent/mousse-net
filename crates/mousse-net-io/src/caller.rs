@@ -717,6 +717,27 @@ where
         }
     }
 
+    /// A short-lived caller for a measurement, with the same dialing policy
+    /// and no access to the production caller's sessions or route history.
+    pub fn isolated(&self) -> Self {
+        Self {
+            opener: self.opener.clone(),
+            candidates: None,
+            certs: self.certs.clone(),
+            clock: self.clock.clone(),
+            policy: self.policy,
+            limits: self.limits,
+            factory: self.factory.clone(),
+            paths: Arc::new(Mutex::new(Paths::default())),
+            next_conn: AtomicU64::new(1),
+            records: Arc::new(MemoryFlowRecords::default()),
+            streams: StreamAdmission::new(&self.limits),
+            settling: Mutex::new(HashMap::new()),
+            #[cfg(mousse_test_hooks)]
+            direct_dial_pause: None,
+        }
+    }
+
     /// Keep joiner flow records in `records` (by default they are kept in
     /// memory, for as long as the process runs). An app keeps them in its
     /// endpoint state ([`crate::Endpoint::flow_records`]).
@@ -2128,13 +2149,54 @@ where
     /// and close paths past it. Must be called inside a tokio runtime.
     pub fn start_renewals(self: &Arc<Self>) -> mpsc::UnboundedReceiver<PathEvent> {
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(renewal_ticker(Arc::downgrade(self), tx));
+        tokio::spawn(renewal_ticker(
+            Arc::downgrade(self),
+            tx,
+            |caller, tx, pin, from| {
+                tokio::spawn(async move {
+                    let event = match caller.renew(pin).await {
+                        Ok((conn, reached)) => PathEvent::Reopen {
+                            pin,
+                            from,
+                            conn,
+                            reached: Box::new(reached),
+                        },
+                        Err(error) => PathEvent::RenewFailed { pin, error },
+                    };
+                    if let Err(mpsc::error::SendError(PathEvent::Reopen { conn, .. })) =
+                        tx.send(event)
+                    {
+                        conn.close(ErrorCode::NoError);
+                    }
+                });
+            },
+        ));
+        rx
+    }
+
+    /// Run the session timers, but let the app choose and dial each renewal.
+    pub fn start_renewal_requests(
+        self: &Arc<Self>,
+    ) -> mpsc::UnboundedReceiver<(IdentityPublicKey, ConnectionId)> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(renewal_ticker(
+            Arc::downgrade(self),
+            tx,
+            |_, tx, pin, from| {
+                let _ = tx.send((pin, from));
+            },
+        ));
         rx
     }
 }
 
-async fn renewal_ticker<F>(caller: Weak<Caller<F>>, tx: mpsc::UnboundedSender<PathEvent>)
-where
+async fn renewal_ticker<F, E: Send + 'static>(
+    caller: Weak<Caller<F>>,
+    tx: mpsc::UnboundedSender<E>,
+    on_due: impl Fn(Arc<Caller<F>>, mpsc::UnboundedSender<E>, IdentityPublicKey, ConnectionId)
+        + Send
+        + 'static,
+) where
     F: CodeExchangeFactory + Clone + Send + Sync + 'static,
     F::Exchange: Send,
 {
@@ -2172,24 +2234,7 @@ where
             due
         };
         for (pin, from) in due {
-            let (caller, tx) = (caller.clone(), tx.clone());
-            tokio::spawn(async move {
-                let event = match caller.renew(pin).await {
-                    Ok((conn, reached)) => PathEvent::Reopen {
-                        pin,
-                        from,
-                        conn,
-                        reached: Box::new(reached),
-                    },
-                    Err(error) => PathEvent::RenewFailed { pin, error },
-                };
-                // Nobody takes paths any more: close the new one rather than
-                // leave it a candidate no one will reopen.
-                if let Err(mpsc::error::SendError(PathEvent::Reopen { conn, .. })) = tx.send(event)
-                {
-                    conn.close(ErrorCode::NoError);
-                }
-            });
+            on_due(caller.clone(), tx.clone(), pin, from);
         }
     }
 }

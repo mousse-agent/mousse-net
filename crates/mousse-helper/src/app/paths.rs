@@ -343,6 +343,26 @@ impl Allowed {
     }
 }
 
+/// Recheck the reached route and remember it while approval edits are locked out.
+pub(super) fn record_reached_route(
+    shared: &Shared,
+    held: &mousse_net_io::store::PeersLock<'_>,
+    pin: &IdentityPublicKey,
+    route: LocalRoute,
+) -> bool {
+    let identity = hex(pin.as_bytes());
+    if !Allowed::load(&shared.info.state_dir).allows(shared.caller.addr_policy(), &identity, &route)
+    {
+        return false;
+    }
+    let _ = held.update(|peers| {
+        if let Some(peer) = peers.iter_mut().find(|peer| peer.identity == identity) {
+            peer.last_route = Some(route.uri());
+        }
+    });
+    true
+}
+
 /// A stored route: an owner's address of any kind, or a hint by the
 /// wire's grammar.
 fn stored_route(text: &str, owner: bool) -> Option<LocalRoute> {
@@ -482,9 +502,83 @@ pub(super) fn approvals_changed(shared: &Shared, identity: &IdentityPublicKey) {
 }
 
 /// How a dial reached its host.
-enum Via {
+pub(super) enum Via {
     Local(Reached),
     Relay(super::relay::Candidate),
+}
+
+impl Via {
+    pub(super) fn json(&self) -> Value {
+        match self {
+            Self::Local(used) => route_json(used),
+            Self::Relay(candidate) => candidate.route_json(),
+        }
+    }
+}
+
+/// Publish the selected connection and identify its actual outbound predecessor.
+pub(super) fn publish_reached(
+    shared: &Arc<Shared>,
+    record: &PeerRecord,
+    from: Option<u64>,
+    (peer, routes, network): (u64, super::RouteFence, u64),
+    conn: Connection,
+    via: Via,
+) -> Option<u64> {
+    let pin = *conn.peer();
+    let route = via.json();
+    let (last_route, relay) = match via {
+        Via::Local(used) => (Some(used.route), None),
+        Via::Relay(candidate) => {
+            crate::peer::crash_point("relay-publish");
+            (None, Some(candidate.route))
+        }
+    };
+    let role = super::pairing::role_text(&record.role);
+    let fields = json!({"dir": "out", "role": role, "route": route});
+    if conn.is_closing() {
+        return None;
+    }
+    let no = shared
+        .publish(
+            conn,
+            false,
+            Some(peer),
+            super::PathPublication {
+                routes: Some(routes),
+                network: Some(network),
+                via: relay,
+                last_route,
+            },
+            fields,
+        )
+        .ok()?;
+    let mut core = super::lock(&shared.core);
+    if core
+        .conns
+        .get(&no)
+        .is_some_and(|entry| entry.reopen && !entry.conn.is_closing())
+    {
+        core.out.json(&json!({
+            "ev": "path.reopen",
+            "identity": hex(pin.as_bytes()),
+            "from": from,
+            "conn": no,
+        }));
+        shared.queued(&core);
+    }
+    Some(no)
+}
+
+pub(super) fn current_outbound(shared: &Shared, pin: &IdentityPublicKey) -> Option<u64> {
+    super::lock(&shared.core)
+        .conns
+        .iter()
+        .filter_map(|(no, entry)| {
+            (!entry.inbound && !entry.reopen && entry.identity == *pin && !entry.conn.is_closing())
+                .then_some(*no)
+        })
+        .max()
 }
 
 /// Reach `record`'s host on its ways in cost order
@@ -493,8 +587,28 @@ enum Via {
 /// directory slot was read (a moved relay, Phase 4 §B.12). Ways backing
 /// off after a failure are skipped while another is due. A refusal by the
 /// host itself ends it.
-async fn reach(shared: &Shared, record: &PeerRecord) -> Result<(Connection, Via), NetError> {
+pub(super) async fn reach(
+    shared: &Shared,
+    record: &PeerRecord,
+) -> Result<(Connection, Via), NetError> {
     let pin = record.pin()?;
+    let relay_first = shared.select.take_relay_recovery(&pin);
+    if let Some(choice) = super::path_choice::preference(shared, &pin) {
+        match super::path_choice::reach(shared, record, pin, &choice, None).await {
+            Ok(found) => return Ok(found),
+            Err(error) if super::relay::host_refused(&error) => return Err(error),
+            Err(_) => {}
+        }
+    }
+    reach_automatic(shared, record, pin, relay_first).await
+}
+
+async fn reach_automatic(
+    shared: &Shared,
+    record: &PeerRecord,
+    pin: IdentityPublicKey,
+    relay_first: bool,
+) -> Result<(Connection, Via), NetError> {
     let mut read_slot = false;
     loop {
         let local = local_search(shared, record, &pin);
@@ -523,28 +637,33 @@ async fn reach(shared: &Shared, record: &PeerRecord) -> Result<(Connection, Via)
             });
         };
         let direct: Vec<Way> = order.iter().copied().filter(|w| *w != Way::Relay).collect();
+        let mut local =
+            (!direct.is_empty() && !read_slot).then(|| super::select::only(shared, local, &direct));
         let mut last = None;
-        if !direct.is_empty() && !read_slot {
-            match shared
-                .caller
-                .search(super::select::only(shared, local, &direct), pin)
-                .await
-            {
-                Ok((conn, used)) => return Ok((conn, Via::Local(used))),
-                Err(e @ (NetError::Closed(_) | NetError::Version { .. })) => return Err(e),
-                Err(e) => {
-                    failed(&direct);
-                    last = Some(e);
+        // For this recovery only, keep the proven relay ahead of rediscovery.
+        // Once up, the selector can still move to a cheaper direct route.
+        let relay_first = relay_first && !read_slot;
+        for try_relay in [relay_first, !relay_first] {
+            if try_relay {
+                if !order.contains(&Way::Relay) {
+                    continue;
                 }
-            }
-        }
-        if order.contains(&Way::Relay) {
-            match super::relay::reach(shared, &pin).await {
-                Ok((conn, route)) => return Ok((conn, Via::Relay(route))),
-                Err(e) if super::relay::host_refused(&e) => return Err(e),
-                Err(e) => {
-                    failed(&[Way::Relay]);
-                    last = Some(e);
+                match super::relay::reach(shared, &pin).await {
+                    Ok((conn, route)) => return Ok((conn, Via::Relay(route))),
+                    Err(e) if super::relay::host_refused(&e) => return Err(e),
+                    Err(e) => {
+                        failed(&[Way::Relay]);
+                        last = Some(e);
+                    }
+                }
+            } else if let Some(search) = local.take() {
+                match shared.caller.search(search, pin).await {
+                    Ok((conn, used)) => return Ok((conn, Via::Local(used))),
+                    Err(e @ (NetError::Closed(_) | NetError::Version { .. })) => return Err(e),
+                    Err(e) => {
+                        failed(&direct);
+                        last = Some(e);
+                    }
                 }
             }
         }
@@ -614,13 +733,29 @@ pub fn remove_route(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) 
         Ok(false) => error(id, "no_peer", "not paired with that identity"),
         Ok(true) => {
             approvals_changed(shared, &identity);
-            if account {
-                super::relay::close_relay_paths(shared, &identity, &destination);
+            let core = super::lock(&shared.core);
+            for entry in core.conns.values().filter(|entry| {
+                entry.identity == identity && entry.reopen && on_route(entry, &destination)
+            }) {
+                entry.conn.close(mousse_net_core::ErrorCode::Cancelled);
             }
+            drop(core);
             tokio::spawn(move_off(shared.clone(), identity, destination.clone()));
             shared.keep.kick(Kick::Reset(Some(identity)));
             json!({"re": id, "removed": destination})
         }
+    }
+}
+
+fn on_route(entry: &super::ConnEntry, destination: &str) -> bool {
+    if destination == QUIC_ROUTE {
+        entry.quic
+    } else {
+        entry.address.as_deref() == Some(destination)
+            || entry
+                .via
+                .as_ref()
+                .is_some_and(|via| via.endpoint.destination() == destination)
     }
 }
 
@@ -629,88 +764,77 @@ pub fn remove_route(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) 
 /// path over as any cheaper path is (`path.reopen`), so the computer stays
 /// reachable. With no other route, the path on the removed route closes.
 async fn move_off(shared: Arc<Shared>, pin: IdentityPublicKey, destination: String) {
-    let on_removed: Vec<u64> = super::lock(&shared.core)
-        .conns
-        .iter()
-        .filter(|(_, e)| !e.inbound && e.identity == pin && !e.conn.is_closing())
-        .filter(|(_, e)| {
-            if destination == QUIC_ROUTE {
-                e.quic
-            } else {
-                e.address.as_deref() == Some(destination.as_str())
-                    || e.via
-                        .as_ref()
-                        .is_some_and(|via| via.endpoint.destination() == destination)
-            }
-        })
-        .map(|(no, _)| *no)
-        .collect();
-    if on_removed.is_empty() {
-        return;
-    }
     let gen = shared.peer_gen(&pin);
-    let reached = match find_peer(&shared, &pin) {
-        Ok(record) => {
-            let lock = shared.keep.lock_for(pin);
-            let _turn = lock.lock().await;
-            reach(&shared, &record).await.map(|r| (r, record))
+    let keeper = shared.keep.lock_for(pin);
+    let (_dial, _turn, removed) = loop {
+        let ready = shared.select.wake.notified();
+        tokio::pin!(ready);
+        ready.as_mut().enable();
+        let dial = keeper.lock().await;
+        if shared.peer_gen(&pin) != gen {
+            return;
         }
-        Err(_) => Err(NetError::Refused("not paired".into())),
-    };
-    let close = |shared: &Shared| {
-        let core = super::lock(&shared.core);
-        for no in &on_removed {
-            if let Some(e) = core.conns.get(no) {
-                e.conn.close(mousse_net_core::ErrorCode::Cancelled);
+        let Some(removed) = current_outbound(&shared, &pin) else {
+            return;
+        };
+        let reopening = {
+            let core = super::lock(&shared.core);
+            if !core
+                .conns
+                .get(&removed)
+                .is_some_and(|entry| on_route(entry, &destination))
+            {
+                return;
+            }
+            core.conns
+                .values()
+                .any(|entry| entry.identity == pin && entry.reopen && !entry.conn.is_closing())
+        };
+        if let Some(turn) = shared.caller.try_path_turn(&pin) {
+            // An ACK can arrive between the snapshot and taking the turn.
+            if current_outbound(&shared, &pin) != Some(removed) {
+                return;
+            }
+            break (dial, turn, removed);
+        }
+        // The candidate's ACK will close the old path after the app drains
+        // it. If the candidate fails first, try another route.
+        drop(dial);
+        if reopening {
+            ready.await;
+        } else {
+            // An unpublished or closing candidate can still hold the turn.
+            tokio::select! {
+                () = &mut ready => {}
+                () = tokio::time::sleep(Duration::from_millis(100)) => {}
             }
         }
     };
-    let from = on_removed[0];
-    let moved = match reached {
-        Ok(((conn, Via::Local(used)), record)) => {
-            let no = switch_to(&shared, pin, from, (gen, None), conn, &used, &record);
-            if let Some(no) = no {
-                super::select::start(&shared, pin, no, gen);
+    let fence = (
+        gen,
+        super::RouteFence::Search(shared.caller.route_generation(&pin)),
+        shared.net_gen(),
+    );
+    let moved = match find_peer(&shared, &pin) {
+        Ok(record) => match reach(&shared, &record).await {
+            Ok((conn, via)) => {
+                let from = current_outbound(&shared, &pin);
+                publish_reached(&shared, &record, from, fence, conn, via)
             }
-            no
-        }
-        Ok(((conn, Via::Relay(candidate)), record)) => {
-            let shown = candidate.route.endpoint.to_string();
-            let no = announce(
-                &shared,
-                pin,
-                from,
-                (gen, None),
-                conn,
-                candidate.route_json(),
-                &shown,
-                &record,
-            );
-            if let Some(no) = no {
-                shared.set_via(no, candidate.route);
-                super::select::start(&shared, pin, no, gen);
+            Err(e) => {
+                applog::line(format!(
+                    "no other route to {} after removing {destination}: {e}",
+                    short_id(&pin)
+                ));
+                None
             }
-            no
-        }
-        Err(e) => {
-            applog::line(format!(
-                "no other route to {} after removing {destination}: {e}",
-                short_id(&pin)
-            ));
-            None
-        }
+        },
+        Err(_) => None,
     };
-    if moved.is_none() {
-        close(&shared);
-    } else if on_removed.len() > 1 {
-        // The one handed over closes once the app moved; any other on the
-        // removed route closes now.
-        let core = super::lock(&shared.core);
-        for no in &on_removed[1..] {
-            if let Some(e) = core.conns.get(no) {
-                e.conn.close(mousse_net_core::ErrorCode::Cancelled);
-            }
-        }
+    if let Some(no) = moved {
+        super::select::start(&shared, pin, no, gen);
+    } else if let Some(entry) = super::lock(&shared.core).conns.get(&removed) {
+        entry.conn.close(mousse_net_core::ErrorCode::Cancelled);
     }
 }
 
@@ -851,6 +975,7 @@ pub struct Dialled {
 pub struct Keep {
     locks: Mutex<HashMap<IdentityPublicKey, Arc<tokio::sync::Mutex<()>>>>,
     kicks: mpsc::UnboundedSender<Kick>,
+    callbacks_changed: tokio::sync::Notify,
     /// Per host: how many dials have ended, and how the last one failed.
     ends: Mutex<HashMap<IdentityPublicKey, (u64, Option<Failure>)>>,
 }
@@ -880,6 +1005,7 @@ impl Keep {
             Self {
                 locks: Mutex::default(),
                 kicks,
+                callbacks_changed: tokio::sync::Notify::new(),
                 ends: Mutex::default(),
             },
             receiver,
@@ -910,9 +1036,70 @@ impl Keep {
         *entry = (entry.0 + 1, failure);
     }
 
+    /// Recheck availability both while waiting and during a keeper dial.
+    pub(super) fn callback_changed(&self, pin: IdentityPublicKey) {
+        self.callbacks_changed.notify_waiters();
+        self.kick(Kick::Reset(Some(pin)));
+    }
+
     /// Queue work for the keeper, including the first hello before it runs.
     pub fn kick(&self, kick: Kick) {
         let _ = self.kicks.send(kick);
+    }
+}
+
+/// The app has proved that this inbound direct path can carry calls back.
+pub(super) fn set_callback(
+    shared: &Shared,
+    core: &mut super::Core,
+    id: &Value,
+    map: &Map<String, Value>,
+) -> Value {
+    let (Some(no), Some(ready)) = (
+        map.get("conn").and_then(Value::as_u64),
+        map.get("ready").and_then(Value::as_bool),
+    ) else {
+        return error(id, "bad_request", "path.callback needs conn and ready");
+    };
+    let Some(entry) = core.conns.get_mut(&no).filter(|e| !e.conn.is_closing()) else {
+        return error(id, "no_conn", "no such live connection");
+    };
+    if !entry.inbound
+        || !(entry.quic || matches!(entry.class.as_deref(), Some("lan" | "tailnet" | "public")))
+        || entry.conn.minor().is_none()
+        || !entry.conn.status().is_live()
+    {
+        return error(
+            id,
+            "bad_route",
+            "path.callback needs an inbound direct path",
+        );
+    }
+    if entry.callback_ready != ready {
+        entry.callback_ready = ready;
+        shared.keep.callback_changed(entry.identity);
+    }
+    json!({"re": id, "ready": ready})
+}
+
+/// Checked under the core lock to serialize readiness, preference and publication.
+pub(super) fn callback_ready(shared: &Shared, core: &super::Core, pin: &IdentityPublicKey) -> bool {
+    let gen = core.peer_gen.get(pin).copied().unwrap_or(0);
+    core.conns
+        .values()
+        .any(|e| e.identity == *pin && e.gen == gen && e.callback_ready && !e.conn.is_closing())
+        && super::path_choice::preference(shared, pin).is_none()
+}
+
+async fn wait_for_callback(shared: &Shared, pin: &IdentityPublicKey) {
+    loop {
+        let changed = shared.keep.callbacks_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if callback_ready(shared, &super::lock(&shared.core), pin) {
+            return;
+        }
+        changed.await;
     }
 }
 
@@ -943,13 +1130,6 @@ pub(super) fn live_tunnel(shared: &Shared, pin: &IdentityPublicKey) -> Option<u6
                 && !e.conn.is_closing()
         })
         .map(|(no, _)| *no)
-}
-
-/// The role the stored record of `pin` names, as `conn.up` shows it.
-pub(super) fn stored_role(shared: &Shared, pin: &IdentityPublicKey) -> Value {
-    find_peer(shared, pin)
-        .map(|record| json!(super::pairing::role_text(&record.role)))
-        .unwrap_or(Value::Null)
 }
 
 /// Mirror only the identities of live computer grants. Their grant ids
@@ -1081,53 +1261,54 @@ pub async fn dial(
     if shared.removal.is_paused() {
         return Err(DialError::Paused);
     }
+    let route_gen = shared.dial_route_generation(&pin);
+    let routes = if fresh {
+        super::RouteFence::Dial(route_gen)
+    } else {
+        super::RouteFence::KeeperDial(route_gen)
+    };
+    let fence = (gen, routes, shared.net_gen());
     let record = find_peer(shared, &pin)?;
-    if let Some(conn) = live_tunnel(shared, &pin) {
-        return Ok(Dialled {
-            conn,
-            already: true,
-        });
+    if super::path_choice::preference(shared, &pin).is_none() {
+        if let Some(conn) = live_tunnel(shared, &pin) {
+            return Ok(Dialled {
+                conn,
+                already: true,
+            });
+        }
     }
+    let Some(_path) = shared.caller.try_path_turn(&pin) else {
+        return outbound(shared, &pin)
+            .into_iter()
+            .next()
+            .map(|conn| Dialled {
+                conn,
+                already: true,
+            })
+            .ok_or_else(|| {
+                DialError::Failed(NetError::Refused("route change in progress".into()))
+            });
+    };
+    let from = current_outbound(shared, &pin);
     let reached = reach(shared, &record).await;
     shared
         .keep
         .note_end(pin, reached.as_ref().err().map(Failure::of));
     let (conn, used) = reached.map_err(DialError::Failed)?;
-    let role = super::pairing::role_text(&record.role);
-    let (route, via) = match used {
-        Via::Local(used) => {
-            // Only the route is noted, on the record as stored now.
-            let _ = PeerStore::in_dir(&shared.info.state_dir).note_route(&pin, used.route.uri());
-            applog::line(format!(
-                "connected {} (out) at {} conn_id={}",
-                short_id(&pin),
-                used.route,
-                conn.conn_id()
-            ));
-            (route_json(&used), None)
-        }
-        Via::Relay(candidate) => {
-            applog::line(format!(
-                "connected {} (out) through relay {} conn_id={}",
-                short_id(&pin),
-                candidate.route.endpoint,
-                conn.conn_id()
-            ));
-            (candidate.route_json(), Some(candidate.route))
-        }
+    let conn_id = conn.conn_id();
+    let display = match &used {
+        Via::Local(reached) => format!("at {}", reached.route),
+        Via::Relay(candidate) => format!("through relay {}", candidate.route.endpoint),
     };
-    let fields = json!({"dir": "out", "role": role, "route": route});
-    let no = match shared.add_outbound(conn, gen, fields) {
-        Ok(no) => no,
-        Err(super::Stale::Paused) => return Err(DialError::Paused),
-        // A dial checks no route generation: never rerouted.
-        Err(super::Stale::Forgotten | super::Stale::Rerouted) => {
-            return Err(DialError::NoPeer("forgotten while the path opened".into()))
-        }
-    };
-    if let Some(route) = via {
-        shared.set_via(no, route);
-    }
+    let no = publish_reached(shared, &record, from, fence, conn, used).ok_or_else(|| {
+        DialError::Failed(NetError::Refused(
+            "peer or routes changed while the path opened".into(),
+        ))
+    })?;
+    applog::line(format!(
+        "connected {} (out) {display} conn_id={conn_id}",
+        short_id(&pin)
+    ));
     super::select::start(shared, pin, no, gen);
     Ok(Dialled {
         conn: no,
@@ -1208,41 +1389,13 @@ pub(super) fn candidate_waiting(shared: &Shared, pin: &IdentityPublicKey) -> boo
         .any(|e| !e.inbound && e.identity == *pin && e.reopen)
 }
 
-/// Announce the path `conn` and ask the app to move its streams to it from
-/// the path `from` (relayed, or on the LAN probe any other). If `from`
-/// went meanwhile, `conn` is simply the host's path: `conn.up` says so.
-/// `fence` is the peer generation and, if given, the route generation the
-/// search started at.
-pub(super) fn switch_to(
-    shared: &Arc<Shared>,
-    pin: IdentityPublicKey,
-    from: u64,
-    fence: (u64, Option<u64>),
-    conn: Connection,
-    used: &Reached,
-    record: &PeerRecord,
-) -> Option<u64> {
-    let _ = PeerStore::in_dir(&shared.info.state_dir).note_route(&pin, used.route.uri());
-    announce(
-        shared,
-        pin,
-        from,
-        fence,
-        conn,
-        route_json(used),
-        &used.route.to_string(),
-        record,
-    )
-}
-
-/// [`switch_to`] for a path with the route `route` (`conn.up`'s), shown in
-/// the log as `shown`. Returns its number, if it was published.
+/// Announce a punched path and ask the app to move its streams to it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn announce(
     shared: &Arc<Shared>,
     pin: IdentityPublicKey,
     from: u64,
-    (gen, routes): (u64, Option<u64>),
+    (peer, routes, network): (u64, super::RouteFence, u64),
     conn: Connection,
     route: Value,
     shown: &str,
@@ -1250,20 +1403,30 @@ pub(super) fn announce(
 ) -> Option<u64> {
     let role = super::pairing::role_text(&record.role);
     let fields = json!({"dir": "out", "role": role, "route": route});
-    // Checks the pause and the generation, as every new outbound path,
-    // and the route generation the search started at, if given.
-    let added = match routes {
-        Some(routes) => shared.add_outbound_routed(conn, gen, routes, fields),
-        None => shared.add_outbound(conn, gen, fields),
-    };
-    let no = added.ok()?;
+    let no = shared
+        .publish(
+            conn,
+            false,
+            Some(peer),
+            super::PathPublication {
+                routes: Some(routes),
+                network: Some(network),
+                ..Default::default()
+            },
+            fields,
+        )
+        .ok()?;
     applog::line(format!(
         "moving {} from conn {from} to {shown} (conn {no})",
         short_id(&pin),
     ));
     let mut core = super::lock(&shared.core);
     // Published as the caller's candidate: the app reopens on it.
-    if core.conns.get(&no).is_some_and(|entry| entry.reopen) {
+    if core
+        .conns
+        .get(&no)
+        .is_some_and(|entry| entry.reopen && !entry.conn.is_closing())
+    {
         core.out.json(&json!({
             "ev": "path.reopen",
             "identity": hex(pin.as_bytes()),
@@ -1425,6 +1588,8 @@ pub(crate) enum DialState {
 pub(crate) enum DialEnd {
     /// It found a path, or one was up already.
     Up,
+    /// A ready inbound callback displaced the dial.
+    Callback,
     /// The host refused this device ([`refused`]).
     Refused,
     /// The host shares no version with this computer.
@@ -1538,6 +1703,9 @@ impl DialState {
                         },
                         A::None,
                     ),
+                    // If the callback was lost before this result arrived,
+                    // the next look can start recovery immediately.
+                    DialEnd::Callback => (reset, A::None),
                     DialEnd::Refused if !changed => (Self::Parked, A::Report(None)),
                     // Refused before something changed: try again at once.
                     DialEnd::Refused => (reset, A::Report(Some(Duration::ZERO))),
@@ -1623,7 +1791,7 @@ fn refused(e: &NetError, shared: &Shared, pin: &IdentityPublicKey) -> bool {
     ) && !automatic(shared, pin)
 }
 
-/// Keep one outbound path to every paired host (§6). Runs from the first
+/// Keep a path for calls to every paired host (§6). Runs from the first
 /// `hello` until the channel ends.
 pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedReceiver<Kick>) {
     let limits = shared.limits;
@@ -1632,7 +1800,7 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
         longest: crate::limits::ms(limits.keep_retry_max_ms()),
     };
     let (done_tx, mut done) =
-        mpsc::unbounded_channel::<(IdentityPublicKey, u64, Result<(), NetError>)>();
+        mpsc::unbounded_channel::<(IdentityPublicKey, u64, Result<DialEnd, NetError>)>();
     let mut hosts: HashMap<IdentityPublicKey, DialState> = HashMap::new();
     let mut attempts: u64 = 0;
     // Other background work can signal before the app completes hello.
@@ -1658,7 +1826,8 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
                 if state.due().is_none_or(|due| now < due) {
                     continue;
                 }
-                let has_path = !outbound(&shared, &pin).is_empty();
+                let has_path = !outbound(&shared, &pin).is_empty()
+                    || callback_ready(&shared, &super::lock(&shared.core), &pin);
                 let (state, action) =
                     state.step(DialEvent::Look { has_path }, now, waits, attempts + 1);
                 hosts.insert(pin, state);
@@ -1668,10 +1837,20 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
                 attempts = attempt;
                 let (shared, done_tx) = (shared.clone(), done_tx.clone());
                 tokio::spawn(async move {
-                    // Paused or forgotten meanwhile: nothing to report.
-                    let result = match dial(&shared, pin, false).await {
-                        Err(DialError::Failed(e)) => Err(e),
-                        _ => Ok(()),
+                    let result = tokio::select! {
+                        biased;
+                        () = wait_for_callback(&shared, &pin) => Ok(DialEnd::Callback),
+                        result = dial(&shared, pin, false) => {
+                            if callback_ready(&shared, &super::lock(&shared.core), &pin) {
+                                Ok(DialEnd::Callback)
+                            } else {
+                                // Paused or forgotten meanwhile: nothing to report.
+                                match result {
+                                    Err(DialError::Failed(e)) => Err(e),
+                                    _ => Ok(DialEnd::Up),
+                                }
+                            }
+                        }
                     };
                     let _ = done_tx.send((pin, attempt, result));
                 });
@@ -1717,7 +1896,7 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
             Some((pin, attempt, result)) = done.recv() => {
                 let Some(state) = hosts.get(&pin).copied() else { continue };
                 let end = match &result {
-                    Ok(()) => DialEnd::Up,
+                    Ok(end) => *end,
                     Err(e) if refused(e, &shared, &pin) => DialEnd::Refused,
                     Err(NetError::Version { .. }) => DialEnd::Version,
                     Err(_) => DialEnd::Failed,

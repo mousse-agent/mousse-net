@@ -402,9 +402,9 @@ fn approvals(shared: &Shared) -> Vec<Approval> {
         .unwrap_or_default()
 }
 
-/// Whether `destination` is approved for the host `pin`: an entry for that
-/// host, or the owner's own relay (approved by pasting its link).
-fn approved(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> bool {
+/// Whether `destination` is approved for `pin` by a peer-specific approval,
+/// the owner's relay enrollment, or the automatic account relay policy.
+pub(super) fn approved(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> bool {
     let Ok(list) = ApprovalStore::in_dir(&shared.info.state_dir).load() else {
         return false;
     };
@@ -2539,10 +2539,18 @@ impl RelayPassed {
 /// Admit a relayed pipe that passed step 1, send `HELLO` and wait for the
 /// host's answer, within what is left of its dial limit.
 pub async fn admit(shared: &Shared, relayed: RelayPassed) -> Result<Connection, NetError> {
+    admit_on(&shared.caller, relayed, shared.quic.puncher()).await
+}
+
+async fn admit_on(
+    caller: &mousse_net_io::Caller,
+    relayed: RelayPassed,
+    puncher: Option<&Arc<mousse_net_io::punch::Puncher>>,
+) -> Result<Connection, NetError> {
     let left = dial_within().saturating_sub(relayed.started.elapsed());
-    match tokio::time::timeout(left, shared.caller.dial_passed(relayed.passed)).await {
+    match tokio::time::timeout(left, caller.dial_passed(relayed.passed)).await {
         Ok(Ok(conn)) => {
-            if let (Some(puncher), Some(token)) = (shared.quic.puncher(), relayed.token) {
+            if let (Some(puncher), Some(token)) = (puncher, relayed.token) {
                 puncher.set_token(mousse_net_io::punch::Leg::Caller, conn.id(), token);
             }
             Ok(conn)
@@ -2627,6 +2635,44 @@ pub async fn dial_route(
             Ok(conn) => return Ok(conn),
             Err(e) if ends_route(&e) => return Err(e),
             Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// Dial the approved candidates at one destination, preserving their relay metadata.
+pub(super) async fn reach_destination(
+    shared: &Shared,
+    pin: &IdentityPublicKey,
+    destination: &str,
+    probe: Option<&mousse_net_io::Caller>,
+) -> Result<(Connection, Candidate), NetError> {
+    let mut last = NetError::Refused("no approved relay at that destination".into());
+    for candidate in candidates(shared, pin) {
+        if candidate.route.endpoint.destination() != destination {
+            continue;
+        }
+        let mut tries =
+            match RouteTries::new(shared, pin, candidate.clone(), Class::Interactive).await {
+                Ok(tries) => tries,
+                Err(error) => {
+                    last = error;
+                    continue;
+                }
+            };
+        while let Some(result) = tries.next(shared, pin).await {
+            let result = match result {
+                Ok(passed) => match probe {
+                    Some(caller) => admit_on(caller, passed, None).await,
+                    None => admit(shared, passed).await,
+                },
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(conn) => return Ok((conn, candidate)),
+                Err(error) if host_refused(&error) => return Err(error),
+                Err(error) => last = error,
+            }
         }
     }
     Err(last)

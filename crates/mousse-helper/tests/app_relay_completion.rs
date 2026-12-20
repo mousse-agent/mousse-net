@@ -574,8 +574,11 @@ impl HoldProxy {
 
     fn set_hold(&self, on: bool) {
         let (lock, cv) = &*self.hold;
-        *lock.lock().unwrap() = on;
-        if !on {
+        let mut held = lock.lock().unwrap();
+        *held = on;
+        if on {
+            self.held_count.store(0, Ordering::SeqCst);
+        } else {
             cv.notify_all();
         }
     }
@@ -649,7 +652,153 @@ fn a_grant_removal_lets_an_in_flight_outbound_dial_finish() {
         reply.get("error").is_none(),
         "grant.remove killed an in-flight outbound dial: {reply}"
     );
-    assert!(reply["conn"].is_u64(), "{reply}");
+    let current = reply["conn"].as_u64().expect("replacement connection");
+    a.call("path.reopened", json!({"conn": current}));
+
+    // An inbound grant edit leaves the dial running, but changing the
+    // owner's choice still fences a dial already using that choice.
+    a.call(
+        "path.preference",
+        json!({"identity": b_id, "preference": {"way": "lan", "address": proxy.route}}),
+    );
+    proxy.set_hold(true);
+    let stale = a.start("dial", json!({"identity": b_id}));
+    proxy.wait_held();
+    a.call(
+        "path.preference",
+        json!({"identity": b_id, "preference": null}),
+    );
+    proxy.set_hold(false);
+
+    let rejected = a.reply(stale);
+    assert!(rejected.get("error").is_some(), "{rejected}");
+    let rtt = a.call("conn.rtt", json!({"conn": current}));
+    assert!(rtt["ms"].is_u64(), "{rtt}");
+}
+
+#[test]
+fn a_grant_removal_rejects_a_dial_that_lost_its_route_approval() {
+    let a_end = Endpoint::init("rc-rm-approved-a");
+    let b_end = Endpoint::init("rc-rm-approved-b");
+    let mut a = a_end.app("peerA", &relay_link::FAST);
+    let mut b = b_end.app("hostB", &relay_link::FAST);
+    relay_link::greet(&mut a);
+    relay_link::greet(&mut b);
+    pair_apps(&mut b, &mut a);
+    let b_id = b.identity.clone();
+    let grant = a.call("grant.add", json!({"identity": b_id, "name": "hostB"}))["grant"].clone();
+
+    b.kill();
+    b = b_end.app("hostB", &relay_link::FAST);
+    let ws_port = relay_link::greet(&mut b)["ws_port"].as_u64().unwrap() as u16;
+    let proxy = HoldProxy::to(ws_port, false);
+    // The WebSocket hop requires owner approval even on loopback.
+    let address = proxy.route.strip_prefix("tcp://").unwrap();
+    let route = format!("ws://{address}/mousse-net/1");
+    a.call(
+        "peer.addresses.set",
+        json!({"identity": b_id, "routes": [route]}),
+    );
+    let first = relay_link::dial_up(&mut a, &b_id);
+    assert_eq!(first["route"]["address"], route, "{first}");
+    a.call(
+        "path.preference",
+        json!({"identity": b_id, "preference": {"way": "direct", "address": route}}),
+    );
+    let connections = a.events("conn.up");
+
+    proxy.set_hold(true);
+    let stale = a.start("dial", json!({"identity": b_id}));
+    proxy.wait_held();
+    let removed = a.call("grant.remove", json!({"grant": grant}));
+    assert_eq!(removed["removed"], true, "{removed}");
+    let approved = a.call("approvals.list", json!({"identity": b_id}));
+    assert_eq!(approved["approvals"], json!([]), "{approved}");
+    proxy.set_hold(false);
+
+    let rejected = a.reply(stale);
+    assert_eq!(rejected["error"], "unreachable", "{rejected}");
+    assert_eq!(
+        rejected["reason"], "refused: peer or routes changed while the path opened",
+        "{rejected}"
+    );
+    assert_eq!(a.events("conn.up"), connections);
+    let rtt = a.call("conn.rtt", json!({"conn": first["conn"]}));
+    assert!(rtt["ms"].is_u64(), "{rtt}");
+}
+
+/// The same completed relay dial loses its peer-specific approval in both
+/// cases. Only enrollment of the relay here leaves independent approval.
+fn held_relay_dial_after_grant_removal(tag: &str, own_relay: bool) {
+    let mut host = RelayHost::start(tag);
+    let a_end = Endpoint::init(&format!("{tag}-a"));
+    let file = a_end.dir.join("held");
+    let hold = format!("relay-publish={}", file.display());
+    let mut a = host.joiner(
+        &a_end,
+        &[],
+        &[("MOUSSE_HELPER_TEST_HOLD", Path::new(&hold))],
+    );
+    if own_relay {
+        let enrolled = a.call("relay.enroll", json!({"link": host.relay.link()}));
+        assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
+    }
+    let b_id = host.b.identity.clone();
+    let destination = host.destination();
+    let grant = a.call("grant.add", json!({"identity": b_id, "name": "hostB"}))["grant"].clone();
+    let link = host.link();
+    let first = joined_via_relay(&mut a, &host, &link);
+    assert!(approved_here(&a, &host));
+    a.call(
+        "path.preference",
+        json!({"identity": b_id, "preference": {"way": "relay", "destination": destination}}),
+    );
+
+    let dial = a.start("dial", json!({"identity": b_id}));
+    held(&file);
+    let connections = a.events("conn.up");
+    let handoffs = a.events("path.reopen");
+    let removed = a.call("grant.remove", json!({"grant": grant}));
+    assert_eq!(removed["removed"], true, "{removed}");
+    assert!(!approved_here(&a, &host));
+    assert_eq!(
+        relay_link::approvals(&a.dir).iter().any(|approval| {
+            approval["identity"] == a.identity.as_str()
+                && approval["destination"] == destination
+                && approval["source"] == "owner"
+        }),
+        own_relay,
+    );
+    std::fs::remove_file(&file).unwrap();
+
+    let reply = a.reply(dial);
+    if own_relay {
+        let conn = reply["conn"]
+            .as_u64()
+            .expect("the owner approval still applies");
+        let up = a.event("conn.up", |event| event["conn"] == conn);
+        assert_eq!(up["route"]["destination"], destination, "{up}");
+        assert_eq!(up["selectedPath"], true, "{up}");
+    } else {
+        assert_eq!(
+            reply["reason"], "refused: peer or routes changed while the path opened",
+            "{reply}"
+        );
+        assert_eq!(a.events("conn.up"), connections);
+        assert_eq!(a.events("path.reopen"), handoffs);
+        let rtt = a.call("conn.rtt", json!({"conn": first}));
+        assert!(rtt["ms"].is_u64(), "{rtt}");
+    }
+}
+
+#[test]
+fn a_grant_removal_rejects_a_held_relay_dial_with_no_remaining_approval() {
+    held_relay_dial_after_grant_removal("rc-rm-relay", false);
+}
+
+#[test]
+fn a_grant_removal_keeps_a_held_relay_dial_approved_by_own_enrollment() {
+    held_relay_dial_after_grant_removal("rc-rm-own-relay", true);
 }
 
 #[test]
