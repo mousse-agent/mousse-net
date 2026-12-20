@@ -265,8 +265,10 @@ async fn climb(shared: Arc<Shared>, pin: IdentityPublicKey, gen: u64) {
                         if super::path_choice::preference(&shared, &pin).as_ref() != Some(choice) {
                             continue;
                         }
-                        let result =
-                            super::path_choice::reach(&shared, &record, pin, choice, None).await;
+                        let result = tokio::select! {
+                            _ = current.closed() => continue,
+                            result = super::path_choice::reach(&shared, &record, pin, choice, None) => result,
+                        };
                         retry_at = Instant::now() + longest;
                         if let Ok((conn, via)) = result {
                             if paths::publish_reached(
@@ -310,7 +312,12 @@ async fn climb(shared: Arc<Shared>, pin: IdentityPublicKey, gen: u64) {
         };
         let wait = match step {
             Step::Upgrade(tries) => {
-                let _ = try_cheaper(&shared, pin, from, gen, &record, local, &tries, on).await;
+                // Once the current path ends, release the dial turn so
+                // recovery does not wait for a background discovery attempt.
+                tokio::select! {
+                    _ = current.closed() => continue,
+                    _ = try_cheaper(&shared, pin, from, gen, &record, local, &tries, on) => {}
+                }
                 Duration::from_millis(500)
             }
             Step::Wait { at: Some(at) } => Duration::from_millis(at.saturating_sub(now))
