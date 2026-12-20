@@ -677,3 +677,60 @@ fn interactive_keeps_moving_while_bulk_is_stalled_both_ways() {
     p.a.assert_clean();
     p.b.assert_clean();
 }
+
+/// A bot stream whose reader is waiting for data and that the accepting
+/// side resets locally must give its place back (both on the connection and
+/// in the endpoint total), including after the connection drops and a new
+/// one opens.
+#[test]
+fn locally_reset_bot_streams_release_their_places_even_after_reconnect() {
+    let caps = [
+        ("BOT_STREAMS_PER_CONNECTION", "2"),
+        ("BOT_STREAMS_PER_ENDPOINT", "2"),
+    ];
+    let mut p = pair_up("botreset", &caps, &ROOMY);
+    for _ in 0..2 {
+        p.b.open(p.b_conn, "mousse.botsub", "interactive");
+    }
+    let ha: Vec<u32> = (0..2).map(|n| p.a.incoming(p.a_conn, n)).collect();
+    for &h in &ha {
+        p.a.accept(h);
+        p.a.credit(h, INITIAL_CREDIT as u32);
+    }
+    let stats = p.a.stats();
+    assert_eq!(stats["bot_streams"], 2, "{stats}");
+
+    // Reset both streams locally on A while rx_pump is awaiting reader.read().
+    for &h in &ha {
+        p.a.call("stream.reset", json!({"handle": h, "code": "cancelled"}));
+    }
+
+    // Even if the connection closes right after, the endpoint count must drop to 0.
+    let (_c_end, mut c, a_to_c, c_conn) = another_peer(&mut p.a, "botresetc", &ROOMY);
+    let start = Instant::now();
+    loop {
+        let s = p.a.stats();
+        if u(&s["bot_streams"]) == 0 {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(3) {
+            panic!("bot_streams leaked after local reset: {s}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // A new connection must still be able to open two bot streams.
+    for _ in 0..2 {
+        c.open(c_conn, "mousse.botsub", "interactive");
+    }
+    let hc: Vec<u32> = (0..2).map(|n| p.a.incoming(a_to_c, n)).collect();
+    for &h in &hc {
+        p.a.accept(h);
+    }
+    let stats = p.a.stats();
+    assert_eq!(stats["bot_streams"], 2, "{stats}");
+    assert_eq!(stats["refused_streams"], 0, "{stats}");
+    p.a.assert_clean();
+    p.b.assert_clean();
+}
+

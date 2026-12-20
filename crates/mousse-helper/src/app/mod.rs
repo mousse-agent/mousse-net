@@ -2163,7 +2163,16 @@ async fn rx_pump(shared: Arc<Shared>, handle: u32, mut reader: StreamReader, wak
                 }
             }
         }
-        match reader.read().await {
+        let read = tokio::select! {
+            () = wake.notified() => {
+                if shared.may_read(handle).is_none() {
+                    return;
+                }
+                continue;
+            }
+            read = reader.read() => read,
+        };
+        match read {
             Ok(Some(bytes)) => shared.rx_data(handle, &bytes),
             Ok(None) => {
                 shared.rx_fin(handle);
