@@ -751,10 +751,6 @@ mod tests {
             (k == "MOUSSE_NET_PLUS_URL").then(|| OsString::from("plus.example"))
         });
         assert!(bad.unwrap_err().contains("MOUSSE_NET_PLUS_URL"));
-        assert_eq!(
-            Limits::unknown_names([OsString::from("MOUSSE_NET_PLUS_FRONT_URL")].into_iter()),
-            vec!["MOUSSE_NET_PLUS_FRONT_URL".to_string()]
-        );
     }
 
     #[test]

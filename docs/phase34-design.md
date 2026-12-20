@@ -451,6 +451,27 @@ an absent key, and `false` / `true` as 0 / 1; everywhere else simple
 values stay refused.
 
 **App channel (helper).**
+- `plus.status` has one `state` (2026-12-21): `unlinked`, `linking` (a
+  link waits for the person in the browser), `connected` (linked, Plus
+  answered, and a hosted relay registration is live), `degraded` (linked
+  and Plus answers, no hosted registration live) or `offline` (linked,
+  Plus has not answered since `since`, Unix seconds; `since` is null
+  otherwise). The event `plus.state` carries the same object whenever
+  the state changes. The `plus.link {state: "unlinked",
+  already_unlinked: true}` event still says Plus removed this computer.
+- Every relay route and relay object (`conn.up` routes in and out,
+  `peers.list` relay routes, `relay.list` relays and managed relays,
+  `join.check` hints, `peer.relay.offered`) carries `relay_kind`:
+  `mousse` (this binding's fleet lists that relay id with that endpoint,
+  or it is one of this computer's hosted registrations), `own` (one of
+  this computer's configured relays) or `other`; an id alone never makes
+  a relay `mousse`. No address of a `mousse` relay leaves the helper: its
+  `destination` is `mousse-relay:<relay id hex>`, and `relay.list`'s
+  managed relays carry that key, `region`, `load_pct` and `hosted`
+  (`primary`, `backup` or null). `peer.relay.allow`, `peer.relay.disallow`,
+  `peer.route.remove`, `path.preference` and `join {approved}` take the key
+  and apply it to every endpoint the fleet lists for that relay;
+  `approvals.list` shows it in place of those endpoints.
 - `plus.status` gains `profile: {username, avatarUrl, revision}` (or
   null before the first read). The helper reads it at start, after a
   link and every `MOUSSE_NET_PLUS_PROFILE_SECS` (900) while linked, and
@@ -620,18 +641,12 @@ its own order:
 - `cap_reached`, for any of:
   - two blocks for this handle, class and boot are not yet final (a spent
     block is final at once, A.9, so steady bulk is never held up);
-  - **one funded relay per endpoint:** another relay holds a block for
-    this endpoint that Plus has not finished with. A move to another relay
-    is a **staged cutover with a short interruption** (§B.11): the new
-    route is staged and approved while the old one serves; at cutover the
-    helper releases its old blocks (`RELEASE`, §B.10), and the new relay
-    is funded once every old block is done on a **verified stop** (a
-    final, a complete snapshot, a complete stopping snapshot, or an
-    operator retiring that relay boot) or Plus's clock is past its
-    **latest forwarding time** `e + FORWARD_MARGIN` (A.9 duty 12). A
-    silent relay's blocks therefore never fund another relay while its
-    clock could still call them usable. Handle rotation on the same relay
-    is not a move;
+  - **two relays per endpoint:** two other relays already hold blocks
+    for this endpoint that Plus has not finished with, counting only
+    relays whose status is not offline (a crashed relay never blocks a
+    takeover). An endpoint holds a primary and a backup (§B.11); a lease
+    on the backup succeeds at once when the primary goes offline. Handle
+    rotation on the same relay is not another relay;
   - **newest handle only:** a block is issued only for the endpoint's
     newest live handle on that relay. A superseded handle spends only the
     blocks it already holds;
@@ -864,7 +879,7 @@ It can lose recent Plus-side writes; clients handle that as follows:
 `REPORT_MAX` 65 536, `REPORT_ENTRIES_MAX` 1024, `DIR_ENTRY_MAX` 4096,
 `MAIL_ENVELOPE_MAX` 8192, `DEPOSIT_TOKENS_MAX` 256, `BLOCK_MAX_LIFETIME`
 172 800 s, `FORWARD_MARGIN` 180 s, the one-second rate burst, the 65 536
-rate-cap floor, one funded relay per endpoint, the domain strings, the id
+rate-cap floor, two relays per endpoint, the domain strings, the id
 widths and the error codes.
 
 Plus's own limits are named `MOUSSE_PLUS_*` defaults in the Plus plan.
@@ -1228,8 +1243,8 @@ bulk stays a mux class on the same session.
   only be shortened.
 - **Release:** `RELEASE {lease ids}` from the target makes those leases
   final at once with their counters, so Plus finishes with them and returns the unused bytes to the account. The
-  helper uses it when it moves to another relay (A.8, one funded relay) and when it
-  stops using a handle.
+  helper uses it when a relay stops being its primary or backup, and when
+  it stops using a handle.
 - **Rate:** A.9 duty 8.
 - **Status to the target:** `LEASE_STATUS` when the current lease crosses
   the threshold the target gave in `REGISTER` (key 4, its
@@ -1273,26 +1288,27 @@ only by a typed core constructor, `IdentityRecord::manifest`, so
   old route stays for `MOUSSE_NET_MANIFEST_OVERLAP_SECS` (Phase 3 exit: an
   offline phone back within the overlap gets the new manifest through the
   old route). Hosted handle rotation is in §B.4.
-- **Moving to another hosted relay** is a staged cutover with a short,
-  stated interruption, because only one relay per endpoint is funded
-  (A.8, one funded relay):
-  1. **Stage.** The helper registers on the new relay (admission token,
-     no blocks), pushes its allow-set, and adds the new route to the
-     manifest. The old route keeps serving. Callers see the new
-     destination and approve it while the old route still works.
-  2. **Cut over** after `MOUSSE_NET_VIA_RELAY_MOVE_STAGE_SECS`, or at once if
-     the old relay is gone. The helper sends `RELEASE` for every old
-     block; the old relay reports them final; Plus finishes with them and funds
-     the new relay. From `RELEASE` until the first new block (normally
-     seconds), relayed calls to this host are refused and relayed circuits
-     on the old relay pause and then close (4001); peer sessions
-     reconnect over the new route. The app shows "Moving to a new relay".
-     If the old relay is dead or silent, Plus finishes with its blocks only at their
-     latest forwarding time (A.9 duty 12) or when an operator retires
-     that relay boot at Plus, and the interruption lasts until then.
-  3. The old route leaves the manifest at cutover. A caller that has not
-     approved the new destination reaches this host by relay again once
-     it does.
+- **Primary and backup hosted relays (2026-12-21).** A linked helper
+  holds two hosted relays: a primary and, when the fleet lists another, a
+  backup on a distinct relay. Both are registered and both are in the
+  manifest, the primary first, so a caller races both (its relay dialer
+  starts the next address 750 ms after the last one, or at once on a
+  failure). The primary's current handle is funded fully (a block per
+  class and the next at the threshold); the backup's holds one block per
+  class and never prefetches.
+  1. **Choosing.** An empty place is filled by timing up to three listed
+     relays at once through the relay dialer (TCP, the pinned TLS and
+     `RELAY_HELLO`, at most 2 s each). The lowest
+     `rtt_ms * (1 + load_pct / 50)` is primary, the next distinct relay the
+     backup (`load_pct` is `GET /v1/relays` key 4).
+  2. **Staying.** A primary stays while the fleet lists it and its
+     registration is up: a better score elsewhere never moves it.
+  3. **Taking over.** When the primary leaves the fleet or its
+     registration drops, a backup that is up becomes primary at once and
+     is funded fully from then on; the fleet is read again and a new
+     backup is timed. The old primary's handles `RELEASE` what they hold.
+     Relayed calls go on over the backup's route, which callers already
+     have.
 - **Ticket hint:** wire.md §10.2.1 defines `relay` (now reserved):
   `relay://<host>:<port>/<base64url relay id>/<base64url handle>`, at most
   255 bytes. A reader that still treats it as reserved skips it, so no
@@ -1517,7 +1533,7 @@ the vectors that prove them.
 | Relay connects a caller to the wrong host | The caller's peer pin fails before data | Phase 3 exit "wrong peer identity" |
 | A malicious relay admits strangers | The host's step 2 refuses them (rule 11) | Phase 1b admission checks over a relay route |
 | Fill a hosted relay's registration table | Admission tokens, capped per endpoint at Plus | `phase4.relay-leases` |
-| Parallel sockets multiply the bulk rate | Rate per rate group and class; one funded relay per endpoint | `phase4.relay-leases`, `phase4.abuse` |
+| Parallel sockets multiply the bulk rate | Rate per rate group and class; at most two relays per endpoint | `phase4.relay-leases`, `phase4.abuse` |
 | Stolen issuer key | Bounded by rotation and reload; cannot read or authorize | threat model |
 
 ## C.3 Vectors
@@ -1673,7 +1689,7 @@ lease counters (P2), and the Plus double from P6 and P8.
 | M15 | 3 | App: "Your own relay" (paste link), relay route labels and approval prompt, manifest status, the 256-caller note | E-R3 | component tests; real captures |
 | — | 3 | **The cellular owner checks** (`phase3.vps-demo`) need a phone with the relay client, so they wait for **Phase 2**'s FFI as well | Phase 2, E-R4, E-R6 | attested |
 | E-L1 | 4 | Relay hosted mode: admission tokens, `ADMIT` and the keep-while-funded rule, leases with sequences, byte-exact splitting, classes, rate groups and the bucket, pause and refill, `RELEASE`, threshold `LEASE_STATUS`, the boot generation, the Plus clock, coalesced snapshot reports, finals on stop, `reload`; a settings table for `MOUSSE_NET_RELAY_PLUS_URL` | E-R2, P1, P2, **P8's double** | `phase4.relay-leases` against the double |
-| E-L2 | 4 | Helper Plus client: link (polling again after a lost answer), tokens, admission and renewal, stored request ids, prefetch, relay moves with `RELEASE`, remaining time per class, bulk pause on a failed refill, outage display; app channel `plus.*`; a settings table for `MOUSSE_NET_PLUS_URL` | E-R4, P6's double, **P8's double** | `phase4.helper-plus` against the double |
+| E-L2 | 4 | Helper Plus client: link (polling again after a lost answer), tokens, admission and renewal, stored request ids, prefetch, primary and backup relays with `RELEASE`, remaining time per class, bulk pause on a failed refill, outage display; app channel `plus.*`; a settings table for `MOUSSE_NET_PLUS_URL` | E-R4, P6's double, **P8's double** | `phase4.helper-plus` against the double |
 | E-L3 | 4 | Directory slots and inbox from the pair secret; slot writes on manifest change and the restore table of A.13; inbox polling; refusal of anything not signed by the pin | E-L2, P7's double | `phase4.directory` |
 | E-L4 | 4 | `mousse-grants`, `IdentityRecord::removal`, confirmation per grant id, delivery and resend, host checks under the admission lock, journaled results and cleanup (Part D); wire minor 2; the wire.md §7 sentence on replacing grants | E-L3 | `phase4.remove-everywhere` against the double, including the shared computer |
 | M16 | 4 | App: Plus sign-in (code typed in the browser), usage and remaining time, top-up status line, "Remove on all my hosts" with per-host states | E-L2, E-L4 | component tests; real captures |
@@ -1737,12 +1753,12 @@ every cell:
 |---|---|---|---|
 | `phase4.relay-leases` | Lease checks with sequences, aggregate rates and the abuse bounds, interactive before bulk; a message split byte-exactly across current and pending; pause then 4001 with the current lease final, the peer session still alive through the pause; `RELEASE`; finals on stop; past admission expiry a funded registration and its circuits carry on, a dropped one registers again with its expired token, an unfunded one closes with 4004; a block below the 65 536 rate-cap floor is refused; a block refused for `not before` is accepted when presented again | linux-x64, macos-arm64 | `per-socket-rate`, `fifo-egress`, `accept-replayed-lease`, `ignore-admission-expiry`, `close-funded-at-expiry`, `refuse-expired-reregister` |
 | `phase4.relay-move-clock` | Two relays on one machine, the old one's wall clock 10 minutes behind (then ahead), cut off from Plus while it still forwards a funded caller; the byte counters of both are sampled every 100 ms: the old relay forwards nothing after the lease's latest forwarding time on Plus's clock, and no sample shows funded bytes forwarded for the endpoint on both | linux-x64, macos-arm64 | `expiry-on-relay-wall-clock`, `fund-before-forward-limit` |
-| `phase4.helper-plus` | Prefetch at the threshold with a retried request id, also across a helper restart; one current and one pending; bulk pauses alone on a failed refill; a hosted relay move stages the new route, then cuts over with an interruption the app shows and the check measures; a block refused for `not before` is presented again after a second; handle rotation with the default numbers never meets `cap_reached`; remaining time shown | windows-x64, macos-arm64 | `no-prefetch`, `new-request-id-on-retry`, `fund-two-relays` |
+| `phase4.helper-plus` | Prefetch at the threshold with a retried request id, also across a helper restart; one current and one pending; bulk pauses alone on a failed refill; the less loaded of two equally near relays is primary and the other the backup, both in the manifest; when the primary stops the backup takes over at once, funded fully; a block refused for `not before` is presented again after a second; handle rotation with the default numbers never meets `cap_reached`; remaining time shown | windows-x64, macos-arm64 | `no-prefetch`, `new-request-id-on-retry`, `promotion-waits-for-release` |
 | `phase4.directory` | Slots per pairing; a removed caller's slot and token go, and its original slot id stays unreadable; an offline caller finds a rotated route; a hostile Plus is refused: a swapped slot, a manifest signed by another key, a removal deposited by Plus itself | windows-x64, linux-x64 | `keep-removed-slot`, `unpinned-manifest`, `trust-from-plus` |
 | `phase4.remove-everywhere` | Each D.3 state; a stale grant id leaves the newer pairing; a grant learned after the user acted is removed only after a second confirmation; a resend after a lost answer shows the journaled result; a non-owner signer, a wrong-owner grant and a reused removal id with other bytes are refused; a removed device cannot block delivery by filling the inbox; nine removals to one offline host all arrive; the other profile on a shared computer is untouched | pc-to-mac | `accept-any-signer`, `ignore-owner`, `ignore-grant-id`, `no-tag-quota`, `auto-send-unknown`, `resend-refused` |
 | `phase4.no-account-at-relay` | The relay's memory sample, its logs and every byte it receives from targets and Plus contain no account id, email or endpoint id from the run | linux-x64 | `account-in-block` (a debug issuer writes the account id into a block) |
 | `phase4.bulk-pause` | A tiny allowance runs out mid-copy; typing continues; switching to LAN finishes with no prompt and no relay charge | pc-to-mac | `pause-all-classes` |
-| `phase4.abuse` | The abuse script prints bytes granted against bytes forwarded, parallel bulk sockets and a relay move included, within the abuse bounds | manual, attested | none |
+| `phase4.abuse` | The abuse script prints bytes granted against bytes forwarded, parallel bulk sockets and a backup takeover included, within the abuse bounds | manual, attested | none |
 | `phase4.latency` | Bulk saturating the uplink keeps typing under the threshold; with the allowance gone the relay adds under 150 ms at p95 against the idle path | manual, attested | none |
 | `phase4.outage` | A Plus outage longer than the admission token lifetime, at a stated rate, with the host's registration connection dropped after its token expired, lasts the displayed time and charges only what was forwarded; stopping Plus leaves LAN, user routes and a self-hosted relay working | manual, attested | none |
 
@@ -1857,7 +1873,6 @@ no measurement.
 | `MOUSSE_NET_VIA_RELAY_RETRY_MAX_MS` | 60000 | 1000 to 600000 | Longest such wait; not below the first |
 | `MOUSSE_NET_HANDLE_ROTATE_SECS` | 1209600 | 172800 to 7776000 | Handle rotation on hosted relays; at least twice the overlap |
 | `MOUSSE_NET_MANIFEST_OVERLAP_SECS` | 604800 | 86400 to 2592000 | How long an old route or key stays |
-| `MOUSSE_NET_VIA_RELAY_MOVE_STAGE_SECS` | 86400 | 0 to 604800 | How long a hosted relay move stages the new route before cutting over |
 | `MOUSSE_NET_MANIFEST_LIFETIME_SECS` | 2592000 | 604800 to 7776000 | When a manifest becomes stale; above the overlap |
 | `MOUSSE_NET_PLUS_TIMEOUT_MS` | 10000 | 1000 to 60000 | One Plus request |
 | `MOUSSE_NET_PLUS_RETRY_FIRST_MS` | 1000 | 100 to 60000 | First wait before retrying Plus |
@@ -1889,11 +1904,9 @@ Part A's fixed maxima.
 3. **Interactive balance can run out.** Typing over the paid relay stops
    while LAN and user routes still work; the app shows a status line,
    never a prompt.
-4. **A hosted relay move interrupts relayed calls.** With one funded relay
-   per endpoint, the cutover stops relayed calls until the new relay is
-   funded: seconds with `RELEASE`, but a dead old relay holds it until its
-   blocks pass their latest forwarding time or an operator retires its
-   boot. Self-hosted moves keep their overlap.
+4. **A backup costs a second relay's blocks.** The backup holds one block
+   per class so a takeover needs no wait; unused bytes come back at
+   settlement, so it never spends past the plan.
 
 **Settled:** every question from the three council rounds and the final
 review. The relay defaults marked † in §H.1 are set from E-R0's numbers
