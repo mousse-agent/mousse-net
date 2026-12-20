@@ -307,7 +307,7 @@ async fn try_cheaper(
         };
         let search = only(shared, local, &direct);
         let net_gen = shared.net_gen();
-        match shared.caller.search(search, pin).await {
+        match shared.caller.search_tried(search, pin).await {
             Ok((conn, used)) => {
                 let way = used.class.way();
                 if fenced(shared) || !direct.contains(&way) {
@@ -347,7 +347,7 @@ async fn try_cheaper(
                     conn.close(mousse_net_core::ErrorCode::Cancelled);
                 }
             }
-            Err(e @ (NetError::Closed(_) | NetError::Version { .. })) => {
+            Err((e @ (NetError::Closed(_) | NetError::Version { .. }), _)) => {
                 // The host refused this device: nothing to move to.
                 paths::direct_missed(
                     shared,
@@ -358,19 +358,15 @@ async fn try_cheaper(
                 );
                 failed(&direct);
             }
-            Err(e) => {
+            Err((e, tried)) => {
+                let miss = direct_search_miss(&e, tried);
                 applog::line(format!(
-                    "no direct path to {} cheaper than {} yet: {e}",
+                    "no direct path to {} cheaper than {} yet: {}",
                     short_id(&pin),
-                    on.name()
+                    on.name(),
+                    miss.reason
                 ));
-                paths::direct_missed(
-                    shared,
-                    &pin,
-                    from,
-                    net_gen,
-                    paths::DirectMiss::of("direct", &e),
-                );
+                paths::direct_missed(shared, &pin, from, net_gen, miss);
                 failed(&direct);
             }
         }
@@ -402,5 +398,31 @@ mod quic_way_tests {
         assert!(!quic_way(true, false, true));
         assert!(!quic_way(false, true, true));
         assert!(!quic_way(false, false, false));
+    }
+}
+
+fn direct_search_miss(error: &NetError, tried: Option<usize>) -> paths::DirectMiss {
+    let mut miss = paths::DirectMiss::of("direct", error);
+    if tried == Some(0) && matches!(error, NetError::Refused(_)) {
+        miss.why = "no_candidates".into();
+        miss.reason = "No eligible local or direct address was found".into();
+    }
+    miss
+}
+
+#[test]
+fn only_an_empty_search_reports_no_candidates() {
+    let error = NetError::Refused("empty search".into());
+    let pending = NetError::Timeout("search");
+    assert_eq!(
+        direct_search_miss(&pending, Some(0)).why,
+        paths::DirectMiss::of("direct", &pending).why
+    );
+    assert_eq!(direct_search_miss(&error, Some(0)).why, "no_candidates");
+    for count in [None, Some(1)] {
+        assert_eq!(
+            direct_search_miss(&error, count).why,
+            paths::DirectMiss::of("direct", &error).why
+        );
     }
 }
