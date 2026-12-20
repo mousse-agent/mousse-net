@@ -1035,7 +1035,8 @@ async fn register(
     let start = preferred_start(&all, guard(&shared.relay.preferred).get(&id));
     let ordered = endpoint_order(&all, start);
     let mut attempts = registration_attempts(&ordered);
-    while let Some((offset, endpoint, mut short)) = attempts.pop_front() {
+    while let Some((offset, endpoint, short)) = attempts.pop_front() {
+        let mut retry_queued = false;
         let index = (start % all.len() + offset) % all.len();
         let path = if endpoint.front.is_some() {
             "front"
@@ -1083,9 +1084,12 @@ async fn register(
                     return Ok((link.with_observe(shared.quic.puncher().is_some()), endpoint));
                 }
                 Err(e) => {
-                    if connect < super::dial_within() && matches!(e, RelayError::Timeout) {
+                    if !retry_queued
+                        && connect < super::dial_within()
+                        && matches!(e, RelayError::Timeout)
+                    {
                         attempts.push_back((offset, endpoint.clone(), false));
-                        short = false;
+                        retry_queued = true;
                     }
                     applog::line(format!(
                         "hosted relay registration failed on {path} endpoint {index}: {}",

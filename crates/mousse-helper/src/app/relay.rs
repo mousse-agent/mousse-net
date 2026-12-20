@@ -2238,14 +2238,31 @@ fn stored_manifest(entry: &PeerRelay, pin: &IdentityPublicKey) -> Option<Manifes
 /// A relay route this device may dial for a host.
 #[derive(Clone, Debug)]
 pub struct Candidate {
+    from_ticket: bool,
     pub route: RelayRoute,
     source: Option<RelaySource>,
 }
 
 impl Candidate {
+    fn remaining_group<'a>(&self, pending: &'a [Self]) -> &'a [Self] {
+        let n = pending
+            .iter()
+            .take_while(|c| {
+                c.from_ticket == self.from_ticket
+                    && c.route.relay == self.route.relay
+                    && c.route.handle == self.route.handle
+            })
+            .count();
+        &pending[..n]
+    }
+
     fn new(shared: &Shared, route: RelayRoute, configured: bool) -> Self {
         let source = route_source(shared, &route.relay, configured);
-        Self { route, source }
+        Self {
+            route,
+            source,
+            from_ticket: false,
+        }
     }
 
     /// Whether it is a Mousse ID (Plus) relay: the host is Plus-linked.
@@ -2364,7 +2381,9 @@ pub fn candidates(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
             if approved(shared, pin, &route.endpoint.destination())
                 && !fresh.iter().any(|c| c.route == route)
             {
-                fresh.push(Candidate::new(shared, route, true));
+                let mut ticket = Candidate::new(shared, route, true);
+                ticket.from_ticket = true;
+                fresh.push(ticket);
             }
         }
     }
@@ -2382,6 +2401,7 @@ pub fn candidates(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
 /// the key before this device stored the pair secret, and then holds the
 /// tag no more. Nothing is admitted into the host's session here.
 struct RouteTries {
+    retry_queued: bool,
     front_available: bool,
     candidate: Candidate,
     class: Class,
@@ -2424,6 +2444,7 @@ impl RouteTries {
             return Err(NetError::Relay(RelayError::Unreachable));
         }
         Ok(Self {
+            retry_queued: false,
             front_available: false,
             candidate,
             class,
@@ -2651,12 +2672,12 @@ impl RelayTries {
                 };
                 match RouteTries::new(shared, pin, c, Class::Interactive).await {
                     Ok(mut tries) => {
-                        let route = &tries.candidate.route;
-                        tries.front_available = self.candidates.as_slice().iter().any(|c| {
-                            c.route.relay == route.relay
-                                && c.route.handle == route.handle
-                                && c.route.endpoint.front.is_some()
-                        });
+                        tries.front_available = tries.candidate.route.endpoint.front.is_none()
+                            && tries
+                                .candidate
+                                .remaining_group(self.candidates.as_slice())
+                                .iter()
+                                .any(|c| c.route.endpoint.front.is_some());
                         self.current = Some(tries);
                         self.route_last = NetError::Relay(RelayError::Unreachable);
                     }
@@ -2668,13 +2689,15 @@ impl RelayTries {
                 Some(Ok(relayed)) => return Ok(relayed),
                 Some(Err(e)) => {
                     if route.front_available
+                        && !route.retry_queued
                         && matches!(&e, NetError::Relay(RelayError::Io(err)) if err.kind() == std::io::ErrorKind::TimedOut)
                     {
                         // Retry once after all fronts, with the original budget.
                         let mut pending: Vec<_> = self.candidates.by_ref().collect();
-                        pending.push(route.candidate.clone());
+                        let at = route.candidate.remaining_group(&pending).len();
+                        pending.insert(at, route.candidate.clone());
                         self.candidates = pending.into_iter();
-                        route.front_available = false;
+                        route.retry_queued = true;
                     }
                     self.failed(e)?;
                 }
@@ -3688,6 +3711,7 @@ mod tests {
         assert_eq!(connect_budget(&front, true), dial_within());
         assert!(connect_budget(&direct, true) <= Duration::from_secs(2));
         let candidate = |handle, endpoint| Candidate {
+            from_ticket: false,
             route: RelayRoute {
                 relay: id,
                 handle: [handle; 32],
@@ -3701,6 +3725,11 @@ mod tests {
             candidate(2, front.clone()),
         ];
         let second = RelayEndpoint::parse("208.84.103.64:2288").unwrap();
+        let mut ticket = candidate(2, second.clone());
+        ticket.from_ticket = true;
+        let pending = [routes[2].clone(), ticket];
+        assert_eq!(routes[1].remaining_group(&pending).len(), 1);
+        assert!(routes[0].remaining_group(&pending).is_empty());
         let mut probes = routes.to_vec();
         probes.push(candidate(2, second.clone()));
         assert_eq!(direct_probes(probes, id), vec![direct.clone(), second]);
