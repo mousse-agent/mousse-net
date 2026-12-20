@@ -145,20 +145,8 @@ impl TargetLink {
         proof: Proof,
         within: Duration,
     ) -> Result<Self, RelayError> {
-        Self::register_with_connect_limit(addr, relay, key, proof, within, within).await
-    }
-
-    /// Limit the outer handshake separately when another endpoint is available.
-    pub async fn register_with_connect_limit(
-        addr: &RelayAddr,
-        relay: RelayId,
-        key: Arc<RelayClientKey>,
-        proof: Proof,
-        within: Duration,
-        connect: Duration,
-    ) -> Result<Self, RelayError> {
         let started = Instant::now();
-        let mut link = RelayLink::connect(addr, relay, within.min(connect)).await?;
+        let mut link = RelayLink::connect(addr, relay, within).await?;
         let expected = key.handle(&relay);
         let signed = key.register_proof(&relay, &link.binding());
         let msg = match proof {

@@ -1009,10 +1009,7 @@ async fn register(
         // registers there, so only public or tailnet addresses (debug
         // builds also take loopback).
         let addrs = match resolve(shared.caller.addr_policy(), &endpoint, false).await {
-            Ok(mut a) => {
-                super::with_udp_ip(shared.caller.addr_policy(), &mut a, &all).await;
-                a
-            }
+            Ok(a) => a,
             Err(e) => {
                 applog::line(format!(
                     "hosted relay resolution failed on {path} endpoint {index}: {}",
@@ -1028,13 +1025,12 @@ async fn register(
                 threshold,
             };
             let connect = super::connect_budget(&endpoint, short);
-            match TargetLink::register_with_connect_limit(
+            match TargetLink::register(
                 &addr,
                 id,
                 key.clone(),
                 proof,
-                super::dial_within(),
-                connect,
+                super::dial_within().min(connect),
             )
             .await
             {

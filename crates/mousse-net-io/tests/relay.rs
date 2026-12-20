@@ -120,8 +120,6 @@ fn addr(relay: &TestRelay) -> RelayAddr {
     RelayAddr {
         addr: relay.running().local_addr,
         name: None,
-        front: None,
-        udp_ip: None,
     }
 }
 
@@ -437,8 +435,6 @@ async fn a_relay_cannot_make_the_target_dial_more_accept_legs_than_its_limit() {
     let via_front = RelayAddr {
         addr: front.addr,
         name: None,
-        front: None,
-        udp_ip: None,
     };
     let link = within(
         "register",

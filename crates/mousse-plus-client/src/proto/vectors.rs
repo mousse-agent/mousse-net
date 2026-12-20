@@ -16,8 +16,7 @@ use serde_json::{json, Value as J};
 use crate::client::base64url;
 use crate::proto::{
     self as plus, AdmissionToken, Block, ClassCode, EnrollAnswer, FleetAnswer, FleetEntry,
-    HandleProof, LinkRecord, NodeEnroll, NodeStats, NodeSync, PlusError, SyncAnswer,
-    TokenRecord,
+    HandleProof, LinkRecord, NodeEnroll, NodeStats, NodeSync, PlusError, SyncAnswer, TokenRecord,
 };
 use mousse_net_core::cbor::{FieldError, Value};
 use mousse_net_core::identity::SoftwareKey;

@@ -675,20 +675,6 @@ pub async fn dial_timed(
     }
 }
 
-/// Open a relay's WebSocket front (`relay.md` 16): TCP to `addr`, TLS
-/// to `name` checked by the platform verifier, then a WebSocket upgrade of
-/// `/<segment>` with no subprotocol. The front only pipes bytes: the
-/// relay's own pinned TLS runs inside, so nothing here is trusted beyond
-/// reaching the relay.
-pub async fn dial_front(
-    name: &str,
-    addr: SocketAddr,
-    segment: &str,
-    ws_config: WebSocketConfig,
-) -> Result<WsPipe<Outer>, NetError> {
-    dial_front_ws(name, addr, &format!("/{segment}"), true, ws_config).await
-}
-
 /// Default WebSocket framing settings for a front pipe (no write buffer;
 /// inner TLS handles its own batching).
 pub fn front_config() -> WebSocketConfig {
