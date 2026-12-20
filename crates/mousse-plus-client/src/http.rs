@@ -72,6 +72,7 @@ enum Path {
 struct PathState {
     prefer_front: bool,
     last_direct_check: Option<Instant>,
+    stalled: Option<(Path, Instant)>,
 }
 
 enum Conn {
@@ -260,6 +261,32 @@ pub struct Sending<'a> {
     pub max: usize,
 }
 
+async fn stagger_connect<T, E>(
+    delay: Duration,
+    first: impl std::future::Future<Output = Result<T, E>>,
+    second: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<(bool, T), E> {
+    tokio::pin!(first, second);
+    tokio::select! {
+        biased;
+        result = &mut first => return match result {
+            Ok(conn) => Ok((true, conn)),
+            Err(_) => second.await.map(|conn| (false, conn)),
+        },
+        _ = tokio::time::sleep(delay) => {}
+    }
+    tokio::select! {
+        result = &mut first => match result {
+            Ok(conn) => Ok((true, conn)),
+            Err(_) => second.await.map(|conn| (false, conn)),
+        },
+        result = &mut second => match result {
+            Ok(conn) => Ok((false, conn)),
+            Err(_) => first.await.map(|conn| (true, conn)),
+        },
+    }
+}
+
 impl Transport {
     /// A transport for `origin` with no WSS front fallback.
     pub fn new(origin: Origin, settings: &crate::Settings) -> Result<Self, String> {
@@ -289,6 +316,7 @@ impl Transport {
             path_state: Mutex::new(PathState {
                 prefer_front: false,
                 last_direct_check: None,
+                stalled: None,
             }),
             timeout: crate::ms(settings.timeout_ms),
             answer_max: settings.answer_max_bytes as usize,
@@ -412,21 +440,22 @@ impl Transport {
             connected = Some(route);
             send(conn, &request, body, self.answer_max, gate).await
         };
-        match tokio::time::timeout(self.timeout + extra, exchange).await {
-            Ok(result) => result,
-            Err(_) => {
-                if let Some(route) = connected.filter(|_| self.front.is_some()) {
-                    let mut state = self.path_state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.prefer_front = route == Path::Direct;
-                    state.last_direct_check = state.prefer_front.then(Instant::now);
-                    drop(state);
-                    (self.log)(&format!(
-                        "Plus HTTP timeout via {route:?}, prefer alternate on next request"
-                    ));
-                }
-                Err(TransportError::Timeout)
+        let result = tokio::time::timeout(self.timeout + extra, exchange)
+            .await
+            .unwrap_or(Err(TransportError::Timeout));
+        if matches!(result, Err(TransportError::Io(_) | TransportError::Timeout)) {
+            if let Some(route) = connected.filter(|_| self.front.is_some()) {
+                let mut state = self.path_state.lock().unwrap_or_else(|e| e.into_inner());
+                state.stalled = Some((route, Instant::now()));
+                state.prefer_front = route == Path::Direct;
+                state.last_direct_check = state.prefer_front.then(Instant::now);
+                drop(state);
+                (self.log)(&format!(
+                    "Plus HTTP exchange failed via {route:?}, prefer alternate on next request"
+                ));
             }
         }
+        result
     }
 
     fn pick_order(&self) -> (Path, Option<Path>) {
@@ -465,35 +494,32 @@ impl Transport {
         }
     }
 
-    fn first_connect_timeout(&self) -> Duration {
-        (self.timeout / 2)
-            .max(Duration::from_millis(200))
-            .min(Duration::from_secs(5))
-    }
-
     async fn connect_with_fallback(&self) -> Result<(Path, Conn), TransportError> {
         let (first, second) = self.pick_order();
         let Some(second) = second else {
             return self.connect_path(first).await.map(|conn| (first, conn));
         };
-        let first_try =
-            tokio::time::timeout(self.first_connect_timeout(), self.connect_path(first))
-                .await
-                .unwrap_or(Err(TransportError::Timeout));
-        match first_try {
-            Ok(conn) => {
-                self.record_connected(first);
-                Ok((first, conn))
-            }
-            Err(_) => {
-                (self.log)(&format!(
-                    "Plus connect failed via {first:?}, trying {second:?} immediately"
-                ));
-                let conn = self.connect_path(second).await?;
-                self.record_connected(second);
-                Ok((second, conn))
-            }
-        }
+        // Only race connection setup. The winning connection alone carries
+        // the request, including for mutations whose reply may be lost.
+        // A fast TLS handshake can hide a stalled HTTP service. Give the
+        // alternate a full half-budget before retrying that path.
+        let stalled = self
+            .path_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stalled;
+        let delay = if stalled
+            .is_some_and(|(path, at)| path == second && at.elapsed() < DIRECT_RECHECK_INTERVAL)
+        {
+            self.timeout / 2
+        } else {
+            (self.timeout / 3).min(Duration::from_millis(750))
+        };
+        let (path, conn) =
+            stagger_connect(delay, self.connect_path(first), self.connect_path(second)).await?;
+        let winner = if path { first } else { second };
+        self.record_connected(winner);
+        Ok((winner, conn))
     }
 
     async fn connect_path(&self, path: Path) -> Result<Conn, TransportError> {
@@ -785,6 +811,24 @@ mod tests {
 
     /// The gate is asked once the connection is up, right before the
     /// request is written: closed by then, not a byte goes out.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_direct_starts_front_early_and_failed_front_keeps_direct_alive() {
+        let start = tokio::time::Instant::now();
+        let delay = Duration::from_millis(750);
+        let result =
+            stagger_connect(delay, std::future::pending(), async { Ok::<_, ()>(42) }).await;
+        assert_eq!(result, Ok((false, 42)));
+        assert_eq!(start.elapsed(), delay);
+        let slow = async {
+            tokio::time::sleep(delay * 2).await;
+            Ok(7)
+        };
+        assert_eq!(
+            stagger_connect(delay, slow, async { Err(()) }).await,
+            Ok((true, 7))
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_gate_closed_while_connecting_sends_nothing() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -886,6 +930,13 @@ mod tests {
     async fn spawn_ws_front(
         body: &'static [u8],
     ) -> (FrontUrl, Arc<std::sync::atomic::AtomicUsize>) {
+        delayed_ws_front(body, Duration::ZERO).await
+    }
+
+    async fn delayed_ws_front(
+        body: &'static [u8],
+        delay: Duration,
+    ) -> (FrontUrl, Arc<std::sync::atomic::AtomicUsize>) {
         use futures_util::{SinkExt, StreamExt};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio_tungstenite::tungstenite::Message;
@@ -898,6 +949,7 @@ mod tests {
             while let Ok((tcp, _)) = listener.accept().await {
                 hits_bg.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
                     let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
                     let mut req = Vec::new();
                     while let Some(Ok(msg)) = ws.next().await {
@@ -991,7 +1043,7 @@ mod tests {
             }
         });
 
-        let (front, front_hits) = spawn_ws_front(b"should-not-happen").await;
+        let (front, front_hits) = spawn_ws_front(b"next-read").await;
         let origin = Origin::parse(&format!("http://127.0.0.1:{port}")).unwrap();
         let transport =
             Transport::new_with_front(origin, &crate::Settings::default(), Some(front)).unwrap();
@@ -1005,6 +1057,10 @@ mod tests {
             0,
             "must not blindly replay after request bytes were written"
         );
+        assert_eq!(transport.pick_order().0, Path::Front);
+        let next = transport.request("/read", None, None).await.unwrap();
+        assert_eq!(next.body, b"next-read");
+        assert_eq!(front_hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -1012,7 +1068,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = Origin::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-        let (front, hits) = spawn_ws_front(b"next").await;
+        let (front, hits) = delayed_ws_front(b"next", Duration::from_millis(1100)).await;
         let mut transport =
             Transport::new_with_front(origin, &crate::Settings::default(), Some(front)).unwrap();
         transport.timeout = Duration::from_millis(500);
@@ -1028,6 +1084,7 @@ mod tests {
         let _socket = socket.unwrap();
         assert!(matches!(result, Err(TransportError::Timeout)));
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+        transport.timeout = Duration::from_secs(4);
         let next = transport.request("/read", None, None).await.unwrap();
         assert_eq!(next.body, b"next");
     }
