@@ -885,7 +885,7 @@ async fn registration(
                     &mut token,
                 )
                 .await;
-                applog::line(format!("hosted relay registration ended: {end}"));
+                applog::line(format!("hosted relay registration ended: {}", end.word()));
                 if *role.borrow() == Role::Release
                     && leases_load(&shared)
                         .handles
@@ -905,16 +905,23 @@ async fn registration(
             // Refused for `not before`, or before the relay's first Plus
             // answer: the same token a moment later (A.9 duty 9).
             Err(RelayError::Refused(RefuseReason::Admission)) => {
-                tokio::time::sleep(crate::limits::ms(h.plus_not_before_retry_ms())).await;
+                let delay = crate::limits::ms(h.plus_not_before_retry_ms());
+                applog::line(format!(
+                    "hosted relay admission refused, retry in {delay:?}"
+                ));
+                tokio::time::sleep(delay).await;
                 continue;
             }
             Err(e) => {
-                applog::line(format!("hosted relay {}: {e}", relay.relay));
+                applog::line(format!("hosted relay registration failed: {}", e.word()));
                 let mut rt = guard(&shared.relay.hosted);
                 rt.refresh = true;
                 rt.tried.insert(salt.clone());
             }
         }
+        applog::line(format!(
+            "hosted relay registration retry in {wait:?}, rotation count {start}"
+        ));
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(longest);
     }
@@ -955,7 +962,13 @@ async fn register(
     let threshold = u8::try_from(limits().plus_prefetch_percent()).unwrap_or(50);
     let mut last = RelayError::Unreachable;
     let all = endpoints(relay);
-    for endpoint in endpoint_order(&all, start) {
+    for (offset, endpoint) in endpoint_order(&all, start).into_iter().enumerate() {
+        let index = (start % all.len() + offset) % all.len();
+        let path = if endpoint.front.is_some() {
+            "front"
+        } else {
+            "direct"
+        };
         // A Plus relay is a peer-supplied destination for nobody: the host
         // registers there, so only public or tailnet addresses (debug
         // builds also take loopback).
@@ -965,6 +978,10 @@ async fn register(
                 a
             }
             Err(e) => {
+                applog::line(format!(
+                    "hosted relay resolution failed on {path} endpoint {index}: {}",
+                    e.word()
+                ));
                 last = e;
                 continue;
             }
@@ -975,8 +992,19 @@ async fn register(
                 threshold,
             };
             match super::register_target(shared, &addr, id, key.clone(), proof).await {
-                Ok(link) => return Ok(link),
-                Err(e) => last = e,
+                Ok(link) => {
+                    applog::line(format!(
+                        "hosted relay registration succeeded on {path} endpoint {index}"
+                    ));
+                    return Ok(link);
+                }
+                Err(e) => {
+                    applog::line(format!(
+                        "hosted relay registration failed on {path} endpoint {index}: {}",
+                        e.word()
+                    ));
+                    last = e;
+                }
             }
         }
     }
