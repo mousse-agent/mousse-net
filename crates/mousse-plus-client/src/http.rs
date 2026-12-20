@@ -440,22 +440,22 @@ impl Transport {
             connected = Some(route);
             send(conn, &request, body, self.answer_max, gate).await
         };
-        match tokio::time::timeout(self.timeout + extra, exchange).await {
-            Ok(result) => result,
-            Err(_) => {
-                if let Some(route) = connected.filter(|_| self.front.is_some()) {
-                    let mut state = self.path_state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.stalled = Some((route, Instant::now()));
-                    state.prefer_front = route == Path::Direct;
-                    state.last_direct_check = state.prefer_front.then(Instant::now);
-                    drop(state);
-                    (self.log)(&format!(
-                        "Plus HTTP timeout via {route:?}, prefer alternate on next request"
-                    ));
-                }
-                Err(TransportError::Timeout)
+        let result = tokio::time::timeout(self.timeout + extra, exchange)
+            .await
+            .unwrap_or(Err(TransportError::Timeout));
+        if matches!(result, Err(TransportError::Io(_) | TransportError::Timeout)) {
+            if let Some(route) = connected.filter(|_| self.front.is_some()) {
+                let mut state = self.path_state.lock().unwrap_or_else(|e| e.into_inner());
+                state.stalled = Some((route, Instant::now()));
+                state.prefer_front = route == Path::Direct;
+                state.last_direct_check = state.prefer_front.then(Instant::now);
+                drop(state);
+                (self.log)(&format!(
+                    "Plus HTTP exchange failed via {route:?}, prefer alternate on next request"
+                ));
             }
         }
+        result
     }
 
     fn pick_order(&self) -> (Path, Option<Path>) {
@@ -1043,7 +1043,7 @@ mod tests {
             }
         });
 
-        let (front, front_hits) = spawn_ws_front(b"should-not-happen").await;
+        let (front, front_hits) = spawn_ws_front(b"next-read").await;
         let origin = Origin::parse(&format!("http://127.0.0.1:{port}")).unwrap();
         let transport =
             Transport::new_with_front(origin, &crate::Settings::default(), Some(front)).unwrap();
@@ -1057,6 +1057,10 @@ mod tests {
             0,
             "must not blindly replay after request bytes were written"
         );
+        assert_eq!(transport.pick_order().0, Path::Front);
+        let next = transport.request("/read", None, None).await.unwrap();
+        assert_eq!(next.body, b"next-read");
+        assert_eq!(front_hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
