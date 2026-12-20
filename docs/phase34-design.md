@@ -579,8 +579,9 @@ admission token (signed envelope, A.12)}`.
   4004 (§B.4). So a Plus outage never stops forwarding sooner than the
   blocks the host already holds.
 - `GET /v1/relays` (bearer) → `{1: [{1: relay identity key (65), 2:
-  region (text), 3: endpoints (array of text `host:port`)}]}`: the fleet,
-  for building manifests (§B.11).
+  region (text), 3: endpoints (array of text `host:port`, DNS hosts only),
+  4: load in percent (0 to 100)}]}`: every active relay under 95% load,
+  least loaded first, for choosing relays and building manifests (§B.11).
 
 ## A.8 Issuer: leases (prefetch)
 

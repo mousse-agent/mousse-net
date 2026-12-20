@@ -263,7 +263,8 @@ fn limits() -> &'static crate::limits::HelperLimits {
 }
 
 fn connect_budget(endpoint: &RelayEndpoint, front_available: bool) -> Duration {
-    if endpoint.front.is_none() && front_available {
+    let _ = endpoint;
+    if front_available {
         dial_within().min(Duration::from_secs(2))
     } else {
         dial_within()
@@ -331,7 +332,7 @@ async fn resolve(
         out.push(RelayAddr {
             addr,
             name: name.clone(),
-            front: endpoint.front.clone(),
+            front: None,
             udp_ip: None,
         });
     }
@@ -355,7 +356,7 @@ pub(super) async fn with_udp_ip(
         return;
     }
     let find = async {
-        for direct in endpoints.iter().filter(|e| e.front.is_none()) {
+        for direct in endpoints {
             if let Ok(found) = resolve(policy, direct, false).await {
                 if let Some(a) = found.iter().find(|a| a.addr.is_ipv4()) {
                     return Some(a.addr.ip());
@@ -2279,55 +2280,6 @@ impl Candidate {
     }
 }
 
-fn direct_probes(routes: Vec<Candidate>, relay: RelayId) -> Vec<RelayEndpoint> {
-    let mut targets = Vec::new();
-    for c in routes {
-        let endpoint = c.route.endpoint;
-        if c.route.relay == relay && endpoint.front.is_none() && !targets.contains(&endpoint) {
-            targets.push(endpoint);
-        }
-    }
-    targets
-}
-
-// Only published outbound paths run this future. Closing the session
-// cancels it, including an in-flight resolve or pinned handshake.
-pub(super) async fn probe_outbound(shared: &Shared, no: u64, pin: &IdentityPublicKey) {
-    loop {
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        let via = super::lock(&shared.core)
-            .conns
-            .get(&no)
-            .and_then(|e| e.via.clone());
-        let Some(via) = via.filter(|r| r.endpoint.front.is_some()) else {
-            return;
-        };
-        if guard(&shared.relay.preferred).get(&via.relay) != Some(&via.endpoint) {
-            return;
-        }
-        for direct in direct_probes(candidates(shared, pin), via.relay) {
-            let Ok(addrs) = resolve(shared.caller.addr_policy(), &direct, false).await else {
-                continue;
-            };
-            for addr in addrs {
-                if !approved(shared, pin, &direct.destination()) {
-                    break;
-                }
-                if mousse_net_io::relay::RelayLink::connect(&addr, via.relay, dial_within())
-                    .await
-                    .is_ok()
-                {
-                    let mut prefs = guard(&shared.relay.preferred);
-                    if prefs.get(&via.relay) == Some(&via.endpoint) {
-                        prefs.insert(via.relay, direct);
-                    }
-                    return;
-                }
-            }
-        }
-    }
-}
-
 // Preserve source, relay and handle priority. Only reorder alternatives
 // for the same registration after filtering destinations for approval.
 fn prefer_working(routes: &mut [Candidate], preferred: &HashMap<RelayId, RelayEndpoint>) {
@@ -2748,12 +2700,7 @@ impl RelayTries {
                 };
                 match RouteTries::new(shared, pin, c, Class::Interactive).await {
                     Ok(mut tries) => {
-                        tries.front_available = tries.candidate.route.endpoint.front.is_none()
-                            && tries
-                                .candidate
-                                .remaining_group(self.candidates.as_slice())
-                                .iter()
-                                .any(|c| c.route.endpoint.front.is_some());
+                        tries.front_available = false;
                         self.current = Some(tries);
                         self.route_last = NetError::Relay(RelayError::Unreachable);
                     }
@@ -3788,10 +3735,7 @@ mod tests {
     fn prefer_working_preserves_registration_priority() {
         let id = RelayId([7; 32]);
         let direct = RelayEndpoint::parse("208.84.103.64:7443").unwrap();
-        let front = RelayEndpoint::parse("wss://front.example:443/relay-a").unwrap();
-        assert_eq!(connect_budget(&direct, false), dial_within());
-        assert_eq!(connect_budget(&front, true), dial_within());
-        assert!(connect_budget(&direct, true) <= Duration::from_secs(2));
+        let front = RelayEndpoint::parse("208.84.103.65:443").unwrap();
         let candidate = |handle, endpoint| Candidate {
             from_ticket: false,
             route: RelayRoute {
@@ -3812,49 +3756,12 @@ mod tests {
         let pending = [routes[2].clone(), ticket];
         assert_eq!(routes[1].remaining_group(&pending).len(), 1);
         assert!(routes[0].remaining_group(&pending).is_empty());
-        let mut probes = routes.to_vec();
-        probes.push(candidate(2, second.clone()));
-        assert_eq!(direct_probes(probes, id), vec![direct.clone(), second]);
         prefer_working(&mut routes, &HashMap::from([(id, front.clone())]));
         assert_eq!(routes[0].route.handle, [1; 32]);
         assert_eq!(routes[1].route.endpoint, front);
         assert_eq!(routes[2].route.endpoint, direct);
     }
 
-    #[test]
-    fn a_fronted_address_takes_the_relays_direct_ipv4() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let front = RelayEndpoint::parse("wss://front.example/relay-a").unwrap();
-        let fronted = || RelayAddr {
-            addr: "192.0.2.1:443".parse().unwrap(),
-            name: Some("front.example".into()),
-            front: Some("relay-a".into()),
-            udp_ip: None,
-        };
-        let pick = |list: &[&str]| {
-            let eps: Vec<RelayEndpoint> = std::iter::once(front.clone())
-                .chain(list.iter().map(|e| RelayEndpoint::parse(e).unwrap()))
-                .collect();
-            let mut addrs = vec![fronted()];
-            rt.block_on(with_udp_ip(&AddrPolicy::release(), &mut addrs, &eps));
-            addrs[0].udp_ip
-        };
-        assert_eq!(pick(&["9.9.9.9:7000"]), Some("9.9.9.9".parse().unwrap()));
-        assert_eq!(pick(&[]), None);
-        assert_eq!(
-            pick(&["[2606:4700::1111]:7000", "1.1.1.1:7000"]),
-            Some("1.1.1.1".parse().unwrap())
-        );
-        // A LAN address is not a relay address for this.
-        assert_eq!(pick(&["192.168.1.5:7000"]), None);
-        assert_eq!(pick(&["[2606:4700::1111]:7000"]), None);
-    }
-
-    /// `mousse-keys` enrolls keys for pairing grants only; an account
-    /// grant's are derived (docs/account-trust-design.md §7.1).
     #[test]
     fn mousse_keys_refuses_an_account_grant() {
         use mousse_net_core::account::{AccountId, EndpointId};

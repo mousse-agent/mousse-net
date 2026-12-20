@@ -1192,7 +1192,7 @@ async fn resolve(policy: &AddrPolicy, endpoint: &RelayEndpoint) -> Result<Vec<Re
         .map(|addr| RelayAddr {
             addr,
             name: name.clone(),
-            front: endpoint.front.clone(),
+            front: None,
             udp_ip: None,
         })
         .collect();

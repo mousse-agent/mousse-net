@@ -16,7 +16,7 @@ use serde_json::{json, Value as J};
 use crate::client::base64url;
 use crate::proto::{
     self as plus, AdmissionToken, Block, ClassCode, EnrollAnswer, FleetAnswer, FleetEntry,
-    FleetLoad, HandleProof, LinkRecord, NodeEnroll, NodeStats, NodeSync, PlusError, SyncAnswer,
+    HandleProof, LinkRecord, NodeEnroll, NodeStats, NodeSync, PlusError, SyncAnswer,
     TokenRecord,
 };
 use mousse_net_core::cbor::{FieldError, Value};
@@ -282,22 +282,16 @@ fn admission() -> J {
     )
 }
 
-/// `GET /v1/relays`: one entry per load level, the full one with "move
-/// off" for this caller. A normal entry has keys 1 to 3 only.
+/// `GET /v1/relays`: entries least loaded first, each with keys 1 to 4.
 fn fleet() -> J {
-    let entry = |byte: u8, load: FleetLoad, rehome: bool| FleetEntry {
+    let entry = |byte: u8, load_pct: u8| FleetEntry {
         identity_key: *key(byte).public_key().as_bytes(),
         region: "eu-west".into(),
         endpoints: vec![format!("relay-{byte:02x}.example:443")],
-        load,
-        rehome,
+        load_pct,
     };
     let a = FleetAnswer {
-        relays: vec![
-            entry(0x65, FleetLoad::Normal, false),
-            entry(0x66, FleetLoad::Busy, false),
-            entry(0x67, FleetLoad::Full, true),
-        ],
+        relays: vec![entry(0x65, 0), entry(0x66, 55), entry(0x67, 94)],
     };
     let body = a.encode();
     assert_eq!(FleetAnswer::decode(&body), Ok(a.clone()));
@@ -306,8 +300,7 @@ fn fleet() -> J {
             "identity_key": hex(&e.identity_key),
             "region": e.region,
             "endpoints": e.endpoints,
-            "load": e.load.code(),
-            "rehome": e.rehome,
+            "load_pct": e.load_pct,
         })).collect::<Vec<_>>(),
         "body": hex(&body),
     })

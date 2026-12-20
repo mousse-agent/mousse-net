@@ -520,40 +520,6 @@ fn preferred_start(all: &[RelayEndpoint], best: Option<&RelayEndpoint>) -> usize
     all.iter().position(|e| Some(e) == best).unwrap_or_default()
 }
 
-// Probe only the pinned outer handshake, never a second registration.
-// Dropping hold cancels the probe with it.
-async fn probe_direct(shared: &Shared, relay: &HostedRelay, id: RelayId) {
-    loop {
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        let best = guard(&shared.relay.preferred).get(&id).cloned();
-        if best.as_ref().is_none_or(|e| e.front.is_none()) {
-            continue;
-        }
-        let mut current = relay.clone();
-        current_endpoints(shared, &mut current);
-        for direct in endpoints(&current)
-            .into_iter()
-            .filter(|e| e.front.is_none())
-        {
-            let Ok(addrs) = resolve(shared.caller.addr_policy(), &direct, false).await else {
-                continue;
-            };
-            for addr in addrs {
-                if mousse_net_io::relay::RelayLink::connect(&addr, id, super::dial_within())
-                    .await
-                    .is_ok()
-                {
-                    let mut prefs = guard(&shared.relay.preferred);
-                    if prefs.get(&id) == best.as_ref() {
-                        prefs.insert(id, direct);
-                    }
-                    break;
-                }
-            }
-        }
-    }
-}
-
 fn endpoint_order(all: &[RelayEndpoint], start: usize) -> Vec<RelayEndpoint> {
     if all.is_empty() {
         return Vec::new();
@@ -1013,7 +979,7 @@ fn keep_token(shared: &Shared, relay: &HostedRelay, salt: &str, token: &Admissio
 fn registration_attempts(
     ordered: &[RelayEndpoint],
 ) -> std::collections::VecDeque<(usize, RelayEndpoint, bool)> {
-    let last_front = ordered.iter().rposition(|e| e.front.is_some());
+    let last_front: Option<usize> = None;
     ordered
         .iter()
         .cloned()
@@ -1038,11 +1004,7 @@ async fn register(
     while let Some((offset, endpoint, short)) = attempts.pop_front() {
         let mut retry_queued = false;
         let index = (start % all.len() + offset) % all.len();
-        let path = if endpoint.front.is_some() {
-            "front"
-        } else {
-            "direct"
-        };
+        let path = "direct";
         // A Plus relay is a peer-supplied destination for nobody: the host
         // registers there, so only public or tailnet addresses (debug
         // builds also take loopback).
@@ -1153,8 +1115,6 @@ async fn hold(
         h.via_relay_accept_legs() as usize,
     );
     tokio::pin!(run);
-    let probe = probe_direct(shared, relay, RelayId(reg.relay_id));
-    tokio::pin!(probe);
     let (lease_tx, lease_rx) = mpsc::unbounded_channel();
     let (lcmd_tx, mut lcmd_rx) = mpsc::unbounded_channel();
     let now_role = *role.borrow_and_update();
@@ -1209,7 +1169,6 @@ async fn hold(
     let mut done_at: Option<tokio::time::Instant> = None;
     let end = loop {
         tokio::select! {
-            _ = &mut probe => unreachable!(),
             end = &mut run => break end,
             Some(cmd) = commands.recv() => {
                 let _ = cmd_tx.send(cmd);
