@@ -195,6 +195,7 @@ pub struct State {
     /// The hosted relays' registrations (Phase 4).
     hosted: Mutex<hosted::Runtime>,
     fleet: Mutex<Option<FleetSnapshot>>,
+    preferred: Mutex<HashMap<RelayId, RelayEndpoint>>,
     fleet_refresh: tokio::sync::Mutex<Option<([u8; 16], tokio::time::Instant)>>,
 }
 
@@ -240,6 +241,7 @@ impl State {
             sessions: Mutex::new(HashMap::new()),
             hosted: Mutex::new(hosted::Runtime::default()),
             fleet: Mutex::new(None),
+            preferred: Mutex::default(),
             fleet_refresh: tokio::sync::Mutex::new(None),
         }
     }
@@ -258,6 +260,14 @@ impl State {
 
 fn limits() -> &'static crate::limits::HelperLimits {
     crate::limits::helper()
+}
+
+fn connect_budget(endpoint: &RelayEndpoint, front_available: bool) -> Duration {
+    if endpoint.front.is_none() && front_available {
+        dial_within().min(Duration::from_secs(2))
+    } else {
+        dial_within()
+    }
 }
 
 fn dial_within() -> Duration {
@@ -2252,6 +2262,61 @@ impl Candidate {
     }
 }
 
+// Only published outbound paths run this future. Closing the session
+// cancels it, including an in-flight resolve or pinned handshake.
+pub(super) async fn probe_outbound(shared: &Shared, no: u64, pin: &IdentityPublicKey) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let via = super::lock(&shared.core)
+            .conns
+            .get(&no)
+            .and_then(|e| e.via.clone());
+        let Some(via) = via.filter(|r| r.endpoint.front.is_some()) else {
+            return;
+        };
+        if guard(&shared.relay.preferred).get(&via.relay) != Some(&via.endpoint) {
+            return;
+        }
+        let Some(direct) = candidates(shared, pin)
+            .into_iter()
+            .map(|c| c.route)
+            .find(|r| r.relay == via.relay && r.endpoint.front.is_none())
+        else {
+            return;
+        };
+        let Ok(addrs) = resolve(shared.caller.addr_policy(), &direct.endpoint, false).await else {
+            continue;
+        };
+        for addr in addrs {
+            if !approved(shared, pin, &direct.endpoint.destination()) {
+                return;
+            }
+            if mousse_net_io::relay::RelayLink::connect(&addr, via.relay, dial_within())
+                .await
+                .is_ok()
+            {
+                let mut prefs = guard(&shared.relay.preferred);
+                if prefs.get(&via.relay) == Some(&via.endpoint) {
+                    prefs.insert(via.relay, direct.endpoint);
+                }
+                return;
+            }
+        }
+    }
+}
+
+// Preserve source, relay and handle priority. Only reorder alternatives
+// for the same registration after filtering destinations for approval.
+fn prefer_working(routes: &mut [Candidate], preferred: &HashMap<RelayId, RelayEndpoint>) {
+    for group in routes
+        .chunk_by_mut(|a, b| a.route.relay == b.route.relay && a.route.handle == b.route.handle)
+    {
+        if let Some(best) = preferred.get(&group[0].route.relay) {
+            group.sort_by_key(|c| &c.route.endpoint != best);
+        }
+    }
+}
+
 /// The relay routes to try for `pin`, approved and in order: the fresh
 /// manifest's, the ticket's, then the stale manifest's.
 pub fn candidates(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
@@ -2287,6 +2352,7 @@ pub fn candidates(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
             }
         }
     }
+    let manifest_len = fresh.len();
     for hint in &entry.ticket_routes {
         if let Some(route) = RelayRoute::parse_hint(hint) {
             if approved(shared, pin, &route.endpoint.destination())
@@ -2296,6 +2362,9 @@ pub fn candidates(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
             }
         }
     }
+    prefer_working(&mut fresh[manifest_len..], &guard(&shared.relay.preferred));
+    prefer_working(&mut fresh[..manifest_len], &guard(&shared.relay.preferred));
+    prefer_working(&mut stale, &guard(&shared.relay.preferred));
     fresh.extend(stale);
     fresh
 }
@@ -2307,6 +2376,7 @@ pub fn candidates(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
 /// the key before this device stored the pair secret, and then holds the
 /// tag no more. Nothing is admitted into the host's session here.
 struct RouteTries {
+    front_available: bool,
     candidate: Candidate,
     class: Class,
     key: Arc<RelayClientKey>,
@@ -2348,6 +2418,7 @@ impl RouteTries {
             return Err(NetError::Relay(RelayError::Unreachable));
         }
         Ok(Self {
+            front_available: false,
             candidate,
             class,
             key,
@@ -2367,13 +2438,16 @@ impl RouteTries {
         let route = &self.candidate.route;
         // With direct QUIC on, offer relay v2 so the leg gets an observe
         // token for the punch (§2).
-        let called = mousse_net_io::relay::dial_call_as(
+        let called = mousse_net_io::relay::dial_call_with_limits(
             &addr,
             route.relay,
             route.handle,
             &self.key,
             self.class,
-            dial_within(),
+            (
+                dial_within(),
+                connect_budget(&route.endpoint, self.front_available),
+            ),
             shared.quic.puncher().is_some(),
         )
         .await;
@@ -2441,6 +2515,8 @@ pub async fn admit(shared: &Shared, relayed: RelayPassed) -> Result<Connection, 
     let left = dial_within().saturating_sub(relayed.started.elapsed());
     match tokio::time::timeout(left, shared.caller.dial_passed(relayed.passed)).await {
         Ok(Ok(conn)) => {
+            let route = &relayed.candidate.route;
+            guard(&shared.relay.preferred).insert(route.relay, route.endpoint.clone());
             if let (Some(puncher), Some(token)) = (shared.quic.puncher(), relayed.token) {
                 puncher.set_token(mousse_net_io::punch::Leg::Caller, conn.id(), token);
             }
@@ -2570,7 +2646,13 @@ impl RelayTries {
                         .unwrap_or(NetError::Relay(RelayError::Unreachable)));
                 };
                 match RouteTries::new(shared, pin, c, Class::Interactive).await {
-                    Ok(tries) => {
+                    Ok(mut tries) => {
+                        let route = &tries.candidate.route;
+                        tries.front_available = self.candidates.as_slice().iter().any(|c| {
+                            c.route.relay == route.relay
+                                && c.route.handle == route.handle
+                                && c.route.endpoint.front.is_some()
+                        });
                         self.current = Some(tries);
                         self.route_last = NetError::Relay(RelayError::Unreachable);
                     }
@@ -3577,6 +3659,33 @@ fn end_overlaps(shared: &Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefer_working_preserves_registration_priority() {
+        let id = RelayId([7; 32]);
+        let direct = RelayEndpoint::parse("208.84.103.64:7443").unwrap();
+        let front = RelayEndpoint::parse("wss://front.example:443/relay-a").unwrap();
+        assert_eq!(connect_budget(&direct, false), dial_within());
+        assert_eq!(connect_budget(&front, true), dial_within());
+        assert!(connect_budget(&direct, true) <= Duration::from_secs(2));
+        let candidate = |handle, endpoint| Candidate {
+            route: RelayRoute {
+                relay: id,
+                handle: [handle; 32],
+                endpoint,
+            },
+            source: None,
+        };
+        let mut routes = [
+            candidate(1, direct.clone()),
+            candidate(2, direct.clone()),
+            candidate(2, front.clone()),
+        ];
+        prefer_working(&mut routes, &HashMap::from([(id, front.clone())]));
+        assert_eq!(routes[0].route.handle, [1; 32]);
+        assert_eq!(routes[1].route.endpoint, front);
+        assert_eq!(routes[2].route.endpoint, direct);
+    }
 
     #[test]
     fn a_fronted_address_takes_the_relays_direct_ipv4() {

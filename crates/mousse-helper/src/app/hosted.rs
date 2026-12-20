@@ -488,6 +488,63 @@ fn current_endpoints(shared: &Shared, relay: &mut HostedRelay) {
     }
 }
 
+// A successful REGISTER followed by a rapid disconnect is not a
+// healthy path. Do not overwrite a newer choice from another session.
+fn after_drop(
+    all: &[RelayEndpoint],
+    best: Option<&RelayEndpoint>,
+    used: &RelayEndpoint,
+) -> Option<RelayEndpoint> {
+    if best != Some(used) {
+        return None;
+    }
+    let index = all.iter().position(|e| e == used)?;
+    all.iter()
+        .cycle()
+        .skip(index + 1)
+        .take(all.len())
+        .find(|e| *e != used)
+        .cloned()
+}
+
+fn preferred_start(all: &[RelayEndpoint], best: Option<&RelayEndpoint>) -> usize {
+    all.iter().position(|e| Some(e) == best).unwrap_or_default()
+}
+
+// Probe only the pinned outer handshake, never a second registration.
+// Dropping hold cancels the probe with it.
+async fn probe_direct(shared: &Shared, relay: &HostedRelay, id: RelayId) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let best = guard(&shared.relay.preferred).get(&id).cloned();
+        if best.as_ref().is_none_or(|e| e.front.is_none()) {
+            continue;
+        }
+        let mut current = relay.clone();
+        current_endpoints(shared, &mut current);
+        for direct in endpoints(&current)
+            .into_iter()
+            .filter(|e| e.front.is_none())
+        {
+            let Ok(addrs) = resolve(shared.caller.addr_policy(), &direct, false).await else {
+                continue;
+            };
+            for addr in addrs {
+                if mousse_net_io::relay::RelayLink::connect(&addr, id, super::dial_within())
+                    .await
+                    .is_ok()
+                {
+                    let mut prefs = guard(&shared.relay.preferred);
+                    if prefs.get(&id) == best.as_ref() {
+                        prefs.insert(id, direct);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
 fn endpoint_order(all: &[RelayEndpoint], start: usize) -> Vec<RelayEndpoint> {
     if all.is_empty() {
         return Vec::new();
@@ -818,7 +875,7 @@ async fn registration(
     let first_wait = crate::limits::ms(h.via_relay_retry_first_ms());
     let longest = crate::limits::ms(h.via_relay_retry_max_ms());
     let mut wait = first_wait;
-    let mut start = 0usize;
+
     let reg_key = Arc::new(RelayClientKey::new(key.clone()));
     let id = fixed::<32>(&relay.relay).map(RelayId);
     let kept = leases_load(&shared).handles.get(&salt).cloned();
@@ -860,17 +917,9 @@ async fn registration(
         }
         let Some(tk) = token.clone() else { continue };
         current_endpoints(&shared, &mut relay);
-        match register(
-            &shared,
-            &relay,
-            id,
-            reg_key.clone(),
-            tk.envelope.clone(),
-            start,
-        )
-        .await
-        {
-            Ok(link) => {
+        match register(&shared, &relay, id, reg_key.clone(), tk.envelope.clone()).await {
+            Ok((link, used)) => {
+                let started = tokio::time::Instant::now();
                 wait = first_wait;
                 guard(&shared.relay.hosted).tried.insert(salt.clone());
                 let end = hold(
@@ -885,6 +934,20 @@ async fn registration(
                     &mut token,
                 )
                 .await;
+                if started.elapsed() < Duration::from_secs(60)
+                    && matches!(
+                        end,
+                        RelayError::Io(_)
+                            | RelayError::Unreachable
+                            | RelayError::Timeout
+                            | RelayError::Closed(None)
+                    )
+                {
+                    let mut prefs = guard(&shared.relay.preferred);
+                    if let Some(next) = after_drop(&endpoints(&relay), prefs.get(&id), &used) {
+                        prefs.insert(id, next);
+                    }
+                }
                 applog::line(format!("hosted relay registration ended: {}", end.word()));
                 if *role.borrow() == Role::Release
                     && leases_load(&shared)
@@ -894,9 +957,6 @@ async fn registration(
                 {
                     break;
                 }
-                // Rotate the starting endpoint so a flaky direct link falls
-                // back to a front on reconnect instead of flapping forever.
-                start = start.wrapping_add(1);
                 // Closed unfunded past the token's window: a new token.
                 if matches!(end, RelayError::Closed(Some(4004))) {
                     token = None;
@@ -919,9 +979,7 @@ async fn registration(
                 rt.tried.insert(salt.clone());
             }
         }
-        applog::line(format!(
-            "hosted relay registration retry in {wait:?}, rotation count {start}"
-        ));
+        applog::line(format!("hosted relay registration retry in {wait:?}"));
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(longest);
     }
@@ -957,11 +1015,11 @@ async fn register(
     id: RelayId,
     key: Arc<RelayClientKey>,
     token: Vec<u8>,
-    start: usize,
-) -> Result<TargetLink, RelayError> {
+) -> Result<(TargetLink, RelayEndpoint), RelayError> {
     let threshold = u8::try_from(limits().plus_prefetch_percent()).unwrap_or(50);
     let mut last = RelayError::Unreachable;
     let all = endpoints(relay);
+    let start = preferred_start(&all, guard(&shared.relay.preferred).get(&id));
     for (offset, endpoint) in endpoint_order(&all, start).into_iter().enumerate() {
         let index = (start % all.len() + offset) % all.len();
         let path = if endpoint.front.is_some() {
@@ -991,12 +1049,23 @@ async fn register(
                 token: token.clone(),
                 threshold,
             };
-            match super::register_target(shared, &addr, id, key.clone(), proof).await {
+            let connect = super::connect_budget(&endpoint, all.iter().any(|e| e.front.is_some()));
+            match TargetLink::register_with_connect_limit(
+                &addr,
+                id,
+                key.clone(),
+                proof,
+                super::dial_within(),
+                connect,
+            )
+            .await
+            {
                 Ok(link) => {
                     applog::line(format!(
                         "hosted relay registration succeeded on {path} endpoint {index}"
                     ));
-                    return Ok(link);
+                    guard(&shared.relay.preferred).insert(id, endpoint.clone());
+                    return Ok((link.with_observe(shared.quic.puncher().is_some()), endpoint));
                 }
                 Err(e) => {
                     applog::line(format!(
@@ -1061,6 +1130,8 @@ async fn hold(
         h.via_relay_accept_legs() as usize,
     );
     tokio::pin!(run);
+    let probe = probe_direct(shared, relay, RelayId(reg.relay_id));
+    tokio::pin!(probe);
     let (lease_tx, lease_rx) = mpsc::unbounded_channel();
     let (lcmd_tx, mut lcmd_rx) = mpsc::unbounded_channel();
     let now_role = *role.borrow_and_update();
@@ -1115,6 +1186,7 @@ async fn hold(
     let mut done_at: Option<tokio::time::Instant> = None;
     let end = loop {
         tokio::select! {
+            _ = &mut probe => unreachable!(),
             end = &mut run => break end,
             Some(cmd) = commands.recv() => {
                 let _ = cmd_tx.send(cmd);
@@ -1319,6 +1391,15 @@ mod tests {
         let direct = RelayEndpoint::parse("208.84.103.64:7443").unwrap();
         let front = RelayEndpoint::parse("wss://front.example:443/relay-a").unwrap();
         let all = vec![direct.clone(), front.clone()];
+        assert_eq!(
+            after_drop(&all, Some(&direct), &direct),
+            Some(front.clone())
+        );
+        assert_eq!(after_drop(&all, Some(&front), &direct), None);
+        assert_eq!(after_drop(&all[..1], Some(&direct), &direct), None);
+        assert_eq!(preferred_start(&all, Some(&front)), 1);
+        assert_eq!(preferred_start(&all[..1], Some(&front)), 0);
+        assert_eq!(preferred_start(&all, None), 0);
         assert_eq!(endpoint_order(&all, 0), vec![direct.clone(), front.clone()]);
         assert_eq!(endpoint_order(&all, 1), vec![front.clone(), direct.clone()]);
         assert_eq!(endpoint_order(&all, 2), vec![direct, front]);

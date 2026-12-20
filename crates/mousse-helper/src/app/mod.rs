@@ -2079,7 +2079,14 @@ async fn conn_task(shared: Arc<Shared>, no: u64, conn: Arc<Connection>, inbound:
         test_hold("MOUSSE_HELPER_TEST_DOWN_HOLD_MS").await;
         reason
     };
+    let recovery = async {
+        if !inbound {
+            relay::probe_outbound(&shared, no, conn.peer()).await;
+        }
+        std::future::pending::<()>().await
+    };
     let reason = tokio::select! {
+        () = recovery => unreachable!(),
         () = accept => CloseReason::PipeClosed,
         reason = closed => reason,
     };
