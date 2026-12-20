@@ -70,6 +70,7 @@ use mousse_net_core::relay_endpoint::{
     REGISTRATION_KEY_INFO,
 };
 use mousse_net_core::{ConnectionId, ErrorCode};
+use mousse_net_io::caller::route_refused;
 use mousse_net_io::pipe::{test_egress, AddrClass, AddrPolicy};
 use mousse_net_io::relay::{
     dial_join, AllowSet, Proof, RelayAddr, RelayError, TargetCommand, TargetEvent, TargetLink,
@@ -2645,7 +2646,8 @@ pub async fn dial_route(
         };
         match done {
             Ok(conn) => return Ok(conn),
-            Err(e) if ends_route(&e) => return Err(e),
+            // The host refuses the relay way itself: no address changes it.
+            Err(e) if ends_route(&e) || route_refused(&e) => return Err(e),
             Err(e) => last = e,
         }
     }
@@ -2688,7 +2690,9 @@ pub(super) async fn reach_destination(
             };
             match result {
                 Ok(conn) => return Ok((conn, candidate)),
-                Err(error) if host_refused(&error) => return Err(error),
+                // The host's refusal, or its refusal of the relay way: the
+                // same at every relay route.
+                Err(error) if host_refused(&error) || route_refused(&error) => return Err(error),
                 Err(error) if from_relay && ends_route(&error) => {
                     unreachable.insert(key);
                     last = error;
@@ -2805,10 +2809,14 @@ impl RelayTries {
 
     /// The pipe [`RelayTries::next`] gave was not let in, with `e`: the
     /// error the tries end with at once, or `Ok` to go on. They end at once
-    /// on the pinned host's own refusal ([`host_refused`]); a pipe that
-    /// ended, a local close or a timeout moves on.
+    /// on the pinned host's own refusal ([`host_refused`]), and on its
+    /// refusal of the relay way (`ROUTE_NOT_ALLOWED`): every relay route is
+    /// that way, so none is tried after it, while the caller goes on with
+    /// its other ways. A pipe that ended, a local close or a timeout moves
+    /// on; a relay's `UNREACHABLE` skips that relay and handle only
+    /// ([`RelayTries::next`]).
     pub fn failed(&mut self, e: NetError) -> Result<(), NetError> {
-        if host_refused(&e) {
+        if host_refused(&e) || route_refused(&e) {
             self.current = None;
             self.candidates = Vec::new().into_iter();
             return Err(e);
@@ -2817,10 +2825,10 @@ impl RelayTries {
         Ok(())
     }
 
-    /// A route was done with `e`. The host itself refused: no other route
-    /// changes that.
+    /// A route was done with `e`. The host itself refused, or refused the
+    /// relay way: no other relay route changes that.
     fn route_done(&mut self, e: NetError) -> Result<(), NetError> {
-        if host_refused(&e) {
+        if host_refused(&e) || route_refused(&e) {
             self.candidates = Vec::new().into_iter();
             return Err(e);
         }
@@ -3915,6 +3923,8 @@ mod tests {
             (peer(ErrorCode::NotAuthorized), true),
             (peer(ErrorCode::GrantRevoked), true),
             (peer(ErrorCode::UnsupportedVersion), true),
+            // The relay way refused: no relay route is tried after it.
+            (peer(ErrorCode::RouteNotAllowed), true),
             (
                 NetError::Version {
                     reason: CloseReason::Peer(ErrorCode::UnsupportedVersion),
@@ -3953,6 +3963,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The two rules together: a relay's `UNREACHABLE` skips that relay
+    /// and handle and the tries go on with the others, while the host's
+    /// `ROUTE_NOT_ALLOWED` (its grant leaves out the relay way) ends every
+    /// relay route at once, without reading as the host refusing the
+    /// device, so the dial goes on with its direct ways.
+    #[test]
+    fn unreachable_skips_one_relay_and_a_refused_relay_way_ends_them_all() {
+        let candidate = |relay, handle, ep: &str| Candidate {
+            from_ticket: false,
+            source: None,
+            route: RelayRoute {
+                relay,
+                handle,
+                endpoint: RelayEndpoint::parse(ep).unwrap(),
+            },
+        };
+        let (relay_a, relay_b) = (RelayId([1; 32]), RelayId([2; 32]));
+        let mut tries = RelayTries {
+            candidates: vec![
+                candidate(relay_a, [10; 32], "208.84.103.64:7443"),
+                candidate(relay_b, [10; 32], "208.84.103.65:7443"),
+                candidate(relay_b, [20; 32], "208.84.103.66:7443"),
+            ]
+            .into_iter(),
+            current: None,
+            unreachable: HashSet::new(),
+            route_last: NetError::Relay(RelayError::Unreachable),
+            last: None,
+        };
+        let first = tries.next_candidate().unwrap();
+        tries.mark_unreachable(
+            first.route.relay,
+            first.route.handle,
+            NetError::Relay(RelayError::Unreachable),
+        );
+        // Relay A is skipped; relay B comes next.
+        let next = tries.next_candidate().unwrap();
+        assert_eq!(next.route.relay, relay_b);
+        // Relay B's host refuses the relay way: nothing more is tried.
+        let refused = NetError::Closed(CloseReason::Peer(ErrorCode::RouteNotAllowed));
+        let back = tries.failed(refused).unwrap_err();
+        assert!(route_refused(&back));
+        assert!(!host_refused(&back), "the dial goes on with its other ways");
+        assert!(tries.next_candidate().is_none());
     }
 
     #[test]
@@ -3996,7 +4052,10 @@ mod tests {
         let first = tries.next_candidate().unwrap();
         assert_eq!((first.route.relay, first.route.handle), (relay_a, handle_2));
         let second = tries.next_candidate().unwrap();
-        assert_eq!((second.route.relay, second.route.handle), (relay_b, handle_1));
+        assert_eq!(
+            (second.route.relay, second.route.handle),
+            (relay_b, handle_1)
+        );
         assert!(tries.next_candidate().is_none());
     }
 
