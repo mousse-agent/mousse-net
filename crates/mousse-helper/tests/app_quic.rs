@@ -82,6 +82,9 @@ fn setup_full(
     a_ifaces: bool,
 ) -> Fx {
     let restart_a = !enroll_late;
+    // The no-path case disables LAN and relay observation. Keep the
+    // runner's global IPv6 addresses out of that fixture as well.
+    let no_interfaces = extra.contains(&("QUIC_LAN", "0"));
     let mut env = FAST.to_vec();
     // An empty `quic` leaves the variable unset: the default build.
     if !quic.is_empty() {
@@ -102,7 +105,12 @@ fn setup_full(
         assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
     }
     let cut = b_end.dir.join("udp-cut");
-    let raw = [("MOUSSE_HELPER_TEST_UDP_CUT_FILE", cut.as_path())];
+    let b_ifaces = b_end.dir.join("ifaces");
+    let mut raw = vec![("MOUSSE_HELPER_TEST_UDP_CUT_FILE", cut.as_path())];
+    if no_interfaces {
+        std::fs::write(&b_ifaces, b"").unwrap();
+        raw.push(("MOUSSE_HELPER_INTERFACES_FILE", b_ifaces.as_path()));
+    }
     let mut b = b_end.app_raw("peerB", &env, 0, &raw);
     b.hello();
     pair_as(&mut a, &mut b, role);
@@ -140,7 +148,7 @@ fn setup_full(
     if restart_a {
         a.kill();
         let ifaces = a_end.dir.join("ifaces");
-        a = if a_ifaces {
+        a = if a_ifaces || no_interfaces {
             std::fs::write(&ifaces, b"").unwrap();
             a_end.app_raw(
                 "hostA",
