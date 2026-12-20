@@ -21,10 +21,19 @@
  *    (or `FAIL package-smoke reason=<word>`). The packaged helper's
  *    `--version` must name the same build (`stale_helper` otherwise).
  *    Without MOUSSE_APP_DIR or the script: `reason=no_packaged_app`.
- * 4. The release helper serves on loopback (`serve --port 0 --ws-port 0`, a
- *    throwaway state folder and file key), and `mousse-check probe --no-app`
- *    runs its wire cases over tcp and ws against it, with a Send link
- *    invitation. Any failure: `reason=probe_failed`.
+ * 4. The release helper serves (`serve --port 0 --ws-port 0`, a throwaway
+ *    state folder and file key, and a throwaway `routes.json`: the LAN, and
+ *    one tunnel whose name is never dialled), and `mousse-check probe
+ *    --no-app` runs its wire cases against it on loopback: over tcp with a
+ *    Send link of the `lan` way (a tcp connection from loopback comes in on
+ *    the lan way), over ws with a Send link of the `tunnel` way (the ws
+ *    listener's connections come in on the tunnel way). An invitation pairs
+ *    over its own way only, so each route needs its own. Any failure:
+ *    `reason=probe_failed`. In the linux-arm64 container (`--network
+ *    none`, loopback only) there is no LAN address to offer, so no `lan`
+ *    Send link: there the tcp run leaves out the three `join-only-open-*`
+ *    cases, which need one, and runs the rest with the tunnel's; the ws
+ *    run is complete.
  *
  * Prints `app_build=` first (the commit MOUSSE_APP_DIR has checked out,
  * so every outcome names the app build, also a failure before the app
@@ -82,6 +91,16 @@ const WIRE_CASES = [
   'admission'
 ]
 const WS_CASES = ['ws-plain-get', 'ws-wrong-path', 'ws-origin', 'ws-no-subprotocol', 'ws-text-message']
+/** The wire cases that need a join-only connection: a Send link of the probed route's way. */
+const JOIN_ONLY_CASES = WIRE_CASES.filter((c) => c.startsWith('join-only-'))
+
+/**
+ * The throwaway `routes.json` the smoke serves with: the LAN, so a `lan`
+ * Send link has routes to carry, and one tunnel, so the ws listener runs
+ * and a `tunnel` Send link has one. The tunnel's name is never dialled:
+ * the probe dials the ws listener on loopback.
+ */
+const SMOKE_ROUTES = JSON.stringify({ lan: true, tunnels: ['wss://smoke.invalid/mousse-net/1'] })
 
 function usage(message) {
   console.error(`build-smoke.mjs: ${message}`)
@@ -181,6 +200,7 @@ function run(file, args, opts = {}) {
 async function serve(helper, state, wait) {
   const init = run(helper, ['init', '--state', state, '--insecure-file-key'])
   if (init.status !== 0) return { error: `init failed: ${init.stderr}` }
+  writeFileSync(join(state, 'routes.json'), SMOKE_ROUTES)
   const child = spawn(helper, ['serve', '--state', state, '--insecure-file-key', '--port', '0', '--ws-port', '0', '--no-mdns'], {
     stdio: ['ignore', 'pipe', 'pipe']
   })
@@ -210,25 +230,29 @@ async function serve(helper, state, wait) {
   return { ports, stop }
 }
 
-/** A Send link ticket from the running helper: { ticket, stop }. */
-async function invite(helper, state, wait) {
-  const child = spawn(helper, ['invite', '--way', 'lan', '--link', '--no-qr', '--state', state, '--insecure-file-key'], {
+/** A Send link ticket of `way` from the running helper: { ticket, text, stop }. */
+async function invite(helper, state, wait, way) {
+  const child = spawn(helper, ['invite', '--way', way, '--link', '--no-qr', '--state', state, '--insecure-file-key'], {
     stdio: ['ignore', 'pipe', 'pipe']
   })
   let text = ''
   const ticket = await new Promise((done) => {
     const timer = setTimeout(() => done(undefined), wait)
-    child.stdout.on('data', (d) => {
+    const look = (d) => {
       text += d
       const m = /^TICKET (\S+)/m.exec(text)
       if (m) {
         clearTimeout(timer)
         done(m[1])
       }
+    }
+    child.stdout.on('data', look)
+    child.stderr.on('data', (d) => {
+      text += d
     })
     child.on('exit', () => done(undefined))
   })
-  return { ticket, stop: () => child.kill() }
+  return { ticket, text: text.trim().slice(0, 300), stop: () => child.kill() }
 }
 
 function showProbe(text) {
@@ -274,21 +298,37 @@ function containerSmoke(out, commit) {
   ])
   if (b.status !== 0) return { error: 'build_failed', why: `the linux-arm64 container build failed (exit ${b.status})` }
   const tcp = WIRE_CASES.join(',')
+  const tcpNoJoin = WIRE_CASES.filter((c) => !JOIN_ONLY_CASES.includes(c)).join(',')
   const ws = [...WS_CASES, ...WIRE_CASES].join(',')
+  // One Send link per way: `lan` for tcp, `tunnel` for ws. With no network
+  // there is no LAN address, so no `lan` link; the tcp run then leaves out
+  // the join-only cases and says so.
+  const inviteOf = (way) => [
+    `$H invite --way ${way} --link --no-qr --state $S --insecure-file-key >/tmp/inv-${way}.out 2>&1 & I=$!`,
+    `for i in $(seq 1 150); do grep -q "^TICKET " /tmp/inv-${way}.out && break; kill -0 $I 2>/dev/null || break; sleep 0.1; done`
+  ]
   const script = [
     'set -e',
     'H=/out/mousse-helper; C=/out/mousse-check; S=/tmp/state',
     'echo "helper_version=$($H --version)"',
     '$H init --state $S --insecure-file-key >/dev/null',
+    `printf '%s' '${SMOKE_ROUTES}' > $S/routes.json`,
     '$H serve --state $S --insecure-file-key --port 0 --ws-port 0 --no-mdns >/tmp/serve.out 2>&1 &',
     'for i in $(seq 1 150); do grep -q "ready " /tmp/serve.out && break; sleep 0.1; done',
     "P=$(grep -o ' port [0-9]*' /tmp/serve.out | head -1 | tr -dc 0-9)",
     "W=$(grep -o 'ws_port [0-9]*' /tmp/serve.out | head -1 | tr -dc 0-9)",
-    '$H invite --way lan --link --no-qr --state $S --insecure-file-key >/tmp/inv.out 2>&1 &',
-    'for i in $(seq 1 150); do grep -q "^TICKET " /tmp/inv.out && break; sleep 0.1; done',
-    "T=$(grep '^TICKET ' /tmp/inv.out | cut -d' ' -f2)",
-    `$C probe --route tcp://127.0.0.1:$P --invite "$T" --no-app --cases ${tcp} --marker smoke-probe`,
-    `$C probe --route ws://127.0.0.1:$W/mousse-net/1 --invite "$T" --no-app --cases ${ws} --marker smoke-probe`
+    ...inviteOf('lan'),
+    ...inviteOf('tunnel'),
+    "TL=$(grep '^TICKET ' /tmp/inv-lan.out | cut -d' ' -f2)",
+    "TT=$(grep '^TICKET ' /tmp/inv-tunnel.out | cut -d' ' -f2)",
+    'test -n "$TT" || { echo "no tunnel Send link: $(cat /tmp/inv-tunnel.out)"; exit 1; }',
+    'if [ -n "$TL" ]; then',
+    `  $C probe --route tcp://127.0.0.1:$P --invite "$TL" --no-app --cases ${tcp} --marker smoke-probe`,
+    'else',
+    `  echo "note: no lan Send link ($(head -c 200 /tmp/inv-lan.out)); tcp leaves out ${JOIN_ONLY_CASES.join(' ')}"`,
+    `  $C probe --route tcp://127.0.0.1:$P --invite "$TT" --no-app --cases ${tcpNoJoin} --marker smoke-probe`,
+    'fi',
+    `$C probe --route ws://127.0.0.1:$W/mousse-net/1 --invite "$TT" --no-app --cases ${ws} --marker smoke-probe`
   ].join('\n')
   const r = docker(['run', '--rm', '--platform', 'linux/arm64', '--network', 'none', '-v', `${out}:/out`, image, 'sh', '-c', script])
   const text = r.stdout ?? ''
@@ -347,14 +387,20 @@ async function main() {
   const host = await serve(built.helper, state, waitServe)
   if (host.error) fail('probe_failed', host.error)
   cleanups.push(host.stop)
-  const inv = await invite(built.helper, state, waitServe)
-  cleanups.push(inv.stop)
-  if (!inv.ticket) fail('probe_failed', 'invite --link printed no ticket')
-  for (const [route, cases] of [
-    [`tcp://127.0.0.1:${host.ports.tcp}`, WIRE_CASES],
-    [`ws://127.0.0.1:${host.ports.ws}/mousse-net/1`, [...WS_CASES, ...WIRE_CASES]]
+  // An invitation pairs over its own way only: a `lan` Send link for the
+  // tcp cases, a `tunnel` one for the ws cases.
+  const tickets = {}
+  for (const way of ['lan', 'tunnel']) {
+    const inv = await invite(built.helper, state, waitServe, way)
+    cleanups.push(inv.stop)
+    if (!inv.ticket) fail('probe_failed', `invite --way ${way} --link printed no ticket (${inv.text})`)
+    tickets[way] = inv.ticket
+  }
+  for (const [route, ticket, cases] of [
+    [`tcp://127.0.0.1:${host.ports.tcp}`, tickets.lan, WIRE_CASES],
+    [`ws://127.0.0.1:${host.ports.ws}/mousse-net/1`, tickets.tunnel, [...WS_CASES, ...WIRE_CASES]]
   ]) {
-    const args = ['probe', '--route', route, '--invite', inv.ticket, '--no-app', '--cases', cases.join(','), '--marker', 'smoke-probe']
+    const args = ['probe', '--route', route, '--invite', ticket, '--no-app', '--cases', cases.join(','), '--marker', 'smoke-probe']
     const r = run(built.probe, args, { timeout: waitProbe })
     showProbe(r.stdout)
     if (r.status !== 0) fail('probe_failed', `the probe over ${route} failed (exit ${r.status})`)
