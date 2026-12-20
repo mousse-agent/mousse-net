@@ -463,7 +463,14 @@ fn pair_by_qr(host: &Path, phone: &Path) {
     let (code, out, err) = run(phone, &["init", "--headless", "--key-file"]);
     assert_eq!(code, Some(0), "init: {out} {err}");
 
-    let mut invite_cmd = helper(&["--state", &host.display().to_string(), "invite", "--qr"]);
+    let mut invite_cmd = helper(&[
+        "--state",
+        &host.display().to_string(),
+        "invite",
+        "--way",
+        "lan",
+        "--qr",
+    ]);
     invite_cmd.stdin(Stdio::piped());
     let mut invite = Proc::spawn(invite_cmd);
     invite.wait_for("waiting for the device to join");

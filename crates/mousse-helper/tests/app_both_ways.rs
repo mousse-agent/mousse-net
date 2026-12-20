@@ -20,7 +20,7 @@ fn paired(a: &mut App, b: &mut App) -> (Joined, u64) {
     let joined = pair_apps(a, b);
     let added = b.call(
         "grant.add",
-        json!({"identity": a.identity, "name": "hostA"}),
+        json!({"identity": a.identity, "name": "hostA", "ways": ALL_WAYS}),
     );
     let grant = added["grant"].as_u64().unwrap();
     // The caller opens streams first (wire.md 8, step 4).
@@ -129,7 +129,7 @@ fn a_minor_5_caller_cannot_open_a_connection_to_the_current_host() {
     b.hello();
     a.call(
         "grant.add",
-        json!({"identity": b.identity, "name": "peerB"}),
+        json!({"identity": b.identity, "name": "peerB", "ways": ALL_WAYS}),
     );
     b.call(
         "peer.add",

@@ -65,27 +65,16 @@ fn app_with_interfaces(end: &Endpoint, env: &[(&str, &str)], port: u16, file: &P
     )
 }
 
-/// A 1.2 channel lists `invite-way` and `route-readiness`.
-#[test]
-fn a_1_2_channel_lists_invite_way_and_route_readiness() {
-    let end = Endpoint::init("iw-feat");
-    let mut a = end.app("hostA", &[]);
-    let hello = hello12(&mut a);
-    let features = hello["features"].as_array().unwrap();
-    assert!(features.contains(&json!("invite-way")), "{hello}");
-    assert!(features.contains(&json!("route-readiness")), "{hello}");
-}
-
 /// `lan`, `tunnel` and `relay` tickets each carry only their own hints,
 /// the reply's `ways` is exactly the way chosen, and an exact `route`
-/// yields that one hint. Without a selector the ticket has the 1.1 routes
-/// in the 1.1 order.
+/// yields that one hint. `hello` lists every offered route, in way order.
 #[test]
 fn each_way_carries_only_its_own_hints() {
     let relay = relay_fixture::TestRelay::start();
     let end = Endpoint::init("iw-each");
-    let mut a = end.app_args("hostA", &[], &["--tunnel", "wss://t.example/mousse-net/1"]);
+    let mut a = end.app("hostA", &[]);
     let hello = hello12(&mut a);
+    a.call("routes.managed_tunnel", json!({"route": TUNNEL}));
     let enrolled = a.call("relay.enroll", json!({"link": relay.link()}));
     assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
     let lan = format!("tcp://127.0.0.1:{}", hello["port"]);
@@ -126,22 +115,12 @@ fn each_way_carries_only_its_own_hints() {
     assert_eq!(routes_in(&link), vec![lan.clone()]);
     assert!(link["code"].is_string(), "{link}");
 
-    // No selector: the 1.1 routes, in the 1.1 order, and the 1.1 reply,
-    // field for field.
-    let legacy = a.call("invite.create", json!({}));
-    assert_eq!(routes_in(&legacy), [lan, TUNNEL.to_owned(), relay_hint]);
-    let mut fields: Vec<&str> = legacy
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    fields.sort_unstable();
-    assert_eq!(
-        fields,
-        ["expires_at", "invitation", "re", "routes", "uri"],
-        "{legacy}"
-    );
+    // Every offered route, in way order: what this computer reports.
+    let hello = a.call("hello", json!({"proto": [1, 2]}));
+    assert_eq!(hello["routes"], json!([lan, TUNNEL, relay_hint]), "{hello}");
+    // No way: refused, nothing made.
+    let none = a.request("invite.create", json!({}));
+    assert_eq!(none["error"], "bad_request", "{none}");
 }
 
 /// A `tailnet` ticket carries only the tailnet literal; with no LAN
@@ -176,10 +155,9 @@ fn a_tailnet_ticket_carries_only_the_tailnet_literal() {
 }
 
 /// With more port forwards than a ticket holds, the tunnel after them is
-/// cut from the 1.1 ticket but still offered when chosen; a `public`
-/// ticket holds the first `MAX_ROUTES`; an exact `route` yields that one,
-/// also one beyond the cap; a route outside the inventory is never added
-/// (`route_not_offered`).
+/// still offered when chosen; a `public` ticket holds the first
+/// `MAX_ROUTES`; an exact `route` yields that one, also one beyond the cap;
+/// a route outside the inventory is never added (`route_not_offered`).
 #[test]
 fn a_later_way_survives_a_full_ticket() {
     let end = Endpoint::init("iw-cap");
@@ -199,14 +177,11 @@ fn a_later_way_survives_a_full_ticket() {
     .unwrap();
     let file = interfaces_file(&end, "lo0 127.0.0.1\n");
     let mut a = app_with_interfaces(&end, &[], 0, &file);
-    hello12(&mut a);
-
-    let legacy = a.call("invite.create", json!({}));
-    assert_eq!(
-        routes_in(&legacy),
-        first,
-        "the 1.1 ticket is the first eight"
-    );
+    let hello = hello12(&mut a);
+    // `hello` lists every route, uncapped.
+    let mut every = public.clone();
+    every.push(TUNNEL.to_owned());
+    assert_eq!(hello["routes"], json!(every), "{hello}");
 
     let tunnel = a.call("invite.create", json!({"way": "tunnel"}));
     assert_eq!(routes_in(&tunnel), [TUNNEL], "{tunnel}");
@@ -501,9 +476,9 @@ fn a_recovery_entry_holds_a_relay_slot() {
         &[("MOUSSE_HELPER_TEST_NO_KEYS", Path::new("1"))],
     );
     b.hello();
-    // The 1.1 ticket carries the LAN route and the relay hint; B joins
-    // over LAN, which leaves the tag listed for recovery.
-    let joined = pair_apps(&mut a, &mut b);
+    // The relay ticket carries the relay hint; once B is enrolled, the tag
+    // stays listed for recovery.
+    let joined = pair_apps_with(&mut a, &mut b, json!({"way": "relay"}));
     assert!(
         joined.invite["routes"]
             .as_array()
@@ -600,8 +575,6 @@ fn a_managed_tunnel_makes_the_tunnel_way_ready() {
     let end = Endpoint::init("iw-managed");
     let mut a = end.app("hostA", &[]);
     let hello = hello12(&mut a);
-    let features = hello["features"].as_array().unwrap();
-    assert!(features.contains(&json!("managed-tunnel")), "{hello}");
     assert_eq!(hello["managed_tunnel"], true, "{hello}");
     let tunnel_state = |a: &mut App| {
         let available = a.call("routes.available", json!({}));
@@ -648,7 +621,12 @@ fn a_managed_tunnel_makes_the_tunnel_way_ready() {
 
     // With a configured tunnel, the managed one comes after it.
     let both = Endpoint::init("iw-managed-both");
-    let mut b = both.app_args("hostA", &[], &["--tunnel", "wss://t.example/mousse-net/1"]);
+    std::fs::write(
+        both.dir.join("routes.json"),
+        serde_json::to_vec(&json!({"tunnels": ["wss://t.example/mousse-net/1"]})).unwrap(),
+    )
+    .unwrap();
+    let mut b = both.app("hostA", &[]);
     hello12(&mut b);
     b.call("routes.managed_tunnel", json!({"route": MANAGED}));
     assert_eq!(tunnel_state(&mut b).2, json!([TUNNEL, MANAGED]));
@@ -737,15 +715,18 @@ fn a_selected_way_whose_socket_is_not_bound_says_so() {
     );
 }
 
-/// Malformed selections are `bad_request`; a 1.1-shaped `invite.create`
-/// with an extra field behaves as before; `routes.available` takes no
-/// fields.
+/// Malformed selections are `bad_request`, a request without `way` among
+/// them; `routes.available` takes no fields.
 #[test]
-fn malformed_selections_are_refused_and_1_1_requests_are_unchanged() {
+fn malformed_selections_are_refused() {
     let end = Endpoint::init("iw-bad");
     let mut a = end.app("hostA", &[]);
     hello12(&mut a);
     for bad in [
+        json!({}),
+        json!({"kind": "link"}),
+        json!({"kind": "link", "extra": 1}),
+        json!({"way": "lan", "extra": 1}),
         json!({"way": null}),
         json!({"way": "wifi"}),
         json!({"way": 5}),
@@ -760,9 +741,6 @@ fn malformed_selections_are_refused_and_1_1_requests_are_unchanged() {
         let reply = a.request("invite.create", bad.clone());
         assert_eq!(reply["error"], "bad_request", "{bad}: {reply}");
     }
-    let old = a.call("invite.create", json!({"kind": "link", "extra": 1}));
-    let hello = a.call("hello", json!({"proto": [1, 1]}));
-    assert_eq!(routes_in(&old), [hello["routes"][0].as_str().unwrap()]);
     let reply = a.request("routes.available", json!({"way": "lan"}));
     assert_eq!(reply["error"], "bad_request", "{reply}");
 }

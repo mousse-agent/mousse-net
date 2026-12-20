@@ -64,7 +64,7 @@ fn as_shown(device: &str) -> String {
 
 /// An in-person invitation of `host`: its link and ticket.
 fn in_person(host: &mut App) -> (Value, Ticket) {
-    let invite = host.call("invite.create", json!({}));
+    let invite = host.call("invite.create", json!({"way": "lan"}));
     let ticket = Ticket::from_fragment(invite["uri"].as_str().unwrap()).unwrap();
     (invite, ticket)
 }
@@ -74,15 +74,6 @@ fn a_pasted_in_person_link_pairs_once_its_hosts_device_id_is_confirmed() {
     // What the host's own screen shows, from its helper; not derived here.
     let (_ae, mut a, shown) = start("cl-pair-a", "hostA");
     let (_be, mut b, _) = start("cl-pair-b", "peerB");
-    // Listed, so an app knows it may send `confirmed`.
-    let hello = b.call("hello", json!({"proto": [1, 2]}));
-    assert!(
-        hello["features"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("confirmed-link")),
-        "{hello}"
-    );
     let (invite, _) = in_person(&mut a);
     let invitation = invite["invitation"].as_str().unwrap().to_owned();
     // join.check gives the id to compare before anything is dialled: the

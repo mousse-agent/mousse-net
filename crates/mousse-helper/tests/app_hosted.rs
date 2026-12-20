@@ -141,6 +141,8 @@ fn wait_sequence_above(app: &mut App, host: &str, above: u64) -> u64 {
 /// manifest, and approve the destinations given.
 fn pair_and_allow(host: &mut App, peer: &mut App, destinations: &[String]) -> u64 {
     pair_apps(host, peer);
+    // The peer comes in through the relays as well as on the LAN.
+    set_ways(host, &peer.identity.clone(), &["lan", "relay"]);
     wait_listed(host, &peer.identity.clone());
     let h = host.identity.clone();
     let seq = wait_sequence_above(peer, &h, 0);

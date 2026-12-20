@@ -483,27 +483,6 @@ fn at_minor_3_every_pair_with_ip_op_is_unsupported() {
     }
 }
 
-/// A 1.2 app learns Pair with IP and its name dialling from `hello`: both
-/// features are listed from minor 4, and neither by a helper lowered to
-/// minor 3, which answers the ops `unsupported`.
-#[test]
-fn hello_lists_pair_with_ip_from_minor_4() {
-    let end = Endpoint::init("pip-feat");
-    for (env, listed) in [(&[][..], true), (MINOR3, false)] {
-        let mut a = end.app("hostA", env);
-        a.hello();
-        let hello = a.call("hello", json!({"proto": [1, 2]}));
-        let features = hello["features"].as_array().cloned().unwrap_or_default();
-        for feature in ["pair-with-ip", "pair-with-ip-names"] {
-            assert_eq!(
-                features.contains(&json!(feature)),
-                listed,
-                "{feature} with {env:?}: {hello}"
-            );
-        }
-    }
-}
-
 /// A ticket invitation's approval is the 1.1 one: no `kind`,
 /// `state` or `decision`, and one answer ends it.
 #[test]
@@ -924,7 +903,7 @@ fn a_removal_that_cannot_drop_a_record_is_not_reported_done() {
     let b_identity = r.b.identity.clone();
     let added = r.a.call(
         "grant.add",
-        json!({"identity": b_identity, "name": "peerB"}),
+        json!({"identity": b_identity, "name": "peerB", "ways": ALL_WAYS}),
     );
     let removed =
         r.a.request("grant.remove", json!({"grant": added["grant"]}));

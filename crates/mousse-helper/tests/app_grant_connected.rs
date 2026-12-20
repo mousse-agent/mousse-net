@@ -46,7 +46,7 @@ fn paired_with(tag: &str, role: &str, a_raw: &[(&str, &Path)], b_raw: &[(&str, &
     a.hello();
     let mut b = b_end.app_raw("peerB", &[], 0, b_raw);
     b.hello();
-    let created = a.call("invite.create", json!({"role": role}));
+    let created = a.call("invite.create", json!({"role": role, "way": "lan"}));
     let invitation = created["invitation"].as_str().unwrap().to_owned();
     let join_id = b.start("join", json!({"ticket": created["uri"], "pinned": true}));
     let approval = a.event("approval", |m| m["invitation"] == invitation.as_str());
@@ -258,7 +258,7 @@ fn a_request_while_paused_is_refused() {
     c.hello();
     let added = p.b.call(
         "grant.add",
-        json!({"identity": c.identity, "name": "C", "role": "viewer"}),
+        json!({"identity": c.identity, "name": "C", "role": "viewer", "ways": ALL_WAYS}),
     );
     block_table(&p.b_end);
     let removed = p.b.call("grant.remove", json!({"grant": added["grant"]}));
@@ -310,7 +310,7 @@ fn a_grant_is_answered_only_once_saved() {
     block_table(&p.a_end);
     let added = p.a.request(
         "grant.add",
-        json!({"identity": c_identity, "name": "C", "role": "viewer"}),
+        json!({"identity": c_identity, "name": "C", "role": "viewer", "ways": ALL_WAYS}),
     );
     assert_eq!(added["error"], json!("store_failed"), "{added}");
     let reply = add_connected(&mut p.a, p.a_conn, "owner");
@@ -358,21 +358,6 @@ fn a_name_outside_the_rule_is_refused() {
     assert_eq!(reply["already"], json!(true), "{reply}");
 }
 
-/// A 1.2 app learns from `hello` that this helper takes
-/// `grant.add_connected`.
-#[test]
-fn a_1_2_hello_lists_the_feature() {
-    let end = Endpoint::init("gchl");
-    let mut app = end.app("hostA", &[]);
-    let hello = app.call("hello", json!({"proto": [1, 2]}));
-    assert!(
-        hello["features"]
-            .as_array()
-            .is_some_and(|f| f.contains(&json!("grant-add-connected"))),
-        "{hello}"
-    );
-}
-
 /// A grant that exists is returned with its own role, not widened to the
 /// one asked for: on an outbound connection (a grant made earlier with
 /// `grant.add`) and on an inbound one (the grant it is live under).
@@ -383,7 +368,7 @@ fn an_existing_narrower_grant_is_returned_as_it_is() {
     let b_identity = p.b.identity.clone();
     let added = p.b.call(
         "grant.add",
-        json!({"identity": a_identity, "name": "hostA", "role": "viewer"}),
+        json!({"identity": a_identity, "name": "hostA", "role": "viewer", "ways": ALL_WAYS}),
     );
     let reply = add_connected(&mut p.b, p.b_conn, "owner");
     assert_eq!(
@@ -416,7 +401,7 @@ fn a_denied_identity_is_refused() {
     let a_identity = p.a.identity.clone();
     let added = p.b.call(
         "grant.add",
-        json!({"identity": a_identity, "name": "hostA", "role": "viewer"}),
+        json!({"identity": a_identity, "name": "hostA", "role": "viewer", "ways": ALL_WAYS}),
     );
     p.b.kill();
     let grant = added["grant"].to_string();

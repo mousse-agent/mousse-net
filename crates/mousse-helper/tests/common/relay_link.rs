@@ -57,10 +57,10 @@ impl Link {
     }
 }
 
-/// Greet `app` with protocol 1.1: the `hello` reply.
+/// Greet `app` with protocol 1.2: the `hello` reply.
 pub fn greet(app: &mut App) -> Value {
     let name = app.name.clone();
-    let reply = app.call("hello", json!({"proto": [1, 1], "name": name}));
+    let reply = app.call("hello", json!({"proto": [1, 2], "name": name}));
     app.identity = reply["identity"].as_str().unwrap().to_owned();
     reply
 }
@@ -106,16 +106,25 @@ impl RelayHost {
 
     /// A new link whose only route A may take is the relay.
     pub fn link(&mut self) -> Link {
-        let invite = self.b.call("invite.create", json!({"kind": "link"}));
-        let uri = invite["uri"].as_str().unwrap().to_owned();
-        let ticket = Ticket::from_fragment(&uri).unwrap();
+        let link = self.link_over("relay");
         assert!(
-            ticket
+            link.ticket
                 .routes
                 .iter()
                 .any(|r| RelayRoute::parse_hint(r).is_some()),
-            "no relay hint: {invite}"
+            "no relay hint: {:?}",
+            link.ticket.routes
         );
+        link
+    }
+
+    /// A new link that pairs over `way` and carries that way's routes.
+    pub fn link_over(&mut self, way: &str) -> Link {
+        let invite = self
+            .b
+            .call("invite.create", json!({"kind": "link", "way": way}));
+        let uri = invite["uri"].as_str().unwrap().to_owned();
+        let ticket = Ticket::from_fragment(&uri).unwrap();
         Link {
             uri,
             ticket,

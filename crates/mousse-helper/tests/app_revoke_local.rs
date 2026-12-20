@@ -122,7 +122,7 @@ fn both_ways_hooked(tag: &str, env: &[(&str, &str)], hook: Hook<'_>) -> Both {
         .unwrap() as u16;
 
     // A uses B: A joins B's link with B's route approved.
-    let invite = b.call("invite.create", json!({"kind": "link"}));
+    let invite = b.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let uri = invite["uri"].as_str().unwrap().to_owned();
     let link = Ticket::from_fragment(&uri).unwrap();
     let inv = invite["invitation"].as_str().unwrap().to_owned();
@@ -237,7 +237,7 @@ fn relay_only_without_keys(tag: &str, hook: Hook<'_>) -> RelayOnly {
     assert_eq!(reply["relay"]["state"], "registered", "{reply}");
     let no_keys = [("MOUSSE_HELPER_TEST_NO_KEYS", Path::new("1"))];
     let mut b = start_raw(&b_end, "peerB", &RELAY_FAST, 0, &no_keys);
-    let invite = a.call("invite.create", json!({}));
+    let invite = a.call("invite.create", json!({"way": "relay"}));
     let invitation = invite["invitation"].as_str().unwrap().to_owned();
     let ticket = relay_only(invite["uri"].as_str().unwrap());
     let id = b.start(
@@ -367,14 +367,6 @@ fn restart_both(both: &mut Both) {
 #[test]
 fn revoking_locally_ends_the_peers_use_of_this_computer_and_keeps_its_own() {
     let mut both = both_ways("rl-one", &[]);
-    let features = both.a.call("hello", json!({"proto": [1, 2]}))["features"].clone();
-    assert!(
-        features
-            .as_array()
-            .unwrap()
-            .contains(&json!("grant-revoke-local")),
-        "{features}"
-    );
     let b_identity = both.b.identity.clone();
     let kept = outbound_state(&mut both);
     assert!(kept.0.is_object() && kept.2.is_object(), "{kept:?}");

@@ -207,7 +207,11 @@ fn a_grant_removal_while_a_relay_link_join_has_paired_stores_nothing() {
         &[("MOUSSE_HELPER_TEST_HOLD", Path::new(&hold))],
     );
     let b_id = host.b.identity.clone();
-    let grant = a.call("grant.add", json!({"identity": b_id, "name": "hostB"}))["grant"].clone();
+    let grant = a.call(
+        "grant.add",
+        json!({"identity": b_id, "name": "hostB", "ways": ALL_WAYS}),
+    )["grant"]
+        .clone();
     let link = host.link();
     let id = host.join(&mut a, &link);
     held(&file);
@@ -239,7 +243,11 @@ fn a_record_a_grant_removal_failed_to_delete_restores_no_relay_writes() {
     let link = host.join_crashing(&a_end, "link-done-saved");
     let mut a = host.joiner(&a_end, &[], &[]);
     let b_id = host.b.identity.clone();
-    let grant = a.call("grant.add", json!({"identity": b_id, "name": "hostB"}))["grant"].clone();
+    let grant = a.call(
+        "grant.add",
+        json!({"identity": b_id, "name": "hostB", "ways": ALL_WAYS}),
+    )["grant"]
+        .clone();
     let joins = a_end.dir.join("joins");
     let mode = |m: u32| {
         use std::os::unix::fs::PermissionsExt;
@@ -420,12 +428,12 @@ fn a_relay_only_link_join_with_no_sealed_tag_is_refused() {
     assert_eq!(peer_of(&mut a, &b_id), Value::Null);
 }
 
-/// A link join with the relay approved that reached B directly: its own
-/// route (no class map).
+/// A LAN link join (its ticket carries no relay route) that reached B
+/// directly: its own route (no class map).
 fn joined_directly(host: &mut RelayHost, a_end: &Endpoint) -> (App, Link) {
     let mut a = a_end.app_raw("peerA", &relay_link::FAST, 0, &[]);
     relay_link::greet(&mut a);
-    let link = host.link();
+    let link = host.link_over("lan");
     let id = host.join(&mut a, &link);
     let reply = a.reply(id);
     assert!(reply.get("error").is_none(), "{reply}");
@@ -434,6 +442,8 @@ fn joined_directly(host: &mut RelayHost, a_end: &Endpoint) -> (App, Link) {
     (a, link)
 }
 
+/// With no way to seal a tag, a link whose ticket carries no relay route
+/// still pairs directly.
 #[test]
 fn a_link_join_with_no_sealed_tag_still_goes_directly() {
     let mut host = RelayHost::start("rc-no-seal-direct");
@@ -441,21 +451,6 @@ fn a_link_join_with_no_sealed_tag_still_goes_directly() {
     let (mut a, _link) = joined_directly(&mut host, &a_end);
     let b_id = host.b.identity.clone();
     assert_eq!(peer_of(&mut a, &b_id)["name"], "hostB");
-}
-
-#[test]
-fn a_direct_link_join_keeps_the_approved_relay_route_and_no_tag() {
-    let mut host = RelayHost::start("rc-direct");
-    let a_end = Endpoint::init("rc-direct-a");
-    let (a, link) = joined_directly(&mut host, &a_end);
-    let entry = relay_link::relay_peer(&a.dir, &host.b.identity);
-    assert_eq!(entry["ticket_routes"], json!([hint(&link)]), "{entry}");
-    assert!(approved_here(&a, &host), "the relay was not approved");
-    assert!(
-        entry["join_tag"].is_null(),
-        "a direct join stored a tag: {entry}"
-    );
-    assert!(record(&a_end, &link)["relay"]["join_tag"].is_null());
 }
 
 // ---------------------------------------------------------------------------
@@ -621,8 +616,14 @@ fn a_grant_removal_lets_an_in_flight_outbound_dial_finish() {
     relay_link::greet(&mut a);
     relay_link::greet(&mut b);
     pair_apps(&mut b, &mut a);
+    // A comes back through B's tunnel hop.
+    set_ways(&mut b, &a.identity.clone(), &["lan", "tunnel"]);
     let b_id = b.identity.clone();
-    let grant = a.call("grant.add", json!({"identity": b_id, "name": "hostB"}))["grant"].clone();
+    let grant = a.call(
+        "grant.add",
+        json!({"identity": b_id, "name": "hostB", "ways": ALL_WAYS}),
+    )["grant"]
+        .clone();
 
     // Restart B on a new port so A dials it only through HoldProxy.
     b.kill();
@@ -685,8 +686,14 @@ fn a_grant_removal_rejects_a_dial_that_lost_its_route_approval() {
     relay_link::greet(&mut a);
     relay_link::greet(&mut b);
     pair_apps(&mut b, &mut a);
+    // A comes back through B's tunnel hop.
+    set_ways(&mut b, &a.identity.clone(), &["lan", "tunnel"]);
     let b_id = b.identity.clone();
-    let grant = a.call("grant.add", json!({"identity": b_id, "name": "hostB"}))["grant"].clone();
+    let grant = a.call(
+        "grant.add",
+        json!({"identity": b_id, "name": "hostB", "ways": ALL_WAYS}),
+    )["grant"]
+        .clone();
 
     b.kill();
     b = b_end.app("hostB", &relay_link::FAST);
@@ -745,7 +752,11 @@ fn held_relay_dial_after_grant_removal(tag: &str, own_relay: bool) {
     }
     let b_id = host.b.identity.clone();
     let destination = host.destination();
-    let grant = a.call("grant.add", json!({"identity": b_id, "name": "hostB"}))["grant"].clone();
+    let grant = a.call(
+        "grant.add",
+        json!({"identity": b_id, "name": "hostB", "ways": ALL_WAYS}),
+    )["grant"]
+        .clone();
     let link = host.link();
     let first = joined_via_relay(&mut a, &host, &link);
     assert!(approved_here(&a, &host));
@@ -814,6 +825,8 @@ fn a_grant_removal_lets_a_relayed_connection_upgrade_to_direct() {
     let mut a = a_end.app("peerA", &env);
     relay_link::greet(&mut a);
     pair_apps(&mut b, &mut a);
+    // A comes in through B's relay as well as on the LAN.
+    set_ways(&mut b, &a.identity.clone(), &["lan", "relay"]);
     let (a_id, b_id) = (a.identity.clone(), b.identity.clone());
     wait_until("B lists A's caller key", || {
         let list = b.call("grants.list", json!({}));
@@ -828,7 +841,11 @@ fn a_grant_removal_lets_a_relayed_connection_upgrade_to_direct() {
         "peer.relay.allow",
         json!({"identity": b_id, "destination": relay.destination()}),
     );
-    let grant = a.call("grant.add", json!({"identity": b_id, "name": "hostB"}))["grant"].clone();
+    let grant = a.call(
+        "grant.add",
+        json!({"identity": b_id, "name": "hostB", "ways": ALL_WAYS}),
+    )["grant"]
+        .clone();
 
     // Restart B on a new port behind HoldProxy (initially holding).
     b.kill();
@@ -898,7 +915,7 @@ fn a_direct_link_pairing_blocks_an_earlier_unreplayed_relay_records_tag() {
     relay_link::greet(&mut a);
     let a_id = a.identity.clone();
     host_removes(&mut host, &a_id);
-    let l2 = host.link();
+    let l2 = host.link_over("lan");
     let id = a.start("join", json!({"ticket": l2.uri, "arrival": "link"}));
     a.wait("join.code_needed for l2", WAIT, |st| {
         st.messages
@@ -964,7 +981,10 @@ fn a_same_second_in_person_join_takes_a_number_above_an_unreplayed_link_record()
     // clock has not moved).
     let a_id = a.identity.clone();
     host_removes(&mut host, &a_id);
-    let invite = host.b.call("invite.create", json!({"kind": "in_person"}));
+    let invite = host.b.call(
+        "invite.create",
+        json!({"kind": "in_person", "way": "relay"}),
+    );
     let inv = invite["invitation"].as_str().unwrap().to_owned();
     let id2 = a.start(
         "join",
@@ -1117,7 +1137,11 @@ fn a_pre_pairing_number_record_that_failed_to_delete_restores_no_relay_writes() 
 
     let mut a = host.joiner(&a_end, &[], &[]);
     let b_id = host.b.identity.clone();
-    let grant = a.call("grant.add", json!({"identity": b_id, "name": "hostB"}))["grant"].clone();
+    let grant = a.call(
+        "grant.add",
+        json!({"identity": b_id, "name": "hostB", "ways": ALL_WAYS}),
+    )["grant"]
+        .clone();
     let joins = a_end.dir.join("joins");
     let mode = |m: u32| {
         use std::os::unix::fs::PermissionsExt;

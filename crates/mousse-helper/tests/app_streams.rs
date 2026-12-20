@@ -733,4 +733,3 @@ fn locally_reset_bot_streams_release_their_places_even_after_reconnect() {
     p.a.assert_clean();
     p.b.assert_clean();
 }
-

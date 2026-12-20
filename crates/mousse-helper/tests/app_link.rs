@@ -26,13 +26,14 @@ use mousse_net_core::pairing::{
     BindingTranscript, CodeExchange, CodeExchangeFactory, ExchangeError, ExchangeRole,
     ExchangeStep, InvitationId, InvitationKind, Ticket, TicketSecret, SID_LEN,
 };
+use mousse_net_core::route_select::Way;
 use mousse_net_core::UnixTime;
 use mousse_net_io::pipe::accept_tcp;
 use mousse_net_io::store::{hex, identity_from_hex};
 use mousse_net_io::{Host, HostConfig, SystemClock};
 use serde_json::{json, Value};
 
-/// A helper on a new endpoint, greeted with protocol 1.1. Bind the result
+/// A helper on a new endpoint, greeted with protocol 1.2. Bind the result
 /// as `(end, app)` so the app stops before its folder goes.
 fn start(tag: &str, name: &str) -> (Endpoint, App) {
     let end = Endpoint::init(tag);
@@ -43,7 +44,7 @@ fn start(tag: &str, name: &str) -> (Endpoint, App) {
 
 fn hello(app: &mut App) -> Value {
     let name = app.name.clone();
-    let reply = app.call("hello", json!({"proto": [1, 1], "name": name}));
+    let reply = app.call("hello", json!({"proto": [1, 2], "name": name}));
     app.identity = reply["identity"].as_str().unwrap().to_owned();
     reply
 }
@@ -89,7 +90,7 @@ impl Link {
 }
 
 fn link(host: &mut App) -> Link {
-    let invite = host.call("invite.create", json!({"kind": "link"}));
+    let invite = host.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let ticket = Ticket::from_fragment(invite["uri"].as_str().unwrap()).unwrap();
     let inv = invite["invitation"].as_str().unwrap().to_owned();
     Link {
@@ -418,7 +419,7 @@ fn a_link_changed_to_in_person_is_refused_before_dialling() {
     );
     assert_eq!(reply["error"], "pairing_failed", "{reply}");
     // An in-person ticket as made also needs a scan.
-    let invite = b.call("invite.create", json!({"kind": "in_person"}));
+    let invite = b.call("invite.create", json!({"kind": "in_person", "way": "lan"}));
     let mut t = Ticket::from_fragment(invite["uri"].as_str().unwrap()).unwrap();
     t.routes = vec![gate.route.clone()];
     let reply = a.request(
@@ -532,7 +533,10 @@ fn a_changed_expiry_spends_one_attempt_on_each_side() {
 /// `AUTHORIZED {live}`.
 fn swapped(a: &mut App, b: &mut App, c: &mut App) -> Ticket {
     let (identity, name) = (a.identity.clone(), a.name.clone());
-    c.call("grant.add", json!({"identity": identity, "name": name}));
+    c.call(
+        "grant.add",
+        json!({"identity": identity, "name": name, "ways": ALL_WAYS}),
+    );
     let route = hello(c)["routes"][0].as_str().unwrap().to_owned();
     let mut t = link(b).ticket;
     t.host_identity = identity_from_hex(&c.identity).unwrap();
@@ -662,13 +666,15 @@ fn a_host_that_skips_the_code_confirmation_pairs_nothing() {
             while let Ok((pipe, _)) = accept_tcp(&listener).await {
                 let host = serving.clone();
                 tokio::spawn(async move {
-                    if let Ok(conn) = host.accept(pipe).await {
+                    if let Ok(conn) = host.accept(pipe, Way::Lan).await {
                         while conn.accept_stream().await.is_some() {}
                     }
                 });
             }
         });
-        let created = host.invite(InvitationKind::SendLink, vec![route]).unwrap();
+        let created = host
+            .invite(InvitationKind::SendLink, vec![route], Way::Lan)
+            .unwrap();
         (created.fragment, host, events)
     });
     let ticket = Ticket::from_fragment(&uri).unwrap();
@@ -931,8 +937,11 @@ fn a_grant_removal_also_drops_the_completion_record() {
     let (ae, l) = stopped_after_record("lk-ungrant-a", &mut b);
     let mut a = again(&ae, "peerA");
     let identity = b.identity.clone();
-    let grant =
-        a.call("grant.add", json!({"identity": identity, "name": "hostB"}))["grant"].clone();
+    let grant = a.call(
+        "grant.add",
+        json!({"identity": identity, "name": "hostB", "ways": ALL_WAYS}),
+    )["grant"]
+        .clone();
     let removed = a.call("grant.remove", json!({"grant": grant}));
     assert_eq!(removed["removed"], true);
     let s = status(&mut a, &l.ticket);
@@ -946,7 +955,11 @@ fn a_grant_removal_also_drops_the_completion_record() {
 /// for B.
 fn one_way(a: &mut App, b: &mut App) -> (Value, Value) {
     let (identity, name) = (a.identity.clone(), a.name.clone());
-    let grant = b.call("grant.add", json!({"identity": identity, "name": name}))["grant"].clone();
+    let grant = b.call(
+        "grant.add",
+        json!({"identity": identity, "name": name, "ways": ALL_WAYS}),
+    )["grant"]
+        .clone();
     let route = hello(b)["routes"][0].as_str().unwrap().to_owned();
     let identity = b.identity.clone();
     a.call(
@@ -1033,20 +1046,20 @@ fn an_unacknowledged_completion_record_goes_after_its_time() {
     assert_eq!(peer_of(&mut a, &b.identity.clone())["name"], "hostB");
 }
 
+/// The helper speaks 1.2 only: an app below it is `unsupported_proto`.
+/// What 1.2 has is baseline, so `features` lists only what depends on how
+/// this helper runs: nothing for a plain one.
 #[test]
-fn the_helper_speaks_1_2_and_still_serves_1_1_and_1_0() {
+fn the_helper_speaks_1_2_and_refuses_1_1_and_1_0() {
     let end = Endpoint::init("lk-proto");
     let mut app = end.app("hostA", &[]);
-    // An older app gets its own minor and no feature list.
     for minor in [0, 1] {
-        let hello = app.call("hello", json!({"proto": [1, minor]}));
-        assert_eq!(hello["proto"], json!([1, minor]));
-        assert!(hello.get("features").is_none(), "{hello}");
+        let refused = app.request("hello", json!({"proto": [1, minor]}));
+        assert_eq!(refused["error"], "unsupported_proto", "{refused}");
     }
-    // A 1.2 app gets the list of what this helper implements beyond 1.1.
     let hello = app.call("hello", json!({"proto": [1, 2]}));
     assert_eq!(hello["proto"], json!([1, 2]));
-    assert!(hello["features"].is_array(), "{hello}");
+    assert_eq!(hello["features"], json!([]), "{hello}");
 }
 
 #[test]
@@ -1054,7 +1067,7 @@ fn malformed_link_requests_are_refused() {
     let (_be, mut b) = start("lk-malformed-b", "hostB");
     let (_ae, mut a) = start("lk-malformed-a", "peerA");
     assert_eq!(
-        b.request("invite.create", json!({"kind": "qr"}))["error"],
+        b.request("invite.create", json!({"kind": "qr", "way": "lan"}))["error"],
         "bad_request"
     );
     let uri = link(&mut b).uri();

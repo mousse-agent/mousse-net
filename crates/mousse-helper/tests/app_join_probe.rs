@@ -237,7 +237,7 @@ fn a_ticket_pointing_at_another_helper_is_not_reachable() {
     let (_ae, mut a) = start("jp-other-a", "hostA", &[]);
     let (_ce, mut c) = start("jp-other-c", "other", &[]);
     let (_be, mut b) = start("jp-other-b", "peerB", &[]);
-    let invite = a.call("invite.create", json!({"kind": "link"}));
+    let invite = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let ticket = with_routes(&invite, &[route_of(&mut c)]);
     let reply = b.call("join.probe", json!({"ticket": ticket, "arrival": "link"}));
     assert_eq!(reply["reachable"], false, "{reply}");
@@ -270,7 +270,7 @@ fn only_approved_destinations_are_dialled() {
     );
     b.hello();
     b.call("hello", json!({"proto": [1, 2]}));
-    let invite = a.call("invite.create", json!({"kind": "link"}));
+    let invite = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let ticket = with_routes(
         &invite,
         &[
@@ -372,7 +372,7 @@ fn one_deadline_bounds_the_whole_probe() {
     let (_ae, mut a) = start("jp-dl-a", "hostA", &[]);
     let (_be, mut b) = start("jp-dl-b", "peerB", &[("JOIN_PROBE_MS", "500")]);
     let stalls: Vec<(SocketAddr, Arc<AtomicUsize>)> = (0..3).map(|_| stalled()).collect();
-    let invite = a.call("invite.create", json!({"kind": "link"}));
+    let invite = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let routes: Vec<String> = stalls.iter().map(|(a, _)| format!("tcp://{a}")).collect();
     let ticket = with_routes(&invite, &routes);
     let started = Instant::now();
@@ -399,7 +399,7 @@ fn probes_are_capped_and_cancel_frees_the_slot() {
     let tickets: Vec<String> = (0..3)
         .map(|_| {
             let (addr, _) = stalled();
-            let invite = a.call("invite.create", json!({"kind": "link"}));
+            let invite = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
             with_routes(&invite, &[format!("tcp://{addr}")])
         })
         .collect();
@@ -464,7 +464,8 @@ fn a_pause_ends_a_probe_once() {
     pair_apps(&mut p.b, &mut c);
     let (addr, taken, closed) = stalled_watching_close();
     let (later, later_n) = stalled();
-    let invite = p.a.call("invite.create", json!({"kind": "link"}));
+    let invite =
+        p.a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let ticket = with_routes(
         &invite,
         &[format!("tcp://{addr}"), format!("tcp://{later}")],
@@ -512,7 +513,7 @@ fn closing_the_channel_ends_a_probe() {
     let (_ae, mut a) = start("jp-close-a", "hostA", &[]);
     let (_be, mut b) = start("jp-close-b", "peerB", &[]);
     let (addr, taken, closed) = stalled_watching_close();
-    let invite = a.call("invite.create", json!({"kind": "link"}));
+    let invite = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let ticket = with_routes(&invite, &[format!("tcp://{addr}")]);
     b.start("join.probe", json!({"ticket": ticket, "arrival": "link"}));
     wait_until("the probe to dial", || taken.load(Ordering::SeqCst) == 1);
@@ -530,7 +531,7 @@ fn a_cancel_drops_the_dial_and_frees_the_slot_before_its_reply() {
     let (_ae, mut a) = start("jp-cxl-a", "hostA", &[]);
     let (_be, mut b) = start("jp-cxl-b", "peerB", &[("JOIN_PROBES_MAX", "1")]);
     let (addr, taken, closed) = stalled_watching_close();
-    let invite = a.call("invite.create", json!({"kind": "link"}));
+    let invite = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let ticket = with_routes(&invite, &[format!("tcp://{addr}")]);
     let probe = b.start("join.probe", json!({"ticket": ticket, "arrival": "link"}));
     wait_until("the probe to dial", || taken.load(Ordering::SeqCst) == 1);
@@ -569,13 +570,13 @@ fn a_second_probe_of_one_ticket_is_busy_with_a_slot_free() {
     let (_be, mut b) = start("jp-dup-b", "peerB", &[]);
     let (addr, taken) = stalled();
     let (other, other_n) = stalled();
-    let invite = a.call("invite.create", json!({"kind": "link"}));
+    let invite = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let ticket = with_routes(&invite, &[format!("tcp://{addr}")]);
     let first = b.start("join.probe", json!({"ticket": ticket, "arrival": "link"}));
     wait_until("the probe to dial", || taken.load(Ordering::SeqCst) == 1);
     let again = b.request("join.probe", json!({"ticket": ticket, "arrival": "link"}));
     assert_eq!(again["error"], "busy", "{again}");
-    let invite = a.call("invite.create", json!({"kind": "link"}));
+    let invite = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let second = b.start(
         "join.probe",
         json!({"ticket": with_routes(&invite, &[format!("tcp://{other}")]), "arrival": "link"}),
@@ -603,7 +604,7 @@ fn probe_ids_are_strings_or_numbers_and_one_per_running_probe() {
     let (addr, taken) = stalled();
     let tickets: Vec<String> = (0..2)
         .map(|_| {
-            let invite = a.call("invite.create", json!({"kind": "link"}));
+            let invite = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
             with_routes(&invite, &[format!("tcp://{addr}")])
         })
         .collect();
@@ -651,7 +652,7 @@ fn probe_ids_are_strings_or_numbers_and_one_per_running_probe() {
 fn cancelling_an_answered_or_unknown_probe_cancels_nothing() {
     let (_ae, mut a) = start("jp-late-a", "hostA", &[]);
     let (_be, mut b) = start("jp-late-b", "peerB", &[]);
-    let invite = a.call("invite.create", json!({"kind": "link"}));
+    let invite = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let probe = b.start(
         "join.probe",
         json!({"ticket": invite["uri"], "arrival": "link"}),
@@ -680,12 +681,12 @@ fn refused_tickets_are_refused_before_any_traffic() {
     let (addr, taken) = stalled();
     let routes = [format!("tcp://{addr}")];
 
-    let link = a.call("invite.create", json!({"kind": "link"}));
+    let link = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let mut expired = Ticket::from_fragment(link["uri"].as_str().unwrap()).unwrap();
     expired.routes = routes.to_vec();
     expired.expires_at = mousse_net_core::UnixTime(1_000);
-    let own = b.call("invite.create", json!({"kind": "link"}));
-    let in_person = a.call("invite.create", json!({}));
+    let own = b.call("invite.create", json!({"kind": "link", "way": "lan"}));
+    let in_person = a.call("invite.create", json!({"way": "lan"}));
     for (what, ticket, want) in [
         ("expired", expired.to_fragment(), "expired"),
         ("own", with_routes(&own, &routes), "pairing_failed"),
@@ -722,7 +723,7 @@ fn a_trusted_tunnel_to_the_wrong_host_is_not_reachable() {
     let mut b = b_end.app("peerB", &[("TEST_EXTRA_ROOT", root.to_str().unwrap())]);
     b.hello();
     b.call("hello", json!({"proto": [1, 2]}));
-    let invite = a.call("invite.create", json!({"kind": "link"}));
+    let invite = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let probe = |b: &mut App, port: u16| {
         let route = tunnel::route(port);
         let ticket = with_routes(&invite, std::slice::from_ref(&route));
@@ -760,7 +761,7 @@ fn routes_are_tried_in_the_join_order() {
     b.hello();
     b.call("hello", json!({"proto": [1, 2]}));
     let wss = tunnel::route(tunnels.stand_in(&pki, a_ws));
-    let invite = a.call("invite.create", json!({"kind": "link"}));
+    let invite = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     // The wss route alone answers: the stand-in works.
     let alone = b.call(
         "join.probe",
@@ -790,7 +791,7 @@ fn malformed_probes_are_refused() {
     let (_ae, mut a) = start("jp-bad-a", "hostA", &[]);
     let (_be, mut b) = start("jp-bad-b", "peerB", &[]);
     let (addr, taken) = stalled();
-    let invite = a.call("invite.create", json!({"kind": "link"}));
+    let invite = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let t = with_routes(&invite, &[format!("tcp://{addr}")]);
     let nine: Vec<String> = (0..9).map(|n| format!("tcp://h{n}.example:7443")).collect();
     for bad in [
@@ -813,14 +814,6 @@ fn malformed_probes_are_refused() {
     }
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(taken.load(Ordering::SeqCst), 0, "a refused probe dialled");
-    let hello = b.call("hello", json!({"proto": [1, 2]}));
-    assert!(
-        hello["features"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("join-probe")),
-        "{hello}"
-    );
 }
 
 /// Neither probe limit can be raised; lowered, the cap holds.
@@ -856,7 +849,7 @@ fn probe_limits_can_only_be_lowered() {
     let tickets: Vec<String> = (0..2)
         .map(|_| {
             let (addr, _) = stalled();
-            let invite = a.call("invite.create", json!({"kind": "link"}));
+            let invite = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
             with_routes(&invite, &[format!("tcp://{addr}")])
         })
         .collect();

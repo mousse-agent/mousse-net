@@ -140,6 +140,8 @@ fn wait_sequence_above(app: &mut App, host: &str, above: u64) -> u64 {
 /// Pair `peer` with `a`, enroll its caller key and allow `a`'s relay.
 fn pair_and_allow(a: &mut App, peer: &mut App, relay: &Relay) -> u64 {
     pair_apps(a, peer);
+    // The peer comes in through the relay as well as on the LAN.
+    set_ways(a, &peer.identity.clone(), &["lan", "relay"]);
     wait_listed(a, &peer.identity.clone());
     let host = a.identity.clone();
     let seq = wait_sequence_above(peer, &host, 0);

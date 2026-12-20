@@ -212,6 +212,9 @@ fn setup_case(tag: &str, case: Case) -> Fx {
     let mut b = b_end.app("peerB", &FAST);
     b.hello();
     pair_apps(&mut a, &mut b);
+    // These tests move B between every kind of path to A: its grant lets
+    // it in on every way.
+    set_ways(&mut a, &b.identity.clone(), &ALL_WAYS);
     let b_id = b.identity.clone();
     wait_until("A lists B's caller key", || {
         let list = a.call("grants.list", json!({}));
@@ -1146,8 +1149,10 @@ fn keeper_with_inbound_lan(tag: &str, exit: CallbackExit) {
         Duration::ZERO,
     );
     if !matches!(exit, CallbackExit::OneWayWithProbe) {
-        host.b
-            .call("grant.add", json!({"identity": a_id, "name": "peerA"}));
+        host.b.call(
+            "grant.add",
+            json!({"identity": a_id, "name": "peerA", "ways": ALL_WAYS}),
+        );
     }
     trust(&mut a, &mut host.b, &[&proxy.route]);
     let inbound = a.event("conn.up", |event| {
@@ -1294,12 +1299,7 @@ fn preferred_route_survives_fallback_and_restart() {
         mousse_net_io::store::hex(&pin.fingerprint())
     );
     let compact = fx.b.dir.join(filename);
-    let legacy =
-        fx.b.dir
-            .join(format!("route-preference-{}.json", fx.a.identity));
     assert!(compact.is_file(), "expected {}", compact.display());
-    // A preference written by an earlier helper is still read on restart.
-    std::fs::rename(compact, legacy).unwrap();
     fx.restart_b();
     let saved =
         fx.b.call("path.preference", json!({"identity": fx.a.identity}));

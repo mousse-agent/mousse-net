@@ -153,7 +153,7 @@ fn a_mixed_ticket_is_inspected_in_order_with_no_traffic() {
     let a_end = Endpoint::init("jc-mix-a");
     let mut a = a_end.app("hostA", &[]);
     a.hello();
-    let invite = a.call("invite.create", json!({}));
+    let invite = a.call("invite.create", json!({"way": "lan"}));
     let (lan, lan_n) = counting_listener();
     let (tail, tail_n) = counting_listener();
     let (public, public_n) = counting_listener();
@@ -311,7 +311,7 @@ fn the_join_after_a_check_dials_only_automatic_and_approved_hints() {
     let a_end = Endpoint::init("jc-join-a");
     let mut a = a_end.app("hostA", &[]);
     a.hello();
-    let invite = a.call("invite.create", json!({}));
+    let invite = a.call("invite.create", json!({"way": "lan"}));
     let lan = format!("tcp://127.0.0.1:{}", closed_port());
     let (tail, tail_n) = counting_listener();
     let (public, public_n) = counting_listener();
@@ -383,7 +383,7 @@ fn refusals_come_before_any_traffic() {
         "wss://t.example/mousse-net/1".into(),
     ];
 
-    let in_person = a.call("invite.create", json!({}));
+    let in_person = a.call("invite.create", json!({"way": "lan"}));
     let ticket = with_routes(&in_person, &routes);
     // Pasted and not confirmed yet: inspected, and reported as needing its
     // host's device id confirmed (a join refuses it until then).
@@ -407,7 +407,9 @@ fn refusals_come_before_any_traffic() {
     assert_eq!(right["needs_confirm"], false, "{right}");
     assert_eq!(right["host_device"], host.as_str(), "{right}");
 
-    let own = b.app.call("invite.create", json!({"kind": "link"}));
+    let own = b
+        .app
+        .call("invite.create", json!({"kind": "link", "way": "lan"}));
     let reply = b.app.request(
         "join.check",
         json!({"ticket": own["uri"], "arrival": "link"}),
@@ -419,7 +421,7 @@ fn refusals_come_before_any_traffic() {
         .request("join.check", json!({"ticket": "AAAA", "arrival": "scan"}));
     assert_eq!(reply["error"], "bad_ticket", "{reply}");
 
-    let link = a.call("invite.create", json!({"kind": "link"}));
+    let link = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let mut expired = Ticket::from_fragment(link["uri"].as_str().unwrap()).unwrap();
     expired.routes = routes.clone();
     expired.expires_at = UnixTime(1_000);
@@ -465,7 +467,7 @@ fn a_relay_literal_the_dialler_refuses_is_forbidden() {
     let a_end = Endpoint::init("jc-rl-a");
     let mut a = a_end.app("hostA", &[]);
     a.hello();
-    let link = a.call("invite.create", json!({"kind": "link"}));
+    let link = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let (relay, relay_n) = counting_listener();
     let mut b = joiner("jc-rl-b", "");
     let hint = |endpoint: &str| {
@@ -535,7 +537,7 @@ fn a_spent_link_is_attempts_exhausted_on_the_check() {
     let mut b = b_end.app("peerB", &[]);
     b.hello();
     b.call("hello", json!({"proto": [1, 2]}));
-    let link = a.call("invite.create", json!({"kind": "link"}));
+    let link = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let inv = link["invitation"].as_str().unwrap().to_owned();
     let uri = link["uri"].as_str().unwrap().to_owned();
     let wrong = |code: &str| -> String {
@@ -595,7 +597,7 @@ fn a_pending_outcome_past_expiry_checks_as_the_join_does() {
     );
     b.hello();
     b.call("hello", json!({"proto": [1, 2]}));
-    let invite = a.call("invite.create", json!({}));
+    let invite = a.call("invite.create", json!({"way": "lan"}));
     let ticket = invite["uri"].as_str().unwrap().to_owned();
     let parsed = Ticket::from_fragment(&ticket).unwrap();
     let hash: String = parsed.hash().iter().map(|b| format!("{b:02x}")).collect();
@@ -657,7 +659,8 @@ fn a_pause_refuses_the_check_as_it_refuses_the_join() {
     let removed = p.b.call("grant.remove", json!({"grant": grant}));
     assert_eq!(removed["paused"], true);
     p.b.event("net.paused", |_| true);
-    let link = p.a.call("invite.create", json!({"kind": "link"}));
+    let link =
+        p.a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let reply = p.b.request(
         "join.check",
         json!({"ticket": link["uri"], "arrival": "link"}),

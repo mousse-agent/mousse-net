@@ -271,6 +271,8 @@ fn host_for(caller: &mut App, tag: &str) -> (Endpoint, App, u64) {
     let mut host = end.app(tag, &[]);
     host.hello();
     let joined = pair_apps(&mut host, caller);
+    // The caller comes in over SSH as well as on the LAN.
+    set_ways(&mut host, &caller.identity.clone(), &["lan", "ssh"]);
     (end, host, joined.a_conn)
 }
 
@@ -1009,6 +1011,7 @@ fn a_long_state_path_is_reached_by_its_relative_socket_name() {
     let mut b = b_end.app("longb", &[]);
     b.hello();
     pair_apps(&mut b, &mut a);
+    set_ways(&mut b, &a.identity.clone(), &["lan", "ssh"]);
     assert!(dir.join("control.json").exists());
     r.publish(&[(SEL, &dir, true)]);
     let route = resolve(&mut a, "box");
