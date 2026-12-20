@@ -238,6 +238,9 @@ async fn climb(shared: Arc<Shared>, pin: IdentityPublicKey, gen: u64) {
         let Some((on, current)) = path_way(&shared, from) else {
             return;
         };
+        // A preference edit after this policy read also supersedes any
+        // QUIC fallback the climb begins on the old preference.
+        let routes = super::RouteFence::Dial(shared.dial_route_generation(&pin));
         let preferred = super::path_choice::preference(&shared, &pin);
         if preferred != previous_preference || network != shared.net_gen() {
             network = shared.net_gen();
@@ -316,7 +319,7 @@ async fn climb(shared: Arc<Shared>, pin: IdentityPublicKey, gen: u64) {
                 // recovery does not wait for a background discovery attempt.
                 tokio::select! {
                     _ = current.closed() => continue,
-                    _ = try_cheaper(&shared, pin, from, gen, &record, local, &tries, on) => {}
+                    _ = try_cheaper(&shared, pin, from, (gen, routes), &record, local, &tries, on) => {}
                 }
                 Duration::from_millis(500)
             }
@@ -340,7 +343,7 @@ async fn try_cheaper(
     shared: &Arc<Shared>,
     pin: IdentityPublicKey,
     from: u64,
-    gen: u64,
+    (gen, routes): (u64, super::RouteFence),
     record: &PeerRecord,
     local: Search,
     tries: &[Way],
@@ -446,7 +449,7 @@ async fn try_cheaper(
         }
     }
     if tries.contains(&Way::Quic) {
-        match quic::attempt(shared, pin, from, gen, on, record).await {
+        match quic::attempt(shared, pin, from, (gen, routes), on, record).await {
             quic::Tried::Moved(no) => return Some(no),
             quic::Tried::Later => return None,
             quic::Tried::Failed => failed(&[Way::Quic]),

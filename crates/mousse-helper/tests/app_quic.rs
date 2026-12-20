@@ -51,7 +51,7 @@ fn setup_as(tag: &str, quic: &'static str, role: Option<&str>) -> Fx {
 /// last time: every punch and observation datagram B sends is dropped
 /// silently, as a firewall in its way would.
 fn setup_cut(tag: &str, extra: &[(&'static str, &'static str)]) -> Fx {
-    setup_full(tag, "1", None, false, extra, true, false)
+    setup_full(tag, "1", None, false, extra, true, false, false)
 }
 
 /// [`setup_as`]; with `enroll_late`, A pairs, restarts, and only then
@@ -64,13 +64,14 @@ fn setup_with(
     enroll_late: bool,
     extra: &[(&'static str, &'static str)],
 ) -> Fx {
-    setup_full(tag, quic, role, enroll_late, extra, false, false)
+    setup_full(tag, quic, role, enroll_late, extra, false, false, false)
 }
 
 /// [`setup_with`]; with `cut_from_start`, see [`setup_cut`]; with
 /// `a_ifaces`, A's last start reads its interface list from
 /// `<A's dir>/ifaces` (`MOUSSE_HELPER_INTERFACES_FILE`, debug builds),
-/// empty until the test writes it.
+/// empty until the test writes it. With `hold_publish`, B pauses before
+/// publishing a successful punch.
 #[allow(clippy::too_many_arguments)]
 fn setup_full(
     tag: &str,
@@ -80,6 +81,7 @@ fn setup_full(
     extra: &[(&'static str, &'static str)],
     cut_from_start: bool,
     a_ifaces: bool,
+    hold_publish: bool,
 ) -> Fx {
     let restart_a = !enroll_late;
     // The no-path case disables LAN and relay observation. Keep the
@@ -198,6 +200,10 @@ fn setup_full(
     }
     // With `a_ifaces`, A's list flaps from before B's first punch.
     let flapping = a_ifaces.then(|| flap(a_end.dir.join("ifaces")));
+    let hold = format!("quic-publish={}", b_end.dir.join("quic-publish").display());
+    if hold_publish {
+        raw.push(("MOUSSE_HELPER_TEST_HOLD", std::path::Path::new(&hold)));
+    }
     b = b_end.app_raw("peerB", &env, 0, &raw);
     b.hello();
     Fx {
@@ -325,6 +331,49 @@ fn a_relayed_session_moves_to_quic_with_streams_intact() {
         grew < 256 * 1024,
         "bulk went through the relay: it carried {grew} bytes"
     );
+}
+
+#[test]
+fn changing_route_preference_discards_a_punch_awaiting_publication() {
+    let mut fx = setup_full("qp", "1", None, false, &[], false, false, true);
+    let relayed = nth_up(&fx.b, 0);
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    let hold = fx.b.dir.join("quic-publish");
+    let done = hold.with_extension("done");
+    let a_id = fx.a.identity.clone();
+    let manual = json!({"way": "relay", "destination": fx.relay.destination()});
+    let check_edit = |b: &mut App, preference: Value| {
+        wait_until("the won QUIC punch is held before publication", || {
+            hold.exists()
+        });
+        let reply = b.call(
+            "path.preference",
+            json!({"identity": a_id, "preference": preference}),
+        );
+        assert_eq!(reply["preference"], preference, "{reply}");
+        std::fs::remove_file(&hold).unwrap();
+        wait_until("the held QUIC attempt returned", || done.exists());
+
+        let rtt = b.call("conn.rtt", json!({"conn": relayed["conn"]}));
+        assert!(rtt["ms"].is_u64(), "{rtt}");
+        let ups = b.events("conn.up");
+        assert!(
+            !ups.iter().any(|ev| ev["route"]["kind"] == "quic"),
+            "{ups:?}"
+        );
+        let reopens = b.events("path.reopen");
+        assert!(reopens.is_empty(), "{reopens:?}");
+        std::fs::remove_file(&done).unwrap();
+    };
+    check_edit(&mut fx.b, manual);
+
+    // With a preferred LAN route unavailable, the next climb may punch
+    // in fallback. Clearing that preference must also fence its result.
+    fx.b.call(
+        "path.preference",
+        json!({"identity": a_id, "preference": {"way": "lan"}}),
+    );
+    check_edit(&mut fx.b, Value::Null);
 }
 
 /// A relay enrolled into a running helper asks for observe tokens on its
@@ -774,6 +823,7 @@ fn a_flapping_link_local_only_interface_is_no_network_change() {
         &[("IFACE_POLL_MS", "100")],
         false,
         true,
+        false,
     );
     let relayed = nth_up(&fx.b, 0);
     assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");

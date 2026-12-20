@@ -1327,7 +1327,7 @@ pub(super) fn announce(
     shared: &Arc<Shared>,
     pin: IdentityPublicKey,
     from: u64,
-    gen: u64,
+    (peer, routes, network): (u64, super::RouteFence, u64),
     conn: Connection,
     route: Value,
     shown: &str,
@@ -1335,7 +1335,19 @@ pub(super) fn announce(
 ) -> Option<u64> {
     let role = super::pairing::role_text(&record.role);
     let fields = json!({"dir": "out", "role": role, "route": route});
-    let no = shared.add_outbound(conn, gen, fields).ok()?;
+    let no = shared
+        .publish(
+            conn,
+            false,
+            Some(peer),
+            super::PathPublication {
+                routes: Some(routes),
+                network: Some(network),
+                ..Default::default()
+            },
+            fields,
+        )
+        .ok()?;
     applog::line(format!(
         "moving {} from conn {from} to {shown} (conn {no})",
         short_id(&pin),
