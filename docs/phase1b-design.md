@@ -1184,7 +1184,7 @@ only). The app needs 1.1 for anything in 1b.
 |---|---|---|
 | A profile Mousse runs | `mousse-cli net-engine status`, `devices`, `invite [--link]`, `join <link>`, `remove <device>`, `addresses <device> <route>…`, `routes [--lan on\|off] [--tailnet on\|off] [--public h:p] [--tunnel url] [--port N] [--test]`, `ssh add <target> [--profile <selector>\|--new <label>]` | the daemon's owner-only IPC (`src/cli/daemonClient.ts:66`), the same service methods as the UI, journals included |
 | The same, run over SSH | `mousse-cli net-engine ssh` (§3.4) | the same, with `disableAutoStart` |
-| A standalone `serve` (headless, no app) | `mousse-helper invite [--link]`, `join`, `peers`, `grants`, `remove`, `term`, plus new `serve --ws-port N --public h:p --tunnel url --no-lan` and `routes test` | `ipc.rs` |
+| A standalone `serve` (headless, no app) | `mousse-helper invite --way <way> [--link]`, `join`, `peers`, `grants`, `remove`, `term`, plus new `serve --ws-port N --public h:p --no-lan` and `routes test` (the `--tunnel url` flag planned here was later removed: tunnels come from `routes.json` or the app's managed tunnel) | `ipc.rs` |
 | A profile Mousse runs, over SSH | `mousse-helper pipe --profile <selector>` | `ipc.rs` |
 
 - **Typing the code.** `join` reads the code from the terminal, never from
@@ -1354,9 +1354,9 @@ written.
 - `store.rs`: SSH route details in `PeerRecord`; `approvals.json`; the
   kind-2 completion records in `joins/`.
 - `mousse-helper`:
-  - `serve.rs`: the `ws` listener, `--ws-port`, `--public`, `--tunnel`,
-    `--no-lan`, per-address binding, the app-mode IPC listener (pipe and
-    status), and `routes.json` read at start;
+  - `serve.rs`: the `ws` listener, `--ws-port`, `--public`, `--no-lan`
+    (`--tunnel` was later removed), per-address binding, the app-mode IPC
+    listener (pipe and status), and `routes.json` read at start;
   - `ipc.rs`: the bounded line reader and the buffer-keeping handoff;
   - new `pipe.rs` (the remote `pipe` command, the marker, `--profile`,
     ending when the helper closes);
@@ -1794,7 +1794,7 @@ E = engine repo (`phase-1b`), M = Mousse (`net-engine-1b`).
 | S1 | E | **Pipe spike.** System `ssh` through the constrained config against the `russh` server on all three OSes. Spaces in the state path and in `UserKnownHostsFile` on Windows OpenSSH. A 150-byte macOS socket path. A login-shell preamble. A key logon in a non-interactive Windows context (a batch logon through Task Scheduler) reaching a GUI-session helper's named pipe, and the remote process exiting when the session is killed. The `cmd` form on Windows. | go or no-go for §3.3 and for Windows remotes; results recorded in §16 |
 | S2 | E | **Route-policy spike.** Resolve-then-dial through a `TcpStream` handed to rustls and `tokio-tungstenite` (SNI by name, TCP by classified address). A bounded search with 16 dead candidates, timed. A cloudflared quick tunnel to a loopback ws listener on the Mac, observed once and never in a check. | numbers for §13.3 defaults; recorded in §16 |
 | E7 | E | Route kinds and the `wss` grammar (spec and vectors); allowlist `classify`; the §1.3 source and approval policy (`join {approved}`, `approvals.json`, the upgrade rule, `approvals.list`); resolve-then-dial; the bounded tiered dial filtered by approvals, `last_route` included; the route cache generation; pipe-generic joins; `routes.json` read at start, per-address binding and `restart_needed`; `routes.test` | `phase1b.routes`; `ticket.json` vectors; `phase1a.discovery` still passing with its `public-routes` control |
-| E8 | E | `WsPipe` client and server, the loopback listener, `--ws-port`, `--tunnel`; the debug-only extra root; the tunnel stand-in | `phase1b.ws` |
+| E8 | E | `WsPipe` client and server, the loopback listener, `--ws-port` (and `--tunnel`, later removed); the debug-only extra root; the tunnel stand-in | `phase1b.ws` |
 | E9 | E | `SshPipe`; `ssh.resolve`, `ssh.probe` with kept key bytes, `ssh.trust`, `ssh.run`, `ssh.forget`; the constrained config with the kept `ssh -G` options, and atomic rotation; marker and preamble; the window per resolved host and port; the remote `pipe --profile`, the buffer-keeping handoff and ending when the helper closes; the app-mode IPC listener (pipe and status); the `russh` test server | `phase1b.ssh` |
 | E10 | E | Admission: per-kind pools at accept, the slot and fence on a re-pair from live, the bounded IPC reader, ws upgrade caps, slots through join-only until the invitation ends, the admission fence in `Host` at gate registration and enrollment, tighten-only limits | `phase1b.admission` |
 | E11 | E | Send link in app mode: `invite.create {kind: link}`, `invite.code`, `join` arrival, `approved` and code, the code channel, kind 2 off the consented path and late recovery only from a genuine pending record; completion records only for a `PAIRED` of the ticket, with the full peer and approval writes, replayed by `join.status` under the peers lock and dropped on removal; `settle_stored` on disk; `join.ack`; protocol 1.1 | `phase1b.send-link`; Phase 0 `pairing_e2e` unchanged |
