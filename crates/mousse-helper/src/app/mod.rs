@@ -95,6 +95,7 @@ const PROTO: (u64, u64) = (1, 2);
 /// reads this list before it sends one.
 pub const FEATURES: &[&str] = &[
     "path-choice",
+    "path-callback",
     "invite-way",
     "route-readiness",
     "join-probe",
@@ -304,6 +305,7 @@ enum Rx {
 enum RouteFence {
     Search(u64),
     Dial(u64),
+    KeeperDial(u64),
 }
 
 #[derive(Default)]
@@ -325,6 +327,8 @@ struct ConnEntry {
     reopen: bool,
     /// Inbound: the caller has opened a stream, so the host may open one.
     caller_opened: bool,
+    /// The app completed its reverse session hello on this inbound path.
+    callback_ready: bool,
     /// Outbound through a relay: the route, for its bulk companion.
     via: Option<mousse_net_core::relay_endpoint::RelayRoute>,
     /// The class of its route as `conn.up` named it (`lan`, `tailnet`, ...).
@@ -962,8 +966,10 @@ impl Shared {
                 RouteFence::Search(generation) => {
                     self.caller.route_generation(&identity) != generation
                 }
-                RouteFence::Dial(generation) => {
+                RouteFence::Dial(generation) | RouteFence::KeeperDial(generation) => {
                     core.dial_route_gen.get(&identity).copied().unwrap_or(0) != generation
+                        || (matches!(routes, RouteFence::KeeperDial(_))
+                            && paths::callback_ready(self, &core, &identity))
                 }
             }) || path
                 .network
@@ -1006,6 +1012,7 @@ impl Shared {
                 inbound,
                 reopen,
                 caller_opened: false,
+                callback_ready: false,
                 via: path.via,
                 class: fields
                     .pointer("/route/class")
@@ -1092,6 +1099,9 @@ impl Shared {
         self.queued(&core);
         drop(core);
         relay::conn_gone(self, no);
+        if entry.callback_ready {
+            self.keep.callback_changed(entry.identity);
+        }
         if !entry.inbound {
             if entry.reopen {
                 self.select.wake.notify_waiters();
@@ -1400,6 +1410,10 @@ impl Shared {
                 } else {
                     tokio::spawn(path_choice::preference_op(self.clone(), id, map.take()));
                 }
+            }
+            "path.callback" => {
+                let reply = paths::set_callback(self, &mut core, &id, &map);
+                self.reply(&mut core, reply);
             }
             "path.reopened" => {
                 let reply = changes::reopened(self, &mut core, &id, &map);

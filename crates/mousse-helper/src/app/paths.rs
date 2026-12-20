@@ -975,6 +975,7 @@ pub struct Dialled {
 pub struct Keep {
     locks: Mutex<HashMap<IdentityPublicKey, Arc<tokio::sync::Mutex<()>>>>,
     kicks: mpsc::UnboundedSender<Kick>,
+    callbacks_changed: tokio::sync::Notify,
     /// Per host: how many dials have ended, and how the last one failed.
     ends: Mutex<HashMap<IdentityPublicKey, (u64, Option<Failure>)>>,
 }
@@ -1004,6 +1005,7 @@ impl Keep {
             Self {
                 locks: Mutex::default(),
                 kicks,
+                callbacks_changed: tokio::sync::Notify::new(),
                 ends: Mutex::default(),
             },
             receiver,
@@ -1034,9 +1036,70 @@ impl Keep {
         *entry = (entry.0 + 1, failure);
     }
 
+    /// Recheck availability both while waiting and during a keeper dial.
+    pub(super) fn callback_changed(&self, pin: IdentityPublicKey) {
+        self.callbacks_changed.notify_waiters();
+        self.kick(Kick::Reset(Some(pin)));
+    }
+
     /// Queue work for the keeper, including the first hello before it runs.
     pub fn kick(&self, kick: Kick) {
         let _ = self.kicks.send(kick);
+    }
+}
+
+/// The app has proved that this inbound direct path can carry calls back.
+pub(super) fn set_callback(
+    shared: &Shared,
+    core: &mut super::Core,
+    id: &Value,
+    map: &Map<String, Value>,
+) -> Value {
+    let (Some(no), Some(ready)) = (
+        map.get("conn").and_then(Value::as_u64),
+        map.get("ready").and_then(Value::as_bool),
+    ) else {
+        return error(id, "bad_request", "path.callback needs conn and ready");
+    };
+    let Some(entry) = core.conns.get_mut(&no).filter(|e| !e.conn.is_closing()) else {
+        return error(id, "no_conn", "no such live connection");
+    };
+    if !entry.inbound
+        || !(entry.quic || matches!(entry.class.as_deref(), Some("lan" | "tailnet" | "public")))
+        || entry.conn.minor().is_none()
+        || !entry.conn.status().is_live()
+    {
+        return error(
+            id,
+            "bad_route",
+            "path.callback needs an inbound direct path",
+        );
+    }
+    if entry.callback_ready != ready {
+        entry.callback_ready = ready;
+        shared.keep.callback_changed(entry.identity);
+    }
+    json!({"re": id, "ready": ready})
+}
+
+/// Checked under the core lock to serialize readiness, preference and publication.
+pub(super) fn callback_ready(shared: &Shared, core: &super::Core, pin: &IdentityPublicKey) -> bool {
+    let gen = core.peer_gen.get(pin).copied().unwrap_or(0);
+    core.conns
+        .values()
+        .any(|e| e.identity == *pin && e.gen == gen && e.callback_ready && !e.conn.is_closing())
+        && super::path_choice::preference(shared, pin).is_none()
+}
+
+async fn wait_for_callback(shared: &Shared, pin: &IdentityPublicKey) {
+    loop {
+        let changed = shared.keep.callbacks_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if callback_ready(shared, &super::lock(&shared.core), pin) {
+            return;
+        }
+        changed.await;
     }
 }
 
@@ -1198,11 +1261,13 @@ pub async fn dial(
     if shared.removal.is_paused() {
         return Err(DialError::Paused);
     }
-    let fence = (
-        gen,
-        super::RouteFence::Dial(shared.dial_route_generation(&pin)),
-        shared.net_gen(),
-    );
+    let route_gen = shared.dial_route_generation(&pin);
+    let routes = if fresh {
+        super::RouteFence::Dial(route_gen)
+    } else {
+        super::RouteFence::KeeperDial(route_gen)
+    };
+    let fence = (gen, routes, shared.net_gen());
     let record = find_peer(shared, &pin)?;
     if super::path_choice::preference(shared, &pin).is_none() {
         if let Some(conn) = live_tunnel(shared, &pin) {
@@ -1523,6 +1588,8 @@ pub(crate) enum DialState {
 pub(crate) enum DialEnd {
     /// It found a path, or one was up already.
     Up,
+    /// A ready inbound callback displaced the dial.
+    Callback,
     /// The host refused this device ([`refused`]).
     Refused,
     /// The host shares no version with this computer.
@@ -1636,6 +1703,9 @@ impl DialState {
                         },
                         A::None,
                     ),
+                    // If the callback was lost before this result arrived,
+                    // the next look can start recovery immediately.
+                    DialEnd::Callback => (reset, A::None),
                     DialEnd::Refused if !changed => (Self::Parked, A::Report(None)),
                     // Refused before something changed: try again at once.
                     DialEnd::Refused => (reset, A::Report(Some(Duration::ZERO))),
@@ -1721,7 +1791,7 @@ fn refused(e: &NetError, shared: &Shared, pin: &IdentityPublicKey) -> bool {
     ) && !automatic(shared, pin)
 }
 
-/// Keep one outbound path to every paired host (§6). Runs from the first
+/// Keep a path for calls to every paired host (§6). Runs from the first
 /// `hello` until the channel ends.
 pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedReceiver<Kick>) {
     let limits = shared.limits;
@@ -1730,7 +1800,7 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
         longest: crate::limits::ms(limits.keep_retry_max_ms()),
     };
     let (done_tx, mut done) =
-        mpsc::unbounded_channel::<(IdentityPublicKey, u64, Result<(), NetError>)>();
+        mpsc::unbounded_channel::<(IdentityPublicKey, u64, Result<DialEnd, NetError>)>();
     let mut hosts: HashMap<IdentityPublicKey, DialState> = HashMap::new();
     let mut attempts: u64 = 0;
     // Other background work can signal before the app completes hello.
@@ -1756,7 +1826,8 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
                 if state.due().is_none_or(|due| now < due) {
                     continue;
                 }
-                let has_path = !outbound(&shared, &pin).is_empty();
+                let has_path = !outbound(&shared, &pin).is_empty()
+                    || callback_ready(&shared, &super::lock(&shared.core), &pin);
                 let (state, action) =
                     state.step(DialEvent::Look { has_path }, now, waits, attempts + 1);
                 hosts.insert(pin, state);
@@ -1766,10 +1837,20 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
                 attempts = attempt;
                 let (shared, done_tx) = (shared.clone(), done_tx.clone());
                 tokio::spawn(async move {
-                    // Paused or forgotten meanwhile: nothing to report.
-                    let result = match dial(&shared, pin, false).await {
-                        Err(DialError::Failed(e)) => Err(e),
-                        _ => Ok(()),
+                    let result = tokio::select! {
+                        biased;
+                        () = wait_for_callback(&shared, &pin) => Ok(DialEnd::Callback),
+                        result = dial(&shared, pin, false) => {
+                            if callback_ready(&shared, &super::lock(&shared.core), &pin) {
+                                Ok(DialEnd::Callback)
+                            } else {
+                                // Paused or forgotten meanwhile: nothing to report.
+                                match result {
+                                    Err(DialError::Failed(e)) => Err(e),
+                                    _ => Ok(DialEnd::Up),
+                                }
+                            }
+                        }
                     };
                     let _ = done_tx.send((pin, attempt, result));
                 });
@@ -1815,7 +1896,7 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
             Some((pin, attempt, result)) = done.recv() => {
                 let Some(state) = hosts.get(&pin).copied() else { continue };
                 let end = match &result {
-                    Ok(()) => DialEnd::Up,
+                    Ok(end) => *end,
                     Err(e) if refused(e, &shared, &pin) => DialEnd::Refused,
                     Err(NetError::Version { .. }) => DialEnd::Version,
                     Err(_) => DialEnd::Failed,

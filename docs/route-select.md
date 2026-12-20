@@ -56,6 +56,21 @@ route to find public addresses; add a relay route too".
   shows offline and the loop tries again as each backoff ends.
 - A network change makes every way due again.
 
+Under Automatic, an inbound LAN, Tailscale, public TCP or direct QUIC
+connection can cover the keeper's outbound calls. This requires the
+desktop to confirm that its reverse app session is ready. Transport
+authentication and a two-way wire session alone do not prove the peer
+serves app calls back. Closing the connection or withdrawing readiness
+wakes the keeper immediately. The rule also applies while a keeper dial
+is in progress. Explicit route preferences and explicit helper dials
+still use their usual routing.
+
+The helper advertises the `path-callback` app-channel feature.
+`path.callback {conn, ready}` returns `{ready}`. Send `ready: true` after
+the reverse app session's hello succeeds on the inbound direct connection.
+Send `ready: false` if that session becomes unusable while the connection
+is open. The helper clears readiness automatically on `conn.down`.
+
 Both ends speak the newest wire minor only (`PROTOCOL_MINOR_VERSION`); nothing older is kept.
 
 ## Desktop route preference

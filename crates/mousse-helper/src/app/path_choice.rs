@@ -141,6 +141,7 @@ fn save(
         entry.conn.close(mousse_net_core::ErrorCode::Cancelled);
     }
     shared.select.wake.notify_waiters();
+    shared.keep.callback_changed(*pin);
     result.map(|()| shared.caller.route_generation(pin))
 }
 
