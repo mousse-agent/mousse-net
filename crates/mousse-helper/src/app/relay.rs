@@ -2389,7 +2389,15 @@ impl RouteTries {
         };
         let mut pipe = match pipe {
             Ok(p) => p,
-            Err(e) => return Some(Err(NetError::Relay(e))),
+            Err(e) => {
+                let path = if addr.front.is_some() {
+                    "front"
+                } else {
+                    "direct"
+                };
+                applog::line(format!("relay dial failed via {path}: {}", e.word()));
+                return Some(Err(NetError::Relay(e)));
+            }
         };
         let token = pipe.take_observe_token();
         // Step 1, `HELLO` and the host's answer share one dial limit.
