@@ -56,3 +56,28 @@ route to find public addresses; add a relay route too".
 - A network change makes every way due again.
 
 Both ends speak the newest wire minor only (`PROTOCOL_MINOR_VERSION`); nothing older is kept.
+
+## Desktop route preference
+
+The helper advertises the `path-choice` app-channel feature. The desktop
+keeps the pairing that requested activation associated with the returned
+connection number.
+
+- `path.try {identity, way, address?, destination?, activate}`. Use
+  `way: "lan"` for same-network discovery or an exact approved LAN address,
+  `way: "direct"` with a canonical approved address, or `way: "relay"` with
+  an approved relay destination. With `activate: false`, the reply contains
+  `{route, ms}`. The helper measures an authorized session on a separate
+  caller and closes it after measurement. With `activate: true`, the helper
+  saves the preference and the reply also contains `conn` on success.
+- `path.preference {identity}` returns `{preference}`. Pass a route target
+  as `preference` to set it, or pass `null` to clear it. The preference
+  belongs to this profile and peer identity. It survives a helper restart
+  or a failed path.
+- Dial and renewal try the preferred route before falling back to the
+  automatic order. While a fallback carries traffic, the helper retries
+  the preferred route. A replacement becomes current when the desktop
+  finishes the pairing's handoff and acknowledges `path.reopened`.
+
+Measured RTT is informational. The automatic order uses the costs above,
+including Direct QUIC when discovery through a relay is available.

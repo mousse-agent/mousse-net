@@ -182,6 +182,8 @@ struct Case {
     /// Before B starts again, the proxy stops passing anything: A can only
     /// be reached through the relay.
     direct_cut: bool,
+    /// Both helpers can move their wall clocks to renewal.
+    manual_clock: bool,
     /// B lists its interfaces from this file (`MOUSSE_HELPER_INTERFACES_FILE`),
     /// so a test can change B's network.
     interfaces: Option<std::path::PathBuf>,
@@ -197,6 +199,7 @@ fn setup_case(tag: &str, case: Case) -> Fx {
         relay_silent,
         remove_grant,
         direct_cut,
+        manual_clock,
         interfaces,
     } = case;
     let relay = Relay::start();
@@ -228,7 +231,11 @@ fn setup_case(tag: &str, case: Case) -> Fx {
     a.kill();
     let mut env = FAST.to_vec();
     env.extend_from_slice(&a_env);
-    a = a_end.app("hostA", &env);
+    let mut hooks = Vec::new();
+    if manual_clock {
+        hooks.push(("MOUSSE_HELPER_MANUAL_CLOCK", std::path::Path::new("1")));
+    }
+    a = a_end.app_raw("hostA", &env, 0, &hooks);
     let hello = a.hello();
     let port = hello["port"].as_u64().unwrap();
     wait_until("A registered again", || {
@@ -281,7 +288,7 @@ fn setup_case(tag: &str, case: Case) -> Fx {
         env.push(("TEST_CLASS_MAP", map));
     }
     env.extend_from_slice(&b_env);
-    let mut files = Vec::new();
+    let mut files = hooks;
     if let Some(file) = &interfaces {
         env.push(("IFACE_POLL_MS", "100"));
         files.push(("MOUSSE_HELPER_INTERFACES_FILE", file.as_path()));
@@ -985,4 +992,107 @@ fn allowing_a_removed_relay_again_lifts_its_tombstone() {
     );
     assert!(allowed.get("error").is_none(), "{allowed}");
     assert_eq!(approvals(&mut fx.b), ["manifest"]);
+}
+
+/// A probe can complete while an existing route change waits for the app.
+#[test]
+fn a_route_probe_leaves_the_pending_handoff_intact() {
+    let mut fx = setup_case(
+        "rchoice-probe",
+        Case {
+            manual_clock: true,
+            ..Case::default()
+        },
+    );
+    let lan = nth_up(&fx.b, 0)["conn"].as_u64().unwrap();
+    let destination = fx._relay.destination();
+    let candidate = fx.b.call(
+        "path.try",
+        json!({"identity": fx.a.identity, "way": "relay", "destination": destination, "activate": true}),
+    );
+    let relay = candidate["conn"]
+        .as_u64()
+        .expect("relay activation returns a candidate");
+    let probe = fx.b.call(
+        "path.try",
+        json!({"identity": fx.a.identity, "way": "lan", "address": fx.proxy.route, "activate": false}),
+    );
+    assert!(probe["ms"].is_u64(), "{probe}");
+    assert_eq!(probe["route"]["address"], fx.proxy.route);
+    assert!(probe.get("conn").is_none(), "{probe}");
+    let refused = fx.b.request(
+        "path.try",
+        json!({"identity": fx.a.identity, "way": "direct", "address": "tcp://127.0.0.1:2", "activate": false}),
+    );
+    assert!(refused.get("error").is_some(), "{refused}");
+    fx.b.call("path.reopened", json!({"conn": relay}));
+    let old = fx.b.event("conn.down", |event| event["conn"] == lan);
+    assert_eq!(old["reason"], "path_replaced", "{old}");
+    carry(&mut fx.b, relay, &mut fx.a, b"relay remains usable");
+    let live = fx.b.event("conn.up", |event| event["conn"] == relay);
+    let now = fx.b.call("test.clock", json!({}))["now"].as_i64().unwrap();
+    let limits = mousse_net_core::Limits::DEFAULT;
+    let due = live["deadline"].as_i64().unwrap()
+        - limits.clock_skew_secs() as i64
+        - limits.renew_lead_secs() as i64;
+    for app in [&mut fx.a, &mut fx.b] {
+        app.call("test.clock", json!({"advance_secs": due - now}));
+    }
+    let renewed = fx.b.event("path.reopen", |event| event["from"] == relay);
+    let up =
+        fx.b.event("conn.up", |event| event["conn"] == renewed["conn"]);
+    assert_eq!(up["route"]["destination"], destination, "{up}");
+    fx.b.call("path.reopened", json!({"conn": up["conn"]}));
+    carry(
+        &mut fx.b,
+        up["conn"].as_u64().unwrap(),
+        &mut fx.a,
+        b"preferred relay renewed",
+    );
+    let cleared = fx.b.call(
+        "path.preference",
+        json!({"identity": fx.a.identity, "preference": null}),
+    );
+    assert!(cleared["preference"].is_null(), "{cleared}");
+    let automatic =
+        fx.b.event("path.reopen", |event| event["from"] == up["conn"]);
+    let automatic =
+        fx.b.event("conn.up", |event| event["conn"] == automatic["conn"]);
+    assert_eq!(automatic["route"]["class"], "lan", "{automatic}");
+    fx.b.call("path.reopened", json!({"conn": automatic["conn"]}));
+}
+
+/// A preferred direct route is retried after a fallback and stays selected
+/// across a helper restart.
+#[test]
+fn preferred_route_survives_fallback_and_restart() {
+    let mut fx = setup("rchoice-fallback", Duration::ZERO, None);
+    let lan = nth_up(&fx.b, 0)["conn"].as_u64().unwrap();
+    let preference = json!({"way":"direct", "address":fx.proxy.route});
+    fx.b.call(
+        "path.preference",
+        json!({"identity": fx.a.identity, "preference": preference}),
+    );
+    fx.proxy.cut();
+    fx.b.event("conn.down", |event| event["conn"] == lan);
+    let fallback = nth_up(&fx.b, 1);
+    assert_eq!(fallback["route"]["kind"], "relay", "{fallback}");
+    carry(
+        &mut fx.b,
+        fallback["conn"].as_u64().unwrap(),
+        &mut fx.a,
+        b"fallback",
+    );
+    fx.proxy.restore();
+    let next =
+        fx.b.event("path.reopen", |event| event["from"] == fallback["conn"]);
+    let up = fx.b.event("conn.up", |event| event["conn"] == next["conn"]);
+    assert_eq!(up["route"]["address"], fx.proxy.route, "{up}");
+    fx.b.call("path.reopened", json!({"conn": up["conn"]}));
+    fx.restart_b();
+    let saved =
+        fx.b.call("path.preference", json!({"identity": fx.a.identity}));
+    assert_eq!(saved["preference"], preference);
+    let again = nth_up(&fx.b, 0);
+    assert_eq!(again["route"]["address"], fx.proxy.route, "{again}");
 }
