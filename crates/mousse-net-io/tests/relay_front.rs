@@ -167,6 +167,69 @@ fn via(front: SocketAddr) -> RelayAddr {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_direct_handshake_leaves_time_to_register_through_front() {
+    use mousse_net_core::relay::Class;
+    use mousse_net_io::relay::dial_call_with_limits;
+
+    // Accept TCP but never serve TLS. Neither REGISTER nor CALL can have
+    // reached the relay, so retrying with a JOIN tag cannot help.
+    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = RelayAddr {
+        addr: stalled.local_addr().unwrap(),
+        name: None,
+        front: None,
+        udp_ip: None,
+    };
+    let (dir, relay) = start_relay(0).await;
+    let front = start_front(relay.local_addr).await;
+    let id = relay.relay_id;
+    let key = Arc::new(RelayClientKey::new(SoftwareKey::generate(&mut os_rng())));
+    dir.update(now(), |l| {
+        l.authorized.push(AuthorizedKey::listed(key.fingerprint()))
+    })
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let total = Duration::from_secs(10);
+    let connect = Duration::from_millis(100);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let registration = TargetLink::register_with_connect_limit(
+            &addr,
+            id,
+            key.clone(),
+            Proof::Register,
+            total,
+            connect,
+        )
+        .await;
+        assert!(matches!(registration, Err(RelayError::Timeout)));
+        let call = dial_call_with_limits(
+            &addr,
+            id,
+            key.handle(&id),
+            &key,
+            Class::Interactive,
+            (total, connect),
+            false,
+        )
+        .await;
+        assert!(matches!(call, Err(RelayError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut));
+    })
+    .await
+    .expect("outer handshakes consumed the full dial budget");
+    let target = TargetLink::register_with_connect_limit(
+        &via(front),
+        id,
+        key.clone(),
+        Proof::Register,
+        total,
+        total,
+    )
+    .await
+    .expect("same registration through the front");
+    assert_eq!(target.handle(), key.handle(&id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_target_registers_through_a_front_on_version_1() {
     let (dir, relay) = start_relay(0).await;
     let front = start_front(relay.local_addr).await;
