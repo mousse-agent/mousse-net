@@ -488,6 +488,15 @@ fn current_endpoints(shared: &Shared, relay: &mut HostedRelay) {
     }
 }
 
+fn demote_registration(end: &RelayError, age: Duration) -> bool {
+    matches!(end, RelayError::Timeout)
+        || (age < Duration::from_secs(60)
+            && matches!(
+                end,
+                RelayError::Io(_) | RelayError::Unreachable | RelayError::Closed(None)
+            ))
+}
+
 // A successful REGISTER followed by a rapid disconnect is not a
 // healthy path. Do not overwrite a newer choice from another session.
 fn after_drop(
@@ -934,15 +943,7 @@ async fn registration(
                     &mut token,
                 )
                 .await;
-                if started.elapsed() < Duration::from_secs(60)
-                    && matches!(
-                        end,
-                        RelayError::Io(_)
-                            | RelayError::Unreachable
-                            | RelayError::Timeout
-                            | RelayError::Closed(None)
-                    )
-                {
+                if demote_registration(&end, started.elapsed()) {
                     let mut prefs = guard(&shared.relay.preferred);
                     if let Some(next) = after_drop(&endpoints(&relay), prefs.get(&id), &used) {
                         prefs.insert(id, next);
@@ -1009,6 +1010,18 @@ fn keep_token(shared: &Shared, relay: &HostedRelay, salt: &str, token: &Admissio
     });
 }
 
+fn registration_attempts(
+    ordered: &[RelayEndpoint],
+) -> std::collections::VecDeque<(usize, RelayEndpoint, bool)> {
+    let last_front = ordered.iter().rposition(|e| e.front.is_some());
+    ordered
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(i, e)| (i, e, last_front.is_some_and(|f| i < f)))
+        .collect()
+}
+
 async fn register(
     shared: &Shared,
     relay: &HostedRelay,
@@ -1020,7 +1033,9 @@ async fn register(
     let mut last = RelayError::Unreachable;
     let all = endpoints(relay);
     let start = preferred_start(&all, guard(&shared.relay.preferred).get(&id));
-    for (offset, endpoint) in endpoint_order(&all, start).into_iter().enumerate() {
+    let ordered = endpoint_order(&all, start);
+    let mut attempts = registration_attempts(&ordered);
+    while let Some((offset, endpoint, mut short)) = attempts.pop_front() {
         let index = (start % all.len() + offset) % all.len();
         let path = if endpoint.front.is_some() {
             "front"
@@ -1049,7 +1064,7 @@ async fn register(
                 token: token.clone(),
                 threshold,
             };
-            let connect = super::connect_budget(&endpoint, all.iter().any(|e| e.front.is_some()));
+            let connect = super::connect_budget(&endpoint, short);
             match TargetLink::register_with_connect_limit(
                 &addr,
                 id,
@@ -1068,6 +1083,10 @@ async fn register(
                     return Ok((link.with_observe(shared.quic.puncher().is_some()), endpoint));
                 }
                 Err(e) => {
+                    if connect < super::dial_within() && matches!(e, RelayError::Timeout) {
+                        attempts.push_back((offset, endpoint.clone(), false));
+                        short = false;
+                    }
                     applog::line(format!(
                         "hosted relay registration failed on {path} endpoint {index}: {}",
                         e.word()
@@ -1387,6 +1406,18 @@ mod tests {
     }
 
     #[test]
+    fn idle_timeout_demotes_even_an_established_registration() {
+        assert!(demote_registration(
+            &RelayError::Timeout,
+            Duration::from_secs(61)
+        ));
+        assert!(!demote_registration(
+            &RelayError::Unreachable,
+            Duration::from_secs(61)
+        ));
+    }
+
+    #[test]
     fn endpoint_order_rotates_starting_endpoint() {
         let direct = RelayEndpoint::parse("208.84.103.64:7443").unwrap();
         let front = RelayEndpoint::parse("wss://front.example:443/relay-a").unwrap();
@@ -1400,6 +1431,13 @@ mod tests {
         assert_eq!(preferred_start(&all, Some(&front)), 1);
         assert_eq!(preferred_start(&all[..1], Some(&front)), 0);
         assert_eq!(preferred_start(&all, None), 0);
+        let mut attempts = registration_attempts(&all);
+        let (i, endpoint, short) = attempts.pop_front().unwrap();
+        assert!(short);
+        attempts.push_back((i, endpoint, false));
+        assert_eq!(attempts.pop_front(), Some((1, front.clone(), false)));
+        assert_eq!(attempts.pop_front(), Some((0, direct.clone(), false)));
+        assert!(!registration_attempts(&endpoint_order(&all, 1))[1].2);
         assert_eq!(endpoint_order(&all, 0), vec![direct.clone(), front.clone()]);
         assert_eq!(endpoint_order(&all, 1), vec![front.clone(), direct.clone()]);
         assert_eq!(endpoint_order(&all, 2), vec![direct, front]);

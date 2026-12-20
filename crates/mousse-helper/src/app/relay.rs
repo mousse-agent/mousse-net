@@ -2262,6 +2262,17 @@ impl Candidate {
     }
 }
 
+fn direct_probes(routes: Vec<Candidate>, relay: RelayId) -> Vec<RelayEndpoint> {
+    let mut targets = Vec::new();
+    for c in routes {
+        let endpoint = c.route.endpoint;
+        if c.route.relay == relay && endpoint.front.is_none() && !targets.contains(&endpoint) {
+            targets.push(endpoint);
+        }
+    }
+    targets
+}
+
 // Only published outbound paths run this future. Closing the session
 // cancels it, including an in-flight resolve or pinned handshake.
 pub(super) async fn probe_outbound(shared: &Shared, no: u64, pin: &IdentityPublicKey) {
@@ -2277,29 +2288,24 @@ pub(super) async fn probe_outbound(shared: &Shared, no: u64, pin: &IdentityPubli
         if guard(&shared.relay.preferred).get(&via.relay) != Some(&via.endpoint) {
             return;
         }
-        let Some(direct) = candidates(shared, pin)
-            .into_iter()
-            .map(|c| c.route)
-            .find(|r| r.relay == via.relay && r.endpoint.front.is_none())
-        else {
-            return;
-        };
-        let Ok(addrs) = resolve(shared.caller.addr_policy(), &direct.endpoint, false).await else {
-            continue;
-        };
-        for addr in addrs {
-            if !approved(shared, pin, &direct.endpoint.destination()) {
-                return;
-            }
-            if mousse_net_io::relay::RelayLink::connect(&addr, via.relay, dial_within())
-                .await
-                .is_ok()
-            {
-                let mut prefs = guard(&shared.relay.preferred);
-                if prefs.get(&via.relay) == Some(&via.endpoint) {
-                    prefs.insert(via.relay, direct.endpoint);
+        for direct in direct_probes(candidates(shared, pin), via.relay) {
+            let Ok(addrs) = resolve(shared.caller.addr_policy(), &direct, false).await else {
+                continue;
+            };
+            for addr in addrs {
+                if !approved(shared, pin, &direct.destination()) {
+                    break;
                 }
-                return;
+                if mousse_net_io::relay::RelayLink::connect(&addr, via.relay, dial_within())
+                    .await
+                    .is_ok()
+                {
+                    let mut prefs = guard(&shared.relay.preferred);
+                    if prefs.get(&via.relay) == Some(&via.endpoint) {
+                        prefs.insert(via.relay, direct);
+                    }
+                    return;
+                }
             }
         }
     }
@@ -2660,7 +2666,18 @@ impl RelayTries {
             };
             match route.next(shared, pin).await {
                 Some(Ok(relayed)) => return Ok(relayed),
-                Some(Err(e)) => self.failed(e)?,
+                Some(Err(e)) => {
+                    if route.front_available
+                        && matches!(&e, NetError::Relay(RelayError::Io(err)) if err.kind() == std::io::ErrorKind::TimedOut)
+                    {
+                        // Retry once after all fronts, with the original budget.
+                        let mut pending: Vec<_> = self.candidates.by_ref().collect();
+                        pending.push(route.candidate.clone());
+                        self.candidates = pending.into_iter();
+                        route.front_available = false;
+                    }
+                    self.failed(e)?;
+                }
                 None => {
                     self.current = None;
                     let e = std::mem::replace(
@@ -3683,6 +3700,10 @@ mod tests {
             candidate(2, direct.clone()),
             candidate(2, front.clone()),
         ];
+        let second = RelayEndpoint::parse("208.84.103.64:2288").unwrap();
+        let mut probes = routes.to_vec();
+        probes.push(candidate(2, second.clone()));
+        assert_eq!(direct_probes(probes, id), vec![direct.clone(), second]);
         prefer_working(&mut routes, &HashMap::from([(id, front.clone())]));
         assert_eq!(routes[0].route.handle, [1; 32]);
         assert_eq!(routes[1].route.endpoint, front);
