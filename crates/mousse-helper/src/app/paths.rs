@@ -518,7 +518,11 @@ pub(super) fn publish_reached(
     }
     let no = shared.add_path(conn, fence, relay, fields).ok()?;
     let mut core = super::lock(&shared.core);
-    if core.conns.get(&no).is_some_and(|entry| entry.reopen) {
+    if core
+        .conns
+        .get(&no)
+        .is_some_and(|entry| entry.reopen && !entry.conn.is_closing())
+    {
         core.out.json(&json!({
             "ev": "path.reopen",
             "identity": hex(pin.as_bytes()),
@@ -1309,7 +1313,11 @@ pub(super) fn announce(
     ));
     let mut core = super::lock(&shared.core);
     // Published as the caller's candidate: the app reopens on it.
-    if core.conns.get(&no).is_some_and(|entry| entry.reopen) {
+    if core
+        .conns
+        .get(&no)
+        .is_some_and(|entry| entry.reopen && !entry.conn.is_closing())
+    {
         core.out.json(&json!({
             "ev": "path.reopen",
             "identity": hex(pin.as_bytes()),

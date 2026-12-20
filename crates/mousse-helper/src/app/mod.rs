@@ -981,30 +981,34 @@ impl Shared {
             let no = core.next_conn;
             core.next_conn += 1;
             let gen = core.peer_gen.get(&identity).copied().unwrap_or(0);
-            core.conns.insert(
-                no,
-                ConnEntry {
-                    conn: conn.clone(),
-                    identity,
-                    inbound,
-                    reopen,
-                    caller_opened: false,
-                    via: path.via,
-                    class: fields
-                        .pointer("/route/class")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    address: fields
-                        .pointer("/route/address")
-                        .or_else(|| fields.pointer("/route/destination"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    quic: fields.pointer("/route/kind").and_then(Value::as_str)
-                        == Some(RouteKind::Quic.name()),
-                    net_gen: self.net_gen(),
-                    gen,
-                },
-            );
+            let entry = ConnEntry {
+                conn: conn.clone(),
+                identity,
+                inbound,
+                reopen,
+                caller_opened: false,
+                via: path.via,
+                class: fields
+                    .pointer("/route/class")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                address: fields
+                    .pointer("/route/address")
+                    .or_else(|| fields.pointer("/route/destination"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                quic: fields.pointer("/route/kind").and_then(Value::as_str)
+                    == Some(RouteKind::Quic.name()),
+                net_gen: self.net_gen(),
+                gen,
+            };
+            if !inbound
+                && path_choice::preference(self, &identity)
+                    .is_some_and(|choice| choice.matches_entry(&entry))
+            {
+                fields["selectedPath"] = json!(true);
+            }
+            core.conns.insert(no, entry);
             // A connection that agreed a version clears the device's
             // refusal for version before the app hears of it.
             let agreed_at = conn.minor().and(conn.hello_at());
@@ -1070,6 +1074,9 @@ impl Shared {
         drop(core);
         relay::conn_gone(self, no);
         if !entry.inbound {
+            if entry.reopen {
+                self.select.wake.notify_waiters();
+            }
             // Health: a path that died backs its way off; one replaced,
             // cancelled or ended by a network change does not.
             if let Some(way) =

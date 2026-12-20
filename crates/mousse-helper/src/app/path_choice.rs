@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_io::pipe::LocalRoute;
-use mousse_net_io::store::{hex, identity_from_hex, write_atomic, PeerRecord};
+use mousse_net_io::store::{hex, identity_from_hex, write_atomic_checked, PeerRecord};
 use mousse_net_io::{route_way, Caller, Connection, NetError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -53,7 +53,13 @@ impl Choice {
 
     pub(super) fn matches_live(&self, shared: &Shared, no: u64) -> bool {
         let core = lock(&shared.core);
-        core.conns.get(&no).is_some_and(|entry| match self {
+        core.conns
+            .get(&no)
+            .is_some_and(|entry| self.matches_entry(entry))
+    }
+
+    pub(super) fn matches_entry(&self, entry: &super::ConnEntry) -> bool {
+        match self {
             Self::Lan { address } => {
                 !entry.quic
                     && entry.class.as_deref() == Some("lan")
@@ -62,13 +68,13 @@ impl Choice {
                         .is_none_or(|address| entry.address.as_ref() == Some(address))
             }
             Self::Direct { address } => {
-                entry.via.is_none() && entry.address.as_deref() == Some(address)
+                entry.class.as_deref() != Some("relay") && entry.address.as_deref() == Some(address)
             }
-            Self::Relay { destination } => entry
-                .via
-                .as_ref()
-                .is_some_and(|via| via.endpoint.destination() == *destination),
-        })
+            Self::Relay { destination } => {
+                entry.class.as_deref() == Some("relay")
+                    && entry.address.as_deref() == Some(destination)
+            }
+        }
     }
 }
 
@@ -76,15 +82,30 @@ fn file(shared: &Shared, pin: &IdentityPublicKey) -> PathBuf {
     shared
         .info
         .state_dir
+        .join(format!("route-preference-{}.json", hex(&pin.fingerprint())))
+}
+
+fn legacy_file(shared: &Shared, pin: &IdentityPublicKey) -> PathBuf {
+    shared
+        .info
+        .state_dir
         .join(format!("route-preference-{}.json", hex(pin.as_bytes())))
 }
 
 pub(super) fn preference(shared: &Shared, pin: &IdentityPublicKey) -> Option<Choice> {
-    serde_json::from_slice(&std::fs::read(file(shared, pin)).ok()?).ok()
+    let bytes = match std::fs::read(file(shared, pin)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::read(legacy_file(shared, pin)).ok()?
+        }
+        Err(_) => return None,
+    };
+    serde_json::from_slice(&bytes).ok()
 }
 
 pub(super) fn forget(shared: &Shared, pin: &IdentityPublicKey) {
     let _ = std::fs::remove_file(file(shared, pin));
+    let _ = std::fs::remove_file(legacy_file(shared, pin));
 }
 
 fn save(
@@ -103,9 +124,24 @@ fn save(
         return Ok(routes);
     }
     let bytes = serde_json::to_vec(&choice).map_err(|error| NetError::Store(error.to_string()))?;
-    write_atomic(&file(shared, pin), &bytes)?;
+    let result = match write_atomic_checked(&file(shared, pin), &bytes) {
+        Ok(()) => Ok(()),
+        Err(failure) if failure.in_place => Err(failure.error),
+        Err(failure) => return Err(failure.error),
+    };
+    let _ = std::fs::remove_file(legacy_file(shared, pin));
     shared.caller.forget_routes(Some(pin));
-    Ok(shared.caller.route_generation(pin))
+    // Publication and ACK take this same lock. A candidate published for
+    // the old preference can no longer retire the working path.
+    for entry in core
+        .conns
+        .values()
+        .filter(|entry| entry.identity == *pin && entry.reopen)
+    {
+        entry.conn.close(mousse_net_core::ErrorCode::Cancelled);
+    }
+    shared.select.wake.notify_waiters();
+    result.map(|()| shared.caller.route_generation(pin))
 }
 
 fn approved(
@@ -245,7 +281,6 @@ fn store_choice(
     }
     let generation = save(shared, &pin, choice, (gen, routes))
         .map_err(|reason| error(id, "store_failed", reason.to_string()))?;
-    shared.select.wake.notify_waiters();
     if let Some(from) = paths::current_outbound(shared, &pin) {
         select::start(shared, pin, from, gen);
     }

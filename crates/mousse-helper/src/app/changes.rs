@@ -96,7 +96,7 @@ pub fn reopened(shared: &Shared, core: &mut Core, id: &Value, map: &Map<String, 
     let Some(entry) = core.conns.get_mut(&no) else {
         return error(id, "no_conn", "no such connection");
     };
-    if entry.inbound || !entry.reopen {
+    if entry.inbound || !entry.reopen || entry.conn.is_closing() {
         return error(
             id,
             "not_renewed",
