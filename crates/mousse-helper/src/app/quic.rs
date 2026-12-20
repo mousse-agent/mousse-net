@@ -617,8 +617,7 @@ pub(super) async fn attempt(
     let class = RouteClass::of_tcp(policy.class_of(reached.addr));
     let route = json!({"kind": "quic", "class": class.name()});
     let shown = format!("quic://{}", reached.addr);
-    let Some(no) = paths::announce(shared, pin, from, (gen, None), conn, route, &shown, record)
-    else {
+    let Some(no) = paths::announce(shared, pin, from, gen, conn, route, &shown, record) else {
         return Tried::Later;
     };
     // Must-fail control (`punch-bulk-stays-on-relay`): bulk on the QUIC

@@ -49,7 +49,11 @@ pub async fn forward_renewals(shared: Arc<Shared>) {
                 return;
             }
             let gen = shared.peer_gen(&pin);
-            let fence = (gen, shared.caller.route_generation(&pin), shared.net_gen());
+            let fence = (
+                gen,
+                super::RouteFence::Search(shared.caller.route_generation(&pin)),
+                shared.net_gen(),
+            );
             let Ok(record) = paths::find_peer(&shared, &pin) else {
                 return;
             };

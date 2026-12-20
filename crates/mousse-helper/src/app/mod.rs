@@ -68,8 +68,8 @@ use mousse_net_core::grants::GrantId;
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::PriorityClass;
 use mousse_net_core::ErrorCode;
-use mousse_net_io::pipe::RouteKind;
-use mousse_net_io::store::{hex, short_id};
+use mousse_net_io::pipe::{LocalRoute, RouteKind};
+use mousse_net_io::store::{hex, short_id, PeerStore};
 use mousse_net_io::{
     Caller, CloseReason, Connection, HelloSeen, Host, HostEvent, ListenerKind, MuxStream, NetError,
     RouteClass, StreamAdmission, StreamReader, StreamWriter,
@@ -300,11 +300,18 @@ enum Rx {
     Done,
 }
 
+#[derive(Clone, Copy)]
+enum RouteFence {
+    Search(u64),
+    Dial(u64),
+}
+
 #[derive(Default)]
 struct PathPublication {
-    routes: Option<u64>,
+    routes: Option<RouteFence>,
     network: Option<u64>,
     via: Option<mousse_net_core::relay_endpoint::RelayRoute>,
+    last_route: Option<LocalRoute>,
 }
 
 struct ConnEntry {
@@ -388,6 +395,9 @@ struct Core {
     /// reads it before it starts and publishes its path only if it has not
     /// changed, so no path to a forgotten peer comes up after the forget.
     peer_gen: HashMap<IdentityPublicKey, u64>,
+    /// Owner edits invalidate outbound dials. Inbound grant cleanup still
+    /// clears the caller's search cache without cancelling those dials.
+    dial_route_gen: HashMap<IdentityPublicKey, u64>,
     // Active automatic caller pins. Never written to the pairing store.
     automatic: HashMap<IdentityPublicKey, GrantId>,
     /// Per peer, how often a join to it was made void: by `peer.forget`,
@@ -519,6 +529,7 @@ impl App {
                 peak_buffered: 0,
                 ending: None,
                 peer_gen: HashMap::new(),
+                dial_route_gen: HashMap::new(),
                 automatic: HashMap::new(),
                 join_gen: HashMap::new(),
                 join_seq: 0,
@@ -847,8 +858,25 @@ impl Shared {
     /// bumped under the core lock, which a path that must still match it
     /// is published under ([`Shared::add_outbound_routed`]).
     fn forget_routes(&self, pin: &IdentityPublicKey) {
+        self.routes_edited(&mut lock(&self.core), pin);
+    }
+
+    fn routes_edited(&self, core: &mut Core, pin: &IdentityPublicKey) {
+        self.caller.forget_routes(Some(pin));
+        *core.dial_route_gen.entry(*pin).or_default() += 1;
+    }
+
+    fn clear_route_cache_after_grant_removal(&self, pin: &IdentityPublicKey) {
         let _core = lock(&self.core);
         self.caller.forget_routes(Some(pin));
+    }
+
+    fn dial_route_generation(&self, pin: &IdentityPublicKey) -> u64 {
+        lock(&self.core)
+            .dial_route_gen
+            .get(pin)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// The generation of `pin` (see `Core::peer_gen`).
@@ -873,52 +901,11 @@ impl Shared {
         self.publish(conn, false, Some(gen), PathPublication::default(), fields)
     }
 
-    /// [`Shared::add_outbound`] for a path found on `pin`'s routes at
-    /// route generation `routes`: if they changed since, it is closed.
-    fn add_outbound_routed(
-        self: &Arc<Self>,
-        conn: Connection,
-        gen: u64,
-        routes: u64,
-        fields: Value,
-    ) -> Result<u64, Stale> {
-        self.publish(
-            conn,
-            false,
-            Some(gen),
-            PathPublication {
-                routes: Some(routes),
-                ..Default::default()
-            },
-            fields,
-        )
-    }
-
     /// Note that outbound connection `no` runs through a relay route.
     fn set_via(&self, no: u64, route: mousse_net_core::relay_endpoint::RelayRoute) {
         if let Some(entry) = lock(&self.core).conns.get_mut(&no) {
             entry.via = Some(route);
         }
-    }
-
-    fn add_path(
-        self: &Arc<Self>,
-        conn: Connection,
-        (peer, routes, network): (u64, u64, u64),
-        via: Option<mousse_net_core::relay_endpoint::RelayRoute>,
-        fields: Value,
-    ) -> Result<u64, Stale> {
-        self.publish(
-            conn,
-            false,
-            Some(peer),
-            PathPublication {
-                routes: Some(routes),
-                network: Some(network),
-                via,
-            },
-            fields,
-        )
     }
 
     fn publish(
@@ -930,6 +917,13 @@ impl Shared {
         mut fields: Value,
     ) -> Result<u64, Stale> {
         let identity = *conn.peer();
+        // Pairing mutations take the peer store before the core lock.
+        // Keep that order when persisting the dial before its conn.up.
+        let peers = path
+            .last_route
+            .as_ref()
+            .map(|_| PeerStore::in_dir(&self.info.state_dir));
+        let held = peers.as_ref().and_then(|store| store.lock().ok());
         let no = {
             let mut core = lock(&self.core);
             // Checked under the lock `watch_pause` closes connections
@@ -959,12 +953,16 @@ impl Shared {
                 }
             }
             // Route edits bump the generation under this lock.
-            if path
-                .routes
-                .is_some_and(|routes| self.caller.route_generation(&identity) != routes)
-                || path
-                    .network
-                    .is_some_and(|network| self.net_gen() != network)
+            if path.routes.is_some_and(|routes| match routes {
+                RouteFence::Search(generation) => {
+                    self.caller.route_generation(&identity) != generation
+                }
+                RouteFence::Dial(generation) => {
+                    core.dial_route_gen.get(&identity).copied().unwrap_or(0) != generation
+                }
+            }) || path
+                .network
+                .is_some_and(|network| self.net_gen() != network)
             {
                 drop(core);
                 conn.close(ErrorCode::Cancelled);
@@ -973,6 +971,9 @@ impl Shared {
                     short_id(&identity)
                 ));
                 return Err(Stale::Rerouted);
+            }
+            if let (Some(held), Some(route)) = (&held, path.last_route) {
+                paths::remember_route(self, held, &identity, route);
             }
             // Under the core lock `path.reopened` takes, so the app can
             // reopen this path as soon as it sees `conn.up`.

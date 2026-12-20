@@ -574,8 +574,11 @@ impl HoldProxy {
 
     fn set_hold(&self, on: bool) {
         let (lock, cv) = &*self.hold;
-        *lock.lock().unwrap() = on;
-        if !on {
+        let mut held = lock.lock().unwrap();
+        *held = on;
+        if on {
+            self.held_count.store(0, Ordering::SeqCst);
+        } else {
             cv.notify_all();
         }
     }
@@ -649,7 +652,28 @@ fn a_grant_removal_lets_an_in_flight_outbound_dial_finish() {
         reply.get("error").is_none(),
         "grant.remove killed an in-flight outbound dial: {reply}"
     );
-    assert!(reply["conn"].is_u64(), "{reply}");
+    let current = reply["conn"].as_u64().expect("replacement connection");
+    a.call("path.reopened", json!({"conn": current}));
+
+    // An inbound grant edit leaves the dial running, but changing the
+    // owner's choice still fences a dial already using that choice.
+    a.call(
+        "path.preference",
+        json!({"identity": b_id, "preference": {"way": "lan", "address": proxy.route}}),
+    );
+    proxy.set_hold(true);
+    let stale = a.start("dial", json!({"identity": b_id}));
+    proxy.wait_held();
+    a.call(
+        "path.preference",
+        json!({"identity": b_id, "preference": null}),
+    );
+    proxy.set_hold(false);
+
+    let rejected = a.reply(stale);
+    assert!(rejected.get("error").is_some(), "{rejected}");
+    let rtt = a.call("conn.rtt", json!({"conn": current}));
+    assert!(rtt["ms"].is_u64(), "{rtt}");
 }
 
 #[test]

@@ -343,6 +343,24 @@ impl Allowed {
     }
 }
 
+/// Remember an approved route under the same peer-store lock as approval edits.
+pub(super) fn remember_route(
+    shared: &Shared,
+    held: &mousse_net_io::store::PeersLock<'_>,
+    pin: &IdentityPublicKey,
+    route: LocalRoute,
+) {
+    let identity = hex(pin.as_bytes());
+    if Allowed::load(&shared.info.state_dir).allows(shared.caller.addr_policy(), &identity, &route)
+    {
+        let _ = held.update(|peers| {
+            if let Some(peer) = peers.iter_mut().find(|peer| peer.identity == identity) {
+                peer.last_route = Some(route.uri());
+            }
+        });
+    }
+}
+
 /// A stored route: an owner's address of any kind, or a hint by the
 /// wire's grammar.
 fn stored_route(text: &str, owner: bool) -> Option<LocalRoute> {
@@ -501,22 +519,35 @@ pub(super) fn publish_reached(
     shared: &Arc<Shared>,
     record: &PeerRecord,
     from: Option<u64>,
-    fence: (u64, u64, u64),
+    (peer, routes, network): (u64, super::RouteFence, u64),
     conn: Connection,
     via: Via,
 ) -> Option<u64> {
     let pin = *conn.peer();
     let route = via.json();
-    let relay = match via {
-        Via::Local(_) => None,
-        Via::Relay(candidate) => Some(candidate.route),
+    let (last_route, relay) = match via {
+        Via::Local(used) => (Some(used.route), None),
+        Via::Relay(candidate) => (None, Some(candidate.route)),
     };
     let role = super::pairing::role_text(&record.role);
     let fields = json!({"dir": "out", "role": role, "route": route});
     if conn.is_closing() {
         return None;
     }
-    let no = shared.add_path(conn, fence, relay, fields).ok()?;
+    let no = shared
+        .publish(
+            conn,
+            false,
+            Some(peer),
+            super::PathPublication {
+                routes: Some(routes),
+                network: Some(network),
+                via: relay,
+                last_route,
+            },
+            fields,
+        )
+        .ok()?;
     let mut core = super::lock(&shared.core);
     if core
         .conns
@@ -767,7 +798,11 @@ async fn move_off(shared: Arc<Shared>, pin: IdentityPublicKey, destination: Stri
             }
         }
     };
-    let fence = (gen, shared.caller.route_generation(&pin), shared.net_gen());
+    let fence = (
+        gen,
+        super::RouteFence::Search(shared.caller.route_generation(&pin)),
+        shared.net_gen(),
+    );
     let moved = match find_peer(&shared, &pin) {
         Ok(record) => match reach(&shared, &record).await {
             Ok((conn, via)) => {
@@ -1151,7 +1186,11 @@ pub async fn dial(
     if shared.removal.is_paused() {
         return Err(DialError::Paused);
     }
-    let fence = (gen, shared.caller.route_generation(&pin), shared.net_gen());
+    let fence = (
+        gen,
+        super::RouteFence::Dial(shared.dial_route_generation(&pin)),
+        shared.net_gen(),
+    );
     let record = find_peer(shared, &pin)?;
     if super::path_choice::preference(shared, &pin).is_none() {
         if let Some(conn) = live_tunnel(shared, &pin) {
@@ -1180,18 +1219,15 @@ pub async fn dial(
         .note_end(pin, reached.as_ref().err().map(Failure::of));
     let (conn, used) = reached.map_err(DialError::Failed)?;
     let conn_id = conn.conn_id();
-    let (address, display) = match &used {
-        Via::Local(reached) => (Some(reached.route.uri()), format!("at {}", reached.route)),
-        Via::Relay(candidate) => (None, format!("through relay {}", candidate.route.endpoint)),
+    let display = match &used {
+        Via::Local(reached) => format!("at {}", reached.route),
+        Via::Relay(candidate) => format!("through relay {}", candidate.route.endpoint),
     };
     let no = publish_reached(shared, &record, from, fence, conn, used).ok_or_else(|| {
         DialError::Failed(NetError::Refused(
             "peer or routes changed while the path opened".into(),
         ))
     })?;
-    if let Some(address) = address {
-        let _ = PeerStore::in_dir(&shared.info.state_dir).note_route(&pin, address);
-    }
     applog::line(format!(
         "connected {} (out) {display} conn_id={conn_id}",
         short_id(&pin)
@@ -1276,41 +1312,13 @@ pub(super) fn candidate_waiting(shared: &Shared, pin: &IdentityPublicKey) -> boo
         .any(|e| !e.inbound && e.identity == *pin && e.reopen)
 }
 
-/// Announce the path `conn` and ask the app to move its streams to it from
-/// the path `from` (relayed, or on the LAN probe any other). If `from`
-/// went meanwhile, `conn` is simply the host's path: `conn.up` says so.
-/// `fence` is the peer generation and, if given, the route generation the
-/// search started at.
-pub(super) fn switch_to(
-    shared: &Arc<Shared>,
-    pin: IdentityPublicKey,
-    from: u64,
-    fence: (u64, Option<u64>),
-    conn: Connection,
-    used: &Reached,
-    record: &PeerRecord,
-) -> Option<u64> {
-    let _ = PeerStore::in_dir(&shared.info.state_dir).note_route(&pin, used.route.uri());
-    announce(
-        shared,
-        pin,
-        from,
-        fence,
-        conn,
-        route_json(used),
-        &used.route.to_string(),
-        record,
-    )
-}
-
-/// [`switch_to`] for a path with the route `route` (`conn.up`'s), shown in
-/// the log as `shown`. Returns its number, if it was published.
+/// Announce a punched path and ask the app to move its streams to it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn announce(
     shared: &Arc<Shared>,
     pin: IdentityPublicKey,
     from: u64,
-    (gen, routes): (u64, Option<u64>),
+    gen: u64,
     conn: Connection,
     route: Value,
     shown: &str,
@@ -1318,13 +1326,7 @@ pub(super) fn announce(
 ) -> Option<u64> {
     let role = super::pairing::role_text(&record.role);
     let fields = json!({"dir": "out", "role": role, "route": route});
-    // Checks the pause and the generation, as every new outbound path,
-    // and the route generation the search started at, if given.
-    let added = match routes {
-        Some(routes) => shared.add_outbound_routed(conn, gen, routes, fields),
-        None => shared.add_outbound(conn, gen, fields),
-    };
-    let no = added.ok()?;
+    let no = shared.add_outbound(conn, gen, fields).ok()?;
     applog::line(format!(
         "moving {} from conn {from} to {shown} (conn {no})",
         short_id(&pin),

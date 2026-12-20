@@ -114,7 +114,7 @@ fn save(
     choice: Option<&Choice>,
     (peer, routes): (u64, u64),
 ) -> Result<u64, NetError> {
-    let core = lock(&shared.core);
+    let mut core = lock(&shared.core);
     if core.peer_gen.get(pin).copied().unwrap_or(0) != peer
         || shared.caller.route_generation(pin) != routes
     {
@@ -130,7 +130,7 @@ fn save(
         Err(failure) => return Err(failure.error),
     };
     let _ = std::fs::remove_file(legacy_file(shared, pin));
-    shared.caller.forget_routes(Some(pin));
+    shared.routes_edited(&mut core, pin);
     // Publication and ACK take this same lock. A candidate published for
     // the old preference can no longer retire the working path.
     for entry in core
@@ -391,7 +391,7 @@ async fn try_route(shared: &Arc<Shared>, id: &Value, map: &mut Map<String, Value
         shared,
         &record,
         from,
-        (peer_gen, route_gen, net_gen),
+        (peer_gen, super::RouteFence::Search(route_gen), net_gen),
         conn,
         via,
     ) else {

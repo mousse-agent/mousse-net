@@ -244,7 +244,11 @@ async fn climb(shared: Arc<Shared>, pin: IdentityPublicKey, gen: u64) {
                 let gate = shared.keep.lock_for(pin);
                 if let Ok(_dial) = gate.try_lock() {
                     if let Some(_turn) = shared.caller.try_path_turn(&pin) {
-                        let fence = (gen, shared.caller.route_generation(&pin), shared.net_gen());
+                        let fence = (
+                            gen,
+                            super::RouteFence::Search(shared.caller.route_generation(&pin)),
+                            shared.net_gen(),
+                        );
                         // The setting may have changed after the first read.
                         if super::path_choice::preference(&shared, &pin).as_ref() != Some(choice) {
                             continue;
@@ -386,14 +390,13 @@ async fn try_cheaper(
                     // Published only if the routes are still those it was found
                     // on: an edit bumps their generation under the lock this
                     // checks it under.
-                    return paths::switch_to(
+                    return paths::publish_reached(
                         shared,
-                        pin,
-                        from,
-                        (gen, Some(routes_gen)),
-                        conn,
-                        &used,
                         record,
+                        Some(from),
+                        (gen, super::RouteFence::Search(routes_gen), net_gen),
+                        conn,
+                        paths::Via::Local(used),
                     );
                 } else {
                     conn.close(mousse_net_core::ErrorCode::Cancelled);
