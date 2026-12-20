@@ -566,7 +566,8 @@ impl Plus {
             return Ok(None);
         };
         let front = front_url.map(crate::http::FrontUrl::parse).transpose()?;
-        let transport = Transport::new_with_front(Origin::parse(url)?, &settings, front)?;
+        let mut transport = Transport::new_with_front(Origin::parse(url)?, &settings, front)?;
+        transport.log = log.clone();
         let plus = Arc::new(Self {
             dir: dir.to_path_buf(),
             transport,

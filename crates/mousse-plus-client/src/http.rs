@@ -227,6 +227,7 @@ pub struct Transport {
     origin: Origin,
     tls: Option<Arc<rustls::ClientConfig>>,
     front: Option<FrontUrl>,
+    pub(crate) log: crate::Log,
     path_state: Mutex<PathState>,
     timeout: Duration,
     answer_max: usize,
@@ -284,6 +285,7 @@ impl Transport {
             origin,
             tls,
             front,
+            log: crate::no_log(),
             path_state: Mutex::new(PathState {
                 prefer_front: false,
                 last_direct_check: None,
@@ -342,11 +344,8 @@ impl Transport {
         }
         let method = if body.is_some() { "POST" } else { "GET" };
         let body = body.map(|b| (b, "application/cbor"));
-        let exchange = self.exchange(path, method, body, authorization, minor, gate);
-        match tokio::time::timeout(self.timeout + extra, exchange).await {
-            Ok(r) => r,
-            Err(_) => Err(TransportError::Timeout),
-        }
+        self.exchange(extra, path, method, body, authorization, minor, gate)
+            .await
     }
 
     /// `method` `path` with `body` of `content_type` (up to `max` bytes),
@@ -376,22 +375,22 @@ impl Transport {
         if send.body.len() > send.max {
             return Err(TransportError::TooLarge);
         }
-        let exchange = self.exchange(
+        self.exchange(
+            extra,
             path,
             send.method,
             Some((send.body, send.content_type)),
             authorization,
             0,
             gate,
-        );
-        match tokio::time::timeout(self.timeout + extra, exchange).await {
-            Ok(r) => r,
-            Err(_) => Err(TransportError::Timeout),
-        }
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn exchange(
         &self,
+        extra: Duration,
         path: &str,
         method: &str,
         body: Option<(&[u8], &str)>,
@@ -407,8 +406,27 @@ impl Transport {
         // Only the connect/TLS phase may fall back. Once `send` runs, a
         // request might already be on the wire, so a lost reply is never
         // retried blindly.
-        let conn = self.connect_with_fallback().await?;
-        send(conn, &request, body, self.answer_max, gate).await
+        let mut connected = None;
+        let exchange = async {
+            let (route, conn) = self.connect_with_fallback().await?;
+            connected = Some(route);
+            send(conn, &request, body, self.answer_max, gate).await
+        };
+        match tokio::time::timeout(self.timeout + extra, exchange).await {
+            Ok(result) => result,
+            Err(_) => {
+                if let Some(route) = connected.filter(|_| self.front.is_some()) {
+                    let mut state = self.path_state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.prefer_front = route == Path::Direct;
+                    state.last_direct_check = state.prefer_front.then(Instant::now);
+                    drop(state);
+                    (self.log)(&format!(
+                        "Plus HTTP timeout via {route:?}, prefer alternate on next request"
+                    ));
+                }
+                Err(TransportError::Timeout)
+            }
+        }
     }
 
     fn pick_order(&self) -> (Path, Option<Path>) {
@@ -453,10 +471,10 @@ impl Transport {
             .min(Duration::from_secs(5))
     }
 
-    async fn connect_with_fallback(&self) -> Result<Conn, TransportError> {
+    async fn connect_with_fallback(&self) -> Result<(Path, Conn), TransportError> {
         let (first, second) = self.pick_order();
         let Some(second) = second else {
-            return self.connect_path(first).await;
+            return self.connect_path(first).await.map(|conn| (first, conn));
         };
         let first_try =
             tokio::time::timeout(self.first_connect_timeout(), self.connect_path(first))
@@ -465,12 +483,15 @@ impl Transport {
         match first_try {
             Ok(conn) => {
                 self.record_connected(first);
-                Ok(conn)
+                Ok((first, conn))
             }
             Err(_) => {
+                (self.log)(&format!(
+                    "Plus connect failed via {first:?}, trying {second:?} immediately"
+                ));
                 let conn = self.connect_path(second).await?;
                 self.record_connected(second);
-                Ok(conn)
+                Ok((second, conn))
             }
         }
     }
@@ -984,5 +1005,30 @@ mod tests {
             0,
             "must not blindly replay after request bytes were written"
         );
+    }
+
+    #[tokio::test]
+    async fn timeout_rotates_only_the_next_request() {
+        use std::sync::atomic::Ordering;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = Origin::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let (front, hits) = spawn_ws_front(b"next").await;
+        let mut transport =
+            Transport::new_with_front(origin, &crate::Settings::default(), Some(front)).unwrap();
+        transport.timeout = Duration::from_millis(500);
+        let write = transport.request("/write", Some(b"payload"), None);
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
+            socket
+        };
+        let (result, socket) =
+            tokio::join!(write, tokio::time::timeout(Duration::from_secs(3), server));
+        let _socket = socket.unwrap();
+        assert!(matches!(result, Err(TransportError::Timeout)));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let next = transport.request("/read", None, None).await.unwrap();
+        assert_eq!(next.body, b"next");
     }
 }
