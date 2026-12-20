@@ -195,7 +195,7 @@ impl RelayDialer {
         routes: &[RelayRoute],
         scope: RelayScope,
         budget: Duration,
-        mut attempt: F,
+        attempt: F,
     ) -> RelayRace<C, E>
     where
         F: FnMut(RelayTarget, Instant) -> Fut,
@@ -204,8 +204,25 @@ impl RelayDialer {
         let deadline = Instant::now() + budget;
         let targets = self.targets(routes, scope, budget).await;
         let left = deadline.saturating_duration_since(Instant::now());
+        self.race_targets(targets, left, attempt).await
+    }
+
+    /// [`RelayDialer::race`] of targets already looked up
+    /// ([`RelayDialer::targets`]), for example the ones left after a winner
+    /// whose later setup failed.
+    pub async fn race_targets<C, E, F, Fut>(
+        &self,
+        targets: Vec<RelayTarget>,
+        budget: Duration,
+        mut attempt: F,
+    ) -> RelayRace<C, E>
+    where
+        F: FnMut(RelayTarget, Instant) -> Fut,
+        Fut: Future<Output = Result<C, Failure<E>>>,
+    {
+        let deadline = Instant::now() + budget;
         self.pool
-            .race_by(targets, RelayTarget::key, left, |t| attempt(t, deadline))
+            .race_by(targets, RelayTarget::key, budget, |t| attempt(t, deadline))
             .await
     }
 

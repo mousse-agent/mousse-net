@@ -499,7 +499,7 @@ fn relay_list_keeps_distinct_verified_keys_with_the_same_endpoint() {
     let endpoint = listener.local_addr().unwrap().to_string();
     plus.set_relays(
         keys.iter()
-            .map(|key| (*key.as_bytes(), "test".into(), vec![endpoint.clone()]))
+            .map(|key| (*key.as_bytes(), "test".into(), vec![endpoint.clone()], 0))
             .collect(),
     );
     let end = Endpoint::init("relay-list-key");

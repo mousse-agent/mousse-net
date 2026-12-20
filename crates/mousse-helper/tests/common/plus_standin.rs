@@ -331,7 +331,7 @@ struct State {
     /// Hostile: every fetch answers from the oldest message, whatever
     /// `after` says, and acknowledgements delete nothing.
     fetch_repeats: bool,
-    relays: Vec<([u8; 65], String, Vec<String>)>,
+    relays: Vec<([u8; 65], String, Vec<String>, u8)>,
 
     links: HashMap<[u8; 16], Link>,
     endpoints: HashMap<[u8; 16], Endpoint>,
@@ -1415,7 +1415,7 @@ impl State {
         let list = self
             .relays
             .iter()
-            .map(|(key, region, endpoints)| {
+            .map(|(key, region, endpoints, load_pct)| {
                 Value::Map(vec![
                     (1, bytes(key)),
                     (2, Value::Text(region.clone())),
@@ -1423,6 +1423,7 @@ impl State {
                         3,
                         Value::Array(endpoints.iter().cloned().map(Value::Text).collect()),
                     ),
+                    (4, Value::Uint(u64::from(*load_pct))),
                 ])
             })
             .collect();
@@ -2790,8 +2791,9 @@ impl PlusStandIn {
         }
     }
 
-    /// The fleet `GET /v1/relays` lists: (identity key, region, endpoints).
-    pub fn set_relays(&self, relays: Vec<([u8; 65], String, Vec<String>)>) {
+    /// The fleet `GET /v1/relays` lists: (identity key, region, endpoints,
+    /// load percent).
+    pub fn set_relays(&self, relays: Vec<([u8; 65], String, Vec<String>, u8)>) {
         self.s().relays = relays;
     }
 

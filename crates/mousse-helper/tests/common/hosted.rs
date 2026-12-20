@@ -100,7 +100,7 @@ impl Fleet {
                 .iter()
                 .map(|&i| {
                     let r = &self.relays[i];
-                    (r.key, "test".to_owned(), vec![r.addr.to_string()])
+                    (r.key, "test".to_owned(), vec![r.addr.to_string()], 0)
                 })
                 .collect(),
         );

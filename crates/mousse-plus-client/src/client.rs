@@ -535,7 +535,9 @@ pub fn lease_key(relay: &[u8; 32], boot: &[u8; 16], handle: &[u8; 32], class: Cl
 impl Plus {
     /// The client for the endpoint in `dir` (its folder), or `None` when
     /// no Plus URL is set (`MOUSSE_NET_PLUS_URL` in the helper). Reads
-    /// nothing from the network.
+    /// nothing from the network. Every request looks the Plus host up with
+    /// `resolver` ([`crate::system_resolver`] outside tests) and races its
+    /// addresses.
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         url: Option<&str>,
@@ -545,28 +547,12 @@ impl Plus {
         settings: Settings,
         log: Log,
         events: mpsc::UnboundedSender<Json>,
-    ) -> Result<Option<Arc<Self>>, String> {
-        Self::open_with_front(url, None, dir, clock, keys, settings, log, events)
-    }
-
-    /// As [`Self::open`], with an optional WebSocket front URL for falling
-    /// back when direct TCP/TLS to Plus fails during connect/handshake.
-    #[allow(clippy::too_many_arguments)]
-    pub fn open_with_front(
-        url: Option<&str>,
-        front_url: Option<&str>,
-        dir: &Path,
-        clock: Arc<dyn Clock>,
-        keys: Box<dyn PlusKeyStore>,
-        settings: Settings,
-        log: Log,
-        events: mpsc::UnboundedSender<Json>,
+        resolver: Arc<dyn crate::Resolver>,
     ) -> Result<Option<Arc<Self>>, String> {
         let Some(url) = url else {
             return Ok(None);
         };
-        let front = front_url.map(crate::http::FrontUrl::parse).transpose()?;
-        let mut transport = Transport::new_with_front(Origin::parse(url)?, &settings, front)?;
+        let mut transport = Transport::new(Origin::parse(url)?, &settings, resolver)?;
         transport.log = log.clone();
         let plus = Arc::new(Self {
             dir: dir.to_path_buf(),
@@ -2983,6 +2969,7 @@ mod tests {
             settings,
             crate::no_log(),
             tx,
+            crate::system_resolver(),
         )
         .unwrap()
         .unwrap();
@@ -3040,6 +3027,7 @@ mod tests {
             settings,
             crate::no_log(),
             tx,
+            crate::system_resolver(),
         )
         .unwrap()
         .unwrap();
@@ -3142,6 +3130,7 @@ mod tests {
             },
             crate::no_log(),
             tx,
+            crate::system_resolver(),
         )
         .unwrap()
         .unwrap();
@@ -3205,6 +3194,7 @@ mod tests {
             },
             crate::no_log(),
             tx,
+            crate::system_resolver(),
         )
         .unwrap()
         .unwrap();
@@ -3279,6 +3269,7 @@ mod tests {
             settings,
             crate::no_log(),
             tx,
+            crate::system_resolver(),
         )
         .unwrap()
         .unwrap();
@@ -3809,6 +3800,7 @@ mod tests {
                 },
                 crate::no_log(),
                 tx,
+                crate::system_resolver(),
             )
             .unwrap()
             .unwrap()
@@ -4568,6 +4560,7 @@ mod tests {
                 Settings::default(),
                 crate::no_log(),
                 tx,
+                crate::system_resolver(),
             )
             .unwrap()
             .unwrap();

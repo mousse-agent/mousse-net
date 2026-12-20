@@ -55,6 +55,7 @@ fn open_logged(
         super::settings(),
         log,
         tx,
+        mousse_plus_client::system_resolver(),
     )
     .unwrap()
     .unwrap();
