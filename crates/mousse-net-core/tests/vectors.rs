@@ -25,6 +25,7 @@ use mousse_net_core::pairing::{
     AttemptId, DirectCode, DirectLookup, InvitationId, InvitationKind, Route, RouteHost, Ticket,
     TicketSecret, DIRECT_CODE_ALPHABET,
 };
+use mousse_net_core::route_select::{Way, WaySet};
 use mousse_net_core::session::{PeerSession, SessionEvent};
 use mousse_net_core::session_cert::{self, PendingCertificate, SessionKey, ValidityWindow};
 use mousse_net_core::{ConnectionId, ErrorCode, Millis, UnixTime};
@@ -391,7 +392,10 @@ fn authorization() {
                         identity: key(&ids[s(&g["identity"])]),
                         name: "device".into(),
                         role: Role::new(s(&g["role"])).expect("role"),
-                        ways: mousse_net_core::route_select::WaySet::ALL,
+                        ways: match g["ways"].as_array() {
+                            None => WaySet::ALL,
+                            Some(names) => WaySet::from_names(names.iter().map(s)).expect("ways"),
+                        },
                         authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
                         expires_at: g["expires_at"].as_u64().map(UnixTime),
                         enrolled_by: None,
@@ -406,7 +410,12 @@ fn authorization() {
         let mut gate = ConnectionGate::open(
             ConnectionId(1),
             key(&ids[s(&case["peer"])]),
-            mousse_net_core::authz::Arrival::on(mousse_net_core::route_select::Way::Lan),
+            mousse_net_core::authz::Arrival {
+                way: case["way"]
+                    .as_str()
+                    .map_or(Way::Lan, |w| Way::from_name(w).expect("way")),
+                pairing_open: case["pairing_open"].as_bool().unwrap_or(false),
+            },
             &mut grants,
             now,
             Millis(0),
