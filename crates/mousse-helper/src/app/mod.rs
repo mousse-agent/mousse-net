@@ -404,6 +404,8 @@ struct Core {
     dial_route_gen: HashMap<IdentityPublicKey, u64>,
     // Active automatic caller pins. Never written to the pairing store.
     automatic: HashMap<IdentityPublicKey, GrantId>,
+    // Last approval-checked direct route reached for an active automatic peer.
+    automatic_last_route: HashMap<IdentityPublicKey, String>,
     /// Per peer, how often a join to it was made void: by `peer.forget`,
     /// or by a removal of its grant here, which keeps the peer and its
     /// paths. A join reads it before it starts and stores the peer only if
@@ -535,6 +537,7 @@ impl App {
                 peer_gen: HashMap::new(),
                 dial_route_gen: HashMap::new(),
                 automatic: HashMap::new(),
+                automatic_last_route: HashMap::new(),
                 join_gen: HashMap::new(),
                 join_seq: 0,
                 join_voided: HashMap::new(),
@@ -987,7 +990,7 @@ impl Shared {
             if !relay_approved
                 || path.last_route.is_some_and(|route| {
                     !held.as_ref().is_some_and(|held| {
-                        paths::record_reached_route(self, held, &identity, route)
+                        paths::record_reached_route(self, &mut core, held, &identity, route)
                     })
                 })
             {
@@ -1101,6 +1104,7 @@ impl Shared {
         relay::conn_gone(self, no);
         if entry.callback_ready {
             self.keep.callback_changed(entry.identity);
+            self.select.wake.notify_waiters();
         }
         if !entry.inbound {
             if entry.reopen {

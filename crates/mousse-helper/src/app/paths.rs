@@ -346,6 +346,7 @@ impl Allowed {
 /// Recheck the reached route and remember it while approval edits are locked out.
 pub(super) fn record_reached_route(
     shared: &Shared,
+    core: &mut super::Core,
     held: &mousse_net_io::store::PeersLock<'_>,
     pin: &IdentityPublicKey,
     route: LocalRoute,
@@ -355,11 +356,17 @@ pub(super) fn record_reached_route(
     {
         return false;
     }
+    let uri = route.uri();
+    let mut stored = false;
     let _ = held.update(|peers| {
         if let Some(peer) = peers.iter_mut().find(|peer| peer.identity == identity) {
-            peer.last_route = Some(route.uri());
+            peer.last_route = Some(uri.clone());
+            stored = true;
         }
     });
+    if !stored && core.automatic.contains_key(pin) {
+        core.automatic_last_route.insert(*pin, uri);
+    }
     true
 }
 
@@ -498,6 +505,17 @@ pub(super) fn approvals_changed(shared: &Shared, identity: &IdentityPublicKey) {
             }
         }
     });
+    if !cfg!(mousse_control = "unapproved-last-route") {
+        let mut core = super::lock(&shared.core);
+        let keep = core
+            .automatic_last_route
+            .get(identity)
+            .and_then(|r| stored_route(r, true))
+            .is_some_and(|r| allowed.allows(&policy, &key, &r));
+        if !keep {
+            core.automatic_last_route.remove(identity);
+        }
+    }
     shared.forget_routes(identity);
 }
 
@@ -1078,6 +1096,7 @@ pub(super) fn set_callback(
     if entry.callback_ready != ready {
         entry.callback_ready = ready;
         shared.keep.callback_changed(entry.identity);
+        shared.select.wake.notify_waiters();
     }
     json!({"re": id, "ready": ready})
 }
@@ -1161,6 +1180,7 @@ pub(super) fn sync_automatic(shared: &Shared) {
     let old = std::mem::replace(&mut core.automatic, current);
     for (pin, id) in &old {
         if core.automatic.get(pin) != Some(id) {
+            core.automatic_last_route.remove(pin);
             *core.peer_gen.entry(*pin).or_default() += 1;
             for path in core
                 .conns
@@ -1204,7 +1224,10 @@ pub(super) fn find_peer(shared: &Shared, pin: &IdentityPublicKey) -> Result<Peer
         .into_iter()
         .find(|p| p.identity == key)
         .or_else(|| {
-            let grant = super::lock(&shared.core).automatic.get(pin).copied()?;
+            let core = super::lock(&shared.core);
+            let grant = core.automatic.get(pin).copied()?;
+            let last_route = core.automatic_last_route.get(pin).cloned();
+            drop(core);
             let g = shared.host.live_grant(pin).filter(|g| g.id == grant)?;
             Some(PeerRecord {
                 identity: key,
@@ -1213,7 +1236,7 @@ pub(super) fn find_peer(shared: &Shared, pin: &IdentityPublicKey) -> Result<Peer
                 routes: vec![],
                 addresses: vec![],
                 offered: vec![],
-                last_route: None,
+                last_route,
                 paired_at: g.granted_at.secs(),
             })
         })

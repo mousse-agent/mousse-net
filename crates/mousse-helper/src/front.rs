@@ -627,6 +627,11 @@ pub async fn bound_op(
     let mut st = listen.lock().unwrap_or_else(|e| e.into_inner());
     (st.bound, st.unbound) = front.served();
     st.readvertise_served(&interfaces);
+    crate::applog::line(format!(
+        "front routes {} (port {})",
+        st.routes.join(" "),
+        st.port
+    ));
     json!({"re": id, "routes": st.routes, "unbound": st.unbound, "port": st.port})
 }
 
