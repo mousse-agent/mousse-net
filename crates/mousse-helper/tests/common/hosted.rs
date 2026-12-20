@@ -93,14 +93,21 @@ impl Fleet {
         fleet
     }
 
-    /// The fleet Plus lists: these relays, in this order.
+    /// The fleet Plus lists: these relays, in this order, unloaded.
     pub fn list(&self, which: &[usize]) {
+        let loads: Vec<(usize, u8)> = which.iter().map(|&i| (i, 0)).collect();
+        self.list_loaded(&loads);
+    }
+
+    /// The fleet Plus lists: these relays with their load percent, in
+    /// this order.
+    pub fn list_loaded(&self, which: &[(usize, u8)]) {
         self.plus.set_relays(
             which
                 .iter()
-                .map(|&i| {
+                .map(|&(i, load)| {
                     let r = &self.relays[i];
-                    (r.key, "test".to_owned(), vec![r.addr.to_string()], 0)
+                    (r.key, "test".to_owned(), vec![r.addr.to_string()], load)
                 })
                 .collect(),
         );

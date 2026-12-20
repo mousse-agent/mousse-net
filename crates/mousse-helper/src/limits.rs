@@ -125,14 +125,12 @@ mousse_net_core::define_limits! {
         plus_return_wait_ms = "PLUS_RETURN_WAIT_MS": 5_000, [500, 30_000];
         /// How often a host fetches its Plus inbox.
         plus_mail_poll_secs = "PLUS_MAIL_POLL_SECS": 300, [30, 86_400];
-        /// How long a hosted relay move stages the new route before cutting over.
-        via_relay_move_stage_secs = "VIA_RELAY_MOVE_STAGE_SECS": 86_400, [0, 604_800];
         /// Most inbox pages one mail round fetches; a Plus that pages without end cannot hold the round.
         plus_mail_pages_max = "PLUS_MAIL_PAGES_MAX": 100, [1, 10_000];
         /// Hosted relays: a new registration key (handle) this often; at least twice MANIFEST_OVERLAP_SECS, so at most two handles per relay are live (§B.4).
         handle_rotate_secs = "HANDLE_ROTATE_SECS": 1_209_600, [172_800, 7_776_000];
         /// Hosted relays: how often the helper reads the relay fleet from Plus (also at once when its relay cannot be reached).
-        plus_fleet_refresh_secs = "PLUS_FLEET_REFRESH_SECS": 3_600, [60, 86_400];
+        plus_fleet_refresh_secs = "PLUS_FLEET_REFRESH_SECS": 300, [60, 86_400];
         /// Caller: the least time between two reads of one host's directory slot when no route reaches it (§B.12).
         plus_slot_read_secs = "PLUS_SLOT_READ_SECS": 300, [10, 86_400];
         /// How often the Mousse ID profile (username and picture) is read from Plus while linked; also at start and after a link.

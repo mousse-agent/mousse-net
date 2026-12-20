@@ -4,7 +4,6 @@
 pub mod account;
 pub mod keys;
 pub mod lease;
-pub mod relay_move;
 pub mod shared_allow;
 pub mod spaces;
 

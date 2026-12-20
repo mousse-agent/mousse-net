@@ -185,9 +185,9 @@ breaks = "a retried lease request gets a new request id, so a lost answer reserv
 env = { RUSTFLAGS = '--cfg mousse_control="new-request-id-on-retry"' }
 
 [[check.control]]
-name = "fund-two-relays"
-breaks = "a relay move asks Plus to fund the new relay while the old one still holds blocks"
-env = { RUSTFLAGS = '--cfg mousse_control="fund-two-relays"' }
+name = "promotion-waits-for-release"
+breaks = "a backup that takes over from a dropped primary stays on one block per class until the old primary's blocks are released"
+env = { RUSTFLAGS = '--cfg mousse_control="promotion-waits-for-release"' }
 
 [[check.control]]
 name = "hosted-state-outlives-link"

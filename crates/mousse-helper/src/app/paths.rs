@@ -521,7 +521,7 @@ pub(super) fn approvals_changed(shared: &Shared, identity: &IdentityPublicKey) {
 /// How a dial reached its host.
 pub(super) enum Via {
     Local(Reached),
-    Relay(super::relay::Candidate),
+    Relay(Box<super::relay::Candidate>),
 }
 
 impl Via {
@@ -667,7 +667,7 @@ async fn reach_automatic(
                     continue;
                 }
                 match super::relay::reach(shared, &pin).await {
-                    Ok((conn, route)) => return Ok((conn, Via::Relay(route))),
+                    Ok((conn, route)) => return Ok((conn, Via::Relay(Box::new(route)))),
                     Err(e) if super::relay::host_refused(&e) => return Err(e),
                     Err(e) => {
                         failed(&[Way::Relay]);

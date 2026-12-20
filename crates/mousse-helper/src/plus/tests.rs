@@ -302,7 +302,7 @@ async fn release_all_leaves_the_kept_blocks_for_the_registration_to_clear_once_s
     tokio::spawn(lease::run_funded(
         plus.clone(),
         r.reg,
-        true,
+        lease::Funding::Full,
         lease::HeldBlocks {
             adopted: Vec::new(),
             keep: Box::new(move |b| sink.lock().unwrap().push(b)),

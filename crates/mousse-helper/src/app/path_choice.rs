@@ -186,7 +186,7 @@ pub(super) async fn reach(
         if let Choice::Relay { destination } = choice {
             let (conn, candidate) =
                 relay::reach_destination(shared, &pin, destination, probe).await?;
-            return Ok::<_, NetError>((conn, Via::Relay(candidate)));
+            return Ok::<_, NetError>((conn, Via::Relay(Box::new(candidate))));
         }
         let mut search = paths::local_search(shared, record, &pin);
         match choice {

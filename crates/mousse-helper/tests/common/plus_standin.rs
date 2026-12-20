@@ -1517,12 +1517,17 @@ impl State {
             .values()
             .filter(|l| !l.done && l.handle == handle && l.class == class && l.boot == boot)
             .count();
-        let elsewhere = self
+        // At most two relays per endpoint hold unfinished blocks: a primary
+        // and a backup.
+        let relays: HashSet<[u8; 32]> = self
             .leases
             .values()
-            .any(|l| !l.done && l.endpoint == ep && l.relay != relay);
+            .filter(|l| !l.done && l.endpoint == ep)
+            .map(|l| l.relay)
+            .collect();
+        let third = !relays.contains(&relay) && relays.len() >= 2;
         let newest = self.newest.get(&(ep, relay)) == Some(&handle);
-        if open >= 2 || elsewhere || !newest {
+        if open >= 2 || third || !newest {
             return Err(fail("cap_reached"));
         }
         let block_bytes = self.block_bytes;

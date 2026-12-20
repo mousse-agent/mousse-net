@@ -2523,13 +2523,9 @@ impl Plus {
 
     /// The fleet (`GET /v1/relays`): `(identity key, region, endpoints)`.
     /// An entry whose key is not 65 bytes is skipped.
-    pub async fn relays(&self) -> Result<Vec<(Vec<u8>, String, Vec<String>)>, Failure> {
+    pub async fn relays(&self) -> Result<Vec<proto::FleetEntry>, Failure> {
         let answer = self.bearer("/v1/relays", None).await?;
-        Ok(proto::FleetAnswer::from_answer(&answer)?
-            .relays
-            .into_iter()
-            .map(|r| (r.identity_key.to_vec(), r.region, r.endpoints))
-            .collect())
+        Ok(proto::FleetAnswer::from_answer(&answer)?.relays)
     }
 
     /// An admission token for `registration`'s handle on `relay_id`. The

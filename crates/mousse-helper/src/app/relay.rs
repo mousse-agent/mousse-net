@@ -589,14 +589,14 @@ async fn refresh_fleet(shared: Arc<Shared>) {
     if let Ok(rows) = plus.relays().await {
         let by_id = rows
             .into_iter()
-            .filter_map(|(key, region, endpoints)| {
-                let key = PublicKey::from_sec1(&key).ok()?;
+            .filter_map(|e| {
+                let key = PublicKey::from_sec1(&e.identity_key).ok()?;
                 Some((
                     RelayId::of(&key),
                     FleetRelay {
                         key,
-                        region,
-                        endpoints,
+                        region: e.region,
+                        endpoints: e.endpoints,
                     },
                 ))
             })
