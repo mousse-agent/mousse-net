@@ -247,7 +247,9 @@ fn interfaces() -> Vec<Iface> {
 /// The kernel's flags of each IPv6 address (Linux `/proc/net/if_inet6`);
 /// empty elsewhere, where no address is known to be temporary.
 fn v6_flags() -> std::collections::HashMap<std::net::Ipv6Addr, u32> {
-    let mut map = std::collections::HashMap::new();
+    let map = std::collections::HashMap::new();
+    #[cfg(target_os = "linux")]
+    let mut map = map;
     #[cfg(target_os = "linux")]
     for line in std::fs::read_to_string("/proc/net/if_inet6")
         .unwrap_or_default()

@@ -40,10 +40,10 @@ pub async fn forward_renewals(shared: Arc<Shared>) {
             let Some(no) = paths::current_outbound(&shared, &pin) else {
                 return;
             };
-            if !super::lock(&shared.core)
+            if super::lock(&shared.core)
                 .conns
                 .get(&no)
-                .is_some_and(|entry| entry.conn.id() == from)
+                .is_none_or(|entry| entry.conn.id() != from)
                 || shared.removal.is_paused()
             {
                 return;
