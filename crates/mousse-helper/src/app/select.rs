@@ -37,6 +37,8 @@ pub struct Book {
     hosts: Mutex<HashMap<IdentityPublicKey, Selector>>,
     /// Hosts whose [`climb`] runs.
     climbing: Mutex<std::collections::HashSet<IdentityPublicKey>>,
+    /// A dead QUIC path can recover through relay without waiting for discovery.
+    relay_recoveries: Mutex<std::collections::HashSet<IdentityPublicKey>>,
     pub(super) wake: tokio::sync::Notify,
 }
 
@@ -75,8 +77,17 @@ impl Book {
         }
     }
 
+    pub(super) fn recover_via_relay(&self, pin: IdentityPublicKey) {
+        lock(&self.relay_recoveries).insert(pin);
+    }
+
+    pub(super) fn take_relay_recovery(&self, pin: &IdentityPublicKey) -> bool {
+        lock(&self.relay_recoveries).remove(pin)
+    }
+
     /// Every way is due again: a network change.
     pub fn network_changed(&self) {
+        lock(&self.relay_recoveries).clear();
         for selector in lock(&self.hosts).values_mut() {
             selector.network_changed();
         }
@@ -85,6 +96,7 @@ impl Book {
     /// Forget `pin`.
     pub fn forget(&self, pin: &IdentityPublicKey) {
         lock(&self.hosts).remove(pin);
+        lock(&self.relay_recoveries).remove(pin);
     }
 }
 

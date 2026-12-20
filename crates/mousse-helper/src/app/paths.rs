@@ -587,6 +587,7 @@ pub(super) async fn reach(
     record: &PeerRecord,
 ) -> Result<(Connection, Via), NetError> {
     let pin = record.pin()?;
+    let relay_first = shared.select.take_relay_recovery(&pin);
     if let Some(choice) = super::path_choice::preference(shared, &pin) {
         match super::path_choice::reach(shared, record, pin, &choice, None).await {
             Ok(found) => return Ok(found),
@@ -594,13 +595,14 @@ pub(super) async fn reach(
             Err(_) => {}
         }
     }
-    reach_automatic(shared, record, pin).await
+    reach_automatic(shared, record, pin, relay_first).await
 }
 
 async fn reach_automatic(
     shared: &Shared,
     record: &PeerRecord,
     pin: IdentityPublicKey,
+    relay_first: bool,
 ) -> Result<(Connection, Via), NetError> {
     let mut read_slot = false;
     loop {
@@ -630,28 +632,33 @@ async fn reach_automatic(
             });
         };
         let direct: Vec<Way> = order.iter().copied().filter(|w| *w != Way::Relay).collect();
+        let mut local =
+            (!direct.is_empty() && !read_slot).then(|| super::select::only(shared, local, &direct));
         let mut last = None;
-        if !direct.is_empty() && !read_slot {
-            match shared
-                .caller
-                .search(super::select::only(shared, local, &direct), pin)
-                .await
-            {
-                Ok((conn, used)) => return Ok((conn, Via::Local(used))),
-                Err(e @ (NetError::Closed(_) | NetError::Version { .. })) => return Err(e),
-                Err(e) => {
-                    failed(&direct);
-                    last = Some(e);
+        // For this recovery only, keep the proven relay ahead of rediscovery.
+        // Once up, the selector can still move to a cheaper direct route.
+        let relay_first = relay_first && !read_slot;
+        for try_relay in [relay_first, !relay_first] {
+            if try_relay {
+                if !order.contains(&Way::Relay) {
+                    continue;
                 }
-            }
-        }
-        if order.contains(&Way::Relay) {
-            match super::relay::reach(shared, &pin).await {
-                Ok((conn, route)) => return Ok((conn, Via::Relay(route))),
-                Err(e) if super::relay::host_refused(&e) => return Err(e),
-                Err(e) => {
-                    failed(&[Way::Relay]);
-                    last = Some(e);
+                match super::relay::reach(shared, &pin).await {
+                    Ok((conn, route)) => return Ok((conn, Via::Relay(route))),
+                    Err(e) if super::relay::host_refused(&e) => return Err(e),
+                    Err(e) => {
+                        failed(&[Way::Relay]);
+                        last = Some(e);
+                    }
+                }
+            } else if let Some(search) = local.take() {
+                match shared.caller.search(search, pin).await {
+                    Ok((conn, used)) => return Ok((conn, Via::Local(used))),
+                    Err(e @ (NetError::Closed(_) | NetError::Version { .. })) => return Err(e),
+                    Err(e) => {
+                        failed(&direct);
+                        last = Some(e);
+                    }
                 }
             }
         }

@@ -1094,6 +1094,9 @@ impl Shared {
                 );
                 let held_off = !(entry.quic && cfg!(mousse_control = "punch-no-flap-holdoff"));
                 let fault = !ended_cleanly && !changed && held_off;
+                if entry.quic && !entry.reopen && fault {
+                    self.select.recover_via_relay(entry.identity);
+                }
                 let now = select::now_ms();
                 self.select.update(&entry.identity, |s| {
                     if fault {

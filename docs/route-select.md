@@ -51,8 +51,9 @@ route to find public addresses; add a relay route too".
   then announced (`path.reopen`); the old path closes only once the app
   moved. A failed try backs that way off and never touches the live path.
 - The live path dies: its way backs off and the rest are tried in cost
-  order. None works: the computer shows offline and the loop tries again as
-  each backoff ends.
+  order. After a desktop QUIC transport failure, the first recovery dial
+  tries the relay ahead of direct discovery. None works: the computer
+  shows offline and the loop tries again as each backoff ends.
 - A network change makes every way due again.
 
 Both ends speak the newest wire minor only (`PROTOCOL_MINOR_VERSION`); nothing older is kept.
