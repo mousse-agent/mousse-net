@@ -690,13 +690,29 @@ pub fn remove_route(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) 
         Ok(false) => error(id, "no_peer", "not paired with that identity"),
         Ok(true) => {
             approvals_changed(shared, &identity);
-            if account {
-                super::relay::close_relay_paths(shared, &identity, &destination);
+            let core = super::lock(&shared.core);
+            for entry in core.conns.values().filter(|entry| {
+                entry.identity == identity && entry.reopen && on_route(entry, &destination)
+            }) {
+                entry.conn.close(mousse_net_core::ErrorCode::Cancelled);
             }
+            drop(core);
             tokio::spawn(move_off(shared.clone(), identity, destination.clone()));
             shared.keep.kick(Kick::Reset(Some(identity)));
             json!({"re": id, "removed": destination})
         }
+    }
+}
+
+fn on_route(entry: &super::ConnEntry, destination: &str) -> bool {
+    if destination == QUIC_ROUTE {
+        entry.quic
+    } else {
+        entry.address.as_deref() == Some(destination)
+            || entry
+                .via
+                .as_ref()
+                .is_some_and(|via| via.endpoint.destination() == destination)
     }
 }
 
@@ -705,39 +721,51 @@ pub fn remove_route(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) 
 /// path over as any cheaper path is (`path.reopen`), so the computer stays
 /// reachable. With no other route, the path on the removed route closes.
 async fn move_off(shared: Arc<Shared>, pin: IdentityPublicKey, destination: String) {
-    let on_removed: Vec<u64> = super::lock(&shared.core)
-        .conns
-        .iter()
-        .filter(|(_, e)| !e.inbound && e.identity == pin && !e.conn.is_closing())
-        .filter(|(_, e)| {
-            if destination == QUIC_ROUTE {
-                e.quic
-            } else {
-                e.address.as_deref() == Some(destination.as_str())
-                    || e.via
-                        .as_ref()
-                        .is_some_and(|via| via.endpoint.destination() == destination)
-            }
-        })
-        .map(|(no, _)| *no)
-        .collect();
-    if on_removed.is_empty() {
-        return;
-    }
-    let close = |shared: &Shared| {
-        let core = super::lock(&shared.core);
-        for no in &on_removed {
-            if let Some(e) = core.conns.get(no) {
-                e.conn.close(mousse_net_core::ErrorCode::Cancelled);
-            }
-        }
-    };
     let gen = shared.peer_gen(&pin);
     let keeper = shared.keep.lock_for(pin);
-    let _dial = keeper.lock().await;
-    let Some(_turn) = shared.caller.try_path_turn(&pin) else {
-        close(&shared);
-        return;
+    let (_dial, _turn, removed) = loop {
+        let ready = shared.select.wake.notified();
+        tokio::pin!(ready);
+        ready.as_mut().enable();
+        let dial = keeper.lock().await;
+        if shared.peer_gen(&pin) != gen {
+            return;
+        }
+        let Some(removed) = current_outbound(&shared, &pin) else {
+            return;
+        };
+        let reopening = {
+            let core = super::lock(&shared.core);
+            if !core
+                .conns
+                .get(&removed)
+                .is_some_and(|entry| on_route(entry, &destination))
+            {
+                return;
+            }
+            core.conns
+                .values()
+                .any(|entry| entry.identity == pin && entry.reopen && !entry.conn.is_closing())
+        };
+        if let Some(turn) = shared.caller.try_path_turn(&pin) {
+            // An ACK can arrive between the snapshot and taking the turn.
+            if current_outbound(&shared, &pin) != Some(removed) {
+                return;
+            }
+            break (dial, turn, removed);
+        }
+        // The candidate's ACK will close the old path after the app drains
+        // it. If the candidate fails first, try another route.
+        drop(dial);
+        if reopening {
+            ready.await;
+        } else {
+            // An unpublished or closing candidate can still hold the turn.
+            tokio::select! {
+                () = &mut ready => {}
+                () = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+        }
     };
     let fence = (gen, shared.caller.route_generation(&pin), shared.net_gen());
     let moved = match find_peer(&shared, &pin) {
@@ -758,18 +786,8 @@ async fn move_off(shared: Arc<Shared>, pin: IdentityPublicKey, destination: Stri
     };
     if let Some(no) = moved {
         super::select::start(&shared, pin, no, gen);
-    }
-    if moved.is_none() {
-        close(&shared);
-    } else if on_removed.len() > 1 {
-        // The one handed over closes once the app moved; any other on the
-        // removed route closes now.
-        let core = super::lock(&shared.core);
-        for no in &on_removed[1..] {
-            if let Some(e) = core.conns.get(no) {
-                e.conn.close(mousse_net_core::ErrorCode::Cancelled);
-            }
-        }
+    } else if let Some(entry) = super::lock(&shared.core).conns.get(&removed) {
+        entry.conn.close(mousse_net_core::ErrorCode::Cancelled);
     }
 }
 
