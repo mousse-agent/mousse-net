@@ -2590,10 +2590,14 @@ pub async fn setup_leg(
 }
 
 /// Whether `e` ends a relay route's tries: the pinned host itself shares
-/// no version with this computer, which another address of the relay
-/// does not change.
+/// no version with this computer, or the relay explicitly answered
+/// `UNREACHABLE`, which another address of the same relay and handle does
+/// not change.
 fn ends_route(e: &NetError) -> bool {
-    matches!(e, NetError::Version { .. })
+    matches!(
+        e,
+        NetError::Version { .. } | NetError::Relay(RelayError::Unreachable)
+    )
 }
 
 /// Whether `e`, from a relayed pipe that passed step 1, is the pinned
@@ -2648,8 +2652,13 @@ pub(super) async fn reach_destination(
     probe: Option<&mousse_net_io::Caller>,
 ) -> Result<(Connection, Candidate), NetError> {
     let mut last = NetError::Refused("no approved relay at that destination".into());
+    let mut unreachable = HashSet::new();
     for candidate in candidates(shared, pin) {
         if candidate.route.endpoint.destination() != destination {
+            continue;
+        }
+        let key = (candidate.route.relay, candidate.route.handle);
+        if unreachable.contains(&key) {
             continue;
         }
         let mut tries =
@@ -2661,6 +2670,7 @@ pub(super) async fn reach_destination(
                 }
             };
         while let Some(result) = tries.next(shared, pin).await {
+            let from_relay = result.is_err();
             let result = match result {
                 Ok(passed) => match probe {
                     Some(caller) => admit_on(caller, passed, None).await,
@@ -2671,6 +2681,11 @@ pub(super) async fn reach_destination(
             match result {
                 Ok(conn) => return Ok((conn, candidate)),
                 Err(error) if host_refused(&error) => return Err(error),
+                Err(error) if from_relay && ends_route(&error) => {
+                    unreachable.insert(key);
+                    last = error;
+                    break;
+                }
                 Err(error) => last = error,
             }
         }
@@ -2685,6 +2700,8 @@ pub(super) async fn reach_destination(
 pub struct RelayTries {
     candidates: std::vec::IntoIter<Candidate>,
     current: Option<RouteTries>,
+    /// `(relay, handle)` pairs where the relay itself answered `UNREACHABLE`.
+    unreachable: HashSet<(RelayId, [u8; 32])>,
     /// How the current route's tries ended so far.
     route_last: NetError,
     /// How the last route that was done ended.
@@ -2696,9 +2713,22 @@ impl RelayTries {
         Self {
             candidates: candidates(shared, pin).into_iter(),
             current: None,
+            unreachable: HashSet::new(),
             route_last: NetError::Relay(RelayError::Unreachable),
             last: None,
         }
+    }
+
+    fn next_candidate(&mut self) -> Option<Candidate> {
+        self.candidates
+            .find(|c| !self.unreachable.contains(&(c.route.relay, c.route.handle)))
+    }
+
+    fn mark_unreachable(&mut self, relay: RelayId, handle: [u8; 32], e: NetError) {
+        self.unreachable.insert((relay, handle));
+        self.current = None;
+        self.route_last = NetError::Relay(RelayError::Unreachable);
+        self.last = Some(e);
     }
 
     /// The next relayed pipe that passed step 1, or how the relay routes
@@ -2710,7 +2740,7 @@ impl RelayTries {
     ) -> Result<RelayPassed, NetError> {
         loop {
             let Some(route) = self.current.as_mut() else {
-                let Some(c) = self.candidates.next() else {
+                let Some(c) = self.next_candidate() else {
                     return Err(self
                         .last
                         .take()
@@ -2734,6 +2764,12 @@ impl RelayTries {
             match route.next(shared, pin).await {
                 Some(Ok(relayed)) => return Ok(relayed),
                 Some(Err(e)) => {
+                    if matches!(&e, NetError::Relay(RelayError::Unreachable)) {
+                        let (relay, handle) =
+                            (route.candidate.route.relay, route.candidate.route.handle);
+                        self.mark_unreachable(relay, handle, e);
+                        continue;
+                    }
                     if route.front_available
                         && !route.retry_queued
                         && matches!(&e, NetError::Relay(RelayError::Io(err)) if err.kind() == std::io::ErrorKind::TimedOut)
@@ -3883,6 +3919,7 @@ mod tests {
             let mut tries = RelayTries {
                 candidates: Vec::new().into_iter(),
                 current: None,
+                unreachable: HashSet::new(),
                 route_last: NetError::Relay(RelayError::Unreachable),
                 last: None,
             };
@@ -3897,6 +3934,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unreachable_ends_the_current_route_tries() {
+        assert!(ends_route(&NetError::Relay(RelayError::Unreachable)));
+        assert!(!ends_route(&NetError::Relay(RelayError::Timeout)));
+        assert!(!ends_route(&NetError::Relay(RelayError::Io(
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out")
+        ))));
+    }
+
+    #[test]
+    fn unreachable_skips_same_relay_handle_but_tries_others() {
+        let relay_a = RelayId([1; 32]);
+        let relay_b = RelayId([2; 32]);
+        let handle_1 = [10; 32];
+        let handle_2 = [20; 32];
+        let candidate = |relay, handle, ep: &str| Candidate {
+            from_ticket: false,
+            source: None,
+            route: RelayRoute {
+                relay,
+                handle,
+                endpoint: RelayEndpoint::parse(ep).unwrap(),
+            },
+        };
+        let mut tries = RelayTries {
+            candidates: vec![
+                candidate(relay_a, handle_1, "wss://front.example:443/relay-a"),
+                candidate(relay_a, handle_1, "208.84.103.64:7443"),
+                candidate(relay_a, handle_2, "wss://front.example:443/relay-a"),
+                candidate(relay_b, handle_1, "208.84.103.65:7443"),
+            ]
+            .into_iter(),
+            current: None,
+            unreachable: HashSet::new(),
+            route_last: NetError::Relay(RelayError::Unreachable),
+            last: None,
+        };
+        tries.mark_unreachable(relay_a, handle_1, NetError::Relay(RelayError::Unreachable));
+        let first = tries.next_candidate().unwrap();
+        assert_eq!((first.route.relay, first.route.handle), (relay_a, handle_2));
+        let second = tries.next_candidate().unwrap();
+        assert_eq!((second.route.relay, second.route.handle), (relay_b, handle_1));
+        assert!(tries.next_candidate().is_none());
     }
 
     /// Waiting account phones follow every granted caller and only fill
