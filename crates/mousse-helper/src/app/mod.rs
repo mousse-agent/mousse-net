@@ -918,7 +918,7 @@ impl Shared {
     ) -> Result<u64, Stale> {
         let identity = *conn.peer();
         // Pairing mutations take the peer store before the core lock.
-        // Keep that order when persisting the dial before its conn.up.
+        // Recheck and remember the reached route before announcing it.
         let peers = path
             .last_route
             .as_ref()
@@ -972,8 +972,20 @@ impl Shared {
                 ));
                 return Err(Stale::Rerouted);
             }
-            if let (Some(held), Some(route)) = (&held, path.last_route) {
-                paths::remember_route(self, held, &identity, route);
+            // Grant removal can drop explicit approvals without fencing
+            // an independent outbound dial. Recheck its exact local route.
+            if path.last_route.is_some_and(|route| {
+                !held
+                    .as_ref()
+                    .is_some_and(|held| paths::record_reached_route(self, held, &identity, route))
+            }) {
+                drop(core);
+                conn.close(ErrorCode::Cancelled);
+                applog::line(format!(
+                    "closed a new path to {}: its local route is no longer approved",
+                    short_id(&identity)
+                ));
+                return Err(Stale::Rerouted);
             }
             // Under the core lock `path.reopened` takes, so the app can
             // reopen this path as soon as it sees `conn.up`.

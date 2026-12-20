@@ -343,22 +343,24 @@ impl Allowed {
     }
 }
 
-/// Remember an approved route under the same peer-store lock as approval edits.
-pub(super) fn remember_route(
+/// Recheck the reached route and remember it while approval edits are locked out.
+pub(super) fn record_reached_route(
     shared: &Shared,
     held: &mousse_net_io::store::PeersLock<'_>,
     pin: &IdentityPublicKey,
     route: LocalRoute,
-) {
+) -> bool {
     let identity = hex(pin.as_bytes());
-    if Allowed::load(&shared.info.state_dir).allows(shared.caller.addr_policy(), &identity, &route)
+    if !Allowed::load(&shared.info.state_dir).allows(shared.caller.addr_policy(), &identity, &route)
     {
-        let _ = held.update(|peers| {
-            if let Some(peer) = peers.iter_mut().find(|peer| peer.identity == identity) {
-                peer.last_route = Some(route.uri());
-            }
-        });
+        return false;
     }
+    let _ = held.update(|peers| {
+        if let Some(peer) = peers.iter_mut().find(|peer| peer.identity == identity) {
+            peer.last_route = Some(route.uri());
+        }
+    });
+    true
 }
 
 /// A stored route: an owner's address of any kind, or a hint by the

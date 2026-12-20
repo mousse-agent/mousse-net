@@ -677,6 +677,57 @@ fn a_grant_removal_lets_an_in_flight_outbound_dial_finish() {
 }
 
 #[test]
+fn a_grant_removal_rejects_a_dial_that_lost_its_route_approval() {
+    let a_end = Endpoint::init("rc-rm-approved-a");
+    let b_end = Endpoint::init("rc-rm-approved-b");
+    let mut a = a_end.app("peerA", &relay_link::FAST);
+    let mut b = b_end.app("hostB", &relay_link::FAST);
+    relay_link::greet(&mut a);
+    relay_link::greet(&mut b);
+    pair_apps(&mut b, &mut a);
+    let b_id = b.identity.clone();
+    let grant = a.call("grant.add", json!({"identity": b_id, "name": "hostB"}))["grant"].clone();
+
+    b.kill();
+    b = b_end.app("hostB", &relay_link::FAST);
+    let ws_port = relay_link::greet(&mut b)["ws_port"].as_u64().unwrap() as u16;
+    let proxy = HoldProxy::to(ws_port, false);
+    // The WebSocket hop requires owner approval even on loopback.
+    let address = proxy.route.strip_prefix("tcp://").unwrap();
+    let route = format!("ws://{address}/mousse-net/1");
+    a.call(
+        "peer.addresses.set",
+        json!({"identity": b_id, "routes": [route]}),
+    );
+    let first = relay_link::dial_up(&mut a, &b_id);
+    assert_eq!(first["route"]["address"], route, "{first}");
+    a.call(
+        "path.preference",
+        json!({"identity": b_id, "preference": {"way": "direct", "address": route}}),
+    );
+    let connections = a.events("conn.up");
+
+    proxy.set_hold(true);
+    let stale = a.start("dial", json!({"identity": b_id}));
+    proxy.wait_held();
+    let removed = a.call("grant.remove", json!({"grant": grant}));
+    assert_eq!(removed["removed"], true, "{removed}");
+    let approved = a.call("approvals.list", json!({"identity": b_id}));
+    assert_eq!(approved["approvals"], json!([]), "{approved}");
+    proxy.set_hold(false);
+
+    let rejected = a.reply(stale);
+    assert_eq!(rejected["error"], "unreachable", "{rejected}");
+    assert_eq!(
+        rejected["reason"], "refused: peer or routes changed while the path opened",
+        "{rejected}"
+    );
+    assert_eq!(a.events("conn.up"), connections);
+    let rtt = a.call("conn.rtt", json!({"conn": first["conn"]}));
+    assert!(rtt["ms"].is_u64(), "{rtt}");
+}
+
+#[test]
 fn a_grant_removal_lets_a_relayed_connection_upgrade_to_direct() {
     let env = relay_link::FAST;
     let relay = Relay::start();
