@@ -37,6 +37,7 @@ pub struct Book {
     hosts: Mutex<HashMap<IdentityPublicKey, Selector>>,
     /// Hosts whose [`climb`] runs.
     climbing: Mutex<std::collections::HashSet<IdentityPublicKey>>,
+    pub(super) wake: tokio::sync::Notify,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -177,11 +178,11 @@ pub fn only(shared: &Shared, mut search: Search, only: &[Way]) -> Search {
 
 /// Start `pin`'s climb from the outbound path `from` (published at peer
 /// generation `gen`), unless one runs.
-pub fn start(shared: &Arc<Shared>, pin: IdentityPublicKey, from: u64, gen: u64) {
+pub fn start(shared: &Arc<Shared>, pin: IdentityPublicKey, _from: u64, gen: u64) {
     if !lock(&shared.select.climbing).insert(pin) {
         return;
     }
-    tokio::spawn(climb(shared.clone(), pin, from, gen));
+    tokio::spawn(climb(shared.clone(), pin, gen));
 }
 
 /// The way and liveness of the outbound path `no` to `pin`.
@@ -197,7 +198,7 @@ fn path_way(shared: &Shared, no: u64) -> Option<(Way, Arc<mousse_net_io::Connect
 
 /// The one loop: while `pin`'s path is up and not on its cheapest way, try
 /// the cheaper ways as they come due, and move to the first proven.
-async fn climb(shared: Arc<Shared>, pin: IdentityPublicKey, mut from: u64, gen: u64) {
+async fn climb(shared: Arc<Shared>, pin: IdentityPublicKey, gen: u64) {
     struct Done<'a>(&'a Book, IdentityPublicKey);
     impl Drop for Done<'_> {
         fn drop(&mut self) {
@@ -206,20 +207,69 @@ async fn climb(shared: Arc<Shared>, pin: IdentityPublicKey, mut from: u64, gen: 
     }
     let _done = Done(&shared.select, pin);
     let longest = Duration::from_millis(backoff(&shared).max_ms);
+    let mut previous_preference = None;
+    let mut network = shared.net_gen();
+    let mut retry_at = Instant::now();
     loop {
+        let wake = shared.select.wake.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
         if shared.peer_gen(&pin) != gen || shared.removal.is_paused() {
             return;
         }
         let Ok(record) = paths::find_peer(&shared, &pin) else {
             return;
         };
-        let Some((on, current)) = path_way(&shared, from) else {
-            applog::line(format!(
-                "climb to {} ends: conn {from} gone",
-                short_id(&pin)
-            ));
+        let Some(from) = paths::current_outbound(&shared, &pin) else {
             return;
         };
+        let Some((on, current)) = path_way(&shared, from) else {
+            return;
+        };
+        let preferred = super::path_choice::preference(&shared, &pin);
+        if preferred != previous_preference || network != shared.net_gen() {
+            network = shared.net_gen();
+            retry_at = Instant::now();
+            previous_preference = preferred.clone();
+        }
+        if let Some(choice) = &preferred {
+            if choice.matches_live(&shared, from) {
+                tokio::select! {
+                    () = &mut wake => {}
+                    _ = current.closed() => {}
+                }
+                continue;
+            }
+            if Instant::now() >= retry_at {
+                let gate = shared.keep.lock_for(pin);
+                if let Ok(_dial) = gate.try_lock() {
+                    if let Some(_turn) = shared.caller.try_path_turn(&pin) {
+                        let fence = (gen, shared.caller.route_generation(&pin), shared.net_gen());
+                        // The setting may have changed after the first read.
+                        if super::path_choice::preference(&shared, &pin).as_ref() != Some(choice) {
+                            continue;
+                        }
+                        let result =
+                            super::path_choice::reach(&shared, &record, pin, choice, None).await;
+                        retry_at = Instant::now() + longest;
+                        if let Ok((conn, via)) = result {
+                            if paths::publish_reached(
+                                &shared,
+                                &record,
+                                Some(from),
+                                fence,
+                                conn,
+                                via,
+                            )
+                            .is_some()
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                };
+            }
+        }
         let local = paths::local_search(&shared, &record, &pin);
         let mut ways = ways(&shared, &record, &local);
         // The live path's own way counts while it is up, even when what
@@ -235,25 +285,27 @@ async fn climb(shared: Arc<Shared>, pin: IdentityPublicKey, mut from: u64, gen: 
             }
             s.step(now)
         });
-        let tries = match step {
-            Step::Upgrade(tries) => tries,
-            Step::Wait { at: None } | Step::Dial(_) => return,
-            Step::Wait { at: Some(at) } => {
-                let wait = Duration::from_millis(at.saturating_sub(now)).min(longest);
-                tokio::select! {
-                    () = tokio::time::sleep(wait) => {}
-                    _ = current.closed() => return,
-                }
-                continue;
-            }
+        let until_preferred = || {
+            preferred.as_ref().map_or(longest, |_| {
+                retry_at
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(500))
+            })
         };
-        match try_cheaper(&shared, pin, from, gen, &record, local, &tries, on).await {
-            Some(no) => from = no,
-            None => {
-                // Something else holds the host's turn, or nothing was
-                // due after all: look again shortly.
-                tokio::time::sleep(Duration::from_millis(500)).await;
+        let wait = match step {
+            Step::Upgrade(tries) => {
+                let _ = try_cheaper(&shared, pin, from, gen, &record, local, &tries, on).await;
+                Duration::from_millis(500)
             }
+            Step::Wait { at: Some(at) } => Duration::from_millis(at.saturating_sub(now))
+                .min(longest)
+                .min(until_preferred()),
+            Step::Wait { at: None } | Step::Dial(_) => until_preferred(),
+        };
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = &mut wake => {}
+            _ = current.closed() => {}
         }
     }
 }

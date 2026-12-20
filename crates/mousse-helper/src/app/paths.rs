@@ -482,9 +482,63 @@ pub(super) fn approvals_changed(shared: &Shared, identity: &IdentityPublicKey) {
 }
 
 /// How a dial reached its host.
-enum Via {
+pub(super) enum Via {
     Local(Reached),
     Relay(super::relay::Candidate),
+}
+
+impl Via {
+    pub(super) fn json(&self) -> Value {
+        match self {
+            Self::Local(used) => route_json(used),
+            Self::Relay(candidate) => candidate.route_json(),
+        }
+    }
+}
+
+/// Publish the selected connection and identify its actual outbound predecessor.
+pub(super) fn publish_reached(
+    shared: &Arc<Shared>,
+    record: &PeerRecord,
+    from: Option<u64>,
+    fence: (u64, u64, u64),
+    conn: Connection,
+    via: Via,
+) -> Option<u64> {
+    let pin = *conn.peer();
+    let route = via.json();
+    let relay = match via {
+        Via::Local(_) => None,
+        Via::Relay(candidate) => Some(candidate.route),
+    };
+    let role = super::pairing::role_text(&record.role);
+    let fields = json!({"dir": "out", "role": role, "route": route});
+    if conn.is_closing() {
+        return None;
+    }
+    let no = shared.add_path(conn, fence, relay, fields).ok()?;
+    let mut core = super::lock(&shared.core);
+    if core.conns.get(&no).is_some_and(|entry| entry.reopen) {
+        core.out.json(&json!({
+            "ev": "path.reopen",
+            "identity": hex(pin.as_bytes()),
+            "from": from,
+            "conn": no,
+        }));
+        shared.queued(&core);
+    }
+    Some(no)
+}
+
+pub(super) fn current_outbound(shared: &Shared, pin: &IdentityPublicKey) -> Option<u64> {
+    super::lock(&shared.core)
+        .conns
+        .iter()
+        .filter_map(|(no, entry)| {
+            (!entry.inbound && !entry.reopen && entry.identity == *pin && !entry.conn.is_closing())
+                .then_some(*no)
+        })
+        .max()
 }
 
 /// Reach `record`'s host on its ways in cost order
@@ -493,8 +547,26 @@ enum Via {
 /// directory slot was read (a moved relay, Phase 4 §B.12). Ways backing
 /// off after a failure are skipped while another is due. A refusal by the
 /// host itself ends it.
-async fn reach(shared: &Shared, record: &PeerRecord) -> Result<(Connection, Via), NetError> {
+pub(super) async fn reach(
+    shared: &Shared,
+    record: &PeerRecord,
+) -> Result<(Connection, Via), NetError> {
     let pin = record.pin()?;
+    if let Some(choice) = super::path_choice::preference(shared, &pin) {
+        match super::path_choice::reach(shared, record, pin, &choice, None).await {
+            Ok(found) => return Ok(found),
+            Err(error) if super::relay::host_refused(&error) => return Err(error),
+            Err(_) => {}
+        }
+    }
+    reach_automatic(shared, record, pin).await
+}
+
+async fn reach_automatic(
+    shared: &Shared,
+    record: &PeerRecord,
+    pin: IdentityPublicKey,
+) -> Result<(Connection, Via), NetError> {
     let mut read_slot = false;
     loop {
         let local = local_search(shared, record, &pin);
@@ -648,15 +720,6 @@ async fn move_off(shared: Arc<Shared>, pin: IdentityPublicKey, destination: Stri
     if on_removed.is_empty() {
         return;
     }
-    let gen = shared.peer_gen(&pin);
-    let reached = match find_peer(&shared, &pin) {
-        Ok(record) => {
-            let lock = shared.keep.lock_for(pin);
-            let _turn = lock.lock().await;
-            reach(&shared, &record).await.map(|r| (r, record))
-        }
-        Err(_) => Err(NetError::Refused("not paired".into())),
-    };
     let close = |shared: &Shared| {
         let core = super::lock(&shared.core);
         for no in &on_removed {
@@ -665,41 +728,33 @@ async fn move_off(shared: Arc<Shared>, pin: IdentityPublicKey, destination: Stri
             }
         }
     };
-    let from = on_removed[0];
-    let moved = match reached {
-        Ok(((conn, Via::Local(used)), record)) => {
-            let no = switch_to(&shared, pin, from, (gen, None), conn, &used, &record);
-            if let Some(no) = no {
-                super::select::start(&shared, pin, no, gen);
-            }
-            no
-        }
-        Ok(((conn, Via::Relay(candidate)), record)) => {
-            let shown = candidate.route.endpoint.to_string();
-            let no = announce(
-                &shared,
-                pin,
-                from,
-                (gen, None),
-                conn,
-                candidate.route_json(),
-                &shown,
-                &record,
-            );
-            if let Some(no) = no {
-                shared.set_via(no, candidate.route);
-                super::select::start(&shared, pin, no, gen);
-            }
-            no
-        }
-        Err(e) => {
-            applog::line(format!(
-                "no other route to {} after removing {destination}: {e}",
-                short_id(&pin)
-            ));
-            None
-        }
+    let gen = shared.peer_gen(&pin);
+    let keeper = shared.keep.lock_for(pin);
+    let _dial = keeper.lock().await;
+    let Some(_turn) = shared.caller.try_path_turn(&pin) else {
+        close(&shared);
+        return;
     };
+    let fence = (gen, shared.caller.route_generation(&pin), shared.net_gen());
+    let moved = match find_peer(&shared, &pin) {
+        Ok(record) => match reach(&shared, &record).await {
+            Ok((conn, via)) => {
+                let from = current_outbound(&shared, &pin);
+                publish_reached(&shared, &record, from, fence, conn, via)
+            }
+            Err(e) => {
+                applog::line(format!(
+                    "no other route to {} after removing {destination}: {e}",
+                    short_id(&pin)
+                ));
+                None
+            }
+        },
+        Err(_) => None,
+    };
+    if let Some(no) = moved {
+        super::select::start(&shared, pin, no, gen);
+    }
     if moved.is_none() {
         close(&shared);
     } else if on_removed.len() > 1 {
@@ -945,13 +1000,6 @@ pub(super) fn live_tunnel(shared: &Shared, pin: &IdentityPublicKey) -> Option<u6
         .map(|(no, _)| *no)
 }
 
-/// The role the stored record of `pin` names, as `conn.up` shows it.
-pub(super) fn stored_role(shared: &Shared, pin: &IdentityPublicKey) -> Value {
-    find_peer(shared, pin)
-        .map(|record| json!(super::pairing::role_text(&record.role)))
-        .unwrap_or(Value::Null)
-}
-
 /// Mirror only the identities of live computer grants. Their grant ids
 /// fence paths opened under a previous sign-in, including renewals.
 pub(super) fn sync_automatic(shared: &Shared) {
@@ -1081,53 +1129,51 @@ pub async fn dial(
     if shared.removal.is_paused() {
         return Err(DialError::Paused);
     }
+    let fence = (gen, shared.caller.route_generation(&pin), shared.net_gen());
     let record = find_peer(shared, &pin)?;
-    if let Some(conn) = live_tunnel(shared, &pin) {
-        return Ok(Dialled {
-            conn,
-            already: true,
-        });
+    if super::path_choice::preference(shared, &pin).is_none() {
+        if let Some(conn) = live_tunnel(shared, &pin) {
+            return Ok(Dialled {
+                conn,
+                already: true,
+            });
+        }
     }
+    let Some(_path) = shared.caller.try_path_turn(&pin) else {
+        return outbound(shared, &pin)
+            .into_iter()
+            .next()
+            .map(|conn| Dialled {
+                conn,
+                already: true,
+            })
+            .ok_or_else(|| {
+                DialError::Failed(NetError::Refused("route change in progress".into()))
+            });
+    };
+    let from = current_outbound(shared, &pin);
     let reached = reach(shared, &record).await;
     shared
         .keep
         .note_end(pin, reached.as_ref().err().map(Failure::of));
     let (conn, used) = reached.map_err(DialError::Failed)?;
-    let role = super::pairing::role_text(&record.role);
-    let (route, via) = match used {
-        Via::Local(used) => {
-            // Only the route is noted, on the record as stored now.
-            let _ = PeerStore::in_dir(&shared.info.state_dir).note_route(&pin, used.route.uri());
-            applog::line(format!(
-                "connected {} (out) at {} conn_id={}",
-                short_id(&pin),
-                used.route,
-                conn.conn_id()
-            ));
-            (route_json(&used), None)
-        }
-        Via::Relay(candidate) => {
-            applog::line(format!(
-                "connected {} (out) through relay {} conn_id={}",
-                short_id(&pin),
-                candidate.route.endpoint,
-                conn.conn_id()
-            ));
-            (candidate.route_json(), Some(candidate.route))
-        }
+    let conn_id = conn.conn_id();
+    let (address, display) = match &used {
+        Via::Local(reached) => (Some(reached.route.uri()), format!("at {}", reached.route)),
+        Via::Relay(candidate) => (None, format!("through relay {}", candidate.route.endpoint)),
     };
-    let fields = json!({"dir": "out", "role": role, "route": route});
-    let no = match shared.add_outbound(conn, gen, fields) {
-        Ok(no) => no,
-        Err(super::Stale::Paused) => return Err(DialError::Paused),
-        // A dial checks no route generation: never rerouted.
-        Err(super::Stale::Forgotten | super::Stale::Rerouted) => {
-            return Err(DialError::NoPeer("forgotten while the path opened".into()))
-        }
-    };
-    if let Some(route) = via {
-        shared.set_via(no, route);
+    let no = publish_reached(shared, &record, from, fence, conn, used).ok_or_else(|| {
+        DialError::Failed(NetError::Refused(
+            "peer or routes changed while the path opened".into(),
+        ))
+    })?;
+    if let Some(address) = address {
+        let _ = PeerStore::in_dir(&shared.info.state_dir).note_route(&pin, address);
     }
+    applog::line(format!(
+        "connected {} (out) {display} conn_id={conn_id}",
+        short_id(&pin)
+    ));
     super::select::start(shared, pin, no, gen);
     Ok(Dialled {
         conn: no,

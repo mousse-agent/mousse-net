@@ -1438,6 +1438,7 @@ fn forget_peer(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
             core.void_joins(identity);
         }
         shared.select.forget(&identity);
+        super::path_choice::forget(shared, &identity);
         crate::peer::drop_completions(&shared.info.state_dir, &held, &key)
     });
     let direct = match updated {

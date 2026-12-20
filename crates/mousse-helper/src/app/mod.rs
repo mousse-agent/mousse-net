@@ -38,6 +38,7 @@ mod frame;
 mod netgen;
 mod out;
 mod pairing;
+mod path_choice;
 mod paths;
 mod quic;
 mod refusals;
@@ -93,6 +94,7 @@ const PROTO: (u64, u64) = (1, 2);
 /// 1.2 channel. An older helper ignores a field it does not know, so an app
 /// reads this list before it sends one.
 pub const FEATURES: &[&str] = &[
+    "path-choice",
     "invite-way",
     "route-readiness",
     "join-probe",
@@ -264,6 +266,7 @@ struct Shared {
     keep: paths::Keep,
     /// Every host's ranked ways and their health ([`select`]).
     select: select::Book,
+    path_probes: tokio::sync::Semaphore,
     /// The last refusal for version, per paired device.
     refusals: refusals::Refusals,
     relay: relay::State,
@@ -295,6 +298,13 @@ enum Rx {
     FinQueued,
     /// FIN was written.
     Done,
+}
+
+#[derive(Default)]
+struct PathPublication {
+    routes: Option<u64>,
+    network: Option<u64>,
+    via: Option<mousse_net_core::relay_endpoint::RelayRoute>,
 }
 
 struct ConnEntry {
@@ -523,6 +533,7 @@ impl App {
             pairing: Mutex::new(pairing::State::new(info.name.clone())),
             keep,
             select: select::Book::default(),
+            path_probes: path_choice::probe_slots(),
             refusals: refusals::Refusals::in_dir(&info.state_dir),
             relay: relay::State::new(&info),
             ssh: info.ssh.clone(),
@@ -828,7 +839,7 @@ impl Shared {
         inbound: bool,
         fields: Value,
     ) -> Result<u64, Stale> {
-        self.publish(conn, inbound, None, None, fields)
+        self.publish(conn, inbound, None, PathPublication::default(), fields)
     }
 
     /// The routes of `pin` changed (an address set, an approval given or
@@ -859,7 +870,7 @@ impl Shared {
         gen: u64,
         fields: Value,
     ) -> Result<u64, Stale> {
-        self.publish(conn, false, Some(gen), None, fields)
+        self.publish(conn, false, Some(gen), PathPublication::default(), fields)
     }
 
     /// [`Shared::add_outbound`] for a path found on `pin`'s routes at
@@ -871,7 +882,16 @@ impl Shared {
         routes: u64,
         fields: Value,
     ) -> Result<u64, Stale> {
-        self.publish(conn, false, Some(gen), Some(routes), fields)
+        self.publish(
+            conn,
+            false,
+            Some(gen),
+            PathPublication {
+                routes: Some(routes),
+                ..Default::default()
+            },
+            fields,
+        )
     }
 
     /// Note that outbound connection `no` runs through a relay route.
@@ -881,12 +901,32 @@ impl Shared {
         }
     }
 
+    fn add_path(
+        self: &Arc<Self>,
+        conn: Connection,
+        (peer, routes, network): (u64, u64, u64),
+        via: Option<mousse_net_core::relay_endpoint::RelayRoute>,
+        fields: Value,
+    ) -> Result<u64, Stale> {
+        self.publish(
+            conn,
+            false,
+            Some(peer),
+            PathPublication {
+                routes: Some(routes),
+                network: Some(network),
+                via,
+            },
+            fields,
+        )
+    }
+
     fn publish(
         self: &Arc<Self>,
         conn: Connection,
         inbound: bool,
         gen: Option<u64>,
-        routes: Option<u64>,
+        path: PathPublication,
         mut fields: Value,
     ) -> Result<u64, Stale> {
         let identity = *conn.peer();
@@ -919,7 +959,13 @@ impl Shared {
                 }
             }
             // Route edits bump the generation under this lock.
-            if routes.is_some_and(|routes| self.caller.route_generation(&identity) != routes) {
+            if path
+                .routes
+                .is_some_and(|routes| self.caller.route_generation(&identity) != routes)
+                || path
+                    .network
+                    .is_some_and(|network| self.net_gen() != network)
+            {
                 drop(core);
                 conn.close(ErrorCode::Cancelled);
                 applog::line(format!(
@@ -943,7 +989,7 @@ impl Shared {
                     inbound,
                     reopen,
                     caller_opened: false,
-                    via: None,
+                    via: path.via,
                     class: fields
                         .pointer("/route/class")
                         .and_then(Value::as_str)
@@ -1316,6 +1362,14 @@ impl Shared {
                             "stream.open needs conn, label and class",
                         ),
                     ),
+                }
+            }
+            "path.try" | "path.preference" => {
+                drop(core);
+                if op == "path.try" {
+                    tokio::spawn(path_choice::try_op(self.clone(), id, map.take()));
+                } else {
+                    tokio::spawn(path_choice::preference_op(self.clone(), id, map.take()));
                 }
             }
             "path.reopened" => {
