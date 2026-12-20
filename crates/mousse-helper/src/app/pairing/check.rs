@@ -78,6 +78,7 @@ fn local_of(
 /// One hint as `join.check` reports it, with the route the owner would
 /// approve when it needs approval.
 fn hint_entry(
+    shared: &Shared,
     policy: &AddrPolicy,
     interfaces: &Result<Vec<IpAddr>, String>,
     hint: &str,
@@ -107,14 +108,21 @@ fn hint_entry(
                 )
             }
         }
-        HintDecision::Relay(route) => (
-            Some("relay"),
-            "approval_required",
-            Some(route.endpoint.destination()),
-            None,
-            "unknown",
-            None,
-        ),
+        HintDecision::Relay(route) => {
+            let kind = super::super::relay::relay_kind(shared, &route.relay, &route.endpoint);
+            (
+                Some("relay"),
+                "approval_required",
+                Some(super::super::relay::shown_destination(
+                    kind,
+                    &route.relay,
+                    &route.endpoint,
+                )),
+                None,
+                "unknown",
+                None,
+            )
+        }
         HintDecision::Skip(reason) => (None, "skip", None, Some(reason), "unknown", None),
     };
     let entry = json!({
@@ -182,7 +190,7 @@ pub fn check(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Opti
     let mut hints = Vec::new();
     let mut to_approve = Vec::new();
     for hint in &ticket.routes {
-        let (entry, approve) = hint_entry(&policy, &interfaces, hint);
+        let (entry, approve) = hint_entry(shared, &policy, &interfaces, hint);
         hints.push(entry);
         to_approve.extend(approve);
     }

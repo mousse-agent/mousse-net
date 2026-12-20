@@ -236,12 +236,13 @@ impl Role {
 
 /// One relay of the fleet, as Plus lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct FleetRelay {
-    relay: String,
-    relay_key: String,
-    region: String,
+pub(super) struct FleetRelay {
+    /// Relay id (hex).
+    pub(super) relay: String,
+    pub(super) relay_key: String,
+    pub(super) region: String,
     endpoints: Vec<String>,
-    load_pct: u8,
+    pub(super) load_pct: u8,
 }
 
 impl FleetRelay {
@@ -279,6 +280,19 @@ pub struct Runtime {
     slot_reads: HashMap<String, u64>,
     /// Runs the next step at once (a registration dropped).
     wake: Arc<tokio::sync::Notify>,
+}
+
+/// Tell the Plus client whether a hosted registration is live (`plus.status`
+/// is `connected` only then, `degraded` otherwise).
+fn report_hosting(shared: &Shared) {
+    if let Some(plus) = shared.engine.plus() {
+        let live = !guard(&shared.relay.hosted).live.is_empty();
+        plus.set_hosting(if live {
+            mousse_plus_client::Hosting::Live
+        } else {
+            mousse_plus_client::Hosting::Down
+        });
+    }
 }
 
 /// A registration dropped or failed: read the fleet again and step at once,
@@ -440,6 +454,86 @@ fn routes_of(seed: &[u8; 32], file: &HostedFile, t: u64) -> Vec<ManifestRoute> {
         }
     }
     routes
+}
+
+/// The fleet as last read for this link (empty while not linked or not
+/// read yet).
+pub(super) fn fleet(shared: &Shared) -> Vec<FleetRelay> {
+    let linked = shared.engine.plus().is_some_and(|p| p.is_linked());
+    match &guard(&shared.relay.hosted).fleet {
+        Some(fleet) if linked => fleet.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// Read the fleet now if it was not read yet for this link.
+pub(super) async fn read_fleet_if_missing(shared: &Shared) {
+    let Some(plus) = shared.engine.plus().cloned() else {
+        return;
+    };
+    if plus.is_linked() && guard(&shared.relay.hosted).fleet.is_none() {
+        read_fleet(shared, &plus).await;
+    }
+}
+
+/// Whether the fleet lists `endpoint` for `relay`.
+pub(super) fn fleet_lists(shared: &Shared, relay: &RelayId, endpoint: &RelayEndpoint) -> bool {
+    lists(&fleet(shared), relay, endpoint)
+}
+
+/// Whether `fleet` lists `endpoint` for `relay`: the id alone is not enough.
+fn lists(fleet: &[FleetRelay], relay: &RelayId, endpoint: &RelayEndpoint) -> bool {
+    let id = hex(&relay.0);
+    fleet
+        .iter()
+        .any(|f| f.relay == id && f.endpoints().contains(endpoint))
+}
+
+/// The relay the fleet lists `endpoint` for, if any.
+pub(super) fn fleet_relay_at(shared: &Shared, endpoint: &RelayEndpoint) -> Option<RelayId> {
+    fleet(shared)
+        .iter()
+        .find(|f| f.endpoints().contains(endpoint))
+        .and_then(|f| fixed::<32>(&f.relay).map(RelayId))
+}
+
+/// Whether `(relay, endpoint)` is one of this computer's hosted
+/// registrations (its primary or backup).
+pub(super) fn hosts_at(shared: &Shared, relay: &RelayId, endpoint: &RelayEndpoint) -> bool {
+    let id = hex(&relay.0);
+    load(shared)
+        .relays()
+        .any(|r| r.relay == id && endpoints(r).contains(endpoint))
+}
+
+/// Every endpoint the fleet and this computer's hosted registrations list
+/// for `relay`.
+pub(super) fn endpoints_of(shared: &Shared, relay: &RelayId) -> Vec<RelayEndpoint> {
+    let id = hex(&relay.0);
+    let mut all: Vec<RelayEndpoint> = fleet(shared)
+        .iter()
+        .filter(|f| f.relay == id)
+        .flat_map(FleetRelay::endpoints)
+        .collect();
+    for r in load(shared).relays().filter(|r| r.relay == id) {
+        for e in endpoints(r) {
+            if !all.contains(&e) {
+                all.push(e);
+            }
+        }
+    }
+    all
+}
+
+/// The hosted relays and their places: `(relay id hex, "primary" |
+/// "backup")`.
+pub(super) fn roles(shared: &Shared) -> Vec<(String, &'static str)> {
+    let file = load(shared);
+    file.primary
+        .iter()
+        .map(|r| (r.relay.clone(), "primary"))
+        .chain(file.backup.iter().map(|r| (r.relay.clone(), "backup")))
+        .collect()
 }
 
 /// The approved destination of a hosted relay, by id.
@@ -714,6 +808,7 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
     }
     ensure_runs(shared, plus, &file);
     super::rebuild_manifest(shared);
+    report_hosting(shared);
 }
 
 /// The registrations wanted now and their roles: the primary's and the
@@ -1058,6 +1153,7 @@ async fn hold(
         handle: id,
     };
     guard(&shared.relay.hosted).live.insert(salt.to_owned());
+    report_hosting(shared);
     let (events_tx, mut events) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let run = link.run(
@@ -1222,6 +1318,7 @@ async fn hold(
     };
     let _ = lease_tx.send(RelayEvent::Closed);
     guard(&shared.relay.hosted).live.remove(salt);
+    report_hosting(shared);
     end
 }
 
@@ -1415,6 +1512,19 @@ mod tests {
         assert_eq!(file.primary, start.primary);
         assert!(file.backup.is_none());
         assert_eq!(chosen.to_probe, vec![r3.clone()]);
+    }
+
+    /// A fleet relay's id beside an address the fleet does not list is not
+    /// that Mousse relay.
+    #[test]
+    fn plus_hosted_a_fleet_id_alone_does_not_make_a_mousse_relay() {
+        let r = fleet_relay(1, 0);
+        let id = RelayId(fixed::<32>(&r.relay).unwrap());
+        let listed = RelayEndpoint::parse("relay-1.example:443").unwrap();
+        let elsewhere = RelayEndpoint::parse("203.0.113.9:443").unwrap();
+        assert!(lists(std::slice::from_ref(&r), &id, &listed));
+        assert!(!lists(std::slice::from_ref(&r), &id, &elsewhere));
+        assert!(!lists(&[r], &RelayId([7; 32]), &listed));
     }
 
     #[test]

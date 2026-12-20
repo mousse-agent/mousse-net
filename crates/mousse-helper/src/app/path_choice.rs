@@ -170,7 +170,7 @@ fn approved(
         }
         Choice::Relay { destination } => relay::candidates(shared, pin)
             .iter()
-            .any(|candidate| candidate.route.endpoint.destination() == *destination),
+            .any(|candidate| candidate.shown_destination() == *destination),
     }
 }
 

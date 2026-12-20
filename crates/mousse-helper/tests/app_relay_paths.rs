@@ -527,8 +527,14 @@ fn relay_list_keeps_distinct_verified_keys_with_the_same_endpoint() {
                 .find(|row| row["id"] == hex(&RelayId::of(key).0))
                 .unwrap();
             assert_eq!(row["relay_key"], hex(key.as_bytes()));
-            assert_eq!(row["relay_source"], "mousse_id");
-            assert_eq!(row["endpoints"], json!([endpoint]));
+            assert_eq!(row["relay_kind"], "mousse");
+            // No address of a Mousse relay leaves the helper.
+            assert_eq!(
+                row["destination"],
+                format!("mousse-relay:{}", hex(&RelayId::of(key).0))
+            );
+            assert!(row.get("endpoints").is_none(), "{row}");
+            assert!(!row.to_string().contains(&endpoint), "{row}");
         }
         assert_eq!(list["relays"], json!([]));
         true
@@ -545,16 +551,13 @@ fn a_slower_cheaper_path_still_takes_over() {
     let inbound = fx.a.event("conn.up", |event| {
         event["dir"] == "in" && event["route"]["kind"] == "relay"
     });
-    assert_eq!(
-        inbound["route"]["relay_source"], "user_configured",
-        "{inbound}"
-    );
+    assert_eq!(inbound["route"]["relay_kind"], "own", "{inbound}");
     assert_eq!(inbound["route"]["relay"], relayed["route"]["relay"]);
     let list = fx.a.call("relay.list", json!({}));
     assert!(
         list["relays"].as_array().unwrap().iter().any(|relay| {
             relay["id"] == relayed["route"]["relay"]
-                && relay["relay_source"] == "user_configured"
+                && relay["relay_kind"] == "own"
                 && relay["relay_key"].as_str().is_some()
         }),
         "{list}"

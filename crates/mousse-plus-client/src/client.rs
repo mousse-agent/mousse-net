@@ -361,21 +361,56 @@ impl LinkState {
             Self::SignedOut
         }
     }
-
-    /// The name `plus.status` gives this state (`link_state`).
-    fn name(&self) -> &'static str {
-        match self {
-            Self::SignedOut => "signed_out",
-            Self::Linking => "linking",
-            Self::Linked(_) => "linked",
-            Self::Revoked => "revoked",
-        }
-    }
 }
 
 struct Link {
     gen: u64,
     state: LinkState,
+}
+
+/// Where this endpoint stands with Plus (`plus.status` `state`, and the
+/// `plus.state` event).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlusState {
+    /// Not linked to Plus.
+    Unlinked,
+    /// A link was started and waits for the person to finish it.
+    Linking,
+    /// Linked, the latest Plus request got an answer, and a hosted relay
+    /// registration is live where this endpoint keeps them.
+    Connected,
+    /// Linked and Plus answers, but no hosted relay registration is live.
+    Degraded,
+    /// Linked, and Plus has not answered since `since` (Unix seconds).
+    Offline {
+        /// When Plus stopped answering.
+        since: u64,
+    },
+}
+
+impl PlusState {
+    /// The name `plus.status` gives it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Unlinked => "unlinked",
+            Self::Linking => "linking",
+            Self::Connected => "connected",
+            Self::Degraded => "degraded",
+            Self::Offline { .. } => "offline",
+        }
+    }
+}
+
+/// Whether this endpoint keeps hosted relay registrations (a computer
+/// does, a phone does not), and whether one is live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hosting {
+    /// No hosted relays here: being linked and answered is connected.
+    Unused,
+    /// A hosted relay registration is live.
+    Live,
+    /// Hosted relays apply, and none is live.
+    Down,
 }
 
 #[derive(Clone)]
@@ -452,6 +487,11 @@ pub struct Plus {
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     /// Plus could not be reached since this time (Unix seconds).
     outage: Mutex<Option<u64>>,
+    /// Whether this endpoint keeps hosted relay registrations, and whether
+    /// one is live ([`Plus::set_hosting`]).
+    hosting: Mutex<Hosting>,
+    /// The last state `plus.state` told.
+    told: Mutex<Option<PlusState>>,
     /// The account kind a new link declares (account trust, API 1.1).
     link_kind: Mutex<Option<u64>>,
     /// Told before the link changes (approval, unlink, a forgotten link).
@@ -573,6 +613,8 @@ impl Plus {
             closed: std::sync::atomic::AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
             outage: Mutex::new(None),
+            hosting: Mutex::new(Hosting::Unused),
+            told: Mutex::new(None),
             link_kind: Mutex::new(None),
             link_hook: Mutex::new(None),
             link_mutation: Mutex::new(()),
@@ -586,6 +628,8 @@ impl Plus {
         });
         plus.link
             .send_modify(|link| link.state = LinkState::from_file(&plus.load()));
+        // `plus.state` tells changes from here on.
+        *plus.told.lock().unwrap_or_else(|e| e.into_inner()) = Some(plus.state());
         Ok(Some(plus))
     }
 
@@ -862,6 +906,52 @@ impl Plus {
             link.gen = link.gen.checked_add(1).expect("link generation exhausted");
             link.state = state;
         });
+        self.tell_state();
+    }
+
+    /// Where this endpoint stands with Plus now.
+    pub fn state(&self) -> PlusState {
+        let linking = match &self.link.borrow().state {
+            LinkState::Linked(_) => false,
+            LinkState::Linking => true,
+            LinkState::SignedOut | LinkState::Revoked => return PlusState::Unlinked,
+        };
+        if linking {
+            return PlusState::Linking;
+        }
+        if let Some(since) = *self.outage.lock().unwrap_or_else(|e| e.into_inner()) {
+            return PlusState::Offline { since };
+        }
+        match *self.hosting.lock().unwrap_or_else(|e| e.into_inner()) {
+            Hosting::Down => PlusState::Degraded,
+            Hosting::Unused | Hosting::Live => PlusState::Connected,
+        }
+    }
+
+    /// Hosted relays apply here and one is live (`true`) or none is.
+    pub fn set_hosting(&self, hosting: Hosting) {
+        let changed = {
+            let mut h = self.hosting.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *h, hosting) != hosting
+        };
+        if changed {
+            self.tell_state();
+        }
+    }
+
+    /// `plus.state` with the whole status, when the state changed.
+    fn tell_state(&self) {
+        let state = self.state();
+        {
+            let mut told = self.told.lock().unwrap_or_else(|e| e.into_inner());
+            if *told == Some(state) {
+                return;
+            }
+            *told = Some(state);
+        }
+        let mut event = self.status();
+        event["ev"] = json!("plus.state");
+        self.event(event);
     }
 
     fn clear_link(&self, rotate: bool) -> Result<(), Failure> {
@@ -930,21 +1020,15 @@ impl Plus {
     }
 
     fn note_reached(&self, reached: bool) {
-        let mut outage = self.outage.lock().unwrap_or_else(|e| e.into_inner());
-        match (reached, outage.is_some()) {
-            (true, true) => {
-                *outage = None;
-                drop(outage);
-                self.event(json!({"ev": "plus.reach", "reachable": true}));
+        {
+            let mut outage = self.outage.lock().unwrap_or_else(|e| e.into_inner());
+            match (reached, outage.is_some()) {
+                (true, true) => *outage = None,
+                (false, false) => *outage = Some(self.now()),
+                _ => return,
             }
-            (false, false) => {
-                let since = self.now();
-                *outage = Some(since);
-                drop(outage);
-                self.event(json!({"ev": "plus.reach", "reachable": false, "since": since}));
-            }
-            _ => {}
         }
+        self.tell_state();
     }
 
     fn event(&self, value: Json) {
@@ -1245,12 +1329,14 @@ impl Plus {
     pub fn status(&self) -> Json {
         let file = self.load();
         let linked = self.is_linked() && file.endpoint_id.is_some() && !file.revoked;
-        let outage = *self.outage.lock().unwrap_or_else(|e| e.into_inner());
-        let link_state = self.link.borrow().state.name();
+        let state = self.state();
         json!({
             "url": self.origin(),
-            "linked": linked,
-            "link_state": link_state,
+            "state": state.name(),
+            "since": match state {
+                PlusState::Offline { since } => Some(since),
+                _ => None,
+            },
             "link": file.link.as_ref().map(|l| json!({
                 "user_code": l.user_code,
                 "verify_url": l.verify_url,
@@ -1262,7 +1348,6 @@ impl Plus {
             "account": linked.then_some(file.account).flatten(),
             "usage": linked.then_some(file.usage).flatten(),
             "fetched_at": if linked { file.fetched_at } else { 0 },
-            "unreachable_since": outage,
             "profile": linked.then_some(file.profile).flatten(),
         })
     }

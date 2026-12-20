@@ -355,6 +355,68 @@ fn plus_hosted_the_less_loaded_relay_is_primary_and_the_backup_takes_over_when_i
     assert_eq!(up["route"]["relay"], relay_hex(&fleet, 0), "{up}");
 }
 
+/// Both computers are linked: the host's hosted relay is a Mousse relay to
+/// the caller too. Its routes, approvals and paths show only the relay's
+/// opaque key, never an address, and the caller's relay ops take the key.
+#[test]
+fn plus_hosted_mousse_relay_routes_show_no_address_and_ops_take_the_key() {
+    let fleet = Fleet::start(1);
+    let a_end = Endpoint::init("hmka");
+    let b_end = Endpoint::init("hmkb");
+    let url = fleet.plus.url();
+    let mut a = app(&a_end, "hostA", &url, false, &[]);
+    link(&mut a, &fleet);
+    fleet.until("a handle admitted on relay 0", |f| {
+        !f.handles_on(0).is_empty()
+    });
+    let mut b = app(&b_end, "peerB", &url, false, &[]);
+    link(&mut b, &fleet);
+    let key = format!("mousse-relay:{}", relay_hex(&fleet, 0));
+    let address = fleet.relays[0].addr.to_string();
+    let host = a.identity.clone();
+    pair_and_allow(&mut a, &mut b, std::slice::from_ref(&key));
+    let peer = peer_of(&mut b, &host);
+    let routes = peer["relay"]["routes"].as_array().unwrap().clone();
+    let mine: Vec<&Value> = routes
+        .iter()
+        .filter(|r| r["destination"] == key.as_str())
+        .collect();
+    assert_eq!(mine.len(), 1, "{peer}");
+    assert_eq!(mine[0]["relay_kind"], "mousse", "{peer}");
+    assert_eq!(mine[0]["approved"], true, "{peer}");
+    assert!(!peer.to_string().contains(&address), "{peer}");
+    let approvals = b.call("approvals.list", json!({"identity": host}));
+    assert!(!approvals.to_string().contains(&address), "{approvals}");
+    // Through the relay: both sides name it by its key.
+    a.kill();
+    let a = app(&a_end, "hostA", &url, false, &[]);
+    let up = dial_up(&mut b, &host);
+    assert_eq!(up["route"]["relay_kind"], "mousse", "{up}");
+    assert_eq!(up["route"]["destination"], key.as_str(), "{up}");
+    let inbound = a.event("conn.up", |m| {
+        m["dir"] == "in" && m["route"]["kind"] == "relay"
+    });
+    assert_eq!(inbound["route"]["relay_kind"], "mousse", "{inbound}");
+    assert_eq!(inbound["route"]["destination"], key.as_str(), "{inbound}");
+    // The caller's ops take the key.
+    let off = b.call(
+        "peer.relay.disallow",
+        json!({"identity": host, "destination": key}),
+    );
+    assert_eq!(off["changed"], true, "{off}");
+    let peer = peer_of(&mut b, &host);
+    assert!(peer["relay"]["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["destination"] == key.as_str() && r["approved"] == false));
+    let on = b.call(
+        "peer.relay.allow",
+        json!({"identity": host, "destination": key}),
+    );
+    assert_eq!(on["changed"], true, "{on}");
+}
+
 #[test]
 fn mailbox_an_offline_caller_finds_the_rotated_route_in_its_directory_slot() {
     let fleet = Fleet::start(1);

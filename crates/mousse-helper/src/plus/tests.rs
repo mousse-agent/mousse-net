@@ -377,8 +377,10 @@ async fn a_lost_plus_key_is_set_aside_and_plus_reads_as_not_linked() {
     let fresh = plus.key_from(super::keys::classify(Err(lost))).unwrap();
     assert_ne!(fresh.public_key(), old.public_key());
     assert!(!plus.is_linked());
-    assert_eq!(plus.status()["linked"], false);
-    let event = rx.try_recv().unwrap();
+    assert_eq!(plus.status()["state"], "unlinked");
+    let event = std::iter::from_fn(|| rx.try_recv().ok())
+        .find(|e| e["ev"] != "plus.state")
+        .unwrap();
     assert_eq!(event, json!({"ev": "plus.link", "state": "unlinked"}));
     let aside: Vec<_> = fs::read_dir(&dir)
         .unwrap()
@@ -404,19 +406,19 @@ async fn a_lost_plus_key_is_set_aside_and_plus_reads_as_not_linked() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// `plus.status` names the link state, so a cold start tells a revoked
-/// link from a signed-out one.
+/// `plus.status` names one state: signed out and revoked are both
+/// unlinked, a link with an answering Plus is connected.
 #[tokio::test(flavor = "multi_thread")]
-async fn plus_status_names_signed_out_linked_and_revoked() {
+async fn plus_status_names_unlinked_and_connected() {
     use std::fs;
     let standin = PlusStandIn::start();
     let dir = temp_dir("pluslinkstate");
     let (plus, _rx) = open(&standin, &dir);
-    assert_eq!(plus.status()["link_state"], "signed_out");
+    assert_eq!(plus.status()["state"], "unlinked");
     plus.close();
     drop(plus);
     let (plus, _rx) = linked(&standin, &dir).await;
-    assert_eq!(plus.status()["link_state"], "linked");
+    assert_eq!(plus.status()["state"], "connected");
     plus.close();
     drop(plus);
     // Plus revoked the link while the helper was down.
@@ -426,8 +428,7 @@ async fn plus_status_names_signed_out_linked_and_revoked() {
     fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
     let (plus, _rx) = open(&standin, &dir);
     let status = plus.status();
-    assert_eq!(status["link_state"], "revoked");
-    assert_eq!(status["linked"], false);
+    assert_eq!(status["state"], "unlinked");
     plus.close();
     let _ = fs::remove_dir_all(&dir);
 }
@@ -450,8 +451,10 @@ async fn an_unlink_cut_short_after_the_set_aside_is_finished_next_time() {
     let fresh = plus.key().unwrap();
     assert_ne!(fresh.public_key(), old.public_key());
     assert!(!plus.is_linked());
-    assert_eq!(plus.status()["linked"], false);
-    let event = rx.try_recv().unwrap();
+    assert_eq!(plus.status()["state"], "unlinked");
+    let event = std::iter::from_fn(|| rx.try_recv().ok())
+        .find(|e| e["ev"] != "plus.state")
+        .unwrap();
     assert_eq!(event, json!({"ev": "plus.link", "state": "unlinked"}));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -891,7 +894,7 @@ async fn a_return_link_approved_without_an_account_is_linked_with_none() {
     assert_eq!(event["linked_account"], Json::Null);
     assert!(plus.is_linked());
     let status = plus.status();
-    assert_eq!(status["linked"], true);
+    assert_eq!(status["state"], "connected");
     assert_eq!(status["linked_account"], Json::Null);
     let event = wait_for_event(&mut rx, "plus.status").await;
     assert_eq!(event["linked_account"], Json::Null);
