@@ -2515,8 +2515,6 @@ pub async fn admit(shared: &Shared, relayed: RelayPassed) -> Result<Connection, 
     let left = dial_within().saturating_sub(relayed.started.elapsed());
     match tokio::time::timeout(left, shared.caller.dial_passed(relayed.passed)).await {
         Ok(Ok(conn)) => {
-            let route = &relayed.candidate.route;
-            guard(&shared.relay.preferred).insert(route.relay, route.endpoint.clone());
             if let (Some(puncher), Some(token)) = (shared.quic.puncher(), relayed.token) {
                 puncher.set_token(mousse_net_io::punch::Leg::Caller, conn.id(), token);
             }
@@ -2711,7 +2709,11 @@ pub async fn reach(
         let relayed = tries.next(shared, pin).await?;
         let candidate = relayed.candidate().clone();
         match admit(shared, relayed).await {
-            Ok(conn) => return Ok((conn, candidate)),
+            Ok(conn) => {
+                let route = &candidate.route;
+                guard(&shared.relay.preferred).insert(route.relay, route.endpoint.clone());
+                return Ok((conn, candidate));
+            }
             Err(e) => tries.failed(e)?,
         }
     }
