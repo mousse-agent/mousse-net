@@ -211,13 +211,15 @@ reads `MOUSSE_NET_<NAME>` at startup with the same rules; every name starts
 with `RELAY_`, and the relay accepts no other `MOUSSE_NET_*` name. Where a
 client could push against a limit (connections, legs, circuits, budgets,
 waits a client fills), its range ends at the default: it can only be
-tightened. `RELAY_REFUSE_MS` must be below `RELAY_ACCEPT_WAIT_MS`
-(spec/relay.md 9.1).
+tightened. `RELAY_CONNECTIONS_PER_IP` is the exception: many users can share
+one address behind a carrier or office NAT, so it may be raised up to
+`RELAY_MAX_CONNECTIONS`; a larger value stops startup. `RELAY_REFUSE_MS`
+must be below `RELAY_ACCEPT_WAIT_MS` (spec/relay.md 9.1).
 
 | Variable | Default | Allowed | What it limits |
 | --- | --- | --- | --- |
 | `MOUSSE_NET_RELAY_MAX_CONNECTIONS` | 1024 | 1 to 65536 | Open outer connections (capacity; about 52 KB each, plus queued bytes). |
-| `MOUSSE_NET_RELAY_CONNECTIONS_PER_IP` | 256 | 1 to 256 | Open connections per IPv4 address or IPv6 /64, except accept legs once their ACCEPT is accepted (tighten only). |
+| `MOUSSE_NET_RELAY_CONNECTIONS_PER_IP` | 256 | 1 to 65536 | Open connections per IPv4 address or IPv6 /64, except accept legs once their ACCEPT is accepted; at most RELAY_MAX_CONNECTIONS. Raise it for many users behind one NAT. |
 | `MOUSSE_NET_RELAY_ACCEPT_LEGS_PER_HANDLE` | 64 | 1 to 64 | Open accept legs per handle (tighten only). |
 | `MOUSSE_NET_RELAY_CIRCUITS_PER_CALLER` | 8 | 2 to 8 | Open circuits per caller fingerprint and handle (tighten only). |
 | `MOUSSE_NET_RELAY_MAX_REGISTRATIONS` | 1024 | 1 to 65536 | Live registrations (capacity). |

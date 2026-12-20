@@ -574,7 +574,9 @@ memory only and end with the process.
 
 Every wait, count and size above that is not a protocol constant is a relay
 limit, read from `MOUSSE_NET_<name>` and documented in `docs/limits.md`
-("Relay"). Limits a client can push against may only be tightened. The
+("Relay"). Limits a client can push against may only be tightened, except
+`RELAY_CONNECTIONS_PER_IP`, which may be raised up to
+`RELAY_MAX_CONNECTIONS` for many clients behind one NAT. The
 defaults, which the vectors assume unless a scenario's `limits` says
 otherwise:
 

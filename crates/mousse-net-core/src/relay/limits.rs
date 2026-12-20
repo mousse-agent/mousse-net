@@ -11,8 +11,8 @@ crate::define_limits! {
     pub struct RelayLimits {
         /// Open outer connections (capacity; about 52 KB each, plus queued bytes).
         max_connections = "RELAY_MAX_CONNECTIONS": 1_024, [1, 65_536];
-        /// Open connections per IPv4 address or IPv6 /64, except accept legs once their ACCEPT is accepted (tighten only).
-        connections_per_ip = "RELAY_CONNECTIONS_PER_IP": 256, [1, 256];
+        /// Open connections per IPv4 address or IPv6 /64, except accept legs once their ACCEPT is accepted; at most RELAY_MAX_CONNECTIONS. Raise it for many users behind one NAT.
+        connections_per_ip = "RELAY_CONNECTIONS_PER_IP": 256, [1, 65_536];
         /// Open accept legs per handle (tighten only).
         accept_legs_per_handle = "RELAY_ACCEPT_LEGS_PER_HANDLE": 64, [1, 64];
         /// Open circuits per caller fingerprint and handle (tighten only).
@@ -67,6 +67,12 @@ crate::define_limits! {
         observe_sources = "RELAY_OBSERVE_SOURCES": 4_096, [1, 4_096];
     }
     agree(l) {
+        if l.connections_per_ip > l.max_connections {
+            return Err(LimitError::Conflict(format!(
+                "RELAY_CONNECTIONS_PER_IP ({}) must not exceed RELAY_MAX_CONNECTIONS ({})",
+                l.connections_per_ip, l.max_connections
+            )));
+        }
         if l.refuse_ms >= l.accept_wait_ms {
             return Err(LimitError::Conflict(format!(
                 "RELAY_REFUSE_MS ({}) must be below RELAY_ACCEPT_WAIT_MS ({})",
@@ -89,7 +95,6 @@ mod tests {
             assert!(spec.name.starts_with("RELAY_"), "{}", spec.name);
         }
         for name in [
-            "RELAY_CONNECTIONS_PER_IP",
             "RELAY_ACCEPT_LEGS_PER_HANDLE",
             "RELAY_CIRCUITS_PER_CALLER",
             "RELAY_HELLO_WAIT_MS",
@@ -121,5 +126,67 @@ mod tests {
         assert!(RelayLimits::DEFAULT
             .with_overrides(&[("RELAY_REFUSE_MS", 5_000), ("RELAY_ACCEPT_WAIT_MS", 4_000)])
             .is_err());
+    }
+
+    #[test]
+    fn connections_per_ip_rises_up_to_max_connections() {
+        let l = RelayLimits::DEFAULT
+            .with_overrides(&[
+                ("RELAY_CONNECTIONS_PER_IP", 2_000),
+                ("RELAY_MAX_CONNECTIONS", 2_000),
+            ])
+            .unwrap();
+        assert_eq!(l.connections_per_ip(), 2_000);
+        assert!(matches!(
+            RelayLimits::DEFAULT.with_overrides(&[("RELAY_CONNECTIONS_PER_IP", 2_000)]),
+            Err(LimitError::Conflict(_))
+        ));
+        assert!(matches!(
+            RelayLimits::DEFAULT.with_overrides(&[("RELAY_MAX_CONNECTIONS", 100)]),
+            Err(LimitError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn a_raised_connections_per_ip_admits_that_many_from_one_address() {
+        use super::super::machine::{close, ConnId, IpKey, Now, Output, Relay, RelayConfig};
+        use crate::identity::SoftwareKey;
+        use crate::time::{Millis, UnixTime};
+        use rand_chacha::ChaCha20Rng;
+        use rand_core::SeedableRng;
+
+        let mut rng = ChaCha20Rng::from_seed([3; 32]);
+        let limits = RelayLimits::DEFAULT
+            .with_overrides(&[
+                ("RELAY_CONNECTIONS_PER_IP", 2_000),
+                ("RELAY_MAX_CONNECTIONS", 4_000),
+            ])
+            .unwrap();
+        let config = RelayConfig {
+            relay_key: SoftwareKey::generate(&mut rng).public_key(),
+            boot_id: [1; 16],
+            limits,
+        };
+        let mut relay = Relay::new(config, &[], &[]);
+        let ip = IpKey::of([203, 0, 113, 7].into());
+        let now = Now {
+            mono: Millis(0),
+            wall: UnixTime(1_700_000_000),
+        };
+        let refused = |outs: &[Output], conn| {
+            outs.contains(&Output::Close {
+                conn,
+                code: close::LIMIT,
+            })
+        };
+        for n in 0..2_000 {
+            let outs = relay.open(ConnId(n), ip, [0; 32], now, &mut rng);
+            assert!(!refused(&outs, ConnId(n)), "connection {n} was refused");
+        }
+        let outs = relay.open(ConnId(2_000), ip, [0; 32], now, &mut rng);
+        assert!(refused(&outs, ConnId(2_000)));
+        let other = IpKey::of([203, 0, 113, 8].into());
+        let outs = relay.open(ConnId(2_001), other, [0; 32], now, &mut rng);
+        assert!(!refused(&outs, ConnId(2_001)));
     }
 }

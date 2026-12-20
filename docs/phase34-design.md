@@ -1764,13 +1764,14 @@ adds them as a separate table (`MOUSSE_NET_PLUS_URL`).
 
 Defaults marked † are set from E-R0's measurements. Limits a peer can
 push against are tighten-only, so their range ends at the default (which
-E-R0 may lower, never raise past the range shown). Limits marked
+E-R0 may lower, never raise past the range shown), except
+`RELAY_CONNECTIONS_PER_IP`, which may rise to `RELAY_MAX_CONNECTIONS`. Limits marked
 "capacity" size the operator's own machine and may be raised.
 
 | Variable | Default | Allowed | What it limits |
 |---|---|---|---|
 | `MOUSSE_NET_RELAY_MAX_CONNECTIONS` | 1024 | 1 to 65536 (capacity) | Open outer connections |
-| `MOUSSE_NET_RELAY_CONNECTIONS_PER_IP` † | 256 | 1 to 256 (tighten) | Callers' and targets' control connections per IPv4 address or IPv6 /64; accept legs not counted |
+| `MOUSSE_NET_RELAY_CONNECTIONS_PER_IP` † | 256 | 1 to `RELAY_MAX_CONNECTIONS` | Callers' and targets' control connections per IPv4 address or IPv6 /64; accept legs not counted. Raise it for many users behind one NAT |
 | `MOUSSE_NET_RELAY_ACCEPT_LEGS_PER_HANDLE` † | 64 | 1 to 64 (tighten) | Open accept legs per handle |
 | `MOUSSE_NET_RELAY_CIRCUITS_PER_CALLER` † | 8 | 2 to 8 (tighten) | Open circuits per caller fingerprint and handle |
 | `MOUSSE_NET_RELAY_MAX_REGISTRATIONS` | 1024 | 1 to 65536 (capacity) | Live registrations |
@@ -1838,8 +1839,9 @@ What they settle:
   with more memory raise it.
 - **`RELAY_QUEUE_BYTES` stays 262144:** 16 and 64 KiB gave 28 to 47 MB/s on
   the LAN where 256 KiB gave 49 to 54 MB/s.
-- **`RELAY_CONNECTIONS_PER_IP` stays 256** (13 MB per address at most),
-  `RELAY_ACCEPT_LEGS_PER_HANDLE` stays 64 (a 65th accept leg was refused
+- **`RELAY_CONNECTIONS_PER_IP` defaults to 256** (13 MB per address at
+  most); operators with many users behind one NAT raise it, up to
+  `RELAY_MAX_CONNECTIONS`. `RELAY_ACCEPT_LEGS_PER_HANDLE` stays 64 (a 65th accept leg was refused
   with `REFUSED(limit)` in the hold run, as specified) and
   `RELAY_CIRCUITS_PER_CALLER` stays 8.
 
