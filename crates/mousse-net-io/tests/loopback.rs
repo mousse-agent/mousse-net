@@ -1336,3 +1336,45 @@ async fn a_pending_account_phone_can_still_pair() {
     );
     host.stop().await;
 }
+
+/// Resetting a stream locally while its own reader is awaiting `read()`
+/// must end the reader with `StreamReset` instead of leaving it parked
+/// forever (even after the connection closes), so the stream's admission
+/// slot is freed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_reset_ends_reader_and_releases_bot_slot_on_close() {
+    let mut host = TestHost::start(new_signer()).await;
+    let admission = mousse_net_io::StreamAdmission::new(&Limits::DEFAULT);
+    let mut caller = new_caller(new_signer());
+    caller.use_stream_admission(admission.clone());
+    let conn = pair(&caller, &mut host, "laptop").await;
+
+    let stream = conn
+        .open_stream(PriorityClass::Interactive, "mousse.botsub")
+        .await
+        .unwrap();
+    let (mut reader, writer) = stream.split();
+    assert_eq!(admission.bot_streams(), 1);
+
+    let read_task = tokio::spawn(async move { reader.read().await });
+    // Let the reader park inside read().
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    writer.reset(ErrorCode::Cancelled);
+    drop(conn);
+
+    let res = tokio::time::timeout(Duration::from_secs(2), read_task)
+        .await
+        .expect("reader.read() hung after local writer.reset() and connection close")
+        .unwrap();
+    assert!(
+        matches!(
+            res,
+            Err(NetError::StreamReset(ErrorCode::Cancelled)) | Err(NetError::Closed(_))
+        ),
+        "unexpected read result: {res:?}"
+    );
+    assert_eq!(admission.bot_streams(), 0);
+    host.stop().await;
+}
+

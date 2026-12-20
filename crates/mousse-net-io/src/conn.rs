@@ -1888,7 +1888,12 @@ impl Driver {
             }
             Cmd::Reset(stream, code) => {
                 let _ = self.mux.reset(stream, code);
-                self.streams.remove(&stream.0);
+                if let Some(tx) = self.streams.remove(&stream.0) {
+                    // End the receive queue so a parked reader wakes instead of
+                    // holding its admission permit past connection close. Do not
+                    // signal `tx.reset`, which is reserved for peer resets.
+                    tx.rx.end(StreamEnd::Reset(code));
+                }
             }
             Cmd::Release(stream, n) => self.mux.release_at(stream, n, self.clock.mono()),
             Cmd::Discard(stream, n) => self.mux.discard(stream, n),
