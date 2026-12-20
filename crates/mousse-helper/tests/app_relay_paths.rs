@@ -1013,6 +1013,12 @@ fn a_route_probe_leaves_the_pending_handoff_intact() {
     let relay = candidate["conn"]
         .as_u64()
         .expect("relay activation returns a candidate");
+    let remote_lan = fx.a.event("conn.up", |event| {
+        event["dir"] == "in" && event["route"]["class"] == "lan"
+    });
+    let remote_relay = fx.a.event("conn.up", |event| {
+        event["dir"] == "in" && event["route"]["kind"] == "relay"
+    });
     let probe = fx.b.call(
         "path.try",
         json!({"identity": fx.a.identity, "way": "lan", "address": fx.proxy.route, "activate": false}),
@@ -1020,6 +1026,28 @@ fn a_route_probe_leaves_the_pending_handoff_intact() {
     assert!(probe["ms"].is_u64(), "{probe}");
     assert_eq!(probe["route"]["address"], fx.proxy.route);
     assert!(probe.get("conn").is_none(), "{probe}");
+    let remote_probe = fx.a.event("conn.up", |event| {
+        event["dir"] == "in"
+            && event["conn"] != remote_lan["conn"]
+            && event["route"]["class"] == "lan"
+    });
+    fx.a.event("conn.down", |event| event["conn"] == remote_probe["conn"]);
+    assert!(fx
+        .a
+        .events("stream.incoming")
+        .iter()
+        .all(|event| event["conn"] != remote_probe["conn"]));
+    assert!(fx
+        .a
+        .events("conn.down")
+        .iter()
+        .all(|event| event["conn"] != remote_relay["conn"] && event["conn"] != remote_lan["conn"]));
+    carry(
+        &mut fx.b,
+        lan,
+        &mut fx.a,
+        b"original path survived the probe",
+    );
     let refused = fx.b.request(
         "path.try",
         json!({"identity": fx.a.identity, "way": "direct", "address": "tcp://127.0.0.1:2", "activate": false}),
@@ -1076,6 +1104,7 @@ fn preferred_route_survives_fallback_and_restart() {
     fx.proxy.cut();
     fx.b.event("conn.down", |event| event["conn"] == lan);
     let fallback = nth_up(&fx.b, 1);
+    assert_ne!(fallback["selectedPath"], true, "{fallback}");
     assert_eq!(fallback["route"]["kind"], "relay", "{fallback}");
     carry(
         &mut fx.b,
@@ -1088,11 +1117,93 @@ fn preferred_route_survives_fallback_and_restart() {
         fx.b.event("path.reopen", |event| event["from"] == fallback["conn"]);
     let up = fx.b.event("conn.up", |event| event["conn"] == next["conn"]);
     assert_eq!(up["route"]["address"], fx.proxy.route, "{up}");
+    assert_eq!(up["selectedPath"], true, "{up}");
     fx.b.call("path.reopened", json!({"conn": up["conn"]}));
+    let pin = mousse_net_io::store::identity_from_hex(&fx.a.identity).unwrap();
+    let filename = format!(
+        "route-preference-{}.json",
+        mousse_net_io::store::hex(&pin.fingerprint())
+    );
+    let compact = fx.b.dir.join(filename);
+    let legacy =
+        fx.b.dir
+            .join(format!("route-preference-{}.json", fx.a.identity));
+    assert!(compact.is_file(), "expected {}", compact.display());
+    // A preference written by an earlier helper is still read on restart.
+    std::fs::rename(compact, legacy).unwrap();
     fx.restart_b();
     let saved =
         fx.b.call("path.preference", json!({"identity": fx.a.identity}));
     assert_eq!(saved["preference"], preference);
     let again = nth_up(&fx.b, 0);
     assert_eq!(again["route"]["address"], fx.proxy.route, "{again}");
+    assert_eq!(again["selectedPath"], true, "{again}");
+    assert!(fx.b.events("path.reopen").is_empty());
+}
+
+/// Clearing a preference after publication invalidates the candidate's ACK.
+#[test]
+fn clearing_preference_rejects_a_published_candidates_ack() {
+    let mut fx = setup("rchoice-clear", Duration::ZERO, None);
+    let lan = nth_up(&fx.b, 0)["conn"].as_u64().unwrap();
+    let relay = fx.b.call(
+        "path.try",
+        json!({"identity": fx.a.identity, "way": "relay", "destination": fx._relay.destination(), "activate": true}),
+    );
+    let relay = relay["conn"].as_u64().unwrap();
+    fx.b.event("path.reopen", |event| {
+        event["from"] == lan && event["conn"] == relay
+    });
+    let cleared = fx.b.call(
+        "path.preference",
+        json!({"identity": fx.a.identity, "preference": null}),
+    );
+    assert!(cleared["preference"].is_null(), "{cleared}");
+    let ack = fx.b.request("path.reopened", json!({"conn": relay}));
+    assert!(ack.get("error").is_some(), "{ack}");
+    fx.b.event("conn.down", |event| event["conn"] == relay);
+    carry(&mut fx.b, lan, &mut fx.a, b"the existing LAN path survived");
+}
+
+/// Removing a relay lets a stream finish while its replacement is pending.
+#[test]
+fn removing_the_relay_waits_for_the_announced_handoff() {
+    let mut fx = relayed_case("rchoice-remove", Duration::ZERO, None);
+    let relay = nth_up(&fx.b, 0)["conn"].as_u64().unwrap();
+    let count = fx.a.events("stream.incoming").len();
+    let call = fx.b.open(relay, "mousse.rpc", "interactive");
+    fx.b.send(call, b"request", false);
+    let incoming = fx.a.wait("the request on the relay", WAIT, |st| {
+        st.messages
+            .iter()
+            .filter(|event| event["ev"] == "stream.incoming")
+            .nth(count)
+            .cloned()
+    });
+    let handle = incoming["handle"].as_u64().unwrap() as u32;
+    fx.a.accept(handle);
+    fx.a.credit(handle, 1 << 20);
+    fx.b.credit(call, 1 << 20);
+    fx.proxy.restore();
+    let reopen = fx.b.event("path.reopen", |event| event["from"] == relay);
+    let lan =
+        fx.b.event("conn.up", |event| event["conn"] == reopen["conn"]);
+    assert_eq!(lan["route"]["class"], "lan", "{lan}");
+    fx.b.call(
+        "peer.route.remove",
+        json!({"identity": fx.a.identity, "destination": fx._relay.destination()}),
+    );
+    let rtt = fx.b.call("conn.rtt", json!({"conn": relay}));
+    assert!(rtt["ms"].is_u64(), "{rtt}");
+    fx.a.send(handle, b"in-flight reply", true);
+    assert_eq!(fx.b.until_fin(call, WAIT), b"in-flight reply");
+    fx.b.call("path.reopened", json!({"conn": lan["conn"]}));
+    let down = fx.b.event("conn.down", |event| event["conn"] == relay);
+    assert_eq!(down["reason"], "path_replaced", "{down}");
+    carry(
+        &mut fx.b,
+        lan["conn"].as_u64().unwrap(),
+        &mut fx.a,
+        b"LAN still serves calls",
+    );
 }
