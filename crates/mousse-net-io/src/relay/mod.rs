@@ -119,8 +119,30 @@ pub async fn dial_call_as(
     within: Duration,
     observe: bool,
 ) -> Result<WsPipe, RelayError> {
+    dial_call_with_limits(addr, relay, handle, key, class, (within, within), observe).await
+}
+
+/// As [`dial_call_as`], with separate (total, outer handshake) limits.
+/// A shortened handshake timeout occurs before CALL, so no invitation
+/// tag can help. Report a transport failure to skip JOIN on this address.
+pub async fn dial_call_with_limits(
+    addr: &RelayAddr,
+    relay: RelayId,
+    handle: [u8; 32],
+    key: &RelayClientKey,
+    class: Class,
+    (within, connect): (Duration, Duration),
+    observe: bool,
+) -> Result<WsPipe, RelayError> {
     let started = tokio::time::Instant::now();
-    let mut link = RelayLink::connect_as(addr, relay, within, observe).await?;
+    let mut link = RelayLink::connect_as(addr, relay, within.min(connect), observe)
+        .await
+        .map_err(|e| match e {
+            RelayError::Timeout if connect < within => {
+                RelayError::Io(io::ErrorKind::TimedOut.into())
+            }
+            other => other,
+        })?;
     let msg = RelayMessage::Call {
         handle,
         key: key.public_key(),
