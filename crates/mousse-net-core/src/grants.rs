@@ -260,10 +260,13 @@ pub struct AccountChoice {
     pub endpoint: EndpointId,
     /// The role it gets here.
     pub role: Role,
-    /// The ways it may come in on here: [`WaySet::ACCOUNT_PHONE`] when
-    /// allowed, then whatever [`GrantTable::set_ways`] made it. Kept with
-    /// the choice, so an edit outlives restarts and new agreement keys.
-    pub ways: WaySet,
+    /// The ways it may come in on here: its kind's default when allowed
+    /// ([`WaySet::ACCOUNT_PHONE`] for a phone, [`WaySet::ACCOUNT_COMPUTER`]
+    /// for a computer), then whatever [`GrantTable::set_ways`] made it.
+    /// Kept with the choice, so an edit outlives restarts and new agreement
+    /// keys. `None` for a choice stored before choices had ways: it takes
+    /// its kind's default, decided at each list, where the kind is known.
+    pub ways: Option<WaySet>,
     /// When it was allowed.
     pub chosen_at: UnixTime,
     /// The other computer of the account whose approval allowed it here
@@ -886,7 +889,7 @@ impl GrantTable {
                 automatic: None, ..
             } => {
                 if let Some(choice) = chosen {
-                    choice.ways = ways;
+                    choice.ways = Some(ways);
                 }
             }
             GrantSource::Account {
@@ -1234,7 +1237,7 @@ impl GrantTable {
                     .account_choices
                     .get(&s.identity)
                     .filter(|c| c.account == s.account && c.endpoint == s.endpoint)
-                    .map(|c| c.ways)
+                    .and_then(|c| c.ways)
                     .unwrap_or_else(|| {
                         if auto {
                             self.computer_ways
@@ -1497,7 +1500,7 @@ impl GrantTable {
                 account: p.account,
                 endpoint: p.endpoint,
                 role: role.clone(),
-                ways,
+                ways: Some(ways),
                 chosen_at: now,
                 via,
                 intent,
@@ -1598,7 +1601,9 @@ impl GrantTable {
             c.grant = c
                 .grant
                 .filter(|id| id.0 < self.next_id && !self.grants.contains_key(id));
-            if self.account_choices.contains_key(&c.identity) || c.ways.is_empty() {
+            if self.account_choices.contains_key(&c.identity)
+                || c.ways.is_some_and(WaySet::is_empty)
+            {
                 return Err(GrantError::Inconsistent);
             }
             if self.denials.contains_key(&c.identity) {
@@ -2269,7 +2274,7 @@ mod account_tests {
             account: s.account,
             endpoint: s.endpoint,
             role: Role::owner(),
-            ways: WaySet::ACCOUNT_PHONE,
+            ways: Some(WaySet::ACCOUNT_PHONE),
             chosen_at: NOW,
             via: None,
             intent: None,
@@ -2464,7 +2469,7 @@ mod account_tests {
         let wanted = WaySet::of(&[Way::Lan, Way::Tunnel, Way::Relay]);
         let edit = t.set_ways(g.id, g.revision, wanted, NOW).unwrap();
         assert!(edit.changed);
-        assert_eq!(t.account_choices().next().unwrap().ways, wanted);
+        assert_eq!(t.account_choices().next().unwrap().ways, Some(wanted));
         // A refresh keeps the grant as it is.
         assert!(t
             .sync_account(&list(&[&w.me, &w.phone], 1), &me, NOW)
@@ -2517,6 +2522,40 @@ mod account_tests {
         // It leaves the list: the edit goes with it.
         restarted.sync_account_with_computers(&list(&[&w.me], 2), &me, NOW, &|_| true);
         assert_eq!(restarted.computer_ways().count(), 0);
+    }
+
+    /// A choice stored before choices had ways takes its device kind's
+    /// default at each list: a computer's every direct way, QUIC and the
+    /// relay, a phone's LAN, QUIC and the relay.
+    #[test]
+    fn a_choice_without_ways_takes_its_kinds_default() {
+        let w = world();
+        let me = me_of(&w.me);
+        let old = |m: &SignedMember| {
+            let s = m.statement();
+            AccountChoice {
+                identity: s.identity,
+                account: s.account,
+                endpoint: s.endpoint,
+                role: Role::owner(),
+                ways: None,
+                chosen_at: NOW,
+                via: None,
+                intent: None,
+                grant: None,
+            }
+        };
+        let mut t = GrantTable::new();
+        t.restore_account(vec![old(&w.phone), old(&w.other_computer)])
+            .unwrap();
+        t.sync_account(&list(&[&w.me, &w.phone, &w.other_computer], 1), &me, NOW);
+        let computer = t.live_grant(&id(&w.other_computer), NOW).unwrap();
+        assert_eq!(computer.ways, WaySet::ACCOUNT_COMPUTER);
+        assert!(computer.ways.contains(Way::Tailscale) && computer.ways.contains(Way::Public));
+        assert_eq!(
+            t.live_grant(&id(&w.phone), NOW).unwrap().ways,
+            WaySet::ACCOUNT_PHONE
+        );
     }
 
     #[test]
@@ -3043,7 +3082,7 @@ mod account_tests {
             account: AccountId([0xb2; 16]),
             endpoint: w.phone.statement().endpoint,
             role: Role::owner(),
-            ways: WaySet::ACCOUNT_PHONE,
+            ways: Some(WaySet::ACCOUNT_PHONE),
             chosen_at: NOW,
             via: None,
             intent: None,

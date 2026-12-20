@@ -300,8 +300,10 @@ struct AccountChoiceRecord {
     /// first grant, and in files of older helpers, which drop it on save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grant: Option<u64>,
-    /// The ways the phone may come in on here. Absent in files written
-    /// before choices had ways: the phone default (lan, quic, relay).
+    /// The ways the device may come in on here. Absent in files written
+    /// before choices had ways: its kind's default, decided at each list
+    /// (lan, quic and relay for a phone; lan, tailnet, public, quic and
+    /// relay for a computer).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ways: Option<Vec<String>>,
 }
@@ -432,7 +434,7 @@ fn file_of(table: &GrantTable) -> GrantFile {
                 via: c.via.map(|v| hex(&v.0)),
                 intent: c.intent.map(|i| hex(&i)),
                 grant: c.grant.map(|g| g.0),
-                ways: Some(names_of(c.ways)),
+                ways: c.ways.map(names_of),
             })
             .collect(),
         computer_ways: table
@@ -715,9 +717,10 @@ fn table_of(file: GrantFile, origin: &Path) -> Result<GrantTable, NetError> {
             ),
             role: Role::new(&c.role).map_err(|_| bad("account choice role"))?,
             ways: match &c.ways {
-                // A choice stored before choices had ways: the default.
-                None => WaySet::ACCOUNT_PHONE,
-                Some(names) => ways_of(names).ok_or_else(|| bad("account choice ways"))?,
+                // A choice stored before choices had ways: its kind's
+                // default, decided at each list.
+                None => None,
+                Some(names) => Some(ways_of(names).ok_or_else(|| bad("account choice ways"))?),
             },
             chosen_at: UnixTime(c.chosen_at),
             via: match c.via {
@@ -1727,7 +1730,7 @@ mod tests {
                 account: AccountId([1; 16]),
                 endpoint: EndpointId([2; 16]),
                 role: Role::owner(),
-                ways: edited,
+                ways: Some(edited),
                 chosen_at: UnixTime(100),
                 via: None,
                 intent: None,
@@ -1745,7 +1748,7 @@ mod tests {
         store.save(&table).unwrap();
         let loaded = store.load().unwrap();
         assert_eq!(loaded.get(gid).unwrap().ways, tunnel);
-        assert_eq!(loaded.account_choices().next().unwrap().ways, edited);
+        assert_eq!(loaded.account_choices().next().unwrap().ways, Some(edited));
         assert_eq!(
             loaded.computer_ways().next().unwrap().ways,
             WaySet::of(&[Way::Lan, Way::Ssh])
@@ -1763,14 +1766,100 @@ mod tests {
         fs::write(dir.join("grants.json"), file.to_string()).unwrap();
         let old = store.load().unwrap();
         assert_eq!(old.get(gid).unwrap().ways, WaySet::ALL);
-        assert_eq!(
-            old.account_choices().next().unwrap().ways,
-            WaySet::ACCOUNT_PHONE
-        );
+        // A choice from before ways keeps none: its kind's default is
+        // decided at each list (a computer's is wider than a phone's), and
+        // a save writes none either.
+        assert_eq!(old.account_choices().next().unwrap().ways, None);
+        store.save(&old).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("grants.json")).unwrap()).unwrap();
+        assert!(saved["account_choices"][0].get("ways").is_none());
         // A list that is not one of ways is refused.
         file["grants"][0]["ways"] = serde_json::json!(["wifi"]);
         fs::write(dir.join("grants.json"), file.to_string()).unwrap();
         assert!(store.load().is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A computer allowed here before choices had ways: its stored choice
+    /// has none, and at the next list it gets a computer's ways (every
+    /// direct way, QUIC and the relay), not a phone's.
+    #[test]
+    fn an_old_computer_choice_gets_a_computers_ways_at_the_next_list() {
+        use mousse_net_core::account::{
+            AccountId, AccountKind, EndpointId, ListMember, Me, MemberStatement, Order,
+            SignedMember, VerifiedList,
+        };
+        use mousse_net_core::route_select::WaySet;
+        let dir = temp_dir("old-computer-choice");
+        let store = GrantStore::in_dir(&dir);
+        let member = |seed: u8| {
+            let id = SoftwareKey::from_secret_bytes(&[seed; 32]).unwrap();
+            let statement = MemberStatement {
+                account: AccountId([1; 16]),
+                endpoint: EndpointId([seed; 16]),
+                plus_key: id.public_key(),
+                identity: id.public_key(),
+                agreement: id.public_key(),
+                kind: AccountKind::Computer,
+                issued_at: UnixTime(100),
+            };
+            SignedMember::sign(statement, &id).unwrap()
+        };
+        let (me, other) = (member(3), member(5));
+        let o = other.statement().clone();
+        let mut table = GrantTable::new();
+        table
+            .restore_account(vec![AccountChoice {
+                identity: o.identity,
+                account: o.account,
+                endpoint: o.endpoint,
+                role: Role::owner(),
+                ways: Some(WaySet::ACCOUNT_COMPUTER),
+                chosen_at: UnixTime(100),
+                via: None,
+                intent: None,
+                grant: None,
+            }])
+            .unwrap();
+        store.save(&table).unwrap();
+        // As a helper from before ways wrote it.
+        let mut file: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("grants.json")).unwrap()).unwrap();
+        file["account_choices"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("ways");
+        fs::write(dir.join("grants.json"), file.to_string()).unwrap();
+        let mut loaded = store.load().unwrap();
+        let s = me.statement();
+        let me_now = Me {
+            account: s.account,
+            endpoint: s.endpoint,
+            identity: s.identity,
+            agreement: s.agreement,
+            kind: s.kind,
+        };
+        let list = VerifiedList {
+            order: Order {
+                epoch: 1,
+                sequence: 1,
+            },
+            issued_at: UnixTime(100),
+            not_after: UnixTime(10_000),
+            list_not_after: UnixTime(10_000),
+            members: [me.clone(), other.clone()]
+                .into_iter()
+                .map(|member| ListMember {
+                    member,
+                    platform: "Desk".into(),
+                })
+                .collect(),
+            members_digest: [0; 32],
+        };
+        loaded.sync_account(&list, &me_now, UnixTime(200));
+        let g = loaded.live_grant(&o.identity, UnixTime(200)).unwrap();
+        assert_eq!(g.ways, WaySet::ACCOUNT_COMPUTER);
         fs::remove_dir_all(&dir).unwrap();
     }
 

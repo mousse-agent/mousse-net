@@ -4027,7 +4027,7 @@ mod tests {
                 account: s.account,
                 endpoint: s.endpoint,
                 role: Role::owner(),
-                ways: mousse_net_core::route_select::WaySet::ACCOUNT_PHONE,
+                ways: Some(mousse_net_core::route_select::WaySet::ACCOUNT_PHONE),
                 chosen_at: host.shared.clock.now(),
                 via: None,
                 intent: None,
