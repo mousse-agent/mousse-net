@@ -85,27 +85,13 @@ fn file(shared: &Shared, pin: &IdentityPublicKey) -> PathBuf {
         .join(format!("route-preference-{}.json", hex(&pin.fingerprint())))
 }
 
-fn legacy_file(shared: &Shared, pin: &IdentityPublicKey) -> PathBuf {
-    shared
-        .info
-        .state_dir
-        .join(format!("route-preference-{}.json", hex(pin.as_bytes())))
-}
-
 pub(super) fn preference(shared: &Shared, pin: &IdentityPublicKey) -> Option<Choice> {
-    let bytes = match std::fs::read(file(shared, pin)) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::read(legacy_file(shared, pin)).ok()?
-        }
-        Err(_) => return None,
-    };
+    let bytes = std::fs::read(file(shared, pin)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
 pub(super) fn forget(shared: &Shared, pin: &IdentityPublicKey) {
     let _ = std::fs::remove_file(file(shared, pin));
-    let _ = std::fs::remove_file(legacy_file(shared, pin));
 }
 
 fn save(
@@ -129,7 +115,6 @@ fn save(
         Err(failure) if failure.in_place => Err(failure.error),
         Err(failure) => return Err(failure.error),
     };
-    let _ = std::fs::remove_file(legacy_file(shared, pin));
     shared.routes_edited(&mut core, pin);
     // Publication and ACK take this same lock. A candidate published for
     // the old preference can no longer retire the working path.

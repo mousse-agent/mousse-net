@@ -85,7 +85,6 @@
         mousse_control = "grant-from-stale-connection",
         mousse_control = "connected-grant-upgrades-existing",
         mousse_control = "connected-grant-trusts-request-identity",
-        mousse_control = "select-after-route-cap",
         mousse_control = "selector-adds-address",
         mousse_control = "relay-reservation-overbooks",
         mousse_control = "invite-all-ways",
@@ -105,7 +104,6 @@
         mousse_control = "completion-stores-clear-tag",
         mousse_control = "relay-replay-after-forget",
         mousse_control = "direct-ops-ungated",
-        mousse_control = "direct-features-ungated",
         mousse_control = "direct-host-name-localhost",
         mousse_control = "direct-done-pin-only",
         mousse_control = "direct-approval-per-connection",
@@ -135,6 +133,12 @@
         mousse_control = "punch-ignores-kill-switch",
         mousse_control = "punch-bulk-stays-on-relay",
         mousse_control = "punch-flap-on-net-change",
+        mousse_control = "grant-ways-ignored",
+        mousse_control = "ways-edit-keeps-connections",
+        mousse_control = "invite-way-unchecked",
+        mousse_control = "punch-ignores-ways",
+        mousse_control = "route-refusal-ends-search",
+        mousse_control = "relay-allow-ignores-ways",
         mousse_control = "punch-any-ipv6"
     )
 ))]
@@ -227,7 +231,6 @@ compile_error!("test-in-person lets a typed ticket count as scanned from the hos
     mousse_control = "grant-from-stale-connection",
     mousse_control = "connected-grant-upgrades-existing",
     mousse_control = "connected-grant-trusts-request-identity",
-    mousse_control = "select-after-route-cap",
     mousse_control = "selector-adds-address",
     mousse_control = "relay-reservation-overbooks",
     mousse_control = "invite-all-ways",
@@ -247,7 +250,6 @@ compile_error!("test-in-person lets a typed ticket count as scanned from the hos
     mousse_control = "completion-stores-clear-tag",
     mousse_control = "relay-replay-after-forget",
     mousse_control = "direct-ops-ungated",
-    mousse_control = "direct-features-ungated",
     mousse_control = "direct-host-name-localhost",
     mousse_control = "direct-done-pin-only",
     mousse_control = "direct-approval-per-connection",
@@ -277,6 +279,12 @@ compile_error!("test-in-person lets a typed ticket count as scanned from the hos
     mousse_control = "punch-ignores-kill-switch",
     mousse_control = "punch-bulk-stays-on-relay",
     mousse_control = "punch-flap-on-net-change",
+    mousse_control = "grant-ways-ignored",
+    mousse_control = "ways-edit-keeps-connections",
+    mousse_control = "invite-way-unchecked",
+    mousse_control = "punch-ignores-ways",
+    mousse_control = "route-refusal-ends-search",
+    mousse_control = "relay-allow-ignores-ways",
     mousse_control = "punch-any-ipv6",
     feature = "test-in-person"
 ))]
@@ -394,14 +402,11 @@ enum Command {
         #[arg(long)]
         no_mdns: bool,
         /// Run the loopback ws listener for a tunnel client on this port
-        /// (0: any). Without it the listener runs, on its kept port, only
-        /// with --tunnel.
+        /// (0: any). Without it the listener runs on its kept port when
+        /// `routes.json` lists tunnels, and in app mode for the app's
+        /// managed tunnel.
         #[arg(long)]
         ws_port: Option<u16>,
-        /// The public wss URL of a tunnel to the ws listener, advertised in
-        /// tickets (repeatable).
-        #[arg(long = "tunnel")]
-        tunnels: Vec<String>,
         /// The name paired devices see (default: this computer's name).
         #[arg(long)]
         name: Option<String>,
@@ -422,7 +427,18 @@ enum Command {
     /// code. In person (the default), answer "Is the device next to you?";
     /// with --link, show the code to type on the joining device. Every
     /// in-person request is put to the owner; none is approved unseen.
+    /// The ticket carries the routes of one way (--way), and the device it
+    /// pairs may come in on that way only.
     Invite {
+        /// The way the device pairs over and may come in on: lan, tailnet,
+        /// public or tunnel. Required, except with --direct.
+        #[arg(
+            long,
+            value_parser = serve::CLI_WAYS,
+            required_unless_present = "direct",
+            conflicts_with = "direct"
+        )]
+        way: Option<String>,
         /// A send link: the joining device types a 6-digit code shown here,
         /// a fresh one for each attempt.
         #[arg(long)]
@@ -827,8 +843,8 @@ fn ask_yes_no(question: &str) -> bool {
     matches!(line.trim(), "y" | "Y" | "yes" | "Yes")
 }
 
-async fn invite(dir: &Path, link: bool, no_qr: bool) -> Result<(), String> {
-    let mut ch = ipc::request(dir, json!({"cmd": "invite", "link": link}))
+async fn invite(dir: &Path, link: bool, way: &str, no_qr: bool) -> Result<(), String> {
+    let mut ch = ipc::request(dir, json!({"cmd": "invite", "link": link, "way": way}))
         .await?
         .ok_or("no host is running for this endpoint (start `serve` first)")?;
     let first = ch
@@ -1187,7 +1203,6 @@ async fn run(cli: Cli) -> Result<i32, Fail> {
             port,
             no_mdns,
             ws_port,
-            tunnels,
             name,
             app,
             front,
@@ -1213,7 +1228,6 @@ async fn run(cli: Cli) -> Result<i32, Fail> {
                 mdns: !no_mdns,
                 app,
                 ws_port,
-                tunnels,
                 front,
             };
             serve::run(&dir, insecure, opts, created).await?;
@@ -1232,8 +1246,12 @@ async fn run(cli: Cli) -> Result<i32, Fail> {
             invite_direct(&dir, tailnet).await?
         }
         Command::Invite {
-            link, qr: _, no_qr, ..
-        } => invite(&dir, link, no_qr).await?,
+            link,
+            way,
+            qr: _,
+            no_qr,
+            ..
+        } => invite(&dir, link, way.as_deref().unwrap_or_default(), no_qr).await?,
         Command::JoinDirect { address } => {
             // Refused before the endpoint opens, the code is asked for or
             // anything is dialled. Must-fail control (tests only): not

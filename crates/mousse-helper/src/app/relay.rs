@@ -11,7 +11,9 @@
 //! like any inbound connection.
 //!
 //! **Allow-set.** One set for every own relay: the caller key fingerprints
-//! of live grants, oldest grant first, at most 256 (a pairing past the
+//! of live grants whose ways include `relay` (a device not allowed in on
+//! the relay is never listed there; its row says `way_off`), oldest grant
+//! first, at most 256 (a pairing past the
 //! 256th has none and its row says so), the tag hashes of open invitations
 //! that carry a relay hint, and recovery entries (§B.7). It is computed
 //! from the host's grants in memory and pushed after every change: a
@@ -1237,6 +1239,13 @@ fn listed_callers_in(shared: &Shared, keys: &[GrantKey]) -> (Vec<(u64, [u8; 32])
     let mut listed = Vec::new();
     let mut over = Vec::new();
     for g in grants {
+        // Must-fail control (tests only): a grant without the relay way is
+        // listed too.
+        if !g.ways.contains(mousse_net_core::route_select::Way::Relay)
+            && !cfg!(mousse_control = "relay-allow-ignores-ways")
+        {
+            continue;
+        }
         let fp = if g.source == GrantSource::Local {
             let identity = hex(g.identity.as_bytes());
             let Some(k) = keys
@@ -1267,13 +1276,24 @@ fn listed_callers_in(shared: &Shared, keys: &[GrantKey]) -> (Vec<(u64, [u8; 32])
 }
 
 /// The grant's relay entry, as `grants.list` shows it: `listed`, `limit`
-/// (past the 256th) or `no_key` (no caller key enrolled yet).
+/// (past the 256th), `way_off` (its ways leave out `relay`) or `no_key`
+/// (no caller key enrolled yet).
 pub fn grant_status(shared: &Shared, grant: u64) -> &'static str {
     let (listed, over) = listed_callers(shared);
+    let relay_off = || {
+        shared
+            .host
+            .grants()
+            .iter()
+            .find(|g| g.id.0 == grant)
+            .is_some_and(|g| !g.ways.contains(mousse_net_core::route_select::Way::Relay))
+    };
     if listed.iter().any(|(g, _)| *g == grant) {
         "listed"
     } else if over.contains(&grant) {
         "limit"
+    } else if relay_off() {
+        "way_off"
     } else {
         "no_key"
     }
@@ -1411,12 +1431,6 @@ fn prune_keys(shared: &Shared) {
 // ---------------------------------------------------------------------------
 // Invitations
 
-/// The `relay://` hints of this computer's registered relays, for tickets;
-/// none when `relays.json` cannot be read (the 1.1 invitation path).
-pub fn ticket_hints(shared: &Shared) -> Vec<String> {
-    own_relay_hints(shared).map(|o| o.hints).unwrap_or_default()
-}
-
 /// This computer's own relays as a way to offer (`docs/pairing-flow-design.md`
 /// §2 and §3).
 pub struct OwnRelayHints {
@@ -1426,8 +1440,9 @@ pub struct OwnRelayHints {
     pub hints: Vec<String>,
 }
 
-/// [`ticket_hints`], with how many relays are set, or why `relays.json`
-/// could not be read.
+/// The `relay://` hints of this computer's registered relays, for
+/// tickets, with how many relays are set, or why `relays.json` could not
+/// be read.
 pub fn own_relay_hints(shared: &Shared) -> Result<OwnRelayHints, String> {
     let file = shared.relay.files.relays()?;
     let st = guard(&shared.relay.status);
@@ -1523,15 +1538,6 @@ fn open_invite(ticket: &Ticket) -> Option<OpenInvite> {
         tag_hash: tag_hash(&tag),
         expires_at: ticket.expires_at.secs(),
     })
-}
-
-/// A new invitation whose ticket carries a relay hint: list its tag.
-pub fn on_invite(shared: &Shared, ticket: &Ticket) {
-    let Some(entry) = open_invite(ticket) else {
-        return;
-    };
-    guard(&shared.relay.invites).push(entry);
-    refresh_allow(shared);
 }
 
 /// Pairing ended an invitation: an enrolled one keeps its tag listed as a
@@ -2600,6 +2606,8 @@ fn ends_route(e: &NetError) -> bool {
 /// host's own refusal of this device: a `GOAWAY` inside the peer TLS that
 /// says `NOT_AUTHORIZED`, `GRANT_REVOKED` or `UNSUPPORTED_VERSION`, or a
 /// version refusal. No other address or route changes it.
+/// `ROUTE_NOT_ALLOWED` is not one: the host refuses only the relay way,
+/// and the dial goes on with its other routes.
 pub fn host_refused(e: &NetError) -> bool {
     matches!(
         e,
@@ -3748,6 +3756,16 @@ fn end_overlaps(shared: &Arc<Shared>) {
 mod tests {
     use super::*;
 
+    /// A refusal of one way is not the host refusing this device: the dial
+    /// goes on with the other routes. The host's own refusals still are.
+    #[test]
+    fn a_route_refusal_is_not_the_host_refusing_the_device() {
+        let peer = |code| NetError::Closed(CloseReason::Peer(code));
+        assert!(!host_refused(&peer(ErrorCode::RouteNotAllowed)));
+        assert!(host_refused(&peer(ErrorCode::NotAuthorized)));
+        assert!(host_refused(&peer(ErrorCode::GrantRevoked)));
+    }
+
     #[test]
     fn prefer_working_preserves_registration_priority() {
         let id = RelayId([7; 32]);
@@ -3832,6 +3850,7 @@ mod tests {
             identity: key,
             name: "phone".into(),
             role: Role::owner(),
+            ways: mousse_net_core::route_select::WaySet::ALL,
             revision: 1,
             source,
             authorizing_owner: OwnerRef([1; 16]),

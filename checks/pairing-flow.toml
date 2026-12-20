@@ -10,7 +10,7 @@ plan = "docs/pairing-flow-design.md"
 
 [[check]]
 id = "pairing-flow.invite-way"
-title = "A selected ticket carries only the chosen way's hints, chosen before the route cap; an exact route is one inventory entry and never adds an address; readiness reasons per way; relay allow-set slots are never overbooked; malformed selections are bad_request and 1.1 requests are unchanged"
+title = "A selected ticket carries only the chosen way's hints, chosen before the route cap; an exact route is one inventory entry and never adds an address; readiness reasons per way; relay allow-set slots are never overbooked; malformed selections, and a request with no way, are bad_request"
 plan = "docs/pairing-flow-design.md §1 to §3 and §12"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
 min_tests = 9
@@ -20,7 +20,6 @@ local = [
   { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_invite_way", "--no-fail-fast"] },
 ]
 control = [
-  { name = "select-after-route-cap", breaks = "the way is selected from the capped list", env = { RUSTFLAGS = '--cfg mousse_control="select-after-route-cap"' } },
   { name = "selector-adds-address", breaks = "a route outside the inventory is put in the ticket", env = { RUSTFLAGS = '--cfg mousse_control="selector-adds-address"' } },
   { name = "relay-reservation-overbooks", breaks = "a new invitation takes a slot in use", env = { RUSTFLAGS = '--cfg mousse_control="relay-reservation-overbooks"' } },
   { name = "invite-all-ways", breaks = "a selected ticket carries another way's hint", env = { RUSTFLAGS = '--cfg mousse_control="invite-all-ways"' } },

@@ -212,7 +212,7 @@ async function serve(helper, state, wait) {
 
 /** A Send link ticket from the running helper: { ticket, stop }. */
 async function invite(helper, state, wait) {
-  const child = spawn(helper, ['invite', '--link', '--no-qr', '--state', state, '--insecure-file-key'], {
+  const child = spawn(helper, ['invite', '--way', 'lan', '--link', '--no-qr', '--state', state, '--insecure-file-key'], {
     stdio: ['ignore', 'pipe', 'pipe']
   })
   let text = ''
@@ -284,7 +284,7 @@ function containerSmoke(out, commit) {
     'for i in $(seq 1 150); do grep -q "ready " /tmp/serve.out && break; sleep 0.1; done',
     "P=$(grep -o ' port [0-9]*' /tmp/serve.out | head -1 | tr -dc 0-9)",
     "W=$(grep -o 'ws_port [0-9]*' /tmp/serve.out | head -1 | tr -dc 0-9)",
-    '$H invite --link --no-qr --state $S --insecure-file-key >/tmp/inv.out 2>&1 &',
+    '$H invite --way lan --link --no-qr --state $S --insecure-file-key >/tmp/inv.out 2>&1 &',
     'for i in $(seq 1 150); do grep -q "^TICKET " /tmp/inv.out && break; sleep 0.1; done',
     "T=$(grep '^TICKET ' /tmp/inv.out | cut -d' ' -f2)",
     `$C probe --route tcp://127.0.0.1:$P --invite "$T" --no-app --cases ${tcp} --marker smoke-probe`,

@@ -207,7 +207,13 @@ pub fn invite(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
         };
         return way_unavailable(id, way, reason);
     };
-    let created = match shared.host.invite_direct(address, role) {
+    // The grant pairs over this way alone.
+    let pairs_over = if way == "tailnet" {
+        mousse_net_core::route_select::Way::Tailscale
+    } else {
+        mousse_net_core::route_select::Way::Lan
+    };
+    let created = match shared.host.invite_direct(address, pairs_over, role) {
         Ok(created) => created,
         Err(e) => return error(id, "refused", e.to_string()),
     };

@@ -1340,7 +1340,7 @@ pub async fn dial(
 }
 
 /// Why a try to move a relayed path to a direct one ended without moving
-/// (`path.direct`, feature `direct-status`).
+/// (`path.direct`).
 pub(super) struct DirectMiss {
     /// `direct` (the host's own routes) or `quic` (a punched path).
     pub kind: &'static str,

@@ -1360,6 +1360,7 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
         }]
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn admit(
         &mut self,
         conn: ConnectionId,

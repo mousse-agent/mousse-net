@@ -1,22 +1,21 @@
 //! Pairing both ways, grants and peers on the app channel (Phase 1a §2.3,
 //! §5.1 and §5.4; "Send link", Phase 1b §5 and §7).
 //!
-//! - **Host:** `invite.create {kind: in_person|link, role?}`,
+//! - **Host:** `invite.create {kind: in_person|link, way, route?, role?}`,
 //!   `invite.cancel`, `approval.answer {request, yes, role?}`; events
 //!   `approval`, `invite.code` (a link's code, each time a new one shows),
 //!   `enrolled` (with the grant's role), `invite.ended`. An invitation's
-//!   role is `owner` unless `role` names another, on the 1.1 path and with
-//!   a chosen way alike; an in-person answer may choose the role of its
-//!   one grant (see [`roles`]).
-//! - **Choosing the way** (protocol 1.2, features `invite-way` and
-//!   `route-readiness`; `docs/pairing-flow-design.md` §2 and §3):
-//!   `invite.create {kind?, way, route?, role?}` puts only the chosen way's hints
-//!   in the ticket, or the one exact `route` of this computer's inventory
-//!   (see [`availability`]), and its reply lists the `ways` carried.
-//!   Without `way` or `route` it is the 1.1 path, unchanged, reply
-//!   included. With either, unknown fields, `way: null`, an unknown way
-//!   or a selector of the wrong type are `bad_request`, and a selection
-//!   with nothing to offer now is `way_unavailable` with its `reason`
+//!   role is `owner` unless `role` names another; an in-person answer may
+//!   choose the role of its one grant (see [`roles`]).
+//! - **The way** (`docs/pairing-flow-design.md` §2 and §3): `way` (lan,
+//!   tailnet, public, tunnel or relay) is required. The ticket carries only
+//!   that way's hints, or the one exact `route` of this computer's
+//!   inventory (see [`availability`]), and its reply lists the `ways`
+//!   carried. The invitation pairs over that way only (a joiner on another
+//!   is refused with `route_not_allowed`), and its grant allows that way
+//!   alone. No `way`, unknown fields, `way: null`, an unknown way or a
+//!   selector of the wrong type are `bad_request`, and a selection with
+//!   nothing to offer now is `way_unavailable` with its `reason`
 //!   (`restart_required` first when the way's saved setting waits for a
 //!   restart; `route_not_offered` when the way offers routes but not the
 //!   exact `route`); it leaves no invitation, code or relay allow-set
@@ -33,7 +32,7 @@
 //!   [`check`]); it shares its decisions with `join` ([`admit`],
 //!   [`mousse_net_io::Caller::check_join`] and
 //!   [`super::paths::hint_decision`]). `join.probe {ticket, arrival,
-//!   approved?}` and `join.probe.cancel {probe}` (feature `join-probe`)
+//!   approved?}` and `join.probe.cancel {probe}`
 //!   report whether the ticket's host answers on a route a join would
 //!   dial, pairing nothing (see [`probe`]). An
 //!   in-person ticket needs `arrival: scan`, or `arrival: link` with
@@ -63,8 +62,8 @@
 //!   `grant.closed`, `grant.role_changed`, `store.failed`, `net.paused`
 //!   and `net.resumed`. `grant.remove` also drops this computer's
 //!   approvals, completion records and remembered routes for that
-//!   identity. `grant.revoke_local` (protocol 1.2, feature
-//!   `grant-revoke-local`, see [`revoke_local`]) removes the grant through
+//!   identity. `grant.revoke_local` (see
+//!   [`revoke_local`]) removes the grant through
 //!   the same journal and keeps all of those: it ends only the peer's use
 //!   of this computer, and this computer can still call the peer.
 //! - **Asked for access:** `grant.add_connected {conn, name, role}` grants
@@ -97,7 +96,7 @@ use crate::applog;
 use crate::peer::{JoinRoute, JoinedVia};
 use crate::revoke::Removed;
 
-mod availability;
+pub mod availability;
 mod check;
 mod connected;
 mod direct;
@@ -106,7 +105,7 @@ mod revoke_local;
 mod roles;
 
 /// The requests this module answers.
-pub const OPS: [&str; 28] = [
+pub const OPS: [&str; 29] = [
     "config.set",
     "invite.create",
     "routes.available",
@@ -124,6 +123,7 @@ pub const OPS: [&str; 28] = [
     "join.ack",
     "grants.list",
     "grant.set_role",
+    "grant.set_ways",
     "grant.add",
     "grant.remove",
     "grant.revoke_local",
@@ -225,6 +225,7 @@ fn grant_json(shared: &Shared, g: &Grant) -> Value {
         "identity": hex(g.identity.as_bytes()),
         "name": g.name,
         "role": g.role.as_str(),
+        "ways": g.ways.names(),
         "revision": g.revision,
         "granted_at": g.granted_at.secs(),
         "expires_at": g.expires_at.map(|t| t.secs()),
@@ -358,6 +359,7 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
             Some(reply) => reply,
             None => return,
         },
+        "grant.set_ways" => roles::set_ways(shared, &id, map),
         "grant.add" => add_grant(shared, &id, map),
         "grant.remove" => remove_grant(shared, &id, map),
         "grant.revoke_local" => revoke_local::revoke_local(shared, &id, map),
@@ -404,41 +406,17 @@ fn invite(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
     if map.get("kind").and_then(Value::as_str) == Some("direct") {
         return direct::invite(shared, id, map);
     }
-    // A selector asks for the 1.2 path; without one, 1.1 unchanged.
-    if map.contains_key("way") || map.contains_key("route") {
-        return invite_way(shared, id, map);
-    }
-    let kind = match str_field(map, "kind") {
-        None | Some("in_person") => InvitationKind::InPerson,
-        Some("link") => InvitationKind::SendLink,
-        Some(_) => return error(id, "bad_request", "kind is in_person or link"),
-    };
-    // Absent: owner, as before roles could be chosen.
-    let role = match roles::optional_role(map) {
-        Ok(role) => role.unwrap_or_else(Role::owner),
-        Err(e) => return error(id, "bad_request", e),
-    };
-    // What the listener serves now (Phase 1b §1.5), then this computer's
-    // registered relays as `relay` hints (Phase 3 B.11).
-    let routes = availability::legacy_routes(shared);
-    match shared.host.invite_as(kind, routes.clone(), role) {
-        Ok(created) => {
-            super::relay::on_invite(shared, &created.ticket);
-            invite_reply(shared, id, &created, &routes, None)
-        }
-        Err(e) => error(id, "refused", e.to_string()),
-    }
+    invite_way(shared, id, map)
 }
 
-/// The reply to an `invite.create` that made `created` with `routes`. Only
-/// a selected ticket's reply lists its `ways`: the 1.1 reply stays as it
-/// was.
+/// The reply to an `invite.create` that made `created` with `routes`,
+/// which come from `ways`.
 fn invite_reply(
     shared: &Shared,
     id: &Value,
     created: &mousse_net_core::pairing::CreatedInvitation,
     routes: &[String],
-    ways: Option<&[&str]>,
+    ways: &[&str],
 ) -> Value {
     let invitation = created.ticket.invitation;
     state(shared).invitations.push(invitation);
@@ -448,10 +426,8 @@ fn invite_reply(
         "uri": created.fragment,
         "routes": routes,
         "expires_at": created.ticket.expires_at.secs(),
+        "ways": ways,
     });
-    if let Some(ways) = ways {
-        reply["ways"] = json!(ways);
-    }
     // A link's first code. It is shown only to the owner, never logged, and
     // is not part of the link.
     if let Some((code, left)) = shared.host.invitation_code(&invitation) {
@@ -473,8 +449,10 @@ fn way_unavailable(id: &Value, way: &str, reason: &str) -> Value {
 }
 
 /// `invite.create {kind?, way, route?, role?}`: a ticket that carries only the
-/// chosen way's hints, or the one exact `route`. Every check comes before
-/// the invitation exists, so a refusal leaves nothing behind.
+/// chosen way's hints, or the one exact `route`, and pairs over that way
+/// only: a joiner on another way is refused, and the grant it makes allows
+/// that way alone. `way` is required. Every check comes before the
+/// invitation exists, so a refusal leaves nothing behind.
 fn invite_way(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
     if let Some(field) = map
         .keys()
@@ -492,7 +470,7 @@ fn invite_way(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
         Some(Value::String(k)) if k == "link" => InvitationKind::SendLink,
         Some(_) => return error(id, "bad_request", "kind is in_person or link"),
     };
-    // The same role as on the 1.1 path: absent, owner.
+    // Absent: owner.
     let role = match roles::optional_role(map) {
         Ok(role) => role.unwrap_or_else(Role::owner),
         Err(e) => return error(id, "bad_request", e),
@@ -503,13 +481,18 @@ fn invite_way(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
     } else {
         role
     };
-    let way = match map.get("way").and_then(Value::as_str) {
-        Some(way) if availability::WAYS.contains(&way) => way,
-        _ => {
+    let (way, pairs_over) = match map
+        .get("way")
+        .and_then(Value::as_str)
+        .filter(|w| availability::WAYS.contains(w))
+        .and_then(|w| Some((w, mousse_net_core::route_select::Way::from_name(w)?)))
+    {
+        Some(found) => found,
+        None => {
             return error(
                 id,
                 "bad_request",
-                "way is lan, tailnet, public, tunnel or relay",
+                "invite.create needs way: lan, tailnet, public, tunnel or relay",
             )
         }
     };
@@ -561,16 +544,18 @@ fn invite_way(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
     let made = if carries_relay {
         // The allow-set slot is checked and taken with the creation.
         super::relay::invite_with_slot(shared, || {
-            shared.host.invite_as(kind, routes.clone(), role.clone())
+            shared
+                .host
+                .invite_as(kind, routes.clone(), pairs_over, role.clone())
         })
     } else {
         shared
             .host
-            .invite_as(kind, routes.clone(), role)
+            .invite_as(kind, routes.clone(), pairs_over, role)
             .map_err(super::relay::SlotRefused::Create)
     };
     match made {
-        Ok(created) => invite_reply(shared, id, &created, &routes, Some(&ways)),
+        Ok(created) => invite_reply(shared, id, &created, &routes, &ways),
         Err(super::relay::SlotRefused::Full) => way_unavailable(id, way, "relay_capacity"),
         Err(super::relay::SlotRefused::Store(e)) => error(id, "store_failed", e),
         Err(super::relay::SlotRefused::Create(e)) => error(id, "refused", e.to_string()),
@@ -1285,16 +1270,24 @@ fn add_grant(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
         Ok(role) => role,
         Err(e) => return error(id, "bad_request", e),
     };
-    // Absent: owner for a new grant, as before roles could be chosen. An
-    // existing non-automatic grant comes back with its own role.
+    // Required: the ways the device may come in on (SSH add gives `ssh`,
+    // pairing back the ways it may use).
+    let ways = match roles::optional_ways(map) {
+        Ok(Some(ways)) => ways,
+        Ok(None) => return error(id, "bad_request", "grant.add needs ways"),
+        Err(e) => return error(id, "bad_request", e),
+    };
+    // Absent: owner for a new grant. An existing non-automatic grant
+    // comes back with its own role and ways.
     match shared
         .host
-        .add_grant_as(identity, name.to_owned(), receipt, role)
+        .add_grant_as(identity, name.to_owned(), receipt, role, ways)
     {
         Ok((grant, already)) => json!({
             "re": id,
             "grant": grant.id.0,
             "role": grant.role.as_str(),
+            "ways": grant.ways.names(),
             "already": already,
         }),
         Err(e @ NetError::Store(_)) => error(
@@ -1570,6 +1563,16 @@ pub fn host_event(shared: &Shared, event: HostEvent) {
             Some(value) => value,
             None => return,
         },
+        // A device on a way its grant does not allow: logged, nothing to
+        // tell the app (the dialing side skips the route).
+        HostEvent::RouteRefused {
+            identity,
+            way,
+            grant,
+        } => {
+            applog::line(crate::serve::route_refused_line(&identity, way, grant));
+            return;
+        }
     };
     shared.event(value);
 }

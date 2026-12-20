@@ -1,4 +1,5 @@
-//! `grant.add_connected {conn, name, role}` → `{grant, role, already}`
+//! `grant.add_connected {conn, name, role, ways?}` → `{grant, role, ways,
+//! already}`
 //! (`grant-add-connected`, `docs/pairing-flow-design.md` §7): grant access
 //! to this computer to the peer at the other end of one of this channel's
 //! connections, after the owner allowed the peer's request for it.
@@ -17,20 +18,23 @@
 //! - An inbound connection is live only under a grant of this computer: that
 //!   grant is the answer. A grant that existed is returned as it is, with
 //!   its own role, never widened.
+//! - A new grant lets the peer in on `ways`; without them, on the one way
+//!   this connection came in on (inbound) or went out on (outbound).
 //! - The grant is saved before the reply, also when it existed and an
 //!   earlier save failed.
 
 use mousse_net_core::grants::{validate_name, Grant, Role, MAX_NAME_LEN};
+use mousse_net_core::route_select::{Way, WaySet};
 use mousse_net_io::store::identity_from_hex;
 use mousse_net_io::ConnectedGrantError;
 use serde_json::{json, Map, Value};
 
 use super::super::{error, lock, Shared};
-use super::roles::optional_role;
+use super::roles::{optional_role, optional_ways};
 
-/// The fields `grant.add_connected` takes; all but `op` and `id` are
-/// required.
-const FIELDS: [&str; 5] = ["op", "id", "conn", "name", "role"];
+/// The fields `grant.add_connected` takes; all but `op`, `id` and `ways`
+/// are required.
+const FIELDS: [&str; 6] = ["op", "id", "conn", "name", "role", "ways"];
 
 /// `grant.add_connected`.
 pub(super) fn add_connected(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
@@ -60,10 +64,14 @@ pub(super) fn add_connected(shared: &Shared, id: &Value, map: &Map<String, Value
         Ok(None) => return error(id, "bad_request", "grant.add_connected needs role"),
         Err(e) => return error(id, "bad_request", e),
     };
+    let asked_ways = match optional_ways(map) {
+        Ok(ways) => ways,
+        Err(e) => return error(id, "bad_request", e),
+    };
     // Must-fail control (tests only): a connection that is closing, or
     // one this channel forgot, is taken as live.
     let stale = !cfg!(mousse_control = "grant-from-stale-connection");
-    let (conn, inbound, mut identity) = {
+    let (conn, inbound, mut identity, out_way) = {
         let core = lock(&shared.core);
         if shared.removal.is_paused() {
             drop(core);
@@ -77,7 +85,30 @@ pub(super) fn add_connected(shared: &Shared, id: &Value, map: &Map<String, Value
         if stale && (entry.conn.is_closing() || forgotten) {
             return error(id, "no_conn", format!("connection {no} is closing"));
         }
-        (entry.conn.clone(), entry.inbound, entry.identity)
+        // The way an outbound path went out on, as `conn.up` named it.
+        let out_way = if entry.quic {
+            Some(Way::Quic)
+        } else if entry.via.is_some() {
+            Some(Way::Relay)
+        } else {
+            entry.class.as_deref().and_then(Way::from_name)
+        };
+        (entry.conn.clone(), entry.inbound, entry.identity, out_way)
+    };
+    let recorded = if inbound {
+        shared.host.connection_way(conn.id())
+    } else {
+        out_way
+    };
+    let ways = match asked_ways.or_else(|| recorded.map(WaySet::only)) {
+        Some(ways) => ways,
+        None => {
+            return error(
+                id,
+                "bad_request",
+                format!("the way of connection {no} is not known; give ways"),
+            )
+        }
     };
     if trusts_request {
         if let Some(Ok(named)) = map
@@ -90,7 +121,7 @@ pub(super) fn add_connected(shared: &Shared, id: &Value, map: &Map<String, Value
     }
     let added = shared
         .host
-        .add_grant_connected(&conn, inbound, identity, name, role.clone());
+        .add_grant_connected(&conn, inbound, identity, name, role.clone(), ways);
     match added {
         Ok((grant, already)) => reply(shared, id, grant, role, already),
         Err(ConnectedGrantError::Paused) => super::paused(shared, id),
@@ -125,6 +156,7 @@ fn reply(shared: &Shared, id: &Value, mut grant: Grant, asked: Role, already: bo
         "re": id,
         "grant": grant.id.0,
         "role": grant.role.as_str(),
+        "ways": grant.ways.names(),
         "already": already,
     })
 }

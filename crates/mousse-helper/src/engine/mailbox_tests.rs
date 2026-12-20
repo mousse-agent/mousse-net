@@ -98,10 +98,22 @@ async fn world(tag: &str) -> World {
         Host::new(Arc::new(host_key.clone()), config, CpaceExchangeFactory).unwrap();
     let admin = SoftwareKey::generate(&mut os_rng());
     let (admin_grant, _) = host
-        .add_grant(admin.public_key(), "admin".into(), None)
+        .add_grant(
+            admin.public_key(),
+            "admin".into(),
+            None,
+            mousse_net_core::route_select::WaySet::ALL,
+        )
         .unwrap();
     let phone = SoftwareKey::generate(&mut os_rng()).public_key();
-    let (phone_grant, _) = host.add_grant(phone, "phone".into(), None).unwrap();
+    let (phone_grant, _) = host
+        .add_grant(
+            phone,
+            "phone".into(),
+            None,
+            mousse_net_core::route_select::WaySet::ALL,
+        )
+        .unwrap();
     let removal = crate::revoke::Removal::start(host.clone(), &host_dir);
     let (engine, _rx) = Engine::new(
         host.clone(),
@@ -307,7 +319,12 @@ async fn mailbox_a_removed_pairing_s_slot_goes_even_at_the_slot_quota() {
     let (tablet_grant, _) = w
         .engine
         .host
-        .add_grant(tablet, "tablet".into(), None)
+        .add_grant(
+            tablet,
+            "tablet".into(),
+            None,
+            mousse_net_core::route_select::WaySet::ALL,
+        )
         .unwrap();
     {
         let mut host = w.pairs.host.lock().unwrap();
@@ -478,7 +495,12 @@ async fn removal_nine_by_mail_reach_an_offline_host_past_a_device_filling_the_in
         let (grant, _) = w
             .engine
             .host
-            .add_grant(key, format!("device {i}"), None)
+            .add_grant(
+                key,
+                format!("device {i}"),
+                None,
+                mousse_net_core::route_select::WaySet::ALL,
+            )
             .unwrap();
         w.pairs
             .host
@@ -542,9 +564,21 @@ async fn removal_the_other_profile_on_a_shared_computer_is_untouched() {
     let (other, _events) =
         Host::new(Arc::new(other_key.clone()), config, CpaceExchangeFactory).unwrap();
     other
-        .add_grant(w.admin.public_key(), "admin".into(), None)
+        .add_grant(
+            w.admin.public_key(),
+            "admin".into(),
+            None,
+            mousse_net_core::route_select::WaySet::ALL,
+        )
         .unwrap();
-    other.add_grant(w.phone, "phone".into(), None).unwrap();
+    other
+        .add_grant(
+            w.phone,
+            "phone".into(),
+            None,
+            mousse_net_core::route_select::WaySet::ALL,
+        )
+        .unwrap();
     let removal = crate::revoke::Removal::start(other.clone(), &other_dir);
     let (other_engine, _rx) = Engine::new(
         other.clone(),

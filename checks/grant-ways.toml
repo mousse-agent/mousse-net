@@ -29,3 +29,20 @@ control = [
   { name = "punch-ignores-ways", breaks = "a punch is armed for an owner grant whose ways leave out quic", env = { RUSTFLAGS = '--cfg mousse_control="punch-ignores-ways"' } },
   { name = "route-refusal-ends-search", breaks = "a dialer takes ROUTE_NOT_ALLOWED as the host's answer and stops instead of trying its other ways", env = { RUSTFLAGS = '--cfg mousse_control="route-refusal-ends-search"' } },
 ]
+
+[[check]]
+id = "grant-ways.helper"
+title = "On the app channel: an account phone comes in on the LAN and not through the tunnel; a tunnel pairing is live on the tunnel and refused on the LAN, and its dialer keeps trying (route_not_allowed is never the host refusing it); grant.set_ways closes only the connection on the way taken away and keeps other devices and the ws listener; an SSH grant comes in over the pipe and not the LAN; the own-relay allow-set lists only grants that allow the relay; grants.list, grant.add and grant.add_connected carry ways"
+plan = "spec/wire.md §7 and §8"
+targets = ["windows-x64", "macos-arm64", "linux-x64"]
+min_tests = 6
+local = [
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_grant_ways", "--no-fail-fast"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_grant_ways", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_grant_ways", "--no-fail-fast"] },
+]
+control = [
+  { name = "grant-ways-ignored", breaks = "a grant lets its device in on every way, whatever its ways", env = { RUSTFLAGS = '--cfg mousse_control="grant-ways-ignored"' } },
+  { name = "ways-edit-keeps-connections", breaks = "a ways edit leaves the grant's connections on a way it took away up", env = { RUSTFLAGS = '--cfg mousse_control="ways-edit-keeps-connections"' } },
+  { name = "relay-allow-ignores-ways", breaks = "the own-relay allow-set lists grants whose ways leave out relay", env = { RUSTFLAGS = '--cfg mousse_control="relay-allow-ignores-ways"' } },
+]

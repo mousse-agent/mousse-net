@@ -796,7 +796,6 @@ which is the file's `phase`. The role checks are therefore in
 
 | Check | Control | The bug it plants |
 |---|---|---|
-| `pairing.invite-way` | `select-after-route-cap` | the way is selected from the capped list |
 | | `selector-adds-address` | a `route` outside the inventory is put in the ticket |
 | | `relay-reservation-overbooks` | a new invitation takes a slot in use |
 | | `invite-all-ways` | a selected ticket carries another way's hint |

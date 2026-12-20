@@ -48,6 +48,7 @@ mod routes;
 mod select;
 
 pub use changes::{clock, interface_ips, interface_source};
+pub use pairing::availability::{listener_inventory, select as select_offers};
 pub use paths::{browse_source, StoreCandidates};
 pub(crate) use relay::dial_join_route;
 
@@ -86,54 +87,11 @@ use crate::engine::{Engine, ENGINE_PREFIX};
 use crate::limits::HelperLimits;
 use crate::revoke::Removal;
 
-/// The protocol this helper speaks: 1.2 (`docs/pairing-flow-design.md` §1),
-/// which serves 1.1 and 1.0 apps too.
+/// The protocol this helper speaks: 1.2 (`docs/pairing-flow-design.md` §1).
+/// A `hello` below 1.2 is `unsupported_proto`: every 1.2 request is
+/// baseline, and only what depends on how this helper runs is listed in
+/// the reply's `features` (`front`, and account trust's while it is on).
 const PROTO: (u64, u64) = (1, 2);
-
-/// What this helper implements beyond 1.1, listed in the `hello` reply of a
-/// 1.2 channel. An older helper ignores a field it does not know, so an app
-/// reads this list before it sends one.
-pub const FEATURES: &[&str] = &[
-    "path-choice",
-    "path-callback",
-    "invite-way",
-    "route-readiness",
-    "join-probe",
-    "grant-revoke-local",
-    GRANT_ROLES,
-    GRANT_ADD_CONNECTED,
-    "managed-tunnel",
-    // `unsupported_version {peer_minor}`, `peer.incompatible` and
-    // `version_refusal` on peer and grant rows (`refusals.rs`).
-    "version-refusals",
-    // An in-person link pairs with its host's short device id confirmed:
-    // `confirmed` on `join`, `join.check` and `join.probe`, and `host_device`
-    // and `needs_confirm` in the `join.check` reply (`pairing::admit`).
-    "confirmed-link",
-    // Why a relayed path stays on the relay: the `path.direct` event after
-    // each try to move it to a direct or QUIC path that did not; and
-    // `conn.rtt {conn}` → `{ms}`, a connection's round trip (`paths.rs`).
-    "direct-status",
-    // `plus.spaces {route, body}` → `{status, body}`: Plus's hosted-Group
-    // routes (`group`, `status`, `list`, `reserve`, `resolve`, `issuers`) through this
-    // helper's bearer (`engine_ops.rs`, `plus::spaces`).
-    "plus-spaces",
-    // `plus.spaces` also takes `route: "resolve"` (`/v1/spaces/resolve`); a
-    // helper without it answers that route `invalid`.
-    "plus-spaces-resolve",
-    // `plus.spaces` also takes `route: "issuers"` (`/v1/spaces/issuers`,
-    // Plus's current issuer public keys); a helper without it answers that
-    // route `invalid`.
-    "plus-spaces-issuers",
-];
-
-/// Listed only while Pair with IP is on (`crate::direct::enabled`: this
-/// build speaks wire minor 4). `pair-with-ip`: `invite.create {kind:
-/// "direct"}`, `join.direct`, `join.direct.cancel` and their events
-/// (`pairing/direct.rs`). `pair-with-ip-names`: `join.direct` also takes a
-/// computer name (`<name>:<port>`, answering `not_found` when it does not
-/// resolve), and `invite.create` may give `host_name`.
-const DIRECT_FEATURES: [&str; 2] = ["pair-with-ip", "pair-with-ip-names"];
 
 /// `serve --front`: the app binds the front addresses and runs mDNS
 /// (`hello` `front`, `front.*`; Phase 1b §1.6). Listed only with `--front`.
@@ -142,10 +100,6 @@ const FRONT: &str = "front";
 /// The feature an app lists in its hello `features` to take streams of
 /// grants whose role is not `owner`.
 const GRANT_ROLES: &str = "grant-roles";
-
-/// `grant.add_connected`: grant the peer of a live connection by the
-/// identity that connection authenticated (`pairing/connected.rs`).
-const GRANT_ADD_CONNECTED: &str = "grant-add-connected";
 
 /// The stream labels an inbound connection passes on to the app (§3.2).
 pub const LABELS: [&str; 9] = [
@@ -1279,7 +1233,7 @@ impl Shared {
                 if reply.get("error").is_none() && !core.hello {
                     core.hello = true;
                     // Fixed for the channel at its first hello.
-                    core.roles = opts_into_roles(&reply, &map);
+                    core.roles = opts_into_roles(&map);
                     // Keep paired hosts connected from now on.
                     self.keep.kick(paths::Kick::Start);
                 }
@@ -1527,7 +1481,7 @@ impl Shared {
         let (Some(&major), Some(&minor)) = (proto.first(), proto.get(1)) else {
             return error(id, "bad_request", "hello needs proto [major, minor]");
         };
-        if major != PROTO.0 {
+        if major != PROTO.0 || minor < PROTO.1 {
             return error(
                 id,
                 "unsupported_proto",
@@ -1548,49 +1502,38 @@ impl Shared {
                 return error(id, "bad_name", e);
             }
         }
-        let listen = self
-            .info
-            .listen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let agreed = minor.min(PROTO.1);
+        let inventory = pairing::availability::inventory(self);
+        let listen = inventory.listen();
+        let mut features: Vec<&str> = Vec::new();
+        if self.info.front.is_some() {
+            features.push(FRONT);
+        }
+        // Account trust (docs/account-trust-design.md §8.2), when on.
+        if let Some(account) = self.engine.account() {
+            features.push("account-access");
+            features.push("account-computers");
+            // One Allow for chosen computers (§16): until Plus is known
+            // not to serve it (ops then answer `unsupported`).
+            if account.shared.supported() != Some(false) {
+                features.push("account-shared-allow");
+            }
+        }
         let mut reply = json!({
             "re": id,
-            "proto": [PROTO.0, agreed],
+            // A higher minor gets 1.2: the lower one wins.
+            "proto": [PROTO.0, PROTO.1],
             "build": crate::BUILD,
             "identity": hex(self.info.identity.as_bytes()),
             "device": short_id(&self.info.identity),
             "port": listen.port,
             "ws_port": self.info.ws_port,
             "managed_tunnel": self.info.ws_port.is_some(),
-            "routes": listen.routes,
+            "routes": inventory.routes(),
             "routes_config": listen.config,
             "unbound": listen.unbound,
             "paused": self.removal.paused_reason(),
+            "features": features,
         });
-        // Only a 1.2 app reads the list; 1.1 and 1.0 replies stay as they were.
-        if agreed >= 2 {
-            let mut features = FEATURES.to_vec();
-            if self.info.front.is_some() {
-                features.push(FRONT);
-            }
-            // Must-fail control (tests only): listed whatever the wire speaks.
-            if crate::direct::enabled() || cfg!(mousse_control = "direct-features-ungated") {
-                features.extend(DIRECT_FEATURES);
-            }
-            // Account trust (docs/account-trust-design.md §8.2), when on.
-            if let Some(account) = self.engine.account() {
-                features.push("account-access");
-                features.push("account-computers");
-                // One Allow for chosen computers (§16): until Plus is known
-                // not to serve it (ops then answer `unsupported`).
-                if account.shared.supported() != Some(false) {
-                    features.push("account-shared-allow");
-                }
-            }
-            reply["features"] = json!(features);
-        }
         if let Some(front) = &self.info.front {
             reply["front"] = front.hello();
         }
@@ -1725,20 +1668,13 @@ impl Shared {
 }
 
 /// Whether the app of a channel takes streams of grants whose role is not
-/// `owner`: its hello `features` listed `grant-roles` on a channel agreed at
-/// 1.2 or later. Anything else (an older minor, no list, a list without it,
-/// a malformed one) is no.
-fn opts_into_roles(reply: &Value, request: &Map<String, Value>) -> bool {
-    let agreed = reply
-        .get("proto")
-        .and_then(|p| p.get(1))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    agreed >= 2
-        && request
-            .get("features")
-            .and_then(Value::as_array)
-            .is_some_and(|f| f.iter().any(|v| v.as_str() == Some(GRANT_ROLES)))
+/// `owner`: its hello `features` listed `grant-roles`. Anything else (no
+/// list, a list without it, a malformed one) is no.
+fn opts_into_roles(request: &Map<String, Value>) -> bool {
+    request
+        .get("features")
+        .and_then(Value::as_array)
+        .is_some_and(|f| f.iter().any(|v| v.as_str() == Some(GRANT_ROLES)))
 }
 
 /// Whether a stream served under `grant` may reach this channel's app: an

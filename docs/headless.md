@@ -15,10 +15,12 @@ One Mousse endpoint on a server with no app (design `docs/phase34-design.md`
   (`spec/threat-model.md`). On macOS a helper not signed by a team (ad hoc
   or unsigned) always uses the file, never the Keychain; a team-signed one
   uses Keychain items it made itself.
-- **Pairing:** `invite --qr` prints the ticket as a QR code in the terminal
-  for the phone's in-app scanner, and asks "Is the device next to you?" for
-  each request. `invite --link` shows a code to type on the joining device
-  instead.
+- **Pairing:** `invite --way <lan|tailnet|public|tunnel> --qr` prints the
+  ticket as a QR code in the terminal for the phone's in-app scanner, and
+  asks "Is the device next to you?" for each request. `invite --link`
+  shows a code to type on the joining device instead. The ticket carries
+  only that way's routes, and the device it pairs may come in on that way
+  only; a way this computer offers nothing on now is refused.
 - **One process per endpoint:** a second process for the same endpoint (the
   same state directory, or a copy of it) refuses to start; another
   profile's endpoint, in its own state directory, starts alongside.
