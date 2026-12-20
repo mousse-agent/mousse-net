@@ -47,7 +47,6 @@
 //! then); removing an own relay closes the sessions through it.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -68,12 +67,14 @@ use mousse_net_core::relay_endpoint::{
     REGISTRATION_KEY_INFO,
 };
 use mousse_net_core::{ConnectionId, ErrorCode};
-use mousse_net_io::pipe::{test_egress, AddrClass, AddrPolicy};
+use mousse_net_io::pipe::AddrPolicy;
+use mousse_net_io::pool::{Ended, Failure as Attempt, RaceError};
 use mousse_net_io::relay::{
-    dial_join, AllowSet, Proof, RelayAddr, RelayError, TargetCommand, TargetEvent, TargetLink,
-    WsPipe,
+    dial_call, dial_join, relay_failure, AllowSet, ObserveToken, Proof, RelayDialer, RelayError,
+    RelayScope, RelayTarget, TargetCommand, TargetEvent, TargetLink, WsPipe,
 };
 use mousse_net_io::rng::random_bytes;
+use mousse_net_io::Step1;
 
 use crate::engine::stream as engine_stream;
 use mousse_net_io::store::{
@@ -195,7 +196,6 @@ pub struct State {
     /// The hosted relays' registrations (Phase 4).
     hosted: Mutex<hosted::Runtime>,
     fleet: Mutex<Option<FleetSnapshot>>,
-    preferred: Mutex<HashMap<RelayId, RelayEndpoint>>,
     fleet_refresh: tokio::sync::Mutex<Option<([u8; 16], tokio::time::Instant)>>,
 }
 
@@ -241,7 +241,6 @@ impl State {
             sessions: Mutex::new(HashMap::new()),
             hosted: Mutex::new(hosted::Runtime::default()),
             fleet: Mutex::new(None),
-            preferred: Mutex::default(),
             fleet_refresh: tokio::sync::Mutex::new(None),
         }
     }
@@ -262,82 +261,21 @@ fn limits() -> &'static crate::limits::HelperLimits {
     crate::limits::helper()
 }
 
-fn connect_budget(endpoint: &RelayEndpoint, front_available: bool) -> Duration {
-    let _ = endpoint;
-    if front_available {
-        dial_within().min(Duration::from_secs(2))
-    } else {
-        dial_within()
-    }
+/// The process's relay dialer: one pool of relay address health for every
+/// caller dial, join and registration. The first caller's address policy
+/// is the process's.
+pub(crate) fn dialer(policy: &AddrPolicy) -> &'static RelayDialer {
+    static DIALER: std::sync::OnceLock<RelayDialer> = std::sync::OnceLock::new();
+    DIALER.get_or_init(|| RelayDialer::new(policy.clone()))
+}
+
+/// A whole relay race: the relay connection, then step 1 through it.
+fn race_within() -> Duration {
+    dial_within() * 2
 }
 
 fn dial_within() -> Duration {
     crate::limits::ms(limits().via_relay_dial_ms())
-}
-
-// ---------------------------------------------------------------------------
-// Address classes (Phase 1b §1.2)
-
-/// Whether a relay endpoint address of `class` may be dialled. The owner's
-/// own relay (`own`) may be any class the policy dials; a peer's relay
-/// route only public or tailnet (§B.11), so a host's ticket or manifest
-/// cannot point its callers at their LAN. Debug builds also take loopback,
-/// for tests on one computer.
-pub(super) fn relay_class_ok(class: AddrClass, own: bool, loopback: bool) -> bool {
-    match class {
-        AddrClass::Forbidden => false,
-        AddrClass::Public | AddrClass::Tailnet => true,
-        AddrClass::Lan => own || (loopback && cfg!(debug_assertions)),
-    }
-}
-
-/// Resolve an endpoint once and keep the addresses that may be dialled,
-/// each classed by the caller's address policy (Phase 1b §1.2). A check's
-/// egress fence (debug builds) applies here too.
-async fn resolve(
-    policy: &AddrPolicy,
-    endpoint: &RelayEndpoint,
-    own: bool,
-) -> Result<Vec<RelayAddr>, RelayError> {
-    let fenced = |e: NetError| RelayError::Io(std::io::Error::other(e.to_string()));
-    let name = match &endpoint.host {
-        mousse_net_core::relay_endpoint::EndpointHost::Dns(name) => Some(name.clone()),
-        _ => None,
-    };
-    let addrs: Vec<SocketAddr> = match &name {
-        Some(name) => {
-            test_egress::check_name(name, endpoint.port).map_err(fenced)?;
-            tokio::net::lookup_host((name.as_str(), endpoint.port))
-                .await
-                .map_err(RelayError::Io)?
-                .collect()
-        }
-        None => match endpoint.host_text().parse::<IpAddr>() {
-            Ok(ip) => vec![SocketAddr::new(ip, endpoint.port)],
-            Err(_) => Vec::new(),
-        },
-    };
-    let mut out = Vec::new();
-    let mut fence = None;
-    for addr in addrs {
-        let class = policy.class_of(addr);
-        let loopback = addr.ip().to_canonical().is_loopback();
-        if !relay_class_ok(class, own, loopback) {
-            continue;
-        }
-        if let Err(e) = test_egress::check_ip(addr.ip(), addr.port()) {
-            fence = Some(fenced(e));
-            continue;
-        }
-        out.push(RelayAddr {
-            addr,
-            name: name.clone(),
-        });
-    }
-    match (out.is_empty(), fence) {
-        (true, Some(e)) => Err(e),
-        _ => Ok(out),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -696,7 +634,7 @@ fn start_registration(
     shared: &Arc<Shared>,
     relay: &OwnRelay,
     salt: String,
-    first: Option<TargetLink>,
+    first: Option<Registered>,
 ) {
     let Ok(key) = shared.relay.key(REGISTRATION_KEY_INFO, &salt) else {
         return;
@@ -742,7 +680,7 @@ async fn registration(
     relay: OwnRelay,
     salt: String,
     key: Arc<RelayClientKey>,
-    mut first: Option<TargetLink>,
+    mut first: Option<Registered>,
     mut commands: mpsc::UnboundedReceiver<TargetCommand>,
 ) {
     let Some(endpoint) = RelayEndpoint::parse(&relay.endpoint) else {
@@ -783,7 +721,11 @@ async fn registration(
             }
         };
         let error = match link {
-            Ok(link) => {
+            Ok(Registered {
+                link,
+                target,
+                established,
+            }) => {
                 wait = first_wait;
                 if current() {
                     set_status(
@@ -796,7 +738,9 @@ async fn registration(
                     );
                 }
                 note_relay_key(&shared, &relay.relay, link.relay_key());
-                hold(&shared, &relay.relay, &salt, link, &mut commands).await
+                let end = hold(&shared, &relay.relay, &salt, link, &mut commands).await;
+                dialer(shared.caller.addr_policy()).ended(&target, established, ended_by(&end));
+                end
             }
             Err(e) => e,
         };
@@ -822,36 +766,78 @@ async fn registration(
     }
 }
 
-/// Register this helper's accept leg at a relay. Every path that registers
-/// goes through here, so each leg asks for an observe token when direct
-/// QUIC is on (the host's public address comes from it, §4.2).
-pub(crate) async fn register_target(
-    shared: &Shared,
-    addr: &RelayAddr,
-    id: RelayId,
-    key: Arc<RelayClientKey>,
-    proof: Proof,
-) -> Result<TargetLink, RelayError> {
-    let link = TargetLink::register(addr, id, key, proof, dial_within()).await?;
-    Ok(link.with_observe(shared.quic.puncher().is_some()))
+/// A registration a race won: the link, the address and when it was up.
+pub(crate) struct Registered {
+    pub link: TargetLink,
+    pub target: RelayTarget,
+    pub established: tokio::time::Instant,
 }
 
+/// Register `key` with `proof` on relay `id` at `endpoints`, racing their
+/// addresses through the process's dialer. Every path that registers goes
+/// through here, so each leg asks for an observe token when direct QUIC is
+/// on (the host's public address comes from it, §4.2).
+pub(crate) async fn register_on(
+    shared: &Shared,
+    id: RelayId,
+    endpoints: &[RelayEndpoint],
+    scope: RelayScope,
+    key: Arc<RelayClientKey>,
+    proof: Proof,
+) -> Result<Registered, RelayError> {
+    let won = dialer(shared.caller.addr_policy())
+        .register(id, endpoints, scope, key, proof, dial_within())
+        .await
+        .map_err(race_error)?;
+    Ok(Registered {
+        link: won.conn.with_observe(shared.quic.puncher().is_some()),
+        target: won.target,
+        established: won.established,
+    })
+}
+
+/// The error a relay race that found no winner reports.
+pub(crate) fn race_error(e: RaceError<RelayTarget, RelayError>) -> RelayError {
+    match e {
+        RaceError::NoTargets => RelayError::Unreachable,
+        RaceError::Stopped { error, .. } => error,
+        RaceError::Failed {
+            mut errors,
+            timed_out,
+        } => errors.pop().map(|(_, e)| e).unwrap_or(if timed_out {
+            RelayError::Timeout
+        } else {
+            RelayError::Unreachable
+        }),
+    }
+}
+
+/// How a relay link that ended with `e` counts for its address's health.
+pub(crate) fn ended_by(e: &RelayError) -> Ended {
+    match e {
+        RelayError::Closed(_) => Ended::Dropped,
+        RelayError::Unreachable | RelayError::Refused(_) => Ended::Closed,
+        _ => Ended::Failed,
+    }
+}
+
+/// An own relay: the owner pasted this endpoint, so any class it resolves
+/// to is theirs.
 async fn register(
     shared: &Shared,
     endpoint: &RelayEndpoint,
     id: RelayId,
     key: Arc<RelayClientKey>,
-) -> Result<TargetLink, RelayError> {
-    // The owner pasted this endpoint: any class it resolves to is theirs.
-    let addrs = resolve(shared.caller.addr_policy(), endpoint, true).await?;
-    let mut last = RelayError::Unreachable;
-    for addr in addrs {
-        match register_target(shared, &addr, id, key.clone(), Proof::Register).await {
-            Ok(link) => return Ok(link),
-            Err(e) => last = e,
-        }
-    }
-    Err(last)
+) -> Result<Registered, RelayError> {
+    register_on(
+        shared,
+        id,
+        std::slice::from_ref(endpoint),
+        RelayScope::Own,
+        key,
+        Proof::Register,
+    )
+    .await
 }
 
 /// Keep one live registration until it ends.
@@ -2194,27 +2180,19 @@ pub struct Candidate {
     from_ticket: bool,
     pub route: RelayRoute,
     source: Option<RelaySource>,
+    /// Once it won a race: the address and when it was ready, so the
+    /// dialer's pool hears how the connection ends.
+    pub(super) reached: Option<(RelayTarget, tokio::time::Instant)>,
 }
 
 impl Candidate {
-    fn remaining_group<'a>(&self, pending: &'a [Self]) -> &'a [Self] {
-        let n = pending
-            .iter()
-            .take_while(|c| {
-                c.from_ticket == self.from_ticket
-                    && c.route.relay == self.route.relay
-                    && c.route.handle == self.route.handle
-            })
-            .count();
-        &pending[..n]
-    }
-
     fn new(shared: &Shared, route: RelayRoute, configured: bool) -> Self {
         let source = route_source(shared, &route.relay, configured);
         Self {
             route,
             source,
             from_ticket: false,
+            reached: None,
         }
     }
 
@@ -2229,18 +2207,6 @@ impl Candidate {
             value["relay_source"] = json!(source.as_str());
         }
         value
-    }
-}
-
-// Preserve source, relay and handle priority. Only reorder alternatives
-// for the same registration after filtering destinations for approval.
-fn prefer_working(routes: &mut [Candidate], preferred: &HashMap<RelayId, RelayEndpoint>) {
-    for group in routes
-        .chunk_by_mut(|a, b| a.route.relay == b.route.relay && a.route.handle == b.route.handle)
-    {
-        if let Some(best) = preferred.get(&group[0].route.relay) {
-            group.sort_by_key(|c| &c.route.endpoint != best);
-        }
     }
 }
 
@@ -2279,7 +2245,6 @@ pub fn candidates(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
             }
         }
     }
-    let manifest_len = fresh.len();
     for hint in &entry.ticket_routes {
         if let Some(route) = RelayRoute::parse_hint(hint) {
             if approved(shared, pin, &route.endpoint.destination())
@@ -2291,117 +2256,52 @@ pub fn candidates(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
             }
         }
     }
-    prefer_working(&mut fresh[manifest_len..], &guard(&shared.relay.preferred));
-    prefer_working(&mut fresh[..manifest_len], &guard(&shared.relay.preferred));
-    prefer_working(&mut stale, &guard(&shared.relay.preferred));
     fresh.extend(stale);
     fresh
 }
 
-/// One relay route's tries, an address at a time, each up to step 1
-/// pinned to the host: `CALL` with the caller key, or, when the relay does
-/// not admit it and the ticket's tag is still current, `JOIN` with the
-/// tag; then the peer TLS. `CALL` comes first because the host may list
-/// the key before this device stored the pair secret, and then holds the
-/// tag no more. Nothing is admitted into the host's session here.
-struct RouteTries {
-    retry_queued: bool,
-    front_available: bool,
-    candidate: Candidate,
-    class: Class,
-    key: Arc<RelayClientKey>,
-    join_tag: Option<Zeroizing<[u8; 32]>>,
-    addrs: std::vec::IntoIter<RelayAddr>,
-}
-
-impl RouteTries {
-    /// The route's approval, caller key and tag as they are now, and the
-    /// relay's addresses.
-    async fn new(
-        shared: &Shared,
-        pin: &IdentityPublicKey,
-        candidate: Candidate,
-        class: Class,
-    ) -> Result<Self, NetError> {
-        let route = &candidate.route;
-        // Every dial, a bulk companion's too, needs the approval as it is now.
-        let destination = route.endpoint.destination();
-        if !cfg!(mousse_control = "manifest-unapproved") && !approved(shared, pin, &destination) {
-            return Err(NetError::Forbidden(format!(
-                "{destination} is not approved for this host"
-            )));
+/// One raced attempt on one relay address: `CALL` with the caller key, or,
+/// when the relay does not admit it and the ticket's tag is still current,
+/// `JOIN` with the tag; then step 1 pinned to the host. `CALL` comes first
+/// because the host may list the key before this device stored the pair
+/// secret, and then holds the tag no more. Nothing is admitted into the
+/// host's session here. The host's own refusal ends the race; a relay that
+/// failed cools off in the dialer's pool.
+async fn attempt(
+    shared: &Shared,
+    pin: &IdentityPublicKey,
+    (key, join_tag, class): (&RelayClientKey, Option<&[u8; 32]>, Class),
+    target: &RelayTarget,
+    deadline: tokio::time::Instant,
+) -> Result<(Step1<WsPipe>, Option<ObserveToken>), Attempt<NetError>> {
+    let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
+    let route = &target.route;
+    let called = dial_call(&target.addr, route.relay, route.handle, key, class, left()).await;
+    let pipe = match (called, join_tag) {
+        // A refusal the relay delays past the dial's time ends in a
+        // timeout, so that falls back to the tag too.
+        (Err(RelayError::Unreachable | RelayError::Timeout), Some(tag))
+            if class == Class::Interactive =>
+        {
+            dial_join(&target.addr, route.relay, route.handle, *tag, left()).await
         }
-        let entry = peer_entry(shared, pin).map_err(NetError::Store)?;
-        let key = caller_key(shared, pin).map_err(NetError::Store)?;
-        let join_tag = entry
-            .tag_is_current()
-            .then(|| open_secret(shared, pin, SEALED_JOIN_TAG, entry.join_tag.as_deref()))
-            .flatten();
-        let addrs = resolve(shared.caller.addr_policy(), &route.endpoint, false).await?;
-        if addrs.is_empty() {
-            return Err(NetError::Relay(RelayError::Unreachable));
+        (called, _) => called,
+    };
+    let mut pipe = pipe.map_err(|e| {
+        applog::line(format!("relay dial failed: {}", e.word()));
+        match relay_failure(e) {
+            Attempt::Target(e) => Attempt::Target(NetError::Relay(e)),
+            Attempt::Answer(e) | Attempt::Final(e) => Attempt::Answer(NetError::Relay(e)),
         }
-        Ok(Self {
-            retry_queued: false,
-            front_available: false,
-            candidate,
-            class,
-            key,
-            join_tag,
-            addrs: addrs.into_iter(),
-        })
-    }
-
-    /// The next address, up to step 1; `None` once every address was
-    /// tried.
-    async fn next(
-        &mut self,
-        shared: &Shared,
-        pin: &IdentityPublicKey,
-    ) -> Option<Result<RelayPassed, NetError>> {
-        let addr = self.addrs.next()?;
-        let route = &self.candidate.route;
-        let called = mousse_net_io::relay::dial_call(
-            &addr,
-            route.relay,
-            route.handle,
-            &self.key,
-            self.class,
-            dial_within(),
-        )
-        .await;
-        let pipe = match (called, &self.join_tag) {
-            // A refusal the relay delays past our dial limit ends in a
-            // timeout, so that falls back to the tag too.
-            (Err(RelayError::Unreachable | RelayError::Timeout), Some(tag))
-                if self.class == Class::Interactive =>
-            {
-                dial_join(&addr, route.relay, route.handle, **tag, dial_within()).await
-            }
-            (called, _) => called,
-        };
-        let mut pipe = match pipe {
-            Ok(p) => p,
-            Err(e) => {
-                applog::line(format!("relay dial failed: {}", e.word()));
-                return Some(Err(NetError::Relay(e)));
-            }
-        };
-        let token = pipe.take_observe_token();
-        // Step 1, `HELLO` and the host's answer share one dial limit.
-        let started = tokio::time::Instant::now();
-        let passed =
-            match tokio::time::timeout(dial_within(), shared.caller.step1(pipe, *pin)).await {
-                Ok(Ok(passed)) => passed,
-                Ok(Err(e)) => return Some(Err(e)),
-                Err(_) => return Some(Err(NetError::Timeout("peer TLS through the relay"))),
-            };
-        Some(Ok(RelayPassed {
-            passed,
-            token,
-            started,
-            candidate: self.candidate.clone(),
-        }))
+    })?;
+    let token = pipe.take_observe_token();
+    match tokio::time::timeout(dial_within(), shared.caller.step1(pipe, *pin)).await {
+        Ok(Ok(passed)) => Ok((passed, token)),
+        Ok(Err(e)) if host_refused(&e) => Err(Attempt::Final(e)),
+        Ok(Err(e)) => Err(Attempt::Answer(e)),
+        Err(_) => Err(Attempt::Answer(NetError::Timeout(
+            "peer TLS through the relay",
+        ))),
     }
 }
 
@@ -2411,7 +2311,7 @@ impl RouteTries {
 pub struct RelayPassed {
     passed: mousse_net_io::Step1<WsPipe>,
     /// The leg's observe token, for the punch.
-    token: Option<mousse_net_io::relay::ObserveToken>,
+    token: Option<ObserveToken>,
     started: tokio::time::Instant,
     candidate: Candidate,
 }
@@ -2458,33 +2358,12 @@ pub async fn setup_leg(
     let mut tries = RelayTries::new(shared, pin);
     loop {
         let relayed = tries.next(shared, pin).await?;
-        let left = dial_within().saturating_sub(relayed.started.elapsed());
-        let admitted = match tokio::time::timeout(left, caller.dial_passed(relayed.passed)).await {
-            Ok(Ok(conn)) => {
-                if let (Some(puncher), Some(token)) = (shared.quic.puncher(), relayed.token) {
-                    puncher.set_token(mousse_net_io::punch::Leg::Caller, conn.id(), token);
-                }
-                Ok(conn)
-            }
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(NetError::Timeout("peer TLS through the relay")),
-        };
-        match admitted {
+        let puncher = shared.quic.puncher();
+        match admit_on(caller, relayed, puncher).await {
             Ok(conn) => return Ok(conn),
             Err(e) => tries.failed(e)?,
         }
     }
-}
-
-/// Whether `e` ends a relay route's tries: the pinned host itself shares
-/// no version with this computer, or the relay explicitly answered
-/// `UNREACHABLE`, which another address of the same relay and handle does
-/// not change.
-fn ends_route(e: &NetError) -> bool {
-    matches!(
-        e,
-        NetError::Version { .. } | NetError::Relay(RelayError::Unreachable)
-    )
 }
 
 /// Whether `e`, from a relayed pipe that passed step 1, is the pinned
@@ -2501,121 +2380,83 @@ pub fn host_refused(e: &NetError) -> bool {
     )
 }
 
-/// Dial one relay route to `pin` ([`RouteTries`]), each address in turn,
-/// and admit the first that passes step 1 and is let in.
+/// Dial one relay route to `pin` for `class` (a bulk companion), racing its
+/// addresses, and admit the first that passes step 1 and is let in.
 pub async fn dial_route(
     shared: &Shared,
     pin: &IdentityPublicKey,
     route: &RelayRoute,
     class: Class,
 ) -> Result<Connection, NetError> {
-    let mut tries = RouteTries::new(
-        shared,
-        pin,
-        Candidate::new(shared, route.clone(), false),
-        class,
-    )
-    .await?;
-    let mut last = NetError::Relay(RelayError::Unreachable);
-    while let Some(tried) = tries.next(shared, pin).await {
-        let done = match tried {
-            Ok(relayed) => admit(shared, relayed).await,
-            Err(e) => Err(e),
-        };
-        match done {
+    let candidate = Candidate::new(shared, route.clone(), false);
+    let mut tries = RelayTries::among(vec![candidate], class);
+    loop {
+        let relayed = tries.next(shared, pin).await?;
+        match admit(shared, relayed).await {
             Ok(conn) => return Ok(conn),
-            Err(e) if ends_route(&e) => return Err(e),
-            Err(e) => last = e,
+            Err(e) => tries.failed(e)?,
         }
     }
-    Err(last)
 }
 
-/// Dial the approved candidates at one destination, preserving their relay metadata.
+/// Dial the approved candidates at one destination, preserving their relay
+/// metadata. With `probe`, the pipe is admitted on that caller instead.
 pub(super) async fn reach_destination(
     shared: &Shared,
     pin: &IdentityPublicKey,
     destination: &str,
     probe: Option<&mousse_net_io::Caller>,
 ) -> Result<(Connection, Candidate), NetError> {
-    let mut last = NetError::Refused("no approved relay at that destination".into());
-    let mut unreachable = HashSet::new();
-    for candidate in candidates(shared, pin) {
-        if candidate.route.endpoint.destination() != destination {
-            continue;
-        }
-        let key = (candidate.route.relay, candidate.route.handle);
-        if unreachable.contains(&key) {
-            continue;
-        }
-        let mut tries =
-            match RouteTries::new(shared, pin, candidate.clone(), Class::Interactive).await {
-                Ok(tries) => tries,
-                Err(error) => {
-                    last = error;
-                    continue;
-                }
-            };
-        while let Some(result) = tries.next(shared, pin).await {
-            let from_relay = result.is_err();
-            let result = match result {
-                Ok(passed) => match probe {
-                    Some(caller) => admit_on(caller, passed, None).await,
-                    None => admit(shared, passed).await,
-                },
-                Err(error) => Err(error),
-            };
-            match result {
-                Ok(conn) => return Ok((conn, candidate)),
-                Err(error) if host_refused(&error) => return Err(error),
-                Err(error) if from_relay && ends_route(&error) => {
-                    unreachable.insert(key);
-                    last = error;
-                    break;
-                }
-                Err(error) => last = error,
-            }
+    let at: Vec<Candidate> = candidates(shared, pin)
+        .into_iter()
+        .filter(|c| c.route.endpoint.destination() == destination)
+        .collect();
+    if at.is_empty() {
+        return Err(NetError::Refused(
+            "no approved relay at that destination".into(),
+        ));
+    }
+    let mut tries = RelayTries::among(at, Class::Interactive);
+    loop {
+        let relayed = tries.next(shared, pin).await?;
+        let candidate = relayed.candidate().clone();
+        let done = match probe {
+            Some(caller) => admit_on(caller, relayed, None).await,
+            None => admit(shared, relayed).await,
+        };
+        match done {
+            Ok(conn) => return Ok((conn, candidate)),
+            Err(e) => tries.failed(e)?,
         }
     }
-    Err(last)
 }
 
-/// Every relay route to `pin` ([`candidates`]), in order, an address at a
-/// time, each up to step 1: [`reach`] admits them one at a time, and a
-/// dial races them against the host's own routes. Ends as [`reach`] does:
-/// with the host's own refusal at once, else with the last route's error.
+/// Every relay route to `pin` ([`candidates`]), every address of each,
+/// raced through the process's [`RelayDialer`], each up to step 1: [`reach`]
+/// admits the winner, and if that fails for another reason than the host's
+/// own refusal, the rest race again. Ends as [`reach`] does: with the
+/// host's own refusal at once, else with the last error.
 pub struct RelayTries {
-    candidates: std::vec::IntoIter<Candidate>,
-    current: Option<RouteTries>,
-    /// `(relay, handle)` pairs where the relay itself answered `UNREACHABLE`.
-    unreachable: HashSet<(RelayId, [u8; 32])>,
-    /// How the current route's tries ended so far.
-    route_last: NetError,
-    /// How the last route that was done ended.
+    candidates: Vec<Candidate>,
+    class: Class,
+    /// The addresses not tried to the end yet; looked up on the first race.
+    targets: Option<Vec<RelayTarget>>,
+    /// How the last admission failed.
     last: Option<NetError>,
 }
 
 impl RelayTries {
     pub fn new(shared: &Shared, pin: &IdentityPublicKey) -> Self {
+        Self::among(candidates(shared, pin), Class::Interactive)
+    }
+
+    fn among(candidates: Vec<Candidate>, class: Class) -> Self {
         Self {
-            candidates: candidates(shared, pin).into_iter(),
-            current: None,
-            unreachable: HashSet::new(),
-            route_last: NetError::Relay(RelayError::Unreachable),
+            candidates,
+            class,
+            targets: None,
             last: None,
         }
-    }
-
-    fn next_candidate(&mut self) -> Option<Candidate> {
-        self.candidates
-            .find(|c| !self.unreachable.contains(&(c.route.relay, c.route.handle)))
-    }
-
-    fn mark_unreachable(&mut self, relay: RelayId, handle: [u8; 32], e: NetError) {
-        self.unreachable.insert((relay, handle));
-        self.current = None;
-        self.route_last = NetError::Relay(RelayError::Unreachable);
-        self.last = Some(e);
     }
 
     /// The next relayed pipe that passed step 1, or how the relay routes
@@ -2625,77 +2466,94 @@ impl RelayTries {
         shared: &Shared,
         pin: &IdentityPublicKey,
     ) -> Result<RelayPassed, NetError> {
-        loop {
-            let Some(route) = self.current.as_mut() else {
-                let Some(c) = self.next_candidate() else {
-                    return Err(self
-                        .last
-                        .take()
-                        .unwrap_or(NetError::Relay(RelayError::Unreachable)));
-                };
-                match RouteTries::new(shared, pin, c, Class::Interactive).await {
-                    Ok(mut tries) => {
-                        tries.front_available = false;
-                        self.current = Some(tries);
-                        self.route_last = NetError::Relay(RelayError::Unreachable);
-                    }
-                    Err(e) => self.route_done(e)?,
-                }
-                continue;
-            };
-            match route.next(shared, pin).await {
-                Some(Ok(relayed)) => return Ok(relayed),
-                Some(Err(e)) => {
-                    if matches!(&e, NetError::Relay(RelayError::Unreachable)) {
-                        let (relay, handle) =
-                            (route.candidate.route.relay, route.candidate.route.handle);
-                        self.mark_unreachable(relay, handle, e);
-                        continue;
-                    }
-                    if route.front_available
-                        && !route.retry_queued
-                        && matches!(&e, NetError::Relay(RelayError::Io(err)) if err.kind() == std::io::ErrorKind::TimedOut)
-                    {
-                        // Retry once after all fronts, with the original budget.
-                        let mut pending: Vec<_> = self.candidates.by_ref().collect();
-                        let at = route.candidate.remaining_group(&pending).len();
-                        pending.insert(at, route.candidate.clone());
-                        self.candidates = pending.into_iter();
-                        route.retry_queued = true;
-                    }
-                    self.failed(e)?;
-                }
-                None => {
-                    self.current = None;
-                    let e = std::mem::replace(
-                        &mut self.route_last,
-                        NetError::Relay(RelayError::Unreachable),
-                    );
-                    self.route_done(e)?;
-                }
+        // Every dial, a bulk companion's too, needs the approval as it is now.
+        self.candidates.retain(|c| {
+            cfg!(mousse_control = "manifest-unapproved")
+                || approved(shared, pin, &c.route.endpoint.destination())
+        });
+        if self.candidates.is_empty() {
+            return Err(self
+                .last
+                .take()
+                .unwrap_or(NetError::Relay(RelayError::Unreachable)));
+        }
+        let entry = peer_entry(shared, pin).map_err(NetError::Store)?;
+        let key = caller_key(shared, pin).map_err(NetError::Store)?;
+        let join_tag = entry
+            .tag_is_current()
+            .then(|| open_secret(shared, pin, SEALED_JOIN_TAG, entry.join_tag.as_deref()))
+            .flatten();
+        let dialer = dialer(shared.caller.addr_policy());
+        let budget = race_within();
+        let targets = match self.targets.take() {
+            Some(t) => t,
+            None => {
+                let routes: Vec<RelayRoute> =
+                    self.candidates.iter().map(|c| c.route.clone()).collect();
+                dialer.targets(&routes, RelayScope::Peer, budget).await
+            }
+        };
+        let targets: Vec<RelayTarget> = targets
+            .into_iter()
+            .filter(|t| self.candidates.iter().any(|c| c.route == t.route))
+            .collect();
+        if targets.is_empty() {
+            return Err(self
+                .last
+                .take()
+                .unwrap_or(NetError::Relay(RelayError::Unreachable)));
+        }
+        let how = (&*key, join_tag.as_deref(), self.class);
+        let raced = dialer
+            .race_targets(targets.clone(), budget, |t, deadline| async move {
+                attempt(shared, pin, how, &t, deadline).await
+            })
+            .await;
+        match raced {
+            Ok(won) => {
+                let (passed, token) = won.conn;
+                let mut candidate = self
+                    .candidates
+                    .iter()
+                    .find(|c| c.route == won.target.route)
+                    .cloned()
+                    .unwrap_or_else(|| Candidate::new(shared, won.target.route.clone(), false));
+                candidate.reached = Some((won.target.clone(), won.established));
+                self.targets = Some(targets.into_iter().filter(|t| *t != won.target).collect());
+                Ok(RelayPassed {
+                    passed,
+                    token,
+                    started: won.established,
+                    candidate,
+                })
+            }
+            Err(RaceError::Stopped { error, .. }) => {
+                self.candidates.clear();
+                Err(error)
+            }
+            Err(RaceError::NoTargets) => Err(self
+                .last
+                .take()
+                .unwrap_or(NetError::Relay(RelayError::Unreachable))),
+            Err(RaceError::Failed { mut errors, .. }) => {
+                self.candidates.clear();
+                Err(errors
+                    .pop()
+                    .map(|(_, e)| e)
+                    .or_else(|| self.last.take())
+                    .unwrap_or(NetError::Relay(RelayError::Unreachable)))
             }
         }
     }
 
     /// The pipe [`RelayTries::next`] gave was not let in, with `e`: the
-    /// error the tries end with at once, or `Ok` to go on. They end at once
-    /// on the pinned host's own refusal ([`host_refused`]); a pipe that
-    /// ended, a local close or a timeout moves on.
+    /// error the tries end with at once, or `Ok` to go on with the other
+    /// addresses. They end at once on the pinned host's own refusal
+    /// ([`host_refused`]); a pipe that ended, a local close or a timeout
+    /// moves on.
     pub fn failed(&mut self, e: NetError) -> Result<(), NetError> {
         if host_refused(&e) {
-            self.current = None;
-            self.candidates = Vec::new().into_iter();
-            return Err(e);
-        }
-        self.route_last = e;
-        Ok(())
-    }
-
-    /// A route was done with `e`. The host itself refused: no other route
-    /// changes that.
-    fn route_done(&mut self, e: NetError) -> Result<(), NetError> {
-        if host_refused(&e) {
-            self.candidates = Vec::new().into_iter();
+            self.candidates.clear();
             return Err(e);
         }
         self.last = Some(e);
@@ -2703,7 +2561,7 @@ impl RelayTries {
     }
 }
 
-/// The relay routes, in order, each admitted as soon as it passed step 1.
+/// The relay routes, raced, the winner admitted as soon as it passed step 1.
 pub async fn reach(
     shared: &Shared,
     pin: &IdentityPublicKey,
@@ -2713,11 +2571,7 @@ pub async fn reach(
         let relayed = tries.next(shared, pin).await?;
         let candidate = relayed.candidate().clone();
         match admit(shared, relayed).await {
-            Ok(conn) => {
-                let route = &candidate.route;
-                guard(&shared.relay.preferred).insert(route.relay, route.endpoint.clone());
-                return Ok((conn, candidate));
-            }
+            Ok(conn) => return Ok((conn, candidate)),
             Err(e) => tries.failed(e)?,
         }
     }
@@ -2781,21 +2635,27 @@ pub fn join_candidates(ticket: &Ticket, approved: &[String]) -> Vec<(RelayRoute,
         .collect()
 }
 
-/// Dial a join circuit for `route`.
+/// Dial a join circuit for `route`, racing its addresses.
 pub async fn dial_join_route(
     policy: &AddrPolicy,
     route: &RelayRoute,
     tag: [u8; 32],
 ) -> Result<WsPipe, NetError> {
-    let addrs = resolve(policy, &route.endpoint, false).await?;
-    let mut last = NetError::Relay(RelayError::Unreachable);
-    for addr in addrs {
-        match dial_join(&addr, route.relay, route.handle, tag, dial_within()).await {
-            Ok(pipe) => return Ok(pipe),
-            Err(e) => last = NetError::Relay(e),
-        }
-    }
-    Err(last)
+    dialer(policy)
+        .race(
+            std::slice::from_ref(route),
+            RelayScope::Peer,
+            dial_within(),
+            |t, deadline| async move {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                dial_join(&t.addr, t.route.relay, t.route.handle, tag, left)
+                    .await
+                    .map_err(relay_failure)
+            },
+        )
+        .await
+        .map(|won| won.conn)
+        .map_err(|e| NetError::Relay(race_error(e)))
 }
 
 /// The relay entry for the host `key` (hex) in `file`, made if missing.
@@ -3290,35 +3150,20 @@ async fn enroll_inner(
         .relay
         .key(REGISTRATION_KEY_INFO, &salt)
         .map_err(|e| ("store_failed", e))?;
-    let addrs = resolve(shared.caller.addr_policy(), &endpoint, true)
-        .await
-        .map_err(|e| (e.word(), e.to_string()))?;
-    let mut last = RelayError::Unreachable;
-    let mut registered = None;
-    for addr in addrs {
-        match register_target(
-            shared,
-            &addr,
-            link.relay,
-            key.clone(),
-            Proof::Enroll(link.code),
-        )
-        .await
-        {
-            Ok(l) => {
-                registered = Some(l);
-                break;
-            }
-            Err(e) => last = e,
-        }
-    }
-    let Some(target) = registered else {
-        return Err((last.word(), last.to_string()));
-    };
+    let target = register_on(
+        shared,
+        link.relay,
+        std::slice::from_ref(&endpoint),
+        RelayScope::Own,
+        key.clone(),
+        Proof::Enroll(link.code),
+    )
+    .await
+    .map_err(|e| (e.word(), e.to_string()))?;
     let relay = OwnRelay {
         endpoint: endpoint.to_string(),
         relay: relay_hex,
-        relay_key: target.relay_key().map(|k| hex(k.as_bytes())),
+        relay_key: target.link.relay_key().map(|k| hex(k.as_bytes())),
         salt: salt.clone(),
         old: Vec::new(),
         added_at: now(),
@@ -3534,8 +3379,8 @@ async fn finish_rotation(shared: Arc<Shared>, relay: String) {
             return;
         };
         match register(&shared, &endpoint, id, new_key.clone()).await {
-            Ok(link) => {
-                commit_rotation(&shared, &relay, &pending, link);
+            Ok(registered) => {
+                commit_rotation(&shared, &relay, &pending, registered);
                 return;
             }
             Err(RelayError::Refused(_)) => {
@@ -3577,7 +3422,12 @@ async fn finish_rotation(shared: Arc<Shared>, relay: String) {
 /// the relay's `RELAY_SUCCESSOR_OVERLAP_SECS`, which the new key's
 /// `REGISTERED` carries. A cancelled rotation the relay took anyway
 /// commits too: the relay will drop the current key.
-fn commit_rotation(shared: &Arc<Shared>, relay: &str, pending: &PendingKey, link: TargetLink) {
+fn commit_rotation(
+    shared: &Arc<Shared>,
+    relay: &str,
+    pending: &PendingKey,
+    registered: Registered,
+) {
     let committed = {
         let _io = guard(&shared.relay.io);
         let Ok(mut file) = shared.relay.files.relays() else {
@@ -3589,7 +3439,7 @@ fn commit_rotation(shared: &Arc<Shared>, relay: &str, pending: &PendingKey, link
         if r.pending.as_ref().is_none_or(|p| p.salt != pending.salt) {
             return;
         }
-        let relay_overlap = link.successor_overlap();
+        let relay_overlap = registered.link.successor_overlap();
         let overlap = if cfg!(mousse_control = "relay-overlap-ignored") {
             limits().manifest_overlap_secs()
         } else {
@@ -3620,7 +3470,7 @@ fn commit_rotation(shared: &Arc<Shared>, relay: &str, pending: &PendingKey, link
         }
         r
     };
-    start_registration(shared, &committed, committed.salt.clone(), Some(link));
+    start_registration(shared, &committed, committed.salt.clone(), Some(registered));
     set_status(
         shared,
         relay,
@@ -3665,37 +3515,6 @@ fn end_overlaps(shared: &Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn prefer_working_preserves_registration_priority() {
-        let id = RelayId([7; 32]);
-        let direct = RelayEndpoint::parse("208.84.103.64:7443").unwrap();
-        let front = RelayEndpoint::parse("208.84.103.65:443").unwrap();
-        let candidate = |handle, endpoint| Candidate {
-            from_ticket: false,
-            route: RelayRoute {
-                relay: id,
-                handle: [handle; 32],
-                endpoint,
-            },
-            source: None,
-        };
-        let mut routes = [
-            candidate(1, direct.clone()),
-            candidate(2, direct.clone()),
-            candidate(2, front.clone()),
-        ];
-        let second = RelayEndpoint::parse("208.84.103.64:2288").unwrap();
-        let mut ticket = candidate(2, second.clone());
-        ticket.from_ticket = true;
-        let pending = [routes[2].clone(), ticket];
-        assert_eq!(routes[1].remaining_group(&pending).len(), 1);
-        assert!(routes[0].remaining_group(&pending).is_empty());
-        prefer_working(&mut routes, &HashMap::from([(id, front.clone())]));
-        assert_eq!(routes[0].route.handle, [1; 32]);
-        assert_eq!(routes[1].route.endpoint, front);
-        assert_eq!(routes[2].route.endpoint, direct);
-    }
 
     #[test]
     fn mousse_keys_refuses_an_account_grant() {
@@ -3758,13 +3577,7 @@ mod tests {
         ];
         for (e, ends) in rows {
             let text = e.to_string();
-            let mut tries = RelayTries {
-                candidates: Vec::new().into_iter(),
-                current: None,
-                unreachable: HashSet::new(),
-                route_last: NetError::Relay(RelayError::Unreachable),
-                last: None,
-            };
+            let mut tries = RelayTries::among(Vec::new(), Class::Interactive);
             match tries.failed(e) {
                 Err(back) => {
                     assert!(ends, "{text} ended the tries");
@@ -3772,58 +3585,10 @@ mod tests {
                 }
                 Ok(()) => {
                     assert!(!ends, "{text} did not end the tries");
-                    assert_eq!(tries.route_last.to_string(), text);
+                    assert_eq!(tries.last.map(|e| e.to_string()), Some(text));
                 }
             }
         }
-    }
-
-    #[test]
-    fn unreachable_ends_the_current_route_tries() {
-        assert!(ends_route(&NetError::Relay(RelayError::Unreachable)));
-        assert!(!ends_route(&NetError::Relay(RelayError::Timeout)));
-        assert!(!ends_route(&NetError::Relay(RelayError::Io(
-            std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out")
-        ))));
-    }
-
-    #[test]
-    fn unreachable_skips_same_relay_handle_but_tries_others() {
-        let relay_a = RelayId([1; 32]);
-        let relay_b = RelayId([2; 32]);
-        let handle_1 = [10; 32];
-        let handle_2 = [20; 32];
-        let candidate = |relay, handle, ep: &str| Candidate {
-            from_ticket: false,
-            source: None,
-            route: RelayRoute {
-                relay,
-                handle,
-                endpoint: RelayEndpoint::parse(ep).unwrap(),
-            },
-        };
-        let mut tries = RelayTries {
-            candidates: vec![
-                candidate(relay_a, handle_1, "wss://front.example:443/relay-a"),
-                candidate(relay_a, handle_1, "208.84.103.64:7443"),
-                candidate(relay_a, handle_2, "wss://front.example:443/relay-a"),
-                candidate(relay_b, handle_1, "208.84.103.65:7443"),
-            ]
-            .into_iter(),
-            current: None,
-            unreachable: HashSet::new(),
-            route_last: NetError::Relay(RelayError::Unreachable),
-            last: None,
-        };
-        tries.mark_unreachable(relay_a, handle_1, NetError::Relay(RelayError::Unreachable));
-        let first = tries.next_candidate().unwrap();
-        assert_eq!((first.route.relay, first.route.handle), (relay_a, handle_2));
-        let second = tries.next_candidate().unwrap();
-        assert_eq!(
-            (second.route.relay, second.route.handle),
-            (relay_b, handle_1)
-        );
-        assert!(tries.next_candidate().is_none());
     }
 
     /// Waiting account phones follow every granted caller and only fill
@@ -3851,21 +3616,6 @@ mod tests {
         let got = allow_callers(over, vec![fp(2000)]);
         assert_eq!(got.len(), ALLOW_CALLERS_MAX);
         assert!(!got.contains(&fp(2000)));
-    }
-
-    #[test]
-    fn a_peer_s_relay_route_dials_only_public_or_tailnet_addresses() {
-        for own in [false, true] {
-            assert!(relay_class_ok(AddrClass::Public, own, false));
-            assert!(relay_class_ok(AddrClass::Tailnet, own, false));
-            assert!(!relay_class_ok(AddrClass::Forbidden, own, true));
-        }
-        assert!(!relay_class_ok(AddrClass::Lan, false, false));
-        assert!(relay_class_ok(AddrClass::Lan, true, false));
-        assert_eq!(
-            relay_class_ok(AddrClass::Lan, false, true),
-            cfg!(debug_assertions)
-        );
     }
 
     /// A full chain has room again once its oldest rotated-out key leaves,

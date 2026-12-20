@@ -48,7 +48,7 @@ use mousse_net_core::identity::{IdentityPublicKey, SoftwareKey};
 use mousse_net_core::manifest::{ManifestRoute, MANIFEST_ENDPOINTS_MAX};
 use mousse_net_core::relay::{RefuseReason, RelayClientKey, RelayId};
 use mousse_net_core::relay_endpoint::{derive_key, RelayEndpoint, REGISTRATION_KEY_INFO};
-use mousse_net_io::relay::{Proof, RelayError, TargetCommand, TargetEvent, TargetLink};
+use mousse_net_io::relay::{Proof, RelayError, RelayScope, TargetCommand, TargetEvent, TargetLink};
 use mousse_net_io::rng::random_bytes;
 use mousse_net_io::store::{hex, identity_from_hex, unhex, write_atomic};
 use mousse_net_io::SystemClock;
@@ -57,7 +57,7 @@ use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
 use super::super::relay_store::{fixed, OldKey};
-use super::{guard, limits, now, resolve, Run, Shared};
+use super::{guard, limits, now, Run, Shared};
 use crate::applog;
 use crate::plus::lease::{self, Registration, RelayCommand, RelayEvent, StatusEntry};
 use crate::plus::proto::{AdmissionToken, Block, Class, ClassCode};
@@ -488,48 +488,6 @@ fn current_endpoints(shared: &Shared, relay: &mut HostedRelay) {
     }
 }
 
-fn demote_registration(end: &RelayError, age: Duration) -> bool {
-    matches!(end, RelayError::Timeout)
-        || (age < Duration::from_secs(60)
-            && matches!(
-                end,
-                RelayError::Io(_) | RelayError::Unreachable | RelayError::Closed(None)
-            ))
-}
-
-// A successful REGISTER followed by a rapid disconnect is not a
-// healthy path. Do not overwrite a newer choice from another session.
-fn after_drop(
-    all: &[RelayEndpoint],
-    best: Option<&RelayEndpoint>,
-    used: &RelayEndpoint,
-) -> Option<RelayEndpoint> {
-    if best != Some(used) {
-        return None;
-    }
-    let index = all.iter().position(|e| e == used)?;
-    all.iter()
-        .cycle()
-        .skip(index + 1)
-        .take(all.len())
-        .find(|e| *e != used)
-        .cloned()
-}
-
-fn preferred_start(all: &[RelayEndpoint], best: Option<&RelayEndpoint>) -> usize {
-    all.iter().position(|e| Some(e) == best).unwrap_or_default()
-}
-
-fn endpoint_order(all: &[RelayEndpoint], start: usize) -> Vec<RelayEndpoint> {
-    if all.is_empty() {
-        return Vec::new();
-    }
-    let mut ordered = all.to_vec();
-    let mid = start % ordered.len();
-    ordered.rotate_left(mid);
-    ordered
-}
-
 fn new_relay(f: &FleetRelay, t: u64) -> HostedRelay {
     HostedRelay {
         relay: f.relay.clone(),
@@ -893,8 +851,7 @@ async fn registration(
         let Some(tk) = token.clone() else { continue };
         current_endpoints(&shared, &mut relay);
         match register(&shared, &relay, id, reg_key.clone(), tk.envelope.clone()).await {
-            Ok((link, used)) => {
-                let started = tokio::time::Instant::now();
+            Ok(registered) => {
                 wait = first_wait;
                 guard(&shared.relay.hosted).tried.insert(salt.clone());
                 let end = hold(
@@ -903,18 +860,17 @@ async fn registration(
                     &relay,
                     &salt,
                     &key,
-                    link,
+                    registered.link,
                     &mut role,
                     &mut commands,
                     &mut token,
                 )
                 .await;
-                if demote_registration(&end, started.elapsed()) {
-                    let mut prefs = guard(&shared.relay.preferred);
-                    if let Some(next) = after_drop(&endpoints(&relay), prefs.get(&id), &used) {
-                        prefs.insert(id, next);
-                    }
-                }
+                super::dialer(shared.caller.addr_policy()).ended(
+                    &registered.target,
+                    registered.established,
+                    super::ended_by(&end),
+                );
                 applog::line(format!("hosted relay registration ended: {}", end.word()));
                 if *role.borrow() == Role::Release
                     && leases_load(&shared)
@@ -976,89 +932,35 @@ fn keep_token(shared: &Shared, relay: &HostedRelay, salt: &str, token: &Admissio
     });
 }
 
-fn registration_attempts(
-    ordered: &[RelayEndpoint],
-) -> std::collections::VecDeque<(usize, RelayEndpoint, bool)> {
-    let last_front: Option<usize> = None;
-    ordered
-        .iter()
-        .cloned()
-        .enumerate()
-        .map(|(i, e)| (i, e, last_front.is_some_and(|f| i < f)))
-        .collect()
-}
-
+/// Register on a Plus relay with an admission token, racing its
+/// endpoints' addresses. A Plus relay is a peer-supplied destination for
+/// nobody: the host registers there, so only public or tailnet addresses
+/// (debug builds also take loopback).
 async fn register(
     shared: &Shared,
     relay: &HostedRelay,
     id: RelayId,
     key: Arc<RelayClientKey>,
     token: Vec<u8>,
-) -> Result<(TargetLink, RelayEndpoint), RelayError> {
+) -> Result<super::Registered, RelayError> {
     let threshold = u8::try_from(limits().plus_prefetch_percent()).unwrap_or(50);
-    let mut last = RelayError::Unreachable;
-    let all = endpoints(relay);
-    let start = preferred_start(&all, guard(&shared.relay.preferred).get(&id));
-    let ordered = endpoint_order(&all, start);
-    let mut attempts = registration_attempts(&ordered);
-    while let Some((offset, endpoint, short)) = attempts.pop_front() {
-        let mut retry_queued = false;
-        let index = (start % all.len() + offset) % all.len();
-        let path = "direct";
-        // A Plus relay is a peer-supplied destination for nobody: the host
-        // registers there, so only public or tailnet addresses (debug
-        // builds also take loopback).
-        let addrs = match resolve(shared.caller.addr_policy(), &endpoint, false).await {
-            Ok(a) => a,
-            Err(e) => {
-                applog::line(format!(
-                    "hosted relay resolution failed on {path} endpoint {index}: {}",
-                    e.word()
-                ));
-                last = e;
-                continue;
-            }
-        };
-        for addr in addrs {
-            let proof = Proof::Hosted {
-                token: token.clone(),
-                threshold,
-            };
-            let connect = super::connect_budget(&endpoint, short);
-            match TargetLink::register(
-                &addr,
-                id,
-                key.clone(),
-                proof,
-                super::dial_within().min(connect),
-            )
-            .await
-            {
-                Ok(link) => {
-                    applog::line(format!(
-                        "hosted relay registration succeeded on {path} endpoint {index}"
-                    ));
-                    guard(&shared.relay.preferred).insert(id, endpoint.clone());
-                    return Ok((link.with_observe(shared.quic.puncher().is_some()), endpoint));
-                }
-                Err(e) => {
-                    if !retry_queued
-                        && connect < super::dial_within()
-                        && matches!(e, RelayError::Timeout)
-                    {
-                        attempts.push_back((offset, endpoint.clone(), false));
-                        retry_queued = true;
-                    }
-                    applog::line(format!(
-                        "hosted relay registration failed on {path} endpoint {index}: {}",
-                        e.word()
-                    ));
-                    last = e;
-                }
-            }
-        }
+    let registered = super::register_on(
+        shared,
+        id,
+        &endpoints(relay),
+        RelayScope::Peer,
+        key,
+        Proof::Hosted { token, threshold },
+    )
+    .await;
+    match &registered {
+        Ok(r) => applog::line(format!(
+            "hosted relay registration succeeded at {}",
+            r.target.addr.addr
+        )),
+        Err(e) => applog::line(format!("hosted relay registration failed: {}", e.word())),
     }
-    Err(last)
+    registered
 }
 
 fn status_entry(e: &mousse_net_core::relay::msg::LeaseStatusEntry) -> Option<StatusEntry> {
@@ -1339,16 +1241,10 @@ mod tests {
             relay: "aa".into(),
             relay_key: "bb".into(),
             region: "us".into(),
-            endpoints: vec![
-                "208.84.103.64:7443".into(),
-                "wss://front.example:443/relay-a".into(),
-            ],
+            endpoints: vec!["208.84.103.64:7443".into(), "r.example:443".into()],
         }];
         sync_endpoints(&mut relay, &updated);
-        assert_eq!(
-            relay.endpoints,
-            vec!["208.84.103.64:7443", "wss://front.example:443/relay-a",]
-        );
+        assert_eq!(relay.endpoints, vec!["208.84.103.64:7443", "r.example:443"]);
         assert_eq!(relay.region, "us");
 
         let empty = vec![FleetRelay {
@@ -1358,48 +1254,6 @@ mod tests {
             endpoints: Vec::new(),
         }];
         sync_endpoints(&mut relay, &empty);
-        assert_eq!(
-            relay.endpoints,
-            vec!["208.84.103.64:7443", "wss://front.example:443/relay-a",]
-        );
-    }
-
-    #[test]
-    fn idle_timeout_demotes_even_an_established_registration() {
-        assert!(demote_registration(
-            &RelayError::Timeout,
-            Duration::from_secs(61)
-        ));
-        assert!(!demote_registration(
-            &RelayError::Unreachable,
-            Duration::from_secs(61)
-        ));
-    }
-
-    #[test]
-    fn endpoint_order_rotates_starting_endpoint() {
-        let direct = RelayEndpoint::parse("208.84.103.64:7443").unwrap();
-        let front = RelayEndpoint::parse("wss://front.example:443/relay-a").unwrap();
-        let all = vec![direct.clone(), front.clone()];
-        assert_eq!(
-            after_drop(&all, Some(&direct), &direct),
-            Some(front.clone())
-        );
-        assert_eq!(after_drop(&all, Some(&front), &direct), None);
-        assert_eq!(after_drop(&all[..1], Some(&direct), &direct), None);
-        assert_eq!(preferred_start(&all, Some(&front)), 1);
-        assert_eq!(preferred_start(&all[..1], Some(&front)), 0);
-        assert_eq!(preferred_start(&all, None), 0);
-        let mut attempts = registration_attempts(&all);
-        let (i, endpoint, short) = attempts.pop_front().unwrap();
-        assert!(short);
-        attempts.push_back((i, endpoint, false));
-        assert_eq!(attempts.pop_front(), Some((1, front.clone(), false)));
-        assert_eq!(attempts.pop_front(), Some((0, direct.clone(), false)));
-        assert!(!registration_attempts(&endpoint_order(&all, 1))[1].2);
-        assert_eq!(endpoint_order(&all, 0), vec![direct.clone(), front.clone()]);
-        assert_eq!(endpoint_order(&all, 1), vec![front.clone(), direct.clone()]);
-        assert_eq!(endpoint_order(&all, 2), vec![direct, front]);
-        assert!(endpoint_order(&[], 3).is_empty());
+        assert_eq!(relay.endpoints, vec!["208.84.103.64:7443", "r.example:443"]);
     }
 }

@@ -177,9 +177,8 @@ fn relay_literal_ok(
         return false;
     };
     let addr = std::net::SocketAddr::new(ip, route.endpoint.port);
-    super::relay::relay_class_ok(
+    mousse_net_io::relay::RelayScope::Peer.allows(
         policy.class_of(addr),
-        false,
         addr.ip().to_canonical().is_loopback(),
     )
 }
@@ -545,11 +544,11 @@ pub(super) fn publish_reached(
 ) -> Option<u64> {
     let pin = *conn.peer();
     let route = via.json();
-    let (last_route, relay) = match via {
-        Via::Local(used) => (Some(used.route), None),
+    let (last_route, relay, reached) = match via {
+        Via::Local(used) => (Some(used.route), None, None),
         Via::Relay(candidate) => {
             crate::peer::crash_point("relay-publish");
-            (None, Some(candidate.route))
+            (None, Some(candidate.route), candidate.reached)
         }
     };
     let role = super::pairing::role_text(&record.role);
@@ -566,6 +565,7 @@ pub(super) fn publish_reached(
                 routes: Some(routes),
                 network: Some(network),
                 via: relay,
+                reached,
                 last_route,
             },
             fields,

@@ -6,8 +6,8 @@
 //! machine). Each request looks the host up (a short cache), and races its
 //! addresses through one [`EndpointPool`] per origin: ready is the TLS
 //! handshake done. A request that fails with a transport error before any
-//! answer byte is sent once more on the next address; Plus write calls
-//! carry request ids, so a repeat is safe.
+//! answer byte is sent once more on the next address, when there is one;
+//! Plus write calls carry request ids, so a repeat is safe.
 //!
 //! Debug builds also speak plain HTTP to a loopback origin, for the test
 //! stand-in; [`crate::check_plus_url`] refuses it everywhere else. There
@@ -358,10 +358,8 @@ impl Transport {
             let mut failed: Option<SocketAddr> = None;
             for round in 0..2 {
                 let left: Vec<SocketAddr> = match failed {
-                    Some(f) if addrs.len() > 1 => {
-                        addrs.iter().copied().filter(|a| *a != f).collect()
-                    }
-                    _ => addrs.clone(),
+                    Some(f) => addrs.iter().copied().filter(|a| *a != f).collect(),
+                    None => addrs.clone(),
                 };
                 let budget = deadline.saturating_duration_since(Instant::now());
                 let won = self
@@ -382,7 +380,9 @@ impl Transport {
                         if transport {
                             self.pool.ended(&won.target, won.established, Ended::Failed);
                         }
-                        if !transport || f.answered || round == 1 {
+                        // Once more only where there is another address:
+                        // with one, the caller's own retry decides.
+                        if !transport || f.answered || round == 1 || addrs.len() < 2 {
                             return Err(f.error);
                         }
                         (self.log)(&format!(

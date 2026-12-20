@@ -42,7 +42,9 @@ pub enum RelayScope {
 }
 
 impl RelayScope {
-    fn allows(self, class: AddrClass, loopback: bool) -> bool {
+    /// Whether an address of `class` may be dialled (`loopback`: it is a
+    /// loopback address).
+    pub fn allows(self, class: AddrClass, loopback: bool) -> bool {
         match class {
             AddrClass::Forbidden => false,
             AddrClass::Public | AddrClass::Tailnet => true,
@@ -417,6 +419,21 @@ mod tests {
         assert_eq!(t[0].addr.addr, "8.8.8.8:443".parse().unwrap());
         assert_eq!(t[3].addr.addr, "9.9.9.9:443".parse().unwrap());
         assert_eq!(t[3].route.relay, RelayId([1; 32]));
+    }
+
+    #[test]
+    fn a_peer_s_relay_route_dials_only_public_or_tailnet_addresses() {
+        for scope in [RelayScope::Peer, RelayScope::Own] {
+            assert!(scope.allows(AddrClass::Public, false));
+            assert!(scope.allows(AddrClass::Tailnet, false));
+            assert!(!scope.allows(AddrClass::Forbidden, true));
+        }
+        assert!(!RelayScope::Peer.allows(AddrClass::Lan, false));
+        assert!(RelayScope::Own.allows(AddrClass::Lan, false));
+        assert_eq!(
+            RelayScope::Peer.allows(AddrClass::Lan, true),
+            cfg!(debug_assertions)
+        );
     }
 
     #[tokio::test(start_paused = true)]
