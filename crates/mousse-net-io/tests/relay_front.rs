@@ -166,8 +166,8 @@ fn via(front: SocketAddr) -> RelayAddr {
     }
 }
 
-#[tokio::test]
-async fn stalled_direct_handshake_leaves_time_for_front_without_join_retry() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_direct_handshake_leaves_time_to_register_through_front() {
     use mousse_net_core::relay::Class;
     use mousse_net_io::relay::dial_call_with_limits;
 
@@ -180,8 +180,15 @@ async fn stalled_direct_handshake_leaves_time_for_front_without_join_retry() {
         front: None,
         udp_ip: None,
     };
-    let id = RelayId([1; 32]);
+    let (dir, relay) = start_relay(0).await;
+    let front = start_front(relay.local_addr).await;
+    let id = relay.relay_id;
     let key = Arc::new(RelayClientKey::new(SoftwareKey::generate(&mut os_rng())));
+    dir.update(now(), |l| {
+        l.authorized.push(AuthorizedKey::listed(key.fingerprint()))
+    })
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let total = Duration::from_secs(10);
     let connect = Duration::from_millis(100);
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -209,6 +216,17 @@ async fn stalled_direct_handshake_leaves_time_for_front_without_join_retry() {
     })
     .await
     .expect("outer handshakes consumed the full dial budget");
+    let target = TargetLink::register_with_connect_limit(
+        &via(front),
+        id,
+        key.clone(),
+        Proof::Register,
+        total,
+        total,
+    )
+    .await
+    .expect("same registration through the front");
+    assert_eq!(target.handle(), key.handle(&id));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
