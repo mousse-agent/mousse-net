@@ -620,3 +620,58 @@ async fn a_route_the_grant_does_not_allow_is_skipped_not_the_host() {
     open_echo(&conn).await;
     host.stop().await;
 }
+
+/// A route refused with `ROUTE_NOT_ALLOWED` before the search's browse
+/// answered: the search goes on with the browse, and gets in on the route
+/// it finds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_route_keeps_the_browse_still_running() {
+    use mousse_net_core::route_select::{Way, WaySet};
+    use mousse_net_io::caller::Search;
+    use mousse_net_io::pipe::{AddrPolicy, LocalRoute};
+    let mut host = TestHost::start(new_signer()).await;
+    let mut caller = new_caller(new_signer());
+    drop(pair(&caller, &mut host, "laptop").await);
+    let g = host.host.grants()[0].clone();
+    host.host
+        .set_ways(g.id, g.revision, WaySet::only(Way::Lan))
+        .unwrap();
+    // A second listener of the same host, on the tailnet: refused.
+    let tail = tokio::net::TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let tail_addr = tail.local_addr().unwrap();
+    let accepting = host.host.clone();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = tail.accept().await {
+            let accepting = accepting.clone();
+            tokio::spawn(async move {
+                if let Ok(conn) = accepting.accept(tcp, Way::Tailscale).await {
+                    conn.closed().await;
+                }
+            });
+        }
+    });
+    caller.use_addr_policy(
+        AddrPolicy::debug()
+            .with_class_map(&format!("{}=tailnet", tail_addr.port()))
+            .unwrap(),
+    );
+    let lan = LocalRoute::from_route(host.route()).unwrap();
+    let tailnet =
+        LocalRoute::from_route(parse_route(&format!("tcp://{tail_addr}")).unwrap()).unwrap();
+    // The tailnet route is all that is known at the start; the browse
+    // finds the LAN address a little later, after the tailnet's refusal.
+    let browse = lan.clone();
+    let search = Search {
+        candidates: vec![tailnet],
+        later: Some(Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            vec![browse]
+        })),
+    };
+    let (conn, reached) = within("search", caller.search(search, host.identity()))
+        .await
+        .unwrap();
+    assert_eq!(reached.route, lan);
+    open_echo(&conn).await;
+    host.stop().await;
+}

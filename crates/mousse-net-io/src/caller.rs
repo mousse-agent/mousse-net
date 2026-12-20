@@ -586,24 +586,47 @@ pub fn route_refused(e: &NetError) -> bool {
     )
 }
 
+/// A search's race up to step 1 ([`Caller::race_step1`]): the candidate
+/// that passed, how it was reached, every candidate the search took (those
+/// a browse found included), and the browse when it was still running.
+type Raced = (
+    Step1<BoxPipe>,
+    Reached,
+    Vec<LocalRoute>,
+    Option<LaterCandidates>,
+);
+
 /// After a host refused the route `reached` with `ROUTE_NOT_ALLOWED`: the
-/// candidates of `all` left to try, without that route and every other of
-/// its way. `None` when nothing is left. Must-fail control
+/// search left to run, the candidates given (`given`) and those the
+/// search took (`taken`, a browse's among them) without that route and
+/// every other of its way, and the browse when it was still running
+/// (`later`). `None` when nothing is left. Must-fail control
 /// (`route-refusal-ends-search`): the refusal ends the search.
 fn after_refusal(
     policy: &AddrPolicy,
-    all: Vec<LocalRoute>,
+    given: Vec<LocalRoute>,
+    taken: &[LocalRoute],
     reached: &Reached,
-) -> Option<Vec<LocalRoute>> {
+    later: Option<LaterCandidates>,
+) -> Option<Search> {
     if cfg!(mousse_control = "route-refusal-ends-search") {
         return None;
     }
     let way = reached.class.way();
-    let rest: Vec<LocalRoute> = all
+    let mut all = given;
+    for route in taken {
+        if !all.contains(route) {
+            all.push(route.clone());
+        }
+    }
+    let candidates: Vec<LocalRoute> = all
         .into_iter()
         .filter(|r| *r != reached.route && route_way(policy, r) != Some(way))
         .collect();
-    (!rest.is_empty()).then_some(rest)
+    if candidates.is_empty() && later.is_none() {
+        return None;
+    }
+    Some(Search { candidates, later })
 }
 
 /// Whether `route` is a LAN candidate as far as is known without a lookup.
@@ -1386,16 +1409,23 @@ where
         let mut search = search;
         let mut refused: Option<NetError> = None;
         loop {
-            let all = search.candidates.clone();
-            let found = match self.search_step1(search, pin).await {
-                Ok(found) => found,
+            let gen = self.route_generation(&pin);
+            let given = search.candidates.clone();
+            let (passed, reached, taken, later) = match self.race_step1(search, pin).await {
+                Ok(raced) => raced,
                 Err(e) => return Err(refused.unwrap_or(e)),
             };
-            let reached = found.reached.clone();
+            let found = Found {
+                passed,
+                reached: reached.clone(),
+                taken: taken.clone(),
+                gen,
+            };
             match self.search_passed(found).await {
+                // The rest of the search, a browse still running included.
                 Err(e) if route_refused(&e) => {
-                    match after_refusal(&self.opener.addrs, all, &reached) {
-                        Some(rest) => search = Search::of(rest),
+                    match after_refusal(&self.opener.addrs, given, &taken, &reached, later) {
+                        Some(rest) => search = rest,
                         None => return Err(e),
                     }
                     refused = Some(e);
@@ -1417,11 +1447,11 @@ where
         let mut search = search;
         let mut refused: Option<(NetError, usize)> = None;
         loop {
-            let all = search.candidates.clone();
+            let given = search.candidates.clone();
             let mut tried = None;
-            let (passed, reached, taken) =
+            let (passed, reached, taken, later) =
                 match self.race_step1_tried(search, pin, &mut tried).await {
-                    Ok(found) => found,
+                    Ok(raced) => raced,
                     Err(e) => {
                         return Err(match refused {
                             Some((first, before)) => (first, Some(before + tried.unwrap_or(0))),
@@ -1432,15 +1462,15 @@ where
             let found = Found {
                 passed,
                 reached: reached.clone(),
-                taken,
+                taken: taken.clone(),
                 gen,
             };
             let count = tried.unwrap_or(0).max(1);
             match self.search_passed(found).await {
                 Err(e) if route_refused(&e) => {
                     let before = refused.as_ref().map_or(0, |(_, n)| *n);
-                    match after_refusal(&self.opener.addrs, all, &reached) {
-                        Some(rest) => search = Search::of(rest),
+                    match after_refusal(&self.opener.addrs, given, &taken, &reached, later) {
+                        Some(rest) => search = rest,
                         None => return Err((e, Some(before + count))),
                     }
                     refused = Some((e, before + count));
@@ -1457,14 +1487,14 @@ where
     /// [`Caller::search`] up to step 1: the first candidate to pass it,
     /// with the session not touched and nothing sent after the handshake.
     /// Dropping the result closes it; [`Caller::search_passed`] goes on
-    /// with it.
+    /// with it. A browse still running ends here.
     pub async fn search_step1(
         &self,
         search: Search,
         pin: IdentityPublicKey,
     ) -> Result<Found, NetError> {
         let gen = self.route_generation(&pin);
-        let (passed, reached, taken) = self.race_step1(search, pin).await?;
+        let (passed, reached, taken, _later) = self.race_step1(search, pin).await?;
         Ok(Found {
             passed,
             reached,
@@ -1555,17 +1585,18 @@ where
         let mut search = search;
         let mut refused: Option<NetError> = None;
         loop {
-            let all = search.candidates.clone();
-            let (passed, reached, taken) = match self.race_step1(search, pin).await {
-                Ok(found) => found,
+            let given = search.candidates.clone();
+            let (passed, reached, taken, later) = match self.race_step1(search, pin).await {
+                Ok(raced) => raced,
                 Err(e) => return Err(refused.unwrap_or(e)),
             };
             match self.settle_passed(passed).await {
                 Ok(conn) => return Ok((conn, reached, taken)),
-                // Only this route is refused: the others of other ways.
+                // Only this route is refused: the others of other ways, a
+                // browse still running included.
                 Err(e) if route_refused(&e) => {
-                    match after_refusal(&self.opener.addrs, all, &reached) {
-                        Some(rest) => search = Search::of(rest),
+                    match after_refusal(&self.opener.addrs, given, &taken, &reached, later) {
+                        Some(rest) => search = rest,
                         None => return Err(e),
                     }
                     refused = Some(e);
@@ -1576,13 +1607,10 @@ where
     }
 
     /// The race of [`Caller::race`] up to step 1: the first candidate to
-    /// pass it, not admitted, how it was reached, and every candidate the
-    /// search took. The other tries end here.
-    async fn race_step1(
-        &self,
-        search: Search,
-        pin: IdentityPublicKey,
-    ) -> Result<(Step1<BoxPipe>, Reached, Vec<LocalRoute>), NetError> {
+    /// pass it, not admitted, how it was reached, every candidate the
+    /// search took, and its browse when that is still running. The other
+    /// tries end here.
+    async fn race_step1(&self, search: Search, pin: IdentityPublicKey) -> Result<Raced, NetError> {
         let mut tried = None;
         self.race_step1_tried(search, pin, &mut tried).await
     }
@@ -1595,7 +1623,7 @@ where
         search: Search,
         pin: IdentityPublicKey,
         tried: &mut Option<usize>,
-    ) -> Result<(Step1<BoxPipe>, Reached, Vec<LocalRoute>), NetError> {
+    ) -> Result<Raced, NetError> {
         let io = *self.limits.io();
         // The control build takes every candidate and searches for as long
         // as the tries take.
@@ -1869,7 +1897,9 @@ where
                         pin,
                         probe: None,
                     };
-                    return Ok((passed, Reached { route, class }, taken));
+                    // A browse still running goes back with it: a route
+                    // refusal searches on with it ([`after_refusal`]).
+                    return Ok((passed, Reached { route, class }, taken, later));
                 }
                 // The control build stops at the first other identity.
                 Err(NetError::PeerCertificate(CertError::PinMismatch))
