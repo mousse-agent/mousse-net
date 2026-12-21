@@ -17,18 +17,22 @@ pub enum NetError {
     /// endpoint's own key, or one this profile denied.
     PairPeer(crate::tls::UnpinnedRefusal),
     /// The TLS handshake failed for another reason (the peer refused our
-    /// certificate, no common protocol, a wrong ALPN or key exchange group).
+    /// certificate, no common protocol, a wrong key exchange group). No
+    /// common ALPN is [`NetError::Version`].
     Tls(String),
     /// The connection was closed before it reached the expected state.
     Closed(CloseReason),
-    /// The connection was closed with `UNSUPPORTED_VERSION` (by either
-    /// side) after the peer's `HELLO` was read: the two sides share no
-    /// version. `peer_minor` is the newest minor version that `HELLO` named.
+    /// The two sides share no version: one side needs an update. Either
+    /// side closed with `UNSUPPORTED_VERSION` after the peer's `HELLO` was
+    /// read (another major version, or a minor version older than the
+    /// oldest one spoken), or the TLS handshake found no common ALPN, which
+    /// names the major version (another major version, before any `HELLO`).
     Version {
-        /// How it closed.
+        /// How it closed: `Local` or `Peer` `UNSUPPORTED_VERSION`.
         reason: CloseReason,
-        /// The newest minor version the peer speaks.
-        peer_minor: u64,
+        /// The newest minor version the peer's `HELLO` named; `None` when
+        /// the handshake ended at the ALPN, before any `HELLO`.
+        peer_minor: Option<u64>,
     },
     /// A step took too long.
     Timeout(&'static str),
@@ -74,14 +78,18 @@ pub enum NetError {
 
 impl NetError {
     /// The failure came before step 1 completed: the address was not
-    /// reached, or the TLS handshake or its certificate check failed. Such
-    /// a failure says nothing about the host, so another of its addresses
-    /// may still pass.
+    /// reached, or the TLS handshake (its ALPN included) or its certificate
+    /// check failed. Such a failure says nothing about the host, so another
+    /// of its addresses may still pass.
     pub fn is_step1(&self) -> bool {
         matches!(
             self,
             NetError::Io(_)
                 | NetError::Tls(_)
+                | NetError::Version {
+                    peer_minor: None,
+                    ..
+                }
                 | NetError::Timeout(_)
                 | NetError::PeerCertificate(_)
                 | NetError::PairPeer(_)
@@ -100,9 +108,19 @@ impl fmt::Display for NetError {
             NetError::PairPeer(e) => write!(f, "peer refused: {e}"),
             NetError::Tls(e) => write!(f, "TLS handshake failed: {e}"),
             NetError::Closed(reason) => write!(f, "connection closed: {reason}"),
-            NetError::Version { reason, peer_minor } => write!(
+            NetError::Version {
+                reason,
+                peer_minor: Some(peer_minor),
+            } => write!(
                 f,
                 "connection closed: {reason}; the peer speaks minor versions up to {peer_minor}"
+            ),
+            NetError::Version {
+                reason,
+                peer_minor: None,
+            } => write!(
+                f,
+                "connection closed: {reason}; the peer speaks another major version (no common ALPN)"
             ),
             NetError::Timeout(what) => write!(f, "timed out: {what}"),
             NetError::Ticket(e) => write!(f, "pairing ticket: {e}"),

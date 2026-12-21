@@ -3591,7 +3591,7 @@ mod tests {
             (
                 NetError::Version {
                     reason: CloseReason::Peer(ErrorCode::UnsupportedVersion),
-                    peer_minor: 2,
+                    peer_minor: Some(2),
                 },
                 true,
             ),

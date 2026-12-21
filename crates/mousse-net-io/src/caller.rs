@@ -1794,6 +1794,7 @@ where
         let mut running = [0usize; CLASSES];
         let mut started = [false; CLASSES];
         let mut last = None;
+        let mut version = None;
         let mut step1 = Step1Failures::default();
         loop {
             let now = Instant::now();
@@ -1953,10 +1954,17 @@ where
                     return Err(NetError::PeerCertificate(CertError::PinMismatch));
                 }
                 Err(NetError::PeerCertificate(e)) => step1.note(e),
+                // No common ALPN: a build of another major version. Kept
+                // over any later failure, so the search says an update is
+                // needed rather than that the last address failed.
+                Err(e @ NetError::Version { .. }) => version = Some(e),
                 Err(e) => last = Some(e),
             }
         }
         if let Some(e) = step1.report() {
+            return Err(e);
+        }
+        if let Some(e) = version {
             return Err(e);
         }
         Err(last.unwrap_or_else(|| {

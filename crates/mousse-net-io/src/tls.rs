@@ -26,7 +26,7 @@ use mousse_net_core::pairing::{SessionExporters, JOIN_EXPORTER_LABEL, PAIR_EXPOR
 use mousse_net_core::session_cert::{
     self, CertError, SessionCertificate, SessionKey, ValidityWindow, VerifiedSessionCert,
 };
-use mousse_net_core::ALPN;
+use mousse_net_core::{ErrorCode, ALPN};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{ResolvesClientCert, Resumption};
 use rustls::crypto::CryptoProvider;
@@ -36,12 +36,14 @@ use rustls::server::{ClientHello, NoServerSessionStorage, ResolvesServerCert};
 use rustls::sign::{CertifiedKey, Signer, SigningKey};
 use rustls::time_provider::TimeProvider;
 use rustls::{
-    CertificateError, ClientConfig, CommonState, DigitallySignedStruct, DistinguishedName, Error,
-    NamedGroup, OtherError, ServerConfig, SignatureAlgorithm, SignatureScheme,
+    AlertDescription, CertificateError, ClientConfig, CommonState, DigitallySignedStruct,
+    DistinguishedName, Error, NamedGroup, OtherError, ServerConfig, SignatureAlgorithm,
+    SignatureScheme,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 
 use crate::clock::Clock;
+use crate::conn::CloseReason;
 use crate::error::NetError;
 use crate::limits::{ms, Limits};
 use crate::pipe::Pipe;
@@ -56,6 +58,10 @@ pub const SCHEME: SignatureScheme = SignatureScheme::ECDSA_NISTP256_SHA256;
 pub struct TlsPolicy {
     skew_secs: u64,
     handshake_timeout: Duration,
+    /// The ALPN offered and accepted: [`ALPN`], which names this build's
+    /// major version. Only a debug build's test changes it
+    /// ([`TlsPolicy::with_alpn`]).
+    alpn: &'static [u8],
 }
 
 impl TlsPolicy {
@@ -64,7 +70,15 @@ impl TlsPolicy {
         Self {
             skew_secs: limits.core().clock_skew_secs(),
             handshake_timeout: ms(limits.io().handshake_timeout_ms()),
+            alpn: ALPN,
         }
+    }
+
+    /// Tests only (debug builds): offer and accept `alpn` in place of
+    /// [`ALPN`], as a build of another major version does (`mousse/2`).
+    #[cfg(debug_assertions)]
+    pub fn with_alpn(self, alpn: &'static [u8]) -> Self {
+        Self { alpn, ..self }
     }
 }
 
@@ -467,7 +481,7 @@ fn client_config_on(
         clock: clock.clone(),
         skew_secs: policy.skew_secs,
     });
-    client_config_with(provider, own, verifier, clock)
+    client_config_with(provider, own, verifier, clock, policy.alpn)
 }
 
 /// A client configuration, and the flag set once this device's
@@ -477,6 +491,7 @@ fn client_config_with(
     own: &SessionCertificate,
     verifier: Arc<dyn ServerCertVerifier>,
     clock: Arc<dyn Clock>,
+    alpn: &[u8],
 ) -> Result<(Arc<ClientConfig>, Arc<AtomicBool>), NetError> {
     let sent = Arc::new(AtomicBool::new(false));
     let mut config = ClientConfig::builder_with_details(provider, Arc::new(ClockTime(clock)))
@@ -488,7 +503,7 @@ fn client_config_with(
             own: OwnCert(certified_key(own)),
             sent: sent.clone(),
         }));
-    config.alpn_protocols = vec![ALPN.to_vec()];
+    config.alpn_protocols = vec![alpn.to_vec()];
     config.resumption = Resumption::disabled();
     config.enable_early_data = false;
     config.enable_sni = false;
@@ -530,7 +545,7 @@ pub fn server_config(
                 skew_secs: policy.skew_secs,
             }))
             .with_cert_resolver(Arc::new(OwnCert(certified_key(own))));
-    config.alpn_protocols = vec![ALPN.to_vec()];
+    config.alpn_protocols = vec![policy.alpn.to_vec()];
     config.session_storage = Arc::new(NoServerSessionStorage {});
     config.send_tls13_tickets = 0;
     config.max_early_data_size = 0;
@@ -554,8 +569,27 @@ pub struct Handshake {
 }
 
 /// Turn a handshake failure into an error that keeps our verifier's reason.
+///
+/// No common ALPN is a peer of another major version (the ALPN names it,
+/// wire.md 2): the same [`NetError::Version`] as a `HELLO` of another
+/// major version, with no peer minor known, before anything else is
+/// checked. `Local` when this side refused the peer's offer, `Peer` when
+/// the peer refused this side's.
 fn map_handshake_error(e: std::io::Error) -> NetError {
     if let Some(inner) = e.get_ref().and_then(|i| i.downcast_ref::<Error>()) {
+        let refused = match inner {
+            Error::NoApplicationProtocol => Some(CloseReason::Local(ErrorCode::UnsupportedVersion)),
+            Error::AlertReceived(AlertDescription::NoApplicationProtocol) => {
+                Some(CloseReason::Peer(ErrorCode::UnsupportedVersion))
+            }
+            _ => None,
+        };
+        if let Some(reason) = refused {
+            return NetError::Version {
+                reason,
+                peer_minor: None,
+            };
+        }
         if let Error::InvalidCertificate(CertificateError::Other(other)) = inner {
             if let Some(cert) = other.0.downcast_ref::<CertError>() {
                 return NetError::PeerCertificate(*cert);
@@ -586,7 +620,7 @@ fn finish(
     local_window: ValidityWindow,
     policy: TlsPolicy,
 ) -> Result<Handshake, NetError> {
-    if common.alpn_protocol() != Some(ALPN) {
+    if common.alpn_protocol() != Some(policy.alpn) {
         return Err(NetError::Tls("ALPN mousse/1 was not negotiated".into()));
     }
     let group = common
@@ -664,7 +698,7 @@ pub(crate) async fn connect_unpinned<P: Pipe>(
         clock: clock.clone(),
         skew_secs: policy.skew_secs,
     });
-    let (config, sent) = client_config_with(provider(), own, verifier, clock.clone())?;
+    let (config, sent) = client_config_with(provider(), own, verifier, clock.clone(), policy.alpn)?;
     let name = ServerName::try_from("mousse-session").map_err(|e| NetError::Tls(e.to_string()))?;
     let stream = tokio::time::timeout(
         policy.handshake_timeout,

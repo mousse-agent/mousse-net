@@ -1033,9 +1033,10 @@ impl Connection {
     /// `HELLO` was read, otherwise [`NetError::Closed`].
     pub fn closed_error(&self, reason: CloseReason) -> NetError {
         match (reason.code(), self.peer_minor()) {
-            (Some(ErrorCode::UnsupportedVersion), Some(peer_minor)) => {
-                NetError::Version { reason, peer_minor }
-            }
+            (Some(ErrorCode::UnsupportedVersion), Some(peer_minor)) => NetError::Version {
+                reason,
+                peer_minor: Some(peer_minor),
+            },
             _ => NetError::Closed(reason),
         }
     }

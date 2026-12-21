@@ -983,7 +983,7 @@ impl Failure {
 /// The newest minor version of a host that refused for version.
 fn peer_minor_of(e: &NetError) -> Option<u64> {
     match e {
-        NetError::Version { peer_minor, .. } => Some(*peer_minor),
+        NetError::Version { peer_minor, .. } => *peer_minor,
         _ => None,
     }
 }
