@@ -465,10 +465,10 @@ fn plus_hosted_relay_still_uses_bulk_companion() {
 }
 
 /// Removing the grant closes the Plus-hosted main connection and its bulk
-/// companion, and a subsequent `stream.open` on the dead connection returns
+/// companion, and a later `stream.open` on the dead connection returns
 /// `no_conn` without opening another `relay_bulk` connection.
 #[test]
-fn plus_hosted_bulk_companion_closes_and_queued_open_recreates_no_slot() {
+fn plus_hosted_bulk_companion_closes_and_a_later_open_gets_no_conn() {
     let fleet = Fleet::start(1);
     let a_end = Endpoint::init("hbda");
     let b_end = Endpoint::init("hbdb");
@@ -534,6 +534,80 @@ fn plus_hosted_bulk_companion_closes_and_queued_open_recreates_no_slot() {
     assert_eq!(
         bulk_ups, 1,
         "expected only the original relay_bulk connection"
+    );
+}
+
+/// A bulk `stream.open` that already passed the request's connection
+/// check, and is on its way to the bulk companion when the connection goes
+/// down, fails with `no_conn`: it makes no new companion slot, so no
+/// `relay_bulk` connection is dialed after the teardown and none is left
+/// open.
+#[test]
+fn plus_hosted_bulk_open_in_flight_at_teardown_dials_no_companion() {
+    let fleet = Fleet::start(1);
+    let a_end = Endpoint::init("hbea");
+    let b_end = Endpoint::init("hbeb");
+    let url = fleet.plus.url();
+    let marker = b_end.dir.with_extension("bulk-open-pause");
+    let reached = b_end.dir.with_extension("bulk-open-pause.reached");
+    let mut a = funded_host(&fleet, &a_end, &[], &[]);
+    let raw = [("MOUSSE_HELPER_TEST_BULK_OPEN_PAUSE", marker.as_path())];
+    let mut b = app_raw(&b_end, "peerB", &url, &raw, &[]);
+    link(&mut b, &fleet);
+    let key = format!("mousse-relay:{}", relay_hex(&fleet, 0));
+    pair_and_allow(&mut a, &mut b, std::slice::from_ref(&key));
+    a.kill();
+    let a = app(&a_end, "hostA", &url, false, &[]);
+    let up = b.event("conn.up", |m| {
+        m["dir"] == "out" && m["route"]["relay_kind"] == "mousse"
+    });
+    let b_conn = up["conn"].as_u64().unwrap();
+    a.event("conn.up", |m| {
+        m["dir"] == "in" && m["route"]["kind"] == "relay"
+    });
+
+    // The open passes the request's check, then waits before the bulk
+    // companion lookup.
+    std::fs::write(&marker, b"").unwrap();
+    let open_id = b.start(
+        "stream.open",
+        json!({"conn": b_conn, "label": "mousse.blob", "class": "bulk"}),
+    );
+    let start = Instant::now();
+    while !reached.exists() {
+        assert!(
+            start.elapsed() < WAIT,
+            "the bulk open never reached the pause"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // The connection goes down: B takes the relay away, which closes its
+    // connection through it, then approves it again, so a bulk companion
+    // dial for the dead connection would get through to A.
+    b.call(
+        "peer.relay.disallow",
+        json!({"identity": a.identity, "destination": key}),
+    );
+    b.event("conn.down", |m| m["conn"] == b_conn);
+    b.call(
+        "peer.relay.allow",
+        json!({"identity": a.identity, "destination": key}),
+    );
+    std::fs::remove_file(&marker).unwrap();
+
+    let open_reply = b.reply(open_id);
+    assert_eq!(open_reply["error"], "no_conn", "{open_reply}");
+    // Give a wrongly recreated slot time to dial its companion.
+    std::thread::sleep(Duration::from_secs(2));
+    let bulk_ups: Vec<Value> = a
+        .events("conn.up")
+        .into_iter()
+        .filter(|m| m["route"]["class"] == "relay_bulk")
+        .collect();
+    assert!(
+        bulk_ups.is_empty(),
+        "a bulk companion was dialed after its connection closed: {bulk_ups:?}"
     );
 }
 

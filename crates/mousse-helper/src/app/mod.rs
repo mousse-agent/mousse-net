@@ -1358,6 +1358,8 @@ impl Shared {
                                     if class == PriorityClass::Bulk
                                         && relay::uses_bulk_companion(&shared, &route) =>
                                 {
+                                    #[cfg(debug_assertions)]
+                                    bulk_open_pause_for_tests().await;
                                     match relay::bulk_companion(&shared, no, pin, route).await {
                                         Ok(bulk) => (bulk, true),
                                         Err(e) => {
@@ -2166,6 +2168,29 @@ async fn test_hold(name: &str) {
         .unwrap_or(0);
     if ms > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    }
+}
+
+/// Debug builds only: a bulk `stream.open` that passed the request's
+/// connection check waits here, before it looks up the bulk companion,
+/// while the file named by `MOUSSE_HELPER_TEST_BULK_OPEN_PAUSE` exists (at
+/// most 20 s), and says so by creating `<that file>.reached`. A test tears
+/// the connection down in between.
+#[cfg(debug_assertions)]
+async fn bulk_open_pause_for_tests() {
+    let Some(marker) = std::env::var_os("MOUSSE_HELPER_TEST_BULK_OPEN_PAUSE") else {
+        return;
+    };
+    let marker = PathBuf::from(marker);
+    if !marker.exists() {
+        return;
+    }
+    let mut reached = marker.clone().into_os_string();
+    reached.push(".reached");
+    let _ = std::fs::write(&reached, b"");
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while marker.exists() && tokio::time::Instant::now() < until {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 }
 
