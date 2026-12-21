@@ -234,6 +234,31 @@ pub(crate) fn shown_approval(shared: &Shared, destination: &str) -> String {
         .unwrap_or_else(|| destination.to_owned())
 }
 
+enum BulkState {
+    Open(Option<Arc<Connection>>),
+    Closed,
+}
+
+/// Per-connection bulk companion state. `slot` serializes dials for one
+/// connection without blocking other connections; `state` is never held across
+/// an `.await`, so teardown marks `Closed` immediately and a finishing dial
+/// can never cache or watch a companion after the main connection closes.
+struct BulkEntry {
+    slot: tokio::sync::Mutex<()>,
+    state: Mutex<BulkState>,
+}
+
+impl Default for BulkEntry {
+    fn default() -> Self {
+        Self {
+            slot: tokio::sync::Mutex::new(()),
+            state: Mutex::new(BulkState::Open(None)),
+        }
+    }
+}
+
+type BulkSlot = Arc<BulkEntry>;
+
 pub struct State {
     seed: Result<Zeroizing<[u8; 32]>, String>,
     files: Files,
@@ -251,7 +276,9 @@ pub struct State {
     /// Inbound connections (by number) that got the current manifest.
     manifest_sent: Mutex<HashSet<u64>>,
     /// Bulk companions of relay connections, by the main one's number.
-    bulk: tokio::sync::Mutex<HashMap<u64, Arc<Connection>>>,
+    /// Each connection has its own async lock so dialing one peer's bulk
+    /// companion never blocks another's.
+    bulk: Mutex<HashMap<u64, BulkSlot>>,
     /// Inbound sessions through each own relay (by relay id), by
     /// connection number, so removing the relay ends them.
     sessions: Mutex<HashMap<String, HashSet<u64>>>,
@@ -297,7 +324,7 @@ impl State {
             join_circuits: Mutex::new(HashMap::new()),
             manifest: Mutex::new(None),
             manifest_sent: Mutex::new(HashSet::new()),
-            bulk: tokio::sync::Mutex::new(HashMap::new()),
+            bulk: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             hosted: Mutex::new(hosted::Runtime::default()),
         }
@@ -2590,22 +2617,91 @@ pub(crate) fn route_json(route: &RelayRoute, kind: RelayKind, bulk: bool) -> Val
     })
 }
 
+/// Stay strictly below the app channel's 15 s `stream.open` deadline so a
+/// slow bulk dial returns an error instead of being orphaned as a late open.
+const BULK_DIAL_BUDGET: Duration = Duration::from_secs(12);
+
+/// Whether bulk streams on `route` need a separate `Class::Bulk` relay
+/// connection. Only Plus-hosted relays track separate interactive/bulk
+/// leases; own and other relays carry bulk streams on the muxed connection.
+pub(super) fn uses_bulk_companion(shared: &Shared, route: &RelayRoute) -> bool {
+    relay_kind(shared, &route.relay, &route.endpoint) == RelayKind::Mousse
+}
+
+/// Look up a cached live bulk companion without waiting for a dial.
+fn live_companion(entry: &BulkEntry) -> Result<Option<Arc<Connection>>, NetError> {
+    match &*guard(&entry.state) {
+        BulkState::Closed => Err(NetError::Closed(CloseReason::Local(ErrorCode::NoError))),
+        BulkState::Open(Some(conn)) if !matches!(conn.status(), ConnStatus::Closed(_)) => {
+            Ok(Some(conn.clone()))
+        }
+        BulkState::Open(_) => Ok(None),
+    }
+}
+
+/// Store `conn` on `entry` if the main connection is still open; otherwise
+/// close `conn` immediately and return `Closed`.
+fn commit_companion(entry: &BulkEntry, conn: Arc<Connection>) -> Result<Arc<Connection>, NetError> {
+    let mut st = guard(&entry.state);
+    match &mut *st {
+        BulkState::Closed => {
+            drop(st);
+            conn.close(ErrorCode::NoError);
+            Err(NetError::Closed(CloseReason::Local(ErrorCode::NoError)))
+        }
+        BulkState::Open(slot) => {
+            *slot = Some(conn.clone());
+            Ok(conn)
+        }
+    }
+}
+
+/// Acquire `entry`'s dial turn using the caller's single `deadline` (so lock
+/// wait and dial share `BULK_DIAL_BUDGET` instead of stacking up to 2x).
+async fn lock_bulk_turn(
+    entry: &BulkEntry,
+    deadline: tokio::time::Instant,
+) -> Result<tokio::sync::MutexGuard<'_, ()>, NetError> {
+    tokio::time::timeout_at(deadline, entry.slot.lock())
+        .await
+        .map_err(|_| NetError::Timeout("bulk relay dial"))
+}
+
+/// Look up or create the bulk companion slot for live connection `no`
+/// under `shared.core -> shared.relay.bulk`, refusing once `conn_down`
+/// removed `no` so a queued `stream.open` cannot recreate a dead slot.
+fn acquire_bulk_entry(shared: &Shared, no: u64) -> Result<BulkSlot, NetError> {
+    let core = super::lock(&shared.core);
+    if !core.conns.contains_key(&no) {
+        return Err(NetError::Closed(CloseReason::Local(ErrorCode::NoError)));
+    }
+    Ok(guard(&shared.relay.bulk).entry(no).or_default().clone())
+}
+
 /// The bulk companion of the relay connection `no`: a second call of class
-/// bulk with its own peer session (§B.6).
+/// bulk with its own peer session (§B.6). Locked per connection `no` so
+/// unrelated peers never block each other. Both waiting for the per-connection
+/// lock and dialing share `BULK_DIAL_BUDGET` (12 s, under the 15 s open
+/// deadline).
 pub async fn bulk_companion(
     shared: &Arc<Shared>,
     no: u64,
     pin: IdentityPublicKey,
     route: RelayRoute,
 ) -> Result<Arc<Connection>, NetError> {
-    let mut bulk = shared.relay.bulk.lock().await;
-    if let Some(conn) = bulk.get(&no) {
-        if !matches!(conn.status(), ConnStatus::Closed(_)) {
-            return Ok(conn.clone());
-        }
+    let deadline = tokio::time::Instant::now() + BULK_DIAL_BUDGET;
+    let entry = acquire_bulk_entry(shared, no)?;
+    if let Some(conn) = live_companion(&entry)? {
+        return Ok(conn);
     }
-    let conn = Arc::new(dial_route(shared, &pin, &route, Class::Bulk).await?);
-    bulk.insert(no, conn.clone());
+    let _turn = lock_bulk_turn(&entry, deadline).await?;
+    if let Some(conn) = live_companion(&entry)? {
+        return Ok(conn);
+    }
+    let conn = tokio::time::timeout_at(deadline, dial_route(shared, &pin, &route, Class::Bulk))
+        .await
+        .map_err(|_| NetError::Timeout("bulk relay dial"))??;
+    let conn = commit_companion(&entry, Arc::new(conn))?;
     // The host opens nothing on it the caller wants.
     let watch = conn.clone();
     tokio::spawn(async move {
@@ -2616,11 +2712,80 @@ pub async fn bulk_companion(
     Ok(conn)
 }
 
-/// The main connection `no` went down: its companion goes too.
-pub async fn drop_companion(shared: &Shared, no: u64) {
-    if let Some(conn) = shared.relay.bulk.lock().await.remove(&no) {
-        conn.close(ErrorCode::NoError);
+#[cfg(test)]
+mod bulk_tests {
+    use super::*;
+
+    #[test]
+    fn bulk_dial_budget_fits_under_app_open_deadline() {
+        assert!(BULK_DIAL_BUDGET < Duration::from_secs(15));
     }
+
+    #[tokio::test]
+    async fn bulk_slots_are_locked_per_connection() {
+        let slots: Mutex<HashMap<u64, BulkSlot>> = Mutex::new(HashMap::new());
+        let first = guard(&slots).entry(1).or_default().clone();
+        let second = guard(&slots).entry(2).or_default().clone();
+        let _held = first.slot.lock().await;
+        assert!(
+            second.slot.try_lock().is_ok(),
+            "holding connection 1's bulk slot must not block connection 2"
+        );
+    }
+
+    #[tokio::test]
+    async fn drop_companion_while_dial_holds_slot_prevents_caching() {
+        let bulk: Mutex<HashMap<u64, BulkSlot>> = Mutex::new(HashMap::new());
+        let entry = guard(&bulk).entry(1).or_default().clone();
+        // Simulate a dial holding the per-connection async turn lock.
+        let _turn = entry.slot.lock().await;
+        // Call the real teardown function without waiting on the dial.
+        drop_companion_in(&bulk, 1);
+        assert!(guard(&bulk).is_empty());
+        // A late check on the entry rejects immediately while the turn lock is still held.
+        assert!(matches!(
+            live_companion(&entry),
+            Err(NetError::Closed(CloseReason::Local(ErrorCode::NoError)))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bulk_lock_wait_shares_single_dial_budget() {
+        let entry = Arc::new(BulkEntry::default());
+        let holder = entry.slot.lock().await;
+        let deadline = tokio::time::Instant::now() + BULK_DIAL_BUDGET;
+        let waiter = {
+            let entry = entry.clone();
+            tokio::spawn(async move { lock_bulk_turn(&entry, deadline).await.map(|_| ()) })
+        };
+        // Advance to just before the 12 s budget: still waiting for holder.
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        // Crossing the single 12 s budget times out the waiter (never 24 s).
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let result = waiter.await.unwrap();
+        assert!(matches!(result, Err(NetError::Timeout("bulk relay dial"))));
+        drop(holder);
+    }
+}
+
+fn drop_companion_in(bulk: &Mutex<HashMap<u64, BulkSlot>>, no: u64) {
+    let entry = guard(bulk).remove(&no);
+    if let Some(entry) = entry {
+        let prev = std::mem::replace(&mut *guard(&entry.state), BulkState::Closed);
+        if let BulkState::Open(Some(conn)) = prev {
+            conn.close(ErrorCode::NoError);
+        }
+    }
+}
+
+/// The main connection `no` went down: mark its companion entry closed and
+/// close any cached companion immediately without waiting on an in-flight dial.
+/// Called synchronously under `shared.core` by `conn_down` (and on failed
+/// stream registration for a bulk companion).
+pub(super) fn drop_companion(shared: &Shared, no: u64) {
+    drop_companion_in(&shared.relay.bulk, no);
 }
 
 // ---------------------------------------------------------------------------

@@ -1046,6 +1046,11 @@ impl Shared {
         let Some(entry) = core.conns.remove(&no) else {
             return;
         };
+        // Drop any bulk companion synchronously under `core` so a queued
+        // `stream.open` cannot recreate a slot after `conn.down` removes `no`.
+        if !entry.inbound && entry.via.is_some() {
+            relay::drop_companion(self, no);
+        }
         let handles: Vec<u32> = core
             .streams
             .iter()
@@ -1110,10 +1115,6 @@ impl Shared {
                     CloseReason::Local(_) | CloseReason::Peer(_) => Ended::Closed,
                 };
                 relay::dialer(self.caller.addr_policy()).ended(target, *established, how);
-            }
-            if entry.via.is_some() {
-                let shared = self.clone();
-                tokio::spawn(async move { relay::drop_companion(&shared, no).await });
             }
         }
         applog::line(format!(
@@ -1349,21 +1350,27 @@ impl Shared {
                         drop(core);
                         let shared = self.clone();
                         tokio::spawn(async move {
-                            // Bulk through a relay has its own outer
-                            // connection and peer session (Phase 3 B.6).
-                            let conn = match via {
-                                Some(route) if class == PriorityClass::Bulk => {
+                            // Bulk through a Plus-hosted relay has its own
+                            // outer connection and peer session (Phase 3 B.6);
+                            // own and other relays reuse the muxed connection.
+                            let (conn, is_bulk) = match via {
+                                Some(route)
+                                    if class == PriorityClass::Bulk
+                                        && relay::uses_bulk_companion(&shared, &route) =>
+                                {
+                                    #[cfg(debug_assertions)]
+                                    bulk_open_pause_for_tests().await;
                                     match relay::bulk_companion(&shared, no, pin, route).await {
-                                        Ok(bulk) => bulk,
+                                        Ok(bulk) => (bulk, true),
                                         Err(e) => {
                                             shared.event(error(&id, "no_conn", e.to_string()));
                                             return;
                                         }
                                     }
                                 }
-                                _ => conn,
+                                _ => (conn, false),
                             };
-                            open_stream(shared, id, no, conn, label, class).await;
+                            open_stream(shared, id, no, conn, label, class, is_bulk).await;
                         });
                     }
                     (None, _, _) => {
@@ -2164,6 +2171,29 @@ async fn test_hold(name: &str) {
     }
 }
 
+/// Debug builds only: a bulk `stream.open` that passed the request's
+/// connection check waits here, before it looks up the bulk companion,
+/// while the file named by `MOUSSE_HELPER_TEST_BULK_OPEN_PAUSE` exists (at
+/// most 20 s), and says so by creating `<that file>.reached`. A test tears
+/// the connection down in between.
+#[cfg(debug_assertions)]
+async fn bulk_open_pause_for_tests() {
+    let Some(marker) = std::env::var_os("MOUSSE_HELPER_TEST_BULK_OPEN_PAUSE") else {
+        return;
+    };
+    let marker = PathBuf::from(marker);
+    if !marker.exists() {
+        return;
+    }
+    let mut reached = marker.clone().into_os_string();
+    reached.push(".reached");
+    let _ = std::fs::write(&reached, b"");
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while marker.exists() && tokio::time::Instant::now() < until {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 async fn open_stream(
     shared: Arc<Shared>,
     id: Value,
@@ -2171,13 +2201,19 @@ async fn open_stream(
     conn: Arc<Connection>,
     label: String,
     class: PriorityClass,
+    is_bulk: bool,
 ) {
     let opened = conn.open_stream(class, &label).await;
     let mut core = lock(&shared.core);
     let reply = match opened {
         Ok(stream) => match shared.add_stream(&mut core, no, stream, true) {
             Some(handle) => json!({"re": id, "handle": handle}),
-            None => error(&id, "no_conn", "the connection closed"),
+            None => {
+                if is_bulk {
+                    relay::drop_companion(&shared, no);
+                }
+                error(&id, "no_conn", "the connection closed")
+            }
         },
         Err(NetError::StreamLimit) => error(
             &id,

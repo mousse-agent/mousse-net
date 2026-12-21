@@ -190,14 +190,11 @@ pub fn app_cases_run_over_a_relay_route_with_bulk_on_its_own_connection_and_remo
     let a_up = a.event("conn.up", |m| m["conn"] == a_in);
     assert_eq!(a_up["route"]["kind"], "relay");
     assert_eq!(relay.connections(), calls);
-    // Bulk goes over a second call of class bulk: another outer
-    // connection (and A's accept leg for it) and peer session, seen on A
-    // as its own connection.
+    // Bulk on a self-hosted (own) relay shares the existing muxed
+    // connection: no second outer connection or relay_bulk session.
     let a_bulk = carry(&mut b, b_conn, &mut a, "bulk", &pattern(300_000, 2));
-    assert_ne!(a_bulk, a_in);
-    let bulk_up = a.event("conn.up", |m| m["conn"] == a_bulk);
-    assert_eq!(bulk_up["route"]["class"], "relay_bulk");
-    assert_eq!(relay.connections(), calls + 2);
+    assert_eq!(a_bulk, a_in);
+    assert_eq!(relay.connections(), calls);
 
     // Remove C: its relay circuit closes at once, B's stays.
     let c_grant = a.call("grants.list", json!({}))["grants"]
