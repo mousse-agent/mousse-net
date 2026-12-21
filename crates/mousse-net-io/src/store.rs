@@ -946,6 +946,30 @@ pub(crate) mod sealed {
 pub trait PeersLockHold: sealed::Sealed {
     /// Path of the held `peers.lock` file.
     fn lock_path(&self) -> &Path;
+
+    /// Ensure this lock guards `dir`'s `peers.lock` before reading or mutating
+    /// companion stores (`approvals.json`, `joins/`, `direct-joins/`).
+    fn check_dir(&self, dir: &Path) -> Result<(), NetError> {
+        let held_path = self.lock_path();
+        if held_path.file_name().and_then(|n| n.to_str()) != Some("peers.lock") {
+            return Err(NetError::Store(format!(
+                "held lock {} is not a peers.lock file",
+                held_path.display()
+            )));
+        }
+        let held_dir = held_path.parent().unwrap_or(Path::new("."));
+        let canon = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let expected = canon(dir);
+        let actual = canon(held_dir);
+        if expected != actual {
+            return Err(NetError::Store(format!(
+                "held lock for {} does not guard {}",
+                actual.display(),
+                expected.display()
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// `peers.json` held under its lock ([`PeerStore::lock`]).
@@ -1037,7 +1061,8 @@ impl ApprovalStore {
 
     /// Add `entries`, skipping any already there for the same peer and
     /// destination. Writes only if something was added.
-    pub fn add(&self, _held: &PeersLock<'_>, entries: &[Approval]) -> Result<(), NetError> {
+    pub fn add(&self, held: &PeersLock<'_>, entries: &[Approval]) -> Result<(), NetError> {
+        held.check_dir(self.dir())?;
         let mut list = self.load()?;
         let before = list.len();
         for e in entries {
@@ -1058,9 +1083,10 @@ impl ApprovalStore {
     /// Returns whether it did.
     pub fn update(
         &self,
-        _held: &PeersLock<'_>,
+        held: &PeersLock<'_>,
         change: impl FnOnce(&mut Vec<Approval>),
     ) -> Result<bool, NetError> {
+        held.check_dir(self.dir())?;
         let before = self.load()?;
         let mut list = before.clone();
         change(&mut list);
@@ -1076,9 +1102,10 @@ impl ApprovalStore {
     /// again.
     pub fn remove_identity(
         &self,
-        _held: &impl PeersLockHold,
+        held: &impl PeersLockHold,
         identity: &str,
     ) -> Result<(), NetError> {
+        held.check_dir(self.dir())?;
         let mut list = self.load()?;
         let before = list.len();
         list.retain(|a| a.identity != identity || a.source == APPROVAL_SOURCE_REMOVED);
@@ -1086,6 +1113,10 @@ impl ApprovalStore {
             return Ok(());
         }
         self.write(list)
+    }
+
+    fn dir(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new("."))
     }
 
     fn write(&self, approvals: Vec<Approval>) -> Result<(), NetError> {
@@ -1239,9 +1270,10 @@ impl CompletionStore {
     /// removed, and no replay may bring it back. Returns their tickets.
     pub fn remove_naming(
         &self,
-        _held: &impl PeersLockHold,
+        held: &impl PeersLockHold,
         identity: &str,
     ) -> Result<Vec<[u8; 32]>, NetError> {
+        held.check_dir(self.state_dir())?;
         let mut removed = Vec::new();
         for (hash, record) in self.list()? {
             if record.host_identity == identity && self.remove(&hash)? {
@@ -1259,10 +1291,11 @@ impl CompletionStore {
     /// take it out of that host's records, so no replay approves it again.
     pub fn drop_destination(
         &self,
-        _held: &impl PeersLockHold,
+        held: &impl PeersLockHold,
         identity: &str,
         destination: &str,
     ) -> Result<(), NetError> {
+        held.check_dir(self.state_dir())?;
         for (_, mut record) in self.list()? {
             if record.host_identity != identity {
                 continue;
@@ -1277,6 +1310,10 @@ impl CompletionStore {
             }
         }
         Ok(())
+    }
+
+    fn state_dir(&self) -> &Path {
+        self.dir.parent().unwrap_or(Path::new("."))
     }
 
     /// Delete the records whose ticket expired more than `keep_secs`

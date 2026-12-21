@@ -959,6 +959,7 @@ pub(crate) fn drop_completions(
     held: &impl PeersLockHold,
     identity: &str,
 ) -> Result<Dropped, NetError> {
+    held.check_dir(dir)?;
     // Must-fail control: the records stay, and a later replay restores
     // the removed host.
     if cfg!(mousse_control = "replay-after-removal") {

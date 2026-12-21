@@ -3635,4 +3635,160 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn wrong_directory_guard_is_refused_without_deleting_records() {
+        use crate::store::{
+            Approval, ApprovalStore, CompletionRecord, PeerRecord, PeerStore,
+            APPROVAL_SOURCE_TICKET, COMPLETION_PAIRED,
+        };
+
+        struct CrossDirEffects {
+            dir_b: PathBuf,
+            errors: Vec<String>,
+        }
+        impl UnpairEffects for CrossDirEffects {
+            fn void_joins_and_completions(
+                &mut self,
+                held_a: &PeerStateLock<'_>,
+                identity: &str,
+                _peer_gen: u64,
+            ) -> Result<(), String> {
+                let err_rm = ApprovalStore::in_dir(&self.dir_b)
+                    .remove_identity(held_a, identity)
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default();
+                let err_comp = CompletionStore::in_dir(&self.dir_b)
+                    .remove_naming(held_a, identity)
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default();
+                let err_dest = CompletionStore::in_dir(&self.dir_b)
+                    .drop_destination(held_a, identity, "tcp://192.168.0.9:38753")
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default();
+                self.errors = vec![err_rm, err_comp, err_dest];
+                Ok(())
+            }
+            fn close_connections(
+                &mut self,
+                _held: &PeerStateLock<'_>,
+                _id: &str,
+                _grant: Option<u64>,
+                _block: bool,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn revoke_grant(
+                &mut self,
+                _held: &PeerStateLock<'_>,
+                _id: &str,
+                _grant: Option<u64>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn write_denial(&mut self, _held: &PeerStateLock<'_>, _id: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir_a = temp_dir("cross-dir-a");
+        let dir_b = temp_dir("cross-dir-b");
+        let store_a = PeerStateStore::in_dir(&dir_a);
+        let id = peer_hex(0xf9);
+
+        store_a
+            .pair_peer(&id, Some("acct".into()), WaySet::ALL, 0, Some(1), None, 10)
+            .unwrap();
+        store_a.begin_unpair(&id, Some(4), false, 20).unwrap();
+
+        // Seed dir B's approval and completion record while holding B's lock independently.
+        let approvals_b = ApprovalStore::in_dir(&dir_b);
+        let peer_store_b = PeerStore::in_dir(&dir_b);
+        let held_b = peer_store_b.lock().unwrap();
+        approvals_b
+            .add(
+                &held_b,
+                &[Approval {
+                    identity: id.clone(),
+                    destination: "tcp://192.168.0.9:38753".into(),
+                    source: APPROVAL_SOURCE_TICKET.into(),
+                    at: 10,
+                }],
+            )
+            .unwrap();
+        let t_b = [0x55u8; 32];
+        let completions_b = CompletionStore::in_dir(&dir_b);
+        completions_b
+            .save(&CompletionRecord {
+                ticket_hash: hex(&t_b),
+                host_identity: id.clone(),
+                outcome: COMPLETION_PAIRED.into(),
+                peer: PeerRecord {
+                    name: "acct".into(),
+                    identity: id.clone(),
+                    role: "owner".into(),
+                    routes: vec![],
+                    last_route: None,
+                    addresses: vec![],
+                    offered: vec![],
+                    paired_at: 10,
+                },
+                approvals: vec![Approval {
+                    identity: id.clone(),
+                    destination: "tcp://192.168.0.9:38753".into(),
+                    source: APPROVAL_SOURCE_TICKET.into(),
+                    at: 10,
+                }],
+                expires_at: 1_000,
+                at: 10,
+                relay: None,
+            })
+            .unwrap();
+
+        // Replay in A attempting to clean B with A's guard must refuse all three ops.
+        let mut fx = CrossDirEffects {
+            dir_b: dir_b.clone(),
+            errors: Vec::new(),
+        };
+        let finished = store_a.replay_unpair(&id, &mut fx).unwrap();
+        assert!(finished.is_tombstone_only());
+        assert!(
+            fx.errors.iter().all(|e| e.contains("does not guard")),
+            "expected wrong-directory errors, got: {:?}",
+            fx.errors
+        );
+
+        // B's approval and completion must be completely untouched.
+        assert_eq!(approvals_b.load().unwrap().len(), 1);
+        let kept = completions_b
+            .load(&t_b)
+            .unwrap()
+            .expect("B completion must survive");
+        assert_eq!(kept.approvals.len(), 1);
+
+        // PeersLock from A is also refused by ApprovalStore::add and update on B.
+        let peer_store_a = PeerStore::in_dir(&dir_a);
+        let held_a = peer_store_a.lock().unwrap();
+        assert!(approvals_b
+            .add(
+                &held_a,
+                &[Approval {
+                    identity: id.clone(),
+                    destination: "tcp://10.0.0.2:38753".into(),
+                    source: APPROVAL_SOURCE_TICKET.into(),
+                    at: 11,
+                }],
+            )
+            .is_err());
+        assert!(approvals_b.update(&held_a, |list| list.clear()).is_err());
+        assert_eq!(approvals_b.load().unwrap().len(), 1);
+        drop(held_a);
+        drop(held_b);
+
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+    }
 }
