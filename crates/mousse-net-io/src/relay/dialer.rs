@@ -186,6 +186,9 @@ impl RelayDialer {
                 }
             }
         }
+        // Relay UDP observation (for the direct QUIC punch) is IPv4 only:
+        // among equally healthy addresses IPv4 goes first, IPv6 after.
+        out.sort_by_key(|t| t.addr.addr.is_ipv6());
         self.pool.order_by(out, RelayTarget::key)
     }
 
@@ -415,13 +418,14 @@ mod tests {
             .iter()
             .map(|t| (t.route.relay.0[0], t.addr.addr))
             .collect();
+        // IPv4 first, for observation; IPv6 stays as a fallback.
         assert_eq!(
             got,
             vec![
                 (1, "9.9.9.9:443".parse().unwrap()),
-                (1, "[2606:4700::1111]:443".parse().unwrap()),
                 (2, "8.8.8.8:443".parse().unwrap()),
                 (2, "9.9.9.9:443".parse().unwrap()),
+                (1, "[2606:4700::1111]:443".parse().unwrap()),
             ]
         );
         assert_eq!(t[0].addr.name.as_deref(), Some("r1.example"));
