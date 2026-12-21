@@ -2,11 +2,9 @@
 //! §1.4 steps 8 and 9, §1.6). The check `pair-with-ip.helper` runs this
 //! file.
 //!
-//! Two helpers on loopback. Pair with IP needs wire minor 4 or later;
-//! a helper lowered to minor 3 (`MOUSSE_NET_TEST_HELLO_MINOR=3`, as an
-//! older build) answers every Pair with IP operation `unsupported`. A debug
-//! helper takes loopback as a local network address, so the `lan` way
-//! offers `127.0.0.1:<port>` and the joiner may type it.
+//! Two helpers on loopback. A debug helper takes loopback as a local
+//! network address, so the `lan` way offers `127.0.0.1:<port>` and the
+//! joiner may type it.
 
 mod common;
 
@@ -14,11 +12,6 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use serde_json::{json, Value};
-
-/// A helper at minor 3, as a build from before Pair with IP.
-const MINOR3: &[(&str, &str)] = &[("TEST_HELLO_MINOR", "3")];
-/// The same for a CLI command.
-const CLI_MINOR3: &[(&str, &str)] = &[("MOUSSE_NET_TEST_HELLO_MINOR", "3")];
 
 /// A host A and a joiner B at the current minor. Apps drop before their directories.
 struct Rig {
@@ -460,29 +453,6 @@ fn join_status_lists_the_completion_until_acknowledged() {
     assert_eq!(status["direct"], json!([]), "{status}");
 }
 
-/// Without wire minor 4 every Pair with IP operation answers
-/// `unsupported`: the new ops, and the new forms of `invite.create`,
-/// `join.status` (no `ticket_hash`) and `join.ack` (by invitation).
-#[test]
-fn at_minor_3_every_pair_with_ip_op_is_unsupported() {
-    let end = Endpoint::init("pip-off");
-    let mut a = end.app("hostA", MINOR3);
-    a.hello();
-    for (op, fields) in [
-        ("invite.create", json!({"kind": "direct", "way": "lan"})),
-        (
-            "join.direct",
-            json!({"address": "127.0.0.1:9", "code": "0123-4567-89AB"}),
-        ),
-        ("join.direct.cancel", json!({"flow": "f1"})),
-        ("join.status", json!({})),
-        ("join.ack", json!({"invitation": "00".repeat(16)})),
-    ] {
-        let reply = a.request(op, fields);
-        assert_eq!(reply["error"], "unsupported", "{op}: {reply}");
-    }
-}
-
 /// A ticket invitation's approval is the 1.1 one: no `kind`,
 /// `state` or `decision`, and one answer ends it.
 #[test]
@@ -712,30 +682,6 @@ fn two_devices_get_their_own_requests_and_the_allowed_one_its_role() {
     assert!(other.get("error").is_some(), "{other}");
     assert!(!has_grant(&mut r.a, &r.b.identity));
     drop(c);
-}
-
-/// A build at minor 3 refuses before anything happens: `join-direct` asks
-/// for no code, and `invite --direct` asks the running host (which speaks
-/// minor 4) for nothing.
-#[test]
-fn the_cli_refuses_pair_with_ip_at_minor_3() {
-    let a_end = Endpoint::init("pip-cliofa");
-    let b_end = Endpoint::init("pip-cliofb");
-    let serve = a_end.cli_env(
-        &["serve", "--name", "hostA", "--no-mdns", "--port", "0"],
-        &[],
-    );
-    serve.wait_for("ready ");
-    let mut invite = a_end.cli_env(&["invite", "--direct"], CLI_MINOR3);
-    assert_ne!(invite.exit_within(WAIT), Some(0));
-    assert!(invite.err().contains("wire minor 4"), "{}", invite.err());
-    assert!(!invite.out().contains("CODE "), "{}", invite.out());
-
-    let mut join = b_end.cli_env(&["join-direct", "127.0.0.1:9"], CLI_MINOR3);
-    assert_ne!(join.exit_within(WAIT), Some(0));
-    assert!(join.err().contains("wire minor 4"), "{}", join.err());
-    assert!(!join.out().contains("Type the code"), "{}", join.out());
-    drop(serve);
 }
 
 /// `join-direct` with a grant list it cannot read stops before it asks for

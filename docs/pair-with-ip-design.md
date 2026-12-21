@@ -530,22 +530,14 @@ invitation, at most 600 s, is gone.
 ### Helper protocol as built (phase 2)
 
 What the helper serves; it lists `pair-with-ip` and
-`pair-with-ip-names` in its features since phase 4, both only while it
-speaks wire minor 4 (a helper lowered to minor 3 lists neither).
+`pair-with-ip-names` in its features since phase 4.
 `pair-with-ip-names` says `join.direct` also takes a computer name
 (`<name>:<port>`, `not_found` when it does not resolve) and
 `invite.create` may give `host_name`:
 
-- **Gate.** Every Pair with IP operation, and the new forms of shared
-  ones (`invite.create {kind: "direct"}`, `join.status` without
-  `ticket_hash`, `join.ack {invitation}`), answers `{error:
-  "unsupported"}` unless the helper speaks wire minor 4, as every build
-  does since `PROTOCOL_MINOR_VERSION` is 4; a debug build lowered with
-  `MOUSSE_NET_TEST_HELLO_MINOR=3` does not, which keeps the gate tested.
-  Startup recovery runs only at minor 4 too.
-  The CLI checks its own build first: `join-direct` refuses before it
-  opens the endpoint, asks for a code or dials, and `invite --direct`
-  before it asks the running host, which checks again.
+- **No gate.** Pair with IP came in wire minor 4, below the oldest minor
+  every build speaks now (6, wire.md 2), so every helper serves it and
+  a host too old for it is refused at `HELLO` as an update required.
 - **Host.** `invite.create {kind: "direct", way, route?, role?}` takes the
   way's IPv4 candidates in inventory order (`route` picks one; a `route`
   the way does not offer is `way_unavailable` with `route_not_offered`).

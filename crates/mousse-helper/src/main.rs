@@ -103,13 +103,11 @@
         mousse_control = "completion-replays-retired-tag",
         mousse_control = "completion-stores-clear-tag",
         mousse_control = "relay-replay-after-forget",
-        mousse_control = "direct-ops-ungated",
         mousse_control = "direct-host-name-localhost",
         mousse_control = "direct-done-pin-only",
         mousse_control = "direct-approval-per-connection",
         mousse_control = "direct-cli-denied-unread",
         mousse_control = "direct-cli-echoes-args",
-        mousse_control = "direct-cli-ungated",
         mousse_control = "direct-pending-outlives-removal",
         mousse_control = "direct-pin-after-removal",
         mousse_control = "direct-no-startup-recovery",
@@ -249,13 +247,11 @@ compile_error!("test-in-person lets a typed ticket count as scanned from the hos
     mousse_control = "completion-replays-retired-tag",
     mousse_control = "completion-stores-clear-tag",
     mousse_control = "relay-replay-after-forget",
-    mousse_control = "direct-ops-ungated",
     mousse_control = "direct-host-name-localhost",
     mousse_control = "direct-done-pin-only",
     mousse_control = "direct-approval-per-connection",
     mousse_control = "direct-cli-denied-unread",
     mousse_control = "direct-cli-echoes-args",
-    mousse_control = "direct-cli-ungated",
     mousse_control = "direct-pending-outlives-removal",
     mousse_control = "direct-pin-after-removal",
     mousse_control = "direct-no-startup-recovery",
@@ -1237,15 +1233,7 @@ async fn run(cli: Cli) -> Result<i32, Fail> {
             direct: true,
             tailnet,
             ..
-        } => {
-            // Refused here, before the running host is asked: this
-            // command's own build must speak minor 4 too. Must-fail
-            // control (tests only): not checked.
-            if !direct::enabled() && !cfg!(mousse_control = "direct-cli-ungated") {
-                return Err(direct::UNSUPPORTED.into());
-            }
-            invite_direct(&dir, tailnet).await?
-        }
+        } => invite_direct(&dir, tailnet).await?,
         Command::Invite {
             link,
             way,
@@ -1254,12 +1242,6 @@ async fn run(cli: Cli) -> Result<i32, Fail> {
             ..
         } => invite(&dir, link, way.as_deref().unwrap_or_default(), no_qr).await?,
         Command::JoinDirect { address } => {
-            // Refused before the endpoint opens, the code is asked for or
-            // anything is dialled. Must-fail control (tests only): not
-            // checked here.
-            if !direct::enabled() && !cfg!(mousse_control = "direct-cli-ungated") {
-                return Err(direct::UNSUPPORTED.into());
-            }
             let side = peer::CallerSide::open(&dir, insecure)?;
             // Before the code passes, a device sends its computer name only.
             let line = direct::join_cli(&side, &address, &computer_name()).await?;

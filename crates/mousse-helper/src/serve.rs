@@ -1754,10 +1754,6 @@ fn direct_address(state: &State, tailnet: bool) -> Option<SocketAddr> {
 /// each approval question is answered there, and the command going away
 /// cancels the invitation.
 async fn invite_direct_session(state: &State, ch: &mut Channel, tailnet: bool) {
-    if !crate::direct::enabled() {
-        let _ = ch.send(&reply_error(crate::direct::UNSUPPORTED)).await;
-        return;
-    }
     let Some(address) = direct_address(state, tailnet) else {
         let way = if tailnet { "tailnet" } else { "local network" };
         let _ = ch

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use mousse_net_core::control::{ControlError, ControlMessage, VersionSupport};
+use mousse_net_core::control::{ControlError, ControlMessage};
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::{frame_type, Mux, MuxRole};
 use mousse_net_core::pairing::SessionExporters;
@@ -21,10 +21,9 @@ use crate::{Bug, RunConfig};
 
 pub(crate) type DevId = usize;
 
-/// Decode a control message as the simulation's connections agree it: every
-/// device speaks [`VersionSupport::LOCAL`].
+/// Decode a control message as the simulation's connections agree it.
 pub(crate) fn decode_control(bytes: &[u8]) -> Result<ControlMessage, ControlError> {
-    ControlMessage::decode_at(bytes, VersionSupport::LOCAL.minor)
+    ControlMessage::decode(bytes)
 }
 
 /// Which end of a pipe. The client dialled; the server accepted.

@@ -104,8 +104,6 @@ use crate::applog;
 pub const KEYS_LABEL: &str = "mousse-keys";
 /// The engine stream a host opens to send its manifest.
 pub const MANIFEST_LABEL: &str = "mousse-manifest";
-/// The wire minor version that has both.
-pub const KEYS_MINOR: u64 = 1;
 
 /// The clock skew every check allows (wire.md 5.3): an old key leaves the
 /// manifest this much before the relay could drop it.
@@ -1833,9 +1831,9 @@ pub async fn ensure_keys(shared: &Arc<Shared>, conn: &Connection) {
     };
     // Bounded, like a dial.
     let exchange = async {
-        // A host from before minor 1 has no `mousse-keys`.
-        if conn.hello_minor().await.unwrap_or(0) < KEYS_MINOR {
-            return Err("the host has no relay keys".to_owned());
+        // Streams go once the host's `HELLO` agreed a version.
+        if conn.hello_minor().await.is_none() {
+            return Err("the connection closed before the host's HELLO".to_owned());
         }
         let stream = conn
             .open_stream(PriorityClass::Interactive, KEYS_LABEL)
@@ -1916,8 +1914,8 @@ pub fn send_manifest(shared: &Arc<Shared>, no: u64, conn: Arc<Connection>) {
     }
     let shared = shared.clone();
     tokio::spawn(async move {
-        // A caller from before minor 1 resets streams a host opens.
-        if conn.hello_minor().await.unwrap_or(0) < KEYS_MINOR {
+        // Streams go once the caller's `HELLO` agreed a version.
+        if conn.hello_minor().await.is_none() {
             return;
         }
         let Some((_, envelope)) = guard(&shared.relay.manifest).clone() else {

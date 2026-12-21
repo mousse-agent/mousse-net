@@ -5,7 +5,7 @@
       "local": {
         "major": 1,
         "minor": 6,
-        "oldest_minor": 0
+        "oldest_minor": 6
       },
       "name": "same_version",
       "peer": {
@@ -19,7 +19,7 @@
       "local": {
         "major": 1,
         "minor": 6,
-        "oldest_minor": 0
+        "oldest_minor": 6
       },
       "name": "peer_newer_minor",
       "peer": {
@@ -29,44 +29,44 @@
       "result": 6
     },
     {
-      "connection": 5,
+      "connection": 6,
       "local": {
         "major": 1,
         "minor": 6,
-        "oldest_minor": 0
+        "oldest_minor": 6
       },
-      "name": "peer_previous_minor",
+      "name": "peer_much_newer_minor",
       "peer": {
         "major": 1,
-        "minor": 5
+        "minor": 9
       },
-      "result": 5
+      "result": 6
     },
     {
-      "connection": 4,
+      "connection": 6,
       "local": {
         "major": 1,
         "minor": 6,
-        "oldest_minor": 0
+        "oldest_minor": 6
       },
-      "name": "peer_two_minors_back",
+      "name": "peer_oldest_minor",
       "peer": {
         "major": 1,
-        "minor": 4
+        "minor": 6
       },
-      "result": 4
+      "result": 6
     },
     {
       "connection": "close:unsupported_version",
       "local": {
         "major": 1,
         "minor": 6,
-        "oldest_minor": 0
+        "oldest_minor": 6
       },
-      "name": "peer_major_2",
+      "name": "peer_below_oldest_minor",
       "peer": {
-        "major": 2,
-        "minor": 0
+        "major": 1,
+        "minor": 5
       },
       "result": "close:unsupported_version"
     },
@@ -75,7 +75,77 @@
       "local": {
         "major": 1,
         "minor": 6,
-        "oldest_minor": 0
+        "oldest_minor": 6
+      },
+      "name": "peer_two_below_oldest_minor",
+      "peer": {
+        "major": 1,
+        "minor": 4
+      },
+      "result": "close:unsupported_version"
+    },
+    {
+      "connection": "close:unsupported_version",
+      "local": {
+        "major": 1,
+        "minor": 6,
+        "oldest_minor": 6
+      },
+      "name": "peer_minor_0",
+      "peer": {
+        "major": 1,
+        "minor": 0
+      },
+      "result": "close:unsupported_version"
+    },
+    {
+      "connection": 6,
+      "local": {
+        "major": 1,
+        "minor": 7,
+        "oldest_minor": 6
+      },
+      "name": "newer_build_peer_oldest",
+      "peer": {
+        "major": 1,
+        "minor": 6
+      },
+      "result": 6
+    },
+    {
+      "connection": "close:unsupported_version",
+      "local": {
+        "major": 1,
+        "minor": 7,
+        "oldest_minor": 6
+      },
+      "name": "newer_build_peer_below_oldest",
+      "peer": {
+        "major": 1,
+        "minor": 5
+      },
+      "result": "close:unsupported_version"
+    },
+    {
+      "connection": "close:unsupported_version",
+      "local": {
+        "major": 1,
+        "minor": 6,
+        "oldest_minor": 6
+      },
+      "name": "peer_major_2",
+      "peer": {
+        "major": 2,
+        "minor": 6
+      },
+      "result": "close:unsupported_version"
+    },
+    {
+      "connection": "close:unsupported_version",
+      "local": {
+        "major": 1,
+        "minor": 6,
+        "oldest_minor": 6
       },
       "name": "peer_major_0",
       "peer": {
@@ -155,7 +225,7 @@
       "result": "close:unsupported_version"
     }
   ],
-  "description": "HELLO version negotiation (spec wire.md, \"Versions\"). `local` is what the receiving side speaks (its newest and oldest minor version), `peer` is the HELLO it received. Standard builds set `oldest_minor` to 0 so peers with the same major and any minor connect at the lower minor; different majors close with `UNSUPPORTED_VERSION`. `result` is the minor version from the receiving side's own range (steps 1 to 4), or the close code. `connection` is what the connection does after `peer_accepts` (which accepts any agreed minor within the same major). `this_build` is what this mousse-net-core build speaks; `hello` is its HELLO. `repeated`: several HELLOs arrive on one connection, as control-message bytes, in order. Only the first counts; each later one is `ignored`, whatever it holds. `agreed` is the connection's minor version at the end (null if the first HELLO closed it).",
+  "description": "HELLO version negotiation (spec wire.md, \"Versions\"). `local` is what the receiving side speaks (its newest and oldest minor version), `peer` is the HELLO it received. A build speaks its major version from its oldest minor (6, the oldest wire format the code carries) to its newest: peers with the same major and a minor from the oldest on connect at the lower minor; an older minor or a different major closes with `UNSUPPORTED_VERSION`. `result` is the minor version from the receiving side's own range (steps 1 to 4), or the close code. `connection` is what the connection does after `peer_accepts` (which accepts any agreed minor within the same major). `this_build` is what this mousse-net-core build speaks; `hello` is its HELLO. `repeated`: several HELLOs arrive on one connection, as control-message bytes, in order. Only the first counts; each later one is `ignored`, whatever it holds. `agreed` is the connection's minor version at the end (null if the first HELLO closed it).",
   "hello": "a3000101010206",
   "repeated": [
     {
@@ -173,7 +243,7 @@
       "local": {
         "major": 1,
         "minor": 6,
-        "oldest_minor": 0
+        "oldest_minor": 6
       },
       "name": "second_hello_same"
     },
@@ -211,7 +281,7 @@
       "local": {
         "major": 1,
         "minor": 6,
-        "oldest_minor": 0
+        "oldest_minor": 6
       },
       "name": "second_hello_other_major"
     },
@@ -230,7 +300,7 @@
       "local": {
         "major": 1,
         "minor": 6,
-        "oldest_minor": 0
+        "oldest_minor": 6
       },
       "name": "first_hello_refused"
     }
@@ -238,6 +308,6 @@
   "this_build": {
     "major": 1,
     "minor": 6,
-    "oldest_minor": 0
+    "oldest_minor": 6
   }
 }

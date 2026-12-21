@@ -208,9 +208,19 @@ pub use time::{Millis, UnixTime};
 /// carried in every pairing ticket. A new major version means re-pairing.
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Minor protocol version this build speaks. Peers exchange it in `HELLO`;
-/// both ends need this one (no older minor is spoken).
+/// Newest minor protocol version this build speaks. Peers exchange it in
+/// `HELLO` and use the lower of the two (wire.md 2). Minor versions only
+/// add features, each used when the agreed minor is at least the one it
+/// came in.
 pub const PROTOCOL_MINOR_VERSION: u64 = 6;
+
+/// The oldest minor version this build speaks: the oldest one whose wire
+/// format the current code carries (wire.md 2). Every minor before it
+/// changed the format (the `AUTHORIZED` role field in 5, the 8-byte
+/// `CREDIT` in 6), so a peer that offers less is refused with
+/// `UNSUPPORTED_VERSION` at its `HELLO`, as one of another major version is.
+/// It never rises within a major version: a format break bumps the major.
+pub const OLDEST_MINOR_VERSION: u64 = 6;
 
 /// The oldest minor that speaks the current punch and QUIC Initial format.
 pub const PUNCH_MIN_MINOR: u64 = PROTOCOL_MINOR_VERSION;

@@ -318,16 +318,17 @@ fn local_version() -> VersionSupport {
 }
 
 /// The versions a debug build speaks when a test asks for newest minor
-/// `minor`: an older one than the build's own (never a newer one), with
-/// `oldest_minor: 0` so any minor within the same major connects. `None`
-/// keeps [`VersionSupport::LOCAL`].
+/// `minor`: an older one than the build's own (never a newer one), down to
+/// the build's oldest minor, or to `minor` itself when it is older still
+/// (a build from before the oldest minor, which a current peer refuses).
+/// `None` keeps [`VersionSupport::LOCAL`].
 #[cfg(debug_assertions)]
 fn test_version(minor: u64) -> Option<VersionSupport> {
     let local = VersionSupport::LOCAL;
     (minor < local.minor).then_some(VersionSupport {
         major: local.major,
         minor,
-        oldest_minor: 0,
+        oldest_minor: minor.min(local.oldest_minor),
     })
 }
 
@@ -2202,15 +2203,10 @@ impl Driver {
                 }
             }
             Traffic::Keepalive | Traffic::GoAway => {}
-            _ => match self.hello.agreed() {
-                None => return Verdict::Close(ErrorCode::ProtocolError),
-                // A message the agreed minor version does not define
-                // (JOIN_DIRECT and AUTHORIZED key 2 before minor 4).
-                Some(agreed) if message.is_some_and(|m| !m.defined_at(agreed)) => {
-                    return Verdict::Close(ErrorCode::ProtocolError)
-                }
-                Some(_) => {}
-            },
+            // Nothing but `HELLO` before a version is agreed. Every minor
+            // version a connection can agree defines every message.
+            _ if self.hello.agreed().is_none() => return Verdict::Close(ErrorCode::ProtocolError),
+            _ => {}
         }
         self.role.check(traffic, message)
     }
@@ -2511,8 +2507,8 @@ mod tests {
             .unwrap_or_else(|_| panic!("timed out: {what}"))
     }
 
-    /// The test hook speaks an older minor (accepting any minor in the same
-    /// major), and never the build's own or a newer one.
+    /// The test hook speaks an older minor (down to the build's oldest one,
+    /// or only itself below that), and never the build's own or a newer one.
     #[cfg(debug_assertions)]
     #[test]
     fn the_test_hook_speaks_older_minors_only() {
@@ -2520,13 +2516,17 @@ mod tests {
         let older = test_version(local.minor - 1).expect("older minor");
         assert_eq!(
             (older.major, older.minor, older.oldest_minor),
-            (local.major, local.minor - 1, 0)
+            (
+                local.major,
+                local.minor - 1,
+                local.oldest_minor.min(local.minor - 1)
+            )
         );
         assert_eq!(test_version(local.minor), None);
         assert_eq!(test_version(local.minor + 1), None);
         assert_eq!(test_version(u64::MAX), None);
         let two_back = test_version(2).expect("older minor");
-        assert_eq!((two_back.minor, two_back.oldest_minor), (2, 0));
+        assert_eq!((two_back.minor, two_back.oldest_minor), (2, 2));
     }
 
     /// A sleep moves the wall clock and the monotonic clock (which counts

@@ -2086,13 +2086,12 @@ async fn conn_task(shared: Arc<Shared>, no: u64, conn: Arc<Connection>, inbound:
                 }
             }
             if stream.label().starts_with(ENGINE_PREFIX) {
-                // The relay's engine streams (minor 1), then Phase 4's.
-                let keys = conn.minor().unwrap_or(0) >= relay::KEYS_MINOR;
+                // The relay's engine streams, then Phase 4's.
                 match stream.label() {
-                    relay::MANIFEST_LABEL if keys && !inbound => {
+                    relay::MANIFEST_LABEL if !inbound => {
                         tokio::spawn(relay::read_manifest(shared.clone(), *conn.peer(), stream));
                     }
-                    relay::KEYS_LABEL if keys && inbound => {
+                    relay::KEYS_LABEL if inbound => {
                         tokio::spawn(relay::serve_keys(shared.clone(), conn.clone(), stream));
                     }
                     // Direct QUIC (Phase 7): with the switch off the engine

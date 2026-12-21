@@ -41,10 +41,6 @@ pub const GRANTS_LABEL: &str = "mousse-grants";
 /// host.
 pub const REMOVAL_LABEL: &str = "mousse-removal";
 
-/// The lowest agreed wire minor version on which `mousse-grants` and
-/// `mousse-removal` may be opened.
-pub const REMOVAL_MIN_MINOR: u64 = 2;
-
 /// Length of a removal id.
 pub const REMOVAL_ID_LEN: usize = 16;
 

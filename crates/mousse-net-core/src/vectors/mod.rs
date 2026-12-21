@@ -29,7 +29,7 @@ use crate::cbor::FieldError;
 use crate::cbor::{self, Value};
 use crate::control::{
     connection_version, negotiate_version, AuthorizedState, ControlError, ControlMessage,
-    DirectRecovery, HelloOutcome, HelloState, VersionSupport, DIRECT_MINOR_VERSION,
+    DirectRecovery, HelloOutcome, HelloState, VersionSupport,
 };
 use crate::grants::{GrantTable, OwnerRef, Role};
 use crate::identity::{IdentityPublicKey, RawSignature, SoftwareKey};
@@ -1881,18 +1881,10 @@ fn control_vectors() -> J {
             },
         ),
     ];
-    let mut before_minor_4 = Vec::new();
     for (name, m) in &direct {
         let bytes = m.encode();
-        assert_eq!(
-            &ControlMessage::decode_at(&bytes, DIRECT_MINOR_VERSION).expect("round trip"),
-            m
-        );
-        valid.push(json!({ "name": name, "type": m.type_number(), "minor": DIRECT_MINOR_VERSION, "hex": hex(&bytes) }));
-        let error = ControlMessage::decode_at(&bytes, DIRECT_MINOR_VERSION - 1)
-            .expect_err("not at minor 3");
-        before_minor_4
-            .push(json!({ "name": name, "hex": hex(&bytes), "error": control_error_name(&error) }));
+        assert_eq!(&ControlMessage::decode(&bytes).expect("round trip"), m);
+        valid.push(json!({ "name": name, "type": m.type_number(), "hex": hex(&bytes) }));
     }
     let enc = |entries: Vec<(u64, Value)>| hex(&cbor::encode(&Value::Map(entries)));
     let mut doc = json!({
@@ -1923,11 +1915,10 @@ fn control_vectors() -> J {
         ],
     });
     extend(&mut doc["invalid"], direct_invalid_controls());
-    doc["before_minor_4"] = json!(before_minor_4);
     doc["description"] = json!(format!(
         "{} {}",
         s_of(&doc["description"]),
-        "Cases with `minor` hold messages defined from that agreed minor version on (JOIN_DIRECT, AUTHORIZED keys 2 and 3, wire.md 11); they are decoded as on a connection that agreed it. Every rejection closes with protocol_error; for diagnostics, the minor-4 cases also name the first rule broken in `error`: unknown_type, missing:<key>, unknown_field:<key>, wrong_type:<key>, invalid:<key> or cbor. `before_minor_4`: valid minor-4 messages received on a connection that agreed minor 3, rejected as a minor-3 decoder rejects them."
+        "Every message holds on every minor version this build speaks (from the oldest, wire.md 2). Every rejection closes with protocol_error; for diagnostics, the Pair with IP cases (JOIN_DIRECT, AUTHORIZED keys 2 and 3) also name the first rule broken in `error`: unknown_type, missing:<key>, unknown_field:<key>, wrong_type:<key>, invalid:<key> or cbor."
     ));
     doc
 }
@@ -2106,9 +2097,8 @@ fn direct_invalid_controls() -> Vec<J> {
     cases
         .into_iter()
         .map(|(name, bytes)| {
-            let error = ControlMessage::decode_at(&bytes, DIRECT_MINOR_VERSION)
-                .expect_err("invalid control message");
-            json!({ "name": name, "minor": DIRECT_MINOR_VERSION, "hex": hex(&bytes), "error": control_error_name(&error) })
+            let error = ControlMessage::decode(&bytes).expect_err("invalid control message");
+            json!({ "name": name, "hex": hex(&bytes), "error": control_error_name(&error) })
         })
         .collect()
 }
@@ -2160,15 +2150,20 @@ fn hello_vectors() -> J {
         })
     };
     json!({
-        "description": "HELLO version negotiation (spec wire.md, \"Versions\"). `local` is what the receiving side speaks (its newest and oldest minor version), `peer` is the HELLO it received. Standard builds set `oldest_minor` to 0 so peers with the same major and any minor connect at the lower minor; different majors close with `UNSUPPORTED_VERSION`. `result` is the minor version from the receiving side's own range (steps 1 to 4), or the close code. `connection` is what the connection does after `peer_accepts` (which accepts any agreed minor within the same major). `this_build` is what this mousse-net-core build speaks; `hello` is its HELLO. `repeated`: several HELLOs arrive on one connection, as control-message bytes, in order. Only the first counts; each later one is `ignored`, whatever it holds. `agreed` is the connection's minor version at the end (null if the first HELLO closed it).",
+        "description": "HELLO version negotiation (spec wire.md, \"Versions\"). `local` is what the receiving side speaks (its newest and oldest minor version), `peer` is the HELLO it received. A build speaks its major version from its oldest minor (6, the oldest wire format the code carries) to its newest: peers with the same major and a minor from the oldest on connect at the lower minor; an older minor or a different major closes with `UNSUPPORTED_VERSION`. `result` is the minor version from the receiving side's own range (steps 1 to 4), or the close code. `connection` is what the connection does after `peer_accepts` (which accepts any agreed minor within the same major). `this_build` is what this mousse-net-core build speaks; `hello` is its HELLO. `repeated`: several HELLOs arrive on one connection, as control-message bytes, in order. Only the first counts; each later one is `ignored`, whatever it holds. `agreed` is the connection's minor version at the end (null if the first HELLO closed it).",
         "this_build": { "major": local.major, "minor": local.minor, "oldest_minor": local.oldest_minor },
         "hello": hex(&ControlMessage::hello().encode()),
         "cases": [
             case("same_version", local, (1, local.minor)),
             case("peer_newer_minor", local, (1, 7)),
-            case("peer_previous_minor", local, (1, local.minor - 1)),
-            case("peer_two_minors_back", local, (1, local.minor - 2)),
-            case("peer_major_2", local, (2, 0)),
+            case("peer_much_newer_minor", local, (1, 9)),
+            case("peer_oldest_minor", local, (1, local.oldest_minor)),
+            case("peer_below_oldest_minor", local, (1, local.oldest_minor - 1)),
+            case("peer_two_below_oldest_minor", local, (1, local.oldest_minor - 2)),
+            case("peer_minor_0", local, (1, 0)),
+            case("newer_build_peer_oldest", support(1, 7, local.oldest_minor), (1, local.oldest_minor)),
+            case("newer_build_peer_below_oldest", support(1, 7, local.oldest_minor), (1, local.oldest_minor - 1)),
+            case("peer_major_2", local, (2, local.minor)),
             case("peer_major_0", local, (0, 0)),
             case("lower_minor_taken", later, (1, 9)),
             case("previous_minor_supported", later, (1, 3)),

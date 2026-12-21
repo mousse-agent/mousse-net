@@ -1,7 +1,6 @@
 //! Pair with IP on this helper (`docs/pair-with-ip-design.md` §1.4 step 9,
-//! §1.6 and §4): what a joiner stores when the host's `PAIRED` arrives, the
-//! completion records `join.status` lists by invitation, and the rule that
-//! keeps every Pair with IP operation off until the wire speaks minor 4.
+//! §1.6 and §4): what a joiner stores when the host's `PAIRED` arrives,
+//! and the completion records `join.status` lists by invitation.
 //!
 //! - **Pins** ([`DirectStore`], the io joiner's `DirectPins`): under the
 //!   peers lock, the host's row (its pin, name and role) with the typed
@@ -13,10 +12,6 @@
 //! - **Completion records** in `direct-joins/<invitation>.done`: listed by
 //!   `join.status {}`, dropped by `join.ack {invitation}` and by a removal
 //!   of the host.
-//! - **The gate** ([`enabled`]): every Pair with IP operation answers
-//!   `unsupported` unless this build speaks wire minor 4, as it does since
-//!   `PROTOCOL_MINOR_VERSION` is 4; a debug build lowered with
-//!   `MOUSSE_NET_TEST_HELLO_MINOR=3` does not.
 //! - **The code** is never logged and never put in an error message: store
 //!   errors of the joiner's records name files after the code's lookup, so
 //!   they are reported in fixed words, never by their text.
@@ -26,7 +21,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use mousse_net_core::control::DIRECT_MINOR_VERSION;
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::pairing::{DirectAddress, DirectPaired, InvitationId};
 use mousse_net_io::pipe::{AddrPolicy, LocalRoute};
@@ -37,16 +31,6 @@ use mousse_net_io::store::{
 use mousse_net_io::tls::DeniedCheck;
 use mousse_net_io::{DirectPins, DirectRecordStore, DirectRecords, DirectSetup, NetError};
 use serde::{Deserialize, Serialize};
-
-/// Whether Pair with IP is on: this build speaks wire minor 4. Must-fail
-/// control (tests only): always on.
-pub fn enabled() -> bool {
-    cfg!(mousse_control = "direct-ops-ungated")
-        || mousse_net_io::conn::local_minor() >= DIRECT_MINOR_VERSION
-}
-
-/// The reason given with `unsupported`.
-pub const UNSUPPORTED: &str = "Pair with IP needs wire minor 4, which this helper does not speak";
 
 /// The typed address as the owner route it is stored as: `tcp://<address>`.
 /// `None` when the address policy never dials it (unspecified, multicast,

@@ -770,12 +770,12 @@ where
     F::Exchange: Send,
 {
     fn on_start(&mut self, _out: &mut Outbox) {
-        // Nothing goes out before the host's HELLO: JOIN_DIRECT needs the
-        // agreed minor.
+        // Nothing goes out before the host's HELLO: JOIN_DIRECT goes once
+        // a version is agreed.
     }
 
-    fn on_hello(&mut self, minor: u64, out: &mut Outbox) {
-        self.step(|p| p.on_hello(minor), out);
+    fn on_hello(&mut self, _minor: u64, out: &mut Outbox) {
+        self.step(|p| p.on_hello(), out);
     }
 
     fn wake_at(&self) -> Option<Millis> {
