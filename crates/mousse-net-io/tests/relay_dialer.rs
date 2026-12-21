@@ -321,3 +321,96 @@ async fn a_probe_times_the_relay_and_registration_races_its_addresses() {
     // straight to the relay.
     assert!(t0.elapsed() < STAGGER, "{:?}", t0.elapsed());
 }
+
+/// Forwards to `target`, holding every client-to-relay chunk back by
+/// `delay` (relay to client goes at once). Held bytes still reach the relay
+/// after the client hung up, as they would on a slow path.
+struct UpstreamDelay {
+    addr: SocketAddr,
+    _task: JoinHandle<()>,
+}
+
+impl UpstreamDelay {
+    async fn start(target: SocketAddr, delay: Duration) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            while let Ok((inbound, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let Ok(out) = tokio::net::TcpStream::connect(target).await else {
+                        return;
+                    };
+                    let (mut in_r, mut in_w) = inbound.into_split();
+                    let (mut out_r, mut out_w) = out.into_split();
+                    let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 16_384];
+                        while let Ok(n) = in_r.read(&mut buf).await {
+                            if n == 0
+                                || tx
+                                    .send((Instant::now() + delay, buf[..n].to_vec()))
+                                    .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                    tokio::spawn(async move {
+                        while let Some((at, bytes)) = rx.recv().await {
+                            tokio::time::sleep_until(at).await;
+                            if out_w.write_all(&bytes).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let _ = tokio::io::copy(&mut out_r, &mut in_w).await;
+                });
+            }
+        });
+        Self { addr, _task: task }
+    }
+}
+
+/// One address of the relay is slow towards it. Registration races only
+/// the outer connection and sends `REGISTER` on the winner alone, so no
+/// slower attempt's `REGISTER` reaches the relay later and replaces the
+/// winning registration (the relay closes a replaced one with 4005).
+#[tokio::test(flavor = "current_thread")]
+async fn a_slower_attempt_never_replaces_the_winning_registration() {
+    let relay = TestRelay::start().await;
+    let slow = UpstreamDelay::start(relay.running().local_addr, Duration::from_millis(330)).await;
+    let reg = key();
+    relay.authorize(&reg).await;
+    let dialer = RelayDialer::new(AddrPolicy::debug());
+    let endpoints = [
+        RelayEndpoint::parse(&slow.addr.to_string()).unwrap(),
+        RelayEndpoint::parse(&relay.running().local_addr.to_string()).unwrap(),
+    ];
+    let won = dialer
+        .register(
+            relay.id(),
+            &endpoints,
+            RelayScope::Own,
+            reg,
+            Proof::Register,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("registered");
+    let (_allow, allow_rx) = watch::channel(AllowSet::default());
+    let (_commands, commands_rx) = mpsc::unbounded_channel();
+    let (events_tx, _events) = mpsc::unbounded_channel();
+    let task = tokio::spawn(won.conn.run(
+        allow_rx,
+        commands_rx,
+        events_tx,
+        Duration::from_secs(10),
+        Duration::from_secs(600),
+        8,
+    ));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    if task.is_finished() {
+        panic!("the registration ended: {:?}", task.await.unwrap());
+    }
+}

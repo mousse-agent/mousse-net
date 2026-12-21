@@ -248,8 +248,8 @@ impl RelayDialer {
         .await
     }
 
-    /// Register `key` with `proof` on `relay`, racing its `endpoints`; ready
-    /// is `REGISTERED`.
+    /// Register `key` with `proof` on `relay`: race its `endpoints` up to
+    /// `RELAY_HELLO`, then register on the winning connection only.
     pub async fn register(
         &self,
         relay: RelayId,
@@ -259,18 +259,38 @@ impl RelayDialer {
         proof: Proof,
         budget: Duration,
     ) -> RelayRace<TargetLink> {
-        let handle = key.handle(&relay);
-        let routes = routes_of(relay, endpoints, handle);
-        self.race(&routes, scope, budget, |t, deadline| {
-            let (key, proof) = (key.clone(), proof.clone());
-            async move {
+        let started = Instant::now();
+        let routes = routes_of(relay, endpoints, key.handle(&relay));
+        // Only the outer connection is raced; `REGISTER` goes out on the
+        // winner alone, so a slower attempt's `REGISTER` can never reach
+        // the relay after it and replace the winning registration.
+        let won = self
+            .race(&routes, scope, budget, |t, deadline| async move {
                 let left = deadline.saturating_duration_since(Instant::now());
-                TargetLink::register(&t.addr, t.route.relay, key, proof, left)
+                RelayLink::connect(&t.addr, t.route.relay, left)
                     .await
                     .map_err(relay_failure)
+            })
+            .await?;
+        match TargetLink::register_on(won.conn, &won.target.addr, key, proof, budget, started).await
+        {
+            Ok(link) => Ok(Won {
+                target: won.target,
+                conn: link,
+                rtt: won.rtt,
+                established: won.established,
+            }),
+            Err(e) => {
+                // A refusal is the relay's answer; anything else, its failure.
+                if !matches!(e, RelayError::Unreachable | RelayError::Refused(_)) {
+                    self.ended(&won.target, won.established, Ended::Failed);
+                }
+                Err(RaceError::Failed {
+                    errors: vec![(won.target, e)],
+                    timed_out: false,
+                })
             }
-        })
-        .await
+        }
     }
 
     /// Time `relay`: race its `endpoints` up to `RELAY_HELLO` (TCP, the

@@ -146,7 +146,23 @@ impl TargetLink {
         within: Duration,
     ) -> Result<Self, RelayError> {
         let started = Instant::now();
-        let mut link = RelayLink::connect(addr, relay, within).await?;
+        let link = RelayLink::connect(addr, relay, within).await?;
+        Self::register_on(link, addr, key, proof, within, started).await
+    }
+
+    /// Prove the registration key on `link`, an outer connection to the
+    /// relay at `addr` that has read `RELAY_HELLO`, and wait for
+    /// `REGISTERED` until `within` after `started`. Accept legs dial `addr`
+    /// within `within`.
+    pub async fn register_on(
+        mut link: RelayLink,
+        addr: &RelayAddr,
+        key: Arc<RelayClientKey>,
+        proof: Proof,
+        within: Duration,
+        started: Instant,
+    ) -> Result<Self, RelayError> {
+        let relay = link.relay();
         let expected = key.handle(&relay);
         let signed = key.register_proof(&relay, &link.binding());
         let msg = match proof {
