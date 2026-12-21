@@ -312,7 +312,8 @@ impl Allowed {
 
     /// Whether the owner removed `destination` for the peer `identity`.
     /// A removed route is never dialled, whoever supplies it again: a new
-    /// manifest, a pairing, the browse or the last working route.
+    /// manifest, a pairing's other hints, the browse or the last working
+    /// route.
     pub(super) fn removed(&self, identity: &str, destination: &str) -> bool {
         self.approvals.iter().any(|a| {
             a.identity == identity
@@ -705,7 +706,8 @@ async fn reach_automatic(
 /// for good. Its approvals and the address go, and a tombstone keeps every
 /// other source (a new manifest, a pairing, the browse, the last working
 /// route) from bringing it back, restarts included. Only setting it again
-/// with `peer.addresses.set` lifts it. `destination` is canonical, as
+/// with `peer.addresses.set`, or pairing again over it (the join reached
+/// the host there), lifts it. `destination` is canonical, as
 /// `approvals.list` shows it (`"quic"` for direct QUIC).
 pub fn remove_route(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Value {
     let identity = match map

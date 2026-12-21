@@ -1960,6 +1960,11 @@ where
             return Err(e);
         }
         Err(last.unwrap_or_else(|| {
+            if taken.is_empty() {
+                return NetError::Refused(
+                    "no route to try: no address is known or allowed for this computer".into(),
+                );
+            }
             NetError::Refused(format!(
                 "no candidate answered as this host ({})",
                 taken

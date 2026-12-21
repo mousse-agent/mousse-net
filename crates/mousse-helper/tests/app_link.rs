@@ -1113,3 +1113,64 @@ fn a_device_that_forgot_the_host_pairs_again_while_its_old_grant_stands() {
     assert_eq!(now[0]["receipt"], l.inv.as_str());
     assert_ne!(now[0]["grant"], old[0]["grant"]);
 }
+
+/// A pairs with B by link, removes B's address (a tombstone), and both
+/// remove the pairing. A then pairs with B by link again over that same
+/// address, `approved` listing it or not. Once the join's own connection
+/// is gone (A restarts), A still reaches B there: the route the new
+/// pairing reached is no longer removed. Returns A's approvals for B and
+/// the address.
+fn paired_again_over_a_removed_route(tag: &str, approved: bool) -> (Vec<Value>, String) {
+    let (_be, mut b) = start(&format!("{tag}-b"), "hostB");
+    let (ae, mut a) = start(&format!("{tag}-a"), "peerA");
+    let (host, me) = (b.identity.clone(), a.identity.clone());
+    let route = pair_by_link(&mut a, &mut b, &[]).route();
+    let removed = a.call(
+        "peer.route.remove",
+        json!({"identity": host, "destination": route}),
+    );
+    assert_eq!(removed["removed"], route.as_str(), "{removed}");
+    a.call("peer.forget", json!({"identity": host}));
+    let grant = grants_for(&mut b, &me)[0]["grant"].clone();
+    b.call("grant.remove", json!({"grant": grant}));
+    let tombstone = |dir: &Path| {
+        approvals(dir)
+            .iter()
+            .any(|a| a["destination"] == route.as_str() && a["source"] == "removed")
+    };
+    assert!(tombstone(&a.dir), "{:?}", approvals(&a.dir));
+
+    let listed = [route.as_str()];
+    let again_link = pair_by_link(&mut a, &mut b, if approved { &listed } else { &[] });
+    assert_eq!(again_link.route(), route, "the same address both times");
+    let peer = peer_of(&mut a, &host);
+    assert_eq!(peer["routes"], json!([route]), "{peer}");
+
+    // The join's connection goes with the restart: only a new dial
+    // reaches B now.
+    a.kill();
+    let mut a = again(&ae, "peerA");
+    let dial = a.request("dial", json!({"identity": host}));
+    assert!(dial.get("error").is_none(), "{dial}");
+    assert!(!tombstone(&a.dir), "{:?}", approvals(&a.dir));
+    let kept = approvals(&a.dir)
+        .into_iter()
+        .filter(|a| a["identity"] == host.as_str())
+        .collect();
+    (kept, route)
+}
+
+#[test]
+fn a_new_pairing_reaches_a_removed_lan_route_after_a_restart() {
+    let (kept, _) = paired_again_over_a_removed_route("lk-tomb", false);
+    assert!(kept.is_empty(), "{kept:?}");
+}
+
+/// Approved at Connect, the route is kept as the new pairing's approval.
+#[test]
+fn a_new_pairing_reaches_a_removed_approved_route_after_a_restart() {
+    let (kept, route) = paired_again_over_a_removed_route("lk-tomb-ok", true);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0]["destination"], route.as_str());
+    assert_eq!(kept[0]["source"], "ticket");
+}
