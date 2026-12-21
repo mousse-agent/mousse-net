@@ -418,6 +418,73 @@ async fn a_step_one_failure_on_a_candidate_tries_the_next_and_the_clock_message_
     }
 }
 
+/// A loopback route where a build of the next major version answers: its
+/// TLS offers and accepts only `mousse/2`, so every handshake with this
+/// build fails at the ALPN.
+#[cfg(debug_assertions)]
+async fn next_major_route() -> (mousse_net_io::pipe::Route, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let route = parse_route(&format!("tcp://{}", listener.local_addr().unwrap())).unwrap();
+    let clock = Arc::new(mousse_net_io::ManualClock::new());
+    let cert = mousse_net_io::certs::CertManager::new(new_signer(), clock.clone())
+        .current()
+        .unwrap();
+    let task = tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            let policy = mousse_net_io::TlsPolicy::default().with_alpn(b"mousse/2");
+            let _ = mousse_net_io::tls::accept(sock, &cert, clock.clone(), policy).await;
+        }
+    });
+    (route, task)
+}
+
+/// Another major version's ALPN at one address is that address's answer
+/// only: the search goes on to the pinned host elsewhere. When nothing
+/// connects it is what the search reports (an update is required), over a
+/// certificate failure at another address.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_majors_alpn_is_one_addresss_answer_and_reported_when_nothing_connects() {
+    let signer = new_signer();
+    let mut good = TestHost::start(signer.clone()).await;
+    let caller = new_caller(new_signer());
+    drop(pair(&caller, &mut good, "laptop").await);
+    let skewed = TestHost::start(signer).await;
+    skewed.clock.advance(-2 * 86_400);
+    let (next, task) = next_major_route().await;
+    let pin = good.identity();
+
+    let (conn, used) = within(
+        "dial",
+        caller.dial_candidates(&[next.clone(), good.route()], pin),
+    )
+    .await
+    .unwrap();
+    assert_eq!(used, good.route());
+    drop(conn);
+
+    let err = within(
+        "dial",
+        caller.dial_candidates(&[skewed.route(), next.clone()], pin),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            NetError::Version {
+                peer_minor: None,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    task.abort();
+    for host in [good, skewed] {
+        host.stop().await;
+    }
+}
+
 /// A join the app consented to and recorded first (Phase 1a §5.1) may have
 /// lost its `PAIRED` in a crash. Repeated after the ticket's joiner-side
 /// expiry, it still reconnects with the same ticket: the host's answer says

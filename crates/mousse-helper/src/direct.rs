@@ -754,6 +754,9 @@ pub async fn join_cli(
         },
         DirectEnd::Closed(None) => match joined.dial {
             Some(DirectDialFailure::NotMousse) => "can't reach Mousse at that address".into(),
+            Some(DirectDialFailure::NeedsUpdate) => {
+                "that computer runs another Mousse version; update it".into()
+            }
             Some(DirectDialFailure::NotFound) => {
                 "can't find that computer by name; try its IP address".into()
             }

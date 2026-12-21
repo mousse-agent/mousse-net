@@ -130,6 +130,9 @@ struct Fx {
     a: App,
     b: App,
     proxy: Proxy,
+    /// A helper of another major version, answering at A's direct route
+    /// ([`Case::next_major_direct`]), with its endpoint.
+    _next_major: Option<(App, Endpoint)>,
     /// How B was last started, to start it again.
     b_env: Vec<(&'static str, String)>,
     b_files: Vec<(&'static str, std::path::PathBuf)>,
@@ -187,6 +190,10 @@ struct Case {
     /// B lists its interfaces from this file (`MOUSSE_HELPER_INTERFACES_FILE`),
     /// so a test can change B's network.
     interfaces: Option<std::path::PathBuf>,
+    /// A's direct route in B's records leads to a helper of another major
+    /// version (`MOUSSE_NET_TEST_ALPN_MAJOR`): every direct dial fails at
+    /// the TLS ALPN.
+    next_major_direct: bool,
 }
 
 fn setup_case(tag: &str, case: Case) -> Fx {
@@ -201,6 +208,7 @@ fn setup_case(tag: &str, case: Case) -> Fx {
         direct_cut,
         manual_clock,
         interfaces,
+        next_major_direct,
     } = case;
     let relay = Relay::start();
     let a_end = Endpoint::init(&format!("{tag}a"));
@@ -258,7 +266,21 @@ fn setup_case(tag: &str, case: Case) -> Fx {
         let route = tunnel::route(tunnels.stand_in(&pki, port));
         (root, route)
     });
-    let route = tunnel.as_ref().map_or(&proxy.route, |(_, route)| route);
+    let next_major = next_major_direct.then(|| {
+        let end = Endpoint::init(&format!("{tag}n"));
+        let mut app = end.app_raw(
+            "hostN",
+            &FAST,
+            0,
+            &[("MOUSSE_NET_TEST_ALPN_MAJOR", std::path::Path::new("2"))],
+        );
+        let port = app.hello()["port"].as_u64().unwrap();
+        (format!("tcp://127.0.0.1:{port}"), app, end)
+    });
+    let route = match &next_major {
+        Some((route, _, _)) => route,
+        None => tunnel.as_ref().map_or(&proxy.route, |(_, route)| route),
+    };
     b.call(
         "peer.addresses.set",
         json!({"identity": a.identity, "routes": [route]}),
@@ -313,7 +335,24 @@ fn setup_case(tag: &str, case: Case) -> Fx {
         a,
         b,
         proxy,
+        _next_major: next_major.map(|(_, app, end)| (app, end)),
     }
+}
+
+/// Another major version's ALPN at the host's direct route is not the
+/// host's answer: it came before step 1, from whatever answered there. The
+/// dial goes on to the relay, which carries the host.
+#[test]
+fn another_majors_alpn_on_a_direct_route_leaves_the_relay() {
+    let fx = setup_case(
+        "rfnm",
+        Case {
+            next_major_direct: true,
+            ..Case::default()
+        },
+    );
+    let first = nth_up(&fx.b, 0);
+    assert_eq!(first["route"]["kind"], "relay", "{first}");
 }
 
 fn wait_until(what: &str, mut f: impl FnMut() -> bool) {

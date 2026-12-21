@@ -575,6 +575,20 @@ pub fn route_rank(policy: &AddrPolicy, route: &LocalRoute) -> Option<usize> {
     route_way(policy, route).map(way_rank)
 }
 
+/// Whether `e` is another major version's ALPN at one address: before
+/// step 1 completed, so it says nothing of the pinned host and the search
+/// goes on with its other addresses and routes; it is the answer only when
+/// none connects.
+pub fn refused_at_alpn(e: &NetError) -> bool {
+    matches!(
+        e,
+        NetError::Version {
+            peer_minor: None,
+            ..
+        }
+    )
+}
+
 /// Whether `e` is a host refusing the route it was reached on, and only
 /// that route (`ROUTE_NOT_ALLOWED`: its grant for this device does not
 /// allow that way). A dialer skips the route and tries its next one; the
@@ -1961,10 +1975,12 @@ where
                 Err(e) => last = Some(e),
             }
         }
-        if let Some(e) = step1.report() {
+        // Another major version's ALPN says more than a certificate
+        // failure or a later address's failure: an update is required.
+        if let Some(e) = version {
             return Err(e);
         }
-        if let Some(e) = version {
+        if let Some(e) = step1.report() {
             return Err(e);
         }
         Err(last.unwrap_or_else(|| {

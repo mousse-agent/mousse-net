@@ -41,6 +41,7 @@ use mousse_net_io::pipe::{
 use mousse_net_io::rng::{os_rng, random_bytes};
 use mousse_net_io::routes::{RoutesConfig, RoutesStore, Way};
 use mousse_net_io::store::{hex, short_id};
+use mousse_net_io::NetError;
 use mousse_net_io::{
     ApprovalRequest, Caller, DirectEvent, Host, HostConfig, HostEvent, ListenerKind, PortChoice,
     PreAuthSlot, SharedSigner,
@@ -380,25 +381,34 @@ pub fn served_routes(listen: &SharedListen) -> Vec<String> {
 
 /// Run step 1 and step 2 on an inbound pipe that holds `slot` and came in
 /// on `way`; the host keeps the place until the connection is live or
-/// closed. `None` if it was refused.
+/// closed. The error if it was refused before a connection started (it is
+/// logged).
 async fn accept_holding<P: Pipe>(
     host: &Host,
     pipe: P,
     addr: SocketAddr,
     slot: PreAuthSlot,
     way: NetWay,
-) -> Option<mousse_net_io::Connection> {
+) -> Result<mousse_net_io::Connection, NetError> {
     let conn = match host.accept_admitted(pipe, slot, way).await {
         Ok(conn) => conn,
         Err(e) => {
             log_refused(format!("{addr}: {e}"));
-            return None;
+            return Err(e);
         }
     };
-    // Bounded: the handshake by HANDSHAKE_TIMEOUT_MS, step 2 by
-    // JOIN_PROOF_WAIT_MS and the invitation's own limits.
+    // The caller's `HELLO` first (step 2 waits for it), within
+    // INBOUND_HELLO_WAIT_MS; then step 2, bounded by JOIN_PROOF_WAIT_MS
+    // and the invitation's own limits.
+    let wait = crate::limits::ms(crate::limits::helper().inbound_hello_wait_ms());
+    if tokio::time::timeout(wait, conn.hello_minor())
+        .await
+        .is_err()
+    {
+        conn.close(ErrorCode::ProtocolError);
+    }
     let _ = conn.settled(true).await;
-    Some(conn)
+    Ok(conn)
 }
 
 /// The bind plan split into the addresses the helper binds and the front
@@ -1060,8 +1070,14 @@ async fn ws_connection(
             }
         },
     };
-    let Some(conn) = accept_holding(&host, pipe, addr, slot, NetWay::Tunnel).await else {
-        return;
+    let conn = match accept_holding(&host, pipe, addr, slot, NetWay::Tunnel).await {
+        Ok(conn) => conn,
+        Err(e) => {
+            if let Some(app) = &app {
+                app.inbound_refused(&e, None);
+            }
+            return;
+        }
     };
     match app {
         Some(app) => {
@@ -1093,10 +1109,13 @@ async fn app_connection(
     // socket): a check's class map names its port.
     let local = local.or_else(|| pipe.local_addr().ok());
     let way = tcp_way(addr, local);
-    if let Some(conn) = accept_holding(&host, pipe, addr, slot, way).await {
-        if let Some(no) = app.inbound(conn, RouteKind::Tcp, Some(addr), local).await {
-            app.close_with_socket(no, closing);
+    match accept_holding(&host, pipe, addr, slot, way).await {
+        Ok(conn) => {
+            if let Some(no) = app.inbound(conn, RouteKind::Tcp, Some(addr), local).await {
+                app.close_with_socket(no, closing);
+            }
         }
+        Err(e) => app.inbound_refused(&e, Some(addr)),
     }
 }
 
@@ -1108,7 +1127,7 @@ async fn handle_connection(
     mut closing: watch::Receiver<bool>,
 ) {
     let way = tcp_way(addr, pipe.local_addr().ok());
-    let Some(conn) = accept_holding(&host, pipe, addr, slot, way).await else {
+    let Ok(conn) = accept_holding(&host, pipe, addr, slot, way).await else {
         return;
     };
     // The socket that accepted it closing ends it too.
@@ -1577,6 +1596,7 @@ async fn app_control_session(
             Ok(conn) => conn,
             Err(e) => {
                 print_line(format!("refused pipe: {e}"));
+                app.inbound_refused(&e, None);
                 return;
             }
         };

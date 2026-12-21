@@ -310,6 +310,7 @@ count as unknown names.
 | --- | --- |
 | `MOUSSE_NET_TEST_EXTRA_ROOT` | A DER certificate file the outer `wss` TLS trusts besides the platform's roots, for a test tunnel stand-in (Phase 1b §4.2). Nothing is installed in an OS store. |
 | `MOUSSE_NET_TEST_HELLO_MINOR` | The helper speaks this older newest minor version (down to the build's oldest minor, or this one alone below that), as a peer from before it does; a current peer refuses one below the oldest minor at `HELLO`. A value at or above the build's own is ignored (wire.md 2). |
+| `MOUSSE_NET_TEST_ALPN_MAJOR` | The helper offers and accepts this major version's TLS ALPN (`mousse/<n>`), as a build of that major version does; a current peer's handshake with it fails at the ALPN and both report it as a version refusal (wire.md 2). |
 | `MOUSSE_NET_TEST_HELLO_MAJOR` | The helper names this major version in its `HELLO`, as a peer of another major version does past the ALPN; a current peer refuses it at `HELLO` (wire.md 2). |
 | `MOUSSE_NET_TEST_CLASS_MAP` | Maps loopback ports to address classes, so checks can stand in for tailnet and public routes (Phase 1b §1.2): `<port>=<class>` entries (`lan`, `tailnet` or `public`) separated by commas, plus an optional `*=<class>` for every loopback port the map leaves out (otherwise `lan`). An inbound loopback connection takes the class of the listener port it arrived on when the map names that port. |
 | `MOUSSE_NET_SSH_BIN` | The `ssh` client to run instead of the system's (Phase 1b §3.1). |

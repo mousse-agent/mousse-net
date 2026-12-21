@@ -1739,6 +1739,51 @@ async fn not_mousse() -> NotMousse {
     NotMousse { addr, taken, task }
 }
 
+/// A loopback port where a build of the next major version answers: its
+/// TLS offers and accepts only `mousse/2`.
+#[cfg(debug_assertions)]
+async fn next_major() -> NotMousse {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let taken = Arc::new(AtomicUsize::new(0));
+    let counted = taken.clone();
+    let clock = Arc::new(mousse_net_io::ManualClock::new());
+    let cert = mousse_net_io::certs::CertManager::new(new_signer(), clock.clone())
+        .current()
+        .unwrap();
+    let task = tokio::spawn(async move {
+        while let Ok((sock, _)) = l.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let policy = mousse_net_io::TlsPolicy::default().with_alpn(b"mousse/2");
+            let _ = mousse_net_io::tls::accept(sock, &cert, clock.clone(), policy).await;
+        }
+    });
+    NotMousse { addr, taken, task }
+}
+
+/// A Mousse of another major version at an address the dial tried says
+/// "needs update", over "not Mousse" and "unreachable" at others.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn another_major_at_an_address_tells_the_person_to_update() {
+    let closed = closed_port().await;
+    let junk = not_mousse().await;
+    let next = next_major().await;
+    for answer in [vec![next.addr], vec![junk.addr, next.addr, closed]] {
+        let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());
+        let joiner = Joiner::resolving(records.clone(), StubResolver::answering(&answer));
+        let joined = within("the failure", join_name(&joiner, "ABCD-EFGH-JKMN").finish())
+            .await
+            .unwrap();
+        assert_eq!(
+            joined.dial,
+            Some(mousse_net_io::DirectDialFailure::NeedsUpdate),
+            "{answer:?}"
+        );
+        assert_eq!(ledger(records.as_ref(), "ABCD-EFGH-JKMN"), None);
+    }
+}
+
 /// Join `name` (port 47100) with `code` through `joiner`'s resolver.
 fn join_name(joiner: &Joiner, code: &str) -> DirectJoin {
     joiner

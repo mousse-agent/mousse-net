@@ -183,3 +183,57 @@ fn an_agreed_hello_clears_the_refusal_without_authorization() {
     });
     assert!(a.events("conn.up").is_empty(), "{:?}", a.events("conn.up"));
 }
+
+/// A host of another major version fails the TLS handshake at the ALPN,
+/// before any `HELLO`. Both sides still tell the app "update required":
+/// B's dial answers `unsupported_version` (no `peer_minor`: none was read),
+/// its keeper's `dial.failed` says `unsupported_version`, B keeps the
+/// refusal on A's row with `peer_minor` null, and A, which cannot know B's
+/// identity yet, raises `peer.incompatible` with none. Once A updates, the
+/// keeper connects and the refusal is gone.
+#[test]
+fn another_majors_alpn_reaches_the_app_as_update_required() {
+    let (ae, be) = (Endpoint::init("vla"), Endpoint::init("vlb"));
+    let next = [("MOUSSE_NET_TEST_ALPN_MAJOR", Path::new(OTHER_MAJOR))];
+    let mut a = ae.app_raw("hostA", &[], 0, &next);
+    let port = a.hello()["port"].as_u64().unwrap() as u16;
+    let hello = a.call("hello", json!({"proto": [1, 2]}));
+    let route = hello["routes"][0].as_str().unwrap().to_owned();
+    let mut b = be.app(
+        "peerB",
+        &[
+            ("KEEP_RETRY_FIRST_MS", "100"),
+            ("KEEP_RETRY_MAX_MS", "1500"),
+        ],
+    );
+    b.hello();
+    trust(&mut a, &mut b, &[&route]);
+    let a_id = a.identity.clone();
+
+    let (first, _) = nth_refused(&b, 0);
+    assert!(first.get("peer_minor").is_none(), "{first}");
+
+    let raised = a.event("peer.incompatible", |m| m["identity"].is_null());
+    assert!(raised["peer_minor"].is_null(), "{raised}");
+
+    let kept = peer_of(&mut b, &a_id)["version_refusal"].clone();
+    assert!(kept.is_object(), "{kept}");
+    assert!(kept["peer_minor"].is_null(), "{kept}");
+    assert_eq!(
+        kept["local_minor"],
+        mousse_net_core::PROTOCOL_MINOR_VERSION,
+        "{kept}"
+    );
+
+    let again = b.request("dial", json!({"identity": a_id}));
+    assert_eq!(again["error"], "unsupported_version", "{again}");
+    assert_eq!(again["why"], "unsupported_version", "{again}");
+    assert!(again.get("peer_minor").is_none(), "{again}");
+
+    a.kill();
+    let mut a = ae.app_with("hostA", &[], port, None);
+    a.hello();
+    wait_outbound(&b, &a_id, 0);
+    let cleared = peer_of(&mut b, &a_id)["version_refusal"].clone();
+    assert!(cleared.is_null(), "{cleared}");
+}

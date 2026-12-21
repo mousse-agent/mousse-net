@@ -696,6 +696,12 @@ impl App {
         self.shared.event(value);
     }
 
+    /// An inbound connection failed before it was announced: see
+    /// [`Shared::inbound_refused`].
+    pub fn inbound_refused(&self, e: &NetError, from: Option<std::net::SocketAddr>) {
+        self.shared.inbound_refused(e, from);
+    }
+
     /// Close every connection the channel opened (the host closes its own).
     pub fn close_all(&self) {
         let core = lock(&self.shared.core);
@@ -811,6 +817,49 @@ impl Shared {
                 "ev": "peer.incompatible",
                 "identity": hex(identity.as_bytes()),
                 "peer_minor": seen.peer_minor,
+            }));
+        }
+    }
+
+    /// A dial to the paired device `pin` ended at another major version's
+    /// TLS ALPN, at every way it tried: kept as the device's refusal for
+    /// version, with no peer minor (no `HELLO` was read), as a `HELLO`
+    /// refusal is kept.
+    fn alpn_refused(&self, pin: &IdentityPublicKey) {
+        let kept = self.refusals.note(
+            pin,
+            None,
+            mousse_net_io::conn::local_minor(),
+            crate::peer::now_secs(),
+            tokio::time::Instant::now(),
+        );
+        if kept {
+            applog::line(format!(
+                "{} speaks another major version: no common ALPN",
+                short_id(pin)
+            ));
+        }
+    }
+
+    /// An inbound connection was refused at the TLS ALPN: a device of
+    /// another major version, whose identity is not known yet (its
+    /// certificate comes after the ALPN). Raises `peer.incompatible` with
+    /// no identity, at most once per `PEER_INCOMPATIBLE_GAP_MS` for all such
+    /// devices together.
+    pub(crate) fn inbound_refused(&self, e: &NetError, from: Option<std::net::SocketAddr>) {
+        if !mousse_net_io::caller::refused_at_alpn(e) {
+            return;
+        }
+        let gap = crate::limits::ms(self.limits.peer_incompatible_gap_ms());
+        if self
+            .refusals
+            .take_unknown_turn(crate::peer::now_secs(), gap)
+        {
+            self.event(json!({
+                "ev": "peer.incompatible",
+                "identity": null,
+                "peer_minor": null,
+                "from": from.map(|a| a.ip().to_string()),
             }));
         }
     }

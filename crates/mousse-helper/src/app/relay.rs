@@ -962,6 +962,7 @@ async fn accept_incoming_with_source(
         Ok(conn) => conn,
         Err(e) => {
             applog::line(format!("refused a relay circuit: {e}"));
+            shared.inbound_refused(&e, None);
             return;
         }
     };
@@ -2364,16 +2365,21 @@ pub async fn setup_leg(
 /// Whether `e`, from a relayed pipe that passed step 1, is the pinned
 /// host's own refusal of this device: a `GOAWAY` inside the peer TLS that
 /// says `NOT_AUTHORIZED`, `GRANT_REVOKED` or `UNSUPPORTED_VERSION`, or a
-/// version refusal. No other address or route changes it.
+/// version refusal at `HELLO`. No other address or route changes it.
+/// Another major version's ALPN is not one: it came before step 1, from
+/// whatever answered at that address
+/// ([`mousse_net_io::caller::refused_at_alpn`]).
 /// `ROUTE_NOT_ALLOWED` is not one: the host refuses only the relay way,
 /// and the dial goes on with its other routes.
 pub fn host_refused(e: &NetError) -> bool {
     matches!(
         e,
-        NetError::Version { .. }
-            | NetError::Closed(CloseReason::Peer(
-                ErrorCode::NotAuthorized | ErrorCode::GrantRevoked | ErrorCode::UnsupportedVersion
-            ))
+        NetError::Version {
+            peer_minor: Some(_),
+            ..
+        } | NetError::Closed(CloseReason::Peer(
+            ErrorCode::NotAuthorized | ErrorCode::GrantRevoked | ErrorCode::UnsupportedVersion
+        ))
     )
 }
 
@@ -3542,6 +3548,14 @@ mod tests {
         assert!(!host_refused(&peer(ErrorCode::RouteNotAllowed)));
         assert!(host_refused(&peer(ErrorCode::NotAuthorized)));
         assert!(host_refused(&peer(ErrorCode::GrantRevoked)));
+        // Another major version's ALPN came before step 1, from whatever
+        // answered there: one address's answer, not the host's.
+        let alpn = || NetError::Version {
+            reason: CloseReason::Peer(ErrorCode::UnsupportedVersion),
+            peer_minor: None,
+        };
+        assert!(!host_refused(&alpn()));
+        assert!(matches!(step1_failure(alpn()), Attempt::Answer(_)));
     }
 
     #[test]

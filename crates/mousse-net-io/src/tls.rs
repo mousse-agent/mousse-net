@@ -65,12 +65,13 @@ pub struct TlsPolicy {
 }
 
 impl TlsPolicy {
-    /// The policy for `limits`.
+    /// The policy for `limits`. A debug build with [`TEST_ALPN_MAJOR_VAR`]
+    /// set offers that major version's ALPN instead, as a build of it does.
     pub fn from_limits(limits: &Limits) -> Self {
         Self {
             skew_secs: limits.core().clock_skew_secs(),
             handshake_timeout: ms(limits.io().handshake_timeout_ms()),
-            alpn: ALPN,
+            alpn: local_alpn(),
         }
     }
 
@@ -86,6 +87,33 @@ impl Default for TlsPolicy {
     fn default() -> Self {
         Self::from_limits(&Limits::DEFAULT)
     }
+}
+
+/// The variable that makes a debug build offer and accept another major
+/// version's ALPN (`mousse/<n>`), as a build of that major version does
+/// (tests only; release builds ignore it).
+pub const TEST_ALPN_MAJOR_VAR: &str = "MOUSSE_NET_TEST_ALPN_MAJOR";
+
+/// [`ALPN`], or in a debug build with [`TEST_ALPN_MAJOR_VAR`] set, that
+/// major version's.
+fn local_alpn() -> &'static [u8] {
+    #[cfg(debug_assertions)]
+    {
+        static TEST: std::sync::OnceLock<Option<&'static [u8]>> = std::sync::OnceLock::new();
+        let test = TEST.get_or_init(|| {
+            let major = std::env::var(TEST_ALPN_MAJOR_VAR)
+                .ok()?
+                .parse::<u64>()
+                .ok()?;
+            Some(Box::leak(
+                format!("mousse/{major}").into_bytes().into_boxed_slice(),
+            ))
+        });
+        if let Some(alpn) = test {
+            return alpn;
+        }
+    }
+    ALPN
 }
 
 /// The groups a native endpoint offers, in order.
