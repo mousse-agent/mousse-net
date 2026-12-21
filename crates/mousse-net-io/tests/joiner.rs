@@ -482,6 +482,50 @@ async fn a_names_addresses_report_their_most_telling_failure() {
     stranger.stop().await;
 }
 
+/// The same with a silent second address: the try runs out of its time
+/// there, and the wrong key its first address showed is still what it
+/// reports, not the timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_names_wrong_key_outlasts_a_silent_address_timing_out() {
+    struct Fixed(Vec<std::net::SocketAddr>);
+    impl mousse_net_io::pipe::Resolver for Fixed {
+        fn resolve<'a>(&'a self, _: &'a str, _: u16) -> mousse_net_io::pipe::ResolveFuture<'a> {
+            let answer = self.0.clone();
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+    let stranger = TestHost::start(new_signer()).await;
+    // Takes the connection and never answers.
+    let silent = tokio::net::TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let silent_addr = silent.local_addr().unwrap();
+    let held = tokio::spawn(async move {
+        let mut socks = Vec::new();
+        while let Ok((sock, _)) = silent.accept().await {
+            socks.push(sock);
+        }
+    });
+    let limits = mousse_net_io::Limits::DEFAULT
+        .with_overrides(&[("DIAL_TIMEOUT_MS", 1_000)])
+        .unwrap();
+    let mut caller = Caller::new(
+        new_signer(),
+        Arc::new(mousse_net_io::ManualClock::new()),
+        limits,
+    );
+    caller.use_resolver(Arc::new(Fixed(vec![stranger.addr, silent_addr])));
+    let name = parse_route(&format!("tcp://desk.test:{}", stranger.addr.port())).unwrap();
+    let pin = new_signer().public_key();
+    let err = within("dial", caller.dial_candidates(&[name], pin))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, NetError::PeerCertificate(CertError::PinMismatch)),
+        "{err:?}"
+    );
+    held.abort();
+    stranger.stop().await;
+}
+
 /// A way the host refused (`ROUTE_NOT_ALLOWED`) and then another major
 /// version's ALPN on the next way: the version refusal is reported, not the
 /// earlier refused way.

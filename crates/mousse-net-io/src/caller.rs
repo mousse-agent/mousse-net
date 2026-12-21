@@ -503,29 +503,37 @@ pub struct Found {
 type Tried = (LocalRoute, Result<Passed, NetError>);
 
 impl Dialing {
-    /// One try: each address of `route` in turn, until one passes step 1.
-    /// `targets` are its addresses when the search resolved them already.
+    /// One try: each address of `route` in turn, until one passes step 1,
+    /// all within `within`. `targets` are its addresses when the search
+    /// resolved them already. Past `within` the try ends with `timeout`,
+    /// ranked with what its addresses gave before it.
     async fn attempt(
         &self,
         route: &LocalRoute,
         targets: Option<Targets>,
+        within: Duration,
+        timeout: &'static str,
     ) -> Result<Passed, NetError> {
+        let deadline = tokio::time::Instant::now() + within;
         let targets = match targets {
             Some(targets) => targets,
-            None => self.opener.targets(route).await?,
+            None => tokio::time::timeout_at(deadline, self.opener.targets(route))
+                .await
+                .unwrap_or(Err(NetError::Timeout(timeout)))?,
         };
         // The most telling of the addresses' failures ([`NetError::telling`]):
-        // a name's later address that did not answer hides no earlier one's
-        // wrong key or version refusal.
+        // a name's later address that did not answer, or did not answer in
+        // time, hides no earlier one's wrong key or version refusal.
         let mut found = None;
         for (addr, class) in targets {
             let tried = async {
                 let pipe = self.opener.open(route, addr).await?;
                 tls::connect(pipe, &self.own, self.pin, self.clock.clone(), self.tls).await
             };
-            match tried.await {
-                Ok((stream, handshake)) => return Ok((stream, handshake, class)),
-                Err(e) => found = Some(NetError::more_telling(found, e)),
+            match tokio::time::timeout_at(deadline, tried).await {
+                Ok(Ok((stream, handshake))) => return Ok((stream, handshake, class)),
+                Ok(Err(e)) => found = Some(NetError::more_telling(found, e)),
+                Err(_) => return Err(NetError::more_telling(found, NetError::Timeout(timeout))),
             }
         }
         Err(found.unwrap_or_else(|| NetError::Refused(format!("{route}: no address"))))
@@ -1610,9 +1618,7 @@ where
             opener: self.opener.clone(),
         };
         let within = self.opener.within(route.kind());
-        let (stream, _, _) = tokio::time::timeout(within, dialing.attempt(route, None))
-            .await
-            .unwrap_or(Err(NetError::Timeout("route test")))?;
+        let (stream, _, _) = dialing.attempt(route, None, within, "route test").await?;
         drop(stream);
         Ok(started.elapsed())
     }
@@ -1853,9 +1859,9 @@ where
                     let within = dialing.opener.within(route.kind());
                     let d = dialing.clone();
                     let handle = tries.spawn(async move {
-                        let result = tokio::time::timeout(within, d.attempt(&route, targets))
-                            .await
-                            .unwrap_or(Err(NetError::Timeout("candidate address")));
+                        let result = d
+                            .attempt(&route, targets, within, "candidate address")
+                            .await;
                         (route, result)
                     });
                     kinds.insert(handle.id(), t);
