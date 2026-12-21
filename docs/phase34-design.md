@@ -1279,6 +1279,10 @@ only by a typed core constructor, `IdentityRecord::manifest`, so
 | 5 | expires at (at most `MOUSSE_NET_MANIFEST_LIFETIME_SECS` later) |
 | 6 | routes: array of at most `MANIFEST_ROUTES_MAX` = 4 of `{1: relay identity key (65), 2: endpoints (array of 1–4 `host:port` texts), 3: handle (32), 4: region (text, 0–32 bytes)}` |
 
+- A reader skips an endpoint text that is not `host:port` and a route
+  left with no endpoint (2026-12-21). Helpers before the relay dialer
+  also listed `wss://` fronts, and one such text must not cost a caller
+  the whole manifest. A `host:port` text must still be canonical.
 - It travels inside sessions on the engine stream `mousse-manifest`
   (§B.12) and, with Plus, in each pairing's directory slot. Callers keep
   the highest sequence they have seen from the pinned host, and refuse any

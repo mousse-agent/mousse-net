@@ -12,6 +12,11 @@
 //! | 5 | expires at |
 //! | 6 | routes: at most 4 of `{1: relay key (65), 2: endpoints (1–4 host:port texts), 3: handle (32), 4: region (0–32 bytes)}` |
 //!
+//! A reader skips an endpoint text that is not `host:port` (older helpers
+//! also listed `wss://` fronts) and a route left with none, so one such
+//! text never costs the whole manifest. A `host:port` text must still be
+//! canonical.
+//!
 //! The identity key signs it only through [`IdentityRecord::manifest`], so
 //! an [`IdentitySigner`](crate::identity::IdentitySigner) still never signs
 //! anything else. It travels as an [`Envelope`]. A caller keeps the highest
@@ -153,7 +158,9 @@ impl Manifest {
         ])))
     }
 
-    /// Read a record. Strict: canonical CBOR, every limit, no extra keys.
+    /// Read a record. Strict: canonical CBOR, every limit, no extra keys;
+    /// only endpoint texts that are not `host:port` are skipped (see the
+    /// module docs).
     pub fn decode(bytes: &[u8]) -> Result<Self, FieldError> {
         let mut f = Fields::decode(bytes)?;
         if f.text(1)? != MANIFEST_DOMAIN {
@@ -184,8 +191,13 @@ impl Manifest {
                 let Value::Text(t) = t else {
                     return Err(FieldError::Invalid(6));
                 };
+                // A form this reader does not dial (such as the `wss://`
+                // fronts older helpers listed) is skipped, so the rest of
+                // the signed manifest still counts.
+                let Some(e) = RelayEndpoint::parse(&t) else {
+                    continue;
+                };
                 // Written as read back: lower case, canonical.
-                let e = RelayEndpoint::parse(&t).ok_or(FieldError::Invalid(6))?;
                 if e.to_string() != t {
                     return Err(FieldError::Invalid(6));
                 }
@@ -197,6 +209,10 @@ impl Manifest {
                 return Err(FieldError::Invalid(6));
             }
             r.finish().map_err(|_| FieldError::Invalid(6))?;
+            // Nothing left to dial on this relay.
+            if endpoints.is_empty() {
+                continue;
+            }
             routes.push(ManifestRoute {
                 relay_key,
                 endpoints,
@@ -335,6 +351,83 @@ mod tests {
         };
         assert!(Manifest::decode(&swapped).is_err());
         assert!(Manifest::decode(&bytes).is_ok());
+    }
+
+    /// `sample`'s record with each route's endpoints written as `texts`, as
+    /// a helper that knew other endpoint forms (a `wss://` front) wrote them.
+    fn record_with(m: &Manifest, texts: &[&[&str]]) -> Vec<u8> {
+        let route = &m.routes[0];
+        let routes = texts
+            .iter()
+            .map(|texts| {
+                Value::Map(vec![
+                    (1, Value::Bytes(route.relay_key.as_bytes().to_vec())),
+                    (
+                        2,
+                        Value::Array(texts.iter().map(|t| Value::Text((*t).into())).collect()),
+                    ),
+                    (3, Value::Bytes(route.handle.to_vec())),
+                    (4, Value::Text(route.region.clone())),
+                ])
+            })
+            .collect();
+        cbor::encode(&Value::Map(vec![
+            (1, Value::Text(MANIFEST_DOMAIN.into())),
+            (2, Value::Bytes(m.host.as_bytes().to_vec())),
+            (3, Value::Uint(m.sequence)),
+            (4, Value::Uint(m.issued_at)),
+            (5, Value::Uint(m.expires_at)),
+            (6, Value::Array(routes)),
+        ]))
+    }
+
+    #[test]
+    fn endpoints_of_a_kind_this_reader_does_not_dial_are_skipped() {
+        let mut r = rng();
+        let (host, relay) = (SoftwareKey::generate(&mut r), SoftwareKey::generate(&mut r));
+        let m = sample(&host, &relay);
+        // As helpers before mousse-net 1c1c7b2 signed them: a WebSocket
+        // front next to the relay's own address, and a route behind a
+        // front only.
+        let record = IdentityRecord::new(
+            MANIFEST_DOMAIN,
+            record_with(
+                &m,
+                &[
+                    &["relay.example:443", "wss://front.example:443/relay-a"],
+                    &["wss://front.example:443/relay-b"],
+                ],
+            ),
+        );
+        let env = Manifest::seal(&record, host.sign(&record).unwrap());
+        let opened = Manifest::open(&env, &host.public_key()).unwrap();
+        assert_eq!(
+            opened, m,
+            "the front is skipped and the front-only route dropped"
+        );
+        // Only fronts: the manifest still opens, with no route.
+        let record = IdentityRecord::new(
+            MANIFEST_DOMAIN,
+            record_with(&m, &[&["wss://front.example:443/relay-a"]]),
+        );
+        let env = Manifest::seal(&record, host.sign(&record).unwrap());
+        assert!(Manifest::open(&env, &host.public_key())
+            .unwrap()
+            .routes
+            .is_empty());
+        // The limits still count every text, and a known form must still be
+        // canonical.
+        let five: &[&str] = &[
+            "relay.example:443",
+            "a.example:1",
+            "b.example:1",
+            "c.example:1",
+            "wss://f.example/x",
+        ];
+        assert!(Manifest::decode(&record_with(&m, &[five])).is_err());
+        assert!(Manifest::decode(&record_with(&m, &[&[]])).is_err());
+        assert!(Manifest::decode(&record_with(&m, &[&["Relay.example:443"]])).is_err());
+        assert!(Manifest::decode(&record_with(&m, &[&["relay.example:443", "x"]])).is_ok());
     }
 
     #[test]
