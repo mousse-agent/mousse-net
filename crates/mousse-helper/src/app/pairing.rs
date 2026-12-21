@@ -991,12 +991,10 @@ async fn join(
             ));
             // A link join stored its approvals with its completion record.
             if ticket.kind == InvitationKind::InPerson && !already {
-                let over = match &reached {
-                    JoinedVia::Local(reached) => reached.route.uri(),
-                    JoinedVia::Relay(route) => route.endpoint.destination(),
-                };
-                let added =
-                    mousse_net_core::route_select::added_at_pairing(&approved_routes, &over);
+                let added = mousse_net_core::route_select::added_at_pairing(
+                    &approved_routes,
+                    &reached.destination(),
+                );
                 store_ticket_approvals(&shared, &ticket, &added);
             }
             shared.forget_routes(&ticket.host_identity);

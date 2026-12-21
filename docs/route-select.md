@@ -35,7 +35,10 @@ replaces every separate flap memory.
   `peer.addresses.set`; on the phone, Enable on a listed route.
 - `peer.route.remove` (helper) and Remove (phone) leave a tombstone: no new
   manifest, pairing, learned address, browse result or restart brings that
-  route back. Setting it again is the only way back.
+  route back. Setting it again is the only way back, and so is pairing
+  again over it: a join that reaches the host on a removed route lifts
+  that route's tombstone (every other one stays), since the owner just
+  chose it, and the new pairing could otherwise never dial its host again.
 
 Direct QUIC is punched through a live relayed session, which is how both
 ends learn their public addresses. An added QUIC route therefore needs a

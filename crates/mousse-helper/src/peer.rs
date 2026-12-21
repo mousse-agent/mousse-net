@@ -254,6 +254,34 @@ pub(crate) enum JoinedVia {
     Relay(mousse_net_core::relay_endpoint::RelayRoute),
 }
 
+impl JoinedVia {
+    /// The route the join reached its host on, canonical, as approvals and
+    /// tombstones name it.
+    pub(crate) fn destination(&self) -> String {
+        match self {
+            JoinedVia::Local(reached) => reached.route.uri(),
+            JoinedVia::Relay(route) => route.endpoint.destination(),
+        }
+    }
+}
+
+/// A pairing reached its host over `over`: lift the owner's tombstone for
+/// that route, as setting it again does (`peer.addresses.set`). The owner
+/// confirmed this route by joining over it, so a route removed for the
+/// earlier pairing does not strand the new one. Every other removed route
+/// stays removed. Under the peers lock, with the pairing's own writes.
+fn lift_reached(
+    dir: &Path,
+    held: &PeersLock<'_>,
+    ticket: &Ticket,
+    over: &str,
+) -> Result<(), NetError> {
+    let identity = hex(ticket.host_identity.as_bytes());
+    ApprovalStore::in_dir(dir)
+        .lift_removed(held, &identity, &[over.to_owned()])
+        .map(|_| ())
+}
+
 /// Asks for the send-link code on the terminal.
 pub struct TypedCode;
 
@@ -448,11 +476,8 @@ pub async fn join(
         || true,
     )
     .await?;
-    let over = match &reached {
-        JoinedVia::Local(reached) => reached.route.uri(),
-        JoinedVia::Relay(route) => route.endpoint.destination(),
-    };
-    let approved = mousse_net_core::route_select::added_at_pairing(&approved, &over);
+    let approved =
+        mousse_net_core::route_select::added_at_pairing(&approved, &reached.destination());
     if !already_paired && !approved.is_empty() {
         store_approvals(&side.peers(), ticket, &approved)
             .map_err(|e| Failure::new(e.to_string(), "store"))?;
@@ -553,8 +578,9 @@ pub(crate) async fn join_routes<C: CodeEntry>(
         let joined = match (joined, &link) {
             (Ok((conn, outcome)), Some(link)) => {
                 let via_relay = matches!(route, JoinRoute::Relay { .. });
+                let over = reached.destination();
                 let (record, already) = match finish_link(
-                    caller, peers, ticket, &hint, link, via_relay, outcome, &wanted,
+                    caller, peers, ticket, &hint, &over, link, via_relay, outcome, &wanted,
                 ) {
                     Ok(done) => done,
                     Err(f) => {
@@ -585,6 +611,7 @@ pub(crate) async fn join_routes<C: CodeEntry>(
                     }
                     Err(e) => return Err(store(e)),
                 };
+                lift_reached(peers.dir(), &held, ticket, &reached.destination()).map_err(store)?;
                 held.update(|peers| {
                     let existing = peers
                         .iter()
@@ -728,6 +755,7 @@ fn finish_link(
     peers: &PeerStore,
     ticket: &Ticket,
     hint: &str,
+    over: &str,
     link: &LinkJoin<'_>,
     via_relay: bool,
     outcome: JoinOutcome,
@@ -802,6 +830,9 @@ fn finish_link(
         drop(held);
         return Err(removed_meanwhile(caller, &hash));
     }
+    // Before the completion record, so no replay of it can lift a
+    // tombstone the owner sets after this join.
+    lift_reached(peers.dir(), &held, ticket, over).map_err(store)?;
     // The pairing's number, and the tag's expiry from the PAIRED time.
     (link.prepare)(&held, now, done.relay.as_mut()).map_err(store)?;
     // Must-fail control: the pin is saved with no completion record first.

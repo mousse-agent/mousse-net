@@ -1053,9 +1053,28 @@ impl ApprovalStore {
         Ok(true)
     }
 
+    /// Lift the peer `identity`'s (hex) tombstones for `destinations`:
+    /// the owner paired with it again over one of them, which counts as
+    /// setting that route again. Returns whether one was lifted.
+    pub fn lift_removed(
+        &self,
+        held: &PeersLock<'_>,
+        identity: &str,
+        destinations: &[String],
+    ) -> Result<bool, NetError> {
+        self.update(held, |list| {
+            list.retain(|a| {
+                a.identity != identity
+                    || a.source != APPROVAL_SOURCE_REMOVED
+                    || !destinations.contains(&a.destination)
+            })
+        })
+    }
+
     /// Remove every approval for the peer `identity` (hex). Its tombstones
     /// stay: a route the owner removed stays removed if the peer is paired
-    /// again.
+    /// again, except the route that new pairing reached
+    /// ([`ApprovalStore::lift_removed`]).
     pub fn remove_identity(&self, _held: &PeersLock<'_>, identity: &str) -> Result<(), NetError> {
         let mut list = self.load()?;
         let before = list.len();
