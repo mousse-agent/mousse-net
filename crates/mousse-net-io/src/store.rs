@@ -175,7 +175,7 @@ pub fn write_atomic_checked(path: &Path, bytes: &[u8]) -> Result<(), WriteFailur
     }
 }
 
-fn store_err(path: &Path, e: std::io::Error) -> NetError {
+pub(crate) fn store_err(path: &Path, e: std::io::Error) -> NetError {
     NetError::Store(format!("{}: {e}", path.display()))
 }
 
@@ -190,13 +190,13 @@ fn open_lock(path: &Path) -> Result<File, NetError> {
 }
 
 /// Hold the lock file at `path`, waiting for any other holder.
-fn hold_lock(path: &Path) -> Result<File, NetError> {
+pub(crate) fn hold_lock(path: &Path) -> Result<File, NetError> {
     let file = open_lock(path)?;
     file.lock().map_err(|e| store_err(path, e))?;
     Ok(file)
 }
 
-fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, NetError> {
+pub(crate) fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, NetError> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
