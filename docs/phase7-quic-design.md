@@ -539,10 +539,10 @@ Then Phase 7 adds:
 | Revocation | removing a grant cancels armed attempts and closes QUIC paths |
 
 Privacy (`spec/privacy.md`, `spec/threat-model.md`): peers now learn each
-other's LAN and public addresses, which a relayed session hid. Only the
-owner's own devices punch (grants with role `owner`, enforced on both
-sides), so these addresses are shared only between devices of one
-person; there is no per-peer setting. The relay sees each
+other's LAN and public addresses, which a relayed session hid. A peer
+punches only when the `quic` way is allowed on both sides (the host's
+grant has `quic` in its `ways`, and neither side removed `quic://direct`),
+enforced on both sides; the grant's role plays no part. The relay sees each
 side's UDP source and which circuit probed; it never sees candidates and
 stores and logs no addresses. On-path observers see a QUIC flow with ALPN
 `mousse-quic/1`.

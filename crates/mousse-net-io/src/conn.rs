@@ -662,6 +662,8 @@ pub struct StreamReader {
     cmd: mpsc::UnboundedSender<Cmd>,
     ended: Option<Result<(), NetError>>,
     closing: watch::Receiver<bool>,
+    /// The connection's: once this side closed it, nothing more is read.
+    liveness: Arc<Liveness>,
     _permit: Arc<StreamPermit>,
     reset: watch::Receiver<Option<ErrorCode>>,
 }
@@ -686,6 +688,11 @@ impl StreamReader {
                 Ok(()) => Ok(None),
                 Err(e) => Err(clone_err(e)),
             };
+        }
+        if let Some(code) = self.liveness.cut_code() {
+            let end = NetError::Closed(CloseReason::Local(code));
+            self.ended = Some(Err(clone_err(&end)));
+            return Err(end);
         }
         let result = loop {
             {
@@ -715,6 +722,72 @@ impl StreamReader {
         };
         self.ended = Some(result);
         out
+    }
+
+    /// Wait until the bytes queued for [`StreamReader::read`] satisfy
+    /// `complete`, without taking any off the queue: a reader can check
+    /// whether it still wants them before it reads one. `complete` sees the
+    /// first `max` queued bytes at most. `false` if the stream ended (or was
+    /// read to its end) first.
+    pub async fn wait_queued(&self, max: usize, complete: impl Fn(&[u8]) -> bool) -> bool {
+        if self.ended.is_some() || self.liveness.cut_code().is_some() {
+            return false;
+        }
+        let mut seen = Vec::new();
+        loop {
+            {
+                let st = self.rx.lock();
+                seen.clear();
+                for chunk in &st.chunks {
+                    let take = chunk.len().min(max - seen.len());
+                    seen.extend_from_slice(&chunk[..take]);
+                    if seen.len() == max {
+                        break;
+                    }
+                }
+                if complete(&seen) {
+                    return true;
+                }
+                if st.end.is_some() {
+                    return false;
+                }
+            }
+            // `read` looks at the queue before it waits: a wake taken here
+            // is not one it misses.
+            self.rx.ready.notified().await;
+        }
+    }
+
+    /// Take the first `n` queued bytes off the stream, without waiting:
+    /// `None` (and nothing taken) unless that many are queued. Returns the
+    /// credit for them, as [`StreamReader::read`] does.
+    pub fn take_queued(&mut self, n: usize) -> Option<Vec<u8>> {
+        if self.ended.is_some() || self.liveness.cut_code().is_some() {
+            return None;
+        }
+        let mut st = self.rx.lock();
+        if st.chunks.iter().map(Vec::len).sum::<usize>() < n {
+            return None;
+        }
+        let admission = &self.rx.admission;
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            let want = n - out.len();
+            let Some(front) = st.chunks.front_mut() else {
+                break;
+            };
+            if front.len() <= want {
+                let chunk = st.chunks.pop_front().unwrap_or_default();
+                admission.sub_held(chunk.capacity() as u64 + RX_BUFFER_OVERHEAD);
+                out.extend_from_slice(&chunk);
+            } else {
+                out.extend(front.drain(..want));
+            }
+        }
+        drop(st);
+        admission.sub_queued(out.len() as u64);
+        let _ = self.cmd.send(Cmd::Release(self.id, out.len() as u64));
+        Some(out)
     }
 
     /// Wait until the connection starts closing (see
@@ -845,12 +918,30 @@ impl MuxStream {
 #[derive(Debug, Default)]
 struct Liveness {
     closing: AtomicBool,
-    gate: Mutex<()>,
+    /// This side asked to close ([`Connection::close`]): from then on no
+    /// stream is given or reads another byte, and the driver sends nothing
+    /// but the close.
+    cut: AtomicBool,
+    /// Held to mark, by a [`LivePermit`], and by the driver while it hands
+    /// bytes to a stream or a frame to the writer. Holds the code of the
+    /// close this side asked for.
+    gate: Mutex<Option<ErrorCode>>,
 }
 
 impl Liveness {
     /// Mark closing, once every permit held now is dropped.
     fn mark(&self) {
+        self.mark_with(None);
+    }
+
+    /// Mark closing because this side closes with `code`: once this
+    /// returns, the driver delivers nothing more to any stream, no stream
+    /// reads anything more, and the writer is handed only the close.
+    fn mark_close(&self, code: ErrorCode) {
+        self.mark_with(Some(code));
+    }
+
+    fn mark_with(&self, code: Option<ErrorCode>) {
         if self.is_set() {
             return;
         }
@@ -860,13 +951,26 @@ impl Liveness {
             self.closing.store(true, Ordering::SeqCst);
             return;
         }
-        let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(code) = code {
+            *gate = Some(code);
+            self.cut.store(true, Ordering::SeqCst);
+        }
         self.closing.store(true, Ordering::SeqCst);
     }
 
     /// Whether it is marked; never waits.
     fn is_set(&self) -> bool {
         self.closing.load(Ordering::SeqCst)
+    }
+
+    /// The code of the close this side asked for, if it did; never waits
+    /// unless it did.
+    fn cut_code(&self) -> Option<ErrorCode> {
+        if !self.cut.load(Ordering::SeqCst) {
+            return None;
+        }
+        *self.gate.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -875,7 +979,7 @@ impl Liveness {
 /// wait for it before the connection reads as closing. Hold one only for
 /// a short in-memory step, never across an `.await` or I/O.
 pub struct LivePermit<'a> {
-    _gate: MutexGuard<'a, ()>,
+    _gate: MutexGuard<'a, Option<ErrorCode>>,
 }
 
 #[derive(Default)]
@@ -1176,7 +1280,7 @@ impl Connection {
     /// Close with `code`. [`Connection::is_closing`] is true from now on.
     /// Waits for a [`LivePermit`] held elsewhere to be dropped.
     pub fn close(&self, code: ErrorCode) {
-        self.shutting.mark();
+        self.shutting.mark_close(code);
         let _ = self.cmd.send(Cmd::Close(code));
     }
 
@@ -1479,6 +1583,11 @@ impl Driver {
                 self.close(ErrorCode::CertExpired);
                 self.before_close.clear();
             }
+            // A close this side asked for takes effect before anything
+            // else is sent or delivered.
+            if let Some(code) = self.shutting.cut_code() {
+                self.close(code);
+            }
             if self.reason.is_some() || self.mux.is_closing() {
                 self.mark_closing();
             }
@@ -1494,6 +1603,14 @@ impl Driver {
                 }
             }
             if slot.is_some() {
+                // Under the gate a close of this side is marked under: one
+                // asked for before is applied first, so after it the writer
+                // is handed nothing but the close.
+                let liveness = self.shutting.clone();
+                let gate = liveness.gate.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(code) = *gate {
+                    self.close(code);
+                }
                 if let Some(frame) = self.next_frame() {
                     if let Some(tx) = slot.take() {
                         let challenge = frame.get(4) == Some(&frame_type::PING);
@@ -1502,6 +1619,7 @@ impl Driver {
                         self.writer_busy = true;
                     }
                 }
+                drop(gate);
             }
             self.release_blocked();
             self.sweep_permits();
@@ -2100,6 +2218,7 @@ impl Driver {
                 cmd: self.cmd_tx.clone(),
                 ended: None,
                 closing: self.closing.subscribe(),
+                liveness: self.shutting.clone(),
                 _permit: permit,
                 reset: reset_rx,
             },
@@ -2116,6 +2235,9 @@ impl Driver {
 
     fn process_inbound(&mut self, inbuf: &mut Vec<u8>) {
         loop {
+            if let Some(code) = self.shutting.cut_code() {
+                self.close(code);
+            }
             if self.mux.is_closing() {
                 inbuf.clear();
                 return;
@@ -2309,10 +2431,21 @@ impl Driver {
             MuxEvent::Data { stream, bytes } => {
                 let chunk = self.limits.rx_chunk;
                 let n = bytes.len() as u64;
+                // Under the gate a close of this side is marked under:
+                // after such a close nothing more reaches a stream.
+                let liveness = self.shutting.clone();
+                let gate = liveness.gate.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(code) = *gate {
+                    drop(gate);
+                    self.mux.discard(stream, n);
+                    self.close(code);
+                    return;
+                }
                 let delivered = self
                     .streams
                     .get(&stream.0)
                     .is_some_and(|tx| tx.rx.push(bytes, chunk));
+                drop(gate);
                 if !delivered {
                     self.mux.discard(stream, n);
                     if let Some(tx) = self.streams.remove(&stream.0) {

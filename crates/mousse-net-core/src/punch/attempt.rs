@@ -1146,6 +1146,12 @@ impl HostPunch {
         self.end_where(|a| a.info.grant == grant, AttemptEnd::GrantRemoved);
     }
 
+    /// Cancel one armed attempt (for example when its peer's `quic://direct`
+    /// route is removed on the host).
+    pub fn cancel(&mut self, attempt: PunchAttemptId) {
+        self.end_where(|a| a.info.attempt == attempt, AttemptEnd::Cancelled);
+    }
+
     /// A relayed connection closed: disarm the attempts offered on it.
     pub fn connection_closed(&mut self, conn: ConnectionId) {
         self.end_where(|a| a.info.conn == conn, AttemptEnd::ConnectionClosed);

@@ -629,8 +629,18 @@ impl App {
         }
         let shown = route_words(&fields["route"]);
         let conn_id = conn.conn_id();
+        // On a relayed session too old for direct QUIC, this side says so
+        // once, as the caller does when it skips the punch.
+        let quic_off = (fields["route"]["class"] == "relay")
+            .then(|| quic::minor_gate(&self.shared, &conn))
+            .flatten();
         let no = self.shared.add_conn(conn, true, fields).ok()?;
         applog::line(format!("connected {peer} (in) {shown} conn_id={conn_id}"));
+        if let Some(reason) = quic_off {
+            applog::line(format!(
+                "direct QUIC from {peer} is off: peer_minor_too_old ({reason})"
+            ));
+        }
         Some(no)
     }
 
@@ -1017,10 +1027,26 @@ impl Shared {
                 ));
                 return Err(Stale::Rerouted);
             }
+            let quic = fields.pointer("/route/kind").and_then(Value::as_str)
+                == Some(RouteKind::Quic.name());
             // Under the core lock `path.reopened` takes, so the app can
             // reopen this path as soon as it sees `conn.up`.
             let reopen = !inbound && self.caller.is_reopening(&conn);
             let conn = Arc::new(conn);
+            // A direct QUIC path, either way, only while the peer's policy
+            // allows it ([`quic::Quic::admit`]): a `quic://direct` removal
+            // either marks this path closing or is seen here.
+            if quic {
+                if let Err(denied) = self.quic.admit(&identity, &conn, inbound) {
+                    drop(core);
+                    conn.close(ErrorCode::RouteNotAllowed);
+                    applog::line(format!(
+                        "closed a new direct QUIC path with {}: {denied}",
+                        short_id(&identity)
+                    ));
+                    return Err(Stale::Rerouted);
+                }
+            }
             let no = core.next_conn;
             core.next_conn += 1;
             let gen = core.peer_gen.get(&identity).copied().unwrap_or(0);
@@ -1042,8 +1068,7 @@ impl Shared {
                     .or_else(|| fields.pointer("/route/destination"))
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                quic: fields.pointer("/route/kind").and_then(Value::as_str)
-                    == Some(RouteKind::Quic.name()),
+                quic,
                 net_gen: self.net_gen(),
                 gen,
             };
@@ -2153,17 +2178,10 @@ async fn conn_task(shared: Arc<Shared>, no: u64, conn: Arc<Connection>, inbound:
                     relay::KEYS_LABEL if inbound => {
                         tokio::spawn(relay::serve_keys(shared.clone(), conn.clone(), stream));
                     }
-                    // Direct QUIC (Phase 7): with the switch off the engine
-                    // refuses it.
-                    mousse_net_core::punch::PUNCH_LABEL
-                        if inbound && quic::takes_punch(&shared, &conn) =>
-                    {
-                        let (shared, conn) = (shared.clone(), conn.clone());
-                        tokio::spawn(async move {
-                            if let Some(puncher) = shared.quic.puncher() {
-                                puncher.serve_punch(&shared.host, &conn, stream).await;
-                            }
-                        });
+                    // Direct QUIC (Phase 7): the puncher answers or refuses
+                    // it, and a refusal is logged with its reason.
+                    mousse_net_core::punch::PUNCH_LABEL if inbound => {
+                        quic::serve_punch(&shared, conn.clone(), stream);
                     }
                     _ => shared.engine.on_stream(conn.clone(), inbound, stream),
                 }

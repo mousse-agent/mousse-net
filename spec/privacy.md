@@ -180,38 +180,43 @@ A session that starts through a relay may move to a direct QUIC path
   the other its candidates: its LAN addresses and, once relay observation
   is on, the public address the relay saw. A relayed session hid these. A
   successful punch also shows each side the other's UDP source.
-- **Who may learn them: the owner's own devices.** Direct QUIC is on by
-  default and used whenever it works; it is not a setting. Owner devices
-  learn each other's public and LAN addresses when they go direct. That
-  is acceptable because both ends are the same person's devices, and the
-  relay that observes the public address is run by the user or by
-  Mousse, which already sees that address on every relayed connection.
-  Only grants with role `owner` punch, on both sides: a caller offers
-  only to hosts where its grant is `owner`, and a host refuses
-  `mousse-punch` (`REFUSED_STREAM`) on any other grant, so no candidate
-  reaches a non-owner peer (a Teams member, a viewer) and its session
-  stays relayed. There is no per-peer "connect directly" setting. The
-  helper's `MOUSSE_NET_QUIC=0` is an emergency kill switch, not a user
-  setting: with it no UDP socket is opened and `mousse-punch` streams are
-  refused for every peer.
+- **Who may learn them: devices with `quic` allowed on both sides.**
+  Direct QUIC is on by default over any approved relay (Mousse-hosted or
+  self-hosted) and is gated by each device's allowed `ways` including
+  `quic` and neither side having removed `quic://direct`. The grant's
+  role plays no part, and Mousse Plus is not needed. Both ends learn each other's public and LAN
+  addresses when they go direct; the relay that observes the public
+  address is run by the user or by Mousse, which already sees that
+  address on every relayed connection. Before sending any candidates, a
+  caller waits for the host to confirm readiness on `mousse-punch`; if
+  the host's grant omits `quic` or the host removed `quic://direct`, the
+  host resets `mousse-punch` (`REFUSED_STREAM`) and never reads a
+  candidate, keeping the session relayed. Both sides check again after
+  that confirmation, so a permission taken away meanwhile also stops the
+  punch before any candidate is read. Neither side punches on a
+  session below wire minor 7; a host refuses `mousse-punch` there unread. Any grant without `quic` in
+  its `ways` (or any device that removed `quic://direct`) neither sends
+  nor accepts punches. The helper's `MOUSSE_NET_QUIC=0` is an emergency
+  kill switch, not a user setting: with it no UDP socket is opened and
+  `mousse-punch` streams are refused for every peer.
 - **LAN addresses without a LAN listener.** A device offers its LAN
-  addresses to owner peers even when its TCP listener is on loopback only
-  or the `routes.json` `lan` route is off: those settings decide what TCP
-  listens on and what mDNS advertises, not punching. Only interfaces that
-  are up with a private, non-link-local address are offered. The setting
-  that turns the local network off for direct QUIC is the helper's
-  `MOUSSE_NET_QUIC_LAN` (1 by default; 0 offers no LAN address and pings
-  no peer LAN candidate); with `MOUSSE_NET_QUIC=0` nothing is offered at
-  all.
+  addresses to peers allowed to punch even when its TCP listener is on
+  loopback only or the `routes.json` `lan` route is off: those settings
+  decide what TCP listens on and what mDNS advertises, not punching.
+  Only interfaces that are up with a private, non-link-local address are
+  offered. The setting that turns the local network off for direct QUIC
+  is the helper's `MOUSSE_NET_QUIC_LAN` (1 by default; 0 offers no LAN
+  address and pings no peer LAN candidate); with `MOUSSE_NET_QUIC=0`
+  nothing is offered at all.
 - **Global IPv6 addresses.** With an IPv6 socket, a device also offers
-  owner peers up to 2 of its global IPv6 addresses, temporary (privacy)
-  ones first where the OS says which they are, so a stable address that
-  can identify the device over time is offered only when no temporary one
-  is up (on systems that don't mark temporary addresses, it may be
-  offered). Link-local, ULA, loopback and multicast addresses are never
-  offered. These need no relay observation and don't follow
-  `MOUSSE_NET_QUIC_LAN`; `MOUSSE_NET_QUIC=0` and the owner-only rule
-  apply to them as to every candidate.
+  peers allowed to punch up to 2 of its global IPv6 addresses, temporary
+  (privacy) ones first where the OS says which they are, so a stable
+  address that can identify the device over time is offered only when no
+  temporary one is up (on systems that don't mark temporary addresses, it
+  may be offered). Link-local, ULA, loopback and multicast addresses are
+  never offered. These need no relay observation and don't follow
+  `MOUSSE_NET_QUIC_LAN`; `MOUSSE_NET_QUIC=0` and the `quic`-way opt-out
+  rules apply to them as to every candidate.
 - **Pings on a colliding subnet.** A peer's LAN candidate is pinged when
   it is on the subnet of one of this device's interfaces. On a network
   that reuses the same private range (a café on `192.168.1.0/24` while the

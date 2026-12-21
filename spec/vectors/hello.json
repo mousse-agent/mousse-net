@@ -1,38 +1,38 @@
 {
   "cases": [
     {
-      "connection": 6,
+      "connection": 7,
       "local": {
         "major": 1,
-        "minor": 6,
+        "minor": 7,
         "oldest_minor": 6
       },
       "name": "same_version",
       "peer": {
         "major": 1,
-        "minor": 6
+        "minor": 7
       },
-      "result": 6
+      "result": 7
     },
     {
-      "connection": 6,
+      "connection": 7,
       "local": {
         "major": 1,
-        "minor": 6,
+        "minor": 7,
         "oldest_minor": 6
       },
       "name": "peer_newer_minor",
       "peer": {
         "major": 1,
-        "minor": 7
+        "minor": 8
       },
-      "result": 6
+      "result": 7
     },
     {
-      "connection": 6,
+      "connection": 7,
       "local": {
         "major": 1,
-        "minor": 6,
+        "minor": 7,
         "oldest_minor": 6
       },
       "name": "peer_much_newer_minor",
@@ -40,13 +40,13 @@
         "major": 1,
         "minor": 9
       },
-      "result": 6
+      "result": 7
     },
     {
       "connection": 6,
       "local": {
         "major": 1,
-        "minor": 6,
+        "minor": 7,
         "oldest_minor": 6
       },
       "name": "peer_oldest_minor",
@@ -60,7 +60,7 @@
       "connection": "close:unsupported_version",
       "local": {
         "major": 1,
-        "minor": 6,
+        "minor": 7,
         "oldest_minor": 6
       },
       "name": "peer_below_oldest_minor",
@@ -74,7 +74,7 @@
       "connection": "close:unsupported_version",
       "local": {
         "major": 1,
-        "minor": 6,
+        "minor": 7,
         "oldest_minor": 6
       },
       "name": "peer_two_below_oldest_minor",
@@ -88,7 +88,7 @@
       "connection": "close:unsupported_version",
       "local": {
         "major": 1,
-        "minor": 6,
+        "minor": 7,
         "oldest_minor": 6
       },
       "name": "peer_minor_0",
@@ -102,7 +102,7 @@
       "connection": 6,
       "local": {
         "major": 1,
-        "minor": 7,
+        "minor": 8,
         "oldest_minor": 6
       },
       "name": "newer_build_peer_oldest",
@@ -116,7 +116,7 @@
       "connection": "close:unsupported_version",
       "local": {
         "major": 1,
-        "minor": 7,
+        "minor": 8,
         "oldest_minor": 6
       },
       "name": "newer_build_peer_below_oldest",
@@ -130,13 +130,13 @@
       "connection": "close:unsupported_version",
       "local": {
         "major": 1,
-        "minor": 6,
+        "minor": 7,
         "oldest_minor": 6
       },
       "name": "peer_major_2",
       "peer": {
         "major": 2,
-        "minor": 6
+        "minor": 7
       },
       "result": "close:unsupported_version"
     },
@@ -144,7 +144,7 @@
       "connection": "close:unsupported_version",
       "local": {
         "major": 1,
-        "minor": 6,
+        "minor": 7,
         "oldest_minor": 6
       },
       "name": "peer_major_0",
@@ -226,23 +226,23 @@
     }
   ],
   "description": "HELLO version negotiation (spec wire.md, \"Versions\"). `local` is what the receiving side speaks (its newest and oldest minor version), `peer` is the HELLO it received. A build speaks its major version from its oldest minor (6, the oldest wire format the code carries) to its newest: peers with the same major and a minor from the oldest on connect at the lower minor; an older minor or a different major closes with `UNSUPPORTED_VERSION`. `result` is the minor version from the receiving side's own range (steps 1 to 4), or the close code. `connection` is what the connection does after `peer_accepts` (which accepts any agreed minor within the same major). `this_build` is what this mousse-net-core build speaks; `hello` is its HELLO. `repeated`: several HELLOs arrive on one connection, as control-message bytes, in order. Only the first counts; each later one is `ignored`, whatever it holds. `agreed` is the connection's minor version at the end (null if the first HELLO closed it).",
-  "hello": "a3000101010206",
+  "hello": "a3000101010207",
   "repeated": [
     {
-      "agreed": 6,
+      "agreed": 7,
       "hellos": [
         {
-          "control": "a3000101010206",
-          "result": 6
+          "control": "a3000101010207",
+          "result": 7
         },
         {
-          "control": "a3000101010206",
+          "control": "a3000101010207",
           "result": "ignored"
         }
       ],
       "local": {
         "major": 1,
-        "minor": 6,
+        "minor": 7,
         "oldest_minor": 6
       },
       "name": "second_hello_same"
@@ -267,11 +267,11 @@
       "name": "second_hello_other_minor"
     },
     {
-      "agreed": 6,
+      "agreed": 7,
       "hellos": [
         {
-          "control": "a3000101010206",
-          "result": 6
+          "control": "a3000101010207",
+          "result": 7
         },
         {
           "control": "a3000101020200",
@@ -280,7 +280,7 @@
       ],
       "local": {
         "major": 1,
-        "minor": 6,
+        "minor": 7,
         "oldest_minor": 6
       },
       "name": "second_hello_other_major"
@@ -293,13 +293,13 @@
           "result": "close:unsupported_version"
         },
         {
-          "control": "a3000101010206",
+          "control": "a3000101010207",
           "result": "ignored"
         }
       ],
       "local": {
         "major": 1,
-        "minor": 6,
+        "minor": 7,
         "oldest_minor": 6
       },
       "name": "first_hello_refused"
@@ -307,7 +307,7 @@
   ],
   "this_build": {
     "major": 1,
-    "minor": 6,
+    "minor": 7,
     "oldest_minor": 6
   }
 }

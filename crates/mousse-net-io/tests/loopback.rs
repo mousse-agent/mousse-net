@@ -104,6 +104,35 @@ async fn pair_in_person_open_a_terminal_then_removal_closes_it_at_once() {
     host.stop().await;
 }
 
+/// Once this side's `close` returns, an already open stream carries
+/// nothing more: bytes the peer sent that wait unread are not handed out,
+/// and nothing this side writes leaves. Fails if closing only refuses new
+/// streams while the driver still delivers what it has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_connections_open_stream_delivers_nothing_more() {
+    let mut host = TestHost::start(new_signer()).await;
+    let caller = new_caller(new_signer());
+    let conn = pair(&caller, &mut host, "laptop").await;
+    let mut stream = open_echo(&conn).await;
+    assert_echo(&mut stream, b"before").await;
+    // The echo of this waits, unread, on this side.
+    stream.writer.write(b"after").await.unwrap();
+    let queued = within(
+        "the echo queued",
+        stream.reader.wait_queued(64, |b| !b.is_empty()),
+    )
+    .await;
+    assert!(queued);
+    conn.close(ErrorCode::RouteNotAllowed);
+    let read = within("read", stream.reader.read()).await;
+    assert!(
+        matches!(read, Err(NetError::Closed(_))),
+        "a closed connection's stream gave {read:?}"
+    );
+    assert!(within("write", stream.writer.write(b"more")).await.is_err());
+    host.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wrong_host_identity_on_reconnect_fails_before_any_data() {
     let mut real = TestHost::start(new_signer()).await;

@@ -4,9 +4,9 @@
 //! - **Ways.** A host's ways are what its candidates allow: the stored
 //!   routes (each under the automatic LAN rule or an approval, and never
 //!   one the owner removed), LAN from the browse, a relay when an approved
-//!   relay route exists, and direct QUIC for a Plus host (one with a Mousse
-//!   ID relay) or one the owner added `quic://` to. Each way's cost and
-//!   health live in a [`Selector`] per host.
+//!   relay route exists, and direct QUIC whenever an approved relay route
+//!   exists or the owner added `quic://` (unless the owner removed it).
+//!   Each way's cost and health live in a [`Selector`] per host.
 //! - **Dialling** ([`super::paths::reach`]): the host's own routes as one
 //!   search, which dials them in cost order, then the relay. A way that
 //!   failed is skipped until its backoff ends, unless nothing else is due.
@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::route_select::{Backoff, Selector, Step, Way};
+use mousse_net_io::punch::Denied;
 use mousse_net_io::store::{short_id, PeerRecord};
 use mousse_net_io::{route_way, NetError, Search};
 use tokio::time::Instant;
@@ -111,8 +112,21 @@ pub fn backoff(shared: &Shared) -> Backoff {
 /// The ways `record`'s host may be reached on, cheapest first, given the
 /// search on its own routes.
 pub fn ways(shared: &Shared, record: &PeerRecord, local: &Search) -> Vec<Way> {
+    ways_and_quic(shared, record, local).0
+}
+
+/// [`ways`], with the [`quic_policy`] decision that put direct QUIC among
+/// them or left it out.
+fn ways_and_quic(
+    shared: &Shared,
+    record: &PeerRecord,
+    local: &Search,
+) -> (Vec<Way>, Result<(), Denied>) {
     let Ok(pin) = record.pin() else {
-        return Vec::new();
+        return (
+            Vec::new(),
+            Err(Denied::new("no_peer", "no pinned identity")),
+        );
     };
     let policy = shared.caller.addr_policy();
     let mut ways = vec![Way::Lan];
@@ -122,26 +136,56 @@ pub fn ways(shared: &Shared, record: &PeerRecord, local: &Search) -> Vec<Way> {
             ways.push(way);
         }
     }
-    let relays = super::relay::candidates(shared, &pin);
-    if !relays.is_empty() {
+    let has_relay = !super::relay::candidates(shared, &pin).is_empty();
+    if has_relay {
         ways.push(Way::Relay);
     }
-    let plus = relays.iter().any(super::relay::Candidate::is_mousse_id);
-    // A removed QUIC route stays removed, on a Plus computer too.
-    let quic_removed =
-        paths::Allowed::load(&shared.info.state_dir).removed(&record.identity, paths::QUIC_ROUTE);
-    if quic_way(plus, paths::quic_added(shared, record), quic_removed) {
+    let quic = quic_policy(shared, record, &pin, has_relay);
+    if quic.is_ok() {
         ways.push(Way::Quic);
     }
     ways.sort();
     ways.dedup();
-    ways
+    (ways, quic)
 }
 
-/// Whether direct QUIC is one of a host's ways: automatic on a Plus
-/// computer, or added by the owner, and never once the owner removed it.
-fn quic_way(plus: bool, added: bool, removed: bool) -> bool {
-    (plus || added) && !removed
+/// Whether this device may use direct QUIC to `record`'s host now, and if
+/// not why. The one caller-side decision: the puncher's policy for the
+/// peer (the switch, a removed `quic://direct`), then a way to set a punch
+/// up (an approved relay route, `has_relay`, or an added `quic://`). The
+/// host's own grant check is its side of the same rule.
+pub(super) fn quic_policy(
+    shared: &Shared,
+    record: &PeerRecord,
+    pin: &IdentityPublicKey,
+    has_relay: bool,
+) -> Result<(), Denied> {
+    let peer = match shared.quic.puncher() {
+        Some(puncher) => puncher.peer_policy(pin),
+        None => Err(Denied::new(
+            "off",
+            "direct QUIC is off here (MOUSSE_NET_QUIC=0)",
+        )),
+    };
+    quic_way(peer, has_relay, || paths::quic_added(shared, record))
+}
+
+/// Direct QUIC is a way when the peer's policy allows it and an approved
+/// relay can set the punch up, or the owner added `quic://`.
+fn quic_way(
+    peer: Result<(), Denied>,
+    has_relay: bool,
+    added: impl FnOnce() -> bool,
+) -> Result<(), Denied> {
+    peer?;
+    if has_relay || added() {
+        Ok(())
+    } else {
+        Err(Denied::new(
+            "needs_relay",
+            "no approved relay route, and no quic:// added",
+        ))
+    }
 }
 
 /// [`ways`] for `record`'s host now.
@@ -222,6 +266,7 @@ async fn climb(shared: Arc<Shared>, pin: IdentityPublicKey, gen: u64) {
     let mut previous_preference = None;
     let mut network = shared.net_gen();
     let mut retry_at = Instant::now();
+    let mut logged_quic_skip = None;
     loop {
         let wake = shared.select.wake.notified();
         tokio::pin!(wake);
@@ -305,7 +350,18 @@ async fn climb(shared: Arc<Shared>, pin: IdentityPublicKey, gen: u64) {
             continue;
         }
         let local = paths::local_search(&shared, &record, &pin);
-        let mut ways = ways(&shared, &record, &local);
+        let (mut ways, quic) = ways_and_quic(&shared, &record, &local);
+        // Once per change: why direct QUIC is not one of the ways now.
+        let quic_skip = (on != Way::Quic).then_some(quic.err()).flatten();
+        if quic_skip != logged_quic_skip {
+            if let Some(denied) = &quic_skip {
+                applog::line(format!(
+                    "skipping direct QUIC to {}: {denied}",
+                    short_id(&pin)
+                ));
+            }
+            logged_quic_skip = quic_skip;
+        }
         // The live path's own way counts while it is up, even when what
         // listed it changed since (a relay a newer manifest left out).
         if !ways.contains(&on) {
@@ -485,16 +541,27 @@ fn callback_pauses_upgrade(has_preference: bool, on: Way, callback_ready: bool) 
 
 #[cfg(test)]
 mod quic_way_tests {
-    use super::{callback_pauses_upgrade, quic_way};
+    use super::{callback_pauses_upgrade, quic_way, Denied};
     use mousse_net_core::route_select::Way;
 
+    /// The peer's policy decides first: a removed `quic://direct` stays
+    /// removed on any relay and with `quic://` added; otherwise a relay or
+    /// an added route makes QUIC a way, and the denial says which.
     #[test]
-    fn a_removed_quic_route_stays_removed_on_a_plus_computer() {
-        assert!(quic_way(true, false, false));
-        assert!(quic_way(false, true, false));
-        assert!(!quic_way(true, false, true));
-        assert!(!quic_way(false, true, true));
-        assert!(!quic_way(false, false, false));
+    fn a_removed_quic_route_stays_removed_on_any_relay() {
+        let removed = || Err(Denied::new("route_removed", "removed"));
+        let why = |r: Result<(), Denied>| r.err().map(|d| d.why);
+        assert_eq!(why(quic_way(Ok(()), true, || false)), None);
+        assert_eq!(why(quic_way(Ok(()), false, || true)), None);
+        assert_eq!(
+            why(quic_way(removed(), true, || false)),
+            Some("route_removed")
+        );
+        assert_eq!(
+            why(quic_way(removed(), false, || true)),
+            Some("route_removed")
+        );
+        assert_eq!(why(quic_way(Ok(()), false, || false)), Some("needs_relay"));
     }
 
     #[test]

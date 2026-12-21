@@ -729,6 +729,16 @@ async fn reach_automatic(
 /// route) from bringing it back, restarts included. Only setting it again
 /// with `peer.addresses.set` lifts it. `destination` is canonical, as
 /// `approvals.list` shows it (`"quic"` for direct QUIC).
+/// Debug builds: saving `peers.json` in `peer.route.remove` fails while the
+/// file named by `MOUSSE_HELPER_TEST_PEERS_SAVE_FAILS` exists.
+fn peers_save_fails_for_tests() -> bool {
+    #[cfg(debug_assertions)]
+    if let Some(marker) = std::env::var_os("MOUSSE_HELPER_TEST_PEERS_SAVE_FAILS") {
+        return std::path::Path::new(&marker).exists();
+    }
+    false
+}
+
 pub fn remove_route(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Value {
     let identity = match map
         .get("identity")
@@ -773,6 +783,9 @@ pub fn remove_route(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) 
                 });
             }
         })?;
+        if peers_save_fails_for_tests() {
+            return Err(NetError::Store("peers.json: test failure".into()));
+        }
         held.update(|list| {
             if let Some(p) = list.iter_mut().find(|p| p.identity == key) {
                 p.addresses.retain(|a| !all.contains(a));
@@ -1281,6 +1294,8 @@ pub(super) fn find_peer(shared: &Shared, pin: &IdentityPublicKey) -> Result<Peer
             let last_route = core.automatic_last_route.get(pin).cloned();
             drop(core);
             let g = shared.host.live_grant(pin).filter(|g| g.id == grant)?;
+            // The role is a label here: direct QUIC follows the ways, and
+            // an account computer's grant has `quic` by default.
             Some(PeerRecord {
                 identity: key,
                 name: g.name,
@@ -2057,6 +2072,8 @@ pub(super) fn forget_address(shared: &Shared, uri: &str) -> Result<(), NetError>
                     true
                 }
             });
+            // Test hook: between this change's load and its save.
+            crate::peer::crash_point("ssh-forget-approvals");
         })?;
         held.update(|list| {
             for p in list.iter_mut() {
