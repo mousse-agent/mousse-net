@@ -515,14 +515,15 @@ fn rejections_wrong_identity_used_ticket_and_declined_pairing() {
     drop(invite);
 
     // Another endpoint takes the host's port: the paired peer refuses it
-    // in the handshake, before any data.
+    // in the handshake, before any data, and says so as an identity
+    // failure (another device's key), never as an unreachable host.
     stop(&host, server);
     let impostor_port = port.to_string();
     let impostor = other.serve("hostA", &["--port", &impostor_port]);
     let refused = run_command(&peer, "hostA", &[], "imp");
     assert_eq!(refused.code, Some(2), "{}", refused.text());
     assert!(
-        refused.stderr.contains("no candidate answered"),
+        refused.stderr.contains("pin_mismatch"),
         "{}",
         refused.text()
     );
@@ -567,23 +568,15 @@ fn two_endpoints_on_one_computer_stay_separate() {
     check_live(&mut a_term, "a2");
     assert!(a.run(&["grants"]).stdout.contains("peer of A"));
 
-    // Neither peer reaches the other endpoint.
+    // Neither peer reaches the other endpoint: another device's key.
     let b_route = b_server.route();
     let cross = run_command(&pa, "hostA", &["--route", &b_route], "cross");
     assert_eq!(cross.code, Some(2), "{}", cross.text());
-    assert!(
-        cross.stderr.contains("no candidate answered"),
-        "{}",
-        cross.text()
-    );
+    assert!(cross.stderr.contains("pin_mismatch"), "{}", cross.text());
     let a_route = a_server.route();
     let cross = run_command(&pb, "hostB", &["--route", &a_route], "cross");
     assert_eq!(cross.code, Some(2), "{}", cross.text());
-    assert!(
-        cross.stderr.contains("no candidate answered"),
-        "{}",
-        cross.text()
-    );
+    assert!(cross.stderr.contains("pin_mismatch"), "{}", cross.text());
 
     // A restarts on its kept port; its peer reconnects.
     drop(a_term);

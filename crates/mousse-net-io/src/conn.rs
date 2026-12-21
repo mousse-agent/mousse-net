@@ -289,30 +289,46 @@ struct Watchdog {
 /// version, as an older peer does (tests only; release builds ignore it).
 pub const TEST_HELLO_MINOR_VAR: &str = "MOUSSE_NET_TEST_HELLO_MINOR";
 
+/// The variable that makes a debug build send a different major version in
+/// `HELLO`, to exercise `UNSUPPORTED_VERSION` refusals (tests only; release
+/// builds ignore it).
+pub const TEST_HELLO_MAJOR_VAR: &str = "MOUSSE_NET_TEST_HELLO_MAJOR";
+
 /// The versions this side speaks: [`VersionSupport::LOCAL`], or in a debug
-/// build with [`TEST_HELLO_MINOR_VAR`] set, what `test_version` makes of it.
+/// build with [`TEST_HELLO_MINOR_VAR`] / [`TEST_HELLO_MAJOR_VAR`] set, what
+/// `test_version` makes of them.
 fn local_version() -> VersionSupport {
     #[cfg(debug_assertions)]
-    if let Some(version) = std::env::var(TEST_HELLO_MINOR_VAR)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .and_then(test_version)
     {
-        return version;
+        let mut version = std::env::var(TEST_HELLO_MINOR_VAR)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .and_then(test_version)
+            .unwrap_or(VersionSupport::LOCAL);
+        if let Some(major) = std::env::var(TEST_HELLO_MAJOR_VAR)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            version.major = major;
+        }
+        version
     }
+    #[cfg(not(debug_assertions))]
     VersionSupport::LOCAL
 }
 
 /// The versions a debug build speaks when a test asks for newest minor
-/// `minor`: an older one than the build's own (never a newer one), with
-/// the one before it. `None` keeps [`VersionSupport::LOCAL`].
+/// `minor`: an older one than the build's own (never a newer one), down to
+/// the build's oldest minor, or to `minor` itself when it is older still
+/// (a build from before the oldest minor, which a current peer refuses).
+/// `None` keeps [`VersionSupport::LOCAL`].
 #[cfg(debug_assertions)]
 fn test_version(minor: u64) -> Option<VersionSupport> {
     let local = VersionSupport::LOCAL;
     (minor < local.minor).then_some(VersionSupport {
         major: local.major,
         minor,
-        oldest_minor: minor.saturating_sub(1),
+        oldest_minor: minor.min(local.oldest_minor),
     })
 }
 
@@ -952,8 +968,33 @@ impl Connection {
     /// accepted only after its `HELLO`, so it is known on any connection
     /// the peer has opened a stream on; a host may be live before its
     /// caller's `HELLO` arrives ([`Connection::hello_minor`] waits).
+    /// The session's agreed minor version (`min(local, peer)`), once the
+    /// peer's first `HELLO` arrived and matched this side's major version.
+    /// Gate features added in minor `N` on `minor()` being `Some(m)` with
+    /// `m >= N` (or use [`Self::supports_minor`] / [`Self::minor_gate_reason`]).
     pub fn minor(&self) -> Option<u64> {
         *self.minor.borrow()
+    }
+
+    /// Whether the session's agreed minor version is at least `min_minor`.
+    /// Features added in minor `min_minor` stay off when this returns `false`.
+    pub fn supports_minor(&self, min_minor: u64) -> bool {
+        self.minor().is_some_and(|m| m >= min_minor)
+    }
+
+    /// Structured reason when `feature` (added in `min_minor`) is turned off
+    /// because this session's agreed minor is below `min_minor` or unset.
+    /// Returns `None` when the feature is allowed.
+    pub fn minor_gate_reason(&self, feature: &str, min_minor: u64) -> Option<String> {
+        match self.minor() {
+            Some(m) if m >= min_minor => None,
+            Some(m) => Some(format!(
+                "feature={feature} state=off reason=minor_below_required agreed_minor={m} required_minor={min_minor}"
+            )),
+            None => Some(format!(
+                "feature={feature} state=off reason=minor_not_agreed required_minor={min_minor}"
+            )),
+        }
     }
 
     /// The role the authenticated host granted this caller, available
@@ -992,9 +1033,10 @@ impl Connection {
     /// `HELLO` was read, otherwise [`NetError::Closed`].
     pub fn closed_error(&self, reason: CloseReason) -> NetError {
         match (reason.code(), self.peer_minor()) {
-            (Some(ErrorCode::UnsupportedVersion), Some(peer_minor)) => {
-                NetError::Version { reason, peer_minor }
-            }
+            (Some(ErrorCode::UnsupportedVersion), Some(peer_minor)) => NetError::Version {
+                reason,
+                peer_minor: Some(peer_minor),
+            },
             _ => NetError::Closed(reason),
         }
     }
@@ -1585,6 +1627,14 @@ impl Driver {
     /// minor from its `HELLO`; if that still waits in the mux, which
     /// closing empties, it goes out ahead of the `GOAWAY` instead.
     fn refuse_version(&mut self) -> Verdict {
+        self.keep_own_hello();
+        Verdict::Close(ErrorCode::UnsupportedVersion)
+    }
+
+    /// Before a close: this side's `HELLO` still waiting in the mux, which
+    /// closing empties, goes out ahead of the `GOAWAY` instead, so the peer
+    /// always learns this side's version first (wire.md 2).
+    fn keep_own_hello(&mut self) {
         if !self.own_hello_out && !self.mux.is_closing() {
             let local = local_version();
             let hello = ControlMessage::Hello {
@@ -1597,8 +1647,8 @@ impl Driver {
                 }
                 .encode(),
             );
+            self.own_hello_out = true;
         }
-        Verdict::Close(ErrorCode::UnsupportedVersion)
     }
 
     fn next_wake(&self) -> Instant {
@@ -1809,6 +1859,7 @@ impl Driver {
             // then one GOAWAY (wire.md 10.6, rule 9). Closing the mux drops
             // what it has queued, so these wait outside it.
             Some(_) if !self.mux.is_closing() => {
+                self.keep_own_hello();
                 for message in out.control {
                     let payload = self.encode_control(message);
                     if !payload.is_empty() && payload.len() <= MAX_CONTROL_PAYLOAD {
@@ -2162,15 +2213,10 @@ impl Driver {
                 }
             }
             Traffic::Keepalive | Traffic::GoAway => {}
-            _ => match self.hello.agreed() {
-                None => return Verdict::Close(ErrorCode::ProtocolError),
-                // A message the agreed minor version does not define
-                // (JOIN_DIRECT and AUTHORIZED key 2 before minor 4).
-                Some(agreed) if message.is_some_and(|m| !m.defined_at(agreed)) => {
-                    return Verdict::Close(ErrorCode::ProtocolError)
-                }
-                Some(_) => {}
-            },
+            // Nothing but `HELLO` before a version is agreed. Every minor
+            // version a connection can agree defines every message.
+            _ if self.hello.agreed().is_none() => return Verdict::Close(ErrorCode::ProtocolError),
+            _ => {}
         }
         self.role.check(traffic, message)
     }
@@ -2471,8 +2517,8 @@ mod tests {
             .unwrap_or_else(|_| panic!("timed out: {what}"))
     }
 
-    /// The test hook speaks an older minor (with the one before it), and
-    /// never the build's own or a newer one.
+    /// The test hook speaks an older minor (down to the build's oldest one,
+    /// or only itself below that), and never the build's own or a newer one.
     #[cfg(debug_assertions)]
     #[test]
     fn the_test_hook_speaks_older_minors_only() {
@@ -2480,13 +2526,17 @@ mod tests {
         let older = test_version(local.minor - 1).expect("older minor");
         assert_eq!(
             (older.major, older.minor, older.oldest_minor),
-            (local.major, local.minor - 1, local.minor - 2)
+            (
+                local.major,
+                local.minor - 1,
+                local.oldest_minor.min(local.minor - 1)
+            )
         );
         assert_eq!(test_version(local.minor), None);
         assert_eq!(test_version(local.minor + 1), None);
         assert_eq!(test_version(u64::MAX), None);
         let two_back = test_version(2).expect("older minor");
-        assert_eq!((two_back.minor, two_back.oldest_minor), (2, 1));
+        assert_eq!((two_back.minor, two_back.oldest_minor), (2, 2));
     }
 
     /// A sleep moves the wall clock and the monotonic clock (which counts

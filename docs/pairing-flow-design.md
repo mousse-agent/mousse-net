@@ -83,29 +83,42 @@ through another paired one (#11), and setting up a tunnel (#10).
   | `grant-roles` | `role` on `invite.create`, `approval.answer` and `grant.add`; `grant.set_role`; grant fields on `stream.incoming` |
   | `grant-add-connected` | `grant.add_connected` |
   | `managed-tunnel` | `routes.managed_tunnel`; `managed_tunnel` in `hello`; the managed tunnel as a `tunnel` candidate (§3.1) |
-  | `version-refusals` | `unsupported_version {peer_minor}` on `dial`, `peer_minor` on `dial.failed`, the `peer.incompatible` event, `version_refusal` on `peers.list` and `grants.list` rows (below) |
+  | `version-refusals` | `unsupported_version {peer_minor?}` on `dial`, `why: "unsupported_version"` and `peer_minor?` on `dial.failed`, the `peer.incompatible` event, `version_refusal` on `peers.list` and `grants.list` rows (below) |
   | `confirmed-link` | `arrival: "link"` with `confirmed` on `join`, `join.probe` and `join.check`; `host_device` and `needs_confirm` in the `join.check` reply (§4, `spec/wire.md` 10.1) |
   | `direct-status` | The `path.direct {identity, conn, kind, why, reason, direct_ms?, relay_ms?, route?}` event: a try to move the relayed path `conn` to a direct one (`kind: "direct"`, the host's own routes) or a punched one (`kind: "quic"`) ended without moving. `why` is `slower` (a path came up and answered, the relay was quicker; both round trips given), `silent` (a path came up but did not answer its pings), `no_candidates` (there was no direct route to try at all: neutral, not a failed try), a dial's `why` code (`timeout`, `unreachable`, `pin_mismatch`, ...), or for QUIC `no_answer` (pings were sent and none was answered in time), `quic_timeout` (the deadline passed without proof that UDP went unanswered: the host answered but the QUIC connection was not up and authorized in time, or no ping was sent: no host candidate was eligible, or the host's answer came at the deadline), `no_path`, `off`, `host_off`, `unsupported`, `refused`, `busy` (the host asked to try later). `route {kind, class, address}` names the exact route only when a path came up (`slower`, `silent`); a search where nothing came up names none, so it says nothing about any one route. A try that began before a network change is not reported, and none is sent after the `net.changed` that ended its generation. Raised after every such try; a `conn.up` for the direct path supersedes it. The `net.changed` event: the network changed or the computer woke; what earlier tries found no longer holds. `conn.up.route` also carries `address`, the exact route dialled, for a direct route the helper dialled itself (a stored or browsed address); a relay route names its relay in `destination` instead, and a punched QUIC path and an inbound path carry no `address`. And `conn.rtt {conn}` → `{ms}`: the connection's best round trip of three pings, `null` when it did not answer in time, `no_conn` for an unknown one, `bad_request` for an unknown field |
   | `plus-spaces` | `plus.spaces {route, body}` → `{status, body}`: Plus's hosted-Group routes (`/v1/spaces/group`, `status`, `list`, `reserve`, `resolve`, `issuers`) at API 1.2 through this helper's bearer; errors `invalid`, `too_large`, `not_linked`, `unavailable`, `plus_off` (`docs/phase34-design.md`, "plus.spaces") |
   | `plus-spaces-resolve` | `plus.spaces` also takes `route: "resolve"` (`/v1/spaces/resolve`, API 1.2). A helper that lists only `plus-spaces` answers that route `invalid` |
   | `plus-spaces-issuers` | `plus.spaces` also takes `route: "issuers"` (`/v1/spaces/issuers`, API 1.2: Plus's current issuer public keys). A helper without this feature answers that route `invalid` |
-  | `pair-with-ip` | `invite.create {kind: "direct"}`, `join.direct`, `join.direct.cancel`, `join.progress`, `join.direct.ended`, kind 3 `approval` fields, `join.status {}` and `join.ack {invitation}` (`docs/pair-with-ip-design.md` §4). Listed from wire minor 4; a helper that speaks less (an older build, or a debug build lowered with `MOUSSE_NET_TEST_HELLO_MINOR`) lists nothing and answers these `unsupported` |
+  | `pair-with-ip` | `invite.create {kind: "direct"}`, `join.direct`, `join.direct.cancel`, `join.progress`, `join.direct.ended`, kind 3 `approval` fields, `join.status {}` and `join.ack {invitation}` (`docs/pair-with-ip-design.md` §4). Every helper speaks it (wire minor 4, below the oldest minor spoken) |
   | `pair-with-ip-names` | `join.direct` with a computer name (`<name>:<port>`) and its `not_found` error; `host_name` in the `invite.create {kind: "direct"}` reply (`docs/pair-with-ip-design.md` §4, `spec/wire.md` 10.9). Listed with `pair-with-ip`, from wire minor 4 only |
 
-- **Refusals for version** (`docs/pair-with-ip-design.md` §5). When a
-  connection with a paired device closes with `UNSUPPORTED_VERSION`, the
-  helper knows the device's newest minor version from its `HELLO`:
-  - `dial` answers `{error: "unsupported_version", peer_minor, why,
-    reason}` in place of `unreachable`; the keeper's `dial.failed` and a
-    renewal's `path.renew_failed` add `peer_minor`.
-  - An incoming connection refused this way, from a device that holds a
+- **Refusals for version** (`docs/pair-with-ip-design.md` §5,
+  `spec/wire.md` 2). A connection with a device that shares no version
+  with this computer is refused either at its `HELLO` (the helper then
+  knows the device's newest minor version) or, for another major version,
+  already at the TLS ALPN (no `HELLO` was read, so no minor is known).
+  Both are the same "update required" to the app:
+  - `dial` answers `{error: "unsupported_version", why:
+    "unsupported_version", reason, peer_minor?}` in place of
+    `unreachable`; the keeper's `dial.failed` and a renewal's
+    `path.renew_failed` say `why: "unsupported_version"` and add
+    `peer_minor` when it is known. An ALPN refusal at one address does not
+    end a dial: the other routes are tried, and it is the answer only when
+    none connects.
+  - An incoming connection refused at `HELLO`, from a device that holds a
     grant here or that this computer pins, raises `peer.incompatible
     {identity, peer_minor}`, at most once per `PEER_INCOMPATIBLE_GAP_MS`
-    (an hour at least) per device. Unknown identities raise nothing.
+    (an hour at least) per device. Unknown identities raise nothing. One
+    refused at the ALPN comes before its certificate, so its device is not
+    known: it raises `peer.incompatible {identity: null, peer_minor: null,
+    from}` (`from` the source IP when known), at most once per gap for all
+    such connections together.
   - Each `peers.list` and `grants.list` row adds `version_refusal`: null,
     or the device's last refusal `{peer_minor, local_minor, since}`
     (`since` in unix seconds; `local_minor` is this computer's newest minor
     then, so the lower of the two names the computer that has to update).
+    `peer_minor` is null for a dial refused at the ALPN: the device speaks
+    another major version, and which side has to update is not known.
     It is kept in `version-refusals.json` next to `peers.json`, so it
     outlives a restart. Every connection with the device counts, dials,
     renewals and incoming ones alike: one that agrees a version on its

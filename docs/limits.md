@@ -190,7 +190,7 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_JOIN_DONE_KEEP_SECS` | 86400 | 0 to 2592000 | App mode: how long a "Send link" completion record (`joins/<ticket hash>.done`) the app never acknowledged with `join.ack` is kept after its ticket expired. Until then `join.status` can replay it. |
 | `MOUSSE_NET_JOIN_PROBE_MS` | 10000 | 500 to 10000 | App mode: one `join.probe`, under one deadline over every route it tries (lookup, outer TLS and WebSocket, inner TLS); no route starts after it, and the answer is `timeout` (`docs/pairing-flow-design.md` §5). |
 | `MOUSSE_NET_JOIN_PROBES_MAX` | 2 | 1 to 2 | App mode: `join.probe`s running at once (one app channel per helper); another, or a second for the same ticket, is `busy`. |
-| `MOUSSE_NET_INBOUND_HELLO_WAIT_MS` | 10000 | 100 to 60000 | App mode: after an inbound connection is live, how long the caller's `HELLO` may take. `conn.up` waits for it, so `both` follows the agreed minor; past it the connection closes with `PROTOCOL_ERROR` and is never announced. |
+| `MOUSSE_NET_INBOUND_HELLO_WAIT_MS` | 10000 | 100 to 60000 | After an inbound connection's TLS handshake, how long the caller's `HELLO` may take; step 2 waits for it (wire.md 2). `conn.up` waits for it too, so `both` follows the agreed minor; past it the connection closes with `PROTOCOL_ERROR` and is never announced. |
 | `MOUSSE_NET_PEER_INCOMPATIBLE_GAP_MS` | 3600000 | 3600000 to 86400000 | App mode: the shortest time between two `peer.incompatible` events for one paired device whose incoming connections are refused for version (`docs/pair-with-ip-design.md` §5), across restarts and after its refusal clears. Its refusal is still kept each time. |
 | `MOUSSE_NET_INIT_HOLD_MS` | 0 | 0 to 60000 | Checks only: how long `init` waits before it makes the endpoint, so the hard-kill check can stop the app during a first start. Run for the app (`--app`), its stdin closing still ends it at once. |
 
@@ -309,7 +309,9 @@ count as unknown names.
 | Variable | What it does |
 | --- | --- |
 | `MOUSSE_NET_TEST_EXTRA_ROOT` | A DER certificate file the outer `wss` TLS trusts besides the platform's roots, for a test tunnel stand-in (Phase 1b §4.2). Nothing is installed in an OS store. |
-| `MOUSSE_NET_TEST_HELLO_MINOR` | The helper speaks this older newest minor version (and the one before it), as a peer from before it does; a value at or above the build's own is ignored (wire.md 2). |
+| `MOUSSE_NET_TEST_HELLO_MINOR` | The helper speaks this older newest minor version (down to the build's oldest minor, or this one alone below that), as a peer from before it does; a current peer refuses one below the oldest minor at `HELLO`. A value at or above the build's own is ignored (wire.md 2). |
+| `MOUSSE_NET_TEST_ALPN_MAJOR` | The helper offers and accepts this major version's TLS ALPN (`mousse/<n>`), as a build of that major version does; a current peer's handshake with it fails at the ALPN and both report it as a version refusal (wire.md 2). |
+| `MOUSSE_NET_TEST_HELLO_MAJOR` | The helper names this major version in its `HELLO`, as a peer of another major version does past the ALPN; a current peer refuses it at `HELLO` (wire.md 2). |
 | `MOUSSE_NET_TEST_CLASS_MAP` | Maps loopback ports to address classes, so checks can stand in for tailnet and public routes (Phase 1b §1.2): `<port>=<class>` entries (`lan`, `tailnet` or `public`) separated by commas, plus an optional `*=<class>` for every loopback port the map leaves out (otherwise `lan`). An inbound loopback connection takes the class of the listener port it arrived on when the map names that port. |
 | `MOUSSE_NET_SSH_BIN` | The `ssh` client to run instead of the system's (Phase 1b §3.1). |
 | `MOUSSE_NET_TEST_SSH_CONFIG` | The ssh config `ssh -G` reads instead of the user's own and the system's, so tests never read the owner's ssh config (Phase 1b §3.7). Every later call reads only the route's own config. |

@@ -366,8 +366,9 @@ async fn an_attempt_whose_debit_cannot_be_saved_sends_nothing() {
 }
 
 /// Any step 1 failure on a candidate address means "try the next one". A
-/// certificate failure is reported only when no candidate passed, the
-/// window one (the clock message) over an address that did not answer.
+/// failure is reported only when no candidate passed, the most telling one
+/// (`NetError::telling`): the clock window over an address that did not
+/// answer, and another device's key over both, in whatever order they came.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_step_one_failure_on_a_candidate_tries_the_next_and_the_clock_message_waits() {
     let signer = new_signer();
@@ -399,7 +400,7 @@ async fn a_step_one_failure_on_a_candidate_tries_the_next_and_the_clock_message_
 
     let err = within(
         "dial",
-        caller.dial_candidates(&[skewed.route(), nobody.clone(), stranger.route()], pin),
+        caller.dial_candidates(&[skewed.route(), nobody.clone()], pin),
     )
     .await
     .unwrap_err();
@@ -408,12 +409,263 @@ async fn a_step_one_failure_on_a_candidate_tries_the_next_and_the_clock_message_
         "{err:?}"
     );
 
-    // Another endpoint alone is not reported as a certificate problem.
-    let err = within("dial", caller.dial_candidates(&[stranger.route()], pin))
+    // Another device's key is an identity failure: reported over the clock
+    // window and an address that did not answer, before or after them.
+    for candidates in [
+        vec![skewed.route(), nobody.clone(), stranger.route()],
+        vec![stranger.route(), skewed.route(), nobody.clone()],
+        vec![stranger.route()],
+    ] {
+        let err = within("dial", caller.dial_candidates(&candidates, pin))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, NetError::PeerCertificate(CertError::PinMismatch)),
+            "{err:?}"
+        );
+    }
+    for host in [good, skewed, stranger] {
+        host.stop().await;
+    }
+}
+
+/// A loopback route where a build of the next major version answers: its
+/// TLS offers and accepts only `mousse/2`, so every handshake with this
+/// build fails at the ALPN.
+#[cfg(debug_assertions)]
+async fn next_major_route() -> (mousse_net_io::pipe::Route, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let route = parse_route(&format!("tcp://{}", listener.local_addr().unwrap())).unwrap();
+    let clock = Arc::new(mousse_net_io::ManualClock::new());
+    let cert = mousse_net_io::certs::CertManager::new(new_signer(), clock.clone())
+        .current()
+        .unwrap();
+    let task = tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            let policy = mousse_net_io::TlsPolicy::default().with_alpn(b"mousse/2");
+            let _ = mousse_net_io::tls::accept(sock, &cert, clock.clone(), policy).await;
+        }
+    });
+    (route, task)
+}
+
+/// A name that resolves to several addresses reports the most telling of
+/// their failures: another device's key at its first address, not the
+/// later address that did not answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_names_addresses_report_their_most_telling_failure() {
+    struct Fixed(Vec<std::net::SocketAddr>);
+    impl mousse_net_io::pipe::Resolver for Fixed {
+        fn resolve<'a>(&'a self, _: &'a str, _: u16) -> mousse_net_io::pipe::ResolveFuture<'a> {
+            let answer = self.0.clone();
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+    let stranger = TestHost::start(new_signer()).await;
+    let closed = {
+        let listener = tokio::net::TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        addr
+    };
+    let mut caller = new_caller(new_signer());
+    caller.use_resolver(Arc::new(Fixed(vec![stranger.addr, closed])));
+    let name = parse_route(&format!("tcp://desk.test:{}", stranger.addr.port())).unwrap();
+    let pin = new_signer().public_key();
+    let err = within("dial", caller.dial_candidates(&[name], pin))
         .await
         .unwrap_err();
-    assert!(!matches!(err, NetError::PeerCertificate(_)), "{err:?}");
-    for host in [good, skewed, stranger] {
+    assert!(
+        matches!(err, NetError::PeerCertificate(CertError::PinMismatch)),
+        "{err:?}"
+    );
+    stranger.stop().await;
+}
+
+/// The same with a silent second address: the try runs out of its time
+/// there, and the wrong key its first address showed is still what it
+/// reports, not the timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_names_wrong_key_outlasts_a_silent_address_timing_out() {
+    struct Fixed(Vec<std::net::SocketAddr>);
+    impl mousse_net_io::pipe::Resolver for Fixed {
+        fn resolve<'a>(&'a self, _: &'a str, _: u16) -> mousse_net_io::pipe::ResolveFuture<'a> {
+            let answer = self.0.clone();
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+    let stranger = TestHost::start(new_signer()).await;
+    // Takes the connection and never answers.
+    let silent = tokio::net::TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let silent_addr = silent.local_addr().unwrap();
+    let held = tokio::spawn(async move {
+        let mut socks = Vec::new();
+        while let Ok((sock, _)) = silent.accept().await {
+            socks.push(sock);
+        }
+    });
+    let limits = mousse_net_io::Limits::DEFAULT
+        .with_overrides(&[("DIAL_TIMEOUT_MS", 1_000)])
+        .unwrap();
+    let mut caller = Caller::new(
+        new_signer(),
+        Arc::new(mousse_net_io::ManualClock::new()),
+        limits,
+    );
+    caller.use_resolver(Arc::new(Fixed(vec![stranger.addr, silent_addr])));
+    let name = parse_route(&format!("tcp://desk.test:{}", stranger.addr.port())).unwrap();
+    let pin = new_signer().public_key();
+    let err = within("dial", caller.dial_candidates(&[name], pin))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, NetError::PeerCertificate(CertError::PinMismatch)),
+        "{err:?}"
+    );
+    held.abort();
+    stranger.stop().await;
+}
+
+/// A way the host refused (`ROUTE_NOT_ALLOWED`) and then another major
+/// version's ALPN on the next way: the version refusal is reported, not the
+/// earlier refused way.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_version_refusal_after_a_refused_way_is_reported() {
+    use mousse_net_core::route_select::{Way, WaySet};
+    use mousse_net_io::caller::Search;
+    use mousse_net_io::pipe::{AddrPolicy, LocalRoute};
+    let mut host = TestHost::start(new_signer()).await;
+    let mut caller = new_caller(new_signer());
+    drop(pair(&caller, &mut host, "laptop").await);
+    let g = host.host.grants()[0].clone();
+    host.host
+        .set_ways(g.id, g.revision, WaySet::only(Way::Tailscale))
+        .unwrap();
+    let (next, task) = next_major_route().await;
+    let next = LocalRoute::from_route(next).unwrap();
+    let next_port = next.uri().rsplit(':').next().unwrap().to_owned();
+    caller.use_addr_policy(
+        AddrPolicy::debug()
+            .with_class_map(&format!("{next_port}=tailnet"))
+            .unwrap(),
+    );
+    let lan = LocalRoute::from_route(host.route()).unwrap();
+    let err = within(
+        "search",
+        caller.search(Search::of(vec![lan, next]), host.identity()),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            NetError::Version {
+                peer_minor: None,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    task.abort();
+    host.stop().await;
+}
+
+/// A search that runs out of time still reports the most telling failure
+/// its tries found: another major version's ALPN at one address, over the
+/// deadline an address that never answers runs it into.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_past_its_deadline_reports_another_majors_alpn() {
+    let limits = mousse_net_io::Limits::DEFAULT
+        .with_overrides(&[
+            ("DIAL_SEARCH_MS", 5_000),
+            ("DIAL_TIMEOUT_MS", 60_000),
+            ("HANDSHAKE_TIMEOUT_MS", 60_000),
+        ])
+        .unwrap();
+    let caller = Caller::new(
+        new_signer(),
+        Arc::new(mousse_net_io::ManualClock::new()),
+        limits,
+    );
+    let (next, task) = next_major_route().await;
+    // Takes the connection and never answers: its TLS handshake outlasts
+    // the search.
+    let silent = tokio::net::TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let hang = parse_route(&format!("tcp://{}", silent.local_addr().unwrap())).unwrap();
+    let held = tokio::spawn(async move {
+        let mut socks = Vec::new();
+        while let Ok((sock, _)) = silent.accept().await {
+            socks.push(sock);
+        }
+    });
+    let pin = new_signer().public_key();
+    // Longer than `within`'s wait: the search runs to its 5 s deadline.
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        caller.dial_candidates(&[next, hang], pin),
+    )
+    .await
+    .expect("the search ends at its deadline")
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            NetError::Version {
+                peer_minor: None,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    task.abort();
+    held.abort();
+}
+
+/// Another major version's ALPN at one address is that address's answer
+/// only: the search goes on to the pinned host elsewhere. When nothing
+/// connects it is what the search reports (an update is required), over a
+/// certificate failure at another address.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_majors_alpn_is_one_addresss_answer_and_reported_when_nothing_connects() {
+    let signer = new_signer();
+    let mut good = TestHost::start(signer.clone()).await;
+    let caller = new_caller(new_signer());
+    drop(pair(&caller, &mut good, "laptop").await);
+    let skewed = TestHost::start(signer).await;
+    skewed.clock.advance(-2 * 86_400);
+    let (next, task) = next_major_route().await;
+    let pin = good.identity();
+
+    let (conn, used) = within(
+        "dial",
+        caller.dial_candidates(&[next.clone(), good.route()], pin),
+    )
+    .await
+    .unwrap();
+    assert_eq!(used, good.route());
+    drop(conn);
+
+    let err = within(
+        "dial",
+        caller.dial_candidates(&[skewed.route(), next.clone()], pin),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            NetError::Version {
+                peer_minor: None,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    task.abort();
+    for host in [good, skewed] {
         host.stop().await;
     }
 }

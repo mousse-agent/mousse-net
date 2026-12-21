@@ -17,9 +17,11 @@ const APP_PREFIX: &str = "ENGINE_";
 /// Debug-build test hooks read by the network crates, not limits
 /// (Phase 1b §1.2 and §4.2). Release builds never read them, so there they
 /// count as unknown names.
-const DEBUG_HOOKS: [&str; 7] = [
+const DEBUG_HOOKS: [&str; 9] = [
     "TEST_EXTRA_ROOT",
     "TEST_HELLO_MINOR",
+    "TEST_HELLO_MAJOR",
+    "TEST_ALPN_MAJOR",
     "TEST_CLASS_MAP",
     "SSH_BIN",
     "TEST_SSH_CONFIG",
@@ -173,7 +175,7 @@ mousse_net_core::define_limits! {
         join_probe_ms = "JOIN_PROBE_MS": 10_000, [500, 10_000];
         /// App mode: `join.probe`s running at once on one channel; another is `busy` (tighten only).
         join_probes_max = "JOIN_PROBES_MAX": 2, [1, 2];
-        /// App mode: after an inbound connection is live, how long the caller's `HELLO` may take before the connection is closed unannounced.
+        /// After an inbound connection's TLS handshake, how long the caller's `HELLO` may take before the connection is closed unannounced (step 2 waits for it).
         inbound_hello_wait_ms = "INBOUND_HELLO_WAIT_MS": 10_000, [100, 60_000];
         /// Front (`serve --front`): how long a connection from the app has to send its header line (Phase 1b §1.6; tighten only).
         front_header_wait_ms = "FRONT_HEADER_WAIT_MS": 2_000, [100, 2_000];

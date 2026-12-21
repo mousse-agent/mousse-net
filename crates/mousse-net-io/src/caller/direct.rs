@@ -110,14 +110,20 @@ pub enum DirectDialFailure {
     /// The typed name did not resolve (or not within the time a name's dial
     /// has): "Can't find that computer".
     NotFound,
+    /// A Mousse of another major version answered: its TLS and this
+    /// build's found no common ALPN (wire.md 2). An update is required.
+    NeedsUpdate,
 }
 
 /// Of two failures of addresses a dial tried, the one that tells the
-/// person more: something that answered but is not Mousse says more than
-/// an address nothing answered at.
+/// person more: a Mousse that needs an update says more than something
+/// that answered but is not Mousse, which says more than an address
+/// nothing answered at.
 fn telling(before: Option<DirectDialFailure>, now: DirectDialFailure) -> DirectDialFailure {
-    match before {
-        Some(DirectDialFailure::NotMousse) => DirectDialFailure::NotMousse,
+    match (before, now) {
+        (Some(DirectDialFailure::NeedsUpdate), _) => DirectDialFailure::NeedsUpdate,
+        (_, DirectDialFailure::NeedsUpdate) => DirectDialFailure::NeedsUpdate,
+        (Some(DirectDialFailure::NotMousse), _) => DirectDialFailure::NotMousse,
         _ => now,
     }
 }
@@ -770,12 +776,12 @@ where
     F::Exchange: Send,
 {
     fn on_start(&mut self, _out: &mut Outbox) {
-        // Nothing goes out before the host's HELLO: JOIN_DIRECT needs the
-        // agreed minor.
+        // Nothing goes out before the host's HELLO: JOIN_DIRECT goes once
+        // a version is agreed.
     }
 
-    fn on_hello(&mut self, minor: u64, out: &mut Outbox) {
-        self.step(|p| p.on_hello(minor), out);
+    fn on_hello(&mut self, _minor: u64, out: &mut Outbox) {
+        self.step(|p| p.on_hello(), out);
     }
 
     fn wake_at(&self) -> Option<Millis> {
@@ -1297,6 +1303,11 @@ where
                     let own_key = self.identity();
                     lock_flow(flow).step(|p| p.on_connected(own_key, [0u8; EXPORTER_LEN]));
                     return None;
+                }
+                // Another major version's ALPN: a Mousse that needs an
+                // update, not "no Mousse here".
+                Err(NetError::Version { .. }) => {
+                    tried = Some(telling(tried, DirectDialFailure::NeedsUpdate))
                 }
                 Err(_) => tried = Some(telling(tried, DirectDialFailure::NotMousse)),
             }

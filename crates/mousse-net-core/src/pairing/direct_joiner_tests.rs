@@ -267,7 +267,7 @@ fn a_debit_that_fails_to_store_sends_no_share() {
     let mut flow = start("10.0.0.2:47100", CODE, None, None, T).unwrap();
     flow.on_connected(key(1), [3; 32]);
     assert!(matches!(
-        flow.on_hello(4).as_slice(),
+        flow.on_hello().as_slice(),
         [DirectJoinerAction::Send(ControlMessage::JoinDirect { .. })]
     ));
     let mut rng = ChaCha20Rng::from_seed([4; 32]);
@@ -316,7 +316,7 @@ fn a_host_abort_after_the_code_passed_keeps_the_pending_record() {
     let exporter = [9u8; 32];
     flow.on_connected(host_key, exporter);
     let Some(DirectJoinerAction::Send(ControlMessage::JoinDirect { lookup, name, .. })) =
-        flow.on_hello(4).into_iter().next()
+        flow.on_hello().into_iter().next()
     else {
         panic!("JOIN_DIRECT")
     };
@@ -440,7 +440,7 @@ fn paired_in_answer_to_a_cancelling_recovery_is_taken() {
         .on_records(None, std::slice::from_ref(&pending), T)
         .is_empty());
     flow.on_connected(key(1), [9; 32]);
-    let sent = flow.on_hello(4);
+    let sent = flow.on_hello();
     assert!(matches!(
         sent.as_slice(),
         [DirectJoinerAction::Send(ControlMessage::JoinDirect {
@@ -479,7 +479,7 @@ fn the_lookup_hold_comes_before_the_records_and_goes_back_away() {
 
     let mut flow = start("10.0.0.2:47100", CODE, None, None, T).unwrap();
     flow.on_connected(key(1), [3; 32]);
-    flow.on_hello(4);
+    flow.on_hello();
     let mut rng = ChaCha20Rng::from_seed([4; 32]);
     flow.on_authorized_direct(InvitationId([7; 16]), false, T, &mut rng);
     flow.on_persisted();
@@ -507,7 +507,7 @@ fn a_failed_cancel_write_closes_the_live_connection() {
     };
     let mut flow = start("10.0.0.2:47100", CODE, None, Some(&pending), T).unwrap();
     flow.on_connected(key(1), [3; 32]);
-    flow.on_hello(4);
+    flow.on_hello();
     flow.on_authorized_direct(
         InvitationId([7; 16]),
         false,
@@ -547,7 +547,7 @@ fn the_hold_stays_while_the_pin_is_stored() {
     };
     let mut flow = start("10.0.0.2:47100", CODE, None, Some(&pending), T).unwrap();
     flow.on_connected(key(1), [9; 32]);
-    flow.on_hello(4);
+    flow.on_hello();
     flow.on_authorized(AuthorizedState::Live);
     let paired = flow.on_paired("Desk".into(), Role::owner());
     assert!(matches!(paired.as_slice(), [DirectJoinerAction::Paired(_)]));
@@ -627,7 +627,7 @@ fn paired_recovery() -> (DirectJoinerPairing<CpaceExchangeFactory>, DirectPendin
 fn a_failed_pin_write_keeps_the_receipt_and_gives_the_hold_back() {
     let (mut flow, pending) = paired_recovery();
     flow.on_connected(key(1), [9; 32]);
-    flow.on_hello(4);
+    flow.on_hello();
     flow.on_authorized(AuthorizedState::Live);
     let paired = flow.on_paired("Desk".into(), Role::owner());
     assert!(matches!(paired.as_slice(), [DirectJoinerAction::Paired(_)]));
@@ -645,16 +645,17 @@ fn a_failed_pin_write_keeps_the_receipt_and_gives_the_hold_back() {
     assert!(flow.on_pin_stored().is_empty());
 }
 
-/// A recovery whose host now agrees minor 3 keeps its receipt and goes back
-/// away for a later try; a first contact ends as needs update.
+/// A host that shares no version with this build closes with
+/// `UNSUPPORTED_VERSION` before its `HELLO` agrees one: a recovery keeps
+/// its receipt and goes back away for a later try; a first contact ends as
+/// needs update.
 #[test]
-fn a_minor_3_host_sends_a_recovery_away() {
+fn a_version_refusal_sends_a_recovery_away() {
     let (mut flow, pending) = paired_recovery();
     flow.on_connected(key(1), [9; 32]);
     assert_eq!(
-        flow.on_hello(3),
+        flow.on_closed(Some(ErrorCode::UnsupportedVersion)),
         vec![
-            DirectJoinerAction::Close(ErrorCode::UnsupportedVersion),
             DirectJoinerAction::Away,
             DirectJoinerAction::ReleaseHold(lookup()),
         ]
@@ -669,9 +670,8 @@ fn a_minor_3_host_sends_a_recovery_away() {
     let mut first = start("10.0.0.2:47100", CODE, None, None, T).unwrap();
     first.on_connected(key(1), [9; 32]);
     assert_eq!(
-        first.on_hello(3),
+        first.on_closed(Some(ErrorCode::UnsupportedVersion)),
         vec![
-            DirectJoinerAction::Close(ErrorCode::UnsupportedVersion),
             DirectJoinerAction::Ended(DirectEnd::NeedsUpdate),
             DirectJoinerAction::ReleaseHold(lookup()),
         ]

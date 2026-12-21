@@ -640,23 +640,26 @@ impl App {
     /// the agreed minor decides. A caller may send keepalives before its
     /// `HELLO`, so the wait is bounded; past it the connection is closed.
     async fn caller_hello(&self, conn: &Connection, peer: &str) -> bool {
-        if !conn.settled(true).await.is_live() {
-            applog::line(format!("refused {peer}: not live"));
-            return false;
-        }
+        // The host decides step 2 only once the caller's `HELLO` agreed a
+        // version: that comes first.
         let wait = crate::limits::ms(self.shared.limits.inbound_hello_wait_ms());
         match tokio::time::timeout(wait, conn.hello_minor()).await {
-            Ok(Some(_)) => true,
+            Ok(Some(_)) => {}
             Ok(None) => {
                 applog::line(format!("refused {peer}: closed before HELLO"));
-                false
+                return false;
             }
             Err(_) => {
                 applog::line(format!("refused {peer}: no HELLO"));
                 conn.close(ErrorCode::ProtocolError);
-                false
+                return false;
             }
         }
+        if !conn.settled(true).await.is_live() {
+            applog::line(format!("refused {peer}: not live"));
+            return false;
+        }
+        true
     }
 
     /// Close inbound connection `no` when the socket that accepted it
@@ -691,6 +694,12 @@ impl App {
     /// Queue an event for the app.
     pub fn event(&self, value: Value) {
         self.shared.event(value);
+    }
+
+    /// An inbound connection failed before it was announced: see
+    /// [`Shared::inbound_refused`].
+    pub fn inbound_refused(&self, e: &NetError, from: Option<std::net::SocketAddr>) {
+        self.shared.inbound_refused(e, from);
     }
 
     /// Close every connection the channel opened (the host closes its own).
@@ -808,6 +817,49 @@ impl Shared {
                 "ev": "peer.incompatible",
                 "identity": hex(identity.as_bytes()),
                 "peer_minor": seen.peer_minor,
+            }));
+        }
+    }
+
+    /// A dial to the paired device `pin` ended at another major version's
+    /// TLS ALPN, at every way it tried: kept as the device's refusal for
+    /// version, with no peer minor (no `HELLO` was read), as a `HELLO`
+    /// refusal is kept.
+    fn alpn_refused(&self, pin: &IdentityPublicKey) {
+        let kept = self.refusals.note(
+            pin,
+            None,
+            mousse_net_io::conn::local_minor(),
+            crate::peer::now_secs(),
+            tokio::time::Instant::now(),
+        );
+        if kept {
+            applog::line(format!(
+                "{} speaks another major version: no common ALPN",
+                short_id(pin)
+            ));
+        }
+    }
+
+    /// An inbound connection was refused at the TLS ALPN: a device of
+    /// another major version, whose identity is not known yet (its
+    /// certificate comes after the ALPN). Raises `peer.incompatible` with
+    /// no identity, at most once per `PEER_INCOMPATIBLE_GAP_MS` for all such
+    /// devices together.
+    pub(crate) fn inbound_refused(&self, e: &NetError, from: Option<std::net::SocketAddr>) {
+        if !mousse_net_io::caller::refused_at_alpn(e) {
+            return;
+        }
+        let gap = crate::limits::ms(self.limits.peer_incompatible_gap_ms());
+        if self
+            .refusals
+            .take_unknown_turn(crate::peer::now_secs(), gap)
+        {
+            self.event(json!({
+                "ev": "peer.incompatible",
+                "identity": null,
+                "peer_minor": null,
+                "from": from.map(|a| a.ip().to_string()),
             }));
         }
     }
@@ -2093,13 +2145,12 @@ async fn conn_task(shared: Arc<Shared>, no: u64, conn: Arc<Connection>, inbound:
                 }
             }
             if stream.label().starts_with(ENGINE_PREFIX) {
-                // The relay's engine streams (minor 1), then Phase 4's.
-                let keys = conn.minor().unwrap_or(0) >= relay::KEYS_MINOR;
+                // The relay's engine streams, then Phase 4's.
                 match stream.label() {
-                    relay::MANIFEST_LABEL if keys && !inbound => {
+                    relay::MANIFEST_LABEL if !inbound => {
                         tokio::spawn(relay::read_manifest(shared.clone(), *conn.peer(), stream));
                     }
-                    relay::KEYS_LABEL if keys && inbound => {
+                    relay::KEYS_LABEL if inbound => {
                         tokio::spawn(relay::serve_keys(shared.clone(), conn.clone(), stream));
                     }
                     // Direct QUIC (Phase 7): with the switch off the engine

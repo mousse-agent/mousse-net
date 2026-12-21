@@ -104,8 +104,6 @@ use crate::applog;
 pub const KEYS_LABEL: &str = "mousse-keys";
 /// The engine stream a host opens to send its manifest.
 pub const MANIFEST_LABEL: &str = "mousse-manifest";
-/// The wire minor version that has both.
-pub const KEYS_MINOR: u64 = 1;
 
 /// The clock skew every check allows (wire.md 5.3): an old key leaves the
 /// manifest this much before the relay could drop it.
@@ -804,18 +802,18 @@ pub(crate) async fn register_on(
 }
 
 /// The error a relay race that found no winner reports.
-pub(crate) fn race_error(e: RaceError<RelayTarget, RelayError>) -> RelayError {
+pub(crate) fn race_error<I>(e: RaceError<I, RelayError>) -> RelayError {
     match e {
         RaceError::NoTargets => RelayError::Unreachable,
         RaceError::Stopped { error, .. } => error,
-        RaceError::Failed {
-            mut errors,
-            timed_out,
-        } => errors.pop().map(|(_, e)| e).unwrap_or(if timed_out {
-            RelayError::Timeout
-        } else {
-            RelayError::Unreachable
-        }),
+        // The most telling address's failure, not the last to end.
+        RaceError::Failed { errors, timed_out } => {
+            RelayError::most_telling(errors.into_iter().map(|(_, e)| e)).unwrap_or(if timed_out {
+                RelayError::Timeout
+            } else {
+                RelayError::Unreachable
+            })
+        }
     }
 }
 
@@ -991,6 +989,7 @@ async fn accept_incoming_with_source(
         Ok(conn) => conn,
         Err(e) => {
             applog::line(format!("refused a relay circuit: {e}"));
+            shared.inbound_refused(&e, None);
             return;
         }
     };
@@ -1860,9 +1859,9 @@ pub async fn ensure_keys(shared: &Arc<Shared>, conn: &Connection) {
     };
     // Bounded, like a dial.
     let exchange = async {
-        // A host from before minor 1 has no `mousse-keys`.
-        if conn.hello_minor().await.unwrap_or(0) < KEYS_MINOR {
-            return Err("the host has no relay keys".to_owned());
+        // Streams go once the host's `HELLO` agreed a version.
+        if conn.hello_minor().await.is_none() {
+            return Err("the connection closed before the host's HELLO".to_owned());
         }
         let stream = conn
             .open_stream(PriorityClass::Interactive, KEYS_LABEL)
@@ -1943,8 +1942,8 @@ pub fn send_manifest(shared: &Arc<Shared>, no: u64, conn: Arc<Connection>) {
     }
     let shared = shared.clone();
     tokio::spawn(async move {
-        // A caller from before minor 1 resets streams a host opens.
-        if conn.hello_minor().await.unwrap_or(0) < KEYS_MINOR {
+        // Streams go once the caller's `HELLO` agreed a version.
+        if conn.hello_minor().await.is_none() {
             return;
         }
         let Some((_, envelope)) = guard(&shared.relay.manifest).clone() else {
@@ -2393,16 +2392,21 @@ pub async fn setup_leg(
 /// Whether `e`, from a relayed pipe that passed step 1, is the pinned
 /// host's own refusal of this device: a `GOAWAY` inside the peer TLS that
 /// says `NOT_AUTHORIZED`, `GRANT_REVOKED` or `UNSUPPORTED_VERSION`, or a
-/// version refusal. No other address or route changes it.
+/// version refusal at `HELLO`. No other address or route changes it.
+/// Another major version's ALPN is not one: it came before step 1, from
+/// whatever answered at that address
+/// ([`mousse_net_io::caller::refused_at_alpn`]).
 /// `ROUTE_NOT_ALLOWED` is not one: the host refuses only the relay way,
 /// and the dial goes on with its other routes.
 pub fn host_refused(e: &NetError) -> bool {
     matches!(
         e,
-        NetError::Version { .. }
-            | NetError::Closed(CloseReason::Peer(
-                ErrorCode::NotAuthorized | ErrorCode::GrantRevoked | ErrorCode::UnsupportedVersion
-            ))
+        NetError::Version {
+            peer_minor: Some(_),
+            ..
+        } | NetError::Closed(CloseReason::Peer(
+            ErrorCode::NotAuthorized | ErrorCode::GrantRevoked | ErrorCode::UnsupportedVersion
+        ))
     )
 }
 
@@ -2561,13 +2565,9 @@ impl RelayTries {
                 .last
                 .take()
                 .unwrap_or(NetError::Relay(RelayError::Unreachable))),
-            Err(RaceError::Failed { mut errors, .. }) => {
+            Err(RaceError::Failed { errors, .. }) => {
                 self.candidates.clear();
-                Err(errors
-                    .pop()
-                    .map(|(_, e)| e)
-                    .or_else(|| self.last.take())
-                    .unwrap_or(NetError::Relay(RelayError::Unreachable)))
+                Err(race_failure(self.last.take(), errors))
             }
         }
     }
@@ -2585,9 +2585,18 @@ impl RelayTries {
             self.candidates.clear();
             return Err(e);
         }
-        self.last = Some(e);
+        self.last = Some(NetError::more_telling(self.last.take(), e));
         Ok(())
     }
+}
+
+/// What a relay race in which every address failed reports: the most
+/// telling of every address's failure and the earlier rounds' (`last`),
+/// whichever ended last ([`NetError::telling`]: another major version's
+/// ALPN over a timeout).
+fn race_failure<I>(last: Option<NetError>, errors: Vec<(I, NetError)>) -> NetError {
+    NetError::most_telling(last.into_iter().chain(errors.into_iter().map(|(_, e)| e)))
+        .unwrap_or(NetError::Relay(RelayError::Unreachable))
 }
 
 /// The relay routes, raced, the winner admitted as soon as it passed step 1.
@@ -3709,6 +3718,14 @@ mod tests {
         assert!(!host_refused(&peer(ErrorCode::RouteNotAllowed)));
         assert!(host_refused(&peer(ErrorCode::NotAuthorized)));
         assert!(host_refused(&peer(ErrorCode::GrantRevoked)));
+        // Another major version's ALPN came before step 1, from whatever
+        // answered there: one address's answer, not the host's.
+        let alpn = || NetError::Version {
+            reason: CloseReason::Peer(ErrorCode::UnsupportedVersion),
+            peer_minor: None,
+        };
+        assert!(!host_refused(&alpn()));
+        assert!(matches!(step1_failure(alpn()), Attempt::Answer(_)));
     }
 
     #[test]
@@ -3758,7 +3775,7 @@ mod tests {
             (
                 NetError::Version {
                     reason: CloseReason::Peer(ErrorCode::UnsupportedVersion),
-                    peer_minor: 2,
+                    peer_minor: Some(2),
                 },
                 true,
             ),
@@ -3787,6 +3804,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Of the relay addresses that all failed, the most telling failure is
+    /// reported, not the one that ended last: another major version's
+    /// ALPN over a later timeout or `UNREACHABLE`, in one race and across
+    /// rounds.
+    #[test]
+    fn a_failed_relay_race_reports_the_most_telling_failure() {
+        let alpn = || NetError::Version {
+            reason: CloseReason::Peer(ErrorCode::UnsupportedVersion),
+            peer_minor: None,
+        };
+        let at_alpn = |e: &NetError| mousse_net_io::caller::refused_at_alpn(e);
+        let raced = race_failure(
+            None,
+            vec![
+                ((), alpn()),
+                ((), NetError::Timeout("peer TLS through the relay")),
+                ((), NetError::Relay(RelayError::Unreachable)),
+            ],
+        );
+        assert!(at_alpn(&raced), "{raced}");
+        let later = race_failure(
+            Some(alpn()),
+            vec![((), NetError::Relay(RelayError::Unreachable))],
+        );
+        assert!(at_alpn(&later), "{later}");
+        // A wrong peer key through an approved relay is an identity
+        // failure: a later timeout never hides it.
+        let key = race_failure(
+            None,
+            vec![
+                (
+                    (),
+                    NetError::PeerCertificate(
+                        mousse_net_core::session_cert::CertError::PinMismatch,
+                    ),
+                ),
+                ((), NetError::Timeout("peer TLS through the relay")),
+            ],
+        );
+        assert!(
+            matches!(
+                key,
+                NetError::PeerCertificate(mousse_net_core::session_cert::CertError::PinMismatch)
+            ),
+            "{key}"
+        );
+        // Reaching a relay itself: a relay whose key is not the pinned one
+        // over a later timeout.
+        let relay = race_error(RaceError::Failed {
+            errors: vec![((), RelayError::WrongRelay), ((), RelayError::Timeout)],
+            timed_out: false,
+        });
+        assert!(matches!(relay, RelayError::WrongRelay), "{relay}");
+        let mut tries = RelayTries::among(Vec::new(), Class::Interactive);
+        tries.failed(alpn()).unwrap();
+        tries
+            .failed(NetError::Timeout("peer TLS through the relay"))
+            .unwrap();
+        assert!(tries.last.as_ref().is_some_and(at_alpn));
     }
 
     /// The two rules together: a relay's `UNREACHABLE` is that relay's

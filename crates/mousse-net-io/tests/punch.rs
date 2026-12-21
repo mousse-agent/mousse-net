@@ -330,7 +330,7 @@ async fn the_inner_accept_checks_the_attempts_peer() {
     let accept = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
         let slot = host.admit(mousse_net_io::ListenerKind::Quic, None).unwrap();
-        host.accept_quic(tcp, slot, caller_identity, grant, &|| true, None)
+        host.accept_quic(tcp, slot, caller_identity, grant, || true, None, || ())
             .await
             .map(|_| ())
     });
@@ -507,7 +507,7 @@ async fn a_quic_path_refuses_ticket_pairing() {
         let slot = host.admit(mousse_net_io::ListenerKind::Quic, None).unwrap();
         // Held open; the stand-in for a QUIC pipe.
         let conn = host
-            .accept_quic(tcp, slot, grant.identity, grant.id, &|| true, None)
+            .accept_quic(tcp, slot, grant.identity, grant.id, || true, None, || ())
             .await
             .unwrap();
         conn.closed().await;
@@ -672,7 +672,7 @@ async fn a_refused_quic_path_leaves_no_binding() {
         let (tcp, _) = listener.accept().await.unwrap();
         let slot = host.admit(mousse_net_io::ListenerKind::Quic, None).unwrap();
         // The attempt ended (expired or cancelled) before registration.
-        host.accept_quic(tcp, slot, identity, grant, &|| false, None)
+        host.accept_quic(tcp, slot, identity, grant, || false, None, || ())
             .await
             .map(|_| ())
     });
@@ -727,6 +727,41 @@ async fn a_path_ready_after_the_deadline_is_not_registered() {
             "a path registered after its attempt's deadline"
         );
     }
+    s.host.stop().await;
+}
+
+/// A connection whose `HELLO` arrives while another handshake from its
+/// tuple holds the tuple's place registers nothing and claims nothing: it
+/// fails closed, and with no other connection the attempt is not won.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registration_without_the_tuples_place_fails_closed() {
+    let s = setup().await;
+    let held: Arc<std::sync::Mutex<Vec<mousse_net_io::quic::SourceHold>>> = Arc::default();
+    let tried = Arc::new(AtomicUsize::new(0));
+    let (p, h, t) = (Arc::downgrade(&s.host_punch), held.clone(), tried.clone());
+    s.host_punch.set_before_register_hook(move || {
+        t.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Another handshake from the tuple came in meanwhile.
+        if let Some(punch) = p.upgrade() {
+            h.lock()
+                .unwrap()
+                .extend(punch.occupy_armed_tuples_for_tests());
+        }
+    });
+    let result = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await;
+    assert!(
+        tried.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "no registration was tried"
+    );
+    assert!(
+        result.is_err(),
+        "a path registered while another handshake held its tuple"
+    );
     s.host.stop().await;
 }
 
@@ -911,7 +946,8 @@ async fn an_explicit_resume_keeps_an_off_socket_closed() {
 }
 
 /// Two connects race on one tuple; the first past step 1 stalls in
-/// authorization (the host refused it), the second is the host's. The
+/// authorization (the host refused it at its `HELLO`), the second is the
+/// host's. The
 /// stalled one gets only its own short wait, so the second still wins
 /// within the deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -947,6 +983,49 @@ async fn a_stalled_loser_does_not_block_the_winner() {
     s.caller.reopened(&conn).unwrap();
     let mut stream = open_echo(&conn).await;
     assert_echo(&mut stream, b"after a stalled loser").await;
+    s.host.stop().await;
+}
+
+/// A connection that passed its handshakes on a tuple but never sends its
+/// `HELLO` holds the tuple only through the handshakes: the next
+/// connection on the same tuple gets in, registers and wins, and the
+/// tuple is free again once the attempt retired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hello_that_never_comes_leaves_the_tuple_to_the_next_connection() {
+    let s = setup().await;
+    let first = Arc::new(AtomicUsize::new(0));
+    s.caller_punch.set_race_hooks(
+        |_| {
+            vec![
+                std::time::Duration::ZERO,
+                std::time::Duration::from_millis(300),
+            ]
+        },
+        || None,
+        || false,
+    );
+    s.caller_punch.set_hello_hold_hook(move || {
+        (first.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0)
+            .then_some(std::time::Duration::from_secs(3600))
+    });
+    let (conn, _) = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await
+    .unwrap();
+    s.caller.reopened(&conn).unwrap();
+    let mut stream = open_echo(&conn).await;
+    assert_echo(&mut stream, b"past a silent first connection").await;
+    // The silent connection holds no place: once the attempt retired, the
+    // tuple is free.
+    within("the tuple freed", async {
+        while s.host_punch.admission_busy_for_tests() != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     s.host.stop().await;
 }
 

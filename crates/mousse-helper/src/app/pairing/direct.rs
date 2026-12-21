@@ -1,7 +1,5 @@
 //! Pair with IP on the app channel (`docs/pair-with-ip-design.md` §4,
-//! `docs/pairing-flow-design.md` §1.1). Every operation here answers
-//! `unsupported` unless this helper speaks wire minor 4
-//! ([`crate::direct::enabled`]).
+//! `docs/pairing-flow-design.md` §1.1).
 //!
 //! **Host.**
 //! - `invite.create {kind: "direct", way: "lan"|"tailnet", route?, role?}`
@@ -120,10 +118,6 @@ enum Cmd {
     Stop,
 }
 
-fn unsupported(id: &Value) -> Value {
-    error(id, "unsupported", crate::direct::UNSUPPORTED)
-}
-
 /// Whether `invitation` is a kind 3 invitation of this channel.
 pub fn owns_invitation(shared: &Shared, invitation: &InvitationId) -> bool {
     state(shared).direct.invitations.contains(invitation)
@@ -148,9 +142,6 @@ fn request_id(request: &DirectRequestId, presence: RequestPresence) -> String {
 
 /// `invite.create {kind: "direct", way, route?, role?}`.
 pub fn invite(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
-    if !crate::direct::enabled() {
-        return unsupported(id);
-    }
     if let Some(field) = map
         .keys()
         .find(|k| !matches!(k.as_str(), "id" | "op" | "kind" | "way" | "route" | "role"))
@@ -436,9 +427,6 @@ fn flow_key(lookup: &str, address: &str) -> String {
 
 /// `join.direct {address, code}`; `None` when the flow answers later.
 pub fn join(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Option<Value> {
-    if !crate::direct::enabled() {
-        return Some(unsupported(id));
-    }
     if let Some(field) = map
         .keys()
         .find(|k| !matches!(k.as_str(), "id" | "op" | "address" | "code"))
@@ -936,6 +924,12 @@ fn end_body(flow: &str, end: DirectEnd, dial: Option<DirectDialFailure>) -> Valu
                     "can't reach Mousse at that address",
                     None,
                 ),
+                Some(DirectDialFailure::NeedsUpdate) => failure(
+                    flow,
+                    "needs_update",
+                    "that computer runs another Mousse version",
+                    None,
+                ),
                 Some(DirectDialFailure::NotFound) => {
                     failure(flow, "not_found", "can't find that computer by name", None)
                 }
@@ -996,9 +990,6 @@ fn paired_body(
 
 /// `join.direct.cancel {flow}`; `None` when the reply comes later.
 pub fn cancel(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Option<Value> {
-    if !crate::direct::enabled() {
-        return Some(unsupported(id));
-    }
     if let Some(field) = map
         .keys()
         .find(|k| !matches!(k.as_str(), "id" | "op" | "flow"))
@@ -1074,9 +1065,6 @@ pub fn cancel(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Opt
 /// `join.status {}` (no `ticket_hash`): the Pair with IP completions by
 /// invitation, and how many kept records did not read at the last start.
 pub fn status(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
-    if !crate::direct::enabled() {
-        return unsupported(id);
-    }
     if let Some(field) = map.keys().find(|k| !matches!(k.as_str(), "id" | "op")) {
         return error(
             id,
@@ -1096,9 +1084,6 @@ pub fn status(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
 
 /// `join.ack {invitation}`: the app stored a Pair with IP completion.
 pub fn ack(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
-    if !crate::direct::enabled() {
-        return unsupported(id);
-    }
     if let Some(field) = map
         .keys()
         .find(|k| !matches!(k.as_str(), "id" | "op" | "invitation"))
@@ -1126,9 +1111,6 @@ pub fn ack(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
 /// resumes). Records whose names do not read are counted for `join.status`
 /// and logged by number only.
 pub fn resume(shared: &Arc<Shared>) {
-    if !crate::direct::enabled() {
-        return;
-    }
     // First the drops of records a removal could not finish, under the
     // peers lock, which is taken before the pause's lock, never under it.
     let dir = &shared.info.state_dir;

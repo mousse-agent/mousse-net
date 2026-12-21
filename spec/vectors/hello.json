@@ -29,13 +29,41 @@
       "result": 6
     },
     {
+      "connection": 6,
+      "local": {
+        "major": 1,
+        "minor": 6,
+        "oldest_minor": 6
+      },
+      "name": "peer_much_newer_minor",
+      "peer": {
+        "major": 1,
+        "minor": 9
+      },
+      "result": 6
+    },
+    {
+      "connection": 6,
+      "local": {
+        "major": 1,
+        "minor": 6,
+        "oldest_minor": 6
+      },
+      "name": "peer_oldest_minor",
+      "peer": {
+        "major": 1,
+        "minor": 6
+      },
+      "result": 6
+    },
+    {
       "connection": "close:unsupported_version",
       "local": {
         "major": 1,
         "minor": 6,
         "oldest_minor": 6
       },
-      "name": "peer_previous_minor",
+      "name": "peer_below_oldest_minor",
       "peer": {
         "major": 1,
         "minor": 5
@@ -49,7 +77,7 @@
         "minor": 6,
         "oldest_minor": 6
       },
-      "name": "peer_two_minors_back",
+      "name": "peer_two_below_oldest_minor",
       "peer": {
         "major": 1,
         "minor": 4
@@ -63,10 +91,52 @@
         "minor": 6,
         "oldest_minor": 6
       },
+      "name": "peer_minor_0",
+      "peer": {
+        "major": 1,
+        "minor": 0
+      },
+      "result": "close:unsupported_version"
+    },
+    {
+      "connection": 6,
+      "local": {
+        "major": 1,
+        "minor": 7,
+        "oldest_minor": 6
+      },
+      "name": "newer_build_peer_oldest",
+      "peer": {
+        "major": 1,
+        "minor": 6
+      },
+      "result": 6
+    },
+    {
+      "connection": "close:unsupported_version",
+      "local": {
+        "major": 1,
+        "minor": 7,
+        "oldest_minor": 6
+      },
+      "name": "newer_build_peer_below_oldest",
+      "peer": {
+        "major": 1,
+        "minor": 5
+      },
+      "result": "close:unsupported_version"
+    },
+    {
+      "connection": "close:unsupported_version",
+      "local": {
+        "major": 1,
+        "minor": 6,
+        "oldest_minor": 6
+      },
       "name": "peer_major_2",
       "peer": {
         "major": 2,
-        "minor": 0
+        "minor": 6
       },
       "result": "close:unsupported_version"
     },
@@ -85,7 +155,7 @@
       "result": "close:unsupported_version"
     },
     {
-      "connection": "close:unsupported_version",
+      "connection": 4,
       "local": {
         "major": 1,
         "minor": 4,
@@ -155,7 +225,7 @@
       "result": "close:unsupported_version"
     }
   ],
-  "description": "HELLO version negotiation (spec wire.md, \"Versions\"). `local` is what the receiving side speaks (its newest and oldest minor version), `peer` is the HELLO it received. `result` is the minor version from the receiving side's own range (steps 1 to 4), or the close code. `connection` is what the connection does: the same, except that it also closes with `UNSUPPORTED_VERSION` when the peer would refuse `result` (below the peer's minor - 1, which a peer never speaks). `this_build` is what this mousse-net-core build speaks; `hello` is its HELLO. `repeated`: several HELLOs arrive on one connection, as control-message bytes, in order. Only the first counts; each later one is `ignored`, whatever it holds. `agreed` is the connection's minor version at the end (null if the first HELLO closed it).",
+  "description": "HELLO version negotiation (spec wire.md, \"Versions\"). `local` is what the receiving side speaks (its newest and oldest minor version), `peer` is the HELLO it received. A build speaks its major version from its oldest minor (6, the oldest wire format the code carries) to its newest: peers with the same major and a minor from the oldest on connect at the lower minor; an older minor or a different major closes with `UNSUPPORTED_VERSION`. `result` is the minor version from the receiving side's own range (steps 1 to 4), or the close code. `connection` is what the connection does after `peer_accepts` (which accepts any agreed minor within the same major). `this_build` is what this mousse-net-core build speaks; `hello` is its HELLO. `repeated`: several HELLOs arrive on one connection, as control-message bytes, in order. Only the first counts; each later one is `ignored`, whatever it holds. `agreed` is the connection's minor version at the end (null if the first HELLO closed it).",
   "hello": "a3000101010206",
   "repeated": [
     {

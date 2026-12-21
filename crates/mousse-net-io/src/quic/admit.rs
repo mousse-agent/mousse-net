@@ -174,6 +174,29 @@ impl<A: Clone + Send + 'static> Admission<A> {
         }
     }
 
+    /// Hold `source`'s place again, for a connection from it that
+    /// registered: `None` when another handshake from it holds it now.
+    pub fn hold(&self, source: SocketAddr) -> Option<SourceHold> {
+        if !self.lock().busy.insert(source) {
+            return None;
+        }
+        let me = self.clone();
+        Some(SourceHold {
+            set: Box::new(move || {
+                me.lock().busy.remove(&source);
+            }),
+        })
+    }
+
+    /// Tests: hold every armed source's place that is free now, as
+    /// handshakes from each would. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn hold_armed_for_tests(&self) -> Vec<SourceHold> {
+        let sources: Vec<SocketAddr> = self.lock().armed.keys().copied().collect();
+        sources.into_iter().filter_map(|s| self.hold(s)).collect()
+    }
+
     /// Tuples holding a place now.
     pub fn busy(&self) -> usize {
         self.lock().busy.len()

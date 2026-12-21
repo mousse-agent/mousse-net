@@ -35,13 +35,19 @@ use crate::applog;
 /// The file, in the endpoint's state folder.
 pub const FILE: &str = "version-refusals.json";
 
+/// The notice key of devices whose identity is not known.
+const UNKNOWN: &str = "unknown";
+
 /// One device's last refusal for version.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Refusal {
     /// The device's identity key (hex).
     pub identity: String,
-    /// The newest minor version the device's `HELLO` named.
-    pub peer_minor: u64,
+    /// The newest minor version the device's `HELLO` named; `None` when
+    /// it was refused at the TLS ALPN, before any `HELLO`: it speaks
+    /// another major version.
+    #[serde(default)]
+    pub peer_minor: Option<u64>,
     /// The newest minor version this side spoke then. Above `peer_minor`:
     /// the device has to update; below it: this computer has to.
     pub local_minor: u64,
@@ -93,7 +99,7 @@ struct Held {
 enum Change {
     Note {
         key: String,
-        peer_minor: u64,
+        peer_minor: Option<u64>,
         local_minor: u64,
         now: u64,
         seen: Instant,
@@ -297,7 +303,7 @@ impl Refusals {
     pub fn note(
         &self,
         identity: &IdentityPublicKey,
-        peer_minor: u64,
+        peer_minor: Option<u64>,
         local_minor: u64,
         now: u64,
         seen: Instant,
@@ -342,7 +348,7 @@ impl Refusals {
                 paired()
                     && self.note(
                         &seen.peer,
-                        seen.peer_minor,
+                        Some(seen.peer_minor),
                         mousse_net_io::conn::local_minor(),
                         now,
                         seen.at,
@@ -357,7 +363,17 @@ impl Refusals {
     /// went back). Taking the turn counts as raising, and is written. No
     /// turn while the file cannot be read.
     pub fn take_turn(&self, identity: &IdentityPublicKey, now: u64, gap: Duration) -> bool {
-        let key = hex(identity.as_bytes());
+        self.take_turn_of(hex(identity.as_bytes()), now, gap)
+    }
+
+    /// [`Self::take_turn`] for a device whose identity is not known: one
+    /// refused at the TLS ALPN, before its certificate was sent. All such
+    /// devices share one turn.
+    pub fn take_unknown_turn(&self, now: u64, gap: Duration) -> bool {
+        self.take_turn_of(UNKNOWN.into(), now, gap)
+    }
+
+    fn take_turn_of(&self, key: String, now: u64, gap: Duration) -> bool {
         let gap = gap.as_secs();
         let mut state = self.state();
         let Some(held) = self.loaded(&mut state) else {
@@ -404,17 +420,17 @@ mod tests {
         let (a, b) = (key(), key());
         let store = Refusals::in_dir(&d);
         let t0 = Instant::now();
-        store.note(&a, 1, 3, 100, t0);
-        store.note(&b, 4, 3, 100, t0);
+        store.note(&a, Some(1), 3, 100, t0);
+        store.note(&b, Some(4), 3, 100, t0);
         // The same minors again keep the first time.
-        store.note(&a, 1, 3, 200, t0);
+        store.note(&a, Some(1), 3, 200, t0);
         let again = Refusals::in_dir(&d);
         let ka = hex(a.as_bytes());
         assert_eq!(
             again.get(&ka),
             Some(Refusal {
                 identity: ka.clone(),
-                peer_minor: 1,
+                peer_minor: Some(1),
                 local_minor: 3,
                 since: 100
             })
@@ -436,10 +452,10 @@ mod tests {
         std::fs::create_dir(d.join(FILE)).unwrap();
         let store = Refusals::in_dir(&d);
         let t0 = Instant::now();
-        store.note(&a, 1, 3, 100, t0);
+        store.note(&a, Some(1), 3, 100, t0);
         std::fs::remove_dir(d.join(FILE)).unwrap();
         // The same refusal again: nothing changes, the write happens.
-        store.note(&a, 1, 3, 200, t0);
+        store.note(&a, Some(1), 3, 200, t0);
         assert!(Refusals::in_dir(&d).get(&ka).is_some());
 
         // A clear whose write failed is written by the next call too.
@@ -467,7 +483,7 @@ mod tests {
         let ka = hex(a.as_bytes());
         let agreed = Instant::now();
         let refused = agreed + Duration::from_millis(5);
-        store.note(&a, 1, 3, 100, refused);
+        store.note(&a, Some(1), 3, 100, refused);
         // The agreement was seen before the refusal: it changes nothing.
         assert!(!store.clear(&a, agreed));
         assert!(store.get(&ka).is_some());
@@ -482,14 +498,14 @@ mod tests {
         let (a, b) = (key(), key());
         let (ka, kb) = (hex(a.as_bytes()), hex(b.as_bytes()));
         let t0 = Instant::now();
-        Refusals::in_dir(&d).note(&a, 1, 3, 100, t0);
+        Refusals::in_dir(&d).note(&a, Some(1), 3, 100, t0);
         // The file cannot be read when the helper starts (a folder stands
         // in its place, as a busy file would).
         let aside = d.join("kept.json");
         std::fs::rename(d.join(FILE), &aside).unwrap();
         std::fs::create_dir(d.join(FILE)).unwrap();
         let store = Refusals::in_dir(&d);
-        assert!(!store.note(&b, 4, 3, 200, t0));
+        assert!(!store.note(&b, Some(4), 3, 200, t0));
         assert_eq!(store.get(&ka), None);
         // Readable again: the kept change lands on the file as it was.
         std::fs::remove_dir(d.join(FILE)).unwrap();
@@ -506,7 +522,7 @@ mod tests {
         let d = dir("corrupt");
         std::fs::write(d.join(FILE), b"{ not json").unwrap();
         let store = Refusals::in_dir(&d);
-        store.note(&key(), 1, 3, 100, Instant::now());
+        store.note(&key(), Some(1), 3, 100, Instant::now());
         assert_eq!(
             std::fs::read(d.join("version-refusals.json.corrupt")).unwrap(),
             b"{ not json"
@@ -576,7 +592,7 @@ mod tests {
         assert!(!store.take_turn(&a, 4_599, gap));
         assert!(store.take_turn(&b, 1_000, gap));
         // A clear and a restart keep the turn taken.
-        store.note(&a, 1, 3, 1_000, Instant::now());
+        store.note(&a, Some(1), 3, 1_000, Instant::now());
         store.clear(&a, Instant::now());
         let again = Refusals::in_dir(&d);
         assert!(!again.take_turn(&a, 4_599, gap));

@@ -864,3 +864,24 @@ fn probe_limits_can_only_be_lowered() {
     assert_eq!(second["error"], "busy", "{second}");
     b.call("join.probe.cancel", json!({"probe": first}));
 }
+
+/// A ticket whose first route reaches another helper (another device's key)
+/// and whose second reaches nothing: both the probe and the join report the
+/// wrong key, the most telling failure, not the later route's.
+#[test]
+fn a_wrong_key_on_one_route_is_reported_over_a_later_dead_route() {
+    let (_ae, mut a) = start("jp-rank-a", "hostA", &[]);
+    let (_ce, mut c) = start("jp-rank-c", "other", &[]);
+    let (_be, mut b) = start("jp-rank-b", "peerB", &[]);
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    };
+    let invite = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
+    let ticket = with_routes(&invite, &[route_of(&mut c), format!("tcp://{closed}")]);
+    let probe = b.call("join.probe", json!({"ticket": ticket, "arrival": "link"}));
+    assert_eq!(probe["reachable"], false, "{probe}");
+    assert_eq!(probe["reason"], "pin_mismatch", "{probe}");
+    let join = b.request("join", json!({"ticket": ticket, "arrival": "link"}));
+    assert_eq!(join["error"], "pin_mismatch", "{join}");
+}

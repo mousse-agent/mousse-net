@@ -77,7 +77,11 @@ pub async fn forward_renewals(shared: Arc<Shared>) {
                         "why": crate::peer::reason_of(&error),
                         "reason": crate::peer::describe(&error),
                     });
-                    if let mousse_net_io::NetError::Version { peer_minor, .. } = error {
+                    if let mousse_net_io::NetError::Version {
+                        peer_minor: Some(peer_minor),
+                        ..
+                    } = error
+                    {
                         event["peer_minor"] = json!(peer_minor);
                     }
                     shared.event(event);

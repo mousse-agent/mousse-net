@@ -437,14 +437,15 @@ impl Opener {
 
     /// A pipe for `route`: its addresses in turn, the first that opens.
     async fn open_any(&self, route: &LocalRoute) -> Result<(BoxPipe, RouteClass), NetError> {
-        let mut last = None;
+        // The most telling of the addresses' failures ([`NetError::telling`]).
+        let mut found = None;
         for (addr, class) in self.targets(route).await? {
             match self.open(route, addr).await {
                 Ok(pipe) => return Ok((pipe, class)),
-                Err(e) => last = Some(e),
+                Err(e) => found = Some(NetError::more_telling(found, e)),
             }
         }
-        Err(last.unwrap_or_else(|| NetError::Refused(format!("{route}: no address"))))
+        Err(found.unwrap_or_else(|| NetError::Refused(format!("{route}: no address"))))
     }
 }
 
@@ -502,29 +503,40 @@ pub struct Found {
 type Tried = (LocalRoute, Result<Passed, NetError>);
 
 impl Dialing {
-    /// One try: each address of `route` in turn, until one passes step 1.
-    /// `targets` are its addresses when the search resolved them already.
+    /// One try: each address of `route` in turn, until one passes step 1,
+    /// all within `within`. `targets` are its addresses when the search
+    /// resolved them already. Past `within` the try ends with `timeout`,
+    /// ranked with what its addresses gave before it.
     async fn attempt(
         &self,
         route: &LocalRoute,
         targets: Option<Targets>,
+        within: Duration,
+        timeout: &'static str,
     ) -> Result<Passed, NetError> {
+        let deadline = tokio::time::Instant::now() + within;
         let targets = match targets {
             Some(targets) => targets,
-            None => self.opener.targets(route).await?,
+            None => tokio::time::timeout_at(deadline, self.opener.targets(route))
+                .await
+                .unwrap_or(Err(NetError::Timeout(timeout)))?,
         };
-        let mut last = None;
+        // The most telling of the addresses' failures ([`NetError::telling`]):
+        // a name's later address that did not answer, or did not answer in
+        // time, hides no earlier one's wrong key or version refusal.
+        let mut found = None;
         for (addr, class) in targets {
             let tried = async {
                 let pipe = self.opener.open(route, addr).await?;
                 tls::connect(pipe, &self.own, self.pin, self.clock.clone(), self.tls).await
             };
-            match tried.await {
-                Ok((stream, handshake)) => return Ok((stream, handshake, class)),
-                Err(e) => last = Some(e),
+            match tokio::time::timeout_at(deadline, tried).await {
+                Ok(Ok((stream, handshake))) => return Ok((stream, handshake, class)),
+                Ok(Err(e)) => found = Some(NetError::more_telling(found, e)),
+                Err(_) => return Err(NetError::more_telling(found, NetError::Timeout(timeout))),
             }
         }
-        Err(last.unwrap_or_else(|| NetError::Refused(format!("{route}: no address"))))
+        Err(found.unwrap_or_else(|| NetError::Refused(format!("{route}: no address"))))
     }
 }
 
@@ -573,6 +585,20 @@ pub fn route_way(policy: &AddrPolicy, route: &LocalRoute) -> Option<Way> {
 /// lookup: `None` for a `tcp` route to a name.
 pub fn route_rank(policy: &AddrPolicy, route: &LocalRoute) -> Option<usize> {
     route_way(policy, route).map(way_rank)
+}
+
+/// Whether `e` is another major version's ALPN at one address: before
+/// step 1 completed, so it says nothing of the pinned host and the search
+/// goes on with its other addresses and routes; it is the answer only when
+/// none connects.
+pub fn refused_at_alpn(e: &NetError) -> bool {
+    matches!(
+        e,
+        NetError::Version {
+            peer_minor: None,
+            ..
+        }
+    )
 }
 
 /// Whether `e` is a host refusing the route it was reached on, and only
@@ -1433,7 +1459,9 @@ where
             let given = search.candidates.clone();
             let (passed, reached, taken, later) = match self.race_step1(search, pin).await {
                 Ok(raced) => raced,
-                Err(e) => return Err(refused.unwrap_or(e)),
+                // The most telling of the refused ways and this round's
+                // failure ([`NetError::telling`]).
+                Err(e) => return Err(NetError::more_telling(refused, e)),
             };
             let found = Found {
                 passed,
@@ -1453,9 +1481,9 @@ where
                         &mut refused_ways,
                     ) {
                         Some(rest) => search = rest,
-                        None => return Err(e),
+                        None => return Err(NetError::more_telling(refused, e)),
                     }
-                    refused = Some(e);
+                    refused = Some(NetError::more_telling(refused, e));
                 }
                 other => return other,
             }
@@ -1483,7 +1511,10 @@ where
                     Ok(raced) => raced,
                     Err(e) => {
                         return Err(match refused {
-                            Some((first, before)) => (first, Some(before + tried.unwrap_or(0))),
+                            Some((first, before)) => (
+                                NetError::more_telling(Some(first), e),
+                                Some(before + tried.unwrap_or(0)),
+                            ),
                             None => (e, tried),
                         })
                     }
@@ -1507,9 +1538,13 @@ where
                         &mut refused_ways,
                     ) {
                         Some(rest) => search = rest,
-                        None => return Err((e, Some(before + count))),
+                        None => {
+                            let kept = refused.map(|(first, _)| first);
+                            return Err((NetError::more_telling(kept, e), Some(before + count)));
+                        }
                     }
-                    refused = Some((e, before + count));
+                    let kept = refused.map(|(first, _)| first);
+                    refused = Some((NetError::more_telling(kept, e), before + count));
                 }
                 Err(e) => {
                     let before = refused.as_ref().map_or(0, |(_, n)| *n);
@@ -1583,9 +1618,7 @@ where
             opener: self.opener.clone(),
         };
         let within = self.opener.within(route.kind());
-        let (stream, _, _) = tokio::time::timeout(within, dialing.attempt(route, None))
-            .await
-            .unwrap_or(Err(NetError::Timeout("route test")))?;
+        let (stream, _, _) = dialing.attempt(route, None, within, "route test").await?;
         drop(stream);
         Ok(started.elapsed())
     }
@@ -1626,7 +1659,9 @@ where
             let given = search.candidates.clone();
             let (passed, reached, taken, later) = match self.race_step1(search, pin).await {
                 Ok(raced) => raced,
-                Err(e) => return Err(refused.unwrap_or(e)),
+                // The most telling of the refused ways and this round's
+                // failure ([`NetError::telling`]).
+                Err(e) => return Err(NetError::more_telling(refused, e)),
             };
             match self.settle_passed(passed).await {
                 Ok(conn) => return Ok((conn, reached, taken)),
@@ -1642,9 +1677,9 @@ where
                         &mut refused_ways,
                     ) {
                         Some(rest) => search = rest,
-                        None => return Err(e),
+                        None => return Err(NetError::more_telling(refused, e)),
                     }
-                    refused = Some(e);
+                    refused = Some(NetError::more_telling(refused, e));
                 }
                 Err(e) => return Err(e),
             }
@@ -1793,8 +1828,8 @@ where
         let mut kinds: HashMap<tokio::task::Id, usize> = HashMap::new();
         let mut running = [0usize; CLASSES];
         let mut started = [false; CLASSES];
-        let mut last = None;
-        let mut step1 = Step1Failures::default();
+        // The most telling failure of every candidate ([`NetError::telling`]).
+        let mut found: Option<NetError> = None;
         loop {
             let now = Instant::now();
             // A class starts early once every class before it is done. A
@@ -1824,9 +1859,9 @@ where
                     let within = dialing.opener.within(route.kind());
                     let d = dialing.clone();
                     let handle = tries.spawn(async move {
-                        let result = tokio::time::timeout(within, d.attempt(&route, targets))
-                            .await
-                            .unwrap_or(Err(NetError::Timeout("candidate address")));
+                        let result = d
+                            .attempt(&route, targets, within, "candidate address")
+                            .await;
                         (route, result)
                     });
                     kinds.insert(handle.id(), t);
@@ -1889,7 +1924,7 @@ where
                         }
                         // Resolved to nothing that may be dialled: a try
                         // that failed.
-                        Err(e) => last = Some(e),
+                        Err(e) => found = Some(NetError::more_telling(found.take(), e)),
                     }
                     continue;
                 }
@@ -1914,7 +1949,11 @@ where
                 Woke::Deadline => {
                     tries.abort_all();
                     ranking.abort_all();
-                    return Err(NetError::Timeout("search for the host (DIAL_SEARCH_MS)"));
+                    // What the tries found still counts: a version refusal
+                    // or a certificate failure tells more than the
+                    // deadline.
+                    let timeout = NetError::Timeout("search for the host (DIAL_SEARCH_MS)");
+                    return Err(NetError::more_telling(found.take(), timeout));
                 }
                 Woke::Try(Some(Err(e))) => {
                     // A try that panicked is a candidate that failed.
@@ -1952,14 +1991,10 @@ where
                 {
                     return Err(NetError::PeerCertificate(CertError::PinMismatch));
                 }
-                Err(NetError::PeerCertificate(e)) => step1.note(e),
-                Err(e) => last = Some(e),
+                Err(e) => found = Some(NetError::more_telling(found.take(), e)),
             }
         }
-        if let Some(e) = step1.report() {
-            return Err(e);
-        }
-        Err(last.unwrap_or_else(|| {
+        Err(found.unwrap_or_else(|| {
             NetError::Refused(format!(
                 "no candidate answered as this host ({})",
                 taken
@@ -2405,32 +2440,6 @@ async fn renewal_ticker<F, E: Send + 'static>(
         for (pin, from) in due {
             on_due(caller.clone(), tx.clone(), pin, from);
         }
-    }
-}
-
-/// Step 1 failures on candidate addresses, reported only when no candidate
-/// passed (wire.md 5.4). Note each one and try the next address.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Step1Failures {
-    window: Option<CertError>,
-    other: Option<CertError>,
-}
-
-impl Step1Failures {
-    /// A candidate failed step 1 with `e`.
-    pub fn note(&mut self, e: CertError) {
-        match e {
-            CertError::OutsideWindow => self.window = Some(e),
-            e => self.other = Some(e),
-        }
-    }
-
-    /// The failure to show: the window one (the clock message) first. A
-    /// pin mismatch alone is no failure of this host, so it is not shown.
-    pub fn report(&self) -> Option<NetError> {
-        self.window
-            .or(self.other.filter(|e| *e != CertError::PinMismatch))
-            .map(NetError::PeerCertificate)
     }
 }
 
