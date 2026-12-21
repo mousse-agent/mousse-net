@@ -313,9 +313,10 @@ fn fleet_entries_accept_old_and_new_plus_formats_and_skip_bad_entries() {
     );
     // Out-of-range or wrong-typed key 4 defaults to 0 instead of failing the fleet.
     for bad_load in [Value::Uint(101), Value::Text("busy".into())] {
-        let parsed = FleetAnswer::decode(&make(vec![entry(&k, Some("us-east"), vec![(4, bad_load)])]))
-            .unwrap()
-            .relays;
+        let parsed =
+            FleetAnswer::decode(&make(vec![entry(&k, Some("us-east"), vec![(4, bad_load)])]))
+                .unwrap()
+                .relays;
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].load_pct, 0);
     }
