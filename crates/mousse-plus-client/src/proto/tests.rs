@@ -267,36 +267,81 @@ fn fleet_answers_always_carry_load() {
 }
 
 #[test]
-fn fleet_entries_without_load_or_out_of_range_are_refused() {
+fn fleet_entries_accept_old_and_new_plus_formats_and_skip_bad_entries() {
     let k = *key(5).public_key().as_bytes();
-    let entry = |load: Option<u64>| {
-        let mut m = vec![
-            (1, Value::Bytes(k.to_vec())),
-            (2, Value::Text("us-east".into())),
-            (3, Value::Array(vec![Value::Text("r.example:443".into())])),
-        ];
-        if let Some(l) = load {
-            m.push((4, Value::Uint(l)));
+    let k2 = *key(6).public_key().as_bytes();
+    let make = |entries: Vec<Value>| map(vec![(1, Value::Array(entries))]);
+    let entry = |key_bytes: &[u8], region: Option<&str>, extra: Vec<(u64, Value)>| {
+        let mut m = vec![(1, Value::Bytes(key_bytes.to_vec()))];
+        if let Some(r) = region {
+            m.push((2, Value::Text(r.into())));
         }
-        map(vec![(1, Value::Array(vec![Value::Map(m)]))])
+        m.push((3, Value::Array(vec![Value::Text("r.example:443".into())])));
+        m.extend(extra);
+        Value::Map(m)
     };
-    assert!(FleetAnswer::decode(&entry(None)).is_err());
-    assert!(FleetAnswer::decode(&entry(Some(101))).is_err());
+    // Old Plus fe4306d Normal relay: keys 1, 2, 3 only (no key 4).
+    let old_normal = FleetAnswer::decode(&make(vec![entry(&k, Some("us-east"), vec![])]))
+        .unwrap()
+        .relays;
+    assert_eq!(old_normal.len(), 1);
+    assert_eq!(old_normal[0].load_pct, 0);
+    assert_eq!(old_normal[0].region, "us-east");
+    // Old Plus fe4306d Busy/Full relay: key 4 = 1 or 2, key 5 = 1 (rehome).
+    for level in [1u64, 2] {
+        let old_loaded = FleetAnswer::decode(&make(vec![entry(
+            &k,
+            Some("eu-west"),
+            vec![(4, Value::Uint(level)), (5, Value::Uint(1))],
+        )]))
+        .unwrap()
+        .relays;
+        assert_eq!(old_loaded.len(), 1);
+        assert_eq!(old_loaded[0].load_pct, level as u8);
+    }
+    // New Plus load_pct passes through.
     assert_eq!(
-        FleetAnswer::decode(&entry(Some(7))).unwrap().relays[0].load_pct,
-        7
+        FleetAnswer::decode(&make(vec![entry(
+            &k,
+            Some("ap-south"),
+            vec![(4, Value::Uint(42))],
+        )]))
+        .unwrap()
+        .relays[0]
+            .load_pct,
+        42
     );
-    // An entry with a short key is skipped.
-    let short = map(vec![(
-        1,
-        Value::Array(vec![Value::Map(vec![
+    // Out-of-range or wrong-typed key 4 defaults to 0 instead of failing the fleet.
+    for bad_load in [Value::Uint(101), Value::Text("busy".into())] {
+        let parsed = FleetAnswer::decode(&make(vec![entry(&k, Some("us-east"), vec![(4, bad_load)])]))
+            .unwrap()
+            .relays;
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].load_pct, 0);
+    }
+    // Missing region defaults to empty string.
+    let no_region = FleetAnswer::decode(&make(vec![entry(&k, None, vec![])]))
+        .unwrap()
+        .relays;
+    assert_eq!(no_region.len(), 1);
+    assert_eq!(no_region[0].region, "");
+    // Short key, missing endpoints, or non-map entries are skipped without dropping good entries.
+    let mixed = FleetAnswer::decode(&make(vec![
+        Value::Map(vec![
             (1, Value::Bytes(vec![4; 33])),
             (2, Value::Text("x".into())),
             (3, Value::Array(vec![])),
             (4, Value::Uint(0)),
-        ])]),
-    )]);
-    assert!(FleetAnswer::decode(&short).unwrap().relays.is_empty());
+        ]),
+        Value::Map(vec![(1, Value::Bytes(k.to_vec()))]),
+        Value::Text("junk".into()),
+        entry(&k2, Some("sg"), vec![]),
+    ]))
+    .unwrap()
+    .relays;
+    assert_eq!(mixed.len(), 1);
+    assert_eq!(mixed[0].identity_key, k2);
+    assert_eq!(mixed[0].load_pct, 0);
 }
 
 fn stats(tx: Option<u64>, rx: Option<u64>, cpu: Option<u64>) -> NodeStats {

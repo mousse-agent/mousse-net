@@ -1253,8 +1253,10 @@ impl SyncAnswer {
 }
 
 /// One `GET /v1/relays` entry: `{1: identity key[65], 2: region, 3:
-/// ["host:port"], 4: load_pct}`. Plus lists only relays that take new
-/// homes; the endpoints name hosts by DNS only.
+/// ["host:port"], 4: load_pct?}`. Pre-rewrite Plus omits key 4 for normal
+/// relays and sends load level 1/2 (plus optional key 5 rehome hint);
+/// rewritten Plus sends `load_pct` 0..=100. Missing or unrecognized key 4
+/// reads as 0, and a bad entry is skipped without failing the fleet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FleetEntry {
     /// Key 1, SEC1 uncompressed.
@@ -1263,7 +1265,7 @@ pub struct FleetEntry {
     pub region: String,
     /// Key 3.
     pub endpoints: Vec<String>,
-    /// Key 4: how loaded the relay is, 0 to 100.
+    /// Key 4: how loaded the relay is, 0 to 100 (0 when absent or unrecognized).
     pub load_pct: u8,
 }
 
@@ -1280,29 +1282,29 @@ impl FleetEntry {
         ])
     }
 
-    fn read(a: &Answer) -> Result<Option<Self>, BadAnswer> {
-        let key = a.bytes(1)?;
-        let Ok(identity_key) = <[u8; PUBLIC_KEY_LEN]>::try_from(key.as_slice()) else {
-            return Ok(None);
-        };
+    fn read(a: &Answer) -> Option<Self> {
+        let key = a.bytes(1).ok()?;
+        let identity_key = <[u8; PUBLIC_KEY_LEN]>::try_from(key.as_slice()).ok()?;
         let endpoints = a
-            .array(3)?
+            .array(3)
+            .ok()?
             .into_iter()
             .filter_map(|v| match v {
                 Value::Text(t) => Some(t),
                 _ => None,
             })
             .collect();
-        let load_pct = match u8::try_from(a.uint(4)?) {
-            Ok(p) if p <= 100 => p,
-            _ => return Err(BadAnswer("key 4 is not 0 to 100".into())),
-        };
-        Ok(Some(Self {
+        let load_pct = a
+            .opt_uint(4)
+            .and_then(|p| u8::try_from(p).ok())
+            .filter(|&p| p <= 100)
+            .unwrap_or(0);
+        Some(Self {
             identity_key,
-            region: a.text(2)?,
+            region: a.text(2).unwrap_or_default(),
             endpoints,
             load_pct,
-        }))
+        })
     }
 }
 
@@ -1323,8 +1325,8 @@ impl FleetAnswer {
         )])
     }
 
-    /// Read an answer (open: unknown keys ignored; an entry whose key is
-    /// not 65 bytes is skipped).
+    /// Read an answer (open: unknown keys ignored; malformed entries or
+    /// entries whose key is not 65 bytes are skipped).
     pub fn decode(body: &[u8]) -> Result<Self, BadAnswer> {
         Self::from_answer(&Answer::decode(body)?)
     }
@@ -1332,8 +1334,11 @@ impl FleetAnswer {
     /// [`FleetAnswer::decode`] of an already decoded answer.
     pub fn from_answer(a: &Answer) -> Result<Self, BadAnswer> {
         let mut relays = Vec::new();
-        for r in a.maps(1)? {
-            if let Some(e) = FleetEntry::read(&r)? {
+        for item in a.array(1)? {
+            let Ok(r) = Answer::from_value(item) else {
+                continue;
+            };
+            if let Some(e) = FleetEntry::read(&r) {
                 relays.push(e);
             }
         }
