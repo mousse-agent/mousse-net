@@ -599,20 +599,28 @@ type Raced = (
 /// After a host refused the route `reached` with `ROUTE_NOT_ALLOWED`: the
 /// search left to run, the candidates given (`given`) and those the
 /// search took (`taken`, a browse's among them) without that route and
-/// every other of its way, and the browse when it was still running
-/// (`later`). `None` when nothing is left. Must-fail control
-/// (`route-refusal-ends-search`): the refusal ends the search.
+/// every route of a way refused so far (`refused`, which takes this one's
+/// way), and the browse when it was still running (`later`), whose routes
+/// of those ways are left out too. `None` when nothing is left. Must-fail
+/// control (`route-refusal-ends-search`): the refusal ends the search.
 fn after_refusal(
     policy: &AddrPolicy,
     given: Vec<LocalRoute>,
     taken: &[LocalRoute],
     reached: &Reached,
     later: Option<LaterCandidates>,
+    refused: &mut Vec<Way>,
 ) -> Option<Search> {
     if cfg!(mousse_control = "route-refusal-ends-search") {
         return None;
     }
     let way = reached.class.way();
+    if !refused.contains(&way) {
+        refused.push(way);
+    }
+    let allowed = |policy: &AddrPolicy, refused: &[Way], r: &LocalRoute| {
+        route_way(policy, r).is_none_or(|w| !refused.contains(&w))
+    };
     let mut all = given;
     for route in taken {
         if !all.contains(route) {
@@ -621,8 +629,18 @@ fn after_refusal(
     }
     let candidates: Vec<LocalRoute> = all
         .into_iter()
-        .filter(|r| *r != reached.route && route_way(policy, r) != Some(way))
+        .filter(|r| *r != reached.route && allowed(policy, refused, r))
         .collect();
+    let later = later.map(|found| -> LaterCandidates {
+        let (policy, refused) = (policy.clone(), refused.clone());
+        Box::pin(async move {
+            found
+                .await
+                .into_iter()
+                .filter(|r| allowed(&policy, &refused, r))
+                .collect()
+        })
+    });
     if candidates.is_empty() && later.is_none() {
         return None;
     }
@@ -1408,6 +1426,8 @@ where
     ) -> Result<(Connection, Reached), NetError> {
         let mut search = search;
         let mut refused: Option<NetError> = None;
+        // Every way refused so far: a later round never dials one again.
+        let mut refused_ways: Vec<Way> = Vec::new();
         loop {
             let gen = self.route_generation(&pin);
             let given = search.candidates.clone();
@@ -1424,7 +1444,14 @@ where
             match self.search_passed(found).await {
                 // The rest of the search, a browse still running included.
                 Err(e) if route_refused(&e) => {
-                    match after_refusal(&self.opener.addrs, given, &taken, &reached, later) {
+                    match after_refusal(
+                        &self.opener.addrs,
+                        given,
+                        &taken,
+                        &reached,
+                        later,
+                        &mut refused_ways,
+                    ) {
                         Some(rest) => search = rest,
                         None => return Err(e),
                     }
@@ -1446,6 +1473,8 @@ where
         let gen = self.route_generation(&pin);
         let mut search = search;
         let mut refused: Option<(NetError, usize)> = None;
+        // Every way refused so far: a later round never dials one again.
+        let mut refused_ways: Vec<Way> = Vec::new();
         loop {
             let given = search.candidates.clone();
             let mut tried = None;
@@ -1469,7 +1498,14 @@ where
             match self.search_passed(found).await {
                 Err(e) if route_refused(&e) => {
                     let before = refused.as_ref().map_or(0, |(_, n)| *n);
-                    match after_refusal(&self.opener.addrs, given, &taken, &reached, later) {
+                    match after_refusal(
+                        &self.opener.addrs,
+                        given,
+                        &taken,
+                        &reached,
+                        later,
+                        &mut refused_ways,
+                    ) {
                         Some(rest) => search = rest,
                         None => return Err((e, Some(before + count))),
                     }
@@ -1584,6 +1620,8 @@ where
     ) -> Result<(Connection, Reached, Vec<LocalRoute>), NetError> {
         let mut search = search;
         let mut refused: Option<NetError> = None;
+        // Every way refused so far: a later round never dials one again.
+        let mut refused_ways: Vec<Way> = Vec::new();
         loop {
             let given = search.candidates.clone();
             let (passed, reached, taken, later) = match self.race_step1(search, pin).await {
@@ -1595,7 +1633,14 @@ where
                 // Only this route is refused: the others of other ways, a
                 // browse still running included.
                 Err(e) if route_refused(&e) => {
-                    match after_refusal(&self.opener.addrs, given, &taken, &reached, later) {
+                    match after_refusal(
+                        &self.opener.addrs,
+                        given,
+                        &taken,
+                        &reached,
+                        later,
+                        &mut refused_ways,
+                    ) {
                         Some(rest) => search = rest,
                         None => return Err(e),
                     }

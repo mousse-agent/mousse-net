@@ -675,3 +675,76 @@ async fn a_refused_route_keeps_the_browse_still_running() {
     open_echo(&conn).await;
     host.stop().await;
 }
+
+/// A way refused in one round stays refused: a route of that way the
+/// browse yields later is never dialled, and the search gets in on the
+/// other way it yields.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_way_refused_earlier_is_not_dialled_from_the_browse() {
+    use mousse_net_core::route_select::{Way, WaySet};
+    use mousse_net_io::caller::Search;
+    use mousse_net_io::pipe::{AddrPolicy, LocalRoute};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut host = TestHost::start(new_signer()).await;
+    let mut caller = new_caller(new_signer());
+    drop(pair(&caller, &mut host, "laptop").await);
+    let g = host.host.grants()[0].clone();
+    host.host
+        .set_ways(g.id, g.revision, WaySet::only(Way::Lan))
+        .unwrap();
+    // Two tailnet listeners of the same host; the second counts its dials.
+    let tailnet_listener = || async {
+        let listener = tokio::net::TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dials = Arc::new(AtomicUsize::new(0));
+        let (accepting, counted) = (host.host.clone(), dials.clone());
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let accepting = accepting.clone();
+                tokio::spawn(async move {
+                    if let Ok(conn) = accepting.accept(tcp, Way::Tailscale).await {
+                        conn.closed().await;
+                    }
+                });
+            }
+        });
+        (addr, dials)
+    };
+    let (first, _) = tailnet_listener().await;
+    let (second, second_dials) = tailnet_listener().await;
+    caller.use_addr_policy(
+        AddrPolicy::debug()
+            .with_class_map(&format!(
+                "{}=tailnet,{}=tailnet",
+                first.port(),
+                second.port()
+            ))
+            .unwrap(),
+    );
+    let route = |addr: std::net::SocketAddr| {
+        LocalRoute::from_route(parse_route(&format!("tcp://{addr}")).unwrap()).unwrap()
+    };
+    let lan = LocalRoute::from_route(host.route()).unwrap();
+    // The first tailnet route is refused before the browse answers with
+    // the second and the LAN address.
+    let found = vec![route(second), lan.clone()];
+    let search = Search {
+        candidates: vec![route(first)],
+        later: Some(Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+            found
+        })),
+    };
+    let (conn, reached) = within("search", caller.search(search, host.identity()))
+        .await
+        .unwrap();
+    assert_eq!(reached.route, lan);
+    assert_eq!(
+        second_dials.load(Ordering::SeqCst),
+        0,
+        "a refused way was dialled again"
+    );
+    open_echo(&conn).await;
+    host.stop().await;
+}
