@@ -545,6 +545,9 @@ impl App {
         if !cfg!(mousse_control = "direct-no-startup-recovery") {
             pairing::resume_direct_now(&shared);
         }
+        // The app's channel, whatever flags the process that started the
+        // helper left on it.
+        crate::stdio::make_blocking();
         tokio::spawn(read_stdin(shared.clone()));
         tokio::spawn(write_stdout(shared.clone()));
         tokio::spawn(pairing::watch_pause(shared.clone()));

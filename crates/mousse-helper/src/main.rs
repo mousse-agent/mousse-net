@@ -315,6 +315,7 @@ mod pipe;
 mod plus;
 mod revoke;
 mod ssh;
+mod stdio;
 
 /// This build: `<commit>[-dirty]+<profile>`, fixed at compile time (see
 /// `build.rs`; `MOUSSE_BUILD_ID` overrides it).
