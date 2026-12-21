@@ -16,7 +16,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -39,6 +39,18 @@ pub struct HostedRelay {
     pub addr: SocketAddr,
     path: PathBuf,
     running: Option<Running>,
+    /// A forwarder Plus lists instead of `addr`, and the connections open
+    /// through it ([`Fleet::front`]).
+    front: Option<(SocketAddr, Arc<AtomicUsize>)>,
+}
+
+/// Counts a forwarded connection as open until both directions end.
+struct Open(Arc<AtomicUsize>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Plus (both stand-ins) and its relay fleet.
@@ -107,10 +119,49 @@ impl Fleet {
                 .iter()
                 .map(|&(i, load)| {
                     let r = &self.relays[i];
-                    (r.key, "test".to_owned(), vec![r.addr.to_string()], load)
+                    let addr = r.front.as_ref().map_or(r.addr, |(front, _)| *front);
+                    (r.key, "test".to_owned(), vec![addr.to_string()], load)
                 })
                 .collect(),
         );
+    }
+
+    /// Put a forwarder in front of relay `i` that counts the connections
+    /// open through it, and list it in place of the relay (in the listed
+    /// order, unloaded). Before a helper reads the fleet.
+    pub fn front(&mut self, i: usize, listed: &[usize]) {
+        let target = self.relays[i].addr;
+        let open = Arc::new(AtomicUsize::new(0));
+        let listener = self
+            .rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let front = listener.local_addr().unwrap();
+        self.rt.spawn({
+            let open = open.clone();
+            async move {
+                while let Ok((mut inbound, _)) = listener.accept().await {
+                    open.fetch_add(1, Ordering::SeqCst);
+                    let held = Open(open.clone());
+                    tokio::spawn(async move {
+                        let _held = held;
+                        if let Ok(mut out) = tokio::net::TcpStream::connect(target).await {
+                            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+                        }
+                    });
+                }
+            }
+        });
+        self.relays[i].front = Some((front, open));
+        self.list(listed);
+    }
+
+    /// Connections open through relay `i`'s forwarder ([`Fleet::front`]).
+    pub fn open_on(&self, i: usize) -> usize {
+        self.relays[i]
+            .front
+            .as_ref()
+            .map_or(0, |(_, open)| open.load(Ordering::SeqCst))
     }
 
     /// The destination a caller approves for relay `i`.
@@ -241,5 +292,6 @@ fn start_relay(
         addr,
         path,
         running: Some(running),
+        front: None,
     }
 }

@@ -1134,6 +1134,18 @@ impl Plus {
         (!self.is_closed() && matches!(link.state, LinkState::Linked(_))).then_some(link.gen)
     }
 
+    /// The current link in one read: its generation and endpoint, taken
+    /// together so work bound to a link can never pair one link's
+    /// generation with another link's endpoint.
+    pub fn current_link(&self) -> Option<(u64, [u8; 16])> {
+        if self.is_closed() {
+            return None;
+        }
+        self.linked()
+            .ok()
+            .map(|(binding, _)| (binding.gen, binding.endpoint))
+    }
+
     /// Run a local sign-out action only while no linked generation is held.
     pub fn while_unlinked(&self, action: impl FnOnce()) {
         let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
@@ -2675,7 +2687,23 @@ impl Plus {
         relay_id: &[u8; 32],
         registration: &SoftwareKey,
     ) -> Result<AdmissionToken, Failure> {
+        let gen = self.link_generation().ok_or(Failure::NotLinked)?;
+        self.admission_for(gen, relay_id, registration).await
+    }
+
+    /// [`Plus::admission`] only for the link generation `gen` that owns the
+    /// registration: under any other link (signed out and back in since)
+    /// nothing is sent and it fails with [`Failure::NotLinked`].
+    pub async fn admission_for(
+        &self,
+        gen: u64,
+        relay_id: &[u8; 32],
+        registration: &SoftwareKey,
+    ) -> Result<AdmissionToken, Failure> {
         let (binding, _) = self.linked()?;
+        if binding.gen != gen {
+            return Err(Failure::NotLinked);
+        }
         let key = format!(
             "{}|{}",
             hex(relay_id),
