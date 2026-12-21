@@ -1035,6 +1035,18 @@ pub struct ApprovalStore {
     path: PathBuf,
 }
 
+/// Told the approvals list each time it is saved (and when
+/// [`ApprovalStore::publish`] asks), while the saver still holds the peers
+/// lock every change of the list is made under.
+pub type ApprovalsFollower = Arc<dyn Fn(&[Approval]) + Send + Sync>;
+
+/// The follower of each state folder's approvals, by folder.
+fn approval_followers() -> &'static Mutex<HashMap<PathBuf, ApprovalsFollower>> {
+    static FOLLOWERS: std::sync::OnceLock<Mutex<HashMap<PathBuf, ApprovalsFollower>>> =
+        std::sync::OnceLock::new();
+    FOLLOWERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 impl ApprovalStore {
     /// `approvals.json` in `dir`.
     pub fn in_dir(dir: &Path) -> Self {
@@ -1047,6 +1059,48 @@ impl ApprovalStore {
     /// none, so nothing in it counts as approved.
     pub fn exists(&self) -> bool {
         self.path.exists()
+    }
+
+    /// Have `follower` told the list as each change of it is saved, and on
+    /// [`ApprovalStore::publish`]: the one way the list leaves the store to
+    /// be acted on, always in the order the changes were made (each under
+    /// the peers lock). `None` stops it.
+    pub fn set_follower(&self, follower: Option<ApprovalsFollower>) {
+        let key = self.follower_key();
+        let mut followers = approval_followers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match follower {
+            Some(follower) => followers.insert(key, follower),
+            None => followers.remove(&key),
+        };
+    }
+
+    /// Tell the follower the list as it is now, under the peers lock (so
+    /// no change is saved meanwhile).
+    pub fn publish(&self, held: &PeersLock<'_>) -> Result<(), NetError> {
+        held.check_dir(self.dir())?;
+        let list = self.load()?;
+        self.tell_follower(&list);
+        Ok(())
+    }
+
+    /// The folder's key: its canonical path where it has one, so every
+    /// spelling of the folder reaches one follower.
+    fn follower_key(&self) -> PathBuf {
+        let dir = self.dir();
+        fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+    }
+
+    fn tell_follower(&self, list: &[Approval]) {
+        let follower = approval_followers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.follower_key())
+            .cloned();
+        if let Some(follower) = follower {
+            follower(list);
+        }
     }
 
     /// Every approval; none when there is no file.
@@ -1119,6 +1173,10 @@ impl ApprovalStore {
         self.path.parent().unwrap_or(Path::new("."))
     }
 
+    /// Save the list and tell the follower (every change is saved here,
+    /// under the peers lock its callers hold). A save that renamed the file
+    /// and then failed to make it durable still tells it: the file has
+    /// the new list.
     fn write(&self, approvals: Vec<Approval>) -> Result<(), NetError> {
         let file = ApprovalFile {
             version: 1,
@@ -1126,7 +1184,11 @@ impl ApprovalStore {
         };
         let bytes =
             serde_json::to_vec_pretty(&file).map_err(|e| store_err(&self.path, e.into()))?;
-        write_atomic(&self.path, &bytes)
+        let written = write_atomic_checked(&self.path, &bytes);
+        if written.as_ref().map_or_else(|f| f.in_place, |()| true) {
+            self.tell_follower(&file.approvals);
+        }
+        written.map_err(|f| f.error)
     }
 }
 

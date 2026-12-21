@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use common::*;
 use mousse_net_core::punch::{Candidate, LanScope, PUNCH_LABEL};
-use mousse_net_io::punch::{Leg, Ports, PunchError, PunchReport, Puncher, ViewFn};
+use mousse_net_io::punch::{Denied, Leg, Ports, PunchError, PunchReport, Puncher, ViewFn};
 use mousse_net_io::quic::{Socket, SocketConfig};
 use mousse_net_io::{Caller, Connection, Host};
 use tokio::net::TcpListener;
@@ -154,7 +154,7 @@ async fn a_punch_gives_a_quic_path_that_carries_the_session() {
     let (conn, reached) = within(
         "punch",
         s.caller_punch
-            .punch(&s.caller, &s.relayed, s.host.identity()),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await
     .unwrap();
@@ -190,7 +190,7 @@ async fn initial_without_udp_acks(drop_initial: bool) {
     let (conn, reached) = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         s.caller_punch
-            .punch(&s.caller, &s.relayed, s.host.identity()),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await
     .expect("the Initial path should complete within normal QUIC recovery time")
@@ -211,7 +211,7 @@ async fn a_host_with_punch_off_refuses_the_stream() {
     let err = within(
         "punch",
         s.caller_punch
-            .punch(&s.caller, &s.relayed, s.host.identity()),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await
     .unwrap_err();
@@ -231,7 +231,7 @@ async fn a_removed_grant_gets_no_quic_path() {
     let mut changes = s.host.host.grants_changed();
     let punch = s
         .caller_punch
-        .punch(&s.caller, &s.relayed, s.host.identity());
+        .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(()));
     let remove = async {
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         host.remove_grant(grant).unwrap();
@@ -262,6 +262,8 @@ async fn removing_the_grant_disarms_its_attempt() {
         .await
         .unwrap();
     let (mut rd, wr) = stream.split();
+    let ready = within("ready", rd.read()).await.unwrap();
+    assert_eq!(ready.as_deref(), Some(framed_ready().as_slice()));
     let bytes = offer.encode().unwrap();
     let mut framed = (bytes.len() as u32).to_be_bytes().to_vec();
     framed.extend_from_slice(&bytes);
@@ -345,11 +347,11 @@ async fn the_inner_accept_checks_the_attempts_peer() {
     s.host.stop().await;
 }
 
-/// Until the per-peer setting exists only an owner grant punches: a
-/// `client` grant's offer is refused and no attempt is armed. Fails under
-/// `punch-on-join-only` (which lets any connection arm).
+/// A non-owner (`client`) grant whose allowed ways include `quic` may
+/// punch and reach a direct QUIC path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_non_owner_grant_gets_no_punch() {
+async fn a_non_owner_grant_with_quic_way_punches() {
+    use mousse_net_core::route_select::WaySet;
     let s = setup().await;
     let grant = s.host.host.grants()[0].clone();
     let role = mousse_net_core::grants::Role::new(mousse_net_core::grants::Role::CLIENT).unwrap();
@@ -358,16 +360,564 @@ async fn a_non_owner_grant_gets_no_punch() {
         .set_role(grant.id, grant.revision, role)
         .await
         .unwrap();
+    let grant = s.host.host.grants()[0].clone();
+    s.host
+        .host
+        .set_ways(grant.id, grant.revision, WaySet::ALL)
+        .unwrap();
     let relayed = s.redial().await;
+    let (conn, _reached) = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &relayed, s.host.identity(), || Ok(())),
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    s.host.stop().await;
+}
+
+/// A non-owner (`client`) grant whose allowed ways leave out `quic` gets
+/// no punch AND never receives the caller's offer bytes / LAN candidates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_non_owner_grant_without_quic_way_gets_no_punch_or_candidates() {
+    use mousse_net_core::route_select::{Way, WaySet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let s = setup().await;
+    let grant = s.host.host.grants()[0].clone();
+    let role = mousse_net_core::grants::Role::new(mousse_net_core::grants::Role::CLIENT).unwrap();
+    s.host
+        .host
+        .set_role(grant.id, grant.revision, role)
+        .await
+        .unwrap();
+    let grant = s.host.host.grants()[0].clone();
+    s.host
+        .host
+        .set_ways(grant.id, grant.revision, WaySet::ALL.without(Way::Quic))
+        .unwrap();
+    // Intercept the host's inbound relayed connection so we count every
+    // byte the caller transmits on `mousse-punch` when refused.
+    let received = Arc::new(AtomicUsize::new(0));
+    let received_host = received.clone();
+    let host_obj = s.host.host.clone();
+    let host_punch = s.host_punch.clone();
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+    let accepted_tx = Arc::new(std::sync::Mutex::new(Some(accepted_tx)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let conn = host_obj.accept_relay(tcp).await.unwrap();
+        if let Some(tx) = accepted_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let conn = Arc::new(conn);
+        while let Some(stream) = conn.accept_stream().await {
+            if stream.label() == PUNCH_LABEL {
+                let (mut rd, wr) = stream.split();
+                // Refuse just as `serve_punch` does when `grant_for` returns None.
+                let host_id = conn.id();
+                assert!(Puncher::grant_for(&host_obj, host_id).is_none());
+                assert!(!host_punch.is_peer_blocked(conn.peer()));
+                wr.reset(mousse_net_core::ErrorCode::RefusedStream);
+                let cnt = received_host.clone();
+                tokio::spawn(async move {
+                    while let Ok(Some(bytes)) = rd.read().await {
+                        cnt.fetch_add(bytes.len(), Ordering::SeqCst);
+                    }
+                });
+            }
+        }
+    });
+    let pipe = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let relayed = s.caller.dial(pipe, s.host.identity()).await.unwrap();
+    relayed.hello_minor().await;
+    let _ = within("accept", accepted_rx).await;
     let err = within(
         "punch",
-        s.caller_punch.punch(&s.caller, &relayed, s.host.identity()),
+        s.caller_punch
+            .punch(&s.caller, &relayed, s.host.identity(), || Ok(())),
     )
     .await
     .unwrap_err();
     assert!(matches!(err, PunchError::HostDisabled), "{err}");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        received.load(Ordering::SeqCst),
+        0,
+        "caller sent offer/candidate bytes before host allowed QUIC"
+    );
     assert_eq!(s.host_punch.armed(), 0);
     s.host.stop().await;
+}
+
+/// Blocking a peer (after removing `quic://direct`) disarms its armed
+/// attempt and refuses subsequent offers without receiving candidates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocking_a_peer_disarms_and_refuses_without_candidates() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let s = setup().await;
+    let caller_id = s.caller.identity();
+    let received = Arc::new(AtomicUsize::new(0));
+    let received_host = received.clone();
+    let host_obj = s.host.host.clone();
+    let host_punch = s.host_punch.clone();
+    host_punch.set_peer_blocked(caller_id, true);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let conn = host_obj.accept_relay(tcp).await.unwrap();
+        while let Some(stream) = conn.accept_stream().await {
+            if stream.label() == PUNCH_LABEL {
+                assert!(host_punch.is_peer_blocked(conn.peer()));
+                let (mut rd, wr) = stream.split();
+                wr.reset(mousse_net_core::ErrorCode::RefusedStream);
+                let cnt = received_host.clone();
+                tokio::spawn(async move {
+                    while let Ok(Some(bytes)) = rd.read().await {
+                        cnt.fetch_add(bytes.len(), Ordering::SeqCst);
+                    }
+                });
+            }
+        }
+    });
+    let pipe = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let relayed = s.caller.dial(pipe, s.host.identity()).await.unwrap();
+    relayed.hello_minor().await;
+    let err = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &relayed, s.host.identity(), || Ok(())),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, PunchError::HostDisabled), "{err}");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        received.load(Ordering::SeqCst),
+        0,
+        "caller sent offer/candidate bytes to a blocked host"
+    );
+    // Also verify blocking disarms an already-armed attempt from this peer.
+    let s2 = setup().await;
+    bare_offer(&s2.relayed, 42).await;
+    assert_eq!(s2.host_punch.armed(), 1);
+    s2.host_punch.set_peer_blocked(s2.caller.identity(), true);
+    assert_eq!(s2.host_punch.armed(), 0);
+    s2.host.stop().await;
+    s.host.stop().await;
+}
+
+/// A framed offer with id `id` and one loopback candidate.
+fn framed_offer(id: u8) -> Vec<u8> {
+    use mousse_net_core::punch::{AttemptSecret, Offer, OuterPin, PunchAttemptId};
+    let offer = Offer {
+        attempt: PunchAttemptId([id; 16]),
+        secret: AttemptSecret::from_bytes([7; 32]),
+        caller_pin: OuterPin([1; 32]),
+        candidates: vec![Candidate::new((Ipv4Addr::LOCALHOST, 40_000).into())],
+    };
+    let bytes = offer.encode().unwrap();
+    let mut framed = (bytes.len() as u32).to_be_bytes().to_vec();
+    framed.extend_from_slice(&bytes);
+    framed
+}
+
+/// The reasons the host gave for its refusals, and how many offers it read.
+struct HostSeen {
+    refusals: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    reads: Arc<AtomicUsize>,
+}
+
+impl HostSeen {
+    fn watch(host_punch: &Puncher) -> Self {
+        let refusals = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (r, n) = (refusals.clone(), reads.clone());
+        host_punch.set_refusal_sink(Some(Arc::new(move |refusal| {
+            r.lock().unwrap().push(refusal.why);
+        })));
+        host_punch.set_offer_read_hook(move || {
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        Self { refusals, reads }
+    }
+
+    fn refusals(&self) -> Vec<&'static str> {
+        self.refusals.lock().unwrap().clone()
+    }
+
+    fn reads(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Open `mousse-punch` on `relayed` and read the host's ready message.
+async fn open_ready(
+    relayed: &Connection,
+) -> (
+    mousse_net_io::conn::StreamReader,
+    mousse_net_io::conn::StreamWriter,
+) {
+    use mousse_net_core::mux::PriorityClass;
+    let stream = relayed
+        .open_stream(PriorityClass::Interactive, PUNCH_LABEL)
+        .await
+        .unwrap();
+    let (mut rd, wr) = stream.split();
+    let ready = within("ready", rd.read()).await.unwrap();
+    assert_eq!(ready.as_deref(), Some(framed_ready().as_slice()));
+    (rd, wr)
+}
+
+/// Permission taken away while the offer is half there: the host waits for
+/// the whole offer without taking any of it, checks again, and refuses it
+/// with not a byte read or decoded. Fails if the host starts reading at the
+/// first bytes (and so checks only after the read).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoke_while_the_offer_arrives_reads_none_of_it() {
+    use mousse_net_core::route_select::{Way, WaySet};
+    for revoke_by_block in [false, true] {
+        let s = setup().await;
+        let seen = HostSeen::watch(&s.host_punch);
+        let (rd, wr) = open_ready(&s.relayed).await;
+        let framed = framed_offer(9);
+        let (first, rest) = framed.split_at(framed.len() / 2);
+        wr.write(first).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        if revoke_by_block {
+            s.host_punch.set_peer_blocked(s.caller.identity(), true);
+        } else {
+            let grant = s.host.host.grants()[0].clone();
+            s.host
+                .host
+                .set_ways(grant.id, grant.revision, WaySet::ALL.without(Way::Quic))
+                .unwrap();
+        }
+        let _ = wr.write(rest).await;
+        let reset = within("reset", rd.reset_by_peer()).await;
+        assert_eq!(reset, mousse_net_core::ErrorCode::RefusedStream);
+        assert_eq!(seen.reads(), 0, "revoke_by_block={revoke_by_block}");
+        let why = if revoke_by_block {
+            "route_removed"
+        } else {
+            "way_off"
+        };
+        assert_eq!(seen.refusals(), [why]);
+        assert_eq!(s.host_punch.armed(), 0);
+        s.host.stop().await;
+    }
+}
+
+/// A permission taken away at any moment up to taking the offer off the
+/// stream stops the host reading it: the last check and the take are one
+/// step. A hook between them starts a route removal and gives it time to
+/// land; it may only land after the take. Fails if the check and the take
+/// are not done under the locks a removal takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoke_never_lands_between_the_last_check_and_the_take() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let s = setup().await;
+    let revoked = Arc::new(AtomicBool::new(false));
+    let read_after_revoke = Arc::new(AtomicBool::new(false));
+    {
+        let revoked_outer = revoked.clone();
+        let (revoked, puncher, peer) = (
+            revoked.clone(),
+            Arc::downgrade(&s.host_punch),
+            s.caller.identity(),
+        );
+        s.host_punch.set_before_take_hook(move || {
+            let (revoked, puncher) = (revoked.clone(), puncher.clone());
+            std::thread::spawn(move || {
+                if let Some(puncher) = puncher.upgrade() {
+                    puncher.set_peer_blocked(peer, true);
+                    revoked.store(true, Ordering::SeqCst);
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        });
+        let (revoked, read_after_revoke) = (revoked_outer, read_after_revoke.clone());
+        s.host_punch.set_offer_read_hook(move || {
+            read_after_revoke.store(revoked.load(Ordering::SeqCst), Ordering::SeqCst);
+        });
+    }
+    let (rd, wr) = open_ready(&s.relayed).await;
+    wr.write(&framed_offer(9)).await.unwrap();
+    // Taken under the policy as it was; the removal lands after and the
+    // arm refuses.
+    let reset = within("reset", rd.reset_by_peer()).await;
+    assert_eq!(reset, mousse_net_core::ErrorCode::RefusedStream);
+    assert!(revoked.load(Ordering::SeqCst));
+    assert!(
+        !read_after_revoke.load(Ordering::SeqCst),
+        "the host read the offer after the removal landed"
+    );
+    assert_eq!(s.host_punch.armed(), 0);
+    s.host.stop().await;
+}
+
+/// The library does not punch toward a peer this device removed
+/// `quic://direct` for, whatever policy its caller passes: no stream opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_library_caller_cannot_punch_a_removed_peer() {
+    let s = setup().await;
+    let seen = HostSeen::watch(&s.host_punch);
+    s.caller_punch.set_peer_blocked(s.host.identity(), true);
+    let err = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, PunchError::Denied(d) if d.why == "route_removed"),
+        "{err}"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(seen.refusals().is_empty(), "{:?}", seen.refusals());
+    assert_eq!(seen.reads(), 0);
+    s.host.stop().await;
+}
+
+/// A caller that sends part of its offer and stops holds the stream for one
+/// deadline (4 s from the ready message), not one per wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partial_offer_is_refused_within_one_deadline() {
+    let s = setup().await;
+    let seen = HostSeen::watch(&s.host_punch);
+    let (rd, wr) = open_ready(&s.relayed).await;
+    let ready_at = std::time::Instant::now();
+    tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+    let framed = framed_offer(9);
+    wr.write(&framed[..framed.len() / 2]).await.unwrap();
+    let reset = within("reset", rd.reset_by_peer()).await;
+    let took = ready_at.elapsed();
+    assert_eq!(reset, mousse_net_core::ErrorCode::ProtocolError);
+    assert!(
+        took < std::time::Duration::from_millis(5_000),
+        "a partial offer held the stream for {took:?}"
+    );
+    assert_eq!(seen.reads(), 0);
+    assert_eq!(seen.refusals(), ["no_offer"]);
+    s.host.stop().await;
+}
+
+/// A malformed offer is refused with its reason in the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_malformed_offer_is_refused_with_its_reason() {
+    let s = setup().await;
+    let seen = HostSeen::watch(&s.host_punch);
+    let (rd, wr) = open_ready(&s.relayed).await;
+    let mut framed = 3u32.to_be_bytes().to_vec();
+    framed.extend_from_slice(&[0xa1, 0x09, 0x09]);
+    wr.write(&framed).await.unwrap();
+    let reset = within("reset", rd.reset_by_peer()).await;
+    assert_eq!(reset, mousse_net_core::ErrorCode::ProtocolError);
+    assert_eq!(seen.refusals(), ["bad_offer"]);
+    s.host.stop().await;
+}
+
+/// The arm's own check under the host lock (here, `quic://direct` removed
+/// at that moment) refuses with its reason in the log too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_at_the_arm_says_why() {
+    let s = setup().await;
+    let seen = HostSeen::watch(&s.host_punch);
+    let (puncher, peer) = (Arc::downgrade(&s.host_punch), s.caller.identity());
+    s.host_punch.set_in_arm_hook(move || {
+        if let Some(puncher) = puncher.upgrade() {
+            puncher.set_peer_blocked(peer, true);
+        }
+    });
+    let (rd, wr) = open_ready(&s.relayed).await;
+    wr.write(&framed_offer(9)).await.unwrap();
+    let reset = within("reset", rd.reset_by_peer()).await;
+    assert_eq!(reset, mousse_net_core::ErrorCode::RefusedStream);
+    assert_eq!(seen.reads(), 1);
+    assert_eq!(seen.refusals(), ["route_removed"]);
+    assert_eq!(s.host_punch.armed(), 0);
+    s.host.stop().await;
+}
+
+/// Revoking `quic` from the host grant or blocking the peer after the host
+/// sent `PUNCH_READY` refuses the offer before the host reads a byte of it:
+/// no candidates are read, gathered or armed. Fails if the host reads the
+/// offer before it checks again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_revoking_quic_after_ready_refuses_offer_without_arming() {
+    use mousse_net_core::mux::PriorityClass;
+    use mousse_net_core::punch::{AttemptSecret, Offer, OuterPin, PunchAttemptId};
+    use mousse_net_core::route_select::{Way, WaySet};
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for revoke_by_block in [false, true] {
+        let s = setup().await;
+        let read = Arc::new(AtomicUsize::new(0));
+        let counted = read.clone();
+        s.host_punch.set_offer_read_hook(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        let stream = s
+            .relayed
+            .open_stream(PriorityClass::Interactive, PUNCH_LABEL)
+            .await
+            .unwrap();
+        let (mut rd, wr) = stream.split();
+        let ready = within("ready", rd.read()).await.unwrap();
+        assert_eq!(ready.as_deref(), Some(framed_ready().as_slice()));
+
+        if revoke_by_block {
+            s.host_punch.set_peer_blocked(s.caller.identity(), true);
+        } else {
+            let grant = s.host.host.grants()[0].clone();
+            s.host
+                .host
+                .set_ways(grant.id, grant.revision, WaySet::ALL.without(Way::Quic))
+                .unwrap();
+        }
+
+        let offer = Offer {
+            attempt: PunchAttemptId([9; 16]),
+            secret: AttemptSecret::from_bytes([7; 32]),
+            caller_pin: OuterPin([1; 32]),
+            candidates: vec![Candidate::new((Ipv4Addr::LOCALHOST, 40_000).into())],
+        };
+        let bytes = offer.encode().unwrap();
+        let mut framed = (bytes.len() as u32).to_be_bytes().to_vec();
+        framed.extend_from_slice(&bytes);
+        let _ = wr.write(&framed).await;
+        wr.finish();
+        let reset = within("reset", rd.reset_by_peer()).await;
+        assert_eq!(
+            reset,
+            mousse_net_core::ErrorCode::RefusedStream,
+            "revoke_by_block={revoke_by_block}"
+        );
+        assert_eq!(
+            read.load(Ordering::SeqCst),
+            0,
+            "the host read the offer after its permission was revoked (revoke_by_block={revoke_by_block})"
+        );
+        assert_eq!(s.host_punch.armed(), 0);
+        s.host.stop().await;
+    }
+}
+
+/// If the caller opts out after the host sent `PUNCH_READY`, the caller
+/// sends zero offer/candidate bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn caller_opt_out_after_ready_sends_no_candidates() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let s = setup().await;
+    let allowed = Arc::new(AtomicBool::new(true));
+    let allowed_host = allowed.clone();
+    let received = Arc::new(AtomicUsize::new(0));
+    let received_host = received.clone();
+    let host_obj = s.host.host.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let conn = host_obj.accept_relay(tcp).await.unwrap();
+        while let Some(stream) = conn.accept_stream().await {
+            if stream.label() == PUNCH_LABEL {
+                let (mut rd, wr) = stream.split();
+                // Flip the caller's opt-out right as PUNCH_READY goes out.
+                allowed_host.store(false, Ordering::SeqCst);
+                wr.write(&framed_ready()).await.unwrap();
+                let cnt = received_host.clone();
+                tokio::spawn(async move {
+                    while let Ok(Some(bytes)) = rd.read().await {
+                        cnt.fetch_add(bytes.len(), Ordering::SeqCst);
+                    }
+                });
+            }
+        }
+    });
+    let pipe = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let relayed = s.caller.dial(pipe, s.host.identity()).await.unwrap();
+    relayed.hello_minor().await;
+    let err = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &relayed, s.host.identity(), || {
+                if allowed.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(Denied::new("route_removed", "removed here"))
+                }
+            }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, PunchError::Denied(d) if d.why == "route_removed"),
+        "{err}"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        received.load(Ordering::SeqCst),
+        0,
+        "caller sent candidates after opting out during preflight"
+    );
+    s.host.stop().await;
+}
+
+/// A slow `PUNCH_READY` preflight must not eat into the post-offer UDP
+/// admission window: total wall time exceeds `PUNCH_MESSAGE_WAIT` (4 s),
+/// while each phase stays under 4 s, and the punch still succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_ready_preflight_keeps_full_post_offer_udp_window() {
+    let mut host = TestHost::start(new_signer()).await;
+    let caller = Arc::new(new_caller(new_signer()));
+    drop(pair(&caller, &mut host, "laptop").await);
+    allow_every_way(&host.host);
+    let host_punch = puncher(host.clock.clone());
+    host_punch.set_in_arm_hook(|| {
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+    });
+    host_punch.serve_host(
+        host.host.clone(),
+        Arc::new(|conn| {
+            tokio::spawn(serve_echo(conn, Arc::new(AtomicUsize::new(0))));
+        }),
+    );
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    {
+        let (h, p) = (host.host.clone(), host_punch.clone());
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let conn = Arc::new(h.accept_relay(tcp).await.unwrap());
+            while let Some(stream) = conn.accept_stream().await {
+                if stream.label() == PUNCH_LABEL {
+                    let (h, p, c) = (h.clone(), p.clone(), conn.clone());
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(3_300)).await;
+                        p.serve_punch(&h, &c, stream).await;
+                    });
+                }
+            }
+        });
+    }
+    let pipe = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let relayed = caller.dial(pipe, host.identity()).await.unwrap();
+    relayed.hello_minor().await;
+    let caller_punch = puncher(Arc::new(mousse_net_io::ManualClock::new()));
+    let (conn, _reached) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        caller_punch.punch(&caller, &relayed, host.identity(), || Ok(())),
+    )
+    .await
+    .expect("punch timed out")
+    .unwrap();
+    drop(conn);
+    host.stop().await;
 }
 
 /// A grant whose ways leave out `quic` gets no punch: the offer is
@@ -388,7 +938,7 @@ async fn a_grant_without_the_quic_way_gets_no_punch_and_keeps_its_relay() {
     let err = within(
         "punch",
         s.caller_punch
-            .punch(&s.caller, &s.relayed, s.host.identity()),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await
     .unwrap_err();
@@ -407,7 +957,7 @@ async fn a_won_attempt_disarms_its_sources() {
     let (conn, _) = within(
         "punch",
         s.caller_punch
-            .punch(&s.caller, &s.relayed, s.host.identity()),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await
     .unwrap();
@@ -433,7 +983,7 @@ async fn the_host_accepts_after_a_network_change() {
     let (conn, _) = within(
         "punch",
         s.caller_punch
-            .punch(&s.caller, &s.relayed, s.host.identity()),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await
     .unwrap();
@@ -452,7 +1002,7 @@ async fn switching_off_closes_the_socket() {
     assert!(!s.caller_punch.socket().is_bound(false));
     let err = s
         .caller_punch
-        .punch(&s.caller, &s.relayed, s.host.identity())
+        .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(()))
         .await
         .unwrap_err();
     assert!(matches!(err, PunchError::Disabled), "{err}");
@@ -461,7 +1011,7 @@ async fn switching_off_closes_the_socket() {
         loop {
             if let Ok(r) = s
                 .caller_punch
-                .punch(&s.caller, &s.relayed, s.host.identity())
+                .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(()))
                 .await
             {
                 break r;
@@ -536,6 +1086,15 @@ async fn a_quic_path_refuses_ticket_pairing() {
     s.host.stop().await;
 }
 
+/// Framed `PUNCH_READY` message sent by the host before the offer.
+fn framed_ready() -> Vec<u8> {
+    let mut framed = (mousse_net_io::punch::PUNCH_READY.len() as u32)
+        .to_be_bytes()
+        .to_vec();
+    framed.extend_from_slice(mousse_net_io::punch::PUNCH_READY);
+    framed
+}
+
 /// Send a bare offer on `relayed` and read the host's answer.
 async fn bare_offer(relayed: &Connection, id: u8) {
     use mousse_net_core::mux::PriorityClass;
@@ -551,6 +1110,7 @@ async fn bare_offer(relayed: &Connection, id: u8) {
         .await
         .unwrap();
     let (mut rd, wr) = stream.split();
+    let _ = within("ready", rd.read()).await;
     let bytes = offer.encode().unwrap();
     let mut framed = (bytes.len() as u32).to_be_bytes().to_vec();
     framed.extend_from_slice(&bytes);
@@ -650,9 +1210,12 @@ async fn a_late_authorization_is_refused() {
     let clock = Arc::new(mousse_net_io::ManualClock::new());
     let p = puncher(clock.clone());
     p.set_after_authorize_hook(move || clock.advance_mono(5_000));
-    let err = within("punch", p.punch(&s.caller, &s.relayed, s.host.identity()))
-        .await
-        .unwrap_err();
+    let err = within(
+        "punch",
+        p.punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(err, PunchError::TimedOut), "{err}");
     assert_eq!(err.to_string(), "the direct QUIC connection timed out");
     s.host.stop().await;
@@ -703,7 +1266,7 @@ async fn a_path_ready_after_the_deadline_is_not_registered() {
     let result = within(
         "punch",
         s.caller_punch
-            .punch(&s.caller, &s.relayed, s.host.identity()),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await;
     assert!(
@@ -751,7 +1314,7 @@ async fn a_registration_without_the_tuples_place_fails_closed() {
     let result = within(
         "punch",
         s.caller_punch
-            .punch(&s.caller, &s.relayed, s.host.identity()),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await;
     assert!(
@@ -783,7 +1346,7 @@ async fn the_source_stays_reserved_until_the_attempt_retires() {
     within(
         "punch",
         s.caller_punch
-            .punch(&s.caller, &s.relayed, s.host.identity()),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await
     .unwrap();
@@ -856,7 +1419,7 @@ async fn a_refused_tuple_is_a_lost_race() {
     let result = within(
         "punch",
         s.caller_punch
-            .punch(&s.caller, &s.relayed, s.host.identity()),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await;
     match result {
@@ -891,7 +1454,8 @@ async fn an_offer_off_a_relay_leg_is_refused() {
     tcp.hello_minor().await;
     let err = within(
         "punch",
-        s.caller_punch.punch(&s.caller, &tcp, s.host.identity()),
+        s.caller_punch
+            .punch(&s.caller, &tcp, s.host.identity(), || Ok(())),
     )
     .await
     .unwrap_err();
@@ -923,7 +1487,7 @@ async fn an_off_before_the_arm_wins() {
     let _ = within(
         "punch",
         s.caller_punch
-            .punch(&s.caller, &s.relayed, s.host.identity()),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await;
     assert_eq!(s.host_punch.armed(), 0, "an attempt armed after the off");
@@ -976,7 +1540,7 @@ async fn a_stalled_loser_does_not_block_the_winner() {
     let r = within(
         "punch",
         s.caller_punch
-            .punch(&s.caller, &s.relayed, s.host.identity()),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await;
     let (conn, _) = r.unwrap();
@@ -1011,7 +1575,7 @@ async fn a_hello_that_never_comes_leaves_the_tuple_to_the_next_connection() {
     let (conn, _) = within(
         "punch",
         s.caller_punch
-            .punch(&s.caller, &s.relayed, s.host.identity()),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await
     .unwrap();
@@ -1047,7 +1611,7 @@ async fn a_lone_slow_authorization_still_wins() {
     let (conn, _) = within(
         "punch",
         s.caller_punch
-            .punch(&s.caller, &s.relayed, s.host.identity()),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await
     .unwrap();
@@ -1078,7 +1642,7 @@ async fn a_cancel_waits_for_a_claimed_registration() {
     let _ = within(
         "punch",
         s.caller_punch
-            .punch(&s.caller, &s.relayed, s.host.identity()),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await;
     assert!(
@@ -1101,7 +1665,7 @@ async fn a_quic_path_cut_mid_transfer_closes_in_about_three_seconds() {
     let (conn, _reached) = within(
         "punch",
         s.caller_punch
-            .punch(&s.caller, &s.relayed, s.host.identity()),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await
     .unwrap();
@@ -1180,7 +1744,7 @@ async fn an_idle_path_after_a_one_way_send_stays_open() {
     let (conn, _reached) = within(
         "punch",
         s.caller_punch
-            .punch(&s.caller, &s.relayed, s.host.identity()),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await
     .unwrap();
@@ -1211,7 +1775,7 @@ async fn a_settled_request_and_response_stays_open() {
     let (conn, _reached) = within(
         "punch",
         s.caller_punch
-            .punch(&s.caller, &s.relayed, s.host.identity()),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await
     .unwrap();
@@ -1268,7 +1832,7 @@ async fn an_ipv6_punch_on_loopback_carries_the_session() {
     let (conn, reached) = within(
         "punch",
         s.caller_punch
-            .punch(&s.caller, &s.relayed, s.host.identity()),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await
     .unwrap();
@@ -1307,7 +1871,7 @@ async fn an_ipv6_bind_failure_leaves_ipv4_punching() {
     let (conn, reached) = within(
         "punch",
         s.caller_punch
-            .punch(&s.caller, &s.relayed, s.host.identity()),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await
     .unwrap();
@@ -1421,7 +1985,7 @@ async fn an_ipv6_relay_address_is_not_probed() {
     let _ = within(
         "punch",
         s.caller_punch
-            .punch(&s.caller, &s.relayed, s.host.identity()),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await;
     let mut buf = [0u8; 256];
@@ -1476,9 +2040,12 @@ async fn a_deadline_with_no_ping_sent_is_not_no_reply() {
             ticking.advance_mono(100);
         }
     });
-    let err = within("punch", p.punch(&s.caller, &s.relayed, s.host.identity()))
-        .await
-        .unwrap_err();
+    let err = within(
+        "punch",
+        p.punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
+    )
+    .await
+    .unwrap_err();
     ticker.abort();
     assert!(
         !matches!(
@@ -1502,9 +2069,12 @@ async fn an_answer_at_the_deadline_is_not_no_reply() {
     // the deadline.
     s.host_punch
         .set_in_arm_hook(move || clock.advance_mono(5_000));
-    let err = within("punch", p.punch(&s.caller, &s.relayed, s.host.identity()))
-        .await
-        .unwrap_err();
+    let err = within(
+        "punch",
+        p.punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(err, PunchError::TimedOut), "{err}");
     s.host.stop().await;
 }
@@ -1520,10 +2090,13 @@ async fn a_host_that_never_answers_is_a_neutral_timeout() {
     let stall = mousse_net_io::punch::PUNCH_MESSAGE_WAIT + std::time::Duration::from_millis(500);
     s.host_punch
         .set_in_arm_hook(move || std::thread::sleep(stall));
-    let err = tokio::time::timeout(stall * 2, p.punch(&s.caller, &s.relayed, s.host.identity()))
-        .await
-        .expect("the punch ends")
-        .unwrap_err();
+    let err = tokio::time::timeout(
+        stall * 2,
+        p.punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
+    )
+    .await
+    .expect("the punch ends")
+    .unwrap_err();
     assert!(matches!(err, PunchError::TimedOut), "{err}");
     s.host.stop().await;
 }
@@ -1695,11 +2268,11 @@ async fn two_computers_back_at_once_each_get_the_phones_observed_address() {
         let (first, second) = tokio::join!(
             within(
                 "first punch",
-                phone.punch(&caller, legs[0].1, legs[0].0.identity())
+                phone.punch(&caller, legs[0].1, legs[0].0.identity(), || Ok(()))
             ),
             within(
                 "second punch",
-                phone.punch(&caller, legs[1].1, legs[1].0.identity())
+                phone.punch(&caller, legs[1].1, legs[1].0.identity(), || Ok(()))
             ),
         );
         for (n, result) in [first, second].into_iter().enumerate() {
@@ -1729,11 +2302,11 @@ async fn two_computers_on_the_same_network_are_both_punched_to_at_once() {
         let (first, second) = tokio::join!(
             within(
                 "first punch",
-                phone.punch(&caller, legs[0].1, legs[0].0.identity())
+                phone.punch(&caller, legs[0].1, legs[0].0.identity(), || Ok(()))
             ),
             within(
                 "second punch",
-                phone.punch(&caller, legs[1].1, legs[1].0.identity())
+                phone.punch(&caller, legs[1].1, legs[1].0.identity(), || Ok(()))
             ),
         );
         for result in [first, second] {
@@ -1762,8 +2335,14 @@ async fn behind_a_slow_relay_the_other_computer_gets_its_address_on_the_next_try
     phone.set_token(mousse_net_io::punch::Leg::Caller, to_mac.id(), fast);
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let (pc_won, mac_first) = tokio::join!(
-        within("PC punch", phone.punch(&caller, &to_pc, pc.identity())),
-        within("Mac punch", phone.punch(&caller, &to_mac, mac.identity())),
+        within(
+            "PC punch",
+            phone.punch(&caller, &to_pc, pc.identity(), || Ok(()))
+        ),
+        within(
+            "Mac punch",
+            phone.punch(&caller, &to_mac, mac.identity(), || Ok(()))
+        ),
     );
     let (conn, _) = pc_won.expect("the slow relay still answered within 1 s");
     caller.reopened(&conn).unwrap();
@@ -1772,7 +2351,7 @@ async fn behind_a_slow_relay_the_other_computer_gets_its_address_on_the_next_try
         Err(PunchError::Failed(mousse_net_core::punch::PunchFailure::NoPath)) => {
             within(
                 "Mac punch again",
-                phone.punch(&caller, &to_mac, mac.identity()),
+                phone.punch(&caller, &to_mac, mac.identity(), || Ok(())),
             )
             .await
             .expect("observed on the retry")
@@ -1801,9 +2380,12 @@ async fn an_observation_from_before_a_network_change_is_not_reused() {
     phone.network_changed();
     let after = phone.socket().local_addr(false).unwrap();
     assert_ne!(before, after, "rebound");
-    let (conn, _) = within("punch", phone.punch(&caller, &to_mac, mac.identity()))
-        .await
-        .expect("observed again on the new socket");
+    let (conn, _) = within(
+        "punch",
+        phone.punch(&caller, &to_mac, mac.identity(), || Ok(())),
+    )
+    .await
+    .expect("observed again on the new socket");
     caller.reopened(&conn).unwrap();
     mac.stop().await;
 }
@@ -1954,10 +2536,13 @@ async fn two_hosts_at_once_the_refused_one_says_why_and_recovers() {
         .test_refuse(Some(std::io::ErrorKind::HostUnreachable));
 
     let (pc_won, mac_failed) = tokio::join!(
-        within("PC punch", phone.punch(&caller, &to_pc, pc.host.identity())),
+        within(
+            "PC punch",
+            phone.punch(&caller, &to_pc, pc.host.identity(), || Ok(()))
+        ),
         within(
             "Mac punch",
-            phone.punch(&caller, &to_mac, mac.host.identity())
+            phone.punch(&caller, &to_mac, mac.host.identity(), || Ok(()))
         ),
     );
     let (pc_conn, _) = pc_won.expect("the PC goes direct");
@@ -2017,7 +2602,7 @@ async fn two_hosts_at_once_the_refused_one_says_why_and_recovers() {
     let again = relayed_to(&caller, &mac).await;
     let result = within(
         "Mac punch again",
-        phone.punch(&caller, &again, mac.host.identity()),
+        phone.punch(&caller, &again, mac.host.identity(), || Ok(())),
     )
     .await;
     if result.is_err() {
@@ -2086,7 +2671,11 @@ async fn a_host_with_no_usable_interface_is_reached_once_an_address_appears() {
     );
     let phone_reports = collect(&phone);
     let relayed = relayed_to(&caller, &mac).await;
-    let missed = within("punch", phone.punch(&caller, &relayed, mac.host.identity())).await;
+    let missed = within(
+        "punch",
+        phone.punch(&caller, &relayed, mac.host.identity(), || Ok(())),
+    )
+    .await;
     assert!(
         matches!(
             missed,
@@ -2110,7 +2699,7 @@ async fn a_host_with_no_usable_interface_is_reached_once_an_address_appears() {
     up.store(true, std::sync::atomic::Ordering::SeqCst);
     let (conn, _) = within(
         "punch once up",
-        phone.punch(&caller, &relayed, mac.host.identity()),
+        phone.punch(&caller, &relayed, mac.host.identity(), || Ok(())),
     )
     .await
     .expect("the address appeared");
@@ -2141,7 +2730,11 @@ async fn off_the_local_network_with_no_observation_the_report_names_no_path() {
     );
     let phone_reports = collect(&phone);
     let relayed = relayed_to(&caller, &mac).await;
-    let missed = within("punch", phone.punch(&caller, &relayed, mac.host.identity())).await;
+    let missed = within(
+        "punch",
+        phone.punch(&caller, &relayed, mac.host.identity(), || Ok(())),
+    )
+    .await;
     assert!(
         matches!(
             missed,
@@ -2186,9 +2779,12 @@ async fn a_token_replaced_mid_observation_is_observed_anew() {
     phone.set_token(mousse_net_io::punch::Leg::Caller, to_mac.id(), old);
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     phone.set_token(mousse_net_io::punch::Leg::Caller, to_mac.id(), new);
-    let (conn, _) = within("punch", phone.punch(&caller, &to_mac, mac.identity()))
-        .await
-        .expect("observed with the new token");
+    let (conn, _) = within(
+        "punch",
+        phone.punch(&caller, &to_mac, mac.identity(), || Ok(())),
+    )
+    .await
+    .expect("observed with the new token");
     caller.reopened(&conn).unwrap();
     let r = report_of(&reports, Leg::Caller, mac.identity(), 0).await;
     assert_eq!(r.observed, Ok(()), "{r}");
@@ -2217,14 +2813,17 @@ async fn a_network_switch_drops_the_waiting_punch_and_the_next_observes_anew() {
     let waiting = {
         let (phone, caller, pin) = (phone.clone(), caller.clone(), mac.identity());
         let relayed = to_mac.clone();
-        tokio::spawn(async move { phone.punch(&caller, &relayed, pin).await.is_ok() })
+        tokio::spawn(async move { phone.punch(&caller, &relayed, pin, || Ok(())).await.is_ok() })
     };
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     waiting.abort();
     phone.network_changed();
-    let (conn, _) = within("punch", phone.punch(&caller, &to_mac, mac.identity()))
-        .await
-        .expect("observed again on the new socket");
+    let (conn, _) = within(
+        "punch",
+        phone.punch(&caller, &to_mac, mac.identity(), || Ok(())),
+    )
+    .await
+    .expect("observed again on the new socket");
     caller.reopened(&conn).unwrap();
     let r = report_of(&reports, Leg::Caller, mac.identity(), 0).await;
     assert_eq!(r.observed, Ok(()), "{r}");
@@ -2267,7 +2866,7 @@ async fn a_cancelled_first_observer_leaves_the_waiting_one_to_observe() {
             mac.identity(),
             to_mac.clone(),
         );
-        tokio::spawn(async move { phone.punch(&caller, &relayed, pin).await.is_ok() })
+        tokio::spawn(async move { phone.punch(&caller, &relayed, pin, || Ok(())).await.is_ok() })
     };
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let second = {
@@ -2277,7 +2876,7 @@ async fn a_cancelled_first_observer_leaves_the_waiting_one_to_observe() {
             mac.identity(),
             to_mac.clone(),
         );
-        tokio::spawn(async move { phone.punch(&caller, &relayed, pin).await })
+        tokio::spawn(async move { phone.punch(&caller, &relayed, pin, || Ok(())).await })
     };
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     first.abort();
@@ -2311,7 +2910,7 @@ async fn a_shared_observation_that_ran_out_leaves_the_joined_punch_to_observe() 
     let punch = {
         let (phone, caller, pin) = (phone.clone(), caller.clone(), mac.identity());
         let relayed = to_mac.clone();
-        tokio::spawn(async move { phone.punch(&caller, &relayed, pin).await })
+        tokio::spawn(async move { phone.punch(&caller, &relayed, pin, || Ok(())).await })
     };
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     delay.store(200, std::sync::atomic::Ordering::SeqCst);
@@ -2340,9 +2939,12 @@ async fn a_network_change_after_a_win_keeps_the_hosts_won_report() {
         loopback_view(),
     );
     let relayed = relayed_to(&caller, &pc).await;
-    let (conn, _) = within("punch", phone.punch(&caller, &relayed, pc.host.identity()))
-        .await
-        .expect("the PC goes direct");
+    let (conn, _) = within(
+        "punch",
+        phone.punch(&caller, &relayed, pc.host.identity(), || Ok(())),
+    )
+    .await
+    .expect("the PC goes direct");
     caller.reopened(&conn).unwrap();
     // The host has recorded the win (the attempt is no longer armed)
     // before the network changes.
@@ -2404,10 +3006,13 @@ async fn a_route_from_another_interface_gives_pings_without_acks() {
     phone.socket().test_send_via(Some((mac_at, other)));
 
     let (pc_won, mac_failed) = tokio::join!(
-        within("PC punch", phone.punch(&caller, &to_pc, pc.host.identity())),
+        within(
+            "PC punch",
+            phone.punch(&caller, &to_pc, pc.host.identity(), || Ok(()))
+        ),
         within(
             "Mac punch",
-            phone.punch(&caller, &to_mac, mac.host.identity())
+            phone.punch(&caller, &to_mac, mac.host.identity(), || Ok(()))
         ),
     );
     let (conn, _) = pc_won.expect("the PC goes direct");
@@ -2459,7 +3064,7 @@ async fn a_route_from_another_interface_gives_pings_without_acks() {
     let again = relayed_to(&caller, &mac).await;
     let (conn, _) = within(
         "Mac punch again",
-        phone.punch(&caller, &again, mac.host.identity()),
+        phone.punch(&caller, &again, mac.host.identity(), || Ok(())),
     )
     .await
     .expect("direct over the phone's own interface");
@@ -2484,7 +3089,7 @@ async fn after_a_direct_session_ends_both_computers_are_punched_to_again() {
     let to_mac = relayed_to(&caller, &mac).await;
     let (quic, _) = within(
         "first punch",
-        phone.punch(&caller, &to_mac, mac.host.identity()),
+        phone.punch(&caller, &to_mac, mac.host.identity(), || Ok(())),
     )
     .await
     .expect("the first session");
@@ -2501,10 +3106,13 @@ async fn after_a_direct_session_ends_both_computers_are_punched_to_again() {
     }
     let (to_pc, to_mac) = tokio::join!(relayed_to(&caller, &pc), relayed_to(&caller, &mac));
     let (pc_won, mac_won) = tokio::join!(
-        within("PC punch", phone.punch(&caller, &to_pc, pc.host.identity())),
+        within(
+            "PC punch",
+            phone.punch(&caller, &to_pc, pc.host.identity(), || Ok(()))
+        ),
         within(
             "Mac punch",
-            phone.punch(&caller, &to_mac, mac.host.identity())
+            phone.punch(&caller, &to_mac, mac.host.identity(), || Ok(()))
         ),
     );
     for won in [pc_won, mac_won] {

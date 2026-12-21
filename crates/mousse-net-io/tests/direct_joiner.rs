@@ -893,14 +893,14 @@ async fn its_own_device_is_refused_before_its_certificate_goes_out() {
     assert_eq!(joined.end, DirectEnd::OwnDevice);
 }
 
-/// A host older than this minor cannot pair this way: the joiner needs the
-/// host updated, and nothing is debited.
+/// A host older than the oldest minor this build speaks cannot pair this
+/// way: the joiner needs the host updated, and nothing is debited.
 #[tokio::test]
 async fn an_older_host_needs_an_update() {
     let host = TestHost::start(
         new_signer(),
         None,
-        mousse_net_core::PROTOCOL_MINOR_VERSION - 1,
+        mousse_net_core::OLDEST_MINOR_VERSION - 1,
     )
     .await;
     let records: Arc<dyn DirectRecords> = Arc::new(MemoryDirectRecords::default());

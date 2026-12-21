@@ -131,7 +131,7 @@ When the peer's `HELLO` arrives, each side decides on its own:
 When both sides accept, they reach the same `agreed`.
 
 **What each minor added.** Every connection now agrees minor `6` or
-later, so all of these are always on and nothing checks for them:
+later, so minors `1` to `6` are always on and nothing checks for them:
 
 - Minor `1`: the engine streams `mousse-keys` and `mousse-manifest` (9.5),
   for relays.
@@ -141,15 +141,28 @@ later, so all of these are always on and nothing checks for them:
   the host (8, step 5).
 - Minor `4`: Pair with IP (`JOIN_DIRECT`, `AUTHORIZED` keys 2 and 3,
   section 11) and Direct QUIC (the `mousse-punch` engine stream, 9.5, and
-  the outer QUIC transport of section 14).
+  the outer QUIC transport of section 14), which from minor `7` needs the
+  ready step (below).
 - Minor `5`: `AUTHORIZED` key 4, `role` (text, a valid role name), valid
   only with `state: live` and without key 2. The host sends
   `AUTHORIZED {state: live, role}` with the role of the grant bound to the
   connection, so a caller learns its role from the authenticated
-  handshake; the `owner` role permits it to request `mousse-punch`.
+  handshake. The role plays no part in `mousse-punch`: the grant's
+  `ways` decide (section 14).
   A format break (above).
 - Minor `6`: the `CREDIT` frame carries returned bytes and new credit as
   two values (9.1, 9.3). A format break (above).
+- Minor `7`, gated on the agreed minor: the `mousse-punch` ready message
+  (`{1: 1}`, 9.5, 14.1), sent host → caller before the caller gathers or
+  sends any candidates.
+
+Direct QUIC needs the ready message: it runs only on a connection whose
+`agreed` minor is at least `7`. At agreed minor `6` neither side punches:
+a minor `7` caller opens no `mousse-punch` stream, and a minor `7` host
+resets one it is sent with `REFUSED_STREAM` without reading it, since a
+minor `6` caller sends its offer before the host could refuse. Each side
+logs `peer_minor_too_old`. Everything else on such a connection, relay
+included, works as before.
 
 **Only the first `HELLO` counts.** The peer's first `HELLO` on a connection
 fixes `agreed` or closes the connection. A later `HELLO` on the same
@@ -956,7 +969,7 @@ stream (`RESET PROTOCOL_ERROR`).
 | `mousse-manifest` | 1 | host, once the caller has opened a stream, and again on every change | one signed manifest envelope (below); then the host finishes |
 | `mousse-grants` | 2 | host, to a caller whose live grant has role `owner` | `{1: [{1: identity key (65), 2: grant id (uint), 3: role (text), 4: name (text)}]}`: every grant on the host, at the stream's start and again on every change |
 | `mousse-removal` | 2 | caller | caller → host: one signed removal envelope; host → caller: `{1: removal id (16), 2: result (0 applied, 1 stale, 2 refused)}`; then both finish |
-| `mousse-punch` | 4 | caller, one stream per direct QUIC attempt (section 14) | caller → host: one offer; host → caller: one answer; then both finish. Each message is at most 4096 bytes. The host answers only on a connection bound to a live grant, never on a join-only one |
+| `mousse-punch` | 4 (opened from agreed minor 7, section 2) | caller, one stream per direct QUIC attempt (section 14) | host → caller: ready (`{1: 1}`); caller → host: one offer; host → caller: one answer; then both finish. Each message is at most 4096 bytes. The host sends ready and answers only on a connection bound to a live grant whose `ways` include `quic` and where neither side removed `quic://direct`, never on a join-only one |
 
 **The caller key** is one P-256 key per caller and host; a relay admits a
 call by its fingerprint (`relay.md`). The pair secret is one 32-byte
@@ -2133,14 +2146,33 @@ The inner TLS session, step 1 and everything after it are unchanged and
 run inside QUIC stream 0, so the inner session is still the only authority
 for who the peer is.
 
-The host arms a punch only for a caller whose grant has the `owner` role
-and `quic` among its `ways` (section 7); for any other it refuses the
-`mousse-punch` stream and the connection it came on stays up. Taking
-`quic` out of a grant's ways (or the role) disarms what was armed, and a
+The host sends ready (`{1: 1}`) and arms a punch only for a caller whose
+grant includes `quic` among its `ways` (section 7) and for which the host
+has not removed `quic://direct`; for any other it resets the
+`mousse-punch` stream with `REFUSED_STREAM` before the caller sends any
+candidates, and the connection it came on stays up. The grant's role plays
+no part, and neither does the kind of relay: any approved relay, self-hosted
+or Mousse-hosted, carries the setup. A caller punches when its own policy
+allows the `quic` way for the host (an approved relay route or an added
+`quic://`, and no removed `quic://direct`). Each side checks again after
+the ready message: the caller before it gathers and again before it sends
+its offer, the host once the whole offer is queued (within one 4 s wait
+from the ready message) and before it reads a byte of it, so a permission
+taken away in between, even while the offer is part way, refuses the
+punch with no candidate read. A won QUIC path is published, on either
+side, only while the same rule still allows it: a `quic://direct` removed
+while a path is being won closes that path. Taking `quic` out of a
+grant's ways (or removing `quic://direct`) disarms what was armed, and a
 QUIC path whose inner session reaches step 2 with a grant without `quic`
 is refused there with `ROUTE_NOT_ALLOWED` (section 8).
 
 ### 14.1 The `mousse-punch` messages
+
+**Ready** (host → caller): `{1: 1}`, from agreed minor `7`. Sent before
+the host reads any offer, confirming that the host allows direct QUIC for
+this connection. The caller waits for this message before gathering or
+sending its offer (and candidates), so a host that refuses never reads
+them.
 
 **Offer** (caller → host): `{1: attempt id (16), 2: attempt secret (32),
 3: caller outer pin (32), 4: candidates}`.

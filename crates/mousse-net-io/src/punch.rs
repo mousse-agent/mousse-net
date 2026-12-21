@@ -16,7 +16,7 @@
 //! Removing a grant disarms its attempts; its QUIC connections are host
 //! connections like any other and close with the grant.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -126,6 +126,9 @@ pub enum PunchError {
     TimedOut,
     /// The engine stream or the inner connection failed.
     Net(NetError),
+    /// Direct QUIC with the host is not allowed on this side (a removed
+    /// `quic://direct`, the caller's own policy): no candidate was sent.
+    Denied(Denied),
 }
 
 impl fmt::Display for PunchError {
@@ -139,6 +142,7 @@ impl fmt::Display for PunchError {
             Self::Unanswered => f.write_str("no reply to the direct QUIC pings"),
             Self::TimedOut => f.write_str("the direct QUIC connection timed out"),
             Self::Net(e) => write!(f, "{e}"),
+            Self::Denied(denied) => write!(f, "not allowed here: {denied}"),
         }
     }
 }
@@ -431,6 +435,71 @@ pub fn lan_routes(targets: &[SocketAddr], lan: &LanScope, bound: IpAddr) -> LanR
 /// Where punch reports go.
 pub type ReportFn = Arc<dyn Fn(PunchReport) + Send + Sync>;
 
+/// Why direct QUIC may not be used with a peer now: a short code and one
+/// sentence for the log. Names no address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Denied {
+    /// `off`, `route_removed`, `not_relayed`, `way_off`,
+    /// `peer_minor_too_old`, `no_offer`, `bad_offer`, or a caller-side
+    /// code of the app's.
+    pub why: &'static str,
+    /// One sentence for the log.
+    pub detail: String,
+}
+
+impl Denied {
+    /// A denial with code `why`.
+    pub fn new(why: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            why,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl fmt::Display for Denied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({})", self.why, self.detail)
+    }
+}
+
+/// Direct QUIC's name in a minor gate's log line
+/// ([`Connection::minor_gate_reason`]).
+pub const PUNCH_FEATURE: &str = "direct_quic";
+
+/// The host's grant for the peer leaves out `quic` (or is gone).
+fn way_off() -> Denied {
+    Denied::new(
+        "way_off",
+        "the peer has no live grant here whose ways include quic",
+    )
+}
+
+/// Whether `buf` (the start of a stream) holds one whole length-prefixed
+/// message, or a length over [`MAX_PUNCH_MESSAGE`] (which reading refuses).
+fn whole_message(buf: &[u8]) -> bool {
+    let Some(len) = buf.get(..4) else {
+        return false;
+    };
+    let len = u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize;
+    len > MAX_PUNCH_MESSAGE || buf.len() >= 4 + len
+}
+
+/// Why this host refused one `mousse-punch` stream. Names no address.
+#[derive(Clone, Debug)]
+pub struct PunchRefusal {
+    /// The peer that opened the stream.
+    pub peer: IdentityPublicKey,
+    /// A short code: `off`, `not_relayed`, `way_off`, `route_removed`,
+    /// `peer_minor_too_old`, `no_offer` or `bad_offer`.
+    pub why: &'static str,
+    /// One sentence for the log.
+    pub detail: String,
+}
+
+/// Where host refusals go.
+pub type RefusalFn = Arc<dyn Fn(&PunchRefusal) + Send + Sync>;
+
 /// A refused send's kind, for [`PunchReport::send_errors`].
 fn send_error_kind(e: &crate::quic::SocketError) -> &'static str {
     use std::io::ErrorKind as K;
@@ -515,6 +584,7 @@ fn caller_outcome(r: &Result<(Connection, Reached), PunchError>) -> &'static str
         Err(PunchError::HostDisabled) => "host_off",
         Err(PunchError::Busy(_)) => "busy",
         Err(PunchError::Disabled) => "off",
+        Err(PunchError::Denied(denied)) => denied.why,
         Err(PunchError::Unsupported) => "unsupported",
         Err(PunchError::Unanswered) => "unanswered",
         Err(PunchError::TimedOut) => "timed_out",
@@ -573,6 +643,14 @@ struct Hooks {
     /// Host: whether to refuse the next QUIC path at registration without
     /// taking its attempt.
     refuse_register: Option<Box<dyn FnMut() -> bool + Send>>,
+    /// Host: runs right after the ready message went out, before the
+    /// offer is waited for.
+    after_ready: Option<Box<dyn FnMut() + Send>>,
+    /// Host: runs each time an offer's bytes were read off the stream.
+    offer_read: Option<Box<dyn FnMut() + Send>>,
+    /// Host: runs between the last permission check and taking the offer
+    /// off the stream, under the locks both are done under.
+    before_take: Option<Box<dyn FnMut() + Send>>,
 }
 
 struct HostState {
@@ -590,7 +668,14 @@ struct HostState {
     /// What each pending attempt had seen (and its refused sends) when its
     /// epoch ended, by (id, epoch): kept for its report.
     ended: HashMap<(PunchAttemptId, u64), EndedReport>,
+    /// Peers whose `quic://direct` route was removed on this host.
+    blocked_peers: HashSet<IdentityPublicKey>,
 }
+
+/// Canonical CBOR map `{1: 1}` sent host → caller on `mousse-punch` once
+/// the host confirms it allows direct QUIC for this connection, before the
+/// caller gathers or sends any candidates.
+pub const PUNCH_READY: &[u8] = &[0xa1, 0x01, 0x01];
 
 /// An attempt's report material, kept across a cancel.
 type EndedReport = (
@@ -632,6 +717,8 @@ pub struct Puncher {
     accept_turns: std::sync::atomic::AtomicUsize,
     /// Where attempt reports go, if anywhere.
     report: RwLock<Option<ReportFn>>,
+    /// Where host refusals go, if anywhere.
+    refusals: RwLock<Option<RefusalFn>>,
     /// Punch sends the OS refused, per attempt, by kind.
     send_errors: Mutex<HashMap<PunchAttemptId, Vec<(&'static str, usize)>>>,
     /// Each peer's label and its attempts on the current socket
@@ -904,6 +991,7 @@ impl Puncher {
                 epoch: 0,
                 pending: Vec::new(),
                 ended: HashMap::new(),
+                blocked_peers: HashSet::new(),
             }),
             host_wake: Arc::new(Notify::new()),
             admission: Admission::new(),
@@ -913,6 +1001,7 @@ impl Puncher {
             serials: std::sync::atomic::AtomicU64::new(0),
             accept_turns: std::sync::atomic::AtomicUsize::new(0),
             report: RwLock::new(None),
+            refusals: RwLock::new(None),
             send_errors: Mutex::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
             token_changes: watch::channel(0).0,
@@ -976,6 +1065,81 @@ impl Puncher {
     /// both sides. `None` stops them.
     pub fn set_report_sink(&self, sink: Option<ReportFn>) {
         *self.report.write().unwrap_or_else(|e| e.into_inner()) = sink;
+    }
+
+    /// Send a [`PunchRefusal`] to `sink` each time this host refuses a
+    /// `mousse-punch` stream. `None` stops them.
+    pub fn set_refusal_sink(&self, sink: Option<RefusalFn>) {
+        *self.refusals.write().unwrap_or_else(|e| e.into_inner()) = sink;
+    }
+
+    /// Refuse a `mousse-punch` stream from `peer` and say why.
+    fn refuse(
+        &self,
+        writer: &StreamWriter,
+        code: ErrorCode,
+        peer: &IdentityPublicKey,
+        denied: Denied,
+    ) {
+        writer.reset(code);
+        let sink = self
+            .refusals
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(sink) = sink {
+            sink(&PunchRefusal {
+                peer: *peer,
+                why: denied.why,
+                detail: denied.detail,
+            });
+        }
+    }
+
+    /// Whether `peer` may use direct QUIC with this device now, and if not
+    /// why: the switch, and this device's own removal of `quic://direct`
+    /// for it. The one decision every step takes it from, on both sides:
+    /// the caller's choice of ways and its offer, the host's offer read and
+    /// arm, and publishing a QUIC path either way.
+    pub fn peer_policy(&self, peer: &IdentityPublicKey) -> Result<(), Denied> {
+        self.peer_policy_in(&lock(&self.host), peer)
+    }
+
+    /// [`Puncher::peer_policy`] with the host state already locked (the
+    /// lock [`Puncher::set_peer_blocked`] and the arm take).
+    fn peer_policy_in(&self, st: &HostState, peer: &IdentityPublicKey) -> Result<(), Denied> {
+        // Must-fail control (`punch-ignores-kill-switch`): an off switch
+        // still answers.
+        if !self.enabled() && !cfg!(mousse_control = "punch-ignores-kill-switch") {
+            return Err(Denied::new("off", "direct QUIC is off here"));
+        }
+        if st.blocked_peers.contains(peer) {
+            return Err(Denied::new(
+                "route_removed",
+                "quic://direct was removed for this peer here",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Why an offer on `conn` may not be taken now, if it may not:
+    /// [`Puncher::peer_policy`], the relay leg and the grant's `quic` way.
+    fn host_refusal(&self, host: &Host, conn: &Connection) -> Option<Denied> {
+        if let Err(denied) = self.peer_policy(conn.peer()) {
+            return Some(denied);
+        }
+        // Offers come only over a relay leg (§4.3): a direct TCP or other
+        // connection never arms.
+        if host.listener_kind(conn.id()) != Some(crate::ListenerKind::Relay) {
+            return Some(Denied::new(
+                "not_relayed",
+                "the offer did not come over a relay",
+            ));
+        }
+        if Self::grant_for(host, conn.id()).is_none() {
+            return Some(way_off());
+        }
+        None
     }
 
     fn report(&self, report: PunchReport) {
@@ -1286,6 +1450,30 @@ impl Puncher {
         lock(&self.hooks).drop_acks = true;
     }
 
+    /// Tests: run `hook` on the host right after the ready message went
+    /// out, before the offer is waited for. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn set_after_ready_hook(&self, hook: impl FnMut() + Send + 'static) {
+        lock(&self.hooks).after_ready = Some(Box::new(hook));
+    }
+
+    /// Tests: run `hook` on the host between its last permission check and
+    /// taking the offer off the stream. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn set_before_take_hook(&self, hook: impl FnMut() + Send + 'static) {
+        lock(&self.hooks).before_take = Some(Box::new(hook));
+    }
+
+    /// Tests: run `hook` each time the host read an offer's bytes off the
+    /// stream. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn set_offer_read_hook(&self, hook: impl FnMut() + Send + 'static) {
+        lock(&self.hooks).offer_read = Some(Box::new(hook));
+    }
+
     /// Tests: run `hook` inside the critical section that checks an
     /// offer's grant and arms it. Debug builds only.
     #[cfg(any(test, debug_assertions))]
@@ -1550,32 +1738,75 @@ impl Puncher {
     /// Serve one `mousse-punch` stream the caller of `conn` opened.
     pub async fn serve_punch(&self, host: &Host, conn: &Connection, stream: MuxStream) {
         let (mut reader, writer) = stream.split();
-        // Must-fail control (`punch-ignores-kill-switch`): an off switch
-        // still answers.
-        if !self.enabled() && !cfg!(mousse_control = "punch-ignores-kill-switch") {
-            writer.reset(ErrorCode::RefusedStream);
+        let peer = conn.peer();
+        // Below the ready step's minor nobody punches; a caller that does
+        // anyway sends its offer at once, which is refused unread (§14.1).
+        if let Some(reason) = conn.minor_gate_reason(PUNCH_FEATURE, PUNCH_MIN_MINOR) {
+            let denied = Denied::new("peer_minor_too_old", reason);
+            self.refuse(&writer, ErrorCode::RefusedStream, peer, denied);
             return;
         }
-        // Offers come only over a relay leg (§4.3): a direct TCP or other
-        // connection never arms.
-        if host.listener_kind(conn.id()) != Some(crate::ListenerKind::Relay) {
-            writer.reset(ErrorCode::RefusedStream);
+        if let Some(denied) = self.host_refusal(host, conn) {
+            self.refuse(&writer, ErrorCode::RefusedStream, peer, denied);
             return;
         }
-        let Some(grant) = Self::grant_for(host, conn.id()) else {
-            writer.reset(ErrorCode::RefusedStream);
+        // Tell the caller this host allows direct QUIC before it gathers or
+        // sends any candidates.
+        if write_message(&writer, PUNCH_READY).await.is_err() {
             return;
-        };
-        let offer = match read_message(&mut reader, PUNCH_MESSAGE_WAIT).await {
-            Ok(bytes) => match Offer::decode(&bytes) {
-                Ok(offer) => offer,
-                Err(_) => {
-                    writer.reset(ErrorCode::ProtocolError);
-                    return;
+        }
+        if let Some(hook) = lock(&self.hooks).after_ready.as_mut() {
+            hook();
+        }
+        // The whole offer is queued, untouched, within one deadline. Then
+        // the permission check and taking the offer off the stream are one
+        // step under the locks a grant edit and a route removal take: a
+        // permission taken away while it arrives, even part way, or at any
+        // moment up to the take, refuses it with not a byte of it read.
+        let len = std::sync::atomic::AtomicUsize::new(0);
+        let queued = tokio::time::timeout(
+            PUNCH_MESSAGE_WAIT,
+            reader.wait_queued(4 + MAX_PUNCH_MESSAGE, |buf| {
+                let whole = whole_message(buf);
+                if whole {
+                    let n = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                    len.store(n, std::sync::atomic::Ordering::Relaxed);
                 }
-            },
-            Err(_) => {
-                writer.reset(ErrorCode::ProtocolError);
+                whole
+            }),
+        )
+        .await;
+        let len = len.into_inner();
+        let taken = match queued {
+            Ok(true) if len > MAX_PUNCH_MESSAGE => Err((
+                ErrorCode::ProtocolError,
+                Denied::new("bad_offer", "the offer is too large"),
+            )),
+            Ok(true) => self.take_offer(host, conn, &mut reader, 4 + len),
+            Ok(false) => Err((
+                ErrorCode::ProtocolError,
+                Denied::new("no_offer", "the stream ended before a whole offer came"),
+            )),
+            Err(_) => Err((
+                ErrorCode::ProtocolError,
+                Denied::new("no_offer", "no whole offer came in time"),
+            )),
+        };
+        let (grant, framed) = match taken {
+            Ok(taken) => taken,
+            Err((code, denied)) => {
+                self.refuse(&writer, code, peer, denied);
+                return;
+            }
+        };
+        if let Some(hook) = lock(&self.hooks).offer_read.as_mut() {
+            hook();
+        }
+        let offer = match Offer::decode(&framed[4..]) {
+            Ok(offer) => offer,
+            Err(e) => {
+                let denied = Denied::new("bad_offer", format!("the offer is malformed: {e}"));
+                self.refuse(&writer, ErrorCode::ProtocolError, peer, denied);
                 return;
             }
         };
@@ -1597,11 +1828,9 @@ impl Puncher {
                     hook();
                 }
                 let mut st = lock(&self.host);
-                // The switch, read under the lock `cancel_all` takes: an "off"
-                // either lands first (no arm) or after (it clears this arm).
-                if !self.enabled() && !cfg!(mousse_control = "punch-ignores-kill-switch") {
-                    return None;
-                }
+                // The peer's policy, read under the locks `cancel_all` and
+                // `set_peer_blocked` take.
+                self.peer_policy_in(&st, conn.peer())?;
                 let epoch = st.epoch;
                 let answer = st.punch.arm(
                     ArmRequest {
@@ -1644,12 +1873,15 @@ impl Puncher {
                         );
                     }
                 }
-                Some((answer, epoch))
+                Ok((answer, epoch))
             })
-            .flatten();
-        let Some((answer, armed_epoch)) = armed else {
-            writer.reset(ErrorCode::RefusedStream);
-            return;
+            .unwrap_or_else(|| Err(way_off()));
+        let (answer, armed_epoch) = match armed {
+            Ok(armed) => armed,
+            Err(denied) => {
+                self.refuse(&writer, ErrorCode::RefusedStream, peer, denied);
+                return;
+            }
         };
         self.host_wake.notify_one();
         let go = matches!(answer.status, AnswerStatus::Go { .. });
@@ -1741,11 +1973,51 @@ impl Puncher {
         });
     }
 
+    /// Check that the peer of `conn` may still punch and take its queued
+    /// offer (`n` bytes, framed) off `reader`, as one step under the host's
+    /// lock (grant edits) and this puncher's host lock (route removals, the
+    /// switch): no revocation lands between the check and the take.
+    fn take_offer(
+        &self,
+        host: &Host,
+        conn: &Connection,
+        reader: &mut StreamReader,
+        n: usize,
+    ) -> Result<(GrantId, Vec<u8>), (ErrorCode, Denied)> {
+        let refused = |denied| (ErrorCode::RefusedStream, denied);
+        // Offers come only over a relay leg (§4.3); a connection's listener
+        // never changes.
+        if host.listener_kind(conn.id()) != Some(crate::ListenerKind::Relay) {
+            return Err(refused(Denied::new(
+                "not_relayed",
+                "the offer did not come over a relay",
+            )));
+        }
+        let grant = Self::grant_for(host, conn.id()).ok_or_else(|| refused(way_off()))?;
+        host.with_owner_grant(conn.id(), grant, || {
+            let st = lock(&self.host);
+            self.peer_policy_in(&st, conn.peer()).map_err(refused)?;
+            // Run outside the hooks lock: a hook may call into this puncher.
+            let hook = lock(&self.hooks).before_take.take();
+            if let Some(mut hook) = hook {
+                hook();
+                lock(&self.hooks).before_take = Some(hook);
+            }
+            let framed = reader.take_queued(n).ok_or_else(|| {
+                (
+                    ErrorCode::ProtocolError,
+                    Denied::new("no_offer", "the queued offer went away"),
+                )
+            })?;
+            Ok((grant, framed))
+        })
+        .unwrap_or_else(|| Err(refused(way_off())))
+    }
+
     /// The live grant an offer on `conn` may arm under: only a connection
-    /// bound to a live grant, never a join-only or unpaired one, and only a
-    /// grant with role `owner` (the owner's own devices; there is no
-    /// per-peer setting, privacy.md). Must-fail control (`punch-on-join-only`):
-    /// any connection gets one.
+    /// bound to a live grant, never a join-only or unpaired one, whose
+    /// `ways` include `quic` ([`crate::host::punch_allowed`]). Must-fail
+    /// control (`punch-on-join-only`): any connection gets one.
     pub fn grant_for(host: &Host, conn: ConnectionId) -> Option<GrantId> {
         if cfg!(mousse_control = "punch-on-join-only") {
             return Some(host.grant_of(conn).map_or(GrantId(0), |g| g.id));
@@ -1918,6 +2190,52 @@ impl Puncher {
             .map(|(id, _)| *id)
             .collect();
         self.retire(&mut st, &ended);
+    }
+
+    /// Whether `peer` is blocked from punching into this host because its
+    /// `quic://direct` route was removed locally.
+    pub fn is_peer_blocked(&self, peer: &IdentityPublicKey) -> bool {
+        lock(&self.host).blocked_peers.contains(peer)
+    }
+
+    /// Block or unblock `peer` from punching into this host. Blocking also
+    /// disarms any currently armed attempt from `peer`.
+    pub fn set_peer_blocked(&self, peer: IdentityPublicKey, blocked: bool) {
+        let mut st = lock(&self.host);
+        if blocked {
+            st.blocked_peers.insert(peer);
+            let ended: Vec<PunchAttemptId> = st
+                .attempts
+                .iter()
+                .filter(|(_, (_, e))| e.peer == peer)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in &ended {
+                st.punch.cancel(*id);
+            }
+            self.retire(&mut st, &ended);
+        } else {
+            st.blocked_peers.remove(&peer);
+        }
+    }
+
+    /// Make `peers` exactly the peers whose `quic://direct` this device
+    /// removed. Newly removed ones lose their armed attempts. Returns them.
+    pub fn set_blocked_peers(&self, peers: HashSet<IdentityPublicKey>) -> Vec<IdentityPublicKey> {
+        let mut st = lock(&self.host);
+        let added: Vec<IdentityPublicKey> = peers.difference(&st.blocked_peers).copied().collect();
+        st.blocked_peers = peers;
+        let ended: Vec<PunchAttemptId> = st
+            .attempts
+            .iter()
+            .filter(|(_, (_, e))| added.contains(&e.peer))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &ended {
+            st.punch.cancel(*id);
+        }
+        self.retire(&mut st, &ended);
+        added
     }
 
     /// Disarm every attempt whose grant fails `keep`.
@@ -2118,11 +2436,18 @@ impl Puncher {
     /// host pinned as `pin`. The returned connection passed the pinned
     /// outer handshake and inner step 1; it is a candidate path, current
     /// only after [`Caller::reopened`].
+    ///
+    /// Direct QUIC with `pin` must be allowed throughout: by this puncher's
+    /// [`Puncher::peer_policy`] and by the caller's own `policy` (its routes
+    /// for the host, say). Both are asked before the stream opens, after the
+    /// host's ready message and right before the offer goes, so a denial at
+    /// any of those points sends no candidate ([`PunchError::Denied`]).
     pub async fn punch(
         &self,
         caller: &Arc<Caller>,
         relayed: &Connection,
         pin: IdentityPublicKey,
+        policy: impl Fn() -> Result<(), Denied>,
     ) -> Result<(Connection, Reached), PunchError> {
         // Reported when this ends, also when the attempt is dropped part
         // way (the app cancelled it): then the outcome is `cancelled`.
@@ -2132,8 +2457,16 @@ impl Puncher {
             outcome: None,
             diag: CallerDiag::default(),
         };
+        let allowed = || {
+            self.peer_policy(&pin)
+                .and_then(|()| policy())
+                .map_err(|denied| match denied.why {
+                    "off" => PunchError::Disabled,
+                    _ => PunchError::Denied(denied),
+                })
+        };
         let result = self
-            .punch_inner(caller, relayed, pin, &mut guard.diag)
+            .punch_inner(caller, relayed, pin, &mut guard.diag, allowed)
             .await;
         guard.outcome = Some(caller_outcome(&result));
         result
@@ -2145,13 +2478,28 @@ impl Puncher {
         relayed: &Connection,
         pin: IdentityPublicKey,
         diag: &mut CallerDiag,
+        allowed: impl Fn() -> Result<(), PunchError>,
     ) -> Result<(Connection, Reached), PunchError> {
-        if !self.enabled() && !cfg!(mousse_control = "punch-ignores-kill-switch") {
-            return Err(PunchError::Disabled);
-        }
-        if relayed.minor().unwrap_or(0) < PUNCH_MIN_MINOR {
+        allowed()?;
+        if !relayed.supports_minor(PUNCH_MIN_MINOR) {
             return Err(PunchError::Unsupported);
         }
+        let stream = relayed
+            .open_stream(PriorityClass::Interactive, PUNCH_LABEL)
+            .await?;
+        let (mut reader, writer) = stream.split();
+        // Wait for the host's ready confirmation before gathering or sending
+        // any candidates, so a host without `quic` allowed never sees them.
+        match read_message(&mut reader, PUNCH_MESSAGE_WAIT).await {
+            Ok(bytes) if bytes == PUNCH_READY => {}
+            Ok(_) => return Err(PunchError::Failed(PunchFailure::Refused(1))),
+            Err(NetError::StreamReset(ErrorCode::RefusedStream)) => {
+                return Err(PunchError::HostDisabled)
+            }
+            Err(NetError::Timeout(NO_MESSAGE_IN_TIME)) => return Err(PunchError::TimedOut),
+            Err(e) => return Err(e.into()),
+        }
+        allowed()?;
         let lan_generation = self.socket.generation();
         let gather_started = Instant::now();
         let (candidates, view, observed, observe_ms) =
@@ -2182,14 +2530,14 @@ impl Puncher {
         lock(&self.callers).insert(id, tx);
         let _forget = Forget(self, id);
 
-        let offer_started = Instant::now();
-        let stream = relayed
-            .open_stream(PriorityClass::Interactive, PUNCH_LABEL)
-            .await?;
-        let (mut reader, writer) = stream.split();
         let encoded = offer
             .encode()
             .map_err(|e| NetError::Refused(e.to_string()))?;
+        allowed()?;
+        // Start the offer/answer and UDP admission clock only after readiness
+        // and candidate gathering finish, so a slow preflight cannot exhaust
+        // the post-offer admission window.
+        let offer_started = Instant::now();
         if let Err(e) = write_message(&writer, &encoded).await {
             // A host with punch off resets the stream at once; when that
             // reset lands before our offer is sent the write fails with
@@ -2387,10 +2735,9 @@ impl Puncher {
                     || outer_authenticated.load(std::sync::atomic::Ordering::Relaxed);
                 return Err(ended(why, pinged, answered));
             }
-            // Switched off meanwhile: stop (the connects end with the set).
-            if !self.enabled() && !cfg!(mousse_control = "punch-ignores-kill-switch") {
-                return Err(PunchError::Disabled);
-            }
+            // Switched off or no longer allowed meanwhile: stop (the
+            // connects end with the set).
+            allowed()?;
             if authorizing.is_none() {
                 if let Some((passed, reached, finished)) = passed_queue.pop_front() {
                     // Authorization counts against the attempt's hard

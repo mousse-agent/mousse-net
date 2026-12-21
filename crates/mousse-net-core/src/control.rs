@@ -623,12 +623,13 @@ mod tests {
         }
     }
 
-    /// Punching works on every connection from the oldest minor on, also
-    /// with a newer build: its gate is the fixed minor 6, never the build's
-    /// newest minor, so raising that minor does not turn it off at 6.
+    /// Punching needs the ready step of minor 7: a build at the oldest
+    /// minor connects to a newer one but neither punches there, while two
+    /// builds of minor 7 or later do. The gate is that fixed minor, never
+    /// the build's newest, so raising the newest does not move it.
     #[test]
-    fn punching_is_gated_on_a_fixed_minor_that_every_connection_reaches() {
-        assert_eq!(crate::PUNCH_MIN_MINOR, 6);
+    fn punching_is_gated_on_the_ready_steps_minor() {
+        assert_eq!(crate::PUNCH_MIN_MINOR, 7);
         let newer = VersionSupport {
             minor: PROTOCOL_MINOR_VERSION + 1,
             ..VersionSupport::LOCAL
@@ -637,6 +638,12 @@ mod tests {
         assert_eq!(
             state.on_hello(newer.major, OLDEST_MINOR_VERSION),
             HelloOutcome::Agreed(OLDEST_MINOR_VERSION)
+        );
+        assert!(!state.supports(crate::PUNCH_MIN_MINOR));
+        let mut state = HelloState::new(newer);
+        assert_eq!(
+            state.on_hello(newer.major, PROTOCOL_MINOR_VERSION),
+            HelloOutcome::Agreed(PROTOCOL_MINOR_VERSION)
         );
         assert!(state.supports(crate::PUNCH_MIN_MINOR));
     }

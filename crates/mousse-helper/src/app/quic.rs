@@ -3,9 +3,13 @@
 //!
 //! - **Kill switch.** `MOUSSE_NET_QUIC` (default 1; 0 is the emergency
 //!   kill switch, not a user setting). Off: no [`Puncher`], no UDP socket,
-//!   `mousse-punch` streams are refused (the engine resets them), no
-//!   attempts. On: one [`Puncher`] for the helper; won host-side
+//!   `mousse-punch` streams are refused, no attempts. On: one [`Puncher`] for the helper; won host-side
 //!   connections are served as any inbound connection.
+//! - **Who.** A peer punches when direct QUIC is one of its ways: on the
+//!   caller, an approved relay route or an added `quic://`, never one
+//!   removed; on the host, a live grant whose `ways` include `quic` and no
+//!   `quic://direct` removed for that peer. The grant's role plays no part,
+//!   and neither does Plus. Each skip and refusal logs its reason.
 //! - **When.** [`super::select::climb`] asks for one [`attempt`] while the
 //!   host is on a dearer way and QUIC is due; a failure backs QUIC off
 //!   there, as any way. A punch learns public addresses through the live
@@ -26,10 +30,13 @@ use mousse_net_core::punch::{
 };
 use mousse_net_core::route_select::Way;
 use mousse_net_core::ErrorCode;
-use mousse_net_io::punch::{Leg, Ports, PunchError, PunchReport, Puncher, ViewFn};
+use mousse_net_io::conn::MuxStream;
+use mousse_net_io::punch::{
+    Denied, Leg, Ports, PunchError, PunchRefusal, PunchReport, Puncher, ViewFn, PUNCH_FEATURE,
+};
 use mousse_net_io::quic::{CloseSummary, Socket, SocketConfig};
-use mousse_net_io::store::short_id;
 use mousse_net_io::store::PeerRecord;
+use mousse_net_io::store::{short_id, PeerStore};
 use mousse_net_io::watch::NetChange;
 use mousse_net_io::{Connection, RouteClass};
 use serde_json::json;
@@ -47,6 +54,11 @@ pub fn switched_on(limits: &HelperLimits) -> bool {
 /// The helper's direct QUIC state.
 pub struct Quic {
     puncher: Option<Arc<Puncher>>,
+    /// The inbound QUIC paths published, by peer. A peer's are marked
+    /// closing under this lock in the step that denies it direct QUIC
+    /// ([`Quic::deny`]), and a new path is admitted under it only while
+    /// its peer is allowed ([`Quic::admit`]).
+    inbound: std::sync::Mutex<Vec<(IdentityPublicKey, Weak<Connection>)>>,
 }
 
 impl Quic {
@@ -67,6 +79,9 @@ impl Quic {
             puncher.attach_observe(inbound.observe);
             puncher.set_report_sink(Some(Arc::new(|r: PunchReport| {
                 applog::line(report_line(&r));
+            })));
+            puncher.set_refusal_sink(Some(Arc::new(|r: &PunchRefusal| {
+                applog::line(refusal_line(r));
             })));
             puncher
                 .socket()
@@ -93,12 +108,66 @@ impl Quic {
                 ));
             }
         }
-        Self { puncher }
+        Self {
+            puncher,
+            inbound: std::sync::Mutex::new(Vec::new()),
+        }
     }
 
     /// The puncher, while the switch is on.
     pub fn puncher(&self) -> Option<&Arc<Puncher>> {
         self.puncher.as_ref()
+    }
+
+    /// Admit the new QUIC path `conn` with `peer` if the peer's policy
+    /// allows direct QUIC now ([`Puncher::peer_policy`]); an inbound one is
+    /// kept so that a later denial marks it closing.
+    pub(super) fn admit(
+        &self,
+        peer: &IdentityPublicKey,
+        conn: &Arc<Connection>,
+        inbound: bool,
+    ) -> Result<(), Denied> {
+        let Some(puncher) = &self.puncher else {
+            return Err(Denied::new("off", "direct QUIC is off here"));
+        };
+        let mut paths = self
+            .inbound
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        puncher.peer_policy(peer)?;
+        paths.retain(|(_, path)| path.upgrade().is_some_and(|c| !c.is_closing()));
+        if inbound {
+            paths.push((*peer, Arc::downgrade(conn)));
+        }
+        Ok(())
+    }
+
+    /// Deny direct QUIC to exactly the peers in `removed`, and in the same
+    /// step mark the inbound QUIC paths of each newly denied peer closing:
+    /// from then on they take no new stream and carry no data, and their
+    /// teardown is the connection's own. Only those paths, the ones
+    /// published before this step, are touched: a path published after a
+    /// later re-enable is a new admission.
+    fn deny(&self, removed: std::collections::HashSet<IdentityPublicKey>) {
+        let Some(puncher) = &self.puncher else {
+            return;
+        };
+        let mut paths = self
+            .inbound
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let denied = puncher.set_blocked_peers(removed);
+        paths.retain(|(peer, path)| {
+            let Some(conn) = path.upgrade() else {
+                return false;
+            };
+            if denied.contains(peer) {
+                conn.close(ErrorCode::RouteNotAllowed);
+                return false;
+            }
+            !conn.is_closing()
+        });
     }
 
     /// A network change or a wake (§5.4): new socket, attempts cancelled,
@@ -386,11 +455,54 @@ fn punch_view(limits: &HelperLimits, loopback: bool, ifaces: fn() -> Vec<Iface>)
     })
 }
 
+/// Make the puncher's policy ([`Puncher::peer_policy`]) follow the
+/// approvals `list`: every peer with a `quic://direct` tombstone there is
+/// denied direct QUIC, and no other. The approvals store calls this with
+/// each list it saves, under the peers lock every change is made under, so
+/// the policy follows the saves in their order and an older list never
+/// replaces a newer one ([`follow_saved_approvals`]). A newly denied
+/// peer's armed attempts end at once and its inbound QUIC paths are marked
+/// closing before this returns ([`Quic::deny`]).
+fn follow_approvals(shared: &Arc<Shared>, list: &[mousse_net_io::store::Approval]) {
+    let removed = list
+        .iter()
+        .filter(|a| {
+            a.destination == paths::QUIC_ROUTE
+                && a.source == mousse_net_io::store::APPROVAL_SOURCE_REMOVED
+        })
+        .filter_map(|a| mousse_net_io::store::identity_from_hex(&a.identity).ok())
+        .collect();
+    shared.quic.deny(removed);
+}
+
+/// Make the approvals store the one source of the QUIC policy: it tells
+/// [`follow_approvals`] each list it saves, and the list as it is now,
+/// both under the peers lock. Nothing else loads approvals to apply them.
+fn follow_saved_approvals(shared: &Arc<Shared>) {
+    let dir = &shared.info.state_dir;
+    let store = mousse_net_io::store::ApprovalStore::in_dir(dir);
+    let weak = Arc::downgrade(shared);
+    store.set_follower(Some(Arc::new(
+        move |list: &[mousse_net_io::store::Approval]| {
+            if let Some(shared) = weak.upgrade() {
+                follow_approvals(&shared, list);
+            }
+        },
+    )));
+    let published = PeerStore::in_dir(dir)
+        .lock()
+        .and_then(|held| store.publish(&held));
+    if let Err(e) = published {
+        applog::line(format!("direct QUIC: reading the approvals failed: {e}"));
+    }
+}
+
 /// Serve the host side: won connections are announced as any inbound one.
 pub fn serve_host(shared: &Arc<Shared>) {
     let Some(puncher) = shared.quic.puncher() else {
         return;
     };
+    follow_saved_approvals(shared);
     let weak: Weak<Shared> = Arc::downgrade(shared);
     puncher.serve_host(
         shared.host.clone(),
@@ -400,6 +512,9 @@ pub fn serve_host(shared: &Arc<Shared>) {
                 return;
             };
             tokio::spawn(async move {
+                // Test hook: a won path, before it is published.
+                let held = crate::peer::crash_point("quic-inbound");
+                let _done = crate::peer::HoldDone::new("quic-inbound", held);
                 let app = super::App { shared };
                 app.inbound_on(conn, json!({"kind": "quic"})).await;
             });
@@ -407,17 +522,40 @@ pub fn serve_host(shared: &Arc<Shared>) {
     );
 }
 
-/// Whether the inbound `mousse-punch` stream on `conn` goes to the puncher;
-/// otherwise the engine refuses it.
-pub fn takes_punch(shared: &Shared, conn: &Connection) -> bool {
-    shared.quic.puncher().is_some() && conn.minor().unwrap_or(0) >= PUNCH_MIN_MINOR
+/// Why direct QUIC is off on `conn` for its agreed minor, while it is on
+/// here: the session is below the ready step's minor.
+pub(super) fn minor_gate(shared: &Shared, conn: &Connection) -> Option<String> {
+    shared.quic.puncher()?;
+    conn.minor_gate_reason(PUNCH_FEATURE, PUNCH_MIN_MINOR)
 }
 
-/// Whether this device punches to a host where its grant has `role` (as
-/// stored). Only the owner's own devices do (there is no per-peer
-/// setting): addresses go to no one else.
-pub(super) fn punches_for(role: &str) -> bool {
-    super::pairing::role_text(role) == "owner"
+/// One log line for a refused inbound `mousse-punch` stream.
+fn refusal_line(r: &PunchRefusal) -> String {
+    format!(
+        "refused direct QUIC from {}: {} ({})",
+        short_id(&r.peer),
+        r.why,
+        r.detail
+    )
+}
+
+/// Serve the inbound `mousse-punch` stream on `conn`: the puncher answers
+/// it, or with the switch off it is refused here. Either way a refusal is
+/// logged with its reason.
+pub fn serve_punch(shared: &Arc<Shared>, conn: Arc<Connection>, stream: MuxStream) {
+    let Some(puncher) = shared.quic.puncher().cloned() else {
+        applog::line(refusal_line(&PunchRefusal {
+            peer: *conn.peer(),
+            why: "off",
+            detail: "MOUSSE_NET_QUIC=0 (kill switch)".into(),
+        }));
+        stream.writer.reset(ErrorCode::RefusedStream);
+        return;
+    };
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        puncher.serve_punch(&shared.host, &conn, stream).await;
+    });
 }
 
 /// How one attempt ended.
@@ -456,7 +594,7 @@ pub(super) fn punch_miss(e: &PunchError) -> paths::DirectMiss {
     let why: String = match e {
         PunchError::Disabled => "off".into(),
         PunchError::HostDisabled => "host_off".into(),
-        PunchError::Unsupported => "unsupported".into(),
+        PunchError::Unsupported => "peer_minor_too_old".into(),
         PunchError::Busy(_) => "busy".into(),
         // The one positive case: pings were sent and none was answered.
         PunchError::Unanswered => "no_answer".into(),
@@ -466,6 +604,7 @@ pub(super) fn punch_miss(e: &PunchError) -> paths::DirectMiss {
         PunchError::Failed(PunchFailure::Refused(_)) => "refused".into(),
         PunchError::Failed(PunchFailure::WrongAttempt) => "error".into(),
         PunchError::Net(e) => crate::peer::reason_of(e),
+        PunchError::Denied(denied) => denied.why.into(),
     };
     paths::DirectMiss {
         kind: "quic",
@@ -502,19 +641,29 @@ pub(super) async fn attempt(
         relay: None,
         route: None,
     };
-    let Some(puncher) = shared.quic.puncher().cloned() else {
+    // The one caller-side decision ([`super::select::quic_policy`]), taken
+    // again at each step below.
+    let policy = || {
+        let has_relay = on == Way::Relay || !super::relay::candidates(shared, &pin).is_empty();
+        super::select::quic_policy(shared, record, &pin, has_relay)
+    };
+    if let Err(denied) = policy() {
+        applog::line(format!(
+            "skipping direct QUIC to {}: {denied}",
+            short_id(&pin)
+        ));
         paths::direct_missed(
             shared,
             &pin,
             from,
             net_gen,
-            miss("off", "direct QUIC is off"),
+            miss(denied.why, &denied.detail),
         );
         return Tried::Failed;
-    };
-    if !punches_for(&record.role) {
-        return Tried::Failed;
     }
+    let Some(puncher) = shared.quic.puncher().cloned() else {
+        return Tried::Failed;
+    };
     // One path change at a time: the keeper's dials, renewals and the
     // climb's own searches. Taken before a setup leg opens, which is no
     // path of its own.
@@ -533,6 +682,10 @@ pub(super) async fn attempt(
             None => return Tried::Later,
         }
     } else if super::relay::candidates(shared, &pin).is_empty() {
+        applog::line(format!(
+            "skipping direct QUIC to {}: needs_relay (no approved relay route)",
+            short_id(&pin)
+        ));
         paths::direct_missed(
             shared,
             &pin,
@@ -576,14 +729,73 @@ pub(super) async fn attempt(
     };
     // Live: the host's `HELLO` came back on the relayed session. Must-fail
     // control (`punch-races-dial`): an attempt may go before it is.
-    if !cfg!(mousse_control = "punch-races-dial") && relayed.hello_minor().await.is_none() {
-        return Tried::Failed;
+    if !cfg!(mousse_control = "punch-races-dial") {
+        if relayed.hello_minor().await.is_none() {
+            applog::line(format!(
+                "skipping direct QUIC to {}: the relayed session closed before its HELLO",
+                short_id(&pin)
+            ));
+            return Tried::Failed;
+        }
+        if let Some(reason) = relayed.minor_gate_reason(PUNCH_FEATURE, PUNCH_MIN_MINOR) {
+            applog::line(format!(
+                "skipping direct QUIC to {}: peer_minor_too_old ({reason})",
+                short_id(&pin)
+            ));
+            paths::direct_missed(
+                shared,
+                &pin,
+                from,
+                net_gen,
+                miss("peer_minor_too_old", &reason),
+            );
+            return Tried::Failed;
+        }
     }
-    let (conn, reached) = match puncher.punch(&shared.caller, &relayed, pin).await {
+    // The puncher asks this before the stream opens, after the host's ready
+    // message and right before the offer goes: a way removed, or the
+    // relayed path or network changed, meanwhile sends no candidates.
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let allowed = || {
+        // Test hook: the second ask, right after the host's ready message.
+        if asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+            crate::peer::crash_point("punch-ready");
+        }
+        policy()?;
+        if !from_up(shared) || shared.net_gen() != net_gen {
+            return Err(Denied::new(
+                "path_changed",
+                "its relayed path or network changed while the punch was set up",
+            ));
+        }
+        Ok(())
+    };
+    let (conn, reached) = match puncher.punch(&shared.caller, &relayed, pin, allowed).await {
         Ok(won) => won,
         Err(e @ PunchError::Busy(_)) => {
             paths::direct_missed(shared, &pin, from, net_gen, punch_miss(&e));
             return Tried::Later;
+        }
+        Err(PunchError::Denied(denied)) if denied.why == "path_changed" => {
+            applog::line(format!(
+                "skipping direct QUIC to {} for now: {denied}",
+                short_id(&pin)
+            ));
+            return Tried::Later;
+        }
+        Err(PunchError::Denied(denied)) => {
+            applog::line(format!(
+                "skipping direct QUIC to {}: {denied}; it changed while the punch was set up, so no candidates were sent",
+                short_id(&pin)
+            ));
+            paths::direct_missed(
+                shared,
+                &pin,
+                from,
+                net_gen,
+                miss(denied.why, &denied.detail),
+            );
+            return Tried::Failed;
         }
         Err(e) => {
             applog::line(format!("no direct QUIC to {} yet: {e}", short_id(&pin)));
@@ -925,16 +1137,6 @@ mod tests {
             candidates,
             vec![Candidate::new("[2606:4700::1]:40001".parse().unwrap())]
         );
-    }
-
-    /// No attempt before the relayed session is live. Fails under
-    /// `punch-races-dial`.
-    #[test]
-    fn only_owner_grants_punch() {
-        assert!(punches_for("owner"));
-        assert!(punches_for("Role(\"owner\")"));
-        assert!(!punches_for("member"));
-        assert!(!punches_for("viewer"));
     }
 
     /// Under the test hook the QUIC socket binds loopback only; otherwise

@@ -717,6 +717,72 @@ impl StreamReader {
         out
     }
 
+    /// Wait until the bytes queued for [`StreamReader::read`] satisfy
+    /// `complete`, without taking any off the queue: a reader can check
+    /// whether it still wants them before it reads one. `complete` sees the
+    /// first `max` queued bytes at most. `false` if the stream ended (or was
+    /// read to its end) first.
+    pub async fn wait_queued(&self, max: usize, complete: impl Fn(&[u8]) -> bool) -> bool {
+        if self.ended.is_some() {
+            return false;
+        }
+        let mut seen = Vec::new();
+        loop {
+            {
+                let st = self.rx.lock();
+                seen.clear();
+                for chunk in &st.chunks {
+                    let take = chunk.len().min(max - seen.len());
+                    seen.extend_from_slice(&chunk[..take]);
+                    if seen.len() == max {
+                        break;
+                    }
+                }
+                if complete(&seen) {
+                    return true;
+                }
+                if st.end.is_some() {
+                    return false;
+                }
+            }
+            // `read` looks at the queue before it waits: a wake taken here
+            // is not one it misses.
+            self.rx.ready.notified().await;
+        }
+    }
+
+    /// Take the first `n` queued bytes off the stream, without waiting:
+    /// `None` (and nothing taken) unless that many are queued. Returns the
+    /// credit for them, as [`StreamReader::read`] does.
+    pub fn take_queued(&mut self, n: usize) -> Option<Vec<u8>> {
+        if self.ended.is_some() {
+            return None;
+        }
+        let mut st = self.rx.lock();
+        if st.chunks.iter().map(Vec::len).sum::<usize>() < n {
+            return None;
+        }
+        let admission = &self.rx.admission;
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            let want = n - out.len();
+            let Some(front) = st.chunks.front_mut() else {
+                break;
+            };
+            if front.len() <= want {
+                let chunk = st.chunks.pop_front().unwrap_or_default();
+                admission.sub_held(chunk.capacity() as u64 + RX_BUFFER_OVERHEAD);
+                out.extend_from_slice(&chunk);
+            } else {
+                out.extend(front.drain(..want));
+            }
+        }
+        drop(st);
+        admission.sub_queued(out.len() as u64);
+        let _ = self.cmd.send(Cmd::Release(self.id, out.len() as u64));
+        Some(out)
+    }
+
     /// Wait until the connection starts closing (see
     /// [`StreamWriter::closing`]).
     pub async fn closing(&self) {
