@@ -704,3 +704,100 @@ fn plus_hosted_after_signing_in_again_the_old_registration_is_not_renewed() {
         "the old link's handle was renewed under the new link"
     );
 }
+
+/// A renewal already on its way to Plus when the computer signs out and
+/// back in is not sent under the new link: renewals are bound to the link
+/// they were made under. (One went out for the old handle, under the new
+/// endpoint's sign-in.)
+#[test]
+fn plus_hosted_a_renewal_in_flight_across_signing_in_again_is_not_sent() {
+    let fleet = Fleet::start(1);
+    // The renewal is due 2 s after the token came.
+    fleet.plus.set_admission_secs(4);
+    let a_end = Endpoint::init("hrfa");
+    let marker = a_end.dir.with_extension("renew-pause");
+    let reached = a_end.dir.with_extension("renew-pause.reached");
+    let raw = [("MOUSSE_HELPER_TEST_RENEW_PAUSE", marker.as_path())];
+    let mut a = funded_host(&fleet, &a_end, &raw, &[]);
+    let old_handle = fleet.handles_on(0)[0];
+    let old = fleet.plus.linked_endpoints()[0];
+    std::fs::write(&marker, b"").unwrap();
+    let start = Instant::now();
+    while !reached.exists() {
+        assert!(start.elapsed() < WAIT, "no renewal reached the pause");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Signed out and back in while the renewal waits.
+    a.call("plus.unlink", json!({}));
+    a.event("plus.link", |m| m["state"] == "unlinked");
+    link(&mut a, &fleet);
+    fleet.until("the host linked again", |f| {
+        f.plus.linked_endpoints().len() == 1 && f.plus.linked_endpoints()[0] != old
+    });
+    let resumed = Instant::now();
+    std::fs::remove_file(&marker).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        admissions_for(&fleet, old_handle, resumed),
+        0,
+        "the old handle's renewal went out under the new link"
+    );
+}
+
+/// Plus refuses the endpoint itself (`revoked`) while the computer still
+/// thinks it is signed in: hosting stops until the link changes, with one
+/// admission request, not a new handle asked for again and again. (A new
+/// handle was asked for at every check: 13 requests in about 1.25 s.)
+#[test]
+fn plus_hosted_a_revoked_endpoint_stops_asking_for_handles() {
+    let fleet = Fleet::start(1);
+    fleet.plus.set_admission_secs(4);
+    let a_end = Endpoint::init("hrva");
+    let _a = funded_host(&fleet, &a_end, &[], &[]);
+    let path = "/v1/relay-admission";
+    let before = fleet.plus.request_count(path);
+    fleet.plus.refuse_path(path, Some("revoked"));
+    fleet.until("the renewal refused", |f| {
+        f.plus.request_count(path) > before
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(
+        fleet.plus.request_count(path) - before,
+        1,
+        "admissions went on after Plus refused the endpoint"
+    );
+}
+
+/// A refused handle is replaced at once, also at the default 30 s check
+/// interval: the relay is not left without a registration until the next
+/// check. (The replacement waited for it: about 25 s with no registration.)
+#[test]
+fn plus_hosted_a_refused_handle_is_replaced_without_waiting_for_the_check() {
+    let fleet = Fleet::start(1);
+    fleet.plus.set_admission_secs(4);
+    let a_end = Endpoint::init("hrwa");
+    let mut a = funded_host(&fleet, &a_end, &[], &[]);
+    let taken = fleet.handles_on(0)[0];
+    a.kill();
+    fleet.plus.give_handle(taken, [7; 16]);
+    let since = Instant::now();
+    // Linked at start: its first check runs at once, the next in 30 s.
+    let _a = app(
+        &a_end,
+        "hostA",
+        &fleet.plus.url(),
+        false,
+        &[("VIA_RELAY_CHECK_MS", "30000")],
+    );
+    fleet.until("the taken handle refused", |f| {
+        admissions_for(f, taken, since) >= 1
+    });
+    let refused = Instant::now();
+    while !fleet.handles_on(0).iter().any(|h| *h != taken) {
+        assert!(
+            refused.elapsed() < Duration::from_secs(10),
+            "no new handle 10 s after the refusal"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

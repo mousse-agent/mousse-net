@@ -2675,7 +2675,23 @@ impl Plus {
         relay_id: &[u8; 32],
         registration: &SoftwareKey,
     ) -> Result<AdmissionToken, Failure> {
+        let gen = self.link_generation().ok_or(Failure::NotLinked)?;
+        self.admission_for(gen, relay_id, registration).await
+    }
+
+    /// [`Plus::admission`] only for the link generation `gen` that owns the
+    /// registration: under any other link (signed out and back in since)
+    /// nothing is sent and it fails with [`Failure::NotLinked`].
+    pub async fn admission_for(
+        &self,
+        gen: u64,
+        relay_id: &[u8; 32],
+        registration: &SoftwareKey,
+    ) -> Result<AdmissionToken, Failure> {
         let (binding, _) = self.linked()?;
+        if binding.gen != gen {
+            return Err(Failure::NotLinked);
+        }
         let key = format!(
             "{}|{}",
             hex(relay_id),
