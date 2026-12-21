@@ -30,6 +30,11 @@ rustls = { version = "=0.23.46", default-features = false, features = ["std", "l
 rustls-platform-verifier = "=0.7.1"
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 
+[target.'cfg(windows)'.dependencies]
+# The machine id of the Plus device mark (`src/plus/device.rs`), read from
+# the registry without unsafe code. Already built for portable-pty.
+winreg = "=0.10.1"
+
 [features]
 # Test builds only (refused in release builds): `join` and `slice-check`
 # take `--in-person`, so a ticket given on the command line counts as

@@ -68,6 +68,10 @@ pub struct ServeOptions {
     /// `--front` (app mode only): the app binds every address that is not
     /// loopback, and runs mDNS ([`crate::front`]).
     pub front: bool,
+    /// `--device-scope`: the scope of this computer's device mark
+    /// ([`crate::plus::device`]), sent with a Plus link when account
+    /// access is on.
+    pub device_scope: Option<String>,
 }
 
 /// A deliberate defect for the cross-machine must-fail control, read from
@@ -747,6 +751,15 @@ pub async fn run(
         // the rest of Plus.
         if crate::limits::helper().account_access() == 1 {
             plus.set_link_kind(1);
+            // The device mark goes with every new link, so Plus knows this
+            // computer again after it lost its Plus key. Without one Plus
+            // only makes a new entry.
+            match crate::plus::device::mark_input(opts.device_scope.as_deref()) {
+                Ok((source, scope)) => plus.set_device_source(source, scope),
+                Err(why) => {
+                    crate::applog::line(format!("Plus link: no device mark ({why})"));
+                }
+            }
             let account = crate::plus::account::Account::new(
                 endpoint.dir(),
                 key_storage,
