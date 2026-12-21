@@ -1475,6 +1475,37 @@ fn a_quic_path_takes_no_stream_once_its_removal_returned() {
     );
 }
 
+/// A stream B opened on its QUIC path before A removed `quic://direct`
+/// for B carries nothing more once the removal returned: what B keeps
+/// writing never reaches A's app.
+#[test]
+fn an_open_quic_stream_carries_nothing_once_its_removal_returned() {
+    let (mut p, quic) = quic_pair("qco", false);
+    let up = p.b.event("conn.up", |m| {
+        m["dir"] == "out" && m["route"]["kind"] == "quic"
+    });
+    let b_quic = up["conn"].as_u64().unwrap();
+    let hb = p.b.open(b_quic, "mousse.rpc", "interactive");
+    p.b.send(hb, b"before", false);
+    let incoming = p.a.event("stream.incoming", |m| m["conn"] == quic);
+    let ha = incoming["handle"].as_u64().unwrap() as u32;
+    p.a.accept(ha);
+    p.a.credit(ha, 1 << 20);
+    wait_until("A has what B sent before", || p.a.received(ha).0 == 6);
+    let removed = p.a.request(
+        "peer.route.remove",
+        json!({"identity": p.b.identity, "destination": "quic://direct"}),
+    );
+    assert!(removed.get("error").is_none(), "{removed}");
+    p.b.send(hb, b"after the removal", false);
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert_eq!(
+        p.a.received(ha).0,
+        6,
+        "A got bytes B sent after the removal returned"
+    );
+}
+
 /// A removes `quic://direct` for B, B goes away, A adds it back, and B
 /// punches again: the new QUIC path stays up. The removal touched only
 /// the paths that were up when it was made. Fails if anything left over
