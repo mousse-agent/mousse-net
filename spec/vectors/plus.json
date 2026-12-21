@@ -12,6 +12,52 @@
     "record": "a601756d6f757373652d72656c61792d61646d69742d7631024807f9b2e3be6e3e71035820355d0ce43fc35a3eb090f164313ac26024beb267764df62def7bc3049202feb604582005e2dcb2387b61202f45a73fa2f412309f7c52434ff3aff508c31cedd52683ba051a6ab13b44061a6ab28d00",
     "signature": "fbe0a7db400f689b48be0d147fc90b65f0659a2093af99e17b0bbafe5d90f6ce4c3f96a35d18a589be780bd61cff5ba316c2fe02447b88381df5476c7277398c"
   },
+  "device_mark": {
+    "computer": {
+      "kind": 1,
+      "machine_id": "0123456789abcdef0123456789abcdef",
+      "mark": "60bf2825535f29feb85dcc2b6b9305571a08868f391fd326a9acfd872885b922",
+      "origin": "https://plus.example.com",
+      "preimage": "6d6f757373652d706c75732d6465766963652d6d61726b2d76310000001868747470733a2f2f706c75732e6578616d706c652e636f6d010000002c00000020303132333435363738396162636465663031323334353637383961626364656600000004313030300000001964656661756c743a2f686f6d652f616e612f2e6d6f75737365",
+      "scope": "64656661756c743a2f686f6d652f616e612f2e6d6f75737365",
+      "scope_text": "default:/home/ana/.mousse",
+      "source": "0000002030313233343536373839616263646566303132333435363738396162636465660000000431303030",
+      "user_id": "1000"
+    },
+    "domain": "mousse-plus-device-mark-v1",
+    "key": 7,
+    "origins": [
+      {
+        "origin": "https://plus.example.com",
+        "url": "https://plus.example.com"
+      },
+      {
+        "origin": "https://plus.example.com",
+        "url": "https://Plus.Example.COM/"
+      },
+      {
+        "origin": "https://plus.example.com",
+        "url": "https://plus.example.com:443"
+      },
+      {
+        "origin": "https://plus.example.com:8443",
+        "url": "https://plus.example.com:8443"
+      },
+      {
+        "origin": "https://[2001:db8::1]",
+        "url": "https://[2001:DB8::1]:443"
+      }
+    ],
+    "phone": {
+      "android_id": "9774d56d682e549c",
+      "kind": 0,
+      "mark": "5d1df3663ba098fb89d967dd5af971b175fe4d943b78f3bd41e91c318ffde9a4",
+      "origin": "https://plus.example.com",
+      "preimage": "6d6f757373652d706c75732d6465766963652d6d61726b2d76310000001868747470733a2f2f706c75732e6578616d706c652e636f6d00000000103937373464353664363832653534396300000000",
+      "scope": "",
+      "source": "39373734643536643638326535343963"
+    }
+  },
   "errors": [
     {
       "body": "a1016c68616e646c655f74616b656e",
@@ -116,6 +162,14 @@
     "kind": {
       "api": "1.1",
       "body": "a3015841049a2f9f7997a7fab2453c002b8bdc08fe4c8b6221ce689f771c0ee9067e0e039326f5aa18be3e7365b8d5cc00314c68d89892ea5eca81e56fefe0c59aa2f1326e02694c696e7578207836340301",
+      "kind": 1,
+      "platform": "Linux x64",
+      "plus_key": "049a2f9f7997a7fab2453c002b8bdc08fe4c8b6221ce689f771c0ee9067e0e039326f5aa18be3e7365b8d5cc00314c68d89892ea5eca81e56fefe0c59aa2f1326e"
+    },
+    "mark": {
+      "api": "1.1",
+      "body": "a4015841049a2f9f7997a7fab2453c002b8bdc08fe4c8b6221ce689f771c0ee9067e0e039326f5aa18be3e7365b8d5cc00314c68d89892ea5eca81e56fefe0c59aa2f1326e02694c696e757820783634030107582060bf2825535f29feb85dcc2b6b9305571a08868f391fd326a9acfd872885b922",
+      "device_mark": "60bf2825535f29feb85dcc2b6b9305571a08868f391fd326a9acfd872885b922",
       "kind": 1,
       "platform": "Linux x64",
       "plus_key": "049a2f9f7997a7fab2453c002b8bdc08fe4c8b6221ce689f771c0ee9067e0e039326f5aa18be3e7365b8d5cc00314c68d89892ea5eca81e56fefe0c59aa2f1326e"

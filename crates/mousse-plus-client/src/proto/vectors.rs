@@ -1,5 +1,5 @@
 //! `spec/vectors/plus.json` (`docs/phase34-design.md` Part A): the
-//! `link/start` bodies, the records an endpoint signs for Plus (link poll,
+//! `link/start` bodies and the device mark, the records an endpoint signs for Plus (link poll,
 //! token request, handle proof), error bodies, the Plus-signed lease block
 //! and admission token as the helper reads them, the fleet answer and the
 //! node enrolment and sync records, and the Mousse ID profile messages. Keys are fixed and signatures
@@ -86,7 +86,8 @@ fn link() -> J {
 }
 
 /// `link/start` bodies: the typed flow; the same with key 3, the device
-/// kind, as sent at API 1.1 (account trust); and a link through the
+/// kind, as sent at API 1.1 (account trust); the same again with key 7,
+/// the device mark ([`device_mark`]'s `computer`); and a link through the
 /// browser with its return target (key 4) and verifier hash (key 5).
 fn link_start() -> J {
     use sha2::{Digest, Sha256};
@@ -96,9 +97,11 @@ fn link_start() -> J {
     let hash: [u8; 32] = Sha256::digest(verifier).into();
     assert!(plus::return_target_ok(target));
     assert_eq!(plus::loopback_return_target(49152), target);
-    let plain = plus::link_start(&key, "Linux x64", None, None);
-    let kind = plus::link_start(&key, "Linux x64", Some(1), None);
-    let returning = plus::link_start(&key, "Linux x64", None, Some((target, &hash)));
+    let plain = plus::link_start(&key, "Linux x64", None, None, None);
+    let kind = plus::link_start(&key, "Linux x64", Some(1), None, None);
+    let mark = computer_mark();
+    let marked = plus::link_start(&key, "Linux x64", Some(1), None, Some(&mark));
+    let returning = plus::link_start(&key, "Linux x64", None, Some((target, &hash)), None);
     json!({
         "typed": {
             "plus_key": hex(key.as_bytes()),
@@ -112,6 +115,14 @@ fn link_start() -> J {
             "kind": 1,
             "body": hex(&kind),
         },
+        "mark": {
+            "plus_key": hex(key.as_bytes()),
+            "platform": "Linux x64",
+            "api": plus::API_VERSION_1_1,
+            "kind": 1,
+            "device_mark": hex(&mark),
+            "body": hex(&marked),
+        },
         "return": {
             "plus_key": hex(key.as_bytes()),
             "platform": "Linux x64",
@@ -121,6 +132,86 @@ fn link_start() -> J {
             "browser_fragment": format!("#v={}", base64url(&verifier)),
             "body": hex(&returning),
         },
+    })
+}
+
+const MARK_ORIGIN: &str = "https://plus.example.com";
+const MARK_MACHINE_ID: &str = "0123456789abcdef0123456789abcdef";
+const MARK_USER_ID: &str = "1000";
+const MARK_SCOPE: &str = "default:/home/ana/.mousse";
+const MARK_ANDROID_ID: &str = "9774d56d682e549c";
+
+fn computer_source() -> Vec<u8> {
+    plus::length_prefixed(&[MARK_MACHINE_ID.as_bytes(), MARK_USER_ID.as_bytes()]).expect("short")
+}
+
+fn computer_mark() -> [u8; 32] {
+    plus::device_mark(MARK_ORIGIN, 1, &computer_source(), MARK_SCOPE.as_bytes()).expect("short")
+}
+
+/// One mark: its inputs, the bytes hashed, and the mark.
+fn mark_case(kind: u8, source: &[u8], scope: &[u8], fields: J) -> J {
+    let mark = plus::device_mark(MARK_ORIGIN, kind, source, scope).expect("short");
+    let mut preimage = plus::DEVICE_MARK_DOMAIN.as_bytes().to_vec();
+    preimage.extend(plus::length_prefixed(&[MARK_ORIGIN.as_bytes()]).expect("short"));
+    preimage.push(kind);
+    preimage.extend(plus::length_prefixed(&[source, scope]).expect("short"));
+    {
+        use sha2::{Digest, Sha256};
+        assert_eq!(<[u8; 32]>::from(Sha256::digest(&preimage)), mark);
+    }
+    let mut case = json!({
+        "origin": MARK_ORIGIN,
+        "kind": kind,
+        "source": hex(source),
+        "scope": hex(scope),
+        "preimage": hex(&preimage),
+        "mark": hex(&mark),
+    });
+    if let (Some(case), J::Object(fields)) = (case.as_object_mut(), fields) {
+        case.extend(fields);
+    }
+    case
+}
+
+/// The device mark (`link/start` key 7): the origin text a configured Plus
+/// URL gives, a computer's mark (kind 1: `source` is `lp(machine id) ‖
+/// lp(OS user id)`, `scope` the install's), and a phone's (kind 0: `source`
+/// its Android id, no scope). `link_start.typed` and `link_start.kind` are
+/// what a device with no mark sends; `link_start.mark` carries `computer`.
+fn device_mark() -> J {
+    use crate::http::Origin;
+    let origins: Vec<J> = [
+        "https://plus.example.com",
+        "https://Plus.Example.COM/",
+        "https://plus.example.com:443",
+        "https://plus.example.com:8443",
+        "https://[2001:DB8::1]:443",
+    ]
+    .iter()
+    .map(|url| json!({"url": url, "origin": Origin::parse(url).expect("url").mark_origin()}))
+    .collect();
+    assert_eq!(
+        Origin::parse("https://Plus.Example.COM:443/")
+            .expect("url")
+            .mark_origin(),
+        MARK_ORIGIN
+    );
+    let computer = computer_source();
+    let phone = MARK_ANDROID_ID.as_bytes();
+    let computer = mark_case(
+        1,
+        &computer,
+        MARK_SCOPE.as_bytes(),
+        json!({"machine_id": MARK_MACHINE_ID, "user_id": MARK_USER_ID, "scope_text": MARK_SCOPE}),
+    );
+    assert_eq!(computer["mark"], hex(&computer_mark()));
+    json!({
+        "domain": plus::DEVICE_MARK_DOMAIN,
+        "key": plus::LINK_START_DEVICE_MARK,
+        "origins": origins,
+        "computer": computer,
+        "phone": mark_case(0, phone, b"", json!({"android_id": MARK_ANDROID_ID})),
     })
 }
 
@@ -792,6 +883,7 @@ fn plus_vectors() -> J {
         },
         "relay_id": hex(&relay_id()),
         "link_start": link_start(),
+        "device_mark": device_mark(),
         "link_poll": link(),
         "link_poll_handoff": link_handoff(),
         "token_request": token(),

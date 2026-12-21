@@ -373,6 +373,34 @@ code as above.
    helper never hears of the endpoint Plus made. It shows only in the
    account's device list at Plus, where it can be unlinked.
 
+**Device mark** (`link/start` key 7; mousse
+`docs/plans/plus-device-replace.md`). A device that lost its Plus key is a
+stranger to Plus, so its old entry would stay linked. Each new start of a
+device with account access on (a link kind set) carries a mark that
+survives the loss of its Mousse data, at any API version: a 32-byte byte
+string (anything else is `invalid`).
+
+- `mark = SHA-256("mousse-plus-device-mark-v1" ‖ lp(origin) ‖ kind ‖
+  lp(source) ‖ lp(scope))`, `lp` a 4-byte big-endian length and the bytes,
+  `kind` the account kind code as one byte (0 a client app, 1 a computer).
+  `origin` is the Plus origin as `scheme://host[:port]`, scheme and host in
+  lowercase, the port only when not the scheme's default
+  (`Origin::mark_origin`), so two Plus servers never see the same mark.
+  `proto::device_mark` computes it for the helper and the phone engine.
+- The app gives `source` and `scope` (`Plus::set_device_source`); they
+  never leave the device. Computer: `source` is `lp(machine id) ‖ lp(OS
+  user id)` (Linux `/etc/machine-id`, else `/var/lib/dbus/machine-id`,
+  and the uid; macOS `IOPlatformUUID` and the uid; Windows `MachineGuid`
+  and the user's SID), `scope` is `serve --device-scope`:
+  `default:<Mousse home>` for an install's default profile, else the
+  profile id. Android: `ANDROID_ID`, no scope.
+- No mark without both a kind and a source: account access off, a
+  computer with no `--device-scope`, or a machine id it can't read
+  (logged once, without ids).
+- Plus offers a live entry of the same account, kind and mark (not one
+  holding the link's own Plus key) on the approval page: **Replace** it
+  or **Keep both**.
+
 Custom labels ("Alex's laptop") stay in the app; Plus knows only the
 platform and dates.
 
