@@ -509,7 +509,9 @@ pub struct HeldBlocks {
 
 /// [`run`] for the registration's own link generation `gen`, starting with
 /// `funding` (a backup, an older handle), with the blocks held before.
-/// Under any other link it asks Plus for nothing and ends at once.
+/// Under any other link it asks Plus for nothing: it sends `RELEASE` for
+/// the blocks it was handed, so the relay frees them now rather than at
+/// their expiry, and ends.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_funded(
     plus: Arc<Plus>,
@@ -523,6 +525,15 @@ pub async fn run_funded(
     clock: Arc<dyn mousse_net_io::Clock>,
 ) {
     if plus.link_generation() != Some(gen) {
+        let mut book = Book::new();
+        book.adopt(held.adopted);
+        // The registration forgets each block once its RELEASE is sent.
+        for ids in book
+            .held_ids()
+            .chunks(mousse_net_core::relay::msg::RELEASE_MAX)
+        {
+            let _ = commands.send(RelayCommand::Release(ids.to_vec()));
+        }
         return;
     }
     let mut book = Book::new();

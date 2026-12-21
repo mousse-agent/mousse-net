@@ -1349,7 +1349,8 @@ fn status_entry(e: &mousse_net_core::relay::msg::LeaseStatusEntry) -> Option<Sta
 /// A test signs out and back in meanwhile. `MOUSSE_HELPER_TEST_RENEW_PAUSE`
 /// holds a renewal after its link check, before it asks Plus;
 /// `MOUSSE_HELPER_TEST_STEP_PAUSE` holds a hosted check after it read the
-/// link.
+/// link; `MOUSSE_HELPER_TEST_LEASE_PAUSE` holds a registration after it
+/// loaded the blocks it held before, before its lease driver starts.
 #[cfg(debug_assertions)]
 async fn pause_for_tests(name: &str) {
     let Some(marker) = std::env::var_os(name) else {
@@ -1454,6 +1455,8 @@ async fn hold(
             });
         })
     };
+    #[cfg(debug_assertions)]
+    pause_for_tests("MOUSSE_HELPER_TEST_LEASE_PAUSE").await;
     tokio::spawn(lease::run_funded(
         plus.clone(),
         gen,

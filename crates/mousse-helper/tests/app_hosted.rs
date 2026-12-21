@@ -853,3 +853,53 @@ fn plus_hosted_a_check_across_signing_in_again_asks_nothing_for_the_old_handle()
         "the old handle was asked for under the new link"
     );
 }
+
+/// A registration that took up the blocks it held before a restart, and
+/// whose link ended before its lease driver started, gives those blocks
+/// back at once: the relay frees them now, not when they expire. (The
+/// driver ended without a word, and the relay kept them until expiry.)
+#[test]
+fn plus_hosted_blocks_taken_up_across_signing_in_again_are_released_at_once() {
+    let fleet = Fleet::start(1);
+    let a_end = Endpoint::init("hrla");
+    let mut a = funded_host(&fleet, &a_end, &[], &[]);
+    let old_handle = fleet.handles_on(0)[0];
+    let old = fleet.plus.linked_endpoints()[0];
+    // Restarted, the registration stops after taking up its blocks, before
+    // its lease driver starts.
+    a.kill();
+    let marker = a_end.dir.with_extension("lease-pause");
+    let reached = a_end.dir.with_extension("lease-pause.reached");
+    std::fs::write(&marker, b"").unwrap();
+    let raw = [("MOUSSE_HELPER_TEST_LEASE_PAUSE", marker.as_path())];
+    let mut a = app_raw(&a_end, "hostA", &fleet.plus.url(), &raw, &[]);
+    let start = Instant::now();
+    while !reached.exists() {
+        assert!(start.elapsed() < WAIT, "no registration reached the pause");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let open_old = |f: &Fleet| {
+        f.leases_on(0)
+            .iter()
+            .filter(|l| l.1 == old_handle && !l.3)
+            .count()
+    };
+    assert!(open_old(&fleet) > 0, "the old handle holds no blocks");
+    // Signed out and back in while it waits.
+    a.call("plus.unlink", json!({}));
+    a.event("plus.link", |m| m["state"] == "unlinked");
+    link(&mut a, &fleet);
+    fleet.until("the host linked again", |f| {
+        f.plus.linked_endpoints().len() == 1 && f.plus.linked_endpoints()[0] != old
+    });
+    let resumed = Instant::now();
+    std::fs::remove_file(&marker).unwrap();
+    while open_old(&fleet) > 0 {
+        assert!(
+            resumed.elapsed() < Duration::from_secs(10),
+            "the old handle's blocks were not released: {} still open",
+            open_old(&fleet)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
