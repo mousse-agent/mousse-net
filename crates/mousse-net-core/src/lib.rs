@@ -222,8 +222,11 @@ pub const PROTOCOL_MINOR_VERSION: u64 = 6;
 /// It never rises within a major version: a format break bumps the major.
 pub const OLDEST_MINOR_VERSION: u64 = 6;
 
-/// The oldest minor that speaks the current punch and QUIC Initial format.
-pub const PUNCH_MIN_MINOR: u64 = PROTOCOL_MINOR_VERSION;
+/// The oldest minor that speaks the current punch and QUIC Initial format:
+/// fixed at `6`, the oldest minor spoken, so raising the newest minor never
+/// turns off punching that works at `6`. A later punch step comes with its
+/// own minor and is gated on that one.
+pub const PUNCH_MIN_MINOR: u64 = 6;
 
 /// TLS ALPN protocol identifier for peer sessions. It carries the major
 /// version only.

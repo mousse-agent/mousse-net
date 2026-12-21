@@ -623,6 +623,24 @@ mod tests {
         }
     }
 
+    /// Punching works on every connection from the oldest minor on, also
+    /// with a newer build: its gate is the fixed minor 6, never the build's
+    /// newest minor, so raising that minor does not turn it off at 6.
+    #[test]
+    fn punching_is_gated_on_a_fixed_minor_that_every_connection_reaches() {
+        assert_eq!(crate::PUNCH_MIN_MINOR, 6);
+        let newer = VersionSupport {
+            minor: PROTOCOL_MINOR_VERSION + 1,
+            ..VersionSupport::LOCAL
+        };
+        let mut state = HelloState::new(newer);
+        assert_eq!(
+            state.on_hello(newer.major, OLDEST_MINOR_VERSION),
+            HelloOutcome::Agreed(OLDEST_MINOR_VERSION)
+        );
+        assert!(state.supports(crate::PUNCH_MIN_MINOR));
+    }
+
     /// A later build of this major (minor 7, the same oldest minor) and a
     /// build at the oldest minor (6) agree on 6 whichever side decides; a
     /// minor-7 feature stays off there. Minors 5 and 4 stay refused.

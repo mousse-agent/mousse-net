@@ -77,8 +77,9 @@ The code exchange used by "Send link" pairing (CPace) is specified in
   side that sees it fails the handshake with `no_application_protocol`),
   or, past that, the `HELLO`. An implementation reports both as the same
   version refusal, not as a generic TLS failure.
-- **Minor = compatible additions.** Peers with the same major and a minor
-  from the oldest one spoken (below) on connect. The session's agreed minor
+- **Minor = compatible additions.** Two builds that follow this policy,
+  with the same major and a minor from the oldest one spoken (below) on,
+  connect. Builds from before it do less (end of this section). The session's agreed minor
   is the lower of the two (`min(local, peer)`). Each feature added in minor
   `N` is used only when the agreed minor is at least `N`. Below `N`, the
   feature is simply off, with one structured log line saying why: no
@@ -164,11 +165,18 @@ A side that closes with `UNSUPPORTED_VERSION` sends its own `HELLO` before
 the `GOAWAY` (it does not drop a `HELLO` still queued), so the peer always
 learns its newest minor.
 
-**Builds from before this policy.** Minor `6` builds made before it speak
-minor `6` only, and also close with `UNSUPPORTED_VERSION` when `agreed` is
-below the peer's minor − 1. They connect to peers at minor `6` and `7` and
-refuse a peer at minor `8` or later, which therefore reaches them only
-after they update.
+**Builds from before this policy.** Minor `6` builds made before it
+behave as they were built, and nothing in this protocol works around them:
+
+- They accept a peer only up to their own minor + 1: they speak minor `6`
+  only and close with `UNSUPPORTED_VERSION` when `agreed` is below the
+  peer's minor − 1, so they connect to peers at minor `6` and `7` and
+  refuse minor `8` and later.
+- They do not know `ROUTE_NOT_ALLOWED` (19, section 12) and read it as
+  `INTERNAL_ERROR`: a host that refuses only the way they came in on ends
+  their dial there, and they do not go on to their next route.
+
+They need an update to work with builds past either limit.
 
 ## 3. Canonical CBOR
 
