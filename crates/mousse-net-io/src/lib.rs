@@ -39,6 +39,7 @@ mod error;
 pub mod host;
 pub mod keystore;
 pub mod limits;
+pub mod peer_state;
 pub mod pipe;
 pub mod pool;
 pub mod preauth;

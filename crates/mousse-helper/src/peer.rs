@@ -11,7 +11,8 @@ use mousse_net_core::ErrorCode;
 use mousse_net_io::pipe::{route_uri, AddrClass, AddrPolicy, BoxPipe, LocalRoute, RouteKind};
 use mousse_net_io::store::{
     hex, is_stale, short_id, Approval, ApprovalStore, CompletionRecord, CompletionRelay,
-    CompletionStore, PeerRecord, PeerStore, PeersLock, APPROVAL_SOURCE_TICKET, COMPLETION_PAIRED,
+    CompletionStore, PeerRecord, PeerStore, PeersLock, PeersLockHold, APPROVAL_SOURCE_TICKET,
+    COMPLETION_PAIRED,
 };
 use mousse_net_io::{
     Caller, CloseReason, CodeEntry, Connection, Endpoint, JoinOutcome, NetError, Reached,
@@ -965,9 +966,10 @@ pub(crate) struct Dropped {
 /// removal holds.
 pub(crate) fn drop_completions(
     dir: &Path,
-    held: &PeersLock<'_>,
+    held: &impl PeersLockHold,
     identity: &str,
 ) -> Result<Dropped, NetError> {
+    held.check_dir(dir)?;
     // Must-fail control: the records stay, and a later replay restores
     // the removed host.
     if cfg!(mousse_control = "replay-after-removal") {

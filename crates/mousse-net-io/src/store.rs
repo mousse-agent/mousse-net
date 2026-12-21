@@ -175,7 +175,7 @@ pub fn write_atomic_checked(path: &Path, bytes: &[u8]) -> Result<(), WriteFailur
     }
 }
 
-fn store_err(path: &Path, e: std::io::Error) -> NetError {
+pub(crate) fn store_err(path: &Path, e: std::io::Error) -> NetError {
     NetError::Store(format!("{}: {e}", path.display()))
 }
 
@@ -190,13 +190,13 @@ fn open_lock(path: &Path) -> Result<File, NetError> {
 }
 
 /// Hold the lock file at `path`, waiting for any other holder.
-fn hold_lock(path: &Path) -> Result<File, NetError> {
+pub(crate) fn hold_lock(path: &Path) -> Result<File, NetError> {
     let file = open_lock(path)?;
     file.lock().map_err(|e| store_err(path, e))?;
     Ok(file)
 }
 
-fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, NetError> {
+pub(crate) fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, NetError> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -937,10 +937,52 @@ impl PeerStore {
     }
 }
 
+pub(crate) mod sealed {
+    pub trait Sealed {}
+}
+
+/// Proof that the caller holds the exclusive OS lock on `peers.lock`.
+/// Implemented only by [`PeersLock`] and [`crate::peer_state::PeerStateLock`].
+pub trait PeersLockHold: sealed::Sealed {
+    /// Path of the held `peers.lock` file.
+    fn lock_path(&self) -> &Path;
+
+    /// Ensure this lock guards `dir`'s `peers.lock` before reading or mutating
+    /// companion stores (`approvals.json`, `joins/`, `direct-joins/`).
+    fn check_dir(&self, dir: &Path) -> Result<(), NetError> {
+        let held_path = self.lock_path();
+        if held_path.file_name().and_then(|n| n.to_str()) != Some("peers.lock") {
+            return Err(NetError::Store(format!(
+                "held lock {} is not a peers.lock file",
+                held_path.display()
+            )));
+        }
+        let held_dir = held_path.parent().unwrap_or(Path::new("."));
+        let canon = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let expected = canon(dir);
+        let actual = canon(held_dir);
+        if expected != actual {
+            return Err(NetError::Store(format!(
+                "held lock for {} does not guard {}",
+                actual.display(),
+                expected.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// `peers.json` held under its lock ([`PeerStore::lock`]).
 pub struct PeersLock<'a> {
     store: &'a PeerStore,
     _file: File,
+}
+
+impl sealed::Sealed for PeersLock<'_> {}
+impl PeersLockHold for PeersLock<'_> {
+    fn lock_path(&self) -> &Path {
+        &self.store.lock_path
+    }
 }
 
 impl PeersLock<'_> {
@@ -1019,7 +1061,8 @@ impl ApprovalStore {
 
     /// Add `entries`, skipping any already there for the same peer and
     /// destination. Writes only if something was added.
-    pub fn add(&self, _held: &PeersLock<'_>, entries: &[Approval]) -> Result<(), NetError> {
+    pub fn add(&self, held: &PeersLock<'_>, entries: &[Approval]) -> Result<(), NetError> {
+        held.check_dir(self.dir())?;
         let mut list = self.load()?;
         let before = list.len();
         for e in entries {
@@ -1040,9 +1083,10 @@ impl ApprovalStore {
     /// Returns whether it did.
     pub fn update(
         &self,
-        _held: &PeersLock<'_>,
+        held: &PeersLock<'_>,
         change: impl FnOnce(&mut Vec<Approval>),
     ) -> Result<bool, NetError> {
+        held.check_dir(self.dir())?;
         let before = self.load()?;
         let mut list = before.clone();
         change(&mut list);
@@ -1056,7 +1100,12 @@ impl ApprovalStore {
     /// Remove every approval for the peer `identity` (hex). Its tombstones
     /// stay: a route the owner removed stays removed if the peer is paired
     /// again.
-    pub fn remove_identity(&self, _held: &PeersLock<'_>, identity: &str) -> Result<(), NetError> {
+    pub fn remove_identity(
+        &self,
+        held: &impl PeersLockHold,
+        identity: &str,
+    ) -> Result<(), NetError> {
+        held.check_dir(self.dir())?;
         let mut list = self.load()?;
         let before = list.len();
         list.retain(|a| a.identity != identity || a.source == APPROVAL_SOURCE_REMOVED);
@@ -1064,6 +1113,10 @@ impl ApprovalStore {
             return Ok(());
         }
         self.write(list)
+    }
+
+    fn dir(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new("."))
     }
 
     fn write(&self, approvals: Vec<Approval>) -> Result<(), NetError> {
@@ -1217,9 +1270,10 @@ impl CompletionStore {
     /// removed, and no replay may bring it back. Returns their tickets.
     pub fn remove_naming(
         &self,
-        _held: &PeersLock<'_>,
+        held: &impl PeersLockHold,
         identity: &str,
     ) -> Result<Vec<[u8; 32]>, NetError> {
+        held.check_dir(self.state_dir())?;
         let mut removed = Vec::new();
         for (hash, record) in self.list()? {
             if record.host_identity == identity && self.remove(&hash)? {
@@ -1237,10 +1291,11 @@ impl CompletionStore {
     /// take it out of that host's records, so no replay approves it again.
     pub fn drop_destination(
         &self,
-        _held: &PeersLock<'_>,
+        held: &impl PeersLockHold,
         identity: &str,
         destination: &str,
     ) -> Result<(), NetError> {
+        held.check_dir(self.state_dir())?;
         for (_, mut record) in self.list()? {
             if record.host_identity != identity {
                 continue;
@@ -1255,6 +1310,10 @@ impl CompletionStore {
             }
         }
         Ok(())
+    }
+
+    fn state_dir(&self) -> &Path {
+        self.dir.parent().unwrap_or(Path::new("."))
     }
 
     /// Delete the records whose ticket expired more than `keep_secs`

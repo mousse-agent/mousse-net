@@ -26,7 +26,7 @@ use mousse_net_core::pairing::{DirectAddress, DirectPaired, InvitationId};
 use mousse_net_io::pipe::{AddrPolicy, LocalRoute};
 use mousse_net_io::store::{
     hex, unhex, write_atomic, Approval, ApprovalStore, PeerRecord, PeerStore, PeersLock,
-    APPROVAL_SOURCE_OWNER,
+    PeersLockHold, APPROVAL_SOURCE_OWNER,
 };
 use mousse_net_io::tls::DeniedCheck;
 use mousse_net_io::{DirectPins, DirectRecordStore, DirectRecords, DirectSetup, NetError};
@@ -176,7 +176,8 @@ impl Completions {
 
     /// Drop every record naming the host `identity` (hex), under the peers
     /// lock: the host was removed, and `join.status` must not list it.
-    pub fn remove_naming(&self, _held: &PeersLock<'_>, identity: &str) -> Result<(), NetError> {
+    pub fn remove_naming(&self, held: &impl PeersLockHold, identity: &str) -> Result<(), NetError> {
+        held.check_dir(self.dir.parent().unwrap_or(Path::new(".")))?;
         for record in self.list()? {
             if record.host_identity == identity {
                 if let Some(invitation) = parse_invitation(&record.invitation) {
@@ -536,7 +537,12 @@ impl ForgetJournal {
 /// that may name it is gone: a record that cannot be read or deleted is
 /// an error, never skipped, and the drop is retried with every later one
 /// and at each start.
-pub fn forget_pending(dir: &Path, held: &PeersLock<'_>, identity: &str) -> Result<(), NetError> {
+pub fn forget_pending(
+    dir: &Path,
+    held: &impl PeersLockHold,
+    identity: &str,
+) -> Result<(), NetError> {
+    held.check_dir(dir)?;
     ForgetJournal::in_dir(dir).add(identity)?;
     retry_forgets(dir, held)
 }
@@ -544,7 +550,8 @@ pub fn forget_pending(dir: &Path, held: &PeersLock<'_>, identity: &str) -> Resul
 /// Finish the drops of every journaled host (see [`forget_pending`]). The
 /// hosts still journaled after an error stay fenced. Must-fail control
 /// (tests only): the pending records stay.
-pub fn retry_forgets(dir: &Path, held: &PeersLock<'_>) -> Result<(), NetError> {
+pub fn retry_forgets(dir: &Path, held: &impl PeersLockHold) -> Result<(), NetError> {
+    held.check_dir(dir)?;
     let journal = ForgetJournal::in_dir(dir);
     for identity in journal.load()? {
         Completions::in_dir(dir).remove_naming(held, &identity)?;
@@ -556,7 +563,8 @@ pub fn retry_forgets(dir: &Path, held: &PeersLock<'_>) -> Result<(), NetError> {
     Ok(())
 }
 
-fn purge_pending(dir: &Path, _held: &PeersLock<'_>, identity: &str) -> Result<(), NetError> {
+fn purge_pending(dir: &Path, held: &impl PeersLockHold, identity: &str) -> Result<(), NetError> {
+    held.check_dir(dir)?;
     let records = DirectRecordStore::in_dir(dir);
     let found = records.pending_slots()?;
     if !found.unreadable.is_empty() || found.slots.iter().any(|s| s.attempt.is_none()) {
