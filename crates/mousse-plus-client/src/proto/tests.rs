@@ -345,6 +345,52 @@ fn fleet_entries_accept_old_and_new_plus_formats_and_skip_bad_entries() {
     assert_eq!(mixed[0].load_pct, 0);
 }
 
+#[test]
+fn current_production_relays_contract_decodes_and_stays_strict_on_outer_and_signed_fields() {
+    // Raw CBOR bytes captured from the pre-rewrite GET /v1/relays format that
+    // production Plus (fe4306d) currently serves: Normal without key 4, Busy
+    // with key 4 = 1, Full with key 4 = 2 and key 5 = 1.
+    const CONTRACT_RELAYS: &[u8] =
+        include_bytes!("../../../../spec/contract/plus-current/relays-v1.cbor");
+
+    let fleet = FleetAnswer::decode(CONTRACT_RELAYS).expect("current production /v1/relays");
+    assert_eq!(fleet.relays.len(), 3);
+    assert_eq!(fleet.relays[0].region, "eu-west");
+    assert_eq!(fleet.relays[0].endpoints, vec!["relay-65.example:443"]);
+    assert_eq!(fleet.relays[0].load_pct, 0);
+    assert_eq!(fleet.relays[1].endpoints, vec!["relay-66.example:443"]);
+    assert_eq!(fleet.relays[1].load_pct, 1);
+    assert_eq!(fleet.relays[2].endpoints, vec!["relay-67.example:443"]);
+    assert_eq!(fleet.relays[2].load_pct, 2);
+    for relay in &fleet.relays {
+        assert!(
+            RelayEndpoint::parse(&relay.endpoints[0]).is_some(),
+            "endpoint must stay dialable: {}",
+            relay.endpoints[0]
+        );
+        assert_eq!(relay.identity_key.len(), PUBLIC_KEY_LEN);
+    }
+
+    // Open answers still reject malformed outer CBOR or a missing fleet array.
+    assert!(FleetAnswer::decode(&CONTRACT_RELAYS[..CONTRACT_RELAYS.len() - 1]).is_err());
+    assert!(FleetAnswer::decode(&map(vec![(2, Value::Array(vec![]))])).is_err());
+    assert!(FleetAnswer::decode(&cbor::encode(&Value::Text("not a map".into()))).is_err());
+
+    // Signed records stay strict: a tampered field fails verification.
+    let plus = key(1);
+    let env = link_poll(&plus, &[3; 16], 1_800_000_000, None).unwrap();
+    let mut f = Fields::decode(&env).unwrap();
+    let mut record = f.bytes(1).unwrap();
+    let sig = f.bytes(2).unwrap();
+    f.finish().unwrap();
+    *record.last_mut().unwrap() ^= 0x01;
+    let tampered = cbor::encode(&Value::Map(vec![
+        (1, Value::Bytes(record)),
+        (2, Value::Bytes(sig)),
+    ]));
+    assert!(LinkRecord::open(&tampered, &plus.public_key()).is_err());
+}
+
 fn stats(tx: Option<u64>, rx: Option<u64>, cpu: Option<u64>) -> NodeStats {
     NodeStats {
         conns_443: 3,
