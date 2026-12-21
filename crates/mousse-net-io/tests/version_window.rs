@@ -24,7 +24,7 @@ use mousse_net_core::route_select::{Way, WaySet};
 use mousse_net_core::{ErrorCode, OLDEST_MINOR_VERSION};
 use mousse_net_io::certs::CertManager;
 use mousse_net_io::conn::Connection;
-use mousse_net_io::{tls, Clock, CloseReason, ManualClock, NetError, TlsPolicy};
+use mousse_net_io::{tls, Clock, CloseReason, ManualClock, NetError, SharedSigner, TlsPolicy};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsStream;
@@ -47,10 +47,30 @@ async fn raw_caller(
     major: u64,
     minor: u64,
 ) -> (Connection, TlsStream<DuplexStream>, Mux) {
+    raw_caller_on(host, major, minor, WaySet::ALL).await
+}
+
+/// [`raw_caller`] whose grant allows only `ways`; it comes in on the LAN.
+async fn raw_caller_on(
+    host: &TestHost,
+    major: u64,
+    minor: u64,
+    ways: WaySet,
+) -> (Connection, TlsStream<DuplexStream>, Mux) {
     let signer = new_signer();
     host.host
-        .add_grant(signer.public_key(), "caller".into(), None, WaySet::ALL)
+        .add_grant(signer.public_key(), "caller".into(), None, ways)
         .unwrap();
+    raw_caller_as(host, signer, major, minor).await
+}
+
+/// [`raw_caller`] as `signer`, with whatever grant the host holds for it.
+async fn raw_caller_as(
+    host: &TestHost,
+    signer: SharedSigner,
+    major: u64,
+    minor: u64,
+) -> (Connection, TlsStream<DuplexStream>, Mux) {
     let cert = CertManager::new(signer, host.clock.clone())
         .current()
         .unwrap();
@@ -362,6 +382,118 @@ async fn a_different_major_in_the_alpn_is_refused_both_ways() {
     drop(caller);
     assert_eq!(within("next-major host", peer_host).await.unwrap(), []);
     host.stop().await;
+}
+
+/// Nothing about the peer is looked at before its `HELLO` agreed a
+/// version: a minor-5 caller whose grant allows only the tunnel, coming in
+/// on the LAN, meets the version refusal after the host's `HELLO`, never
+/// the route check. At this build's minor the same caller meets the route
+/// check, also after the host's `HELLO`.
+#[tokio::test]
+async fn the_route_check_waits_for_the_version() {
+    let local = VersionSupport::LOCAL;
+    let host = TestHost::start(new_signer()).await;
+    for (minor, code) in [
+        (5, ErrorCode::UnsupportedVersion),
+        (local.minor, ErrorCode::RouteNotAllowed),
+    ] {
+        let tunnel_only = WaySet::of(&[Way::Tunnel]);
+        let (_accepted, mut pipe, mut mux) =
+            raw_caller_on(&host, local.major, minor, tunnel_only).await;
+        let answer = host_answer(&host, &mut pipe, &mut mux, 2).await;
+        assert_eq!(answer.messages, [ControlMessage::hello()], "minor {minor}");
+        assert_eq!(answer.goaway, Some(code), "minor {minor}");
+    }
+    host.stop().await;
+}
+
+/// A computer of the host's account dialing with no grant asks the owner
+/// (an approval request), but only once its `HELLO` agreed a version: a
+/// minor-5 one is refused for version and asks nothing.
+#[tokio::test]
+async fn an_account_approval_request_waits_for_the_version() {
+    use mousse_net_core::account::{
+        AccountId, AccountKind, EndpointId, ListMember, Me, MemberStatement, Order, SignedMember,
+        VerifiedList,
+    };
+    use mousse_net_core::identity::SoftwareKey;
+    use mousse_net_core::time::UnixTime;
+    use mousse_net_io::rng::os_rng;
+
+    let local = VersionSupport::LOCAL;
+    for (minor, asks) in [(5, 0), (local.minor, 1)] {
+        let host_key = Arc::new(SoftwareKey::generate(&mut os_rng()));
+        let other = Arc::new(SoftwareKey::generate(&mut os_rng()));
+        let host = TestHost::start(host_key.clone()).await;
+        let member = |k: &SoftwareKey, e: u8| {
+            let statement = MemberStatement {
+                account: AccountId([5; 16]),
+                endpoint: EndpointId([e; 16]),
+                plus_key: k.public_key(),
+                identity: k.public_key(),
+                agreement: k.public_key(),
+                kind: AccountKind::Computer,
+                issued_at: host.clock.now(),
+            };
+            SignedMember::sign(statement, k).unwrap()
+        };
+        let me_member = member(&host_key, 1);
+        let s = me_member.statement();
+        let me = Me {
+            account: s.account,
+            endpoint: s.endpoint,
+            identity: s.identity,
+            agreement: s.agreement,
+            kind: s.kind,
+        };
+        let not_after = UnixTime(host.clock.now().0 + 3_600);
+        let list = VerifiedList {
+            order: Order {
+                epoch: 1,
+                sequence: 1,
+            },
+            issued_at: host.clock.now(),
+            not_after,
+            list_not_after: not_after,
+            members: [me_member, member(&other, 2)]
+                .into_iter()
+                .map(|member| ListMember {
+                    member,
+                    platform: "Linux".into(),
+                })
+                .collect(),
+            members_digest: [0; 32],
+        };
+        host.host.sync_account(&list, &me, None).2.unwrap();
+        assert!(host.host.account_pending().is_empty());
+
+        let (accepted, mut pipe, mut mux) =
+            raw_caller_as(&host, other.clone(), local.major, minor).await;
+        if minor < OLDEST_MINOR_VERSION {
+            let answer = host_answer(&host, &mut pipe, &mut mux, 2).await;
+            assert_eq!(answer.goaway, Some(ErrorCode::UnsupportedVersion));
+            within("closed", accepted.closed()).await;
+        } else {
+            assert_eq!(
+                within("agreed", accepted.hello_minor()).await,
+                Some(local.minor)
+            );
+            // Registered right after the agreement, on the driver's task.
+            within("the approval request", async {
+                while host.host.account_pending().is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+        }
+        assert_eq!(
+            host.host.account_pending().len(),
+            asks,
+            "minor {minor}: approval requests"
+        );
+        drop(pipe);
+        host.stop().await;
+    }
 }
 
 /// A feature added in minor `N` runs only when the agreed minor is at

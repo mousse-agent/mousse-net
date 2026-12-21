@@ -911,7 +911,8 @@ async fn an_explicit_resume_keeps_an_off_socket_closed() {
 }
 
 /// Two connects race on one tuple; the first past step 1 stalls in
-/// authorization (the host refused it), the second is the host's. The
+/// authorization (the host refused it at its `HELLO`), the second is the
+/// host's. The
 /// stalled one gets only its own short wait, so the second still wins
 /// within the deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

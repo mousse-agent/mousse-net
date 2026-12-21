@@ -153,8 +153,10 @@ later, so all of these are always on and nothing checks for them:
 **Only the first `HELLO` counts.** The peer's first `HELLO` on a connection
 fixes `agreed` or closes the connection. A later `HELLO` on the same
 connection is ignored. Each side sends its own `HELLO` immediately.
-A host waits for the caller's `HELLO` before it sends live authorization,
-so a caller it refuses for version never goes live. A Pair with IP joiner
+A host runs step 2 (section 8) only once the caller's `HELLO` agreed a
+version, so a caller it refuses for version meets that refusal and nothing
+else: no route check, no approval request, no live authorization. Any
+close a side sends goes after its own `HELLO`. A Pair with IP joiner
 waits for the host's `HELLO` before it sends `JOIN_DIRECT`. Vectors:
 `hello.json` `cases` and `repeated`.
 
@@ -638,10 +640,13 @@ the TLS client and the **host** is the TLS server.
    for the peer's (section 2). Message logs in the vectors
    (`pairing-attempts.json`) leave these two out and start at the next
    message, such as `JOIN_PROOF`.
-2. The host runs **step 2** for the peer identity from step 1, as soon as
-   the connection starts and before it reads any control message from the
-   caller. The host sends the live authorization after it reads the
-   caller's `HELLO` (section 2). It sends nothing to say that it awaits a proof:
+2. The host runs **step 2** for the peer identity from step 1 once the
+   caller's `HELLO` agreed a version (section 2), before it reads any
+   other control message from the caller. Nothing about the peer is
+   decided or recorded before then: no grant or route check, no approval
+   request. A caller that sends no `HELLO` within the join-proof wait
+   (10 s) is closed with `NOT_AUTHORIZED`. It sends nothing to say that it
+   awaits a proof:
    - identity denied: close with `NOT_AUTHORIZED`;
    - a provisional grant (Pair with IP, 10.9), whether or not the identity
      also holds a grant, or else a live grant, whose `ways` do not include

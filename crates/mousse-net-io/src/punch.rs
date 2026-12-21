@@ -554,7 +554,8 @@ struct Hooks {
     /// Caller: the QUIC connects to make to a tuple, each held back by
     /// its delay (normally one, at once).
     before_connect: Option<Box<dyn FnMut(SocketAddr) -> Vec<Duration> + Send>>,
-    /// Caller: how long the next tuple's authorization is held back.
+    /// Caller: how long the next tuple's authorization answer is held back
+    /// (after its `HELLO` went out and the host answered).
     stall_authorization: Option<Box<dyn FnMut() -> Option<Duration> + Send>>,
     /// Host: runs under the host lock right after a tuple claimed its
     /// attempt, before its gate goes in.
@@ -2038,7 +2039,7 @@ impl Puncher {
                                 slot,
                                 expect.peer,
                                 expect.info.grant,
-                                &check,
+                                check,
                                 Some(probe),
                             )
                             .await
@@ -2367,10 +2368,14 @@ impl Puncher {
                     let caller = caller.clone();
                     let f: Authorizing = Box::pin(async move {
                         tokio::time::timeout(wait, async move {
+                            // The host's answer is held back after it came
+                            // (its `HELLO` went out at once, as a real
+                            // caller's does).
+                            let answer = caller.dial_passed(passed).await;
                             if let Some(stall) = stall {
                                 tokio::time::sleep(stall).await;
                             }
-                            caller.dial_passed(passed).await
+                            answer
                         })
                         .await
                         .unwrap_or_else(|_| Err(NetError::Refused(AUTHORIZE_STALLED.into())))

@@ -1627,6 +1627,14 @@ impl Driver {
     /// minor from its `HELLO`; if that still waits in the mux, which
     /// closing empties, it goes out ahead of the `GOAWAY` instead.
     fn refuse_version(&mut self) -> Verdict {
+        self.keep_own_hello();
+        Verdict::Close(ErrorCode::UnsupportedVersion)
+    }
+
+    /// Before a close: this side's `HELLO` still waiting in the mux, which
+    /// closing empties, goes out ahead of the `GOAWAY` instead, so the peer
+    /// always learns this side's version first (wire.md 2).
+    fn keep_own_hello(&mut self) {
         if !self.own_hello_out && !self.mux.is_closing() {
             let local = local_version();
             let hello = ControlMessage::Hello {
@@ -1639,8 +1647,8 @@ impl Driver {
                 }
                 .encode(),
             );
+            self.own_hello_out = true;
         }
-        Verdict::Close(ErrorCode::UnsupportedVersion)
     }
 
     fn next_wake(&self) -> Instant {
@@ -1851,6 +1859,7 @@ impl Driver {
             // then one GOAWAY (wire.md 10.6, rule 9). Closing the mux drops
             // what it has queued, so these wait outside it.
             Some(_) if !self.mux.is_closing() => {
+                self.keep_own_hello();
                 for message in out.control {
                     let payload = self.encode_control(message);
                     if !payload.is_empty() && payload.len() <= MAX_CONTROL_PAYLOAD {

@@ -174,7 +174,7 @@ mousse_net_core::define_limits! {
         join_probe_ms = "JOIN_PROBE_MS": 10_000, [500, 10_000];
         /// App mode: `join.probe`s running at once on one channel; another is `busy` (tighten only).
         join_probes_max = "JOIN_PROBES_MAX": 2, [1, 2];
-        /// App mode: after an inbound connection is live, how long the caller's `HELLO` may take before the connection is closed unannounced.
+        /// After an inbound connection's TLS handshake, how long the caller's `HELLO` may take before the connection is closed unannounced (step 2 waits for it).
         inbound_hello_wait_ms = "INBOUND_HELLO_WAIT_MS": 10_000, [100, 60_000];
         /// Front (`serve --front`): how long a connection from the app has to send its header line (Phase 1b §1.6; tighten only).
         front_header_wait_ms = "FRONT_HEADER_WAIT_MS": 2_000, [100, 2_000];

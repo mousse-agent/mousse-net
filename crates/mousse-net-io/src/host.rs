@@ -1889,7 +1889,7 @@ where
     /// pre-auth place; listeners use [`Host::accept_admitted`]. No listener
     /// accepted it, so it is not answered Pair with IP.
     pub async fn accept<P: Pipe>(&self, pipe: P, way: Way) -> Result<Connection, NetError> {
-        self.register(pipe, ListenerKind::Tcp, way, None, None, None)
+        self.register(pipe, ListenerKind::Tcp, way, None, None)
             .await
     }
 
@@ -1898,7 +1898,7 @@ where
     /// pre-auth place here (the relay admitted it). Pair with IP is never
     /// answered on it.
     pub async fn accept_relay<P: Pipe>(&self, pipe: P) -> Result<Connection, NetError> {
-        self.register(pipe, ListenerKind::Relay, Way::Relay, None, None, None)
+        self.register(pipe, ListenerKind::Relay, Way::Relay, None, None)
             .await
     }
 
@@ -1921,32 +1921,51 @@ where
                 way.name()
             )));
         }
-        self.register(pipe, kind, way, Some(slot), None, None).await
+        self.register(pipe, kind, way, Some(slot), None).await
     }
 
     /// [`Host::accept_admitted`] for a direct QUIC path (Phase 7): the
     /// inner peer must be `peer` and live under `grant`, checked under the
     /// lock removals take, so a grant removed during the handshake gets no
     /// path. A join-only or unpaired peer is refused (no pairing on it).
+    /// Returns once the peer's `HELLO` agreed a version and that check
+    /// passed; a version refusal is [`NetError::Version`].
     pub async fn accept_quic<P: Pipe>(
         &self,
         pipe: P,
         slot: PreAuthSlot,
         peer: IdentityPublicKey,
         grant: GrantId,
-        attempt_live: &(dyn Fn() -> bool + Sync),
+        attempt_live: impl Fn() -> bool + Send + Sync + 'static,
         probe: Option<crate::conn::PathProbe>,
     ) -> Result<Connection, NetError> {
         let kind = slot.kind();
-        self.register(
-            pipe,
-            kind,
-            Way::Quic,
-            Some(slot),
-            Some((peer, grant, attempt_live)),
-            probe,
-        )
-        .await
+        let expect = QuicExpect {
+            peer,
+            grant,
+            attempt_live: Box::new(attempt_live),
+        };
+        let (conn, registered) = self
+            .register_pending(pipe, kind, Way::Quic, Some(slot), Some(expect), probe)
+            .await?;
+        let wait = ms(self.shared.limits.io().handshake_timeout_ms());
+        let outcome = tokio::time::timeout(wait, async {
+            match registered.await {
+                Ok(result) => result,
+                // The connection ended before the peer's `HELLO` agreed a
+                // version: refused for version, or gone.
+                Err(_) => Err(conn.closed_error(conn.closed().await)),
+            }
+        })
+        .await;
+        match outcome {
+            Ok(Ok(())) => Ok(conn),
+            Ok(Err(e)) => Err(e),
+            Err(_) => {
+                conn.close(ErrorCode::ProtocolError);
+                Err(NetError::Timeout("HELLO"))
+            }
+        }
     }
 
     async fn register<P: Pipe>(
@@ -1955,100 +1974,36 @@ where
         kind: ListenerKind,
         way: Way,
         slot: Option<PreAuthSlot>,
-        expect: Option<(IdentityPublicKey, GrantId, &(dyn Fn() -> bool + Sync))>,
         probe: Option<crate::conn::PathProbe>,
     ) -> Result<Connection, NetError> {
+        self.register_pending(pipe, kind, way, slot, None, probe)
+            .await
+            .map(|(conn, _)| conn)
+    }
+
+    /// Step 1, then the connection's driver, which sends this side's
+    /// `HELLO`. Nothing else happens before the peer's `HELLO` agreed a
+    /// version (wire.md 2): step 2, the route check, an account approval
+    /// request and the host's own registration of the connection all run
+    /// then ([`HostRole::on_hello`]), so a peer this build refuses for
+    /// version only ever meets the version refusal. The receiver says how
+    /// that registration went.
+    async fn register_pending<P: Pipe>(
+        &self,
+        pipe: P,
+        kind: ListenerKind,
+        way: Way,
+        slot: Option<PreAuthSlot>,
+        expect: Option<QuicExpect>,
+        probe: Option<crate::conn::PathProbe>,
+    ) -> Result<(Connection, oneshot::Receiver<Result<(), NetError>>), NetError> {
         let own = self.shared.certs.current()?;
         let (stream, handshake) =
             tls::accept(pipe, &own, self.shared.clock.clone(), self.shared.policy).await?;
         let conn = ConnectionId(self.shared.next_conn.fetch_add(1, Ordering::Relaxed));
         let peer = handshake.peer.identity;
         let (cmd_tx, cmd_rx) = conn::channel();
-        {
-            let mut inner = lock(&self.shared);
-            let inner = &mut *inner;
-            // An account grant past its monotonic deadline lets nothing in.
-            inner.enforce_account_deadline(self.shared.clock.mono());
-            // A computer of the account dialing with no grant ("Your
-            // devices" Connect) asks the owner, as a listed phone does; a
-            // device already waiting that dials again re-opens its card
-            // (rate-limited in the table).
-            let now = self.shared.clock.now();
-            if inner.grants.request_account(&peer, now) {
-                inner.bump_grants();
-            } else if let Some(p) = inner.grants.note_account_ask(&peer, now) {
-                let _ = inner.account_asks.send(p);
-            }
-            // A granted device on a way its grant does not allow may still
-            // be pairing again, while an invitation of that way is open.
-            let arrival = Arrival {
-                way,
-                pairing_open: inner.pairing.open_on(way, now) || inner.direct.open_on(way, now),
-            };
-            let mut gate = ConnectionGate::open_with_limits(
-                conn,
-                peer,
-                arrival,
-                &mut inner.grants,
-                self.shared.clock.now(),
-                self.shared.clock.mono(),
-                self.shared.limits.core(),
-            );
-            // The fence at gate registration: a handshake that finished
-            // after the fence was set is closed here, whenever its
-            // listener let it in. Control (tests only): the listener's
-            // check at accept is the only one.
-            let fenced = inner.fenced(kind) && !cfg!(mousse_control = "fence-at-accept-only");
-            // A grant whose role edit has not settled serves under neither
-            // role.
-            let suspended =
-                matches!(gate.state(), GateState::Live { grant } if inner.is_suspended(*grant));
-            if !inner.serving() || fenced || suspended {
-                gate.close(ErrorCode::InternalError);
-            }
-            // A direct QUIC path: the attempt's peer, live under the
-            // attempt's grant, now. Must-fail control (`quic-trusts-outer`):
-            // the outer handshake is taken as enough.
-            // Checked here, under the lock removals and role edits take:
-            // the grant is still `owner` (direct QUIC is owner-only until
-            // the per-peer setting exists) and the attempt is still armed
-            // (not expired, won, disarmed or cancelled).
-            if let Some((want, grant, attempt_live)) = expect {
-                let live = matches!(gate.state(), GateState::Live { grant: g } if *g == grant)
-                    && inner
-                        .grants
-                        .get(grant)
-                        .is_some_and(|g| g.role == mousse_net_core::grants::Role::owner())
-                    && attempt_live();
-                if !cfg!(mousse_control = "quic-trusts-outer") && (peer != want || !live) {
-                    gate.close(ErrorCode::NotAuthorized);
-                    // The gate bound the connection to its grant when it
-                    // opened; nothing registers it, so nothing would unbind.
-                    inner.grants.unbind(conn);
-                    return Err(NetError::Refused(
-                        "the direct path's peer has no live grant for the attempt".into(),
-                    ));
-                }
-            }
-            // A live connection's place is free at once; any other holds
-            // it until it is live or closed.
-            if let Some(slot) = slot {
-                inner.listened.insert(conn, slot.source());
-                if !matches!(gate.state(), GateState::Live { .. }) {
-                    inner.slots.insert(conn, slot);
-                }
-            }
-            let refused = match gate.state() {
-                GateState::Closed(code) => Some(*code),
-                _ => None,
-            };
-            inner.kinds.insert(conn, kind);
-            inner.gates.insert(conn, gate);
-            inner.conns.insert(conn, cmd_tx.clone());
-            if let Some(code) = refused {
-                inner.note_refusal(conn, code);
-            }
-        }
+        let (registered_tx, registered) = oneshot::channel();
         let skew = self.shared.limits.core().clock_skew_secs();
         let deadline = handshake
             .local_window
@@ -2060,8 +2015,21 @@ where
             peer,
             exporters: handshake.exporters,
             caller_opened: false,
+            pending: Some(Pending {
+                kind,
+                way,
+                slot,
+                expect,
+                cmd_tx: cmd_tx.clone(),
+                registered: registered_tx,
+                hello_by: self
+                    .shared
+                    .clock
+                    .mono()
+                    .plus(self.shared.limits.core().join_proof_wait_ms()),
+            }),
         };
-        Ok(conn::spawn(
+        let connection = conn::spawn(
             conn::Start {
                 tls: stream,
                 side: MuxRole::Host,
@@ -2078,7 +2046,8 @@ where
             Box::new(role),
             cmd_tx,
             cmd_rx,
-        ))
+        );
+        Ok((connection, registered))
     }
 
     /// Create an invitation of `kind` with these route hints, that pairs
@@ -3535,9 +3504,143 @@ struct HostRole<F: CodeExchangeFactory> {
     /// The caller has opened a stream (a stream frame passed the gate).
     /// The host opens none before that (wire.md 8, step 4).
     caller_opened: bool,
+    /// Until the peer's `HELLO` agreed a version: what step 2 and the
+    /// host's registration of the connection need then. `None` once
+    /// registered ([`HostRole::register`]).
+    pending: Option<Pending>,
+}
+
+/// A connection the host has not registered yet: it waits for the peer's
+/// `HELLO` to agree a version (wire.md 2).
+struct Pending {
+    kind: ListenerKind,
+    way: Way,
+    /// The pre-auth place it holds, if a listener admitted it.
+    slot: Option<PreAuthSlot>,
+    /// A direct QUIC path's expected peer and grant.
+    expect: Option<QuicExpect>,
+    cmd_tx: mpsc::UnboundedSender<Cmd>,
+    /// Told how the registration went.
+    registered: oneshot::Sender<Result<(), NetError>>,
+    /// The peer's `HELLO` is due by then (the join-proof wait), on the
+    /// monotonic clock; a connection without one closes.
+    hello_by: Millis,
+}
+
+/// What a direct QUIC path must be ([`Host::accept_quic`]).
+struct QuicExpect {
+    peer: IdentityPublicKey,
+    grant: GrantId,
+    /// The attempt is still armed, checked under the host's lock.
+    attempt_live: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl<F: CodeExchangeFactory> HostRole<F> {
+    /// The peer's `HELLO` agreed a version: run step 2 and register the
+    /// connection (wire.md 2 and 8). Before this nothing about the peer
+    /// was looked at beyond step 1. Returns the gate's state, or the code
+    /// to close with when the connection is not registered.
+    fn register(&mut self, pending: Pending) -> Result<GateState, ErrorCode> {
+        let Pending {
+            kind,
+            way,
+            slot,
+            expect,
+            cmd_tx,
+            registered,
+            hello_by: _,
+        } = pending;
+        let (conn, peer) = (self.conn, self.peer);
+        let mut guard = lock(&self.shared);
+        let inner = &mut *guard;
+        // An account grant past its monotonic deadline lets nothing in.
+        inner.enforce_account_deadline(self.shared.clock.mono());
+        // A computer of the account dialing with no grant ("Your
+        // devices" Connect) asks the owner, as a listed phone does; a
+        // device already waiting that dials again re-opens its card
+        // (rate-limited in the table).
+        let now = self.shared.clock.now();
+        if inner.grants.request_account(&peer, now) {
+            inner.bump_grants();
+        } else if let Some(p) = inner.grants.note_account_ask(&peer, now) {
+            let _ = inner.account_asks.send(p);
+        }
+        // A granted device on a way its grant does not allow may still
+        // be pairing again, while an invitation of that way is open.
+        let arrival = Arrival {
+            way,
+            pairing_open: inner.pairing.open_on(way, now) || inner.direct.open_on(way, now),
+        };
+        let mut gate = ConnectionGate::open_with_limits(
+            conn,
+            peer,
+            arrival,
+            &mut inner.grants,
+            self.shared.clock.now(),
+            self.shared.clock.mono(),
+            self.shared.limits.core(),
+        );
+        // The fence at gate registration: a handshake that finished
+        // after the fence was set is closed here, whenever its
+        // listener let it in. Control (tests only): the listener's
+        // check at accept is the only one.
+        let fenced = inner.fenced(kind) && !cfg!(mousse_control = "fence-at-accept-only");
+        // A grant whose role edit has not settled serves under neither
+        // role.
+        let suspended =
+            matches!(gate.state(), GateState::Live { grant } if inner.is_suspended(*grant));
+        if !inner.serving() || fenced || suspended {
+            gate.close(ErrorCode::InternalError);
+        }
+        // A direct QUIC path: the attempt's peer, live under the
+        // attempt's grant, now. Must-fail control (`quic-trusts-outer`):
+        // the outer handshake is taken as enough.
+        // Checked here, under the lock removals and role edits take:
+        // the grant is still `owner` (direct QUIC is owner-only until
+        // the per-peer setting exists) and the attempt is still armed
+        // (not expired, won, disarmed or cancelled).
+        if let Some(QuicExpect {
+            peer: want,
+            grant,
+            attempt_live,
+        }) = expect
+        {
+            let live = matches!(gate.state(), GateState::Live { grant: g } if *g == grant)
+                && inner
+                    .grants
+                    .get(grant)
+                    .is_some_and(|g| g.role == mousse_net_core::grants::Role::owner())
+                && attempt_live();
+            if !cfg!(mousse_control = "quic-trusts-outer") && (peer != want || !live) {
+                gate.close(ErrorCode::NotAuthorized);
+                // The gate bound the connection to its grant when it
+                // opened; nothing registers it, so nothing would unbind.
+                inner.grants.unbind(conn);
+                let _ = registered.send(Err(NetError::Refused(
+                    "the direct path's peer has no live grant for the attempt".into(),
+                )));
+                return Err(ErrorCode::NotAuthorized);
+            }
+        }
+        // A live connection's place is free at once; any other holds
+        // it until it is live or closed.
+        if let Some(slot) = slot {
+            inner.listened.insert(conn, slot.source());
+            if !matches!(gate.state(), GateState::Live { .. }) {
+                inner.slots.insert(conn, slot);
+            }
+        }
+        let state = gate.state().clone();
+        inner.kinds.insert(conn, kind);
+        inner.gates.insert(conn, gate);
+        inner.conns.insert(conn, cmd_tx);
+        if let GateState::Closed(code) = state {
+            inner.note_refusal(conn, code);
+        }
+        let _ = registered.send(Ok(()));
+        Ok(state)
+    }
+
     fn check_locked(&mut self, traffic: Traffic, message: Option<&ControlMessage>) -> Verdict {
         let now = self.shared.clock.now();
         let mono = self.shared.clock.mono();
@@ -3628,17 +3731,21 @@ where
     F: CodeExchangeFactory + Send + 'static,
     F::Exchange: Send,
 {
-    fn on_start(&mut self, out: &mut Outbox) {
-        let inner = lock(&self.shared);
-        match inner.gates.get(&self.conn).map(|g| g.state()) {
-            Some(GateState::Live { .. }) => out.status = Some(ConnStatus::Live),
-            Some(GateState::Closed(code)) => out.close = Some(*code),
-            Some(_) => {}
-            None => out.close = Some(ErrorCode::InternalError),
-        }
-    }
+    /// Nothing but this side's `HELLO` goes out before the peer's `HELLO`
+    /// agreed a version ([`HostRole::register`]).
+    fn on_start(&mut self, _out: &mut Outbox) {}
 
     fn on_hello(&mut self, _minor: u64, out: &mut Outbox) {
+        if let Some(pending) = self.pending.take() {
+            match self.register(pending) {
+                Ok(GateState::Live { .. }) => out.status = Some(ConnStatus::Live),
+                Ok(GateState::Closed(code)) | Err(code) => {
+                    out.close = Some(code);
+                    return;
+                }
+                Ok(_) => {}
+            }
+        }
         let inner = lock(&self.shared);
         if let Some(message) = inner.live_authorization(self.conn) {
             out.control.push(message);
@@ -3646,6 +3753,15 @@ where
     }
 
     fn check(&mut self, traffic: Traffic, message: Option<&ControlMessage>) -> Verdict {
+        // Before the version is agreed only `HELLO`, keepalives and
+        // `GOAWAY` pass (the driver refuses the rest), and they need no
+        // step 2.
+        if self.pending.is_some() {
+            return match traffic {
+                Traffic::Hello | Traffic::Keepalive | Traffic::GoAway => Verdict::Allow,
+                _ => Verdict::Close(ErrorCode::ProtocolError),
+            };
+        }
         let verdict = self.check_locked(traffic, message);
         if verdict == Verdict::Close(ErrorCode::RouteNotAllowed) {
             lock(&self.shared).note_refusal(self.conn, ErrorCode::RouteNotAllowed);
@@ -3847,6 +3963,9 @@ where
     /// The join-proof deadline, or the end of a miss hold, so the driver
     /// acts on it before it reads on, not only when the ticker runs.
     fn wake_at(&self) -> Option<Millis> {
+        if let Some(pending) = &self.pending {
+            return Some(pending.hello_by);
+        }
         let inner = lock(&self.shared);
         if let Some(until) = inner.holds.get(&self.conn) {
             return Some(*until);
@@ -3855,6 +3974,14 @@ where
     }
 
     fn on_wake(&mut self, mono: Millis, out: &mut Outbox) {
+        // No `HELLO` in time: nothing was decided about the peer, and its
+        // pre-auth place goes with the connection.
+        if let Some(pending) = &self.pending {
+            if mono >= pending.hello_by {
+                out.close = Some(ErrorCode::NotAuthorized);
+            }
+            return;
+        }
         let mut inner = lock(&self.shared);
         // A miss hold closes only once it has run its full length.
         if inner

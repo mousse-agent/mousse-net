@@ -640,23 +640,26 @@ impl App {
     /// the agreed minor decides. A caller may send keepalives before its
     /// `HELLO`, so the wait is bounded; past it the connection is closed.
     async fn caller_hello(&self, conn: &Connection, peer: &str) -> bool {
-        if !conn.settled(true).await.is_live() {
-            applog::line(format!("refused {peer}: not live"));
-            return false;
-        }
+        // The host decides step 2 only once the caller's `HELLO` agreed a
+        // version: that comes first.
         let wait = crate::limits::ms(self.shared.limits.inbound_hello_wait_ms());
         match tokio::time::timeout(wait, conn.hello_minor()).await {
-            Ok(Some(_)) => true,
+            Ok(Some(_)) => {}
             Ok(None) => {
                 applog::line(format!("refused {peer}: closed before HELLO"));
-                false
+                return false;
             }
             Err(_) => {
                 applog::line(format!("refused {peer}: no HELLO"));
                 conn.close(ErrorCode::ProtocolError);
-                false
+                return false;
             }
         }
+        if !conn.settled(true).await.is_live() {
+            applog::line(format!("refused {peer}: not live"));
+            return false;
+        }
+        true
     }
 
     /// Close inbound connection `no` when the socket that accepted it
