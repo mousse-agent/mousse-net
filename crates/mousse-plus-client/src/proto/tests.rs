@@ -94,13 +94,6 @@ fn a_link_start_puts_the_device_mark_at_key_7_as_32_bytes() {
     assert_eq!(f.fixed::<32>(LINK_START_DEVICE_MARK).unwrap(), [7; 32]);
     f.finish().unwrap();
     assert_eq!(LINK_START_DEVICE_MARK, 7);
-    // Also without a kind (a request at 1.0).
-    let body = link_start(&plus.public_key(), "Linux x64", None, None, Some(&[7; 32]));
-    let mut f = Fields::decode(&body).unwrap();
-    f.bytes(1).unwrap();
-    f.text(2).unwrap();
-    assert_eq!(f.fixed::<32>(LINK_START_DEVICE_MARK).unwrap(), [7; 32]);
-    f.finish().unwrap();
 }
 
 fn unhex(text: &str) -> Vec<u8> {

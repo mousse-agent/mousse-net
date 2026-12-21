@@ -749,7 +749,16 @@ fn rejections() -> J {
         TokenRecord::open(&token_extra_env, &plus_key.public_key()),
         Err(RecordError::Field(FieldError::Unknown(6)))
     );
+    // A start with a device mark but no kind: Plus answers `invalid`.
+    let mark_alone = plus::link_start(
+        &plus_key.public_key(),
+        "Linux x64",
+        None,
+        None,
+        Some(&computer_mark()),
+    );
     json!([
+        {"name": "link_start_mark_without_kind", "kind": "link_start", "body": hex(&mark_alone), "error": "invalid"},
         {"name": "link_poll_with_token_domain", "kind": "link_poll", "envelope": hex(&token_env), "error": "domain"},
         {"name": "link_poll_handoff_wrong_type", "kind": "link_poll", "envelope": hex(&extra_env), "error": "malformed"},
         {"name": "link_poll_wrong_key", "kind": "link_poll", "envelope": hex(&wrong), "error": "signature"},

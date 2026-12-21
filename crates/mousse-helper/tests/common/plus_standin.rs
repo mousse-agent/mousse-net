@@ -900,10 +900,13 @@ impl State {
                 _ => return Err(fail("invalid")),
             },
         };
-        // The device mark, at any API version: 32 bytes, else `invalid`.
+        // The device mark: 32 bytes, and only with the kind (key 3, so
+        // only at 1.1); anything else is `invalid`, as Plus answers.
         let mark: Option<[u8; 32]> = match f.optional(7) {
             None => None,
-            Some(Value::Bytes(m)) => Some(m.try_into().map_err(|_| fail("invalid"))?),
+            Some(Value::Bytes(m)) if kind.is_some() => {
+                Some(m.try_into().map_err(|_| fail("invalid"))?)
+            }
             Some(_) => return Err(fail("invalid")),
         };
         f.finish()?;

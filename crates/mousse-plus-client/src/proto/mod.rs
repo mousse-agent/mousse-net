@@ -512,8 +512,9 @@ pub const LINK_START_VERIFIER_HASH: u64 = 5;
 pub const LINK_START_BROWSER_URL: u64 = 6;
 
 /// `link/start` key 7: the device mark ([`device_mark`], a 32-byte byte
-/// string), at any API version. Plus finds a live entry of the same
-/// account, kind and mark and asks the owner whether this sign-in
+/// string), only with key 3, the kind (so only at API 1.1); Plus answers
+/// `invalid` to a mark without a kind. Plus finds a live entry of the
+/// same account, kind and mark and asks the owner whether this sign-in
 /// replaces it (mousse `docs/plans/plus-device-replace.md`).
 pub const LINK_START_DEVICE_MARK: u64 = 7;
 
@@ -587,7 +588,7 @@ pub fn return_target_ok(target: &str) -> bool {
 /// The `link/start` body: `{1: Plus public key, 2: platform}`; key 3, the
 /// device kind, only on a request at API 1.1; for a link through the
 /// browser `{4: return target, 5: SHA-256(verifier)}`; and key 7, the
-/// device mark, when the device has one.
+/// device mark, when the device has one (Plus takes it only with key 3).
 pub fn link_start(
     plus_key: &PublicKey,
     platform: &str,

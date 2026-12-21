@@ -1488,8 +1488,8 @@ impl Plus {
     /// with key 3 (account trust, docs/account-trust-design.md §4.4, so the
     /// approval page shows what this device is); a Plus without 1.1
     /// answers `version`, and the start goes again at 1.0 without it. The
-    /// device mark (key 7) goes at either version, when there is one
-    /// ([`Plus::device_mark`]).
+    /// device mark (key 7), when there is one ([`Plus::device_mark`]),
+    /// goes only with the kind: Plus refuses a mark without one.
     async fn start_call(
         &self,
         plus_key: &PublicKey,
@@ -1516,7 +1516,7 @@ impl Plus {
                 other => return other,
             }
         }
-        let body = proto::link_start(plus_key, platform, None, returning, mark);
+        let body = proto::link_start(plus_key, platform, None, returning, None);
         self.call("/v1/link/start", Some(&body), None, Replay::Never)
             .await
     }
@@ -3863,7 +3863,7 @@ mod tests {
     }
 
     /// The device mark (key 7) goes with a link only when both a kind and
-    /// a device source are set, at API 1.1 and at 1.0 alike, and is the
+    /// a device source are set, only with the kind (API 1.1), and is the
     /// mark of this client's Plus origin, kind, source and scope.
     #[cfg(feature = "standin")]
     #[tokio::test(flavor = "multi_thread")]
@@ -3889,13 +3889,14 @@ mod tests {
         assert_eq!(origin, standin.url());
         let want = proto::device_mark(&origin, 1, b"machine", b"scope").unwrap();
         assert_eq!(standin.link_start_marks(), vec![None, None, Some(want)]);
-        // A Plus without 1.1 gets it too, on the start without the kind.
+        // A Plus without 1.1 refuses the kind: the start without it carries
+        // no mark either, since Plus takes a mark only with a kind.
         standin.serve_minor(0);
         both.link_start().await.unwrap();
         assert_eq!(standin.request_count("/v1/link/start"), 5);
         assert_eq!(
             standin.link_start_marks(),
-            vec![None, None, Some(want), Some(want)]
+            vec![None, None, Some(want), None]
         );
         for dir in [dir1, dir2, dir3] {
             let _ = fs::remove_dir_all(&dir);

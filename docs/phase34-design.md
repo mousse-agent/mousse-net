@@ -377,8 +377,10 @@ code as above.
 `docs/plans/plus-device-replace.md`). A device that lost its Plus key is a
 stranger to Plus, so its old entry would stay linked. Each new start of a
 device with account access on (a link kind set) carries a mark that
-survives the loss of its Mousse data, at any API version: a 32-byte byte
-string (anything else is `invalid`).
+survives the loss of its Mousse data: a 32-byte byte string, only with
+key 3, the kind (so only at API 1.1). Anything else, and a mark without
+key 3, is `invalid`; a start sent again at 1.0 without key 3 carries no
+mark.
 
 - `mark = SHA-256("mousse-plus-device-mark-v1" ‖ lp(origin) ‖ kind ‖
   lp(source) ‖ lp(scope))`, `lp` a 4-byte big-endian length and the bytes,

@@ -178,19 +178,24 @@ fn a_link_is_pending_until_approved_then_names_its_endpoint() {
     assert_eq!((status, error_code(&answer).as_str()), (400, "version"));
 }
 
-/// `link/start` key 7, the device mark, at any API version: a 32-byte byte
-/// string is taken and recorded; anything else is `invalid`, as Plus does.
+/// `link/start` key 7, the device mark: a 32-byte byte string with the
+/// kind (key 3, API 1.1) is taken and recorded; anything else, and a mark
+/// without the kind, is `invalid`, as Plus answers.
 #[test]
-fn a_link_start_takes_a_32_byte_device_mark_only() {
+fn a_link_start_takes_a_32_byte_device_mark_with_a_kind_only() {
     let plus = PlusStandIn::start();
     let key = SoftwareKey::generate(&mut os_rng());
-    let start = |version: &str, mark: Option<Value>| {
+    let start = |version: &str, kind: Option<u64>, mark: Option<Value>| {
         let mut fields = vec![
             (1, b(key.public_key().as_bytes())),
             (2, Value::Text("test os".into())),
         ];
+        fields.extend(kind.map(|k| (3, Value::Uint(k))));
         fields.extend(mark.map(|m| (7, m)));
         call_as(&plus, version, "/v1/link/start", None, Some(&map(fields)))
+    };
+    let refused = |(status, answer): (u16, Vec<u8>)| {
+        assert_eq!((status, error_code(&answer).as_str()), (400, "invalid"));
     };
     for bad in [
         b(&[7; 31]),
@@ -199,20 +204,19 @@ fn a_link_start_takes_a_32_byte_device_mark_only() {
         Value::Text("x".repeat(32)),
         Value::Uint(7),
     ] {
-        let (status, answer) = start("1.1", Some(bad.clone()));
-        assert_eq!(
-            (status, error_code(&answer).as_str()),
-            (400, "invalid"),
-            "{bad:?}"
-        );
+        refused(start("1.1", Some(1), Some(bad)));
     }
+    // A mark without the kind, at 1.1 or 1.0.
+    refused(start("1.1", None, Some(b(&[7; 32]))));
+    refused(start("1.0", None, Some(b(&[8; 32]))));
     assert!(plus.link_start_marks().is_empty());
-    assert_eq!(start("1.1", Some(b(&[7; 32]))).0, 200);
-    assert_eq!(start("1.0", Some(b(&[8; 32]))).0, 200);
-    assert_eq!(start("1.1", None).0, 200);
+    assert_eq!(start("1.1", Some(1), Some(b(&[7; 32]))).0, 200);
+    assert_eq!(start("1.1", Some(0), Some(b(&[8; 32]))).0, 200);
+    assert_eq!(start("1.1", Some(1), None).0, 200);
+    assert_eq!(start("1.0", None, None).0, 200);
     assert_eq!(
         plus.link_start_marks(),
-        vec![Some([7; 32]), Some([8; 32]), None]
+        vec![Some([7; 32]), Some([8; 32]), None, None]
     );
 }
 
