@@ -1349,10 +1349,14 @@ impl Shared {
                         drop(core);
                         let shared = self.clone();
                         tokio::spawn(async move {
-                            // Bulk through a relay has its own outer
-                            // connection and peer session (Phase 3 B.6).
+                            // Bulk through a Plus-hosted relay has its own
+                            // outer connection and peer session (Phase 3 B.6);
+                            // own and other relays reuse the muxed connection.
                             let conn = match via {
-                                Some(route) if class == PriorityClass::Bulk => {
+                                Some(route)
+                                    if class == PriorityClass::Bulk
+                                        && relay::uses_bulk_companion(&shared, &route) =>
+                                {
                                     match relay::bulk_companion(&shared, no, pin, route).await {
                                         Ok(bulk) => bulk,
                                         Err(e) => {

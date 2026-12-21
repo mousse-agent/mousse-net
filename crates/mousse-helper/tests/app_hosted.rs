@@ -419,6 +419,51 @@ fn plus_hosted_mousse_relay_routes_show_no_address_and_ops_take_the_key() {
     assert_eq!(on["changed"], true, "{on}");
 }
 
+/// Plus-hosted relays track separate interactive and bulk leases, so a
+/// bulk stream still opens a dedicated `relay_bulk` companion connection.
+#[test]
+fn plus_hosted_relay_still_uses_bulk_companion() {
+    let fleet = Fleet::start(1);
+    let a_end = Endpoint::init("hbca");
+    let b_end = Endpoint::init("hbcb");
+    let url = fleet.plus.url();
+    let mut a = funded_host(&fleet, &a_end, &[], &[]);
+    let mut b = app(&b_end, "peerB", &url, false, &[]);
+    link(&mut b, &fleet);
+    let key = format!("mousse-relay:{}", relay_hex(&fleet, 0));
+    pair_and_allow(&mut a, &mut b, std::slice::from_ref(&key));
+    a.kill();
+    let mut a = app(&a_end, "hostA", &url, false, &[]);
+    let up = b.event("conn.up", |m| {
+        m["dir"] == "out" && m["route"]["relay_kind"] == "mousse"
+    });
+    let b_conn = up["conn"].as_u64().unwrap();
+    let inbound = a.event("conn.up", |m| {
+        m["dir"] == "in" && m["route"]["kind"] == "relay"
+    });
+    let a_in = inbound["conn"].as_u64().unwrap();
+    let bytes = pattern(64_000, 9);
+    let before = a.events("stream.incoming").len();
+    let handle = b.open(b_conn, "mousse.blob", "bulk");
+    b.send(handle, &bytes, true);
+    let incoming = a.wait("the incoming bulk stream", WAIT, |st| {
+        st.messages
+            .iter()
+            .filter(|m| m["ev"] == "stream.incoming")
+            .nth(before)
+            .cloned()
+    });
+    let ah = incoming["handle"].as_u64().unwrap() as u32;
+    let a_bulk = incoming["conn"].as_u64().unwrap();
+    a.accept(ah);
+    a.credit(ah, 1 << 20);
+    assert_eq!(a.until_fin(ah, WAIT), bytes);
+    assert_ne!(a_bulk, a_in, "Plus-hosted relay should open relay_bulk");
+    let bulk_up = a.event("conn.up", |m| m["conn"] == a_bulk);
+    assert_eq!(bulk_up["route"]["class"], "relay_bulk", "{bulk_up}");
+    assert_eq!(bulk_up["route"]["relay_kind"], "mousse", "{bulk_up}");
+}
+
 #[test]
 fn mailbox_an_offline_caller_finds_the_rotated_route_in_its_directory_slot() {
     let fleet = Fleet::start(1);
