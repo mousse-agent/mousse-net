@@ -51,6 +51,37 @@ fn removing_a_relay_ends_the_sessions_through_it() {
     routes::removing_a_relay_ends_the_sessions_through_it();
 }
 
+/// A direct way the host's grant leaves out (`route_not_allowed`) is not
+/// the host refusing the device: the dial goes on to the relay and gets in
+/// there. The host keeps its port, so the LAN route still answers, and is
+/// refused.
+#[test]
+fn a_refused_direct_way_goes_on_to_the_relay() {
+    use common::*;
+    use serde_json::json;
+
+    let relay = relay_fixture::TestRelay::start();
+    let a_end = Endpoint::init("rwa");
+    let b_end = Endpoint::init("rwb");
+    let mut a = a_end.app("hostA", &routes::FAST);
+    a.hello();
+    routes::enroll(&mut a, &relay);
+    let mut b = b_end.app("peerB", &routes::FAST);
+    b.hello();
+    pair_apps(&mut a, &mut b);
+    b.event("peer.manifest", |m| m["identity"] == a.identity.as_str());
+    b.call(
+        "peer.relay.allow",
+        json!({"identity": a.identity, "destination": relay.destination()}),
+    );
+    // A lets B in through the relay only.
+    let reply = set_ways(&mut a, &b.identity.clone(), &["relay"]);
+    assert_eq!(reply["ways"], json!(["relay"]), "{reply}");
+    routes::wait_listed(&mut a, &b.identity.clone());
+    let up = routes::dial_up(&mut b, &a.identity.clone());
+    assert_eq!(up["route"]["kind"], "relay", "{up}");
+}
+
 /// The secrets a caller is given for a host's relays (its pair secret, a
 /// ticket's invitation tag) are never in a plain file: the host's pair
 /// secret, derived on the host, appears nowhere in the caller's state.

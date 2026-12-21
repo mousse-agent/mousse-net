@@ -22,14 +22,14 @@ use serde_json::{json, Value};
 /// bulk companion, what closes on removal or rotation). Direct QUIC is on
 /// by default and on loopback would move the session off the relay, so
 /// its kill switch is set here; QUIC paths are tested in `app_quic`.
-const FAST: [(&str, &str); 4] = [
+pub const FAST: [(&str, &str); 4] = [
     ("VIA_RELAY_RETRY_FIRST_MS", "100"),
     ("KEEP_RETRY_FIRST_MS", "100"),
     ("KEEP_RETRY_MAX_MS", "500"),
     ("QUIC", "0"),
 ];
 
-fn enroll(app: &mut App, relay: &Relay) -> Value {
+pub fn enroll(app: &mut App, relay: &Relay) -> Value {
     let reply = app.call("relay.enroll", json!({"link": relay.link()}));
     assert_eq!(reply["relay"]["state"], "registered", "{reply}");
     reply
@@ -55,7 +55,7 @@ fn relay_status(host: &mut App, identity: &str) -> Value {
 }
 
 /// Wait until `host` lists `identity`'s caller key.
-fn wait_listed(host: &mut App, identity: &str) {
+pub fn wait_listed(host: &mut App, identity: &str) {
     let start = Instant::now();
     while relay_status(host, identity) != "listed" {
         if start.elapsed() > WAIT {
@@ -107,7 +107,7 @@ fn wait_registered(app: &mut App) {
 
 /// `dial` until it works (the keeper may be dialling too): the outbound
 /// connection's `conn.up`.
-fn dial_up(from: &mut App, to: &str) -> Value {
+pub fn dial_up(from: &mut App, to: &str) -> Value {
     let start = Instant::now();
     loop {
         let reply = from.request("dial", json!({"identity": to}));
