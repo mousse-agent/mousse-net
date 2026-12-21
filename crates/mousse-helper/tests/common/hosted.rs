@@ -59,6 +59,9 @@ pub struct Fleet {
     pub plus: Arc<PlusStandIn>,
     pub issuer: Arc<TestIssuerStandIn>,
     pub relays: Vec<HostedRelay>,
+    /// Forwarders added with [`Fleet::add_front`]: relay, address, open
+    /// connections.
+    fronts: Vec<(usize, SocketAddr, Arc<AtomicUsize>)>,
     stop: Arc<AtomicBool>,
     bridge: Option<std::thread::JoinHandle<()>>,
 }
@@ -98,6 +101,7 @@ impl Fleet {
             plus,
             issuer,
             relays,
+            fronts: Vec::new(),
             stop,
             bridge: Some(bridge),
         };
@@ -130,6 +134,36 @@ impl Fleet {
     /// open through it, and list it in place of the relay (in the listed
     /// order, unloaded). Before a helper reads the fleet.
     pub fn front(&mut self, i: usize, listed: &[usize]) {
+        let front = self.start_front(i);
+        self.relays[i].front = Some(front);
+        self.list(listed);
+    }
+
+    /// Another counting forwarder in front of relay `i` (see
+    /// [`Fleet::front`]), not listed yet: its number, for
+    /// [`Fleet::list_front`] and [`Fleet::open_through`]. One per computer
+    /// counts each computer's connections apart.
+    pub fn add_front(&mut self, i: usize) -> usize {
+        let (addr, open) = self.start_front(i);
+        self.fronts.push((i, addr, open));
+        self.fronts.len() - 1
+    }
+
+    /// The fleet Plus lists from now on: forwarder `f`'s relay, through
+    /// `f`. A helper keeps the address it read when it chose the relay.
+    pub fn list_front(&self, f: usize) {
+        let (i, addr, _) = &self.fronts[f];
+        let r = &self.relays[*i];
+        self.plus
+            .set_relays(vec![(r.key, "test".to_owned(), vec![addr.to_string()], 0)]);
+    }
+
+    /// Connections open through forwarder `f` ([`Fleet::add_front`]).
+    pub fn open_through(&self, f: usize) -> usize {
+        self.fronts[f].2.load(Ordering::SeqCst)
+    }
+
+    fn start_front(&self, i: usize) -> (SocketAddr, Arc<AtomicUsize>) {
         let target = self.relays[i].addr;
         let open = Arc::new(AtomicUsize::new(0));
         let listener = self
@@ -152,8 +186,7 @@ impl Fleet {
                 }
             }
         });
-        self.relays[i].front = Some((front, open));
-        self.list(listed);
+        (front, open)
     }
 
     /// Connections open through relay `i`'s forwarder ([`Fleet::front`]).

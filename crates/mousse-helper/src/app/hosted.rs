@@ -39,6 +39,14 @@
 //! registration key, a new token and new blocks for the new endpoint,
 //! never the old endpoint's handle, which Plus no longer funds.
 //!
+//! **The end of a link.** When the link ends (signed out here, removed on
+//! the website, or found signed out at a restart) the hosted loop acts at
+//! once: every registration releases what it holds, best effort, and ends,
+//! closing its relay connection; sessions through the hosted relays close;
+//! both files go and the manifest drops the hosted routes. Both files are
+//! bound to the link generation they were made under, so a renewal or
+//! lease write still under way for the ended link lands nowhere.
+//!
 //! **Refusals.** Every admission and renewal is bound to the Plus link
 //! generation the registration was made under: under a later link nothing
 //! is sent. A registration ends for good, without trying again, when Plus
@@ -161,8 +169,16 @@ struct LeasesFile {
     handles: std::collections::BTreeMap<String, LeaseEntry>,
 }
 
-/// Read-change-write steps on the leases file run one at a time.
-static LEASES_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Read-change-write steps on both hosted files, binding them to a link
+/// and removing them, run one at a time.
+static HOSTED_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Whether the files are bound to link generation `gen` now. With
+/// [`HOSTED_IO`] held: a write for a link that ended, or was replaced,
+/// never lands.
+fn bound_to(shared: &Shared, gen: u64) -> bool {
+    guard(&shared.relay.hosted).link == Some(gen)
+}
 
 fn leases_path(shared: &Shared) -> std::path::PathBuf {
     shared.info.state_dir.join(HOSTED_LEASES_FILE)
@@ -175,10 +191,43 @@ fn leases_load(shared: &Shared) -> LeasesFile {
         .unwrap_or_default()
 }
 
-fn leases_update(shared: &Shared, change: impl FnOnce(&mut LeasesFile)) {
-    let _io = LEASES_IO.lock().unwrap_or_else(|e| e.into_inner());
+/// Change the leases file for link generation `gen`; nothing happens once
+/// that link ended or was replaced.
+fn leases_update(shared: &Shared, gen: u64, change: impl FnOnce(&mut LeasesFile)) {
+    #[cfg(debug_assertions)]
+    leases_write_pause_for_tests();
+    let _io = HOSTED_IO.lock().unwrap_or_else(|e| e.into_inner());
+    if !bound_to(shared, gen) {
+        return;
+    }
     let mut file = leases_load(shared);
     change(&mut file);
+    write_leases(shared, file);
+}
+
+/// Debug builds only: a write to the leases file waits here, before it
+/// takes the files' lock, while the file named by
+/// `MOUSSE_HELPER_TEST_LEASES_WRITE_PAUSE` exists (at most 20 s), and says
+/// so by creating `<that file>.reached`. A test ends the link meanwhile.
+#[cfg(debug_assertions)]
+fn leases_write_pause_for_tests() {
+    let Some(marker) = std::env::var_os("MOUSSE_HELPER_TEST_LEASES_WRITE_PAUSE") else {
+        return;
+    };
+    let marker = std::path::PathBuf::from(marker);
+    if !marker.exists() {
+        return;
+    }
+    let mut reached = marker.clone().into_os_string();
+    reached.push(".reached");
+    let _ = std::fs::write(&reached, b"");
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while marker.exists() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn write_leases(shared: &Shared, mut file: LeasesFile) {
     file.version = 1;
     match serde_json::to_vec(&file) {
         Ok(bytes) => {
@@ -203,8 +252,8 @@ fn live_blocks(entry: &LeaseEntry) -> Vec<Block> {
 }
 
 /// Drop `ids` from `salt`'s stored blocks once their `RELEASE` is sent.
-fn forget_released(shared: &Shared, salt: &str, ids: &[[u8; 16]]) {
-    leases_update(shared, |f| {
+fn forget_released(shared: &Shared, gen: u64, salt: &str, ids: &[[u8; 16]]) {
+    leases_update(shared, gen, |f| {
         if let Some(e) = f.handles.get_mut(salt) {
             e.blocks.retain(|h| {
                 unhex(h)
@@ -303,6 +352,9 @@ pub struct Runtime {
     /// The link generation Plus refused as a whole: no hosting until the
     /// link changes.
     suspended: Option<u64>,
+    /// The link generation both files are bound to ([`bind_to_link`]);
+    /// `None` once the link ended ([`end_link`]).
+    link: Option<u64>,
 }
 
 /// A relay's next handle replacement after a refused handle.
@@ -347,7 +399,16 @@ fn load(shared: &Shared) -> HostedFile {
         .unwrap_or_default()
 }
 
-fn save(shared: &Shared, file: &HostedFile) {
+/// Save the hosted file for link generation `gen`; nothing happens once
+/// that link ended or was replaced.
+fn save(shared: &Shared, gen: u64, file: &HostedFile) {
+    let _io = HOSTED_IO.lock().unwrap_or_else(|e| e.into_inner());
+    if bound_to(shared, gen) {
+        write_hosted(shared, file);
+    }
+}
+
+fn write_hosted(shared: &Shared, file: &HostedFile) {
     let mut f = file.clone();
     f.version = 1;
     match serde_json::to_vec(&f) {
@@ -360,18 +421,26 @@ fn save(shared: &Shared, file: &HostedFile) {
     }
 }
 
-/// Start the hosted state over when it was made under another Plus
-/// endpoint than `endpoint` (or names none): the old endpoint's handles,
-/// tokens and blocks are not this link's. Returns whether it started over.
-fn bind_to_link(shared: &Shared, endpoint: &str) -> bool {
+/// Bind both files to the link generation `gen` (endpoint `endpoint`),
+/// if it is still the current link: from then on only that link's runs
+/// write them. Start the hosted state over when it was made under another
+/// Plus endpoint than `endpoint` (or names none): the old endpoint's
+/// handles, tokens and blocks are not this link's. `None`: the link
+/// changed meanwhile, nothing was bound; otherwise whether it started
+/// over.
+fn bind_to_link(shared: &Shared, plus: &Plus, gen: u64, endpoint: &str) -> Option<bool> {
+    let _io = HOSTED_IO.lock().unwrap_or_else(|e| e.into_inner());
+    if plus.link_generation() != Some(gen) {
+        return None;
+    }
+    guard(&shared.relay.hosted).link = Some(gen);
     if cfg!(mousse_control = "hosted-state-outlives-link") {
         // Must-fail control (tests only): a new link reuses the old state.
-        return false;
+        return Some(false);
     }
-    let file = load(shared);
     let mut fresh = false;
-    if file.endpoint.as_deref() != Some(endpoint) {
-        save(
+    if load(shared).endpoint.as_deref() != Some(endpoint) {
+        write_hosted(
             shared,
             &HostedFile {
                 endpoint: Some(endpoint.to_owned()),
@@ -380,26 +449,74 @@ fn bind_to_link(shared: &Shared, endpoint: &str) -> bool {
         );
         fresh = true;
     }
-    {
-        let _io = LEASES_IO.lock().unwrap_or_else(|e| e.into_inner());
-        if leases_load(shared).endpoint.as_deref() != Some(endpoint) {
-            let file = LeasesFile {
+    if leases_load(shared).endpoint.as_deref() != Some(endpoint) {
+        write_leases(
+            shared,
+            LeasesFile {
                 version: 1,
                 endpoint: Some(endpoint.to_owned()),
                 handles: Default::default(),
-            };
-            match serde_json::to_vec(&file) {
-                Ok(bytes) => {
-                    if let Err(e) = write_atomic(&leases_path(shared), &bytes) {
-                        applog::line(format!("hosted relays: saving held blocks failed: {e}"));
-                    }
-                }
-                Err(e) => applog::line(format!("hosted relays: {e}")),
-            }
-            fresh = true;
-        }
+            },
+        );
+        fresh = true;
     }
-    fresh
+    Some(fresh)
+}
+
+/// Every relay (by id) the hosted files name.
+fn named_relays(shared: &Shared) -> HashSet<String> {
+    let mut relays: HashSet<String> = load(shared).relays().map(|r| r.relay.clone()).collect();
+    relays.extend(leases_load(shared).handles.into_values().map(|e| e.relay));
+    relays
+}
+
+/// The link ended: signed out here, removed on the website, or a restart
+/// while signed out. Every registration releases what it holds (best
+/// effort: a live one's lease driver sends `RELEASE` as the link ends) and
+/// ends, closing its relay connection; the sessions through the hosted
+/// relays close; both files go, and the manifest drops the hosted routes.
+/// No write for the ended link lands after this ([`bound_to`]). Cheap when
+/// nothing is left, so it runs on every check while signed out.
+fn end_link(shared: &Arc<Shared>) {
+    let (relays, had) = {
+        let _io = HOSTED_IO.lock().unwrap_or_else(|e| e.into_inner());
+        let relays = named_relays(shared);
+        let mut rt = guard(&shared.relay.hosted);
+        let had = rt.link.take().is_some()
+            || !rt.roles.is_empty()
+            || file_path(shared).exists()
+            || leases_path(shared).exists();
+        rt.refused.clear();
+        rt.replace.clear();
+        rt.suspended = None;
+        drop(rt);
+        // Must-fail control (tests only): the ended link's state stays for
+        // the next link.
+        let keep = cfg!(mousse_control = "hosted-state-outlives-link");
+        for path in [file_path(shared), leases_path(shared)]
+            .into_iter()
+            .filter(|_| !keep)
+        {
+            if let Err(e) = std::fs::remove_file(&path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    applog::line(format!(
+                        "hosted relays: removing {} failed: {e}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        (relays, had)
+    };
+    stop_all(shared);
+    for relay in &relays {
+        super::close_sessions(shared, relay);
+    }
+    if had {
+        applog::line("hosted relays: the Plus link ended, hosting stopped and its files removed");
+        super::rebuild_manifest(shared);
+    }
+    report_hosting(shared);
 }
 
 /// The Plus endpoint this computer is linked as now (hex).
@@ -587,15 +704,32 @@ pub async fn run(shared: Arc<Shared>) {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let wake = guard(&shared.relay.hosted).wake.clone();
     loop {
+        // A link that starts or ends is acted on at once, not at the next
+        // check.
+        let plus = shared.engine.plus().cloned();
+        let link_changes = async {
+            match &plus {
+                Some(p) => match p.link_generation() {
+                    Some(gen) => p.link_ended(gen).await,
+                    None => {
+                        if !p.wait_linked().await {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                },
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             _ = tick.tick() => {}
             () = wake.notified() => {}
+            () = link_changes => {}
         }
         let Some(plus) = shared.engine.plus().cloned() else {
             continue;
         };
         if !plus.is_linked() {
-            stop_all(&shared);
+            end_link(&shared);
             continue;
         }
         step(&shared, &plus).await;
@@ -696,7 +830,7 @@ fn refuse(shared: &Shared, relay: &HostedRelay, salt: &str, gen: u64, kind: Refu
     }
     // Nothing is released with this handle any more. (An old link's
     // handle has no entry in a new link's file; this changes nothing then.)
-    leases_update(shared, |f| {
+    leases_update(shared, gen, |f| {
         f.handles.remove(salt);
     });
 }
@@ -895,10 +1029,18 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
     let endpoint = hex(&endpoint);
     #[cfg(debug_assertions)]
     pause_for_tests("MOUSSE_HELPER_TEST_STEP_PAUSE").await;
-    if bind_to_link(shared, &endpoint) {
-        // A new link: the old link's registrations release and end, and
-        // nothing of their runtime carries over.
+    let old_relays = named_relays(shared);
+    let Some(fresh) = bind_to_link(shared, plus, gen, &endpoint) else {
+        return;
+    };
+    if fresh {
+        // A new link: the old link's registrations release and end, the
+        // sessions through its relays close, and nothing of their runtime
+        // carries over.
         stop_all(shared);
+        for relay in &old_relays {
+            super::close_sessions(shared, relay);
+        }
         let mut rt = guard(&shared.relay.hosted);
         rt.refused.clear();
         rt.replace.clear();
@@ -976,7 +1118,7 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
         relay.old.retain(|o| o.until > t);
     }
     if file != before {
-        save(shared, &file);
+        save(shared, gen, &file);
     }
     ensure_runs(shared, plus, &file, gen);
     super::rebuild_manifest(shared);
@@ -1034,7 +1176,7 @@ fn ensure_runs(shared: &Arc<Shared>, plus: &Arc<Plus>, file: &HostedFile, gen: u
         .collect();
     if !gone.is_empty() {
         let running: HashSet<String> = guard(&shared.relay.hosted).roles.keys().cloned().collect();
-        leases_update(shared, |f| {
+        leases_update(shared, gen, |f| {
             for salt in &gone {
                 if !running.contains(salt) {
                     f.handles.remove(salt);
@@ -1147,25 +1289,25 @@ async fn registration(
         .and_then(|t| unhex(t).ok())
         .and_then(|t| AdmissionToken::parse(&t).ok());
     while let Some(id) = id {
-        // Made under another link: that link's handle, never renewed or
-        // registered again under this one.
-        if plus.link_generation().is_some_and(|now| now != gen) {
-            refuse(
-                &shared,
-                &relay,
-                &salt,
-                gen,
-                Refusal::Stale,
-                "made under an earlier Plus link",
-            );
-            break;
-        }
         let releasing = *role.borrow() == Role::Release;
         let holds = leases_load(&shared)
             .handles
             .get(&salt)
             .is_some_and(|e| !live_blocks(e).is_empty());
         if releasing && !holds {
+            break;
+        }
+        // Its link ended or was replaced: that link's handle, never renewed
+        // or registered again, except to release what it still holds.
+        if !releasing && plus.link_generation() != Some(gen) {
+            refuse(
+                &shared,
+                &relay,
+                &salt,
+                gen,
+                Refusal::Stale,
+                "its Plus link ended",
+            );
             break;
         }
         let t = crate::peer::now_secs();
@@ -1180,7 +1322,7 @@ async fn registration(
                     // A handle admitted: the relay's next refused handle is
                     // replaced at once again.
                     guard(&shared.relay.hosted).replace.remove(&relay.relay);
-                    keep_token(&shared, &relay, &salt, &tk);
+                    keep_token(&shared, gen, &relay, &salt, &tk);
                     token = Some(tk);
                 }
                 Err(e) if refusal(&e).is_some() => {
@@ -1293,8 +1435,8 @@ async fn registration(
 }
 
 /// Keep `token` as `salt`'s last admission token.
-fn keep_token(shared: &Shared, relay: &HostedRelay, salt: &str, token: &AdmissionToken) {
-    leases_update(shared, |f| {
+fn keep_token(shared: &Shared, gen: u64, relay: &HostedRelay, salt: &str, token: &AdmissionToken) {
+    leases_update(shared, gen, |f| {
         let e = f
             .handles
             .entry(salt.to_owned())
@@ -1445,7 +1587,7 @@ async fn hold(
         let salt = salt.to_owned();
         let boot = boot.clone();
         Box::new(move |blocks: Vec<Vec<u8>>| {
-            leases_update(&shared, |f| {
+            leases_update(&shared, gen, |f| {
                 let e = f
                     .handles
                     .entry(salt.clone())
@@ -1510,7 +1652,7 @@ async fn hold(
                 }
                 // Sent: the relay finalizes these, so they are no longer
                 // this handle's to release after a restart.
-                TargetEvent::Released(ids) => forget_released(shared, salt, &ids),
+                TargetEvent::Released(ids) => forget_released(shared, gen, salt, &ids),
             },
             lc = lcmd_rx.recv(), if !lease_done => match lc {
                 Some(RelayCommand::Lease(block)) => {
@@ -1581,7 +1723,7 @@ async fn hold(
                         let _ = cmd_tx.send(TargetCommand::Admit(tk.envelope.clone()));
                         renew_at = tokio::time::Instant::now() + renew_in(&tk);
                         renew_wait = crate::limits::ms(h.plus_retry_first_ms());
-                        keep_token(shared, relay, salt, &tk);
+                        keep_token(shared, gen, relay, salt, &tk);
                         *token = Some(tk);
                     }
                     Err(e) if refusal(&e).is_some() => {
