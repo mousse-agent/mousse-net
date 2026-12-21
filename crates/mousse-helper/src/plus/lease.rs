@@ -480,8 +480,12 @@ pub async fn run(
         adopted: Vec::new(),
         keep: Box::new(|_| {}),
     };
+    let Some(gen) = plus.link_generation() else {
+        return;
+    };
     run_funded(
         plus,
+        gen,
         reg,
         Funding::Full,
         held,
@@ -503,11 +507,13 @@ pub struct HeldBlocks {
     pub keep: Box<dyn Fn(Vec<Vec<u8>>) + Send + Sync>,
 }
 
-/// [`run`], starting with `funding` (a backup, an older handle), with the
-/// blocks held before.
+/// [`run`] for the registration's own link generation `gen`, starting with
+/// `funding` (a backup, an older handle), with the blocks held before.
+/// Under any other link it asks Plus for nothing and ends at once.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_funded(
     plus: Arc<Plus>,
+    gen: u64,
     reg: Registration,
     funding: Funding,
     held: HeldBlocks,
@@ -516,9 +522,9 @@ pub async fn run_funded(
     events: mpsc::UnboundedSender<Json>,
     clock: Arc<dyn mousse_net_io::Clock>,
 ) {
-    let Some(gen) = plus.link_generation() else {
+    if plus.link_generation() != Some(gen) {
         return;
-    };
+    }
     let mut book = Book::new();
     book.set_funding(funding);
     book.adopt(held.adopted);

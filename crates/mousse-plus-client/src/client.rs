@@ -1134,6 +1134,18 @@ impl Plus {
         (!self.is_closed() && matches!(link.state, LinkState::Linked(_))).then_some(link.gen)
     }
 
+    /// The current link in one read: its generation and endpoint, taken
+    /// together so work bound to a link can never pair one link's
+    /// generation with another link's endpoint.
+    pub fn current_link(&self) -> Option<(u64, [u8; 16])> {
+        if self.is_closed() {
+            return None;
+        }
+        self.linked()
+            .ok()
+            .map(|(binding, _)| (binding.gen, binding.endpoint))
+    }
+
     /// Run a local sign-out action only while no linked generation is held.
     pub fn while_unlinked(&self, action: impl FnOnce()) {
         let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());

@@ -885,12 +885,16 @@ async fn probe(shared: &Shared, relays: Vec<FleetRelay>) -> Vec<(FleetRelay, Dur
 /// One pass: the fleet, the primary and backup, rotation and overlaps,
 /// then the registrations that should run.
 async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
-    let Some(endpoint) = plus.endpoint_id().map(|e| hex(&e)) else {
+    // The endpoint (which the files are bound to) and the generation (which
+    // every run started here is bound to) come from one read of the link:
+    // a sign-out and back in between two reads would pair the old link's
+    // handles with the new link.
+    let Some((gen, endpoint)) = plus.current_link() else {
         return;
     };
-    let Some(gen) = plus.link_generation() else {
-        return;
-    };
+    let endpoint = hex(&endpoint);
+    #[cfg(debug_assertions)]
+    pause_for_tests("MOUSSE_HELPER_TEST_STEP_PAUSE").await;
     if bind_to_link(shared, &endpoint) {
         // A new link: the old link's registrations release and end, and
         // nothing of their runtime carries over.
@@ -1340,13 +1344,15 @@ fn status_entry(e: &mousse_net_core::relay::msg::LeaseStatusEntry) -> Option<Sta
     })
 }
 
-/// Debug builds only: a renewal waits here, after its link check and
-/// before it asks Plus, while the file named by
-/// `MOUSSE_HELPER_TEST_RENEW_PAUSE` exists (at most 20 s), and says so by
-/// creating `<that file>.reached`. A test signs out and back in meanwhile.
+/// Debug builds only: wait here while the file named by the variable
+/// `name` exists (at most 20 s), and say so by creating `<that file>.reached`.
+/// A test signs out and back in meanwhile. `MOUSSE_HELPER_TEST_RENEW_PAUSE`
+/// holds a renewal after its link check, before it asks Plus;
+/// `MOUSSE_HELPER_TEST_STEP_PAUSE` holds a hosted check after it read the
+/// link.
 #[cfg(debug_assertions)]
-async fn renew_pause_for_tests() {
-    let Some(marker) = std::env::var_os("MOUSSE_HELPER_TEST_RENEW_PAUSE") else {
+async fn pause_for_tests(name: &str) {
+    let Some(marker) = std::env::var_os(name) else {
         return;
     };
     let marker = std::path::PathBuf::from(marker);
@@ -1450,6 +1456,7 @@ async fn hold(
     };
     tokio::spawn(lease::run_funded(
         plus.clone(),
+        gen,
         reg,
         now_role.funding(),
         lease::HeldBlocks { adopted, keep },
@@ -1558,7 +1565,7 @@ async fn hold(
                 let tx = renewed_tx.clone();
                 tokio::spawn(async move {
                     #[cfg(debug_assertions)]
-                    renew_pause_for_tests().await;
+                    pause_for_tests("MOUSSE_HELPER_TEST_RENEW_PAUSE").await;
                     // Bound to the registration's link: after a sign-out
                     // and back in meanwhile, nothing goes to Plus.
                     let _ = tx.send(plus.admission_for(gen, &relay_id, &key).await);

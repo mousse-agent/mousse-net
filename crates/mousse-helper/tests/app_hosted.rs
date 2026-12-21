@@ -801,3 +801,55 @@ fn plus_hosted_a_refused_handle_is_replaced_without_waiting_for_the_check() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// A hosted check that read the link just before the computer signed out
+/// and back in pairs nothing of the old link with the new one: no
+/// admission goes out for the old handle. (Reading the endpoint and the
+/// generation apart, a check paused between the two reads paired the old
+/// stored handle with the new link and asked Plus for it.)
+#[test]
+fn plus_hosted_a_check_across_signing_in_again_asks_nothing_for_the_old_handle() {
+    let fleet = Fleet::start(1);
+    fleet.plus.set_admission_secs(4);
+    let a_end = Endpoint::init("hrca");
+    let mut a = funded_host(&fleet, &a_end, &[], &[]);
+    let funded = Instant::now();
+    let old_handle = fleet.handles_on(0)[0];
+    let old = fleet.plus.linked_endpoints()[0];
+    // Restarted, its first check stops after reading the link: nothing of
+    // the old link runs yet.
+    a.kill();
+    let marker = a_end.dir.with_extension("step-pause");
+    let reached = a_end.dir.with_extension("step-pause.reached");
+    std::fs::write(&marker, b"").unwrap();
+    let raw = [("MOUSSE_HELPER_TEST_STEP_PAUSE", marker.as_path())];
+    let mut a = app_raw(&a_end, "hostA", &fleet.plus.url(), &raw, &[]);
+    let start = Instant::now();
+    while !reached.exists() {
+        assert!(start.elapsed() < WAIT, "no check reached the pause");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Signed out and back in while the check waits.
+    a.call("plus.unlink", json!({}));
+    a.event("plus.link", |m| m["state"] == "unlinked");
+    link(&mut a, &fleet);
+    fleet.until("the host linked again", |f| {
+        f.plus.linked_endpoints().len() == 1 && f.plus.linked_endpoints()[0] != old
+    });
+    let new = fleet.plus.linked_endpoints()[0];
+    // The old handle's kept token has expired: a registration of it under
+    // the new link would ask Plus for one at once.
+    std::thread::sleep((funded + Duration::from_secs(5)).saturating_duration_since(Instant::now()));
+    let resumed = Instant::now();
+    std::fs::remove_file(&marker).unwrap();
+    // Hosting goes on under the new link, with a handle of its own.
+    fleet.until("a handle admitted for the new endpoint", |f| {
+        f.plus.handle_owners().iter().any(|(_, ep)| *ep == new)
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        admissions_for(&fleet, old_handle, resumed),
+        0,
+        "the old handle was asked for under the new link"
+    );
+}

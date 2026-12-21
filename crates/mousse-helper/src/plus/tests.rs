@@ -299,8 +299,10 @@ async fn release_all_leaves_the_kept_blocks_for_the_registration_to_clear_once_s
     let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
     let kept = Arc::new(std::sync::Mutex::new(Vec::<Vec<Vec<u8>>>::new()));
     let sink = kept.clone();
+    let gen = plus.link_generation().unwrap();
     tokio::spawn(lease::run_funded(
         plus.clone(),
+        gen,
         r.reg,
         lease::Funding::Full,
         lease::HeldBlocks {
