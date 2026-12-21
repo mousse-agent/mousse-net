@@ -388,18 +388,32 @@ pub struct PairingRoute {
 }
 
 /// External side effects executed idempotently while replaying an
-/// [`UnpairIntent`]. Returning `Err` simulates or reports a failure before the
-/// corresponding checkpoint advances, leaving the intent durable on disk.
+/// [`UnpairIntent`]. Every callback receives the held [`PeerStateLock`] so
+/// cleanup that touches `ApprovalStore` or `CompletionStore` reuses the lock
+/// instead of re-acquiring `peers.lock`. Returning `Err` simulates or reports
+/// a failure before the corresponding checkpoint advances, leaving the intent
+/// durable on disk.
 pub trait UnpairEffects {
-    fn void_joins_and_completions(&mut self, identity: &str, peer_gen: u64) -> Result<(), String>;
+    fn void_joins_and_completions(
+        &mut self,
+        held: &PeerStateLock<'_>,
+        identity: &str,
+        peer_gen: u64,
+    ) -> Result<(), String>;
     fn close_connections(
         &mut self,
+        held: &PeerStateLock<'_>,
         identity: &str,
         local_grant_id: Option<u64>,
         block: bool,
     ) -> Result<(), String>;
-    fn revoke_grant(&mut self, identity: &str, local_grant_id: Option<u64>) -> Result<(), String>;
-    fn write_denial(&mut self, identity: &str) -> Result<(), String>;
+    fn revoke_grant(
+        &mut self,
+        held: &PeerStateLock<'_>,
+        identity: &str,
+        local_grant_id: Option<u64>,
+    ) -> Result<(), String>;
+    fn write_denial(&mut self, held: &PeerStateLock<'_>, identity: &str) -> Result<(), String>;
     /// Whether an active account source still authorizes this peer after a
     /// non-blocking local unpair (used by Slice 1b).
     fn account_source_survives(&self, _identity: &str) -> bool {
@@ -1330,7 +1344,7 @@ impl PeerStateStore {
         let mut step = intent.step;
 
         if step < UnpairStep::Fenced {
-            effects.void_joins_and_completions(identity, start_peer_gen)?;
+            effects.void_joins_and_completions(&guard, identity, start_peer_gen)?;
             step = UnpairStep::Fenced;
             if let Some(i) = peers[idx].unpair_intent.as_mut() {
                 i.step = step;
@@ -1339,7 +1353,7 @@ impl PeerStateStore {
                 .map_err(|e| e.to_string())?;
         }
         if step < UnpairStep::ConnectionsClosed {
-            effects.close_connections(identity, local_grant_id, block)?;
+            effects.close_connections(&guard, identity, local_grant_id, block)?;
             step = UnpairStep::ConnectionsClosed;
             if let Some(i) = peers[idx].unpair_intent.as_mut() {
                 i.step = step;
@@ -1348,7 +1362,7 @@ impl PeerStateStore {
                 .map_err(|e| e.to_string())?;
         }
         if step < UnpairStep::GrantRevoked {
-            effects.revoke_grant(identity, local_grant_id)?;
+            effects.revoke_grant(&guard, identity, local_grant_id)?;
             step = UnpairStep::GrantRevoked;
             if let Some(i) = peers[idx].unpair_intent.as_mut() {
                 i.step = step;
@@ -1357,7 +1371,7 @@ impl PeerStateStore {
                 .map_err(|e| e.to_string())?;
         }
         if block && step < UnpairStep::DenialWritten {
-            effects.write_denial(identity)?;
+            effects.write_denial(&guard, identity)?;
             step = UnpairStep::DenialWritten;
             if let Some(i) = peers[idx].unpair_intent.as_mut() {
                 i.step = step;
@@ -1721,7 +1735,12 @@ mod tests {
     }
 
     impl UnpairEffects for RecordingEffects {
-        fn void_joins_and_completions(&mut self, _id: &str, _gen: u64) -> Result<(), String> {
+        fn void_joins_and_completions(
+            &mut self,
+            _held: &PeerStateLock<'_>,
+            _id: &str,
+            _gen: u64,
+        ) -> Result<(), String> {
             if self.fail_at == Some(UnpairStep::Fenced) {
                 return Err("crash before Fenced".into());
             }
@@ -1731,6 +1750,7 @@ mod tests {
 
         fn close_connections(
             &mut self,
+            _held: &PeerStateLock<'_>,
             _id: &str,
             _grant: Option<u64>,
             _block: bool,
@@ -1742,7 +1762,12 @@ mod tests {
             Ok(())
         }
 
-        fn revoke_grant(&mut self, _id: &str, _grant: Option<u64>) -> Result<(), String> {
+        fn revoke_grant(
+            &mut self,
+            _held: &PeerStateLock<'_>,
+            _id: &str,
+            _grant: Option<u64>,
+        ) -> Result<(), String> {
             if self.fail_at == Some(UnpairStep::GrantRevoked) {
                 return Err("crash before GrantRevoked".into());
             }
@@ -1750,7 +1775,7 @@ mod tests {
             Ok(())
         }
 
-        fn write_denial(&mut self, _id: &str) -> Result<(), String> {
+        fn write_denial(&mut self, _held: &PeerStateLock<'_>, _id: &str) -> Result<(), String> {
             if self.fail_at == Some(UnpairStep::DenialWritten) {
                 return Err("crash before DenialWritten".into());
             }
@@ -2663,11 +2688,17 @@ mod tests {
             closed_new_conn: Arc<AtomicBool>,
         }
         impl UnpairEffects for PausingCloseEffects {
-            fn void_joins_and_completions(&mut self, _id: &str, _gen: u64) -> Result<(), String> {
+            fn void_joins_and_completions(
+                &mut self,
+                _held: &PeerStateLock<'_>,
+                _id: &str,
+                _gen: u64,
+            ) -> Result<(), String> {
                 Ok(())
             }
             fn close_connections(
                 &mut self,
+                _held: &PeerStateLock<'_>,
                 _id: &str,
                 _grant: Option<u64>,
                 _block: bool,
@@ -2679,10 +2710,15 @@ mod tests {
                 }
                 Ok(())
             }
-            fn revoke_grant(&mut self, _id: &str, _grant: Option<u64>) -> Result<(), String> {
+            fn revoke_grant(
+                &mut self,
+                _held: &PeerStateLock<'_>,
+                _id: &str,
+                _grant: Option<u64>,
+            ) -> Result<(), String> {
                 Ok(())
             }
-            fn write_denial(&mut self, _id: &str) -> Result<(), String> {
+            fn write_denial(&mut self, _held: &PeerStateLock<'_>, _id: &str) -> Result<(), String> {
                 Ok(())
             }
         }
@@ -3444,6 +3480,158 @@ mod tests {
         assert!(done.unpair_intent.is_none());
         assert!(done.peer_gen > pending.peer_gen);
         assert_eq!(done.dialable_routes().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_unpair_approval_cleanup_reuses_held_lock_without_deadlock() {
+        use crate::store::{
+            Approval, ApprovalStore, CompletionRecord, PeerRecord, APPROVAL_SOURCE_REMOVED,
+            APPROVAL_SOURCE_TICKET, COMPLETION_PAIRED,
+        };
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct ApprovalCleanupEffects {
+            dir: PathBuf,
+            dropped_tickets: Vec<[u8; 32]>,
+        }
+        impl UnpairEffects for ApprovalCleanupEffects {
+            fn void_joins_and_completions(
+                &mut self,
+                held: &PeerStateLock<'_>,
+                identity: &str,
+                _peer_gen: u64,
+            ) -> Result<(), String> {
+                ApprovalStore::in_dir(&self.dir)
+                    .remove_identity(held, identity)
+                    .map_err(|e| e.to_string())?;
+                self.dropped_tickets = CompletionStore::in_dir(&self.dir)
+                    .remove_naming(held, identity)
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            }
+            fn close_connections(
+                &mut self,
+                _held: &PeerStateLock<'_>,
+                _id: &str,
+                _grant: Option<u64>,
+                _block: bool,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn revoke_grant(
+                &mut self,
+                _held: &PeerStateLock<'_>,
+                _id: &str,
+                _grant: Option<u64>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn write_denial(&mut self, _held: &PeerStateLock<'_>, _id: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir = temp_dir("unpair-approval-lock");
+        let store = PeerStateStore::in_dir(&dir);
+        let id = peer_hex(0xf7);
+        let other_id = peer_hex(0xf8);
+
+        store
+            .pair_peer(&id, Some("acct".into()), WaySet::ALL, 0, Some(1), None, 10)
+            .unwrap();
+
+        let approvals = ApprovalStore::in_dir(&dir);
+        let peer_store = crate::store::PeerStore::in_dir(&dir);
+        let held_seed = peer_store.lock().unwrap();
+        approvals
+            .add(
+                &held_seed,
+                &[
+                    Approval {
+                        identity: id.clone(),
+                        destination: "tcp://192.168.0.9:38753".into(),
+                        source: APPROVAL_SOURCE_TICKET.into(),
+                        at: 10,
+                    },
+                    Approval {
+                        identity: id.clone(),
+                        destination: "tcp://100.89.0.1:38753".into(),
+                        source: APPROVAL_SOURCE_REMOVED.into(),
+                        at: 11,
+                    },
+                    Approval {
+                        identity: other_id.clone(),
+                        destination: "tcp://192.168.0.20:38753".into(),
+                        source: APPROVAL_SOURCE_TICKET.into(),
+                        at: 12,
+                    },
+                ],
+            )
+            .unwrap();
+        drop(held_seed);
+
+        let make_done = |ticket: [u8; 32], host_id: &str| CompletionRecord {
+            ticket_hash: hex(&ticket),
+            host_identity: host_id.to_owned(),
+            outcome: COMPLETION_PAIRED.into(),
+            peer: PeerRecord {
+                name: "acct".into(),
+                identity: host_id.to_owned(),
+                role: "owner".into(),
+                routes: vec![],
+                last_route: None,
+                addresses: vec![],
+                offered: vec![],
+                paired_at: 10,
+            },
+            approvals: vec![],
+            expires_at: 1_000,
+            at: 10,
+            relay: None,
+        };
+        let t_target = [0x33u8; 32];
+        let t_other = [0x44u8; 32];
+        let completions = CompletionStore::in_dir(&dir);
+        completions.save(&make_done(t_target, &id)).unwrap();
+        completions.save(&make_done(t_other, &other_id)).unwrap();
+
+        store.begin_unpair(&id, Some(4), false, 20).unwrap();
+
+        // Run under a bounded timeout so any lock re-entry fails fast instead of hanging.
+        let (done_tx, done_rx) = mpsc::channel();
+        let store_run = store.clone();
+        let dir_run = dir.clone();
+        let id_run = id.clone();
+        std::thread::spawn(move || {
+            let mut fx = ApprovalCleanupEffects {
+                dir: dir_run,
+                dropped_tickets: Vec::new(),
+            };
+            let out = store_run.replay_unpair(&id_run, &mut fx);
+            let _ = done_tx.send((out, fx.dropped_tickets));
+        });
+
+        let (result, dropped_tickets) = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("replay_unpair must not deadlock on peers.lock during approval cleanup");
+        let finished = result.unwrap();
+        assert!(finished.is_tombstone_only());
+        assert!(finished.unpair_intent.is_none());
+        assert_eq!(dropped_tickets, vec![t_target]);
+
+        let remaining_approvals = approvals.load().unwrap();
+        assert!(!remaining_approvals
+            .iter()
+            .any(|a| a.identity == id && a.source == APPROVAL_SOURCE_TICKET));
+        assert!(remaining_approvals
+            .iter()
+            .any(|a| a.identity == id && a.source == APPROVAL_SOURCE_REMOVED));
+        assert!(remaining_approvals.iter().any(|a| a.identity == other_id));
+        assert!(completions.load(&t_target).unwrap().is_none());
+        assert!(completions.load(&t_other).unwrap().is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }
