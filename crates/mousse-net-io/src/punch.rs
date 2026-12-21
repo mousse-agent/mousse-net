@@ -558,10 +558,13 @@ struct Hooks {
     /// its delay (normally one, at once).
     before_connect: Option<Box<dyn FnMut(SocketAddr) -> Vec<Duration> + Send>>,
     /// Caller: how long the next tuple's authorization answer is held back
-    /// (after its `HELLO` went out and the host answered).
+    /// (after its `HELLO` went out and the host answered). Debug builds
+    /// only.
+    #[cfg(any(test, debug_assertions))]
     stall_authorization: Option<Box<dyn FnMut() -> Option<Duration> + Send>>,
     /// Caller: how long the next tuple's `HELLO` is held back after its
-    /// handshakes passed.
+    /// handshakes passed. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
     hold_hello: Option<Box<dyn FnMut() -> Option<Duration> + Send>>,
     /// Host: runs under the host lock right after a tuple claimed its
     /// attempt, before its gate goes in.
@@ -1356,6 +1359,14 @@ impl Puncher {
         lock(&self.hooks).before_retire = Some(Box::new(hook));
     }
 
+    /// Tests: take every armed tuple's place, as another handshake from it
+    /// would; held until the returned holds drop. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn occupy_armed_tuples_for_tests(&self) -> Vec<SourceHold> {
+        self.admission.hold_armed_for_tests()
+    }
+
     /// Tests: tuples holding a QUIC admission place now. Debug builds only.
     #[cfg(any(test, debug_assertions))]
     #[doc(hidden)]
@@ -2043,9 +2054,16 @@ impl Puncher {
                                 {
                                     return false;
                                 }
+                                // The tuple's place first: while another
+                                // handshake from it holds it, this
+                                // connection registers nothing and claims
+                                // nothing (fail closed).
+                                let Some(held) = this.admission.hold(source) else {
+                                    return false;
+                                };
                                 let claimed = claim(&live, this.now(), until);
                                 if claimed {
-                                    *lock(&rehold) = this.admission.hold(source);
+                                    *lock(&rehold) = Some(held);
                                     if let Some(hook) = lock(&this.hooks).after_claim.as_mut() {
                                         hook();
                                     }
@@ -2386,26 +2404,30 @@ impl Puncher {
                     // tuple, and it has no other. It is cut short only
                     // when another tuple is waiting (see the select).
                     let wait = Duration::from_millis(left);
-                    let stall = lock(&self.hooks)
-                        .stall_authorization
-                        .as_mut()
-                        .and_then(|hook| hook());
-                    let hold_hello = lock(&self.hooks)
-                        .hold_hello
-                        .as_mut()
-                        .and_then(|hook| hook());
+                    // Test hooks (debug builds only): hold back the
+                    // tuple's `HELLO`, or the host's answer after it came.
+                    #[cfg(any(test, debug_assertions))]
+                    let (hold_hello, stall) = {
+                        let mut hooks = lock(&self.hooks);
+                        let hold = hooks.hold_hello.as_mut().and_then(|hook| hook());
+                        let stall = hooks.stall_authorization.as_mut().and_then(|hook| hook());
+                        (hold, stall)
+                    };
                     let caller = caller.clone();
                     let f: Authorizing = Box::pin(async move {
                         tokio::time::timeout(wait, async move {
-                            if let Some(hold) = hold_hello {
-                                tokio::time::sleep(hold).await;
+                            #[cfg(any(test, debug_assertions))]
+                            {
+                                if let Some(hold) = hold_hello {
+                                    tokio::time::sleep(hold).await;
+                                }
                             }
-                            // The host's answer is held back after it came
-                            // (its `HELLO` went out at once, as a real
-                            // caller's does).
                             let answer = caller.dial_passed(passed).await;
-                            if let Some(stall) = stall {
-                                tokio::time::sleep(stall).await;
+                            #[cfg(any(test, debug_assertions))]
+                            {
+                                if let Some(stall) = stall {
+                                    tokio::time::sleep(stall).await;
+                                }
                             }
                             answer
                         })

@@ -188,6 +188,15 @@ impl<A: Clone + Send + 'static> Admission<A> {
         })
     }
 
+    /// Tests: hold every armed source's place that is free now, as
+    /// handshakes from each would. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn hold_armed_for_tests(&self) -> Vec<SourceHold> {
+        let sources: Vec<SocketAddr> = self.lock().armed.keys().copied().collect();
+        sources.into_iter().filter_map(|s| self.hold(s)).collect()
+    }
+
     /// Tuples holding a place now.
     pub fn busy(&self) -> usize {
         self.lock().busy.len()

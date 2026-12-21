@@ -730,6 +730,41 @@ async fn a_path_ready_after_the_deadline_is_not_registered() {
     s.host.stop().await;
 }
 
+/// A connection whose `HELLO` arrives while another handshake from its
+/// tuple holds the tuple's place registers nothing and claims nothing: it
+/// fails closed, and with no other connection the attempt is not won.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registration_without_the_tuples_place_fails_closed() {
+    let s = setup().await;
+    let held: Arc<std::sync::Mutex<Vec<mousse_net_io::quic::SourceHold>>> = Arc::default();
+    let tried = Arc::new(AtomicUsize::new(0));
+    let (p, h, t) = (Arc::downgrade(&s.host_punch), held.clone(), tried.clone());
+    s.host_punch.set_before_register_hook(move || {
+        t.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Another handshake from the tuple came in meanwhile.
+        if let Some(punch) = p.upgrade() {
+            h.lock()
+                .unwrap()
+                .extend(punch.occupy_armed_tuples_for_tests());
+        }
+    });
+    let result = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await;
+    assert!(
+        tried.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "no registration was tried"
+    );
+    assert!(
+        result.is_err(),
+        "a path registered while another handshake held its tuple"
+    );
+    s.host.stop().await;
+}
+
 /// The won tuple keeps its admission place until its attempt retired, so
 /// no second handshake from it can be admitted in between.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
