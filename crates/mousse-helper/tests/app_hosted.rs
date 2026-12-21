@@ -542,3 +542,165 @@ fn plus_hosted_a_new_link_gets_its_own_handle_blocks_and_mailbox() {
     let up = dial_up(&mut b, &host);
     assert_eq!(up["route"]["kind"], "relay", "{up}");
 }
+
+/// The hosted relays' check runs every 30 s by default, so a link's end
+/// reaches a registration's lease driver long before the check sees it.
+/// 3 s keeps that order here.
+const SLOW_CHECK: [(&str, &str); 1] = [("VIA_RELAY_CHECK_MS", "3000")];
+
+/// How many admission requests named `handle` since `since`.
+fn admissions_for(fleet: &Fleet, handle: [u8; 32], since: Instant) -> usize {
+    fleet
+        .plus
+        .admission_requests()
+        .iter()
+        .filter(|(h, at)| *h == handle && *at >= since)
+        .count()
+}
+
+/// Plus answers a renewal with `handle_taken` (the handle is another
+/// endpoint's): asking again cannot help, so the registration asks once,
+/// ends, and the relay gets a new handle. (It used to ask again about once
+/// a second for as long as the helper ran.)
+#[test]
+fn plus_hosted_a_renewal_refused_with_handle_taken_is_not_asked_again() {
+    let mut fleet = Fleet::start(1);
+    fleet.front(0, &[0]);
+    // Renewals come halfway through a token's window: after 2 s.
+    fleet.plus.set_admission_secs(4);
+    let a_end = Endpoint::init("hrta");
+    let _a = funded_host(&fleet, &a_end, &[], &[]);
+    let taken = fleet.handles_on(0)[0];
+    let since = Instant::now();
+    fleet.plus.give_handle(taken, [7; 16]);
+    fleet.until("the renewal refused", |f| {
+        admissions_for(f, taken, since) >= 1
+    });
+    // Retries came every PLUS_RETRY_FIRST_MS (100 ms here) before.
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(
+        admissions_for(&fleet, taken, since),
+        1,
+        "the refused handle was asked for again"
+    );
+    fleet.until("a new handle admitted for the relay", |f| {
+        f.handles_on(0).iter().any(|h| *h != taken)
+    });
+    // The refused registration's connection closed; the new one is open.
+    fleet.until("one registration connection open", |f| f.open_on(0) == 1);
+    let log = std::fs::read_to_string(a_end.dir.join("helper.log")).unwrap();
+    assert_eq!(log.matches("ended for good").count(), 1, "{log}");
+}
+
+/// The computer is removed on the website. Its hosted registration ends
+/// at once and closes its relay connection, well before its token's window
+/// ends, and is not renewed. (It used to keep the connection until the
+/// relay closed it at the end of the window, trying to renew once a second
+/// with "this device is not signed in to Plus".)
+#[test]
+fn plus_hosted_removed_on_the_website_ends_the_registration_and_its_connections() {
+    let mut fleet = Fleet::start(1);
+    fleet.front(0, &[0]);
+    // A 20 s window: the renewal is due 10 s after the token came, and the
+    // relay keeps an unfunded registration until the window ends.
+    fleet.plus.set_admission_secs(20);
+    let a_end = Endpoint::init("hrsa");
+    let a = funded_host(&fleet, &a_end, &[], &SLOW_CHECK);
+    let funded = Instant::now();
+    assert!(
+        fleet.open_on(0) >= 1,
+        "the registration goes through the front"
+    );
+    let linked = fleet.plus.linked_endpoints();
+    assert_eq!(linked.len(), 1);
+    fleet.plus.unlink_endpoint(linked[0]);
+    a.event("plus.link", |m| m["state"] == "unlinked");
+    let unlinked = Instant::now();
+    while fleet.open_on(0) != 0 {
+        assert!(
+            unlinked.elapsed() < Duration::from_secs(8),
+            "the relay connection stayed open after the sign-out"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Past the renewal time: no renewal tried, no connection back.
+    std::thread::sleep(
+        (funded + Duration::from_secs(12)).saturating_duration_since(Instant::now()),
+    );
+    assert_eq!(fleet.open_on(0), 0, "a relay connection came back");
+    let log = std::fs::read_to_string(a_end.dir.join("helper.log")).unwrap();
+    let renewals = log.matches("renewing the token failed").count();
+    assert!(renewals <= 1, "{renewals} failed renewals:\n{log}");
+}
+
+/// A renewal that fails for a while (Plus answers `internal`) is retried
+/// with a growing wait, not at a fixed one.
+#[test]
+fn plus_hosted_a_failing_renewal_backs_off() {
+    let fleet = Fleet::start(1);
+    fleet.plus.set_admission_secs(4);
+    let a_end = Endpoint::init("hrba");
+    let _a = funded_host(&fleet, &a_end, &[], &[]);
+    let path = "/v1/relay-admission";
+    let since = Instant::now();
+    fleet.plus.refuse_path(path, Some("internal"));
+    let tries = |f: &Fleet| -> Vec<Instant> {
+        f.plus
+            .request_times(path)
+            .into_iter()
+            .filter(|at| *at >= since)
+            .collect()
+    };
+    fleet.until("the renewal failed", |f| !tries(f).is_empty());
+    // From 100 ms (PLUS_RETRY_FIRST_MS here), doubling: about 6 tries in
+    // 4 s, where a fixed 100 ms wait makes about 40.
+    std::thread::sleep(Duration::from_secs(4));
+    let times = tries(&fleet);
+    assert!(
+        times.len() >= 3,
+        "too few retries to see a wait: {}",
+        times.len()
+    );
+    assert!(times.len() <= 8, "{} renewals in about 4 s", times.len());
+    let gaps: Vec<Duration> = times.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(
+        *gaps.last().unwrap() >= gaps[0] * 3,
+        "the wait did not grow: {gaps:?}"
+    );
+}
+
+/// Signed out and back in (a new endpoint): the old link's registration is
+/// never renewed under the new link. (It stayed up, and once its renewal
+/// was due Plus answered each try with `handle_taken`, about once a
+/// second.)
+#[test]
+fn plus_hosted_after_signing_in_again_the_old_registration_is_not_renewed() {
+    let fleet = Fleet::start(1);
+    // The old token's renewal is due 10 s after it came.
+    fleet.plus.set_admission_secs(20);
+    let a_end = Endpoint::init("hrna");
+    let mut a = funded_host(&fleet, &a_end, &[], &SLOW_CHECK);
+    let funded = Instant::now();
+    let old_handle = fleet.handles_on(0)[0];
+    let old = fleet.plus.linked_endpoints()[0];
+    a.call("plus.unlink", json!({}));
+    a.event("plus.link", |m| m["state"] == "unlinked");
+    let relinked = Instant::now();
+    link(&mut a, &fleet);
+    fleet.until("the host linked again", |f| {
+        f.plus.linked_endpoints().len() == 1 && f.plus.linked_endpoints()[0] != old
+    });
+    let new = fleet.plus.linked_endpoints()[0];
+    fleet.until("a handle admitted for the new endpoint", |f| {
+        f.plus.handle_owners().iter().any(|(_, ep)| *ep == new)
+    });
+    // Past the old token's renewal time.
+    std::thread::sleep(
+        (funded + Duration::from_secs(13)).saturating_duration_since(Instant::now()),
+    );
+    assert_eq!(
+        admissions_for(&fleet, old_handle, relinked),
+        0,
+        "the old link's handle was renewed under the new link"
+    );
+}

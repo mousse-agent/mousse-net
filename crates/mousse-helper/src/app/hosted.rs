@@ -39,6 +39,16 @@
 //! registration key, a new token and new blocks for the new endpoint,
 //! never the old endpoint's handle, which Plus no longer funds.
 //!
+//! **Refusals.** A registration ends for good, without trying again, when
+//! Plus refuses its handle for good (`handle_taken`, `revoked`, or this
+//! endpoint signed out or unlinked), or when this computer is now linked
+//! as another endpoint than the one the registration was made under. It
+//! stops renewing, closes its relay connection, and its handle and held
+//! blocks are forgotten; a current handle is replaced by a new one at the
+//! next check. Other renewal failures retry from
+//! `MOUSSE_NET_PLUS_RETRY_FIRST_MS`, doubling up to
+//! `MOUSSE_NET_PLUS_RETRY_MAX_MS` (or Plus's own `retry after`, if longer).
+//!
 //! **Directory slots (§B.12).** A caller whose routes all fail reads the
 //! host's directory slot (at most once per `MOUSSE_NET_PLUS_SLOT_READ_SECS`)
 //! and keeps the manifest in it if the pinned host signed it and it is
@@ -280,6 +290,10 @@ pub struct Runtime {
     slot_reads: HashMap<String, u64>,
     /// Runs the next step at once (a registration dropped).
     wake: Arc<tokio::sync::Notify>,
+    /// Salts whose handle Plus refused for good, or whose registration
+    /// belonged to another link: never run again. A current one gets a new
+    /// salt at the next step.
+    refused: HashSet<String>,
 }
 
 /// Tell the Plus client whether a hosted registration is live (`plus.status`
@@ -579,6 +593,39 @@ fn stop_all(shared: &Shared) {
     rt.fleet_at = None;
 }
 
+/// Whether Plus refused a registration's handle for good: the handle is
+/// another endpoint's, or this endpoint is signed out, unlinked or revoked.
+/// Asking again cannot help, so the registration ends.
+fn refused_for_good(e: &Failure) -> bool {
+    e.is_signed_out()
+        || matches!(e, Failure::Plus(p) if matches!(p.code.as_str(), "handle_taken" | "unlinked" | "revoked"))
+}
+
+/// End `salt`'s registration for good (Plus refused it, or it belongs to
+/// another link): it never runs again, and its handle and held blocks are
+/// forgotten. Logged once, here.
+fn refuse(shared: &Shared, relay: &HostedRelay, salt: &str, why: &str) {
+    applog::line(format!(
+        "hosted relay: registration on relay {} ended for good: {why}",
+        &relay.relay[..relay.relay.len().min(8)]
+    ));
+    guard(&shared.relay.hosted).refused.insert(salt.to_owned());
+    // Nothing is released with this handle any more. (An old link's
+    // handle has no entry in a new link's file; this changes nothing then.)
+    leases_update(shared, |f| {
+        f.handles.remove(salt);
+    });
+}
+
+/// The next wait after a failed renewal: Plus's `retry after` or `wait`,
+/// whichever is longer; `wait` doubles up to `MOUSSE_NET_PLUS_RETRY_MAX_MS`.
+fn renew_backoff(e: &Failure, wait: &mut Duration) -> Duration {
+    let longest = crate::limits::ms(limits().plus_retry_max_ms());
+    let now = *wait;
+    *wait = (*wait * 2).min(longest);
+    e.retry_after().map_or(now, |after| after.max(now))
+}
+
 async fn read_fleet(shared: &Shared, plus: &Plus) {
     let t = now();
     let due = {
@@ -761,6 +808,7 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
         // A new link: the old link's registrations release and end, and
         // nothing of their runtime carries over.
         stop_all(shared);
+        guard(&shared.relay.hosted).refused.clear();
         applog::line("hosted relays: a new Plus link, starting over");
         // The mailbox is the link's too: sync it now, not at the next poll.
         shared.engine.mail_kick();
@@ -787,9 +835,17 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
         let timed = probe(shared, chosen.to_probe).await;
         place(&mut file, timed, t);
     }
+    let refused = guard(&shared.relay.hosted).refused.clone();
     // Keep stored endpoints and region in step with the refreshed fleet.
     for relay in file.primary.iter_mut().chain(file.backup.iter_mut()) {
         sync_endpoints(relay, &fleet);
+        // A handle Plus refused for good is dropped, not kept in an
+        // overlap: the relay gets a new one.
+        if refused.contains(&relay.salt) {
+            relay.salt = new_salt();
+            relay.since = t;
+        }
+        relay.old.retain(|o| !refused.contains(&o.salt));
         // Rotation, and the end of old handles' overlaps.
         if t >= relay.since.saturating_add(h.handle_rotate_secs()) {
             let old = std::mem::replace(&mut relay.salt, new_salt());
@@ -806,7 +862,7 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
     if file != before {
         save(shared, &file);
     }
-    ensure_runs(shared, plus, &file);
+    ensure_runs(shared, plus, &file, &endpoint);
     super::rebuild_manifest(shared);
     report_hosting(shared);
 }
@@ -845,7 +901,7 @@ fn wanted_roles(file: &HostedFile, others_hold: bool) -> Vec<(HostedRelay, Strin
 /// primary nor backup any more, an old handle after its overlap, also from
 /// before a restart) registers to `RELEASE` them; any other run no longer
 /// wanted releases and ends.
-fn ensure_runs(shared: &Arc<Shared>, plus: &Arc<Plus>, file: &HostedFile) {
+fn ensure_runs(shared: &Arc<Shared>, plus: &Arc<Plus>, file: &HostedFile, endpoint: &str) {
     let leases = leases_load(shared);
     let others_hold = leases
         .handles
@@ -901,13 +957,13 @@ fn ensure_runs(shared: &Arc<Shared>, plus: &Arc<Plus>, file: &HostedFile) {
             }
         }
         for (relay, salt, role) in wanted {
-            if !rt.roles.contains_key(&salt) {
+            if !rt.roles.contains_key(&salt) && !rt.refused.contains(&salt) {
                 start.push((relay, salt, role));
             }
         }
     }
     for (relay, salt, role) in start {
-        start_run(shared, plus, &relay, salt, role);
+        start_run(shared, plus, &relay, salt, role, endpoint);
     }
 }
 
@@ -917,6 +973,7 @@ fn start_run(
     relay: &HostedRelay,
     salt: String,
     role: Role,
+    endpoint: &str,
 ) {
     let Ok(key) = registration_key(shared, &salt) else {
         return;
@@ -929,6 +986,7 @@ fn start_run(
         relay.clone(),
         salt.clone(),
         key,
+        endpoint.to_owned(),
         role_rx,
         commands_rx,
     ));
@@ -945,14 +1003,17 @@ fn start_run(
         .insert(salt, (relay.relay.clone(), role_tx));
 }
 
-/// One hosted registration (one key on one relay), kept up until it
-/// releases or its role sender goes.
+/// One hosted registration (one key on one relay, made under the Plus
+/// endpoint `endpoint`), kept up until it releases, its role sender goes,
+/// or it ends for good ([`refuse`]).
+#[allow(clippy::too_many_arguments)]
 async fn registration(
     shared: Arc<Shared>,
     plus: Arc<Plus>,
     mut relay: HostedRelay,
     salt: String,
     key: SoftwareKey,
+    endpoint: String,
     mut role: watch::Receiver<Role>,
     mut commands: mpsc::UnboundedReceiver<TargetCommand>,
 ) {
@@ -970,6 +1031,17 @@ async fn registration(
         .and_then(|t| unhex(t).ok())
         .and_then(|t| AdmissionToken::parse(&t).ok());
     while let Some(id) = id {
+        // Made under another link: that link's handle, never renewed or
+        // registered again under this one.
+        if linked_endpoint(&shared).is_some_and(|now| now != endpoint) {
+            refuse(
+                &shared,
+                &relay,
+                &salt,
+                "this computer is now linked as another endpoint",
+            );
+            break;
+        }
         let releasing = *role.borrow() == Role::Release;
         let holds = leases_load(&shared)
             .handles
@@ -990,6 +1062,11 @@ async fn registration(
                     keep_token(&shared, &relay, &salt, &tk);
                     token = Some(tk);
                 }
+                Err(e) if refused_for_good(&e) => {
+                    guard(&shared.relay.hosted).tried.insert(salt.clone());
+                    refuse(&shared, &relay, &salt, &format!("no admission token: {e}"));
+                    break;
+                }
                 Err(e) => {
                     applog::line(format!("hosted relay: no admission token: {e}"));
                     guard(&shared.relay.hosted).tried.insert(salt.clone());
@@ -1006,18 +1083,32 @@ async fn registration(
             Ok(registered) => {
                 wait = first_wait;
                 guard(&shared.relay.hosted).tried.insert(salt.clone());
-                let end = hold(
+                let held = hold(
                     &shared,
                     &plus,
                     &relay,
                     &salt,
                     &key,
+                    &endpoint,
                     registered.link,
                     &mut role,
                     &mut commands,
                     &mut token,
                 )
                 .await;
+                let end = match held {
+                    Held::Ended(end) => end,
+                    Held::Refused(why) => {
+                        // Closed here, not by the relay: its health stays.
+                        super::dialer(shared.caller.addr_policy()).ended(
+                            &registered.target,
+                            registered.established,
+                            mousse_net_io::pool::Ended::Closed,
+                        );
+                        refuse(&shared, &relay, &salt, &why);
+                        break;
+                    }
+                };
                 super::dialer(shared.caller.addr_policy()).ended(
                     &registered.target,
                     registered.established,
@@ -1131,8 +1222,20 @@ fn renew_in(token: &AdmissionToken) -> Duration {
     Duration::from_secs(at.saturating_sub(t).max(1))
 }
 
-/// Keep one live hosted registration until it ends, or until it released
-/// what it held.
+/// How a live hosted registration ended.
+enum Held {
+    /// The relay connection ended, or the registration released what it
+    /// held: it may register again.
+    Ended(RelayError),
+    /// It ended for good, for this reason ([`refuse`]); its relay
+    /// connection is closed.
+    Refused(String),
+}
+
+/// Keep one live hosted registration until it ends, until it released
+/// what it held, or until a renewal shows it can never be renewed (Plus
+/// refused it for good, or this computer is linked as another endpoint
+/// than `endpoint`).
 #[allow(clippy::too_many_arguments)]
 async fn hold(
     shared: &Arc<Shared>,
@@ -1140,11 +1243,12 @@ async fn hold(
     relay: &HostedRelay,
     salt: &str,
     key: &SoftwareKey,
+    endpoint: &str,
     link: TargetLink,
     role: &mut watch::Receiver<Role>,
     commands: &mut mpsc::UnboundedReceiver<TargetCommand>,
     token: &mut Option<AdmissionToken>,
-) -> RelayError {
+) -> Held {
     let h = limits();
     let id = link.handle();
     let reg = Registration {
@@ -1214,12 +1318,14 @@ async fn hold(
     let mut renew_at =
         tokio::time::Instant::now() + token.as_ref().map_or(Duration::from_secs(60), renew_in);
     let mut renewing = false;
+    // The wait after the next failed renewal: doubles each time.
+    let mut renew_wait = crate::limits::ms(h.plus_retry_first_ms());
     let mut lease_done = false;
     let mut role_gone = false;
     let mut done_at: Option<tokio::time::Instant> = None;
     let end = loop {
         tokio::select! {
-            end = &mut run => break end,
+            end = &mut run => break Held::Ended(end),
             Some(cmd) = commands.recv() => {
                 let _ = cmd_tx.send(cmd);
             }
@@ -1275,6 +1381,12 @@ async fn hold(
                             releasing = true;
                             let _ = lease_tx.send(RelayEvent::ReleaseAll);
                         }
+                        // The lease driver already ended (the link did, and
+                        // it sent its releases then): nothing is left to
+                        // wait for.
+                        if lease_done && done_at.is_none() {
+                            done_at = Some(tokio::time::Instant::now() + Duration::from_millis(500));
+                        }
                     }
                 }
                 if changed.is_err() {
@@ -1282,7 +1394,14 @@ async fn hold(
                     role_gone = true;
                 }
             }
-            () = tokio::time::sleep_until(renew_at), if !renewing => {
+            // A releasing registration needs no new token: its own lets it
+            // release, also past the window (A.9 duty 10).
+            () = tokio::time::sleep_until(renew_at), if !renewing && !releasing => {
+                if linked_endpoint(shared).as_deref() != Some(endpoint) {
+                    break Held::Refused(
+                        "this computer is no longer linked as the endpoint it was made under".into(),
+                    );
+                }
                 renewing = true;
                 let plus = plus.clone();
                 let key = key.clone();
@@ -1298,13 +1417,19 @@ async fn hold(
                     Ok(tk) => {
                         let _ = cmd_tx.send(TargetCommand::Admit(tk.envelope.clone()));
                         renew_at = tokio::time::Instant::now() + renew_in(&tk);
+                        renew_wait = crate::limits::ms(h.plus_retry_first_ms());
                         keep_token(shared, relay, salt, &tk);
                         *token = Some(tk);
                     }
+                    Err(e) if refused_for_good(&e) => {
+                        break Held::Refused(format!("renewing the token failed: {e}"));
+                    }
                     Err(e) => {
-                        applog::line(format!("hosted relay: renewing the token failed: {e}"));
-                        renew_at = tokio::time::Instant::now()
-                            + e.retry_after().unwrap_or(crate::limits::ms(h.plus_retry_first_ms()));
+                        let wait = renew_backoff(&e, &mut renew_wait);
+                        applog::line(format!(
+                            "hosted relay: renewing the token failed: {e}; retry in {wait:?}"
+                        ));
+                        renew_at = tokio::time::Instant::now() + wait;
                     }
                 }
             }
@@ -1313,7 +1438,7 @@ async fn hold(
                     Some(at) => tokio::time::sleep_until(at).await,
                     None => std::future::pending().await,
                 }
-            } => break RelayError::Closed(None),
+            } => break Held::Ended(RelayError::Closed(None)),
         }
     };
     let _ = lease_tx.send(RelayEvent::Closed);
