@@ -464,6 +464,79 @@ fn plus_hosted_relay_still_uses_bulk_companion() {
     assert_eq!(bulk_up["route"]["relay_kind"], "mousse", "{bulk_up}");
 }
 
+/// Removing the grant closes the Plus-hosted main connection and its bulk
+/// companion, and a subsequent `stream.open` on the dead connection returns
+/// `no_conn` without opening another `relay_bulk` connection.
+#[test]
+fn plus_hosted_bulk_companion_closes_and_queued_open_recreates_no_slot() {
+    let fleet = Fleet::start(1);
+    let a_end = Endpoint::init("hbda");
+    let b_end = Endpoint::init("hbdb");
+    let url = fleet.plus.url();
+    let mut a = funded_host(&fleet, &a_end, &[], &[]);
+    let mut b = app(&b_end, "peerB", &url, false, &[]);
+    link(&mut b, &fleet);
+    let key = format!("mousse-relay:{}", relay_hex(&fleet, 0));
+    pair_and_allow(&mut a, &mut b, std::slice::from_ref(&key));
+    a.kill();
+    let mut a = app(&a_end, "hostA", &url, false, &[]);
+    let up = b.event("conn.up", |m| {
+        m["dir"] == "out" && m["route"]["relay_kind"] == "mousse"
+    });
+    let b_conn = up["conn"].as_u64().unwrap();
+    let inbound = a.event("conn.up", |m| {
+        m["dir"] == "in" && m["route"]["kind"] == "relay"
+    });
+    let a_in = inbound["conn"].as_u64().unwrap();
+    let bytes = pattern(32_000, 11);
+    let before = a.events("stream.incoming").len();
+    let handle = b.open(b_conn, "mousse.blob", "bulk");
+    b.send(handle, &bytes, true);
+    let incoming = a.wait("the incoming bulk stream", WAIT, |st| {
+        st.messages
+            .iter()
+            .filter(|m| m["ev"] == "stream.incoming")
+            .nth(before)
+            .cloned()
+    });
+    let ah = incoming["handle"].as_u64().unwrap() as u32;
+    let a_bulk = incoming["conn"].as_u64().unwrap();
+    assert_ne!(a_bulk, a_in);
+    a.accept(ah);
+    a.credit(ah, 1 << 20);
+    assert_eq!(a.until_fin(ah, WAIT), bytes);
+
+    // Tear down through production grant removal.
+    let b_grant = a.call("grants.list", json!({}))["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["identity"] == b.identity.as_str())
+        .unwrap()["grant"]
+        .clone();
+    a.call("grant.remove", json!({"grant": b_grant}));
+    a.event("conn.down", |m| m["conn"] == a_bulk);
+    b.event("conn.down", |m| m["conn"] == b_conn);
+
+    // A bulk stream.open on the closed connection fails with no_conn and opens no new relay_bulk.
+    let open_id = b.start(
+        "stream.open",
+        json!({"conn": b_conn, "label": "mousse.blob", "class": "bulk"}),
+    );
+    let open_reply = b.reply(open_id);
+    assert_eq!(open_reply["error"], "no_conn", "{open_reply}");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let bulk_ups = a
+        .events("conn.up")
+        .into_iter()
+        .filter(|m| m["route"]["class"] == "relay_bulk")
+        .count();
+    assert_eq!(
+        bulk_ups, 1,
+        "expected only the original relay_bulk connection"
+    );
+}
+
 #[test]
 fn mailbox_an_offline_caller_finds_the_rotated_route_in_its_directory_slot() {
     let fleet = Fleet::start(1);

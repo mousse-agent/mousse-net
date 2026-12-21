@@ -2667,6 +2667,17 @@ async fn lock_bulk_turn(
         .map_err(|_| NetError::Timeout("bulk relay dial"))
 }
 
+/// Look up or create the bulk companion slot for live connection `no`
+/// under `shared.core -> shared.relay.bulk`, refusing once `conn_down`
+/// removed `no` so a queued `stream.open` cannot recreate a dead slot.
+fn acquire_bulk_entry(shared: &Shared, no: u64) -> Result<BulkSlot, NetError> {
+    let core = super::lock(&shared.core);
+    if !core.conns.contains_key(&no) {
+        return Err(NetError::Closed(CloseReason::Local(ErrorCode::NoError)));
+    }
+    Ok(guard(&shared.relay.bulk).entry(no).or_default().clone())
+}
+
 /// The bulk companion of the relay connection `no`: a second call of class
 /// bulk with its own peer session (§B.6). Locked per connection `no` so
 /// unrelated peers never block each other. Both waiting for the per-connection
@@ -2679,7 +2690,7 @@ pub async fn bulk_companion(
     route: RelayRoute,
 ) -> Result<Arc<Connection>, NetError> {
     let deadline = tokio::time::Instant::now() + BULK_DIAL_BUDGET;
-    let entry = guard(&shared.relay.bulk).entry(no).or_default().clone();
+    let entry = acquire_bulk_entry(shared, no)?;
     if let Some(conn) = live_companion(&entry)? {
         return Ok(conn);
     }
@@ -2724,12 +2735,13 @@ mod bulk_tests {
 
     #[tokio::test]
     async fn drop_companion_while_dial_holds_slot_prevents_caching() {
-        let entry = Arc::new(BulkEntry::default());
+        let bulk: Mutex<HashMap<u64, BulkSlot>> = Mutex::new(HashMap::new());
+        let entry = guard(&bulk).entry(1).or_default().clone();
         // Simulate a dial holding the per-connection async turn lock.
         let _turn = entry.slot.lock().await;
-        // Teardown marks the entry Closed immediately without waiting on the dial.
-        let prev = std::mem::replace(&mut *guard(&entry.state), BulkState::Closed);
-        assert!(matches!(prev, BulkState::Open(None)));
+        // Call the real teardown function without waiting on the dial.
+        drop_companion_in(&bulk, 1);
+        assert!(guard(&bulk).is_empty());
         // A late check on the entry rejects immediately while the turn lock is still held.
         assert!(matches!(
             live_companion(&entry),
@@ -2758,16 +2770,22 @@ mod bulk_tests {
     }
 }
 
-/// The main connection `no` went down: mark its companion entry closed and
-/// close any cached companion immediately without waiting on an in-flight dial.
-pub async fn drop_companion(shared: &Shared, no: u64) {
-    let entry = guard(&shared.relay.bulk).remove(&no);
+fn drop_companion_in(bulk: &Mutex<HashMap<u64, BulkSlot>>, no: u64) {
+    let entry = guard(bulk).remove(&no);
     if let Some(entry) = entry {
         let prev = std::mem::replace(&mut *guard(&entry.state), BulkState::Closed);
         if let BulkState::Open(Some(conn)) = prev {
             conn.close(ErrorCode::NoError);
         }
     }
+}
+
+/// The main connection `no` went down: mark its companion entry closed and
+/// close any cached companion immediately without waiting on an in-flight dial.
+/// Called synchronously under `shared.core` by `conn_down` (and on failed
+/// stream registration for a bulk companion).
+pub(super) fn drop_companion(shared: &Shared, no: u64) {
+    drop_companion_in(&shared.relay.bulk, no);
 }
 
 // ---------------------------------------------------------------------------

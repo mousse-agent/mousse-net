@@ -1046,6 +1046,11 @@ impl Shared {
         let Some(entry) = core.conns.remove(&no) else {
             return;
         };
+        // Drop any bulk companion synchronously under `core` so a queued
+        // `stream.open` cannot recreate a slot after `conn.down` removes `no`.
+        if !entry.inbound && entry.via.is_some() {
+            relay::drop_companion(self, no);
+        }
         let handles: Vec<u32> = core
             .streams
             .iter()
@@ -1110,10 +1115,6 @@ impl Shared {
                     CloseReason::Local(_) | CloseReason::Peer(_) => Ended::Closed,
                 };
                 relay::dialer(self.caller.addr_policy()).ended(target, *established, how);
-            }
-            if entry.via.is_some() {
-                let shared = self.clone();
-                tokio::spawn(async move { relay::drop_companion(&shared, no).await });
             }
         }
         applog::line(format!(
@@ -1352,22 +1353,22 @@ impl Shared {
                             // Bulk through a Plus-hosted relay has its own
                             // outer connection and peer session (Phase 3 B.6);
                             // own and other relays reuse the muxed connection.
-                            let conn = match via {
+                            let (conn, is_bulk) = match via {
                                 Some(route)
                                     if class == PriorityClass::Bulk
                                         && relay::uses_bulk_companion(&shared, &route) =>
                                 {
                                     match relay::bulk_companion(&shared, no, pin, route).await {
-                                        Ok(bulk) => bulk,
+                                        Ok(bulk) => (bulk, true),
                                         Err(e) => {
                                             shared.event(error(&id, "no_conn", e.to_string()));
                                             return;
                                         }
                                     }
                                 }
-                                _ => conn,
+                                _ => (conn, false),
                             };
-                            open_stream(shared, id, no, conn, label, class).await;
+                            open_stream(shared, id, no, conn, label, class, is_bulk).await;
                         });
                     }
                     (None, _, _) => {
@@ -2175,13 +2176,19 @@ async fn open_stream(
     conn: Arc<Connection>,
     label: String,
     class: PriorityClass,
+    is_bulk: bool,
 ) {
     let opened = conn.open_stream(class, &label).await;
     let mut core = lock(&shared.core);
     let reply = match opened {
         Ok(stream) => match shared.add_stream(&mut core, no, stream, true) {
             Some(handle) => json!({"re": id, "handle": handle}),
-            None => error(&id, "no_conn", "the connection closed"),
+            None => {
+                if is_bulk {
+                    relay::drop_companion(&shared, no);
+                }
+                error(&id, "no_conn", "the connection closed")
+            }
         },
         Err(NetError::StreamLimit) => error(
             &id,
