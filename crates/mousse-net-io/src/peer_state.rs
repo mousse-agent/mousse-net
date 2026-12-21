@@ -449,14 +449,6 @@ struct WriteFault {
     fail_on_finalize: bool,
 }
 
-struct UnpairSnapshot {
-    intent_id: u64,
-    peer_gen: u64,
-    local_grant_id: Option<u64>,
-    block: bool,
-    step: UnpairStep,
-}
-
 #[derive(Serialize, Deserialize)]
 struct PeerStateFile {
     version: u32,
@@ -1089,6 +1081,11 @@ impl PeerStateStore {
             .iter_mut()
             .find(|p| p.identity == identity)
             .ok_or(PeerStateError::NoPeer)?;
+        if record.unpair_intent.is_some() {
+            return Err(PeerStateError::StaleRoute {
+                reason: "unpair is pending".into(),
+            });
+        }
         if let Some(expected) = expected_policy_gen {
             if record.policy_gen != expected {
                 return Err(PeerStateError::StaleRoute {
@@ -1308,145 +1305,79 @@ impl PeerStateStore {
         Ok(out)
     }
 
-    /// Drive a durable `unpair_intent` idempotently to completion. Each step
-    /// and the final strip verify `intent_id` and `peer_gen` under
-    /// `peers.lock`, so an overlapping replay can never strip a newer pairing.
+    /// Drive a durable `unpair_intent` idempotently to completion while
+    /// holding `peers.lock` across every effect callback, checkpoint write,
+    /// and final strip. Holding the lock guarantees no competing replay or
+    /// fresh pairing can interleave between the ownership check and any side
+    /// effect (such as `close_connections`).
     pub fn replay_unpair(
         &self,
         identity: &str,
         effects: &mut impl UnpairEffects,
     ) -> Result<PeerStateRecord, String> {
-        let Some(snap) = self
-            .read_unpair_snapshot(identity)
-            .map_err(|e| e.to_string())?
-        else {
-            return self
-                .get(identity)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "peer not found".to_owned());
-        };
-        let intent_id = snap.intent_id;
-        let start_peer_gen = snap.peer_gen;
-        let local_grant_id = snap.local_grant_id;
-        let block = snap.block;
-        let mut step = snap.step;
-
-        macro_rules! check_owner {
-            () => {
-                match self.check_unpair_owner(identity, intent_id, start_peer_gen) {
-                    Ok(Some(current_step)) => step = current_step,
-                    Ok(None) => {
-                        return self
-                            .get(identity)
-                            .map_err(|e| e.to_string())?
-                            .ok_or_else(|| "peer disappeared during unpair".to_owned());
-                    }
-                    Err(e) => return Err(e.to_string()),
-                }
-            };
-        }
-
-        if step < UnpairStep::Fenced {
-            check_owner!();
-            if step < UnpairStep::Fenced {
-                effects.void_joins_and_completions(identity, start_peer_gen)?;
-                if !self
-                    .set_unpair_step(identity, intent_id, start_peer_gen, UnpairStep::Fenced)
-                    .map_err(|e| e.to_string())?
-                {
-                    return self
-                        .get(identity)
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| "peer disappeared during unpair".to_owned());
-                }
-                step = UnpairStep::Fenced;
-            }
-        }
-        if step < UnpairStep::ConnectionsClosed {
-            check_owner!();
-            if step < UnpairStep::ConnectionsClosed {
-                effects.close_connections(identity, local_grant_id, block)?;
-                if !self
-                    .set_unpair_step(
-                        identity,
-                        intent_id,
-                        start_peer_gen,
-                        UnpairStep::ConnectionsClosed,
-                    )
-                    .map_err(|e| e.to_string())?
-                {
-                    return self
-                        .get(identity)
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| "peer disappeared during unpair".to_owned());
-                }
-                step = UnpairStep::ConnectionsClosed;
-            }
-        }
-        if step < UnpairStep::GrantRevoked {
-            check_owner!();
-            if step < UnpairStep::GrantRevoked {
-                effects.revoke_grant(identity, local_grant_id)?;
-                if !self
-                    .set_unpair_step(
-                        identity,
-                        intent_id,
-                        start_peer_gen,
-                        UnpairStep::GrantRevoked,
-                    )
-                    .map_err(|e| e.to_string())?
-                {
-                    return self
-                        .get(identity)
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| "peer disappeared during unpair".to_owned());
-                }
-                step = UnpairStep::GrantRevoked;
-            }
-        }
-        if block && step < UnpairStep::DenialWritten {
-            check_owner!();
-            if step < UnpairStep::DenialWritten {
-                effects.write_denial(identity)?;
-                if !self
-                    .set_unpair_step(
-                        identity,
-                        intent_id,
-                        start_peer_gen,
-                        UnpairStep::DenialWritten,
-                    )
-                    .map_err(|e| e.to_string())?
-                {
-                    return self
-                        .get(identity)
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| "peer disappeared during unpair".to_owned());
-                }
-            }
-        }
-
         let guard = self.lock().map_err(|e| e.to_string())?;
         let mut peers = guard.load().map_err(|e| e.to_string())?;
-        let target = peers
-            .iter_mut()
-            .find(|p| p.identity == identity)
-            .ok_or_else(|| "peer disappeared during unpair".to_owned())?;
-        let owns_intent = target.peer_gen == start_peer_gen
-            && target
-                .unpair_intent
-                .as_ref()
-                .is_some_and(|i| i.intent_id == intent_id);
-        if !owns_intent {
-            return Ok(target.clone());
+        let Some(idx) = peers.iter().position(|p| p.identity == identity) else {
+            return Err("peer not found".to_owned());
+        };
+        let Some(intent) = peers[idx].unpair_intent.clone() else {
+            return Ok(peers[idx].clone());
+        };
+        let start_peer_gen = peers[idx].peer_gen;
+        let intent_id = intent.intent_id;
+        let local_grant_id = intent.local_grant_id;
+        let block = intent.block;
+        let mut step = intent.step;
+
+        if step < UnpairStep::Fenced {
+            effects.void_joins_and_completions(identity, start_peer_gen)?;
+            step = UnpairStep::Fenced;
+            if let Some(i) = peers[idx].unpair_intent.as_mut() {
+                i.step = step;
+            }
+            self.write_step(&guard, &peers, step)
+                .map_err(|e| e.to_string())?;
         }
-        let target_block = target.unpair_intent.as_ref().is_some_and(|i| i.block);
-        if !target_block && effects.account_source_survives(identity) {
-            target.drop_local_only();
+        if step < UnpairStep::ConnectionsClosed {
+            effects.close_connections(identity, local_grant_id, block)?;
+            step = UnpairStep::ConnectionsClosed;
+            if let Some(i) = peers[idx].unpair_intent.as_mut() {
+                i.step = step;
+            }
+            self.write_step(&guard, &peers, step)
+                .map_err(|e| e.to_string())?;
+        }
+        if step < UnpairStep::GrantRevoked {
+            effects.revoke_grant(identity, local_grant_id)?;
+            step = UnpairStep::GrantRevoked;
+            if let Some(i) = peers[idx].unpair_intent.as_mut() {
+                i.step = step;
+            }
+            self.write_step(&guard, &peers, step)
+                .map_err(|e| e.to_string())?;
+        }
+        if block && step < UnpairStep::DenialWritten {
+            effects.write_denial(identity)?;
+            step = UnpairStep::DenialWritten;
+            if let Some(i) = peers[idx].unpair_intent.as_mut() {
+                i.step = step;
+            }
+            self.write_step(&guard, &peers, step)
+                .map_err(|e| e.to_string())?;
+        }
+
+        // Still under the same exclusive lock and owning the same intent_id.
+        debug_assert_eq!(
+            peers[idx].unpair_intent.as_ref().map(|i| i.intent_id),
+            Some(intent_id)
+        );
+        if !block && effects.account_source_survives(identity) {
+            peers[idx].drop_local_only();
         } else {
-            target.strip_to_tombstone(target_block);
+            peers[idx].strip_to_tombstone(block);
         }
-        target.unpair_intent = None;
-        let out = target.clone();
+        peers[idx].unpair_intent = None;
+        let out = peers[idx].clone();
         self.write_finalize(&guard, &peers)
             .map_err(|e| e.to_string())?;
         Ok(out)
@@ -1457,6 +1388,10 @@ impl PeerStateStore {
     /// tombstones (with `refused_op_ids`), and `Disabled` routes, and completes
     /// the pairing replay fence (void joins, drop completion records under the
     /// same `peers.lock`, settle pending ticket marks after unlock).
+    ///
+    /// When no row exists yet, persists a minimal tombstone-only record with
+    /// `peer_gen: 1` so an unfinished first pairing that captured `0` cannot
+    /// commit after the forget.
     pub fn forget_peer(
         &self,
         identity: &str,
@@ -1483,7 +1418,28 @@ impl PeerStateStore {
                 guard.write(&peers)?;
                 (Some(out), next_gen)
             }
-            None => (None, 0),
+            None => {
+                peers.push(PeerStateRecord {
+                    identity: identity.to_owned(),
+                    peer_gen: 1,
+                    route_gen: 1,
+                    policy_gen: 1,
+                    paired: false,
+                    name: None,
+                    paired_at: None,
+                    pairing_number: None,
+                    ways: WaySet::ALL,
+                    blocked: false,
+                    preferred: None,
+                    last_route: None,
+                    routes: BTreeMap::new(),
+                    applied_ops: Vec::new(),
+                    unpair_intent: None,
+                });
+                let out = peers.last().expect("just pushed tombstone").clone();
+                guard.write(&peers)?;
+                (Some(out), 1)
+            }
         };
         fence.void_joins(identity, next_peer_gen);
         let extra = fence.drop_completions_locked(&guard, identity);
@@ -1495,71 +1451,6 @@ impl PeerStateStore {
             tickets,
             extra,
         })
-    }
-
-    fn read_unpair_snapshot(
-        &self,
-        identity: &str,
-    ) -> Result<Option<UnpairSnapshot>, PeerStateError> {
-        let peers = self.load_inner()?;
-        let Some(record) = peers.into_iter().find(|p| p.identity == identity) else {
-            return Ok(None);
-        };
-        Ok(record.unpair_intent.map(|intent| UnpairSnapshot {
-            intent_id: intent.intent_id,
-            peer_gen: record.peer_gen,
-            local_grant_id: intent.local_grant_id,
-            block: intent.block,
-            step: intent.step,
-        }))
-    }
-
-    fn check_unpair_owner(
-        &self,
-        identity: &str,
-        intent_id: u64,
-        start_peer_gen: u64,
-    ) -> Result<Option<UnpairStep>, PeerStateError> {
-        let guard = self.lock()?;
-        let peers = guard.load()?;
-        let Some(record) = peers.into_iter().find(|p| p.identity == identity) else {
-            return Ok(None);
-        };
-        if record.peer_gen != start_peer_gen {
-            return Ok(None);
-        }
-        Ok(record
-            .unpair_intent
-            .filter(|i| i.intent_id == intent_id)
-            .map(|i| i.step))
-    }
-
-    fn set_unpair_step(
-        &self,
-        identity: &str,
-        intent_id: u64,
-        start_peer_gen: u64,
-        step: UnpairStep,
-    ) -> Result<bool, PeerStateError> {
-        let guard = self.lock()?;
-        let mut peers = guard.load()?;
-        let Some(record) = peers.iter_mut().find(|p| p.identity == identity) else {
-            return Ok(false);
-        };
-        if record.peer_gen != start_peer_gen {
-            return Ok(false);
-        }
-        let Some(intent) = record.unpair_intent.as_mut() else {
-            return Ok(false);
-        };
-        if intent.intent_id != intent_id {
-            return Ok(false);
-        }
-        if intent.step < step {
-            intent.step = step;
-            self.write_step(&guard, &peers, step)?;
-        }
-        Ok(true)
     }
 
     fn write_step(
@@ -2757,17 +2648,21 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // ---- R2: Overlapping unpair replays cannot strip a newer pairing ----
+    // ---- R2: Overlapping unpair replays cannot close or strip a newer pairing ----
 
     #[test]
-    fn overlapping_unpair_replays_cannot_strip_newer_pairing() {
-        struct RacingEffects {
-            store: PeerStateStore,
-            id: String,
-            fired: bool,
-            repaired_gen: Option<u64>,
+    fn overlapping_replay_cannot_close_new_pairing_connection() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        struct PausingCloseEffects {
+            entered_close: mpsc::Sender<()>,
+            release_close: mpsc::Receiver<()>,
+            new_conn_open: Arc<AtomicBool>,
+            closed_new_conn: Arc<AtomicBool>,
         }
-        impl UnpairEffects for RacingEffects {
+        impl UnpairEffects for PausingCloseEffects {
             fn void_joins_and_completions(&mut self, _id: &str, _gen: u64) -> Result<(), String> {
                 Ok(())
             }
@@ -2777,40 +2672,14 @@ mod tests {
                 _grant: Option<u64>,
                 _block: bool,
             ) -> Result<(), String> {
+                let _ = self.entered_close.send(());
+                let _ = self.release_close.recv_timeout(Duration::from_secs(5));
+                if self.new_conn_open.swap(false, Ordering::SeqCst) {
+                    self.closed_new_conn.store(true, Ordering::SeqCst);
+                }
                 Ok(())
             }
             fn revoke_grant(&mut self, _id: &str, _grant: Option<u64>) -> Result<(), String> {
-                if !self.fired {
-                    self.fired = true;
-                    // While Replay B is paused inside revoke_grant, Replay A
-                    // finishes unpair and a brand-new pairing commits.
-                    let mut fx_a = RecordingEffects::default();
-                    let tomb = self.store.replay_unpair(&self.id, &mut fx_a).unwrap();
-                    assert!(tomb.is_tombstone_only());
-                    let new_pair = self
-                        .store
-                        .pair_peer(
-                            &self.id,
-                            Some("new-mac".into()),
-                            WaySet::ALL,
-                            tomb.peer_gen,
-                            Some(2),
-                            None,
-                            200,
-                        )
-                        .unwrap();
-                    self.store
-                        .add_route(add_req(
-                            &self.id,
-                            "tcp://192.168.0.55:38753",
-                            Way::Lan,
-                            "op-new",
-                            new_pair.peer_gen,
-                            new_pair.route_gen,
-                        ))
-                        .unwrap();
-                    self.repaired_gen = Some(new_pair.peer_gen);
-                }
                 Ok(())
             }
             fn write_denial(&mut self, _id: &str) -> Result<(), String> {
@@ -2834,21 +2703,101 @@ mod tests {
             .unwrap();
         store.begin_unpair(&id, Some(1), false, 20).unwrap();
 
-        let mut racing = RacingEffects {
-            store: store.clone(),
-            id: id.clone(),
-            fired: false,
-            repaired_gen: None,
-        };
-        let after_b = store.replay_unpair(&id, &mut racing).unwrap();
-        assert!(racing.fired);
-        assert!(after_b.paired, "stale replay must not strip newer pairing");
-        assert_eq!(after_b.name.as_deref(), Some("new-mac"));
-        assert_eq!(Some(after_b.peer_gen), racing.repaired_gen);
-        assert!(after_b.routes.contains_key("tcp://192.168.0.55:38753"));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let new_conn_open = Arc::new(AtomicBool::new(false));
+        let closed_new_conn = Arc::new(AtomicBool::new(false));
+
+        let store_b = store.clone();
+        let id_b = id.clone();
+        let open_b = Arc::clone(&new_conn_open);
+        let closed_b = Arc::clone(&closed_new_conn);
+        let thread_b = std::thread::spawn(move || {
+            let mut fx_b = PausingCloseEffects {
+                entered_close: entered_tx,
+                release_close: release_rx,
+                new_conn_open: open_b,
+                closed_new_conn: closed_b,
+            };
+            store_b.replay_unpair(&id_b, &mut fx_b).unwrap()
+        });
+
+        // Wait until Replay B is inside close_connections.
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Replay B entered close_connections");
+
+        let (a_done_tx, a_done_rx) = mpsc::channel();
+        let store_a = store.clone();
+        let id_a = id.clone();
+        let open_a = Arc::clone(&new_conn_open);
+        let thread_a = std::thread::spawn(move || {
+            let mut fx_a = RecordingEffects::default();
+            let tomb = store_a.replay_unpair(&id_a, &mut fx_a).unwrap();
+            let new_pair = store_a
+                .pair_peer(
+                    &id_a,
+                    Some("new-mac".into()),
+                    WaySet::ALL,
+                    tomb.peer_gen,
+                    Some(2),
+                    None,
+                    200,
+                )
+                .unwrap();
+            store_a
+                .add_route(add_req(
+                    &id_a,
+                    "tcp://192.168.0.55:38753",
+                    Way::Lan,
+                    "op-new",
+                    new_pair.peer_gen,
+                    new_pair.route_gen,
+                ))
+                .unwrap();
+            open_a.store(true, Ordering::SeqCst);
+            let _ = a_done_tx.send((fx_a.calls, new_pair.peer_gen));
+        });
+
+        // While B is paused in close_connections, A must not be able to finish
+        // unpair, commit the new pairing, and open the new connection.
+        let a_raced_ahead = a_done_rx.recv_timeout(Duration::from_millis(80)).is_ok();
+        let _ = release_tx.send(());
+
+        let _ = thread_b.join().unwrap();
+        let (a_calls, repaired_gen) = a_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .or_else(|_| {
+                if a_raced_ahead {
+                    Ok((Vec::new(), 0))
+                } else {
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                }
+            })
+            .unwrap();
+        thread_a.join().unwrap();
+
+        assert!(
+            !a_raced_ahead,
+            "competing replay and new pairing must wait until close_connections completes"
+        );
+        assert!(
+            !closed_new_conn.load(Ordering::SeqCst),
+            "stale replay closed the new pairing's connection"
+        );
+        assert!(
+            new_conn_open.load(Ordering::SeqCst),
+            "new pairing's connection must remain open"
+        );
+        assert!(
+            a_calls.is_empty(),
+            "second replay must run zero callbacks after first finishes"
+        );
 
         let on_disk = store.get(&id).unwrap().unwrap();
-        assert!(on_disk.paired);
+        assert!(on_disk.paired, "newer pairing must survive on disk");
+        assert_eq!(on_disk.name.as_deref(), Some("new-mac"));
+        assert_eq!(on_disk.peer_gen, repaired_gen);
         assert!(on_disk.routes.contains_key("tcp://192.168.0.55:38753"));
 
         let _ = fs::remove_dir_all(&dir);
@@ -2904,6 +2853,10 @@ mod tests {
         ));
         assert!(matches!(
             store.forget_peer(&id, &mut NoopFence),
+            Err(PeerStateError::StaleRoute { .. })
+        ));
+        assert!(matches!(
+            store.set_ways(&id, WaySet::only(Way::Lan), Some(pending.policy_gen)),
             Err(PeerStateError::StaleRoute { .. })
         ));
         assert!(!store
@@ -3075,6 +3028,73 @@ mod tests {
             )
             .unwrap();
         assert!(repaired.paired);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forget_peer_on_absent_row_fences_first_pairing_at_gen_zero() {
+        #[derive(Default)]
+        struct RecordingVoidFence {
+            voided: Option<(String, u64)>,
+        }
+        impl ForgetFence for RecordingVoidFence {
+            fn void_joins(&mut self, identity: &str, peer_gen: u64) {
+                self.voided = Some((identity.to_owned(), peer_gen));
+            }
+        }
+
+        let dir = temp_dir("r3-forget-absent");
+        let store = PeerStateStore::in_dir(&dir);
+        let id = peer_hex(0xe4);
+
+        // First pairing starts before any row exists and captures gen 0.
+        let captured = store.current_peer_gen(&id).unwrap();
+        assert_eq!(captured, 0);
+
+        // Forget runs while the row is absent.
+        let mut fence = RecordingVoidFence::default();
+        let res = store.forget_peer(&id, &mut fence).unwrap();
+        let tomb = res
+            .record
+            .expect("absent-row forget must persist a tombstone");
+        assert!(tomb.is_tombstone_only());
+        assert!(tomb.peer_gen >= 1);
+        assert_eq!(fence.voided, Some((id.clone(), tomb.peer_gen)));
+
+        // Unfinished first pairing capturing 0 MUST fail with StaleRoute.
+        let err = store.pair_peer(
+            &id,
+            Some("mac".into()),
+            WaySet::ALL,
+            captured,
+            Some(1),
+            Some(PairingRoute {
+                destination: "tcp://192.168.0.9:38753".into(),
+                way: Way::Lan,
+                source: RouteSource::Ticket,
+            }),
+            20,
+        );
+        assert!(matches!(err, Err(PeerStateError::StaleRoute { .. })));
+        assert!(store.get(&id).unwrap().unwrap().is_tombstone_only());
+
+        // A fresh pairing started after forget captures the persisted floor and succeeds.
+        let fresh_gen = store.current_peer_gen(&id).unwrap();
+        assert_eq!(fresh_gen, tomb.peer_gen);
+        let paired = store
+            .pair_peer(
+                &id,
+                Some("mac".into()),
+                WaySet::ALL,
+                fresh_gen,
+                Some(1),
+                None,
+                21,
+            )
+            .unwrap();
+        assert!(paired.paired);
+        assert!(paired.peer_gen > tomb.peer_gen);
 
         let _ = fs::remove_dir_all(&dir);
     }
