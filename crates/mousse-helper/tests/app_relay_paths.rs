@@ -1299,7 +1299,12 @@ fn preferred_route_survives_fallback_and_restart() {
         mousse_net_io::store::hex(&pin.fingerprint())
     );
     let compact = fx.b.dir.join(filename);
+    let legacy =
+        fx.b.dir
+            .join(format!("route-preference-{}.json", fx.a.identity));
     assert!(compact.is_file(), "expected {}", compact.display());
+    // A preference written by an earlier helper is still read on restart.
+    std::fs::rename(compact, legacy).unwrap();
     fx.restart_b();
     let saved =
         fx.b.call("path.preference", json!({"identity": fx.a.identity}));
