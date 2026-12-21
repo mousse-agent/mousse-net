@@ -138,7 +138,11 @@ impl TestHost {
     pub fn invite_kind(&self, kind: InvitationKind) -> Ticket {
         let created = self
             .host
-            .invite(kind, vec![route_uri(&self.route())])
+            .invite(
+                kind,
+                vec![route_uri(&self.route())],
+                mousse_net_core::route_select::Way::Lan,
+            )
             .unwrap();
         Ticket::from_fragment(&created.fragment).unwrap()
     }
@@ -217,7 +221,10 @@ async fn accept_loop(
         let rejected = rejected.clone();
         let streams = streams.clone();
         tokio::spawn(async move {
-            match host.accept(pipe).await {
+            match host
+                .accept(pipe, mousse_net_core::route_select::Way::Lan)
+                .await
+            {
                 Ok(conn) => {
                     accepted.fetch_add(1, Ordering::SeqCst);
                     serve_echo(conn, streams).await;
@@ -271,6 +278,16 @@ pub async fn pair(caller: &Caller, host: &mut TestHost, name: &str) -> Connectio
         "{outcome:?}"
     );
     conn
+}
+
+/// Let every grant of `host` in on every way (a pairing grants its own
+/// way only): for tests of the relay, QUIC and other paths of a device
+/// paired over the LAN.
+pub fn allow_every_way(host: &mousse_net_io::Host) {
+    for g in host.grants() {
+        host.set_ways(g.id, g.revision, mousse_net_core::route_select::WaySet::ALL)
+            .unwrap();
+    }
 }
 
 pub async fn dial(

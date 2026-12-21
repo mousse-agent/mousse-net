@@ -296,7 +296,7 @@ fn stop(host: &Endpoint, mut server: Server) {
 /// Pair `peer` with the running host of `host` in person. Returns the
 /// grant id the host made.
 fn pair(host: &Endpoint, peer: &Endpoint, peer_name: &str) -> (u64, String) {
-    let mut invite = host.spawn_with_stdin(&["invite", "--no-qr"]);
+    let mut invite = host.spawn_with_stdin(&["invite", "--way", "lan", "--no-qr"]);
     let ticket_line = invite.wait_for("TICKET ", WAIT);
     let ticket = ticket_line.trim_start_matches("TICKET ").trim().to_owned();
     let join = peer.spawn(&["join", &ticket, "--in-person", "--name", peer_name]);
@@ -405,6 +405,29 @@ fn pair_in_person_run_a_terminal_then_removing_the_grant_closes_it() {
     cleanup(&[&host, &peer]);
 }
 
+/// `invite` names the way it pairs over: without `--way` it is refused
+/// before the host is asked, and a way the host offers nothing on now is
+/// refused with that reason. The host reports what it serves (`id`).
+#[test]
+fn an_invitation_needs_a_way_the_host_offers() {
+    let host = Endpoint::init("way");
+    let server = host.serve("hostA", &[]);
+    let missing = host.run(&["invite", "--no-qr"]);
+    assert_eq!(missing.code, Some(2), "{}", missing.text());
+    assert!(missing.stderr.contains("--way"), "{}", missing.text());
+    let none = host.run(&["invite", "--way", "tunnel", "--no-qr"]);
+    assert_eq!(none.code, Some(2), "{}", none.text());
+    assert!(
+        none.stderr.contains("offers no tunnel route"),
+        "{}",
+        none.text()
+    );
+    let id = host.run(&["id"]);
+    assert!(id.stdout.contains(&server.route()), "{}", id.text());
+    stop(&host, server);
+    cleanup(&[&host]);
+}
+
 /// A first address whose TLS fails (it hangs up at once) is a step 1
 /// failure like a certificate one: the join tries the next address and
 /// pairs there.
@@ -421,7 +444,7 @@ fn a_join_whose_first_address_fails_tls_pairs_on_the_next() {
         }
     });
 
-    let mut invite = host.spawn_with_stdin(&["invite", "--no-qr"]);
+    let mut invite = host.spawn_with_stdin(&["invite", "--way", "lan", "--no-qr"]);
     let ticket_line = invite.wait_for("TICKET ", WAIT);
     let ticket = ticket_line.trim_start_matches("TICKET ").trim().to_owned();
     let live = server.route();
@@ -470,7 +493,7 @@ fn rejections_wrong_identity_used_ticket_and_declined_pairing() {
     );
 
     // The owner says no.
-    let mut invite = host.spawn_with_stdin(&["invite", "--no-qr"]);
+    let mut invite = host.spawn_with_stdin(&["invite", "--way", "lan", "--no-qr"]);
     let ticket_line = invite.wait_for("TICKET ", WAIT);
     let fresh = ticket_line.trim_start_matches("TICKET ").trim().to_owned();
     // Pasted, not scanned: an in-person ticket does not pair, and the
@@ -642,7 +665,7 @@ fn send_link_right_code_pairs_and_three_wrong_codes_end_the_invitation() {
     let server = host.serve("hostL", &[]);
 
     // The code shown on the host pairs.
-    let invite = host.spawn(&["invite", "--link", "--no-qr"]);
+    let invite = host.spawn(&["invite", "--way", "lan", "--link", "--no-qr"]);
     let ticket = invite.wait_for("TICKET ", WAIT)["TICKET ".len()..].to_owned();
     let mut join = phone.spawn_with_stdin(&["join", &ticket, "--name", "phone"]);
     let code = shown_code(&invite, 1);
@@ -657,7 +680,7 @@ fn send_link_right_code_pairs_and_three_wrong_codes_end_the_invitation() {
 
     // Three wrong codes: a fresh code is shown for each attempt, and after
     // the third the invitation ends and nothing is granted.
-    let mut invite = host.spawn(&["invite", "--link", "--no-qr"]);
+    let mut invite = host.spawn(&["invite", "--way", "lan", "--link", "--no-qr"]);
     let ticket = invite.wait_for("TICKET ", WAIT)["TICKET ".len()..].to_owned();
     let mut join = stranger.spawn_with_stdin(&["join", &ticket, "--name", "stranger"]);
     let mut shown = Vec::new();
@@ -792,7 +815,7 @@ fn an_approval_answer_applies_only_to_the_request_it_names() {
 
     // Two devices join with the same in-person ticket. The owner is asked
     // about the first; the second asks while that question is open.
-    let mut invite = host.spawn_with_stdin(&["invite", "--no-qr"]);
+    let mut invite = host.spawn_with_stdin(&["invite", "--way", "lan", "--no-qr"]);
     let ticket = invite.wait_for("TICKET ", WAIT)["TICKET ".len()..].to_owned();
     let mut join_first = first.spawn(&["join", &ticket, "--in-person", "--name", "first"]);
     invite.wait_for("\"first\"", WAIT);
@@ -910,7 +933,7 @@ fn the_slice_check_runs_on_loopback_and_peer_names_print_escaped() {
     let host = Endpoint::init("slice-host");
     let peer = Endpoint::init("slice-peer");
     let server = host.serve(host_name, &[]);
-    let mut invite = host.spawn_with_stdin(&["invite", "--no-qr"]);
+    let mut invite = host.spawn_with_stdin(&["invite", "--way", "lan", "--no-qr"]);
     let ticket_line = invite.wait_for("TICKET ", WAIT);
     let ticket = ticket_line.trim_start_matches("TICKET ").trim().to_owned();
 
@@ -1048,7 +1071,7 @@ fn a_link_being_joined_in_another_process_is_refused_until_that_process_ends() {
     let host = Endpoint::init("hold-host");
     let phone = Endpoint::init("hold-phone");
     let server = host.serve("hostH", &[]);
-    let invite = host.spawn(&["invite", "--link", "--no-qr"]);
+    let invite = host.spawn(&["invite", "--way", "lan", "--link", "--no-qr"]);
     let ticket = invite.wait_for("TICKET ", WAIT)["TICKET ".len()..].to_owned();
 
     let first = phone.spawn_with_stdin(&["join", &ticket]);

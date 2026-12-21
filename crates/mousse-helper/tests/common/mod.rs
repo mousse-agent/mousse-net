@@ -22,6 +22,9 @@ pub mod plus_standin;
 
 pub const WAIT: Duration = Duration::from_secs(20);
 
+/// Every way a grant can let a device in on, in their order.
+pub const ALL_WAYS: [&str; 7] = ["lan", "tailnet", "public", "quic", "tunnel", "ssh", "relay"];
+
 /// Most bytes in one DATA frame.
 pub const MAX_DATA: usize = 1 << 16;
 
@@ -622,7 +625,7 @@ impl App {
 
     pub fn hello(&mut self) -> Value {
         let name = self.name.clone();
-        let reply = self.call("hello", json!({"proto": [1, 0], "name": name}));
+        let reply = self.call("hello", json!({"proto": [1, 2], "name": name}));
         self.identity = reply["identity"].as_str().unwrap().to_owned();
         reply
     }
@@ -835,10 +838,37 @@ pub struct Joined {
 
 /// Pair `b` with `a` in person through the apps: A shows a ticket, B joins
 /// it (`pinned`, as the app does after recording its consent), A says yes.
+/// The ticket is a LAN one (loopback is the LAN here), so B's grant lets
+/// it in on the LAN only.
 pub fn pair_apps(a: &mut App, b: &mut App) -> Joined {
-    let invite = a.call("invite.create", json!({}));
+    pair_apps_with(a, b, json!({"way": "lan"}))
+}
+
+/// [`pair_apps`] with A's `invite.create` taking `fields`. A ticket of a
+/// way other than the LAN has its routes approved, as the owner would at
+/// Connect (a LAN literal needs no approval).
+pub fn pair_apps_with(a: &mut App, b: &mut App, fields: Value) -> Joined {
+    let lan = fields["way"] == "lan";
+    let invite = a.call("invite.create", fields);
     let invitation = invite["invitation"].as_str().unwrap().to_owned();
-    let join_id = b.start("join", json!({"ticket": invite["uri"], "pinned": true}));
+    let mut join = json!({"ticket": invite["uri"], "pinned": true});
+    if !lan {
+        // A relay hint is approved by its relay's destination.
+        let approved: Vec<String> = invite["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let r = r.as_str().unwrap();
+                match r.strip_prefix("relay://") {
+                    Some(rest) => format!("relay://{}", rest.split('/').next().unwrap()),
+                    None => r.to_owned(),
+                }
+            })
+            .collect();
+        join["approved"] = json!(approved);
+    }
+    let join_id = b.start("join", join);
     let approval = a.event("approval", |m| m["invitation"] == invitation.as_str());
     a.call(
         "approval.answer",
@@ -878,6 +908,27 @@ pub fn another_peer(a: &mut App, tag: &str, env: &[(&str, &str)]) -> (Endpoint, 
     (end, app, joined.a_conn, joined.b_conn)
 }
 
+/// `a`'s grant of the device `identity`, as `grants.list` shows it.
+pub fn grant_row(a: &mut App, identity: &str) -> Value {
+    let list = a.call("grants.list", json!({}));
+    list["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["identity"] == identity)
+        .cloned()
+        .unwrap_or_else(|| panic!("no grant of {identity}: {list}"))
+}
+
+/// `a` lets the device `identity` in on `ways` (`grant.set_ways`).
+pub fn set_ways(a: &mut App, identity: &str, ways: &[&str]) -> Value {
+    let row = grant_row(a, identity);
+    a.call(
+        "grant.set_ways",
+        json!({"grant": row["grant"], "expected_revision": row["revision"], "ways": ways}),
+    )
+}
+
 /// The inbound connections A announced for `identity`.
 fn inbound_of(st: &St, identity: &str) -> Vec<u64> {
     st.messages
@@ -910,15 +961,18 @@ pub fn pattern(n: usize, seed: u8) -> Vec<u8> {
 
 /// The route a helper listens at (its `hello` reply).
 pub fn route_of(app: &mut App) -> String {
-    let reply = app.call("hello", json!({"proto": [1, 0]}));
+    let reply = app.call("hello", json!({"proto": [1, 2]}));
     reply["routes"][0].as_str().unwrap().to_owned()
 }
 
-/// `a` grants `b`, and `b` stores `a` as a peer at `routes`: paired both
-/// ways without the ceremony.
+/// `a` grants `b` (every way), and `b` stores `a` as a peer at `routes`:
+/// paired both ways without the ceremony.
 pub fn trust(a: &mut App, b: &mut App, routes: &[&str]) {
     let (identity, name) = (b.identity.clone(), b.name.clone());
-    a.call("grant.add", json!({"identity": identity, "name": name}));
+    a.call(
+        "grant.add",
+        json!({"identity": identity, "name": name, "ways": ALL_WAYS}),
+    );
     let (identity, name) = (a.identity.clone(), a.name.clone());
     b.call(
         "peer.add",

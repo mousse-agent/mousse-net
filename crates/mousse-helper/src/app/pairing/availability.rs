@@ -8,9 +8,13 @@
 //! `--listen-ip` gives (every address, uncapped), and those addresses take
 //! the way of their class. Candidates are deduplicated by canonical text
 //! within each way, so a route served two ways is an offer of each, and a
-//! candidate longer than `MAX_ROUTE_LEN` is left out. A selected ticket is
-//! built from the inventory: select by way (and exact route), then cap at
-//! `MAX_ROUTES`. The 1.1 invitation path does not use it.
+//! candidate longer than `MAX_ROUTE_LEN` is left out. Every ticket is built
+//! from the inventory: select by way (and exact route), then cap at
+//! `MAX_ROUTES`. It is also the one source of the routes this computer
+//! reports (`hello`, `routes.config`, `routes.managed_tunnel`,
+//! `front.bound`, and standalone `serve`'s `status` and `invite`): every
+//! offered route, deduplicated, in way order ([`Inventory::routes`]). The
+//! listener's part ([`listener_inventory`]) needs no app.
 //!
 //! **Readiness.** `routes.available {}` → `{ways: [{way, state, reason,
 //! routes}]}`, all five ways in order. `routes` is what a selection of that
@@ -59,18 +63,34 @@ impl Inventory {
     pub fn relay_store_failed(&self) -> Option<&str> {
         self.relays.as_ref().err().map(String::as_str)
     }
+
+    /// The listener state the offers were read from.
+    pub fn listen(&self) -> &ListenState {
+        &self.listen
+    }
+
+    /// Every offered route, in way order, each once (a route offered two
+    /// ways is listed at its first): the `routes` this computer reports.
+    pub fn routes(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for offer in &self.offers {
+            if !out.contains(&offer.route) {
+                out.push(offer.route.clone());
+            }
+        }
+        out
+    }
 }
 
-/// The tunnel origins this computer serves now: the configured and
-/// command-line tunnels, then the app's managed tunnel
-/// (`routes.managed_tunnel`), while the WebSocket listener runs.
-fn tunnel_origins(shared: &Shared, listen: &ListenState) -> Vec<String> {
-    if shared.info.ws_port.is_none() {
+/// The tunnel origins this computer serves now: the configured tunnels,
+/// then the app's managed tunnel (`routes.managed_tunnel`), while the
+/// WebSocket listener runs.
+fn tunnel_origins(listen: &ListenState) -> Vec<String> {
+    if !listen.ws {
         return Vec::new();
     }
     let mut out: Vec<String> = Vec::new();
-    let configured = listen.config.tunnels.iter().chain(&listen.extra);
-    for text in configured.chain(&listen.managed_tunnel) {
+    for text in listen.config.tunnels.iter().chain(&listen.managed_tunnel) {
         if let Ok(route) = LocalRoute::parse(text) {
             out.push(route.uri());
         }
@@ -89,40 +109,18 @@ fn public_served(listen: &ListenState) -> bool {
     any || forwarded
 }
 
-/// The routes the 1.1 invitation path carries: what the listener
-/// advertises, then the relay hints while there is room.
-pub fn legacy_routes(shared: &Shared) -> Vec<String> {
-    let mut routes = shared
-        .info
-        .listen
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .routes
-        .clone();
-    for hint in super::super::relay::ticket_hints(shared) {
-        if routes.len() < MAX_ROUTES {
-            routes.push(hint);
-        }
-    }
-    routes
-}
-
-/// Everything this computer can offer now, before any cap.
-pub fn inventory(shared: &Shared) -> Inventory {
-    let listen = shared
-        .info
-        .listen
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let interfaces = super::super::changes::listed_interface_ips();
+/// The listener's candidates, in way order and before any cap: `lan` and
+/// `tailnet` from the addresses it serves, `public` while a port forward
+/// is served, `tunnel` while the WebSocket listener runs.
+fn listener_listed(
+    listen: &ListenState,
+    policy: &AddrPolicy,
+    interfaces: &[IpAddr],
+) -> Vec<(&'static str, String)> {
     let mut all: Vec<(Way, String)> = Vec::new();
     // The same selection `invite --direct` makes.
-    all.extend(listen.private_candidates(
-        shared.caller.addr_policy(),
-        interfaces.as_deref().unwrap_or_default(),
-    ));
-    if public_served(&listen) {
+    all.extend(listen.private_candidates(policy, interfaces));
+    if public_served(listen) {
         for c in listen.config.candidates(&[], &listen.bound, listen.port) {
             if c.way == Way::Public {
                 all.push((c.way, c.route));
@@ -137,9 +135,51 @@ pub fn inventory(shared: &Shared) -> Inventory {
             }
         }
     }
-    for route in tunnel_origins(shared, &listen) {
+    for route in tunnel_origins(listen) {
         listed.push((Way::Tunnel.name(), route));
     }
+    listed
+}
+
+/// The listener's part of the inventory: what `listen` serves now with
+/// this computer's `interfaces`, under `policy`, and no relay. It needs no
+/// app: standalone `serve` and `front.bound` read it too.
+pub fn listener_inventory(
+    listen: ListenState,
+    policy: &AddrPolicy,
+    interfaces: Result<Vec<IpAddr>, String>,
+) -> Inventory {
+    let listed = listener_listed(&listen, policy, interfaces.as_deref().unwrap_or_default());
+    let (offers, too_long) = offers_of(listed);
+    Inventory {
+        offers,
+        too_long,
+        listen,
+        interfaces,
+        relays: Ok(0),
+    }
+}
+
+/// Everything this computer can offer now, before any cap.
+pub fn inventory(shared: &Shared) -> Inventory {
+    let listen = shared
+        .info
+        .listen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    inventory_of(shared, listen)
+}
+
+/// Everything this computer would offer with the listener in `listen`: its
+/// part, then this computer's registered relays.
+pub fn inventory_of(shared: &Shared, listen: ListenState) -> Inventory {
+    let interfaces = super::super::changes::listed_interface_ips();
+    let mut listed = listener_listed(
+        &listen,
+        shared.caller.addr_policy(),
+        interfaces.as_deref().unwrap_or_default(),
+    );
     let relays = match super::super::relay::own_relay_hints(shared) {
         Ok(own) => {
             for hint in own.hints {
@@ -149,12 +189,7 @@ pub fn inventory(shared: &Shared) -> Inventory {
         }
         Err(e) => Err(e),
     };
-    let (mut offers, too_long) = offers_of(listed);
-    // Must-fail control: the way is selected from the capped 1.1 list.
-    if cfg!(mousse_control = "select-after-route-cap") {
-        let legacy = legacy_routes(shared);
-        offers.retain(|o| legacy.contains(&o.route));
-    }
+    let (offers, too_long) = offers_of(listed);
     Inventory {
         offers,
         too_long,
@@ -356,11 +391,7 @@ fn why_not(
             }
         }
         "public" if !running.public.is_empty() => (NA, "not_bound"),
-        "tunnel"
-            if !running.tunnels.is_empty()
-                || !inventory.listen.extra.is_empty()
-                || inventory.listen.managed_tunnel.is_some() =>
-        {
+        "tunnel" if !running.tunnels.is_empty() || inventory.listen.managed_tunnel.is_some() => {
             (NA, "origin_unavailable")
         }
         "relay" => match inventory.relays {
@@ -457,7 +488,7 @@ mod tests {
 
     /// A `0.0.0.0` listener with eight LAN addresses that sort before a
     /// tailnet one still offers the tailnet address: selection sees every
-    /// address, while the 1.1 list is cut to eight before it is classed.
+    /// address, uncapped.
     #[test]
     fn a_wildcard_listener_offers_every_address_uncapped() {
         let policy = AddrPolicy::release();
@@ -477,10 +508,6 @@ mod tests {
         assert_eq!(of(Way::Tailnet), std::slice::from_ref(&tailnet));
         assert_eq!(of(Way::Lan).len(), 8, "{all:?}");
         assert!(!all.iter().any(|(_, r)| r.contains("127.0.0.1")));
-
-        let mut legacy = crate::serve::served_hints(any, 7443, &addrs);
-        legacy.truncate(8);
-        assert!(!legacy.contains(&tailnet), "{legacy:?}");
     }
 
     /// A listener on one address offers that address alone.
@@ -492,6 +519,50 @@ mod tests {
         assert_eq!(
             listener_candidates(&policy, ip, 7443, &addrs),
             [(Way::Tailnet, "tcp://100.100.9.9:7443".to_owned())]
+        );
+    }
+
+    /// The listener's inventory: an address offered only while it is
+    /// bound, a tunnel only while the WebSocket listener runs, and its
+    /// `routes` every offer once, in way order.
+    #[test]
+    fn the_listener_inventory_offers_only_what_is_served() {
+        let policy = AddrPolicy::release();
+        let lan = IpAddr::from([10, 0, 0, 7]);
+        let tunnel = "wss://t.example:443/mousse-net/1";
+        let mut listen = ListenState {
+            config: RoutesConfig {
+                tunnels: vec![tunnel.to_owned()],
+                ..RoutesConfig::default()
+            },
+            port: 7443,
+            listen_ip: Some(lan),
+            ..ListenState::default()
+        };
+        let routes = |listen: &ListenState| {
+            listener_inventory(listen.clone(), &policy, Ok(vec![lan])).routes()
+        };
+        // A front address the app has not bound yet, and no ws listener.
+        assert!(routes(&listen).is_empty());
+        listen.bound = vec![lan];
+        listen.ws = true;
+        assert_eq!(routes(&listen), ["tcp://10.0.0.7:7443", tunnel]);
+        // A route offered two ways is reported once, at its first.
+        let (offers, _) = offers_of(vec![
+            ("lan", "tcp://10.0.0.7:7443".to_owned()),
+            ("public", "tcp://10.0.0.7:7443".to_owned()),
+            ("public", "tcp://p1.example:7443".to_owned()),
+        ]);
+        let inventory = Inventory {
+            offers,
+            too_long: Vec::new(),
+            listen: ListenState::default(),
+            interfaces: Ok(Vec::new()),
+            relays: Ok(0),
+        };
+        assert_eq!(
+            inventory.routes(),
+            ["tcp://10.0.0.7:7443", "tcp://p1.example:7443"]
         );
     }
 

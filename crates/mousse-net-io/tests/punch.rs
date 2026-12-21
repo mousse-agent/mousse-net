@@ -108,6 +108,9 @@ async fn setup_with(make: impl Fn(Arc<dyn mousse_net_io::Clock>) -> Arc<Puncher>
     let mut host = TestHost::start(new_signer()).await;
     let caller = Arc::new(new_caller(new_signer()));
     drop(pair(&caller, &mut host, "laptop").await);
+    // Paired over the LAN; the relay leg and the punched QUIC path need
+    // their ways too.
+    allow_every_way(&host.host);
 
     let host_punch = make(host.clock.clone());
     host_punch.serve_host(
@@ -364,6 +367,35 @@ async fn a_non_owner_grant_gets_no_punch() {
     .unwrap_err();
     assert!(matches!(err, PunchError::HostDisabled), "{err}");
     assert_eq!(s.host_punch.armed(), 0);
+    s.host.stop().await;
+}
+
+/// A grant whose ways leave out `quic` gets no punch: the offer is
+/// refused and nothing is armed, while the relayed connection the grant
+/// does allow stays up and carries the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_without_the_quic_way_gets_no_punch_and_keeps_its_relay() {
+    // Control `punch-ignores-ways` arms it anyway.
+    use mousse_net_core::route_select::{Way, WaySet};
+    let s = setup().await;
+    let grant = s.host.host.grants()[0].clone();
+    s.host
+        .host
+        .set_ways(grant.id, grant.revision, WaySet::ALL.without(Way::Quic))
+        .unwrap();
+    // The relayed connection is still live under the grant.
+    assert!(!s.relayed.is_closing());
+    let err = within(
+        "punch",
+        s.caller_punch
+            .punch(&s.caller, &s.relayed, s.host.identity()),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, PunchError::HostDisabled), "{err}");
+    assert_eq!(s.host_punch.armed(), 0);
+    assert!(!s.relayed.is_closing());
+    open_echo(&s.relayed).await;
     s.host.stop().await;
 }
 
@@ -811,7 +843,7 @@ async fn an_offer_off_a_relay_leg_is_refused() {
         let (h, p) = (s.host.host.clone(), s.host_punch.clone());
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
-                if let Ok(conn) = h.accept(tcp).await {
+                if let Ok(conn) = h.accept(tcp, mousse_net_core::route_select::Way::Lan).await {
                     serve(h.clone(), p.clone(), conn);
                 }
             }
@@ -1513,6 +1545,7 @@ fn phone_puncher(view: ViewFn) -> Arc<Puncher> {
 async fn relayed_computer(caller: &Caller, view: ViewFn) -> (TestHost, Connection) {
     let mut host = TestHost::start(new_signer()).await;
     drop(pair(caller, &mut host, "phone").await);
+    allow_every_way(&host.host);
     let punch = puncher_on(
         host.clock.clone(),
         SocketConfig {
@@ -1741,6 +1774,7 @@ fn view_once_up(has_address: Arc<std::sync::atomic::AtomicBool>) -> ViewFn {
 async fn paired_host(caller: &Caller, name: &str, view: ViewFn) -> PairedHost {
     let mut host = TestHost::start(new_signer()).await;
     drop(pair(caller, &mut host, name).await);
+    allow_every_way(&host.host);
     let punch = puncher_on(
         host.clock.clone(),
         SocketConfig {

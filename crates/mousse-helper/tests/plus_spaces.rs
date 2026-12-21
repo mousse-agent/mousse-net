@@ -27,11 +27,7 @@ fn b64(bytes: &[u8]) -> String {
 
 fn plus_app(end: &Endpoint, url: &str) -> App {
     let mut app = end.app("plus", &[("PLUS_URL", url), ("PLUS_RETRY_FIRST_MS", "100")]);
-    let hello = app.call("hello", json!({"proto": [1, 2], "name": "spaces"}));
-    let features = hello["features"].as_array().expect("features at 1.2");
-    assert!(features.contains(&json!("plus-spaces")), "{hello}");
-    assert!(features.contains(&json!("plus-spaces-resolve")), "{hello}");
-    assert!(features.contains(&json!("plus-spaces-issuers")), "{hello}");
+    app.call("hello", json!({"proto": [1, 2], "name": "spaces"}));
     app
 }
 

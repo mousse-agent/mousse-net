@@ -586,7 +586,7 @@ fn authz_vectors() -> J {
     let b = hex(identity(&IDENTITY_B).public_key().as_bytes());
     let now = T + 60;
     let mut doc = json!({
-        "description": "Step 2 on the host after step 1 passed (`cases`), and the caller's gate (`caller_cases`). Host cases: `grants` and `denied` set up the table (grants added in order, then denials), the gate opens at wall time `now` and monotonic time 0 ms, then `steps` run in order. Caller cases: the gate starts awaiting AUTHORIZED; `sent_join_proof` means this side queued a JOIN_PROOF; `promote` means the joiner accepted PAIRED; `host_stream` asks what the host identity `host` may do on a stream it opened, from the caller endpoint's own `local_grants` at `now` (the role of its live grant, or none; wire.md 8.2); `state` is the gate state after the step. Verdicts: allow, ignore, close:<code>.",
+        "description": "Step 2 on the host after step 1 passed (`cases`), and the caller's gate (`caller_cases`). Host cases: `grants` and `denied` set up the table (grants added in order, then denials; a grant's `ways`, when given, are the ways it allows, else every way), the gate opens at wall time `now` and monotonic time 0 ms for a connection that came in on `way` (absent: lan), with an invitation of that way open when `pairing_open` is true, then `steps` run in order. Caller cases: the gate starts awaiting AUTHORIZED; `sent_join_proof` means this side queued a JOIN_PROOF; `promote` means the joiner accepted PAIRED; `host_stream` asks what the host identity `host` may do on a stream it opened, from the caller endpoint's own `local_grants` at `now` (the role of its live grant, or none; wire.md 8.2); `state` is the gate state after the step. Verdicts: allow, ignore, close:<code>.",
         "identities": { "a": a, "b": b },
         "cases": [
             {
@@ -599,6 +599,42 @@ fn authz_vectors() -> J {
                     { "op": "check", "traffic": "hello", "verdict": "allow" },
                     { "op": "check", "traffic": "stream", "verdict": "close:not_authorized" },
                     { "op": "check", "traffic": "keepalive", "verdict": "ignore" },
+                ],
+            },
+            {
+                "name": "grant_without_the_way_is_refused",
+                "description": "A live grant that allows the tunnel only, on a LAN connection, with no invitation open: refused with route_not_allowed at once, never live.",
+                "grants": [{ "identity": "b", "role": "owner", "ways": ["tunnel"] }],
+                "denied": [], "peer": "b", "now": now, "way": "lan",
+                "step2": "close:route_not_allowed",
+                "steps": [{ "op": "check", "traffic": "stream", "verdict": "ignore" }],
+            },
+            {
+                "name": "grant_with_the_way_is_live",
+                "description": "The same grant on a tunnel connection is live.",
+                "grants": [{ "identity": "b", "role": "owner", "ways": ["tunnel"] }],
+                "denied": [], "peer": "b", "now": now, "way": "tunnel",
+                "step2": "live",
+                "steps": [{ "op": "check", "traffic": "stream", "verdict": "allow" }],
+            },
+            {
+                "name": "grant_without_the_way_may_pair_again",
+                "description": "A grant without the LAN way, on a LAN connection while a LAN invitation is open: it waits for a proof (it may be pairing again over the LAN); without one it is refused with route_not_allowed.",
+                "grants": [{ "identity": "b", "role": "owner", "ways": ["relay"] }],
+                "denied": [], "peer": "b", "now": now, "way": "lan", "pairing_open": true,
+                "step2": "await_join_proof",
+                "steps": [
+                    { "op": "check", "traffic": "stream", "verdict": "close:route_not_allowed" },
+                ],
+            },
+            {
+                "name": "grant_without_the_way_proof_deadline",
+                "grants": [{ "identity": "b", "role": "owner", "ways": ["relay"] }],
+                "denied": [], "peer": "b", "now": now, "way": "lan", "pairing_open": true,
+                "step2": "await_join_proof",
+                "steps": [
+                    { "op": "check", "traffic": "join_proof", "verdict": "allow" },
+                    { "op": "timeout", "mono_ms": 10_000, "result": "route_not_allowed" },
                 ],
             },
             {
@@ -2500,6 +2536,7 @@ impl Replay {
             role: Role::owner(),
             authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
             routes: vec![ROUTE.into()],
+            way: crate::route_select::Way::Lan,
             grant_expires_at: None,
         };
         let ticket = host
@@ -2671,6 +2708,7 @@ impl Replay {
                     &invitation,
                     &mac,
                     &name,
+                    crate::route_select::Way::Lan,
                     &self.grants,
                     UnixTime(T),
                 );
@@ -2713,6 +2751,7 @@ impl Replay {
                     &invitation,
                     &mac,
                     &who,
+                    crate::route_select::Way::Lan,
                     &self.grants,
                     UnixTime(T),
                 );

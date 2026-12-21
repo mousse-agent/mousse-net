@@ -904,6 +904,11 @@ pub enum DialError {
     /// `cancelled`: the computer's owner answered while this connection
     /// waited (`CANCELLED`); the next dial gets the answer.
     Cancelled,
+    /// `route_not_allowed`: the computer refused this route only
+    /// (`ROUTE_NOT_ALLOWED`): this device's access there does not include
+    /// the way it came in on (the relay, say). The dial goes on with the
+    /// next route; this is what is left when none got through.
+    RouteNotAllowed,
     /// `refused`: the computer closed the connection with another code.
     Refused(ErrorCode),
     /// `relay_refused`: the computer's relay did not put the call through
@@ -948,6 +953,7 @@ impl DialError {
             Self::AwaitingApproval => "awaiting_approval",
             Self::NotAuthorized => "not_authorized",
             Self::Cancelled => "cancelled",
+            Self::RouteNotAllowed => "route_not_allowed",
             Self::Refused(_) => "refused",
             Self::RelayRefused => "relay_refused",
             Self::RelayLimit => "relay_limit",
@@ -970,6 +976,7 @@ impl DialError {
                 ErrorCode::AwaitingApproval => Self::AwaitingApproval,
                 ErrorCode::NotAuthorized | ErrorCode::GrantRevoked => Self::NotAuthorized,
                 ErrorCode::Cancelled => Self::Cancelled,
+                ErrorCode::RouteNotAllowed => Self::RouteNotAllowed,
                 code => Self::Refused(*code),
             },
             NetError::Closed(
@@ -1000,7 +1007,8 @@ impl DialError {
         }
     }
 
-    /// The computer's own answer: the same on every route.
+    /// The computer's own answer: the same on every route. A refusal of
+    /// one route (`route_not_allowed`) is not: the next route may get in.
     fn is_computer_answer(&self) -> bool {
         matches!(
             self,
@@ -1338,6 +1346,7 @@ mod tests {
             (peer(ErrorCode::NotAuthorized), "not_authorized"),
             (peer(ErrorCode::GrantRevoked), "not_authorized"),
             (peer(ErrorCode::Cancelled), "cancelled"),
+            (peer(ErrorCode::RouteNotAllowed), "route_not_allowed"),
             (peer(ErrorCode::CertExpired), "refused"),
             (
                 DialError::from_net(&NetError::Closed(CloseReason::PipeClosed)),
@@ -1414,6 +1423,8 @@ mod tests {
         // Only the computer's own answers end the dial on the first route.
         assert!(peer(ErrorCode::AwaitingApproval).is_computer_answer());
         assert!(!DialError::from_relay(&RelayError::Unreachable).is_computer_answer());
+        // A refused route is skipped: the dial tries the next one.
+        assert!(!peer(ErrorCode::RouteNotAllowed).is_computer_answer());
         assert!(DialError::UpdateNeeded.is_computer_answer());
     }
 

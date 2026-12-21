@@ -567,6 +567,112 @@
     },
     {
       "denied": [],
+      "description": "A live grant that allows the tunnel only, on a LAN connection, with no invitation open: refused with route_not_allowed at once, never live.",
+      "grants": [
+        {
+          "identity": "b",
+          "role": "owner",
+          "ways": [
+            "tunnel"
+          ]
+        }
+      ],
+      "name": "grant_without_the_way_is_refused",
+      "now": 1790000060,
+      "peer": "b",
+      "step2": "close:route_not_allowed",
+      "steps": [
+        {
+          "op": "check",
+          "traffic": "stream",
+          "verdict": "ignore"
+        }
+      ],
+      "way": "lan"
+    },
+    {
+      "denied": [],
+      "description": "The same grant on a tunnel connection is live.",
+      "grants": [
+        {
+          "identity": "b",
+          "role": "owner",
+          "ways": [
+            "tunnel"
+          ]
+        }
+      ],
+      "name": "grant_with_the_way_is_live",
+      "now": 1790000060,
+      "peer": "b",
+      "step2": "live",
+      "steps": [
+        {
+          "op": "check",
+          "traffic": "stream",
+          "verdict": "allow"
+        }
+      ],
+      "way": "tunnel"
+    },
+    {
+      "denied": [],
+      "description": "A grant without the LAN way, on a LAN connection while a LAN invitation is open: it waits for a proof (it may be pairing again over the LAN); without one it is refused with route_not_allowed.",
+      "grants": [
+        {
+          "identity": "b",
+          "role": "owner",
+          "ways": [
+            "relay"
+          ]
+        }
+      ],
+      "name": "grant_without_the_way_may_pair_again",
+      "now": 1790000060,
+      "pairing_open": true,
+      "peer": "b",
+      "step2": "await_join_proof",
+      "steps": [
+        {
+          "op": "check",
+          "traffic": "stream",
+          "verdict": "close:route_not_allowed"
+        }
+      ],
+      "way": "lan"
+    },
+    {
+      "denied": [],
+      "grants": [
+        {
+          "identity": "b",
+          "role": "owner",
+          "ways": [
+            "relay"
+          ]
+        }
+      ],
+      "name": "grant_without_the_way_proof_deadline",
+      "now": 1790000060,
+      "pairing_open": true,
+      "peer": "b",
+      "step2": "await_join_proof",
+      "steps": [
+        {
+          "op": "check",
+          "traffic": "join_proof",
+          "verdict": "allow"
+        },
+        {
+          "mono_ms": 10000,
+          "op": "timeout",
+          "result": "route_not_allowed"
+        }
+      ],
+      "way": "lan"
+    },
+    {
+      "denied": [],
       "grants": [],
       "name": "no_grant_code_exchange_before_proof",
       "now": 1790000060,
@@ -977,7 +1083,7 @@
       ]
     }
   ],
-  "description": "Step 2 on the host after step 1 passed (`cases`), and the caller's gate (`caller_cases`). Host cases: `grants` and `denied` set up the table (grants added in order, then denials), the gate opens at wall time `now` and monotonic time 0 ms, then `steps` run in order. Caller cases: the gate starts awaiting AUTHORIZED; `sent_join_proof` means this side queued a JOIN_PROOF; `promote` means the joiner accepted PAIRED; `host_stream` asks what the host identity `host` may do on a stream it opened, from the caller endpoint's own `local_grants` at `now` (the role of its live grant, or none; wire.md 8.2); `state` is the gate state after the step. Verdicts: allow, ignore, close:<code>. Host traffic `join_direct` is a JOIN_DIRECT, which follows the JOIN_PROOF rows. Caller cases with `start` `pairing_only` begin in the pairing-only state of an unpinned Pair with IP connection (wire.md 8.2), shown as `pairing_only:<step>`; `promote_direct` means the pairing layer verified the host's confirmation and accepted PAIRED.",
+  "description": "Step 2 on the host after step 1 passed (`cases`), and the caller's gate (`caller_cases`). Host cases: `grants` and `denied` set up the table (grants added in order, then denials; a grant's `ways`, when given, are the ways it allows, else every way), the gate opens at wall time `now` and monotonic time 0 ms for a connection that came in on `way` (absent: lan), with an invitation of that way open when `pairing_open` is true, then `steps` run in order. Caller cases: the gate starts awaiting AUTHORIZED; `sent_join_proof` means this side queued a JOIN_PROOF; `promote` means the joiner accepted PAIRED; `host_stream` asks what the host identity `host` may do on a stream it opened, from the caller endpoint's own `local_grants` at `now` (the role of its live grant, or none; wire.md 8.2); `state` is the gate state after the step. Verdicts: allow, ignore, close:<code>. Host traffic `join_direct` is a JOIN_DIRECT, which follows the JOIN_PROOF rows. Caller cases with `start` `pairing_only` begin in the pairing-only state of an unpinned Pair with IP connection (wire.md 8.2), shown as `pairing_only:<step>`; `promote_direct` means the pairing layer verified the host's confirmation and accepted PAIRED.",
   "identities": {
     "a": "040217e617f0b6443928278f96999e69a23a4f2c152bdf6d6cdf66e5b80282d4ed194a7debcb97712d2dda3ca85aa8765a56f45fc758599652f2897c65306e5794",
     "b": "04d65a93977caa3d1b081852ff57a79e465f1660577304baead505dd3a48589cf350185e895372df6221ea3a137557e473fddb6755f05bd507c3c533fce9c91285"

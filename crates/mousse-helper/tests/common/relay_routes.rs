@@ -22,17 +22,24 @@ use serde_json::{json, Value};
 /// bulk companion, what closes on removal or rotation). Direct QUIC is on
 /// by default and on loopback would move the session off the relay, so
 /// its kill switch is set here; QUIC paths are tested in `app_quic`.
-const FAST: [(&str, &str); 4] = [
+pub const FAST: [(&str, &str); 4] = [
     ("VIA_RELAY_RETRY_FIRST_MS", "100"),
     ("KEEP_RETRY_FIRST_MS", "100"),
     ("KEEP_RETRY_MAX_MS", "500"),
     ("QUIC", "0"),
 ];
 
-fn enroll(app: &mut App, relay: &Relay) -> Value {
+pub fn enroll(app: &mut App, relay: &Relay) -> Value {
     let reply = app.call("relay.enroll", json!({"link": relay.link()}));
     assert_eq!(reply["relay"]["state"], "registered", "{reply}");
     reply
+}
+
+/// Pair `peer` with `host` on the LAN, then let it come in through the
+/// relay too: these tests move its sessions there.
+fn pair_relayed(host: &mut App, peer: &mut App) {
+    pair_apps(host, peer);
+    set_ways(host, &peer.identity.clone(), &["lan", "relay"]);
 }
 
 /// The relay status `grants.list` shows for `identity` on `host`.
@@ -48,7 +55,7 @@ fn relay_status(host: &mut App, identity: &str) -> Value {
 }
 
 /// Wait until `host` lists `identity`'s caller key.
-fn wait_listed(host: &mut App, identity: &str) {
+pub fn wait_listed(host: &mut App, identity: &str) {
     let start = Instant::now();
     while relay_status(host, identity) != "listed" {
         if start.elapsed() > WAIT {
@@ -100,7 +107,7 @@ fn wait_registered(app: &mut App) {
 
 /// `dial` until it works (the keeper may be dialling too): the outbound
 /// connection's `conn.up`.
-fn dial_up(from: &mut App, to: &str) -> Value {
+pub fn dial_up(from: &mut App, to: &str) -> Value {
     let start = Instant::now();
     loop {
         let reply = from.request("dial", json!({"identity": to}));
@@ -146,8 +153,8 @@ pub fn app_cases_run_over_a_relay_route_with_bulk_on_its_own_connection_and_remo
     b.hello();
     let mut c = c_end.app("peerC", &FAST);
     c.hello();
-    pair_apps(&mut a, &mut b);
-    pair_apps(&mut a, &mut c);
+    pair_relayed(&mut a, &mut b);
+    pair_relayed(&mut a, &mut c);
     // Each caller enrolled its own caller key; each got the manifest and
     // was asked about the relay route.
     wait_listed(&mut a, &b.identity.clone());
@@ -224,8 +231,8 @@ pub fn caller_keys_are_per_pairing() {
     d.hello();
     let mut b = b_end.app("peerB", &[]);
     b.hello();
-    pair_apps(&mut a, &mut b);
-    pair_apps(&mut d, &mut b);
+    pair_relayed(&mut a, &mut b);
+    pair_relayed(&mut d, &mut b);
     let on_a = peer_of(&mut b, &a.identity.clone())["relay"]["caller"].clone();
     let on_d = peer_of(&mut b, &d.identity.clone())["relay"]["caller"].clone();
     assert!(on_a.is_string() && on_d.is_string());
@@ -246,7 +253,7 @@ pub fn a_relay_route_is_dialled_only_once_its_destination_is_approved() {
     enroll(&mut a, &two);
     let mut b = b_end.app("peerB", &FAST);
     b.hello();
-    pair_apps(&mut a, &mut b);
+    pair_relayed(&mut a, &mut b);
     wait_listed(&mut a, &b.identity.clone());
     b.event("peer.manifest", |m| m["identity"] == a.identity.as_str());
     let routes = peer_of(&mut b, &a.identity.clone())["relay"]["routes"].clone();
@@ -329,7 +336,7 @@ pub fn removing_a_relay_ends_the_sessions_through_it() {
     let id = enroll(&mut a, &relay)["relay"]["id"].clone();
     let mut b = b_end.app("peerB", &FAST);
     b.hello();
-    pair_apps(&mut a, &mut b);
+    pair_relayed(&mut a, &mut b);
     wait_listed(&mut a, &b.identity.clone());
     b.event("peer.relay.offered", |m| {
         m["identity"] == a.identity.as_str()
@@ -397,14 +404,14 @@ pub fn relay_only_pairing_recovers_with_one_grant_and_only_for_that_grant() {
     // D is paired the usual way and so holds a grant of its own.
     let mut d = d_end.app("peerD", &FAST);
     d.hello();
-    pair_apps(&mut a, &mut d);
+    pair_relayed(&mut a, &mut d);
 
     // B joins through the relay only, and its circuit drops after PAIRED,
     // before its caller key went over (held back by the test hook).
     let no_keys = [("MOUSSE_HELPER_TEST_NO_KEYS", std::path::Path::new("1"))];
     let mut b = b_end.app_raw("peerB", &FAST, 0, &no_keys);
     b.hello();
-    let invite = a.call("invite.create", json!({}));
+    let invite = a.call("invite.create", json!({"way": "relay"}));
     let invitation = invite["invitation"].as_str().unwrap().to_owned();
     let ticket = relay_only(invite["uri"].as_str().unwrap());
     let join = join_through(&mut a, &mut b, &ticket, &invitation, &dest);
@@ -473,11 +480,11 @@ pub fn a_grant_rides_a_recovery_circuit_only_for_its_own_invitation() {
     enroll(&mut a, &relay);
     let mut d = d_end.app("peerD", &FAST);
     d.hello();
-    pair_apps(&mut a, &mut d);
+    pair_relayed(&mut a, &mut d);
     let no_keys = [("MOUSSE_HELPER_TEST_NO_KEYS", std::path::Path::new("1"))];
     let mut b = b_end.app_raw("peerB", &FAST, 0, &no_keys);
     b.hello();
-    let invite = a.call("invite.create", json!({}));
+    let invite = a.call("invite.create", json!({"way": "relay"}));
     let invitation = invite["invitation"].as_str().unwrap().to_owned();
     let ticket = relay_only(invite["uri"].as_str().unwrap());
     let join = join_through(&mut a, &mut b, &ticket, &invitation, &dest);
@@ -522,17 +529,17 @@ pub fn a_grant_that_does_not_re_pair_is_closed_while_another_invitation_is_open(
     enroll(&mut a, &relay);
     let mut d = d_end.app("peerD", &FAST);
     d.hello();
-    pair_apps(&mut a, &mut d);
+    pair_relayed(&mut a, &mut d);
     let no_keys = [("MOUSSE_HELPER_TEST_NO_KEYS", std::path::Path::new("1"))];
     let mut b = b_end.app_raw("peerB", &FAST, 0, &no_keys);
     b.hello();
-    let invite = a.call("invite.create", json!({}));
+    let invite = a.call("invite.create", json!({"way": "relay"}));
     let invitation = invite["invitation"].as_str().unwrap().to_owned();
     let ticket = relay_only(invite["uri"].as_str().unwrap());
     let join = join_through(&mut a, &mut b, &ticket, &invitation, &dest);
     assert!(join.get("error").is_none(), "{join}");
     // Another invitation, open the whole time.
-    let open = a.call("invite.create", json!({"kind": "link"}));
+    let open = a.call("invite.create", json!({"kind": "link", "way": "relay"}));
     assert!(open["invitation"].is_string(), "{open}");
 
     let reply = d.request(
@@ -570,7 +577,7 @@ pub fn removals_reach_the_relay_after_a_restart_too() {
     enroll(&mut a, &relay);
     let mut b = b_end.app("peerB", &FAST);
     b.hello();
-    pair_apps(&mut a, &mut b);
+    pair_relayed(&mut a, &mut b);
     wait_listed(&mut a, &b.identity.clone());
     let handle = relay.handle_of(&a_end.dir);
     let b_key = caller_key_of(&b_end.dir, &a.identity);

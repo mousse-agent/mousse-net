@@ -931,11 +931,7 @@ impl Puncher {
                 return;
             }
             if let Some(this) = me.upgrade() {
-                this.disarm_where_grant(|g| {
-                    table
-                        .get(g)
-                        .is_some_and(|g| g.role == mousse_net_core::grants::Role::owner())
-                });
+                this.disarm_where_grant(|g| table.get(g).is_some_and(crate::host::punch_allowed));
             }
         }));
         tokio::spawn(Self::run_removals(Arc::downgrade(self), host.clone()));
@@ -1729,7 +1725,7 @@ impl Puncher {
             return Some(host.grant_of(conn).map_or(GrantId(0), |g| g.id));
         }
         host.grant_of(conn)
-            .filter(|g| g.role == mousse_net_core::grants::Role::owner())
+            .filter(crate::host::punch_allowed)
             .map(|g| g.id)
     }
 

@@ -304,7 +304,10 @@ fn a_refusal_from_before_a_reset_does_not_park_the_host() {
     // The keeper's dial is out, and A holds it for its proof window.
     std::thread::sleep(Duration::from_millis(500));
     let (b_identity, b_name) = (b.identity.clone(), b.name.clone());
-    a.call("grant.add", json!({"identity": b_identity, "name": b_name}));
+    a.call(
+        "grant.add",
+        json!({"identity": b_identity, "name": b_name, "ways": ALL_WAYS}),
+    );
     b.call(
         "peer.addresses.set",
         json!({"identity": identity, "routes": []}),
@@ -406,7 +409,7 @@ fn ticket_hints_outside_private_ranges_are_not_dialled() {
     a.hello();
     let mut b = b_end.app("peerB", &[("CONNECT_TIMEOUT_MS", "300")]);
     b.hello();
-    let invite = a.call("invite.create", json!({}));
+    let invite = a.call("invite.create", json!({"way": "lan"}));
     let mut ticket = Ticket::from_fragment(invite["uri"].as_str().unwrap()).unwrap();
     ticket.routes = vec![
         "tcp://203.0.113.7:7443".into(),

@@ -1456,7 +1456,10 @@ mod tests {
             let mut held = Vec::new();
             while let Ok((tcp, _)) = listener.accept().await {
                 let host = accepting.clone();
-                held.push(tokio::spawn(async move { host.accept(tcp).await }));
+                held.push(tokio::spawn(async move {
+                    host.accept(tcp, mousse_net_core::route_select::Way::Lan)
+                        .await
+                }));
             }
         });
         let approving = host.clone();
@@ -1497,7 +1500,11 @@ mod tests {
         let side = CallerSide::open(&dir, true).unwrap();
         let (host, route) = approving_host().await;
         let created = host
-            .invite(InvitationKind::InPerson, vec![route.clone()])
+            .invite(
+                InvitationKind::InPerson,
+                vec![route.clone()],
+                mousse_net_core::route_select::Way::Lan,
+            )
             .unwrap();
         let ticket = Ticket::from_fragment(&created.fragment).unwrap();
         let Ok(joined) = join(&side, &ticket, Arrival::InAppScan, "laptop", &[]).await else {

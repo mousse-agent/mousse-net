@@ -5,13 +5,16 @@
 //!   (each field given replaces the stored one; `null` clears
 //!   `forward_to` and `port`). `restart_needed` says whether the change
 //!   takes a restart of this helper ([`RoutesConfig::restart_needed`]);
-//!   other changes reach the next ticket. `routes` is what the new config
-//!   advertises with the interfaces now.
+//!   other changes reach the next ticket. `routes` is what this computer
+//!   offers with the new config and the interfaces now (after the restart
+//!   when one is needed): every route of the inventory, in way order
+//!   ([`super::pairing::availability::Inventory::routes`]).
 //! - `routes.managed_tunnel {route}` → `{routes}` adds a running app
-//!   tunnel to new invitations. `null` withdraws it. This route is kept in
+//!   tunnel to new invitations (`routes` as for `routes.config`). `null`
+//!   withdraws it. This route is kept in
 //!   memory and does not affect the saved owner routes. It is a candidate
 //!   of the `tunnel` way for `routes.available` and `invite.create {way}`
-//!   (feature `managed-tunnel`; `docs/pairing-flow-design.md` §1 to §3).
+//!   (`docs/pairing-flow-design.md` §1 to §3).
 //! - `routes.test {route}` → `{ok, ms}` or `{ok: false, reason, why}`:
 //!   dials this helper's own `tcp`, `ws` or `wss` route pinned to its own
 //!   identity, and closes once step 1 passed, before step 2. A failure
@@ -109,21 +112,29 @@ pub fn config(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
         return error(id, "store_failed", e.to_string());
     }
     let restart_needed = running.restart_needed(&next);
-    let routes = if restart_needed {
-        next.advertised(
-            &interfaces,
-            &next.bind_plan(&interfaces),
-            next.port.unwrap_or(port),
-        )
+    let listen = if restart_needed {
+        // What the listener will serve after the restart.
+        let mut after = shared
+            .info
+            .listen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        after.bound = next.bind_plan(&interfaces);
+        after.unbound.clear();
+        after.port = next.port.unwrap_or(port);
+        after.listen_ip = None;
+        after.config = next.clone();
+        after
     } else {
         // Nothing to rebind: the next ticket carries the new lists.
         let mut st = shared.info.listen.lock().unwrap_or_else(|e| e.into_inner());
         if st.config.public != next.public || st.config.tunnels != next.tunnels {
             st.config = next.clone();
-            st.readvertise(&interfaces);
         }
-        st.routes.clone()
+        st.clone()
     };
+    let routes = super::pairing::availability::inventory_of(shared, listen).routes();
     json!({
         "re": id,
         "routes": routes,
@@ -158,11 +169,14 @@ pub fn managed_tunnel(shared: &Shared, id: &Value, map: &Map<String, Value>) -> 
         }
         _ => return error(id, "bad_route", "the managed tunnel needs a route or null"),
     };
-    let interfaces = crate::app::interface_ips();
-    let mut listen = shared.info.listen.lock().unwrap_or_else(|e| e.into_inner());
-    listen.managed_tunnel = route;
-    listen.readvertise(&interfaces);
-    json!({"re": id, "routes": listen.routes})
+    shared
+        .info
+        .listen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .managed_tunnel = route;
+    let routes = super::pairing::availability::inventory(shared).routes();
+    json!({"re": id, "routes": routes})
 }
 
 /// `routes.test {route}`: answered when the try ends.

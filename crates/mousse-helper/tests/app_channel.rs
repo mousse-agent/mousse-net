@@ -18,8 +18,15 @@ fn hello_comes_first_and_the_helpers_own_lines_go_to_its_log() {
         a.request("hello", json!({"proto": [2, 0]}))["error"],
         "unsupported_proto"
     );
+    // Every 1.2 request is baseline: an app below 1.2 is refused.
+    for minor in [0, 1] {
+        assert_eq!(
+            a.request("hello", json!({"proto": [1, minor]}))["error"],
+            "unsupported_proto"
+        );
+    }
     assert_eq!(
-        a.request("hello", json!({"proto": [1, 0], "profile": "another"}))["error"],
+        a.request("hello", json!({"proto": [1, 2], "profile": "another"}))["error"],
         "wrong_profile"
     );
     // The lower minor wins.

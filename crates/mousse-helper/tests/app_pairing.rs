@@ -81,10 +81,10 @@ fn two_apps_pair_both_ways_with_their_names_and_roles() {
     let receipt = joined.invite["invitation"].clone();
     let added = b.call(
         "grant.add",
-        json!({"identity": a.identity, "name": "Desk", "receipt": receipt}),
+        json!({"identity": a.identity, "name": "Desk", "receipt": receipt, "ways": ALL_WAYS}),
     );
     assert_eq!(added["already"], false);
-    let b_hello = b.call("hello", json!({"proto": [1, 0]}));
+    let b_hello = b.call("hello", json!({"proto": [1, 2]}));
     a.call(
         "peer.add",
         json!({"identity": b.identity, "name": "Laptop (Work)", "routes": b_hello["routes"]}),
@@ -118,7 +118,7 @@ fn grant_add_and_peer_add_repeat_without_changing_anything() {
     let b_identity = p.b.identity.clone();
     let first = p.a.call(
         "grant.add",
-        json!({"identity": b_identity, "name": "again", "receipt": null}),
+        json!({"identity": b_identity, "name": "again", "receipt": null, "ways": ALL_WAYS}),
     );
     // B already holds a grant from its pairing: that one is kept.
     assert_eq!(first["already"], true);
@@ -126,7 +126,7 @@ fn grant_add_and_peer_add_repeat_without_changing_anything() {
     assert_eq!(first["grant"], before["grant"]);
     let second = p.a.call(
         "grant.add",
-        json!({"identity": b_identity, "name": "again"}),
+        json!({"identity": b_identity, "name": "again", "ways": ALL_WAYS}),
     );
     assert_eq!(second["grant"], before["grant"]);
     assert_eq!(second["already"], true);
@@ -181,7 +181,7 @@ fn a_declined_or_cancelled_invitation_pairs_nothing() {
     let mut b = b_end.app("peerB", &[]);
     b.hello();
 
-    let invite = a.call("invite.create", json!({}));
+    let invite = a.call("invite.create", json!({"way": "lan"}));
     assert!(invite["expires_at"].as_u64().unwrap() > 0);
     assert_eq!(invite["routes"], hello_routes(&mut a));
     let invitation = invite["invitation"].as_str().unwrap().to_owned();
@@ -203,7 +203,7 @@ fn a_declined_or_cancelled_invitation_pairs_nothing() {
         "no_request"
     );
 
-    let invite = a.call("invite.create", json!({}));
+    let invite = a.call("invite.create", json!({"way": "lan"}));
     let invitation = invite["invitation"].as_str().unwrap().to_owned();
     a.call("invite.cancel", json!({"invitation": invitation}));
     let ended = a.event("invite.ended", |m| m["invitation"] == invitation.as_str());
@@ -219,7 +219,7 @@ fn a_declined_or_cancelled_invitation_pairs_nothing() {
 }
 
 fn hello_routes(app: &mut App) -> Value {
-    app.call("hello", json!({"proto": [1, 0]}))["routes"].clone()
+    app.call("hello", json!({"proto": [1, 2]}))["routes"].clone()
 }
 
 /// `app` restarted on a new port: tell `peer` where it is now.
@@ -312,7 +312,7 @@ fn a_removal_that_cannot_be_saved_pauses_networking_until_it_is() {
     let down = p.a.event("conn.down", |m| m["conn"] == a_to_c);
     assert_eq!(down["reason"], "internal_error");
     assert!(dial(&mut c, &p.a).get("error").is_some());
-    let c_invite = c.call("invite.create", json!({}));
+    let c_invite = c.call("invite.create", json!({"way": "lan"}));
     assert_eq!(
         p.a.request("join", json!({"ticket": c_invite["uri"], "pinned": true}))["error"],
         "paused"
@@ -412,7 +412,7 @@ fn an_app_mode_helper_answers_only_pipe_and_status_on_its_control_listener() {
     let mut a = end.app("hostA", &[]);
     a.hello();
     assert!(end.dir.join("control.json").exists());
-    let mut invite = end.cli(&["invite", "--no-qr"], false);
+    let mut invite = end.cli(&["invite", "--way", "lan", "--no-qr"], false);
     assert_ne!(invite.exit_within(WAIT), Some(0));
     assert!(
         invite
@@ -422,5 +422,5 @@ fn an_app_mode_helper_answers_only_pipe_and_status_on_its_control_listener() {
         invite.err()
     );
     // The app's own invitations work.
-    a.call("invite.create", json!({}));
+    a.call("invite.create", json!({"way": "lan"}));
 }

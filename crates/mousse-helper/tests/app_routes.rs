@@ -25,6 +25,7 @@ use mousse_net_core::identity::{IdentityPublicKey, SoftwareKey};
 use mousse_net_core::pairing::{
     Arrival, CpaceExchangeFactory, InvitationKind, Route, RouteSkip, Ticket,
 };
+use mousse_net_core::route_select::{Way, WaySet};
 use mousse_net_io::limits::CoreLimits;
 use mousse_net_io::pipe::{
     classify, AddrClass, AddrPolicy, BoxPipe, DialFuture, LocalRoute, ResolveFuture, Resolver,
@@ -78,7 +79,9 @@ async fn engine() -> Engine {
         let mut held = Vec::new();
         while let Ok((tcp, _)) = listener.accept().await {
             let host = accepting.clone();
-            held.push(tokio::spawn(async move { host.accept(tcp).await }));
+            held.push(tokio::spawn(
+                async move { host.accept(tcp, Way::Lan).await },
+            ));
         }
     });
     Engine { host, addr, clock }
@@ -94,7 +97,7 @@ fn granted(e: &Engine, clock: Arc<dyn Clock>, overrides: &[(&str, u64)]) -> Call
     );
     caller.use_addr_policy(AddrPolicy::debug());
     e.host
-        .add_grant(caller.identity(), "laptop".into(), None)
+        .add_grant(caller.identity(), "laptop".into(), None, WaySet::ALL)
         .unwrap();
     caller
 }
@@ -1024,7 +1027,7 @@ async fn the_ws_tier_dials_with_the_built_in_ws_client() {
             held.push(tokio::spawn(async move {
                 let io = *Limits::DEFAULT.io();
                 match mousse_net_io::pipe::ws::accept(tcp, &io, || false).await {
-                    Ok(pipe) => host.accept(pipe).await.ok(),
+                    Ok(pipe) => host.accept(pipe, Way::Tunnel).await.ok(),
                     Err(_) => None,
                 }
             }));
@@ -1056,7 +1059,11 @@ async fn a_join_runs_over_a_pipe_of_any_kind() {
     caller.use_addr_policy(AddrPolicy::debug());
     let seen = Seen::default();
     caller.use_ws_dialer(standin(Instant::now(), &seen, Some(e.addr)));
-    let created = e.host.invite(InvitationKind::InPerson, vec![]).unwrap();
+    // The stand-in dialer reaches the host's TCP listener: the LAN here.
+    let created = e
+        .host
+        .invite(InvitationKind::InPerson, vec![], Way::Lan)
+        .unwrap();
     let ticket = Ticket::from_fragment(&created.fragment).unwrap();
     let (pipe, class) = caller
         .open_route(&route("ws://127.0.0.1:9/mousse-net/1"))
@@ -1347,7 +1354,7 @@ fn a_tickets_public_hint_is_dialled_only_when_approved() {
     let map = format!("{}=public", port_of(&a_route));
     let mut b = b_end.app("peerB", &[("TEST_CLASS_MAP", &map)]);
     b.hello();
-    let invite = a.call("invite.create", json!({}));
+    let invite = a.call("invite.create", json!({"way": "lan"}));
     let refused = b.request("join", json!({"ticket": invite["uri"], "pinned": true}));
     assert_eq!(refused["error"], "no_route", "{refused}");
     assert!(b.events("join.progress").is_empty());
@@ -1391,7 +1398,7 @@ fn only_the_route_a_pairing_completed_over_is_added() {
     let map = format!("{}=public,{}=public", port_of(&a_route), port_of(&other));
     let mut b = b_end.app("peerB", &[("TEST_CLASS_MAP", &map)]);
     b.hello();
-    let invite = a.call("invite.create", json!({}));
+    let invite = a.call("invite.create", json!({"way": "lan"}));
     let mut ticket = Ticket::from_fragment(invite["uri"].as_str().unwrap()).unwrap();
     ticket.routes = vec![other.clone(), a_route.clone()];
     let join = b.start(
@@ -1422,7 +1429,7 @@ fn a_tickets_plain_ws_hint_is_never_dialled() {
     let mut b = b_end.app("peerB", &[]);
     b.hello();
     let a_route = route_of(&mut a);
-    let invite = a.call("invite.create", json!({}));
+    let invite = a.call("invite.create", json!({"way": "lan"}));
     let mut ticket = Ticket::from_fragment(invite["uri"].as_str().unwrap()).unwrap();
     let ws = format!("ws://127.0.0.1:{}/mousse-net/1", port_of(&a_route));
     ticket.routes = vec![ws.clone()];
@@ -1604,7 +1611,7 @@ fn a_1_0_stores_routes_count_only_under_the_automatic_rule() {
     b.kill();
     a.call(
         "grant.add",
-        json!({"identity": b_identity, "name": "peerB"}),
+        json!({"identity": b_identity, "name": "peerB", "ways": ALL_WAYS}),
     );
     let peers = json!({"version": 1, "peers": [{
         "name": "hostA",
@@ -1713,7 +1720,7 @@ fn a_managed_tunnel_reaches_new_tickets_without_changing_saved_routes() {
         json!([manual, managed])
     );
     assert_eq!(
-        app.call("invite.create", json!({"kind": "link"}))["routes"],
+        app.call("invite.create", json!({"kind": "link", "way": "tunnel"}))["routes"],
         json!([manual, managed])
     );
     for bad in [
@@ -1844,7 +1851,7 @@ fn standalone_join_dials_only_what_the_policy_allows() {
     let b_end = Endpoint::init("sjb");
     let mut a = a_end.app("hostA", &[]);
     a.hello();
-    let invite = a.call("invite.create", json!({"kind": "link"}));
+    let invite = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let (public, taken) = counting_listener();
     let mut ticket = Ticket::from_fragment(invite["uri"].as_str().unwrap()).unwrap();
     ticket.routes = vec![format!("tcp://{public}")];
@@ -1927,14 +1934,14 @@ fn a_routes_config_list_edit_reaches_the_next_ticket() {
         json!({"tunnels": ["wss://b.example/mousse-net/1"]}),
     );
     assert_eq!(edit["restart_needed"], false, "{edit}");
-    let invite = b.call("invite.create", json!({}));
+    let invite = b.call("invite.create", json!({"way": "tunnel"}));
     assert_eq!(
         invite["routes"],
         json!(["wss://b.example:443/mousse-net/1"])
     );
     let ticket = Ticket::from_fragment(invite["uri"].as_str().unwrap()).unwrap();
     assert_eq!(ticket.routes, ["wss://b.example:443/mousse-net/1"]);
-    let hello = b.call("hello", json!({"proto": [1, 0]}));
+    let hello = b.call("hello", json!({"proto": [1, 2]}));
     assert_eq!(hello["routes"], json!(["wss://b.example:443/mousse-net/1"]));
 }
 
@@ -1965,8 +1972,9 @@ fn an_inbound_connection_takes_the_class_of_the_port_it_arrived_on() {
     let b_end = Endpoint::init("incb");
     let mut a = a_end.app_with("hostA", &[("TEST_CLASS_MAP", &map)], port, None);
     a.hello();
-    let a_route = route_of(&mut a);
-    assert_eq!(port_of(&a_route), port);
+    // A public address is offered only as a port forward: the route is
+    // the listener's own.
+    let a_route = format!("tcp://127.0.0.1:{port}");
     let mut b = b_end.app("peerB", &[("TEST_CLASS_MAP", &map)]);
     b.hello();
     trust(&mut a, &mut b, &[]);

@@ -596,7 +596,14 @@ mod tests {
         let dir = temp_dir("provisional");
         let first = host(&dir);
         let device = peer();
-        let (older, _) = first.add_grant(device, "laptop".into(), None).unwrap();
+        let (older, _) = first
+            .add_grant(
+                device,
+                "laptop".into(),
+                None,
+                mousse_net_core::route_select::WaySet::ALL,
+            )
+            .unwrap();
         drop(first);
         let store = GrantStore::in_dir(&dir);
         let mut table = store.load().unwrap();
@@ -606,11 +613,13 @@ mod tests {
                     identity: device,
                     name: "laptop".into(),
                     role: Role::owner(),
+                    ways: mousse_net_core::route_select::WaySet::ALL,
                     authorizing_owner: OwnerRef::from_bytes([7; 16]),
                     expires_at: None,
                     enrolled_by: Some(InvitationId([1; 16])),
                 },
                 mousse_net_core::ConnectionId(1),
+                mousse_net_core::route_select::Way::Lan,
                 SystemClock::new().now(),
             )
             .unwrap();
@@ -646,11 +655,13 @@ mod tests {
                     identity: device,
                     name: "laptop".into(),
                     role: Role::owner(),
+                    ways: mousse_net_core::route_select::WaySet::ALL,
                     authorizing_owner: OwnerRef::from_bytes([7; 16]),
                     expires_at: None,
                     enrolled_by: Some(InvitationId([1; 16])),
                 },
                 mousse_net_core::ConnectionId(1),
+                mousse_net_core::route_select::Way::Lan,
                 SystemClock::new().now(),
             )
             .unwrap();
@@ -678,7 +689,14 @@ mod tests {
     async fn a_start_replays_a_removal_that_was_not_saved() {
         let dir = temp_dir("replay");
         let first = host(&dir);
-        let (grant, _) = first.add_grant(peer(), "laptop".into(), None).unwrap();
+        let (grant, _) = first
+            .add_grant(
+                peer(),
+                "laptop".into(),
+                None,
+                mousse_net_core::route_select::WaySet::ALL,
+            )
+            .unwrap();
         drop(first);
         Journal::in_dir(&dir).add(grant.id.0).unwrap();
 
@@ -737,10 +755,22 @@ mod tests {
         let dir = temp_dir("resend");
         let host = host(&dir);
         let admin = SoftwareKey::generate(&mut os_rng());
-        host.add_grant(admin.public_key(), "admin".into(), None)
-            .unwrap();
+        host.add_grant(
+            admin.public_key(),
+            "admin".into(),
+            None,
+            mousse_net_core::route_select::WaySet::ALL,
+        )
+        .unwrap();
         let phone = peer();
-        let (grant, _) = host.add_grant(phone, "phone".into(), None).unwrap();
+        let (grant, _) = host
+            .add_grant(
+                phone,
+                "phone".into(),
+                None,
+                mousse_net_core::route_select::WaySet::ALL,
+            )
+            .unwrap();
         let removal = Removal::start(host.clone(), &dir);
         let signed = signed_removal(&admin, &host, phone, grant.id, 1);
         let first = removal
@@ -773,7 +803,14 @@ mod tests {
         let dir = temp_dir("replayremoval");
         let first = host(&dir);
         let phone = peer();
-        let (grant, _) = first.add_grant(phone, "phone".into(), None).unwrap();
+        let (grant, _) = first
+            .add_grant(
+                phone,
+                "phone".into(),
+                None,
+                mousse_net_core::route_select::WaySet::ALL,
+            )
+            .unwrap();
         drop(first);
         RemovalJournal::in_dir(&dir)
             .save(vec![RemovalEntry {
@@ -800,7 +837,14 @@ mod tests {
     async fn a_removal_that_cannot_be_journaled_changes_nothing() {
         let dir = temp_dir("unwritable");
         let host = host(&dir);
-        let (grant, _) = host.add_grant(peer(), "laptop".into(), None).unwrap();
+        let (grant, _) = host
+            .add_grant(
+                peer(),
+                "laptop".into(),
+                None,
+                mousse_net_core::route_select::WaySet::ALL,
+            )
+            .unwrap();
         let removal = Removal::start(host.clone(), &dir);
         fs::create_dir_all(dir.join(JOURNAL).join("in-the-way")).unwrap();
         assert!(removal.remove(grant.id).is_err());

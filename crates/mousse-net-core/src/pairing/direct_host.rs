@@ -21,11 +21,12 @@ use rand_core::CryptoRng;
 use super::direct_code::{DirectCode, DirectLookup};
 use super::exchange::{CodeExchange, CodeExchangeFactory, ExchangeRole};
 use super::proof::{attempt_sid, direct_binding_transcript, EXPORTER_LEN};
-use super::{AttemptId, InvitationId};
+use super::{way_fits, AttemptId, InvitationId};
 use crate::control::{AuthorizedState, ControlMessage, DirectRecovery};
 use crate::grants::{Grant, GrantError, GrantEvent, GrantId, GrantTable, NewGrant, OwnerRef, Role};
 use crate::identity::IdentityPublicKey;
 use crate::limits::Limits;
+use crate::route_select::{Way, WaySet};
 use crate::time::UnixTime;
 use crate::{ConnectionId, ErrorCode};
 
@@ -37,6 +38,10 @@ pub struct DirectInvitationParams {
     pub role: Role,
     /// The owner or profile authorizing the grant.
     pub authorizing_owner: OwnerRef,
+    /// The way the device must pair over (a LAN or tailnet address of the
+    /// TCP listener): a lookup on any other way is refused with
+    /// `ROUTE_NOT_ALLOWED`, and the new grant allows this way alone.
+    pub way: Way,
     /// Optional expiry for the resulting grant.
     pub grant_expires_at: Option<UnixTime>,
 }
@@ -302,6 +307,8 @@ struct DirectJoiner {
     pair_exporter: [u8; EXPORTER_LEN],
     /// The one attempt this connection may run.
     attempt: Option<AttemptId>,
+    /// The way its connection came in on.
+    way: Way,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -526,6 +533,15 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
         self.by_conn.get(&conn).copied()
     }
 
+    /// Whether an invitation of `way` takes anything at `now`: a granted
+    /// device on that way may be pairing again ([`crate::authz::Arrival`]).
+    pub fn open_on(&self, way: Way, now: UnixTime) -> bool {
+        let window = self.allow_window_secs;
+        self.invitations
+            .values()
+            .any(|i| i.params.way == way && i.takes_anything(now, window))
+    }
+
     /// The invitation's approval prompts that are still answerable at `now`.
     pub fn approvals(&self, invitation: &InvitationId, now: UnixTime) -> Vec<DirectApproval> {
         let Some(inv) = self.invitations.get(invitation) else {
@@ -544,9 +560,11 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
     }
 
     /// A `JOIN_DIRECT` arrived on `conn` from `joiner` (the identity of
-    /// step 1), on a connection the TCP listener accepted (any other closes
-    /// with `INVITATION_INVALID` before this; the I/O layer's job, as is
-    /// the pre-authorization place a live connection takes first).
+    /// step 1), on a connection the TCP listener accepted on `way` (any
+    /// other closes with `INVITATION_INVALID` before this; the I/O layer's
+    /// job, as is the pre-authorization place a live connection takes
+    /// first). A lookup that finds an invitation of another way closes with
+    /// `ROUTE_NOT_ALLOWED`: nothing is admitted or granted.
     ///
     /// Without a receipt it looks the lookup up among invitations that take
     /// attempts: a match admits the connection join-only and answers
@@ -563,6 +581,7 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
         lookup: &DirectLookup,
         name: &str,
         recovery: Option<DirectRecovery>,
+        way: Way,
         grants: &mut GrantTable,
         now: UnixTime,
     ) -> Vec<DirectHostAction> {
@@ -581,7 +600,7 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
                 .find(|(_, i)| i.takes_attempts(now) && i.lookup == *lookup)
                 .map(|(id, _)| *id);
             return match found {
-                Some(id) => self.admit(conn, id, joiner, name, pair_exporter, false),
+                Some(id) => self.admit(conn, id, joiner, name, pair_exporter, way, false),
                 None => self.miss(conn),
             };
         };
@@ -592,6 +611,7 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
             lookup,
             name,
             recovery,
+            way,
             grants,
             now,
         )
@@ -606,6 +626,7 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
         lookup: &DirectLookup,
         name: &str,
         recovery: DirectRecovery,
+        way: Way,
         grants: &mut GrantTable,
         now: UnixTime,
     ) -> Vec<DirectHostAction> {
@@ -635,7 +656,7 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
                 });
                 return actions;
             }
-            return self.answer_by_receipt(conn, grant, role, provisional, grants, now);
+            return self.answer_by_receipt(conn, grant, role, provisional, way, grants, now);
         }
         let window = self.allow_window_secs;
         if !self
@@ -709,7 +730,7 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
                     actions.extend(self.end(&id, ErrorCode::InvitationInvalid, None));
                     return actions;
                 }
-                let mut actions = self.admit(conn, id, joiner, name, pair_exporter, false);
+                let mut actions = self.admit(conn, id, joiner, name, pair_exporter, way, false);
                 actions.extend(self.enroll(&id, conn, role, grants, now));
                 actions
             }
@@ -724,7 +745,7 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
                         code: ErrorCode::PathReplaced,
                     });
                 }
-                actions.extend(self.admit(conn, id, joiner, name, pair_exporter, false));
+                actions.extend(self.admit(conn, id, joiner, name, pair_exporter, way, false));
                 if let Some(r) = self
                     .invitations
                     .get_mut(&id)
@@ -737,21 +758,24 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
             }
             // The host never had this identity's confirmation.
             None if takes_attempts && !passed_before => {
-                self.admit(conn, id, joiner, name, pair_exporter, true)
+                self.admit(conn, id, joiner, name, pair_exporter, way, true)
             }
             None => self.miss(conn),
         }
     }
 
     /// Answer a recovery by its receipt: `PAIRED` with the grant's role,
-    /// after binding the connection to that grant when step 2 did not (and
-    /// `AUTHORIZED {live}` first when step 2 sent none).
+    /// after binding the connection (on `way`) to that grant when step 2
+    /// did not (and `AUTHORIZED {live}` first when step 2 sent none). A
+    /// grant that does not allow `way` closes it with `ROUTE_NOT_ALLOWED`.
+    #[allow(clippy::too_many_arguments)]
     fn answer_by_receipt(
         &mut self,
         conn: ConnectionId,
         grant: GrantId,
         role: Role,
         provisional: bool,
+        way: Way,
         grants: &mut GrantTable,
         now: UnixTime,
     ) -> Vec<DirectHostAction> {
@@ -759,11 +783,13 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
         let bound = grants.binding(conn);
         if bound != Some(grant) {
             grants.unbind(conn);
-            if grants.bind(conn, grant, now).is_err() {
-                return vec![DirectHostAction::Close {
-                    conn,
-                    code: ErrorCode::InternalError,
-                }];
+            if let Err(e) = grants.bind(conn, grant, way, now) {
+                let code = if e == GrantError::RouteNotAllowed {
+                    ErrorCode::RouteNotAllowed
+                } else {
+                    ErrorCode::InternalError
+                };
+                return vec![DirectHostAction::Close { conn, code }];
             }
             actions.push(DirectHostAction::Bound {
                 conn,
@@ -1119,6 +1145,7 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
                     identity: request.identity,
                     name: r.name.clone(),
                     role,
+                    ways: WaySet::only(inv.params.way),
                     authorizing_owner: inv.params.authorizing_owner,
                     expires_at: inv.params.grant_expires_at,
                     enrolled_by: Some(id),
@@ -1333,6 +1360,7 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
         }]
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn admit(
         &mut self,
         conn: ConnectionId,
@@ -1340,11 +1368,18 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
         joiner: &IdentityPublicKey,
         name: &str,
         pair_exporter: &[u8; EXPORTER_LEN],
+        way: Way,
         not_received: bool,
     ) -> Vec<DirectHostAction> {
         let Some(inv) = self.invitations.get_mut(&id) else {
             return self.miss(conn);
         };
+        if !way_fits(inv.params.way, way) {
+            return vec![DirectHostAction::Close {
+                conn,
+                code: ErrorCode::RouteNotAllowed,
+            }];
+        }
         inv.joiners.insert(
             conn,
             DirectJoiner {
@@ -1352,6 +1387,7 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
                 name: name.to_owned(),
                 pair_exporter: *pair_exporter,
                 attempt: None,
+                way,
             },
         );
         self.by_conn.insert(conn, id);
@@ -1718,17 +1754,30 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
         let Some(inv) = self.invitations.get_mut(id) else {
             return Vec::new();
         };
-        let Some((identity, attempt)) = inv.joiners.get(&conn).map(|j| (j.identity, j.attempt))
+        let Some((identity, attempt, way)) = inv
+            .joiners
+            .get(&conn)
+            .map(|j| (j.identity, j.attempt, j.way))
         else {
             return Vec::new();
         };
         let Some(request) = inv.requests.get(&identity) else {
             return Vec::new();
         };
+        // Checked again before the grant is made: a joiner on another way
+        // is never enrolled.
+        if !way_fits(inv.params.way, way) {
+            self.forget_conn(id, conn);
+            return vec![DirectHostAction::Close {
+                conn,
+                code: ErrorCode::RouteNotAllowed,
+            }];
+        }
         let new_grant = NewGrant {
             identity,
             name: request.name.clone(),
             role: role.clone(),
+            ways: WaySet::only(inv.params.way),
             authorizing_owner: inv.params.authorizing_owner,
             expires_at: inv.params.grant_expires_at,
             enrolled_by: Some(*id),
@@ -1737,13 +1786,13 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
             .provisional_grants()
             .find(|g| g.identity == identity)
             .and_then(|g| removal(g, g.id));
-        let (grant, events) = match grants.add_provisional(new_grant, conn, now) {
+        let (grant, events) = match grants.add_provisional(new_grant, conn, way, now) {
             Ok(added) => added,
             Err(e) => {
-                let code = if e == GrantError::Denied {
-                    ErrorCode::NotAuthorized
-                } else {
-                    ErrorCode::InvitationInvalid
+                let code = match e {
+                    GrantError::Denied => ErrorCode::NotAuthorized,
+                    GrantError::RouteNotAllowed => ErrorCode::RouteNotAllowed,
+                    _ => ErrorCode::InvitationInvalid,
                 };
                 self.forget_conn(id, conn);
                 let mut actions = vec![DirectHostAction::Close { conn, code }];

@@ -15,11 +15,12 @@ use super::proof::{
     attempt_sid, binding_transcript, verify_join_proof, SessionExporters, EXPORTER_LEN,
 };
 use super::ticket::{Ticket, TicketSecret, MAX_ROUTES, MAX_ROUTE_LEN, TICKET_VERSION};
-use super::{AttemptId, InvitationId, InvitationKind};
+use super::{way_fits, AttemptId, InvitationId, InvitationKind};
 use crate::control::{AuthorizedState, ControlMessage};
 use crate::grants::{GrantError, GrantEvent, GrantId, GrantTable, NewGrant, OwnerRef, Role};
 use crate::identity::IdentityPublicKey;
 use crate::limits::Limits;
+use crate::route_select::{Way, WaySet};
 use crate::time::UnixTime;
 use crate::{ConnectionId, ErrorCode};
 
@@ -34,6 +35,10 @@ pub struct InvitationParams {
     pub authorizing_owner: OwnerRef,
     /// Route hints for the ticket.
     pub routes: Vec<String>,
+    /// The way the joiner must pair over: a joiner on any other way is
+    /// refused with `ROUTE_NOT_ALLOWED`, and the new grant allows this way
+    /// alone.
+    pub way: Way,
     /// Optional expiry for the resulting grant.
     pub grant_expires_at: Option<UnixTime>,
 }
@@ -164,6 +169,8 @@ struct PresentJoiner {
     identity: IdentityPublicKey,
     name: String,
     pair_exporter: [u8; EXPORTER_LEN],
+    /// The way its connection came in on.
+    way: Way,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -317,6 +324,14 @@ impl<F: CodeExchangeFactory> HostPairing<F> {
         self.by_conn.get(&conn).copied()
     }
 
+    /// Whether an invitation of `way` is open at `now`: a granted device on
+    /// that way may be pairing again ([`crate::authz::Arrival`]).
+    pub fn open_on(&self, way: Way, now: UnixTime) -> bool {
+        self.invitations
+            .values()
+            .any(|i| i.params.way == way && i.is_open(now))
+    }
+
     /// Cancel an open invitation. Cancelling grants nothing.
     pub fn cancel(&mut self, invitation: &InvitationId) -> Vec<HostAction> {
         self.end_if_open(invitation, ErrorCode::Cancelled)
@@ -351,7 +366,12 @@ impl<F: CodeExchangeFactory> HostPairing<F> {
             .min()
     }
 
-    /// A `JOIN_PROOF` arrived.
+    /// A `JOIN_PROOF` arrived on `conn`, which came in on `way`.
+    ///
+    /// A valid proof for an open invitation of another way closes the
+    /// connection with `ROUTE_NOT_ALLOWED`, live or not: that invitation
+    /// pairs over its own way only, and the peer's grant, if any, is not
+    /// touched.
     ///
     /// On a connection waiting for a proof, a valid proof for an open
     /// invitation admits it (join-only); anything else closes it. On a
@@ -373,6 +393,7 @@ impl<F: CodeExchangeFactory> HostPairing<F> {
         invitation: &InvitationId,
         mac: &[u8; 32],
         name: &str,
+        way: Way,
         grants: &GrantTable,
         now: UnixTime,
     ) -> Vec<HostAction> {
@@ -425,12 +446,16 @@ impl<F: CodeExchangeFactory> HostPairing<F> {
         {
             return refuse();
         }
+        if !way_fits(inv.params.way, way) {
+            return close(ErrorCode::RouteNotAllowed);
+        }
         inv.joiners.insert(
             conn,
             PresentJoiner {
                 identity: *joiner,
                 name: name.to_owned(),
                 pair_exporter: exporters.pair,
+                way,
             },
         );
         self.by_conn.insert(conn, *invitation);
@@ -729,6 +754,15 @@ impl<F: CodeExchangeFactory> HostPairing<F> {
         let Some(joiner) = inv.joiners.remove(&conn) else {
             return Vec::new();
         };
+        // The joiner's way, checked again before anything changes: a
+        // mismatch replaces no grant.
+        if !way_fits(inv.params.way, joiner.way) {
+            self.by_conn.remove(&conn);
+            return vec![HostAction::Close {
+                conn,
+                code: ErrorCode::RouteNotAllowed,
+            }];
+        }
         // A pairing on a connection that was live under the device's old
         // grant: the new grant replaces the old one (section 7), whose other
         // connections close, while this one moves to the new grant.
@@ -737,6 +771,7 @@ impl<F: CodeExchangeFactory> HostPairing<F> {
             identity: joiner.identity,
             name: joiner.name,
             role: role.clone(),
+            ways: WaySet::only(inv.params.way),
             authorizing_owner: inv.params.authorizing_owner,
             expires_at: inv.params.grant_expires_at,
             enrolled_by: Some(*invitation),
@@ -758,12 +793,14 @@ impl<F: CodeExchangeFactory> HostPairing<F> {
                 }];
             }
         };
-        if grants.bind(conn, grant, now).is_err() {
+        if let Err(e) = grants.bind(conn, grant, joiner.way, now) {
             self.by_conn.remove(&conn);
-            return vec![HostAction::Close {
-                conn,
-                code: ErrorCode::InternalError,
-            }];
+            let code = if e == GrantError::RouteNotAllowed {
+                ErrorCode::RouteNotAllowed
+            } else {
+                ErrorCode::InternalError
+            };
+            return vec![HostAction::Close { conn, code }];
         }
         inv.status = InvitationStatus::Consumed { grant };
         inv.attempts.clear();

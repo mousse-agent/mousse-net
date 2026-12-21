@@ -1,10 +1,12 @@
-//! Grant roles on the app channel (`grant-roles`,
-//! `docs/pairing-flow-design.md` §8): the role field of `invite.create`,
-//! `approval.answer` and `grant.add`, and `grant.set_role`.
+//! Grant roles and ways on the app channel (`docs/pairing-flow-design.md`
+//! §8): the role field of `invite.create`, `approval.answer` and
+//! `grant.add`, `grant.set_role`; the ways field of `grant.add` and
+//! `grant.add_connected`, and `grant.set_ways`.
 
 use std::sync::Arc;
 
 use mousse_net_core::grants::{Grant, GrantId, Role};
+use mousse_net_core::route_select::WaySet;
 use mousse_net_io::RoleEditError;
 use serde_json::{json, Map, Value};
 
@@ -12,6 +14,71 @@ use super::super::{cut_role, error, Shared};
 
 /// The fields `grant.set_role` takes.
 const SET_ROLE_FIELDS: [&str; 5] = ["op", "id", "grant", "expected_revision", "role"];
+
+/// The fields `grant.set_ways` takes.
+const SET_WAYS_FIELDS: [&str; 5] = ["op", "id", "grant", "expected_revision", "ways"];
+
+/// The optional `ways` field of a request: `Ok(None)` when absent, an
+/// error text when it is not a list of way names (`lan`, `tailnet`,
+/// `public`, `quic`, `tunnel`, `ssh`, `relay`), each at most once, not
+/// empty.
+pub(super) fn optional_ways(map: &Map<String, Value>) -> Result<Option<WaySet>, String> {
+    let Some(value) = map.get("ways") else {
+        return Ok(None);
+    };
+    let Some(list) = value.as_array() else {
+        return Err("ways is a list of way names".into());
+    };
+    let names: Option<Vec<&str>> = list.iter().map(Value::as_str).collect();
+    let names = names.ok_or("ways is a list of way names")?;
+    WaySet::from_names(names)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+/// `grant.set_ways {grant, expected_revision, ways}` → `{grant, ways,
+/// revision, changed}`: the grant's device may come in on these ways only
+/// from now on. Its live connections on a way taken away close with
+/// `route_not_allowed`; its others, other devices and listeners stay.
+pub(super) fn set_ways(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
+    if let Some(unknown) = map.keys().find(|k| !SET_WAYS_FIELDS.contains(&k.as_str())) {
+        return error(id, "bad_request", format!("unknown field {unknown:?}"));
+    }
+    let (Some(grant), Some(expected)) = (
+        map.get("grant").and_then(Value::as_u64),
+        map.get("expected_revision").and_then(Value::as_u64),
+    ) else {
+        return error(
+            id,
+            "bad_request",
+            "grant.set_ways needs grant and expected_revision",
+        );
+    };
+    let ways = match optional_ways(map) {
+        Ok(Some(ways)) => ways,
+        Ok(None) => return error(id, "bad_request", "grant.set_ways needs ways"),
+        Err(e) => return error(id, "bad_request", e),
+    };
+    if shared.removal.is_paused() {
+        return super::paused(shared, id);
+    }
+    match shared.host.set_ways(GrantId(grant), expected, ways) {
+        Ok((now, changed)) => {
+            if changed {
+                // The relay allow-set follows at once, not at the next check.
+                super::super::relay::refresh_allow(shared);
+            }
+            json!({
+            "re": id,
+            "grant": grant,
+            "ways": now.ways.names(),
+            "revision": now.revision,
+            "changed": changed,
+            })
+        }
+        Err(e) => edit_error(shared, id, e),
+    }
+}
 
 /// The optional `role` field of a request: `Ok(None)` when absent, an
 /// error text when it is not a valid role name.
@@ -107,18 +174,23 @@ fn edit_reply(
                 "changed": changed,
             })
         }
-        Err(RoleEditError::NoGrant) => error(id, "no_grant", "no such grant"),
-        Err(RoleEditError::RevisionConflict) => error(
+        Err(e) => edit_error(shared, id, e),
+    }
+}
+
+/// The error reply of a role or ways edit that did not commit.
+fn edit_error(shared: &Shared, id: &Value, e: RoleEditError) -> Value {
+    match e {
+        RoleEditError::NoGrant => error(id, "no_grant", "no such grant"),
+        RoleEditError::RevisionConflict => error(
             id,
             "revision_conflict",
             "the grant changed since that revision; read grants.list again",
         ),
-        Err(e @ RoleEditError::Refused(_)) => error(id, "bad_request", e.to_string()),
-        Err(RoleEditError::Paused) => super::paused(shared, id),
-        Err(
-            e @ (RoleEditError::Unsettled(_)
-            | RoleEditError::NotSaved(_)
-            | RoleEditError::NotServing),
-        ) => error(id, "store_failed", e.to_string()),
+        e @ RoleEditError::Refused(_) => error(id, "bad_request", e.to_string()),
+        RoleEditError::Paused => super::paused(shared, id),
+        e @ (RoleEditError::Unsettled(_)
+        | RoleEditError::NotSaved(_)
+        | RoleEditError::NotServing) => error(id, "store_failed", e.to_string()),
     }
 }

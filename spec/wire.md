@@ -524,13 +524,22 @@ Authorization lives on each host endpoint as its own table of **grants** and
 **denials**. Two endpoints on one device never share a table. This section
 fixes the semantics both ends rely on; the storage format is local.
 
-A grant is `{identity, name, role, source, authorizing owner, adopted_into,
-enrolled_by, granted_at, expires_at?}`:
+A grant is `{identity, name, role, ways, source, authorizing owner,
+adopted_into, enrolled_by, granted_at, expires_at?}`:
 
 - `identity`: the peer endpoint's 65-byte identity key.
 - `name`: 1 to 128 bytes of UTF-8. The app uses `<computer> (<profile>)`.
 - `role`: 1 to 32 bytes of `[a-z0-9-]`. `owner` and `client` are defined
   now; the application gives them meaning.
+- `ways`: the **ways** the device may come in on, a non-empty set of
+  `lan`, `tailnet`, `public`, `quic`, `tunnel`, `ssh`, `relay` (listed in
+  that order, each once). A connection's way is fixed by how it reached the
+  host, never by anything the peer sends: a TCP connection takes the class
+  of its source address (`lan`, `tailnet` or `public`; loopback counts as
+  `lan`), a WebSocket through the owner's tunnel is `tunnel`, the SSH pipe
+  is `ssh`, a relay circuit is `relay`, a direct QUIC path (14) is `quic`.
+  A pairing's grant has the invitation's way alone (10.8, 10.9); a grant
+  made another way names its ways when it is made.
 - `source`: `local` (until rosters exist).
 - `authorizing owner`: the **profile id** of the profile that approved it:
   16 random bytes (128 bits), drawn once when the profile is created and
@@ -554,9 +563,10 @@ Rules:
 - At most one grant per identity on an endpoint. A new grant for the same
   identity replaces the old one entirely (name, role and authorizing owner),
   and the old one's channels close with `GRANT_REVOKED`.
-- Each authorized connection is **bound** to the grant that authorized it.
-  Removing, expiring or denying that grant closes the bound connections at
-  once with `GRANT_REVOKED`.
+- Each authorized connection is **bound** to the grant that authorized it,
+  with the way it came in on; a grant never binds a connection on a way
+  outside its `ways`. Removing, expiring or denying that grant closes the
+  bound connections at once with `GRANT_REVOKED`.
 - A **local denial** covers the whole endpoint and always wins: denying an
   identity removes its grant, closes its connections, and blocks new grants
   until the denial is lifted. Lifting a denial grants nothing. It has no
@@ -575,6 +585,11 @@ Rules:
   stored before it takes effect, and then closes every connection bound to
   the grant with `CANCELLED`: the grant is not gone, so `GRANT_REVOKED`
   does not apply. The peer connects again and is served under the new role.
+- **Editing the ways in place.** The owner may change a grant's `ways` the
+  same way: same id and everything else, the revision one higher, the edit
+  stored before it takes effect. Then only the grant's connections bound on
+  a way the edit took away close, with `ROUTE_NOT_ALLOWED`; its other
+  connections stay, and so does every other grant's.
 
 **Removal from another device (later phases).** Phase 0 removes grants only
 locally. When removal messages are added, an endpoint accepts one only from
@@ -599,6 +614,15 @@ the TLS client and the **host** is the TLS server.
    the caller's `HELLO`. It sends nothing to say that it awaits a proof:
    - identity denied: close with `NOT_AUTHORIZED`;
    - a provisional grant (Pair with IP, 10.9), whether or not the identity
+     also holds a grant, or else a live grant, whose `ways` do not include
+     the connection's way (section 7): if an invitation of that way is open
+     on this endpoint (10.8, 10.9), wait for a proof as below (the device may
+     be pairing again over that way) and close with `ROUTE_NOT_ALLOWED`
+     when none comes; otherwise close with `ROUTE_NOT_ALLOWED` at once.
+     Only this route is refused: the grant is untouched, and a dialing
+     caller tries its next route of another way (it does not take this as
+     the host refusing the device);
+   - a provisional grant (Pair with IP, 10.9), whether or not the identity
      also holds a grant: bind the connection to the provisional grant and
      send `AUTHORIZED {state: live}` with the role as defined for the agreed
      minor. Its first stream frame commits that
@@ -609,6 +633,9 @@ the TLS client and the **host** is the TLS server.
    - otherwise: wait for a `JOIN_PROOF`. If none arrives within **10 s**,
      close with `NOT_AUTHORIZED`.
 3. The host answers a `JOIN_PROOF` (10.3) with one `AUTHORIZED` or a close:
+   - a valid join proof for an open invitation of another way than the
+     connection's (10.8) closes it with `ROUTE_NOT_ALLOWED`, live or not;
+     nothing about the peer's grant changes;
    - awaiting a proof: a valid join proof for an open invitation makes the
      connection **join-only** and the host sends
      `AUTHORIZED {state: join_only}`;
@@ -1452,13 +1479,21 @@ Vectors: `pairing-attempts.json` lists every draw of every sequence.
 
 ### 10.8 Enrollment
 
+Every invitation names the one **way** it pairs over (section 7), fixed
+when it is made, and its ticket carries that way's routes: `lan`,
+`tailnet`, `public`, `tunnel` or `relay` for a ticket, `lan` or `tailnet`
+for kind 3. A joiner whose connection came in on another way is refused
+with `ROUTE_NOT_ALLOWED` at its proof (section 8, step 3), and checked
+again before step 1 below, so a mismatch never replaces a grant.
+
 Enrollment is atomic and happens at most once per invitation, across all
 routes:
 
 1. Mark the invitation consumed.
 2. Add the grant (identity, the name from `JOIN_PROOF`, the role and
    authorizing owner fixed in the invitation, or, in person, the role the
-   owner chose with the approval, 10.4). If the identity already holds
+   owner chose with the approval, 10.4; `ways` the invitation's way
+   alone). If the identity already holds
    a grant on this endpoint (for example two invitations joined at the same
    time), the new grant replaces it (section 7).
 3. Bind this connection to the new grant; it becomes live.
@@ -1573,6 +1608,10 @@ with `INTERNAL_ERROR`. Then, in this order:
 
 - the joiner's identity is the host's own, or denied here: close with
   `NOT_AUTHORIZED`, whatever the lookup;
+- an invitation that takes attempts with this `L`, of another way than
+  the connection's (`lan` or `tailnet`, 10.8): close with
+  `ROUTE_NOT_ALLOWED`; nothing is admitted or granted, and the same holds
+  for a recovery on that connection;
 - an invitation that takes attempts with this `L`: the connection becomes
   join-only for it and the host answers `AUTHORIZED {1: join_only, 2: I}`;
 - anything else: the host holds the connection, and with it its
@@ -2030,6 +2069,7 @@ Carried as uint16 in `RESET`, `GOAWAY` and `CODE_ABORT`. Values never change.
 | 16 | `CANCELLED` | Cancelled locally |
 | 17 | `INTERNAL_ERROR` | Internal failure on the sender, or an unknown code |
 | 18 | `AWAITING_APPROVAL` | Step 2: a client app on the host's Plus account that the owner has not allowed on this host yet (account trust, `docs/account-trust-design.md` §15) |
+| 19 | `ROUTE_NOT_ALLOWED` | Step 2 or pairing: the device's grant, or the invitation it pairs with, does not allow the way this connection came in on (section 7); or a ways edit took that way away. Only this route is refused: a caller skips it and tries its next route |
 
 ## 13. Test vectors
 
@@ -2049,6 +2089,13 @@ stream, send short punch packets to open their NATs, and then run QUIC.
 The inner TLS session, step 1 and everything after it are unchanged and
 run inside QUIC stream 0, so the inner session is still the only authority
 for who the peer is.
+
+The host arms a punch only for a caller whose grant has the `owner` role
+and `quic` among its `ways` (section 7); for any other it refuses the
+`mousse-punch` stream and the connection it came on stays up. Taking
+`quic` out of a grant's ways (or the role) disarms what was armed, and a
+QUIC path whose inner session reaches step 2 with a grant without `quic`
+is refused there with `ROUTE_NOT_ALLOWED` (section 8).
 
 ### 14.1 The `mousse-punch` messages
 

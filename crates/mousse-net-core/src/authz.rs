@@ -8,6 +8,15 @@
 //!   Pairing messages only, no streams, no RPC;
 //! - **closed** — anything else.
 //!
+//! Every connection arrives on a way ([`Arrival`]): a LAN, tailnet or public
+//! address, the owner's tunnel, the SSH pipe, a relay or a direct QUIC path.
+//! A grant lets its device in on its own ways only
+//! ([`crate::grants::Grant::ways`]). A granted peer on any other way is
+//! refused with `ROUTE_NOT_ALLOWED` at once, unless an invitation of that
+//! way is open: then it waits for a proof like a peer with no grant (it may
+//! be pairing again on that way), and is refused with `ROUTE_NOT_ALLOWED`
+//! if none comes.
+//!
 //! A peer with no grant has [`Limits::join_proof_wait_ms`] to send a
 //! `JOIN_PROOF`.
 //! Until then only `HELLO`, keepalive, `GOAWAY` and `JOIN_PROOF` are allowed.
@@ -38,12 +47,33 @@
 //! stream is an ordering rule only.
 
 use crate::control::{AuthorizedState, ControlMessage};
-use crate::grants::{GrantId, GrantTable, Role};
+use crate::grants::{allows, GrantId, GrantTable, Role};
 use crate::identity::IdentityPublicKey;
 use crate::limits::Limits;
 use crate::pairing::{AttemptId, InvitationId};
+use crate::route_select::Way;
 use crate::time::{Millis, UnixTime};
 use crate::{ConnectionId, ErrorCode};
+
+/// How a connection arrived, as step 2 needs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arrival {
+    /// The way it came in on.
+    pub way: Way,
+    /// An invitation of that way is open here, so a granted peer whose
+    /// grant does not allow the way may be pairing again on it.
+    pub pairing_open: bool,
+}
+
+impl Arrival {
+    /// A connection on `way`, with no invitation of that way open.
+    pub fn on(way: Way) -> Self {
+        Self {
+            way,
+            pairing_open: false,
+        }
+    }
+}
 
 /// The step 2 decision at connection time.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,23 +95,51 @@ pub enum Step2 {
     },
     /// No grant: wait for a join proof.
     AwaitJoinProof,
+    /// A grant that does not allow the connection's way, while an
+    /// invitation of that way is open: wait for a join proof, and refuse
+    /// with `ROUTE_NOT_ALLOWED` if none comes.
+    AwaitJoinProofOffRoute {
+        /// The grant that does not allow the way.
+        grant: GrantId,
+    },
+    /// The peer's grant does not allow the connection's way: refuse now
+    /// with `ROUTE_NOT_ALLOWED`.
+    RouteNotAllowed {
+        /// That grant.
+        grant: GrantId,
+    },
     /// Refuse now.
     Close(ErrorCode),
 }
 
-/// Decide step 2 for a verified peer identity.
-pub fn decide(grants: &GrantTable, peer: &IdentityPublicKey, now: UnixTime) -> Step2 {
+/// Decide step 2 for a verified peer identity on a connection that
+/// arrived as `arrival`.
+pub fn decide(
+    grants: &GrantTable,
+    peer: &IdentityPublicKey,
+    arrival: Arrival,
+    now: UnixTime,
+) -> Step2 {
     if grants.is_denied(peer) {
         return Step2::Close(ErrorCode::NotAuthorized);
     }
-    if let Some(grant) = grants.provisional_grant(peer, now) {
-        return Step2::Provisional {
+    let found = match grants.provisional_grant(peer, now) {
+        Some(grant) => Some((grant, true)),
+        None => grants.live_grant(peer, now).map(|g| (g, false)),
+    };
+    match found {
+        Some((grant, _)) if !allows(grant.ways, arrival.way) => {
+            if arrival.pairing_open {
+                Step2::AwaitJoinProofOffRoute { grant: grant.id }
+            } else {
+                Step2::RouteNotAllowed { grant: grant.id }
+            }
+        }
+        Some((grant, true)) => Step2::Provisional {
             grant: grant.id,
             role: grant.role.clone(),
-        };
-    }
-    match grants.live_grant(peer, now) {
-        Some(grant) => Step2::Live {
+        },
+        Some((grant, false)) => Step2::Live {
             grant: grant.id,
             role: grant.role.clone(),
         },
@@ -177,6 +235,11 @@ pub enum GateState {
 pub struct ConnectionGate {
     conn: ConnectionId,
     peer: IdentityPublicKey,
+    /// The way the connection came in on.
+    way: Way,
+    /// The peer's grant does not allow that way: what refuses it is
+    /// `ROUTE_NOT_ALLOWED`, and this is the grant.
+    off_route: Option<GrantId>,
     state: GateState,
     /// A `JOIN_PROOF` was let through on this connection.
     proof_seen: bool,
@@ -203,50 +266,72 @@ pub struct ConnectionGate {
 
 impl ConnectionGate {
     /// Run step 2 for a new connection whose certificate passed step 1. A
-    /// live result binds the connection to its grant in `grants`. Uses the
-    /// default limits; see [`ConnectionGate::open_with_limits`].
+    /// live result binds the connection, with its way, to its grant in
+    /// `grants`. Uses the default limits; see
+    /// [`ConnectionGate::open_with_limits`].
     pub fn open(
         conn: ConnectionId,
         peer: IdentityPublicKey,
+        arrival: Arrival,
         grants: &mut GrantTable,
         now: UnixTime,
         mono: Millis,
     ) -> Self {
-        Self::open_with_limits(conn, peer, grants, now, mono, &Limits::DEFAULT)
+        Self::open_with_limits(conn, peer, arrival, grants, now, mono, &Limits::DEFAULT)
     }
 
     /// [`ConnectionGate::open`] with other limits.
     pub fn open_with_limits(
         conn: ConnectionId,
         peer: IdentityPublicKey,
+        arrival: Arrival,
         grants: &mut GrantTable,
         now: UnixTime,
         mono: Millis,
         limits: &Limits,
     ) -> Self {
         let mut provisional = false;
-        let state = match decide(grants, &peer, now) {
-            Step2::Live { grant, .. } => match grants.bind(conn, grant, now) {
-                Ok(()) => GateState::Live { grant },
-                Err(_) => GateState::Closed(ErrorCode::NotAuthorized),
-            },
-            Step2::Provisional { grant, .. } => match grants.bind(conn, grant, now) {
-                Ok(()) => {
+        let mut off_route = None;
+        let way = arrival.way;
+        let bound = |r: Result<(), crate::grants::GrantError>| match r {
+            Ok(()) => None,
+            Err(crate::grants::GrantError::RouteNotAllowed) => {
+                Some(GateState::Closed(ErrorCode::RouteNotAllowed))
+            }
+            Err(_) => Some(GateState::Closed(ErrorCode::NotAuthorized)),
+        };
+        let state = match decide(grants, &peer, arrival, now) {
+            Step2::Live { grant, .. } => {
+                bound(grants.bind(conn, grant, way, now)).unwrap_or(GateState::Live { grant })
+            }
+            Step2::Provisional { grant, .. } => bound(grants.bind(conn, grant, way, now))
+                .unwrap_or_else(|| {
                     provisional = true;
                     GateState::Live { grant }
-                }
-                Err(_) => GateState::Closed(ErrorCode::NotAuthorized),
-            },
+                }),
             Step2::AwaitJoinProof => GateState::AwaitingJoinProof {
                 deadline: mono.plus(limits.join_proof_wait_ms()),
             },
+            Step2::AwaitJoinProofOffRoute { grant } => {
+                off_route = Some(grant);
+                GateState::AwaitingJoinProof {
+                    deadline: mono.plus(limits.join_proof_wait_ms()),
+                }
+            }
+            Step2::RouteNotAllowed { grant } => {
+                off_route = Some(grant);
+                GateState::Closed(ErrorCode::RouteNotAllowed)
+            }
             Step2::Close(code) => GateState::Closed(code),
         };
         let awaiting_approval = matches!(state, GateState::AwaitingJoinProof { .. })
+            && off_route.is_none()
             && grants.is_account_pending(&peer);
         Self {
             conn,
             peer,
+            way,
+            off_route,
             state,
             proof_seen: false,
             stream_seen: false,
@@ -260,9 +345,12 @@ impl ConnectionGate {
     }
 
     /// The code that refuses a peer with no grant: `AWAITING_APPROVAL` for
-    /// an account phone waiting for Allow, else `NOT_AUTHORIZED`.
+    /// an account phone waiting for Allow, `ROUTE_NOT_ALLOWED` for one whose
+    /// grant does not allow this way, else `NOT_AUTHORIZED`.
     fn refusal(&self) -> ErrorCode {
-        if self.allowed_meanwhile {
+        if self.off_route.is_some() {
+            ErrorCode::RouteNotAllowed
+        } else if self.allowed_meanwhile {
             ErrorCode::Cancelled
         } else if self.awaiting_approval {
             ErrorCode::AwaitingApproval
@@ -294,6 +382,17 @@ impl ConnectionGate {
     /// The peer identity from step 1.
     pub fn peer(&self) -> &IdentityPublicKey {
         &self.peer
+    }
+
+    /// The way the connection came in on.
+    pub fn way(&self) -> Way {
+        self.way
+    }
+
+    /// The peer's grant that does not allow this way, when that is why the
+    /// connection is (or will be) refused.
+    pub fn off_route(&self) -> Option<GrantId> {
+        self.off_route
     }
 
     /// The current state.
@@ -395,6 +494,7 @@ impl ConnectionGate {
     pub fn promote(&mut self, grant: GrantId) {
         if matches!(self.state, GateState::JoinOnly { .. }) {
             self.state = GateState::Live { grant };
+            self.off_route = None;
         }
     }
 
@@ -414,6 +514,7 @@ impl ConnectionGate {
             return;
         }
         self.state = GateState::Live { grant };
+        self.off_route = None;
         self.provisional = provisional;
         self.cancel_attempt = cancel_attempt.filter(|_| provisional);
     }
@@ -733,6 +834,7 @@ mod tests {
     use super::*;
     use crate::grants::{NewGrant, OwnerRef};
     use crate::identity::SoftwareKey;
+    use crate::route_select::WaySet;
     use rand_chacha::ChaCha20Rng;
     use rand_core::SeedableRng;
 
@@ -749,6 +851,7 @@ mod tests {
                 identity: id(seed),
                 name: "phone".into(),
                 role: Role::owner(),
+                ways: WaySet::ALL,
                 authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
                 expires_at: None,
                 enrolled_by: None,
@@ -768,19 +871,27 @@ mod tests {
         let mut grants = table_with(1);
         let old = grants.live_grant(&id(1), NOW).unwrap().id;
         // The pairing connection: live under the old grant at step 2.
-        let mut enrolled =
-            ConnectionGate::open(ConnectionId(1), id(1), &mut grants, NOW, Millis(0));
+        let mut enrolled = ConnectionGate::open(
+            ConnectionId(1),
+            id(1),
+            Arrival::on(Way::Lan),
+            &mut grants,
+            NOW,
+            Millis(0),
+        );
         let (p, _) = grants
             .add_provisional(
                 NewGrant {
                     identity: id(1),
                     name: "phone".into(),
                     role: Role::owner(),
+                    ways: WaySet::ALL,
                     authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
                     expires_at: None,
                     enrolled_by: Some(InvitationId([3; 16])),
                 },
                 ConnectionId(1),
+                crate::route_select::Way::Lan,
                 NOW,
             )
             .unwrap();
@@ -797,12 +908,26 @@ mod tests {
         assert_eq!(enrolled.check_message(&abort(7)), Verdict::Ignore);
         // Held after a miss, a gate bound to a provisional grant lets
         // nothing through and commits nothing.
-        let mut held = ConnectionGate::open(ConnectionId(3), id(1), &mut grants, NOW, Millis(0));
+        let mut held = ConnectionGate::open(
+            ConnectionId(3),
+            id(1),
+            Arrival::on(Way::Lan),
+            &mut grants,
+            NOW,
+            Millis(0),
+        );
         held.hold();
         assert_eq!(held.check(Traffic::Stream), Verdict::Ignore);
         assert_eq!(held.check(Traffic::Keepalive), Verdict::Allow);
 
-        let mut other = ConnectionGate::open(ConnectionId(2), id(1), &mut grants, NOW, Millis(0));
+        let mut other = ConnectionGate::open(
+            ConnectionId(2),
+            id(1),
+            Arrival::on(Way::Lan),
+            &mut grants,
+            NOW,
+            Millis(0),
+        );
         assert_eq!(other.state(), &GateState::Live { grant: p });
         assert_ne!(p, old);
         assert_eq!(other.check_message(&abort(7)), Verdict::Ignore);
@@ -812,7 +937,14 @@ mod tests {
     #[test]
     fn valid_identity_without_grant_attempting_rpc_is_closed() {
         let mut grants = table_with(1);
-        let mut gate = ConnectionGate::open(ConnectionId(1), id(2), &mut grants, NOW, Millis(0));
+        let mut gate = ConnectionGate::open(
+            ConnectionId(1),
+            id(2),
+            Arrival::on(Way::Lan),
+            &mut grants,
+            NOW,
+            Millis(0),
+        );
         assert!(matches!(gate.state(), GateState::AwaitingJoinProof { .. }));
         assert_eq!(gate.check(Traffic::Hello), Verdict::Allow);
         assert_eq!(
@@ -825,16 +957,117 @@ mod tests {
     #[test]
     fn granted_identity_is_live_and_bound() {
         let mut grants = table_with(1);
-        let mut gate = ConnectionGate::open(ConnectionId(7), id(1), &mut grants, NOW, Millis(0));
+        let mut gate = ConnectionGate::open(
+            ConnectionId(7),
+            id(1),
+            Arrival::on(Way::Lan),
+            &mut grants,
+            NOW,
+            Millis(0),
+        );
         assert!(matches!(gate.state(), GateState::Live { .. }));
         assert_eq!(gate.check(Traffic::Stream), Verdict::Allow);
         assert!(grants.binding(ConnectionId(7)).is_some());
     }
 
+    fn table_on(seed: u8, ways: WaySet) -> GrantTable {
+        let mut t = GrantTable::new();
+        t.add(
+            NewGrant {
+                identity: id(seed),
+                name: "phone".into(),
+                role: Role::owner(),
+                ways,
+                authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
+                expires_at: None,
+                enrolled_by: None,
+            },
+            NOW,
+        )
+        .unwrap();
+        t
+    }
+
+    /// A grant lets its device in on its own ways only. On another way it
+    /// is refused with `ROUTE_NOT_ALLOWED` at once and never bound; while
+    /// an invitation of that way is open it may still pair, and without a
+    /// proof it gets the same refusal.
+    #[test]
+    fn a_granted_peer_on_a_way_its_grant_does_not_allow_is_refused() {
+        // Control `grant-ways-ignored` lets the LAN connection in.
+        let mut grants = table_on(1, WaySet::only(Way::Tunnel));
+        let gate = ConnectionGate::open(
+            ConnectionId(1),
+            id(1),
+            Arrival::on(Way::Lan),
+            &mut grants,
+            NOW,
+            Millis(0),
+        );
+        assert_eq!(gate.state(), &GateState::Closed(ErrorCode::RouteNotAllowed));
+        assert!(gate.off_route().is_some());
+        assert_eq!(grants.binding(ConnectionId(1)), None);
+
+        // On its own way: live, and bound with that way.
+        let gate = ConnectionGate::open(
+            ConnectionId(2),
+            id(1),
+            Arrival::on(Way::Tunnel),
+            &mut grants,
+            NOW,
+            Millis(0),
+        );
+        assert!(matches!(gate.state(), GateState::Live { .. }));
+        assert_eq!(gate.way(), Way::Tunnel);
+        assert_eq!(grants.binding_way(ConnectionId(2)), Some(Way::Tunnel));
+
+        // A LAN invitation is open: the proof may come; none does.
+        let mut gate = ConnectionGate::open(
+            ConnectionId(3),
+            id(1),
+            Arrival {
+                way: Way::Lan,
+                pairing_open: true,
+            },
+            &mut grants,
+            NOW,
+            Millis(0),
+        );
+        assert!(matches!(gate.state(), GateState::AwaitingJoinProof { .. }));
+        assert_eq!(grants.binding(ConnectionId(3)), None);
+        assert_eq!(
+            gate.check(Traffic::Stream),
+            Verdict::Close(ErrorCode::RouteNotAllowed)
+        );
+        let mut gate = ConnectionGate::open(
+            ConnectionId(4),
+            id(1),
+            Arrival {
+                way: Way::Lan,
+                pairing_open: true,
+            },
+            &mut grants,
+            NOW,
+            Millis(0),
+        );
+        assert_eq!(gate.check(Traffic::JoinProof), Verdict::Allow);
+        assert_eq!(
+            gate.on_timeout(Millis(Limits::DEFAULT.join_proof_wait_ms())),
+            Some(ErrorCode::RouteNotAllowed)
+        );
+    }
+
     #[test]
     fn join_only_allows_pairing_but_not_streams() {
         let mut grants = GrantTable::new();
-        let mut gate = ConnectionGate::open(ConnectionId(1), id(2), &mut grants, NOW, Millis(0));
+        let mut gate = ConnectionGate::open(
+            ConnectionId(1),
+            id(2),
+            Arrival::on(Way::Lan),
+            &mut grants,
+            NOW,
+            Millis(0),
+        );
         assert_eq!(gate.check(Traffic::JoinProof), Verdict::Allow);
         gate.admit_join_only(InvitationId([0; 16]));
         assert_eq!(gate.check(Traffic::Pairing), Verdict::Allow);
@@ -848,7 +1081,14 @@ mod tests {
     fn denied_identity_is_closed_even_with_a_grant() {
         let mut grants = table_with(1);
         grants.deny(id(1), NOW);
-        let gate = ConnectionGate::open(ConnectionId(1), id(1), &mut grants, NOW, Millis(0));
+        let gate = ConnectionGate::open(
+            ConnectionId(1),
+            id(1),
+            Arrival::on(Way::Lan),
+            &mut grants,
+            NOW,
+            Millis(0),
+        );
         assert_eq!(gate.state(), &GateState::Closed(ErrorCode::NotAuthorized));
     }
 
@@ -899,14 +1139,28 @@ mod tests {
     #[test]
     fn a_granted_device_may_send_one_proof_before_any_stream() {
         let mut grants = table_with(1);
-        let mut gate = ConnectionGate::open(ConnectionId(7), id(1), &mut grants, NOW, Millis(0));
+        let mut gate = ConnectionGate::open(
+            ConnectionId(7),
+            id(1),
+            Arrival::on(Way::Lan),
+            &mut grants,
+            NOW,
+            Millis(0),
+        );
         assert_eq!(gate.check(Traffic::JoinProof), Verdict::Allow);
         assert_eq!(
             gate.check(Traffic::JoinProof),
             Verdict::Close(ErrorCode::ProtocolError)
         );
 
-        let mut gate = ConnectionGate::open(ConnectionId(8), id(1), &mut grants, NOW, Millis(0));
+        let mut gate = ConnectionGate::open(
+            ConnectionId(8),
+            id(1),
+            Arrival::on(Way::Lan),
+            &mut grants,
+            NOW,
+            Millis(0),
+        );
         assert_eq!(gate.check(Traffic::Stream), Verdict::Allow);
         assert_eq!(
             gate.check(Traffic::JoinProof),
@@ -915,7 +1169,14 @@ mod tests {
 
         // A valid proof for an open invitation: the live connection becomes
         // pairing only until enrollment.
-        let mut gate = ConnectionGate::open(ConnectionId(9), id(1), &mut grants, NOW, Millis(0));
+        let mut gate = ConnectionGate::open(
+            ConnectionId(9),
+            id(1),
+            Arrival::on(Way::Lan),
+            &mut grants,
+            NOW,
+            Millis(0),
+        );
         assert_eq!(gate.check(Traffic::JoinProof), Verdict::Allow);
         gate.admit_join_only(InvitationId([0; 16]));
         assert!(matches!(gate.state(), GateState::JoinOnly { .. }));
@@ -1022,7 +1283,14 @@ mod tests {
     #[test]
     fn join_proof_wait_times_out() {
         let mut grants = GrantTable::new();
-        let mut gate = ConnectionGate::open(ConnectionId(1), id(2), &mut grants, NOW, Millis(100));
+        let mut gate = ConnectionGate::open(
+            ConnectionId(1),
+            id(2),
+            Arrival::on(Way::Lan),
+            &mut grants,
+            NOW,
+            Millis(100),
+        );
         assert_eq!(
             gate.poll_timeout(),
             Some(Millis(100 + Limits::DEFAULT.join_proof_wait_ms()))
@@ -1040,7 +1308,14 @@ mod tests {
     #[test]
     fn a_held_connection_has_no_join_proof_timer() {
         let mut grants = GrantTable::new();
-        let mut gate = ConnectionGate::open(ConnectionId(1), id(2), &mut grants, NOW, Millis(100));
+        let mut gate = ConnectionGate::open(
+            ConnectionId(1),
+            id(2),
+            Arrival::on(Way::Lan),
+            &mut grants,
+            NOW,
+            Millis(100),
+        );
         gate.hold();
         assert_eq!(gate.poll_timeout(), None);
         assert_eq!(
@@ -1058,6 +1333,7 @@ mod tests {
         let mut gate = ConnectionGate::open_with_limits(
             ConnectionId(1),
             id(2),
+            Arrival::on(Way::Lan),
             &mut grants,
             NOW,
             Millis(100),

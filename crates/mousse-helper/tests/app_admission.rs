@@ -21,6 +21,7 @@ use common::*;
 use mousse_net_core::grants::{GrantId, OwnerRef};
 use mousse_net_core::identity::SoftwareKey;
 use mousse_net_core::pairing::{Arrival, CpaceExchangeFactory, InvitationKind, Ticket};
+use mousse_net_core::route_select::{Way, WaySet};
 use mousse_net_core::ErrorCode;
 use mousse_net_io::preauth::PreAuthFull;
 use mousse_net_io::rng::os_rng;
@@ -75,15 +76,33 @@ fn new_caller() -> Caller {
 fn granted_caller(host: &Host) -> (Caller, GrantId) {
     let caller = new_caller();
     let (grant, _) = host
-        .add_grant(caller.identity(), "laptop".into(), None)
+        .add_grant(caller.identity(), "laptop".into(), None, WaySet::ALL)
         .unwrap();
     (caller, grant.id)
 }
 
+/// An in-person ticket that pairs over the LAN (the TCP listener's way
+/// here).
 fn in_person(host: &Host) -> Ticket {
-    host.invite(InvitationKind::InPerson, Vec::new())
+    in_person_over(host, Way::Lan)
+}
+
+/// An in-person ticket that pairs over `way`.
+fn in_person_over(host: &Host, way: Way) -> Ticket {
+    host.invite(InvitationKind::InPerson, Vec::new(), way)
         .unwrap()
         .ticket
+}
+
+/// The way a connection of `kind` comes in on here: loopback TCP is the
+/// LAN, ws the tunnel, a pipe SSH.
+fn way_of(kind: ListenerKind) -> Way {
+    match kind {
+        ListenerKind::Ws => Way::Tunnel,
+        ListenerKind::Pipe => Way::Ssh,
+        ListenerKind::Quic => Way::Quic,
+        _ => Way::Lan,
+    }
 }
 
 async fn within<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
@@ -136,7 +155,7 @@ type Joining = tokio::task::JoinHandle<Result<(Connection, JoinOutcome), NetErro
 fn accept_as(host: &Host, kind: ListenerKind, pipe: DuplexStream) -> Accepted {
     let slot = host.admit(kind, None).unwrap();
     let host = host.clone();
-    tokio::spawn(async move { host.accept_admitted(pipe, slot).await })
+    tokio::spawn(async move { host.accept_admitted(pipe, slot, way_of(kind)).await })
 }
 
 fn join(caller: Caller, pipe: DuplexStream, ticket: Ticket) -> Joining {
@@ -408,14 +427,15 @@ async fn setting_the_fence_closes_waiting_and_join_only_connections_but_not_live
     until("live", || e.host.connections_for(grant) == 1).await;
 
     let (a, b) = tokio::io::duplex(1 << 16);
-    let waiting = accept_as(&e.host, ListenerKind::Ws, a);
+    let waiting = accept_as(&e.host, ListenerKind::Pipe, a);
     let stranger = new_caller();
     let _waiting_dial = tokio::spawn(async move { stranger.dial(b, identity).await });
     let waiting = within("waiting", waiting).await.unwrap().unwrap();
 
-    let ticket = in_person(&e.host);
+    // An invitation never pairs over SSH: the joiner comes over the tunnel.
+    let ticket = in_person_over(&e.host, Way::Tunnel);
     let (a, b) = tokio::io::duplex(1 << 16);
-    let joiner = accept_as(&e.host, ListenerKind::Pipe, a);
+    let joiner = accept_as(&e.host, ListenerKind::Ws, a);
     let joining = join(new_caller(), b, ticket);
     next_request(&mut e.events).await;
     let joiner = within("join-only", joiner).await.unwrap().unwrap();
@@ -812,7 +832,7 @@ fn an_ipc_client_that_sends_nothing_is_closed() {
 
 /// The ws listener's port from `hello`.
 fn ws_port_of(app: &mut App) -> u16 {
-    app.call("hello", json!({"proto": [1, 0]}))["ws_port"]
+    app.call("hello", json!({"proto": [1, 2]}))["ws_port"]
         .as_u64()
         .expect("no ws listener") as u16
 }
@@ -930,7 +950,7 @@ fn the_pipe_handoff_keeps_the_bytes_read_with_the_request() {
     );
     b.call(
         "grant.add",
-        json!({"identity": mousse_net_io::store::hex(caller.identity().as_bytes()), "name": "laptop"}),
+        json!({"identity": mousse_net_io::store::hex(caller.identity().as_bytes()), "name": "laptop", "ways": ALL_WAYS}),
     );
     let pin = mousse_net_io::store::identity_from_hex(&b.identity).unwrap();
     let token: Value =

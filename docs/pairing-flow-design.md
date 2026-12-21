@@ -62,12 +62,19 @@ through another paired one (#11), and setting up a tunnel (#10).
 
 ## 1. App ↔ helper protocol 1.2
 
-Additions only. A 1.2 helper serves a 1.1 app unchanged.
+1.2 is the only protocol: a `hello` asking for 1.0 or 1.1 is answered
+`unsupported_proto`. Everything below is baseline in every 1.2 helper.
 
-- The `hello` reply adds `features: string[]` on a negotiated 1.2 channel.
-  Each feature is listed only by a helper that implements it:
+- The `hello` reply always carries `features: string[]`, and lists only
+  what depends on how the helper runs: `front` (started with `--front`),
+  and `account-access`, `account-computers` and `account-shared-allow`
+  while account trust is on (`docs/account-trust-design.md` §8.2). The
+  app's own `hello` may list `grant-roles` to take streams of grants whose
+  role is not `owner`.
+- What follows was once listed as a feature each; every 1.2 helper now
+  serves all of it, and none of these names appears in `features`:
 
-  | Feature | Covers |
+  | Former feature | Covers |
   |---|---|
   | `invite-way` | `invite.create {way, route}` |
   | `route-readiness` | `routes.available`, `join.check` |
@@ -111,9 +118,9 @@ Additions only. A 1.2 helper serves a 1.1 app unchanged.
     at `KEEP_RETRY_MAX_MS`. `dial` tries it at once ("Check again").
 
 - **Unknown fields.** Every new operation rejects a field it does not know
-  with `bad_request`. `invite.create` rejects unknown fields only when
-  `way` is present; without `way` it behaves as in 1.1. `routes.config`
-  keeps its existing errors.
+  with `bad_request`. `invite.create` needs `way` (a request without one is
+  `bad_request`) and rejects unknown fields. `routes.config` keeps its
+  existing errors.
 - **No silent fallback.** An app that asked for a way or a role and got an
   error does not repeat the request with the field removed.
 
@@ -796,7 +803,6 @@ which is the file's `phase`. The role checks are therefore in
 
 | Check | Control | The bug it plants |
 |---|---|---|
-| `pairing.invite-way` | `select-after-route-cap` | the way is selected from the capped list |
 | | `selector-adds-address` | a `route` outside the inventory is put in the ticket |
 | | `relay-reservation-overbooks` | a new invitation takes a slot in use |
 | | `invite-all-ways` | a selected ticket carries another way's hint |

@@ -126,6 +126,7 @@ impl HostDev {
                 identity,
                 name: name.to_owned(),
                 role: Role::owner(),
+                ways: mousse_net_core::route_select::WaySet::ALL,
                 authorizing_owner: OwnerRef::from_bytes(PROFILE_ID),
                 expires_at: expires_in.map(|s| wall.plus(s)),
                 enrolled_by: None,
@@ -177,6 +178,7 @@ impl HostDev {
                     role: Role::owner(),
                     authorizing_owner: OwnerRef::from_bytes(PROFILE_ID),
                     routes,
+                    way: mousse_net_core::route_select::Way::Lan,
                     grant_expires_at: None,
                 },
                 wall,
@@ -240,9 +242,23 @@ impl HostDev {
             Err(_) => close = Some(ErrorCode::CertExpired),
         }
         let gate = if self.malicious {
-            ConnectionGate::open(conn, peer, &mut GrantTable::new(), wall, mono)
+            ConnectionGate::open(
+                conn,
+                peer,
+                mousse_net_core::authz::Arrival::on(mousse_net_core::route_select::Way::Lan),
+                &mut GrantTable::new(),
+                wall,
+                mono,
+            )
         } else {
-            ConnectionGate::open(conn, peer, &mut self.grants, wall, mono)
+            ConnectionGate::open(
+                conn,
+                peer,
+                mousse_net_core::authz::Arrival::on(mousse_net_core::route_select::Way::Lan),
+                &mut self.grants,
+                wall,
+                mono,
+            )
         };
         let state = match gate.state() {
             GateState::Live { .. } => "live",
@@ -470,6 +486,7 @@ impl HostDev {
                     &invitation,
                     &mac,
                     &name,
+                    mousse_net_core::route_select::Way::Lan,
                     &self.grants,
                     wall,
                 )

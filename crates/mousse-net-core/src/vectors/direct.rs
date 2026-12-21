@@ -770,6 +770,7 @@ impl Replay {
                 DirectInvitationParams {
                     role: Role::owner(),
                     authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
+                    way: crate::route_select::Way::Lan,
                     grant_expires_at,
                 },
                 UnixTime(T),
@@ -986,6 +987,7 @@ impl Replay {
         let gate = ConnectionGate::open(
             ConnectionId(conn),
             key,
+            crate::authz::Arrival::on(crate::route_select::Way::Lan),
             &mut self.grants,
             self.now,
             Millis(0),
@@ -1039,6 +1041,7 @@ impl Replay {
                     lookup,
                     name,
                     *recovery,
+                    crate::route_select::Way::Lan,
                     &mut self.grants,
                     self.now,
                 )
@@ -1376,6 +1379,7 @@ impl Replay {
                             identity,
                             name: format!("{who} (old)"),
                             role: Role::owner(),
+                            ways: crate::route_select::WaySet::ALL,
                             authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
                             expires_at: None,
                             enrolled_by: Some(self.invitation),
@@ -1436,6 +1440,7 @@ impl Replay {
                         DirectInvitationParams {
                             role: Role::owner(),
                             authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
+                            way: crate::route_select::Way::Lan,
                             grant_expires_at: self.grant_expires_at,
                         },
                         self.now,

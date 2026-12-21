@@ -110,7 +110,10 @@ impl DirectHost {
                 let host = accepting.clone();
                 let streams = streams.clone();
                 tokio::spawn(async move {
-                    if let Ok(conn) = host.accept_admitted(pipe, slot).await {
+                    if let Ok(conn) = host
+                        .accept_admitted(pipe, slot, mousse_net_core::route_select::Way::Lan)
+                        .await
+                    {
                         serve_echo(conn, streams).await;
                     }
                 });
@@ -170,7 +173,11 @@ impl DirectHost {
 
     fn invite(&self) -> DirectInvite {
         self.host
-            .invite_direct(self.addr, Role::owner())
+            .invite_direct(
+                self.addr,
+                mousse_net_core::route_select::Way::Lan,
+                Role::owner(),
+            )
             .expect("a direct invitation")
     }
 
@@ -672,6 +679,11 @@ async fn only_the_tcp_listener_answers_a_lookup() {
     let joiner = Joiner::new();
 
     // `None`: plain `Host::accept`.
+    let way_of = |kind: ListenerKind| match kind {
+        ListenerKind::Ws => mousse_net_core::route_select::Way::Tunnel,
+        ListenerKind::Pipe => mousse_net_core::route_select::Way::Ssh,
+        _ => mousse_net_core::route_select::Way::Lan,
+    };
     for kind in [
         Some(ListenerKind::Relay),
         Some(ListenerKind::Ws),
@@ -686,9 +698,13 @@ async fn only_the_tcp_listener_answers_a_lookup() {
                 Some(ListenerKind::Relay) => accepting.accept_relay(hosts).await,
                 Some(kind) => {
                     let slot = accepting.admit(kind, None).unwrap();
-                    accepting.accept_admitted(hosts, slot).await
+                    accepting.accept_admitted(hosts, slot, way_of(kind)).await
                 }
-                None => accepting.accept(hosts).await,
+                None => {
+                    accepting
+                        .accept(hosts, mousse_net_core::route_select::Way::Lan)
+                        .await
+                }
             };
             if let Ok(conn) = conn {
                 let _ = id_tx.send(conn.id());
@@ -734,7 +750,12 @@ async fn a_granted_devices_lookup_takes_a_place_counted_against_its_source() {
     let invite = host.invite();
     let joiner = Joiner::new();
     host.host
-        .add_grant(joiner.identity, "laptop".into(), None)
+        .add_grant(
+            joiner.identity,
+            "laptop".into(),
+            None,
+            mousse_net_core::route_select::WaySet::ALL,
+        )
         .unwrap();
     let per_source = Limits::DEFAULT.io().preauth_per_source();
     let loopback = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
@@ -1186,7 +1207,11 @@ async fn a_ticket_re_pair_and_receipt_still_work_over_a_relay() {
     let ticket = |host: &DirectHost| {
         let created = host
             .host
-            .invite(InvitationKind::InPerson, Vec::new())
+            .invite(
+                InvitationKind::InPerson,
+                Vec::new(),
+                mousse_net_core::route_select::Way::Relay,
+            )
             .unwrap();
         Ticket::from_fragment(&created.fragment).unwrap()
     };
@@ -1443,7 +1468,14 @@ async fn a_failed_cancel_save_keeps_an_earlier_unsaved_change_waiting() {
     let peer = enrolled(&mut host, &joiner, &invite).await;
     peer.goaway(ErrorCode::NoError).await;
     let denied = new_signer().public_key();
-    host.host.add_grant(denied, "old".into(), None).unwrap();
+    host.host
+        .add_grant(
+            denied,
+            "old".into(),
+            None,
+            mousse_net_core::route_select::WaySet::ALL,
+        )
+        .unwrap();
 
     // The denial's save fails, then the cancel's (and any retry of the
     // denial in between, until the disk heals).
@@ -1639,7 +1671,12 @@ async fn removing_a_provisional_grant_undoes_it_and_keeps_the_older_grant() {
     let mut host = DirectHost::start(new_signer(), None).await;
     let joiner = Joiner::new();
     host.host
-        .add_grant(joiner.identity, "laptop".into(), None)
+        .add_grant(
+            joiner.identity,
+            "laptop".into(),
+            None,
+            mousse_net_core::route_select::WaySet::ALL,
+        )
         .unwrap();
     let older: Vec<_> = host.host.grants().iter().map(|g| g.id).collect();
     let mut kept = ordinary(&host, &joiner).await;

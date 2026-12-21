@@ -583,7 +583,8 @@ fn bad_request(id: &Value, reason: impl Into<String>) -> Value {
 /// `front.bound {bound, unbound, port?}` → `{routes, unbound, port}`. A
 /// `port` other than the current one moves the front addresses there and
 /// keeps it, unless the port is fixed (then `bad_request`, nothing
-/// changed).
+/// changed). `routes` is what the listener offers now: the listener's
+/// part of the inventory, so no relay hint.
 pub async fn bound_op(
     front: &Front,
     listen: &crate::serve::SharedListen,
@@ -623,16 +624,15 @@ pub async fn bound_op(
         }
     }
     front.apply_bound(&bound, &unbound);
-    let interfaces = crate::app::interface_ips();
-    let mut st = listen.lock().unwrap_or_else(|e| e.into_inner());
-    (st.bound, st.unbound) = front.served();
-    st.readvertise_served(&interfaces);
-    crate::applog::line(format!(
-        "front routes {} (port {})",
-        st.routes.join(" "),
-        st.port
-    ));
-    json!({"re": id, "routes": st.routes, "unbound": st.unbound, "port": st.port})
+    let (unbound, port) = {
+        let mut st = listen.lock().unwrap_or_else(|e| e.into_inner());
+        (st.bound, st.unbound) = front.served();
+        (st.unbound.clone(), st.port)
+    };
+    // What the listener offers now (its part of the inventory).
+    let routes = crate::serve::served_routes(listen);
+    crate::applog::line(format!("front routes {} (port {port})", routes.join(" ")));
+    json!({"re": id, "routes": routes, "unbound": unbound, "port": port})
 }
 
 /// `front.found {browse, addrs}` → `{}`: at most `max` addresses are kept.

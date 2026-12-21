@@ -723,8 +723,14 @@ impl<'a> Drive<'a> {
         let j = self.conns[&conn].joiner;
         let key = self.joiners[j].key;
         let now = self.host_now();
-        let gate =
-            ConnectionGate::open(conn, key, &mut self.host.grants, now, Millis(self.sim.now));
+        let gate = ConnectionGate::open(
+            conn,
+            key,
+            mousse_net_core::authz::Arrival::on(mousse_net_core::route_select::Way::Lan),
+            &mut self.host.grants,
+            now,
+            Millis(self.sim.now),
+        );
         let state = gate.state().clone();
         self.host.gates.insert(conn, gate);
         self.transmit(conn, Side::Host, Wire::Hello);
@@ -871,6 +877,7 @@ impl<'a> Drive<'a> {
                     &lookup,
                     &name,
                     recovery,
+                    mousse_net_core::route_select::Way::Lan,
                     &mut self.host.grants,
                     now,
                 )
@@ -2085,6 +2092,7 @@ pub(crate) fn run(sim: &mut Sim) -> &'static str {
     let params = DirectInvitationParams {
         role: Role::owner(),
         authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
+        way: mousse_net_core::route_select::Way::Lan,
         grant_expires_at: None,
     };
     let created = pairing

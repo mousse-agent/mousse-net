@@ -25,6 +25,7 @@ fn params() -> DirectInvitationParams {
     DirectInvitationParams {
         role: Role::owner(),
         authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
+        way: crate::route_select::Way::Lan,
         grant_expires_at: None,
     }
 }
@@ -122,7 +123,17 @@ fn pass(
     let exporter = [conn as u8; 32];
     let lookup = created.code.lookup();
     let c = ConnectionId(conn);
-    let admitted = h.on_join_direct(c, joiner, &exporter, &lookup, "j", None, grants, now);
+    let admitted = h.on_join_direct(
+        c,
+        joiner,
+        &exporter,
+        &lookup,
+        "j",
+        None,
+        crate::route_select::Way::Lan,
+        grants,
+        now,
+    );
     assert!(admitted
         .iter()
         .any(|a| matches!(a, DirectHostAction::AdmittedJoinOnly { .. })));
@@ -173,6 +184,7 @@ fn re_pair(
                 identity: joiner,
                 name: "old".into(),
                 role: Role::owner(),
+                ways: crate::route_select::WaySet::ALL,
                 authorizing_owner: OwnerRef::from_bytes([0x51; 16]),
                 expires_at: None,
                 enrolled_by: None,
@@ -180,7 +192,9 @@ fn re_pair(
             T,
         )
         .unwrap();
-    grants.bind(ConnectionId(5), old, T).unwrap();
+    grants
+        .bind(ConnectionId(5), old, crate::route_select::Way::Lan, T)
+        .unwrap();
     let created = h
         .create(
             DirectInvitationParams {
@@ -295,7 +309,9 @@ fn a_committed_receipt_answers_recovery_after_a_restart() {
     let lookup = DirectLookup::from_canonical("K7QM").unwrap();
     for (cancel, conn) in [(false, 8u64), (true, 9)] {
         // Step 2 bound the connection to the grant.
-        grants.bind(ConnectionId(conn), grant, T).unwrap();
+        grants
+            .bind(ConnectionId(conn), grant, crate::route_select::Way::Lan, T)
+            .unwrap();
         let actions = after.on_join_direct(
             ConnectionId(conn),
             &joiner,
@@ -306,6 +322,7 @@ fn a_committed_receipt_answers_recovery_after_a_restart() {
                 receipt: invitation,
                 cancel,
             }),
+            crate::route_select::Way::Lan,
             &mut grants,
             T,
         );
@@ -337,6 +354,7 @@ fn denied_identities_are_refused_before_any_lookup() {
         &created.code.lookup(),
         "j",
         None,
+        crate::route_select::Way::Lan,
         &mut grants,
         T,
     );

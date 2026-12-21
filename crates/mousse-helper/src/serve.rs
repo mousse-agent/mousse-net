@@ -31,9 +31,10 @@ use mousse_net_core::pairing::{
     ApprovalEnd, CpaceExchangeFactory, DirectRequestId, InvitationId, InvitationKind,
     RequestDecision, RequestPresence,
 };
+use mousse_net_core::route_select::Way as NetWay;
 use mousse_net_core::ErrorCode;
 use mousse_net_io::discovery::{Advertiser, CachedBrowse};
-use mousse_net_io::pipe::ws::{self, WsTarget};
+use mousse_net_io::pipe::ws;
 use mousse_net_io::pipe::{
     accept_tcp, route_from_addr, route_uri, AddrClass, AddrPolicy, LocalRoute, Pipe, RouteKind,
 };
@@ -61,11 +62,9 @@ pub struct ServeOptions {
     pub app: bool,
     /// `--ws-port`: run the loopback `ws` listener for a tunnel client on
     /// this port (0: any; Phase 1b §4.1). It also runs on the kept ws
-    /// port in app mode and when `tunnels` is configured.
+    /// port in app mode (for the app's managed tunnel) and when
+    /// `routes.json` lists tunnels.
     pub ws_port: Option<u16>,
-    /// `--tunnel`: public `wss` URLs of the owner's tunnels to this
-    /// listener, advertised in tickets.
-    pub tunnels: Vec<String>,
     /// `--front` (app mode only): the app binds every address that is not
     /// loopback, and runs mDNS ([`crate::front`]).
     pub front: bool,
@@ -100,11 +99,11 @@ fn socket_ip(ip: IpAddr) -> std::io::Result<IpAddr> {
     Ok(ip)
 }
 
-/// What the listener serves now, for `hello`, tickets and `routes.config`.
+/// What the listener serves now. The routes it offers are read from it
+/// when they are needed, never kept: see
+/// [`crate::app::listener_inventory`].
 #[derive(Clone, Debug, Default)]
 pub struct ListenState {
-    /// The routes advertised in tickets and pairback routes.
-    pub routes: Vec<String>,
     /// Selected addresses that could not be bound.
     pub unbound: Vec<IpAddr>,
     /// The routes config in effect: `routes.json`, or what the command line
@@ -115,12 +114,12 @@ pub struct ListenState {
     /// The addresses bound now.
     pub bound: Vec<IpAddr>,
     /// `--listen-ip` when no `routes.json` chose the addresses: the
-    /// listener then serves what [`route_hints`] lists for it, whatever
-    /// `config.lan` says.
+    /// listener then serves what [`served_hints`] lists for it while it is
+    /// bound, whatever `config.lan` says.
     pub listen_ip: Option<IpAddr>,
-    /// Tunnels given on the command line (`--tunnel`), advertised besides
-    /// the config's.
-    pub extra: Vec<String>,
+    /// Whether the loopback `ws` listener runs, so a tunnel to it can be
+    /// served (`routes.json` tunnels, the app's managed tunnel).
+    pub ws: bool,
     /// This app's active managed tunnel, only for the lifetime of the helper.
     pub managed_tunnel: Option<String>,
 }
@@ -143,9 +142,7 @@ pub fn served_way(policy: &AddrPolicy, route: &LocalRoute) -> Option<Way> {
 
 /// The `lan` and `tailnet` candidates of a listener on `ip`:`port` without
 /// `routes.json`: every address it serves (for `0.0.0.0`, each usable one
-/// of `addrs`), uncapped, with the way of its class. The 1.1 advertisement
-/// ([`crate::serve::route_hints`]) is the same list cut to eight before it
-/// is classed; selection must not inherit that cut.
+/// of `addrs`), uncapped, with the way of its class.
 pub fn listener_candidates(
     policy: &AddrPolicy,
     ip: IpAddr,
@@ -180,16 +177,20 @@ pub fn direct_addresses<'a>(candidates: impl IntoIterator<Item = &'a str>) -> Ve
 impl ListenState {
     /// The `lan` and `tailnet` candidates this listener serves now,
     /// uncapped, each with its way (`docs/pairing-flow-design.md` §2):
-    /// without `routes.json` what `--listen-ip` serves, classed by
-    /// `policy`; with it, what the config selects for the sockets bound.
-    /// The app's inventory and `invite --direct` both choose from it.
+    /// without `routes.json` what `--listen-ip` serves while it is bound
+    /// (a front address only once the app bound it), classed by `policy`;
+    /// with it, what the config selects for the sockets bound. The
+    /// inventory, and with it every invitation, chooses from it.
     pub fn private_candidates(
         &self,
         policy: &AddrPolicy,
         interfaces: &[IpAddr],
     ) -> Vec<(Way, String)> {
         match self.listen_ip {
-            Some(ip) => listener_candidates(policy, ip, self.port, interfaces),
+            Some(ip) if self.bound.contains(&ip) => {
+                listener_candidates(policy, ip, self.port, interfaces)
+            }
+            Some(_) => Vec::new(),
             None => self
                 .config
                 .candidates(interfaces, &self.bound, self.port)
@@ -198,46 +199,6 @@ impl ListenState {
                 .map(|c| (c.way, c.route))
                 .collect(),
         }
-    }
-
-    /// Advertise what `config` selects for the sockets bound now, plus the
-    /// command line's tunnels.
-    pub fn readvertise(&mut self, interfaces: &[IpAddr]) {
-        let routes = self.config.advertised(interfaces, &self.bound, self.port);
-        self.set_routes(routes);
-    }
-
-    /// Advertise what is served now: with `routes.json` what it selects
-    /// ([`ListenState::readvertise`]); without it what `--listen-ip`
-    /// serves while it is bound, else nothing. Plus the tunnels.
-    pub fn readvertise_served(&mut self, interfaces: &[IpAddr]) {
-        match self.listen_ip {
-            None => self.readvertise(interfaces),
-            Some(ip) => {
-                let routes = if self.bound.contains(&ip) {
-                    route_hints(ip, self.port)
-                } else {
-                    Vec::new()
-                };
-                self.set_routes(routes);
-            }
-        }
-    }
-
-    /// `routes`, then the command line's tunnels and the managed tunnel.
-    fn set_routes(&mut self, mut routes: Vec<String>) {
-        for t in &self.extra {
-            if !routes.contains(t) {
-                routes.push(t.clone());
-            }
-        }
-        if let Some(managed) = &self.managed_tunnel {
-            routes.retain(|route| route != managed);
-            // Reserve one ticket slot without changing the saved owner routes.
-            routes.truncate(mousse_net_core::pairing::MAX_ROUTES - 1);
-            routes.push(managed.clone());
-        }
-        self.routes = routes;
     }
 }
 
@@ -343,25 +304,9 @@ struct State {
     stop: Notify,
 }
 
-/// Route hints for a listener on `ip`:`port`. An unspecified address
-/// expands to this machine's LAN addresses.
-pub fn route_hints(ip: IpAddr, port: u16) -> Vec<String> {
-    let addrs: Vec<IpAddr> = if ip.is_unspecified() {
-        if_addrs::get_if_addrs()
-            .map(|ifaces| ifaces.iter().map(|i| i.ip()).collect())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let mut out = served_hints(ip, port, &addrs);
-    out.truncate(8);
-    out
-}
-
 /// Every route hint a listener on `ip`:`port` serves, uncapped and sorted:
 /// `ip` itself, or for an unspecified address each usable one of `addrs`
 /// (no loopback or link-local; IPv6 only for an IPv6 listener).
-/// [`route_hints`] is this list cut to eight.
 pub fn served_hints(ip: IpAddr, port: u16, addrs: &[IpAddr]) -> Vec<String> {
     if !ip.is_unspecified() {
         return vec![route_uri(&route_from_addr(SocketAddr::new(ip, port)))];
@@ -409,16 +354,41 @@ fn log_refused(why: String) {
     }
 }
 
-/// Run step 1 and step 2 on an inbound pipe that holds `slot`; the host
-/// keeps the place until the connection is live or closed. `None` if it
-/// was refused.
+/// The way an inbound TCP connection from `from` to the listener's address
+/// `local` came in on: the class of its address under this build's policy
+/// (in debug builds `MOUSSE_NET_TEST_CLASS_MAP` relabels loopback ports, as
+/// for `conn.up`); loopback, or an address the policy forbids, counts as
+/// the LAN, as a dialer's `RouteClass::of_tcp` does.
+pub fn tcp_way(from: SocketAddr, local: Option<SocketAddr>) -> NetWay {
+    mousse_net_io::RouteClass::of_tcp(build_policy().class_of_inbound(from, local)).way()
+}
+
+/// This build's address policy ([`AddrPolicy::for_build`]), read once; the
+/// release policy if the debug class map cannot be read.
+pub fn build_policy() -> &'static AddrPolicy {
+    static POLICY: std::sync::OnceLock<AddrPolicy> = std::sync::OnceLock::new();
+    POLICY.get_or_init(|| AddrPolicy::for_build().unwrap_or_else(|_| AddrPolicy::release()))
+}
+
+/// The routes the listener in `listen` offers now, every way's in way
+/// order, deduplicated (no relay hints: those are the app's).
+pub fn served_routes(listen: &SharedListen) -> Vec<String> {
+    let listen = listen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    crate::app::listener_inventory(listen, build_policy(), crate::app::listed_interface_ips())
+        .routes()
+}
+
+/// Run step 1 and step 2 on an inbound pipe that holds `slot` and came in
+/// on `way`; the host keeps the place until the connection is live or
+/// closed. `None` if it was refused.
 async fn accept_holding<P: Pipe>(
     host: &Host,
     pipe: P,
     addr: SocketAddr,
     slot: PreAuthSlot,
+    way: NetWay,
 ) -> Option<mousse_net_io::Connection> {
-    let conn = match host.accept_admitted(pipe, slot).await {
+    let conn = match host.accept_admitted(pipe, slot, way).await {
         Ok(conn) => conn,
         Err(e) => {
             log_refused(format!("{addr}: {e}"));
@@ -593,22 +563,6 @@ pub async fn run(
         .or(endpoint.kept_port())
         .ok_or("listen: no selected address could be bound and no port is kept yet")?;
     let bound: Vec<IpAddr> = sockets.keys().copied().collect();
-    let mut routes = match &stored {
-        Some(config) => config.advertised(&interfaces, &bound, port),
-        // A front address is not served until the app binds it.
-        None if bound.contains(&opts.listen_ip) => route_hints(opts.listen_ip, port),
-        None => Vec::new(),
-    };
-    let mut extra = Vec::new();
-    for tunnel in &opts.tunnels {
-        let target = WsTarget::parse(tunnel)
-            .filter(|t| t.secure)
-            .ok_or_else(|| {
-                format!("--tunnel {tunnel}: not a wss://<host>[:<port>]<path>/mousse-net/1 URL")
-            })?;
-        routes.push(target.uri());
-        extra.push(target.uri());
-    }
     let config = stored.clone().unwrap_or_else(|| RoutesConfig {
         lan: opts.listen_ip.is_unspecified(),
         ..RoutesConfig::default()
@@ -618,18 +572,11 @@ pub async fn run(
         Some(config) => config.lan,
         None => !opts.listen_ip.is_loopback(),
     };
-    let listen: SharedListen = Arc::new(Mutex::new(ListenState {
-        routes: routes.clone(),
-        unbound: unbound.clone(),
-        config: config.clone(),
-        port,
-        bound: bound.clone(),
-        listen_ip: stored.is_none().then_some(opts.listen_ip),
-        extra,
-        managed_tunnel: None,
-    }));
-    // The loopback ws listener, for the owner's tunnel client (§4.1).
-    let ws_required = opts.ws_port.is_some() || !opts.tunnels.is_empty() || config.ws_listener();
+    // The loopback ws listener, for the owner's tunnel client (§4.1):
+    // whenever a tunnel can be served. `routes.json` tunnels and
+    // `--ws-port` need it; in app mode it runs when it can, for the app's
+    // managed tunnel.
+    let ws_required = opts.ws_port.is_some() || config.ws_listener();
     let ws_listener = if opts.app || ws_required {
         match endpoint.bind_ws(opts.ws_port).await {
             Ok(listener) => Some(listener),
@@ -646,6 +593,15 @@ pub async fn run(
         Some(l) => Some(l.local_addr().map_err(|e| e.to_string())?.port()),
         None => None,
     };
+    let listen: SharedListen = Arc::new(Mutex::new(ListenState {
+        unbound: unbound.clone(),
+        config: config.clone(),
+        port,
+        bound: bound.clone(),
+        listen_ip: stored.is_none().then_some(opts.listen_ip),
+        ws: ws_listener.is_some(),
+        managed_tunnel: None,
+    }));
     // With the front, the app runs mDNS: no daemon here.
     let advertiser = if opts.mdns && lan_on && !front_mode {
         Some(
@@ -746,7 +702,7 @@ pub async fn run(
         short_id(&real_identity),
         port,
         crate::BUILD,
-        routes.join(" "),
+        served_routes(&listen).join(" "),
         match mdns_name {
             Some(name) => format!(" mdns {name}"),
             None => String::new(),
@@ -1029,7 +985,6 @@ pub async fn run(
                     };
                     let mut st = listen.lock().unwrap_or_else(|e| e.into_inner());
                     (st.bound, st.unbound) = served;
-                    st.readvertise(&interfaces);
                 }
                 if let Some(app) = &app {
                     app.net_change(change);
@@ -1105,7 +1060,7 @@ async fn ws_connection(
             }
         },
     };
-    let Some(conn) = accept_holding(&host, pipe, addr, slot).await else {
+    let Some(conn) = accept_holding(&host, pipe, addr, slot, NetWay::Tunnel).await else {
         return;
     };
     match app {
@@ -1137,7 +1092,8 @@ async fn app_connection(
     // The listener's own address (for a front connection, the app's
     // socket): a check's class map names its port.
     let local = local.or_else(|| pipe.local_addr().ok());
-    if let Some(conn) = accept_holding(&host, pipe, addr, slot).await {
+    let way = tcp_way(addr, local);
+    if let Some(conn) = accept_holding(&host, pipe, addr, slot, way).await {
         if let Some(no) = app.inbound(conn, RouteKind::Tcp, Some(addr), local).await {
             app.close_with_socket(no, closing);
         }
@@ -1151,7 +1107,8 @@ async fn handle_connection(
     slot: PreAuthSlot,
     mut closing: watch::Receiver<bool>,
 ) {
-    let Some(conn) = accept_holding(&host, pipe, addr, slot).await else {
+    let way = tcp_way(addr, pipe.local_addr().ok());
+    let Some(conn) = accept_holding(&host, pipe, addr, slot, way).await else {
         return;
     };
     // The socket that accepted it closing ends it too.
@@ -1309,7 +1266,22 @@ fn on_event(state: &State, event: HostEvent) {
         )),
         HostEvent::StoreFailed(e) => print_line(format!("saving grants failed: {e}")),
         HostEvent::Direct(event) => on_direct_event(state, event),
+        HostEvent::RouteRefused {
+            identity,
+            way,
+            grant,
+        } => print_line(route_refused_line(&identity, way, grant)),
     }
+}
+
+/// The log line for a device refused on a way its grant does not allow.
+pub fn route_refused_line(identity: &IdentityPublicKey, way: NetWay, grant: GrantId) -> String {
+    format!(
+        "refused {}: way {} not allowed for grant {}",
+        short_id(identity),
+        way.name(),
+        grant.0
+    )
 }
 
 /// The id of one Pair with IP approval question: the invitation and the
@@ -1511,7 +1483,7 @@ async fn control_session(state: Arc<State>, mut ch: Channel) {
         "status" => json!({
             "device": short_id(&state.ticket_identity),
             "identity": hex(state.ticket_identity.as_bytes()),
-            "routes": state.listen.lock().unwrap_or_else(|e| e.into_inner()).routes,
+            "routes": served_routes(&state.listen),
             "build": crate::BUILD,
         }),
         "grants" => grants_json(&state.host),
@@ -1559,7 +1531,8 @@ async fn control_session(state: Arc<State>, mut ch: Channel) {
                 .get("link")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            invite_session(&state, &mut ch, link).await;
+            let way = request.get("way").and_then(Value::as_str).unwrap_or("");
+            invite_session(&state, &mut ch, link, way).await;
             return;
         }
         other => reply_error(format!("unknown command {other:?}")),
@@ -1600,7 +1573,7 @@ async fn app_control_session(
             return;
         }
         let pipe = ch.into_pipe();
-        let conn = match host.accept_admitted(pipe, slot).await {
+        let conn = match host.accept_admitted(pipe, slot, NetWay::Ssh).await {
             Ok(conn) => conn,
             Err(e) => {
                 print_line(format!("refused pipe: {e}"));
@@ -1626,22 +1599,52 @@ async fn app_control_session(
     let _ = ch.send(&reply).await;
 }
 
-/// One invitation, from ticket to enrolment. In person, the approval
+/// The ways `invite` takes: what the standalone listener can offer.
+pub const CLI_WAYS: [&str; 4] = ["lan", "tailnet", "public", "tunnel"];
+
+/// The routes a standalone ticket of `way` carries: the inventory's routes
+/// of that way, at most `MAX_ROUTES`. An error that says why when the way
+/// is not one `invite` takes or has nothing to offer now.
+fn invite_routes(state: &State, way: &str) -> Result<(Vec<String>, NetWay), String> {
+    let pairs_over = CLI_WAYS
+        .contains(&way)
+        .then(|| NetWay::from_name(way))
+        .flatten()
+        .ok_or_else(|| format!("invite needs --way: {}", CLI_WAYS.join(", ")))?;
+    let listen = state
+        .listen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let inventory =
+        crate::app::listener_inventory(listen, build_policy(), crate::app::listed_interface_ips());
+    let routes = crate::app::select_offers(&inventory, way, None);
+    if routes.is_empty() {
+        return Err(format!(
+            "this computer offers no {way} route now; choose another way with --way"
+        ));
+    }
+    Ok((routes, pairs_over))
+}
+
+/// One invitation, from ticket to enrolment: its ticket carries only
+/// `way`'s routes and it pairs over that way alone. In person, the approval
 /// question is answered over the control channel; with a send link, each
 /// fresh code is sent to the inviting command to show.
-async fn invite_session(state: &State, ch: &mut Channel, link: bool) {
+async fn invite_session(state: &State, ch: &mut Channel, link: bool, way: &str) {
     let kind = if link {
         InvitationKind::SendLink
     } else {
         InvitationKind::InPerson
     };
-    let routes = state
-        .listen
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .routes
-        .clone();
-    let created = match state.host.invite(kind, routes.clone()) {
+    let (routes, pairs_over) = match invite_routes(state, way) {
+        Ok(found) => found,
+        Err(e) => {
+            let _ = ch.send(&reply_error(e)).await;
+            return;
+        }
+    };
+    let created = match state.host.invite(kind, routes.clone(), pairs_over) {
         Ok(c) => c,
         Err(e) => {
             let _ = ch.send(&reply_error(e.to_string())).await;
@@ -1723,23 +1726,24 @@ fn direct_address(state: &State, tailnet: bool) -> Option<SocketAddr> {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let policy = AddrPolicy::for_build().ok()?;
-    let interfaces = crate::app::listed_interface_ips().unwrap_or_default();
-    let way = if tailnet { Way::Tailnet } else { Way::Lan };
-    // Must-fail control (tests only): any IPv4 listener route that is not
-    // tailnet counts as the local network.
+    let interfaces = crate::app::listed_interface_ips();
+    // Must-fail control (tests only): any IPv4 address the listener serves
+    // that is not tailnet counts as the local network, whatever its class.
     if cfg!(mousse_control = "direct-cli-any-route") {
-        return listen.routes.iter().find_map(|r| {
-            let addr = *direct_addresses([r.as_str()]).first()?;
-            let is_tailnet = mousse_net_io::pipe::classify(addr.ip()) == AddrClass::Tailnet;
-            (is_tailnet == tailnet).then_some(addr)
-        });
+        let listed = interfaces.clone().unwrap_or_default();
+        return listen
+            .bound
+            .iter()
+            .flat_map(|ip| served_hints(*ip, listen.port, &listed))
+            .find_map(|r| {
+                let addr = *direct_addresses([r.as_str()]).first()?;
+                let is_tailnet = mousse_net_io::pipe::classify(addr.ip()) == AddrClass::Tailnet;
+                (is_tailnet == tailnet).then_some(addr)
+            });
     }
-    let routes: Vec<String> = listen
-        .private_candidates(&policy, &interfaces)
-        .into_iter()
-        .filter(|(w, _)| *w == way)
-        .map(|(_, r)| r)
-        .collect();
+    let inventory = crate::app::listener_inventory(listen, &policy, interfaces);
+    let way = if tailnet { "tailnet" } else { "lan" };
+    let routes = crate::app::select_offers(&inventory, way, None);
     direct_addresses(routes.iter().map(String::as_str))
         .first()
         .copied()
@@ -1764,7 +1768,12 @@ async fn invite_direct_session(state: &State, ch: &mut Channel, tailnet: bool) {
         return;
     };
     let role = mousse_net_core::grants::Role::owner();
-    let created = match state.host.invite_direct(address, role) {
+    let pairs_over = if tailnet {
+        NetWay::Tailscale
+    } else {
+        NetWay::Lan
+    };
+    let created = match state.host.invite_direct(address, pairs_over, role) {
         Ok(c) => c,
         Err(e) => {
             let _ = ch.send(&reply_error(e.to_string())).await;

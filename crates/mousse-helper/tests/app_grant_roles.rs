@@ -23,12 +23,6 @@ fn hello_roles(app: &mut App) {
         "hello",
         json!({"proto": [1, 2], "name": name, "features": ["grant-roles"]}),
     );
-    assert!(
-        reply["features"]
-            .as_array()
-            .is_some_and(|f| f.contains(&json!("grant-roles"))),
-        "{reply}"
-    );
     app.identity = reply["identity"].as_str().unwrap().to_owned();
 }
 
@@ -55,8 +49,8 @@ struct Paired {
 /// with `answer` (if any).
 fn pair_as(a: &mut App, b: &mut App, invite: Option<&str>, answer: Option<&str>) -> Paired {
     let fields = match invite {
-        Some(role) => json!({"role": role}),
-        None => json!({}),
+        Some(role) => json!({"way": "lan", "role": role}),
+        None => json!({"way": "lan"}),
     };
     pair_with(a, b, fields, answer)
 }
@@ -141,7 +135,10 @@ fn the_role_chosen_with_the_answer_is_the_grants_role() {
 #[test]
 fn a_link_invitation_keeps_its_role_on_enrollment() {
     let (_ae, mut a, _be, mut b) = started("grrl2");
-    let invite = a.call("invite.create", json!({"kind": "link", "role": "viewer"}));
+    let invite = a.call(
+        "invite.create",
+        json!({"kind": "link", "role": "viewer", "way": "lan"}),
+    );
     let inv = invite["invitation"].as_str().unwrap().to_owned();
     let route = invite["routes"][0].as_str().unwrap().to_owned();
     let id = b.start(
@@ -161,9 +158,9 @@ fn a_link_invitation_keeps_its_role_on_enrollment() {
     assert_eq!((&g["role"], &g["revision"]), (&json!("viewer"), &json!(1)));
 }
 
-/// With a chosen way, `role` is checked as without one and the selected
-/// invitation carries it exactly as an unselected one: in person to the
-/// enrollment and the grant, and as a link through the code.
+/// `role` is checked with or without a way, and the invitation carries
+/// it: in person to the enrollment and the grant, and as a link through
+/// the code.
 #[test]
 fn a_selected_invitation_carries_its_role_like_an_unselected_one() {
     let (_ae, mut a, _be, mut b) = started("grrw");
@@ -223,7 +220,7 @@ fn without_a_chosen_role_the_grant_takes_the_invitations() {
 #[test]
 fn a_bad_answer_is_refused_and_leaves_the_request_waiting() {
     let (_ae, mut a, _be, mut b) = started("grrc");
-    let created = a.call("invite.create", json!({}));
+    let created = a.call("invite.create", json!({"way": "lan"}));
     let invitation = created["invitation"].as_str().unwrap().to_owned();
     let join_id = b.start("join", json!({"ticket": created["uri"], "pinned": true}));
     let approval = a.event("approval", |m| m["invitation"] == invitation.as_str());
@@ -250,7 +247,7 @@ fn grant_add_takes_a_role_and_never_changes_an_existing_grant() {
     let (_ae, mut a, _be, b) = started("grrd");
     let made = a.call(
         "grant.add",
-        json!({"identity": b.identity, "name": "peerB", "role": "viewer"}),
+        json!({"identity": b.identity, "name": "peerB", "role": "viewer", "ways": ALL_WAYS}),
     );
     assert_eq!(
         (&made["role"], &made["already"]),
@@ -258,7 +255,7 @@ fn grant_add_takes_a_role_and_never_changes_an_existing_grant() {
     );
     let again = a.call(
         "grant.add",
-        json!({"identity": b.identity, "name": "peerB", "role": "owner"}),
+        json!({"identity": b.identity, "name": "peerB", "role": "owner", "ways": ALL_WAYS}),
     );
     assert_eq!(
         (&again["role"], &again["already"]),
@@ -267,7 +264,7 @@ fn grant_add_takes_a_role_and_never_changes_an_existing_grant() {
     assert_eq!(again["grant"], made["grant"]);
     let bad = a.request(
         "grant.add",
-        json!({"identity": b.identity, "name": "peerB", "role": ""}),
+        json!({"identity": b.identity, "name": "peerB", "role": "", "ways": ALL_WAYS}),
     );
     assert_eq!(bad["error"], "bad_request", "{bad}");
 }
@@ -321,6 +318,8 @@ fn an_edit_keeps_the_caller_key_and_the_pair_secret() {
     let enrolled = a.call("relay.enroll", json!({"link": relay.link()}));
     assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
     pair_as(&mut a, &mut b, None, None);
+    // B may come in through the relay too, so its key is listed there.
+    set_ways(&mut a, &b.identity, &["lan", "relay"]);
     b.event("peer.keys", |m| m["identity"] == a.identity.as_str());
     let a_identity = a.identity.clone();
     let keys = || -> Vec<Value> {
@@ -350,10 +349,11 @@ fn an_edit_keeps_the_caller_key_and_the_pair_secret() {
     assert_eq!(keys_before.len(), 1, "{keys_before:?}");
     assert!(secret_before.is_string(), "{secret_before}");
 
-    let grant = grant_of(&mut a, &b.identity)["grant"].clone();
+    let row = grant_of(&mut a, &b.identity);
+    let grant = row["grant"].clone();
     a.call(
         "grant.set_role",
-        json!({"grant": grant, "expected_revision": 1, "role": "member"}),
+        json!({"grant": grant, "expected_revision": row["revision"], "role": "member"}),
     );
     // B's new path confirms its key again.
     outbound(&b, &a.identity, 1);
@@ -516,7 +516,7 @@ fn a_link_completion_replay_leaves_the_peers_grant_here_as_it_was() {
     let before = mine(&mut a, &b);
     assert_eq!(before, json!([grant, "viewer", 2]));
 
-    let invite = b.call("invite.create", json!({"kind": "link"}));
+    let invite = b.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let inv = invite["invitation"].as_str().unwrap().to_owned();
     let route = invite["routes"][0].as_str().unwrap().to_owned();
     let id = a.start(
@@ -600,17 +600,6 @@ fn refused_to(a: &mut App, b: &mut App) {
 }
 
 #[test]
-fn a_1_1_app_never_gets_streams_of_a_restricted_grant() {
-    let a_end = Endpoint::init("grrga");
-    let b_end = Endpoint::init("grrgb");
-    let mut a = a_end.app("hostA", &[]);
-    a.hello();
-    let mut b = b_end.app("peerB", &[]);
-    b.hello();
-    refused_to(&mut a, &mut b);
-}
-
-#[test]
 fn a_1_2_app_that_did_not_opt_in_never_gets_streams_of_a_restricted_grant() {
     let a_end = Endpoint::init("grrha");
     let b_end = Endpoint::init("grrhb");
@@ -631,7 +620,7 @@ fn a_call_from_the_host_under_a_restricted_grant_is_refused_to_an_app_that_did_n
     let p = pair_as(&mut a, &mut b, None, None);
     let added = b.call(
         "grant.add",
-        json!({"identity": a.identity, "name": "hostA", "role": "member"}),
+        json!({"identity": a.identity, "name": "hostA", "role": "member", "ways": ALL_WAYS}),
     );
     assert_eq!(added["role"], "member", "{added}");
     let h = b.open(p.b_conn, "mousse.rpc", "interactive");
@@ -656,7 +645,7 @@ fn every_stream_carries_its_grant_role_and_revision() {
     let p = pair_as(&mut a, &mut b, None, Some("member"));
     let added = b.call(
         "grant.add",
-        json!({"identity": a.identity, "name": "hostA", "role": "owner"}),
+        json!({"identity": a.identity, "name": "hostA", "role": "owner", "ways": ALL_WAYS}),
     );
     let h = b.open(p.b_conn, "mousse.rpc", "interactive");
     b.send(h, b"to A", true);
@@ -752,7 +741,7 @@ fn a_call_waiting_on_a_cut_path_is_never_delivered() {
     let p = pair_as(&mut a, &mut b, None, None);
     let added = b.call(
         "grant.add",
-        json!({"identity": a.identity, "name": "hostA"}),
+        json!({"identity": a.identity, "name": "hostA", "ways": ALL_WAYS}),
     );
     let h = b.open(p.b_conn, "mousse.rpc", "interactive");
     b.send(h, b"first", true);
@@ -792,7 +781,7 @@ fn a_role_edit_cuts_the_calls_served_on_the_reverse_path() {
     let p = pair_as(&mut a, &mut b, None, None);
     let added = b.call(
         "grant.add",
-        json!({"identity": a.identity, "name": "hostA"}),
+        json!({"identity": a.identity, "name": "hostA", "ways": ALL_WAYS}),
     );
     let h = b.open(p.b_conn, "mousse.rpc", "interactive");
     b.send(h, b"first", true);
@@ -890,7 +879,7 @@ fn a_demoted_owner_gets_no_grant_list() {
     d.hello();
     a.call(
         "grant.add",
-        json!({"identity": d.identity, "name": "peerD"}),
+        json!({"identity": d.identity, "name": "peerD", "ways": ALL_WAYS}),
     );
     std::thread::sleep(Duration::from_secs(3));
     assert!(

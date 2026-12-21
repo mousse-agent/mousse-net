@@ -116,6 +116,8 @@ fn setup_full(
     let mut b = b_end.app_raw("peerB", &env, 0, &raw);
     b.hello();
     pair_as(&mut a, &mut b, role);
+    // B comes in through the relay and over punched QUIC as well.
+    set_ways(&mut a, &b.identity.clone(), &["lan", "quic", "relay"]);
     if enroll_late {
         // A again, on a new port (B's stored route stops answering), then
         // the relay enrolled into the running helper.
@@ -219,7 +221,10 @@ fn setup_full(
 
 /// Pair B with A, granted `role` if given.
 fn pair_as(a: &mut App, b: &mut App, role: Option<&str>) {
-    let fields = role.map_or(json!({}), |role| json!({"role": role}));
+    let fields = role.map_or(
+        json!({"way": "lan"}),
+        |role| json!({"way": "lan", "role": role}),
+    );
     let invite = a.call("invite.create", fields);
     let invitation = invite["invitation"].as_str().unwrap().to_owned();
     let join_id = b.start("join", json!({"ticket": invite["uri"], "pinned": true}));

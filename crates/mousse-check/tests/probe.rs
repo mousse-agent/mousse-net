@@ -102,7 +102,9 @@ async fn rig(preauth_cap: Option<usize>, fault: AppFault) -> Rig {
                 pending.fetch_add(1, Ordering::SeqCst);
                 let (host, counters, pending) = (host.clone(), counters.clone(), pending.clone());
                 tokio::spawn(async move {
-                    let accepted = host.accept(tcp).await;
+                    let accepted = host
+                        .accept(tcp, mousse_net_core::route_select::Way::Lan)
+                        .await;
                     let Ok(conn) = accepted else {
                         pending.fetch_sub(1, Ordering::SeqCst);
                         return;
@@ -209,17 +211,31 @@ const CAP: usize = 4;
 async fn probe_rig(r: &Rig, cases: &[&'static str], cap: usize) -> Vec<CaseResult> {
     let invite = r
         .host
-        .invite(InvitationKind::SendLink, vec![format!("tcp://{}", r.addr)])
+        .invite(
+            InvitationKind::SendLink,
+            vec![format!("tcp://{}", r.addr)],
+            mousse_net_core::route_select::Way::Lan,
+        )
         .unwrap();
     let removed = SoftwareKey::generate(&mut os_rng());
     let (grant, _) = r
         .host
-        .add_grant(removed.public_key(), "removed".into(), None)
+        .add_grant(
+            removed.public_key(),
+            "removed".into(),
+            None,
+            mousse_net_core::route_select::WaySet::ALL,
+        )
         .unwrap();
     r.host.remove_grant(grant.id).unwrap();
     let editor_off = SoftwareKey::generate(&mut os_rng());
     r.host
-        .add_grant(editor_off.public_key(), "editor off".into(), None)
+        .add_grant(
+            editor_off.public_key(),
+            "editor off".into(),
+            None,
+            mousse_net_core::route_select::WaySet::ALL,
+        )
         .unwrap();
     let plan = Plan {
         target: Target::Tcp(r.addr),

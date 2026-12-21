@@ -677,7 +677,13 @@ async fn reach_automatic(
             } else if let Some(search) = local.take() {
                 match shared.caller.search(search, pin).await {
                     Ok((conn, used)) => return Ok((conn, Via::Local(used))),
-                    Err(e @ (NetError::Closed(_) | NetError::Version { .. })) => return Err(e),
+                    // The host's own answer ends the dial; a refusal of the
+                    // direct ways only (`ROUTE_NOT_ALLOWED`) leaves the relay.
+                    Err(e @ (NetError::Closed(_) | NetError::Version { .. }))
+                        if !mousse_net_io::caller::route_refused(&e) =>
+                    {
+                        return Err(e)
+                    }
                     Err(e) => {
                         failed(&direct);
                         last = Some(e);
@@ -1358,7 +1364,7 @@ pub async fn dial(
 }
 
 /// Why a try to move a relayed path to a direct one ended without moving
-/// (`path.direct`, feature `direct-status`).
+/// (`path.direct`).
 pub(super) struct DirectMiss {
     /// `direct` (the host's own routes) or `quic` (a punched path).
     pub kind: &'static str,

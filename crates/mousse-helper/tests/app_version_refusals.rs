@@ -67,10 +67,7 @@ fn a_host_refused_for_version_is_reported_kept_retried_and_cleared_once_it_updat
     let old = [("MOUSSE_NET_TEST_HELLO_MINOR", Path::new(OLD))];
     let mut a = ae.app_raw("hostA", &[], 0, &old);
     let port = a.hello()["port"].as_u64().unwrap() as u16;
-    // A 1.2 app learns that the helper reports refusals for version.
     let hello = a.call("hello", json!({"proto": [1, 2]}));
-    let features = hello["features"].as_array().cloned().unwrap_or_default();
-    assert!(features.contains(&json!("version-refusals")), "{hello}");
     let route = hello["routes"][0].as_str().unwrap().to_owned();
     let longest = 1_500;
     let mut b = be.app(

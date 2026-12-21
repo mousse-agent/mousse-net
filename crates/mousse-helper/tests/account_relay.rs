@@ -294,8 +294,7 @@ fn automatic_computer_manual_pairback_survives_sign_out() {
     sign_in(&mut a, &fleet);
     sign_in_count(&mut b, &fleet, 2);
     a.event("conn.up", |m| m["dir"] == "in");
-    let fields =
-        json!({"identity": b.identity, "name": "Desk", "receipt": "ab".repeat(16), "role": "view"});
+    let fields = json!({"identity": b.identity, "name": "Desk", "receipt": "ab".repeat(16), "role": "view", "ways": ALL_WAYS});
     let added = a.call("grant.add", fields.clone());
     assert_eq!(added["already"], false, "{added}");
     assert_eq!(added["role"], "view");
@@ -343,7 +342,10 @@ fn automatic_computer_retries_a_lan_refusal_until_the_peer_is_ready() {
         m["identity"] == b.identity && m["why"] == "not_authorized"
     });
     assert!(failed["retry_ms"].is_number(), "{failed}");
-    b.call("grant.add", json!({"identity":a.identity,"name":"caller"}));
+    b.call(
+        "grant.add",
+        json!({"identity":a.identity,"name":"caller", "ways": ALL_WAYS}),
+    );
     let up = a.event("conn.up", |m| {
         m["dir"] == "out" && m["identity"] == b.identity
     });

@@ -409,7 +409,7 @@ fn a_grant_made_another_way_ends_the_card_at_once() {
     let card = asked(&app, &phone);
     let added = app.call(
         "grant.add",
-        json!({"identity": phone, "name": "my phone", "role": "client"}),
+        json!({"identity": phone, "name": "my phone", "role": "client", "ways": ALL_WAYS}),
     );
     assert!(added.get("error").is_none(), "{added}");
     let started = Instant::now();

@@ -5,8 +5,9 @@
 //! address's port on loopback (as the test hook binds `0.0.0.0` on
 //! loopback), forwards each connection to the front listener after the
 //! `MOUSSE-FRONT/1` header, reports `front.bound` and answers
-//! `front.browse`. The front address is `192.0.2.1` (a documentation
-//! address, never on this computer), so its routes are known exactly.
+//! `front.browse`. The front address is `10.255.255.1`, a LAN address the
+//! test never binds (the app's socket here is on loopback): it is offered,
+//! as a `lan` route, exactly while the app reports it bound.
 
 mod common;
 
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use serde_json::{json, Value};
 
-const FRONT_IP: &str = "192.0.2.1";
+const FRONT_IP: &str = "10.255.255.1";
 
 /// A loopback port free now.
 fn free_port() -> u16 {

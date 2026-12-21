@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use mousse_net_core::account::{Me, VerifiedList};
-use mousse_net_core::authz::{ConnectionGate, GateState, Traffic, Verdict};
+use mousse_net_core::authz::{Arrival, ConnectionGate, GateState, Traffic, Verdict};
 use mousse_net_core::control::{AuthorizedState, ControlMessage};
 use mousse_net_core::grants::{
     validate_name, Denial, Grant, GrantError, GrantEvent, GrantId, GrantSource, GrantTable,
@@ -57,6 +57,7 @@ use mousse_net_core::pairing::{
     SessionExporters, SID_LEN,
 };
 use mousse_net_core::removal::{self, Decision, Journaled, RemovalId, SignedRemoval};
+use mousse_net_core::route_select::{Way, WaySet};
 use mousse_net_core::{ConnectionId, ErrorCode, Millis, UnixTime};
 use rand_core::CryptoRng;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -197,6 +198,16 @@ pub enum HostEvent {
     StoreFailed(String),
     /// Pair with IP (wire.md 10.9).
     Direct(DirectEvent),
+    /// A device came in on a way its grant does not allow and was refused
+    /// with `ROUTE_NOT_ALLOWED`.
+    RouteRefused {
+        /// The device.
+        identity: IdentityPublicKey,
+        /// The way it came in on.
+        way: Way,
+        /// Its grant.
+        grant: GrantId,
+    },
 }
 
 /// What a Pair with IP invitation tells the host application.
@@ -586,6 +597,27 @@ impl<F: CodeExchangeFactory> Clone for Host<F> {
     }
 }
 
+/// Whether `grant` may have a direct QUIC path punched (§4.3): the owner
+/// role, and `quic` among the ways its device may come in on. Checked when
+/// an offer arms and again when a grant changes (which disarms).
+pub fn punch_allowed(grant: &Grant) -> bool {
+    grant.role == Role::owner()
+        // Must-fail control (tests only): the grant's ways are not looked at.
+        && (grant.ways.contains(Way::Quic)
+            || cfg!(mousse_control = "punch-ignores-ways"))
+}
+
+/// Whether a connection of listener `kind` can come in on `way`.
+fn way_fits_listener(kind: ListenerKind, way: Way) -> bool {
+    match kind {
+        ListenerKind::Tcp => matches!(way, Way::Lan | Way::Tailscale | Way::Public),
+        ListenerKind::Ws => way == Way::Tunnel,
+        ListenerKind::Pipe => way == Way::Ssh,
+        ListenerKind::Quic => way == Way::Quic,
+        ListenerKind::Relay => way == Way::Relay,
+    }
+}
+
 fn lock<F: CodeExchangeFactory>(shared: &Shared<F>) -> MutexGuard<'_, Inner<F>> {
     shared.inner.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -625,6 +657,29 @@ where
             message
         };
         self.send(conn, Cmd::Control(message));
+    }
+
+    /// `conn` was refused with `code`: when that is `ROUTE_NOT_ALLOWED`
+    /// for a grant that does not allow its way, say so.
+    fn note_refusal(&self, conn: ConnectionId, code: ErrorCode) {
+        if code != ErrorCode::RouteNotAllowed {
+            return;
+        }
+        let Some(gate) = self.gates.get(&conn) else {
+            return;
+        };
+        if let Some(grant) = gate.off_route() {
+            let _ = self.events.send(HostEvent::RouteRefused {
+                identity: *gate.peer(),
+                way: gate.way(),
+                grant,
+            });
+        }
+    }
+
+    /// The way `conn` came in on, while it is registered.
+    fn way_of(&self, conn: ConnectionId) -> Option<Way> {
+        self.gates.get(&conn).map(ConnectionGate::way)
     }
 
     fn close_conn(&mut self, conn: ConnectionId, code: ErrorCode) {
@@ -1624,6 +1679,7 @@ where
             }
         }
         let before = self.checkpoint();
+        let way = self.way_of(conn).unwrap_or(Way::Lan);
         let actions = self.direct.on_join_direct(
             conn,
             peer,
@@ -1631,6 +1687,7 @@ where
             &lookup,
             &name,
             recovery,
+            way,
             &mut self.grants,
             now,
         );
@@ -1825,34 +1882,46 @@ where
         self.shared.preauth.stats()
     }
 
-    /// Run step 1 and step 2 on a new pipe and start its driver. A peer
-    /// without a grant gets a connection that waits for a join proof. The
-    /// connection counts as TCP and holds no pre-auth place; listeners use
-    /// [`Host::accept_admitted`]. No listener accepted it, so it is not
-    /// answered Pair with IP.
-    pub async fn accept<P: Pipe>(&self, pipe: P) -> Result<Connection, NetError> {
-        self.register(pipe, ListenerKind::Tcp, None, None, None)
+    /// Run step 1 and step 2 on a new pipe that came in on `way` and start
+    /// its driver. A peer without a grant gets a connection that waits for
+    /// a join proof; one whose grant does not allow `way` is refused with
+    /// `ROUTE_NOT_ALLOWED`. The connection counts as TCP and holds no
+    /// pre-auth place; listeners use [`Host::accept_admitted`]. No listener
+    /// accepted it, so it is not answered Pair with IP.
+    pub async fn accept<P: Pipe>(&self, pipe: P, way: Way) -> Result<Connection, NetError> {
+        self.register(pipe, ListenerKind::Tcp, way, None, None, None)
             .await
     }
 
     /// [`Host::accept`] for a circuit a relay spliced: it is of kind
-    /// [`ListenerKind::Relay`] and holds no pre-auth place here (the relay
-    /// admitted it). Pair with IP is never answered on it.
+    /// [`ListenerKind::Relay`], comes in on [`Way::Relay`] and holds no
+    /// pre-auth place here (the relay admitted it). Pair with IP is never
+    /// answered on it.
     pub async fn accept_relay<P: Pipe>(&self, pipe: P) -> Result<Connection, NetError> {
-        self.register(pipe, ListenerKind::Relay, None, None, None)
+        self.register(pipe, ListenerKind::Relay, Way::Relay, None, None, None)
             .await
     }
 
     /// [`Host::accept`] for a connection that holds `slot`, taken by
-    /// [`Host::admit`]. The place is held until the connection is live or
-    /// closed.
+    /// [`Host::admit`], and came in on `way`. The place is held until the
+    /// connection is live or closed. The way must fit the listener: a
+    /// LAN, tailnet or public address on TCP, the tunnel on the WebSocket
+    /// listener, SSH on the pipe, QUIC on a QUIC place.
     pub async fn accept_admitted<P: Pipe>(
         &self,
         pipe: P,
         slot: PreAuthSlot,
+        way: Way,
     ) -> Result<Connection, NetError> {
         let kind = slot.kind();
-        self.register(pipe, kind, Some(slot), None, None).await
+        if !way_fits_listener(kind, way) {
+            return Err(NetError::Refused(format!(
+                "a {} connection cannot come in on {}",
+                kind.name(),
+                way.name()
+            )));
+        }
+        self.register(pipe, kind, way, Some(slot), None, None).await
     }
 
     /// [`Host::accept_admitted`] for a direct QUIC path (Phase 7): the
@@ -1872,6 +1941,7 @@ where
         self.register(
             pipe,
             kind,
+            Way::Quic,
             Some(slot),
             Some((peer, grant, attempt_live)),
             probe,
@@ -1883,6 +1953,7 @@ where
         &self,
         pipe: P,
         kind: ListenerKind,
+        way: Way,
         slot: Option<PreAuthSlot>,
         expect: Option<(IdentityPublicKey, GrantId, &(dyn Fn() -> bool + Sync))>,
         probe: Option<crate::conn::PathProbe>,
@@ -1908,9 +1979,16 @@ where
             } else if let Some(p) = inner.grants.note_account_ask(&peer, now) {
                 let _ = inner.account_asks.send(p);
             }
+            // A granted device on a way its grant does not allow may still
+            // be pairing again, while an invitation of that way is open.
+            let arrival = Arrival {
+                way,
+                pairing_open: inner.pairing.open_on(way, now) || inner.direct.open_on(way, now),
+            };
             let mut gate = ConnectionGate::open_with_limits(
                 conn,
                 peer,
+                arrival,
                 &mut inner.grants,
                 self.shared.clock.now(),
                 self.shared.clock.mono(),
@@ -1960,9 +2038,16 @@ where
                     inner.slots.insert(conn, slot);
                 }
             }
+            let refused = match gate.state() {
+                GateState::Closed(code) => Some(*code),
+                _ => None,
+            };
             inner.kinds.insert(conn, kind);
             inner.gates.insert(conn, gate);
             inner.conns.insert(conn, cmd_tx.clone());
+            if let Some(code) = refused {
+                inner.note_refusal(conn, code);
+            }
         }
         let skew = self.shared.limits.core().clock_skew_secs();
         let deadline = handshake
@@ -1996,16 +2081,18 @@ where
         ))
     }
 
-    /// Create an invitation of `kind` with these route hints. In person,
-    /// the owner confirms the device is next to them; a send link asks the
-    /// joiner for the code the host shows ([`HostEvent::ShowCode`]).
-    /// The device is granted the owner role.
+    /// Create an invitation of `kind` with these route hints, that pairs
+    /// over `way` only. In person, the owner confirms the device is next to
+    /// them; a send link asks the joiner for the code the host shows
+    /// ([`HostEvent::ShowCode`]). The device is granted the owner role, on
+    /// `way` alone.
     pub fn invite(
         &self,
         kind: InvitationKind,
         routes: Vec<String>,
+        way: Way,
     ) -> Result<CreatedInvitation, NetError> {
-        self.invite_as(kind, routes, Role::owner())
+        self.invite_as(kind, routes, way, Role::owner())
     }
 
     /// [`Host::invite`], granting `role`. An in-person answer may choose
@@ -2014,13 +2101,21 @@ where
         &self,
         kind: InvitationKind,
         routes: Vec<String>,
+        way: Way,
         role: Role,
     ) -> Result<CreatedInvitation, NetError> {
+        if matches!(way, Way::Quic | Way::Ssh) {
+            return Err(NetError::Refused(format!(
+                "an invitation cannot pair over {}",
+                way.name()
+            )));
+        }
         let params = InvitationParams {
             kind,
             role,
             authorizing_owner: self.shared.owner,
             routes,
+            way,
             grant_expires_at: None,
         };
         lock(&self.shared)
@@ -2088,11 +2183,22 @@ where
 
     /// Create a Pair with IP invitation (wire.md 10.9) to show with
     /// `address`, the chosen local IPv4 address and port of the TCP listener
-    /// (the address is only shown: any connection of the TCP listener may
-    /// look the invitation up). A device that passes the code is offered
-    /// `role` unless the owner picks another with the answer. Takes lookups
-    /// for `DIRECT_INVITE_LIFETIME_SECS`; at most `DIRECT_MAX_OPEN` are open.
-    pub fn invite_direct(&self, address: SocketAddr, role: Role) -> Result<DirectInvite, NetError> {
+    /// (the address is only shown: any connection of the TCP listener on
+    /// `way`, LAN or tailnet, may look the invitation up). A device that
+    /// passes the code is offered `role` unless the owner picks another
+    /// with the answer, on `way` alone. Takes lookups for
+    /// `DIRECT_INVITE_LIFETIME_SECS`; at most `DIRECT_MAX_OPEN` are open.
+    pub fn invite_direct(
+        &self,
+        address: SocketAddr,
+        way: Way,
+        role: Role,
+    ) -> Result<DirectInvite, NetError> {
+        if !matches!(way, Way::Lan | Way::Tailscale) {
+            return Err(NetError::Refused(
+                "Pair with IP pairs over the LAN or the tailnet".into(),
+            ));
+        }
         let shown = match address {
             SocketAddr::V4(v4) => !v4.ip().is_unspecified() && v4.port() != 0,
             SocketAddr::V6(_) => false,
@@ -2105,6 +2211,7 @@ where
         let params = DirectInvitationParams {
             role,
             authorizing_owner: self.shared.owner,
+            way,
             grant_expires_at: None,
         };
         let created = lock(&self.shared)
@@ -2271,9 +2378,9 @@ where
     }
 
     /// Grant `identity`, the authenticated peer of `conn`, access to this
-    /// computer with `role`, for `grant.add_connected`. Returns the grant
-    /// and whether it existed; an existing grant is returned as it is,
-    /// never widened or narrowed.
+    /// computer with `role` on `ways` (not empty), for
+    /// `grant.add_connected`. Returns the grant and whether it existed; an
+    /// existing grant is returned as it is, never widened or narrowed.
     ///
     /// Under the host's lock: refused while networking is paused; the
     /// grant is committed under a [`crate::LivePermit`] of `conn`, so never
@@ -2288,6 +2395,7 @@ where
         identity: IdentityPublicKey,
         name: String,
         role: Role,
+        ways: WaySet,
     ) -> Result<(Grant, bool), ConnectedGrantError> {
         let now = self.shared.clock.now();
         let mut inner = lock(&self.shared);
@@ -2323,6 +2431,7 @@ where
             identity,
             name,
             role,
+            ways,
             authorizing_owner: self.shared.owner,
             expires_at: None,
             enrolled_by: None,
@@ -2341,6 +2450,11 @@ where
             .ok_or_else(|| ConnectedGrantError::Refused("the new grant is missing".into()))?;
         inner.persist().map_err(ConnectedGrantError::NotSaved)?;
         Ok((grant, false))
+    }
+
+    /// The way inbound `conn` came in on, while it is registered.
+    pub fn connection_way(&self, conn: ConnectionId) -> Option<Way> {
+        lock(&self.shared).way_of(conn)
     }
 
     /// Whether this profile denied `identity`: a Pair with IP first contact
@@ -2462,7 +2576,8 @@ where
     }
 
     /// Run `f` under the host lock if `conn` is bound to `grant`, the grant
-    /// is live and its role is `owner`; `None` otherwise. A removal or role
+    /// is live, its role is `owner` and its ways include `quic`; `None`
+    /// otherwise ([`punch_allowed`]). A removal or role
     /// edit waits for `f`, so whatever `f` sets up is seen by the grant
     /// hook. Must-fail control (`punch-on-join-only`): any connection
     /// passes.
@@ -2479,7 +2594,7 @@ where
         let ok = cfg!(mousse_control = "punch-on-join-only")
             || inner
                 .grant_of(conn, now)
-                .is_some_and(|g| g.id == grant && g.role == Role::owner());
+                .is_some_and(|g| g.id == grant && punch_allowed(g));
         ok.then(f)
     }
 
@@ -2985,10 +3100,10 @@ where
         Ok(lifted)
     }
 
-    /// Grant `identity` the owner role on this endpoint, named `name`, as
-    /// the joiner's half of pairing both ways (Phase 1a §5.1). `receipt` is
-    /// the invitation of the pairing this answers, kept as the grant's
-    /// enrollment receipt.
+    /// Grant `identity` the owner role on this endpoint, named `name`, on
+    /// `ways` (not empty), as the joiner's half of pairing both ways
+    /// (Phase 1a §5.1). `receipt` is the invitation of the pairing this
+    /// answers, kept as the grant's enrollment receipt.
     ///
     /// Idempotent: if the identity already holds a non-automatic live grant, it
     /// is returned with `true` and nothing changes (its connections stay
@@ -3000,20 +3115,22 @@ where
         identity: IdentityPublicKey,
         name: String,
         receipt: Option<InvitationId>,
+        ways: WaySet,
     ) -> Result<(Grant, bool), NetError> {
-        self.add_grant_as(identity, name, receipt, None)
+        self.add_grant_as(identity, name, receipt, None, ways)
     }
 
     /// [`Host::add_grant`] with the role of a new grant (`None`: owner, as
     /// [`Host::add_grant`]). An automatic computer grant cannot satisfy
     /// manual pairing: the reverse grant must survive sign-out. Any other
-    /// existing live grant is returned with its own role.
+    /// existing live grant is returned with its own role and ways.
     pub fn add_grant_as(
         &self,
         identity: IdentityPublicKey,
         name: String,
         receipt: Option<InvitationId>,
         role: Option<Role>,
+        ways: WaySet,
     ) -> Result<(Grant, bool), NetError> {
         let now = self.shared.clock.now();
         let mut inner = lock(&self.shared);
@@ -3040,6 +3157,7 @@ where
             identity,
             name,
             role: role.unwrap_or_else(Role::owner),
+            ways,
             authorizing_owner: self.shared.owner,
             expires_at: None,
             enrolled_by: receipt,
@@ -3202,6 +3320,96 @@ where
         }
     }
 
+    /// Change the ways of grant `grant` in place, if its revision is still
+    /// `expected_revision`. Returns the grant as it is now and whether it
+    /// changed; the same ways at the current revision change nothing. A
+    /// Plus phone's account choice, or an automatic computer link's stored
+    /// ways, change with it.
+    ///
+    /// The check, the save and admission run under one lock, and the edit
+    /// is saved before it takes effect: only then are the grant's
+    /// connections on a way taken away closed with `ROUTE_NOT_ALLOWED`
+    /// ([`HostEvent::ChannelsClosed`]); its other connections, other
+    /// devices and every listener stay. A save that failed with the old
+    /// table in place changes nothing. A save whose outcome is unknown
+    /// keeps the edit in memory, closes the grant's connections and serves
+    /// the grant under neither set until the stored table is read back or
+    /// saved again ([`HostEvent::RoleChanged`] says when), as a role edit
+    /// does. Refused while the admission fence is set.
+    pub fn set_ways(
+        &self,
+        grant: GrantId,
+        expected_revision: u64,
+        ways: WaySet,
+    ) -> Result<(Grant, bool), RoleEditError> {
+        let now = self.shared.clock.now();
+        let mut guard = lock(&self.shared);
+        let inner = &mut *guard;
+        if !inner.serving() {
+            return Err(RoleEditError::NotServing);
+        }
+        if inner.paused {
+            return Err(RoleEditError::Paused);
+        }
+        if inner.is_suspended(grant) {
+            inner.persist().map_err(RoleEditError::Unsettled)?;
+        }
+        let mut table = inner.grants.clone();
+        let edit = table
+            .set_ways(grant, expected_revision, ways, now)
+            .map_err(|e| match e {
+                GrantError::UnknownGrant => RoleEditError::NoGrant,
+                GrantError::RevisionConflict => RoleEditError::RevisionConflict,
+                other => RoleEditError::Refused(other.to_string()),
+            })?;
+        let current = |table: &GrantTable| table.get(grant).cloned().ok_or(RoleEditError::NoGrant);
+        if !edit.changed {
+            return Ok((current(&inner.grants)?, false));
+        }
+        let saved = match &inner.store {
+            Some(store) => store.save_checked(&table),
+            None => Ok(()),
+        };
+        match saved {
+            Ok(()) => {
+                inner.grants = table;
+                inner.unsaved = false;
+                inner.apply_grant_events(edit.events);
+                inner.bump_grants();
+                inner.settle_roles();
+                Ok((current(&inner.grants)?, true))
+            }
+            Err(failure) if !failure.in_place => {
+                let _ = inner
+                    .events
+                    .send(HostEvent::StoreFailed(failure.error.to_string()));
+                Err(RoleEditError::NotSaved(failure.error))
+            }
+            Err(failure) => {
+                let _ = inner
+                    .events
+                    .send(HostEvent::StoreFailed(failure.error.to_string()));
+                inner.grants = table;
+                inner.unsaved = true;
+                inner.suspended.insert(grant);
+                inner.apply_grant_events(edit.events);
+                let bound: Vec<ConnectionId> = inner
+                    .gates
+                    .iter()
+                    .filter(
+                        |(_, g)| matches!(g.state(), GateState::Live { grant: b } if *b == grant),
+                    )
+                    .map(|(c, _)| *c)
+                    .collect();
+                for conn in &bound {
+                    inner.close_conn(*conn, ErrorCode::InternalError);
+                }
+                inner.bump_grants();
+                Err(RoleEditError::Unsettled(failure.error))
+            }
+        }
+    }
+
     /// Save the grant table now. A failure is reported as
     /// [`HostEvent::StoreFailed`] too.
     pub fn save(&self) -> Result<(), NetError> {
@@ -3313,6 +3521,7 @@ async fn ticker<F: CodeExchangeFactory>(shared: Weak<Shared<F>>) {
             })
             .collect();
         for (conn, code) in overdue {
+            inner.note_refusal(conn, code);
             inner.send(conn, Cmd::Close(code));
         }
     }
@@ -3438,6 +3647,9 @@ where
 
     fn check(&mut self, traffic: Traffic, message: Option<&ControlMessage>) -> Verdict {
         let verdict = self.check_locked(traffic, message);
+        if verdict == Verdict::Close(ErrorCode::RouteNotAllowed) {
+            lock(&self.shared).note_refusal(self.conn, ErrorCode::RouteNotAllowed);
+        }
         if verdict == Verdict::Allow && matches!(traffic, Traffic::Stream) {
             self.caller_opened = true;
         }
@@ -3582,16 +3794,20 @@ where
                 invitation,
                 mac,
                 name,
-            } => inner.pairing.on_join_proof(
-                self.conn,
-                &self.peer,
-                &self.exporters,
-                &invitation,
-                &mac,
-                &name,
-                &inner.grants,
-                now,
-            ),
+            } => {
+                let way = inner.way_of(self.conn).unwrap_or(Way::Lan);
+                inner.pairing.on_join_proof(
+                    self.conn,
+                    &self.peer,
+                    &self.exporters,
+                    &invitation,
+                    &mac,
+                    &name,
+                    way,
+                    &inner.grants,
+                    now,
+                )
+            }
             ControlMessage::CodeExchange { attempt, payload } => inner.pairing.on_code_exchange(
                 self.conn,
                 attempt,
@@ -3811,6 +4027,7 @@ mod tests {
                 account: s.account,
                 endpoint: s.endpoint,
                 role: Role::owner(),
+                ways: Some(mousse_net_core::route_select::WaySet::ACCOUNT_PHONE),
                 chosen_at: host.shared.clock.now(),
                 via: None,
                 intent: None,
@@ -4183,13 +4400,17 @@ mod tests {
             identity: caller.identity(),
             name: "laptop".into(),
             role: Role::owner(),
+            ways: mousse_net_core::route_select::WaySet::ALL,
             authorizing_owner: owner,
             expires_at: Some(expires_at),
             enrolled_by: None,
         };
         lock(&host.shared).grants.add(grant, now).unwrap();
         let (a, b) = tokio::io::duplex(1 << 16);
-        let (hosted, dialled) = tokio::join!(host.accept(a), caller.dial(b, host.identity()));
+        let (hosted, dialled) = tokio::join!(
+            host.accept(a, mousse_net_core::route_select::Way::Lan),
+            caller.dial(b, host.identity())
+        );
         Live {
             host,
             clock,
@@ -4347,6 +4568,7 @@ mod tests {
             identity,
             name: "laptop".into(),
             role: Role::owner(),
+            ways: mousse_net_core::route_select::WaySet::ALL,
             authorizing_owner: host.shared.owner,
             expires_at: None,
             enrolled_by: None,
@@ -4355,7 +4577,13 @@ mod tests {
     }
 
     fn ticket(host: &Host, kind: InvitationKind) -> Ticket {
-        let created = host.invite(kind, vec!["tcp://127.0.0.1:1".into()]).unwrap();
+        let created = host
+            .invite(
+                kind,
+                vec!["tcp://127.0.0.1:1".into()],
+                mousse_net_core::route_select::Way::Lan,
+            )
+            .unwrap();
         Ticket::from_fragment(&created.fragment).unwrap()
     }
 
@@ -4386,7 +4614,11 @@ mod tests {
         let ticket = ticket(host, InvitationKind::InPerson);
         let (a, b) = tokio::io::duplex(1 << 16);
         let accepting = host.clone();
-        let accept = tokio::spawn(async move { accepting.accept(a).await });
+        let accept = tokio::spawn(async move {
+            accepting
+                .accept(a, mousse_net_core::route_select::Way::Lan)
+                .await
+        });
         let join = caller.join(b, &ticket, Arrival::InAppScan, "laptop");
         tokio::pin!(join);
         let request = tokio::select! {
@@ -4500,7 +4732,10 @@ mod tests {
         assert!(host.live_grant(&other.identity()).is_none());
         assert!(host.live_grant(&identity).is_none());
         let (a, b) = tokio::io::duplex(1 << 16);
-        let (hosted, _dialled) = tokio::join!(host.accept(a), other.dial(b, host.identity()));
+        let (hosted, _dialled) = tokio::join!(
+            host.accept(a, mousse_net_core::route_select::Way::Lan),
+            other.dial(b, host.identity())
+        );
         assert_eq!(
             within("refused", hosted.unwrap().closed()).await,
             CloseReason::Local(ErrorCode::InternalError)
@@ -4516,7 +4751,10 @@ mod tests {
         assert!(lock(&host.shared).serving());
         assert!(host.live_grant(&other.identity()).is_some());
         let (a, b) = tokio::io::duplex(1 << 16);
-        let (hosted, dialled) = tokio::join!(host.accept(a), other.dial(b, host.identity()));
+        let (hosted, dialled) = tokio::join!(
+            host.accept(a, mousse_net_core::route_select::Way::Lan),
+            other.dial(b, host.identity())
+        );
         let (hosted, dialled) = (hosted.unwrap(), dialled.unwrap());
         let stream = dialled
             .open_stream(PriorityClass::Interactive, "terminal")
@@ -4612,7 +4850,11 @@ mod tests {
         }));
         let (a, b) = tokio::io::duplex(1 << 16);
         let accepting = host.clone();
-        let accept = tokio::spawn(async move { accepting.accept(a).await });
+        let accept = tokio::spawn(async move {
+            accepting
+                .accept(a, mousse_net_core::route_select::Way::Lan)
+                .await
+        });
         let mut codes = ShownCode(events);
         let result = within(
             "join",
@@ -4643,7 +4885,10 @@ mod tests {
         let id = grant(host, caller.identity());
         lock(&host.shared).persist().unwrap();
         let (a, b) = tokio::io::duplex(1 << 16);
-        let (hosted, dialled) = tokio::join!(host.accept(a), caller.dial(b, host.identity()));
+        let (hosted, dialled) = tokio::join!(
+            host.accept(a, mousse_net_core::route_select::Way::Lan),
+            caller.dial(b, host.identity())
+        );
         (caller, id, hosted.unwrap(), dialled.unwrap())
     }
 
@@ -4670,13 +4915,18 @@ mod tests {
             .invite_as(
                 InvitationKind::InPerson,
                 vec!["tcp://127.0.0.1:1".into()],
+                mousse_net_core::route_select::Way::Lan,
                 role("client"),
             )
             .unwrap();
         let ticket = Ticket::from_fragment(&created.fragment).unwrap();
         let (a, b) = tokio::io::duplex(1 << 16);
         let accepting = host.clone();
-        let accept = tokio::spawn(async move { accepting.accept(a).await });
+        let accept = tokio::spawn(async move {
+            accepting
+                .accept(a, mousse_net_core::route_select::Way::Lan)
+                .await
+        });
         let join = caller.join(b, &ticket, Arrival::InAppScan, "laptop");
         tokio::pin!(join);
         let request = tokio::select! {
@@ -4709,16 +4959,35 @@ mod tests {
         let (host, _events) = host_in(None);
         let device = SoftwareKey::generate(&mut os_rng()).public_key();
         let (made, already) = host
-            .add_grant_as(device, "phone".into(), None, Some(role("viewer")))
+            .add_grant_as(
+                device,
+                "phone".into(),
+                None,
+                Some(role("viewer")),
+                mousse_net_core::route_select::WaySet::ALL,
+            )
             .unwrap();
         assert!(!already);
         assert_eq!(made.role.as_str(), "viewer");
         let (again, already) = host
-            .add_grant_as(device, "phone".into(), None, Some(Role::owner()))
+            .add_grant_as(
+                device,
+                "phone".into(),
+                None,
+                Some(Role::owner()),
+                mousse_net_core::route_select::WaySet::ALL,
+            )
             .unwrap();
         assert!(already);
         assert_eq!((again.id, again.role.as_str()), (made.id, "viewer"));
-        let (plain, _) = host.add_grant(device, "phone".into(), None).unwrap();
+        let (plain, _) = host
+            .add_grant(
+                device,
+                "phone".into(),
+                None,
+                mousse_net_core::route_select::WaySet::ALL,
+            )
+            .unwrap();
         assert_eq!(plain.role.as_str(), "viewer");
     }
 
@@ -4834,7 +5103,10 @@ mod tests {
         assert!(within("closed", dialled.closed()).await != CloseReason::PipeClosed);
         assert!(host.live_grant(&caller.identity()).is_none());
         let (a, b) = tokio::io::duplex(1 << 16);
-        let (hosted, _dialled) = tokio::join!(host.accept(a), caller.dial(b, host.identity()));
+        let (hosted, _dialled) = tokio::join!(
+            host.accept(a, mousse_net_core::route_select::Way::Lan),
+            caller.dial(b, host.identity())
+        );
         let hosted = hosted.unwrap();
         assert_eq!(host.grant_of(hosted.id()), None);
         assert_eq!(
@@ -4919,6 +5191,7 @@ mod tests {
                 "tablet".into(),
                 None,
                 Some(role("member")),
+                mousse_net_core::route_select::WaySet::ALL,
             )
             .unwrap();
         let target = new_caller();
@@ -4961,8 +5234,14 @@ mod tests {
         let (host, _events) = host_in(Some(dir.clone()));
         host.shared.ticker_paused.store(true, Ordering::SeqCst);
         let admin = SoftwareKey::generate(&mut os_rng());
-        host.add_grant_as(admin.public_key(), "tablet".into(), None, None)
-            .unwrap();
+        host.add_grant_as(
+            admin.public_key(),
+            "tablet".into(),
+            None,
+            None,
+            mousse_net_core::route_select::WaySet::ALL,
+        )
+        .unwrap();
         let target = new_caller();
         let target_grant = grant(&host, target.identity());
         let other = new_caller();
@@ -5002,7 +5281,14 @@ mod tests {
         let other = new_caller();
         host.set_fence(true);
         assert!(matches!(
-            host.add_grant_connected(&hosted, false, other.identity(), "x".into(), role("viewer")),
+            host.add_grant_connected(
+                &hosted,
+                false,
+                other.identity(),
+                "x".into(),
+                role("viewer"),
+                mousse_net_core::route_select::WaySet::ALL
+            ),
             Err(ConnectedGrantError::Paused)
         ));
         assert!(host.live_grant(&other.identity()).is_none());
@@ -5024,12 +5310,26 @@ mod tests {
         .await;
         let other = new_caller();
         assert!(matches!(
-            host.add_grant_connected(&hosted, false, other.identity(), "x".into(), role("viewer")),
+            host.add_grant_connected(
+                &hosted,
+                false,
+                other.identity(),
+                "x".into(),
+                role("viewer"),
+                mousse_net_core::route_select::WaySet::ALL
+            ),
             Err(ConnectedGrantError::Closing)
         ));
         assert!(host.live_grant(&other.identity()).is_none());
         assert!(matches!(
-            host.add_grant_connected(&hosted, true, caller.identity(), "x".into(), role("viewer")),
+            host.add_grant_connected(
+                &hosted,
+                true,
+                caller.identity(),
+                "x".into(),
+                role("viewer"),
+                mousse_net_core::route_select::WaySet::ALL
+            ),
             Err(ConnectedGrantError::Closing)
         ));
     }
@@ -5048,15 +5348,35 @@ mod tests {
         let other = new_caller();
         plan_replaces(store.path(), &[Fault::BeforeRename]);
         assert!(host
-            .add_grant_as(other.identity(), "other".into(), None, None)
+            .add_grant_as(
+                other.identity(),
+                "other".into(),
+                None,
+                None,
+                mousse_net_core::route_select::WaySet::ALL
+            )
             .is_err());
         plan_replaces(store.path(), &[Fault::BeforeRename]);
         assert!(matches!(
-            host.add_grant_connected(&hosted, true, caller.identity(), "x".into(), role("viewer")),
+            host.add_grant_connected(
+                &hosted,
+                true,
+                caller.identity(),
+                "x".into(),
+                role("viewer"),
+                mousse_net_core::route_select::WaySet::ALL
+            ),
             Err(ConnectedGrantError::NotSaved(_))
         ));
         let (grant, already) = host
-            .add_grant_connected(&hosted, true, caller.identity(), "x".into(), role("viewer"))
+            .add_grant_connected(
+                &hosted,
+                true,
+                caller.identity(),
+                "x".into(),
+                role("viewer"),
+                mousse_net_core::route_select::WaySet::ALL,
+            )
             .unwrap();
         assert_eq!((grant.id, already), (id, true));
         let stored = store.load().unwrap();
