@@ -184,52 +184,9 @@
       {
         "hint": "relay://relay.example:443/ERERERERERERERERERERERERERERERERERERERERERE/IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "result": "malformed"
-      },
-      {
-        "hint": "relay+wss://front.example:443/relay-a/ERERERERERERERERERERERERERERERERERERERERERE/IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
-        "result": {
-          "destination": "relay+wss://front.example:443/relay-a",
-          "endpoint": "wss://front.example:443/relay-a",
-          "handle": "2222222222222222222222222222222222222222222222222222222222222222",
-          "relay": "1111111111111111111111111111111111111111111111111111111111111111"
-        }
-      },
-      {
-        "hint": "relay+wss://Front.Example:8443/r.1~_-/ERERERERERERERERERERERERERERERERERERERERERE/IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
-        "result": {
-          "destination": "relay+wss://front.example:8443/r.1~_-",
-          "endpoint": "wss://front.example:8443/r.1~_-",
-          "handle": "2222222222222222222222222222222222222222222222222222222222222222",
-          "relay": "1111111111111111111111111111111111111111111111111111111111111111"
-        }
-      },
-      {
-        "hint": "relay+wss://203.0.113.5:443/relay-a/ERERERERERERERERERERERERERERERERERERERERERE/IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
-        "result": "malformed"
-      },
-      {
-        "hint": "relay+wss://front.example:443/ERERERERERERERERERERERERERERERERERERERERERE/IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
-        "result": "malformed"
-      },
-      {
-        "hint": "relay+wss://front.example:443/a/b/ERERERERERERERERERERERERERERERERERERERERERE/IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
-        "result": "malformed"
-      },
-      {
-        "hint": "relay+wss://front.example:443/a?b/ERERERERERERERERERERERERERERERERERERERERERE/IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
-        "result": "malformed"
-      },
-      {
-        "hint": "relay+wss://front.example/relay-a/ERERERERERERERERERERERERERERERERERERERERERE/IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
-        "result": {
-          "destination": "relay+wss://front.example:443/relay-a",
-          "endpoint": "wss://front.example:443/relay-a",
-          "handle": "2222222222222222222222222222222222222222222222222222222222222222",
-          "relay": "1111111111111111111111111111111111111111111111111111111111111111"
-        }
       }
     ],
-    "description": "Relay route hints (spec wire.md, \"Route hints\", relay; Phase 3). relay://<host>:<port>/<base64url relay id>/<base64url handle>, host and port as in a tcp hint, both ids 32 bytes in base64url without padding, at most 255 bytes. The destination an owner approves is relay://<lower-case host>:<port>. relay+wss://<dns host>:<port>/<segment>/<relay id>/<handle> is the same behind a WebSocket front (relay.md 16): one segment of 1 to 64 of A-Za-z0-9._~-, destination relay+wss://<lower-case host>:<port>/<segment>. A reader that does not dial relays skips the hint as reserved (route_hints)."
+    "description": "Relay route hints (spec wire.md, \"Route hints\", relay; Phase 3). relay://<host>:<port>/<base64url relay id>/<base64url handle>, host and port as in a tcp hint, both ids 32 bytes in base64url without padding, at most 255 bytes. The destination an owner approves is relay://<lower-case host>:<port>. A reader that does not dial relays skips the hint as reserved (route_hints)."
   },
   "route_hints": {
     "cases": [

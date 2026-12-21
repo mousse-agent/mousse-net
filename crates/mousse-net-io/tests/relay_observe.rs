@@ -15,7 +15,7 @@ use mousse_net_core::relay::machine::AuthorizedKey;
 use mousse_net_core::relay::{Class, RelayClientKey, RelayId, RelayLimits};
 use mousse_net_core::time::UnixTime;
 use mousse_net_io::relay::{
-    dial_call_as, AllowSet, Observer, Proof, RelayAddr, RelayLink, TargetEvent, TargetLink,
+    dial_call, AllowSet, Observer, Proof, RelayAddr, RelayLink, TargetEvent, TargetLink,
 };
 use mousse_net_io::rng::os_rng;
 use mousse_relay::server::{self, Running, ServerConfig};
@@ -82,8 +82,6 @@ impl TestRelay {
         RelayAddr {
             addr: self.running().local_addr,
             name: None,
-            front: None,
-            udp_ip: None,
         }
     }
 
@@ -181,14 +179,13 @@ async fn both_call_legs_observe_their_address() {
             _ => continue,
         }
     }
-    let mut pipe = dial_call_as(
+    let mut pipe = dial_call(
         &relay.addr(),
         relay.id(),
         handle,
         &caller,
         Class::Interactive,
         WAIT,
-        true,
     )
     .await
     .unwrap();

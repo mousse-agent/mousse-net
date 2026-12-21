@@ -156,10 +156,9 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_PLUS_RETURN_WAIT_MS` | 5000 | 500 to 30000 | Link through the browser: how long one connection to that listener has to send its whole request before it is closed. |
 | `MOUSSE_NET_PLUS_PROFILE_SECS` | 900 | 5 to 86400 | How often the Mousse ID profile (username and picture) is read from Plus while linked; also at start and after a link. A new revision raises `plus.profile`. |
 | `MOUSSE_NET_PLUS_MAIL_POLL_SECS` | 300 | 30 to 86400 | How often a host fetches its Plus inbox (also after a network change). |
-| `MOUSSE_NET_VIA_RELAY_MOVE_STAGE_SECS` | 86400 | 0 to 604800 | How long a move to another hosted relay stages the new route before cutting over. |
 | `MOUSSE_NET_PLUS_MAIL_PAGES_MAX` | 100 | 1 to 10000 | Most inbox pages one mail round fetches, so a Plus that pages without end cannot hold the round. |
 | `MOUSSE_NET_HANDLE_ROTATE_SECS` | 1209600 | 172800 to 7776000 | Hosted relays: a new registration key (handle) this often. At least twice `MANIFEST_OVERLAP_SECS`, so at most two handles per relay are live; startup refuses otherwise. |
-| `MOUSSE_NET_PLUS_FLEET_REFRESH_SECS` | 3600 | 60 to 86400 | Hosted relays: how often the relay fleet is read from Plus; also at once when this host's relay cannot be reached. |
+| `MOUSSE_NET_PLUS_FLEET_REFRESH_SECS` | 300 | 60 to 86400 | Hosted relays: how often the relay fleet is read from Plus; also at once when a hosted registration drops. |
 | `MOUSSE_NET_PLUS_SLOT_READ_SECS` | 300 | 10 to 86400 | Caller: the least time between two reads of one host's directory slot when no route reaches it (the slot's manifest brings rotated or moved routes). |
 | `MOUSSE_NET_ACCOUNT_COMPUTERS` | 0 | 0 to 1 | Automatic links to verified computers on this account (§17). Enabled by supporting desktops unless switched off in Devices. |
 | `MOUSSE_NET_ACCOUNT_ACCESS` | 1 | 0 to 1 | Account trust (`docs/account-trust-design.md`): the client apps on this computer's Mousse Plus account can reach it once the owner allows each one here (§15). On by default; 0 turns it off (tests, support), which also forgets the stored approvals. |
@@ -211,13 +210,15 @@ reads `MOUSSE_NET_<NAME>` at startup with the same rules; every name starts
 with `RELAY_`, and the relay accepts no other `MOUSSE_NET_*` name. Where a
 client could push against a limit (connections, legs, circuits, budgets,
 waits a client fills), its range ends at the default: it can only be
-tightened. `RELAY_REFUSE_MS` must be below `RELAY_ACCEPT_WAIT_MS`
-(spec/relay.md 9.1).
+tightened. `RELAY_CONNECTIONS_PER_IP` is the exception: many users can share
+one address behind a carrier or office NAT, so it may be raised up to
+`RELAY_MAX_CONNECTIONS`; a larger value stops startup. `RELAY_REFUSE_MS`
+must be below `RELAY_ACCEPT_WAIT_MS` (spec/relay.md 9.1).
 
 | Variable | Default | Allowed | What it limits |
 | --- | --- | --- | --- |
 | `MOUSSE_NET_RELAY_MAX_CONNECTIONS` | 1024 | 1 to 65536 | Open outer connections (capacity; about 52 KB each, plus queued bytes). |
-| `MOUSSE_NET_RELAY_CONNECTIONS_PER_IP` | 256 | 1 to 256 | Open connections per IPv4 address or IPv6 /64, except accept legs once their ACCEPT is accepted (tighten only). |
+| `MOUSSE_NET_RELAY_CONNECTIONS_PER_IP` | 256 | 1 to 65536 | Open connections per IPv4 address or IPv6 /64, except accept legs once their ACCEPT is accepted; at most RELAY_MAX_CONNECTIONS. Raise it for many users behind one NAT. |
 | `MOUSSE_NET_RELAY_ACCEPT_LEGS_PER_HANDLE` | 64 | 1 to 64 | Open accept legs per handle (tighten only). |
 | `MOUSSE_NET_RELAY_CIRCUITS_PER_CALLER` | 8 | 2 to 8 | Open circuits per caller fingerprint and handle (tighten only). |
 | `MOUSSE_NET_RELAY_MAX_REGISTRATIONS` | 1024 | 1 to 65536 | Live registrations (capacity). |

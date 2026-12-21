@@ -11,7 +11,10 @@
 //!   spliced connection as a byte pipe.
 //! - [`target`]: one registration connection: `REGISTER` or `ENROLL`,
 //!   allow-set pushes, keepalive, `INCOMING` and accept legs.
+//! - [`dialer`]: [`RelayDialer`], which races every address of every relay
+//!   route through one process-wide [`crate::pool::EndpointPool`].
 
+pub mod dialer;
 pub mod observe;
 pub mod outer;
 pub mod target;
@@ -22,6 +25,7 @@ use std::time::Duration;
 
 use mousse_net_core::relay::{close, Class, RefuseReason, RelayClientKey, RelayId, RelayMessage};
 
+pub use dialer::{relay_failure, RelayDialer, RelayKey, RelayRace, RelayScope, RelayTarget};
 pub use observe::{Datagram, ObserveToken, Observed, Observer};
 pub use outer::{CloseWatch, RelayAddr, RelayLink, WsPipe};
 pub use target::{AllowSet, Proof, TargetCommand, TargetEvent, TargetLink};
@@ -94,8 +98,11 @@ impl fmt::Display for RelayError {
 impl std::error::Error for RelayError {}
 
 /// Dial `handle` through the relay pinned as `relay` with the caller key
-/// `key`, and wait for the splice. On success the pipe carries the peer
-/// TLS; the caller starts it as the TLS client with the host's pin.
+/// `key`, and wait for the splice, all within `within`. The link offers
+/// relay version 2, so on a relay with observation on the pipe carries the
+/// leg's [`ObserveToken`] ([`WsPipe::take_observe_token`]). On success the
+/// pipe carries the peer TLS; the caller starts it as the TLS client with
+/// the host's pin.
 pub async fn dial_call(
     addr: &RelayAddr,
     relay: RelayId,
@@ -104,45 +111,8 @@ pub async fn dial_call(
     class: Class,
     within: Duration,
 ) -> Result<WsPipe, RelayError> {
-    dial_call_as(addr, relay, handle, key, class, within, false).await
-}
-
-/// As [`dial_call`]; with `observe` the link offers relay version 2, and
-/// on a version 2 relay with observation on the pipe carries the leg's
-/// [`ObserveToken`] ([`WsPipe::take_observe_token`]).
-pub async fn dial_call_as(
-    addr: &RelayAddr,
-    relay: RelayId,
-    handle: [u8; 32],
-    key: &RelayClientKey,
-    class: Class,
-    within: Duration,
-    observe: bool,
-) -> Result<WsPipe, RelayError> {
-    dial_call_with_limits(addr, relay, handle, key, class, (within, within), observe).await
-}
-
-/// As [`dial_call_as`], with separate (total, outer handshake) limits.
-/// A shortened handshake timeout occurs before CALL, so no invitation
-/// tag can help. Report a transport failure to skip JOIN on this address.
-pub async fn dial_call_with_limits(
-    addr: &RelayAddr,
-    relay: RelayId,
-    handle: [u8; 32],
-    key: &RelayClientKey,
-    class: Class,
-    (within, connect): (Duration, Duration),
-    observe: bool,
-) -> Result<WsPipe, RelayError> {
     let started = tokio::time::Instant::now();
-    let mut link = RelayLink::connect_as(addr, relay, within.min(connect), observe)
-        .await
-        .map_err(|e| match e {
-            RelayError::Timeout if connect < within => {
-                RelayError::Io(io::ErrorKind::TimedOut.into())
-            }
-            other => other,
-        })?;
+    let mut link = RelayLink::connect_as(addr, relay, within, true).await?;
     let msg = RelayMessage::Call {
         handle,
         key: key.public_key(),

@@ -1877,7 +1877,6 @@ dependencies = [
  "quinn",
  "rand_chacha 0.10.0",
  "rand_core 0.10.1",
- "rcgen",
  "rustls",
  "rustls-platform-verifier",
  "security-framework",
@@ -1896,9 +1895,9 @@ dependencies = [
 name = "mousse-plus-client"
 version = "0.1.0"
 dependencies = [
- "futures-util",
  "mousse-net-core",
  "mousse-net-io",
+ "rcgen",
  "rustls",
  "rustls-platform-verifier",
  "serde",
@@ -1906,7 +1905,6 @@ dependencies = [
  "sha2 0.11.1",
  "tokio",
  "tokio-rustls",
- "tokio-tungstenite",
  "zeroize",
 ]
 

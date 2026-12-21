@@ -159,7 +159,7 @@ env = { RUSTFLAGS = '--cfg mousse_control="removal-unsigned"' }
 
 [[check]]
 id = "phase4.helper-plus"
-title = "Sign-in with a typed code survives a lost answer; account and usage shown from disk while Plus is down; lease request ids stored and reused across a restart; prefetch at the threshold with one current and one pending; bulk pauses alone on a failed refill; a refused block is presented again, or a new one asked for once it expired; a relay move releases before it funds the new relay; end to end on real hosted relays: admission, funded calls with prefetch on LEASE_STATUS, handle rotation releasing the old handle, a move to another relay, and a computer linked again as a new endpoint getting its own handle, blocks and inbox"
+title = "Sign-in with a typed code survives a lost answer; account and usage shown from disk while Plus is down; lease request ids stored and reused across a restart; prefetch at the threshold with one current and one pending; bulk pauses alone on a failed refill; a refused block is presented again, or a new one asked for once it expired; the less loaded of two equally near relays is primary and the other the backup, and a backup takes over funded at once; end to end on real hosted relays: admission, funded calls with prefetch on LEASE_STATUS, handle rotation releasing the old handle, the backup taking over when the primary stops, Mousse relay routes shown only by their key, and a computer linked again as a new endpoint getting its own handle, blocks and inbox"
 plan = "docs/phase34-design.md A.3 to A.8, B.10, B.11 and F.1 (E-L2)"
 targets = ["windows-x64", "macos-arm64"]
 min_tests = 28
@@ -185,9 +185,9 @@ breaks = "a retried lease request gets a new request id, so a lost answer reserv
 env = { RUSTFLAGS = '--cfg mousse_control="new-request-id-on-retry"' }
 
 [[check.control]]
-name = "fund-two-relays"
-breaks = "a relay move asks Plus to fund the new relay while the old one still holds blocks"
-env = { RUSTFLAGS = '--cfg mousse_control="fund-two-relays"' }
+name = "promotion-waits-for-release"
+breaks = "a backup that takes over from a dropped primary stays on one block per class until the old primary's blocks are released"
+env = { RUSTFLAGS = '--cfg mousse_control="promotion-waits-for-release"' }
 
 [[check.control]]
 name = "hosted-state-outlives-link"

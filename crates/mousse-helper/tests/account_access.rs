@@ -751,7 +751,10 @@ fn a_late_unlink_leaves_a_newer_link_and_its_grants() {
     let reply = app.reply(unlink);
     assert!(reply.get("error").is_none(), "{reply}");
     let status = app.call("plus.status", json!({}));
-    assert_eq!(status["linked"], json!(true), "{status}");
+    assert!(
+        matches!(status["state"].as_str(), Some("connected" | "degraded")),
+        "{status}"
+    );
     wait_grant(&mut app, &phone, "granted under the new link", |g| {
         g.is_some_and(|g| g["source"] == "account")
     });

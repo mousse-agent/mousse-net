@@ -1110,7 +1110,6 @@ A skipped hint is not an error: the joiner tries the next one.
 | `wss` | `wss://<host>[:<port>]<path>` | The same TLS connection, carried in WebSocket binary messages inside an outer TLS connection to a tunnel the host's owner runs. |
 | `mdns` | `mdns:<instance>` | Browse for this service instance on the local network. |
 | `relay` | `relay://<host>:<port>/<relay id>/<handle>` | Through a relay ([relay.md](relay.md)). Readers that do not dial relays skip it as `reserved`. |
-| `relay+wss` | `relay+wss://<host>:<port>/<segment>/<relay id>/<handle>` | Through a relay behind a WebSocket front ([relay.md](relay.md) 16). Readers that do not dial relays skip it as `reserved`. |
 | `ssh`, `ws` | reserved | Kept for transports that never appear on the wire (`ssh`, plain `ws`). Skipped as `reserved`. |
 | anything else, or no `:` | | Skipped as `unknown_scheme`. |
 
@@ -1156,9 +1155,7 @@ base64url without padding, the whole hint at most 255 bytes. The relay id
 pins the relay's own TLS key; the host is still checked against the
 ticket's pin inside. A joiner dials it only if the owner approved its
 destination, `relay://<lower-case host>:<port>`. Vectors: `ticket.json`
-`relay_hints`. A `relay+wss` hint is the same behind a front: a DNS host
-and port, then one path segment of 1 to 64 of `A-Za-z0-9._~-`; its
-destination is `relay+wss://<lower-case host>:<port>/<segment>`.
+`relay_hints`.
 
 Whichever route reaches it, the host is checked against the ticket's pin. A
 pin mismatch on a LAN candidate means another endpoint holds that address

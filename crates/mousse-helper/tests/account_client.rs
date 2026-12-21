@@ -27,6 +27,8 @@ use mousse_net_core::pairmail;
 use mousse_net_io::caller::Caller;
 use mousse_net_io::conn::Connection;
 use mousse_net_io::limits::Limits;
+use mousse_net_io::pipe::AddrPolicy;
+use mousse_net_io::relay::RelayDialer;
 use mousse_net_io::rng::{os_rng, random_bytes};
 use mousse_net_io::store::{hex, unhex};
 use mousse_net_io::{Clock, ManualClock};
@@ -135,6 +137,7 @@ struct Phone {
     plus: Arc<Plus>,
     client: Arc<AccountClient>,
     caller: Caller,
+    dialer: RelayDialer,
     clock: Arc<ManualClock>,
     identity: IdentityPublicKey,
     agreement: AgreementKey,
@@ -171,6 +174,7 @@ fn phone(fleet: &Fleet) -> Phone {
         Settings::default(),
         no_log(),
         tx,
+        mousse_plus_client::system_resolver(),
     )
     .unwrap()
     .unwrap();
@@ -199,6 +203,7 @@ fn phone(fleet: &Fleet) -> Phone {
         plus,
         client,
         caller,
+        dialer: RelayDialer::new(AddrPolicy::for_build().unwrap()),
         clock,
         identity: public,
         agreement,
@@ -239,7 +244,7 @@ impl Phone {
 
     fn dial(&self, access: &ComputerAccess) -> Result<Connection, DialError> {
         self.rt
-            .block_on(access.dial(&self.caller, Duration::from_secs(10)))
+            .block_on(access.dial(&self.dialer, &self.caller, Duration::from_secs(10)))
     }
 
     /// Dial the computer straight at its own listening `route` (as on its
@@ -393,9 +398,10 @@ fn each_way_an_allowed_phone_fails_to_dial_is_its_own_outcome() {
     let (access, conn) = phone.reach(&desk);
     drop(conn);
 
-    let quick = phone
-        .rt
-        .block_on(access.dial(&phone.caller, Duration::from_millis(1)));
+    let quick =
+        phone
+            .rt
+            .block_on(access.dial(&phone.dialer, &phone.caller, Duration::from_millis(1)));
     assert_eq!(quick.err(), Some(DialError::Timeout));
 
     let stranger = SoftwareKey::generate(&mut os_rng()).public_key();

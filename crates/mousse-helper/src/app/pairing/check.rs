@@ -11,7 +11,10 @@
 //! and no socket is opened.
 //!
 //! The reply has one entry per ticket hint, in ticket order:
-//! `{route, way, eligibility, destination, reason, local}`. It also gives
+//! `{route, way, eligibility, destination, reason, local}`; a relay hint
+//! adds `relay_kind`. A Mousse relay's hint shows no address: its `route`
+//! and `destination` are both its `mousse-relay:<relay id>` key, given once
+//! however many of its endpoints the ticket names. It also gives
 //! the ticket's `host_device` (the host's short device id, which an
 //! in-person link must be confirmed by) and `needs_confirm`: an in-person
 //! ticket that came as a link with no `confirmed` id yet.
@@ -25,6 +28,7 @@ use mousse_net_io::store::short_id;
 use serde_json::{json, Map, Value};
 
 use super::super::paths::{hint_decision, HintDecision};
+use super::super::relay::{relay_kind, shown_destination, RelayKind};
 use super::super::{error, Shared};
 
 /// The way a receiver can infer from a route: the class of a `tcp`
@@ -78,10 +82,12 @@ fn local_of(
 /// One hint as `join.check` reports it, with the route the owner would
 /// approve when it needs approval.
 fn hint_entry(
+    shared: &Shared,
     policy: &AddrPolicy,
     interfaces: &Result<Vec<IpAddr>, String>,
     hint: &str,
 ) -> (Value, Option<LocalRoute>) {
+    let mut kind = None;
     let (way, eligibility, destination, reason, local, approve) = match hint_decision(policy, hint)
     {
         HintDecision::Automatic(route) => {
@@ -107,24 +113,37 @@ fn hint_entry(
                 )
             }
         }
-        HintDecision::Relay(route) => (
-            Some("relay"),
-            "approval_required",
-            Some(route.endpoint.destination()),
-            None,
-            "unknown",
-            None,
-        ),
+        HintDecision::Relay(route) => {
+            let k = relay_kind(shared, &route.relay, &route.endpoint);
+            kind = Some(k);
+            (
+                Some("relay"),
+                "approval_required",
+                Some(shown_destination(k, &route.relay, &route.endpoint)),
+                None,
+                "unknown",
+                None,
+            )
+        }
         HintDecision::Skip(reason) => (None, "skip", None, Some(reason), "unknown", None),
     };
-    let entry = json!({
-        "route": hint,
+    // A Mousse relay's address never leaves the helper: its key stands for
+    // the hint too.
+    let route = match kind {
+        Some(RelayKind::Mousse) => destination.clone().unwrap_or_default(),
+        _ => hint.to_owned(),
+    };
+    let mut entry = json!({
+        "route": route,
         "way": way,
         "eligibility": eligibility,
         "destination": destination,
         "reason": reason,
         "local": local,
     });
+    if let Some(kind) = kind {
+        entry["relay_kind"] = json!(kind.as_str());
+    }
     (entry, approve)
 }
 
@@ -182,7 +201,12 @@ pub fn check(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Opti
     let mut hints = Vec::new();
     let mut to_approve = Vec::new();
     for hint in &ticket.routes {
-        let (entry, approve) = hint_entry(&policy, &interfaces, hint);
+        let (entry, approve) = hint_entry(shared, &policy, &interfaces, hint);
+        if entry["relay_kind"] == "mousse"
+            && hints.iter().any(|h: &Value| h["route"] == entry["route"])
+        {
+            continue;
+        }
         hints.push(entry);
         to_approve.extend(approve);
     }

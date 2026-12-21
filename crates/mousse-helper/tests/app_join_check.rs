@@ -220,13 +220,17 @@ fn a_mixed_ticket_is_inspected_in_order_with_no_traffic() {
                 json!("wss://t.example:443/mousse-net/1"),
                 Value::Null
             ),
-            entry(
-                &first[4],
-                json!("relay"),
-                "approval_required",
-                json!(format!("relay://127.0.0.1:{}", relay.port())),
-                Value::Null
-            ),
+            {
+                let mut relay_entry = entry(
+                    &first[4],
+                    json!("relay"),
+                    "approval_required",
+                    json!(format!("relay://127.0.0.1:{}", relay.port())),
+                    Value::Null,
+                );
+                relay_entry["relay_kind"] = json!("other");
+                relay_entry
+            },
             entry(
                 &first[5],
                 Value::Null,
@@ -669,4 +673,83 @@ fn a_pause_refuses_the_check_as_it_refuses_the_join() {
     let join =
         p.b.request("join", json!({"ticket": link["uri"], "arrival": "link"}));
     assert_eq!(join["error"], "paused", "{join}");
+}
+
+/// A relay hint for a relay this binding's Plus fleet lists at that
+/// endpoint is a Mousse relay: the check shows only its key, as route and
+/// destination, once for all of its endpoints, and no address at all.
+#[test]
+fn a_mousse_relay_hint_shows_only_its_key() {
+    use common::plus_standin::PlusStandIn;
+    use mousse_net_core::identity::SoftwareKey;
+    use mousse_net_io::store::hex;
+
+    let plus = PlusStandIn::start();
+    let relay_key = SoftwareKey::from_secret_bytes(&[5; 32])
+        .unwrap()
+        .public_key();
+    let relay = RelayId::of(&relay_key);
+    let (first, _) = counting_listener();
+    let (second, _) = counting_listener();
+    plus.set_relays(vec![(
+        *relay_key.as_bytes(),
+        "eu".into(),
+        vec![first.to_string(), second.to_string()],
+        0,
+    )]);
+    let a_end = Endpoint::init("jc-mousse-a");
+    let mut a = a_end.app("hostA", &[]);
+    a.hello();
+    let invite = a.call("invite.create", json!({}));
+    let b_end = Endpoint::init("jc-mousse-b");
+    let url = plus.url();
+    let mut b = b_end.app("peerB", &[("PLUS_URL", &url)]);
+    b.hello();
+    let started = b.call("plus.link.start", json!({}));
+    plus.approve(
+        started["browser_url"]
+            .as_str()
+            .or(started["user_code"].as_str())
+            .unwrap(),
+    )
+    .unwrap();
+    b.event("plus.link", |m| m["state"] == "approved");
+    let key = format!("mousse-relay:{}", hex(&relay.0));
+    let start = Instant::now();
+    while !b.call("relay.list", json!({}))["managed_relays"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["destination"] == key.as_str())
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the fleet was never read"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let hint = |at: SocketAddr| {
+        RelayRoute {
+            endpoint: RelayEndpoint::parse(&at.to_string()).unwrap(),
+            relay,
+            handle: [2; 32],
+        }
+        .to_hint()
+    };
+    let reply = b.call(
+        "join.check",
+        json!({"ticket": with_routes(&invite, &[hint(first), hint(second)]), "arrival": "scan"}),
+    );
+    let hints = reply["hints"].as_array().unwrap();
+    assert_eq!(hints.len(), 1, "{reply}");
+    assert_eq!(hints[0]["route"], key.as_str());
+    assert_eq!(hints[0]["destination"], key.as_str());
+    assert_eq!(hints[0]["relay_kind"], "mousse");
+    assert_eq!(hints[0]["eligibility"], "approval_required");
+    for at in [first, second] {
+        assert!(
+            !reply.to_string().contains(&at.port().to_string()),
+            "{reply}"
+        );
+    }
 }
