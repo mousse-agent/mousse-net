@@ -19,7 +19,10 @@ use mousse_net_core::route_select::{Way, WaySet};
 use serde::{Deserialize, Serialize};
 
 use crate::error::NetError;
-use crate::store::{hold_lock, identity_from_hex, read_optional, store_err, write_atomic};
+use crate::store::{
+    hold_lock, identity_from_hex, read_optional, sealed, store_err, write_atomic, CompletionStore,
+    PeersLockHold,
+};
 
 /// Schema version of the unified peer-state file.
 pub const PEER_STATE_VERSION: u32 = 2;
@@ -199,6 +202,8 @@ pub enum UnpairStep {
 /// Pending durable `unpair` intent replayed at startup after a crash.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnpairIntent {
+    /// Unique identifier for this intent (the `peer_gen` set when created).
+    pub intent_id: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_grant_id: Option<u64>,
     pub block: bool,
@@ -257,8 +262,9 @@ impl PeerStateRecord {
     }
 
     /// Routes eligible to be dialed: `Active` and allowed by `ways`.
+    /// Empty while `unpair_intent` is pending, blocked, or unpaired.
     pub fn dialable_routes(&self) -> Vec<(&str, &RouteEntry)> {
-        if !self.paired || self.blocked {
+        if !self.paired || self.blocked || self.unpair_intent.is_some() {
             return Vec::new();
         }
         self.routes
@@ -283,6 +289,14 @@ impl PeerStateRecord {
             .retain(|_, entry| entry.is_persistent_tombstone());
         // Generation floors (`peer_gen`, `route_gen`, `policy_gen`),
         // `pairing_number`, and `refused_op_ids` on removed routes stay intact.
+    }
+
+    /// Non-blocking local unpair when an account source survives (Slice 1b):
+    /// advances `peer_gen` and clears local op history while keeping active
+    /// routes, ways, and pairing-number floors intact.
+    fn drop_local_only(&mut self) {
+        self.peer_gen = self.peer_gen.saturating_add(1);
+        self.applied_ops.clear();
     }
 }
 
@@ -348,6 +362,8 @@ pub struct AddRouteRequest {
     pub expected_route_gen: u64,
     pub expected_policy_gen: Option<u64>,
     pub ssh: Option<SshRouteBinding>,
+    /// Optional error committed atomically with an offline route ("Save anyway").
+    pub last_error: Option<RouteError>,
     pub now: u64,
 }
 
@@ -384,6 +400,61 @@ pub trait UnpairEffects {
     ) -> Result<(), String>;
     fn revoke_grant(&mut self, identity: &str, local_grant_id: Option<u64>) -> Result<(), String>;
     fn write_denial(&mut self, identity: &str) -> Result<(), String>;
+    /// Whether an active account source still authorizes this peer after a
+    /// non-blocking local unpair (used by Slice 1b).
+    fn account_source_survives(&self, _identity: &str) -> bool {
+        false
+    }
+}
+
+/// External replay-fence actions run during [`PeerStateStore::forget_peer`].
+pub trait ForgetFence {
+    /// Called while `peers.lock` is held, right after the tombstone and
+    /// bumped `peer_gen` are written. Void any in-flight joins for `identity`
+    /// and advance any in-memory generation floor to at least `peer_gen`.
+    fn void_joins(&mut self, identity: &str, peer_gen: u64);
+
+    /// Called while `peers.lock` is held, after `void_joins`, so callers can
+    /// reuse helper cleanup (such as `direct::forget_pending` and
+    /// `ApprovalStore::remove_identity`) without acquiring a second lock.
+    fn drop_completions_locked(
+        &mut self,
+        _held: &PeerStateLock<'_>,
+        _identity: &str,
+    ) -> Result<(), NetError> {
+        Ok(())
+    }
+
+    /// Called after `peers.lock` is released with the ticket hashes of all
+    /// `joins/*.done` completion records deleted during forget.
+    fn settle_tickets(&mut self, _tickets: &[[u8; 32]]) {}
+}
+
+/// Outcome of [`PeerStateStore::forget_peer`].
+#[derive(Debug)]
+pub struct ForgetResult {
+    /// Stripped tombstone record, or `None` if no record existed.
+    pub record: Option<PeerStateRecord>,
+    /// Tickets of deleted `joins/*.done` completion records.
+    pub tickets: Vec<[u8; 32]>,
+    /// Outcome of [`ForgetFence::drop_completions_locked`]. Link completion
+    /// records are dropped regardless of this result.
+    pub extra: Result<(), NetError>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct WriteFault {
+    fail_on_step: Option<UnpairStep>,
+    fail_on_finalize: bool,
+}
+
+struct UnpairSnapshot {
+    intent_id: u64,
+    peer_gen: u64,
+    local_grant_id: Option<u64>,
+    block: bool,
+    step: UnpairStep,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -398,6 +469,8 @@ pub struct PeerStateStore {
     path: PathBuf,
     lock_path: PathBuf,
     op_ledger_limit: usize,
+    #[cfg(test)]
+    write_fault: Option<std::sync::Arc<std::sync::Mutex<WriteFault>>>,
 }
 
 impl PeerStateStore {
@@ -412,6 +485,8 @@ impl PeerStateStore {
             path,
             lock_path,
             op_ledger_limit: DEFAULT_APPLIED_OPS_LIMIT,
+            #[cfg(test)]
+            write_fault: None,
         }
     }
 
@@ -421,9 +496,20 @@ impl PeerStateStore {
         self
     }
 
+    #[cfg(test)]
+    fn with_write_fault(mut self, fault: std::sync::Arc<std::sync::Mutex<WriteFault>>) -> Self {
+        self.write_fault = Some(fault);
+        self
+    }
+
     /// Path of the state file.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Current monotonic `peer_gen` for `identity`, or `0` when absent.
+    pub fn current_peer_gen(&self, identity: &str) -> Result<u64, PeerStateError> {
+        Ok(self.get(identity)?.map_or(0, |p| p.peer_gen))
     }
 
     /// Load all peer records (including tombstone-only entries) and validate them.
@@ -459,12 +545,16 @@ impl PeerStateStore {
 
     /// Create or re-pair a peer while preserving monotonic generation floors,
     /// `status: Removed` tombstones (with `refused_op_ids`), and `status: Disabled`
-    /// entries. If `reached_route` is given, only that route is lifted.
+    /// entries. `expected_peer_gen` must match the stored `peer_gen` (`0` if
+    /// absent). A replay with the same/older `pairing_number`, or with `None`
+    /// against a numbered peer or a removed route, is rejected.
+    #[allow(clippy::too_many_arguments)]
     pub fn pair_peer(
         &self,
         identity: &str,
         name: Option<String>,
         ways: WaySet,
+        expected_peer_gen: u64,
         pairing_number: Option<u64>,
         reached_route: Option<PairingRoute>,
         now: u64,
@@ -477,14 +567,48 @@ impl PeerStateStore {
         let mut peers = guard.load()?;
         let record = match peers.iter_mut().find(|p| p.identity == identity) {
             Some(existing) => {
-                if let (Some(incoming), Some(current)) = (pairing_number, existing.pairing_number) {
-                    if incoming < current {
+                if existing.unpair_intent.is_some() {
+                    return Err(PeerStateError::StaleRoute {
+                        reason: "unpair is pending".into(),
+                    });
+                }
+                if existing.peer_gen != expected_peer_gen {
+                    return Err(PeerStateError::StaleRoute {
+                        reason: format!(
+                            "peer_gen mismatch: expected {expected_peer_gen}, current {}",
+                            existing.peer_gen
+                        ),
+                    });
+                }
+                match (pairing_number, existing.pairing_number) {
+                    (Some(incoming), Some(current)) if incoming <= current => {
                         return Err(PeerStateError::StaleRoute {
                             reason: format!(
-                                "pairing number {incoming} is older than current {current}"
+                                "pairing number {incoming} is not newer than current {current}"
                             ),
                         });
                     }
+                    (None, Some(current)) => {
+                        return Err(PeerStateError::StaleRoute {
+                            reason: format!(
+                                "unnumbered pairing cannot replay over pairing {current}"
+                            ),
+                        });
+                    }
+                    (None, None) => {
+                        if let Some(ref route) = reached_route {
+                            if existing
+                                .routes
+                                .get(&route.destination)
+                                .is_some_and(|r| r.status == RouteStatus::Removed)
+                            {
+                                return Err(PeerStateError::StaleRoute {
+                                    reason: "unnumbered pairing cannot lift a removed route".into(),
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 existing.peer_gen = existing.peer_gen.saturating_add(1);
                 existing.paired = true;
@@ -493,12 +617,18 @@ impl PeerStateStore {
                 existing.paired_at = Some(now);
                 existing.ways = ways;
                 if let Some(num) = pairing_number {
-                    existing.pairing_number =
-                        Some(existing.pairing_number.map_or(num, |c| c.max(num)));
+                    existing.pairing_number = Some(num);
                 }
                 existing
             }
             None => {
+                if expected_peer_gen != 0 {
+                    return Err(PeerStateError::StaleRoute {
+                        reason: format!(
+                            "peer_gen mismatch: expected {expected_peer_gen}, peer absent"
+                        ),
+                    });
+                }
                 peers.push(PeerStateRecord {
                     identity: identity.to_owned(),
                     peer_gen: 1,
@@ -593,9 +723,14 @@ impl PeerStateStore {
             }
         }
 
-        // 4. Peer must be paired and allow this route's way.
+        // 4. Peer must be paired, have no pending unpair, and allow this way.
         if !record.paired {
             return Err(PeerStateError::NoPeer);
+        }
+        if record.unpair_intent.is_some() {
+            return Err(PeerStateError::StaleRoute {
+                reason: "unpair is pending".into(),
+            });
         }
         if !record.ways.contains(req.way) {
             return Err(PeerStateError::WayNotAllowed { way: req.way });
@@ -603,7 +738,10 @@ impl PeerStateStore {
 
         // 5. Commit atomically.
         let outcome = if record.routes.get(&req.destination).is_some_and(|r| {
-            r.status == RouteStatus::Active && r.way == req.way && r.ssh == req.ssh
+            r.status == RouteStatus::Active
+                && r.way == req.way
+                && r.ssh == req.ssh
+                && r.last_error == req.last_error
         }) {
             RouteOpOutcome::AlreadyActive
         } else {
@@ -619,7 +757,7 @@ impl PeerStateStore {
                 refused_op_ids: BTreeSet::new(),
                 ssh: req.ssh,
                 ms: None,
-                last_error: None,
+                last_error: req.last_error,
                 last_good_at: None,
             };
             record.routes.insert(req.destination.clone(), entry);
@@ -778,6 +916,11 @@ impl PeerStateStore {
             .iter_mut()
             .find(|p| p.identity == identity)
             .ok_or(PeerStateError::NoPeer)?;
+        if record.unpair_intent.is_some() {
+            return Err(PeerStateError::StaleRoute {
+                reason: "unpair is pending".into(),
+            });
+        }
         let entry =
             record
                 .routes
@@ -810,6 +953,11 @@ impl PeerStateStore {
             .iter_mut()
             .find(|p| p.identity == identity)
             .ok_or(PeerStateError::NoPeer)?;
+        if record.unpair_intent.is_some() {
+            return Err(PeerStateError::StaleRoute {
+                reason: "unpair is pending".into(),
+            });
+        }
         let entry =
             record
                 .routes
@@ -830,6 +978,65 @@ impl PeerStateStore {
         record.route_gen = record.route_gen.saturating_add(1);
         let out = record.clone();
         guard.write(&peers)?;
+        Ok(out)
+    }
+
+    /// Ingest ticket, manifest, or pairback offers under `peers.lock` without
+    /// replacing the record. Existing entries in any status (`Active`,
+    /// `Disabled`, `Offered`, `Dismissed`, `Removed`) are left untouched.
+    pub fn ingest_offered_routes(
+        &self,
+        identity: &str,
+        offers: &[PairingRoute],
+    ) -> Result<PeerStateRecord, PeerStateError> {
+        validate_identity(identity)?;
+        for offer in offers {
+            if offer.destination.trim().is_empty() {
+                return Err(PeerStateError::InvalidInput(
+                    "offered destination is empty".into(),
+                ));
+            }
+        }
+        let guard = self.lock()?;
+        let mut peers = guard.load()?;
+        let record = peers
+            .iter_mut()
+            .find(|p| p.identity == identity)
+            .ok_or(PeerStateError::NoPeer)?;
+        if !record.paired || record.blocked {
+            return Err(PeerStateError::NoPeer);
+        }
+        if record.unpair_intent.is_some() {
+            return Err(PeerStateError::StaleRoute {
+                reason: "unpair is pending".into(),
+            });
+        }
+        let mut changed = false;
+        for offer in offers {
+            if record.routes.contains_key(&offer.destination) {
+                continue;
+            }
+            record.routes.insert(
+                offer.destination.clone(),
+                RouteEntry {
+                    way: offer.way,
+                    source: offer.source,
+                    status: RouteStatus::Offered,
+                    route_gen: 1,
+                    refused_op_ids: BTreeSet::new(),
+                    ssh: None,
+                    ms: None,
+                    last_error: None,
+                    last_good_at: None,
+                },
+            );
+            record.route_gen = record.route_gen.saturating_add(1);
+            changed = true;
+        }
+        let out = record.clone();
+        if changed {
+            guard.write(&peers)?;
+        }
         Ok(out)
     }
 
@@ -933,6 +1140,11 @@ impl PeerStateStore {
         if !record.paired {
             return Err(PeerStateError::NoPeer);
         }
+        if record.unpair_intent.is_some() {
+            return Err(PeerStateError::StaleRoute {
+                reason: "unpair is pending".into(),
+            });
+        }
         if record.peer_gen != expected_peer_gen
             || record.route_gen != expected_route_gen
             || record.policy_gen != expected_policy_gen
@@ -974,11 +1186,14 @@ impl PeerStateStore {
     }
 
     /// Record a successful route without bumping `route_gen` or reviving
-    /// `Removed` / `Disabled` entries.
+    /// `Removed` / `Disabled` entries. Rejects late results whose captured
+    /// `(expected_peer_gen, expected_route_gen)` no longer match.
     pub fn note_last_route(
         &self,
         identity: &str,
         destination: &str,
+        expected_peer_gen: u64,
+        expected_route_gen: u64,
         now: u64,
         ms: Option<u64>,
     ) -> Result<bool, PeerStateError> {
@@ -987,11 +1202,17 @@ impl PeerStateStore {
         let Some(record) = peers.iter_mut().find(|p| p.identity == identity) else {
             return Ok(false);
         };
+        if !record.paired
+            || record.unpair_intent.is_some()
+            || record.peer_gen != expected_peer_gen
+            || record.route_gen != expected_route_gen
+        {
+            return Ok(false);
+        }
         let Some(entry) = record.routes.get_mut(destination) else {
             return Ok(false);
         };
-        if !record.paired || entry.status != RouteStatus::Active || !record.ways.contains(entry.way)
-        {
+        if entry.status != RouteStatus::Active || !record.ways.contains(entry.way) {
             return Ok(false);
         }
         entry.last_good_at = Some(now);
@@ -1005,11 +1226,13 @@ impl PeerStateStore {
     }
 
     /// Lift only the single reached route on a pairing completion, rejecting
-    /// older completion replays (`#159` invariant).
+    /// stale `expected_peer_gen`, pending unpairs, and equal-or-older
+    /// completion replays (`#159` invariant).
     pub fn lift_route_on_pairing(
         &self,
         identity: &str,
         route: PairingRoute,
+        expected_peer_gen: u64,
         pairing_number: u64,
         now: u64,
     ) -> Result<PeerStateRecord, PeerStateError> {
@@ -1019,20 +1242,29 @@ impl PeerStateStore {
             .iter_mut()
             .find(|p| p.identity == identity)
             .ok_or(PeerStateError::NoPeer)?;
+        if record.unpair_intent.is_some() {
+            return Err(PeerStateError::StaleRoute {
+                reason: "unpair is pending".into(),
+            });
+        }
+        if record.peer_gen != expected_peer_gen {
+            return Err(PeerStateError::StaleRoute {
+                reason: format!(
+                    "peer_gen mismatch: expected {expected_peer_gen}, current {}",
+                    record.peer_gen
+                ),
+            });
+        }
         if let Some(current) = record.pairing_number {
-            if pairing_number < current {
+            if pairing_number <= current {
                 return Err(PeerStateError::StaleRoute {
                     reason: format!(
-                        "pairing completion {pairing_number} is older than current {current}"
+                        "pairing completion {pairing_number} is not newer than current {current}"
                     ),
                 });
             }
         }
-        record.pairing_number = Some(
-            record
-                .pairing_number
-                .map_or(pairing_number, |c| c.max(pairing_number)),
-        );
+        record.pairing_number = Some(pairing_number);
         lift_single_route(record, route, now)?;
         let out = record.clone();
         guard.write(&peers)?;
@@ -1058,7 +1290,9 @@ impl PeerStateStore {
                 .ok_or(PeerStateError::NoPeer)?;
             if record.unpair_intent.is_none() {
                 record.peer_gen = record.peer_gen.saturating_add(1);
+                let intent_id = record.peer_gen;
                 record.unpair_intent = Some(UnpairIntent {
+                    intent_id,
                     local_grant_id,
                     block,
                     started_at: now,
@@ -1074,41 +1308,121 @@ impl PeerStateStore {
         Ok(out)
     }
 
-    /// Drive a durable `unpair_intent` idempotently to completion. If any
-    /// effect fails, the last completed step remains durable on disk so the
-    /// next startup resumes from that point.
+    /// Drive a durable `unpair_intent` idempotently to completion. Each step
+    /// and the final strip verify `intent_id` and `peer_gen` under
+    /// `peers.lock`, so an overlapping replay can never strip a newer pairing.
     pub fn replay_unpair(
         &self,
         identity: &str,
         effects: &mut impl UnpairEffects,
     ) -> Result<PeerStateRecord, String> {
-        let record = self
-            .get(identity)
+        let Some(snap) = self
+            .read_unpair_snapshot(identity)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| "peer not found".to_owned())?;
-        let Some(intent) = record.unpair_intent.clone() else {
-            return Ok(record);
+        else {
+            return self
+                .get(identity)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "peer not found".to_owned());
         };
+        let intent_id = snap.intent_id;
+        let start_peer_gen = snap.peer_gen;
+        let local_grant_id = snap.local_grant_id;
+        let block = snap.block;
+        let mut step = snap.step;
 
-        if intent.step < UnpairStep::Fenced {
-            effects.void_joins_and_completions(identity, record.peer_gen)?;
-            self.set_unpair_step(identity, UnpairStep::Fenced)
-                .map_err(|e| e.to_string())?;
+        macro_rules! check_owner {
+            () => {
+                match self.check_unpair_owner(identity, intent_id, start_peer_gen) {
+                    Ok(Some(current_step)) => step = current_step,
+                    Ok(None) => {
+                        return self
+                            .get(identity)
+                            .map_err(|e| e.to_string())?
+                            .ok_or_else(|| "peer disappeared during unpair".to_owned());
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+            };
         }
-        if intent.step < UnpairStep::ConnectionsClosed {
-            effects.close_connections(identity, intent.local_grant_id, intent.block)?;
-            self.set_unpair_step(identity, UnpairStep::ConnectionsClosed)
-                .map_err(|e| e.to_string())?;
+
+        if step < UnpairStep::Fenced {
+            check_owner!();
+            if step < UnpairStep::Fenced {
+                effects.void_joins_and_completions(identity, start_peer_gen)?;
+                if !self
+                    .set_unpair_step(identity, intent_id, start_peer_gen, UnpairStep::Fenced)
+                    .map_err(|e| e.to_string())?
+                {
+                    return self
+                        .get(identity)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| "peer disappeared during unpair".to_owned());
+                }
+                step = UnpairStep::Fenced;
+            }
         }
-        if intent.step < UnpairStep::GrantRevoked {
-            effects.revoke_grant(identity, intent.local_grant_id)?;
-            self.set_unpair_step(identity, UnpairStep::GrantRevoked)
-                .map_err(|e| e.to_string())?;
+        if step < UnpairStep::ConnectionsClosed {
+            check_owner!();
+            if step < UnpairStep::ConnectionsClosed {
+                effects.close_connections(identity, local_grant_id, block)?;
+                if !self
+                    .set_unpair_step(
+                        identity,
+                        intent_id,
+                        start_peer_gen,
+                        UnpairStep::ConnectionsClosed,
+                    )
+                    .map_err(|e| e.to_string())?
+                {
+                    return self
+                        .get(identity)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| "peer disappeared during unpair".to_owned());
+                }
+                step = UnpairStep::ConnectionsClosed;
+            }
         }
-        if intent.block && intent.step < UnpairStep::DenialWritten {
-            effects.write_denial(identity)?;
-            self.set_unpair_step(identity, UnpairStep::DenialWritten)
-                .map_err(|e| e.to_string())?;
+        if step < UnpairStep::GrantRevoked {
+            check_owner!();
+            if step < UnpairStep::GrantRevoked {
+                effects.revoke_grant(identity, local_grant_id)?;
+                if !self
+                    .set_unpair_step(
+                        identity,
+                        intent_id,
+                        start_peer_gen,
+                        UnpairStep::GrantRevoked,
+                    )
+                    .map_err(|e| e.to_string())?
+                {
+                    return self
+                        .get(identity)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| "peer disappeared during unpair".to_owned());
+                }
+                step = UnpairStep::GrantRevoked;
+            }
+        }
+        if block && step < UnpairStep::DenialWritten {
+            check_owner!();
+            if step < UnpairStep::DenialWritten {
+                effects.write_denial(identity)?;
+                if !self
+                    .set_unpair_step(
+                        identity,
+                        intent_id,
+                        start_peer_gen,
+                        UnpairStep::DenialWritten,
+                    )
+                    .map_err(|e| e.to_string())?
+                {
+                    return self
+                        .get(identity)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| "peer disappeared during unpair".to_owned());
+                }
+            }
         }
 
         let guard = self.lock().map_err(|e| e.to_string())?;
@@ -1117,55 +1431,169 @@ impl PeerStateStore {
             .iter_mut()
             .find(|p| p.identity == identity)
             .ok_or_else(|| "peer disappeared during unpair".to_owned())?;
-        let block = target.unpair_intent.as_ref().is_some_and(|i| i.block);
-        target.strip_to_tombstone(block);
+        let owns_intent = target.peer_gen == start_peer_gen
+            && target
+                .unpair_intent
+                .as_ref()
+                .is_some_and(|i| i.intent_id == intent_id);
+        if !owns_intent {
+            return Ok(target.clone());
+        }
+        let target_block = target.unpair_intent.as_ref().is_some_and(|i| i.block);
+        if !target_block && effects.account_source_survives(identity) {
+            target.drop_local_only();
+        } else {
+            target.strip_to_tombstone(target_block);
+        }
         target.unpair_intent = None;
         let out = target.clone();
-        guard.write(&peers).map_err(|e| e.to_string())?;
+        self.write_finalize(&guard, &peers)
+            .map_err(|e| e.to_string())?;
         Ok(out)
     }
 
-    /// Narrow A12 `forget_peer` (outbound-only cleanup / SSH rollback): clears
+    /// Narrow A12 `forget_peer` (outbound-only cleanup / SSH rollback): strips
     /// active state while keeping monotonic generation floors, `Removed`
-    /// tombstones (with `refused_op_ids`), and `Disabled` routes.
-    pub fn forget_peer(&self, identity: &str) -> Result<Option<PeerStateRecord>, PeerStateError> {
+    /// tombstones (with `refused_op_ids`), and `Disabled` routes, and completes
+    /// the pairing replay fence (void joins, drop completion records under the
+    /// same `peers.lock`, settle pending ticket marks after unlock).
+    pub fn forget_peer(
+        &self,
+        identity: &str,
+        fence: &mut impl ForgetFence,
+    ) -> Result<ForgetResult, PeerStateError> {
         validate_identity(identity)?;
+        let state_dir = self
+            .lock_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
         let guard = self.lock()?;
         let mut peers = guard.load()?;
-        let Some(record) = peers.iter_mut().find(|p| p.identity == identity) else {
+        let (out, next_peer_gen) = match peers.iter_mut().find(|p| p.identity == identity) {
+            Some(record) => {
+                if record.unpair_intent.is_some() {
+                    return Err(PeerStateError::StaleRoute {
+                        reason: "unpair is pending".into(),
+                    });
+                }
+                record.strip_to_tombstone(false);
+                let out = record.clone();
+                let next_gen = record.peer_gen;
+                guard.write(&peers)?;
+                (Some(out), next_gen)
+            }
+            None => (None, 0),
+        };
+        fence.void_joins(identity, next_peer_gen);
+        let extra = fence.drop_completions_locked(&guard, identity);
+        let tickets = CompletionStore::in_dir(&state_dir).remove_naming(&guard, identity)?;
+        drop(guard);
+        fence.settle_tickets(&tickets);
+        Ok(ForgetResult {
+            record: out,
+            tickets,
+            extra,
+        })
+    }
+
+    fn read_unpair_snapshot(
+        &self,
+        identity: &str,
+    ) -> Result<Option<UnpairSnapshot>, PeerStateError> {
+        let peers = self.load_inner()?;
+        let Some(record) = peers.into_iter().find(|p| p.identity == identity) else {
             return Ok(None);
         };
-        record.strip_to_tombstone(false);
-        let out = record.clone();
-        guard.write(&peers)?;
-        Ok(Some(out))
+        Ok(record.unpair_intent.map(|intent| UnpairSnapshot {
+            intent_id: intent.intent_id,
+            peer_gen: record.peer_gen,
+            local_grant_id: intent.local_grant_id,
+            block: intent.block,
+            step: intent.step,
+        }))
+    }
+
+    fn check_unpair_owner(
+        &self,
+        identity: &str,
+        intent_id: u64,
+        start_peer_gen: u64,
+    ) -> Result<Option<UnpairStep>, PeerStateError> {
+        let guard = self.lock()?;
+        let peers = guard.load()?;
+        let Some(record) = peers.into_iter().find(|p| p.identity == identity) else {
+            return Ok(None);
+        };
+        if record.peer_gen != start_peer_gen {
+            return Ok(None);
+        }
+        Ok(record
+            .unpair_intent
+            .filter(|i| i.intent_id == intent_id)
+            .map(|i| i.step))
     }
 
     fn set_unpair_step(
         &self,
         identity: &str,
+        intent_id: u64,
+        start_peer_gen: u64,
         step: UnpairStep,
-    ) -> Result<PeerStateRecord, PeerStateError> {
+    ) -> Result<bool, PeerStateError> {
         let guard = self.lock()?;
         let mut peers = guard.load()?;
-        let mut changed = false;
-        let out = {
-            let record = peers
-                .iter_mut()
-                .find(|p| p.identity == identity)
-                .ok_or(PeerStateError::NoPeer)?;
-            if let Some(intent) = record.unpair_intent.as_mut() {
-                if intent.step < step {
-                    intent.step = step;
-                    changed = true;
-                }
-            }
-            record.clone()
+        let Some(record) = peers.iter_mut().find(|p| p.identity == identity) else {
+            return Ok(false);
         };
-        if changed {
-            guard.write(&peers)?;
+        if record.peer_gen != start_peer_gen {
+            return Ok(false);
         }
-        Ok(out)
+        let Some(intent) = record.unpair_intent.as_mut() else {
+            return Ok(false);
+        };
+        if intent.intent_id != intent_id {
+            return Ok(false);
+        }
+        if intent.step < step {
+            intent.step = step;
+            self.write_step(&guard, &peers, step)?;
+        }
+        Ok(true)
+    }
+
+    fn write_step(
+        &self,
+        guard: &PeerStateLock<'_>,
+        peers: &[PeerStateRecord],
+        step: UnpairStep,
+    ) -> Result<(), PeerStateError> {
+        #[cfg(test)]
+        if let Some(fault) = &self.write_fault {
+            let mut f = fault.lock().unwrap();
+            if f.fail_on_step == Some(step) {
+                f.fail_on_step = None;
+                return Err(NetError::Store(format!("injected write failure at {step:?}")).into());
+            }
+        }
+        let _ = step;
+        guard.write(peers)
+    }
+
+    fn write_finalize(
+        &self,
+        guard: &PeerStateLock<'_>,
+        peers: &[PeerStateRecord],
+    ) -> Result<(), PeerStateError> {
+        #[cfg(test)]
+        if let Some(fault) = &self.write_fault {
+            let mut f = fault.lock().unwrap();
+            if f.fail_on_finalize {
+                f.fail_on_finalize = false;
+                return Err(NetError::Store("injected final write failure".into()).into());
+            }
+        }
+        guard.write(peers)
     }
 
     fn load_inner(&self) -> Result<Vec<PeerStateRecord>, PeerStateError> {
@@ -1210,6 +1638,18 @@ impl PeerStateStore {
                 ))
                 .into());
             }
+            if peer
+                .unpair_intent
+                .as_ref()
+                .is_some_and(|i| i.intent_id == 0)
+            {
+                return Err(NetError::Store(format!(
+                    "{}: peer {} has zero unpair intent_id",
+                    self.path.display(),
+                    peer.identity
+                ))
+                .into());
+            }
         }
         Ok(file.peers)
     }
@@ -1230,6 +1670,13 @@ impl PeerStateStore {
 pub struct PeerStateLock<'a> {
     store: &'a PeerStateStore,
     _file: File,
+}
+
+impl sealed::Sealed for PeerStateLock<'_> {}
+impl PeersLockHold for PeerStateLock<'_> {
+    fn lock_path(&self) -> &Path {
+        &self.store.lock_path
+    }
 }
 
 impl PeerStateLock<'_> {
@@ -1364,14 +1811,22 @@ mod tests {
             expected_route_gen: route_gen,
             expected_policy_gen: None,
             ssh: None,
+            last_error: None,
             now: 1_700_000_000,
         }
+    }
+
+    #[derive(Default)]
+    struct NoopFence;
+    impl ForgetFence for NoopFence {
+        fn void_joins(&mut self, _identity: &str, _peer_gen: u64) {}
     }
 
     #[derive(Default)]
     struct RecordingEffects {
         fail_at: Option<UnpairStep>,
         calls: Vec<UnpairStep>,
+        keep_account: bool,
     }
 
     impl UnpairEffects for RecordingEffects {
@@ -1411,6 +1866,10 @@ mod tests {
             self.calls.push(UnpairStep::DenialWritten);
             Ok(())
         }
+
+        fn account_source_survives(&self, _id: &str) -> bool {
+            self.keep_account
+        }
     }
 
     /// Input list for Slice 1a replay/eviction/tombstone tests:
@@ -1426,7 +1885,7 @@ mod tests {
         let store = PeerStateStore::in_dir(&dir).with_op_ledger_limit(2);
         let id = peer_hex(0x11);
         let rec = store
-            .pair_peer(&id, Some("mac".into()), WaySet::ALL, Some(1), None, 100)
+            .pair_peer(&id, Some("mac".into()), WaySet::ALL, 0, Some(1), None, 100)
             .unwrap();
 
         // Commit op-1.
@@ -1540,7 +1999,7 @@ mod tests {
         let store = PeerStateStore::in_dir(&dir);
         let id = peer_hex(0x22);
         let rec = store
-            .pair_peer(&id, Some("mac".into()), WaySet::ALL, Some(1), None, 100)
+            .pair_peer(&id, Some("mac".into()), WaySet::ALL, 0, Some(1), None, 100)
             .unwrap();
 
         // Remove the route while recording in-flight op "op-inflight" as refused.
@@ -1566,7 +2025,15 @@ mod tests {
             .contains("op-inflight"));
 
         let repaired = store
-            .pair_peer(&id, Some("mac".into()), WaySet::ALL, Some(2), None, 120)
+            .pair_peer(
+                &id,
+                Some("mac".into()),
+                WaySet::ALL,
+                tombstone.peer_gen,
+                Some(2),
+                None,
+                120,
+            )
             .unwrap();
         assert!(repaired.peer_gen > tombstone.peer_gen);
         assert!(repaired.route_gen >= tombstone.route_gen);
@@ -1617,7 +2084,7 @@ mod tests {
         let store = PeerStateStore::in_dir(&dir);
         let id = peer_hex(0x33);
         let r0 = store
-            .pair_peer(&id, Some("pc".into()), WaySet::ALL, Some(1), None, 10)
+            .pair_peer(&id, Some("pc".into()), WaySet::ALL, 0, Some(1), None, 10)
             .unwrap();
         let r1 = store
             .add_route(add_req(
@@ -1638,7 +2105,11 @@ mod tests {
             .unwrap();
 
         // Forget peer (no Removed/Disabled entries exist).
-        let forgotten = store.forget_peer(&id).unwrap().unwrap();
+        let forgotten = store
+            .forget_peer(&id, &mut NoopFence)
+            .unwrap()
+            .record
+            .unwrap();
         assert!(forgotten.is_tombstone_only());
         assert!(forgotten.peer_gen > r0.peer_gen);
         assert_eq!(forgotten.route_gen, r1.route_gen);
@@ -1647,7 +2118,15 @@ mod tests {
 
         // Re-pair advances peer_gen again and never resets route_gen or policy_gen.
         let repaired = store
-            .pair_peer(&id, Some("pc".into()), WaySet::ALL, Some(2), None, 20)
+            .pair_peer(
+                &id,
+                Some("pc".into()),
+                WaySet::ALL,
+                forgotten.peer_gen,
+                Some(2),
+                None,
+                20,
+            )
             .unwrap();
         assert!(repaired.peer_gen > forgotten.peer_gen);
         assert_eq!(repaired.route_gen, r1.route_gen);
@@ -1679,7 +2158,7 @@ mod tests {
         let store = PeerStateStore::in_dir(&dir);
         let id = peer_hex(0x44);
         let rec = store
-            .pair_peer(&id, Some("phone".into()), WaySet::ALL, Some(1), None, 10)
+            .pair_peer(&id, Some("phone".into()), WaySet::ALL, 0, Some(1), None, 10)
             .unwrap();
         let added = store
             .add_route(add_req(
@@ -1701,7 +2180,14 @@ mod tests {
             )
             .unwrap();
         store
-            .note_last_route(&id, "wss://relay.example/r", 15, Some(22))
+            .note_last_route(
+                &id,
+                "wss://relay.example/r",
+                added.peer_gen,
+                added.route_gen,
+                15,
+                Some(22),
+            )
             .unwrap();
 
         let disabled = store.disable_route(&id, "wss://relay.example/r").unwrap();
@@ -1714,12 +2200,17 @@ mod tests {
         assert!(disabled.dialable_routes().is_empty());
 
         // Survives unpair + re-pair (even when reached over it) + reload from disk.
-        store.forget_peer(&id).unwrap();
+        let forgotten = store
+            .forget_peer(&id, &mut NoopFence)
+            .unwrap()
+            .record
+            .unwrap();
         let repaired = PeerStateStore::in_dir(&dir)
             .pair_peer(
                 &id,
                 Some("phone".into()),
                 WaySet::ALL,
+                forgotten.peer_gen,
                 Some(2),
                 Some(PairingRoute {
                     destination: "wss://relay.example/r".into(),
@@ -1756,8 +2247,8 @@ mod tests {
         let dir = temp_dir("pairing-lift");
         let store = PeerStateStore::in_dir(&dir);
         let id = peer_hex(0x55);
-        store
-            .pair_peer(&id, Some("mac".into()), WaySet::ALL, Some(5), None, 10)
+        let initial = store
+            .pair_peer(&id, Some("mac".into()), WaySet::ALL, 0, Some(5), None, 10)
             .unwrap();
         store
             .remove_route(
@@ -1779,6 +2270,7 @@ mod tests {
                 way: Way::Tailscale,
                 source: RouteSource::Ticket,
             },
+            initial.peer_gen,
             4,
             11,
         );
@@ -1797,6 +2289,7 @@ mod tests {
                     way: Way::Tailscale,
                     source: RouteSource::Ticket,
                 },
+                initial.peer_gen,
                 6,
                 12,
             )
@@ -1822,7 +2315,7 @@ mod tests {
         let store = PeerStateStore::in_dir(&dir);
         let id = peer_hex(0x66);
         let r0 = store
-            .pair_peer(&id, Some("mac".into()), WaySet::ALL, Some(1), None, 10)
+            .pair_peer(&id, Some("mac".into()), WaySet::ALL, 0, Some(1), None, 10)
             .unwrap();
         let a = store
             .add_route(add_req(
@@ -1846,7 +2339,14 @@ mod tests {
             )
             .unwrap();
         store
-            .note_last_route(&id, "tcp://100.100.1.1:38753", 11, Some(9))
+            .note_last_route(
+                &id,
+                "tcp://100.100.1.1:38753",
+                a.peer_gen,
+                a.route_gen,
+                11,
+                Some(9),
+            )
             .unwrap();
 
         // Removing preferred route clears preferred and last_route.
@@ -1900,7 +2400,7 @@ mod tests {
             let store = PeerStateStore::in_dir(&dir);
             let id = peer_hex(0x70 + idx as u8);
             let r0 = store
-                .pair_peer(&id, Some("acct".into()), WaySet::ALL, Some(1), None, 10)
+                .pair_peer(&id, Some("acct".into()), WaySet::ALL, 0, Some(1), None, 10)
                 .unwrap();
             store
                 .add_route(add_req(
@@ -1925,6 +2425,7 @@ mod tests {
             let mut failing = RecordingEffects {
                 fail_at: Some(fail_at),
                 calls: Vec::new(),
+                keep_account: false,
             };
             assert!(store.replay_unpair(&id, &mut failing).is_err());
 
@@ -1964,7 +2465,7 @@ mod tests {
         let store = PeerStateStore::in_dir(&dir);
         let id = peer_hex(0x88);
         let r0 = store
-            .pair_peer(&id, Some("mac".into()), WaySet::ALL, Some(1), None, 10)
+            .pair_peer(&id, Some("mac".into()), WaySet::ALL, 0, Some(1), None, 10)
             .unwrap();
         let added = store
             .add_route(add_req(
@@ -1978,16 +2479,30 @@ mod tests {
             .unwrap();
 
         assert!(store
-            .note_last_route(&id, "tcp://192.168.0.9:38753", 50, Some(7))
+            .note_last_route(
+                &id,
+                "tcp://192.168.0.9:38753",
+                added.peer_gen,
+                added.route_gen,
+                50,
+                Some(7)
+            )
             .unwrap());
         let after = store.get(&id).unwrap().unwrap();
         assert_eq!(after.route_gen, added.route_gen);
         assert_eq!(after.last_route.as_deref(), Some("tcp://192.168.0.9:38753"));
         assert_eq!(after.routes["tcp://192.168.0.9:38753"].ms, Some(7));
 
-        store.disable_route(&id, "tcp://192.168.0.9:38753").unwrap();
+        let disabled = store.disable_route(&id, "tcp://192.168.0.9:38753").unwrap();
         assert!(!store
-            .note_last_route(&id, "tcp://192.168.0.9:38753", 60, Some(8))
+            .note_last_route(
+                &id,
+                "tcp://192.168.0.9:38753",
+                disabled.peer_gen,
+                disabled.route_gen,
+                60,
+                Some(8)
+            )
             .unwrap());
         assert_eq!(
             store.get(&id).unwrap().unwrap().routes["tcp://192.168.0.9:38753"].status,
@@ -2007,6 +2522,7 @@ mod tests {
                 &id,
                 Some("mac".into()),
                 WaySet::of(&[Way::Lan, Way::Ssh]),
+                0,
                 Some(1),
                 None,
                 10,
@@ -2057,7 +2573,11 @@ mod tests {
         assert!(after_rm.routes["ssh://mousse-7fd6026d"].ssh.is_none());
 
         // Unpaired tombstone-only peer rejects new route with NoPeer.
-        let tombstone = store.forget_peer(&id).unwrap().unwrap();
+        let tombstone = store
+            .forget_peer(&id, &mut NoopFence)
+            .unwrap()
+            .record
+            .unwrap();
         assert!(matches!(
             store.add_route(add_req(
                 &id,
@@ -2101,7 +2621,7 @@ mod tests {
         std::thread::scope(|scope| {
             let t1 = scope.spawn(|| {
                 let r = s1
-                    .pair_peer(&id_a, Some("a".into()), WaySet::ALL, Some(1), None, 10)
+                    .pair_peer(&id_a, Some("a".into()), WaySet::ALL, 0, Some(1), None, 10)
                     .unwrap();
                 s1.add_route(add_req(
                     &id_a,
@@ -2115,7 +2635,7 @@ mod tests {
             });
             let t2 = scope.spawn(|| {
                 let r = s2
-                    .pair_peer(&id_b, Some("b".into()), WaySet::ALL, Some(1), None, 10)
+                    .pair_peer(&id_b, Some("b".into()), WaySet::ALL, 0, Some(1), None, 10)
                     .unwrap();
                 s2.add_route(add_req(
                     &id_b,
@@ -2135,6 +2655,775 @@ mod tests {
         assert_eq!(loaded.len(), 2);
         assert!(loaded.iter().any(|p| p.identity == id_a));
         assert!(loaded.iter().any(|p| p.identity == id_b));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- R1: Equal-number and None pairing replays never lift tombstones ----
+
+    #[test]
+    fn pairing_equal_number_and_none_cannot_lift_tombstone() {
+        let dir = temp_dir("r1-pairing-replay");
+        let store = PeerStateStore::in_dir(&dir);
+        let id = peer_hex(0xc1);
+        let dest = "tcp://100.89.27.27:57989";
+
+        let r0 = store
+            .pair_peer(&id, Some("mac".into()), WaySet::ALL, 0, Some(5), None, 10)
+            .unwrap();
+        let after_rm = store
+            .remove_route(&id, dest, Way::Tailscale, &["op-rm".into()])
+            .unwrap();
+
+        // 1. lift_route_on_pairing at EQUAL pairing_number (5 == 5) must fail.
+        let eq_lift = store.lift_route_on_pairing(
+            &id,
+            PairingRoute {
+                destination: dest.into(),
+                way: Way::Tailscale,
+                source: RouteSource::Ticket,
+            },
+            after_rm.peer_gen,
+            5,
+            11,
+        );
+        assert!(matches!(eq_lift, Err(PeerStateError::StaleRoute { .. })));
+
+        // 2. pair_peer at EQUAL pairing_number (5 == 5) must fail.
+        let eq_pair = store.pair_peer(
+            &id,
+            Some("mac".into()),
+            WaySet::ALL,
+            after_rm.peer_gen,
+            Some(5),
+            Some(PairingRoute {
+                destination: dest.into(),
+                way: Way::Tailscale,
+                source: RouteSource::Ticket,
+            }),
+            12,
+        );
+        assert!(matches!(eq_pair, Err(PeerStateError::StaleRoute { .. })));
+
+        // 3. pair_peer with None against numbered peer (5) must fail.
+        let none_pair = store.pair_peer(
+            &id,
+            Some("mac".into()),
+            WaySet::ALL,
+            after_rm.peer_gen,
+            None,
+            Some(PairingRoute {
+                destination: dest.into(),
+                way: Way::Tailscale,
+                source: RouteSource::Ticket,
+            }),
+            13,
+        );
+        assert!(matches!(none_pair, Err(PeerStateError::StaleRoute { .. })));
+
+        // Tombstone and refused_op_ids remain intact.
+        let cur = store.get(&id).unwrap().unwrap();
+        assert_eq!(cur.routes[dest].status, RouteStatus::Removed);
+        assert!(cur.routes[dest].refused_op_ids.contains("op-rm"));
+        assert_eq!(cur.peer_gen, r0.peer_gen);
+
+        // 4. Unnumbered peer + unnumbered replay cannot lift a Removed tombstone.
+        let id2 = peer_hex(0xc2);
+        let u0 = store
+            .pair_peer(&id2, Some("unnum".into()), WaySet::ALL, 0, None, None, 20)
+            .unwrap();
+        let u_rm = store
+            .remove_route(&id2, dest, Way::Tailscale, &["op-u".into()])
+            .unwrap();
+        let u_replay = store.pair_peer(
+            &id2,
+            Some("unnum".into()),
+            WaySet::ALL,
+            u_rm.peer_gen,
+            None,
+            Some(PairingRoute {
+                destination: dest.into(),
+                way: Way::Tailscale,
+                source: RouteSource::Ticket,
+            }),
+            21,
+        );
+        assert!(matches!(u_replay, Err(PeerStateError::StaleRoute { .. })));
+        let u_cur = store.get(&id2).unwrap().unwrap();
+        assert_eq!(u_cur.routes[dest].status, RouteStatus::Removed);
+        assert!(u_cur.routes[dest].refused_op_ids.contains("op-u"));
+        assert_eq!(u_cur.peer_gen, u0.peer_gen);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- R2: Overlapping unpair replays cannot strip a newer pairing ----
+
+    #[test]
+    fn overlapping_unpair_replays_cannot_strip_newer_pairing() {
+        struct RacingEffects {
+            store: PeerStateStore,
+            id: String,
+            fired: bool,
+            repaired_gen: Option<u64>,
+        }
+        impl UnpairEffects for RacingEffects {
+            fn void_joins_and_completions(&mut self, _id: &str, _gen: u64) -> Result<(), String> {
+                Ok(())
+            }
+            fn close_connections(
+                &mut self,
+                _id: &str,
+                _grant: Option<u64>,
+                _block: bool,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn revoke_grant(&mut self, _id: &str, _grant: Option<u64>) -> Result<(), String> {
+                if !self.fired {
+                    self.fired = true;
+                    // While Replay B is paused inside revoke_grant, Replay A
+                    // finishes unpair and a brand-new pairing commits.
+                    let mut fx_a = RecordingEffects::default();
+                    let tomb = self.store.replay_unpair(&self.id, &mut fx_a).unwrap();
+                    assert!(tomb.is_tombstone_only());
+                    let new_pair = self
+                        .store
+                        .pair_peer(
+                            &self.id,
+                            Some("new-mac".into()),
+                            WaySet::ALL,
+                            tomb.peer_gen,
+                            Some(2),
+                            None,
+                            200,
+                        )
+                        .unwrap();
+                    self.store
+                        .add_route(add_req(
+                            &self.id,
+                            "tcp://192.168.0.55:38753",
+                            Way::Lan,
+                            "op-new",
+                            new_pair.peer_gen,
+                            new_pair.route_gen,
+                        ))
+                        .unwrap();
+                    self.repaired_gen = Some(new_pair.peer_gen);
+                }
+                Ok(())
+            }
+            fn write_denial(&mut self, _id: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir = temp_dir("r2-overlap-unpair");
+        let store = PeerStateStore::in_dir(&dir);
+        let id = peer_hex(0xd1);
+        store
+            .pair_peer(
+                &id,
+                Some("old-mac".into()),
+                WaySet::ALL,
+                0,
+                Some(1),
+                None,
+                10,
+            )
+            .unwrap();
+        store.begin_unpair(&id, Some(1), false, 20).unwrap();
+
+        let mut racing = RacingEffects {
+            store: store.clone(),
+            id: id.clone(),
+            fired: false,
+            repaired_gen: None,
+        };
+        let after_b = store.replay_unpair(&id, &mut racing).unwrap();
+        assert!(racing.fired);
+        assert!(after_b.paired, "stale replay must not strip newer pairing");
+        assert_eq!(after_b.name.as_deref(), Some("new-mac"));
+        assert_eq!(Some(after_b.peer_gen), racing.repaired_gen);
+        assert!(after_b.routes.contains_key("tcp://192.168.0.55:38753"));
+
+        let on_disk = store.get(&id).unwrap().unwrap();
+        assert!(on_disk.paired);
+        assert!(on_disk.routes.contains_key("tcp://192.168.0.55:38753"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_unpair_is_not_dialable_and_rejects_mutations() {
+        let dir = temp_dir("r2-pending-dialable");
+        let store = PeerStateStore::in_dir(&dir);
+        let id = peer_hex(0xd2);
+        let r0 = store
+            .pair_peer(&id, Some("mac".into()), WaySet::ALL, 0, Some(1), None, 10)
+            .unwrap();
+        let added = store
+            .add_route(add_req(
+                &id,
+                "tcp://192.168.0.9:38753",
+                Way::Lan,
+                "op-1",
+                r0.peer_gen,
+                r0.route_gen,
+            ))
+            .unwrap();
+        assert_eq!(store.get(&id).unwrap().unwrap().dialable_routes().len(), 1);
+
+        let pending = store.begin_unpair(&id, Some(3), false, 20).unwrap();
+        assert!(pending.dialable_routes().is_empty());
+        assert!(pending.unpair_intent.as_ref().unwrap().intent_id > 0);
+
+        // Mutations using even fresh generations fail while unpair is pending.
+        assert!(matches!(
+            store.add_route(add_req(
+                &id,
+                "tcp://192.168.0.10:38753",
+                Way::Lan,
+                "op-2",
+                pending.peer_gen,
+                added.route_gen,
+            )),
+            Err(PeerStateError::StaleRoute { .. })
+        ));
+        assert!(matches!(
+            store.pair_peer(
+                &id,
+                Some("mac".into()),
+                WaySet::ALL,
+                pending.peer_gen,
+                Some(2),
+                None,
+                30,
+            ),
+            Err(PeerStateError::StaleRoute { .. })
+        ));
+        assert!(matches!(
+            store.forget_peer(&id, &mut NoopFence),
+            Err(PeerStateError::StaleRoute { .. })
+        ));
+        assert!(!store
+            .note_last_route(
+                &id,
+                "tcp://192.168.0.9:38753",
+                pending.peer_gen,
+                added.route_gen,
+                30,
+                Some(5),
+            )
+            .unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- R3: forget_peer replay fence + captured peer_gen on pairing ----
+
+    #[test]
+    fn forget_peer_fences_joins_drops_completions_and_settles_after_unlock() {
+        use crate::store::{CompletionRecord, PeerRecord};
+
+        struct RecordingFence {
+            store: PeerStateStore,
+            voided: Option<(String, u64)>,
+            extra_called: bool,
+            settled: Vec<[u8; 32]>,
+            lock_was_released: bool,
+        }
+        impl ForgetFence for RecordingFence {
+            fn void_joins(&mut self, identity: &str, peer_gen: u64) {
+                self.voided = Some((identity.to_owned(), peer_gen));
+            }
+            fn drop_completions_locked(
+                &mut self,
+                held: &PeerStateLock<'_>,
+                identity: &str,
+            ) -> Result<(), NetError> {
+                // Confirm we can reuse ApprovalStore under the same PeerStateLock
+                // with no second lock acquisition.
+                let _ = crate::store::ApprovalStore::in_dir(held.lock_path().parent().unwrap())
+                    .remove_identity(held, identity);
+                self.extra_called = true;
+                Ok(())
+            }
+            fn settle_tickets(&mut self, tickets: &[[u8; 32]]) {
+                self.settled = tickets.to_vec();
+                // Lock must already be released when settling pending marks.
+                let file = File::options()
+                    .write(true)
+                    .open(self.store.lock_path.as_path())
+                    .unwrap();
+                self.lock_was_released = file.try_lock().is_ok();
+            }
+        }
+
+        let dir = temp_dir("r3-forget-fence");
+        let store = PeerStateStore::in_dir(&dir);
+        let id = peer_hex(0xe1);
+        let other_id = peer_hex(0xe2);
+        let r0 = store
+            .pair_peer(&id, Some("mac".into()), WaySet::ALL, 0, Some(1), None, 10)
+            .unwrap();
+
+        let make_done = |ticket: [u8; 32], host_id: &str| CompletionRecord {
+            ticket_hash: hex(&ticket),
+            host_identity: host_id.to_owned(),
+            outcome: crate::store::COMPLETION_PAIRED.into(),
+            peer: PeerRecord {
+                name: "mac".into(),
+                identity: host_id.to_owned(),
+                role: "owner".into(),
+                routes: vec![],
+                last_route: None,
+                addresses: vec![],
+                offered: vec![],
+                paired_at: 10,
+            },
+            approvals: vec![],
+            expires_at: 1_000,
+            at: 10,
+            relay: None,
+        };
+        let t_target = [0x11u8; 32];
+        let t_other = [0x22u8; 32];
+        let completions = CompletionStore::in_dir(&dir);
+        completions.save(&make_done(t_target, &id)).unwrap();
+        completions.save(&make_done(t_other, &other_id)).unwrap();
+
+        let mut fence = RecordingFence {
+            store: store.clone(),
+            voided: None,
+            extra_called: false,
+            settled: Vec::new(),
+            lock_was_released: false,
+        };
+        let res = store.forget_peer(&id, &mut fence).unwrap();
+        let tomb = res.record.unwrap();
+        assert!(tomb.is_tombstone_only());
+        assert!(tomb.peer_gen > r0.peer_gen);
+        assert_eq!(fence.voided, Some((id.clone(), tomb.peer_gen)));
+        assert!(fence.extra_called);
+        assert_eq!(res.tickets, vec![t_target]);
+        assert_eq!(fence.settled, vec![t_target]);
+        assert!(fence.lock_was_released);
+        assert!(completions.load(&t_target).unwrap().is_none());
+        assert!(completions.load(&t_other).unwrap().is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unfinished_pairing_cannot_commit_after_forget_even_with_newer_number() {
+        let dir = temp_dir("r3-pairing-after-forget");
+        let store = PeerStateStore::in_dir(&dir);
+        let id = peer_hex(0xe3);
+        let r0 = store
+            .pair_peer(&id, Some("mac".into()), WaySet::ALL, 0, Some(1), None, 10)
+            .unwrap();
+        let captured_peer_gen = r0.peer_gen;
+
+        store.forget_peer(&id, &mut NoopFence).unwrap();
+
+        // Unfinished pairing with a strictly newer number (2 > 1) but stale
+        // captured peer_gen MUST fail.
+        assert!(matches!(
+            store.pair_peer(
+                &id,
+                Some("mac".into()),
+                WaySet::ALL,
+                captured_peer_gen,
+                Some(2),
+                Some(PairingRoute {
+                    destination: "tcp://192.168.0.9:38753".into(),
+                    way: Way::Lan,
+                    source: RouteSource::Ticket,
+                }),
+                20,
+            ),
+            Err(PeerStateError::StaleRoute { .. })
+        ));
+        assert!(matches!(
+            store.lift_route_on_pairing(
+                &id,
+                PairingRoute {
+                    destination: "tcp://192.168.0.9:38753".into(),
+                    way: Way::Lan,
+                    source: RouteSource::Ticket,
+                },
+                captured_peer_gen,
+                2,
+                21,
+            ),
+            Err(PeerStateError::StaleRoute { .. })
+        ));
+        assert!(store.get(&id).unwrap().unwrap().is_tombstone_only());
+
+        // A brand-new pairing that captured the post-forget peer_gen succeeds.
+        let fresh_gen = store.current_peer_gen(&id).unwrap();
+        let repaired = store
+            .pair_peer(
+                &id,
+                Some("mac".into()),
+                WaySet::ALL,
+                fresh_gen,
+                Some(2),
+                None,
+                22,
+            )
+            .unwrap();
+        assert!(repaired.paired);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- R4: effect-to-checkpoint and final-write crash windows ----
+
+    #[test]
+    fn unpair_recovers_when_effect_succeeds_but_checkpoint_fails() {
+        let dir = temp_dir("r4-checkpoint-fail");
+        let fault = std::sync::Arc::new(std::sync::Mutex::new(WriteFault {
+            fail_on_step: Some(UnpairStep::Fenced),
+            fail_on_finalize: false,
+        }));
+        let store = PeerStateStore::in_dir(&dir).with_write_fault(fault);
+        let id = peer_hex(0xf1);
+        store
+            .pair_peer(&id, Some("acct".into()), WaySet::ALL, 0, Some(1), None, 10)
+            .unwrap();
+        store.begin_unpair(&id, Some(9), true, 20).unwrap();
+
+        // Effect returns Ok(()) for Fenced, then persisting the Fenced checkpoint fails.
+        let mut first = RecordingEffects::default();
+        assert!(store.replay_unpair(&id, &mut first).is_err());
+        assert_eq!(first.calls, vec![UnpairStep::Fenced]);
+
+        // Reopen fresh from disk: step is still Started.
+        let restarted = PeerStateStore::in_dir(&dir);
+        let pending = restarted.pending_unpairs().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1.step, UnpairStep::Started);
+
+        // Recovery repeats Fenced idempotently and finishes cleanly.
+        let mut second = RecordingEffects::default();
+        let done = restarted.replay_unpair(&id, &mut second).unwrap();
+        assert!(done.is_tombstone_only());
+        assert!(done.blocked);
+        assert_eq!(
+            second.calls,
+            vec![
+                UnpairStep::Fenced,
+                UnpairStep::ConnectionsClosed,
+                UnpairStep::GrantRevoked,
+                UnpairStep::DenialWritten,
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpair_recovers_when_final_write_fails_without_rerunning_effects() {
+        let dir = temp_dir("r4-finalize-fail");
+        let fault = std::sync::Arc::new(std::sync::Mutex::new(WriteFault {
+            fail_on_step: None,
+            fail_on_finalize: true,
+        }));
+        let store = PeerStateStore::in_dir(&dir).with_write_fault(fault);
+        let id = peer_hex(0xf2);
+        let r0 = store
+            .pair_peer(&id, Some("acct".into()), WaySet::ALL, 0, Some(1), None, 10)
+            .unwrap();
+        store
+            .add_route(add_req(
+                &id,
+                "tcp://192.168.0.9:38753",
+                Way::Lan,
+                "op-1",
+                r0.peer_gen,
+                r0.route_gen,
+            ))
+            .unwrap();
+        store.begin_unpair(&id, Some(9), true, 20).unwrap();
+
+        let mut first = RecordingEffects::default();
+        assert!(store.replay_unpair(&id, &mut first).is_err());
+        assert_eq!(
+            first.calls,
+            vec![
+                UnpairStep::Fenced,
+                UnpairStep::ConnectionsClosed,
+                UnpairStep::GrantRevoked,
+                UnpairStep::DenialWritten,
+            ]
+        );
+
+        // Reopen fresh from disk: all checkpoints persisted, still not stripped,
+        // and still not dialable.
+        let restarted = PeerStateStore::in_dir(&dir);
+        let mid = restarted.get(&id).unwrap().unwrap();
+        assert_eq!(
+            mid.unpair_intent.as_ref().unwrap().step,
+            UnpairStep::DenialWritten
+        );
+        assert!(mid.dialable_routes().is_empty());
+
+        // Recovery re-runs zero effects and commits the final tombstone.
+        let mut second = RecordingEffects::default();
+        let done = restarted.replay_unpair(&id, &mut second).unwrap();
+        assert!(second.calls.is_empty());
+        assert!(done.is_tombstone_only());
+        assert!(done.blocked);
+        assert!(done.unpair_intent.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- Test-the-claim: independent peer_gen, route_gen, policy_gen checks ----
+
+    #[test]
+    fn add_route_checks_peer_route_and_policy_generations_independently() {
+        let dir = temp_dir("independent-gens");
+        let store = PeerStateStore::in_dir(&dir);
+        let id = peer_hex(0xf3);
+        let r0 = store
+            .pair_peer(&id, Some("mac".into()), WaySet::ALL, 0, Some(1), None, 10)
+            .unwrap();
+
+        // 1. Change ONLY peer_gen (route_gen and policy_gen stay equal).
+        let r_peer = store
+            .pair_peer(
+                &id,
+                Some("mac-2".into()),
+                WaySet::ALL,
+                r0.peer_gen,
+                Some(2),
+                None,
+                11,
+            )
+            .unwrap();
+        assert_ne!(r_peer.peer_gen, r0.peer_gen);
+        assert_eq!(r_peer.route_gen, r0.route_gen);
+        assert_eq!(r_peer.policy_gen, r0.policy_gen);
+        let mut req = add_req(
+            &id,
+            "tcp://192.168.0.1:38753",
+            Way::Lan,
+            "op-stale-peer",
+            r0.peer_gen,
+            r_peer.route_gen,
+        );
+        req.expected_policy_gen = Some(r_peer.policy_gen);
+        assert!(matches!(
+            store.add_route(req),
+            Err(PeerStateError::StaleRoute { .. })
+        ));
+
+        // 2. Change ONLY policy_gen (peer_gen and route_gen stay equal).
+        let r_pol = store
+            .set_ways(
+                &id,
+                WaySet::of(&[Way::Lan, Way::Relay]),
+                Some(r_peer.policy_gen),
+            )
+            .unwrap();
+        assert_eq!(r_pol.peer_gen, r_peer.peer_gen);
+        assert_eq!(r_pol.route_gen, r_peer.route_gen);
+        assert_ne!(r_pol.policy_gen, r_peer.policy_gen);
+        let mut req = add_req(
+            &id,
+            "tcp://192.168.0.1:38753",
+            Way::Lan,
+            "op-stale-policy",
+            r_pol.peer_gen,
+            r_pol.route_gen,
+        );
+        req.expected_policy_gen = Some(r_peer.policy_gen);
+        assert!(matches!(
+            store.add_route(req),
+            Err(PeerStateError::StaleRoute { .. })
+        ));
+
+        // 3. Change ONLY route_gen (peer_gen and policy_gen stay equal).
+        let r_route = store
+            .add_route(add_req(
+                &id,
+                "tcp://192.168.0.2:38753",
+                Way::Lan,
+                "op-bump-route",
+                r_pol.peer_gen,
+                r_pol.route_gen,
+            ))
+            .unwrap();
+        assert_eq!(r_route.peer_gen, r_pol.peer_gen);
+        assert_ne!(r_route.route_gen, r_pol.route_gen);
+        assert_eq!(r_route.policy_gen, r_pol.policy_gen);
+        let mut req = add_req(
+            &id,
+            "tcp://192.168.0.3:38753",
+            Way::Lan,
+            "op-stale-route",
+            r_route.peer_gen,
+            r_pol.route_gen,
+        );
+        req.expected_policy_gen = Some(r_route.policy_gen);
+        assert!(matches!(
+            store.add_route(req),
+            Err(PeerStateError::StaleRoute { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- R5: ingest offers, offline last_error, note_last_route gen, account survive ----
+
+    #[test]
+    fn ingest_offered_routes_preserves_existing_states_and_offline_add_commits_error() {
+        let dir = temp_dir("r5-offers-offline");
+        let store = PeerStateStore::in_dir(&dir);
+        let id = peer_hex(0xf4);
+        let r0 = store
+            .pair_peer(&id, Some("mac".into()), WaySet::ALL, 0, Some(1), None, 10)
+            .unwrap();
+        let err = RouteError {
+            code: "unreachable".into(),
+            reason: "timed out".into(),
+            at: 11,
+            key_fp: None,
+        };
+        let mut offline = add_req(
+            &id,
+            "tcp://192.168.0.9:38753",
+            Way::Lan,
+            "op-offline",
+            r0.peer_gen,
+            r0.route_gen,
+        );
+        offline.last_error = Some(err.clone());
+        store.add_route(offline).unwrap();
+        assert_eq!(
+            store.get(&id).unwrap().unwrap().routes["tcp://192.168.0.9:38753"].last_error,
+            Some(err)
+        );
+
+        store
+            .remove_route(&id, "tcp://100.1.1.1:38753", Way::Tailscale, &[])
+            .unwrap();
+        let after = store
+            .ingest_offered_routes(
+                &id,
+                &[
+                    PairingRoute {
+                        destination: "tcp://192.168.0.9:38753".into(),
+                        way: Way::Lan,
+                        source: RouteSource::Manifest,
+                    },
+                    PairingRoute {
+                        destination: "tcp://100.1.1.1:38753".into(),
+                        way: Way::Tailscale,
+                        source: RouteSource::Ticket,
+                    },
+                    PairingRoute {
+                        destination: "wss://relay.example/new".into(),
+                        way: Way::Relay,
+                        source: RouteSource::Manifest,
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            after.routes["tcp://192.168.0.9:38753"].status,
+            RouteStatus::Active
+        );
+        assert_eq!(
+            after.routes["tcp://100.1.1.1:38753"].status,
+            RouteStatus::Removed
+        );
+        assert_eq!(
+            after.routes["wss://relay.example/new"].status,
+            RouteStatus::Offered
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn note_last_route_rejects_stale_peer_or_route_generation() {
+        let dir = temp_dir("r5-note-gen");
+        let store = PeerStateStore::in_dir(&dir);
+        let id = peer_hex(0xf5);
+        let r0 = store
+            .pair_peer(&id, Some("mac".into()), WaySet::ALL, 0, Some(1), None, 10)
+            .unwrap();
+        let a = store
+            .add_route(add_req(
+                &id,
+                "tcp://192.168.0.9:38753",
+                Way::Lan,
+                "op-1",
+                r0.peer_gen,
+                r0.route_gen,
+            ))
+            .unwrap();
+
+        // Stale route_gen rejected.
+        assert!(!store
+            .note_last_route(
+                &id,
+                "tcp://192.168.0.9:38753",
+                a.peer_gen,
+                r0.route_gen,
+                20,
+                Some(5),
+            )
+            .unwrap());
+        // Stale peer_gen rejected.
+        assert!(!store
+            .note_last_route(
+                &id,
+                "tcp://192.168.0.9:38753",
+                a.peer_gen + 1,
+                a.route_gen,
+                20,
+                Some(5),
+            )
+            .unwrap());
+        assert!(store.get(&id).unwrap().unwrap().last_route.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nonblocking_unpair_keeps_active_state_when_account_source_survives() {
+        let dir = temp_dir("r5-account-survives");
+        let store = PeerStateStore::in_dir(&dir);
+        let id = peer_hex(0xf6);
+        let r0 = store
+            .pair_peer(&id, Some("acct".into()), WaySet::ALL, 0, Some(1), None, 10)
+            .unwrap();
+        store
+            .add_route(add_req(
+                &id,
+                "tcp://192.168.0.9:38753",
+                Way::Lan,
+                "op-1",
+                r0.peer_gen,
+                r0.route_gen,
+            ))
+            .unwrap();
+        let pending = store.begin_unpair(&id, Some(4), false, 20).unwrap();
+
+        let mut fx = RecordingEffects {
+            keep_account: true,
+            ..Default::default()
+        };
+        let done = store.replay_unpair(&id, &mut fx).unwrap();
+        assert!(done.paired);
+        assert!(done.unpair_intent.is_none());
+        assert!(done.peer_gen > pending.peer_gen);
+        assert_eq!(done.dialable_routes().len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

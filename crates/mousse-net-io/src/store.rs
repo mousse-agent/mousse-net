@@ -937,10 +937,28 @@ impl PeerStore {
     }
 }
 
+pub(crate) mod sealed {
+    pub trait Sealed {}
+}
+
+/// Proof that the caller holds the exclusive OS lock on `peers.lock`.
+/// Implemented only by [`PeersLock`] and [`crate::peer_state::PeerStateLock`].
+pub trait PeersLockHold: sealed::Sealed {
+    /// Path of the held `peers.lock` file.
+    fn lock_path(&self) -> &Path;
+}
+
 /// `peers.json` held under its lock ([`PeerStore::lock`]).
 pub struct PeersLock<'a> {
     store: &'a PeerStore,
     _file: File,
+}
+
+impl sealed::Sealed for PeersLock<'_> {}
+impl PeersLockHold for PeersLock<'_> {
+    fn lock_path(&self) -> &Path {
+        &self.store.lock_path
+    }
 }
 
 impl PeersLock<'_> {
@@ -1056,7 +1074,11 @@ impl ApprovalStore {
     /// Remove every approval for the peer `identity` (hex). Its tombstones
     /// stay: a route the owner removed stays removed if the peer is paired
     /// again.
-    pub fn remove_identity(&self, _held: &PeersLock<'_>, identity: &str) -> Result<(), NetError> {
+    pub fn remove_identity(
+        &self,
+        _held: &impl PeersLockHold,
+        identity: &str,
+    ) -> Result<(), NetError> {
         let mut list = self.load()?;
         let before = list.len();
         list.retain(|a| a.identity != identity || a.source == APPROVAL_SOURCE_REMOVED);
@@ -1217,7 +1239,7 @@ impl CompletionStore {
     /// removed, and no replay may bring it back. Returns their tickets.
     pub fn remove_naming(
         &self,
-        _held: &PeersLock<'_>,
+        _held: &impl PeersLockHold,
         identity: &str,
     ) -> Result<Vec<[u8; 32]>, NetError> {
         let mut removed = Vec::new();
@@ -1237,7 +1259,7 @@ impl CompletionStore {
     /// take it out of that host's records, so no replay approves it again.
     pub fn drop_destination(
         &self,
-        _held: &PeersLock<'_>,
+        _held: &impl PeersLockHold,
         identity: &str,
         destination: &str,
     ) -> Result<(), NetError> {
