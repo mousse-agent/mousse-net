@@ -659,12 +659,13 @@ async fn a_refused_route_keeps_the_browse_still_running() {
     let tailnet =
         LocalRoute::from_route(parse_route(&format!("tcp://{tail_addr}")).unwrap()).unwrap();
     // The tailnet route is all that is known at the start; the browse
-    // finds the LAN address a little later, after the tailnet's refusal.
+    // finds the LAN address later, well after the tailnet's refusal, so
+    // the LAN never wins the first round even on a slow machine.
     let browse = lan.clone();
     let search = Search {
         candidates: vec![tailnet],
         later: Some(Box::pin(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
             vec![browse]
         })),
     };
