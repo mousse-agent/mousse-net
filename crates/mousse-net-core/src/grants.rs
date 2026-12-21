@@ -260,12 +260,13 @@ pub struct AccountChoice {
     pub endpoint: EndpointId,
     /// The role it gets here.
     pub role: Role,
-    /// The ways it may come in on here: its kind's default when allowed
-    /// ([`WaySet::ACCOUNT_PHONE`] for a phone, [`WaySet::ACCOUNT_COMPUTER`]
-    /// for a computer), then whatever [`GrantTable::set_ways`] made it.
-    /// Kept with the choice, so an edit outlives restarts and new agreement
-    /// keys. `None` for a choice stored before choices had ways: it takes
-    /// its kind's default, decided at each list, where the kind is known.
+    /// The ways the owner chose for it here with [`GrantTable::set_ways`],
+    /// kept with the choice so the edit outlives restarts and new agreement
+    /// keys. `None` until the owner edits them (and for a choice stored
+    /// before choices had ways): it then takes its kind's default, decided
+    /// at each list, where the kind is known ([`WaySet::ACCOUNT_PHONE`] for
+    /// a phone, [`WaySet::ACCOUNT_COMPUTER`] for a computer). `Some` marks
+    /// an owner's edit, also one that equals a default.
     pub ways: Option<WaySet>,
     /// When it was allowed.
     pub chosen_at: UnixTime,
@@ -1500,7 +1501,8 @@ impl GrantTable {
                 account: p.account,
                 endpoint: p.endpoint,
                 role: role.clone(),
-                ways: Some(ways),
+                // The kind's default, not an edit of the owner's.
+                ways: None,
                 chosen_at: now,
                 via,
                 intent,
@@ -2679,6 +2681,12 @@ mod account_tests {
             NOW,
         )
         .unwrap();
+        // An Allow keeps the kind's default ways: no owner's edit.
+        assert_eq!(t.account_choices().next().unwrap().ways, None);
+        assert_eq!(
+            t.live_grant(&id(&w.phone), NOW).unwrap().ways,
+            WaySet::ACCOUNT_PHONE
+        );
         allowed_meanwhile.refresh_refusal(&t, NOW);
         assert_eq!(
             allowed_meanwhile.check(crate::authz::Traffic::Stream),

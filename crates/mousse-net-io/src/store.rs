@@ -64,7 +64,9 @@ const LEGACY_AUTO_ALLOW_KEY: &str = concat!("account_", "auto_allow");
 const RESTRICTED_GRANT_FILE_VERSION: u32 = 3;
 
 /// The grants file format of a table where the owner narrowed a device's
-/// ways: a grant or provisional grant on fewer than every way. Version 4
+/// ways: a grant or provisional grant on fewer than every way, an account
+/// choice whose ways the owner edited, or the owner's ways for an automatic
+/// computer link (defaults stay readable by older helpers). Version 4
 /// carries `ways`, which a helper that reads versions 2 and 3 only would
 /// drop: it would serve such a device on every way, and lose its ways on
 /// its next save. So such a helper refuses the file instead. Any other
@@ -411,12 +413,15 @@ fn file_of(table: &GrantTable) -> GrantFile {
         })
     };
     let restricted = local().any(|g| g.role.as_str() != Role::OWNER || g.revision > 1);
-    // A grant on fewer than every way, provisional or not: a helper from
-    // before ways (versions 2 and 3) would serve it on every way and drop
-    // its ways on its next save.
+    // A grant on fewer than every way, provisional or not, or an account
+    // device's ways the owner edited: a helper from before ways (versions 2
+    // and 3) would serve the device on every way and drop its ways on its
+    // next save.
     let narrowed = local()
         .chain(table.provisional_grants())
-        .any(|g| g.ways != WaySet::ALL);
+        .any(|g| g.ways != WaySet::ALL)
+        || table.account_choices().any(|c| c.ways.is_some())
+        || table.computer_ways().next().is_some();
     // Must-fail control (tests only): the version is not raised, so an
     // older helper loads a restricted grant and serves it as owner, or a
     // narrowed one on every way.
@@ -2066,6 +2071,59 @@ mod tests {
                 Way::Lan,
                 UnixTime(1),
             )
+            .unwrap();
+        store.save(&table).unwrap();
+        assert!(!loader_accepts(&dir, &[2, 3]));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An account device's ways the owner edited (`grant.set_ways`) make
+    /// the file one a helper from before ways refuses, also when the edit
+    /// equals a default: an automatic computer link's stored ways, or an
+    /// allowed device's choice. A choice on its kind's default does not.
+    #[test]
+    fn an_owners_ways_edit_on_an_account_device_makes_the_file_unreadable_by_an_older_helper() {
+        // Control `restricted-store-readable-by-old-helper` keeps version 2.
+        use mousse_net_core::account::{AccountId, EndpointId};
+        use mousse_net_core::route_select::WaySet;
+        let dir = temp_dir("account-ways");
+        let store = GrantStore::in_dir(&dir);
+        let choice = |ways: Option<WaySet>| AccountChoice {
+            identity: SoftwareKey::generate(&mut os_rng()).public_key(),
+            account: AccountId([1; 16]),
+            endpoint: EndpointId([2; 16]),
+            role: Role::owner(),
+            ways,
+            chosen_at: UnixTime(1),
+            via: None,
+            intent: None,
+            grant: None,
+        };
+        // On its kind's default: readable by a helper from before ways.
+        let mut table = GrantTable::new();
+        table.restore_account(vec![choice(None)]).unwrap();
+        store.save(&table).unwrap();
+        assert!(loader_accepts(&dir, &[2, 3]));
+        // Edited, to exactly the phone default (a computer narrowed to it).
+        let mut table = GrantTable::new();
+        table
+            .restore_account(vec![choice(Some(WaySet::ACCOUNT_PHONE))])
+            .unwrap();
+        store.save(&table).unwrap();
+        assert!(!loader_accepts(&dir, &[2, 3]));
+        assert_eq!(
+            store.load().unwrap().account_choices().next().unwrap().ways,
+            Some(WaySet::ACCOUNT_PHONE)
+        );
+        // An automatic computer link's edited ways alone.
+        let mut table = GrantTable::new();
+        table
+            .restore_computer_ways(vec![ComputerWays {
+                identity: SoftwareKey::generate(&mut os_rng()).public_key(),
+                account: AccountId([1; 16]),
+                endpoint: EndpointId([3; 16]),
+                ways: WaySet::ACCOUNT_COMPUTER,
+            }])
             .unwrap();
         store.save(&table).unwrap();
         assert!(!loader_accepts(&dir, &[2, 3]));
