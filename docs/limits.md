@@ -154,7 +154,7 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_PLUS_REFILL_DEADLINE_MS` | 5000 | 1000 to 9000 | After this long without a new block, relayed bulk shows paused; below the relay's default refill wait. |
 | `MOUSSE_NET_PLUS_RETURN_REQUEST_MAX_BYTES` | 32768 | 4096 to 65536 | Link through the browser: largest request the helper's one-time loopback listener reads (the browser coming back with `GET /plus/return?code=…`, cookies of other local apps included). A larger one is closed unanswered. |
 | `MOUSSE_NET_PLUS_RETURN_WAIT_MS` | 5000 | 500 to 30000 | Link through the browser: how long one connection to that listener has to send its whole request before it is closed. |
-| `MOUSSE_NET_PLUS_PROFILE_SECS` | 900 | 5 to 86400 | How often the Mousse ID profile (username and picture) is read from Plus while linked; also at start and after a link. A new revision raises `plus.profile`. |
+| `MOUSSE_NET_PLUS_PROFILE_SECS` | 900 | 5 to 86400 | How often the Mousse ID profile (username and picture) is read from Plus while linked; also at start, after a link and on `plus.refresh`. A change (a new revision, or a new picture URL at the same revision) raises `plus.profile`. |
 | `MOUSSE_NET_PLUS_MAIL_POLL_SECS` | 300 | 30 to 86400 | How often a host fetches its Plus inbox (also after a network change). |
 | `MOUSSE_NET_PLUS_MAIL_PAGES_MAX` | 100 | 1 to 10000 | Most inbox pages one mail round fetches, so a Plus that pages without end cannot hold the round. |
 | `MOUSSE_NET_HANDLE_ROTATE_SECS` | 1209600 | 172800 to 7776000 | Hosted relays: a new registration key (handle) this often. At least twice `MANIFEST_OVERLAP_SECS`, so at most two handles per relay are live; startup refuses otherwise. |

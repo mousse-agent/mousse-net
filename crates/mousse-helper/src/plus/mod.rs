@@ -27,7 +27,8 @@ pub fn settings() -> mousse_plus_client::Settings {
 
 /// Keep the Mousse ID profile fresh: read at start and every
 /// `MOUSSE_NET_PLUS_PROFILE_SECS` while linked (the client reads it after a
-/// link itself). A new revision raises `plus.profile` (the client's
+/// link and on `plus.refresh` itself). A changed profile, a new picture URL
+/// at the same revision included, raises `plus.profile` (the client's
 /// [`Plus::profile`]).
 pub async fn keep_profile(plus: std::sync::Arc<Plus>) {
     let every = std::time::Duration::from_secs(crate::limits::helper().plus_profile_secs());

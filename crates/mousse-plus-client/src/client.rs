@@ -2185,6 +2185,29 @@ impl Plus {
 
     // ----- Account ---------------------------------------------------------
 
+    /// [`Plus::refresh`] as a person asks for it (the app's
+    /// `plus.refresh`): the profile is read again too, so a picture or
+    /// username changed elsewhere shows now rather than at the next
+    /// periodic read. That read runs on its own: the answer never waits for
+    /// it or fails with it, and a failed read is only logged. One read
+    /// against two for the account, it usually lands first, so the
+    /// `plus.status` the refresh raises already carries it.
+    pub async fn refresh_with_profile(self: &Arc<Self>) -> Result<Json, Failure> {
+        let plus = self.clone();
+        self.spawn_task(async move {
+            match plus.profile().await {
+                Ok(_) => {}
+                // Signed out (the refresh says so), or a Plus without
+                // profiles: nothing to tell.
+                Err(e) if e.is_unsupported() || matches!(e, Failure::NotLinked) => {}
+                Err(e) => (plus.log)(&format!(
+                    "Plus profile: reading it on a refresh failed: {e}"
+                )),
+            }
+        });
+        self.refresh().await
+    }
+
     /// `GET /v1/account` and `GET /v1/usage`, cached on disk; then a
     /// `plus.status` event.
     pub async fn refresh(&self) -> Result<Json, Failure> {
@@ -2561,8 +2584,10 @@ impl Plus {
 
     /// Keep `profile`, read under `binding`, if that link is
     /// still held and its revision is at least the one kept (a late read
-    /// never rolls back a newer one); a `plus.profile` event when its
-    /// revision is new.
+    /// never rolls back a newer one); a `plus.profile` event when it
+    /// differs from the one kept. That includes a new picture URL at the
+    /// same revision: Plus gives a default picture whose image was replaced
+    /// a new URL without a new revision (mousse-plus `profile-api.md`).
     fn keep_profile(&self, binding: Binding, profile: &proto::Profile) -> Result<(), Failure> {
         let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
         if !self.holds(binding) {
@@ -2579,7 +2604,7 @@ impl Plus {
             if held.is_some_and(|r| profile.revision < r) {
                 return;
             }
-            new = held != Some(profile.revision);
+            new = f.profile.as_ref() != Some(&kept);
             f.profile = Some(kept.clone());
         })?;
         if new {
@@ -4052,7 +4077,7 @@ mod tests {
     }
 
     /// The Mousse ID profile: read (Plus's `null` reads as none), kept in
-    /// the status, a `plus.profile` event only for a new revision; a
+    /// the status, a `plus.profile` event only when it changed; a
     /// username and a default picture set, the rule checked before
     /// sending, Plus's refusals passed on as they are; the defaults
     /// listed.
@@ -4072,7 +4097,7 @@ mod tests {
         assert_eq!(ev["avatarUrl"], Json::Null);
         assert_eq!(ev["revision"], 1);
         assert_eq!(plus.status()["profile"]["revision"], 1);
-        // The same revision again: no event.
+        // Nothing changed: no event.
         let p = plus.profile().await.unwrap();
         assert_eq!(p.username, None);
 
@@ -4218,6 +4243,55 @@ mod tests {
         while let Ok(ev) = rx.try_recv() {
             assert_ne!(ev["ev"], "plus.profile", "{ev}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A refresh a person asks for reads the profile too: a picture whose
+    /// image Plus replaced (a new URL at the same revision) raises
+    /// `plus.profile`, and nothing changed raises nothing. A failed profile
+    /// read never fails the account answer, and a slow one never holds it.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refresh_reads_the_profile_and_shows_a_new_url_at_the_same_revision() {
+        let standin = crate::standin::PlusStandIn::start();
+        let (plus, mut rx, dir) = linked_client(&standin, "refreshprofile").await;
+        let (_, _, revision) = standin.profile();
+        assert_eq!(plus.status()["profile"]["revision"], revision);
+
+        let redrawn = format!("{}/avatars/default/lilac-2.png", standin.url());
+        standin.replace_picture_on_site(&redrawn);
+        plus.refresh_with_profile().await.unwrap();
+        let ev = next_event(&mut rx, "plus.profile").await;
+        assert_eq!(ev["avatarUrl"], redrawn.as_str());
+        assert_eq!(ev["revision"], revision);
+        assert_eq!(plus.status()["profile"]["avatarUrl"], redrawn.as_str());
+
+        // Nothing changed: read again, no event.
+        let reads = standin.request_count(proto::PROFILE_PATH);
+        plus.refresh_with_profile().await.unwrap();
+        while standin.request_count(proto::PROFILE_PATH) == reads {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while let Ok(ev) = rx.try_recv() {
+            assert_ne!(ev["ev"], "plus.profile", "{ev}");
+        }
+
+        // A failed profile read: the account answer all the same.
+        standin.fail_next(proto::PROFILE_PATH, "internal", 500, None);
+        let status = plus.refresh_with_profile().await.unwrap();
+        assert!(status["account"].is_object(), "{status}");
+        assert_eq!(status["profile"]["avatarUrl"], redrawn.as_str());
+
+        // A slow one: answered without it, its news comes after.
+        let later = format!("{}/avatars/default/lilac-3.png", standin.url());
+        standin.replace_picture_on_site(&later);
+        standin.set_answer_delay_ms(proto::PROFILE_PATH, 2_000);
+        let status = plus.refresh_with_profile().await.unwrap();
+        assert_eq!(status["profile"]["avatarUrl"], redrawn.as_str());
+        let ev = next_event(&mut rx, "plus.profile").await;
+        assert_eq!(ev["avatarUrl"], later.as_str());
+        assert_eq!(ev["revision"], revision);
         let _ = fs::remove_dir_all(&dir);
     }
 

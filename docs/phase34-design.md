@@ -474,9 +474,13 @@ values stay refused.
   `approvals.list` shows it in place of those endpoints.
 - `plus.status` gains `profile: {username, avatarUrl, revision}` (or
   null before the first read). The helper reads it at start, after a
-  link and every `MOUSSE_NET_PLUS_PROFILE_SECS` (900) while linked, and
-  raises `plus.profile {username, avatarUrl, revision}` when the
-  revision is new. It goes with an unlink.
+  link, on `plus.refresh` and every `MOUSSE_NET_PLUS_PROFILE_SECS` (900)
+  while linked, and raises `plus.profile {username, avatarUrl, revision}`
+  when it changed: a new revision, or a new `avatarUrl` at the same
+  revision (Plus gives a default picture whose image was replaced a new
+  URL and no new revision). A lower revision is never kept. The
+  `plus.refresh` answer never waits for the profile read, and a failed
+  one does not fail it. It goes with an unlink.
 - `plus.profile.set {username?, avatar?}` (`avatar`: a default avatar id)
   answers `{profile}`; `bad_request` when neither is given or one is not
   text.
@@ -1275,6 +1279,10 @@ only by a typed core constructor, `IdentityRecord::manifest`, so
 | 5 | expires at (at most `MOUSSE_NET_MANIFEST_LIFETIME_SECS` later) |
 | 6 | routes: array of at most `MANIFEST_ROUTES_MAX` = 4 of `{1: relay identity key (65), 2: endpoints (array of 1–4 `host:port` texts), 3: handle (32), 4: region (text, 0–32 bytes)}` |
 
+- A reader skips an endpoint text that is not `host:port` and a route
+  left with no endpoint (2026-12-21). Helpers before the relay dialer
+  also listed `wss://` fronts, and one such text must not cost a caller
+  the whole manifest. A `host:port` text must still be canonical.
 - It travels inside sessions on the engine stream `mousse-manifest`
   (§B.12) and, with Plus, in each pairing's directory slot. Callers keep
   the highest sequence they have seen from the pinned host, and refuse any
