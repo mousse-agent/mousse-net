@@ -1252,46 +1252,9 @@ impl SyncAnswer {
     }
 }
 
-/// How loaded Plus sees a fleet node (`GET /v1/relays` entry key 4).
-/// Optional on the wire: a Plus that does not send it, and a value this
-/// build does not know, read as [`FleetLoad::Normal`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum FleetLoad {
-    /// Headroom left (the key is omitted).
-    #[default]
-    Normal,
-    /// Above the high-water mark: a new home avoids it when another
-    /// candidate is about as near.
-    Busy,
-    /// Above the hard mark: takes no new homes. Still listed, so a host
-    /// homed there does not read it as drained.
-    Full,
-}
-
-impl FleetLoad {
-    /// The wire value (0 is never sent).
-    pub fn code(self) -> u64 {
-        match self {
-            Self::Normal => 0,
-            Self::Busy => 1,
-            Self::Full => 2,
-        }
-    }
-
-    /// From the wire; unknown values are [`FleetLoad::Normal`].
-    pub fn from_code(code: u64) -> Self {
-        match code {
-            1 => Self::Busy,
-            2 => Self::Full,
-            _ => Self::Normal,
-        }
-    }
-}
-
 /// One `GET /v1/relays` entry: `{1: identity key[65], 2: region, 3:
-/// ["host:port"], 4: load?, 5: 1?}`. Keys 4 and 5 are optional and new
-/// (load-aware homes): an older helper ignores them, and an older Plus
-/// sends neither.
+/// ["host:port"], 4: load_pct}`. Plus lists only relays that take new
+/// homes; the endpoints name hosts by DNS only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FleetEntry {
     /// Key 1, SEC1 uncompressed.
@@ -1300,32 +1263,21 @@ pub struct FleetEntry {
     pub region: String,
     /// Key 3.
     pub endpoints: Vec<String>,
-    /// Key 4, omitted when [`FleetLoad::Normal`].
-    pub load: FleetLoad,
-    /// Key 5 (`1`, omitted when false): this caller, if homed on this
-    /// node, should move off it. Plus sets it for a share of the node's
-    /// hosts only (enough to bring it back under its mark), never on a
-    /// [`FleetLoad::Normal`] node.
-    pub rehome: bool,
+    /// Key 4: how loaded the relay is, 0 to 100.
+    pub load_pct: u8,
 }
 
 impl FleetEntry {
     fn value(&self) -> Value {
-        let mut m = vec![
+        Value::Map(vec![
             (1, bytes(&self.identity_key)),
             (2, Value::Text(self.region.clone())),
             (
                 3,
                 Value::Array(self.endpoints.iter().cloned().map(Value::Text).collect()),
             ),
-        ];
-        if self.load != FleetLoad::Normal {
-            m.push((4, Value::Uint(self.load.code())));
-        }
-        if self.rehome && self.load != FleetLoad::Normal {
-            m.push((5, Value::Uint(1)));
-        }
-        Value::Map(m)
+            (4, Value::Uint(u64::from(self.load_pct))),
+        ])
     }
 
     fn read(a: &Answer) -> Result<Option<Self>, BadAnswer> {
@@ -1341,19 +1293,21 @@ impl FleetEntry {
                 _ => None,
             })
             .collect();
-        let load = FleetLoad::from_code(a.opt_uint(4).unwrap_or(0));
+        let load_pct = match u8::try_from(a.uint(4)?) {
+            Ok(p) if p <= 100 => p,
+            _ => return Err(BadAnswer("key 4 is not 0 to 100".into())),
+        };
         Ok(Some(Self {
             identity_key,
-            region: a.text(2).unwrap_or_default(),
+            region: a.text(2)?,
             endpoints,
-            load,
-            rehome: load != FleetLoad::Normal && a.opt_uint(5) == Some(1),
+            load_pct,
         }))
     }
 }
 
-/// The `GET /v1/relays` answer, `{1: [fleet entry]}`: the whole active
-/// fleet, the candidates for a new home first in Plus's order.
+/// The `GET /v1/relays` answer, `{1: [fleet entry]}`: every relay that
+/// takes new homes, least loaded first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FleetAnswer {
     /// Key 1.

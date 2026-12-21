@@ -177,9 +177,8 @@ fn relay_literal_ok(
         return false;
     };
     let addr = std::net::SocketAddr::new(ip, route.endpoint.port);
-    super::relay::relay_class_ok(
+    mousse_net_io::relay::RelayScope::Peer.allows(
         policy.class_of(addr),
-        false,
         addr.ip().to_canonical().is_loopback(),
     )
 }
@@ -522,7 +521,7 @@ pub(super) fn approvals_changed(shared: &Shared, identity: &IdentityPublicKey) {
 /// How a dial reached its host.
 pub(super) enum Via {
     Local(Reached),
-    Relay(super::relay::Candidate),
+    Relay(Box<super::relay::Candidate>),
 }
 
 impl Via {
@@ -545,11 +544,11 @@ pub(super) fn publish_reached(
 ) -> Option<u64> {
     let pin = *conn.peer();
     let route = via.json();
-    let (last_route, relay) = match via {
-        Via::Local(used) => (Some(used.route), None),
+    let (last_route, relay, reached) = match via {
+        Via::Local(used) => (Some(used.route), None, None),
         Via::Relay(candidate) => {
             crate::peer::crash_point("relay-publish");
-            (None, Some(candidate.route))
+            (None, Some(candidate.route), candidate.reached)
         }
     };
     let role = super::pairing::role_text(&record.role);
@@ -566,6 +565,7 @@ pub(super) fn publish_reached(
                 routes: Some(routes),
                 network: Some(network),
                 via: relay,
+                reached,
                 last_route,
             },
             fields,
@@ -667,7 +667,7 @@ async fn reach_automatic(
                     continue;
                 }
                 match super::relay::reach(shared, &pin).await {
-                    Ok((conn, route)) => return Ok((conn, Via::Relay(route))),
+                    Ok((conn, route)) => return Ok((conn, Via::Relay(Box::new(route)))),
                     Err(e) if super::relay::host_refused(&e) => return Err(e),
                     Err(e) => {
                         failed(&[Way::Relay]);
@@ -713,11 +713,18 @@ pub fn remove_route(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) 
     let Some(destination) = map.get("destination").and_then(Value::as_str) else {
         return error(id, "bad_request", "peer.route.remove needs destination");
     };
-    let destination = if destination == "quic" {
-        QUIC_ROUTE.to_owned()
+    // A Mousse relay's key stands for every endpoint its fleet entry lists.
+    let all: Vec<String> = if destination == "quic" {
+        vec![QUIC_ROUTE.to_owned()]
+    } else if destination.starts_with(super::relay::MOUSSE_RELAY_PREFIX) {
+        match super::relay::destinations(shared, destination) {
+            Some(all) => all,
+            None => return error(id, "bad_request", "no relay with that key in the fleet"),
+        }
     } else {
-        destination.to_owned()
+        vec![destination.to_owned()]
     };
+    let shown = destination.to_owned();
     let key = hex(identity.as_bytes());
     let dir = &shared.info.state_dir;
     let at = crate::peer::now_secs();
@@ -728,18 +735,20 @@ pub fn remove_route(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) 
             return Ok(false);
         }
         ApprovalStore::in_dir(dir).update(&held, |list| {
-            list.retain(|a| a.identity != key || a.destination != destination);
-            list.push(Approval {
-                identity: key.clone(),
-                destination: destination.clone(),
-                source: APPROVAL_SOURCE_REMOVED.into(),
-                at,
-            });
+            for destination in &all {
+                list.retain(|a| a.identity != key || a.destination != *destination);
+                list.push(Approval {
+                    identity: key.clone(),
+                    destination: destination.clone(),
+                    source: APPROVAL_SOURCE_REMOVED.into(),
+                    at,
+                });
+            }
         })?;
         held.update(|list| {
             if let Some(p) = list.iter_mut().find(|p| p.identity == key) {
-                p.addresses.retain(|a| *a != destination);
-                if p.last_route.as_deref() == Some(destination.as_str()) {
+                p.addresses.retain(|a| !all.contains(a));
+                if p.last_route.as_ref().is_some_and(|r| all.contains(r)) {
                     p.last_route = None;
                 }
             }
@@ -753,14 +762,16 @@ pub fn remove_route(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) 
             approvals_changed(shared, &identity);
             let core = super::lock(&shared.core);
             for entry in core.conns.values().filter(|entry| {
-                entry.identity == identity && entry.reopen && on_route(entry, &destination)
+                entry.identity == identity && entry.reopen && all.iter().any(|d| on_route(entry, d))
             }) {
                 entry.conn.close(mousse_net_core::ErrorCode::Cancelled);
             }
             drop(core);
-            tokio::spawn(move_off(shared.clone(), identity, destination.clone()));
+            for destination in &all {
+                tokio::spawn(move_off(shared.clone(), identity, destination.clone()));
+            }
             shared.keep.kick(Kick::Reset(Some(identity)));
-            json!({"re": id, "removed": destination})
+            json!({"re": id, "removed": shown})
         }
     }
 }
@@ -909,19 +920,26 @@ pub fn list_approvals(shared: &Shared, id: &Value, map: &Map<String, Value>) -> 
         .map(str::to_lowercase);
     match ApprovalStore::in_dir(&shared.info.state_dir).load() {
         Ok(list) => {
-            let list: Vec<Value> = list
+            // A Mousse relay's endpoints show once, under its key.
+            let mut out: Vec<Value> = Vec::new();
+            for a in list
                 .into_iter()
                 .filter(|a| only.as_ref().is_none_or(|i| *i == a.identity))
-                .map(|a| {
-                    json!({
-                        "identity": a.identity,
-                        "destination": a.destination,
-                        "source": a.source,
-                        "at": a.at,
-                    })
-                })
-                .collect();
-            json!({"re": id, "approvals": list})
+            {
+                let destination = super::relay::shown_approval(shared, &a.destination);
+                if out.iter().any(|o| {
+                    o["identity"] == a.identity.as_str() && o["destination"] == destination.as_str()
+                }) {
+                    continue;
+                }
+                out.push(json!({
+                    "identity": a.identity,
+                    "destination": destination,
+                    "source": a.source,
+                    "at": a.at,
+                }));
+            }
+            json!({"re": id, "approvals": out})
         }
         Err(e) => error(id, "store_failed", e.to_string()),
     }

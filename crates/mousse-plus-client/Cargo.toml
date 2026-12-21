@@ -33,5 +33,5 @@ zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "test-util"] }
-tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
-futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }
+# The TLS stand-ins of the multi-address tests in src/http.rs.
+rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs"] }

@@ -99,6 +99,7 @@ fn link(
             Settings::default(),
             no_log(),
             tx,
+            mousse_plus_client::system_resolver(),
         )
         .unwrap()
         .unwrap();

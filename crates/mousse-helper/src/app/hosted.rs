@@ -2,28 +2,33 @@
 //! computer as a target on the relay fleet Plus runs, beside the owner's
 //! own relays.
 //!
-//! **Home relay.** While this endpoint is linked to Plus, the helper reads
-//! the fleet (`/v1/relays`, every `MOUSSE_NET_PLUS_FLEET_REFRESH_SECS` and at
-//! once when its relay cannot be reached) and keeps one home relay: a
-//! registration key per handle derived from the relay seed with a salt in
-//! `hosted.json`, an admission token for each handle, `REGISTER` with the
-//! token and the prefetch threshold, the same allow-set as the own relays,
-//! and accept legs for `INCOMING`. The newest handle on the home relay is
-//! the one Plus funds: its lease driver ([`crate::plus::lease`]) asks Plus
-//! for blocks, presents them with `LEASE`, and follows `LEASE_STATUS`. The
-//! token is renewed with `ADMIT` halfway through its window.
+//! **Primary and backup.** While this endpoint is linked to Plus, the
+//! helper reads the fleet (`/v1/relays`, every
+//! `MOUSSE_NET_PLUS_FLEET_REFRESH_SECS` and at once when a registration
+//! drops) and holds two relays: a primary, which callers reach first and
+//! Plus funds fully (a block per class and the next one at the threshold),
+//! and, when the fleet lists another relay, a backup on a distinct relay,
+//! registered and holding one block per class with no prefetch. Both are in
+//! the manifest, so callers race both. Each is a registration key per
+//! handle derived from the relay seed with a salt in `hosted.json`, an
+//! admission token per handle, `REGISTER` with the token and the prefetch
+//! threshold, the same allow-set as the own relays, and accept legs for
+//! `INCOMING`. The token is renewed with `ADMIT` halfway through its window.
+//!
+//! **Choosing.** An empty place is filled by timing up to
+//! [`PROBES`] listed relays at once (TCP, the pinned TLS and `RELAY_HELLO`
+//! through the relay dialer, at most [`PROBE_WITHIN`]); the one with the
+//! lowest `rtt_ms * (1 + load_pct / 50)` is primary, the next the backup.
+//! A primary stays while it is listed and its registration is up: a better
+//! score elsewhere never moves it. When it leaves the fleet or drops, a
+//! backup that is up takes over at once, funded fully from then on, and a
+//! new backup is chosen. The old primary's handles release what they hold.
 //!
 //! **Handle rotation (§B.4).** Every `MOUSSE_NET_HANDLE_ROTATE_SECS` a new
-//! key registers with its own token; the old one stays registered and in
-//! the manifest for `MOUSSE_NET_MANIFEST_OVERLAP_SECS`, keeping what it
-//! holds but asking for nothing, then sends `RELEASE` and ends.
-//!
-//! **Moving (§B.11).** When the home relay leaves the fleet, the first other
-//! relay is staged (registered, no blocks, in the manifest); the cutover
-//! comes after `MOUSSE_NET_VIA_RELAY_MOVE_STAGE_SECS`, or at once if the old
-//! relay is gone: the old registrations `RELEASE` and end, the old route
-//! leaves the manifest, and only then is the new relay funded
-//! ([`crate::plus::relay_move`]).
+//! key registers on each relay with its own token; the old one stays
+//! registered and in the manifest for `MOUSSE_NET_MANIFEST_OVERLAP_SECS`,
+//! keeping what it holds but asking for nothing, then sends `RELEASE` and
+//! ends.
 //!
 //! **One link.** The state is kept for the Plus endpoint it was made
 //! under (`endpoint` in both files). Plus gives each endpoint its own
@@ -48,24 +53,28 @@ use mousse_net_core::identity::{IdentityPublicKey, SoftwareKey};
 use mousse_net_core::manifest::{ManifestRoute, MANIFEST_ENDPOINTS_MAX};
 use mousse_net_core::relay::{RefuseReason, RelayClientKey, RelayId};
 use mousse_net_core::relay_endpoint::{derive_key, RelayEndpoint, REGISTRATION_KEY_INFO};
-use mousse_net_io::relay::{Proof, RelayError, TargetCommand, TargetEvent, TargetLink};
+use mousse_net_io::relay::{Proof, RelayError, RelayScope, TargetCommand, TargetEvent, TargetLink};
 use mousse_net_io::rng::random_bytes;
 use mousse_net_io::store::{hex, identity_from_hex, unhex, write_atomic};
 use mousse_net_io::SystemClock;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
 use super::super::relay_store::{fixed, OldKey};
-use super::{guard, limits, now, resolve, Run, Shared};
+use super::{guard, limits, now, Run, Shared};
 use crate::applog;
-use crate::plus::lease::{self, Registration, RelayCommand, RelayEvent, StatusEntry};
-use crate::plus::proto::{AdmissionToken, Block, Class, ClassCode};
-use crate::plus::relay_move::{MoveAction, RelayMove};
+use crate::plus::lease::{self, Funding, Registration, RelayCommand, RelayEvent, StatusEntry};
+use crate::plus::proto::{AdmissionToken, Block, Class, ClassCode, FleetEntry};
 use crate::plus::{Failure, Plus};
 
 /// The hosted relay state, in the endpoint's folder.
 pub const HOSTED_FILE: &str = "hosted.json";
+
+/// How many listed relays are timed at once to fill an empty place.
+pub const PROBES: usize = 3;
+
+/// How long a relay's timing may take.
+pub const PROBE_WITHIN: Duration = Duration::from_secs(2);
 
 /// One hosted relay this endpoint registers on.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,42 +86,31 @@ pub struct HostedRelay {
     /// Where it listens (`host:port`), from the fleet.
     pub endpoints: Vec<String>,
     /// Its region label.
-    #[serde(default)]
     pub region: String,
     /// The current registration key's salt (hex).
     pub salt: String,
-    /// When the current key started (rotation), or the relay was staged.
+    /// When the current key started (rotation).
     pub since: u64,
     /// Older keys still in their overlap.
-    #[serde(default)]
     pub old: Vec<OldKey>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct HostedFile {
     version: u32,
     /// The Plus endpoint this state was made under (hex).
-    #[serde(default)]
     endpoint: Option<String>,
-    /// The funded relay.
-    #[serde(default)]
-    home: Option<HostedRelay>,
-    /// A move's new relay, while staged.
-    #[serde(default)]
-    staged: Option<HostedRelay>,
-    /// The staged move (the new relay's id and when staging began), so a
-    /// restart within the stage window still cuts over.
-    #[serde(default)]
-    moving: Option<MoveRecord>,
+    /// The relay callers reach first; Plus funds it fully.
+    primary: Option<HostedRelay>,
+    /// A second, distinct relay, registered with one block per class, so
+    /// losing the primary costs no wait.
+    backup: Option<HostedRelay>,
 }
 
-/// A staged relay move, as kept on disk.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-struct MoveRecord {
-    /// The new relay's id (hex).
-    to: String,
-    /// When staging began.
-    since: u64,
+impl HostedFile {
+    fn relays(&self) -> impl Iterator<Item = &HostedRelay> {
+        self.primary.iter().chain(self.backup.iter())
+    }
 }
 
 /// The hosted relays' held blocks and admission tokens, by registration
@@ -213,24 +211,55 @@ fn entry_for(relay: &HostedRelay) -> LeaseEntry {
     }
 }
 
-/// What a registration does with blocks.
+/// What a registration is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Role {
-    /// The newest handle on the home relay: Plus funds it.
-    Funded,
-    /// An older handle, or a staged relay: keeps what it holds.
-    Unfunded,
+    /// The primary's current handle: funded fully.
+    Primary,
+    /// The backup's current handle: one block per class, no prefetch.
+    Backup,
+    /// An older handle in its overlap: keeps what it holds.
+    Old,
     /// `RELEASE` what it holds and end.
     Release,
 }
 
+impl Role {
+    fn funding(self) -> Funding {
+        match self {
+            Role::Primary => Funding::Full,
+            Role::Backup => Funding::Single,
+            Role::Old | Role::Release => Funding::Nothing,
+        }
+    }
+}
+
 /// One relay of the fleet, as Plus lists it.
-#[derive(Clone, Debug)]
-struct FleetRelay {
-    relay: String,
-    relay_key: String,
-    region: String,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FleetRelay {
+    /// Relay id (hex).
+    pub(super) relay: String,
+    pub(super) relay_key: String,
+    pub(super) region: String,
     endpoints: Vec<String>,
+    pub(super) load_pct: u8,
+}
+
+impl FleetRelay {
+    fn from_entry(e: FleetEntry) -> Option<Self> {
+        let key = identity_from_hex(&hex(&e.identity_key)).ok()?;
+        Some(Self {
+            relay: hex(&RelayId::of(&key).0),
+            relay_key: hex(key.as_bytes()),
+            region: e.region,
+            endpoints: e.endpoints,
+            load_pct: e.load_pct,
+        })
+    }
+
+    fn endpoints(&self) -> Vec<RelayEndpoint> {
+        parse_endpoints(&self.endpoints)
+    }
 }
 
 /// The hosted client's memory, in the relay state.
@@ -241,18 +270,38 @@ pub struct Runtime {
     /// Salts whose registration is live.
     live: HashSet<String>,
     /// Salts whose registration has had a try since this start (whatever
-    /// came of it): until then a relay is not taken for gone.
+    /// came of it): until then a relay is not taken for down.
     tried: HashSet<String>,
     fleet: Option<Vec<FleetRelay>>,
     fleet_at: Option<u64>,
-    /// Read the fleet again at the next step (a registration failed).
+    /// Read the fleet again at the next step (a registration dropped).
     refresh: bool,
-    moving: Option<RelayMove>,
-    /// The home relay was waiting for another relay's blocks to be
-    /// released (to say "moved" once it no longer waits).
-    funding_waited: bool,
     /// When each host's slot was last read (caller side).
     slot_reads: HashMap<String, u64>,
+    /// Runs the next step at once (a registration dropped).
+    wake: Arc<tokio::sync::Notify>,
+}
+
+/// Tell the Plus client whether a hosted registration is live (`plus.status`
+/// is `connected` only then, `degraded` otherwise).
+fn report_hosting(shared: &Shared) {
+    if let Some(plus) = shared.engine.plus() {
+        let live = !guard(&shared.relay.hosted).live.is_empty();
+        plus.set_hosting(if live {
+            mousse_plus_client::Hosting::Live
+        } else {
+            mousse_plus_client::Hosting::Down
+        });
+    }
+}
+
+/// A registration dropped or failed: read the fleet again and step at once,
+/// so a backup takes over without waiting for the next check.
+fn dropped(shared: &Shared, salt: &str) {
+    let mut rt = guard(&shared.relay.hosted);
+    rt.refresh = true;
+    rt.tried.insert(salt.to_owned());
+    rt.wake.notify_one();
 }
 
 fn file_path(shared: &Shared) -> std::path::PathBuf {
@@ -335,22 +384,28 @@ fn new_salt() -> String {
 }
 
 fn registration_key(shared: &Shared, salt: &str) -> Result<SoftwareKey, String> {
-    let salt = unhex(salt).map_err(|e| e.to_string())?;
-    derive_key(shared.relay.seed()?, REGISTRATION_KEY_INFO, &salt).map_err(|e| e.to_string())
+    key_from(shared.relay.seed()?, salt)
 }
 
-fn endpoints(relay: &HostedRelay) -> Vec<RelayEndpoint> {
-    relay
-        .endpoints
-        .iter()
+fn key_from(seed: &[u8; 32], salt: &str) -> Result<SoftwareKey, String> {
+    let salt = unhex(salt).map_err(|e| e.to_string())?;
+    derive_key(seed, REGISTRATION_KEY_INFO, &salt).map_err(|e| e.to_string())
+}
+
+fn parse_endpoints(list: &[String]) -> Vec<RelayEndpoint> {
+    list.iter()
         .filter_map(|e| RelayEndpoint::parse(e))
         .take(MANIFEST_ENDPOINTS_MAX)
         .collect()
 }
 
-/// The routes the hosted relays add to this host's manifest: the home
-/// relay's current handle and those still in their overlap, and a staged
-/// relay's handle.
+fn endpoints(relay: &HostedRelay) -> Vec<RelayEndpoint> {
+    parse_endpoints(&relay.endpoints)
+}
+
+/// The routes the hosted relays add to this host's manifest: the primary's
+/// and the backup's current handles and those still in their overlap, the
+/// primary first.
 pub fn manifest_routes(shared: &Shared) -> Vec<ManifestRoute> {
     let file = load(shared);
     // Another link's handles are not this one's routes (until the next
@@ -362,9 +417,15 @@ pub fn manifest_routes(shared: &Shared) -> Vec<ManifestRoute> {
             return Vec::new();
         }
     }
-    let t = now();
+    match shared.relay.seed() {
+        Ok(seed) => routes_of(seed, &file, now()),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn routes_of(seed: &[u8; 32], file: &HostedFile, t: u64) -> Vec<ManifestRoute> {
     let mut routes = Vec::new();
-    for relay in file.home.iter().chain(file.staged.iter()) {
+    for relay in file.relays() {
         let Ok(key) = identity_from_hex(&relay.relay_key) else {
             continue;
         };
@@ -381,7 +442,7 @@ pub fn manifest_routes(shared: &Shared) -> Vec<ManifestRoute> {
                 .map(|o| o.salt.clone()),
         );
         for salt in salts {
-            let Ok(reg) = registration_key(shared, &salt) else {
+            let Ok(reg) = key_from(seed, &salt) else {
                 continue;
             };
             routes.push(ManifestRoute {
@@ -395,12 +456,90 @@ pub fn manifest_routes(shared: &Shared) -> Vec<ManifestRoute> {
     routes
 }
 
+/// The fleet as last read for this link (empty while not linked or not
+/// read yet).
+pub(super) fn fleet(shared: &Shared) -> Vec<FleetRelay> {
+    let linked = shared.engine.plus().is_some_and(|p| p.is_linked());
+    match &guard(&shared.relay.hosted).fleet {
+        Some(fleet) if linked => fleet.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// Read the fleet now if it was not read yet for this link.
+pub(super) async fn read_fleet_if_missing(shared: &Shared) {
+    let Some(plus) = shared.engine.plus().cloned() else {
+        return;
+    };
+    if plus.is_linked() && guard(&shared.relay.hosted).fleet.is_none() {
+        read_fleet(shared, &plus).await;
+    }
+}
+
+/// Whether the fleet lists `endpoint` for `relay`.
+pub(super) fn fleet_lists(shared: &Shared, relay: &RelayId, endpoint: &RelayEndpoint) -> bool {
+    lists(&fleet(shared), relay, endpoint)
+}
+
+/// Whether `fleet` lists `endpoint` for `relay`: the id alone is not enough.
+fn lists(fleet: &[FleetRelay], relay: &RelayId, endpoint: &RelayEndpoint) -> bool {
+    let id = hex(&relay.0);
+    fleet
+        .iter()
+        .any(|f| f.relay == id && f.endpoints().contains(endpoint))
+}
+
+/// The relay the fleet lists `endpoint` for, if any.
+pub(super) fn fleet_relay_at(shared: &Shared, endpoint: &RelayEndpoint) -> Option<RelayId> {
+    fleet(shared)
+        .iter()
+        .find(|f| f.endpoints().contains(endpoint))
+        .and_then(|f| fixed::<32>(&f.relay).map(RelayId))
+}
+
+/// Whether `(relay, endpoint)` is one of this computer's hosted
+/// registrations (its primary or backup).
+pub(super) fn hosts_at(shared: &Shared, relay: &RelayId, endpoint: &RelayEndpoint) -> bool {
+    let id = hex(&relay.0);
+    load(shared)
+        .relays()
+        .any(|r| r.relay == id && endpoints(r).contains(endpoint))
+}
+
+/// Every endpoint the fleet and this computer's hosted registrations list
+/// for `relay`.
+pub(super) fn endpoints_of(shared: &Shared, relay: &RelayId) -> Vec<RelayEndpoint> {
+    let id = hex(&relay.0);
+    let mut all: Vec<RelayEndpoint> = fleet(shared)
+        .iter()
+        .filter(|f| f.relay == id)
+        .flat_map(FleetRelay::endpoints)
+        .collect();
+    for r in load(shared).relays().filter(|r| r.relay == id) {
+        for e in endpoints(r) {
+            if !all.contains(&e) {
+                all.push(e);
+            }
+        }
+    }
+    all
+}
+
+/// The hosted relays and their places: `(relay id hex, "primary" |
+/// "backup")`.
+pub(super) fn roles(shared: &Shared) -> Vec<(String, &'static str)> {
+    let file = load(shared);
+    file.primary
+        .iter()
+        .map(|r| (r.relay.clone(), "primary"))
+        .chain(file.backup.iter().map(|r| (r.relay.clone(), "backup")))
+        .collect()
+}
+
 /// The approved destination of a hosted relay, by id.
 pub fn destination_of(shared: &Shared, relay: &str) -> Option<String> {
-    let file = load(shared);
-    file.home
-        .iter()
-        .chain(file.staged.iter())
+    load(shared)
+        .relays()
         .find(|r| r.relay == relay)
         .and_then(|r| endpoints(r).into_iter().next())
         .map(|e| e.destination())
@@ -414,8 +553,12 @@ pub async fn run(shared: Arc<Shared>) {
     }
     let mut tick = tokio::time::interval(crate::limits::ms(limits().via_relay_check_ms()));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let wake = guard(&shared.relay.hosted).wake.clone();
     loop {
-        tick.tick().await;
+        tokio::select! {
+            _ = tick.tick() => {}
+            () = wake.notified() => {}
+        }
         let Some(plus) = shared.engine.plus().cloned() else {
             continue;
         };
@@ -452,15 +595,7 @@ async fn read_fleet(shared: &Shared, plus: &Plus) {
         Ok(list) => {
             let fleet = list
                 .into_iter()
-                .filter_map(|(key, region, endpoints)| {
-                    let key = identity_from_hex(&hex(&key)).ok()?;
-                    Some(FleetRelay {
-                        relay: hex(&RelayId::of(&key).0),
-                        relay_key: hex(key.as_bytes()),
-                        region,
-                        endpoints,
-                    })
-                })
+                .filter_map(FleetRelay::from_entry)
                 .collect();
             let mut rt = guard(&shared.relay.hosted);
             rt.fleet = Some(fleet);
@@ -488,82 +623,6 @@ fn current_endpoints(shared: &Shared, relay: &mut HostedRelay) {
     }
 }
 
-fn demote_registration(end: &RelayError, age: Duration) -> bool {
-    matches!(end, RelayError::Timeout)
-        || (age < Duration::from_secs(60)
-            && matches!(
-                end,
-                RelayError::Io(_) | RelayError::Unreachable | RelayError::Closed(None)
-            ))
-}
-
-// A successful REGISTER followed by a rapid disconnect is not a
-// healthy path. Do not overwrite a newer choice from another session.
-fn after_drop(
-    all: &[RelayEndpoint],
-    best: Option<&RelayEndpoint>,
-    used: &RelayEndpoint,
-) -> Option<RelayEndpoint> {
-    if best != Some(used) {
-        return None;
-    }
-    let index = all.iter().position(|e| e == used)?;
-    all.iter()
-        .cycle()
-        .skip(index + 1)
-        .take(all.len())
-        .find(|e| *e != used)
-        .cloned()
-}
-
-fn preferred_start(all: &[RelayEndpoint], best: Option<&RelayEndpoint>) -> usize {
-    all.iter().position(|e| Some(e) == best).unwrap_or_default()
-}
-
-// Probe only the pinned outer handshake, never a second registration.
-// Dropping hold cancels the probe with it.
-async fn probe_direct(shared: &Shared, relay: &HostedRelay, id: RelayId) {
-    loop {
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        let best = guard(&shared.relay.preferred).get(&id).cloned();
-        if best.as_ref().is_none_or(|e| e.front.is_none()) {
-            continue;
-        }
-        let mut current = relay.clone();
-        current_endpoints(shared, &mut current);
-        for direct in endpoints(&current)
-            .into_iter()
-            .filter(|e| e.front.is_none())
-        {
-            let Ok(addrs) = resolve(shared.caller.addr_policy(), &direct, false).await else {
-                continue;
-            };
-            for addr in addrs {
-                if mousse_net_io::relay::RelayLink::connect(&addr, id, super::dial_within())
-                    .await
-                    .is_ok()
-                {
-                    let mut prefs = guard(&shared.relay.preferred);
-                    if prefs.get(&id) == best.as_ref() {
-                        prefs.insert(id, direct);
-                    }
-                    break;
-                }
-            }
-        }
-    }
-}
-
-fn endpoint_order(all: &[RelayEndpoint], start: usize) -> Vec<RelayEndpoint> {
-    if all.is_empty() {
-        return Vec::new();
-    }
-    let mut ordered = all.to_vec();
-    let mid = start % ordered.len();
-    ordered.rotate_left(mid);
-    ordered
-}
-
 fn new_relay(f: &FleetRelay, t: u64) -> HostedRelay {
     HostedRelay {
         relay: f.relay.clone(),
@@ -576,7 +635,123 @@ fn new_relay(f: &FleetRelay, t: u64) -> HostedRelay {
     }
 }
 
-/// One pass: the fleet, the home relay, a move, rotation and overlaps,
+/// A relay's place in the order: lower is better.
+fn score(rtt: Duration, load_pct: u8) -> u128 {
+    rtt.as_millis().max(1) * (50 + u128::from(load_pct))
+}
+
+/// Whether a relay's registrations are up: one of its salts is live.
+/// `None` until one had a try since this start (nothing is live then).
+fn up(relay: &HostedRelay, live: &HashSet<String>, tried: &HashSet<String>) -> Option<bool> {
+    let salts = || std::iter::once(&relay.salt).chain(relay.old.iter().map(|o| &o.salt));
+    if salts().any(|s| live.contains(s)) {
+        Some(true)
+    } else if salts().any(|s| tried.contains(s)) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// What [`choose`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Chosen {
+    /// The backup took over from this primary (relay id hex).
+    promoted_from: Option<String>,
+    /// Relays to time to fill an empty place.
+    to_probe: Vec<FleetRelay>,
+}
+
+/// Keep the primary while it is listed and up; when it is not, a backup
+/// that is up takes over. A backup the fleet no longer lists goes. Says
+/// which listed relays to time for the places left empty.
+fn choose(
+    file: &mut HostedFile,
+    fleet: &[FleetRelay],
+    live: &HashSet<String>,
+    tried: &HashSet<String>,
+) -> Chosen {
+    let mut chosen = Chosen::default();
+    let listed = |r: &HostedRelay| fleet.iter().any(|f| f.relay == r.relay);
+    if file.backup.as_ref().is_some_and(|b| !listed(b)) {
+        file.backup = None;
+    }
+    if let Some(primary) = &file.primary {
+        let gone = !listed(primary) || up(primary, live, tried) == Some(false);
+        let backup_up = file
+            .backup
+            .as_ref()
+            .is_some_and(|b| up(b, live, tried) == Some(true));
+        if gone && backup_up {
+            chosen.promoted_from = Some(primary.relay.clone());
+            file.primary = file.backup.take();
+        } else if !listed(primary) {
+            file.primary = file.backup.take();
+        }
+    }
+    if file.primary.is_none() || file.backup.is_none() {
+        let taken: Vec<&str> = file.relays().map(|r| r.relay.as_str()).collect();
+        chosen.to_probe = fleet
+            .iter()
+            .filter(|f| !taken.contains(&f.relay.as_str()))
+            .take(PROBES)
+            .cloned()
+            .collect();
+    }
+    chosen
+}
+
+/// Fill the empty places from timed relays: the lowest score is primary
+/// (if that place is empty), the next the backup. A relay that did not
+/// answer is not taken.
+fn place(file: &mut HostedFile, mut timed: Vec<(FleetRelay, Duration)>, t: u64) {
+    timed.sort_by_key(|(f, rtt)| score(*rtt, f.load_pct));
+    let taken: Vec<String> = file.relays().map(|r| r.relay.clone()).collect();
+    let mut next = timed
+        .into_iter()
+        .map(|(f, _)| f)
+        .filter(|f| !taken.contains(&f.relay));
+    if file.primary.is_none() {
+        file.primary = next.next().map(|f| new_relay(&f, t));
+    }
+    if file.backup.is_none() {
+        file.backup = next.next().map(|f| new_relay(&f, t));
+    }
+}
+
+/// Time `relays` at once through the relay dialer (TCP, the pinned TLS and
+/// `RELAY_HELLO`), each within [`PROBE_WITHIN`].
+async fn probe(shared: &Shared, relays: Vec<FleetRelay>) -> Vec<(FleetRelay, Duration)> {
+    let dialer = super::dialer(shared.caller.addr_policy()).clone();
+    let mut set = tokio::task::JoinSet::new();
+    for f in relays {
+        let Some(id) = fixed::<32>(&f.relay).map(RelayId) else {
+            continue;
+        };
+        let dialer = dialer.clone();
+        set.spawn(async move {
+            let rtt = dialer
+                .probe(id, &f.endpoints(), RelayScope::Peer, PROBE_WITHIN)
+                .await;
+            (f, rtt)
+        });
+    }
+    let mut out = Vec::new();
+    while let Some(done) = set.join_next().await {
+        match done {
+            Ok((f, Ok(rtt))) => out.push((f, rtt)),
+            Ok((f, Err(e))) => applog::line(format!(
+                "hosted relays: relay {} did not answer: {}",
+                &f.relay[..8],
+                super::race_error(e).word()
+            )),
+            Err(_) => {}
+        }
+    }
+    out
+}
+
+/// One pass: the fleet, the primary and backup, rotation and overlaps,
 /// then the registrations that should run.
 async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
     let Some(endpoint) = plus.endpoint_id().map(|e| hex(&e)) else {
@@ -586,11 +761,6 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
         // A new link: the old link's registrations release and end, and
         // nothing of their runtime carries over.
         stop_all(shared);
-        {
-            let mut rt = guard(&shared.relay.hosted);
-            rt.moving = None;
-            rt.funding_waited = false;
-        }
         applog::line("hosted relays: a new Plus link, starting over");
         // The mailbox is the link's too: sync it now, not at the next poll.
         shared.engine.mail_kick();
@@ -602,157 +772,92 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
     let t = now();
     let h = limits();
     let mut file = load(shared);
-    let before = file.clone_parts();
-    let mut events = Vec::new();
-    let mut cut_over = false;
-    {
-        let mut rt = guard(&shared.relay.hosted);
-        if file.home.is_none() {
-            file.home = fleet.first().map(|f| new_relay(f, t));
-        }
-        // Keep stored endpoints and region in step with the refreshed fleet.
-        if let Some(home) = file.home.as_mut() {
-            sync_endpoints(home, &fleet);
-        }
-        if let Some(staged) = file.staged.as_mut() {
-            sync_endpoints(staged, &fleet);
-        }
-        // A move staged before a restart carries on where it was.
-        if rt.moving.is_none() {
-            if let (Some(m), Some(_)) = (&file.moving, &file.staged) {
-                if let Some(to) = fixed::<32>(&m.to) {
-                    rt.moving = Some(RelayMove::resume(
-                        h.via_relay_move_stage_secs(),
-                        to,
-                        m.since,
-                    ));
-                }
-            }
-        }
-        // The home relay left the fleet: stage the first other one.
-        if let Some(home) = &file.home {
-            let listed = fleet.iter().any(|f| f.relay == home.relay);
-            if !listed && file.staged.is_none() {
-                if let Some(next) = fleet.iter().find(|f| f.relay != home.relay) {
-                    let staged = new_relay(next, t);
-                    let mut mv = RelayMove::new(h.via_relay_move_stage_secs());
-                    let to = fixed::<32>(&staged.relay).unwrap_or_default();
-                    // Staging funds nothing (only the fund-two-relays
-                    // control's unit test asks otherwise): the home relay
-                    // is funded only once no other relay holds blocks.
-                    let _ = mv.staged(to, t);
-                    rt.moving = Some(mv);
-                    file.moving = Some(MoveRecord {
-                        to: staged.relay.clone(),
-                        since: t,
-                    });
-                    file.staged = Some(staged);
-                }
-            }
-        }
-        // Cut over when the stage ends, or at once if the old relay is gone:
-        // none of its registrations is live, and one has had a try since
-        // this start (after a restart nothing is live yet).
-        let home_gone = file.home.as_ref().is_some_and(|home| {
-            let salts = || std::iter::once(&home.salt).chain(home.old.iter().map(|o| &o.salt));
-            !salts().any(|s| rt.live.contains(s)) && salts().any(|s| rt.tried.contains(s))
-        });
-        if let (Some(home), Some(mv)) = (file.home.clone(), rt.moving.as_mut()) {
-            for action in mv.tick(t, home_gone) {
-                match action {
-                    // The old relay's handles are no longer wanted: their
-                    // registrations release what they hold (kept on disk,
-                    // so a restart now still releases it) and end.
-                    MoveAction::ReleaseOld => {}
-                    MoveAction::DropOldRoute => {
-                        if let Some(mut staged) = file.staged.take() {
-                            staged.since = t;
-                            file.home = Some(staged);
-                        }
-                        file.moving = None;
-                        cut_over = true;
-                    }
-                    MoveAction::Interrupted => {
-                        events.push(json!({"ev": "plus.relay.moving", "from": home.relay}));
-                    }
-                    // Funded once no other relay holds blocks (below).
-                    MoveAction::FundNew(_) => {}
-                    #[cfg(test)]
-                    MoveAction::Done(_) => {}
-                }
-            }
-            if cut_over {
-                rt.moving = None;
-            }
-        }
+    let before = file.clone();
+    let chosen = {
+        let rt = guard(&shared.relay.hosted);
+        choose(&mut file, &fleet, &rt.live, &rt.tried)
+    };
+    if let Some(from) = &chosen.promoted_from {
+        applog::line(format!(
+            "hosted relays: the backup takes over from relay {}",
+            &from[..from.len().min(8)]
+        ));
+    }
+    if !chosen.to_probe.is_empty() {
+        let timed = probe(shared, chosen.to_probe).await;
+        place(&mut file, timed, t);
+    }
+    // Keep stored endpoints and region in step with the refreshed fleet.
+    for relay in file.primary.iter_mut().chain(file.backup.iter_mut()) {
+        sync_endpoints(relay, &fleet);
         // Rotation, and the end of old handles' overlaps.
-        if let Some(home) = file.home.as_mut() {
-            if file.staged.is_none() && t >= home.since.saturating_add(h.handle_rotate_secs()) {
-                let old = std::mem::replace(&mut home.salt, new_salt());
-                home.old.push(OldKey {
-                    salt: old,
-                    until: t.saturating_add(h.manifest_overlap_secs()),
-                });
-                home.since = t;
-            }
-            // Overlap over: the old handle leaves the manifest; its
-            // registration releases what it holds and ends.
-            home.old.retain(|o| o.until > t);
+        if t >= relay.since.saturating_add(h.handle_rotate_secs()) {
+            let old = std::mem::replace(&mut relay.salt, new_salt());
+            relay.old.push(OldKey {
+                salt: old,
+                until: t.saturating_add(h.manifest_overlap_secs()),
+            });
+            relay.since = t;
         }
+        // Overlap over: the old handle leaves the manifest; its
+        // registration releases what it holds and ends.
+        relay.old.retain(|o| o.until > t);
     }
-    if file.clone_parts() != before {
+    if file != before {
         save(shared, &file);
-    }
-    if cut_over
-        && cfg!(debug_assertions)
-        && std::env::var("MOUSSE_HELPER_TEST_EXIT_AT_CUTOVER").as_deref() == Ok("1")
-    {
-        // Debug-build test hook: stop as a crash would, right after the
-        // cutover is on disk and before any `RELEASE` is sent.
-        applog::line("test hook: exiting at the cutover");
-        std::process::exit(0);
-    }
-    for e in events {
-        shared.event(e);
     }
     ensure_runs(shared, plus, &file);
     super::rebuild_manifest(shared);
+    report_hosting(shared);
 }
 
-impl HostedFile {
-    fn clone_parts(&self) -> (Option<HostedRelay>, Option<HostedRelay>, Option<MoveRecord>) {
-        (self.home.clone(), self.staged.clone(), self.moving.clone())
-    }
-}
-
-/// The salts a hosted run is wanted for now: the home relay's current and
-/// overlapping handles and a staged relay's.
-fn wanted_salts(file: &HostedFile) -> Vec<String> {
+/// The registrations wanted now and their roles: the primary's and the
+/// backup's current handles, and both relays' handles in their overlap.
+/// `others_hold`: a relay that is neither still holds blocks (an old
+/// primary releasing them); the primary is funded fully all the same.
+fn wanted_roles(file: &HostedFile, others_hold: bool) -> Vec<(HostedRelay, String, Role)> {
     let mut out = Vec::new();
-    if let Some(home) = &file.home {
-        out.push(home.salt.clone());
-        out.extend(home.old.iter().map(|o| o.salt.clone()));
+    for (relay, current) in file
+        .primary
+        .iter()
+        .map(|r| (r, Role::Primary))
+        .chain(file.backup.iter().map(|r| (r, Role::Backup)))
+    {
+        out.push((relay.clone(), relay.salt.clone(), current));
+        for o in &relay.old {
+            out.push((relay.clone(), o.salt.clone(), Role::Old));
+        }
     }
-    if let Some(staged) = &file.staged {
-        out.push(staged.salt.clone());
+    // Must-fail control (tests only): a promoted backup stays on one block
+    // per class while the old primary's handles still hold blocks.
+    if cfg!(mousse_control = "promotion-waits-for-release") && others_hold {
+        for (_, _, role) in out.iter_mut() {
+            if *role == Role::Primary {
+                *role = Role::Backup;
+            }
+        }
     }
     out
 }
 
 /// Start the registrations that should run and give each its role. A
-/// handle no longer wanted that still holds blocks (an old relay after a
-/// cutover, an old handle after its overlap, also from before a restart)
-/// registers to `RELEASE` them; any other run no longer wanted releases
-/// and ends. The home relay is funded only once no other relay holds
-/// blocks (A.8: one funded relay).
+/// handle no longer wanted that still holds blocks (a relay that is neither
+/// primary nor backup any more, an old handle after its overlap, also from
+/// before a restart) registers to `RELEASE` them; any other run no longer
+/// wanted releases and ends.
 fn ensure_runs(shared: &Arc<Shared>, plus: &Arc<Plus>, file: &HostedFile) {
-    let wanted_now = wanted_salts(file);
     let leases = leases_load(shared);
+    let others_hold = leases
+        .handles
+        .values()
+        .any(|e| file.relays().all(|r| r.relay != e.relay) && !live_blocks(e).is_empty());
+    let mut wanted = wanted_roles(file, others_hold);
+    let wanted_salts: Vec<String> = wanted.iter().map(|(_, s, _)| s.clone()).collect();
     // Forget handles that hold nothing and are not wanted.
     let gone: Vec<String> = leases
         .handles
         .iter()
-        .filter(|(salt, e)| !wanted_now.contains(salt) && live_blocks(e).is_empty())
+        .filter(|(salt, e)| !wanted_salts.contains(salt) && live_blocks(e).is_empty())
         .map(|(salt, _)| salt.clone())
         .collect();
     if !gone.is_empty() {
@@ -765,23 +870,8 @@ fn ensure_runs(shared: &Arc<Shared>, plus: &Arc<Plus>, file: &HostedFile) {
             }
         });
     }
-    let home_relay = file.home.as_ref().map(|h| h.relay.clone());
-    let others_hold = leases.handles.iter().any(|(salt, e)| {
-        !wanted_now.contains(salt)
-            && Some(&e.relay) != home_relay.as_ref()
-            && !live_blocks(e).is_empty()
-    });
-    {
-        let mut rt = guard(&shared.relay.hosted);
-        if rt.funding_waited && !others_hold {
-            shared.event(json!({"ev": "plus.relay.moved"}));
-        }
-        rt.funding_waited = others_hold;
-    }
-    let mut wanted: Vec<(HostedRelay, String, Role)> = Vec::new();
-    let funding_waits = others_hold;
     for (salt, e) in &leases.handles {
-        if !wanted_now.contains(salt) && !live_blocks(e).is_empty() {
+        if !wanted_salts.contains(salt) && !live_blocks(e).is_empty() {
             let relay = HostedRelay {
                 relay: e.relay.clone(),
                 relay_key: e.relay_key.clone(),
@@ -793,20 +883,6 @@ fn ensure_runs(shared: &Arc<Shared>, plus: &Arc<Plus>, file: &HostedFile) {
             };
             wanted.push((relay, salt.clone(), Role::Release));
         }
-    }
-    if let Some(home) = &file.home {
-        let role = if funding_waits {
-            Role::Unfunded
-        } else {
-            Role::Funded
-        };
-        wanted.push((home.clone(), home.salt.clone(), role));
-        for o in &home.old {
-            wanted.push((home.clone(), o.salt.clone(), Role::Unfunded));
-        }
-    }
-    if let Some(staged) = &file.staged {
-        wanted.push((staged.clone(), staged.salt.clone(), Role::Unfunded));
     }
     let mut start = Vec::new();
     {
@@ -927,8 +1003,7 @@ async fn registration(
         let Some(tk) = token.clone() else { continue };
         current_endpoints(&shared, &mut relay);
         match register(&shared, &relay, id, reg_key.clone(), tk.envelope.clone()).await {
-            Ok((link, used)) => {
-                let started = tokio::time::Instant::now();
+            Ok(registered) => {
                 wait = first_wait;
                 guard(&shared.relay.hosted).tried.insert(salt.clone());
                 let end = hold(
@@ -937,19 +1012,19 @@ async fn registration(
                     &relay,
                     &salt,
                     &key,
-                    link,
+                    registered.link,
                     &mut role,
                     &mut commands,
                     &mut token,
                 )
                 .await;
-                if demote_registration(&end, started.elapsed()) {
-                    let mut prefs = guard(&shared.relay.preferred);
-                    if let Some(next) = after_drop(&endpoints(&relay), prefs.get(&id), &used) {
-                        prefs.insert(id, next);
-                    }
-                }
+                super::dialer(shared.caller.addr_policy()).ended(
+                    &registered.target,
+                    registered.established,
+                    super::ended_by(&end),
+                );
                 applog::line(format!("hosted relay registration ended: {}", end.word()));
+                dropped(&shared, &salt);
                 if *role.borrow() == Role::Release
                     && leases_load(&shared)
                         .handles
@@ -975,9 +1050,7 @@ async fn registration(
             }
             Err(e) => {
                 applog::line(format!("hosted relay registration failed: {}", e.word()));
-                let mut rt = guard(&shared.relay.hosted);
-                rt.refresh = true;
-                rt.tried.insert(salt.clone());
+                dropped(&shared, &salt);
             }
         }
         applog::line(format!("hosted relay registration retry in {wait:?}"));
@@ -1010,97 +1083,35 @@ fn keep_token(shared: &Shared, relay: &HostedRelay, salt: &str, token: &Admissio
     });
 }
 
-fn registration_attempts(
-    ordered: &[RelayEndpoint],
-) -> std::collections::VecDeque<(usize, RelayEndpoint, bool)> {
-    let last_front = ordered.iter().rposition(|e| e.front.is_some());
-    ordered
-        .iter()
-        .cloned()
-        .enumerate()
-        .map(|(i, e)| (i, e, last_front.is_some_and(|f| i < f)))
-        .collect()
-}
-
+/// Register on a Plus relay with an admission token, racing its
+/// endpoints' addresses. A Plus relay is a peer-supplied destination for
+/// nobody: the host registers there, so only public or tailnet addresses
+/// (debug builds also take loopback).
 async fn register(
     shared: &Shared,
     relay: &HostedRelay,
     id: RelayId,
     key: Arc<RelayClientKey>,
     token: Vec<u8>,
-) -> Result<(TargetLink, RelayEndpoint), RelayError> {
+) -> Result<super::Registered, RelayError> {
     let threshold = u8::try_from(limits().plus_prefetch_percent()).unwrap_or(50);
-    let mut last = RelayError::Unreachable;
-    let all = endpoints(relay);
-    let start = preferred_start(&all, guard(&shared.relay.preferred).get(&id));
-    let ordered = endpoint_order(&all, start);
-    let mut attempts = registration_attempts(&ordered);
-    while let Some((offset, endpoint, short)) = attempts.pop_front() {
-        let mut retry_queued = false;
-        let index = (start % all.len() + offset) % all.len();
-        let path = if endpoint.front.is_some() {
-            "front"
-        } else {
-            "direct"
-        };
-        // A Plus relay is a peer-supplied destination for nobody: the host
-        // registers there, so only public or tailnet addresses (debug
-        // builds also take loopback).
-        let addrs = match resolve(shared.caller.addr_policy(), &endpoint, false).await {
-            Ok(mut a) => {
-                super::with_udp_ip(shared.caller.addr_policy(), &mut a, &all).await;
-                a
-            }
-            Err(e) => {
-                applog::line(format!(
-                    "hosted relay resolution failed on {path} endpoint {index}: {}",
-                    e.word()
-                ));
-                last = e;
-                continue;
-            }
-        };
-        for addr in addrs {
-            let proof = Proof::Hosted {
-                token: token.clone(),
-                threshold,
-            };
-            let connect = super::connect_budget(&endpoint, short);
-            match TargetLink::register_with_connect_limit(
-                &addr,
-                id,
-                key.clone(),
-                proof,
-                super::dial_within(),
-                connect,
-            )
-            .await
-            {
-                Ok(link) => {
-                    applog::line(format!(
-                        "hosted relay registration succeeded on {path} endpoint {index}"
-                    ));
-                    guard(&shared.relay.preferred).insert(id, endpoint.clone());
-                    return Ok((link.with_observe(shared.quic.puncher().is_some()), endpoint));
-                }
-                Err(e) => {
-                    if !retry_queued
-                        && connect < super::dial_within()
-                        && matches!(e, RelayError::Timeout)
-                    {
-                        attempts.push_back((offset, endpoint.clone(), false));
-                        retry_queued = true;
-                    }
-                    applog::line(format!(
-                        "hosted relay registration failed on {path} endpoint {index}: {}",
-                        e.word()
-                    ));
-                    last = e;
-                }
-            }
-        }
+    let registered = super::register_on(
+        shared,
+        id,
+        &endpoints(relay),
+        RelayScope::Peer,
+        key,
+        Proof::Hosted { token, threshold },
+    )
+    .await;
+    match &registered {
+        Ok(r) => applog::line(format!(
+            "hosted relay registration succeeded at {}",
+            r.target.addr.addr
+        )),
+        Err(e) => applog::line(format!("hosted relay registration failed: {}", e.word())),
     }
-    Err(last)
+    registered
 }
 
 fn status_entry(e: &mousse_net_core::relay::msg::LeaseStatusEntry) -> Option<StatusEntry> {
@@ -1142,6 +1153,7 @@ async fn hold(
         handle: id,
     };
     guard(&shared.relay.hosted).live.insert(salt.to_owned());
+    report_hosting(shared);
     let (events_tx, mut events) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let run = link.run(
@@ -1153,8 +1165,6 @@ async fn hold(
         h.via_relay_accept_legs() as usize,
     );
     tokio::pin!(run);
-    let probe = probe_direct(shared, relay, RelayId(reg.relay_id));
-    tokio::pin!(probe);
     let (lease_tx, lease_rx) = mpsc::unbounded_channel();
     let (lcmd_tx, mut lcmd_rx) = mpsc::unbounded_channel();
     let now_role = *role.borrow_and_update();
@@ -1189,7 +1199,7 @@ async fn hold(
     tokio::spawn(lease::run_funded(
         plus.clone(),
         reg,
-        now_role == Role::Funded,
+        now_role.funding(),
         lease::HeldBlocks { adopted, keep },
         lease_rx,
         lcmd_tx,
@@ -1209,7 +1219,6 @@ async fn hold(
     let mut done_at: Option<tokio::time::Instant> = None;
     let end = loop {
         tokio::select! {
-            _ = &mut probe => unreachable!(),
             end = &mut run => break end,
             Some(cmd) = commands.recv() => {
                 let _ = cmd_tx.send(cmd);
@@ -1258,8 +1267,9 @@ async fn hold(
             changed = role.changed(), if !role_gone => {
                 let next = if changed.is_ok() { *role.borrow_and_update() } else { Role::Release };
                 match next {
-                    Role::Funded => { let _ = lease_tx.send(RelayEvent::Funded(true)); }
-                    Role::Unfunded => { let _ = lease_tx.send(RelayEvent::Funded(false)); }
+                    Role::Primary | Role::Backup | Role::Old => {
+                        let _ = lease_tx.send(RelayEvent::Funding(next.funding()));
+                    }
                     Role::Release => {
                         if !releasing {
                             releasing = true;
@@ -1308,6 +1318,7 @@ async fn hold(
     };
     let _ = lease_tx.send(RelayEvent::Closed);
     guard(&shared.relay.hosted).live.remove(salt);
+    report_hosting(shared);
     end
 }
 
@@ -1359,6 +1370,163 @@ pub async fn from_slot(shared: &Shared, pin: &IdentityPublicKey) -> bool {
 mod tests {
     use super::*;
 
+    fn fleet_relay(n: u8, load_pct: u8) -> FleetRelay {
+        let key = SoftwareKey::from_secret_bytes(&[n; 32])
+            .unwrap()
+            .public_key();
+        FleetRelay {
+            relay: hex(&RelayId::of(&key).0),
+            relay_key: hex(key.as_bytes()),
+            region: format!("r{n}"),
+            endpoints: vec![format!("relay-{n}.example:443")],
+            load_pct,
+        }
+    }
+
+    fn set(salts: &[&str]) -> HashSet<String> {
+        salts.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn role_of(roles: &[(HostedRelay, String, Role)], salt: &str) -> Option<Role> {
+        roles.iter().find(|(_, s, _)| s == salt).map(|(_, _, r)| *r)
+    }
+
+    /// R1 at 90% load and R2 at 10%, timed the same: R2 is primary and
+    /// funded fully, R1 the backup with one block per class, and both are
+    /// in the manifest, the primary first.
+    #[test]
+    fn plus_hosted_the_less_loaded_of_two_equal_relays_is_primary_and_the_other_the_backup() {
+        let (r1, r2) = (fleet_relay(1, 90), fleet_relay(2, 10));
+        let fleet = vec![r2.clone(), r1.clone()];
+        let mut file = HostedFile::default();
+        let chosen = choose(&mut file, &fleet, &set(&[]), &set(&[]));
+        assert_eq!(chosen.to_probe, fleet);
+        let rtt = Duration::from_millis(40);
+        place(&mut file, vec![(r1.clone(), rtt), (r2.clone(), rtt)], 7);
+        let (primary, backup) = (file.primary.clone().unwrap(), file.backup.clone().unwrap());
+        assert_eq!(
+            (primary.relay.as_str(), backup.relay.as_str()),
+            (r2.relay.as_str(), r1.relay.as_str())
+        );
+        let roles = wanted_roles(&file, false);
+        assert_eq!(
+            role_of(&roles, &primary.salt).map(Role::funding),
+            Some(Funding::Full)
+        );
+        assert_eq!(
+            role_of(&roles, &backup.salt).map(Role::funding),
+            Some(Funding::Single)
+        );
+        let routes = routes_of(&[9; 32], &file, 7);
+        assert_eq!(routes.len(), 2);
+        assert_eq!(hex(&RelayId::of(&routes[0].relay_key).0), r2.relay);
+        assert_eq!(hex(&RelayId::of(&routes[1].relay_key).0), r1.relay);
+        // A lower RTT wins over a lower load only by the score.
+        let mut near = HostedFile::default();
+        place(
+            &mut near,
+            vec![(r1.clone(), Duration::from_millis(10)), (r2.clone(), rtt)],
+            7,
+        );
+        assert_eq!(near.primary.unwrap().relay, r1.relay);
+        // A relay that did not answer is not taken.
+        let mut one = HostedFile::default();
+        place(&mut one, vec![(r1.clone(), rtt)], 7);
+        assert_eq!(one.primary.unwrap().relay, r1.relay);
+        assert!(one.backup.is_none());
+    }
+
+    /// The primary's registration drops while the backup's is up: the
+    /// backup is primary at once, funded fully even while the old primary
+    /// still holds blocks, and a new backup is timed from the other listed
+    /// relays.
+    #[test]
+    fn plus_hosted_a_dropped_primary_hands_over_to_the_backup_funded_at_once() {
+        let (r1, r2, r3) = (fleet_relay(1, 90), fleet_relay(2, 10), fleet_relay(3, 50));
+        let fleet = vec![r2.clone(), r3.clone(), r1.clone()];
+        let mut file = HostedFile {
+            primary: Some(new_relay(&r2, 1)),
+            backup: Some(new_relay(&r1, 1)),
+            ..HostedFile::default()
+        };
+        let (p, b) = (file.primary.clone().unwrap(), file.backup.clone().unwrap());
+        let tried = set(&[&p.salt, &b.salt]);
+        let chosen = choose(&mut file, &fleet, &set(&[&b.salt]), &tried);
+        assert_eq!(chosen.promoted_from.as_deref(), Some(r2.relay.as_str()));
+        assert_eq!(
+            file.primary.as_ref().unwrap(),
+            &b,
+            "the same handle, now primary"
+        );
+        assert!(file.backup.is_none());
+        assert_eq!(chosen.to_probe, vec![r2.clone(), r3.clone()]);
+        let roles = wanted_roles(&file, true);
+        assert_eq!(role_of(&roles, &b.salt), Some(Role::Primary));
+        assert_eq!(role_of(&roles, &p.salt), None, "the old primary releases");
+        place(&mut file, vec![(r3.clone(), Duration::from_millis(30))], 2);
+        assert_eq!(file.backup.unwrap().relay, r3.relay);
+
+        // The primary leaves the fleet: the backup takes its place too.
+        let mut file = HostedFile {
+            primary: Some(new_relay(&r2, 1)),
+            backup: Some(new_relay(&r1, 1)),
+            ..HostedFile::default()
+        };
+        let listed = vec![r1.clone(), r3.clone()];
+        choose(&mut file, &listed, &set(&[]), &set(&[]));
+        assert_eq!(file.primary.unwrap().relay, r1.relay);
+    }
+
+    /// No flapping: a primary that is listed and up stays, whatever the
+    /// scores; one that is down stays while the backup is down too; before
+    /// any try nothing moves; a backup the fleet no longer lists goes.
+    #[test]
+    fn plus_hosted_a_listed_primary_that_is_up_is_never_moved() {
+        let (r1, r2, r3) = (fleet_relay(1, 90), fleet_relay(2, 10), fleet_relay(3, 0));
+        let fleet = vec![r3.clone(), r2.clone(), r1.clone()];
+        let start = HostedFile {
+            primary: Some(new_relay(&r1, 1)),
+            backup: Some(new_relay(&r2, 1)),
+            ..HostedFile::default()
+        };
+        let (p, b) = (
+            start.primary.clone().unwrap(),
+            start.backup.clone().unwrap(),
+        );
+        let all = set(&[&p.salt, &b.salt]);
+        // Up, with a far better relay listed: nothing changes.
+        let mut file = start.clone();
+        let chosen = choose(&mut file, &fleet, &all, &all);
+        assert_eq!((file.clone(), chosen), (start.clone(), Chosen::default()));
+        // Down, the backup down too: the primary stays.
+        let mut file = start.clone();
+        choose(&mut file, &fleet, &set(&[]), &all);
+        assert_eq!(file, start);
+        // Nothing tried yet (a start): nothing moves.
+        let mut file = start.clone();
+        choose(&mut file, &fleet, &set(&[]), &set(&[]));
+        assert_eq!(file, start);
+        // The backup leaves the fleet: it goes, and a new one is timed.
+        let mut file = start.clone();
+        let chosen = choose(&mut file, &[r1.clone(), r3.clone()], &all, &all);
+        assert_eq!(file.primary, start.primary);
+        assert!(file.backup.is_none());
+        assert_eq!(chosen.to_probe, vec![r3.clone()]);
+    }
+
+    /// A fleet relay's id beside an address the fleet does not list is not
+    /// that Mousse relay.
+    #[test]
+    fn plus_hosted_a_fleet_id_alone_does_not_make_a_mousse_relay() {
+        let r = fleet_relay(1, 0);
+        let id = RelayId(fixed::<32>(&r.relay).unwrap());
+        let listed = RelayEndpoint::parse("relay-1.example:443").unwrap();
+        let elsewhere = RelayEndpoint::parse("203.0.113.9:443").unwrap();
+        assert!(lists(std::slice::from_ref(&r), &id, &listed));
+        assert!(!lists(std::slice::from_ref(&r), &id, &elsewhere));
+        assert!(!lists(&[r], &RelayId([7; 32]), &listed));
+    }
+
     #[test]
     fn sync_endpoints_updates_matching_relay_only() {
         let mut relay = HostedRelay {
@@ -1370,81 +1538,22 @@ mod tests {
             since: 1,
             old: Vec::new(),
         };
-        let other = vec![FleetRelay {
-            relay: "ff".into(),
-            relay_key: "00".into(),
-            region: "other".into(),
-            endpoints: vec!["198.51.100.1:7443".into()],
-        }];
-        sync_endpoints(&mut relay, &other);
+        let mut other = fleet_relay(4, 0);
+        other.relay = "ff".into();
+        sync_endpoints(&mut relay, &[other]);
         assert_eq!(relay.endpoints, vec!["208.84.103.64:7443"]);
         assert_eq!(relay.region, "old");
 
-        let updated = vec![FleetRelay {
-            relay: "aa".into(),
-            relay_key: "bb".into(),
-            region: "us".into(),
-            endpoints: vec![
-                "208.84.103.64:7443".into(),
-                "wss://front.example:443/relay-a".into(),
-            ],
-        }];
-        sync_endpoints(&mut relay, &updated);
-        assert_eq!(
-            relay.endpoints,
-            vec!["208.84.103.64:7443", "wss://front.example:443/relay-a",]
-        );
+        let mut updated = fleet_relay(4, 0);
+        updated.relay = "aa".into();
+        updated.region = "us".into();
+        updated.endpoints = vec!["208.84.103.64:7443".into(), "r.example:443".into()];
+        sync_endpoints(&mut relay, std::slice::from_ref(&updated));
+        assert_eq!(relay.endpoints, vec!["208.84.103.64:7443", "r.example:443"]);
         assert_eq!(relay.region, "us");
 
-        let empty = vec![FleetRelay {
-            relay: "aa".into(),
-            relay_key: "bb".into(),
-            region: "us".into(),
-            endpoints: Vec::new(),
-        }];
-        sync_endpoints(&mut relay, &empty);
-        assert_eq!(
-            relay.endpoints,
-            vec!["208.84.103.64:7443", "wss://front.example:443/relay-a",]
-        );
-    }
-
-    #[test]
-    fn idle_timeout_demotes_even_an_established_registration() {
-        assert!(demote_registration(
-            &RelayError::Timeout,
-            Duration::from_secs(61)
-        ));
-        assert!(!demote_registration(
-            &RelayError::Unreachable,
-            Duration::from_secs(61)
-        ));
-    }
-
-    #[test]
-    fn endpoint_order_rotates_starting_endpoint() {
-        let direct = RelayEndpoint::parse("208.84.103.64:7443").unwrap();
-        let front = RelayEndpoint::parse("wss://front.example:443/relay-a").unwrap();
-        let all = vec![direct.clone(), front.clone()];
-        assert_eq!(
-            after_drop(&all, Some(&direct), &direct),
-            Some(front.clone())
-        );
-        assert_eq!(after_drop(&all, Some(&front), &direct), None);
-        assert_eq!(after_drop(&all[..1], Some(&direct), &direct), None);
-        assert_eq!(preferred_start(&all, Some(&front)), 1);
-        assert_eq!(preferred_start(&all[..1], Some(&front)), 0);
-        assert_eq!(preferred_start(&all, None), 0);
-        let mut attempts = registration_attempts(&all);
-        let (i, endpoint, short) = attempts.pop_front().unwrap();
-        assert!(short);
-        attempts.push_back((i, endpoint, false));
-        assert_eq!(attempts.pop_front(), Some((1, front.clone(), false)));
-        assert_eq!(attempts.pop_front(), Some((0, direct.clone(), false)));
-        assert!(!registration_attempts(&endpoint_order(&all, 1))[1].2);
-        assert_eq!(endpoint_order(&all, 0), vec![direct.clone(), front.clone()]);
-        assert_eq!(endpoint_order(&all, 1), vec![front.clone(), direct.clone()]);
-        assert_eq!(endpoint_order(&all, 2), vec![direct, front]);
-        assert!(endpoint_order(&[], 3).is_empty());
+        updated.endpoints = Vec::new();
+        sync_endpoints(&mut relay, &[updated]);
+        assert_eq!(relay.endpoints, vec!["208.84.103.64:7443", "r.example:443"]);
     }
 }

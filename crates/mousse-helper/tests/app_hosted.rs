@@ -1,11 +1,12 @@
 //! Phase 4 end to end: a real helper with `MOUSSE_NET_PLUS_URL` on real
 //! hosted `mousse-relay`s, with the Plus test stand-ins (test fixtures, on
-//! loopback; no real account). The helper reads the fleet, registers its
-//! handle with an admission token, presents and prefetches lease blocks as
-//! `LEASE_STATUS` says, rotates its handle with an overlap and releases the
-//! old one, moves to another relay releasing the old relay's blocks before
-//! the new relay is funded, and a caller that was offline through a
-//! rotation finds the new route in its directory slot.
+//! loopback; no real account). The helper reads the fleet, takes the less
+//! loaded of two equally near relays as primary and the other as backup,
+//! registers its handles with admission tokens, presents and prefetches
+//! lease blocks as `LEASE_STATUS` says, hands over to the backup at once
+//! when the primary stops, rotates its handle with an overlap and releases
+//! the old one, and a caller that was offline through a rotation finds the
+//! new route in its directory slot.
 //!
 //! The check cell `phase4.helper-plus` runs these with the rest of the
 //! Plus client's tests (`cargo test -p mousse-helper plus`).
@@ -274,43 +275,146 @@ fn plus_hosted_handles_rotate_with_an_overlap_and_the_old_handle_releases_its_bl
     assert!(fleet.leases_on(0).iter().any(|l| l.1 == new && !l.3));
 }
 
+/// The host's `hosted.json`: its primary and backup relays.
+fn hosted_file(end: &Endpoint) -> Value {
+    std::fs::read(end.dir.join("hosted.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(Value::Null)
+}
+
+fn relay_hex(fleet: &Fleet, i: usize) -> String {
+    fleet.relays[i]
+        .id
+        .0
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Plus lists two equally near relays: relay 0 at 90% load and relay 1 at
+/// 10%. Relay 1 is primary and relay 0 the backup, both admitted, funded
+/// and in the manifest a caller gets. When relay 1 stops, relay 0 takes
+/// over at once, still funded, and the caller reaches the host through it.
 #[test]
-fn plus_hosted_a_move_releases_the_old_relay_before_the_new_one_is_funded() {
-    let fleet = Fleet::start(2);
-    let stage = [("VIA_RELAY_MOVE_STAGE_SECS", "0")];
-    let (a_end, mut a, _b_end, mut b, seq) = funded_pair(
-        &fleet,
-        "hmv",
-        true,
-        &stage,
+fn plus_hosted_the_less_loaded_relay_is_primary_and_the_backup_takes_over_when_it_stops() {
+    let mut fleet = Fleet::start(2);
+    fleet.list_loaded(&[(1, 10), (0, 90)]);
+    let a_end = Endpoint::init("hpba");
+    let b_end = Endpoint::init("hpbb");
+    let url = fleet.plus.url();
+    let mut a = app(&a_end, "hostA", &url, false, &[]);
+    link(&mut a, &fleet);
+    fleet.until("a handle admitted on each relay", |f| {
+        f.handles_on(0).len() == 1 && f.handles_on(1).len() == 1
+    });
+    fleet.until("blocks of both classes on each relay", |f| {
+        (0..2).all(|i| {
+            let l = f.leases_on(i);
+            l.iter().any(|x| x.2 == 0) && l.iter().any(|x| x.2 == 1)
+        })
+    });
+    let hosted = hosted_file(&a_end);
+    assert_eq!(hosted["primary"]["relay"], relay_hex(&fleet, 1), "{hosted}");
+    assert_eq!(hosted["backup"]["relay"], relay_hex(&fleet, 0), "{hosted}");
+    // Both relays are in the manifest the caller gets.
+    let mut b = app(&b_end, "peerB", &url, false, &[]);
+    let host = a.identity.clone();
+    pair_and_allow(
+        &mut a,
+        &mut b,
         &[fleet.destination(0), fleet.destination(1)],
     );
-    let host = a.identity.clone();
-    // Plus lists only relay 1 now; A reads the fleet again within the hour.
-    fleet.list(&[1]);
-    a.call("test.clock", json!({"advance_secs": 3_600}));
-    fleet.until("a handle admitted on relay 1", |f| {
-        f.handles_on(1).len() == 1
-    });
-    // The cutover: relay 0's blocks are released (final at the relay, then
-    // at Plus), and only then does relay 1 get blocks.
-    fleet.until("relay 0's blocks final", |f| {
-        f.leases_on(0).iter().all(|l| l.3)
-    });
-    fleet.until("blocks on relay 1", |f| !f.leases_on(1).is_empty());
-    let first_new = fleet.leases_on(1).len();
-    assert!(first_new >= 1);
-    // The old route left the manifest; the caller reaches A through relay 1.
-    wait_sequence_above(&mut b, &host, seq);
+    let routes = peer_of(&mut b, &host)["relay"]["routes"].clone();
+    for i in 0..2 {
+        assert!(
+            routes
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["relay"] == relay_hex(&fleet, i) && r["from"] == "manifest"),
+            "relay {i} not in the manifest: {routes}"
+        );
+    }
+    // Relay 1 stops: relay 0 is primary at once.
+    fleet.stop_relay(1);
+    let start = Instant::now();
+    while hosted_file(&a_end)["primary"]["relay"] != relay_hex(&fleet, 0) {
+        assert!(start.elapsed() < WAIT, "the backup never took over");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        fleet.leases_on(0).iter().any(|l| !l.3),
+        "relay 0 still funded"
+    );
+    // A moves to a port B does not know: the caller reaches it on relay 0.
     a.kill();
-    let mut _a = app(&a_end, "hostA", &fleet.plus.url(), true, &stage);
+    let _a = app(&a_end, "hostA", &url, false, &[]);
     let up = dial_up(&mut b, &host);
     assert_eq!(up["route"]["kind"], "relay", "{up}");
-    assert_eq!(
-        up["route"]["destination"].as_str().unwrap_or_default(),
-        fleet.destination(1),
-        "{up}"
+    assert_eq!(up["route"]["relay"], relay_hex(&fleet, 0), "{up}");
+}
+
+/// Both computers are linked: the host's hosted relay is a Mousse relay to
+/// the caller too. Its routes, approvals and paths show only the relay's
+/// opaque key, never an address, and the caller's relay ops take the key.
+#[test]
+fn plus_hosted_mousse_relay_routes_show_no_address_and_ops_take_the_key() {
+    let fleet = Fleet::start(1);
+    let a_end = Endpoint::init("hmka");
+    let b_end = Endpoint::init("hmkb");
+    let url = fleet.plus.url();
+    let mut a = app(&a_end, "hostA", &url, false, &[]);
+    link(&mut a, &fleet);
+    fleet.until("a handle admitted on relay 0", |f| {
+        !f.handles_on(0).is_empty()
+    });
+    let mut b = app(&b_end, "peerB", &url, false, &[]);
+    link(&mut b, &fleet);
+    let key = format!("mousse-relay:{}", relay_hex(&fleet, 0));
+    let address = fleet.relays[0].addr.to_string();
+    let host = a.identity.clone();
+    pair_and_allow(&mut a, &mut b, std::slice::from_ref(&key));
+    let peer = peer_of(&mut b, &host);
+    let routes = peer["relay"]["routes"].as_array().unwrap().clone();
+    let mine: Vec<&Value> = routes
+        .iter()
+        .filter(|r| r["destination"] == key.as_str())
+        .collect();
+    assert_eq!(mine.len(), 1, "{peer}");
+    assert_eq!(mine[0]["relay_kind"], "mousse", "{peer}");
+    assert_eq!(mine[0]["approved"], true, "{peer}");
+    assert!(!peer.to_string().contains(&address), "{peer}");
+    let approvals = b.call("approvals.list", json!({"identity": host}));
+    assert!(!approvals.to_string().contains(&address), "{approvals}");
+    // Through the relay: both sides name it by its key.
+    a.kill();
+    let a = app(&a_end, "hostA", &url, false, &[]);
+    let up = dial_up(&mut b, &host);
+    assert_eq!(up["route"]["relay_kind"], "mousse", "{up}");
+    assert_eq!(up["route"]["destination"], key.as_str(), "{up}");
+    let inbound = a.event("conn.up", |m| {
+        m["dir"] == "in" && m["route"]["kind"] == "relay"
+    });
+    assert_eq!(inbound["route"]["relay_kind"], "mousse", "{inbound}");
+    assert_eq!(inbound["route"]["destination"], key.as_str(), "{inbound}");
+    // The caller's ops take the key.
+    let off = b.call(
+        "peer.relay.disallow",
+        json!({"identity": host, "destination": key}),
     );
+    assert_eq!(off["changed"], true, "{off}");
+    let peer = peer_of(&mut b, &host);
+    assert!(peer["relay"]["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["destination"] == key.as_str() && r["approved"] == false));
+    let on = b.call(
+        "peer.relay.allow",
+        json!({"identity": host, "destination": key}),
+    );
+    assert_eq!(on["changed"], true, "{on}");
 }
 
 #[test]
@@ -346,77 +450,6 @@ fn mailbox_an_offline_caller_finds_the_rotated_route_in_its_directory_slot() {
         sequence(&mut b, &host) > seq,
         "the slot's manifest was kept"
     );
-}
-
-#[test]
-fn plus_hosted_a_restart_within_the_stage_still_cuts_over() {
-    let fleet = Fleet::start(2);
-    let stage = [("VIA_RELAY_MOVE_STAGE_SECS", "86400")];
-    let a_end = Endpoint::init("hrsa");
-    let mut a = funded_host(&fleet, &a_end, &manual_clock(), &stage);
-    // Relay 0 leaves the fleet: relay 1 is staged.
-    fleet.list(&[1]);
-    a.call("test.clock", json!({"advance_secs": 3_600}));
-    fleet.until("relay 1 staged", |f| f.handles_on(1).len() == 1);
-    assert!(
-        fleet.leases_on(1).is_empty(),
-        "a staged relay is not funded"
-    );
-    // A restart within the stage window (the clock starts again from now).
-    a.kill();
-    let mut a = app_raw(&a_end, "hostA", &fleet.plus.url(), &manual_clock(), &stage);
-    // Still within the stage: no cutover. Relay 0 keeps its blocks and
-    // relay 1 is not funded.
-    a.call("test.clock", json!({"advance_secs": 7_200}));
-    let until = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < until {
-        assert!(
-            fleet.leases_on(0).iter().any(|l| !l.3),
-            "relay 0 released within the stage"
-        );
-        assert!(
-            fleet.leases_on(1).is_empty(),
-            "relay 1 funded within the stage"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    // The stage ends.
-    a.call("test.clock", json!({"advance_secs": 86_400}));
-    // The cutover still comes: relay 0's blocks, from before the restart,
-    // are released, and then relay 1 is funded.
-    fleet.until("relay 0's blocks final", |f| {
-        f.leases_on(0).iter().all(|l| l.3)
-    });
-    fleet.until("blocks on relay 1", |f| !f.leases_on(1).is_empty());
-}
-
-// The exit hook is in debug builds only.
-#[cfg(debug_assertions)]
-#[test]
-fn plus_hosted_a_crash_just_after_the_cutover_still_releases_the_old_relay_first() {
-    let fleet = Fleet::start(2);
-    let stage = [("VIA_RELAY_MOVE_STAGE_SECS", "0")];
-    let a_end = Endpoint::init("hcca");
-    let hooked = [
-        ("MOUSSE_HELPER_MANUAL_CLOCK", Path::new("1")),
-        ("MOUSSE_HELPER_TEST_EXIT_AT_CUTOVER", Path::new("1")),
-    ];
-    let mut a = funded_host(&fleet, &a_end, &hooked, &stage);
-    fleet.list(&[1]);
-    a.call("test.clock", json!({"advance_secs": 3_600}));
-    // The helper stops right after the cutover is on disk, before any
-    // RELEASE: relay 0 still holds its blocks.
-    assert!(a.exit_within(WAIT).is_some(), "the cutover never came");
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(fleet.leases_on(0).iter().any(|l| !l.3));
-    assert!(fleet.leases_on(1).is_empty());
-    // After the restart the old relay's blocks are released first; only
-    // then is relay 1 funded.
-    let _a = app_raw(&a_end, "hostA", &fleet.plus.url(), &manual_clock(), &stage);
-    fleet.until("relay 0's blocks final", |f| {
-        f.leases_on(0).iter().all(|l| l.3)
-    });
-    fleet.until("blocks on relay 1", |f| !f.leases_on(1).is_empty());
 }
 
 #[test]

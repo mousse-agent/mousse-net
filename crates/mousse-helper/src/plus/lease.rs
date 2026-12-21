@@ -74,10 +74,20 @@ pub struct Book {
     refill_deadline_ms: u64,
     not_before_retry_ms: u64,
     classes: [ClassBook; 2],
-    /// Plus funds only the newest handle on the one funded relay (A.8): an
-    /// older handle, or a staged relay, keeps what it holds and asks for
-    /// nothing.
-    funded: bool,
+    funding: Funding,
+}
+
+/// How much a handle asks Plus for (A.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Funding {
+    /// The primary relay's current handle: a block per class, and the next
+    /// one once the current one passes the threshold.
+    Full,
+    /// The backup relay's current handle: a block per class when it holds
+    /// none, never a prefetch, so taking over costs no wait.
+    Single,
+    /// An older handle: keeps what it holds and asks for nothing.
+    Nothing,
 }
 
 fn idx(class: Class) -> usize {
@@ -105,13 +115,13 @@ impl Book {
             refill_deadline_ms,
             not_before_retry_ms,
             classes: Default::default(),
-            funded: true,
+            funding: Funding::Full,
         }
     }
 
-    /// Whether this handle asks Plus for blocks.
-    pub fn set_funded(&mut self, funded: bool) {
-        self.funded = funded;
+    /// How much this handle asks Plus for.
+    pub fn set_funding(&mut self, funding: Funding) {
+        self.funding = funding;
     }
 
     /// Blocks this handle held before a restart or a dropped registration,
@@ -149,13 +159,14 @@ impl Book {
     /// or the current one passed the threshold and none is pending.
     pub fn wants(&self, class: Class) -> bool {
         let c = &self.classes[idx(class)];
-        if !self.funded || c.requesting_since.is_some() || c.retry.is_some() {
+        if self.funding == Funding::Nothing || c.requesting_since.is_some() || c.retry.is_some() {
             return false;
         }
         match (&c.current, &c.pending) {
             (None, None) => true,
             (Some(cur), None) => {
-                cfg!(not(mousse_control = "no-prefetch"))
+                self.funding == Funding::Full
+                    && cfg!(not(mousse_control = "no-prefetch"))
                     && cur.used.saturating_mul(100) >= cur.block.bytes.saturating_mul(self.percent)
             }
             // A pending block becomes current when the current one ends.
@@ -425,11 +436,12 @@ pub enum RelayEvent {
     Status(Vec<StatusEntry>),
     /// The registration ended.
     Closed,
-    /// Ask Plus for blocks (`true`), or stop asking and keep what is held:
-    /// a newer handle or another relay is funded now (A.8).
-    Funded(bool),
+    /// How much to ask Plus for from now: a backup promoted to primary, or
+    /// a handle a newer one replaced (A.8).
+    Funding(Funding),
     /// `RELEASE` every held block and end: the handle is no longer used
-    /// (the end of a rotation overlap, or a relay move's cutover, §B.10).
+    /// (the end of a rotation overlap, or a relay that is neither primary
+    /// nor backup any more, §B.10).
     ReleaseAll,
 }
 
@@ -468,7 +480,17 @@ pub async fn run(
         adopted: Vec::new(),
         keep: Box::new(|_| {}),
     };
-    run_funded(plus, reg, true, held, relay, commands, events, clock).await
+    run_funded(
+        plus,
+        reg,
+        Funding::Full,
+        held,
+        relay,
+        commands,
+        events,
+        clock,
+    )
+    .await
 }
 
 /// What a driver starts with and where it keeps its blocks: the blocks of
@@ -481,13 +503,13 @@ pub struct HeldBlocks {
     pub keep: Box<dyn Fn(Vec<Vec<u8>>) + Send + Sync>,
 }
 
-/// [`run`], starting funded or not (a staged relay, an older handle), with
-/// the blocks held before.
+/// [`run`], starting with `funding` (a backup, an older handle), with the
+/// blocks held before.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_funded(
     plus: Arc<Plus>,
     reg: Registration,
-    funded: bool,
+    funding: Funding,
     held: HeldBlocks,
     mut relay: mpsc::UnboundedReceiver<RelayEvent>,
     commands: mpsc::UnboundedSender<RelayCommand>,
@@ -498,7 +520,7 @@ pub async fn run_funded(
         return;
     };
     let mut book = Book::new();
-    book.set_funded(funded);
+    book.set_funding(funding);
     book.adopt(held.adopted);
     let mut kept = book.held_envelopes();
     (held.keep)(kept.clone());
@@ -547,8 +569,8 @@ pub async fn run_funded(
         tokio::select! {
             ev = relay.recv() => match ev {
                 Some(RelayEvent::Status(entries)) => actions = book.on_status(&entries, now_ms),
-                Some(RelayEvent::Funded(funded)) => {
-                    book.set_funded(funded);
+                Some(RelayEvent::Funding(funding)) => {
+                    book.set_funding(funding);
                     actions = [Class::Interactive, Class::Bulk]
                         .into_iter()
                         .filter(|c| book.wants(*c))
@@ -673,6 +695,26 @@ mod tests {
         let out = b.on_status(&[status(Class::Bulk, 2, 600, 1000, 1)], 60);
         assert!(out.contains(&Action::Request(Class::Bulk)));
         assert_eq!(b.held_ids(), vec![[2; 16]]);
+    }
+
+    /// A backup holds one block per class: asked for when it holds none,
+    /// never at the threshold. Taking over as primary prefetches again; an
+    /// older handle asks for nothing.
+    #[test]
+    fn a_backup_asks_for_one_block_per_class_and_never_prefetches() {
+        let mut b = Book::with(50, 5_000, 1_000);
+        b.set_funding(Funding::Single);
+        assert!(b.wants(Class::Interactive) && b.wants(Class::Bulk));
+        b.on_block(block(Class::Bulk, 1, 1000, 10_000), 0);
+        let out = b.on_status(&[status(Class::Bulk, 1, 900, 1000, 1)], 10);
+        assert!(!out.contains(&Action::Request(Class::Bulk)), "no prefetch");
+        b.set_funding(Funding::Full);
+        assert!(b.wants(Class::Bulk), "the primary prefetches");
+        b.set_funding(Funding::Nothing);
+        assert!(!b.wants(Class::Bulk) && !b.wants(Class::Interactive));
+        b.set_funding(Funding::Single);
+        b.on_status(&[status(Class::Bulk, 1, 1000, 1000, 2)], 20);
+        assert!(b.wants(Class::Bulk), "spent: the next one");
     }
 
     #[test]

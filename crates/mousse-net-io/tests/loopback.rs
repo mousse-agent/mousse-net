@@ -1377,4 +1377,3 @@ async fn local_reset_ends_reader_and_releases_bot_slot_on_close() {
     assert_eq!(admission.bot_streams(), 0);
     host.stop().await;
 }
-

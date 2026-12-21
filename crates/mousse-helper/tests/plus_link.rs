@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use common::plus_standin::{PlusStandIn, ReturnLinks};
 use common::*;
-use serde_json::json;
+use serde_json::{json, Value};
 
 /// What the website approval of a started link goes by: its browser URL
 /// for a return link, else its user code.
@@ -40,6 +40,14 @@ fn plus_app(end: &Endpoint, url: &str) -> App {
     app
 }
 
+/// Linked: Plus answers (with or without a live hosted relay) or not.
+fn linked(status: &Value) -> bool {
+    matches!(
+        status["state"].as_str(),
+        Some("connected" | "degraded" | "offline")
+    )
+}
+
 #[test]
 fn plus_sign_in_with_a_typed_code_survives_a_lost_poll_answer() {
     let standin = PlusStandIn::start();
@@ -47,7 +55,7 @@ fn plus_sign_in_with_a_typed_code_survives_a_lost_poll_answer() {
     let mut app = plus_app(&end, &standin.url());
     let status = app.call("plus.status", json!({}));
     assert_eq!(status["configured"], true);
-    assert_eq!(status["linked"], false);
+    assert_eq!(status["state"], "unlinked");
 
     // The typed path: Plus gives no browser URL.
     standin.set_return_links(ReturnLinks::NoBrowserUrl);
@@ -68,7 +76,7 @@ fn plus_sign_in_with_a_typed_code_survives_a_lost_poll_answer() {
         states.iter().filter(|s| **s == 1).count() >= 2,
         "the approved answer was lost and asked again: {states:?}"
     );
-    let status = app.event("plus.status", |m| m["linked"] == true);
+    let status = app.event("plus.status", linked);
     assert_eq!(status["account"]["plan"], "active");
     assert!(status["usage"]["bulk"]["available"].as_u64().unwrap() > 0);
 
@@ -76,7 +84,7 @@ fn plus_sign_in_with_a_typed_code_survives_a_lost_poll_answer() {
     drop(app);
     let other = PlusStandIn::start();
     let mut app = plus_app(&end, &other.url());
-    assert_eq!(app.call("plus.status", json!({}))["linked"], false);
+    assert_eq!(app.call("plus.status", json!({}))["state"], "unlinked");
 }
 
 #[test]
@@ -87,7 +95,7 @@ fn plus_status_is_shown_from_disk_while_plus_is_down() {
     let mut app = plus_app(&end, &url);
     let link = app.call("plus.link.start", json!({}));
     standin.approve(&approval(&link)).unwrap();
-    app.event("plus.status", |m| m["linked"] == true);
+    app.event("plus.status", linked);
     drop(app);
     drop(standin);
     // Same origin, nothing listening: the stored account answers at once.
@@ -95,12 +103,12 @@ fn plus_status_is_shown_from_disk_while_plus_is_down() {
     let started = std::time::Instant::now();
     let status = app.call("plus.status", json!({}));
     assert!(started.elapsed() < Duration::from_secs(2));
-    assert_eq!(status["linked"], true);
+    assert!(linked(&status), "{status}");
     assert_eq!(status["account"]["plan"], "active");
     let reply = app.request("plus.refresh", json!({}));
     assert_eq!(reply["error"], "unreachable");
-    let reach = app.event("plus.reach", |m| m["reachable"] == false);
-    assert!(reach["since"].as_u64().is_some());
+    let offline = app.event("plus.state", |m| m["state"] == "offline");
+    assert!(offline["since"].as_u64().is_some(), "{offline}");
 }
 
 #[test]
@@ -111,7 +119,7 @@ fn plus_link_denied_or_unknown_ends_the_poll() {
     let link = app.call("plus.link.start", json!({}));
     standin.deny(link["user_code"].as_str().unwrap());
     app.event("plus.link", |m| m["state"] == "denied");
-    assert_eq!(app.call("plus.status", json!({}))["linked"], false);
+    assert_eq!(app.call("plus.status", json!({}))["state"], "unlinked");
     // A link Plus no longer knows (lost in a restore): start again.
     app.call("plus.link.start", json!({}));
     standin.fail_next("/v1/link/poll", "not_found", 404, None);
@@ -159,7 +167,7 @@ fn plus_sign_in_through_the_browser_with_a_returned_or_pasted_code() {
     assert!(standin.approve(browser).is_some());
     let done = app.event("plus.link", |m| m["state"] == "approved");
     assert_eq!(done["linked_account"], "ana@example.com");
-    let status = app.event("plus.status", |m| m["linked"] == true);
+    let status = app.event("plus.status", linked);
     assert_eq!(status["linked_account"], "ana@example.com");
     // The listener is gone with the link.
     let authority = target
@@ -200,7 +208,7 @@ fn plus_sign_in_through_the_browser_with_a_returned_or_pasted_code() {
         assert!(started.elapsed() < Duration::from_secs(20), "not approved");
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert_eq!(app.call("plus.status", json!({}))["linked"], true);
+    assert!(linked(&app.call("plus.status", json!({}))));
 
     // The verifiers appear only in `browser_url` of the start reply and of
     // `plus.status`: in no other reply or event and in no log line.

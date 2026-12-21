@@ -21,6 +21,8 @@
 //! - [`discovery`]: mDNS with a rotating random instance name.
 //! - [`watch`]: interface changes and wakes, for the caller to redial.
 //! - [`limits`]: every limit, its default and allowed range.
+//! - [`pool`]: racing several addresses of one thing, Happy Eyeballs style,
+//!   and remembering which ones work.
 //! - [`relay`]: calling, joining and registering through a relay.
 // Only `private` (the Windows security calls) may use unsafe code.
 #![deny(unsafe_code)]
@@ -38,6 +40,7 @@ pub mod host;
 pub mod keystore;
 pub mod limits;
 pub mod pipe;
+pub mod pool;
 pub mod preauth;
 pub mod private;
 #[cfg(feature = "quic")]

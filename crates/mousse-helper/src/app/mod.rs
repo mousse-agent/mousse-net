@@ -69,6 +69,7 @@ use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::PriorityClass;
 use mousse_net_core::ErrorCode;
 use mousse_net_io::pipe::{LocalRoute, RouteKind};
+use mousse_net_io::pool::Ended;
 use mousse_net_io::store::{hex, short_id, PeerStore};
 use mousse_net_io::{
     Caller, CloseReason, Connection, HelloSeen, Host, HostEvent, ListenerKind, MuxStream, NetError,
@@ -313,6 +314,8 @@ struct PathPublication {
     routes: Option<RouteFence>,
     network: Option<u64>,
     via: Option<mousse_net_core::relay_endpoint::RelayRoute>,
+    /// The relay address that won the race, and when it was ready.
+    reached: Option<(mousse_net_io::relay::RelayTarget, tokio::time::Instant)>,
     last_route: Option<LocalRoute>,
 }
 
@@ -331,6 +334,9 @@ struct ConnEntry {
     callback_ready: bool,
     /// Outbound through a relay: the route, for its bulk companion.
     via: Option<mousse_net_core::relay_endpoint::RelayRoute>,
+    /// Outbound through a relay: the address that won the race and when it
+    /// was ready, so the relay dialer hears how the path ended.
+    reached: Option<(mousse_net_io::relay::RelayTarget, tokio::time::Instant)>,
     /// The class of its route as `conn.up` named it (`lan`, `tailnet`, ...).
     class: Option<String>,
     /// The exact route it was dialled on, as `conn.up` named it (`address`,
@@ -1017,6 +1023,7 @@ impl Shared {
                 caller_opened: false,
                 callback_ready: false,
                 via: path.via,
+                reached: path.reached,
                 class: fields
                     .pointer("/route/class")
                     .and_then(Value::as_str)
@@ -1139,6 +1146,14 @@ impl Shared {
                 });
             }
             self.keep.kick(paths::Kick::PathLost(entry.identity));
+            if let Some((target, established)) = &entry.reached {
+                let how = match reason {
+                    CloseReason::Io(_) | CloseReason::Unresponsive => Ended::Failed,
+                    CloseReason::PipeClosed => Ended::Dropped,
+                    CloseReason::Local(_) | CloseReason::Peer(_) => Ended::Closed,
+                };
+                relay::dialer(self.caller.addr_policy()).ended(target, *established, how);
+            }
             if entry.via.is_some() {
                 let shared = self.clone();
                 tokio::spawn(async move { relay::drop_companion(&shared, no).await });
@@ -2180,14 +2195,7 @@ async fn conn_task(shared: Arc<Shared>, no: u64, conn: Arc<Connection>, inbound:
         test_hold("MOUSSE_HELPER_TEST_DOWN_HOLD_MS").await;
         reason
     };
-    let recovery = async {
-        if !inbound {
-            relay::probe_outbound(&shared, no, conn.peer()).await;
-        }
-        std::future::pending::<()>().await
-    };
     let reason = tokio::select! {
-        () = recovery => unreachable!(),
         () = accept => CloseReason::PipeClosed,
         reason = closed => reason,
     };

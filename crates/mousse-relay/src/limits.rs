@@ -102,7 +102,7 @@ mod tests {
         .is_ok());
         for (bad, says) in [
             (
-                ("MOUSSE_NET_RELAY_CONNECTIONS_PER_IP", "257"),
+                ("MOUSSE_NET_RELAY_CONNECTIONS_PER_IP", "65537"),
                 "out of range",
             ),
             (
@@ -123,6 +123,21 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(err.contains("do not agree"), "{err}");
+    }
+
+    #[test]
+    fn connections_per_ip_rises_up_to_max_connections() {
+        let l = from_vars(vars(&[
+            ("MOUSSE_NET_RELAY_CONNECTIONS_PER_IP", "2000"),
+            ("MOUSSE_NET_RELAY_MAX_CONNECTIONS", "2000"),
+        ]))
+        .unwrap();
+        assert_eq!(l.connections_per_ip(), 2_000);
+        let err = from_vars(vars(&[("MOUSSE_NET_RELAY_CONNECTIONS_PER_IP", "2000")])).unwrap_err();
+        assert!(
+            err.contains("do not agree") && err.contains("RELAY_MAX_CONNECTIONS"),
+            "{err}"
+        );
     }
 
     #[test]

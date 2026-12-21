@@ -42,7 +42,6 @@
 //! on an established link. Everything Plus serves is checked here; nothing
 //! it says adds trust on its own.
 
-use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -57,14 +56,14 @@ use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::manifest::{Envelope, Manifest};
 use mousse_net_core::pairmail;
 use mousse_net_core::relay::{close, Class, RefuseReason, RelayClientKey};
-use mousse_net_core::relay_endpoint::{EndpointHost, RelayEndpoint, RelayRoute};
+use mousse_net_core::relay_endpoint::RelayRoute;
 use mousse_net_core::time::UnixTime;
 use mousse_net_io::caller::Caller;
 use mousse_net_io::clock::Clock;
 use mousse_net_io::conn::{CloseReason, Connection};
 use mousse_net_io::limits::Limits;
-use mousse_net_io::pipe::{AddrClass, AddrPolicy};
-use mousse_net_io::relay::{dial_call, RelayAddr, RelayError};
+use mousse_net_io::pool::{Ended, Failure as Attempt, RaceError};
+use mousse_net_io::relay::{dial_call, relay_failure, RelayDialer, RelayError, RelayScope};
 use mousse_net_io::rng::random_bytes;
 use mousse_net_io::store::{hex, short_id, unhex, write_atomic, write_atomic_checked};
 use mousse_net_io::{NetError, SharedSigner};
@@ -1074,132 +1073,112 @@ impl ComputerAccess {
             .collect()
     }
 
-    /// Dial the computer through its relay routes in turn with the per-pair
+    /// Dial the computer through its relay routes with the per-pair
     /// caller key, and connect as `caller` (this device's identity), pinned
-    /// to the computer; returns once the computer has let it in. The whole
-    /// dial, name lookups included, ends within `within`, and by the time
-    /// the list runs out. Only `public` and `tailnet` relay addresses are
+    /// to the computer; returns once the computer has let it in. `dialer`
+    /// (one per process) races every address of every route, each up to
+    /// the peer TLS pinned to the computer; the first through is admitted,
+    /// and if that fails for a reason other than the computer's own answer,
+    /// the rest race again. The whole dial, name lookups included, ends
+    /// within `within`. Only `public` and `tailnet` relay addresses are
     /// dialled (§7.3). Nothing is dialled once [`ComputerAccess::usable`]
     /// fails, and a connection made as it stopped holding is closed. Apps
     /// with their own route handling use [`ComputerAccess::routes`] and
     /// [`ComputerAccess::caller_key`] instead.
-    pub async fn dial(&self, caller: &Caller, within: Duration) -> Result<Connection, DialError> {
+    pub async fn dial(
+        &self,
+        dialer: &RelayDialer,
+        caller: &Caller,
+        within: Duration,
+    ) -> Result<Connection, DialError> {
         let left = self.left()?;
         let deadline = tokio::time::Instant::now() + within.min(left);
-        let policy = AddrPolicy::for_build().unwrap_or_else(|_| AddrPolicy::release());
-        let attempt = async {
-            let mut last = DialError::Unreachable("no relay route".into());
-            for route in self.routes() {
-                let addrs = match resolve(&policy, &route.endpoint).await {
-                    Ok(a) => a,
-                    Err(e) => {
-                        last = DialError::Unreachable(e);
-                        continue;
-                    }
-                };
-                for addr in addrs {
-                    self.usable()?;
-                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    let pipe = match dial_call(
-                        &addr,
-                        route.relay,
-                        route.handle,
-                        &self.caller,
-                        Class::Interactive,
-                        left,
-                    )
-                    .await
-                    {
-                        Ok(pipe) => pipe,
-                        Err(e) => {
-                            last = DialError::from_relay(&e);
-                            continue;
-                        }
-                    };
-                    match caller.dial(pipe, self.pin).await {
-                        Ok(conn) => return Ok(conn),
-                        Err(e) => {
-                            last = DialError::from_net(&e);
-                            if last.is_computer_answer() {
-                                return Err(last);
+        let budget = |now: tokio::time::Instant| deadline.saturating_duration_since(now);
+        let mut targets = dialer
+            .targets(
+                &self.routes(),
+                RelayScope::Peer,
+                budget(tokio::time::Instant::now()),
+            )
+            .await;
+        if targets.is_empty() {
+            return Err(DialError::Unreachable("no relay route".into()));
+        }
+        let mut last = DialError::Unreachable("no relay route".into());
+        while !targets.is_empty() {
+            self.usable()?;
+            let raced = dialer
+                .race_targets(
+                    targets.clone(),
+                    budget(tokio::time::Instant::now()),
+                    |t, by| async move {
+                        self.usable().map_err(Attempt::Final)?;
+                        let left = by.saturating_duration_since(tokio::time::Instant::now());
+                        let pipe = dial_call(
+                            &t.addr,
+                            t.route.relay,
+                            t.route.handle,
+                            &self.caller,
+                            Class::Interactive,
+                            left,
+                        )
+                        .await
+                        .map_err(|e| match relay_failure(e) {
+                            Attempt::Target(e) => Attempt::Target(DialError::from_relay(&e)),
+                            Attempt::Answer(e) | Attempt::Final(e) => {
+                                Attempt::Answer(DialError::from_relay(&e))
                             }
-                        }
+                        })?;
+                        caller
+                            .step1(pipe, self.pin)
+                            .await
+                            .map_err(|e| answer(DialError::from_net(&e)))
+                    },
+                )
+                .await;
+            let won = match raced {
+                Ok(won) => won,
+                Err(RaceError::Stopped { error, .. }) => return Err(error),
+                // Any other failure once the time is spent is the time
+                // running out.
+                Err(e) if e.timed_out() || tokio::time::Instant::now() >= deadline => {
+                    return Err(DialError::Timeout)
+                }
+                Err(e) => return Err(e.last().cloned().unwrap_or(last)),
+            };
+            let left = budget(tokio::time::Instant::now());
+            match tokio::time::timeout(left, caller.dial_passed(won.conn)).await {
+                Err(_) => return Err(DialError::Timeout),
+                Ok(Ok(conn)) => {
+                    if let Err(e) = self.usable() {
+                        conn.close(ErrorCode::GrantRevoked);
+                        return Err(e);
                     }
+                    return Ok(conn);
+                }
+                Ok(Err(e)) => {
+                    let e = DialError::from_net(&e);
+                    if e.is_computer_answer() {
+                        return Err(e);
+                    }
+                    dialer.ended(&won.target, won.established, Ended::Failed);
+                    targets.retain(|t| *t != won.target);
+                    last = e;
                 }
             }
-            Err(last)
-        };
-        let conn = match tokio::time::timeout_at(deadline, attempt).await {
-            Ok(Ok(conn)) => conn,
-            // The computer's own answer stands; any other failure once the
-            // time is spent is the time running out.
-            Ok(Err(e)) if e.is_computer_answer() => return Err(e),
-            Ok(Err(_)) | Err(_) if tokio::time::Instant::now() >= deadline => {
-                return Err(DialError::Timeout)
-            }
-            Ok(Err(e)) => return Err(e),
-            Err(_) => return Err(DialError::Timeout),
-        };
-        if let Err(e) = self.usable() {
-            conn.close(ErrorCode::GrantRevoked);
-            return Err(e);
         }
-        Ok(conn)
+        Err(last)
     }
 }
 
-/// Whether a relay address of `class` may be dialled for an account
-/// computer: `public` or `tailnet` only (§7.3), so a manifest cannot point
-/// the phone at its LAN. Debug builds also take loopback, for tests on one
-/// computer.
-fn relay_class_ok(class: AddrClass, loopback: bool) -> bool {
-    match class {
-        AddrClass::Public | AddrClass::Tailnet => true,
-        AddrClass::Lan => loopback && cfg!(debug_assertions),
-        AddrClass::Forbidden => false,
+/// The computer's own answer ends the race; anything else lets the other
+/// routes go on.
+fn answer(e: DialError) -> Attempt<DialError> {
+    if e.is_computer_answer() {
+        Attempt::Final(e)
+    } else {
+        Attempt::Answer(e)
     }
-}
-
-async fn resolve(policy: &AddrPolicy, endpoint: &RelayEndpoint) -> Result<Vec<RelayAddr>, String> {
-    let (name, addrs): (Option<String>, Vec<SocketAddr>) = match &endpoint.host {
-        EndpointHost::Dns(name) => (
-            Some(name.clone()),
-            tokio::net::lookup_host((name.as_str(), endpoint.port))
-                .await
-                .map_err(|e| e.to_string())?
-                .collect(),
-        ),
-        _ => (
-            None,
-            vec![SocketAddr::new(
-                endpoint
-                    .host_text()
-                    .trim_matches(|c| c == '[' || c == ']')
-                    .parse::<IpAddr>()
-                    .map_err(|e| e.to_string())?,
-                endpoint.port,
-            )],
-        ),
-    };
-    let out: Vec<RelayAddr> = addrs
-        .into_iter()
-        .filter(|addr| {
-            relay_class_ok(
-                policy.class_of(*addr),
-                addr.ip().to_canonical().is_loopback(),
-            )
-        })
-        .map(|addr| RelayAddr {
-            addr,
-            name: name.clone(),
-            front: endpoint.front.clone(),
-            udp_ip: None,
-        })
-        .collect();
-    if out.is_empty() {
-        return Err("no relay address that may be dialled".into());
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

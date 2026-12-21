@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use super::http::{Origin, Response, Transport, TransportError};
+use super::http::{Origin, Replay, Response, Transport, TransportError};
 use super::link_return;
 use super::proto::{
     self, AdmissionToken, Answer, BadAnswer, Block, Class, ClassCode, PlusError, PlusSigner,
@@ -361,21 +361,56 @@ impl LinkState {
             Self::SignedOut
         }
     }
-
-    /// The name `plus.status` gives this state (`link_state`).
-    fn name(&self) -> &'static str {
-        match self {
-            Self::SignedOut => "signed_out",
-            Self::Linking => "linking",
-            Self::Linked(_) => "linked",
-            Self::Revoked => "revoked",
-        }
-    }
 }
 
 struct Link {
     gen: u64,
     state: LinkState,
+}
+
+/// Where this endpoint stands with Plus (`plus.status` `state`, and the
+/// `plus.state` event).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlusState {
+    /// Not linked to Plus.
+    Unlinked,
+    /// A link was started and waits for the person to finish it.
+    Linking,
+    /// Linked, the latest Plus request got an answer, and a hosted relay
+    /// registration is live where this endpoint keeps them.
+    Connected,
+    /// Linked and Plus answers, but no hosted relay registration is live.
+    Degraded,
+    /// Linked, and Plus has not answered since `since` (Unix seconds).
+    Offline {
+        /// When Plus stopped answering.
+        since: u64,
+    },
+}
+
+impl PlusState {
+    /// The name `plus.status` gives it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Unlinked => "unlinked",
+            Self::Linking => "linking",
+            Self::Connected => "connected",
+            Self::Degraded => "degraded",
+            Self::Offline { .. } => "offline",
+        }
+    }
+}
+
+/// Whether this endpoint keeps hosted relay registrations (a computer
+/// does, a phone does not), and whether one is live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hosting {
+    /// No hosted relays here: being linked and answered is connected.
+    Unused,
+    /// A hosted relay registration is live.
+    Live,
+    /// Hosted relays apply, and none is live.
+    Down,
 }
 
 #[derive(Clone)]
@@ -452,6 +487,11 @@ pub struct Plus {
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     /// Plus could not be reached since this time (Unix seconds).
     outage: Mutex<Option<u64>>,
+    /// Whether this endpoint keeps hosted relay registrations, and whether
+    /// one is live ([`Plus::set_hosting`]).
+    hosting: Mutex<Hosting>,
+    /// The last state `plus.state` told.
+    told: Mutex<Option<PlusState>>,
     /// The account kind a new link declares (account trust, API 1.1).
     link_kind: Mutex<Option<u64>>,
     /// Told before the link changes (approval, unlink, a forgotten link).
@@ -535,7 +575,9 @@ pub fn lease_key(relay: &[u8; 32], boot: &[u8; 16], handle: &[u8; 32], class: Cl
 impl Plus {
     /// The client for the endpoint in `dir` (its folder), or `None` when
     /// no Plus URL is set (`MOUSSE_NET_PLUS_URL` in the helper). Reads
-    /// nothing from the network.
+    /// nothing from the network. Every request looks the Plus host up with
+    /// `resolver` ([`crate::system_resolver`] outside tests) and races its
+    /// addresses.
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         url: Option<&str>,
@@ -545,28 +587,12 @@ impl Plus {
         settings: Settings,
         log: Log,
         events: mpsc::UnboundedSender<Json>,
-    ) -> Result<Option<Arc<Self>>, String> {
-        Self::open_with_front(url, None, dir, clock, keys, settings, log, events)
-    }
-
-    /// As [`Self::open`], with an optional WebSocket front URL for falling
-    /// back when direct TCP/TLS to Plus fails during connect/handshake.
-    #[allow(clippy::too_many_arguments)]
-    pub fn open_with_front(
-        url: Option<&str>,
-        front_url: Option<&str>,
-        dir: &Path,
-        clock: Arc<dyn Clock>,
-        keys: Box<dyn PlusKeyStore>,
-        settings: Settings,
-        log: Log,
-        events: mpsc::UnboundedSender<Json>,
+        resolver: Arc<dyn crate::Resolver>,
     ) -> Result<Option<Arc<Self>>, String> {
         let Some(url) = url else {
             return Ok(None);
         };
-        let front = front_url.map(crate::http::FrontUrl::parse).transpose()?;
-        let mut transport = Transport::new_with_front(Origin::parse(url)?, &settings, front)?;
+        let mut transport = Transport::new(Origin::parse(url)?, &settings, resolver)?;
         transport.log = log.clone();
         let plus = Arc::new(Self {
             dir: dir.to_path_buf(),
@@ -587,6 +613,8 @@ impl Plus {
             closed: std::sync::atomic::AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
             outage: Mutex::new(None),
+            hosting: Mutex::new(Hosting::Unused),
+            told: Mutex::new(None),
             link_kind: Mutex::new(None),
             link_hook: Mutex::new(None),
             link_mutation: Mutex::new(()),
@@ -600,6 +628,8 @@ impl Plus {
         });
         plus.link
             .send_modify(|link| link.state = LinkState::from_file(&plus.load()));
+        // `plus.state` tells changes from here on.
+        *plus.told.lock().unwrap_or_else(|e| e.into_inner()) = Some(plus.state());
         Ok(Some(plus))
     }
 
@@ -876,6 +906,52 @@ impl Plus {
             link.gen = link.gen.checked_add(1).expect("link generation exhausted");
             link.state = state;
         });
+        self.tell_state();
+    }
+
+    /// Where this endpoint stands with Plus now.
+    pub fn state(&self) -> PlusState {
+        let linking = match &self.link.borrow().state {
+            LinkState::Linked(_) => false,
+            LinkState::Linking => true,
+            LinkState::SignedOut | LinkState::Revoked => return PlusState::Unlinked,
+        };
+        if linking {
+            return PlusState::Linking;
+        }
+        if let Some(since) = *self.outage.lock().unwrap_or_else(|e| e.into_inner()) {
+            return PlusState::Offline { since };
+        }
+        match *self.hosting.lock().unwrap_or_else(|e| e.into_inner()) {
+            Hosting::Down => PlusState::Degraded,
+            Hosting::Unused | Hosting::Live => PlusState::Connected,
+        }
+    }
+
+    /// Hosted relays apply here and one is live (`true`) or none is.
+    pub fn set_hosting(&self, hosting: Hosting) {
+        let changed = {
+            let mut h = self.hosting.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *h, hosting) != hosting
+        };
+        if changed {
+            self.tell_state();
+        }
+    }
+
+    /// `plus.state` with the whole status, when the state changed.
+    fn tell_state(&self) {
+        let state = self.state();
+        {
+            let mut told = self.told.lock().unwrap_or_else(|e| e.into_inner());
+            if *told == Some(state) {
+                return;
+            }
+            *told = Some(state);
+        }
+        let mut event = self.status();
+        event["ev"] = json!("plus.state");
+        self.event(event);
     }
 
     fn clear_link(&self, rotate: bool) -> Result<(), Failure> {
@@ -944,21 +1020,15 @@ impl Plus {
     }
 
     fn note_reached(&self, reached: bool) {
-        let mut outage = self.outage.lock().unwrap_or_else(|e| e.into_inner());
-        match (reached, outage.is_some()) {
-            (true, true) => {
-                *outage = None;
-                drop(outage);
-                self.event(json!({"ev": "plus.reach", "reachable": true}));
+        {
+            let mut outage = self.outage.lock().unwrap_or_else(|e| e.into_inner());
+            match (reached, outage.is_some()) {
+                (true, true) => *outage = None,
+                (false, false) => *outage = Some(self.now()),
+                _ => return,
             }
-            (false, false) => {
-                let since = self.now();
-                *outage = Some(since);
-                drop(outage);
-                self.event(json!({"ev": "plus.reach", "reachable": false, "since": since}));
-            }
-            _ => {}
         }
+        self.tell_state();
     }
 
     fn event(&self, value: Json) {
@@ -971,8 +1041,10 @@ impl Plus {
         path: &str,
         body: Option<&[u8]>,
         auth: Option<&str>,
+        replay: Replay,
     ) -> Result<Answer, Failure> {
-        self.call_at(path, body, auth, 0, Duration::ZERO).await
+        self.call_at(path, body, auth, 0, Duration::ZERO, replay)
+            .await
     }
 
     /// [`Plus::call`] at API minor `minor`, with `extra` time for a
@@ -984,13 +1056,16 @@ impl Plus {
         auth: Option<&str>,
         minor: u32,
         extra: Duration,
+        replay: Replay,
     ) -> Result<Answer, Failure> {
-        self.call_gated(path, body, auth, minor, extra, None).await
+        self.call_gated(path, body, auth, minor, extra, None, replay)
+            .await
     }
 
     /// [`Plus::call_at`] with a transport gate (asked right before the
     /// request is written); a withdrawn request is `NotLinked` and says
     /// nothing about whether Plus can be reached.
+    #[allow(clippy::too_many_arguments)]
     async fn call_gated(
         &self,
         path: &str,
@@ -999,10 +1074,11 @@ impl Plus {
         minor: u32,
         extra: Duration,
         gate: Option<crate::http::Gate<'_>>,
+        replay: Replay,
     ) -> Result<Answer, Failure> {
         let response = self
             .transport
-            .request_gated(path, body, auth, minor, extra, gate)
+            .request_gated(path, body, auth, minor, extra, gate, replay)
             .await;
         if matches!(response, Err(TransportError::Withdrawn)) {
             return Err(Failure::NotLinked);
@@ -1108,6 +1184,7 @@ impl Plus {
                 0,
                 Duration::ZERO,
                 Some(gate),
+                Replay::Never,
             )
             .await?;
         Ok((answer.text(1)?.into(), answer.uint(2)?))
@@ -1190,8 +1267,13 @@ impl Plus {
         }
     }
 
-    async fn bearer(&self, path: &str, body: Option<&[u8]>) -> Result<Answer, Failure> {
-        self.bearer_at(path, body, 0, Duration::ZERO).await
+    async fn bearer(
+        &self,
+        path: &str,
+        body: Option<&[u8]>,
+        replay: Replay,
+    ) -> Result<Answer, Failure> {
+        self.bearer_at(path, body, 0, Duration::ZERO, replay).await
     }
 
     /// [`Plus::bearer`] at API minor `minor`, with `extra` time for a
@@ -1203,8 +1285,10 @@ impl Plus {
         body: Option<&[u8]>,
         minor: u32,
         extra: Duration,
+        replay: Replay,
     ) -> Result<Answer, Failure> {
-        self.bearer_bound(path, body, minor, extra, None).await
+        self.bearer_bound(path, body, minor, extra, None, replay)
+            .await
     }
 
     /// [`Plus::bearer_at`], bound (when `bound` is given) to one endpoint
@@ -1219,6 +1303,7 @@ impl Plus {
         minor: u32,
         extra: Duration,
         bound: Option<([u8; 16], &(dyn Fn() -> bool + Sync))>,
+        replay: Replay,
     ) -> Result<Answer, Failure> {
         let (binding, linked) = self.linked()?;
         let open = || {
@@ -1236,7 +1321,7 @@ impl Plus {
             }
             let auth = format!("Bearer {token}");
             let answer = self
-                .call_gated(path, body, Some(&auth), minor, extra, Some(&open))
+                .call_gated(path, body, Some(&auth), minor, extra, Some(&open), replay)
                 .await;
             if !self.holds(binding) {
                 return Err(Failure::NotLinked);
@@ -1259,12 +1344,14 @@ impl Plus {
     pub fn status(&self) -> Json {
         let file = self.load();
         let linked = self.is_linked() && file.endpoint_id.is_some() && !file.revoked;
-        let outage = *self.outage.lock().unwrap_or_else(|e| e.into_inner());
-        let link_state = self.link.borrow().state.name();
+        let state = self.state();
         json!({
             "url": self.origin(),
-            "linked": linked,
-            "link_state": link_state,
+            "state": state.name(),
+            "since": match state {
+                PlusState::Offline { since } => Some(since),
+                _ => None,
+            },
             "link": file.link.as_ref().map(|l| json!({
                 "user_code": l.user_code,
                 "verify_url": l.verify_url,
@@ -1276,7 +1363,6 @@ impl Plus {
             "account": linked.then_some(file.account).flatten(),
             "usage": linked.then_some(file.usage).flatten(),
             "fetched_at": if linked { file.fetched_at } else { 0 },
-            "unreachable_since": outage,
             "profile": linked.then_some(file.profile).flatten(),
         })
     }
@@ -1409,7 +1495,14 @@ impl Plus {
         if let Some(kind) = kind {
             let body = proto::link_start(plus_key, platform, Some(kind), returning);
             match self
-                .call_at("/v1/link/start", Some(&body), None, 1, Duration::ZERO)
+                .call_at(
+                    "/v1/link/start",
+                    Some(&body),
+                    None,
+                    1,
+                    Duration::ZERO,
+                    Replay::Never,
+                )
                 .await
             {
                 Err(e) if e.is_unsupported() => {}
@@ -1417,7 +1510,8 @@ impl Plus {
             }
         }
         let body = proto::link_start(plus_key, platform, None, returning);
-        self.call("/v1/link/start", Some(&body), None).await
+        self.call("/v1/link/start", Some(&body), None, Replay::Never)
+            .await
     }
 
     /// Key 6 of a `link/start` answer, the browser URL: `https://`, or
@@ -1853,7 +1947,7 @@ impl Plus {
             let mut early = false;
             let open = || !self.is_closed() && self.link.borrow().gen == gen;
             let answer = tokio::select! {
-                answer = self.call_gated("/v1/link/poll", Some(&body), None, 0, Duration::ZERO, Some(&open)) => answer,
+                answer = self.call_gated("/v1/link/poll", Some(&body), None, 0, Duration::ZERO, Some(&open), Replay::Never) => answer,
                 () = self.wait_for_link(|link| link.gen != gen) => continue,
             };
             if !open() {
@@ -2098,10 +2192,10 @@ impl Plus {
         let still = || self.holds(binding);
         let bound = Some((binding.endpoint, &still as _));
         let account = self
-            .bearer_bound("/v1/account", None, 0, Duration::ZERO, bound)
+            .bearer_bound("/v1/account", None, 0, Duration::ZERO, bound, Replay::Safe)
             .await?;
         let usage = self
-            .bearer_bound("/v1/usage", None, 0, Duration::ZERO, bound)
+            .bearer_bound("/v1/usage", None, 0, Duration::ZERO, bound, Replay::Safe)
             .await?;
         let account = json!({
             "plan": match account.opt_uint(1) {
@@ -2184,7 +2278,7 @@ impl Plus {
             // Must-fail control: rely on the remote unlink and keep local state.
             let body = proto::unlink_request(&random_bytes::<16>());
             return self
-                .bearer("/v1/endpoint/unlink", Some(&body))
+                .bearer("/v1/endpoint/unlink", Some(&body), Replay::Safe)
                 .await
                 .map(|_| ());
         }
@@ -2261,6 +2355,7 @@ impl Plus {
                     0,
                     Duration::ZERO,
                     Some(&open),
+                    Replay::Safe,
                 )
                 .await
                 .map_err(Failure::Transport)?;
@@ -2344,6 +2439,7 @@ impl Plus {
                 0,
                 Duration::ZERO,
                 Some((start.endpoint, &still)),
+                Replay::Safe,
             )
             .await?;
         let profile = proto::Profile::from_answer(&answer)?;
@@ -2449,13 +2545,17 @@ impl Plus {
                 suggestion: None,
             });
         }
-        let answer = self.bearer(&proto::username_check_path(name), None).await?;
+        let answer = self
+            .bearer(&proto::username_check_path(name), None, Replay::Safe)
+            .await?;
         Ok(proto::UsernameCheck::from_answer(&answer)?)
     }
 
     /// `GET /v1/avatars/defaults`: the pictures a profile may pick by id.
     pub async fn avatar_defaults(&self) -> Result<Vec<proto::AvatarDefault>, Failure> {
-        let answer = self.bearer(proto::AVATAR_DEFAULTS_PATH, None).await?;
+        let answer = self
+            .bearer(proto::AVATAR_DEFAULTS_PATH, None, Replay::Safe)
+            .await?;
         Ok(proto::AvatarDefaults::from_answer(&answer)?.defaults)
     }
 
@@ -2537,13 +2637,9 @@ impl Plus {
 
     /// The fleet (`GET /v1/relays`): `(identity key, region, endpoints)`.
     /// An entry whose key is not 65 bytes is skipped.
-    pub async fn relays(&self) -> Result<Vec<(Vec<u8>, String, Vec<String>)>, Failure> {
-        let answer = self.bearer("/v1/relays", None).await?;
-        Ok(proto::FleetAnswer::from_answer(&answer)?
-            .relays
-            .into_iter()
-            .map(|r| (r.identity_key.to_vec(), r.region, r.endpoints))
-            .collect())
+    pub async fn relays(&self) -> Result<Vec<proto::FleetEntry>, Failure> {
+        let answer = self.bearer("/v1/relays", None, Replay::Safe).await?;
+        Ok(proto::FleetAnswer::from_answer(&answer)?.relays)
     }
 
     /// An admission token for `registration`'s handle on `relay_id`. The
@@ -2572,6 +2668,7 @@ impl Plus {
                 0,
                 Duration::ZERO,
                 Some((binding.endpoint, &still)),
+                Replay::Safe,
             )
             .await?;
         let token = AdmissionToken::parse(&answer.bytes(1)?)?;
@@ -2630,6 +2727,7 @@ impl Plus {
                 0,
                 Duration::ZERO,
                 Some((binding.endpoint, &still)),
+                Replay::Safe,
             )
             .await?;
         let block = Block::parse(&answer.bytes(1)?)?;
@@ -2706,9 +2804,15 @@ impl Plus {
         self.endpoint_id().is_some()
     }
 
-    /// A bearer `POST` for the directory and mailbox (E-L3).
-    pub async fn post_bearer(&self, path: &str, body: &[u8]) -> Result<Answer, Failure> {
-        self.bearer(path, Some(body)).await
+    /// A bearer `POST` for the directory and mailbox (E-L3); `replay` says
+    /// whether it may be sent again on another Plus address once written.
+    pub async fn post_bearer(
+        &self,
+        path: &str,
+        body: &[u8],
+        replay: Replay,
+    ) -> Result<Answer, Failure> {
+        self.bearer(path, Some(body), replay).await
     }
 
     /// [`Plus::post_bearer`] for `endpoint` only, while `still` holds: the
@@ -2723,10 +2827,18 @@ impl Plus {
         endpoint: [u8; 16],
         path: &str,
         body: &[u8],
+        replay: Replay,
         still: &(dyn Fn() -> bool + Sync),
     ) -> Result<Answer, Failure> {
-        self.bearer_bound(path, Some(body), 0, Duration::ZERO, Some((endpoint, still)))
-            .await
+        self.bearer_bound(
+            path,
+            Some(body),
+            0,
+            Duration::ZERO,
+            Some((endpoint, still)),
+            replay,
+        )
+        .await
     }
 
     /// A bearer `POST` of `body` to `path` at API minor `minor`, for the
@@ -2758,6 +2870,7 @@ impl Plus {
                     minor,
                     Duration::ZERO,
                     Some(gate),
+                    Replay::Never,
                 )
                 .await;
             if !open() || matches!(response, Err(TransportError::Withdrawn)) {
@@ -2775,7 +2888,7 @@ impl Plus {
 
     /// An anonymous `POST` (directory reads).
     pub async fn post_anonymous(&self, path: &str, body: &[u8]) -> Result<Answer, Failure> {
-        self.call(path, Some(body), None).await
+        self.call(path, Some(body), None, Replay::Safe).await
     }
 
     /// A `POST` with a deposit token.
@@ -2786,7 +2899,8 @@ impl Plus {
         token: &[u8; 32],
     ) -> Result<Answer, Failure> {
         let auth = format!("Deposit {}", base64url(token));
-        self.call(path, Some(body), Some(&auth)).await
+        self.call(path, Some(body), Some(&auth), Replay::Never)
+            .await
     }
 }
 
@@ -2983,6 +3097,7 @@ mod tests {
             settings,
             crate::no_log(),
             tx,
+            crate::system_resolver(),
         )
         .unwrap()
         .unwrap();
@@ -3040,6 +3155,7 @@ mod tests {
             settings,
             crate::no_log(),
             tx,
+            crate::system_resolver(),
         )
         .unwrap()
         .unwrap();
@@ -3068,20 +3184,20 @@ mod tests {
         let mut other = me;
         other[0] ^= 1;
         let r = plus
-            .post_bearer_for(other, "/v1/dir/list", &list, &always)
+            .post_bearer_for(other, "/v1/dir/list", &list, Replay::Safe, &always)
             .await;
         assert!(matches!(r, Err(Failure::NotLinked)), "{:?}", r.err());
         assert_eq!(standin.request_count("/v1/token"), tokens);
         assert_eq!(standin.request_count("/v1/dir/list"), 0);
         // Its own endpoint: sent.
-        plus.post_bearer_for(me, "/v1/dir/list", &list, &always)
+        plus.post_bearer_for(me, "/v1/dir/list", &list, Replay::Safe, &always)
             .await
             .unwrap();
         assert_eq!(standin.request_count("/v1/dir/list"), 1);
         // The fence gone before the call: nothing sent.
         let never = || false;
         let r = plus
-            .post_bearer_for(me, "/v1/dir/list", &list, &never)
+            .post_bearer_for(me, "/v1/dir/list", &list, Replay::Safe, &never)
             .await;
         assert!(matches!(r, Err(Failure::NotLinked)), "{:?}", r.err());
         assert_eq!(standin.request_count("/v1/dir/list"), 1);
@@ -3102,7 +3218,9 @@ mod tests {
         // Open for the first request's three looks (before and after its
         // token, and at write time), closed from the renewal on.
         let once = || asked.fetch_add(1, Ordering::SeqCst) < 3;
-        let r = plus.post_bearer_for(me, "/v1/dir/list", &list, &once).await;
+        let r = plus
+            .post_bearer_for(me, "/v1/dir/list", &list, Replay::Safe, &once)
+            .await;
         assert!(r.is_err());
         assert_eq!(standin.request_count("/v1/dir/list"), 2);
         let _ = fs::remove_dir_all(&dir);
@@ -3142,6 +3260,7 @@ mod tests {
             },
             crate::no_log(),
             tx,
+            crate::system_resolver(),
         )
         .unwrap()
         .unwrap();
@@ -3205,6 +3324,7 @@ mod tests {
             },
             crate::no_log(),
             tx,
+            crate::system_resolver(),
         )
         .unwrap()
         .unwrap();
@@ -3279,6 +3399,7 @@ mod tests {
             settings,
             crate::no_log(),
             tx,
+            crate::system_resolver(),
         )
         .unwrap()
         .unwrap();
@@ -3809,6 +3930,7 @@ mod tests {
                 },
                 crate::no_log(),
                 tx,
+                crate::system_resolver(),
             )
             .unwrap()
             .unwrap()
@@ -4568,6 +4690,7 @@ mod tests {
                 Settings::default(),
                 crate::no_log(),
                 tx,
+                crate::system_resolver(),
             )
             .unwrap()
             .unwrap();

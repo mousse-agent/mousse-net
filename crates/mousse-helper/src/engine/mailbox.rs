@@ -41,6 +41,7 @@ use super::Engine;
 use crate::applog;
 use crate::plus::proto::{map, DEPOSIT_TOKENS_MAX, DIR_ENTRY_MAX, MAIL_ENVELOPE_MAX};
 use crate::plus::{Failure, Plus};
+use mousse_plus_client::Replay;
 
 /// The host's mailbox state, in the endpoint's folder.
 pub const MAILBOX_FILE: &str = "mailbox.json";
@@ -258,7 +259,10 @@ impl HostMail {
             (3, Value::Uint(sequence)),
             (4, Value::Array(set)),
         ]);
-        match plus.post_bearer("/v1/inbox/put", &body).await {
+        match plus
+            .post_bearer("/v1/inbox/put", &body, Replay::Never)
+            .await
+        {
             Ok(_) => {}
             // A restore can leave Plus with an older sequence than ours,
             // or ours older than Plus's after a lost save: move past it.
@@ -320,11 +324,16 @@ impl HostMail {
                 (4, Value::Bytes(sealed.clone())),
             ])
         };
-        match plus.post_bearer("/v1/dir/put", &put(version)).await {
+        match plus
+            .post_bearer("/v1/dir/put", &put(version), Replay::Never)
+            .await
+        {
             Ok(_) => {}
             Err(Failure::Plus(e)) if e.code == "conflict" => {
                 // A write Plus lost or kept (A.13): read the stored version.
-                let listed = plus.post_bearer("/v1/dir/list", &map(vec![])).await?;
+                let listed = plus
+                    .post_bearer("/v1/dir/list", &map(vec![]), Replay::Safe)
+                    .await?;
                 let current = listed
                     .maps(1)?
                     .into_iter()
@@ -332,7 +341,8 @@ impl HostMail {
                     .and_then(|s| s.opt_uint(2))
                     .unwrap_or(0);
                 version = current + 1;
-                plus.post_bearer("/v1/dir/put", &put(version)).await?;
+                plus.post_bearer("/v1/dir/put", &put(version), Replay::Never)
+                    .await?;
             }
             Err(e) => return Err(e),
         }
@@ -370,8 +380,12 @@ impl HostMail {
         };
         for (grant, slot) in gone {
             let Ok(id) = unhex(&slot) else { continue };
-            plus.post_bearer("/v1/dir/delete", &map(vec![(1, Value::Bytes(id))]))
-                .await?;
+            plus.post_bearer(
+                "/v1/dir/delete",
+                &map(vec![(1, Value::Bytes(id))]),
+                Replay::Never,
+            )
+            .await?;
             let _l = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut file = load(&self.path)?;
             file.slots.remove(&grant);
@@ -406,7 +420,9 @@ impl HostMail {
             if let Some(a) = after {
                 body.push((2, Value::Uint(a)));
             }
-            let page = plus.post_bearer("/v1/inbox/fetch", &map(body)).await?;
+            let page = plus
+                .post_bearer("/v1/inbox/fetch", &map(body), Replay::Safe)
+                .await?;
             let messages = page.maps(1)?;
             if messages.is_empty() {
                 return Ok(acked);
@@ -458,12 +474,14 @@ impl HostMail {
             }
             if !ids.is_empty() {
                 acked += ids.len();
+                // Acking the same message ids again changes nothing.
                 plus.post_bearer(
                     "/v1/inbox/ack",
                     &map(vec![
                         (1, Value::Bytes(inbox.to_vec())),
                         (2, Value::Array(ids)),
                     ]),
+                    Replay::Safe,
                 )
                 .await?;
             }

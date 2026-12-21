@@ -1237,13 +1237,6 @@ fn relay_hint_vectors() -> J {
         format!("relay://relay.example:443/+{}/{handle}", &id[1..]),
         format!("relay:relay.example:443/{id}/{handle}"),
         format!("relay://relay.example:443/{id}/{handle}{}", "a".repeat(200)),
-        format!("relay+wss://front.example:443/relay-a/{id}/{handle}"),
-        format!("relay+wss://Front.Example:8443/r.1~_-/{id}/{handle}"),
-        format!("relay+wss://203.0.113.5:443/relay-a/{id}/{handle}"),
-        format!("relay+wss://front.example:443/{id}/{handle}"),
-        format!("relay+wss://front.example:443/a/b/{id}/{handle}"),
-        format!("relay+wss://front.example:443/a?b/{id}/{handle}"),
-        format!("relay+wss://front.example/relay-a/{id}/{handle}"),
     ];
     let cases: Vec<J> = hints
         .iter()
@@ -1261,7 +1254,7 @@ fn relay_hint_vectors() -> J {
         })
         .collect();
     json!({
-        "description": "Relay route hints (spec wire.md, \"Route hints\", relay; Phase 3). relay://<host>:<port>/<base64url relay id>/<base64url handle>, host and port as in a tcp hint, both ids 32 bytes in base64url without padding, at most 255 bytes. The destination an owner approves is relay://<lower-case host>:<port>. relay+wss://<dns host>:<port>/<segment>/<relay id>/<handle> is the same behind a WebSocket front (relay.md 16): one segment of 1 to 64 of A-Za-z0-9._~-, destination relay+wss://<lower-case host>:<port>/<segment>. A reader that does not dial relays skips the hint as reserved (route_hints).",
+        "description": "Relay route hints (spec wire.md, \"Route hints\", relay; Phase 3). relay://<host>:<port>/<base64url relay id>/<base64url handle>, host and port as in a tcp hint, both ids 32 bytes in base64url without padding, at most 255 bytes. The destination an owner approves is relay://<lower-case host>:<port>. A reader that does not dial relays skips the hint as reserved (route_hints).",
         "cases": cases,
     })
 }

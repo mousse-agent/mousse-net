@@ -666,6 +666,14 @@ fn start_join(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Opt
         }
         Some(_) => return Some(error(id, "bad_request", "approved is a list of routes")),
     };
+    // A Mousse relay approved by its key stands for its fleet endpoints.
+    let approved: Vec<String> = approved
+        .into_iter()
+        .flat_map(|a| match a.starts_with(super::relay::MOUSSE_RELAY_PREFIX) {
+            true => super::relay::destinations(shared, &a).unwrap_or_default(),
+            false => vec![a],
+        })
+        .collect();
     let arrival = match admit(shared, id, &ticket, &came) {
         Ok(arrival) => arrival,
         Err(reply) => return Some(reply),
@@ -1021,7 +1029,10 @@ async fn join(
                 || cfg!(mousse_control = "completion-omits-relay-admission");
             let (route, via) = match reached {
                 JoinedVia::Local(reached) => (super::paths::route_json(&reached), None),
-                JoinedVia::Relay(route) => (super::relay::route_json(&route, false), Some(route)),
+                JoinedVia::Relay(route) => {
+                    let kind = super::relay::relay_kind(&shared, &route.relay, &route.endpoint);
+                    (super::relay::route_json(&route, kind, false), Some(route))
+                }
             };
             if after {
                 super::relay::after_join(

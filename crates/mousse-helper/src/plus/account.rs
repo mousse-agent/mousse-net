@@ -67,6 +67,7 @@ use super::{Failure, Plus};
 use crate::applog;
 use crate::engine::Engine;
 use mousse_plus_client::http::Gate;
+use mousse_plus_client::Replay;
 
 /// The account state file, in the endpoint's folder.
 pub const ACCOUNT_FILE: &str = "account.json";
@@ -2128,11 +2129,16 @@ impl Fence<'_> {
 
     /// A bearer request for this link, while the ticket holds: `None`, and
     /// nothing sent, once it no longer does.
-    async fn post(&self, path: &str, body: &[u8]) -> Result<Option<Answer>, Failure> {
+    async fn post(
+        &self,
+        path: &str,
+        body: &[u8],
+        replay: Replay,
+    ) -> Result<Option<Answer>, Failure> {
         let still = || self.holds();
         match self
             .plus
-            .post_bearer_for(self.link, path, body, &still)
+            .post_bearer_for(self.link, path, body, replay, &still)
             .await
         {
             Err(Failure::NotLinked)
@@ -2169,7 +2175,11 @@ async fn delete_slot(fence: &Fence<'_>, rec: &SlotRecord, slot: [u8; 32]) -> Res
         return Ok(());
     }
     let body = crate::plus::proto::map(vec![(1, Value::Bytes(slot.to_vec()))]);
-    if fence.post("/v1/dir/delete", &body).await?.is_none() {
+    if fence
+        .post("/v1/dir/delete", &body, Replay::Never)
+        .await?
+        .is_none()
+    {
         return Ok(());
     }
     fence.update(|f| f.slots.retain(|r| r.slot != id))?;
@@ -2239,12 +2249,19 @@ async fn write_slot(
             (4, Value::Bytes(sealed.clone())),
         ])
     };
-    match fence.post("/v1/dir/put", &put(version)).await {
+    match fence
+        .post("/v1/dir/put", &put(version), Replay::Never)
+        .await
+    {
         Ok(Some(_)) => {}
         Ok(None) => return Ok(()),
         Err(Failure::Plus(e)) if e.code == "conflict" => {
             let Some(listed) = fence
-                .post("/v1/dir/list", &crate::plus::proto::map(vec![]))
+                .post(
+                    "/v1/dir/list",
+                    &crate::plus::proto::map(vec![]),
+                    Replay::Safe,
+                )
                 .await?
             else {
                 return Ok(());
@@ -2257,7 +2274,10 @@ async fn write_slot(
                 .unwrap_or(0);
             version = current + 1;
             if !save(record(version, true))?
-                || fence.post("/v1/dir/put", &put(version)).await?.is_none()
+                || fence
+                    .post("/v1/dir/put", &put(version), Replay::Never)
+                    .await?
+                    .is_none()
             {
                 return Ok(());
             }
