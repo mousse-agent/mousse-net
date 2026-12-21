@@ -69,20 +69,32 @@ The code exchange used by "Send link" pairing (CPace) is specified in
   verifies. The host's checks do not change, and every other dial,
   including a Pair with IP recovery, is pinned.
 
-**Version policy.** Only peers with the same major version and the same
-wire minor version connect. Any other major or minor version — older or
-newer — is refused with the typed `UNSUPPORTED_VERSION` error ("update
-required"), never a fallback to an older minor and never a hang. This rule
-holds at every minor version (`PROTOCOL_MINOR_VERSION`).
+**Version policy.**
+- **Major = breaking.** Bump the major version only for a change that really
+  breaks the wire. Different majors refuse with the typed
+  `UNSUPPORTED_VERSION` ("update required"), never a hang.
+- **Minor = compatible additions.** Peers with the same major and **any**
+  minor connect. The session's agreed minor is the lower of the two
+  (`min(local, peer)`). Each feature added in minor `N` is used only when the
+  agreed minor is at least `N`. Below `N`, the feature is simply off, with
+  one structured log line saying why: no fallback to an old flow, and no
+  silent skip.
 
-In the current build, `VersionSupport::LOCAL` sets
-`oldest_minor = minor = PROTOCOL_MINOR_VERSION`
-(`crates/mousse-net-core/src/control.rs`), so an older peer is refused at
-once with `GOAWAY(UNSUPPORTED_VERSION)` and its own `HELLO` is still sent
-first. `peer_accepts` currently still permits `agreed == peer_minor - 1`,
-so when a build meets a peer one minor newer, the newer peer refuses with
-`GOAWAY(UNSUPPORTED_VERSION)` and the older peer surfaces
-`NetError::Version` with that peer's minor; neither side goes live.
+**When to bump major vs minor:**
+- Bump **minor** for compatible additions: new optional control fields, new
+  engine streams, or new handshake steps gated on `agreed >= N` (such as
+  `PUNCH_READY` at minor `7`).
+- Bump **major** only for breaking changes: changing TLS/ALPN/certificate
+  rules, framing, or existing field semantics in a way a peer on an older
+  minor cannot safely ignore or gate off.
+
+In `mousse-net-core`, `VersionSupport::LOCAL` sets `oldest_minor: 0` and
+`peer_accepts` accepts any agreed minor within the same major;
+`HelloState::agreed()` and `HelloState::supports(min_minor)` expose the
+decision. In `mousse-net-io`, `Connection::minor()` exposes the session's
+agreed minor, `Connection::supports_minor(min_minor)` gates features on it,
+and `Connection::minor_gate_reason(feature, min_minor)` returns the
+structured log line when a feature is off.
 
 **Minor version negotiation.** Each side sends `HELLO {1: major, 2: newest minor}` (section 11).
 When the peer's `HELLO` arrives, each side decides on its own:
@@ -90,8 +102,8 @@ When the peer's `HELLO` arrives, each side decides on its own:
 1. If the peer's major version is not its own, close with
    `UNSUPPORTED_VERSION`.
 2. `agreed = min(own newest minor, peer minor)`.
-3. If `agreed` is below its own oldest minor, close with
-   `UNSUPPORTED_VERSION`.
+3. If `agreed` is below its own oldest minor (`0` for standard builds), close
+   with `UNSUPPORTED_VERSION`.
 4. Otherwise the connection uses `agreed`.
 
 When both sides accept, they reach the same `agreed`.

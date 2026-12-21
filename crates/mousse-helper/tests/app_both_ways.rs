@@ -116,7 +116,7 @@ fn removing_the_grant_cuts_the_hosts_calls_and_keeps_the_connection() {
 }
 
 #[test]
-fn a_minor_5_caller_cannot_open_a_connection_to_the_current_host() {
+fn a_minor_5_caller_connects_at_agreed_minor_5() {
     let (ae, be) = (Endpoint::init("bya"), Endpoint::init("byb"));
     let mut a = ae.app("hostA", &[]);
     let hello = a.hello();
@@ -136,7 +136,7 @@ fn a_minor_5_caller_cannot_open_a_connection_to_the_current_host() {
         json!({"identity": a.identity, "name": "hostA", "routes": hello["routes"]}),
     );
     let dial = b.request("dial", json!({"identity": a.identity}));
-    assert_eq!(dial["error"], "unsupported_version", "{dial}");
-    assert_eq!(dial["peer_minor"], mousse_net_core::PROTOCOL_MINOR_VERSION);
-    assert!(b.events("conn.up").is_empty());
+    assert!(dial.get("error").is_none(), "{dial}");
+    let up = b.event("conn.up", |m| m["identity"] == a.identity.as_str());
+    assert_eq!(up["identity"], a.identity, "{up}");
 }

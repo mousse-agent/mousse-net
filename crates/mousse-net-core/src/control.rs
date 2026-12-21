@@ -473,13 +473,14 @@ pub struct VersionSupport {
 }
 
 impl VersionSupport {
-    /// What this build speaks: the current minor version only. Both ends
-    /// need it (no fallback to older minors): a peer that offers less is
-    /// told to update.
+    /// What this build speaks: this major version with any minor version.
+    /// The agreed minor is the lower of the two peers' minors, and features
+    /// added in minor `N` stay off below `N`. A different major version is
+    /// refused with `UNSUPPORTED_VERSION`.
     pub const LOCAL: VersionSupport = VersionSupport {
         major: PROTOCOL_VERSION,
         minor: PROTOCOL_MINOR_VERSION,
-        oldest_minor: PROTOCOL_MINOR_VERSION,
+        oldest_minor: 0,
     };
 }
 
@@ -487,8 +488,9 @@ impl VersionSupport {
 ///
 /// Both sides use the lower of the two minor versions. The connection closes
 /// with `UNSUPPORTED_VERSION` if the major versions differ or the lower minor
-/// version is older than the oldest one `local` speaks. Each side decides on
-/// its own; both reach the same minor version when both accept.
+/// version is older than the oldest one `local` speaks (`0` for
+/// [`VersionSupport::LOCAL`]). Each side decides on its own; both reach the
+/// same minor version when both accept.
 pub fn negotiate_version(
     local: VersionSupport,
     peer_major: u64,
@@ -504,13 +506,12 @@ pub fn negotiate_version(
     Ok(agreed)
 }
 
-/// Whether a peer whose `HELLO` named `peer_minor` accepts `agreed`. A peer
-/// speaks its newest minor and the one before it (wire.md 2), so it closes
-/// with `UNSUPPORTED_VERSION` below that. A side that sees this may close
-/// first: a caller then never goes live on a connection the host refuses
-/// as soon as it reads the caller's `HELLO`.
-pub fn peer_accepts(agreed: u64, peer_minor: u64) -> bool {
-    agreed >= peer_minor.saturating_sub(1)
+/// Whether a peer accepts `agreed` within the same major version.
+/// Peers with the same major and any minor connect (wire.md 2), taking the
+/// lower minor; features added in later minors are gated off below their
+/// minor.
+pub fn peer_accepts(_agreed: u64, _peer_minor: u64) -> bool {
+    true
 }
 
 /// The decision a connection makes on the peer's first `HELLO`:
@@ -562,6 +563,11 @@ impl HelloState {
         self.decided.and_then(Result::ok)
     }
 
+    /// Whether the agreed minor version is at least `min_minor`.
+    pub fn supports(&self, min_minor: u64) -> bool {
+        self.agreed().is_some_and(|m| m >= min_minor)
+    }
+
     /// A `HELLO` arrived from the peer.
     pub fn on_hello(&mut self, peer_major: u64, peer_minor: u64) -> HelloOutcome {
         if self.decided.is_some() {
@@ -608,12 +614,38 @@ mod tests {
     }
 
     #[test]
-    fn a_peer_accepts_its_newest_minor_and_the_one_before() {
+    fn a_peer_accepts_any_agreed_minor_within_the_same_major() {
         assert!(peer_accepts(3, 3));
         assert!(peer_accepts(2, 3));
-        assert!(!peer_accepts(1, 3));
+        assert!(peer_accepts(1, 3));
+        assert!(peer_accepts(0, 3));
         assert!(peer_accepts(0, 0));
-        assert!(peer_accepts(0, 1));
+    }
+
+    #[test]
+    fn local_accepts_any_minor_in_same_major_and_refuses_other_majors() {
+        let local = VersionSupport::LOCAL;
+        for delta in [-1i64, 0, 1, 3] {
+            let peer = (local.minor as i64 + delta).max(0) as u64;
+            let expected = local.minor.min(peer);
+            let mut state = HelloState::new(local);
+            assert_eq!(
+                state.on_hello(local.major, peer),
+                HelloOutcome::Agreed(expected)
+            );
+            assert_eq!(state.agreed(), Some(expected));
+            assert!(state.supports(expected));
+            assert!(!state.supports(expected + 1));
+        }
+        for other_major in [0, local.major + 1] {
+            let mut state = HelloState::new(local);
+            assert_eq!(
+                state.on_hello(other_major, local.minor),
+                HelloOutcome::Close(ErrorCode::UnsupportedVersion)
+            );
+            assert_eq!(state.agreed(), None);
+            assert!(!state.supports(0));
+        }
     }
 
     #[test]

@@ -289,30 +289,45 @@ struct Watchdog {
 /// version, as an older peer does (tests only; release builds ignore it).
 pub const TEST_HELLO_MINOR_VAR: &str = "MOUSSE_NET_TEST_HELLO_MINOR";
 
+/// The variable that makes a debug build send a different major version in
+/// `HELLO`, to exercise `UNSUPPORTED_VERSION` refusals (tests only; release
+/// builds ignore it).
+pub const TEST_HELLO_MAJOR_VAR: &str = "MOUSSE_NET_TEST_HELLO_MAJOR";
+
 /// The versions this side speaks: [`VersionSupport::LOCAL`], or in a debug
-/// build with [`TEST_HELLO_MINOR_VAR`] set, what `test_version` makes of it.
+/// build with [`TEST_HELLO_MINOR_VAR`] / [`TEST_HELLO_MAJOR_VAR`] set, what
+/// `test_version` makes of them.
 fn local_version() -> VersionSupport {
     #[cfg(debug_assertions)]
-    if let Some(version) = std::env::var(TEST_HELLO_MINOR_VAR)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .and_then(test_version)
     {
+        let mut version = std::env::var(TEST_HELLO_MINOR_VAR)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .and_then(test_version)
+            .unwrap_or(VersionSupport::LOCAL);
+        if let Some(major) = std::env::var(TEST_HELLO_MAJOR_VAR)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            version.major = major;
+        }
         return version;
     }
+    #[cfg(not(debug_assertions))]
     VersionSupport::LOCAL
 }
 
 /// The versions a debug build speaks when a test asks for newest minor
 /// `minor`: an older one than the build's own (never a newer one), with
-/// the one before it. `None` keeps [`VersionSupport::LOCAL`].
+/// `oldest_minor: 0` so any minor within the same major connects. `None`
+/// keeps [`VersionSupport::LOCAL`].
 #[cfg(debug_assertions)]
 fn test_version(minor: u64) -> Option<VersionSupport> {
     let local = VersionSupport::LOCAL;
     (minor < local.minor).then_some(VersionSupport {
         major: local.major,
         minor,
-        oldest_minor: minor.saturating_sub(1),
+        oldest_minor: 0,
     })
 }
 
@@ -952,8 +967,33 @@ impl Connection {
     /// accepted only after its `HELLO`, so it is known on any connection
     /// the peer has opened a stream on; a host may be live before its
     /// caller's `HELLO` arrives ([`Connection::hello_minor`] waits).
+    /// The session's agreed minor version (`min(local, peer)`), once the
+    /// peer's first `HELLO` arrived and matched this side's major version.
+    /// Gate features added in minor `N` on `minor()` being `Some(m)` with
+    /// `m >= N` (or use [`Self::supports_minor`] / [`Self::minor_gate_reason`]).
     pub fn minor(&self) -> Option<u64> {
         *self.minor.borrow()
+    }
+
+    /// Whether the session's agreed minor version is at least `min_minor`.
+    /// Features added in minor `min_minor` stay off when this returns `false`.
+    pub fn supports_minor(&self, min_minor: u64) -> bool {
+        self.minor().is_some_and(|m| m >= min_minor)
+    }
+
+    /// Structured reason when `feature` (added in `min_minor`) is turned off
+    /// because this session's agreed minor is below `min_minor` or unset.
+    /// Returns `None` when the feature is allowed.
+    pub fn minor_gate_reason(&self, feature: &str, min_minor: u64) -> Option<String> {
+        match self.minor() {
+            Some(m) if m >= min_minor => None,
+            Some(m) => Some(format!(
+                "feature={feature} state=off reason=minor_below_required agreed_minor={m} required_minor={min_minor}"
+            )),
+            None => Some(format!(
+                "feature={feature} state=off reason=minor_not_agreed required_minor={min_minor}"
+            )),
+        }
     }
 
     /// The role the authenticated host granted this caller, available
@@ -2471,8 +2511,8 @@ mod tests {
             .unwrap_or_else(|_| panic!("timed out: {what}"))
     }
 
-    /// The test hook speaks an older minor (with the one before it), and
-    /// never the build's own or a newer one.
+    /// The test hook speaks an older minor (accepting any minor in the same
+    /// major), and never the build's own or a newer one.
     #[cfg(debug_assertions)]
     #[test]
     fn the_test_hook_speaks_older_minors_only() {
@@ -2480,13 +2520,13 @@ mod tests {
         let older = test_version(local.minor - 1).expect("older minor");
         assert_eq!(
             (older.major, older.minor, older.oldest_minor),
-            (local.major, local.minor - 1, local.minor - 2)
+            (local.major, local.minor - 1, 0)
         );
         assert_eq!(test_version(local.minor), None);
         assert_eq!(test_version(local.minor + 1), None);
         assert_eq!(test_version(u64::MAX), None);
         let two_back = test_version(2).expect("older minor");
-        assert_eq!((two_back.minor, two_back.oldest_minor), (2, 1));
+        assert_eq!((two_back.minor, two_back.oldest_minor), (2, 0));
     }
 
     /// A sleep moves the wall clock and the monotonic clock (which counts

@@ -5,10 +5,10 @@
 //! wait, and once the host updates the same keeper connects and the
 //! refusal is gone before `conn.up`.
 //!
-//! A, the host, is made older with `MOUSSE_NET_TEST_HELLO_MINOR`: minor 4,
-//! one the current build refuses at `HELLO` (it speaks its own minor
-//! only), and old enough that A refuses B's too. B, which dials it, is
-//! current. Each side sees the other's minor once.
+//! A, the host, speaks a different major version via
+//! `MOUSSE_NET_TEST_HELLO_MAJOR`: major 2, which the current build refuses
+//! at `HELLO` with `UNSUPPORTED_VERSION`, and which refuses the current
+//! build too.
 
 mod common;
 
@@ -18,11 +18,11 @@ use std::time::{Duration, Instant};
 use common::*;
 use serde_json::{json, Value};
 
-const OLD: &str = "4";
-const OLD_MINOR: u64 = 4;
+const OTHER_MAJOR: &str = "2";
+const PEER_MINOR: u64 = mousse_net_core::PROTOCOL_MINOR_VERSION;
 
-// Outside this build's window, which is its own minor only.
-const _: () = assert!(OLD_MINOR < mousse_net_core::PROTOCOL_MINOR_VERSION);
+// Different major version than this build.
+const _: () = assert!(2 != mousse_net_core::PROTOCOL_VERSION);
 
 /// `app`'s grant for `identity`, as `grants.list` shows it.
 fn grant_of(app: &mut App, identity: &str) -> Value {
@@ -64,7 +64,7 @@ fn a_host_refused_for_version_is_reported_kept_retried_and_cleared_once_it_updat
         Endpoint::init("vrb"),
         Endpoint::init("vrc"),
     );
-    let old = [("MOUSSE_NET_TEST_HELLO_MINOR", Path::new(OLD))];
+    let old = [("MOUSSE_NET_TEST_HELLO_MAJOR", Path::new(OTHER_MAJOR))];
     let mut a = ae.app_raw("hostA", &[], 0, &old);
     let port = a.hello()["port"].as_u64().unwrap() as u16;
     let hello = a.call("hello", json!({"proto": [1, 2]}));
@@ -84,7 +84,7 @@ fn a_host_refused_for_version_is_reported_kept_retried_and_cleared_once_it_updat
     // B's keeper is refused, and waits its longest before the next try,
     // which it makes by itself.
     let (first, first_at) = nth_refused(&b, 0);
-    assert_eq!(first["peer_minor"], OLD_MINOR, "{first}");
+    assert_eq!(first["peer_minor"], PEER_MINOR, "{first}");
     assert_eq!(first["retry_ms"], longest, "{first}");
     let (_, second_at) = nth_refused(&b, 1);
     let gap = second_at - first_at;
@@ -97,16 +97,16 @@ fn a_host_refused_for_version_is_reported_kept_retried_and_cleared_once_it_updat
 
     // Both keep it as the device's last refusal.
     let on_b = peer_of(&mut b, &a_id)["version_refusal"].clone();
-    assert_eq!(on_b["peer_minor"], OLD_MINOR, "{on_b}");
+    assert_eq!(on_b["peer_minor"], PEER_MINOR, "{on_b}");
     assert_eq!(on_b["local_minor"], newest, "{on_b}");
     let on_a = grant_of(&mut a, &b_id)["version_refusal"].clone();
     assert_eq!(on_a["peer_minor"], newest, "{on_a}");
-    assert_eq!(on_a["local_minor"], OLD_MINOR, "{on_a}");
+    assert_eq!(on_a["local_minor"], PEER_MINOR, "{on_a}");
 
     // "Check again" is a dial: refused at once, with A's minor.
     let again = b.request("dial", json!({"identity": a_id}));
     assert_eq!(again["error"], "unsupported_version", "{again}");
-    assert_eq!(again["peer_minor"], OLD_MINOR, "{again}");
+    assert_eq!(again["peer_minor"], PEER_MINOR, "{again}");
 
     // A current device A knows nothing of raises nothing.
     let mut c = ce.app("peerC", &[]);
@@ -160,7 +160,7 @@ fn until(what: &str, mut get: impl FnMut() -> bool) {
 #[test]
 fn an_agreed_hello_clears_the_refusal_without_authorization() {
     let (ae, be) = (Endpoint::init("vpa"), Endpoint::init("vpb"));
-    let old = [("MOUSSE_NET_TEST_HELLO_MINOR", Path::new(OLD))];
+    let old = [("MOUSSE_NET_TEST_HELLO_MAJOR", Path::new(OTHER_MAJOR))];
     let mut b = be.app_raw("hostB", &[], 0, &old);
     let port = b.hello()["port"].as_u64().unwrap() as u16;
     let route = route_of(&mut b);
