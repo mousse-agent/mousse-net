@@ -88,6 +88,8 @@ fn stop(code: i32, reason: &str, detail: impl std::fmt::Display) -> i32 {
 
 /// Run the pipe; returns the exit code.
 pub async fn run(selector: &str) -> i32 {
+    // stdin and stdout are the pipe, whatever flags the launcher left.
+    crate::stdio::make_blocking();
     let Some(dir) = mousse_home().and_then(|home| state_dir(&home, selector)) else {
         return stop(
             pipe_exit::NO_ENDPOINT,

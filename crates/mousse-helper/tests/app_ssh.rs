@@ -892,6 +892,104 @@ fn the_pipe_names_the_remote_state() {
     assert_eq!(error_of(&reply), "remote_not_running", "{reply}");
 }
 
+/// The remote `pipe` works when whatever started it left stdin
+/// non-blocking, as a Linux AppImage launcher does (its Electron process
+/// sets `O_NONBLOCK` on fd 0, then execs the helper). With no bytes from
+/// the caller yet it stays up, then carries the caller's bytes to the
+/// helper.
+#[cfg(unix)]
+#[test]
+fn the_pipe_works_on_a_non_blocking_stdin() {
+    use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+    use std::process::{Command, Stdio};
+
+    let end = Endpoint::init("pipenb");
+    let mut b = end.app("hostB", &[]);
+    b.hello();
+    let home = temp_dir("pipenbhome");
+    std::fs::create_dir_all(home.join("net-engine")).unwrap();
+    let profiles = json!({ SEL: {"state": end.dir, "networking": true} });
+    std::fs::write(
+        home.join("net-engine").join("endpoints.json"),
+        json!({ "profiles": profiles }).to_string(),
+    )
+    .unwrap();
+
+    let (stdin, mut to_pipe) = std::io::pipe().unwrap();
+    let flags = fcntl_getfl(&stdin).unwrap();
+    fcntl_setfl(&stdin, flags | OFlags::NONBLOCK).unwrap();
+    let mut pipe = Command::new(bin())
+        .args(["pipe", "--profile", SEL])
+        .env("MOUSSE_HOME", &home)
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = pipe.stdout.take().unwrap();
+    let (got_tx, got) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stdout.read(&mut buf) {
+            if n == 0 || got_tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut seen = Vec::new();
+    let mut read_until = |done: &dyn Fn(&[u8]) -> bool, within: Duration| {
+        let until = Instant::now() + within;
+        while !done(&seen) {
+            let left = until.saturating_duration_since(Instant::now());
+            match got.recv_timeout(left) {
+                Ok(bytes) => seen.extend_from_slice(&bytes),
+                Err(_) => break,
+            }
+        }
+        seen.clone()
+    };
+    let marker = b"mousse-ssh/1\n";
+    let has_marker = |s: &[u8]| s.starts_with(marker);
+    let out = read_until(&has_marker, Duration::from_secs(5));
+    assert!(has_marker(&out), "no marker: {out:?}");
+
+    // The caller's ssh has sent nothing yet: the pipe waits for it.
+    std::thread::sleep(Duration::from_millis(1_000));
+    if let Some(status) = pipe.try_wait().unwrap() {
+        let mut err = String::new();
+        let _ = pipe.stderr.take().unwrap().read_to_string(&mut err);
+        panic!("the pipe ended before the caller wrote ({status}): {err}");
+    }
+
+    // A TLS record the helper cannot take: it reaches the helper, whose
+    // TLS refuses it (before the fix the pipe had already ended, and the
+    // helper saw `tls handshake eof`). The helper then closes, and so
+    // does the pipe.
+    to_pipe.write_all(b"\x16\x03\x01\x00\x05hello").unwrap();
+    let refused = "refused pipe: TLS handshake failed";
+    let until = Instant::now() + Duration::from_secs(5);
+    while !end.log().contains(refused) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let log = end.log();
+    assert!(
+        log.contains(refused) && !log.contains("handshake eof"),
+        "{log}"
+    );
+    let until = Instant::now() + Duration::from_secs(5);
+    while pipe.try_wait().unwrap().is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        pipe.try_wait().unwrap().is_some(),
+        "the pipe outlived the helper's close"
+    );
+    drop(to_pipe);
+    let _ = pipe.kill();
+    let _ = pipe.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// The helper's IPC hands over a pipe only with the token; in app mode it
 /// answers only `pipe` and `status`.
 #[test]

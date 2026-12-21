@@ -1827,6 +1827,7 @@ dependencies = [
  "rcgen",
  "rqrr",
  "russh",
+ "rustix",
  "rustls",
  "rustls-platform-verifier",
  "serde",

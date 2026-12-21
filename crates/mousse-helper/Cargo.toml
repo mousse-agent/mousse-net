@@ -30,6 +30,11 @@ rustls = { version = "=0.23.46", default-features = false, features = ["std", "l
 rustls-platform-verifier = "=0.7.1"
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 
+[target.'cfg(unix)'.dependencies]
+# Clears O_NONBLOCK left on stdin and stdout by the process that started
+# the helper (`stdio.rs`), without unsafe code.
+rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs"] }
+
 [features]
 # Test builds only (refused in release builds): `join` and `slice-check`
 # take `--in-person`, so a ticket given on the command line counts as
