@@ -77,6 +77,38 @@ pub enum NetError {
 }
 
 impl NetError {
+    /// How much this failure tells the person who dialled, to choose which
+    /// of several failed tries to report, the one rule for every search: a
+    /// version refusal (an update is required) over a certificate failure
+    /// of the host (the clock window first) over anything else (a timeout,
+    /// an address that did not answer). Another device's key at an address
+    /// says least: it is no failure of this host.
+    pub fn telling(&self) -> u8 {
+        match self {
+            NetError::Version { .. } => 4,
+            NetError::PeerCertificate(CertError::OutsideWindow) => 3,
+            NetError::PeerCertificate(CertError::PinMismatch) => 0,
+            NetError::PeerCertificate(_) => 2,
+            _ => 1,
+        }
+    }
+
+    /// Of the failure kept so far and a new one, the more telling
+    /// ([`NetError::telling`]); the new one on a tie.
+    pub fn more_telling(kept: Option<NetError>, now: NetError) -> NetError {
+        match kept {
+            Some(kept) if kept.telling() > now.telling() => kept,
+            _ => now,
+        }
+    }
+
+    /// The most telling of `errors` ([`NetError::more_telling`], in order).
+    pub fn most_telling(errors: impl IntoIterator<Item = NetError>) -> Option<NetError> {
+        errors
+            .into_iter()
+            .fold(None, |kept, now| Some(Self::more_telling(kept, now)))
+    }
+
     /// The failure came before step 1 completed: the address was not
     /// reached, or the TLS handshake (its ALPN included) or its certificate
     /// check failed. Such a failure says nothing about the host, so another
@@ -166,5 +198,55 @@ impl From<crate::relay::RelayError> for NetError {
 impl From<std::io::Error> for NetError {
     fn from(e: std::io::Error) -> Self {
         NetError::Io(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mousse_net_core::ErrorCode;
+
+    /// The one rule every search reports by: a version refusal over a
+    /// certificate failure of the host (the clock window first) over a
+    /// timeout or an address that did not answer; another device's key
+    /// least. Ties go to the newer failure.
+    #[test]
+    fn the_most_telling_failure_wins_in_any_order() {
+        let alpn = || NetError::Version {
+            reason: CloseReason::Peer(ErrorCode::UnsupportedVersion),
+            peer_minor: None,
+        };
+        let failures = || {
+            vec![
+                NetError::PeerCertificate(CertError::PinMismatch),
+                NetError::Timeout("search"),
+                NetError::PeerCertificate(CertError::Malformed),
+                NetError::PeerCertificate(CertError::OutsideWindow),
+                alpn(),
+            ]
+        };
+        for rotate in 0..5 {
+            let mut list = failures();
+            list.rotate_left(rotate);
+            let found = NetError::most_telling(list).unwrap();
+            assert!(matches!(found, NetError::Version { .. }), "{found}");
+        }
+        let mut list = failures();
+        list.pop();
+        assert!(matches!(
+            NetError::most_telling(list),
+            Some(NetError::PeerCertificate(CertError::OutsideWindow))
+        ));
+        assert!(matches!(
+            NetError::most_telling([
+                NetError::PeerCertificate(CertError::PinMismatch),
+                NetError::Timeout("search"),
+            ]),
+            Some(NetError::Timeout(_))
+        ));
+        assert!(matches!(
+            NetError::more_telling(Some(NetError::Timeout("a")), NetError::Timeout("b")),
+            NetError::Timeout("b")
+        ));
     }
 }

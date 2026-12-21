@@ -438,6 +438,58 @@ async fn next_major_route() -> (mousse_net_io::pipe::Route, tokio::task::JoinHan
     (route, task)
 }
 
+/// A search that runs out of time still reports the most telling failure
+/// its tries found: another major version's ALPN at one address, over the
+/// deadline an address that never answers runs it into.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_past_its_deadline_reports_another_majors_alpn() {
+    let limits = mousse_net_io::Limits::DEFAULT
+        .with_overrides(&[
+            ("DIAL_SEARCH_MS", 5_000),
+            ("DIAL_TIMEOUT_MS", 60_000),
+            ("HANDSHAKE_TIMEOUT_MS", 60_000),
+        ])
+        .unwrap();
+    let caller = Caller::new(
+        new_signer(),
+        Arc::new(mousse_net_io::ManualClock::new()),
+        limits,
+    );
+    let (next, task) = next_major_route().await;
+    // Takes the connection and never answers: its TLS handshake outlasts
+    // the search.
+    let silent = tokio::net::TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let hang = parse_route(&format!("tcp://{}", silent.local_addr().unwrap())).unwrap();
+    let held = tokio::spawn(async move {
+        let mut socks = Vec::new();
+        while let Ok((sock, _)) = silent.accept().await {
+            socks.push(sock);
+        }
+    });
+    let pin = new_signer().public_key();
+    // Longer than `within`'s wait: the search runs to its 5 s deadline.
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        caller.dial_candidates(&[next, hang], pin),
+    )
+    .await
+    .expect("the search ends at its deadline")
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            NetError::Version {
+                peer_minor: None,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    task.abort();
+    held.abort();
+}
+
 /// Another major version's ALPN at one address is that address's answer
 /// only: the search goes on to the pinned host elsewhere. When nothing
 /// connects it is what the search reports (an update is required), over a

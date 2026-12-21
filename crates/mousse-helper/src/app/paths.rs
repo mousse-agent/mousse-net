@@ -612,19 +612,18 @@ pub(super) async fn reach(
 ) -> Result<(Connection, Via), NetError> {
     let pin = record.pin()?;
     let relay_first = shared.select.take_relay_recovery(&pin);
-    let mut alpn = None;
+    // The chosen path's failure, when it has one: reported if it tells
+    // more than what the other ways found ([`NetError::telling`]).
+    let mut chosen = None;
     if let Some(choice) = super::path_choice::preference(shared, &pin) {
         match super::path_choice::reach(shared, record, pin, &choice, None).await {
             Ok(found) => return Ok(found),
             Err(error) if super::relay::host_refused(&error) => return Err(error),
-            Err(error) if refused_at_alpn(&error) => alpn = Some(error),
-            Err(_) => {}
+            Err(error) => chosen = Some(error),
         }
     }
     let reached = match reach_automatic(shared, record, pin, relay_first).await {
-        // Another major version's ALPN on the chosen path, and no other
-        // way connected: that is the answer (an update is required).
-        Err(e) if !refused_at_alpn(&e) && !super::relay::host_refused(&e) => Err(alpn.unwrap_or(e)),
+        Err(e) if !super::relay::host_refused(&e) => Err(NetError::more_telling(chosen, e)),
         other => other,
     };
     if let Err(e) = &reached {
@@ -642,10 +641,11 @@ async fn reach_automatic(
     relay_first: bool,
 ) -> Result<(Connection, Via), NetError> {
     let mut read_slot = false;
-    // Another major version's ALPN at some address: kept apart, so a later
-    // way's failure does not hide it, and reported only when no way
-    // connects. It never ends the dial: it came before step 1.
-    let mut alpn = None;
+    // The most telling failure of every way, every round
+    // ([`NetError::telling`]): another major version's ALPN is reported
+    // over a timeout of another way, and never ends the dial (it came
+    // before step 1).
+    let mut found: Option<NetError> = None;
     loop {
         let local = local_search(shared, record, &pin);
         let ways = super::select::ways(shared, record, &local);
@@ -675,7 +675,6 @@ async fn reach_automatic(
         let direct: Vec<Way> = order.iter().copied().filter(|w| *w != Way::Relay).collect();
         let mut local =
             (!direct.is_empty() && !read_slot).then(|| super::select::only(shared, local, &direct));
-        let mut last = None;
         // For this recovery only, keep the proven relay ahead of rediscovery.
         // Once up, the selector can still move to a cheaper direct route.
         let relay_first = relay_first && !read_slot;
@@ -687,13 +686,9 @@ async fn reach_automatic(
                 match super::relay::reach(shared, &pin).await {
                     Ok((conn, route)) => return Ok((conn, Via::Relay(Box::new(route)))),
                     Err(e) if super::relay::host_refused(&e) => return Err(e),
-                    Err(e) if refused_at_alpn(&e) => {
-                        failed(&[Way::Relay]);
-                        alpn = Some(e);
-                    }
                     Err(e) => {
                         failed(&[Way::Relay]);
-                        last = Some(e);
+                        found = Some(NetError::more_telling(found.take(), e));
                     }
                 }
             } else if let Some(search) = local.take() {
@@ -703,7 +698,7 @@ async fn reach_automatic(
                     // (before step 1); the relay is still tried.
                     Err(e) if refused_at_alpn(&e) => {
                         failed(&direct);
-                        alpn = Some(e);
+                        found = Some(NetError::more_telling(found.take(), e));
                     }
                     // The host's own answer ends the dial; a refusal of the
                     // direct ways only (`ROUTE_NOT_ALLOWED`) leaves the relay.
@@ -714,7 +709,7 @@ async fn reach_automatic(
                     }
                     Err(e) => {
                         failed(&direct);
-                        last = Some(e);
+                        found = Some(NetError::more_telling(found.take(), e));
                     }
                 }
             }
@@ -722,9 +717,7 @@ async fn reach_automatic(
         // Every way failed: the host's directory slot may hold a newer
         // manifest (a rotated handle or a moved relay, Phase 4 §B.12).
         if read_slot || !super::relay::hosted::from_slot(shared, &pin).await {
-            return Err(alpn
-                .or(last)
-                .unwrap_or_else(|| NetError::Refused("no route to try".into())));
+            return Err(found.unwrap_or_else(|| NetError::Refused("no route to try".into())));
         }
         read_slot = true;
     }

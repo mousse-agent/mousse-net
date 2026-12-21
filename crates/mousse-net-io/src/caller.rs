@@ -1929,7 +1929,16 @@ where
                 Woke::Deadline => {
                     tries.abort_all();
                     ranking.abort_all();
-                    return Err(NetError::Timeout("search for the host (DIAL_SEARCH_MS)"));
+                    // What the tries found still counts: a version refusal
+                    // or a certificate failure tells more than the
+                    // deadline.
+                    let timeout = NetError::Timeout("search for the host (DIAL_SEARCH_MS)");
+                    return Err(NetError::most_telling(
+                        [last.take(), Some(timeout), step1.report(), version.take()]
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .unwrap_or(NetError::Timeout("search for the host (DIAL_SEARCH_MS)")));
                 }
                 Woke::Try(Some(Err(e))) => {
                     // A try that panicked is a candidate that failed.
@@ -1969,21 +1978,14 @@ where
                 }
                 Err(NetError::PeerCertificate(e)) => step1.note(e),
                 // No common ALPN: a build of another major version. Kept
-                // over any later failure, so the search says an update is
-                // needed rather than that the last address failed.
+                // apart, so a later address's failure does not hide it.
                 Err(e @ NetError::Version { .. }) => version = Some(e),
                 Err(e) => last = Some(e),
             }
         }
-        // Another major version's ALPN says more than a certificate
-        // failure or a later address's failure: an update is required.
-        if let Some(e) = version {
-            return Err(e);
-        }
-        if let Some(e) = step1.report() {
-            return Err(e);
-        }
-        Err(last.unwrap_or_else(|| {
+        // The most telling failure ([`NetError::telling`]).
+        let found = NetError::most_telling([last, step1.report(), version].into_iter().flatten());
+        Err(found.unwrap_or_else(|| {
             NetError::Refused(format!(
                 "no candidate answered as this host ({})",
                 taken

@@ -2538,13 +2538,9 @@ impl RelayTries {
                 .last
                 .take()
                 .unwrap_or(NetError::Relay(RelayError::Unreachable))),
-            Err(RaceError::Failed { mut errors, .. }) => {
+            Err(RaceError::Failed { errors, .. }) => {
                 self.candidates.clear();
-                Err(errors
-                    .pop()
-                    .map(|(_, e)| e)
-                    .or_else(|| self.last.take())
-                    .unwrap_or(NetError::Relay(RelayError::Unreachable)))
+                Err(race_failure(self.last.take(), errors))
             }
         }
     }
@@ -2562,9 +2558,18 @@ impl RelayTries {
             self.candidates.clear();
             return Err(e);
         }
-        self.last = Some(e);
+        self.last = Some(NetError::more_telling(self.last.take(), e));
         Ok(())
     }
+}
+
+/// What a relay race in which every address failed reports: the most
+/// telling of every address's failure and the earlier rounds' (`last`),
+/// whichever ended last ([`NetError::telling`]: another major version's
+/// ALPN over a timeout).
+fn race_failure<I>(last: Option<NetError>, errors: Vec<(I, NetError)>) -> NetError {
+    NetError::most_telling(last.into_iter().chain(errors.into_iter().map(|(_, e)| e)))
+        .unwrap_or(NetError::Relay(RelayError::Unreachable))
 }
 
 /// The relay routes, raced, the winner admitted as soon as it passed step 1.
@@ -3634,6 +3639,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Of the relay addresses that all failed, the most telling failure is
+    /// reported, not the one that ended last: another major version's
+    /// ALPN over a later timeout or `UNREACHABLE`, in one race and across
+    /// rounds.
+    #[test]
+    fn a_failed_relay_race_reports_the_most_telling_failure() {
+        let alpn = || NetError::Version {
+            reason: CloseReason::Peer(ErrorCode::UnsupportedVersion),
+            peer_minor: None,
+        };
+        let at_alpn = |e: &NetError| mousse_net_io::caller::refused_at_alpn(e);
+        let raced = race_failure(
+            None,
+            vec![
+                ((), alpn()),
+                ((), NetError::Timeout("peer TLS through the relay")),
+                ((), NetError::Relay(RelayError::Unreachable)),
+            ],
+        );
+        assert!(at_alpn(&raced), "{raced}");
+        let later = race_failure(
+            Some(alpn()),
+            vec![((), NetError::Relay(RelayError::Unreachable))],
+        );
+        assert!(at_alpn(&later), "{later}");
+        let mut tries = RelayTries::among(Vec::new(), Class::Interactive);
+        tries.failed(alpn()).unwrap();
+        tries
+            .failed(NetError::Timeout("peer TLS through the relay"))
+            .unwrap();
+        assert!(tries.last.as_ref().is_some_and(at_alpn));
     }
 
     /// The two rules together: a relay's `UNREACHABLE` is that relay's
