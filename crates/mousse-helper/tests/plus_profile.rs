@@ -1,7 +1,8 @@
 //! The Mousse ID profile (username and picture) through the app channel,
-//! against the Plus test stand-in: read after a link, at start and every
-//! `PLUS_PROFILE_SECS`, shown in `plus.status` and raised as `plus.profile`
-//! on a new revision; set with `plus.profile.set`, a picture uploaded with
+//! against the Plus test stand-in: read after a link, at start, on
+//! `plus.refresh` and every `PLUS_PROFILE_SECS`, shown in `plus.status` and
+//! raised as `plus.profile` when it changed (a new picture URL at the same
+//! revision included); set with `plus.profile.set`, a picture uploaded with
 //! `plus.profile.avatar` (in parts, an app channel line being at most
 //! 64 KiB), the defaults listed, and Plus's refusals passed on.
 
@@ -32,17 +33,19 @@ fn b64(bytes: &[u8]) -> String {
     out
 }
 
-fn env(url: &str) -> Vec<(&str, &str)> {
+/// The helper's settings: Plus at `url`, the profile read every
+/// `profile_secs`.
+fn env<'a>(url: &'a str, profile_secs: &'a str) -> Vec<(&'a str, &'a str)> {
     vec![
         ("PLUS_URL", url),
         ("PLUS_RETRY_FIRST_MS", "100"),
-        ("PLUS_PROFILE_SECS", "5"),
+        ("PLUS_PROFILE_SECS", profile_secs),
         ("ACCOUNT_ACCESS", "0"),
     ]
 }
 
-fn linked(end: &Endpoint, standin: &PlusStandIn) -> App {
-    let mut app = end.app("profile", &env(&standin.url()));
+fn linked(end: &Endpoint, standin: &PlusStandIn, profile_secs: &str) -> App {
+    let mut app = end.app("profile", &env(&standin.url(), profile_secs));
     app.hello();
     let link = app.call("plus.link.start", json!({}));
     standin
@@ -66,7 +69,7 @@ fn profile_events(app: &App) -> Vec<Value> {
 fn plus_profile_is_read_shown_and_set() {
     let standin = PlusStandIn::start();
     let end = Endpoint::init("plus-profile");
-    let mut app = linked(&end, &standin);
+    let mut app = linked(&end, &standin, "5");
 
     // Read after the link: nothing set yet (Plus writes nulls).
     let first = app.event("plus.profile", |m| m["revision"] == 1);
@@ -155,16 +158,52 @@ fn plus_profile_is_read_shown_and_set() {
     // Changed while the helper is down: read at start.
     app.kill();
     standin.rename_on_site("ada.lovelace");
-    let mut app = end.app("profile", &env(&standin.url()));
+    let mut app = end.app("profile", &env(&standin.url(), "5"));
     app.hello();
     app.event("plus.profile", |m| m["username"] == "ada.lovelace");
+}
+
+/// `plus.refresh` reads the profile again: a picture whose image Plus
+/// replaced (a new URL at the same revision) shows at once, not at the next
+/// periodic read. A failed profile read never fails the refresh answer, and
+/// a slow one never holds it.
+#[test]
+fn plus_refresh_reads_the_profile_again() {
+    let standin = PlusStandIn::start();
+    let end = Endpoint::init("plus-refresh-profile");
+    // No periodic read while the test runs: only the one after the link.
+    let mut app = linked(&end, &standin, "3600");
+    app.event("plus.profile", |m| m["revision"] == 1);
+
+    let redrawn = format!("{}/avatars/default/lilac-2.png", standin.url());
+    standin.replace_picture_on_site(&redrawn);
+    let reply = app.call("plus.refresh", json!({}));
+    assert!(reply["account"].is_object(), "{reply}");
+    app.event("plus.profile", |m| {
+        m["avatarUrl"] == redrawn.as_str() && m["revision"] == 1
+    });
+    let status = app.call("plus.status", json!({}));
+    assert_eq!(status["profile"]["avatarUrl"], redrawn.as_str(), "{status}");
+
+    // A failed profile read: the account answer all the same.
+    standin.fail_next("/v1/account/profile", "internal", 500, None);
+    let reply = app.call("plus.refresh", json!({}));
+    assert!(reply["account"].is_object(), "{reply}");
+
+    // A slow one: answered without it, and the new picture comes after.
+    let later = format!("{}/avatars/default/lilac-3.png", standin.url());
+    standin.replace_picture_on_site(&later);
+    standin.set_answer_delay_ms("/v1/account/profile", 3_000);
+    let reply = app.call("plus.refresh", json!({}));
+    assert_eq!(reply["profile"]["avatarUrl"], redrawn.as_str(), "{reply}");
+    app.event("plus.profile", |m| m["avatarUrl"] == later.as_str());
 }
 
 #[test]
 fn plus_profile_avatar_is_uploaded_in_parts_and_size_checked() {
     let standin = PlusStandIn::start();
     let end = Endpoint::init("plus-avatar");
-    let mut app = linked(&end, &standin);
+    let mut app = linked(&end, &standin, "5");
     app.event("plus.profile", |m| m["revision"] == 1);
 
     // Whole, in one line.

@@ -474,9 +474,13 @@ values stay refused.
   `approvals.list` shows it in place of those endpoints.
 - `plus.status` gains `profile: {username, avatarUrl, revision}` (or
   null before the first read). The helper reads it at start, after a
-  link and every `MOUSSE_NET_PLUS_PROFILE_SECS` (900) while linked, and
-  raises `plus.profile {username, avatarUrl, revision}` when the
-  revision is new. It goes with an unlink.
+  link, on `plus.refresh` and every `MOUSSE_NET_PLUS_PROFILE_SECS` (900)
+  while linked, and raises `plus.profile {username, avatarUrl, revision}`
+  when it changed: a new revision, or a new `avatarUrl` at the same
+  revision (Plus gives a default picture whose image was replaced a new
+  URL and no new revision). A lower revision is never kept. The
+  `plus.refresh` answer never waits for the profile read, and a failed
+  one does not fail it. It goes with an unlink.
 - `plus.profile.set {username?, avatar?}` (`avatar`: a default avatar id)
   answers `{profile}`; `bad_request` when neither is given or one is not
   text.

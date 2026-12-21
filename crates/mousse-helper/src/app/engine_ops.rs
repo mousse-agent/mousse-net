@@ -359,7 +359,9 @@ fn plus_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, Val
                 Ok(()) => serde_json::json!({"re": id}),
                 Err(e) => failure(&id, &e),
             },
-            "plus.refresh" => match plus.refresh().await {
+            // The profile is read again too, on its own (a picture changed
+            // elsewhere shows now): the answer never waits for it.
+            "plus.refresh" => match plus.refresh_with_profile().await {
                 Ok(mut v) => {
                     v["re"] = id.clone();
                     v
