@@ -2,6 +2,7 @@ use std::fmt;
 
 use mousse_net_core::pairing::JoinerError;
 use mousse_net_core::session_cert::CertError;
+use mousse_net_core::ErrorCode;
 
 use crate::conn::CloseReason;
 
@@ -78,17 +79,26 @@ pub enum NetError {
 
 impl NetError {
     /// How much this failure tells the person who dialled, to choose which
-    /// of several failed tries to report, the one rule for every search: a
-    /// version refusal (an update is required) over a certificate failure
-    /// of the host (the clock window first) over anything else (a timeout,
-    /// an address that did not answer). Another device's key at an address
-    /// says least: it is no failure of this host.
+    /// of several failed tries to report: the one rule every place that
+    /// combines failures uses. In order:
+    ///
+    /// 1. a version refusal (an update is required);
+    /// 2. an identity failure: another device's key where this host was
+    ///    expected, a far end refused before this device's certificate went
+    ///    out, or a relay whose key is not the pinned one (never shown as a
+    ///    reachability problem);
+    /// 3. any other certificate failure, the clock window first;
+    /// 4. the host refusing the way it was reached on (`ROUTE_NOT_ALLOWED`);
+    /// 5. anything else: a timeout, an address that did not answer.
     pub fn telling(&self) -> u8 {
         match self {
-            NetError::Version { .. } => 4,
-            NetError::PeerCertificate(CertError::OutsideWindow) => 3,
-            NetError::PeerCertificate(CertError::PinMismatch) => 0,
-            NetError::PeerCertificate(_) => 2,
+            NetError::Version { .. } => 6,
+            NetError::PeerCertificate(CertError::PinMismatch)
+            | NetError::PairPeer(_)
+            | NetError::Relay(crate::relay::RelayError::WrongRelay) => 5,
+            NetError::PeerCertificate(CertError::OutsideWindow) => 4,
+            NetError::PeerCertificate(_) => 3,
+            NetError::Closed(CloseReason::Peer(ErrorCode::RouteNotAllowed)) => 2,
             _ => 1,
         }
     }
@@ -204,49 +214,56 @@ impl From<std::io::Error> for NetError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mousse_net_core::ErrorCode;
 
-    /// The one rule every search reports by: a version refusal over a
-    /// certificate failure of the host (the clock window first) over a
-    /// timeout or an address that did not answer; another device's key
-    /// least. Ties go to the newer failure.
-    #[test]
-    fn the_most_telling_failure_wins_in_any_order() {
-        let alpn = || NetError::Version {
+    fn alpn() -> NetError {
+        NetError::Version {
             reason: CloseReason::Peer(ErrorCode::UnsupportedVersion),
             peer_minor: None,
-        };
-        let failures = || {
+        }
+    }
+
+    /// The order, from most to least telling, whatever order the failures
+    /// came in: a version refusal, another device's key, the clock window,
+    /// another certificate failure, a refused way, a timeout.
+    #[test]
+    fn the_most_telling_failure_wins_in_any_order() {
+        let ranked = || {
             vec![
-                NetError::PeerCertificate(CertError::PinMismatch),
-                NetError::Timeout("search"),
-                NetError::PeerCertificate(CertError::Malformed),
-                NetError::PeerCertificate(CertError::OutsideWindow),
                 alpn(),
+                NetError::PeerCertificate(CertError::PinMismatch),
+                NetError::PeerCertificate(CertError::OutsideWindow),
+                NetError::PeerCertificate(CertError::Malformed),
+                NetError::Closed(CloseReason::Peer(ErrorCode::RouteNotAllowed)),
+                NetError::Timeout("search"),
             ]
         };
-        for rotate in 0..5 {
-            let mut list = failures();
-            list.rotate_left(rotate);
-            let found = NetError::most_telling(list).unwrap();
-            assert!(matches!(found, NetError::Version { .. }), "{found}");
+        for drop_top in 0..5 {
+            let expected = ranked()[drop_top].to_string();
+            for rotate in 0..(6 - drop_top) {
+                let mut list: Vec<NetError> = ranked().into_iter().skip(drop_top).collect();
+                list.rotate_left(rotate);
+                let found = NetError::most_telling(list).unwrap();
+                assert_eq!(found.to_string(), expected, "rotated {rotate}");
+            }
         }
-        let mut list = failures();
-        list.pop();
-        assert!(matches!(
-            NetError::most_telling(list),
-            Some(NetError::PeerCertificate(CertError::OutsideWindow))
-        ));
-        assert!(matches!(
-            NetError::most_telling([
-                NetError::PeerCertificate(CertError::PinMismatch),
-                NetError::Timeout("search"),
-            ]),
-            Some(NetError::Timeout(_))
-        ));
         assert!(matches!(
             NetError::more_telling(Some(NetError::Timeout("a")), NetError::Timeout("b")),
             NetError::Timeout("b")
+        ));
+    }
+
+    /// A timeout, then another device's key: the key is reported, never as
+    /// a reachability problem; and the other way round.
+    #[test]
+    fn a_key_mismatch_after_a_timeout_is_reported() {
+        let mismatch = || NetError::PeerCertificate(CertError::PinMismatch);
+        assert!(matches!(
+            NetError::more_telling(Some(NetError::Timeout("relay")), mismatch()),
+            NetError::PeerCertificate(CertError::PinMismatch)
+        ));
+        assert!(matches!(
+            NetError::more_telling(Some(mismatch()), NetError::Timeout("relay")),
+            NetError::PeerCertificate(CertError::PinMismatch)
         ));
     }
 }

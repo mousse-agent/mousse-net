@@ -55,6 +55,28 @@ pub enum RelayError {
 }
 
 impl RelayError {
+    /// How much this failure tells, to choose which of several relay
+    /// addresses' failures to report ([`crate::NetError::telling`]'s
+    /// order): a relay whose key is not the pinned one (an identity
+    /// failure) over the relay's own refusal over anything else (an
+    /// address that did not answer, a timeout).
+    pub fn telling(&self) -> u8 {
+        match self {
+            RelayError::WrongRelay => 3,
+            RelayError::Refused(_) => 2,
+            _ => 1,
+        }
+    }
+
+    /// The most telling of `errors` ([`RelayError::telling`]); the later
+    /// one on a tie.
+    pub fn most_telling(errors: impl IntoIterator<Item = RelayError>) -> Option<RelayError> {
+        errors.into_iter().fold(None, |kept, now| match kept {
+            Some(kept) if kept.telling() > now.telling() => Some(kept),
+            _ => Some(now),
+        })
+    }
+
     /// A short stable word for the app.
     pub fn word(&self) -> &'static str {
         match self {

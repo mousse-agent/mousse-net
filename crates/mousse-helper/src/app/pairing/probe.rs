@@ -339,13 +339,20 @@ async fn search(
             let _ = super::super::relay::dial_join_route(&policy, route, *tag).await;
         }
     }
-    let mut last: Option<String> = None;
+    // The most telling route's failure ([`NetError::telling`]), as its
+    // word: a timeout ranks with any other failure to answer.
+    let mut last: Option<(u8, String)> = None;
+    let keep = |last: &mut Option<(u8, String)>, rank: u8, word: String| {
+        if last.as_ref().is_none_or(|(kept, _)| rank >= *kept) {
+            *last = Some((rank, word));
+        }
+    };
     for route in &plan.routes {
         if let Some(stopped) = stop(shared, closed) {
             return Err(stopped);
         }
         if Instant::now() >= deadline && !restart {
-            last = Some("timeout".into());
+            keep(&mut last, 1, "timeout".into());
             break;
         }
         let attempt = probe_one(shared, &plan, route);
@@ -363,9 +370,9 @@ async fn search(
                     "ms": u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
                 }));
             }
-            Ok(Err(e)) => last = Some(failure_of(&e)),
+            Ok(Err(e)) => keep(&mut last, e.telling(), failure_of(&e)),
             Err(_) => {
-                last = Some("timeout".into());
+                keep(&mut last, 1, "timeout".into());
                 if !restart {
                     break;
                 }
@@ -381,7 +388,7 @@ async fn search(
     Ok(json!({
         "re": id,
         "reachable": false,
-        "reason": last.unwrap_or_else(|| "no_route".into()),
+        "reason": last.map_or_else(|| "no_route".into(), |(_, word)| word),
     }))
 }
 

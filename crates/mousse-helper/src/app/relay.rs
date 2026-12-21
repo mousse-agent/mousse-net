@@ -775,18 +775,18 @@ pub(crate) async fn register_on(
 }
 
 /// The error a relay race that found no winner reports.
-pub(crate) fn race_error(e: RaceError<RelayTarget, RelayError>) -> RelayError {
+pub(crate) fn race_error<I>(e: RaceError<I, RelayError>) -> RelayError {
     match e {
         RaceError::NoTargets => RelayError::Unreachable,
         RaceError::Stopped { error, .. } => error,
-        RaceError::Failed {
-            mut errors,
-            timed_out,
-        } => errors.pop().map(|(_, e)| e).unwrap_or(if timed_out {
-            RelayError::Timeout
-        } else {
-            RelayError::Unreachable
-        }),
+        // The most telling address's failure, not the last to end.
+        RaceError::Failed { errors, timed_out } => {
+            RelayError::most_telling(errors.into_iter().map(|(_, e)| e)).unwrap_or(if timed_out {
+                RelayError::Timeout
+            } else {
+                RelayError::Unreachable
+            })
+        }
     }
 }
 
@@ -3666,6 +3666,34 @@ mod tests {
             vec![((), NetError::Relay(RelayError::Unreachable))],
         );
         assert!(at_alpn(&later), "{later}");
+        // A wrong peer key through an approved relay is an identity
+        // failure: a later timeout never hides it.
+        let key = race_failure(
+            None,
+            vec![
+                (
+                    (),
+                    NetError::PeerCertificate(
+                        mousse_net_core::session_cert::CertError::PinMismatch,
+                    ),
+                ),
+                ((), NetError::Timeout("peer TLS through the relay")),
+            ],
+        );
+        assert!(
+            matches!(
+                key,
+                NetError::PeerCertificate(mousse_net_core::session_cert::CertError::PinMismatch)
+            ),
+            "{key}"
+        );
+        // Reaching a relay itself: a relay whose key is not the pinned one
+        // over a later timeout.
+        let relay = race_error(RaceError::Failed {
+            errors: vec![((), RelayError::WrongRelay), ((), RelayError::Timeout)],
+            timed_out: false,
+        });
+        assert!(matches!(relay, RelayError::WrongRelay), "{relay}");
         let mut tries = RelayTries::among(Vec::new(), Class::Interactive);
         tries.failed(alpn()).unwrap();
         tries

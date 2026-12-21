@@ -366,8 +366,9 @@ async fn an_attempt_whose_debit_cannot_be_saved_sends_nothing() {
 }
 
 /// Any step 1 failure on a candidate address means "try the next one". A
-/// certificate failure is reported only when no candidate passed, the
-/// window one (the clock message) over an address that did not answer.
+/// failure is reported only when no candidate passed, the most telling one
+/// (`NetError::telling`): the clock window over an address that did not
+/// answer, and another device's key over both, in whatever order they came.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_step_one_failure_on_a_candidate_tries_the_next_and_the_clock_message_waits() {
     let signer = new_signer();
@@ -399,7 +400,7 @@ async fn a_step_one_failure_on_a_candidate_tries_the_next_and_the_clock_message_
 
     let err = within(
         "dial",
-        caller.dial_candidates(&[skewed.route(), nobody.clone(), stranger.route()], pin),
+        caller.dial_candidates(&[skewed.route(), nobody.clone()], pin),
     )
     .await
     .unwrap_err();
@@ -408,11 +409,21 @@ async fn a_step_one_failure_on_a_candidate_tries_the_next_and_the_clock_message_
         "{err:?}"
     );
 
-    // Another endpoint alone is not reported as a certificate problem.
-    let err = within("dial", caller.dial_candidates(&[stranger.route()], pin))
-        .await
-        .unwrap_err();
-    assert!(!matches!(err, NetError::PeerCertificate(_)), "{err:?}");
+    // Another device's key is an identity failure: reported over the clock
+    // window and an address that did not answer, before or after them.
+    for candidates in [
+        vec![skewed.route(), nobody.clone(), stranger.route()],
+        vec![stranger.route(), skewed.route(), nobody.clone()],
+        vec![stranger.route()],
+    ] {
+        let err = within("dial", caller.dial_candidates(&candidates, pin))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, NetError::PeerCertificate(CertError::PinMismatch)),
+            "{err:?}"
+        );
+    }
     for host in [good, skewed, stranger] {
         host.stop().await;
     }
@@ -436,6 +447,84 @@ async fn next_major_route() -> (mousse_net_io::pipe::Route, tokio::task::JoinHan
         }
     });
     (route, task)
+}
+
+/// A name that resolves to several addresses reports the most telling of
+/// their failures: another device's key at its first address, not the
+/// later address that did not answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_names_addresses_report_their_most_telling_failure() {
+    struct Fixed(Vec<std::net::SocketAddr>);
+    impl mousse_net_io::pipe::Resolver for Fixed {
+        fn resolve<'a>(&'a self, _: &'a str, _: u16) -> mousse_net_io::pipe::ResolveFuture<'a> {
+            let answer = self.0.clone();
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+    let stranger = TestHost::start(new_signer()).await;
+    let closed = {
+        let listener = tokio::net::TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        addr
+    };
+    let mut caller = new_caller(new_signer());
+    caller.use_resolver(Arc::new(Fixed(vec![stranger.addr, closed])));
+    let name = parse_route(&format!("tcp://desk.test:{}", stranger.addr.port())).unwrap();
+    let pin = new_signer().public_key();
+    let err = within("dial", caller.dial_candidates(&[name], pin))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, NetError::PeerCertificate(CertError::PinMismatch)),
+        "{err:?}"
+    );
+    stranger.stop().await;
+}
+
+/// A way the host refused (`ROUTE_NOT_ALLOWED`) and then another major
+/// version's ALPN on the next way: the version refusal is reported, not the
+/// earlier refused way.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_version_refusal_after_a_refused_way_is_reported() {
+    use mousse_net_core::route_select::{Way, WaySet};
+    use mousse_net_io::caller::Search;
+    use mousse_net_io::pipe::{AddrPolicy, LocalRoute};
+    let mut host = TestHost::start(new_signer()).await;
+    let mut caller = new_caller(new_signer());
+    drop(pair(&caller, &mut host, "laptop").await);
+    let g = host.host.grants()[0].clone();
+    host.host
+        .set_ways(g.id, g.revision, WaySet::only(Way::Tailscale))
+        .unwrap();
+    let (next, task) = next_major_route().await;
+    let next = LocalRoute::from_route(next).unwrap();
+    let next_port = next.uri().rsplit(':').next().unwrap().to_owned();
+    caller.use_addr_policy(
+        AddrPolicy::debug()
+            .with_class_map(&format!("{next_port}=tailnet"))
+            .unwrap(),
+    );
+    let lan = LocalRoute::from_route(host.route()).unwrap();
+    let err = within(
+        "search",
+        caller.search(Search::of(vec![lan, next]), host.identity()),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            NetError::Version {
+                peer_minor: None,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    task.abort();
+    host.stop().await;
 }
 
 /// A search that runs out of time still reports the most telling failure
