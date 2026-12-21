@@ -2432,6 +2432,12 @@ impl PlusStandIn {
         p.revision += 1;
     }
 
+    /// Plus replaced the image of the stand-in account's picture (a
+    /// default redrawn): its URL is now `url`, at the same revision.
+    pub fn replace_picture_on_site(&self, url: &str) {
+        self.s().profile_mut(STANDIN_ACCOUNT).avatar_url = Some(url.to_owned());
+    }
+
     /// Another account holds `name`.
     pub fn take_username(&self, name: &str) {
         let mut s = self.s();
