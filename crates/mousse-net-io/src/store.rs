@@ -63,6 +63,14 @@ const LEGACY_AUTO_ALLOW_KEY: &str = concat!("account_", "auto_allow");
 /// still written as version 2.
 const RESTRICTED_GRANT_FILE_VERSION: u32 = 3;
 
+/// The grants file format of a table where the owner narrowed a device's
+/// ways: a grant or provisional grant on fewer than every way. Version 4
+/// carries `ways`, which a helper that reads versions 2 and 3 only would
+/// drop: it would serve such a device on every way, and lose its ways on
+/// its next save. So such a helper refuses the file instead. Any other
+/// table is still written as version 3 or 2.
+const WAYS_GRANT_FILE_VERSION: u32 = 4;
+
 /// A 16-byte owner (profile id) from hex.
 pub fn owner_from_hex(text: &str) -> Option<OwnerRef> {
     let bytes: [u8; OwnerRef::LEN] = unhex(text).ok()?.try_into().ok()?;
@@ -402,16 +410,21 @@ fn file_of(table: &GrantTable) -> GrantFile {
             g.source == GrantSource::Local || cfg!(mousse_control = "account-grants-stored")
         })
     };
-    // A grant on fewer than every way, provisional or not, is restricted
-    // too: an older helper has no ways, and would serve it on every way and
-    // drop its ways on its next save.
-    let restricted = local()
+    let restricted = local().any(|g| g.role.as_str() != Role::OWNER || g.revision > 1);
+    // A grant on fewer than every way, provisional or not: a helper from
+    // before ways (versions 2 and 3) would serve it on every way and drop
+    // its ways on its next save.
+    let narrowed = local()
         .chain(table.provisional_grants())
-        .any(|g| g.role.as_str() != Role::OWNER || g.revision > 1 || g.ways != WaySet::ALL);
+        .any(|g| g.ways != WaySet::ALL);
     // Must-fail control (tests only): the version is not raised, so an
-    // older helper loads a restricted grant and serves it as owner.
-    let version = if restricted && !cfg!(mousse_control = "restricted-store-readable-by-old-helper")
-    {
+    // older helper loads a restricted grant and serves it as owner, or a
+    // narrowed one on every way.
+    let version = if cfg!(mousse_control = "restricted-store-readable-by-old-helper") {
+        GRANT_FILE_VERSION
+    } else if narrowed {
+        WAYS_GRANT_FILE_VERSION
+    } else if restricted {
         RESTRICTED_GRANT_FILE_VERSION
     } else {
         GRANT_FILE_VERSION
@@ -646,7 +659,13 @@ fn names_of(ways: WaySet) -> Vec<String> {
 
 /// The table in `file`, read from `origin`.
 fn table_of(file: GrantFile, origin: &Path) -> Result<GrantTable, NetError> {
-    if file.version != GRANT_FILE_VERSION && file.version != RESTRICTED_GRANT_FILE_VERSION {
+    if ![
+        GRANT_FILE_VERSION,
+        RESTRICTED_GRANT_FILE_VERSION,
+        WAYS_GRANT_FILE_VERSION,
+    ]
+    .contains(&file.version)
+    {
         return Err(NetError::Store(format!(
             "{}: unsupported version {}",
             origin.display(),
@@ -1916,6 +1935,13 @@ mod tests {
     /// else `grants.json`, and refuses any version but 2. `true` if it
     /// would load the table.
     fn version_2_loader_accepts(dir: &Path) -> bool {
+        loader_accepts(dir, &[2])
+    }
+
+    /// Whether a helper that reads grants files of `versions` only loads
+    /// the table in `dir`: the one in force of a pending enrollment
+    /// journal, or `grants.json`. A helper from before ways reads 2 and 3.
+    fn loader_accepts(dir: &Path, versions: &[u32]) -> bool {
         #[derive(Deserialize)]
         struct File {
             version: u32,
@@ -1941,7 +1967,7 @@ mod tests {
                 Err(_) => return true,
             },
         };
-        file.version == 2
+        versions.contains(&file.version)
     }
 
     fn grant_with(table: &mut GrantTable, role: &str) -> GrantId {
@@ -1992,11 +2018,13 @@ mod tests {
 
     /// An owner grant at revision 1 that allows fewer than every way (a
     /// pairing's one way, say), committed or provisional, makes the file
-    /// one an older helper refuses: it has no ways, and would serve the
-    /// grant on every way. Its ways come back.
+    /// one a helper from before ways refuses: it would serve the grant on
+    /// every way. Its ways come back.
     #[test]
     fn a_grant_on_fewer_ways_makes_the_file_unreadable_by_an_older_helper() {
         // Control `restricted-store-readable-by-old-helper` keeps version 2.
+        // A helper from before ways reads versions 2 and 3: neither may
+        // carry a narrowed grant.
         use mousse_net_core::route_select::{Way, WaySet};
         let dir = temp_dir("narrow-ways");
         let store = GrantStore::in_dir(&dir);
@@ -2016,7 +2044,7 @@ mod tests {
             )
             .unwrap();
         store.save(&table).unwrap();
-        assert!(!version_2_loader_accepts(&dir));
+        assert!(!loader_accepts(&dir, &[2, 3]));
         assert_eq!(
             store.load().unwrap().get(id).unwrap().ways,
             WaySet::only(Way::Tunnel)
@@ -2040,7 +2068,7 @@ mod tests {
             )
             .unwrap();
         store.save(&table).unwrap();
-        assert!(!version_2_loader_accepts(&dir));
+        assert!(!loader_accepts(&dir, &[2, 3]));
         fs::remove_dir_all(&dir).unwrap();
     }
 
