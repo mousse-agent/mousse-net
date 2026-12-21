@@ -1929,7 +1929,11 @@ where
     /// lock removals take, so a grant removed during the handshake gets no
     /// path. A join-only or unpaired peer is refused (no pairing on it).
     /// Returns once the peer's `HELLO` agreed a version and that check
-    /// passed; a version refusal is [`NetError::Version`].
+    /// passed; a version refusal is [`NetError::Version`]. `handshake_done`
+    /// runs once the TLS handshake passed, before the wait for `HELLO`, so
+    /// what only the handshake needed (the tuple's place) is free while it
+    /// waits.
+    #[allow(clippy::too_many_arguments)]
     pub async fn accept_quic<P: Pipe>(
         &self,
         pipe: P,
@@ -1938,6 +1942,7 @@ where
         grant: GrantId,
         attempt_live: impl Fn() -> bool + Send + Sync + 'static,
         probe: Option<crate::conn::PathProbe>,
+        handshake_done: impl FnOnce(),
     ) -> Result<Connection, NetError> {
         let kind = slot.kind();
         let expect = QuicExpect {
@@ -1948,6 +1953,7 @@ where
         let (conn, registered) = self
             .register_pending(pipe, kind, Way::Quic, Some(slot), Some(expect), probe)
             .await?;
+        handshake_done();
         let wait = ms(self.shared.limits.io().handshake_timeout_ms());
         let outcome = tokio::time::timeout(wait, async {
             match registered.await {

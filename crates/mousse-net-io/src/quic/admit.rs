@@ -174,6 +174,20 @@ impl<A: Clone + Send + 'static> Admission<A> {
         }
     }
 
+    /// Hold `source`'s place again, for a connection from it that
+    /// registered: `None` when another handshake from it holds it now.
+    pub fn hold(&self, source: SocketAddr) -> Option<SourceHold> {
+        if !self.lock().busy.insert(source) {
+            return None;
+        }
+        let me = self.clone();
+        Some(SourceHold {
+            set: Box::new(move || {
+                me.lock().busy.remove(&source);
+            }),
+        })
+    }
+
     /// Tuples holding a place now.
     pub fn busy(&self) -> usize {
         self.lock().busy.len()

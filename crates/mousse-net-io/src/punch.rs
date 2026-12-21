@@ -45,7 +45,10 @@ use crate::conn::{Connection, MuxStream, StreamReader, StreamWriter};
 use crate::error::NetError;
 use crate::host::Host;
 use crate::quic::outer::{client_config_with_rtt, server_config, QUIC_SERVER_NAME};
-use crate::quic::{Admission, Datagram, OuterKey, OuterPin, OuterPins, QuicPipe, Socket};
+
+use crate::quic::{
+    Admission, Datagram, OuterKey, OuterPin, OuterPins, QuicPipe, Socket, SourceHold,
+};
 use crate::relay::{ObserveToken, Observer};
 use crate::rng::os_rng;
 use mousse_net_core::mux::PriorityClass;
@@ -557,6 +560,9 @@ struct Hooks {
     /// Caller: how long the next tuple's authorization answer is held back
     /// (after its `HELLO` went out and the host answered).
     stall_authorization: Option<Box<dyn FnMut() -> Option<Duration> + Send>>,
+    /// Caller: how long the next tuple's `HELLO` is held back after its
+    /// handshakes passed.
+    hold_hello: Option<Box<dyn FnMut() -> Option<Duration> + Send>>,
     /// Host: runs under the host lock right after a tuple claimed its
     /// attempt, before its gate goes in.
     after_claim: Option<Box<dyn FnMut() + Send>>,
@@ -1310,6 +1316,14 @@ impl Puncher {
         hooks.refuse_register = Some(Box::new(refuse_register));
     }
 
+    /// Tests (caller): hold back the next tuple's `HELLO`, after its
+    /// handshakes passed, by what `hook` says. Debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn set_hello_hold_hook(&self, hook: impl FnMut() -> Option<Duration> + Send + 'static) {
+        lock(&self.hooks).hold_hello = Some(Box::new(hook));
+    }
+
     /// Tests: run `hook` under the host lock right after a tuple claimed
     /// its attempt, before its gate goes in. Debug builds only.
     #[cfg(any(test, debug_assertions))]
@@ -1990,6 +2004,7 @@ impl Puncher {
                     let deadline = admitted.tag().deadline;
                     let registered = tokio::time::timeout_at(deadline.into(), async {
                         let (quic, expect, slot, hold) = admitted.accept().await.ok()?;
+                        let source = quic.remote_address();
                         // Watched from here: a close before the inner
                         // handshake still leaves a summary (`conn_id=-`).
                         let watched = me.upgrade()?.socket.watch_close(&quic, "direct-in");
@@ -2007,9 +2022,13 @@ impl Puncher {
                         // Checked by the host under its lock: the attempt is
                         // still armed and its deadline has not passed on the
                         // clock (a timer that fires late does not decide).
+                        // The tuple's place again, taken when the connection
+                        // registers and kept until its attempt retired.
+                        let rehold: Arc<Mutex<Option<SourceHold>>> = Arc::default();
                         let check = {
                             let (me, live, until) =
                                 (me.clone(), expect.live.clone(), expect.deadline_mono);
+                            let rehold = rehold.clone();
                             move || {
                                 let Some(this) = me.upgrade() else {
                                     return false;
@@ -2026,6 +2045,7 @@ impl Puncher {
                                 }
                                 let claimed = claim(&live, this.now(), until);
                                 if claimed {
+                                    *lock(&rehold) = this.admission.hold(source);
                                     if let Some(hook) = lock(&this.hooks).after_claim.as_mut() {
                                         hook();
                                     }
@@ -2041,9 +2061,14 @@ impl Puncher {
                                 expect.info.grant,
                                 check,
                                 Some(probe),
+                                // The place is held through the handshakes
+                                // only: a `HELLO` that never comes keeps the
+                                // tuple from no other connection.
+                                move || drop(hold),
                             )
                             .await
                             .ok()?;
+                        let hold = lock(&rehold).take();
                         Some((conn, expect, hold, watched))
                     })
                     .await;
@@ -2365,9 +2390,16 @@ impl Puncher {
                         .stall_authorization
                         .as_mut()
                         .and_then(|hook| hook());
+                    let hold_hello = lock(&self.hooks)
+                        .hold_hello
+                        .as_mut()
+                        .and_then(|hook| hook());
                     let caller = caller.clone();
                     let f: Authorizing = Box::pin(async move {
                         tokio::time::timeout(wait, async move {
+                            if let Some(hold) = hold_hello {
+                                tokio::time::sleep(hold).await;
+                            }
                             // The host's answer is held back after it came
                             // (its `HELLO` went out at once, as a real
                             // caller's does).
