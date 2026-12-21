@@ -700,7 +700,8 @@ fn a_mousse_relay_hint_shows_only_its_key() {
     let a_end = Endpoint::init("jc-mousse-a");
     let mut a = a_end.app("hostA", &[]);
     a.hello();
-    let invite = a.call("invite.create", json!({}));
+    // Any ticket of A's: its routes are replaced with the relay hints.
+    let invite = a.call("invite.create", json!({"way": "lan"}));
     let b_end = Endpoint::init("jc-mousse-b");
     let url = plus.url();
     let mut b = b_end.app("peerB", &[("PLUS_URL", &url)]);
