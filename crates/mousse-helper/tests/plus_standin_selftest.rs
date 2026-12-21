@@ -178,6 +178,44 @@ fn a_link_is_pending_until_approved_then_names_its_endpoint() {
     assert_eq!((status, error_code(&answer).as_str()), (400, "version"));
 }
 
+/// `link/start` key 7, the device mark, at any API version: a 32-byte byte
+/// string is taken and recorded; anything else is `invalid`, as Plus does.
+#[test]
+fn a_link_start_takes_a_32_byte_device_mark_only() {
+    let plus = PlusStandIn::start();
+    let key = SoftwareKey::generate(&mut os_rng());
+    let start = |version: &str, mark: Option<Value>| {
+        let mut fields = vec![
+            (1, b(key.public_key().as_bytes())),
+            (2, Value::Text("test os".into())),
+        ];
+        fields.extend(mark.map(|m| (7, m)));
+        call_as(&plus, version, "/v1/link/start", None, Some(&map(fields)))
+    };
+    for bad in [
+        b(&[7; 31]),
+        b(&[7; 33]),
+        b(&[]),
+        Value::Text("x".repeat(32)),
+        Value::Uint(7),
+    ] {
+        let (status, answer) = start("1.1", Some(bad.clone()));
+        assert_eq!(
+            (status, error_code(&answer).as_str()),
+            (400, "invalid"),
+            "{bad:?}"
+        );
+    }
+    assert!(plus.link_start_marks().is_empty());
+    assert_eq!(start("1.1", Some(b(&[7; 32]))).0, 200);
+    assert_eq!(start("1.0", Some(b(&[8; 32]))).0, 200);
+    assert_eq!(start("1.1", None).0, 200);
+    assert_eq!(
+        plus.link_start_marks(),
+        vec![Some([7; 32]), Some([8; 32]), None]
+    );
+}
+
 #[test]
 fn a_token_is_issued_once_per_nonce() {
     let plus = PlusStandIn::start();
