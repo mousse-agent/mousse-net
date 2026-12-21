@@ -311,7 +311,7 @@ fn local_version() -> VersionSupport {
         {
             version.major = major;
         }
-        return version;
+        version
     }
     #[cfg(not(debug_assertions))]
     VersionSupport::LOCAL
