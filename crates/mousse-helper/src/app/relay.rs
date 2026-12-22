@@ -71,7 +71,7 @@ use mousse_net_core::relay_endpoint::{
 use mousse_net_core::route_select::Way;
 use mousse_net_core::{ConnectionId, ErrorCode};
 use mousse_net_io::caller::route_refused;
-use mousse_net_io::peer_state::{PeerStateLock, PeerStateRecord};
+use mousse_net_io::peer_state::{PeerStateLock, PeerStateRecord, RouteError};
 use mousse_net_io::pipe::AddrPolicy;
 use mousse_net_io::pool::{Ended, Failure as Attempt, RaceError};
 use mousse_net_io::relay::{
@@ -2394,6 +2394,20 @@ pub struct RelayTries {
     targets: Option<Vec<RelayTarget>>,
     /// How the last admission failed.
     last: Option<NetError>,
+    /// The relay the last pipe came through, as shown to the owner.
+    at: String,
+    /// How each relay that was tried failed.
+    failed: Vec<RelayFailed>,
+}
+
+/// How one relay failed: the most telling of its addresses' failures.
+pub(super) struct RelayFailed {
+    /// The relay, as shown to the owner.
+    pub destination: String,
+    /// [`NetError::telling`] of the failure.
+    pub telling: u8,
+    /// The failure.
+    pub error: RouteError,
 }
 
 impl RelayTries {
@@ -2407,6 +2421,70 @@ impl RelayTries {
             class,
             targets: None,
             last: None,
+            at: String::new(),
+            failed: Vec::new(),
+        }
+    }
+
+    /// The relay at `destination` failed with `e`.
+    fn note(&mut self, destination: String, e: &NetError) {
+        let telling = e.telling();
+        let kept = self
+            .failed
+            .iter()
+            .position(|f| f.destination == destination);
+        if let Some(at) = kept {
+            if self.failed[at].telling > telling {
+                return;
+            }
+            self.failed.remove(at);
+        }
+        self.failed.push(RelayFailed {
+            destination,
+            telling,
+            error: super::path_choice::route_error(e, crate::peer::now_secs()),
+        });
+    }
+
+    /// The relay `route` leads through failed with `e`.
+    fn note_route(&mut self, route: &RelayRoute, e: &NetError) {
+        let on = self.candidates.iter().find(|c| c.route == *route);
+        if let Some(at) = on.map(Candidate::shown_destination) {
+            self.note(at, e);
+        }
+    }
+
+    /// Every address of a race failed: `errors`, and with `timed_out` also
+    /// the `started` ones that had not answered. A relay whose turn never
+    /// came did not fail. Must-fail control (tests only): each relay gets
+    /// the failure the dial reports.
+    fn note_race(
+        &mut self,
+        errors: &[(RelayTarget, NetError)],
+        started: &[RelayTarget],
+        timed_out: bool,
+    ) {
+        if cfg!(mousse_control = "relays-share-a-reason") {
+            let telling = errors.iter().map(|(_, e)| e).max_by_key(|e| e.telling());
+            let late = NetError::Relay(RelayError::Timeout);
+            let shown: Vec<String> = self
+                .candidates
+                .iter()
+                .map(Candidate::shown_destination)
+                .collect();
+            for at in shown {
+                self.note(at, telling.unwrap_or(&late));
+            }
+            return;
+        }
+        let silent = started
+            .iter()
+            .filter(|t| timed_out && errors.iter().all(|(ended, _)| ended != *t));
+        for target in silent {
+            self.note_route(&target.route, &NetError::Relay(RelayError::Timeout));
+        }
+        for (target, e) in errors {
+            self.note_route(&target.route, e);
         }
     }
 
@@ -2447,15 +2525,25 @@ impl RelayTries {
             .filter(|t| self.candidates.iter().any(|c| c.route == t.route))
             .collect();
         if targets.is_empty() {
+            if self.failed.is_empty() {
+                // No relay has an address to call.
+                let e = NetError::Relay(RelayError::Unreachable);
+                let shown = self.candidates.iter().map(Candidate::shown_destination);
+                for at in shown.collect::<Vec<_>>() {
+                    self.note(at, &e);
+                }
+            }
             return Err(self
                 .last
                 .take()
                 .unwrap_or(NetError::Relay(RelayError::Unreachable)));
         }
         let how = (&*key, join_tag.as_deref(), self.class);
+        let started = std::sync::Mutex::new(Vec::new());
         let raced = dialer
-            .race_targets(targets.clone(), budget, |t, deadline| async move {
-                attempt(shared, pin, how, &t, deadline).await
+            .race_targets(targets.clone(), budget, |t, deadline| {
+                guard(&started).push(t.clone());
+                async move { attempt(shared, pin, how, &t, deadline).await }
             })
             .await;
         match raced {
@@ -2468,6 +2556,7 @@ impl RelayTries {
                     .cloned()
                     .unwrap_or_else(|| Candidate::new(shared, won.target.route.clone()));
                 candidate.reached = Some((won.target.clone(), won.established));
+                self.at = candidate.shown_destination();
                 self.targets = Some(targets.into_iter().filter(|t| *t != won.target).collect());
                 Ok(RelayPassed {
                     passed,
@@ -2476,7 +2565,8 @@ impl RelayTries {
                     candidate,
                 })
             }
-            Err(RaceError::Stopped { error, .. }) => {
+            Err(RaceError::Stopped { target, error }) => {
+                self.note_route(&target.route, &error);
                 self.candidates.clear();
                 Err(error)
             }
@@ -2484,7 +2574,8 @@ impl RelayTries {
                 .last
                 .take()
                 .unwrap_or(NetError::Relay(RelayError::Unreachable))),
-            Err(RaceError::Failed { errors, .. }) => {
+            Err(RaceError::Failed { errors, timed_out }) => {
+                self.note_race(&errors, &guard(&started), timed_out);
                 self.candidates.clear();
                 Err(race_failure(self.last.take(), errors))
             }
@@ -2500,6 +2591,7 @@ impl RelayTries {
     /// that ended, a local close or a timeout moves on; a relay's
     /// `UNREACHABLE` is that relay's answer only ([`relay_failure`]).
     pub fn failed(&mut self, e: NetError) -> Result<(), NetError> {
+        self.note(self.at.clone(), &e);
         if host_refused(&e) || route_refused(&e) {
             self.candidates.clear();
             return Err(e);
@@ -2519,11 +2611,25 @@ fn race_failure<I>(last: Option<NetError>, errors: Vec<(I, NetError)>) -> NetErr
 }
 
 /// The relay routes, raced, the winner admitted as soon as it passed step 1.
+/// When all fail, each relay that was tried keeps its own failure, unless
+/// the host itself refused.
 pub async fn reach(
     shared: &Shared,
     pin: &IdentityPublicKey,
 ) -> Result<(Connection, Candidate), NetError> {
     let mut tries = RelayTries::new(shared, pin);
+    let reached = reach_by(shared, pin, &mut tries).await;
+    if reached.as_ref().is_err_and(|e| !host_refused(e)) {
+        super::failures::relays_failed(shared, pin, tries.failed);
+    }
+    reached
+}
+
+async fn reach_by(
+    shared: &Shared,
+    pin: &IdentityPublicKey,
+    tries: &mut RelayTries,
+) -> Result<(Connection, Candidate), NetError> {
     loop {
         let relayed = tries.next(shared, pin).await?;
         let candidate = relayed.candidate().clone();
@@ -3612,6 +3718,56 @@ mod tests {
             .failed(NetError::Timeout("peer TLS through the relay"))
             .unwrap();
         assert!(tries.last.as_ref().is_some_and(at_alpn));
+    }
+
+    /// Of three relays, one answered with a failure, one had not answered
+    /// when the time was up and the turn of the third never came: the first
+    /// two failed, each in its own way.
+    #[test]
+    fn a_relay_that_was_not_tried_did_not_fail() {
+        let candidate = |i: u8| Candidate {
+            from_ticket: false,
+            route: RelayRoute {
+                relay: RelayId([i; 32]),
+                handle: [10; 32],
+                endpoint: RelayEndpoint::parse(&format!("208.84.103.{i}:7443")).unwrap(),
+            },
+            kind: RelayKind::Other,
+            reached: None,
+        };
+        let target = |i: u8| RelayTarget {
+            route: candidate(i).route,
+            addr: mousse_net_io::relay::RelayAddr {
+                addr: format!("208.84.103.{i}:7443").parse().unwrap(),
+                name: None,
+            },
+        };
+        let mut tries = RelayTries::among(
+            vec![candidate(1), candidate(2), candidate(3)],
+            Class::Interactive,
+        );
+        tries.note_race(
+            &[(target(1), NetError::Relay(RelayError::WrongRelay))],
+            &[target(1), target(2)],
+            true,
+        );
+        let mut failed: Vec<(String, String)> = tries
+            .failed
+            .iter()
+            .map(|f| (f.destination.clone(), f.error.code.clone()))
+            .collect();
+        failed.sort();
+        let word = |e: RelayError| e.word().to_owned();
+        assert_eq!(
+            failed,
+            [
+                (
+                    candidate(1).shown_destination(),
+                    word(RelayError::WrongRelay)
+                ),
+                (candidate(2).shown_destination(), word(RelayError::Timeout)),
+            ]
+        );
     }
 
     /// The two rules together: a relay's `UNREACHABLE` is that relay's

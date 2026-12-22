@@ -28,4 +28,5 @@ control = [
   { name = "relay-replay-after-forget", breaks = "the join makes its relay writes after it let go of the peers lock, so a removal meanwhile is undone", env = { RUSTFLAGS = '--cfg mousse_control="relay-replay-after-forget"' } },
   { name = "no-repair-on-join-circuit", breaks = "a device the host still grants cannot pair again through a relay join circuit with a new invitation", env = { RUSTFLAGS = '--cfg mousse_control="no-repair-on-join-circuit"' } },
   { name = "lan-retry-unchecked", breaks = "a dial behind a silent relay goes on calling an address after its removal, or the end of its way, was saved", env = { RUSTFLAGS = '--cfg mousse_control="lan-retry-unchecked"' } },
+  { name = "relays-share-a-reason", breaks = "every relay that failed is shown with the same reason", env = { RUSTFLAGS = '--cfg mousse_control="relays-share-a-reason"' } },
 ]

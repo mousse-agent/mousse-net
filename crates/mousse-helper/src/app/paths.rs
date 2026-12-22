@@ -686,7 +686,6 @@ async fn reach_automatic(
                     Ok(found) => return Ok(found),
                     Err(e) if super::relay::host_refused(&e) => return Err(e),
                     Err(e) => {
-                        failures::relays_failed(shared, &pin, &e);
                         failed(&[Way::Relay]);
                         found = Some(NetError::more_telling(found.take(), e));
                     }

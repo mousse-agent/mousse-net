@@ -26,6 +26,7 @@ use mousse_net_io::store::hex;
 use mousse_net_io::{NetError, RouteFailed};
 
 use super::paths::{self, DialEnd, Failure, QUIC_ROUTE};
+use super::relay::RelayFailed;
 use super::{path_choice, relay, Shared};
 use crate::applog;
 
@@ -85,14 +86,19 @@ impl Failures {
     }
 
     fn tried(&self, pin: &IdentityPublicKey, destination: &str, e: &NetError) {
+        let error = path_choice::route_error(e, crate::peer::now_secs());
+        self.tried_as(pin, destination, e.telling(), error);
+    }
+
+    fn tried_as(&self, pin: &IdentityPublicKey, destination: &str, telling: u8, e: RouteError) {
         let mut inner = self.lock();
         let tries = inner.tries.entry(*pin).or_default();
         tries.retain(|t| t.destination != destination);
         tries.push(Try {
             destination: destination.to_owned(),
-            telling: e.telling(),
-            why: crate::peer::reason_of(e),
-            reason: crate::peer::describe(e),
+            telling,
+            why: e.code,
+            reason: e.reason,
         });
     }
 
@@ -252,16 +258,19 @@ pub(super) fn watch(
     })
 }
 
-/// Every relay of the device failed with `e`.
-pub(super) fn relays_failed(shared: &Shared, pin: &IdentityPublicKey, e: &NetError) {
-    let mut shown: Vec<String> = relay::candidates(shared, pin)
-        .iter()
-        .map(relay::Candidate::shown_destination)
-        .collect();
-    shown.dedup();
-    for destination in shown {
-        shared.failures.tried(pin, &destination, e);
-        path_choice::note_try(shared, pin, Some(&destination), Err(e));
+/// Each relay of the device that was tried failed, as `failed` says.
+pub(super) fn relays_failed(shared: &Shared, pin: &IdentityPublicKey, failed: Vec<RelayFailed>) {
+    for RelayFailed {
+        destination,
+        telling,
+        error,
+    } in failed
+    {
+        shared
+            .failures
+            .tried_as(pin, &destination, telling, error.clone());
+        let now = error.at;
+        path_choice::note_outcome(shared, pin, &destination, Err(error), now);
     }
 }
 

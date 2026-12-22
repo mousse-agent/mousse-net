@@ -1760,3 +1760,46 @@ fn removing_the_relay_waits_for_the_announced_handoff() {
         b"LAN still serves calls",
     );
 }
+
+/// Two relays that fail for different reasons each keep their own: one
+/// takes the call and never answers, the other is not there any more.
+#[test]
+fn each_relay_that_fails_keeps_its_own_reason() {
+    let silent = Relay::start();
+    let mut gone = Relay::start();
+    let a_end = Endpoint::init("rwa");
+    let b_end = Endpoint::init("rwb");
+    let mut a = a_end.app("hostA", &FAST);
+    a.hello();
+    for relay in [&silent, &gone] {
+        let enrolled = a.call("relay.enroll", json!({"link": relay.link()}));
+        assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
+    }
+    let mut b = b_end.app("peerB", &FAST);
+    b.hello();
+    pair_apps(&mut a, &mut b);
+    set_ways(&mut a, &b.identity.clone(), &ALL_WAYS);
+    b.event("peer.manifest", |m| m["identity"] == a.identity.as_str());
+    for relay in [&silent, &gone] {
+        wait_relay_route(&mut b, &a.identity, &relay.destination());
+    }
+    let id = a.identity.clone();
+    a.kill();
+    silent.cut();
+    gone.stop();
+    let reply = b.request("dial", json!({"identity": id}));
+    assert!(reply["error"].is_string(), "{reply}");
+    let tried = reply["routes_tried"].as_array().cloned();
+    let tried = tried.unwrap_or_else(|| panic!("{reply}"));
+    let list = b.call("peers.list", json!({}));
+    let row = list["peers"].as_array().unwrap().iter();
+    let row = row.clone().find(|p| p["identity"] == id.as_str()).unwrap();
+    let why = |at: &str| {
+        assert!(tried.iter().any(|t| t == at), "{at} is missing: {reply}");
+        let mut routes = row["routes"].as_array().unwrap().iter();
+        let route = routes.find(|r| r["destination"] == at);
+        route.unwrap_or_else(|| panic!("no {at}: {row}"))["last_error"]["code"].clone()
+    };
+    assert_eq!(why(&silent.destination()), "relay_timeout", "{row}");
+    assert_eq!(why(&gone.destination()), "relay_unreachable", "{row}");
+}

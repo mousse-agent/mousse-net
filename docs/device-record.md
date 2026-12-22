@@ -230,5 +230,6 @@ its own profile and sockets, restart both part way and read what both list.
 | `failed-save-not-followed` | A change whose save failed late is listed, and what this computer opened does not follow it. |
 | `forget-keeps-number` | A pairing saved before a device was forgotten brings it back after a stop. |
 | `lan-retry-unchecked` | A dial behind a silent relay goes on calling an address after its removal was saved (check `pairing-relay-completion.relay-completion`). |
+| `relays-share-a-reason` | Every relay that failed is shown with the same reason (check `pairing-relay-completion.relay-completion`). |
 | `identity-any-case` | An identity in another spelling reads as a second device. |
 | `tombstones-unlimited` | Addresses a device never had are remembered as removed without a limit. |
