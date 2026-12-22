@@ -1892,7 +1892,7 @@ async fn remove_device(
     let wait = ms(shared.limits.end_reply_wait_ms());
     let (device, off) = tokio::join!(ending::settled(shared, &pin), async {
         match account {
-            Some(account) => account.removal_confirmed(&pin, wait).await,
+            Some(account) => account.removal_confirmed(&pin, taken.as_ref(), wait).await,
             None => true,
         }
     });

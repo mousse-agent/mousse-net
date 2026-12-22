@@ -66,6 +66,14 @@ Ending a pairing on one side ends it on both. `peer.unpair`,
 pairing the two, all take the device off here first, in one write, and
 then tell it.
 
+**The rule: everything that ends or marks a link names that link.** An
+identity is not a link: the same device can be unlinked and linked again
+before a late message, a finished save or an object from before is looked at.
+So each of them carries the pairing (`peer_gen` and the grant), the Mousse
+ID membership (its endpoint id), or both, and changes nothing once the link
+it names is not the one there is. That is checked under the same lock as the
+change.
+
 - **What is kept.** The record is a tombstone with `ended`: when, the name,
   and the routes and grant that telling the device takes. It is not listed
   as a device. `peers.list` names it in `ended` until the device knows.
@@ -94,7 +102,8 @@ then tell it.
   long as the record is there; a new pairing clears them.
 - **One direction off is not an end.** While either side still pairs the
   two, the refusal is `NOT_AUTHORIZED` and both keep the other half.
-- A device refused with `NOT_PAIRED` is taken as told. The tombstone keeps
+- A device refused with `NOT_PAIRED` is taken as told of the end that the
+  refusal was about, and of no later one. The tombstone keeps
   `ended` for a day more, for a device that stopped before it wrote that
   down.
 
@@ -316,6 +325,7 @@ its own profile and sockets, restart both part way and read what both list.
 | `removed-reads-signed-out` | On a computer with no Mousse ID, a removal reads as a sign-out. |
 | `removed-despite-grant` | A device is told that it was removed while it has a grant the records do not name yet. |
 | `unheard-refusal-counts` | A refusal that never reached the device counts as told. |
+| `crossing-close-counts` | A refusal counts as told when the device closed for its own reason without reading it. |
 | `removed-while-paused` | A paused computer tells devices that they were removed. |
 | `removed-while-pairing` | A device that calls while the two pair again is told that it was removed. |
 | `device-route-stays` | An address the device no longer names stays. |

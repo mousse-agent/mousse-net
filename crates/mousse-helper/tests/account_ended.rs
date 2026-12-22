@@ -441,11 +441,15 @@ fn an_old_sign_out_read_late_leaves_the_new_link_alone() {
     pair_apps(&mut a, &mut b);
     pair_apps(&mut b, &mut a);
     sign_in(&mut a, &fleet);
-    sign_in(&mut b, &fleet);
+    let b_ep = sign_in(&mut b, &fleet);
     until("linked", || all_linked(&mut [&mut a, &mut b]));
     reach_directly(&mut a, &mut b);
+    // The servers do not get there first.
+    let list = "/v1/account/devices";
+    fleet.plus.refuse_path_for(b_ep, list, Some("internal"));
     sign_out(&mut a);
     until("the sign-out is being read", || held.exists());
+    fleet.plus.refuse_path_for(b_ep, list, None);
     sign_in(&mut a, &fleet);
     until("linked anew", || all_linked(&mut [&mut a, &mut b]));
     let done = desks[1].end.dir.join("once").join("held.done");
@@ -453,6 +457,91 @@ fn an_old_sign_out_read_late_leaves_the_new_link_alone() {
     until("the old word was read", || done.exists());
     // Control `old-sign-out-ends-new-link`.
     assert!(all_linked(&mut [&mut a, &mut b]));
+}
+
+/// The same the other way round: a computer reads that it was taken off the
+/// Mousse ID, and is signed out and in again before it acts on that. The two
+/// stay linked, also after both start again.
+#[test]
+fn an_old_removal_read_late_leaves_the_new_link_alone() {
+    let fleet = Fleet::start(1);
+    let desks = Desk::pair("slow");
+    let once = desks[1].end.dir.join("once");
+    std::fs::create_dir(&once).unwrap();
+    let held = once.join("held");
+    let hold = format!("taken-off-heard={}", held.display());
+    let mut a = desks[0].start(&fleet);
+    let mut b = desks[1].start_with(&fleet, &[("MOUSSE_HELPER_TEST_HOLD", Path::new(&hold))]);
+    sign_in(&mut a, &fleet);
+    sign_in(&mut b, &fleet);
+    until("linked", || all_linked(&mut [&mut a, &mut b]));
+    reach_directly(&mut a, &mut b);
+    fleet
+        .plus
+        .refuse_path("/v1/account/unlink", Some("internal"));
+    let b_id = b.identity.clone();
+    a.call("plus.device.remove", json!({"identity": b_id}));
+    until("the removal is being heard", || held.exists());
+    sign_out(&mut b);
+    sign_in(&mut b, &fleet);
+    until("linked anew", || all_linked(&mut [&mut a, &mut b]));
+    let done = once.join("held.done");
+    std::fs::remove_file(&held).unwrap();
+    until("the old word was acted on", || done.exists());
+    // Control `old-removal-ends-new-link`.
+    assert!(all_linked(&mut [&mut a, &mut b]));
+    a.kill();
+    b.kill();
+    a = desks[0].start(&fleet);
+    b = desks[1].start(&fleet);
+    until("linked after a restart", || {
+        all_linked(&mut [&mut a, &mut b])
+    });
+}
+
+/// A removal from one Mousse ID still waits for the servers when both
+/// computers are on another one, and the same computer is taken off that
+/// too. The servers confirm this one: the answer says so.
+#[test]
+fn a_removal_waiting_on_one_mousse_id_says_nothing_of_another() {
+    let fleet = Fleet::start(1);
+    let desks = Desk::pair("other");
+    let (mut a, mut b) = (desks[0].start(&fleet), desks[1].start(&fleet));
+    sign_in(&mut a, &fleet);
+    sign_in(&mut b, &fleet);
+    until("linked", || all_linked(&mut [&mut a, &mut b]));
+    let unlink = "/v1/account/unlink";
+    fleet.plus.refuse_path(unlink, Some("internal"));
+    let b_id = b.identity.clone();
+    let removed = a.call("plus.device.remove", json!({"identity": b_id}));
+    assert_eq!(removed["account"], "waiting", "{removed}");
+    sign_out(&mut a);
+    sign_out(&mut b);
+    fleet.plus.sign_in_to([0xbd; 16]);
+    sign_in(&mut a, &fleet);
+    sign_in(&mut b, &fleet);
+    until("linked on the other Mousse ID", || {
+        all_linked(&mut [&mut a, &mut b])
+    });
+    a.kill();
+    a = desks[0].start(&fleet);
+    until("linked after a restart", || {
+        all_linked(&mut [&mut a, &mut b])
+    });
+    fleet.plus.refuse_path(unlink, None);
+    let removed = a.call("plus.device.remove", json!({"identity": b_id}));
+    // Control `any-removal-waits`.
+    assert_eq!(
+        (&removed["state"], &removed["account"]),
+        (&json!("done"), &json!("done")),
+        "{removed}"
+    );
+    // Control `removal-any-account`: the first Mousse ID is still to hear of
+    // its own.
+    assert_eq!(removing(&mut a), std::slice::from_ref(&b_id));
+    let again = a.call("plus.device.remove", json!({"identity": b_id}));
+    assert_eq!(again["state"], "done", "{again}");
+    until("the removed computer hears of it", || lists_nothing(&mut b));
 }
 
 /// A computer signs out and refuses the other one, and has not looked at

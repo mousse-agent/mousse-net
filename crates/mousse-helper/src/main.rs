@@ -149,7 +149,8 @@
         mousse_control = "listed-route-stays",
         mousse_control = "failed-save-ends-dial",
         mousse_control = "queued-route-unchecked",
-        mousse_control = "stale-refusal-counts"
+        mousse_control = "stale-refusal-counts",
+        mousse_control = "any-removal-waits"
     )
 ))]
 compile_error!("a mousse_control build has a deliberate defect and is for tests only; build it without --release");
@@ -306,6 +307,7 @@ compile_error!("test-in-person lets a typed ticket count as scanned from the hos
     mousse_control = "failed-save-ends-dial",
     mousse_control = "queued-route-unchecked",
     mousse_control = "stale-refusal-counts",
+    mousse_control = "any-removal-waits",
     feature = "test-in-person"
 ))]
 const _: () = {

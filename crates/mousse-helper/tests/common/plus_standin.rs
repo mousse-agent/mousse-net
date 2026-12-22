@@ -305,6 +305,8 @@ struct Profile {
 }
 
 struct State {
+    /// The account an endpoint linked now is on.
+    sign_in_account: [u8; 16],
     origin: String,
     issuer: SoftwareKey,
     issuer_kid: [u8; 8],
@@ -489,7 +491,7 @@ impl State {
             key,
             linked: true,
             kind,
-            account: STANDIN_ACCOUNT,
+            account: self.sign_in_account,
             member: None,
             label: None,
         });
@@ -512,6 +514,7 @@ impl State {
                 balance: 1 << 30,
                 reserved: 0,
             },
+            sign_in_account: STANDIN_ACCOUNT,
             block_bytes: 8 << 20,
             admission_secs: 3600,
             link_poll_ms: 50,
@@ -2381,11 +2384,9 @@ impl PlusStandIn {
         self.s().serve_minor = minor;
     }
 
-    /// Put an endpoint into another account (before it posts a statement).
-    pub fn set_account(&self, ep: [u8; 16], account: [u8; 16]) {
-        if let Some(e) = self.s().endpoints.get_mut(&ep) {
-            e.account = account;
-        }
+    /// Every sign-in from now on is to `account`.
+    pub fn sign_in_to(&self, account: [u8; 16]) {
+        self.s().sign_in_account = account;
     }
 
     /// Unlink an endpoint from the website (dashboard Devices → Unlink).
