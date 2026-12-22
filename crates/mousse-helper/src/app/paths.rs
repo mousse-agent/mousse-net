@@ -55,14 +55,14 @@
 //!   `MOUSSE_HELPER_BROWSE_FILE` instead of mDNS: one `ip:port` per line.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::pairing::Route;
 use mousse_net_core::route_select::{Step, Way, WaySet};
-use mousse_net_io::caller::refused_at_alpn;
+use mousse_net_io::caller::{refused_at_alpn, StillAllowed};
 use mousse_net_io::discovery::{BrowseSource, CachedBrowse};
 use mousse_net_io::peer_state::{
     PeerStateLock, PeerStateRecord, PeerStateStore, RouteSource, RouteStatus,
@@ -379,6 +379,22 @@ pub(crate) fn stored_search(
     search
 }
 
+/// Whether a route may be dialled by what the device's record says at the
+/// moment it is asked: a candidate that waited its turn is checked again.
+fn still_allowed(dir: &Path, policy: &AddrPolicy, pin: &IdentityPublicKey) -> StillAllowed {
+    let (dir, policy, identity) = (dir.to_path_buf(), policy.clone(), hex(pin.as_bytes()));
+    Arc::new(move |route| {
+        // Must-fail control (tests only): as it was when the search began.
+        cfg!(mousse_control = "queued-route-unchecked")
+            || PeerStateStore::in_dir(&dir)
+                .get(&identity)
+                .ok()
+                .flatten()
+                .filter(PeerStateRecord::can_dial)
+                .is_some_and(|record| may_dial(&policy, &record, route))
+    })
+}
+
 /// Add the browse to `search`: fresh cached results now, as candidates,
 /// and a new browse's as they arrive. Only hosts under the automatic rule
 /// (a LAN address) count. Without a browse source ([`browse_source`]) nothing
@@ -442,13 +458,15 @@ impl CandidateSource for StoreCandidates {
         match record {
             Some(record) => {
                 let out = record.mismatched().into_iter().map(str::to_owned).collect();
-                with_browse(
+                let mut search = with_browse(
                     stored_search(&self.policy, &record, &out),
                     &self.policy,
                     self.browse.as_ref(),
                     &record,
                     &out,
-                )
+                );
+                search.still = Some(still_allowed(&self.dir, &self.policy, pin));
+                search
             }
             // Not paired any more: nothing to dial.
             None => Search::default(),
@@ -774,6 +792,8 @@ async fn lan_returns(
         }
         let mut search = Search::of(now);
         search.failed = Some(failures::watch(shared, &record, pin));
+        let policy = shared.caller.addr_policy();
+        search.still = Some(still_allowed(&shared.info.state_dir, policy, &pin));
         match shared.caller.search(search, pin).await {
             Ok((conn, used)) => return Ok((conn, Via::Local(used))),
             Err(e) if super::relay::host_refused(&e) => return Err(e),
@@ -915,6 +935,7 @@ pub(super) fn local_search(shared: &Shared, record: &PeerStateRecord) -> Search 
         &out,
     );
     search.failed = Some(failures::watch(shared, record, pin));
+    search.still = Some(still_allowed(&shared.info.state_dir, policy, &pin));
     search
 }
 

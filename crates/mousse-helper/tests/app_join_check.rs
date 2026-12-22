@@ -700,7 +700,11 @@ fn a_mousse_relay_hint_shows_only_its_key() {
     let invite = a.call("invite.create", json!({"way": "lan"}));
     let b_end = Endpoint::init("jc-mousse-b");
     let url = plus.url();
-    let mut b = b_end.app("peerB", &[("PLUS_URL", &url)]);
+    // The first pass over the new link comes after the fleet was read for it.
+    let pass = b_end.dir.with_extension("step-pause");
+    std::fs::write(&pass, b"").unwrap();
+    let raw = [("MOUSSE_HELPER_TEST_STEP_PAUSE", pass.as_path())];
+    let mut b = b_end.app_raw("peerB", &[("PLUS_URL", &url)], 0, &raw);
     b.hello();
     let started = b.call("plus.link.start", json!({}));
     plus.approve(
@@ -724,6 +728,14 @@ fn a_mousse_relay_hint_shows_only_its_key() {
             "the fleet was never read"
         );
         std::thread::sleep(Duration::from_millis(50));
+    }
+    // That pass keeps the fleet: it is this link's, and Plus can't be asked
+    // for it again.
+    plus.refuse_path("/v1/relays", Some("server_error"));
+    std::fs::remove_file(&pass).unwrap();
+    while !b_end.log().contains("a new Plus link, starting over") {
+        assert!(start.elapsed() < Duration::from_secs(20), "no first pass");
+        std::thread::sleep(Duration::from_millis(20));
     }
     let hint = |at: SocketAddr| {
         RelayRoute {

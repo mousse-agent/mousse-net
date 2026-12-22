@@ -927,7 +927,8 @@ pub trait UnpairEffects {
 /// External replay-fence actions run during [`PeerStateStore::forget_peer`].
 pub trait ForgetFence {
     /// The highest number of a saved pairing with `identity`, applied to
-    /// its record or not; 0 when there is none.
+    /// its record or not; 0 when there is none, and an error while one may
+    /// be there that cannot be read now.
     fn last_number(&mut self, held: &PeerStateLock<'_>, identity: &str) -> Result<u64, NetError>;
 
     /// Called while `peers.lock` is held, right after the tombstone and
@@ -1219,7 +1220,7 @@ impl PeerStateStore {
             .find(|p| p.identity == identity)
             .ok_or(PeerStateError::NoPeer)?;
 
-        tombstone_route(record, destination, way_if_missing, refused_op_ids)?;
+        tombstone_route(record, destination, way_if_missing, refused_op_ids, false)?;
         let out = record.clone();
         guard.write(&peers)?;
         Ok(out)
@@ -1604,8 +1605,15 @@ impl PeerStateStore {
         let mut peers = guard.load()?;
         // A pairing with the device that is saved and not dropped yet is
         // older than this: replayed after a stop, it changes nothing. One
-        // that cannot be read cannot be replayed either.
-        let last = fence.last_number(&guard, identity).unwrap_or(0);
+        // that cannot be read now may be replayed later, so nothing is
+        // forgotten until every one is counted.
+        let last = fence.last_number(&guard, identity);
+        // Must-fail control (tests only): what cannot be read is not there.
+        let last = if cfg!(mousse_control = "forget-uncounted") {
+            last.unwrap_or(0)
+        } else {
+            last?
+        };
         let record = match peers.iter().position(|p| p.identity == identity) {
             Some(at) => {
                 let record = &mut peers[at];
@@ -2013,19 +2021,21 @@ impl PeerStateLock<'_> {
 
     /// Remove `destinations` for good: each is a tombstone from now on,
     /// whoever names it again. The adds under way for them
-    /// (`refused_op_ids`) are refused, also after a restart.
+    /// (`refused_op_ids`) are refused, also after a restart. `listed`: the
+    /// device's list shows them, stored here or not, so they can always go.
     pub fn remove_routes(
         &self,
         identity: &str,
         destinations: &[(String, Way)],
         refused_op_ids: &[String],
+        listed: bool,
     ) -> Result<PeerStateRecord, PeerStateError> {
         self.edit(identity, |record| {
             if !record.is_listed() {
                 return Err(PeerStateError::NoPeer);
             }
             for (destination, way) in destinations {
-                tombstone_route(record, destination, *way, refused_op_ids)?;
+                tombstone_route(record, destination, *way, refused_op_ids, listed)?;
             }
             Ok(())
         })
@@ -2512,17 +2522,20 @@ fn say_route(record: &mut PeerStateRecord, destination: &str, way: Way) {
     }
 }
 
-/// Make `destination` a tombstone and clear what pointed at it.
+/// Make `destination` a tombstone and clear what pointed at it. `listed`:
+/// the device names it, without an entry here.
 fn tombstone_route(
     record: &mut PeerStateRecord,
     destination: &str,
     way: Way,
     refused: &[String],
+    listed: bool,
 ) -> Result<(), PeerStateError> {
-    // An address the device has can always go. One it never had needs room:
-    // every such entry stays for good. Must-fail control (tests only): no
-    // limit.
-    if !record.routes.contains_key(destination) && !cfg!(mousse_control = "tombstones-unlimited") {
+    // An address the device has or names can always go. One it never had
+    // needs room: every such entry stays for good. Must-fail control (tests
+    // only): no limit.
+    let had = listed || record.routes.contains_key(destination);
+    if !had && !cfg!(mousse_control = "tombstones-unlimited") {
         let removed = |r: &&RouteEntry| r.status == RouteStatus::Removed;
         if record.routes.values().filter(removed).count() >= MAX_REMOVED_ROUTES {
             return Err(PeerStateError::TooManyRemoved);
@@ -4019,7 +4032,7 @@ mod tests {
         let held = store.lock().unwrap();
         let remove = |n: usize| {
             let gone = (format!("tcp://10.0.{}.{}:9", n / 250, n % 250), Way::Lan);
-            held.remove_routes(&id, &[gone], &[])
+            held.remove_routes(&id, &[gone], &[], false)
         };
         for n in 0..MAX_REMOVED_ROUTES {
             remove(n).unwrap();
@@ -4027,7 +4040,7 @@ mod tests {
         let over = remove(MAX_REMOVED_ROUTES);
         assert!(matches!(over, Err(PeerStateError::TooManyRemoved)));
         remove(0).unwrap();
-        let r = held.remove_routes(&id, &[(MAC.into(), Way::Lan)], &[]);
+        let r = held.remove_routes(&id, &[(MAC.into(), Way::Lan)], &[], false);
         let r = r.unwrap();
         assert!(r.is_off(MAC) && r.is_off("tcp://10.0.0.0:9"));
         assert_eq!(r.routes.len(), MAX_REMOVED_ROUTES + 1);
@@ -4480,7 +4493,7 @@ mod tests {
         let id = peer_hex(2);
         let held = store.lock().unwrap();
         held.settle(&granted(&id, 7)).unwrap();
-        held.remove_routes(&id, &[(MAC.into(), Way::Lan)], &["op".into()])
+        held.remove_routes(&id, &[(MAC.into(), Way::Lan)], &["op".into()], false)
             .unwrap();
         let before = held.get(&id).unwrap().unwrap();
         let after = held.settle(&nothing()).unwrap().remove(0);

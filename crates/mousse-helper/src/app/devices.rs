@@ -309,11 +309,15 @@ pub(super) fn state_error(id: &Value, e: PeerStateError) -> Value {
     reply
 }
 
-/// [`state_error`] for a change that takes something away from `pin`: when
-/// saving failed the records may hold the change already, so a dial out now
-/// must not go on with what it read before.
+/// [`state_error`] for a change that takes something away from `pin`: one
+/// whose save failed late is in the records already, so a dial out now must
+/// not go on with what it read before. One that failed before that changed
+/// nothing, and the dial goes on.
 fn taken_error(shared: &Shared, pin: &IdentityPublicKey, id: &Value, e: PeerStateError) -> Value {
-    if matches!(e, PeerStateError::Store(_) | PeerStateError::Unsettled(_)) {
+    let changed = matches!(e, PeerStateError::Unsettled(_))
+        // Must-fail control (tests only): any failed save ends the dial.
+        || cfg!(mousse_control = "failed-save-ends-dial");
+    if changed {
         shared.forget_routes(pin);
     }
     state_error(id, e)
@@ -1301,9 +1305,15 @@ fn remove_route(
     {
         return Ok(json!({"re": id, "removed": false}));
     }
+    // What the list shows can always go, stored or only named by the device.
+    // Must-fail control (tests only): only what is stored.
+    let listed = !cfg!(mousse_control = "listed-route-stays")
+        && routes_json(shared, &record, &pin)
+            .iter()
+            .any(|row| gone.iter().any(|(d, _)| row["destination"] == d.as_str()));
     let saved = shared
         .peers()
-        .locked(|held| held.remove_routes(&record.identity, &gone, &refused));
+        .locked(|held| held.remove_routes(&record.identity, &gone, &refused, listed));
     crate::peer::crash_point("route-removed");
     narrowed(shared, &pin, id, saved, |_| {
         left_routes(shared, pin, &record, &gone);
@@ -1375,7 +1385,7 @@ pub(super) fn forget_ssh_route(shared: &Arc<Shared>, uri: &str) -> Result<(), Pe
         let refused = shared.devices.of(&pin, &gone);
         let saved = shared
             .peers()
-            .locked(|held| held.remove_routes(&record.identity, &gone, &refused));
+            .locked(|held| held.remove_routes(&record.identity, &gone, &refused, true));
         if matches!(saved, Ok(_) | Err(PeerStateError::Unsettled(_))) {
             paths::routes_changed(shared, &pin);
             left_routes(shared, pin, &record, &gone);
@@ -1668,6 +1678,15 @@ impl UnpairEffects for Ending<'_> {
                 .remove_written_down(grant)
                 .map_err(|e| format!("ending its grant failed: {e}"))?;
         }
+        // What an earlier try took out in memory is no longer there to find:
+        // the removal stays written down until the saved table is without it
+        // as well, or the next start loads it again. Must-fail control
+        // (tests only): gone from memory is enough.
+        let host = &self.shared.host;
+        if host.has_unsaved_changes() && !cfg!(mousse_control = "unpair-trusts-memory") {
+            host.save()
+                .map_err(|e| format!("saving the grants failed: {e}"))?;
+        }
         Ok(())
     }
 
@@ -1684,7 +1703,7 @@ impl UnpairEffects for Ending<'_> {
 impl ForgetFence for Ending<'_> {
     fn last_number(&mut self, held: &PeerStateLock<'_>, identity: &str) -> Result<u64, NetError> {
         let dir = &self.shared.info.state_dir;
-        Ok(crate::peer::next_number(dir, held, identity)?.saturating_sub(1))
+        crate::peer::last_number(dir, held, identity)
     }
 
     fn void_joins(&mut self, _identity: &str, _peer_gen: u64) {

@@ -127,19 +127,36 @@ impl Completions {
 
     /// Every record that reads, oldest first.
     pub fn list(&self) -> Result<Vec<DirectCompletion>, NetError> {
+        self.read(false)
+    }
+
+    /// [`Completions::list`], or an error when a file is there that cannot
+    /// be read now.
+    pub fn list_all(&self) -> Result<Vec<DirectCompletion>, NetError> {
+        self.read(true)
+    }
+
+    fn read(&self, all: bool) -> Result<Vec<DirectCompletion>, NetError> {
         let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(store_err(&self.dir, e)),
         };
         let mut out = Vec::new();
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) if all => return Err(store_err(&self.dir, e)),
+                Err(_) => continue,
+            };
             let name = entry.file_name();
             let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".done")) else {
                 continue;
             };
-            let Ok(bytes) = fs::read(entry.path()) else {
-                continue;
+            let bytes = match fs::read(entry.path()) {
+                Ok(bytes) => bytes,
+                Err(e) if all => return Err(store_err(&entry.path(), e)),
+                Err(_) => continue,
             };
             match serde_json::from_slice::<DirectCompletion>(&bytes) {
                 Ok(record) if record.version == COMPLETION_VERSION && record.invitation == stem => {

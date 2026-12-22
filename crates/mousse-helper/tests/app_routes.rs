@@ -677,6 +677,7 @@ async fn a_running_browse_does_not_hold_back_the_tailnet() {
     let search = Search {
         ways: None,
         failed: None,
+        still: None,
         candidates: vec![tcp(tail)],
         later: Some(Box::pin(std::future::pending())),
     };
@@ -739,6 +740,7 @@ async fn a_browse_result_fits_when_the_candidates_are_full() {
     let search = Search {
         ways: None,
         failed: None,
+        still: None,
         candidates: dead.iter().map(|a| tcp(*a)).collect(),
         later: Some(Box::pin(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;

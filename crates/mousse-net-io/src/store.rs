@@ -985,13 +985,28 @@ impl CompletionStore {
 
     /// Every record that parses, with its ticket hash.
     pub fn list(&self) -> Result<Vec<([u8; 32], CompletionRecord)>, NetError> {
+        self.read(false)
+    }
+
+    /// [`CompletionStore::list`], or an error when a file is there that
+    /// cannot be read now.
+    pub fn list_all(&self) -> Result<Vec<([u8; 32], CompletionRecord)>, NetError> {
+        self.read(true)
+    }
+
+    fn read(&self, all: bool) -> Result<Vec<([u8; 32], CompletionRecord)>, NetError> {
         let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(store_err(&self.dir, e)),
         };
         let mut out = Vec::new();
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) if all => return Err(store_err(&self.dir, e)),
+                Err(_) => continue,
+            };
             let name = entry.file_name();
             let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".done")) else {
                 continue;
@@ -999,6 +1014,9 @@ impl CompletionStore {
             let Some(hash) = unhex(stem).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) else {
                 continue;
             };
+            if all {
+                read_optional(&self.path(&hash))?;
+            }
             if let Ok(Some(record)) = self.load(&hash) {
                 out.push((hash, record));
             }
