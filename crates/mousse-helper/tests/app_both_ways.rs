@@ -85,6 +85,17 @@ fn removing_the_grant_cuts_the_hosts_calls_and_keeps_the_connection() {
     a.send(h, b"open call", false);
     let incoming = incoming_on_b(&b, j.b_conn, 0);
     let bh = incoming["handle"].as_u64().unwrap();
+    // B changes the ways A may come in on. A came in on none of them: this
+    // is B's own connection, and A's call on it goes on.
+    let edited = set_ways(&mut b, &a.identity, &["relay"]);
+    assert_eq!(edited["changed"], true, "{edited}");
+    b.accept(bh as u32);
+    b.credit(bh as u32, 1 << 20);
+    a.send(h, b", still open", false);
+    b.wait("A's call after the ways edit", WAIT, |st| {
+        let got = st.rx.get(&(bh as u32))?;
+        (got.bytes == b"open call, still open").then_some(())
+    });
     b.call("grant.remove", json!({"grant": grant}));
     let reset = b.event("stream.reset", |m| m["handle"] == bh);
     assert_eq!(reset["code"], "grant_revoked", "{reset}");

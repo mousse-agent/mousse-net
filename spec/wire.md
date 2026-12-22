@@ -642,7 +642,10 @@ Rules:
   same way: same id and everything else, the revision one higher, the edit
   stored before it takes effect. Then only the grant's connections bound on
   a way the edit took away close, with `ROUTE_NOT_ALLOWED`; its other
-  connections stay, and so does every other grant's.
+  connections stay, with every stream open on them, and so does every
+  other grant's. The host's own connections to that device are bound to no
+  grant here (section 8, step 5), so a ways edit leaves them and the
+  streams the device opened on them alone.
 
 **Removal from another device (later phases).** Phase 0 removes grants only
 locally. When removal messages are added, an endpoint accepts one only from

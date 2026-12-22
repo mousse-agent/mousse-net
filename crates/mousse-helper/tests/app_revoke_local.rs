@@ -543,10 +543,14 @@ fn after_a_grant_removal_replies_no_data_from_the_peers_call_arrives() {
 
 /// B has a stream open on its own connection to A, which A's app accepted
 /// and has not credited, so B's bytes wait at A. A runs `op` on its grant
-/// for B, and the end of that connection here is held (`inbound-down`),
-/// as a slow close would be. A's app credits the stream after the reply:
-/// none of B's bytes reach it.
-fn no_data_from_the_peers_inbound_stream_after_the_reply(tag: &str, op: &str) {
+/// for B, which ends that connection, and the end of it here is held
+/// (`inbound-down`), as a slow close would be. A's app credits the stream
+/// after the reply: none of B's bytes reach it.
+fn no_data_from_the_peers_inbound_stream_after_the_reply(
+    tag: &str,
+    op: &str,
+    run: impl Fn(&mut Both),
+) {
     let mut both = both_ways_hooked(tag, &[], Hook::Hold("inbound-down"));
     let b_identity = both.b.identity.clone();
     let a_from_b = both.a.event("conn.up", |m| {
@@ -562,8 +566,7 @@ fn no_data_from_the_peers_inbound_stream_after_the_reply(tag: &str, op: &str) {
     until("B's bytes waiting at A", || {
         both.a.stats()["queued_bytes"].as_u64().unwrap_or(0) > 0
     });
-    let reply = both.a.call(op, json!({"grant": both.grant}));
-    assert_eq!(reply["removed"], true, "{reply}");
+    run(&mut both);
     let hold = hold_file(&both.a_end);
     until("the end of B's connection held at A", || hold.exists());
     both.a.credit(handle, 1 << 20);
@@ -577,14 +580,46 @@ fn no_data_from_the_peers_inbound_stream_after_the_reply(tag: &str, op: &str) {
     );
 }
 
+/// `op` removes A's grant for B.
+fn removes(both: &mut Both, op: &str) {
+    let reply = both.a.call(op, json!({"grant": both.grant}));
+    assert_eq!(reply["removed"], true, "{reply}");
+}
+
 #[test]
 fn after_a_local_revocation_replies_no_data_from_the_peers_own_connection_arrives() {
-    no_data_from_the_peers_inbound_stream_after_the_reply("rl-in-after", "grant.revoke_local");
+    no_data_from_the_peers_inbound_stream_after_the_reply(
+        "rl-in-after",
+        "grant.revoke_local",
+        |both| removes(both, "grant.revoke_local"),
+    );
 }
 
 #[test]
 fn after_a_grant_removal_replies_no_data_from_the_peers_own_connection_arrives() {
-    no_data_from_the_peers_inbound_stream_after_the_reply("rl-rm-in-after", "grant.remove");
+    no_data_from_the_peers_inbound_stream_after_the_reply(
+        "rl-rm-in-after",
+        "grant.remove",
+        |both| removes(both, "grant.remove"),
+    );
+}
+
+/// The edit after the one that takes B's way away gives it back at once:
+/// B may come in on it again, but the connection it was taken from and the
+/// stream on it are over all the same.
+#[test]
+fn after_a_ways_edit_takes_the_way_away_no_data_from_a_stream_on_it_arrives() {
+    no_data_from_the_peers_inbound_stream_after_the_reply(
+        "rl-ways-after",
+        "grant.set_ways",
+        |both| {
+            let b_identity = both.b.identity.clone();
+            for ways in [&["relay"][..], &["lan", "relay"][..]] {
+                let reply = set_ways(&mut both.a, &b_identity, ways);
+                assert_eq!(reply["changed"], true, "{reply}");
+            }
+        },
+    );
 }
 
 /// The save fails: networking pauses until a retry saves it. B stays out

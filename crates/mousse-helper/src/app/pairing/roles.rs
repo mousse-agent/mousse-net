@@ -10,7 +10,7 @@ use mousse_net_core::route_select::WaySet;
 use mousse_net_io::RoleEditError;
 use serde_json::{json, Map, Value};
 
-use super::super::{cut_role, error, Shared};
+use super::super::{cut_role, error, reset_unserved, Shared};
 
 /// The fields `grant.set_role` takes.
 const SET_ROLE_FIELDS: [&str; 5] = ["op", "id", "grant", "expected_revision", "role"];
@@ -39,7 +39,9 @@ pub(super) fn optional_ways(map: &Map<String, Value>) -> Result<Option<WaySet>, 
 /// `grant.set_ways {grant, expected_revision, ways}` → `{grant, ways,
 /// revision, changed}`: the grant's device may come in on these ways only
 /// from now on. Its live connections on a way taken away close with
-/// `route_not_allowed`; its others, other devices and listeners stay.
+/// `route_not_allowed`, and the device's streams on them end before the
+/// reply; its other connections, with every stream on them, other devices
+/// and listeners stay.
 pub(super) fn set_ways(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
     if let Some(unknown) = map.keys().find(|k| !SET_WAYS_FIELDS.contains(&k.as_str())) {
         return error(id, "bad_request", format!("unknown field {unknown:?}"));
@@ -62,7 +64,13 @@ pub(super) fn set_ways(shared: &Shared, id: &Value, map: &Map<String, Value>) ->
     if shared.removal.is_paused() {
         return super::paused(shared, id);
     }
-    match shared.host.set_ways(GrantId(grant), expected, ways) {
+    let edited = shared.host.set_ways(GrantId(grant), expected, ways);
+    if matches!(edited, Ok((_, true)) | Err(RoleEditError::Unsettled(_))) {
+        // The peer's streams on the connections the edit closed end before
+        // the reply; those on its other connections stay.
+        reset_unserved(shared);
+    }
+    match edited {
         Ok((now, changed)) => {
             if changed {
                 // The relay allow-set follows at once, not at the next check.
@@ -136,11 +144,11 @@ pub(super) fn set_role(
     // this channel cuts its own at once, before any of them is waited on.
     let editing = shared.host.edit_role(GrantId(grant), expected, role);
     let cut = match editing.outcome() {
-        Ok((now, true)) => cut_role(shared, grant, now.revision, &now.identity),
+        Ok((now, true)) => cut_role(shared, &now.identity),
         Err(RoleEditError::Unsettled(_)) => match &identity {
             // The grant is served under neither role now: cut what this
             // channel serves under it too.
-            Some(identity) => cut_role(shared, grant, 0, identity),
+            Some(identity) => cut_role(shared, identity),
             None => Vec::new(),
         },
         _ => Vec::new(),
