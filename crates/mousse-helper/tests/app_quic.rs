@@ -958,6 +958,9 @@ fn a_minor_6_session_gets_no_punch_and_the_host_reads_no_offer() {
     let why = fx.b.event("path.direct", |m| m["kind"] == "quic");
     assert_eq!(why["conn"], relayed, "{why}");
     assert_eq!(why["why"], "peer_minor_too_old", "{why}");
+    wait_until("B logs the skip", || {
+        log_of(&fx.b).contains("skipping direct QUIC to")
+    });
     let skipped = line_with(&log_of(&fx.b), "skipping direct QUIC to");
     assert!(
         skipped.contains(
@@ -1015,6 +1018,9 @@ fn minor_7_meets_minor_6(tag: &str, host_old: bool) {
     let why = fx.b.event("path.direct", |m| m["kind"] == "quic");
     assert_eq!(why["conn"], relayed, "{why}");
     assert_eq!(why["why"], "peer_minor_too_old", "{why}");
+    wait_until("B logs the skip", || {
+        log_of(&fx.b).contains("skipping direct QUIC to")
+    });
     let skipped = line_with(&log_of(&fx.b), "skipping direct QUIC to");
     assert!(skipped.contains(gate), "{skipped}");
     wait_until("A says direct QUIC is off", || {
