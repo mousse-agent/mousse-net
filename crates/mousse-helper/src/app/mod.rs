@@ -65,7 +65,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use zeroize::Zeroize;
 
-use mousse_net_core::grants::GrantId;
+use mousse_net_core::grants::{GrantId, Role};
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::PriorityClass;
 use mousse_net_core::ErrorCode;
@@ -331,10 +331,18 @@ struct StreamEntry {
     tx_done: bool,
     /// A stream the peer opened, on its connection to this computer or (a
     /// host-opened stream, minor 3) on this computer's own connection to
-    /// it: the id and revision of the grant of this computer's it is served
-    /// under. It is reset with `GRANT_REVOKED` when that grant stops being
-    /// live, and with `CANCELLED` when its role is edited.
-    served: Option<(u64, u64)>,
+    /// it: what it is served under, and ends with ([`unserved`]).
+    served: Option<Served>,
+}
+
+/// What a stream the peer opened was let in under: this computer's grant
+/// for the peer and the role it had. The stream lasts while its connection
+/// still serves that grant with that role. The grant's revision is not part
+/// of it: a ways edit raises the revision, but ends only the connections on
+/// a way it took away.
+struct Served {
+    grant: GrantId,
+    role: Role,
 }
 
 struct Core {
@@ -1986,7 +1994,10 @@ fn deliver(
         return;
     };
     if let Some(entry) = core.streams.get_mut(&handle) {
-        entry.served = Some((grant.id.0, grant.revision));
+        entry.served = Some(Served {
+            grant: grant.id,
+            role: grant.role.clone(),
+        });
     }
     let event = json!({
         "ev": "stream.incoming",
@@ -2008,39 +2019,21 @@ fn deliver(
     shared.queued(&core);
 }
 
-/// Cut what this channel serves `identity` under its grant `grant` after
-/// that grant's role was edited to `revision`, under the core lock streams
-/// are delivered under: every stream served under an older revision is
-/// reset with `CANCELLED` and dropped with what was queued for it, and
-/// every outbound connection to `identity` (each may carry streams the
-/// peer opens under the grant) closes with `CANCELLED`. The host closed
-/// the inbound connections bound to the grant already. Returns the
-/// outbound connections it closed, for their fences.
-fn cut_role(
-    shared: &Shared,
-    grant: u64,
-    revision: u64,
-    identity: &IdentityPublicKey,
-) -> Vec<Arc<Connection>> {
+/// Cut what this channel serves `identity` after its grant's role was
+/// edited, under the core lock streams are delivered under: every stream
+/// served under the old role is reset and dropped with what was queued for
+/// it ([`reset_ended`]), and every outbound connection to `identity` (each
+/// may carry streams the peer opens under the grant) closes with
+/// `CANCELLED`. The host closed the inbound connections bound to the grant
+/// already. Returns the outbound connections it closed, for their fences.
+fn cut_role(shared: &Shared, identity: &IdentityPublicKey) -> Vec<Arc<Connection>> {
     let mut core = lock(&shared.core);
     // Must-fail control (tests only): streams and paths under the old role
     // stay.
     if cfg!(mousse_control = "role-edit-keeps-reverse-path") {
         return Vec::new();
     }
-    let stale: Vec<(u32, StreamWriter)> = core
-        .streams
-        .iter()
-        .filter(|(_, s)| s.served.is_some_and(|(g, r)| g == grant && r != revision))
-        .map(|(h, s)| (*h, s.writer.clone()))
-        .collect();
-    for (handle, writer) in stale {
-        writer.reset(ErrorCode::Cancelled);
-        if drop_stream(&mut core, handle) {
-            let event = json!({"ev": "stream.reset", "handle": handle, "code": ErrorCode::Cancelled.name()});
-            core.out.json(&event);
-        }
-    }
+    reset_ended(shared, &mut core);
     let mut closed = Vec::new();
     for entry in core.conns.values() {
         if !entry.inbound && entry.identity == *identity {
@@ -2050,15 +2043,12 @@ fn cut_role(
             closed.push(entry.conn.clone());
         }
     }
-    core.regrant(&shared.limits);
-    shared.queued(&core);
     closed
 }
 
-/// Reset every peer stream whose grant here is no longer live (a
-/// removal, an expiry, a pause) or whose role was edited, on every change
-/// to the grant table and when networking pauses. A removal the app asked
-/// for has reset them already, before its reply ([`reset_unserved`]).
+/// Reset every peer stream that is [`unserved`] now, on every change to
+/// the grant table and when networking pauses. An edit or a removal the app
+/// asked for has reset them already, before its reply ([`reset_unserved`]).
 async fn watch_served(shared: Arc<Shared>) {
     let mut grants = shared.host.grants_changed();
     paths::sync_automatic(&shared);
@@ -2078,64 +2068,81 @@ async fn watch_served(shared: Arc<Shared>) {
 }
 
 /// The peer's streams that end now, with the code each is reset with
-/// ([`served_code`]): those the host opened on this computer's connection
-/// to it, and those a caller opened on its connection here. While
-/// networking is paused, all of them.
+/// ([`served_code`]): those whose connection no longer serves the grant and
+/// role they were let in under ([`Served`]). A caller's connection here
+/// serves the grant it is bound to, and stops for good when that grant
+/// goes, its role is edited or the connection's way is taken away. This
+/// computer's own connection to a host serves the host's live grant; no way
+/// is checked on it, as the ways are those the peer may come in on. While
+/// networking is paused, all of them end.
 fn unserved(shared: &Shared, core: &Core) -> Vec<(u32, StreamWriter, ErrorCode)> {
     let paused = shared.removal.is_paused();
     core.streams
         .iter()
         .filter_map(|(h, s)| {
-            let (grant, revision) = s.served?;
-            let identity = core.conns.get(&s.conn)?.identity;
+            let served = s.served.as_ref()?;
+            let entry = core.conns.get(&s.conn)?;
+            // Read before the grant: one removed in between reads as gone.
+            let bound = !entry.inbound
+                || shared
+                    .host
+                    .grant_of(entry.conn.id())
+                    .is_some_and(|g| g.id == served.grant);
             let now = if paused {
                 None
             } else {
                 shared
                     .host
-                    .live_grant(&identity)
-                    .filter(|g| g.id.0 == grant)
+                    .live_grant(&entry.identity)
+                    .filter(|g| g.id == served.grant)
             };
-            let suspended = !paused && shared.host.is_suspended(GrantId(grant));
-            let code = served_code(now.map(|g| g.revision), revision, suspended)?;
+            let suspended = !paused && shared.host.is_suspended(served.grant);
+            let code = served_code(now.map(|g| g.role), &served.role, bound, suspended)?;
             Some((*h, s.writer.clone(), code))
         })
         .collect()
 }
 
 /// Reset the [`unserved`] streams under the core lock streams are
-/// delivered under: the peer gets the code, the app a `stream.reset`, and
-/// data queued for the app on them is dropped, as is any that arrives
-/// later. `grant.remove` and `grant.revoke_local` call it before they
-/// reply, so no data from the peer's streams reaches the app after a reply
-/// saying it was removed.
+/// delivered under. `grant.remove`, `grant.revoke_local` and
+/// `grant.set_ways` call it before they reply, so no data from a stream
+/// they ended reaches the app after the reply.
 fn reset_unserved(shared: &Shared) {
-    let mut core = lock(&shared.core);
-    for (handle, writer, code) in unserved(shared, &core) {
+    reset_ended(shared, &mut lock(&shared.core));
+}
+
+/// Reset the [`unserved`] streams: the peer gets the code, the app a
+/// `stream.reset`, and data queued for the app on them is dropped, as is
+/// any that arrives later.
+fn reset_ended(shared: &Shared, core: &mut Core) {
+    for (handle, writer, code) in unserved(shared, core) {
         writer.reset(code);
-        if drop_stream(&mut core, handle) {
+        if drop_stream(core, handle) {
             let event = json!({"ev": "stream.reset", "handle": handle, "code": code.name()});
             core.out.json(&event);
         }
     }
     core.regrant(&shared.limits);
-    shared.queued(&core);
+    shared.queued(core);
 }
 
-/// How a stream served under a grant at `revision` ends, now that the
-/// grant is served at `now` (`None`: not served), or `None` if it stays.
-/// The grant is gone (or not served): revoked. Its role was edited:
-/// cancelled, also while that edit waits to settle (`suspended`: the grant
-/// is still there, served under neither role), which is not a removal.
-/// Must-fail controls (tests only): only the grant id is compared; a grant
-/// waiting so reads as revoked.
-fn served_code(now: Option<u64>, revision: u64, suspended: bool) -> Option<ErrorCode> {
+/// How a stream served under a grant with `role` ends, now that the grant
+/// is served with the role `now` (`None`: not served) and the stream's
+/// connection does or does not serve it (`bound`), or `None` if it stays.
+/// The grant is gone (or not served): revoked. Its role was edited, or its
+/// connection ended (its way was taken away): cancelled, also while an edit
+/// waits to settle (`suspended`: the grant is still there, served neither
+/// as it was nor as edited), which is not a removal. Must-fail controls
+/// (tests only): a new role is not looked at; a grant waiting so reads as
+/// revoked.
+fn served_code(now: Option<Role>, role: &Role, bound: bool, suspended: bool) -> Option<ErrorCode> {
     match now {
         None if suspended && !cfg!(mousse_control = "suspended-reads-as-revoked") => {
             Some(ErrorCode::Cancelled)
         }
         None => Some(ErrorCode::GrantRevoked),
-        Some(now) if now != revision && !cfg!(mousse_control = "role-edit-keeps-reverse-path") => {
+        Some(_) if !bound => Some(ErrorCode::Cancelled),
+        Some(now) if now != *role && !cfg!(mousse_control = "role-edit-keeps-reverse-path") => {
             Some(ErrorCode::Cancelled)
         }
         Some(_) => None,
@@ -2467,14 +2474,25 @@ async fn ssh_dial_op(shared: Arc<Shared>, id: Value, map: Map<String, Value>) {
 mod served_tests {
     use super::*;
 
-    /// A grant served at the stream's revision keeps it; an edit cancels
-    /// it, and so does an edit waiting to settle; only a grant that is
-    /// gone revokes it.
+    /// A stream stays while its connection serves its grant with its role;
+    /// a new role, a connection that ended and an edit waiting to settle
+    /// cancel it; only a grant that is gone revokes it.
     #[test]
-    fn an_edit_waiting_to_settle_cancels_where_a_removal_revokes() {
-        assert_eq!(served_code(Some(1), 1, false), None);
-        assert_eq!(served_code(Some(2), 1, false), Some(ErrorCode::Cancelled));
-        assert_eq!(served_code(None, 1, true), Some(ErrorCode::Cancelled));
-        assert_eq!(served_code(None, 1, false), Some(ErrorCode::GrantRevoked));
+    fn an_edit_cancels_where_a_removal_revokes() {
+        let role = |name: &str| Role::new(name).unwrap();
+        let ends = |now: Option<&str>, bound, suspended| {
+            served_code(now.map(role), &role("viewer"), bound, suspended)
+        };
+        assert_eq!(ends(Some("viewer"), true, false), None);
+        assert_eq!(
+            ends(Some("member"), true, false),
+            Some(ErrorCode::Cancelled)
+        );
+        assert_eq!(
+            ends(Some("viewer"), false, false),
+            Some(ErrorCode::Cancelled)
+        );
+        assert_eq!(ends(None, false, true), Some(ErrorCode::Cancelled));
+        assert_eq!(ends(None, false, false), Some(ErrorCode::GrantRevoked));
     }
 }

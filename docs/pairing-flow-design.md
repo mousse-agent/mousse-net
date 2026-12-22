@@ -645,6 +645,10 @@ open:
   opened before the edit included. A `stream.incoming` still waiting to be
   written for a stream the edit cut is dropped with that stream's data, and
   no `stream.reset` is sent for a stream the app never heard of.
+- **What a stream ends with.** A stream the peer opened lasts while its
+  connection still serves the grant and the role it was let in under. The
+  revision only guards edits: a ways edit raises it and ends no stream but
+  those on a connection whose way it took away, and those before its reply.
 - **Not serving.** While an enrollment save's outcome is unknown, no grant
   reads as live, on this computer's own outbound connections too; nor does
   an expired grant, before the expiry is swept.

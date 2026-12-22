@@ -30,12 +30,15 @@ use common::plus_standin::PlusStandIn;
 use common::*;
 use mousse_net_core::account::AccountKind;
 use mousse_net_core::identity::{IdentityPublicKey, SoftwareKey};
+use mousse_net_core::mux::PriorityClass;
 use mousse_net_core::ErrorCode;
 use mousse_net_io::caller::route_refused;
 use mousse_net_io::pipe::ws::{self, WsTarget};
 use mousse_net_io::rng::os_rng;
 use mousse_net_io::store::{hex, unhex};
-use mousse_net_io::{Caller, CloseReason, ConnStatus, Connection, Limits, NetError, SystemClock};
+use mousse_net_io::{
+    Caller, CloseReason, ConnStatus, Connection, Limits, MuxStream, NetError, SystemClock,
+};
 use relay_fixture::{caller_key_of, TestRelay as Relay};
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::PublicKey;
@@ -120,6 +123,74 @@ fn assert_route_refused(result: Result<Connection, NetError>, what: &str) {
 fn assert_stays_live(conn: &Connection, what: &str) {
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(conn.status(), ConnStatus::Live, "{what}");
+}
+
+/// A stream a device opened on one of its connections and A's app
+/// accepted: the device's end, and A's connection and handle.
+struct Call {
+    stream: MuxStream,
+    conn: u64,
+    handle: u32,
+}
+
+/// `conn`'s device opens a stream on it, which is A's `n`th incoming one;
+/// A's app accepts it.
+fn open_call(a: &mut App, rt: &tokio::runtime::Runtime, conn: &Connection, n: usize) -> Call {
+    let stream = rt
+        .block_on(conn.open_stream(PriorityClass::Interactive, "mousse.rpc"))
+        .unwrap();
+    rt.block_on(stream.writer.write(b"hi")).unwrap();
+    let incoming = a.wait("the device's stream", WAIT, |st| {
+        st.messages
+            .iter()
+            .filter(|m| m["ev"] == "stream.incoming")
+            .nth(n)
+            .cloned()
+    });
+    let handle = incoming["handle"].as_u64().unwrap() as u32;
+    a.accept(handle);
+    a.credit(handle, 1 << 20);
+    let call = Call {
+        stream,
+        conn: incoming["conn"].as_u64().unwrap(),
+        handle,
+    };
+    until("the stream's first bytes", || {
+        (a.received(handle).0 == 2).then_some(())
+    });
+    call
+}
+
+/// The stream carries bytes both ways.
+fn assert_carries(a: &App, rt: &tokio::runtime::Runtime, call: &mut Call, what: &str) {
+    let before = a.received(call.handle).0;
+    rt.block_on(call.stream.writer.write(b"more"))
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+    until(what, || {
+        (a.received(call.handle).0 == before + 4).then_some(())
+    });
+    a.send(call.handle, b"back", false);
+    let got = rt
+        .block_on(async { tokio::time::timeout(WAIT, call.stream.reader.read()).await })
+        .unwrap_or_else(|_| panic!("{what}: nothing came back"));
+    assert_eq!(got.unwrap().as_deref(), Some(&b"back"[..]), "{what}");
+}
+
+/// How the stream ended for A's app, which it did before A answered `reply`:
+/// with a reset of its own, or with its connection.
+fn ended_before(a: &App, call: &Call, reply: &Value) -> Value {
+    let st = a.st();
+    let at = |pred: &dyn Fn(&Value) -> bool| st.messages.iter().position(pred);
+    let ended = at(&|m| {
+        (m["ev"] == "stream.reset" && m["handle"] == call.handle)
+            || (m["ev"] == "conn.down" && m["conn"] == call.conn)
+    })
+    .expect("the stream ended");
+    assert!(
+        ended < at(&|m| m == reply).unwrap(),
+        "ended after the reply"
+    );
+    st.messages[ended].clone()
 }
 
 /// `cond` until it gives something, for up to `WAIT`.
@@ -336,11 +407,14 @@ fn a_tunnel_pairing_is_live_on_the_tunnel_and_refused_on_the_lan() {
 // 3. grant.set_ways closes only what it takes away
 // ---------------------------------------------------------------------
 
-/// Device X is live on the LAN and over ws, device Y over ws. Setting X to
-/// `["lan"]` closes X's ws connection with `route_not_allowed`, and only
-/// that one: X's LAN connection and Y's ws connection stay live, and the
-/// ws listener still takes Y's next connection. The reply, a same-set
-/// edit, a stale revision and malformed requests.
+/// Device X is live on the LAN and over ws, device Y over ws, each with a
+/// stream open on each connection. Adding the relay to X's ways and taking
+/// it away again touches no stream. Setting X to `["lan"]` closes X's ws
+/// connection with `route_not_allowed` and its stream before the reply, and
+/// only those: X's LAN connection and Y's ws connection stay live with
+/// their streams, and the ws listener still takes Y's next connection.
+/// Removing X's grant then ends the stream every ways edit left open. The
+/// reply, a same-set edit, a stale revision and malformed requests.
 #[test]
 fn set_ways_closes_only_the_connection_on_the_way_taken_away() {
     let end = Endpoint::init("gw-set");
@@ -379,6 +453,19 @@ fn set_ways_closes_only_the_connection_on_the_way_taken_away() {
     until("A announced all three", || {
         (ins(&a, &x_id) == 2 && ins(&a, &y_id) == 1).then_some(())
     });
+    let mut x_lan_call = open_call(&mut a, &rt, &x_lan, 0);
+    let mut x_ws_call = open_call(&mut a, &rt, &x_ws, 1);
+    let mut y_ws_call = open_call(&mut a, &rt, &y_ws, 2);
+    for (ways, what) in [
+        (&["lan", "tunnel", "relay"][..], "after a way was added"),
+        (&["lan", "tunnel"][..], "after an unrelated way went"),
+    ] {
+        let reply = set_ways(&mut a, &x_id, ways);
+        assert_eq!(reply["changed"], true, "{reply}");
+        for call in [&mut x_lan_call, &mut x_ws_call, &mut y_ws_call] {
+            assert_carries(&a, &rt, call, what);
+        }
+    }
 
     let row = row_of(&mut a, &x_id).unwrap();
     let (grant, revision) = (row["grant"].clone(), row["revision"].as_u64().unwrap());
@@ -397,10 +484,13 @@ fn set_ways_closes_only_the_connection_on_the_way_taken_away() {
         .block_on(async { tokio::time::timeout(WAIT, x_ws.closed()).await })
         .expect("X's ws connection closes");
     assert_eq!(closed, CloseReason::Peer(ErrorCode::RouteNotAllowed));
+    ended_before(&a, &x_ws_call, &reply);
     let down = a.event("conn.down", |m| m["identity"] == x_id.as_str());
     assert_eq!(down["reason"], "route_not_allowed", "{down}");
     assert_stays_live(&x_lan, "X on the LAN");
     assert_stays_live(&y_ws, "Y over ws");
+    assert_carries(&a, &rt, &mut x_lan_call, "X's LAN stream");
+    assert_carries(&a, &rt, &mut y_ws_call, "Y's ws stream");
     let y_again = rt.block_on(over_ws(&y, ws_port, host)).unwrap();
     assert_stays_live(&y_again, "Y's next ws connection");
     assert_eq!(
@@ -454,6 +544,17 @@ fn set_ways_closes_only_the_connection_on_the_way_taken_away() {
         (&row["ways"], &row["revision"]),
         (&json!(["lan"]), &current)
     );
+
+    // The stream those edits left open ends with the grant.
+    assert_carries(&a, &rt, &mut x_lan_call, "X's LAN stream, at the end");
+    let removed = a.call("grant.remove", json!({"grant": grant}));
+    let how = ended_before(&a, &x_lan_call, &removed);
+    let code = if how["ev"] == "stream.reset" {
+        &how["code"]
+    } else {
+        &how["reason"]
+    };
+    assert_eq!(code, "grant_revoked", "{how}");
 }
 
 // ---------------------------------------------------------------------
