@@ -447,8 +447,8 @@ fn after_a_wake_a_dead_path_is_closed_and_the_host_redialled_at_once() {
 }
 
 /// A path that dies without a word while a call waits on it is closed as
-/// `unresponsive` within the liveness bound (a probe after 1 s, then 4 s
-/// for any answer), long before the 45 s idle timeout, and the host is
+/// `unresponsive` within the liveness bound (a probe after 1 s, then the
+/// `PONG` wait, 4 s here), long before the 45 s idle timeout, and the host is
 /// dialled again.
 #[test]
 fn a_dead_path_with_a_call_waiting_closes_as_unresponsive_within_seconds() {
@@ -456,7 +456,7 @@ fn a_dead_path_with_a_call_waiting_closes_as_unresponsive_within_seconds() {
     let b_end = Endpoint::init("lvb");
     let mut a = a_end.app("hostA", &[]);
     a.hello();
-    let mut b = app(&b_end, "peerB", &[], &[]);
+    let mut b = app(&b_end, "peerB", &[("LIVENESS_PONG_WAIT_MS", "4000")], &[]);
     b.hello();
     let a_route = route_of(&mut a);
     let relay = Relay::to(&a_route);
@@ -479,9 +479,7 @@ fn a_dead_path_with_a_call_waiting_closes_as_unresponsive_within_seconds() {
     });
     let took = start.elapsed();
     assert_eq!(down["reason"], "unresponsive", "{down}");
-    let bound = Duration::from_millis(
-        CoreLimits::DEFAULT.liveness_call_probe_ms() + CoreLimits::DEFAULT.liveness_pong_wait_ms(),
-    );
+    let bound = Duration::from_millis(CoreLimits::DEFAULT.liveness_call_probe_ms() + 4_000);
     assert!(
         took <= bound + Duration::from_secs(1),
         "closed after {took:?}"
