@@ -605,7 +605,8 @@ pub(super) fn current_outbound(shared: &Shared, pin: &IdentityPublicKey) -> Opti
 /// cheapest class first), then its relay routes, then once more after its
 /// directory slot was read (a moved relay, Phase 4 §B.12). Ways backing
 /// off after a failure are skipped while another is due. A refusal by the
-/// host itself ends it.
+/// host itself ends it. While the relay is tried, a LAN that failed just
+/// before is tried again ([`lan_returns`]).
 pub(super) async fn reach(
     shared: &Shared,
     record: &PeerRecord,
@@ -647,7 +648,9 @@ async fn reach_automatic(
     // before step 1).
     let mut found: Option<NetError> = None;
     loop {
+        let routes_gen = shared.caller.route_generation(&pin);
         let local = local_search(shared, record, &pin);
+        let lan = super::select::lan_routes(shared, &local);
         let ways = super::select::ways(shared, record, &local);
         let now = super::select::now_ms();
         let order = shared
@@ -678,13 +681,27 @@ async fn reach_automatic(
         // For this recovery only, keep the proven relay ahead of rediscovery.
         // Once up, the selector can still move to a cheaper direct route.
         let relay_first = relay_first && !read_slot;
+        // The host's LAN routes were tried in this round and none answered.
+        let mut lan_silent = false;
         for try_relay in [relay_first, !relay_first] {
             if try_relay {
                 if !order.contains(&Way::Relay) {
                     continue;
                 }
-                match super::relay::reach(shared, &pin).await {
-                    Ok((conn, route)) => return Ok((conn, Via::Relay(Box::new(route)))),
+                let relayed = async {
+                    let (conn, route) = super::relay::reach(shared, &pin).await?;
+                    Ok((conn, Via::Relay(Box::new(route))))
+                };
+                let reached = if lan_silent {
+                    tokio::select! {
+                        reached = relayed => reached,
+                        reached = lan_returns(shared, pin, lan.clone(), routes_gen) => reached,
+                    }
+                } else {
+                    relayed.await
+                };
+                match reached {
+                    Ok(found) => return Ok(found),
                     Err(e) if super::relay::host_refused(&e) => return Err(e),
                     Err(e) => {
                         failed(&[Way::Relay]);
@@ -709,6 +726,9 @@ async fn reach_automatic(
                     }
                     Err(e) => {
                         failed(&direct);
+                        lan_silent = !lan.is_empty()
+                            && direct.contains(&Way::Lan)
+                            && !mousse_net_io::caller::route_refused(&e);
                         found = Some(NetError::more_telling(found.take(), e));
                     }
                 }
@@ -720,6 +740,36 @@ async fn reach_automatic(
             return Err(found.unwrap_or_else(|| NetError::Refused("no route to try".into())));
         }
         read_slot = true;
+    }
+}
+
+/// Try the LAN routes `lan` of the host `pin` again and again,
+/// `KEEP_RETRY_FIRST_MS` apart, until one answers: runs beside a relay try,
+/// which can take many seconds to fail (a relay that never answers), so a
+/// LAN that was away for a moment is used as soon as it is back. Stops
+/// dialling once the owner changed the host's routes (`routes_gen` is the
+/// generation `lan` was read at): a removed one is never tried. Ends with a
+/// path or the host's own refusal, never because the LAN stays silent.
+async fn lan_returns(
+    shared: &Shared,
+    pin: IdentityPublicKey,
+    lan: Vec<LocalRoute>,
+    routes_gen: u64,
+) -> Result<(Connection, Via), NetError> {
+    loop {
+        tokio::time::sleep(crate::limits::ms(shared.limits.keep_retry_first_ms())).await;
+        if shared.caller.route_generation(&pin) != routes_gen {
+            return std::future::pending().await;
+        }
+        match shared.caller.search(Search::of(lan.clone()), pin).await {
+            Ok((conn, used)) => return Ok((conn, Via::Local(used))),
+            Err(e) if super::relay::host_refused(&e) => return Err(e),
+            // Its answer on this way will not change: leave it to the relay.
+            Err(e) if refused_at_alpn(&e) || mousse_net_io::caller::route_refused(&e) => {
+                return std::future::pending().await;
+            }
+            Err(_) => {}
+        }
     }
 }
 
