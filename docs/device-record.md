@@ -92,6 +92,12 @@ only the route it went over.
 - **Adding** tries the route first and stores it only if it answered. The
   connection the try made is kept when there was none. A failure that may
   pass can be stored with `allow_offline`.
+- **Found on the local network.** The address a device was found and reached
+  at stays in its routes, with `source: "found"`, so it is tried again after
+  another way worked since and also when nothing on the network says where
+  the device is. The last 4 that worked are kept, over a new pairing too,
+  and one can be removed like any other. Looking for a device there doesn't
+  depend on whether this computer lets others in over the LAN.
 - **Generations.** `peer_gen` counts pairings, `route_gen` route changes
   and `policy_gen` changes of the ways. A change that was decided against
   older numbers is `stale_route`, and a dial or a try that started before a
@@ -172,6 +178,7 @@ its own profile and sockets, restart both part way and read what both list.
 | `failed-save-not-followed` | A change whose save failed late is listed, and what this computer opened does not follow it. |
 | `forget-keeps-number` | A pairing saved before a device was forgotten brings it back after a stop. |
 | `unpair-trusts-memory` | A removal counts as done while the saved grants still let the device in. |
+| `found-address-forgotten` | An address found on the local network is known only until another way worked. |
 | `forget-uncounted` | A number found for a forgotten device is dropped because another file could not be read. |
 | `failed-save-ends-dial` | A change that was not saved ends the dial under way. |
 | `queued-route-unchecked` | An address removed while it waits its turn in a round is called once more. |
