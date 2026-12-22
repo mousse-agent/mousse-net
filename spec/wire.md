@@ -932,9 +932,12 @@ An unknown error code in `RESET` or `GOAWAY` is not a frame error; treat it as
 - The socket driver divides that budget among App, Bot, Control and Engine.
   Each room gets 256 KiB per configured connection place. An initial
   reservation or growth in one room cannot spend another room's budget.
+  Only App streams get extra credit: a window that grows takes places from
+  streams of its room that are not open yet, and every configured Bot,
+  Control and Engine place must stay open to a new stream.
 - By default, `mousse-net-core` returns credit in batches of at least 65 536
   bytes consumed by the application. After the application has consumed
-  131 072 bytes on a stream, each return may grant up to four extra bytes
+  131 072 bytes on an App stream, each return may grant up to four extra bytes
   per byte returned, subject to the stream limit and free connection budget.
   A second without DATA pauses extra grants until DATA resumes. Already
   granted credit stays reserved. The receiver still returns consumed
