@@ -436,11 +436,11 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-pending-unlisted"' }
 
 [[check]]
 id = "account.client"
-title = "The client role: a client app on the account posts its statement, verifies the list (pin, chain, replay checkpoint), derives the pair secret, reads the computer's slot and checked manifest (signed by it, unexpired, never older than one already taken), and reaches it through its hosted relay with the per-pair caller key, no pairing, once the computer's owner allows it; every dial outcome (awaiting_approval, not_authorized, cancelled, refused, relay_refused, relay_limit, relay_removed, update_needed, unreachable, timeout, not_listed, failed) is its own; it loses access on unlink and account close, and an outage of Plus longer than its list lasts ends nothing"
+title = "The client role: a client app on the account posts its statement, verifies the list (pin, chain, replay checkpoint), derives the pair secret, reads the computer's slot and checked manifest (signed by it, unexpired, never older than one already taken), and reaches it through its hosted relay with the per-pair caller key, no pairing, once the computer's owner allows it; every dial outcome (awaiting_approval, not_authorized, cancelled, refused, relay_refused, relay_limit, relay_removed, update_needed, unreachable, timeout, not_listed, failed) is its own; it loses access on unlink and account close, an outage of Plus longer than its list lasts ends nothing, and an app started during one still reaches its computers with what it kept, which ends with its link and never outlives a newer list"
 plan = "docs/account-trust-design.md §7, §15"
 targets = ["linux-x64", "macos-arm64", "windows-x64"]
 judge = "cargo-test"
-min_tests = 9
+min_tests = 12
 
 [[check.local]]
 target = "linux-x64"
@@ -476,3 +476,18 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-client-unpinned-manifest"' }
 name = "account-client-slot-rollback"
 breaks = "the client takes a slot's manifest older than one it already took, so a slot served again from before sets old routes"
 env = { RUSTFLAGS = '--cfg mousse_control="account-client-slot-rollback"' }
+
+[[check.control]]
+name = "account-client-not-kept"
+breaks = "a phone app that starts while Mousse's servers are away knows neither its account nor a route"
+env = { RUSTFLAGS = '--cfg mousse_control="account-client-not-kept"' }
+
+[[check.control]]
+name = "account-client-kept-outlives-link"
+breaks = "what a phone verified goes on after it signed out, until a server answers"
+env = { RUSTFLAGS = '--cfg mousse_control="account-client-kept-outlives-link"' }
+
+[[check.control]]
+name = "account-client-kept-any-list"
+breaks = "a kept device list counts at start though the phone has since taken a newer one, so a removed computer is back"
+env = { RUSTFLAGS = '--cfg mousse_control="account-client-kept-any-list"' }

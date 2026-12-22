@@ -43,20 +43,32 @@
 //! nothing until Plus is linked again; a pin is never taken on first use
 //! on an established link. Everything Plus serves is checked here; nothing
 //! it says adds trust on its own.
+//!
+//! Beside it, in `account-client-kept.json`, it keeps the last device list
+//! as signed and the last manifest each computer gave, so an app that
+//! starts while Mousse's servers are away still reaches its computers:
+//! [`AccountClient::view`] and [`AccountClient::kept_computer`] answer from
+//! it at once, without asking anybody. The app stores nothing more for
+//! this; it opens the client on the same folder with the same keys. The
+//! file counts only for the link it was written under and only while its
+//! list is the newest one this device has taken, and it is deleted when
+//! that link ends. One that is missing, damaged or out of step costs
+//! nothing but that start without the servers.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use mousse_net_core::account::{
-    caller_key, pair_secret, verify_list, AccountId, AccountKind, AgreementKey, ChainError,
-    EndpointId, KeyPin, Last, ListError, Me, MemberStatement, Order, SignedMember,
+    caller_key, pair_secret, verify_kept_list, verify_list, AccountId, AccountKind, AgreementKey,
+    ChainError, EndpointId, KeyPin, Last, ListError, Me, MemberStatement, Order, SignedMember,
+    VerifiedList,
 };
 use mousse_net_core::cbor::Value;
 use mousse_net_core::codes::ErrorCode;
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::manifest::{Envelope, Manifest};
-use mousse_net_core::pairmail;
+use mousse_net_core::pairmail::{self, PairSecret};
 use mousse_net_core::relay::{close, Class, RefuseReason, RelayClientKey};
 use mousse_net_core::relay_endpoint::RelayRoute;
 use mousse_net_core::time::UnixTime;
@@ -79,6 +91,11 @@ use crate::proto::map;
 pub const STATE_FILE: &str = "account-client.json";
 
 const FILE_VERSION: u32 = 1;
+
+/// What reaching the computers takes without Plus, beside the state file.
+pub const KEPT_FILE: &str = "account-client-kept.json";
+
+const KEPT_VERSION: u32 = 1;
 
 /// The error while the state of this link is lost.
 fn lost() -> Failure {
@@ -326,6 +343,74 @@ fn lost_for(file: &StateFile, link: Option<[u8; 16]>) -> bool {
     matches!(&file.pin, Pin::Lost { endpoint } if link.is_some() && fixed::<16>(endpoint) == link)
 }
 
+/// What the last sync and the computers' slots gave, as signed, for a start
+/// while Plus is away. Checked again in full when it is read.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Kept {
+    version: u32,
+    /// The Plus link (endpoint, hex) it was taken under.
+    endpoint: String,
+    /// The signed device list (hex).
+    list: String,
+    /// The account key pin that list was checked under (`KeyPin` CBOR, hex).
+    key: String,
+    computers: Vec<KeptComputer>,
+}
+
+/// The last manifest one computer gave.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct KeptComputer {
+    /// The computer's identity key (SEC1, hex).
+    computer: String,
+    /// The membership (endpoint, hex) it gave it under.
+    endpoint: String,
+    /// The manifest as the computer signed it (hex).
+    manifest: String,
+}
+
+impl KeptComputer {
+    fn is_of(&self, s: &MemberStatement) -> bool {
+        self.computer == hex(s.identity.as_bytes()) && self.endpoint == hex(&s.endpoint.0)
+    }
+}
+
+/// The kept file and the account it names, if all of it holds for `link`:
+/// written under that link, its list signed under the pin kept with it,
+/// naming this device, and the very list `state` took last. A list this
+/// device has since seen replaced never counts again, whatever became of
+/// the file.
+fn read_kept(
+    bytes: &[u8],
+    link: [u8; 16],
+    state: &StateFile,
+    me: impl FnOnce([u8; 16], [u8; 16]) -> Me,
+) -> Result<(Kept, AccountView), String> {
+    let kept: Kept = serde_json::from_slice(bytes).map_err(|e| format!("malformed: {e}"))?;
+    if kept.version != KEPT_VERSION {
+        return Err(format!("version {}", kept.version));
+    }
+    if kept.endpoint != hex(&link) || fixed::<16>(&state.endpoint) != Some(link) {
+        return Err("it belongs to another link".into());
+    }
+    let account = fixed::<16>(&state.account).ok_or("no account")?;
+    let list = unhex(&kept.list).map_err(|_| "the list is not hex")?;
+    let me = me(account, link);
+    let checked = verify_kept_list(&list, &pin_key(&kept.key)?, &me)
+        .map_err(|e| format!("device list refused: {e}"))?;
+    let newest = state.checkpoint.is_some_and(|c| {
+        let (newest, this) = (c.last(), checked.last());
+        newest.order == this.order && newest.members_digest == this.members_digest
+    });
+    // Must-fail control (tests only): a list since replaced counts again.
+    if !newest && !cfg!(mousse_control = "account-client-kept-any-list") {
+        return Err("its list is not the newest one taken".into());
+    }
+    let view = AccountView::of(&checked, &me).ok_or("the list does not name this device")?;
+    Ok((kept, view))
+}
+
 /// Why the saved state cannot be used, and the Plus link it belonged to.
 #[derive(Clone, Debug)]
 struct Damage {
@@ -349,15 +434,19 @@ pub struct AccountClient {
     /// One sync at a time, so a slower one never moves the replay
     /// checkpoint back.
     syncing: tokio::sync::Mutex<()>,
+    /// What [`KEPT_FILE`] holds; nothing without a list of this link.
+    kept: Mutex<Option<Kept>>,
     /// What the last sync verified, shared with every [`ComputerAccess`].
     latest: Arc<Latest>,
 }
 
 /// The account as the last sync verified it; nothing after a sync that
 /// failed closed. Every [`ComputerAccess`] checks it before it dials.
-#[derive(Debug)]
 struct Latest {
     clock: Arc<dyn Clock>,
+    /// The Plus link (endpoint) held now: what was verified under another
+    /// one counts no more, from the moment that one ended.
+    link: Box<dyn Fn() -> Option<[u8; 16]> + Send + Sync>,
     view: Mutex<Option<AccountView>>,
 }
 
@@ -376,7 +465,15 @@ impl Latest {
     }
 
     fn view(&self) -> Option<AccountView> {
-        self.view.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let view = self.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.as_ref().filter(|v| self.holds(v)).cloned()
+    }
+
+    /// Whether the link `view` was verified under is still the one held.
+    fn holds(&self, view: &AccountView) -> bool {
+        // Must-fail control (tests only): it outlives its link.
+        cfg!(mousse_control = "account-client-kept-outlives-link")
+            || (self.link)() == Some(view.me.endpoint.0)
     }
 
     /// Whether `computer`'s statement still counts: an error once the last
@@ -384,7 +481,7 @@ impl Latest {
     /// with new keys). How old the list is does not matter.
     fn names(&self, computer: &MemberStatement) -> Result<(), DialError> {
         let view = self.view.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(view) = view.as_ref() else {
+        let Some(view) = view.as_ref().filter(|v| self.holds(v)) else {
             return Err(DialError::NotListed);
         };
         if !view
@@ -421,6 +518,38 @@ pub struct AccountView {
     pub computers: Vec<AccountComputer>,
 }
 
+impl AccountView {
+    /// The account as `list` names it for `me`; nothing if it leaves `me`
+    /// out.
+    fn of(list: &VerifiedList, me: &Me) -> Option<Self> {
+        let statements = || list.members.iter().map(|m| (m, m.member.statement()));
+        Some(Self {
+            account: me.account,
+            order: list.order,
+            not_after: list.not_after,
+            me: statements()
+                .map(|(_, s)| s)
+                .find(|s| s.identity == me.identity)
+                .cloned()?,
+            computers: statements()
+                .filter(|(_, s)| s.kind == AccountKind::Computer)
+                .map(|(m, s)| AccountComputer {
+                    statement: s.clone(),
+                    platform: m.platform.clone(),
+                })
+                .collect(),
+        })
+    }
+
+    /// The statement of `computer`, if the account has it.
+    fn computer(&self, computer: &IdentityPublicKey) -> Option<&MemberStatement> {
+        self.computers
+            .iter()
+            .map(|c| &c.statement)
+            .find(|s| s.identity == *computer)
+    }
+}
+
 /// One computer on the account.
 #[derive(Clone, Debug)]
 pub struct AccountComputer {
@@ -435,6 +564,10 @@ impl AccountClient {
     /// device signs with `identity` (its identity key, the one it dials
     /// computers with) and agrees pair secrets with `agreement`; the app
     /// keeps both.
+    ///
+    /// While the link is still the one the last sync ran under, the account
+    /// is known again at once ([`AccountClient::view`]), as that sync left
+    /// it, without asking Plus.
     pub fn open(
         plus: Arc<Plus>,
         dir: &Path,
@@ -454,9 +587,13 @@ impl AccountClient {
         let link = plus.endpoint_id();
         let latest = Arc::new(Latest {
             clock: clock.clone(),
+            link: {
+                let plus = plus.clone();
+                Box::new(move || plus.endpoint_id())
+            },
             view: Mutex::new(None),
         });
-        Arc::new(Self {
+        let client = Arc::new(Self {
             plus,
             dir: dir.to_path_buf(),
             identity,
@@ -466,8 +603,58 @@ impl AccountClient {
             state: Mutex::new(state),
             damaged: Mutex::new(damaged.map(|why| Damage { why, link })),
             syncing: tokio::sync::Mutex::new(()),
+            kept: Mutex::new(None),
             latest,
-        })
+        });
+        client.take_kept(link);
+        client
+    }
+
+    /// Put what was kept for `link` in force. What does not hold, or an
+    /// ended link left, is deleted: it can never count again.
+    fn take_kept(&self, link: Option<[u8; 16]>) {
+        // Must-fail control (tests only): a start knows nothing until Plus
+        // answers.
+        if cfg!(mousse_control = "account-client-not-kept") {
+            return;
+        }
+        let Ok(bytes) = std::fs::read(self.dir.join(KEPT_FILE)) else {
+            return;
+        };
+        let state = self.snapshot();
+        match link.map(|link| read_kept(&bytes, link, &state, |a, e| self.me(a, e))) {
+            Some(Ok((kept, view))) => {
+                *self.kept_lock() = Some(kept);
+                self.latest.set(Some(view));
+            }
+            Some(Err(_)) | None => self.drop_kept(),
+        }
+    }
+
+    fn kept_lock(&self) -> MutexGuard<'_, Option<Kept>> {
+        self.kept.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Change what is kept and save it. A failed save is not an error: a
+    /// file left behind counts only while its list is the newest taken.
+    fn keep(&self, change: impl FnOnce(&mut Option<Kept>)) {
+        let mut current = self.kept_lock();
+        let before = current.clone();
+        change(&mut current);
+        if *current == before {
+            return;
+        }
+        if let Some(bytes) = current.as_ref().and_then(|k| serde_json::to_vec(k).ok()) {
+            let _ = write_atomic(&self.dir.join(KEPT_FILE), &bytes);
+        }
+    }
+
+    /// The link ended: nothing of it stays, in memory or on disk.
+    fn drop_kept(&self) {
+        let mut current = self.kept_lock();
+        self.latest.set(None);
+        *current = None;
+        let _ = std::fs::remove_file(self.dir.join(KEPT_FILE));
     }
 
     fn snapshot(&self) -> StateFile {
@@ -569,8 +756,19 @@ impl AccountClient {
         let _one = self.syncing.lock().await;
         let result = self.sync_once().await;
         match &result {
-            Ok(view) => {
+            Ok((view, list, key)) => {
                 self.latest.set(Some(view.clone()));
+                self.keep(|kept| {
+                    let mut computers = kept.take().map(|k| k.computers).unwrap_or_default();
+                    computers.retain(|k| view.computers.iter().any(|c| k.is_of(&c.statement)));
+                    *kept = Some(Kept {
+                        version: KEPT_VERSION,
+                        endpoint: hex(&view.me.endpoint.0),
+                        list: hex(list),
+                        key: key.clone(),
+                        computers,
+                    });
+                });
                 // Only the listed computers' manifests are kept. A failed
                 // save keeps more, never less.
                 let listed: Vec<String> = view
@@ -587,16 +785,18 @@ impl AccountClient {
                     || matches!(e, Failure::Bad(why) if why == NOT_ON_ACCOUNT)
                     || matches!(e.local_code(), Some("account_state" | "link_moved")) =>
             {
-                self.latest.set(None)
+                self.drop_kept()
             }
             // Plus out of reach, an answer that does not check out, or a
             // local write: the last list holds.
             Err(_) => {}
         }
-        result
+        result.map(|(view, ..)| view)
     }
 
-    async fn sync_once(&self) -> Result<AccountView, Failure> {
+    /// One sync: the account, and the signed list and the pin (hex) that
+    /// say so.
+    async fn sync_once(&self) -> Result<(AccountView, Vec<u8>, String), Failure> {
         if !self.plus.is_linked() {
             return Err(Failure::NotLinked);
         }
@@ -628,6 +828,7 @@ impl AccountClient {
         if fixed::<16>(&file.endpoint) != Some(endpoint) {
             // A new link (or a first one): start over, pin included; the
             // checkpoint carries over within the same account.
+            self.drop_kept();
             let same_account = fixed::<16>(&file.account) == Some(account_id);
             self.update(|f| {
                 *f = StateFile {
@@ -703,28 +904,9 @@ impl AccountClient {
             Ok(v) => {
                 let checkpoint = Checkpoint::of(&v.last());
                 self.update(|f| f.checkpoint = Some(checkpoint))?;
-                let mine = v
-                    .members
-                    .iter()
-                    .map(|m| m.member.statement())
-                    .find(|s| s.identity == me.identity)
-                    .cloned()
+                let view = AccountView::of(&v, &me)
                     .ok_or_else(|| Failure::Bad("the list does not name this device".into()))?;
-                Ok(AccountView {
-                    account: AccountId(account_id),
-                    order: v.order,
-                    not_after: v.not_after,
-                    me: mine,
-                    computers: v
-                        .members
-                        .iter()
-                        .filter(|m| m.member.statement().kind == AccountKind::Computer)
-                        .map(|m| AccountComputer {
-                            statement: m.member.statement().clone(),
-                            platform: m.platform.clone(),
-                        })
-                        .collect(),
-                })
+                Ok((view, list, hex(&pin.to_cbor())))
             }
             Err(ListError::NotMember(checkpoint)) => {
                 // The newest list, without this device: no older list counts
@@ -808,6 +990,70 @@ impl AccountClient {
         self.update(|f| f.posted = true)
     }
 
+    /// The account as this device last verified it, without asking Plus:
+    /// also right after [`AccountClient::open`], from what the last run
+    /// kept, however long ago that was. Nothing before the first sync of a
+    /// link and once the link ended. An app shows it at start and syncs
+    /// meanwhile.
+    pub fn view(&self) -> Option<AccountView> {
+        let view = self.latest.view();
+        if view.is_none() && self.plus.endpoint_id().is_none() {
+            self.drop_kept();
+        }
+        view
+    }
+
+    /// The statement of `computer` in the last verified account, and the
+    /// pair secret with it.
+    fn pair(&self, computer: &IdentityPublicKey) -> Result<(MemberStatement, PairSecret), Failure> {
+        let bad = |e: DialError| Failure::Bad(e.to_string());
+        let view = self.view().ok_or(bad(DialError::NotListed))?;
+        let statement = view
+            .computer(computer)
+            .ok_or_else(|| Failure::Bad("not a computer on the account".into()))?;
+        self.latest.names(statement).map_err(bad)?;
+        let secret = pair_secret(&self.agreement, &view.me, statement)
+            .map_err(|e| Failure::Bad(format!("pair secret: {e:?}")))?;
+        Ok((statement.clone(), secret))
+    }
+
+    /// What reaching `computer` takes, from what this device kept: the
+    /// account of [`AccountClient::view`] and the last manifest the computer
+    /// gave under the same membership, checked again as signed by it. Asks
+    /// nobody, so an app dials with it first, also while Plus is away, and
+    /// calls [`AccountClient::computer`] for newer routes. The manifest may
+    /// be past its `expires_at`: its routes are the last ones known, and
+    /// trying them costs nothing. Nothing if no manifest was taken yet.
+    pub fn kept_computer(&self, computer: &IdentityPublicKey) -> Option<ComputerAccess> {
+        let (statement, secret) = self.pair(computer).ok()?;
+        let kept = self
+            .kept_lock()
+            .as_ref()?
+            .computers
+            .iter()
+            .find(|k| k.is_of(&statement))?
+            .manifest
+            .clone();
+        let envelope = Envelope::decode(&unhex(&kept).ok()?).ok()?;
+        let manifest = Manifest::open(&envelope, computer).ok()?;
+        Some(self.access(statement, manifest, &secret))
+    }
+
+    fn access(
+        &self,
+        statement: MemberStatement,
+        manifest: Manifest,
+        secret: &PairSecret,
+    ) -> ComputerAccess {
+        ComputerAccess {
+            pin: statement.identity,
+            statement,
+            manifest,
+            caller: RelayClientKey::new(caller_key(secret)),
+            latest: self.latest.clone(),
+        }
+    }
+
     /// What reaching `computer` takes, as the last sync names it: the
     /// pair secret derived with its current statement, its account
     /// directory slot read, and the manifest in it checked as signed by
@@ -815,31 +1061,30 @@ impl AccountClient {
     /// from it. The routes and the relay caller key it gives are in the
     /// returned [`ComputerAccess`]. Nothing if a sync meanwhile no longer
     /// names the computer with the same statement.
+    ///
+    /// While Plus cannot say (out of reach, or an error of its own) this is
+    /// [`AccountClient::kept_computer`]. Its word that there is no such slot
+    /// (`404`) and a slot that does not check out are errors as ever.
     pub async fn computer(&self, computer: &IdentityPublicKey) -> Result<ComputerAccess, Failure> {
-        let bad = |e: DialError| Failure::Bad(e.to_string());
-        let view = self.latest.view().ok_or(bad(DialError::NotListed))?;
-        let statement = view
-            .computers
-            .iter()
-            .find(|c| c.statement.identity == *computer)
-            .map(|c| c.statement.clone())
-            .ok_or_else(|| Failure::Bad("not a computer on the account".into()))?;
-        self.latest.names(&statement).map_err(bad)?;
-        let secret = pair_secret(&self.agreement, &view.me, &statement)
-            .map_err(|e| Failure::Bad(format!("pair secret: {e:?}")))?;
-        let got = self
+        let (statement, secret) = self.pair(computer)?;
+        let slot = self
             .plus
             .post_anonymous(
                 "/v1/dir/get",
                 &map(vec![(1, Value::Bytes(secret.slot_id().to_vec()))]),
             )
-            .await?;
-        let sealed = got.bytes(2)?;
+            .await
+            .and_then(|got| Ok(got.bytes(2)?));
+        let sealed = match slot {
+            Ok(sealed) => sealed,
+            Err(Failure::Plus(e)) if e.status == 404 => return Err(Failure::Plus(e)),
+            Err(e) => return self.kept_computer(computer).ok_or(e),
+        };
         let plain = pairmail::open(&secret.slot_key(), &sealed)
             .map_err(|e| Failure::Bad(format!("slot: {e}")))?;
-        let (manifest, _inbox) =
+        let (signed, _inbox) =
             pairmail::split_slot(&plain).map_err(|e| Failure::Bad(format!("slot: {e}")))?;
-        let envelope = Envelope::decode(manifest).map_err(|e| Failure::Bad(e.to_string()))?;
+        let envelope = Envelope::decode(signed).map_err(|e| Failure::Bad(e.to_string()))?;
         let manifest = if cfg!(mousse_control = "account-client-unpinned-manifest") {
             // Must-fail control (tests only): the manifest counts unchecked.
             Manifest::decode(&envelope.record).map_err(|e| Failure::Bad(e.to_string()))?
@@ -856,7 +1101,9 @@ impl AccountClient {
             .map(|m| m.sequence);
         check_slot(seen, &manifest, self.clock.now()).map_err(Failure::Bad)?;
         // Still the computer's current statement.
-        self.latest.names(&statement).map_err(bad)?;
+        self.latest
+            .names(&statement)
+            .map_err(|e| Failure::Bad(e.to_string()))?;
         let sequence = manifest.sequence;
         self.update(
             |f| match f.manifests.iter_mut().find(|m| m.computer == key) {
@@ -867,13 +1114,22 @@ impl AccountClient {
                 }),
             },
         )?;
-        Ok(ComputerAccess {
-            pin: *computer,
-            statement,
-            manifest,
-            caller: RelayClientKey::new(caller_key(&secret)),
-            latest: self.latest.clone(),
-        })
+        let now = KeptComputer {
+            computer: key,
+            endpoint: hex(&statement.endpoint.0),
+            manifest: hex(signed),
+        };
+        self.keep(|kept| {
+            // Nothing is kept beside a list that does not name it (the link
+            // ended, or the account changed, since the check above).
+            let Some(kept) = kept.as_mut() else { return };
+            if self.latest.names(&statement).is_err() {
+                return;
+            }
+            kept.computers.retain(|k| k.computer != now.computer);
+            kept.computers.push(now);
+        });
+        Ok(self.access(statement, manifest, &secret))
     }
 }
 
@@ -1471,6 +1727,7 @@ mod tests {
         let clock = Arc::new(mousse_net_io::clock::ManualClock::new());
         let latest = Latest {
             clock: clock.clone(),
+            link: Box::new(|| Some([9; 16])),
             view: Mutex::new(None),
         };
         let mut rng = mousse_net_io::rng::os_rng();

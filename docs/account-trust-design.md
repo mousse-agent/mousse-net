@@ -460,6 +460,7 @@ start".
 | This computer unlinked | same as account deleted, for this computer | from another computer, or when Plus answers again |
 | The list's time (`not after`) is over | a newer list is there long before | nobody new gets in, nobody waits for an Allow; every device let in before stays, with the role it had |
 | The helper restarts | the list kept on disk is in force at once; the next one from Plus takes its place | the same: every device let in before stays, nobody new gets in |
+| A phone's app restarts | its account and its computers' last routes are there at once (§7.3) | the same: it reaches the computers that let it in |
 | App's identity or agreement key changes | new statement, new order; old grant removed, new one added | with the newer list |
 | Block on this computer | at once, local | at once, local |
 | Plus restore | epoch rises; the restored list never names an unlinked endpoint (revocations replay, `mousse-plus docs/restore.md` step 2) | — |
@@ -721,6 +722,24 @@ the hosted relay (active plan) or a self-hosted one.
 5. A computer that leaves the list: forget the account peer record, its
    approvals and derived keys. Paired records are untouched.
 
+**Kept on the phone.** The shared client (`mousse_plus_client::account_client`)
+keeps the last verified list and each computer's last manifest, as signed,
+in `account-client-kept.json` beside `account-client.json`. An app that
+starts while Mousse's servers are away gets the account (`view`) and what
+dialing a computer takes (`kept_computer`) from it at once, with no request;
+`computer` gives the same when Plus cannot answer. How old they are does not
+matter, as on a computer (§5.3). The app stores nothing more: it opens the
+client on the same folder with the same identity and agreement key.
+- It is checked again in full when it is read, and it counts only for the
+  link it was written under and only while its list is the newest one the
+  phone has taken (the checkpoint in `account-client.json`), so a computer
+  taken off never comes back with an old file.
+- It ends with the link: at once when the app signs out, on Plus's word
+  that the phone was taken off or the account closed, on a list without the
+  phone, and with a new link. Every `ComputerAccess` stops with it.
+- One that is missing or damaged costs only the start without the servers;
+  the link and its state are another file.
+
 **Race on first contact:** if C dials before H has reconciled, the relay
 answers `UNREACHABLE` or TLS is refused; C retries with back-off. With the
 long-poll this lasts seconds.
@@ -935,6 +954,9 @@ control build fails its tests.
 | `sign-out-drops-removals` | `account.ended` | a removal Plus has not confirmed goes with a sign-out |
 | `removal-any-account` | `account.ended` | a removal is put to another Mousse ID, which knows no such device |
 | `account-client-outage-cuts-off` | `account.client` | the phone drops a computer once its list's time is over |
+| `account-client-not-kept` | `account.client` | a phone app started while Mousse's servers are away knows no account and no route |
+| `account-client-kept-outlives-link` | `account.client` | what the phone verified goes on after it signed out |
+| `account-client-kept-any-list` | `account.client` | a kept list the phone has since seen replaced counts again |
 | `account-replaces-paired` | `account.grants` | the account replaces a pairing |
 | `stream-outlives-grant` | `account.provision` | a stream let in under the account grant goes on under the pairing's once the account ends |
 | `account-dial-kept` | `account.provision` | a path dialled for the account's link counts as the pairing's when a pairing lands before it is up, so it outlives a sign-out |

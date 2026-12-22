@@ -32,7 +32,9 @@ use mousse_net_io::relay::RelayDialer;
 use mousse_net_io::rng::{os_rng, random_bytes};
 use mousse_net_io::store::{hex, unhex};
 use mousse_net_io::ManualClock;
-use mousse_plus_client::account_client::{AccountClient, AccountView, ComputerAccess, DialError};
+use mousse_plus_client::account_client::{
+    AccountClient, AccountView, ComputerAccess, DialError, KEPT_FILE,
+};
 use mousse_plus_client::{no_log, Failure, KeyLoad, Plus, PlusKeyStore, PlusSigner, Settings};
 use serde_json::{json, Value};
 
@@ -53,8 +55,9 @@ const ENV: [(&str, &str); 10] = [
     ("JOIN_PROOF_WAIT_MS", "4000"),
 ];
 
-/// A Plus key kept in memory.
-struct MemKeys(Mutex<Option<SoftwareKey>>);
+/// A Plus key kept in memory; a clone is the same store.
+#[derive(Clone, Default)]
+struct MemKeys(Arc<Mutex<Option<SoftwareKey>>>);
 
 impl PlusKeyStore for MemKeys {
     fn load(&self) -> KeyLoad {
@@ -140,6 +143,9 @@ struct Phone {
     dialer: RelayDialer,
     clock: Arc<ManualClock>,
     identity: IdentityPublicKey,
+    /// Its identity key and its Plus key, as the phone's keystore has them.
+    key: SoftwareKey,
+    keys: MemKeys,
     agreement: AgreementKey,
     endpoint: [u8; 16],
     dir: PathBuf,
@@ -149,6 +155,33 @@ impl Drop for Phone {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// The Plus client on `dir`, as the app opens it at start.
+fn open_plus(
+    rt: &tokio::runtime::Runtime,
+    url: &str,
+    dir: &std::path::Path,
+    clock: &Arc<ManualClock>,
+    keys: &MemKeys,
+) -> Arc<Plus> {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    // `Plus::open` spawns on the runtime.
+    let _guard = rt.enter();
+    let plus = Plus::open(
+        Some(url),
+        dir,
+        clock.clone(),
+        Box::new(keys.clone()),
+        Settings::default(),
+        no_log(),
+        tx,
+        mousse_plus_client::system_resolver(),
+    )
+    .unwrap()
+    .unwrap();
+    plus.set_link_kind(AccountKind::ClientApp.code());
+    plus
 }
 
 fn phone(fleet: &Fleet) -> Phone {
@@ -163,23 +196,8 @@ fn phone(fleet: &Fleet) -> Phone {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let clock = Arc::new(ManualClock::new());
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    // `Plus::open` spawns on the runtime; the guard ends before `rt` moves.
-    let guard = rt.enter();
-    let plus = Plus::open(
-        Some(&fleet.plus.url()),
-        &dir,
-        clock.clone(),
-        Box::new(MemKeys(Mutex::new(None))),
-        Settings::default(),
-        no_log(),
-        tx,
-        mousse_plus_client::system_resolver(),
-    )
-    .unwrap()
-    .unwrap();
-    drop(guard);
-    plus.set_link_kind(AccountKind::ClientApp.code());
+    let keys = MemKeys::default();
+    let plus = open_plus(&rt, &fleet.plus.url(), &dir, &clock, &keys);
     let link = rt.block_on(plus.link_start()).unwrap();
     let endpoint = fleet
         .plus
@@ -197,7 +215,7 @@ fn phone(fleet: &Fleet) -> Phone {
         Limits::DEFAULT,
     );
     let public = identity.public_key();
-    let caller = Caller::new(Arc::new(identity), clock.clone(), Limits::DEFAULT);
+    let caller = Caller::new(Arc::new(identity.clone()), clock.clone(), Limits::DEFAULT);
     Phone {
         rt,
         plus,
@@ -206,6 +224,8 @@ fn phone(fleet: &Fleet) -> Phone {
         dialer: RelayDialer::new(AddrPolicy::for_build().unwrap()),
         clock,
         identity: public,
+        key: identity,
+        keys,
         agreement,
         endpoint,
         dir,
@@ -213,6 +233,36 @@ fn phone(fleet: &Fleet) -> Phone {
 }
 
 impl Phone {
+    /// The app is closed and started again: new clients on the same folder
+    /// with the same keys, nothing else carried over.
+    fn restart(&mut self, fleet: &Fleet) {
+        self.plus.close();
+        self.plus = open_plus(
+            &self.rt,
+            &fleet.plus.url(),
+            &self.dir,
+            &self.clock,
+            &self.keys,
+        );
+        self.client = AccountClient::open(
+            self.plus.clone(),
+            &self.dir,
+            Arc::new(self.key.clone()),
+            self.agreement.clone(),
+            self.clock.clone(),
+            Limits::DEFAULT,
+        );
+        self.caller = Caller::new(
+            Arc::new(self.key.clone()),
+            self.clock.clone(),
+            Limits::DEFAULT,
+        );
+    }
+
+    fn kept_file(&self) -> PathBuf {
+        self.dir.join(KEPT_FILE)
+    }
+
     fn sync(&self) -> Result<AccountView, Failure> {
         self.rt.block_on(self.client.sync())
     }
@@ -583,4 +633,143 @@ fn an_account_phone_refuses_an_older_slot_manifest_served_again() {
         "an older manifest counted again: {:?}",
         got.ok().map(|a| a.manifest().sequence)
     );
+}
+
+/// The phone app starts while Mousse's servers answer nothing: it knows
+/// its account and gets to its computer through the relay with what the
+/// last run kept, asking nobody first, however old that is by now.
+#[test]
+fn an_account_phone_started_while_the_servers_are_away_reaches_its_computer() {
+    let fleet = Fleet::start(1);
+    let end = Endpoint::init("account-client-restart");
+    let mut app = computer(&fleet, &end, false);
+    let desk = identity_of(&app);
+    let mut phone = phone(&fleet);
+    assert!(phone.client.view().is_none(), "an account before any list");
+    // Listed once it syncs; let in by one explicit Allow.
+    phone.view_with(&desk);
+    answer(&mut app, &phone.identity, true);
+    let (first, conn) = phone.reach(&desk);
+    drop(conn);
+    fleet.plus.refuse_all(Some("internal"));
+    phone.restart(&fleet);
+    // Control `account-client-not-kept`: nothing is known here.
+    let view = phone.client.view().expect("the account is known at start");
+    assert!(view.computers.iter().any(|c| c.statement.identity == desk));
+    let kept = phone.client.kept_computer(&desk).expect("its routes are");
+    assert_eq!(kept.manifest(), first.manifest());
+    until("the phone gets in with what it kept", || {
+        phone.dial(&kept).is_ok()
+    });
+    // Asking says the same while nobody answers, and ends nothing.
+    assert!(phone.sync().is_err(), "Plus answered");
+    let asked = phone.rt.block_on(phone.client.computer(&desk)).unwrap();
+    assert_eq!(asked.manifest(), first.manifest());
+    assert!(kept.usable().is_ok());
+    // How long the servers are away does not matter (the list and the
+    // manifest are long past their times).
+    phone.clock.advance(400 * 86_400);
+    phone.restart(&fleet);
+    assert!(phone
+        .client
+        .kept_computer(&desk)
+        .is_some_and(|a| a.usable().is_ok()));
+    // The servers are back: the next sync goes on from there.
+    fleet.plus.refuse_all(None);
+}
+
+/// What a phone keeps ends with its link: signed out in the app, at once
+/// and with no server; taken off the account, once Plus says so. Nothing
+/// is left for a later start or a new link.
+#[test]
+fn what_an_account_phone_kept_ends_with_its_link() {
+    let fleet = Fleet::start(1);
+    let end = Endpoint::init("account-client-kept-end");
+    let app = computer(&fleet, &end, false);
+    let desk = identity_of(&app);
+
+    // Taken off the account.
+    let mut removed = phone(&fleet);
+    let access = removed.access(&desk);
+    assert!(removed.kept_file().exists());
+    fleet.plus.unlink_endpoint(removed.endpoint);
+    until("the phone hears it was taken off", || {
+        let _ = removed.sync();
+        removed.client.view().is_none()
+    });
+    assert_eq!(access.usable(), Err(DialError::NotListed));
+    assert!(!removed.kept_file().exists(), "left on disk");
+    removed.restart(&fleet);
+    assert!(removed.client.view().is_none());
+
+    // Signed out in the app while the servers are away.
+    let mut phone = phone(&fleet);
+    let access = phone.access(&desk);
+    let kept = std::fs::read(phone.kept_file()).unwrap();
+    fleet.plus.refuse_all(Some("internal"));
+    let _ = phone.rt.block_on(phone.plus.unlink());
+    // Control `account-client-kept-outlives-link`: both go on.
+    assert_eq!(access.usable(), Err(DialError::NotListed));
+    assert!(
+        phone.client.view().is_none(),
+        "the account outlived the link"
+    );
+    assert!(phone.client.kept_computer(&desk).is_none());
+    assert!(!phone.kept_file().exists(), "left on disk");
+    // Also when the app was killed before it could delete the file.
+    std::fs::write(phone.kept_file(), &kept).unwrap();
+    phone.restart(&fleet);
+    assert!(phone.client.view().is_none());
+    assert!(!phone.kept_file().exists(), "left on disk");
+    // Linked again: what the old link kept does not count for the new one.
+    fleet.plus.refuse_all(None);
+    let link = phone.rt.block_on(phone.plus.link_start()).unwrap();
+    let endpoint = fleet
+        .plus
+        .approve(link.browser_url.as_deref().unwrap_or(&link.user_code))
+        .unwrap();
+    assert_ne!(endpoint, phone.endpoint);
+    until("the phone's new link", || phone.plus.is_linked());
+    std::fs::write(phone.kept_file(), &kept).unwrap();
+    phone.restart(&fleet);
+    assert!(phone.client.view().is_none(), "the old link's account");
+}
+
+/// A computer taken off the account stays gone over a start without the
+/// servers, also when the file that names it could not be replaced; a
+/// damaged file costs the phone that start only, not its link.
+#[test]
+fn a_kept_list_that_was_replaced_never_counts_again() {
+    let fleet = Fleet::start(1);
+    let end = Endpoint::init("account-client-kept-old");
+    let app = computer(&fleet, &end, false);
+    let desk = identity_of(&app);
+    let mut phone = phone(&fleet);
+    phone.access(&desk);
+    let old = std::fs::read(phone.kept_file()).unwrap();
+    let endpoint = fleet
+        .plus
+        .linked_endpoints()
+        .into_iter()
+        .find(|e| *e != phone.endpoint)
+        .unwrap();
+    fleet.plus.unlink_endpoint(endpoint);
+    until("the list without the computer", || {
+        phone.sync().is_ok_and(|v| v.computers.is_empty())
+    });
+    fleet.plus.refuse_all(Some("internal"));
+    phone.restart(&fleet);
+    let view = phone.client.view().expect("the newest list is kept");
+    assert!(view.computers.is_empty());
+    assert!(phone.client.kept_computer(&desk).is_none());
+    // Control `account-client-kept-any-list`: the computer is back.
+    std::fs::write(phone.kept_file(), &old).unwrap();
+    phone.restart(&fleet);
+    assert!(phone.client.view().is_none(), "a replaced list counted");
+    std::fs::write(phone.kept_file(), b"{\"version\": 1").unwrap();
+    phone.restart(&fleet);
+    assert!(phone.client.view().is_none());
+    fleet.plus.refuse_all(None);
+    until("the link goes on", || phone.sync().is_ok());
+    assert!(phone.kept_file().exists());
 }
