@@ -1056,16 +1056,13 @@ fn join_status(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
         shared.caller.now().secs(),
         shared.limits.join_done_keep_secs(),
     ));
-    // Must-fail control: recovery saves the pin alone.
-    let full = !cfg!(mousse_control = "done-pin-only");
     let replay = |held: &PeerStateLock<'_>, done: &CompletionRecord| {
         super::relay::replay_completion(shared, held, done)
     };
-    let done =
-        match crate::peer::replay_completion(&shared.info.state_dir, &hash, full, stale, &replay) {
-            Ok(done) => done,
-            Err(e) => return error(id, "store_failed", e.to_string()),
-        };
+    let done = match crate::peer::replay_completion(&shared.info.state_dir, &hash, stale, &replay) {
+        Ok(done) => done,
+        Err(e) => return error(id, "store_failed", e.to_string()),
+    };
     if let Some(done) = &done {
         if let Err(e) = shared.caller.settle_stored(&hash) {
             return error(id, "store_failed", e.to_string());

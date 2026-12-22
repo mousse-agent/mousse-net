@@ -1944,7 +1944,7 @@ pub(super) fn recover(shared: &Arc<Shared>) {
     match CompletionStore::in_dir(dir).list() {
         Ok(records) => {
             for (hash, _) in records {
-                let done = crate::peer::replay_completion(dir, &hash, true, stale, &replay);
+                let done = crate::peer::replay_completion(dir, &hash, stale, &replay);
                 match done {
                     Ok(Some(_)) => {
                         if let Err(e) = shared.caller.settle_stored(&hash) {

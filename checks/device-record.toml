@@ -107,13 +107,11 @@ local = [
 ]
 control = [
   { name = "removed-not-kept", breaks = "nothing is kept to say that a pairing ended, so a removed device only hears that it may not come in", env = { RUSTFLAGS = '--cfg mousse_control="removed-not-kept"' } },
-  { name = "blocked-reads-removed", breaks = "a blocked device is told that it was removed", env = { RUSTFLAGS = '--cfg mousse_control="blocked-reads-removed"' } },
   { name = "unknown-reads-removed", breaks = "a device never known here is told that it was removed", env = { RUSTFLAGS = '--cfg mousse_control="unknown-reads-removed"' } },
   { name = "removed-while-pairing", breaks = "a device that calls while the two pair again is told that it was removed", env = { RUSTFLAGS = '--cfg mousse_control="removed-while-pairing"' } },
   { name = "end-not-told", breaks = "a removed device is told only that it is not let in, and keeps its side", env = { RUSTFLAGS = '--cfg mousse_control="end-not-told"' } },
   { name = "end-not-heard", breaks = "a device told that the pairing ended keeps its side", env = { RUSTFLAGS = '--cfg mousse_control="end-not-heard"' } },
   { name = "end-not-kept", breaks = "what is still to be told of an ended pairing is forgotten", env = { RUSTFLAGS = '--cfg mousse_control="end-not-kept"' } },
-  { name = "one-way-off-ends-link", breaks = "a direction turned off reads as the end of the pairing", env = { RUSTFLAGS = '--cfg mousse_control="one-way-off-ends-link"' } },
   { name = "old-block-refuses-pairing", breaks = "a block from before the invitation refuses the device it is for", env = { RUSTFLAGS = '--cfg mousse_control="old-block-refuses-pairing"' } },
   { name = "old-block-outlives-pairing", breaks = "a block from before stays after the device paired again", env = { RUSTFLAGS = '--cfg mousse_control="old-block-outlives-pairing"' } },
   { name = "late-removal-takes-new-grant", breaks = "a removal that finishes late takes the new pairing along", env = { RUSTFLAGS = '--cfg mousse_control="late-removal-takes-new-grant"' } },
@@ -163,6 +161,8 @@ local = [
   { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "--lib", "only_a_device_whose_link_ended", "--no-fail-fast"] },
 ]
 control = [
+  { name = "blocked-reads-removed", breaks = "a blocked device is told that it was removed", env = { RUSTFLAGS = '--cfg mousse_control="blocked-reads-removed"' } },
+  { name = "one-way-off-ends-link", breaks = "a direction turned off reads as the end of the pairing", env = { RUSTFLAGS = '--cfg mousse_control="one-way-off-ends-link"' } },
   { name = "removed-reads-signed-out", breaks = "on a computer with no Mousse ID, a removal reads as a sign-out", env = { RUSTFLAGS = '--cfg mousse_control="removed-reads-signed-out"' } },
   { name = "removed-despite-grant", breaks = "a device is told that it was removed while it has a grant the records do not name yet", env = { RUSTFLAGS = '--cfg mousse_control="removed-despite-grant"' } },
   { name = "removed-while-paused", breaks = "a paused computer tells devices that they were removed", env = { RUSTFLAGS = '--cfg mousse_control="removed-while-paused"' } },

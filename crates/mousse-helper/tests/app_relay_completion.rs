@@ -1082,27 +1082,37 @@ fn relay_recovery_falls_back_to_the_tag_when_call_times_out() {
 }
 
 // ---------------------------------------------------------------------------
-// A device that forgot the host pairs again through the relay
+// A device that lost its list pairs again through the relay
 
-/// A paired with B through the relay, then forgot B on its own side only
-/// (B still grants it). A new link through the relay pairs it again: B
-/// lets its proof on the live join circuit start a pairing, and the new
-/// grant replaces the old one (one grant, a new id, the new receipt).
+/// A paired with B through the relay, then lost what it kept of its devices
+/// but not its key, so B still grants it and was told nothing. A new link
+/// through the relay pairs it again: B lets its proof on the live join
+/// circuit start a pairing, and the new grant replaces the old one (one
+/// grant, a new id, the new receipt). Control `no-repair-on-join-circuit`.
 #[test]
-fn a_device_that_forgot_the_host_pairs_again_through_the_relay() {
+fn a_device_that_lost_its_list_pairs_again_through_the_relay() {
     let mut host = RelayHost::start("rc-forgot");
     let a_end = Endpoint::init("rc-forgot-a");
     let mut a = host.joiner(&a_end, &[], &[]);
     let a_id = a.identity.clone();
     let b_id = host.b.identity.clone();
     let l1 = host.link();
-    let conn = joined_via_relay(&mut a, &host, &l1);
+    joined_via_relay(&mut a, &host, &l1);
     host.b
         .event("enrolled", |m| m["invitation"] == l1.inv.as_str());
     let old = host.b.call("grants.list", json!({}))["grants"][0]["grant"].clone();
 
-    a.call("peer.forget", json!({"identity": b_id}));
-    a.event("conn.down", |m| m["conn"] == conn);
+    // With A's caller key on B, the first invitation lets nobody in again.
+    wait_until("B has A's caller key", || {
+        host.relay_status(&a_id) == "listed"
+    });
+    a.kill();
+    for file in ["peers.json", "relay-peers.json"] {
+        std::fs::remove_file(a_end.dir.join(file)).unwrap();
+    }
+    std::fs::remove_dir_all(a_end.dir.join("joins")).unwrap();
+    let mut a = host.joiner(&a_end, &[], &[]);
+    assert_eq!(peer_of(&mut a, &b_id), Value::Null);
     let l2 = host.link();
     joined_via_relay(&mut a, &host, &l2);
     host.b

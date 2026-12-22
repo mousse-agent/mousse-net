@@ -180,6 +180,19 @@ fn host_on(
     extra: &[(&str, &str)],
     port: u16,
 ) -> App {
+    let hook = clock.then_some(("MOUSSE_HELPER_MANUAL_CLOCK", std::path::Path::new("1")));
+    host_hooked(fleet, end, access, extra, port, hook)
+}
+
+/// [`host_on`] with the test hook `hook`.
+fn host_hooked(
+    fleet: &Fleet,
+    end: &Endpoint,
+    access: bool,
+    extra: &[(&str, &str)],
+    port: u16,
+    hook: Option<(&str, &std::path::Path)>,
+) -> App {
     let url = fleet.plus.url();
     let mut env: Vec<(&str, &str)> = ENV
         .iter()
@@ -196,12 +209,7 @@ fn host_on(
     // Slow directory writes finish instead of timing out (see
     // `slow_directory_writes_do_not_delay_a_revocation`).
     env.push(("PLUS_TIMEOUT_MS", "60000"));
-    let raw: Vec<(&str, &std::path::Path)> = if clock {
-        vec![("MOUSSE_HELPER_MANUAL_CLOCK", std::path::Path::new("1"))]
-    } else {
-        Vec::new()
-    };
-    let mut app = end.app_raw("hostA", &env, port, &raw);
+    let mut app = end.app_raw("hostA", &env, port, hook.as_slice());
     if extra.contains(&("ACCOUNT_COMPUTERS", "1")) {
         let reply = app.call(
             "hello",
@@ -639,6 +647,64 @@ fn a_removed_pairing_falls_back_to_the_account() {
     });
     assert_eq!(up["route"]["kind"], "relay", "{up}");
     send_over(&mut a, up["conn"].as_u64().unwrap(), &mut b, b"linked");
+}
+
+/// A pairs by link with a computer of its account, which has a relay of its
+/// own, and ends the pairing once it is stored and before the join reports
+/// it. The account still links the two, so A's relay entry for it stays,
+/// without what the pairing brought: the join puts neither the ticket's tag
+/// nor its relay back. Control `relay-replay-after-forget`.
+#[test]
+fn a_pairing_ended_as_its_join_ends_leaves_nothing_of_it_beside_the_account() {
+    let fleet = Fleet::start(1);
+    let own = relay::TestRelay::start();
+    let ends = [Endpoint::init("late-left"), Endpoint::init("late-right")];
+    let (mut a, mut b) = linked(&fleet, [&ends[0], &ends[1]]);
+    let (b_id, a_dir) = (b.identity.clone(), ends[0].dir.clone());
+    let enrolled = b.call("relay.enroll", json!({"link": own.link()}));
+    assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
+    let entry = || {
+        let bytes = std::fs::read(a_dir.join("relay-peers.json")).unwrap();
+        let file: Value = serde_json::from_slice(&bytes).unwrap();
+        let mut peers = file["peers"].as_array().unwrap().iter();
+        peers.find(|p| p["identity"] == b_id).cloned().unwrap()
+    };
+    a.kill();
+    let held = a_dir.join("held");
+    let hold = format!("link-joined={}", held.display());
+    let hook = ("MOUSSE_HELPER_TEST_HOLD", std::path::Path::new(&hold));
+    let opts = [("ACCOUNT_COMPUTERS", "1")];
+    let mut a = host_hooked(&fleet, &ends[0], true, &opts, 0, Some(hook));
+
+    let invite = b.call("invite.create", json!({"kind": "link", "way": "relay"}));
+    let join = a.start(
+        "join",
+        json!({"ticket": invite["uri"], "arrival": "link", "approved": [own.destination()]}),
+    );
+    a.event("join.code_needed", |m| {
+        m["invitation"] == invite["invitation"]
+    });
+    a.call(
+        "join.code",
+        json!({"invitation": invite["invitation"], "code": invite["code"]}),
+    );
+    until("the join is stored", || held.exists());
+    let kept = |e: &Value| !e["ticket_routes"].as_array().is_none_or(Vec::is_empty);
+    assert!(kept(&entry()), "the pairing brought no relay: {}", entry());
+
+    let gone = a.call("peer.forget", json!({"identity": b_id}));
+    assert_eq!(gone["forgotten"], true, "{gone}");
+    until("what the pairing brought goes", || !kept(&entry()));
+    std::fs::remove_file(&held).unwrap();
+    let reply = a.reply(join);
+    assert_eq!(reply["error"], "forgotten", "{reply}");
+    let left = entry();
+    assert!(!kept(&left) && left["join_tag"].is_null(), "{left}");
+    let row = peer_of(&mut a, &b_id);
+    assert_eq!(
+        (&row["sources"], &row["paired"]),
+        (&json!(["account"]), &json!(false))
+    );
 }
 
 /// What a peer opened under its account grant ends when that grant does,

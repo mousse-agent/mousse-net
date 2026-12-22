@@ -226,6 +226,8 @@ fn pair_as(a: &mut App, b: &mut App, role: Option<&str>) {
     );
     let join = b.reply(join_id);
     assert!(join.get("error").is_none(), "join: {join}");
+    // B may know first; from here on A lists it.
+    a.event("enrolled", |m| m["invitation"] == invitation.as_str());
     if let Some(role) = role {
         assert_eq!(join["role"], role, "{join}");
     }
@@ -1481,13 +1483,11 @@ fn removing_quic_while_a_punch_is_set_up_sends_no_offer() {
     fx.b.event("path.direct", |m| {
         m["kind"] == "quic" && m["why"] == "route_removed"
     });
-    let b_log = log_of(&fx.b);
-    assert!(
-        b_log.contains(
-            "route_removed (quic://direct was removed for this peer here); it changed while the punch was set up, so no candidates were sent"
-        ),
-        "{b_log}"
-    );
+    wait_until("B logs that it sent no candidates", || {
+        log_of(&fx.b).contains(
+            "route_removed (quic://direct was removed for this peer here); it changed while the punch was set up, so no candidates were sent",
+        )
+    });
     wait_until("A logs that no offer came", || {
         log_of(&fx.a).contains("refused direct QUIC from")
     });

@@ -335,7 +335,7 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-shared-outbox-after-allow"' }
 
 [[check]]
 id = "account.provision"
-title = "Per phone: a derived relay caller key and a directory slot only (no mailbox), kept through expiry and with access off, deleted only on a confirmed removal, a new slot per membership incarnation; mousse-keys refused"
+title = "Per phone: a derived relay caller key and a directory slot only (no mailbox), kept through expiry and with access off, deleted only on a confirmed removal, a new slot per membership incarnation; mousse-keys refused; a hand pairing that ends beside the account takes its relay and tag along, also while its join ends"
 plan = "docs/account-trust-design.md §7.1, §7.2"
 targets = ["linux-x64", "macos-arm64", "windows-x64"]
 judge = "cargo-test"
@@ -380,6 +380,11 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-slot-unrecorded"' }
 name = "account-slots-unconfirmed"
 breaks = "slot work runs before a fresh list confirmed this link's clients, so a restart while Plus is down deletes every slot"
 env = { RUSTFLAGS = '--cfg mousse_control="account-slots-unconfirmed"' }
+
+[[check.control]]
+name = "relay-replay-after-forget"
+breaks = "a join makes its relay writes after it let go of the peers lock, so the relay and the tag of a pairing ended meanwhile come back beside the account"
+env = { RUSTFLAGS = '--cfg mousse_control="relay-replay-after-forget"' }
 
 [[check.control]]
 name = "account-slot-unfenced"

@@ -148,7 +148,8 @@ fn the_mdns_record_carries_no_name_or_identity() {
 
 /// A candidate that answers with another identity (another profile, or a
 /// device that took the address) is skipped, and the next one is tried.
-/// One candidate at a time, so the mismatch comes first.
+/// One candidate at a time in the order of their routes, so the one whose
+/// route comes later is the host here.
 #[test]
 fn a_pin_mismatch_moves_on_to_the_next_candidate() {
     let a_end = Endpoint::init("mma");
@@ -160,6 +161,9 @@ fn a_pin_mismatch_moves_on_to_the_next_candidate() {
     s.hello();
     let mut b = b_end.app("peerB", &[("DIAL_PARALLEL", "1")]);
     b.hello();
+    if route_of(&mut a) < route_of(&mut s) {
+        std::mem::swap(&mut a, &mut s);
+    }
     let (a_route, s_route) = (route_of(&mut a), route_of(&mut s));
     trust(&mut a, &mut b, &[&s_route, &a_route]);
     let reply = b.request("dial", json!({"identity": a.identity}));

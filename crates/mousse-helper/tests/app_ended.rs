@@ -155,7 +155,6 @@ fn a_blocked_device_does_not_hear_that_it_was_removed() {
     a.restart();
     for _ in 0..2 {
         b.restart();
-        // Control `blocked-reads-removed`.
         let failed = b.app.event("dial.failed", |m| m["identity"] == a_id);
         assert_eq!(failed["why"], "not_authorized", "{failed}");
         assert_eq!(b.only(&a_id)["paired"], true);
@@ -372,7 +371,6 @@ fn one_direction_off_leaves_the_other_and_both_off_is_an_end() {
     b.restart();
     until("A calls B", || a.connected_to(&b_id));
     // Long enough for several calls of B, each refused.
-    // Control `one-way-off-ends-link`.
     std::thread::sleep(Duration::from_millis(900));
     assert_eq!(a.only(&b_id)["paired"], true);
     assert_eq!(b.only(&a_id)["paired"], true);

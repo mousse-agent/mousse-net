@@ -278,6 +278,12 @@ fn a_stop_anywhere_in_a_removal_is_finished_at_the_next_start() {
         assert_eq!(list["peers"], json!([]), "{point}: {list}");
         let grants = a.app.call("grants.list", json!({}));
         assert_eq!(grants["grants"], json!([]), "{point}: {grants}");
+        if block {
+            // A blocked device's own calls are not told: A calls it.
+            until("B was told", || {
+                b.app.call("peers.list", json!({}))["peers"] == json!([])
+            });
+        }
         let refused = b.app.request("dial", json!({"identity": a_id}));
         assert_removed(&refused);
         let dial = a.app.request("dial", json!({"identity": b_id}));

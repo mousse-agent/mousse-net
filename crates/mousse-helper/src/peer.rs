@@ -757,7 +757,7 @@ fn finish_join(
             .save(&done)
             .map_err(store)?;
         crash_point("link-done-saved");
-        if replay_held(peers_dir(peers), &held, &hash, true, None, writes.replay)
+        if replay_held(peers_dir(peers), &held, &hash, None, writes.replay)
             .map_err(store)?
             .is_none()
         {
@@ -883,18 +883,16 @@ fn removed_meanwhile(caller: &Caller, ticket_hash: &[u8; 32]) -> Failure {
 /// reported done once all of them are stored. Returns the record, or
 /// `None` if there is none: never made, acknowledged, dropped by a
 /// removal of its host, or past `stale` (`(now, keep_secs)`), in which
-/// case it is deleted here. `full`: false only for the `done-pin-only`
-/// must-fail control, which saves the pin without its routes.
+/// case it is deleted here.
 pub(crate) fn replay_completion(
     dir: &Path,
     ticket_hash: &[u8; 32],
-    full: bool,
     stale: Option<(u64, u64)>,
     relay: &ReplayRelay<'_>,
 ) -> Result<Option<CompletionRecord>, NetError> {
     let peers = PeerStateStore::in_dir(dir);
     let held = peers.lock()?;
-    replay_held(dir, &held, ticket_hash, full, stale, relay)
+    replay_held(dir, &held, ticket_hash, stale, relay)
 }
 
 /// [`replay_completion`], under the peers lock `held`.
@@ -902,7 +900,6 @@ fn replay_held(
     dir: &Path,
     held: &PeerStateLock<'_>,
     ticket_hash: &[u8; 32],
-    full: bool,
     stale: Option<(u64, u64)>,
     relay: &ReplayRelay<'_>,
 ) -> Result<Option<CompletionRecord>, NetError> {
@@ -925,6 +922,8 @@ fn replay_held(
         return Ok(None);
     }
     let mut peer = record.peer.clone();
+    // Must-fail control (tests only): recovery saves the pin alone.
+    let full = !cfg!(mousse_control = "done-pin-only");
     if !full {
         peer.routes.clear();
         peer.reached = None;

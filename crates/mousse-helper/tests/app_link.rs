@@ -897,8 +897,8 @@ fn a_relay_link_replay_after_the_host_was_removed_restores_nothing() {
 }
 
 /// The host is removed once a relay-only link join stored it and before
-/// the join reports it: the removal takes the relay route, its approval
-/// and the tag too, and the join does not bring them back.
+/// the join reports it: once the host was told, the removal takes the relay
+/// route and the tag too, and the join does not bring them back.
 #[test]
 fn a_host_removed_as_a_relay_link_join_ends_keeps_no_relay_path() {
     let mut host = relay_link::RelayHost::start("lk-rjoined");
