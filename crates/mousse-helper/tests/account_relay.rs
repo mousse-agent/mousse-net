@@ -522,7 +522,7 @@ fn a_dial_for_the_account_does_not_become_the_pairings() {
     // B serves that dial under the pairing's grant: only A can end it.
     b.call(
         "grant.add",
-        json!({"identity": a_id, "name": "left", "ways": ALL_WAYS, "role": "client"}),
+        json!({"identity": a_id, "name": "left", "role": "client"}),
     );
     sign_in(&mut b, &fleet);
     sign_in_count(&mut a, &fleet, 2);

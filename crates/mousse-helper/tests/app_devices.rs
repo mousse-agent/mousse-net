@@ -354,13 +354,14 @@ fn a_change_whose_save_failed_late_holds_for_both_directions() {
         until("both directions are up", || {
             left(&a, &b_id, "out") == 1 && left(&a, &b_id, "in") == 1
         });
+        let before = a.only(&b_id)["ways"].clone();
         std::fs::write(&fails, b"fail").unwrap();
         let reply = a.app.request(op, fields.clone());
         assert_eq!(reply["error"], "store_failed", "{op}: {reply}");
         let row = a.only(&b_id);
         assert_eq!(
             (&row["paired"], &row["ways"]),
-            (&json!(true), &json!(["lan"])),
+            (&json!(true), &before),
             "{op}: {row}"
         );
         std::fs::write(&fails, b"late").unwrap();
