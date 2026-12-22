@@ -119,6 +119,47 @@ fn a_computer_that_was_off_hears_of_a_sign_out_when_the_two_meet() {
     assert!(lists_nothing(&mut a));
 }
 
+/// The same, and the computer quits before its device records followed the
+/// sign-out. When it starts again nothing is left to end, and the other one
+/// is told all the same.
+#[test]
+fn a_sign_out_cut_short_by_a_quit_still_reaches_the_other_computer() {
+    let fleet = Fleet::start(1);
+    let desks = Desk::pair("cut");
+    let (mut a, mut b) = (desks[0].start(&fleet), desks[1].start(&fleet));
+    sign_in(&mut a, &fleet);
+    sign_in(&mut b, &fleet);
+    until("linked", || all_linked(&mut [&mut a, &mut b]));
+    b.kill();
+    a.kill();
+    fleet.plus.refuse_all(Some("internal"));
+
+    let held = desks[0].end.dir.join("held");
+    let hold = format!("records-follow={}", held.display());
+    a = desks[0].start_with(&fleet, &[("MOUSSE_HELPER_TEST_HOLD", Path::new(&hold))]);
+    sign_out(&mut a);
+    until("the sign-out waits for its records", || held.exists());
+    let read = |name: &str| std::fs::read_to_string(desks[0].end.dir.join(name)).unwrap();
+    until("the grant is gone", || {
+        !read("grants.json").contains(&b.identity)
+    });
+    a.kill();
+    let peers: Value = serde_json::from_str(&read("peers.json")).unwrap();
+    let row = peers["peers"].as_array().unwrap().iter();
+    let row = row.clone().find(|p| p["identity"] == b.identity.as_str());
+    assert_eq!(
+        row.unwrap()["account"],
+        true,
+        "the records followed already"
+    );
+
+    // `a` is asked nothing: a list it reads would bring its records in line.
+    a = desks[0].start(&fleet);
+    b = desks[1].start(&fleet);
+    until("it hears of it", || lists_nothing(&mut b));
+    assert!(lists_nothing(&mut a));
+}
+
 /// Journey: three computers on one Mousse ID, two of them paired by hand
 /// too, and a phone. One removes the other: its pairing and its place on the
 /// Mousse ID go in one step, on all three. Then the phone, the same way.

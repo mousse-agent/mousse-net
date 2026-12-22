@@ -2196,6 +2196,8 @@ async fn watch_served(shared: Arc<Shared>) {
         if cfg!(debug_assertions) && !unserved(&shared, &lock(&shared.core)).is_empty() {
             crate::peer::crash_point("served-reset");
         }
+        // Test hook: the grants changed, the device records did not yet.
+        crate::peer::crash_point("records-follow");
         shared.settle_peers();
         paths::sync_automatic(&shared);
         reset_unserved(&shared);
