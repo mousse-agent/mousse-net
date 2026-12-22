@@ -131,8 +131,16 @@ fn deleting_the_account_drops_every_account_grant() {
     });
     standin.delete_account(common::plus_standin::STANDIN_ACCOUNT);
     wait_grant(&mut app, &phone, "account deleted", |g| g.is_none());
-    let status = app.call("account.status", json!({}));
-    assert_eq!(status["state"], "signed_out", "{status}");
+    // The grants go first; the state follows them.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = app.call("account.status", json!({}));
+        if status["state"] == "signed_out" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{status}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]
