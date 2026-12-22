@@ -266,6 +266,37 @@ struct Link {
     /// The host reads nothing before this time (no credit goes back).
     host_reads_from: u64,
     unread: Vec<(StreamId, u64)>,
+    /// The network carries nothing in this time, both ways ([`Stall`]).
+    stall: Option<Stall>,
+}
+
+/// A time the network carries nothing, on a connection that lives on (Wi-Fi
+/// roaming or fading). TCP sends lost bytes again after `rto_ms`, then after
+/// twice that, and so on, so they arrive with the first try after `until`,
+/// not at `until`; what was sent behind them waits for them.
+#[derive(Clone, Copy)]
+struct Stall {
+    from: u64,
+    until: u64,
+    rto_ms: u64,
+    /// When each direction first lost something: to the host, to the caller.
+    lost_at: [Option<u64>; 2],
+}
+
+impl Stall {
+    /// When bytes sent at `at` leave for good.
+    fn sent(&mut self, direction: usize, at: u64) -> u64 {
+        if at < self.from || (at >= self.until && self.lost_at[direction].is_none()) {
+            return at;
+        }
+        let mut again = *self.lost_at[direction].get_or_insert(at);
+        let mut wait = self.rto_ms;
+        while again < self.until {
+            again += wait;
+            wait *= 2;
+        }
+        again.max(at)
+    }
 }
 
 /// A socket buffer as large as Linux grows one (4 MiB): more than the
@@ -292,6 +323,15 @@ impl Link {
             uploaded: 0,
             host_reads_from: 0,
             unread: Vec::new(),
+            stall: None,
+        }
+    }
+
+    /// `sent`, or later when the network is down then.
+    fn leaves(&mut self, direction: usize, sent: u64) -> u64 {
+        match &mut self.stall {
+            Some(stall) => stall.sent(direction, sent),
+            None => sent,
         }
     }
 
@@ -379,7 +419,8 @@ impl Link {
                     self.h.on_timeout(now).map_err(fail(MuxRole::Host))?;
                 }
                 while let Some(bytes) = self.h.poll_transmit(now) {
-                    self.to_c.push_back((at + self.one_way, bytes));
+                    let sent = self.leaves(1, at);
+                    self.to_c.push_back((sent + self.one_way, bytes));
                 }
             }
             if self.c.poll_timeout().is_some_and(|t| t <= now) {
@@ -405,6 +446,7 @@ impl Link {
                     }
                     None => at,
                 };
+                let sent = self.leaves(0, sent);
                 self.to_h.push_back((sent + self.one_way, bytes));
             }
         }
@@ -549,4 +591,44 @@ fn several_uploads_on_a_very_slow_uplink_do_not_trip_the_check() {
     assert_eq!(link.uploaded, 4_000_000, "every upload finished");
     assert_eq!(link.echoed, b"quiet");
     caller_detects_a_paused_host(&mut link);
+}
+
+/// The network between two healthy computers goes quiet for some seconds
+/// (Wi-Fi) with a call waiting: the TCP connection survives, so the link
+/// does too, and the call is answered. TCP's own wait between tries doubles,
+/// so the answer comes well after the network is back: after 4 s of nothing,
+/// at 6.2 s (Linux tries again after 200 ms, Windows after 300 ms). Checked
+/// from a call and from the keepalive of a quiet link.
+#[test]
+fn a_short_network_stall_does_not_trip_the_check() {
+    for rto_ms in [200, 300] {
+        for down_ms in [2_000, 4_000, 6_000, 9_000] {
+            for quiet in [false, true] {
+                let mut link = Link::new(5, 0);
+                link.call(b"warm up");
+                link.run(1_000).unwrap();
+                let from = if quiet { KEEPALIVE } else { link.now };
+                link.stall = Some(Stall {
+                    from,
+                    until: from + down_ms,
+                    rto_ms,
+                    lost_at: [None, None],
+                });
+                let mut sent = b"warm up".to_vec();
+                if !quiet {
+                    link.call(b" in the stall");
+                    sent.extend(b" in the stall");
+                }
+                let ran = link.run(from + 30_000);
+                assert_eq!(
+                    ran,
+                    Ok(()),
+                    "{down_ms} ms down, first retry after {rto_ms} ms, quiet {quiet}"
+                );
+                assert_eq!(link.echoed, sent);
+                link.stall = None;
+                caller_detects_a_paused_host(&mut link);
+            }
+        }
+    }
 }
