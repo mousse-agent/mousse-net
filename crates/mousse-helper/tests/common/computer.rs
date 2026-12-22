@@ -25,21 +25,6 @@ pub fn until(what: &str, mut ok: impl FnMut() -> bool) {
     }
 }
 
-/// A port nothing listens on now, for a computer that takes it again when
-/// it restarts. Below the ones the system gives to outgoing connections,
-/// so no other test's connection sits on it meanwhile.
-pub fn free_port() -> u16 {
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let first = std::process::id().wrapping_mul(97);
-    loop {
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let port = 20_000 + u16::try_from(first.wrapping_add(n) % 12_000).unwrap();
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-}
-
 /// A computer that keeps its profile and its port when it starts again.
 pub struct Computer {
     pub end: Endpoint,
