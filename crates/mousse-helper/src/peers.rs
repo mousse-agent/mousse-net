@@ -90,8 +90,8 @@ impl Peers {
             };
             for grant in self.host.grants() {
                 if grant.identity == pin && grant.source == GrantSource::Local {
-                    if let Err(e) = removal.remove(grant.id) {
-                        applog::line(format!("journaling a removal failed: {}", e.0));
+                    if let Err(e) = removal.remove_written_down(grant.id) {
+                        applog::line(format!("ending a removed device's grant failed: {e}"));
                     }
                 }
             }
@@ -115,9 +115,11 @@ impl Peers {
         &self,
         held: &PeerStateLock<'_>,
     ) -> Result<Vec<PeerStateRecord>, PeerStateError> {
-        let records = held.settle(&self.host.link_sources())?;
+        let (records, saved) = held.settled(&self.host.link_sources())?;
+        // Also when they could not be saved: what links a device ended
+        // whatever the file says.
         self.mirror(&records);
-        Ok(records)
+        saved.map(|()| records)
     }
 
     /// Change the records with `change`, which takes the lock itself, then

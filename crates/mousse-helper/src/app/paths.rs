@@ -540,6 +540,7 @@ pub(super) fn publish_reached(
                 via: relay,
                 reached,
                 last_route,
+                paired: Some(record.paired),
             },
             fields,
         )
@@ -729,11 +730,12 @@ async fn reach_automatic(
 /// which can take many seconds to fail (a relay that never answers), so a
 /// LAN that was away for a moment is used as soon as it is back. Stops
 /// dialling once the owner changed the host's routes (`routes_gen` is their
-/// generation from before the host's record was read): a removed one is
-/// never tried. Leaves out an address where another device answered. Dials
-/// nothing while networking is paused. Ends with a path or the host's own
-/// refusal, never because the LAN stays silent; a failure that tells more
-/// than those before it is left in `found` for the dial to report.
+/// generation from before the host's record was read), and calls only what
+/// the record allows at that moment, leaving out an address where another
+/// device answered. Dials nothing while networking is paused. Ends with a
+/// path or the host's own refusal, never because the LAN stays silent; a
+/// failure that tells more than those before it is left in `found` for the
+/// dial to report.
 async fn lan_returns(
     shared: &Shared,
     pin: IdentityPublicKey,
@@ -749,16 +751,28 @@ async fn lan_returns(
         if shared.removal.is_paused() {
             continue;
         }
-        // An address where another device answered is not called again.
+        // The generation follows a change of the record a moment later:
+        // each round calls only what the record allows now, and no address
+        // where another device answered.
         let Ok(record) = find_peer(shared, &pin) else {
-            return std::future::pending().await;
+            continue;
         };
         let out = failures::left_out(shared, &record, &pin);
         lan.retain(|route| !out.contains(&route.uri()));
         if lan.is_empty() {
             return std::future::pending().await;
         }
-        let mut search = Search::of(lan.clone());
+        let mut now = lan.clone();
+        // Must-fail control (tests only): what the record allowed when the
+        // dial began.
+        if !cfg!(mousse_control = "lan-retry-unchecked") {
+            let policy = shared.caller.addr_policy();
+            now.retain(|route| may_dial(policy, &record, route));
+        }
+        if now.is_empty() {
+            continue;
+        }
+        let mut search = Search::of(now);
         search.failed = Some(failures::watch(shared, &record, pin));
         match shared.caller.search(search, pin).await {
             Ok((conn, used)) => return Ok((conn, Via::Local(used))),
@@ -1275,9 +1289,7 @@ pub(super) fn paired(shared: &Shared, pin: &IdentityPublicKey) -> bool {
 /// paired, or the account links them at this moment; and it is neither
 /// blocked nor being removed.
 pub(super) fn dialable(shared: &Shared, record: &PeerStateRecord, pin: &IdentityPublicKey) -> bool {
-    !record.blocked
-        && record.unpair_intent.is_none()
-        && (record.paired || account_link(shared, pin))
+    !record.blocked && !record.is_leaving() && (record.paired || account_link(shared, pin))
 }
 
 /// The role shown with a path to the device: the one it gave this computer
@@ -1571,6 +1583,7 @@ pub(super) fn announce(
             super::PathPublication {
                 routes: Some(routes),
                 network: Some(network),
+                paired: Some(record.paired),
                 ..Default::default()
             },
             fields,

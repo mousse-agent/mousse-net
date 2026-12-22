@@ -25,6 +25,10 @@ control = [
   { name = "older-pairing-replays", breaks = "an older pairing's completion record is applied again and brings back what was removed since", env = { RUSTFLAGS = '--cfg mousse_control="older-pairing-replays"' } },
   { name = "half-link-stays", breaks = "a record nothing links any more stays a listed device", env = { RUSTFLAGS = '--cfg mousse_control="half-link-stays"' } },
   { name = "timeout-hides-mismatch", breaks = "a time-out at a route hides that another device answers there", env = { RUSTFLAGS = '--cfg mousse_control="timeout-hides-mismatch"' } },
+  { name = "unpair-stops-at-checkpoint", breaks = "an unpair that cannot save a checkpoint leaves the connections and the grant", env = { RUSTFLAGS = '--cfg mousse_control="unpair-stops-at-checkpoint"' } },
+  { name = "forget-keeps-number", breaks = "a pairing saved before a device was forgotten brings it back after a stop", env = { RUSTFLAGS = '--cfg mousse_control="forget-keeps-number"' } },
+  { name = "identity-any-case", breaks = "an identity in another spelling reads as a second device", env = { RUSTFLAGS = '--cfg mousse_control="identity-any-case"' } },
+  { name = "tombstones-unlimited", breaks = "addresses a device never had are remembered as removed without a limit", env = { RUSTFLAGS = '--cfg mousse_control="tombstones-unlimited"' } },
 ]
 
 [[check]]
@@ -55,6 +59,7 @@ local = [
 ]
 control = [
   { name = "choice-ignores-changes", breaks = "a choice of route ignores what changed while it was tried", env = { RUSTFLAGS = '--cfg mousse_control="choice-ignores-changes"' } },
+  { name = "failed-save-not-followed", breaks = "a change whose save failed late is listed, and what this computer opened does not follow it", env = { RUSTFLAGS = '--cfg mousse_control="failed-save-not-followed"' } },
 ]
 
 [[check]]
