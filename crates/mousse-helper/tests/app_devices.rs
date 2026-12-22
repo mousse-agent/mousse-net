@@ -355,8 +355,13 @@ fn a_removal_is_not_done_while_the_saved_grants_still_let_the_device_in() {
     a.restart();
     let grants = a.app.call("grants.list", json!({}));
     assert_eq!(grants["grants"], json!([]), "the removed device is back");
-    let refused = b.app.request("dial", json!({"identity": a_id}));
-    assert_eq!(refused["why"], "not_authorized", "{refused}");
+    // B may still be on a dial to the A that was stopped: that one ends as
+    // dropped, the next one gets A's answer.
+    until("B is refused", || {
+        let refused = b.app.request("dial", json!({"identity": a_id}));
+        assert!(refused["error"].is_string(), "let in: {refused}");
+        refused["why"] == "not_authorized"
+    });
     let kept = std::fs::read_to_string(a.end.dir.join("peers.json")).unwrap();
     assert!(!kept.contains("unpair_intent"), "{kept}");
 }
