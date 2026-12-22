@@ -405,6 +405,44 @@ fn a_removed_computer_away_from_home_hears_of_it_through_the_relay() {
     until("nothing is left to tell", || untold(&mut a).is_empty());
 }
 
+/// The removed computer is on a slow line, so what it answers takes a while
+/// to get to the relay. It takes the other one off the relay as well, which
+/// must not cut its answer off: that computer would go on telling it, and be
+/// refused each time, until the servers are back.
+#[test]
+fn a_removed_computer_on_a_slow_line_gets_its_answer_through_the_relay() {
+    let mut fleet = Fleet::start(1);
+    fleet.front(0, &[0]);
+    let desks = Desk::pair("slowly");
+    for desk in &desks {
+        std::fs::write(desk.end.dir.join("browse.txt"), "").unwrap();
+    }
+    let (mut a, mut b) = (desks[0].start(&fleet), desks[1].start(&fleet));
+    sign_in(&mut a, &fleet);
+    sign_in(&mut b, &fleet);
+    until("linked", || all_linked(&mut [&mut a, &mut b]));
+    for (app, other) in [(&a, &b), (&b, &a)] {
+        app.event("conn.up", |m| {
+            m["dir"] == "out" && m["identity"] == other.identity && m["route"]["kind"] == "relay"
+        });
+    }
+    b.kill();
+    for path in ["/v1/account/devices", "/v1/account/unlink"] {
+        fleet.plus.refuse_path(path, Some("internal"));
+    }
+    let removed = a.call("plus.device.remove", json!({"identity": b.identity}));
+    assert_eq!(removed["device"], "waiting", "{removed}");
+    a.kill();
+    b = desks[1].start(&fleet);
+    b.event("plus.relay", |m| m["interactive"]["state"] == "funded");
+    // Its calls take their time from now on; what it tells the relay itself
+    // goes over the line it has open already.
+    fleet.slow_new(std::time::Duration::from_millis(150));
+    a = desks[0].start(&fleet);
+    until("the removed computer hears of it", || lists_nothing(&mut b));
+    until("nothing is left to tell", || untold(&mut a).is_empty());
+}
+
 /// The servers tell the removed computer as well: once they confirmed the
 /// removal there is nothing left for this one to say, though the other is
 /// still off.

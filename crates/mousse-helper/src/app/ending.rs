@@ -55,6 +55,10 @@ const KEPT_ONCE_TOLD_SECS: u64 = 86_400;
 /// How long to wait for the reason a connection ended, once its stream did.
 const CLOSE_WAIT: Duration = Duration::from_secs(1);
 
+/// How long a device that said a pairing ended stays listed at the relays,
+/// for the answer to reach it.
+const ANSWER_ARRIVES: Duration = Duration::from_secs(2);
+
 /// How long a pairing waits for a call to the device to let go.
 const LET_GO: Duration = Duration::from_secs(1);
 
@@ -582,6 +586,7 @@ pub(super) async fn serve(
     let Ok(membership) = read else {
         return writer.reset(ErrorCode::ProtocolError);
     };
+    let _listed = relay::keep_listed(&shared, &pin);
     // Must-fail control (tests only): it is answered, and nothing ends.
     let done = cfg!(mousse_control = "end-not-heard")
         || seen.is_none_or(|seen| heard(&shared, &pin, seen, ErrorCode::NotPaired));
@@ -591,9 +596,12 @@ pub(super) async fn serve(
     if !done {
         return writer.reset(ErrorCode::InternalError);
     }
+    // Its access ended with that, which may have closed the connection:
+    // that says it too, once it gets there.
     if stream::write(&writer, &empty()).await.is_ok() {
         writer.finish();
     }
+    tokio::time::sleep(ANSWER_ARRIVES).await;
 }
 
 /// `identity` called and was refused with `code`, which was about the end

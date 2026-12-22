@@ -252,6 +252,8 @@ pub struct State {
     /// File read-change-write steps run one at a time.
     io: Mutex<()>,
     allow: watch::Sender<AllowSet>,
+    /// Callers that stay listed for the moment ([`keep_listed`]).
+    answered: Mutex<Vec<[u8; 32]>>,
     runs: Mutex<HashMap<String, Vec<Run>>>,
     status: Mutex<HashMap<String, Status>>,
     invites: Mutex<Vec<OpenInvite>>,
@@ -305,6 +307,7 @@ impl State {
             files: Files::in_dir(&info.state_dir),
             io: Mutex::new(()),
             allow,
+            answered: Mutex::default(),
             runs: Mutex::new(HashMap::new()),
             status: Mutex::new(HashMap::new()),
             invites: Mutex::new(Vec::new()),
@@ -1262,6 +1265,44 @@ fn ended_callers(shared: &Shared) -> Vec<[u8; 32]> {
         .collect()
 }
 
+/// While this is there, `pin` stays listed at the relays, if it is now,
+/// also once its access ended: the relay cuts off a caller that is not, and
+/// with it what this computer said last. It is let in nowhere by this.
+pub(super) fn keep_listed(shared: &Arc<Shared>, pin: &IdentityPublicKey) -> KeptListed {
+    let identity = hex(pin.as_bytes());
+    let keys = shared.relay.files.grants().unwrap_or_default().keys;
+    let of_pairing = keys.iter().filter(|k| k.identity == identity);
+    let mut callers: Vec<[u8; 32]> = of_pairing.filter_map(|k| fixed(&k.caller)).collect();
+    let account = shared.engine.account();
+    callers.extend(account.and_then(|a| a.caller_fingerprint(pin)));
+    callers.retain(|c| shared.relay.allow.borrow().callers.contains(c));
+    guard(&shared.relay.answered).extend(&callers);
+    KeptListed {
+        shared: shared.clone(),
+        callers,
+    }
+}
+
+/// See [`keep_listed`].
+#[must_use]
+pub(super) struct KeptListed {
+    shared: Arc<Shared>,
+    callers: Vec<[u8; 32]>,
+}
+
+impl Drop for KeptListed {
+    fn drop(&mut self) {
+        let mut all = guard(&self.shared.relay.answered);
+        for caller in &self.callers {
+            if let Some(at) = all.iter().position(|c| c == caller) {
+                all.swap_remove(at);
+            }
+        }
+        drop(all);
+        refresh_allow(&self.shared);
+    }
+}
+
 fn compute_allow(shared: &Shared) -> AllowSet {
     let (listed, _) = listed_callers(shared);
     let t = now();
@@ -1283,6 +1324,7 @@ fn compute_allow(shared: &Shared) -> AllowSet {
                 ended_callers(shared),
                 taken_off_callers(shared),
                 pending_callers(shared),
+                guard(&shared.relay.answered).clone(),
             ]
             .concat(),
         ),

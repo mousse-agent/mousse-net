@@ -16,7 +16,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,9 @@ use mousse_net_io::relay::{RelayAddr, RelayLink};
 use mousse_relay::server::{self, HostedConfig, Running, ServerConfig, ISSUER_KEYS_FILE};
 use mousse_relay::state::{hex, StateDir};
 use mousse_relay_plus::settings::{HostedSettings, PlusUrl};
-use tokio::sync::watch;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::{mpsc, watch};
 
 use crate::common::plus_standin::PlusStandIn;
 use crate::test_issuer_standin::TestIssuerStandIn;
@@ -55,6 +57,27 @@ impl Drop for Open {
     }
 }
 
+/// Hand on what `from` sends, each piece `late`.
+async fn arrive_late(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, late: Duration) {
+    let (queue, mut queued) = mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+    let read = async move {
+        let mut buf = vec![0; 16_384];
+        while let Ok(n @ 1..) = from.read(&mut buf).await {
+            let _ = queue.send((tokio::time::Instant::now() + late, buf[..n].to_vec()));
+        }
+    };
+    let write = async move {
+        while let Some((at, bytes)) = queued.recv().await {
+            tokio::time::sleep_until(at).await;
+            if to.write_all(&bytes).await.is_err() {
+                return;
+            }
+        }
+        let _ = to.shutdown().await;
+    };
+    tokio::join!(read, write);
+}
+
 /// Plus (both stand-ins) and its relay fleet.
 pub struct Fleet {
     pub rt: tokio::runtime::Runtime,
@@ -64,6 +87,9 @@ pub struct Fleet {
     /// Forwarders added with [`Fleet::add_front`]: relay, address, open
     /// connections, and whether each hangs ([`Fleet::hang_front`]).
     fronts: Vec<(usize, SocketAddr, Arc<AtomicUsize>, watch::Sender<bool>)>,
+    /// How late everything arrives on what a forwarder takes from now on
+    /// ([`Fleet::slow_new`]), in milliseconds.
+    late: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     bridge: Option<std::thread::JoinHandle<()>>,
 }
@@ -104,6 +130,7 @@ impl Fleet {
             issuer,
             relays,
             fronts: Vec::new(),
+            late: Arc::default(),
             stop,
             bridge: Some(bridge),
         };
@@ -172,6 +199,12 @@ impl Fleet {
         self.fronts[f].3.send_replace(hang);
     }
 
+    /// On connections the forwarders take from now on everything arrives
+    /// `late`. The ones open already stay as fast as they were.
+    pub fn slow_new(&self, late: Duration) {
+        self.late.store(late.as_millis() as u64, Ordering::SeqCst);
+    }
+
     /// Whether relay `i` knows the key Plus signs with. Without it the
     /// relay refuses every admission token, and keeps the blocks it holds.
     pub fn know_issuer(&self, i: usize, known: bool) {
@@ -203,13 +236,26 @@ impl Fleet {
         let front = listener.local_addr().unwrap();
         self.rt.spawn({
             let open = open.clone();
+            let late = self.late.clone();
             async move {
                 while let Ok((mut inbound, _)) = listener.accept().await {
                     open.fetch_add(1, Ordering::SeqCst);
                     let held = Open(open.clone());
                     let mut hung = hung.clone();
+                    let late = Duration::from_millis(late.load(Ordering::SeqCst));
                     tokio::spawn(async move {
                         let _held = held;
+                        if !late.is_zero() {
+                            if let Ok(out) = tokio::net::TcpStream::connect(target).await {
+                                let (near_in, near_out) = inbound.into_split();
+                                let (far_in, far_out) = out.into_split();
+                                tokio::join!(
+                                    arrive_late(near_in, far_out, late),
+                                    arrive_late(far_in, near_out, late)
+                                );
+                            }
+                            return;
+                        }
                         if let Ok(mut out) = tokio::net::TcpStream::connect(target).await {
                             let silent = tokio::select! {
                                 biased;
