@@ -130,6 +130,8 @@ struct Fx {
     a: App,
     b: App,
     proxy: Proxy,
+    /// The file that holds B's won QUIC paths back ([`Case::hold_quic`]).
+    held: std::path::PathBuf,
     /// A helper of another major version, answering at A's direct route
     /// ([`Case::next_major_direct`]), with its endpoint.
     _next_major: Option<(App, Endpoint)>,
@@ -194,6 +196,9 @@ struct Case {
     /// version (`MOUSSE_NET_TEST_ALPN_MAJOR`): every direct dial fails at
     /// the TLS ALPN.
     next_major_direct: bool,
+    /// B stops here each time it won a direct QUIC path, before it uses it,
+    /// while the file [`Fx::held`] exists.
+    hold_quic: bool,
 }
 
 fn setup_case(tag: &str, case: Case) -> Fx {
@@ -209,6 +214,7 @@ fn setup_case(tag: &str, case: Case) -> Fx {
         manual_clock,
         interfaces,
         next_major_direct,
+        hold_quic,
     } = case;
     let relay = Relay::start();
     let a_end = Endpoint::init(&format!("{tag}a"));
@@ -318,6 +324,11 @@ fn setup_case(tag: &str, case: Case) -> Fx {
         env.push(("IFACE_POLL_MS", "100"));
         files.push(("MOUSSE_HELPER_INTERFACES_FILE", file.as_path()));
     }
+    let held = b_end.dir.join("quic-publish");
+    let hold = std::path::PathBuf::from(format!("quic-publish={}", held.display()));
+    if hold_quic {
+        files.push(("MOUSSE_HELPER_TEST_HOLD", hold.as_path()));
+    }
     if let Some((root, _)) = &tunnel {
         files.push(("MOUSSE_NET_TEST_EXTRA_ROOT", root.as_path()));
     }
@@ -335,6 +346,7 @@ fn setup_case(tag: &str, case: Case) -> Fx {
         a,
         b,
         proxy,
+        held,
         _next_major: next_major.map(|(_, app, end)| (app, end)),
     }
 }
@@ -444,6 +456,11 @@ fn a_direct_path_that_turns_healthy_takes_over_with_streams_intact() {
     carry(&mut fx.b, direct, &mut fx.a, b"after the move");
 }
 
+/// A healthy tunnel is what B uses first, with an approved relay and direct
+/// QUIC both there to use. B starts moving to direct QUIC at once, so the
+/// move is held at its last step, with the QUIC path won: until it is let
+/// go, the tunnel is B's only path and carries its streams. Then QUIC takes
+/// over from the tunnel, and the relay never carried B.
 #[test]
 fn a_healthy_wss_tunnel_is_used_before_relay_and_quic() {
     let mut fx = setup_case(
@@ -452,6 +469,7 @@ fn a_healthy_wss_tunnel_is_used_before_relay_and_quic() {
             wss: true,
             a_env: vec![("QUIC", "1")],
             b_env: vec![("QUIC", "1")],
+            hold_quic: true,
             ..Case::default()
         },
     );
@@ -461,12 +479,45 @@ fn a_healthy_wss_tunnel_is_used_before_relay_and_quic() {
         .as_str()
         .unwrap()
         .starts_with("wss://"));
-    let conn = up["conn"].as_u64().unwrap();
-    carry(&mut fx.b, conn, &mut fx.a, b"through the explicit tunnel");
+    let tunnel = up["conn"].as_u64().unwrap();
+    wait_until("B won a direct QUIC path", || fx.held.exists());
+    assert!(fx.b.events("path.reopen").is_empty());
+    carry(&mut fx.b, tunnel, &mut fx.a, b"through the explicit tunnel");
+    assert_eq!(outs(&fx.b).len(), 1, "{:?}", outs(&fx.b));
+
+    std::fs::remove_file(&fx.held).unwrap();
+    let reopen = fx.b.event("path.reopen", |m| m["from"] == tunnel);
+    let quic = reopen["conn"].as_u64().unwrap();
+    fx.b.call("path.reopened", json!({"conn": quic}));
+    let down = fx.b.event("conn.down", |m| m["conn"] == tunnel);
+    assert_eq!(down["reason"], "path_replaced", "{down}");
+    carry(&mut fx.b, quic, &mut fx.a, b"over direct QUIC");
+    let kinds: Vec<Value> = outs(&fx.b)
+        .iter()
+        .map(|m| m["route"]["kind"].clone())
+        .collect();
+    assert_eq!(kinds, [up["route"]["kind"].clone(), json!("quic")]);
+}
+
+/// A dial while the tunnel is healthy answers with the tunnel and opens
+/// nothing else, with an approved relay there to use. Direct QUIC is off: a
+/// dial made during a move to it waits for the move and gets the new path.
+#[test]
+fn a_dial_on_a_healthy_wss_tunnel_keeps_it() {
+    let mut fx = setup_case(
+        "rf-wssd",
+        Case {
+            wss: true,
+            ..Case::default()
+        },
+    );
+    let up = nth_up(&fx.b, 0);
+    assert_eq!(up["route"]["class"], "tunnel", "{up}");
     let dialled = fx.b.call("dial", json!({"identity": fx.a.identity}));
-    assert_eq!(dialled["conn"], conn, "{dialled}");
+    assert_eq!(dialled["conn"], up["conn"], "{dialled}");
     assert_eq!(dialled["already"], true);
     assert!(fx.b.events("path.reopen").is_empty());
+    assert_eq!(outs(&fx.b).len(), 1, "{:?}", outs(&fx.b));
 }
 
 /// Tunnel only: the relay route the owner removed is never used again, not
