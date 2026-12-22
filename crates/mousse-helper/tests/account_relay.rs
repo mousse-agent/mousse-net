@@ -677,9 +677,17 @@ fn a_removed_pairing_falls_back_to_the_account() {
 
     let seen = outbound_ups(&a, &b_id);
     a.call("peer.forget", json!({"identity": b_id}));
-    b.call("grant.remove", json!({"grant": added["grant"]}));
     a.event("conn.down", |m| m["conn"] == paired);
     b.event("conn.down", |m| m["conn"] == at_b);
+    // A is back at once, and B still lets it in under the pairing's grant:
+    // that connection ends with the grant, and the next one is the
+    // account's.
+    wait_outbound(&a, &b_id, seen);
+    let mut ups = a.events("conn.up").into_iter();
+    let last = ups.rfind(|m| m["dir"] == "out").unwrap()["conn"].clone();
+    let seen = outbound_ups(&a, &b_id);
+    b.call("grant.remove", json!({"grant": added["grant"]}));
+    a.event("conn.down", |m| m["conn"] == last);
     wait_outbound(&a, &b_id, seen);
     let left = grants_of(&mut b, &a_id);
     assert_eq!(left.len(), 1, "{left:?}");
