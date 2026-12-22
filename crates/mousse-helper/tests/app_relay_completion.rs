@@ -733,10 +733,11 @@ fn a_dial_in_flight_on_a_route_that_is_removed_is_rejected() {
     set_routes(&mut a, &b_id, &[&route]);
     let first = relay_link::dial_up(&mut a, &b_id);
     assert_eq!(first["route"]["address"], route, "{first}");
-    a.call(
-        "peer.route.choose",
-        json!({"identity": b_id, "destination": route}),
-    );
+    // `busy` while the computer looks at another route by itself.
+    wait_until("the route is chosen", || {
+        let choice = json!({"identity": b_id, "destination": route});
+        a.request("peer.route.choose", choice)["error"].is_null()
+    });
     let connections = a.events("conn.up");
 
     proxy.set_hold(true);
