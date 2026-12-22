@@ -438,7 +438,7 @@ mod tests {
         let a = admission.connection();
         let _app = a.try_admit().unwrap();
         assert!(a.try_admit().is_none());
-        let engine: Vec<_> = (0..4).map(|_| a.try_admit_engine().unwrap()).collect();
+        let engine: Vec<_> = (0..8).map(|_| a.try_admit_engine().unwrap()).collect();
         assert!(a.try_admit_engine().is_none(), "engine cap");
         assert_eq!(
             admission.open_streams(),
