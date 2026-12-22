@@ -53,11 +53,19 @@ pub enum ErrorCode {
     /// refused: a dialing peer skips it and tries its next one, and the
     /// grant is untouched.
     RouteNotAllowed = 19,
+    /// Step 2: no pairing links the two any more, in either direction: the
+    /// caller drops what it keeps of one. It says nothing about the
+    /// account. ([`ErrorCode::NotAuthorized`]: this device still links the
+    /// caller and only does not let it in.)
+    NotPaired = 20,
+    /// [`ErrorCode::NotPaired`], and this device is on no account either:
+    /// the caller drops what the account's list says of it too.
+    SignedOut = 21,
 }
 
 impl ErrorCode {
     /// All codes, in numeric order.
-    pub const ALL: [ErrorCode; 20] = [
+    pub const ALL: [ErrorCode; 22] = [
         ErrorCode::NoError,
         ErrorCode::ProtocolError,
         ErrorCode::FrameTooLarge,
@@ -78,6 +86,8 @@ impl ErrorCode {
         ErrorCode::InternalError,
         ErrorCode::AwaitingApproval,
         ErrorCode::RouteNotAllowed,
+        ErrorCode::NotPaired,
+        ErrorCode::SignedOut,
     ];
 
     /// The numeric wire value.
@@ -114,6 +124,8 @@ impl ErrorCode {
             ErrorCode::InternalError => "internal_error",
             ErrorCode::AwaitingApproval => "awaiting_approval",
             ErrorCode::RouteNotAllowed => "route_not_allowed",
+            ErrorCode::NotPaired => "not_paired",
+            ErrorCode::SignedOut => "signed_out",
         }
     }
 }
@@ -131,6 +143,6 @@ mod tests {
             assert_eq!(usize::from(code.as_u16()), index);
             assert_eq!(ErrorCode::from_u16(code.as_u16()), Some(*code));
         }
-        assert_eq!(ErrorCode::from_u16(20), None);
+        assert_eq!(ErrorCode::from_u16(22), None);
     }
 }

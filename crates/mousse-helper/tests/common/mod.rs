@@ -224,6 +224,10 @@ impl Endpoint {
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
+        // What the helper wrote, for a test that failed.
+        if std::thread::panicking() {
+            eprintln!("log of {}:\n{}", self.dir.display(), self.log());
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -1057,6 +1061,13 @@ pub fn peer_of(app: &mut App, identity: &str) -> Value {
         .find(|p| p["identity"] == identity)
         .cloned()
         .unwrap_or(Value::Null)
+}
+
+/// `app` keeps a pairing of its own with `identity`, which it has no
+/// address of: taking the grant of `identity` away then turns one direction
+/// off and does not end the pairing.
+pub fn also_knows(app: &mut App, identity: &str) {
+    app.call("peer.add", json!({"identity": identity, "name": "known"}));
 }
 
 /// [`peer_of`] without what dialling changes on its own.

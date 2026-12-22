@@ -249,7 +249,8 @@ fn the_hosts_own_refusal_stops_the_search() {
     let map = format!("{port}=tailnet");
     let mut b = b_end.app("peerB", &[("DIAL_PARALLEL", "1")]);
     b.hello();
-    // B knows A, but A holds no grant for B.
+    // B knows A, but A only calls B and does not let it in.
+    also_knows(&mut a, &b.identity.clone());
     let (identity, name) = (a.identity.clone(), a.name.clone());
     b.call(
         "peer.add",
@@ -283,8 +284,9 @@ fn a_dial_waiting_behind_the_keeper_takes_its_refusal() {
     let mut b = b_end.app("peerB", &[]);
     b.hello();
     let a_route = route_of(&mut a);
-    // B knows A, but A holds no grant for B: the keeper dials at once and A
-    // holds that dial for its whole proof window.
+    // B knows A, but A only calls B and does not let it in: the keeper
+    // dials at once and A holds that dial for its whole proof window.
+    also_knows(&mut a, &b.identity.clone());
     let (identity, name) = (a.identity.clone(), a.name.clone());
     b.call(
         "peer.add",

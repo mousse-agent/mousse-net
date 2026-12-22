@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 use crate::common::*;
 use serde_json::{json, Value};
 
-pub const FAST: [(&str, &str); 4] = [
+pub const FAST: [(&str, &str); 6] = [
     ("KEEP_RETRY_FIRST_MS", "100"),
     ("KEEP_RETRY_MAX_MS", "300"),
     ("QUIC", "0"),
     ("JOIN_PROOF_WAIT_MS", "1000"),
+    ("END_RETRY_FIRST_MS", "100"),
+    ("END_RETRY_MAX_MS", "300"),
 ];
 
 pub fn until(what: &str, mut ok: impl FnMut() -> bool) {
@@ -23,10 +25,19 @@ pub fn until(what: &str, mut ok: impl FnMut() -> bool) {
     }
 }
 
-/// A port nothing listens on now.
+/// A port nothing listens on now, for a computer that takes it again when
+/// it restarts. Below the ones the system gives to outgoing connections,
+/// so no other test's connection sits on it meanwhile.
 pub fn free_port() -> u16 {
-    let at = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    at.local_addr().unwrap().port()
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let first = std::process::id().wrapping_mul(97);
+    loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let port = 20_000 + u16::try_from(first.wrapping_add(n) % 12_000).unwrap();
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 /// A computer that keeps its profile and its port when it starts again.

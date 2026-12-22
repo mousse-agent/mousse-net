@@ -1,0 +1,507 @@
+//! The end of a pairing reaches the other device, and nothing old blocks
+//! pairing again (`crates/mousse-helper/src/app/ending.rs`).
+//!
+//! Every test runs two real helpers, each with its own profile and sockets,
+//! restarts them in the middle, and ends by reading what both sides list.
+
+mod common;
+#[path = "common/computer.rs"]
+mod computer;
+
+use std::path::Path;
+use std::time::Duration;
+
+use common::*;
+use computer::*;
+use serde_json::{json, Value};
+
+fn list(at: &mut Computer) -> Value {
+    at.app.call("peers.list", json!({}))
+}
+
+/// `at` lists no device, and has let none in.
+fn lists_nothing(at: &mut Computer) -> bool {
+    let grants = at.app.call("grants.list", json!({}));
+    list(at)["peers"] == json!([]) && grants["grants"] == json!([])
+}
+
+/// What `at` still has to tell, by device.
+fn still_to_tell(at: &mut Computer) -> Vec<String> {
+    let list = list(at)["ended"].clone();
+    let all = list.as_array().unwrap().iter();
+    all.map(|e| e["identity"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn unpair(at: &mut Computer, other: &str) -> Value {
+    let done = at.app.call("peer.unpair", json!({"identity": other}));
+    assert_eq!(done["unpaired"], true, "{done}");
+    done
+}
+
+/// Pair both ways, and check that each lists the other once and calls it.
+fn pair_again(a: &mut Computer, b: &mut Computer) {
+    pair_apps(&mut a.app, &mut b.app);
+    pair_apps(&mut b.app, &mut a.app);
+    one_entry_each(a, b);
+}
+
+fn one_entry_each(a: &mut Computer, b: &mut Computer) {
+    both_connected(a, b);
+    let (a_id, b_id) = (a.id(), b.id());
+    for (at, other) in [(a, b_id), (b, a_id)] {
+        let row = at.only(&other);
+        assert_eq!(row["paired"], true, "{row}");
+        assert_eq!(row["blocked"], false, "{row}");
+        assert_eq!(still_to_tell(at), Vec::<String>::new());
+    }
+}
+
+/// Journey: remove a device on one side while the two are connected. It is
+/// gone on both sides at once, also after both start again. They pair again
+/// straight away, and each lists the other once, also after a restart.
+#[test]
+fn a_removal_is_gone_on_both_sides_and_pairing_again_works_at_once() {
+    let (mut a, mut b) = pair("gone");
+    let (a_id, b_id) = (a.id(), b.id());
+    both_connected(&mut a, &mut b);
+    let done = unpair(&mut a, &b_id);
+    // Control `end-not-told`.
+    assert_eq!(done["state"], "done", "{done}");
+    let heard = b.app.event("peer.ended", |m| m["identity"] == a_id);
+    assert_eq!(heard["by"], "device", "{heard}");
+    assert_eq!(heard["name"], "hostA", "{heard}");
+    for restarted in [false, true] {
+        if restarted {
+            a.restart();
+            b.restart();
+        }
+        assert!(lists_nothing(&mut a) && lists_nothing(&mut b));
+        assert_eq!(still_to_tell(&mut a), Vec::<String>::new());
+        assert_eq!(still_to_tell(&mut b), Vec::<String>::new());
+    }
+    pair_again(&mut a, &mut b);
+    a.restart();
+    b.restart();
+    one_entry_each(&mut a, &mut b);
+}
+
+/// Journey: remove a device that is switched off, and start this computer
+/// again. The device is not listed any more, only named as still to be
+/// told; it drops this computer once it is back. They pair again.
+#[test]
+fn a_device_that_was_off_drops_the_pairing_once_it_is_back() {
+    let (mut a, mut b) = pair("off");
+    let (a_id, b_id) = (a.id(), b.id());
+    both_connected(&mut a, &mut b);
+    b.app.kill();
+    let done = unpair(&mut a, &b_id);
+    assert_eq!(done["state"], "waiting", "{done}");
+    assert!(lists_nothing(&mut a));
+    a.restart();
+    assert!(lists_nothing(&mut a));
+    // Control `end-not-kept`.
+    let left = list(&mut a)["ended"].clone();
+    assert_eq!(left[0]["identity"], b_id, "{left}");
+    assert_eq!(left[0]["name"], "peerB", "{left}");
+
+    b.restart();
+    until("B drops A", || lists_nothing(&mut b));
+    until("A has nothing to tell", || still_to_tell(&mut a).is_empty());
+    a.restart();
+    b.restart();
+    assert!(lists_nothing(&mut a) && lists_nothing(&mut b));
+    assert!(peer_of(&mut b.app, &a_id).is_null());
+    pair_again(&mut a, &mut b);
+}
+
+/// Journey: this computer never could call the device, which was switched
+/// off when it was removed. The device hears it when it calls, after both
+/// started again.
+#[test]
+fn a_device_this_computer_cannot_call_hears_it_when_it_calls() {
+    let mut a = Computer::new("callsin", "hostA");
+    let mut b = Computer::new("callsin", "peerB");
+    pair_apps(&mut a.app, &mut b.app);
+    let (a_id, b_id) = (a.id(), b.id());
+    until("B calls A", || b.connected_to(&a_id));
+    b.app.kill();
+    assert_eq!(unpair(&mut a, &b_id)["state"], "waiting");
+    a.restart();
+    b.restart();
+    until("B drops A", || lists_nothing(&mut b));
+    let heard = b.app.event("peer.ended", |m| m["identity"] == a_id);
+    assert_eq!(heard["by"], "device", "{heard}");
+    until("A has nothing to tell", || still_to_tell(&mut a).is_empty());
+    assert!(lists_nothing(&mut a));
+}
+
+/// Journey: a device was removed while it was off, and the two pair again
+/// before it heard of that. The word about the pairing before does not end
+/// the new one, whoever starts the pairing, also after a restart of both.
+#[test]
+fn a_pairing_made_before_the_end_was_heard_stands() {
+    for b_joins in [true, false] {
+        let (mut a, mut b) = pair(if b_joins { "late1" } else { "late2" });
+        let b_id = b.id();
+        both_connected(&mut a, &mut b);
+        b.app.kill();
+        assert_eq!(unpair(&mut a, &b_id)["state"], "waiting");
+        // A does not call by itself for the moment.
+        let slow = [("MOUSSE_NET_END_RETRY_FIRST_MS", Path::new("60000"))];
+        a.restart_with(&slow);
+        b.restart();
+        if b_joins {
+            pair_apps(&mut a.app, &mut b.app);
+            pair_apps(&mut b.app, &mut a.app);
+        } else {
+            pair_apps(&mut b.app, &mut a.app);
+            pair_apps(&mut a.app, &mut b.app);
+        }
+        one_entry_each(&mut a, &mut b);
+        a.restart();
+        b.restart();
+        one_entry_each(&mut a, &mut b);
+        std::thread::sleep(Duration::from_millis(700));
+        one_entry_each(&mut a, &mut b);
+    }
+}
+
+/// Journey: this computer is still calling a device, over a slow way, when
+/// the two pair again. The pairing comes first: the call does not take its
+/// place, also when it could get through, and none starts beside it. The
+/// two list one entry each, also after a restart of both.
+#[test]
+fn a_call_under_way_does_not_take_the_place_of_a_pairing() {
+    let mut a = Computer::new("first", "hostA");
+    let mut b = Computer::new("first", "peerB");
+    pair_apps(&mut b.app, &mut a.app);
+    let (a_id, b_id) = (a.id(), b.id());
+    let gate = gate_to(&b.route());
+    set_routes(&mut a.app, &b_id, &[&gate.route]);
+    a.restart();
+    gate.wait_accepted();
+
+    let invite = b.app.call("invite.create", json!({"way": "lan"}));
+    let invitation = invite["invitation"].as_str().unwrap();
+    let join = a
+        .app
+        .start("join", json!({"ticket": invite["uri"], "pinned": true}));
+    let approval = b.app.event("approval", |m| m["invitation"] == invitation);
+    gate.open();
+    std::thread::sleep(Duration::from_millis(1500));
+    // Control `dials-over-pairing`.
+    assert_eq!(outbound_ups(&a.app, &b_id), 0, "a call got in between");
+    b.app.call(
+        "approval.answer",
+        json!({"request": approval["request"], "yes": true}),
+    );
+    let joined = a.app.reply(join);
+    assert!(joined.get("error").is_none(), "join: {joined}");
+    for restarted in [false, true] {
+        if restarted {
+            a.restart();
+            b.restart();
+        }
+        until("A is connected to B", || a.connected_to(&b_id));
+        assert_eq!(a.only(&b_id)["paired"], true);
+        let grants = b.app.call("grants.list", json!({}))["grants"].clone();
+        assert_eq!(grants.as_array().unwrap().len(), 1, "{grants}");
+        assert_eq!(grants[0]["identity"], a_id, "{grants}");
+    }
+}
+
+/// Journey: a device was removed while it was off. It comes back, and hears
+/// of that only while the two are pairing again and its owner is being
+/// asked. The new pairing goes on over the same connection, and each lists
+/// the other, also after a restart of both. Control `end-closes-pairing`.
+#[test]
+fn an_end_heard_while_pairing_again_leaves_the_pairing() {
+    let (mut a, mut b) = pair("during");
+    let (a_id, b_id) = (a.id(), b.id());
+    let gate = gate_to(&a.route());
+    set_routes(&mut b.app, &a_id, &[&gate.route]);
+    b.app.kill();
+    assert_eq!(unpair(&mut a, &b_id)["state"], "waiting");
+    // A does not call by itself for the moment.
+    a.restart_with(&[("MOUSSE_NET_END_RETRY_FIRST_MS", Path::new("60000"))]);
+    b.restart();
+
+    let invite = b.app.call("invite.create", json!({"way": "lan"}));
+    let join = json!({"ticket": invite["uri"], "pinned": true});
+    let join = a.app.start("join", join);
+    let approval = b
+        .app
+        .event("approval", |m| m["invitation"] == invite["invitation"]);
+    gate.open();
+    b.app.event("peer.ended", |m| m["identity"] == a_id);
+    let yes = json!({"request": approval["request"], "yes": true});
+    b.app.call("approval.answer", yes);
+    let joined = a.app.reply(join);
+    assert!(joined.get("error").is_none(), "join: {joined}");
+    pair_apps(&mut a.app, &mut b.app);
+    one_entry_each(&mut a, &mut b);
+    a.restart();
+    b.restart();
+    one_entry_each(&mut a, &mut b);
+}
+
+/// Journey: one computer stops letting the other in, and both start again.
+/// That is not an end: it still calls the other, and both list each other.
+/// Once it stops calling too, nothing pairs them, and both drop the other.
+#[test]
+fn one_direction_off_leaves_the_other_and_both_off_is_an_end() {
+    let (mut a, mut b) = pair("half");
+    let (a_id, b_id) = (a.id(), b.id());
+    both_connected(&mut a, &mut b);
+    let grant = grant_row(&mut a.app, &b_id)["grant"].clone();
+    a.app.call("grant.remove", json!({"grant": grant}));
+    a.restart();
+    b.restart();
+    until("A calls B", || a.connected_to(&b_id));
+    // Long enough for several calls of B, each refused.
+    // Control `one-way-off-ends-link`.
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(a.only(&b_id)["paired"], true);
+    assert_eq!(b.only(&a_id)["paired"], true);
+    let refused = b.app.request("dial", json!({"identity": a_id}));
+    assert_eq!(refused["why"], "not_authorized", "{refused}");
+    assert!(a.connected_to(&b_id));
+
+    a.app.call("peer.forget", json!({"identity": b_id}));
+    until("both drop the other", || {
+        lists_nothing(&mut a) && lists_nothing(&mut b)
+    });
+    a.restart();
+    b.restart();
+    assert!(lists_nothing(&mut a) && lists_nothing(&mut b));
+    pair_again(&mut a, &mut b);
+}
+
+/// Journey: a blocked device is out also after a restart, and an owner who
+/// pairs with it again has it back: a block is no obstacle to a pairing
+/// made after it, whichever side shows the code.
+#[test]
+fn a_new_pairing_lifts_an_older_block() {
+    for blocker_invites in [true, false] {
+        let (mut a, mut b) = pair(if blocker_invites { "blk1" } else { "blk2" });
+        let (a_id, b_id) = (a.id(), b.id());
+        both_connected(&mut a, &mut b);
+        let done = a
+            .app
+            .call("peer.unpair", json!({"identity": b_id, "block": true}));
+        assert_eq!(done["unpaired"], true, "{done}");
+        until("B drops A", || lists_nothing(&mut b));
+        a.restart();
+        b.restart();
+        // The time of an invitation and of a block is kept in seconds.
+        std::thread::sleep(Duration::from_millis(1100));
+        // Controls `old-block-refuses-pairing` and
+        // `old-block-outlives-pairing`.
+        if blocker_invites {
+            pair_apps(&mut a.app, &mut b.app);
+            pair_apps(&mut b.app, &mut a.app);
+        } else {
+            pair_apps(&mut b.app, &mut a.app);
+            // Lifted by its owner's own pairing, before any invitation.
+            for _ in 0..2 {
+                assert_eq!(a.only(&b_id)["blocked"], false);
+                a.restart();
+            }
+            pair_apps(&mut a.app, &mut b.app);
+        }
+        one_entry_each(&mut a, &mut b);
+        a.restart();
+        b.restart();
+        one_entry_each(&mut a, &mut b);
+        assert_eq!(b.only(&a_id)["paired"], true);
+    }
+}
+
+/// `plus.device.remove` needs no Mousse ID: a device paired by hand goes on
+/// both sides, and asking again is no error. This computer itself cannot be
+/// removed.
+#[test]
+fn a_device_paired_by_hand_is_removed_without_a_mousse_id() {
+    let (mut a, mut b) = pair("noid");
+    let (a_id, b_id) = (a.id(), b.id());
+    both_connected(&mut a, &mut b);
+    let own = a
+        .app
+        .request("plus.device.remove", json!({"identity": a_id}));
+    assert_eq!(own["error"], "own_device", "{own}");
+    let done = a.app.call("plus.device.remove", json!({"identity": b_id}));
+    assert_eq!(
+        (&done["removed"], &done["state"], &done["device"]),
+        (&json!(true), &json!("done"), &json!("done")),
+        "{done}"
+    );
+    assert!(done.get("account").is_none(), "{done}");
+    a.restart();
+    b.restart();
+    assert!(lists_nothing(&mut a) && lists_nothing(&mut b));
+    let again = a.app.call("plus.device.remove", json!({"identity": b_id}));
+    assert_eq!(again["removed"], false, "{again}");
+    assert_eq!(again["state"], "done", "{again}");
+    pair_again(&mut a, &mut b);
+}
+
+/// The helper that ends a pairing dies right after the device heard of it,
+/// before that is written down: it tells it again. The helper that hears
+/// of it dies before it dropped the pairing: it is dropped at the next
+/// start, whether or not the other can tell it again.
+#[test]
+fn a_crash_while_the_end_is_told_leaves_it_ended_on_both_sides() {
+    let (mut a, mut b) = pair("told");
+    let b_id = b.id();
+    both_connected(&mut a, &mut b);
+    a.stop_at("end-told", "peer.unpair", json!({"identity": b_id}));
+    until("B drops A", || lists_nothing(&mut b));
+    a.restart();
+    until("A has nothing to tell", || still_to_tell(&mut a).is_empty());
+    assert!(lists_nothing(&mut a) && lists_nothing(&mut b));
+    pair_again(&mut a, &mut b);
+
+    b.restart_with(&[("MOUSSE_HELPER_TEST_CRASH", Path::new("end-heard"))]);
+    both_connected(&mut a, &mut b);
+    a.app.start("peer.unpair", json!({"identity": b_id}));
+    assert_eq!(b.app.exit_within(WAIT), Some(86), "{}", b.app.err());
+    a.app.kill();
+    b.restart();
+    assert!(lists_nothing(&mut b), "{}", list(&mut b));
+    a.restart();
+    until("A has nothing to tell", || still_to_tell(&mut a).is_empty());
+    assert!(lists_nothing(&mut a) && lists_nothing(&mut b));
+}
+
+/// Journey: a device moves to another address and says so over what is up.
+/// It is reached there from then on, also after a restart of both, and the
+/// address it left is gone. What the owner typed stays, and what the owner
+/// removed is not brought back.
+#[test]
+fn an_address_a_device_names_is_used_until_it_names_it_no_more() {
+    let (mut a, mut b) = pair("moves");
+    let (a_id, b_id) = (a.id(), b.id());
+    both_connected(&mut a, &mut b);
+    let typed = "tcp://127.0.0.1:9";
+    add_route(&mut a.app, &b_id, typed);
+    let say = |a: &mut Computer, routes: &[&str]| {
+        let fields = json!({"identity": b_id, "routes": routes});
+        a.app.call("peer.routes.device", fields)
+    };
+    let rows = |a: &mut Computer| {
+        let row = a.only(&b_id);
+        let mut all: Vec<(String, String, String)> = row["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let of = |key: &str| r[key].as_str().unwrap().to_owned();
+                (of("destination"), of("source"), of("status"))
+            })
+            .collect();
+        all.sort();
+        all
+    };
+    let row = |d: &str, source: &str, status: &str| (d.to_owned(), source.into(), status.into());
+    let sorted = |mut all: Vec<(String, String, String)>| {
+        all.sort();
+        all
+    };
+    let old = b.route();
+    let mut gone = "wss://nowhere.invalid:443/mousse-net/1".to_owned();
+    assert_eq!(say(&mut a, &[&old, &gone])["changed"], true);
+    assert_eq!(say(&mut a, &[&gone, &old])["changed"], false);
+    a.app.call(
+        "peer.route.remove",
+        json!({"identity": b_id, "destination": gone}),
+    );
+
+    b.port = free_port();
+    let new = b.route();
+    assert_eq!(say(&mut a, &[&new, &gone])["changed"], true);
+    let now = sorted(vec![
+        row(typed, "owner", "active"),
+        row(&new, "device", "active"),
+        row(&gone, "device", "removed"),
+    ]);
+    assert_eq!(rows(&mut a), now);
+    b.restart();
+    a.restart();
+    until("A reaches B at its new address", || a.connected_to(&b_id));
+    assert_eq!(rows(&mut a), now);
+
+    // An address with a transport a device may not name changes nothing.
+    gone = "ssh://somewhere".into();
+    let refused = a.app.request(
+        "peer.routes.device",
+        json!({"identity": b_id, "routes": [new, gone]}),
+    );
+    assert_eq!(refused["error"], "bad_route", "{refused}");
+    assert_eq!(rows(&mut a), now);
+    assert_eq!(b.only(&a_id)["paired"], true);
+}
+
+/// A removal that could not finish (its last files cannot be written) holds
+/// no new pairing up, and does not take it along when it finishes. Control
+/// `late-removal-takes-new-grant`.
+#[cfg(unix)]
+#[test]
+fn a_removal_that_finishes_late_leaves_the_new_pairing() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut a, mut b) = pair("stuck");
+    let (a_id, b_id) = (a.id(), b.id());
+    both_connected(&mut a, &mut b);
+    let joins = a.app.dir.join("joins");
+    let mode = |m: u32| {
+        std::fs::set_permissions(&joins, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    mode(0o555);
+    let removed = a.app.request("peer.unpair", json!({"identity": b_id}));
+    let paired = pair_apps(&mut a.app, &mut b.app);
+    mode(0o755);
+    assert_eq!(removed["error"], "store_failed", "{removed}");
+    // B's app moves over to the new connection, should the old one still
+    // have been up.
+    let taken = json!({"identity": a_id, "conn": paired.b_conn});
+    b.app.request("peer.active.select", taken);
+    until("the removal is finished", || {
+        // The kept end is over too: the two are paired again.
+        list(&mut a)["peers"][0]["grant"] == paired.enrolled["grant"]
+            && still_to_tell(&mut a).is_empty()
+    });
+    for restarted in [false, true] {
+        if restarted {
+            a.restart();
+            b.restart();
+        }
+        until("B is connected to A", || b.connected_to(&a_id));
+        let grant = grant_row(&mut a.app, &b_id)["grant"].clone();
+        assert_eq!(grant, paired.enrolled["grant"], "restarted: {restarted}");
+        a.only(&b_id);
+        b.only(&a_id);
+    }
+}
+
+/// The helper dies once the addresses a device named are written down: the
+/// next start has them.
+#[test]
+fn a_crash_once_named_addresses_are_saved_keeps_them() {
+    let (mut a, b) = pair("named");
+    let b_id = b.id();
+    a.restart_with(&[("MOUSSE_HELPER_TEST_CRASH", Path::new("device-routes-saved"))]);
+    let named = "wss://nowhere.invalid:443/mousse-net/1";
+    a.app.start(
+        "peer.routes.device",
+        json!({"identity": b_id, "routes": [named]}),
+    );
+    assert_eq!(a.app.exit_within(WAIT), Some(86), "{}", a.app.err());
+    a.restart();
+    let routes = a.only(&b_id)["routes"].clone();
+    let mut routes = routes.as_array().unwrap().iter();
+    let row = routes.find(|r| r["destination"] == named).unwrap();
+    assert_eq!(
+        (&row["source"], &row["status"]),
+        (&json!("device"), &json!("active"))
+    );
+}

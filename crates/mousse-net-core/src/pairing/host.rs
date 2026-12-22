@@ -188,6 +188,7 @@ struct HostAttempt<E> {
 struct Invitation<E> {
     ticket: Ticket,
     ticket_hash: [u8; 32],
+    opened_at: UnixTime,
     params: InvitationParams,
     code: Option<PairingCode>,
     status: InvitationStatus,
@@ -287,6 +288,7 @@ impl<F: CodeExchangeFactory> HostPairing<F> {
             Invitation {
                 ticket_hash: ticket.hash(),
                 ticket,
+                opened_at: now,
                 params,
                 code,
                 status: InvitationStatus::Open,
@@ -330,6 +332,11 @@ impl<F: CodeExchangeFactory> HostPairing<F> {
         self.invitations
             .values()
             .any(|i| i.params.way == way && i.is_open(now))
+    }
+
+    /// Whether any invitation is open at `now`, of whatever way.
+    pub fn any_open(&self, now: UnixTime) -> bool {
+        self.invitations.values().any(|i| i.is_open(now))
     }
 
     /// Cancel an open invitation. Cancelling grants nothing.
@@ -402,7 +409,18 @@ impl<F: CodeExchangeFactory> HostPairing<F> {
             return close(ErrorCode::ProtocolError);
         }
         // A device never pairs with itself.
-        if grants.is_denied(joiner) || *joiner == self.host_identity {
+        if *joiner == self.host_identity {
+            return close(ErrorCode::NotAuthorized);
+        }
+        // A denied one pairs only with an invitation made after its denial;
+        // for any other proof it is refused as denied.
+        let denied = self
+            .invitations
+            .get(invitation)
+            .map_or(grants.is_denied(joiner), |i| {
+                grants.is_denied_since(joiner, i.opened_at)
+            });
+        if denied {
             return close(ErrorCode::NotAuthorized);
         }
         let bound = grants.binding(conn).and_then(|id| grants.get(id));
@@ -430,6 +448,12 @@ impl<F: CodeExchangeFactory> HostPairing<F> {
                     code: ErrorCode::InvitationInvalid,
                 }]
             }
+        };
+        let refuse = || {
+            if grants.is_denied(joiner) {
+                return close(ErrorCode::NotAuthorized);
+            }
+            refuse()
         };
         let Some(inv) = self.invitations.get_mut(invitation) else {
             return refuse();
@@ -767,6 +791,7 @@ impl<F: CodeExchangeFactory> HostPairing<F> {
         // grant: the new grant replaces the old one (section 7), whose other
         // connections close, while this one moves to the new grant.
         grants.unbind(conn);
+        grants.lift_older_denial(&joiner.identity, inv.opened_at, now);
         let new_grant = NewGrant {
             identity: joiner.identity,
             name: joiner.name,

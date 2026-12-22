@@ -345,6 +345,7 @@ struct DirectInvitation<E> {
     code: DirectCode,
     lookup: DirectLookup,
     params: DirectInvitationParams,
+    opened_at: UnixTime,
     expires_at: UnixTime,
     status: DirectInvitationStatus,
     /// The timer has handled the expiry (requests kept it open).
@@ -491,6 +492,7 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
                 lookup: code.lookup(),
                 code: code.clone(),
                 params,
+                opened_at: now,
                 expires_at,
                 status: DirectInvitationStatus::Open,
                 expiry_handled: false,
@@ -542,6 +544,14 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
             .any(|i| i.params.way == way && i.takes_anything(now, window))
     }
 
+    /// Whether any invitation takes anything at `now`, of whatever way.
+    pub fn any_open(&self, now: UnixTime) -> bool {
+        let window = self.allow_window_secs;
+        self.invitations
+            .values()
+            .any(|i| i.takes_anything(now, window))
+    }
+
     /// The invitation's approval prompts that are still answerable at `now`.
     pub fn approvals(&self, invitation: &InvitationId, now: UnixTime) -> Vec<DirectApproval> {
         let Some(inv) = self.invitations.get(invitation) else {
@@ -589,8 +599,20 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
         if self.by_conn.contains_key(&conn) || self.enrolled.contains_key(&conn) {
             return close(ErrorCode::ProtocolError);
         }
-        // A device never pairs with itself, and a denied one never pairs.
-        if grants.is_denied(joiner) || *joiner == self.host_identity {
+        // A device never pairs with itself, and a denied one only with an
+        // invitation made after its denial: without one, nothing is looked
+        // up for it.
+        let window = self.allow_window_secs;
+        let newest = self
+            .invitations
+            .values()
+            .filter(|i| i.takes_anything(now, window))
+            .map(|i| i.opened_at)
+            .max();
+        let denied = newest.map_or(grants.is_denied(joiner), |opened| {
+            grants.is_denied_since(joiner, opened)
+        });
+        if denied || *joiner == self.host_identity {
             return close(ErrorCode::NotAuthorized);
         }
         let Some(recovery) = recovery else {
@@ -600,10 +622,14 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
                 .find(|(_, i)| i.takes_attempts(now) && i.lookup == *lookup)
                 .map(|(id, _)| *id);
             return match found {
+                Some(id) if self.denied_for(&id, joiner, grants) => close(ErrorCode::NotAuthorized),
                 Some(id) => self.admit(conn, id, joiner, name, pair_exporter, way, false),
                 None => self.miss(conn),
             };
         };
+        if self.denied_for(&recovery.receipt, joiner, grants) {
+            return close(ErrorCode::NotAuthorized);
+        }
         self.recover(
             conn,
             joiner,
@@ -615,6 +641,20 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
             grants,
             now,
         )
+    }
+
+    /// Whether `identity` is denied and invitation `id` is not newer.
+    fn denied_for(
+        &self,
+        id: &InvitationId,
+        identity: &IdentityPublicKey,
+        grants: &GrantTable,
+    ) -> bool {
+        self.invitations
+            .get(id)
+            .map_or(grants.is_denied(identity), |i| {
+                grants.is_denied_since(identity, i.opened_at)
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1126,7 +1166,7 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
             .filter(|r| now < r.passed_at.plus(window))
             .ok_or(DirectHostError::UnknownRequest)?;
         // What can fail is checked before anything changes.
-        if grants.is_denied(&request.identity) {
+        if grants.is_denied_since(&request.identity, inv.opened_at) {
             return Err(DirectHostError::Denied);
         }
         if inv.params.grant_expires_at.is_some_and(|t| now >= t) {
@@ -1782,6 +1822,7 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
             expires_at: inv.params.grant_expires_at,
             enrolled_by: Some(*id),
         };
+        grants.lift_older_denial(&identity, inv.opened_at, now);
         let replaced = grants
             .provisional_grants()
             .find(|g| g.identity == identity)

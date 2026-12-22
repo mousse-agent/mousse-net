@@ -131,7 +131,9 @@ fn an_account_phone_gets_a_relay_entry_and_a_slot_and_loses_both_when_unlinked()
                 "lost",
                 "slots",
                 "kept",
-                "chain"
+                "chain",
+                "left",
+                "removing"
             ]
             .contains(&key.as_str()),
             "account.json keeps {key:?}: {saved}"

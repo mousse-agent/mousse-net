@@ -218,7 +218,7 @@ pub fn a_manual_rotation_asks_nothing_and_an_offline_caller_comes_back_through_t
     a.call("grant.remove", json!({"grant": c_grant}));
     c.event("conn.down", |m| m["conn"] == c_up["conn"]);
     let again = c.request("dial", json!({"identity": host}));
-    assert_eq!(again["error"], "unreachable", "{again}");
+    assert_eq!(again["error"], "no_peer", "{again}");
     let b_conn = up["conn"].clone();
     assert!(!b.events("conn.down").iter().any(|m| m["conn"] == b_conn));
 }

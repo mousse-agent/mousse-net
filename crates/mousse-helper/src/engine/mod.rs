@@ -120,6 +120,7 @@ impl Engine {
     /// see it from the app channel's first message on. Call
     /// [`Engine::start_plus`] once the pair source is set.
     pub fn attach_plus(&self, plus: Arc<Plus>) {
+        self.host.set_signed_out(plus.endpoint_id().is_none());
         let _ = self.plus.set(plus);
     }
 
@@ -187,6 +188,14 @@ impl Engine {
     /// The Plus client, if Plus is set up.
     pub fn plus(&self) -> Option<&Arc<Plus>> {
         self.plus.get()
+    }
+
+    /// Whether this computer is known to be on no account.
+    pub fn signed_out(&self) -> bool {
+        // Must-fail control (tests only): the account's other computers do
+        // not hear of a sign-out from this one.
+        self.plus().is_some_and(|p| p.endpoint_id().is_none())
+            && !cfg!(mousse_control = "sign-out-not-told")
     }
 
     /// Send an event to the app.

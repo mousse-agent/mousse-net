@@ -398,7 +398,7 @@ fn pair_in_person_run_a_terminal_then_removing_the_grant_closes_it() {
     // join-proof wait).
     let again = run_command(&peer, "hostA", &[], "two");
     assert_eq!(again.code, Some(2), "{}", again.text());
-    assert!(again.stderr.contains("NOT_AUTHORIZED"), "{}", again.text());
+    assert!(again.stderr.contains("NOT_PAIRED"), "{}", again.text());
     assert!(!again.stdout.contains("hello-two"));
 
     stop(&host, server);

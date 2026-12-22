@@ -40,6 +40,40 @@ is an error and is left as it is. The one exception is `peers.json`
 version 1, from before this record: it reads as empty, so devices pair once
 more.
 
+## Ending a pairing
+
+Ending a pairing on one side ends it on both. `peer.unpair`,
+`plus.device.remove`, and a grant removed or run out with nothing else
+pairing the two, all take the device off here first, in one write, and
+then tell it.
+
+- **What is kept.** The record is a tombstone with `ended`: when, the name,
+  and the routes and grant that telling the device takes. It is not listed
+  as a device. `peers.list` names it in `ended` until the device knows.
+- **Telling.** This computer calls the device over the routes it had and
+  says so on a `mousse-ended` stream ([`spec/wire.md`](../spec/wire.md)
+  §9.5), at once, then after `END_RETRY_FIRST_MS`, growing to
+  `END_RETRY_MAX_MS`, also after a restart. A device it cannot call hears
+  it when it calls: it is refused with `NOT_PAIRED`. Its key stays listed
+  at this computer's relays for that, in the room the devices with access
+  leave.
+- **Hearing.** The device drops its own half and says `peer.ended {by:
+  "device"}`. The word ends the pairing that was there when the connection
+  came up or the call began, and no later one.
+- **One direction off is not an end.** While either side still pairs the
+  two, the refusal is `NOT_AUTHORIZED` and both keep the other half.
+- A device refused with `NOT_PAIRED` is taken as told. The tombstone keeps
+  `ended` for a day more, for a device that stopped before it wrote that
+  down.
+
+**Nothing old blocks pairing.** A pairing finishes a removal that stopped
+part way, calls off the telling, and replaces what is left of the last one.
+An invitation the owner makes after a block pairs the device and lifts the
+block; one made before it does not. While this computer pairs with a
+device nothing else of it calls the device: a dial under way ends, and the
+next one waits for the pairing. A device that hears of an end while its
+owner is asked about the new pairing keeps the new one open.
+
 ## Ways
 
 The ways are `lan`, `tailnet`, `public`, `quic`, `tunnel`, `ssh` and
@@ -85,6 +119,13 @@ only the route it went over.
   change never publishes a connection the change forbids. Repeating an
   `op_id` answers the first outcome.
 - **Removing** moves live traffic off the route.
+- **Said by the device.** Paired computers tell each other the addresses
+  they have (Tailscale, public, tunnel). `peer.routes.device` takes the
+  whole set: a new address is added with the source `device`, one the
+  device no longer names goes, and an address that came with the ticket is
+  the device's once it names it. What the owner typed stays, and what the
+  owner removed stays removed. An address the owner adds again is the
+  owner's. A live connection on an address that went is not cut.
 
 ## Finding a device on the LAN
 
@@ -154,7 +195,7 @@ Unknown fields are `bad_request`. The app-channel protocol is 1.4.
 
 | Operation | Answer |
 |---|---|
-| `peers.list {}` | `{peers}` |
+| `peers.list {}` | `{peers, ended: [{identity, name, at}]}` |
 | `peer.add {identity, name, role?, routes?, offered?, ssh?}` | `{already, ms?}` |
 | `peer.route.add {identity, target, op_id, peer_gen, route_gen, allow_offline?}` | `{destination, way, ms, already, peer_gen, route_gen, policy_gen}` |
 | `peer.route.remove {identity, destination}` | `{removed}` |
@@ -164,13 +205,17 @@ Unknown fields are `bad_request`. The app-channel protocol is 1.4.
 | `peer.set_ways {identity, ways, policy_gen?}` | `{ways, policy_gen, changed}` |
 | `peer.active.select {identity, conn}` | `{active}`; `no_conn`, `not_renewed`, `route_not_allowed` |
 | `peer.routes.refresh {identity, asked?}` | `{routes}`: those being measured. Without `asked`, at most once per `ROUTE_REFRESH_GAP_MS` |
-| `peer.unpair {identity, block?}` | `{unpaired}` |
+| `peer.unpair {identity, block?}` | `{unpaired, state}`; `state` is `done` once the device knows, or `waiting` when that takes longer than `END_REPLY_WAIT_MS` |
+| `plus.device.remove {identity}` | `{removed, state, device, account?}`; the device goes whatever links it, off the Mousse ID too. `device` and `account` are `done` or `waiting`, and `state` is `done` when both are. No Mousse ID is needed. `own_device` for this computer |
+| `peer.routes.device {identity, routes}` | `{changed, route_gen}`; `tcp` and `wss` only, at most 32 |
 | `peer.forget {identity}` | `{forgotten}`; what lets the device in stays |
 | `peer.replace {old, new}` | `{replaced}`; `new` is the same computer with new keys |
 
 `peer.routes.changed {identity}` says to read the device again: a route, the
 ways, the SSH route, `dial_state`, `last_error`, a round trip or `active`
-changed.
+changed. `peer.ended {identity, name, by}` says that a pairing ended on both
+sides: `by` is `here` once the device this computer ended it with knows, and
+`device` when the device ended it.
 
 `peer.replace` is for a computer that lost its keys and paired again. In
 one write under the lock, the old identity gets its unpair and the new one
@@ -191,6 +236,9 @@ each, the next start is checked for a whole device or none.
 | Ways | `ways-saved` |
 | Unpair and replace | `unpair-intended`, `unpair-fenced`, `unpair-closed`, `unpair-revoked` |
 | Forget | `peer-forgotten` |
+| Telling the device, and hearing it | `end-told`, `end-heard` |
+| Taking a device off the Mousse ID | `device-taken-off` |
+| Addresses the device named | `device-routes-saved` |
 
 ## Checks
 
@@ -210,3 +258,17 @@ its own profile and sockets, restart both part way and read what both list.
 | `late-refusal-sticks` | A refusal of the pairing before counts against the new one. |
 | `browse-needs-lan-on` | A computer with its own LAN route off does not look for the others there. |
 | `ways-leave-dials` | A call under way opens after its way was turned off. |
+| `end-not-told` | A removed device is told only that it is not let in, and keeps its side. |
+| `end-not-heard` | A device told that the pairing ended keeps its side. |
+| `end-not-kept` | What is still to be told is forgotten. |
+| `one-way-off-ends-link` | A direction turned off reads as the end of the pairing. |
+| `late-end-sticks` | A late word about an earlier pairing ends the new one. |
+| `ended-caller-unlisted` | A removed device away from home never hears of it: the relay no longer lets it through. |
+| `old-block-refuses-pairing` | A block from before the invitation refuses the device it is for. |
+| `old-block-outlives-pairing` | A block from before stays after the device paired again. |
+| `any-invitation-lifts-block` | An open invitation from before a block lets the blocked device in. |
+| `late-removal-takes-new-grant` | A removal that finishes late takes the new pairing along. |
+| `dials-over-pairing` | A call to the device takes the place of the pairing under way. |
+| `end-closes-pairing` | A device that hears of the end while the two pair again closes the new pairing with the old one. |
+| `device-route-stays` | An address the device no longer names stays. |
+| `device-undoes-removal` | An address the owner removed comes back because the device names it. |

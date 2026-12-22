@@ -350,6 +350,10 @@ code as above.
      asked of it answers `closed`, and an unlink whose answer comes after
      the close answers `unlinked_not_saved` (Plus unlinked, the folder
      still holds the link, which Plus then refuses as signed out).
+   - **Signing out without the servers** ends the link here at once. The
+     ended link stays in `plus.json` (`retired`) and its key in the place
+     where old keys are set aside, so Plus is told after a restart too,
+     however long it takes.
    - **Signing out after the website unlinked:** an unlink that Plus
      refuses as signed out (`unauthorized`, also with a fresh token) or
      whose endpoint it no longer knows (`not_found`) is done here too:

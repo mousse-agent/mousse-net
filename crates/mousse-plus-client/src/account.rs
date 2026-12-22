@@ -244,6 +244,28 @@ impl Plus {
             .await
     }
 
+    /// `POST /v1/account/unlink`: take `target`, another device of the
+    /// account, off it, as `endpoint` and only while `still` holds
+    /// ([`Plus::account_member_for`]). It is off already: the same answer.
+    /// `not_found`: no such device on this account.
+    pub async fn account_unlink_for(
+        &self,
+        endpoint: [u8; 16],
+        still: Gate<'_>,
+        target: &[u8; 16],
+    ) -> Result<(), Failure> {
+        self.bearer_bound(
+            "/v1/account/unlink",
+            Some(&proto::account_unlink_request(target)),
+            ACCOUNT_MINOR,
+            Duration::ZERO,
+            Some((endpoint, still)),
+            Replay::Safe,
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn account_label_for_opt(
         &self,
         bound: Option<([u8; 16], Gate<'_>)>,

@@ -838,6 +838,7 @@ async fn join(
     // removal of its grant here) wins: the join stores nothing, or what it
     // stored goes with the removal.
     let pin = ticket.host_identity;
+    let _pairing = super::ending::before_pairing(&shared, &pin).await;
     // The path it opens is closed by a `peer.forget` only; a removal of the
     // grant here keeps the peer's paths but voids the join.
     let gen = shared.peer_gen(&pin);
@@ -1274,7 +1275,7 @@ fn remove_grant(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value 
 }
 
 /// A host event, as app events.
-pub fn host_event(shared: &Shared, event: HostEvent) {
+pub fn host_event(shared: &Arc<Shared>, event: HostEvent) {
     let value = match event {
         HostEvent::ApprovalRequested(req) => {
             let mut st = state(shared);
@@ -1371,6 +1372,10 @@ pub fn host_event(shared: &Shared, event: HostEvent) {
             Some(value) => value,
             None => return,
         },
+        HostEvent::Refused { identity, code } => {
+            super::ending::refused(shared, identity, code);
+            return;
+        }
         // A device on a way its grant does not allow: logged, nothing to
         // tell the app (the dialing side skips the route).
         HostEvent::RouteRefused {

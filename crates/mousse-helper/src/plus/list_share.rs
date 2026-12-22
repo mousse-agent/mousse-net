@@ -6,7 +6,9 @@
 //! stream, sends what it holds (`{1: the signed list, 2: the key chain}`)
 //! and finishes; the host takes it if it is newer, answers with what it
 //! holds then, and finishes. Later either side opens another one when its
-//! list changed. A computer sends its list to, and takes one from, only a
+//! list changed. One that is on no account sends, and answers, an empty
+//! message (`{}`): the other one then counts it as gone from its list, also
+//! before Plus says so. A computer sends its list to, and takes one from, only a
 //! computer its own list names. Trust comes from the signature alone
 //! ([`super::account::Account::take_from_peer`]).
 
@@ -18,7 +20,7 @@ use mousse_net_io::store::short_id;
 use mousse_net_io::{Connection, MuxStream};
 use tokio::sync::watch;
 
-use super::account::Listed;
+use super::account::signed_out_message;
 use crate::applog;
 use crate::engine::stream::{self, MessageReader};
 use crate::engine::Engine;
@@ -64,14 +66,17 @@ pub async fn share(
             _ = conn.closed() => return,
         }
         let listed = lists.borrow_and_update().clone();
-        if let Some(listed) = listed.filter(|l| l.names(conn.peer())) {
-            exchange(&engine, &conn, &listed).await;
-        }
+        let message = match listed {
+            Some(listed) if listed.names(conn.peer()) => listed.message(),
+            None if engine.signed_out() => signed_out_message(),
+            _ => continue,
+        };
+        exchange(&engine, &conn, &message).await;
     }
 }
 
-/// Send `listed` on a stream of its own and take the answer.
-async fn exchange(engine: &Engine, conn: &Connection, listed: &Listed) {
+/// Send `message` on a stream of its own and take the answer.
+async fn exchange(engine: &Engine, conn: &Connection, message: &[u8]) {
     let Ok(stream) = conn
         .open_stream(PriorityClass::Interactive, LIST_LABEL)
         .await
@@ -79,7 +84,7 @@ async fn exchange(engine: &Engine, conn: &Connection, listed: &Listed) {
         return;
     };
     let (reader, writer) = stream.split();
-    if stream::write(&writer, &listed.message()).await.is_err() {
+    if stream::write(&writer, message).await.is_err() {
         return;
     }
     writer.finish();
@@ -94,6 +99,12 @@ async fn exchange(engine: &Engine, conn: &Connection, listed: &Listed) {
 pub async fn serve(engine: Arc<Engine>, conn: Arc<Connection>, stream: MuxStream) {
     let (reader, writer) = stream.split();
     let held = || engine.account().and_then(|a| a.listed().borrow().clone());
+    if engine.signed_out() {
+        if stream::write(&writer, &signed_out_message()).await.is_ok() {
+            writer.finish();
+        }
+        return;
+    }
     if !held().is_some_and(|l| l.names(conn.peer())) {
         writer.reset(ErrorCode::NotAuthorized);
         return;

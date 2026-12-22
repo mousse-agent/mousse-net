@@ -997,6 +997,13 @@ pub fn describe(e: &NetError) -> String {
 fn describe_close(reason: &CloseReason) -> String {
     match reason.code() {
         Some(ErrorCode::GrantRevoked) => "the host removed this device (GRANT_REVOKED)".into(),
+        Some(ErrorCode::NotPaired) => {
+            "the host is not paired with this device any more: pair again (NOT_PAIRED)".into()
+        }
+        Some(ErrorCode::SignedOut) => {
+            "the host signed out of the Mousse ID: sign in there, or pair the two (SIGNED_OUT)"
+                .into()
+        }
         Some(ErrorCode::NotAuthorized) => {
             "the host does not know this device (NOT_AUTHORIZED)".into()
         }
@@ -1346,7 +1353,7 @@ async fn run_slice(side: &CallerSide, opts: &SliceCheck, steps: &mut Steps) {
             "a new connection was accepted after the removal".into(),
             "still_authorized",
         ),
-        Err(e) if e.contains("NOT_AUTHORIZED") => {
+        Err(e) if e.contains("NOT_PAIRED") || e.contains("NOT_AUTHORIZED") => {
             steps.pass(format!("a new connection was refused: {e}"))
         }
         Err(e) => steps.fail(

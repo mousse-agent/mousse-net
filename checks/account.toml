@@ -226,6 +226,23 @@ breaks = "directory slots are deleted on the list kept on disk, which retires a 
 env = { RUSTFLAGS = '--cfg mousse_control="account-kept-list-deletes"' }
 
 [[check]]
+id = "account.ended"
+title = "Two and three real computers on one Mousse ID, restarted part way: a computer that signs out is gone from the others at once, also without Mousse's servers and when they were off, and the servers hear of it later; a device taken off the Mousse ID is gone from every computer, its pairing by hand too, and the answer says what still has to hear"
+plan = "docs/account-trust-design.md §5.3"
+targets = ["windows-x64", "macos-arm64", "linux-x64"]
+min_tests = 6
+local = [
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "account_ended", "--no-fail-fast"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "account_ended", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "account_ended", "--no-fail-fast"] },
+]
+control = [
+  { name = "sign-out-not-told", breaks = "a computer that signed out answers the others as a stranger, so they go on listing it", env = { RUSTFLAGS = '--cfg mousse_control="sign-out-not-told"' } },
+  { name = "left-still-listed", breaks = "a device that said it signed out stays, because the last list names it", env = { RUSTFLAGS = '--cfg mousse_control="left-still-listed"' } },
+  { name = "sign-out-not-kept", breaks = "a sign-out the servers did not hear of is forgotten with the process", env = { RUSTFLAGS = '--cfg mousse_control="sign-out-not-kept"' } },
+]
+
+[[check]]
 id = "account.approval"
 title = "An account phone new to a computer is asked about with the approval card and gets nothing until Allow; Allow gives the chosen role and survives lists and restarts; Not now, Block, and leaving the account; account.devices says which phones are blocked here, and account.unblock asks a blocked phone again at once with a new card"
 plan = "docs/account-trust-design.md §8.2, §15"

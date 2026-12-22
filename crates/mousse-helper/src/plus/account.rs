@@ -63,7 +63,7 @@ use mousse_net_core::Millis;
 use mousse_net_io::host::AllowError;
 use mousse_net_io::keystore::{IdentityStore, KeyStorage};
 use mousse_net_io::rng::random_bytes;
-use mousse_net_io::store::{hex, unhex, write_atomic};
+use mousse_net_io::store::{hex, identity_from_hex, short_id, unhex, write_atomic};
 use mousse_plus_client::Backoff;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
@@ -127,6 +127,25 @@ struct StateFile {
     /// The directory slots this computer wrote for its client apps, by
     /// slot id (empty before the pin).
     slots: Vec<SlotRecord>,
+    /// Devices (endpoint ids) known to have left while the list in force
+    /// still names them: one said itself that it signed out, or was taken
+    /// off here. They count as not listed, until a list leaves them out.
+    left: Vec<String>,
+    /// Devices taken off the Mousse ID here that Plus has not confirmed
+    /// yet, oldest first.
+    removing: Vec<Removing>,
+}
+
+/// A device taken off the Mousse ID on this computer.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Removing {
+    /// Its membership (hex).
+    endpoint: String,
+    pub identity: String,
+    at: u64,
+    /// Its pairing with this computer, if it has one, is still to be ended.
+    unpair: bool,
 }
 
 /// The last list that verified.
@@ -138,6 +157,15 @@ struct Kept {
     /// The pin it verified under (`KeyPin` CBOR, hex): a later rotation of
     /// the account key ends nobody's access here.
     key: String,
+}
+
+/// The kept list, without the devices known to have left since, and its
+/// envelope.
+fn read_kept(kept: &Kept, file: &StateFile, me: &Me) -> Result<(VerifiedList, Vec<u8>), String> {
+    let list = unhex(&kept.list).map_err(|e| e.to_string())?;
+    let mut v = verify_kept_list(&list, &pin_key(&kept.key)?, me).map_err(|e| e.to_string())?;
+    without_left(&mut v, file);
+    Ok((v, list))
 }
 
 /// What a link's state knows of the account key.
@@ -291,6 +319,8 @@ fn validate(f: &StateFile) -> Result<(), String> {
                 || f.kept.is_some()
                 || !f.chain.is_empty()
                 || !f.slots.is_empty()
+                || !f.left.is_empty()
+                || !f.removing.is_empty()
             {
                 return Err("enrolment went past first use, but no key is pinned".into());
             }
@@ -317,6 +347,19 @@ fn validate(f: &StateFile) -> Result<(), String> {
             }
             if f.chain.len() > ACCOUNT_KEY_CHAIN_MAX || f.chain.iter().any(|l| unhex(l).is_err()) {
                 return Err("the key chain is not a list of envelopes".into());
+            }
+            let endpoints = f.left.iter().chain(f.removing.iter().map(|r| &r.endpoint));
+            if endpoints
+                .into_iter()
+                .any(|e| fixed::<16>(&Some(e.clone())).is_none())
+            {
+                return Err("a device that left is not an id".into());
+            }
+            if f.removing
+                .iter()
+                .any(|r| identity_from_hex(&r.identity).is_err())
+            {
+                return Err("a device taken off has no public key".into());
             }
             for (i, r) in f.slots.iter().enumerate() {
                 fixed::<32>(&Some(r.slot.clone())).ok_or("slot id is not an id")?;
@@ -540,6 +583,10 @@ pub struct Account {
     view: Mutex<Option<(u64, VerifiedList, Me, bool)>>,
     /// Wakes the approvals fetcher: a list was installed.
     fetch: tokio::sync::Notify,
+    /// Wakes the worker that takes devices off the Mousse ID.
+    removal: tokio::sync::Notify,
+    /// Counts what it finished.
+    removals_done: tokio::sync::watch::Sender<u64>,
     /// Held while a list is checked and put in force, so one from Plus and
     /// one from another computer never pass each other.
     taking: Mutex<()>,
@@ -554,6 +601,23 @@ pub struct Listed {
     list: Vec<u8>,
     chain: Vec<Vec<u8>>,
     computers: std::collections::BTreeSet<IdentityPublicKey>,
+}
+
+/// What a computer that is on no account sends in place of a list: it left
+/// the account the other one still names it on.
+pub fn signed_out_message() -> Vec<u8> {
+    crate::plus::proto::map(Vec::new())
+}
+
+/// The devices `file` says left count as not listed.
+fn without_left(list: &mut VerifiedList, file: &StateFile) {
+    // Must-fail control (tests only): the word of the device itself, or a
+    // removal here, waits for the next list.
+    if cfg!(mousse_control = "left-still-listed") {
+        return;
+    }
+    list.members
+        .retain(|m| !file.left.contains(&hex(&m.member.statement().endpoint.0)));
 }
 
 impl Listed {
@@ -692,6 +756,8 @@ impl Account {
             shared: Arc::new(super::shared_allow::Shared::load(dir)),
             view: Mutex::new(None),
             fetch: tokio::sync::Notify::new(),
+            removal: tokio::sync::Notify::new(),
+            removals_done: tokio::sync::watch::Sender::new(0),
             taking: Mutex::new(()),
             listed: tokio::sync::watch::Sender::new(None),
         })
@@ -722,14 +788,7 @@ impl Account {
         let (Some(kept), Some(me)) = (&file.kept, me_of(engine, self, &file)) else {
             return;
         };
-        let checked = unhex(&kept.list)
-            .map_err(|e| e.to_string())
-            .and_then(|list| {
-                let v = verify_kept_list(&list, &pin_key(&kept.key)?, &me)
-                    .map_err(|e| e.to_string())?;
-                Ok((v, list))
-            });
-        let (v, list) = match checked {
+        let (v, list) = match read_kept(kept, &file, &me) {
             Ok(checked) => checked,
             Err(why) => {
                 applog::line(format!(
@@ -772,6 +831,10 @@ impl Account {
         if !held.as_ref().is_some_and(|l| l.names(peer)) {
             return Err("not a computer of this account".into());
         }
+        if message == signed_out_message() {
+            let endpoint = self.endpoint_of(peer);
+            return Ok(endpoint.is_some_and(|e| self.note_left(engine, peer, e)));
+        }
         let (list, chain) = read_listed(message)?;
         if held.is_some_and(|l| l.list == list) {
             return Ok(false);
@@ -805,6 +868,176 @@ impl Account {
             Ok(Taken::NeedChain | Taken::KeyChanged) => Ok(false),
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    /// The membership of the device `identity` on the list in force.
+    pub fn endpoint_of(&self, identity: &IdentityPublicKey) -> Option<[u8; 16]> {
+        let identity = hex(identity.as_bytes());
+        let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        let member = s.members.iter().find(|m| m["identity"] == identity)?;
+        fixed::<16>(&member["endpoint"].as_str().map(str::to_owned))
+    }
+
+    /// The device `identity` said that it is on no account any more, when
+    /// this computer knew it as `endpoint`: its account link ends here now,
+    /// and stays ended whatever list from before names it. A device that
+    /// signed in again since has another endpoint, and is not touched.
+    pub fn note_left(
+        &self,
+        engine: &Engine,
+        identity: &IdentityPublicKey,
+        endpoint: [u8; 16],
+    ) -> bool {
+        // Not saved: access is closed until it is, which is an end too.
+        let gone = self.drop_member(engine, endpoint, |_| {}).unwrap_or(true);
+        if gone {
+            applog::line(format!(
+                "account trust: {} signed out of the account",
+                short_id(identity)
+            ));
+        }
+        gone
+    }
+
+    /// `endpoint` left: written down with `also`, then its access and what
+    /// is shown of it go, all at once. `false`: it is not on the list in
+    /// force. An error: not saved, and account access stays closed.
+    fn drop_member(
+        &self,
+        engine: &Engine,
+        endpoint: [u8; 16],
+        also: impl FnOnce(&mut StateFile),
+    ) -> Result<bool, Failure> {
+        let _one = self.taking.lock().unwrap_or_else(|e| e.into_inner());
+        let key = hex(&endpoint);
+        let listed = {
+            let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            s.members.iter().any(|m| m["endpoint"] == key)
+        };
+        let before = self.snapshot();
+        let Some(me) =
+            me_of(engine, self, &before).filter(|me| listed && me.endpoint.0 != endpoint)
+        else {
+            return Ok(false);
+        };
+        let saved = self.update(|f| {
+            f.left.push(key.clone());
+            also(f);
+        });
+        if let Err(e) = saved {
+            self.revocation_unsaved(engine, &e);
+            return Err(e);
+        }
+        let file = self.snapshot();
+        let kept = file.kept.as_ref().map(|k| read_kept(k, &file, &me));
+        let v = match kept {
+            Some(Ok((v, _))) => v,
+            // No list to go by: what the account gave goes, until the next.
+            _ => {
+                drop_grants(engine, self, false);
+                return Ok(true);
+            }
+        };
+        if let Err(e) = engine.host.revoke_account_missing(&v, &me) {
+            applog::line(format!("account trust: grant table not saved: {e}"));
+        }
+        let live = matches!(
+            *self.confirmed.lock().unwrap_or_else(|e| e.into_inner()),
+            Some((_, true))
+        );
+        self.confirm_clients(&v, &me, live);
+        if let Some((_, view, _, _)) = &mut *self.view.lock().unwrap_or_else(|e| e.into_inner()) {
+            view.members
+                .retain(|m| m.member.statement().endpoint.0 != endpoint);
+        }
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .members
+            .retain(|m| m["endpoint"] != key);
+        self.listed.send_modify(|listed| {
+            if let Some(l) = listed {
+                *l = Arc::new(Listed {
+                    list: l.list.clone(),
+                    chain: l.chain.clone(),
+                    computers: other_computers(&v, &me),
+                });
+            }
+        });
+        self.provision.notify_one();
+        self.announce(engine);
+        engine.event(json!({ "ev": "account" }));
+        Ok(true)
+    }
+
+    // ----- Taking a device off the Mousse ID -------------------------------
+
+    /// `plus.device.remove`: take the device `identity` off the Mousse ID.
+    /// Its account link ends here now; Plus is told until it confirms
+    /// ([`remove_devices`]). `false`: it is not on the Mousse ID.
+    pub fn remove_device(
+        &self,
+        engine: &Engine,
+        identity: &IdentityPublicKey,
+    ) -> Result<bool, Failure> {
+        let Some(endpoint) = self.endpoint_of(identity) else {
+            return Ok(false);
+        };
+        let entry = Removing {
+            endpoint: hex(&endpoint),
+            identity: hex(identity.as_bytes()),
+            at: engine.clock.now().secs(),
+            unpair: true,
+        };
+        let done = self.drop_member(engine, endpoint, |f| f.removing.push(entry))?;
+        crate::peer::crash_point("device-taken-off");
+        self.removal.notify_one();
+        Ok(done)
+    }
+
+    /// The devices taken off here that Plus has not confirmed yet.
+    pub fn removing(&self) -> Vec<Removing> {
+        self.snapshot().removing
+    }
+
+    /// The devices taken off here whose pairing is still to be ended.
+    pub fn to_unpair(&self) -> Vec<IdentityPublicKey> {
+        self.removing()
+            .iter()
+            .filter(|r| r.unpair)
+            .filter_map(|r| identity_from_hex(&r.identity).ok())
+            .collect()
+    }
+
+    /// The pairing with `identity` ended too: one made from now on stays.
+    pub fn unpaired(&self, identity: &IdentityPublicKey) {
+        if !self.to_unpair().contains(identity) {
+            return;
+        }
+        let identity = hex(identity.as_bytes());
+        let saved = self.update(|f| {
+            for r in f.removing.iter_mut().filter(|r| r.identity == identity) {
+                r.unpair = false;
+            }
+        });
+        if let Err(e) = saved {
+            applog::line(format!("account trust: {e}"));
+        }
+    }
+
+    /// Whether Plus confirmed the removal of `identity`, waiting at most
+    /// `within` for it.
+    pub async fn removal_confirmed(&self, identity: &IdentityPublicKey, within: Duration) -> bool {
+        let identity = hex(identity.as_bytes());
+        let mut done = self.removals_done.subscribe();
+        let waited = tokio::time::timeout(within, async {
+            while self.removing().iter().any(|r| r.identity == identity) {
+                if done.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+        waited.await.is_ok()
     }
 
     /// The account's other devices as `v` names them, with their pair
@@ -1441,7 +1674,13 @@ impl Account {
                 m
             })
             .collect();
-        json!({ "members": members })
+        // Taken off here, and Plus has not confirmed it yet.
+        let removing: Vec<Json> = self
+            .removing()
+            .iter()
+            .map(|r| json!({"identity": r.identity, "at": r.at}))
+            .collect();
+        json!({ "members": members, "removing": removing })
     }
 
     /// The state after a round that failed for `why`.
@@ -1668,6 +1907,11 @@ pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
         account.clone(),
     ));
     tokio::spawn(fetch_shared(engine.clone(), plus.clone(), account.clone()));
+    tokio::spawn(remove_devices(
+        engine.clone(),
+        plus.clone(),
+        account.clone(),
+    ));
     // Any change of the grant table (a block or a pairing through any op)
     // ends the cards it settles at once.
     {
@@ -1680,10 +1924,14 @@ pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
         });
     }
     loop {
-        plus.while_unlinked(|| sign_out(&engine, &account));
+        plus.while_unlinked(|| {
+            engine.host.set_signed_out(true);
+            sign_out(&engine, &account);
+        });
         if !plus.wait_linked().await {
             return;
         }
+        engine.host.set_signed_out(false);
         let Some(gen) = plus.link_generation() else {
             continue;
         };
@@ -1737,6 +1985,8 @@ fn sign_out(engine: &Engine, account: &Account) {
     if let Err(e) = account.update(|f| {
         f.slots.clear();
         f.kept = None;
+        f.left.clear();
+        f.removing.clear();
     }) {
         account.revocation_unsaved(engine, &e);
     }
@@ -2199,7 +2449,7 @@ fn take(
         Source::Plus | Source::Kept => verify_list(list, &pin, me, last.as_ref(), now, skew()),
     };
     match checked {
-        Ok(v) => {
+        Ok(mut v) => {
             let next = v.last();
             // Nothing new from another computer: what is in force stays.
             if source == Source::Peer
@@ -2211,6 +2461,14 @@ fn take(
                 });
             }
             let changed = last.map(|l| l.order) != Some(v.order);
+            // A device that left goes on being left out until a list says
+            // so too.
+            let named: Vec<String> = v
+                .members
+                .iter()
+                .map(|m| hex(&m.member.statement().endpoint.0))
+                .collect();
+            without_left(&mut v, &file);
             // Phones that left, or changed, lose their grants now; new and
             // extended grants wait for the save below.
             if let Err(e) = engine.host.revoke_account_missing(&v, me) {
@@ -2225,6 +2483,7 @@ fn take(
                 });
                 f.pin = Pin::Pinned { key };
                 f.chain = links;
+                f.left.retain(|e| named.contains(e));
             });
             if let Err(e) = saved {
                 account.revocation_unsaved(engine, &e);
@@ -2755,13 +3014,7 @@ fn apply(
                 .iter()
                 .filter_map(|l| unhex(l).ok())
                 .collect(),
-            computers: list
-                .members
-                .iter()
-                .map(|m| m.member.statement())
-                .filter(|s| s.kind == AccountKind::Computer && s.identity != me.identity)
-                .map(|s| s.identity)
-                .collect(),
+            computers: other_computers(list, me),
         })));
     }
     for identity in joined {
@@ -2780,6 +3033,79 @@ fn apply(
     account.announce(engine);
     engine.event(json!({ "ev": "account" }));
     true
+}
+
+/// The other computers `list` names.
+fn other_computers(list: &VerifiedList, me: &Me) -> std::collections::BTreeSet<IdentityPublicKey> {
+    list.members
+        .iter()
+        .map(|m| m.member.statement())
+        .filter(|s| s.kind == AccountKind::Computer && s.identity != me.identity)
+        .map(|s| s.identity)
+        .collect()
+}
+
+/// Tell Plus about the devices taken off the Mousse ID here, one by one,
+/// until it confirms each. It answers the same for one that is off already.
+/// What waits goes with a sign-out here: only a signed-in computer may take
+/// a device off.
+async fn remove_devices(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
+    let mut backoff = Backoff::new(&super::settings());
+    while plus.wait_linked().await {
+        let Some(gen) = plus.link_generation() else {
+            continue;
+        };
+        let file = account.snapshot();
+        let next = file.removing.first().cloned();
+        let (Some(entry), Some(endpoint)) = (next, fixed::<16>(&file.endpoint)) else {
+            tokio::select! {
+                () = account.removal.notified() => {}
+                () = plus.link_ended(gen) => {}
+            }
+            continue;
+        };
+        let bound = Bound::new(&plus, &account, endpoint, engine.host.account_epoch());
+        let target = fixed::<16>(&Some(entry.endpoint.clone())).unwrap_or_default();
+        let answer = if bound.holds() {
+            let still = || bound.holds();
+            plus.account_unlink_for(endpoint, &still, &target).await
+        } else {
+            Err(moved())
+        };
+        let done = match &answer {
+            Ok(()) => true,
+            // Gone, or never on this account: there is nothing to take off.
+            Err(Failure::Plus(e)) if e.status == 404 && e.code == "not_found" => true,
+            Err(e) => {
+                applog::line(format!("taking a device off the Mousse ID: {e}"));
+                false
+            }
+        };
+        if done {
+            backoff.reset();
+            let saved = account.update(|f| f.removing.retain(|r| r.endpoint != entry.endpoint));
+            if let Err(e) = &saved {
+                applog::line(format!("account trust: {e}"));
+            }
+            if saved.is_ok() {
+                account.removals_done.send_modify(|n| *n += 1);
+                engine.event(json!({
+                    "ev": "account.removed",
+                    "identity": entry.identity,
+                }));
+                continue;
+            }
+        }
+        let wait = match answer {
+            Err(e) => e.retry_after().unwrap_or_else(|| backoff.next()),
+            Ok(()) => backoff.next(),
+        };
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = account.removal.notified() => {}
+            () = plus.link_ended(gen) => {}
+        }
+    }
 }
 
 /// The approvals fetcher (§16): after a list was installed, fetch the
@@ -3082,6 +3408,13 @@ mod tests {
             }],
             kept: None,
             chain: Vec::new(),
+            left: vec![hex(&[8; 16])],
+            removing: vec![Removing {
+                endpoint: hex(&[8; 16]),
+                identity: hex(identity.public_key().as_bytes()),
+                at: 7,
+                unpair: true,
+            }],
         }
     }
 
@@ -3166,6 +3499,8 @@ mod tests {
         first.request = None;
         first.posted = false;
         first.slots.clear();
+        first.left.clear();
+        first.removing.clear();
         assert!(read_json(&serde_json::to_value(&first).unwrap()).is_ok());
         first.key_changed = true;
         assert!(read_json(&serde_json::to_value(&first).unwrap()).is_err());

@@ -455,6 +455,8 @@ start".
 |---|---|---|
 | App unlinked (dashboard or `/v1/endpoint/unlink`) | next long-poll answer, seconds; sessions closed | as soon as another computer of the account hands it the newer list, or Plus answers again |
 | Account deleted | long-poll and token answer `unauthorized` → helper drops the list and account grants at once | when Plus answers again |
+| Signed out on a computer | its own access and theirs end there at once; it tells the other computers itself, and Plus, over a restart too, until Plus confirms | the computers it reaches drop it at once; one that was off hears it when the two next meet |
+| Taken off the Mousse ID on a computer (`plus.device.remove`) | gone here at once; Plus is told until it confirms, and every other computer hears of it with the newer list | gone here at once; the rest once Plus answers |
 | This computer unlinked | same as account deleted, for this computer | from another computer, or when Plus answers again |
 | The list's time (`not after`) is over | a newer list is there long before | nobody new gets in, nobody waits for an Allow; every device let in before stays, with the role it had |
 | The helper restarts | the list kept on disk is in force at once; the next one from Plus takes its place | the same: every device let in before stays, nobody new gets in |
@@ -465,7 +467,8 @@ start".
 - `unauthorized` on `/v1/token` is treated as "not linked any more": drop.
   Transport errors and `5xx` keep the list in force.
 - **What ends a device's account access here:** a newer signed list without
-  it, a sign-out of this computer, or a removal or block here. Nothing else:
+  it, a sign-out of this computer, a removal or block here, or the device's
+  own word that it signed out. Nothing else:
   not the time, not an unreachable Plus, not a refused or contradicting
   list, not a changed account key.
 - **What a list past its time still does:** it says who the known devices
@@ -491,6 +494,18 @@ start".
   `previous until` has passed is refused, whatever its age, so a stolen old
   key stays worthless. A chain another computer sends can only continue the
   pinned key; only Plus itself can say that the key changed.
+- **A sign-out is told directly.** A computer on no account that is called
+  by one that still names it answers that it signed out (`SIGNED_OUT`, or
+  the empty map on `mousse-devices`), and right after a sign-out it says so
+  on the connections that are up. The other computer writes the membership
+  down as left (`left` in `account.json`) and drops it at once, though the
+  list in force still names it, until a list settles it. The word counts
+  for the membership it was known by then, so a computer that signs in
+  again (a new membership) is not touched.
+- **Taking a device off** (`POST /v1/account/unlink`, API 1.1, any signed-in
+  computer). What Plus has not confirmed is kept in `account.json`
+  (`removing`) and retried. A sign-out of this computer drops what waits:
+  it may speak for the Mousse ID no more.
 - **Accepted:** a device removed on the website can still reach a computer
   directly until that computer hears of it. What Mousse's servers carry (the
   hosted relay, the directory) stops by itself when they do, and comes back
@@ -716,7 +731,10 @@ and on the account holds a grant of each source, side by side (§5.2), and
   off|signed_out|unsupported|active|kept|key_changed|error, account, epoch,
   sequence, issuedAt, notAfter, why?}` (§5.3; `why` with `kept` and
   `error`); `account.devices` → `{members:
-  [{identity, kind, platform, endpoint, blocked}]}`, the account's other
+  [{identity, kind, platform, endpoint, blocked}], removing: [{identity,
+  at}]}`: `removing` are the devices taken off here that Plus has not
+  confirmed yet; the event `account.removed {identity}` follows when it
+  has. `members` are the account's other
   members as the last list named them; `blocked` is true when that
   identity is denied on this computer (by Block on its card or any other
   deny).
@@ -895,6 +913,9 @@ control build fails its tests.
 | `account-list-not-kept` | `account.outage` | the last signed list is not put in force after a restart |
 | `account-kept-list-admits` | `account.helper` | the list kept on disk lets new devices in after a restart |
 | `account-kept-list-deletes` | `account.outage` | slots are deleted on the kept list |
+| `sign-out-not-told` | `account.ended` | a computer that signed out answers the others as a stranger |
+| `left-still-listed` | `account.ended` | a device that said it signed out stays, because the last list names it |
+| `sign-out-not-kept` | `account.ended` | a sign-out Plus did not hear of is forgotten with the process |
 | `account-client-outage-cuts-off` | `account.client` | the phone drops a computer once its list's time is over |
 | `account-replaces-paired` | `account.grants` | the account replaces a pairing |
 | `stream-outlives-grant` | `account.provision` | a stream let in under the account grant goes on under the pairing's once the account ends |

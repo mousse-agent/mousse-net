@@ -142,6 +142,9 @@ spec's value: it can only be tightened.
 | `MOUSSE_NET_KEEP_RETRY_FIRST_MS` | 1000 | 10 to 60000 | App mode: wait before redialling a paired host that could not be reached; each next wait doubles (Phase 1a §6). |
 | `MOUSSE_NET_KEEP_RETRY_MAX_MS` | 60000 | 10 to 3600000 | App mode: longest wait between those redials; not below the first. |
 | `MOUSSE_NET_ROUTE_RECHECK_MS` | 300000 | 10 to 3600000 | App mode: how often a route the other device doesn't allow is tried again while the device is connected another way ([`device-record.md`](device-record.md)). |
+| `MOUSSE_NET_END_RETRY_FIRST_MS` | 2000 | 10 to 3600000 | App mode: how long after a device could not be told that its pairing ended it is tried again. The wait doubles each time ([`device-record.md`](device-record.md)). |
+| `MOUSSE_NET_END_RETRY_MAX_MS` | 1800000 | 10 to 86400000 | App mode: the longest wait between two such tries. |
+| `MOUSSE_NET_END_REPLY_WAIT_MS` | 4000 | 0 to 14000 | App mode: how long `peer.unpair` and `plus.device.remove` wait for the other side to confirm before they answer `waiting`. |
 | `MOUSSE_NET_ROUTE_REFRESH_GAP_MS` | 30000 | 10 to 3600000 | App mode: a device's routes are measured again at most this often when the app shows them; when the owner asks, always. |
 | `MOUSSE_NET_QUIC` | 1 | 0 to 1 | App mode: direct QUIC (Phase 7), on by default and used whenever it works. 0 is an emergency kill switch, not a user setting: no UDP socket, `mousse-punch` streams refused, no attempts. |
 | `MOUSSE_NET_QUIC_LAN` | 1 | 0 to 1 | App mode: direct QUIC over the local network. 1 offers this device's LAN addresses (interfaces that are up, private, not link-local) to owner peers and pings their on-link LAN candidates; 0 turns the local network off for punching. Independent of the TCP `lan` route (`routes.json`). |

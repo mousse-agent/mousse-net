@@ -101,6 +101,12 @@ mousse_net_core::define_limits! {
         keep_retry_max_ms = "KEEP_RETRY_MAX_MS": 60_000, [10, 3_600_000];
         /// How often a route is tried again whose way the other device turned off (`route_not_allowed`), while that device is connected some other way.
         route_recheck_ms = "ROUTE_RECHECK_MS": 300_000, [10, 3_600_000];
+        /// A pairing that ended here: wait before calling the device again to tell it; each next wait doubles.
+        end_retry_first_ms = "END_RETRY_FIRST_MS": 2_000, [10, 3_600_000];
+        /// A pairing that ended here: longest wait between two such calls; not below the first wait.
+        end_retry_max_ms = "END_RETRY_MAX_MS": 1_800_000, [10, 86_400_000];
+        /// How long the reply to a removal waits for the other side to confirm it before it says `waiting`.
+        end_reply_wait_ms = "END_REPLY_WAIT_MS": 4_000, [0, 14_000];
         /// The shortest time between two `peer.routes.refresh` of one device that measure its routes, unless the owner asked.
         route_refresh_gap_ms = "ROUTE_REFRESH_GAP_MS": 30_000, [10, 3_600_000];
         /// Direct QUIC (Phase 7), on by default and used whenever it works. 0 is an emergency kill switch, not a user setting: no UDP socket, `mousse-punch` refused, no attempts.

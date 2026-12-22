@@ -267,8 +267,10 @@ fn a_removal_that_could_not_finish_brings_nothing_back_and_ends_at_the_next_star
         "the start did not finish the removal"
     );
     assert!(relay_link::device_record(&a.dir, &b_id)["unpair_intent"].is_null());
-    let entry = relay_link::relay_peer(&a.dir, &b_id);
-    assert!(entry.is_null(), "its relay is still kept: {entry}");
+    // Its relay is kept until it was told.
+    wait_until("nothing of it is kept", || {
+        relay_link::relay_peer(&a.dir, &b_id).is_null()
+    });
 }
 
 // ---------------------------------------------------------------------------

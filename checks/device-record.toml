@@ -15,7 +15,7 @@ id = "device-record.file"
 title = "peers.json: every change is one write that says what it was decided against; an older pairing never replays over a newer one or an unpair; a grant without a record gets one and a record nothing links is no device; pairing and the account never take a way from a device or give back one the owner took; a mismatch or a refusal is kept with the pairing it is about until the device proves its key or takes this computer again, and a failure that may pass never hides it; a removed route stays removed until it is added or paired over; a later format is refused and left as it is"
 plan = "docs/device-record.md"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
-min_tests = 25
+min_tests = 27
 local = [
   { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "--lib", "peer_state", "--no-fail-fast"] },
   { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-net-io", "--lib", "peer_state", "--no-fail-fast"] },
@@ -25,6 +25,9 @@ control = [
   { name = "older-pairing-replays", breaks = "an older pairing's completion record is applied again and brings back what was removed since", env = { RUSTFLAGS = '--cfg mousse_control="older-pairing-replays"' } },
   { name = "half-link-stays", breaks = "a record nothing links any more stays a listed device", env = { RUSTFLAGS = '--cfg mousse_control="half-link-stays"' } },
   { name = "timeout-hides-mismatch", breaks = "a time-out at a route hides that another device answers there", env = { RUSTFLAGS = '--cfg mousse_control="timeout-hides-mismatch"' } },
+  { name = "late-end-sticks", breaks = "a late word about an earlier pairing ends the new one", env = { RUSTFLAGS = '--cfg mousse_control="late-end-sticks"' } },
+  { name = "device-route-stays", breaks = "an address the device no longer names stays", env = { RUSTFLAGS = '--cfg mousse_control="device-route-stays"' } },
+  { name = "device-undoes-removal", breaks = "an address the owner removed comes back because the device names it", env = { RUSTFLAGS = '--cfg mousse_control="device-undoes-removal"' } },
 ]
 
 [[check]]
@@ -89,4 +92,57 @@ local = [
 ]
 control = [
   { name = "account-names-relays", breaks = "a device linked by the account only brings its own relays", env = { RUSTFLAGS = '--cfg mousse_control="account-names-relays"' } },
+]
+
+[[check]]
+id = "device-record.ended"
+title = "Two real helpers, both restarted part way, and what both list at the end: a device removed on one side is gone on both, at once or when the two next meet, and pairs again at once as one entry; a word about an earlier pairing does not end a new one; one direction off leaves the other; a block from before is lifted by a new pairing; a crash while the end is told, or a removal that finishes late, leaves nothing half; a call that is out does not take the place of a pairing; an address a device names is used until it names it no more"
+plan = "docs/device-record.md"
+targets = ["windows-x64", "macos-arm64", "linux-x64"]
+min_tests = 13
+local = [
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_ended", "--no-fail-fast"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_ended", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_ended", "--no-fail-fast"] },
+]
+control = [
+  { name = "end-not-told", breaks = "a removed device is told only that it is not let in, and keeps its side", env = { RUSTFLAGS = '--cfg mousse_control="end-not-told"' } },
+  { name = "end-not-heard", breaks = "a device told that the pairing ended keeps its side", env = { RUSTFLAGS = '--cfg mousse_control="end-not-heard"' } },
+  { name = "end-not-kept", breaks = "what is still to be told of an ended pairing is forgotten", env = { RUSTFLAGS = '--cfg mousse_control="end-not-kept"' } },
+  { name = "one-way-off-ends-link", breaks = "a direction turned off reads as the end of the pairing", env = { RUSTFLAGS = '--cfg mousse_control="one-way-off-ends-link"' } },
+  { name = "old-block-refuses-pairing", breaks = "a block from before the invitation refuses the device it is for", env = { RUSTFLAGS = '--cfg mousse_control="old-block-refuses-pairing"' } },
+  { name = "old-block-outlives-pairing", breaks = "a block from before stays after the device paired again", env = { RUSTFLAGS = '--cfg mousse_control="old-block-outlives-pairing"' } },
+  { name = "late-removal-takes-new-grant", breaks = "a removal that finishes late takes the new pairing along", env = { RUSTFLAGS = '--cfg mousse_control="late-removal-takes-new-grant"' } },
+  { name = "end-closes-pairing", breaks = "a device that hears of the end while the two pair again closes the new pairing with the old one", env = { RUSTFLAGS = '--cfg mousse_control="end-closes-pairing"' } },
+  { name = "dials-over-pairing", breaks = "a call to the device takes the place of the pairing under way", env = { RUSTFLAGS = '--cfg mousse_control="dials-over-pairing"' } },
+]
+
+[[check]]
+id = "device-record.block"
+title = "The deny list and pairing: a denied device cannot pair with an invitation from before the denial, in person, by link or by address; one made after it pairs the device, and only then the denial goes"
+plan = "spec/wire.md §7, §8"
+targets = ["windows-x64", "macos-arm64", "linux-x64"]
+min_tests = 6
+local = [
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-net-core", "--lib", "deni", "--no-fail-fast"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-net-core", "--lib", "deni", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-net-core", "--lib", "deni", "--no-fail-fast"] },
+]
+control = [
+  { name = "any-invitation-lifts-block", breaks = "an open invitation from before a block lets the blocked device in", env = { RUSTFLAGS = '--cfg mousse_control="any-invitation-lifts-block"' } },
+]
+
+[[check]]
+id = "device-record.ended-relay"
+title = "Away from home: a device removed on the other side still gets through the relay to hear it, also when the removal was finished by the next start, and then drops it"
+plan = "docs/device-record.md"
+targets = ["windows-x64", "macos-arm64", "linux-x64"]
+min_tests = 11
+local = [
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_relay", "--test", "app_relay_rotation", "--no-fail-fast"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_relay", "--test", "app_relay_rotation", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_relay", "--test", "app_relay_rotation", "--no-fail-fast"] },
+]
+control = [
+  { name = "ended-caller-unlisted", breaks = "a removed device away from home never hears of it, because the relay no longer lets it through", env = { RUSTFLAGS = '--cfg mousse_control="ended-caller-unlisted"' } },
 ]

@@ -780,6 +780,11 @@ impl<F: CodeExchangeFactory> JoinerPairing<F> {
         self.attempt = None;
         self.exporters = None;
         self.held.clear();
+        // The host holds nothing for this device and has no invitation open.
+        let code = code.map(|c| match c {
+            ErrorCode::NotPaired | ErrorCode::SignedOut => ErrorCode::InvitationInvalid,
+            c => c,
+        });
         match code {
             Some(c @ (ErrorCode::AttemptsExhausted | ErrorCode::InvitationInvalid)) => {
                 // A host that holds a grant for this device never closes a

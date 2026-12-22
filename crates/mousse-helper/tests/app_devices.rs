@@ -159,7 +159,7 @@ fn an_unpaired_device_is_gone_and_pairs_again_at_once() {
     let grants = a.app.call("grants.list", json!({}));
     assert_eq!(grants["grants"], json!([]), "{grants}");
     let refused = b.app.request("dial", json!({"identity": a_id}));
-    assert_eq!(refused["why"], "not_authorized", "{refused}");
+    assert_eq!(refused["error"], "no_peer", "{refused}");
 
     pair_apps(&mut a.app, &mut b.app);
     pair_apps(&mut b.app, &mut a.app);
@@ -210,7 +210,7 @@ fn a_computer_with_new_keys_replaces_its_old_entry_in_one_step() {
         assert_eq!(row["paired"], true, "{point}: {row}");
         assert_eq!(new.only(&a_id)["paired"], true);
         let refused = old.app.request("dial", json!({"identity": a_id}));
-        assert_eq!(refused["why"], "not_authorized", "{point}: {refused}");
+        assert_eq!(refused["error"], "no_peer", "{point}: {refused}");
     }
 }
 
@@ -235,6 +235,20 @@ fn a_stop_after_a_device_is_added_or_forgotten_keeps_the_whole_change() {
     a.restart();
     let list = a.app.call("peers.list", json!({}));
     assert_eq!(list["peers"], json!([]), "{list}");
+}
+
+/// The records of `at`, without the note that a device was told of its end:
+/// it goes on its own, at once or a day later, by how the device heard.
+fn without_told(at: &Computer) -> Value {
+    let kept = std::fs::read_to_string(at.end.dir.join("peers.json")).unwrap();
+    let mut kept: Value = serde_json::from_str(&kept).unwrap();
+    for record in kept["peers"].as_array_mut().unwrap() {
+        let record = record.as_object_mut().unwrap();
+        if let Some(ended) = record.remove("ended") {
+            assert!(ended["told_at"].is_u64(), "{ended}");
+        }
+    }
+    kept
 }
 
 /// A removal stopped anywhere is finished by the next start: the device is
@@ -265,15 +279,18 @@ fn a_stop_anywhere_in_a_removal_is_finished_at_the_next_start() {
         let grants = a.app.call("grants.list", json!({}));
         assert_eq!(grants["grants"], json!([]), "{point}: {grants}");
         let refused = b.app.request("dial", json!({"identity": a_id}));
-        assert_eq!(refused["why"], "not_authorized", "{point}: {refused}");
+        assert_eq!(refused["error"], "no_peer", "{point}: {refused}");
         let dial = a.app.request("dial", json!({"identity": b_id}));
         assert_eq!(dial["error"], "no_peer", "{point}: {dial}");
         let kept = std::fs::read_to_string(a.end.dir.join("peers.json")).unwrap();
         assert!(!kept.contains("unpair_intent"), "{point}: {kept}");
-        // Another start changes nothing.
+        // Another start changes nothing, once B was told.
+        until("A has nothing to tell", || {
+            a.app.call("peers.list", json!({}))["ended"] == json!([])
+        });
+        let kept = without_told(&a);
         a.restart();
-        let again = std::fs::read_to_string(a.end.dir.join("peers.json")).unwrap();
-        assert_eq!(again, kept, "{point}");
+        assert_eq!(without_told(&a), kept, "{point}");
     }
 }
 

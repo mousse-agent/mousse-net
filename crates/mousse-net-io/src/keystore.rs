@@ -56,6 +56,7 @@
 //! each says the key is gone, or not readable by this team-signed build, is
 //! the identity lost. Other systems keep failing as they always have.
 
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -440,9 +441,9 @@ impl Place {
 #[derive(Clone, Debug)]
 pub struct IdentityStore {
     dir: PathBuf,
-    file: &'static str,
-    insecure_file: &'static str,
-    file_key_file: &'static str,
+    file: Cow<'static, str>,
+    insecure_file: Cow<'static, str>,
+    file_key_file: Cow<'static, str>,
     user_suffix: &'static str,
     keystore: Keystore,
 }
@@ -452,9 +453,9 @@ impl IdentityStore {
     pub fn new(dir: &Path) -> Self {
         Self {
             dir: dir.to_path_buf(),
-            file: IDENTITY_FILE,
-            insecure_file: INSECURE_KEY_FILE,
-            file_key_file: FILE_KEY_FILE,
+            file: Cow::Borrowed(IDENTITY_FILE),
+            insecure_file: Cow::Borrowed(INSECURE_KEY_FILE),
+            file_key_file: Cow::Borrowed(FILE_KEY_FILE),
             user_suffix: "",
             keystore: Keystore::default(),
         }
@@ -464,9 +465,9 @@ impl IdentityStore {
     pub fn plus_key(dir: &Path) -> Self {
         Self {
             dir: dir.to_path_buf(),
-            file: PLUS_FILE,
-            insecure_file: PLUS_INSECURE_FILE,
-            file_key_file: PLUS_FILE_KEY_FILE,
+            file: Cow::Borrowed(PLUS_FILE),
+            insecure_file: Cow::Borrowed(PLUS_INSECURE_FILE),
+            file_key_file: Cow::Borrowed(PLUS_FILE_KEY_FILE),
             user_suffix: "-plus",
             keystore: Keystore::default(),
         }
@@ -478,9 +479,9 @@ impl IdentityStore {
     pub fn account_key(dir: &Path) -> Self {
         Self {
             dir: dir.to_path_buf(),
-            file: ACCOUNT_FILE,
-            insecure_file: ACCOUNT_INSECURE_FILE,
-            file_key_file: ACCOUNT_FILE_KEY_FILE,
+            file: Cow::Borrowed(ACCOUNT_FILE),
+            insecure_file: Cow::Borrowed(ACCOUNT_INSECURE_FILE),
+            file_key_file: Cow::Borrowed(ACCOUNT_FILE_KEY_FILE),
             user_suffix: "-account",
             keystore: Keystore::default(),
         }
@@ -495,7 +496,7 @@ impl IdentityStore {
     /// Whether an identity exists here. A record that can't be looked at
     /// counts as one: nothing may be made over it.
     pub fn exists(&self) -> bool {
-        present(&self.dir.join(self.file)).unwrap_or(true)
+        present(&self.dir.join(&*self.file)).unwrap_or(true)
     }
 
     /// Create a new identity for the endpoint `endpoint_id`. Fails if one
@@ -557,14 +558,14 @@ impl IdentityStore {
         let (place, keyring_user) = match storage {
             KeyStorage::OsKeystore | KeyStorage::KeystoreOrFile => match Place::home(mode) {
                 Place::File => {
-                    in_file(self.file_key_file)?;
+                    in_file(&self.file_key_file)?;
                     (Some(Place::File), Some(user))
                 }
                 Place::Item(service) => {
                     match self.keystore.set(service, &user, secret.as_slice()) {
                         Ok(()) => (Some(Place::Item(service)), Some(user)),
                         Err(_) if storage == KeyStorage::KeystoreOrFile => {
-                            in_file(self.file_key_file)?;
+                            in_file(&self.file_key_file)?;
                             (Some(Place::File), None)
                         }
                         Err(miss) => return Err(not_stored(mode, miss)),
@@ -572,11 +573,11 @@ impl IdentityStore {
                 }
             },
             KeyStorage::File => {
-                in_file(self.file_key_file)?;
+                in_file(&self.file_key_file)?;
                 (Some(Place::File), None)
             }
             KeyStorage::InsecureFile => {
-                in_file(self.insecure_file)?;
+                in_file(&self.insecure_file)?;
                 (None, None)
             }
         };
@@ -599,11 +600,11 @@ impl IdentityStore {
 
     fn write_file(&self, file: &IdentityFile) -> Result<(), NetError> {
         let bytes = serde_json::to_vec_pretty(file).map_err(|e| NetError::Store(e.to_string()))?;
-        write_atomic(&self.dir.join(self.file), &bytes)
+        write_atomic(&self.dir.join(&*self.file), &bytes)
     }
 
     fn read_file(&self) -> Result<IdentityFile, NetError> {
-        let path = self.dir.join(self.file);
+        let path = self.dir.join(&*self.file);
         let bytes = fs::read(&path)
             .map_err(|e| NetError::Store(format!("no identity in {} ({e})", self.dir.display())))?;
         let file: IdentityFile = serde_json::from_slice(&bytes)
@@ -639,7 +640,7 @@ impl IdentityStore {
                             .into(),
                     ));
                 }
-                let path = self.dir.join(self.insecure_file);
+                let path = self.dir.join(&*self.insecure_file);
                 let text = Zeroizing::new(
                     fs::read_to_string(&path)
                         .map_err(|e| NetError::Store(format!("{}: {e}", path.display())))?,
@@ -717,7 +718,7 @@ impl IdentityStore {
     ) -> Result<SoftwareKey, Miss> {
         match place {
             Place::File => {
-                let path = self.dir.join(self.file_key_file);
+                let path = self.dir.join(&*self.file_key_file);
                 match fs::symlink_metadata(&path) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         return Err(Miss::new(Answer::Gone, "no key file"));
@@ -839,7 +840,7 @@ impl IdentityStore {
             return failed(key, e.to_string());
         }
         if home == Place::Item(Service::Own) {
-            let mut files = vec![self.file_key_file];
+            let mut files = vec![&*self.file_key_file];
             if self.user_suffix.is_empty() {
                 files.push(RELAY_SEED_FILE);
             }
@@ -855,7 +856,7 @@ impl IdentityStore {
         match place {
             Place::File => {
                 let text = Zeroizing::new(hex(secret));
-                write_atomic(&self.dir.join(self.file_key_file), text.as_bytes())
+                write_atomic(&self.dir.join(&*self.file_key_file), text.as_bytes())
             }
             Place::Item(service) => Ok(self.keystore.set(service, user, secret)?),
         }
@@ -922,7 +923,7 @@ impl IdentityStore {
 
     /// The owner-only key file's key, if it is the recorded one.
     fn read_key_file(&self, expected: &IdentityPublicKey) -> Result<SoftwareKey, NetError> {
-        let path = self.dir.join(self.file_key_file);
+        let path = self.dir.join(&*self.file_key_file);
         check_owner_only(&path)?;
         let text = Zeroizing::new(
             fs::read_to_string(&path)
@@ -936,8 +937,8 @@ impl IdentityStore {
     /// bytes. Its keystore item is left as it is. The next key is made with
     /// [`IdentityStore::create_fresh`].
     pub fn set_aside(&self, at: u64) -> Result<(), NetError> {
-        for name in [self.file, self.file_key_file, self.insecure_file] {
-            let path = self.dir.join(name);
+        for name in [&self.file, &self.file_key_file, &self.insecure_file] {
+            let path = self.dir.join(&**name);
             if !present(&path)? {
                 continue;
             }
@@ -946,6 +947,19 @@ impl IdentityStore {
                 .map_err(|e| NetError::Store(format!("{}: {e}", path.display())))?;
         }
         Ok(())
+    }
+
+    /// The store of the key set aside at `at`: only to load it.
+    pub fn aside(&self, at: u64) -> Self {
+        let named = |name: &str| Cow::Owned(format!("{name}.lost-{at}"));
+        Self {
+            dir: self.dir.clone(),
+            file: named(&self.file),
+            insecure_file: named(&self.insecure_file),
+            file_key_file: named(&self.file_key_file),
+            user_suffix: self.user_suffix,
+            keystore: self.keystore.clone(),
+        }
     }
 
     /// Whether a key of this store was set aside.
@@ -968,8 +982,8 @@ impl IdentityStore {
                 self.keystore.delete(service, user)?;
             }
         }
-        for name in [self.file, self.insecure_file, self.file_key_file] {
-            let path = self.dir.join(name);
+        for name in [&self.file, &self.insecure_file, &self.file_key_file] {
+            let path = self.dir.join(&**name);
             if path.exists() {
                 fs::remove_file(&path)
                     .map_err(|e| NetError::Store(format!("{}: {e}", path.display())))?;
@@ -2214,7 +2228,7 @@ mod tests {
                     KeyStorage::File
                 };
                 assert_eq!(created.storage(), storage, "{row}");
-                let saved = record(&dir, store.file);
+                let saved = record(&dir, &store.file);
                 assert_eq!(saved.storage, kept, "{row}");
                 // A key meant for the keystore names its entry, so it can
                 // move there later; a file chosen on purpose doesn't.
@@ -2227,7 +2241,7 @@ mod tests {
                     assert_eq!(fake.holds(s, user), service == Some(s), "{row}");
                 }
                 if service.is_none() {
-                    assert_eq!(mode(&dir.join(store.file_key_file)), 0o600);
+                    assert_eq!(mode(&dir.join(&*store.file_key_file)), 0o600);
                 }
             }
             if build == Mode::Files || asked == KeyStorage::File {
@@ -2324,13 +2338,13 @@ mod tests {
         fake.update_to(Mode::Own);
         assert_eq!(start(&dir, &fake).unwrap().as_slice(), seed.as_slice());
         for (store, user) in stores(&dir, &fake.keystore()) {
-            let moved = record(&dir, store.file);
+            let moved = record(&dir, &store.file);
             assert_eq!(moved.storage, OWN_KEYCHAIN);
             assert_eq!(moved.keyring_user.as_deref(), Some(user));
             assert!(fake.holds(OWN, user));
             // The old item stays.
             assert!(fake.holds(SHARED, user));
-            assert!(!dir.join(store.file_key_file).exists());
+            assert!(!dir.join(&*store.file_key_file).exists());
         }
         assert_eq!(own_seed(&fake).as_deref(), Some(seed.as_slice()));
         assert!(fake.holds(SHARED, SEED));
@@ -2711,9 +2725,9 @@ mod tests {
             assert_eq!(start(&dir, &fake).unwrap().as_slice(), seed.as_slice());
             assert_eq!(load_identity(&dir, &fake).public_key(), public);
             for (store, user) in stores(&dir, &fake.keystore()) {
-                assert_eq!(record(&dir, store.file).storage, OWN_KEYCHAIN);
+                assert_eq!(record(&dir, &store.file).storage, OWN_KEYCHAIN);
                 assert!(fake.holds(OWN, user));
-                assert!(!dir.join(store.file_key_file).exists());
+                assert!(!dir.join(&*store.file_key_file).exists());
             }
             assert_eq!(own_seed(&fake).as_deref(), Some(seed.as_slice()));
             assert_eq!(seed_file(&dir), None);
@@ -2782,10 +2796,10 @@ mod tests {
             fake.update_to(Mode::Files);
             assert_eq!(start(&dir, &fake).unwrap().as_slice(), seed.as_slice());
             for (store, user) in stores(&dir, &fake.keystore()) {
-                let moved = record(&dir, store.file);
+                let moved = record(&dir, &store.file);
                 assert_eq!(moved.storage, "file");
                 assert_eq!(moved.keyring_user.as_deref(), Some(user));
-                assert_eq!(mode(&dir.join(store.file_key_file)), 0o600);
+                assert_eq!(mode(&dir.join(&*store.file_key_file)), 0o600);
             }
             assert_eq!(seed_file(&dir).as_deref(), Some(seed.as_slice()));
             assert_eq!(mode(&dir.join(RELAY_SEED_FILE)), 0o600);
@@ -2819,8 +2833,8 @@ mod tests {
         fake.update_to(Mode::Shared);
         assert_eq!(start(&dir, &fake).unwrap().as_slice(), seed.as_slice());
         for (store, _) in stores(&dir, &fake.keystore()) {
-            assert_eq!(record(&dir, store.file).storage, "os-keystore");
-            assert!(!dir.join(store.file_key_file).exists());
+            assert_eq!(record(&dir, &store.file).storage, "os-keystore");
+            assert!(!dir.join(&*store.file_key_file).exists());
         }
         assert_eq!(seed_file(&dir), None);
         assert!(!fake.holds(OWN, "endpoint-ep1"));

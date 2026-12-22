@@ -291,7 +291,7 @@ fn a_removed_peer_stays_out_after_a_crash_before_the_save() {
     assert!(grant_of(&mut p.a, &b_identity).is_none());
     learn_routes(&mut p.b, &mut p.a);
     let refused = dial(&mut p.b, &p.a);
-    assert_eq!(refused["why"], "not_authorized", "{refused}");
+    assert_eq!(refused["error"], "no_peer", "{refused}");
     assert!(!p.a_end.dir.join("revoke.journal").exists());
 }
 
@@ -325,7 +325,7 @@ fn a_removal_that_cannot_be_saved_pauses_networking_until_it_is() {
     let back = dial(&mut c, &p.a);
     assert!(back.get("error").is_none(), "{back}");
     let refused = dial(&mut p.b, &p.a);
-    assert_eq!(refused["why"], "not_authorized", "{refused}");
+    assert_eq!(refused["error"], "no_peer", "{refused}");
 
     // Saved: a restart keeps B out.
     p.a.kill();

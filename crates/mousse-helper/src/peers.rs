@@ -10,7 +10,8 @@
 //!   records say: the ways each device may use, for both directions. They
 //!   are only ever set here, from the records, under the lock every change
 //!   of the records is made under, so an older state never replaces a
-//!   newer one.
+//!   newer one. What links each device goes there too, so a refused one
+//!   hears whether anything still does.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -115,7 +116,17 @@ impl Peers {
         &self,
         held: &PeerStateLock<'_>,
     ) -> Result<Vec<PeerStateRecord>, PeerStateError> {
-        let records = held.settle(&self.host.link_sources())?;
+        let mut records = held.settle(&self.host.link_sources())?;
+        for record in records.iter_mut().filter(|r| r.lift_block) {
+            let lifted = identity_from_hex(&record.identity).and_then(|pin| self.host.undeny(&pin));
+            match lifted {
+                Ok(_) => {
+                    held.block_lifted(&record.identity)?;
+                    record.lift_block = false;
+                }
+                Err(e) => applog::line(format!("lifting an old block failed: {e}")),
+            }
+        }
         self.mirror(&records);
         Ok(records)
     }
@@ -155,10 +166,16 @@ impl Peers {
     fn mirror(&self, records: &[PeerStateRecord]) {
         let mut quic_off = HashMap::new();
         let mut limited = HashSet::new();
+        let (mut linked, mut ended) = (HashSet::new(), HashSet::new());
         for record in records {
             let Ok(pin) = identity_from_hex(&record.identity) else {
                 continue;
             };
+            if record.is_listed() {
+                linked.insert(pin);
+            } else {
+                ended.insert(pin);
+            }
             let ways = record.enforced_ways();
             if ways.is_some() {
                 limited.insert(pin);
@@ -175,6 +192,7 @@ impl Peers {
                 self.host.set_peer_ways(&pin, None);
             }
         }
+        self.host.set_links(linked, ended);
         if let Some(follow) = self.quic_off.get() {
             follow(quic_off);
         }

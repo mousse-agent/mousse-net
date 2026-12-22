@@ -415,6 +415,7 @@ fn authorization() {
                     .as_str()
                     .map_or(Way::Lan, |w| Way::from_name(w).expect("way")),
                 pairing_open: case["pairing_open"].as_bool().unwrap_or(false),
+                invited: case["pairing_open"].as_bool().unwrap_or(false),
             },
             &mut grants,
             now,

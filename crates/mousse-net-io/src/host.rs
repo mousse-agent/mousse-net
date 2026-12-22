@@ -201,6 +201,15 @@ pub enum HostEvent {
     StoreFailed(String),
     /// Pair with IP (wire.md 10.9).
     Direct(DirectEvent),
+    /// A device was refused: nothing it brought lets it in
+    /// (`NOT_AUTHORIZED`), or nothing links it to this computer any more
+    /// (`NOT_PAIRED`, `SIGNED_OUT`).
+    Refused {
+        /// The device.
+        identity: IdentityPublicKey,
+        /// What it was told.
+        code: ErrorCode,
+    },
     /// A device came in on a way its grant does not allow and was refused
     /// with `ROUTE_NOT_ALLOWED`.
     RouteRefused {
@@ -477,6 +486,9 @@ struct Inner<F: CodeExchangeFactory> {
     /// (docs/account-trust-design.md §5.3): checked at the gate and by the
     /// ticker, so a wall clock set back cannot keep them.
     account_deadline: Option<Millis>,
+    /// What links devices to this computer, as its device records say
+    /// ([`Host::set_links`]).
+    links: Option<Links>,
     /// The device list the account grants were last installed from: its
     /// order and members digest (§16: an approval applies only while the
     /// list it was checked against is still the one in force). Cleared
@@ -661,14 +673,22 @@ where
     }
 
     /// `conn` was refused with `code`: when that is `ROUTE_NOT_ALLOWED`
-    /// for a grant that does not allow its way, say so.
+    /// for a grant that does not allow its way, or a refusal of the device
+    /// itself, say so.
     fn note_refusal(&self, conn: ConnectionId, code: ErrorCode) {
-        if code != ErrorCode::RouteNotAllowed {
-            return;
-        }
         let Some(gate) = self.gates.get(&conn) else {
             return;
         };
+        if refuses_device(code) {
+            let _ = self.events.send(HostEvent::Refused {
+                identity: *gate.peer(),
+                code,
+            });
+            return;
+        }
+        if code != ErrorCode::RouteNotAllowed {
+            return;
+        }
         if let Some(grant) = gate.off_route() {
             let _ = self.events.send(HostEvent::RouteRefused {
                 identity: *gate.peer(),
@@ -866,6 +886,32 @@ where
             // A failure is reported as an event and retried by the ticker.
             let _ = self.persist();
         }
+    }
+
+    /// What a refused `peer` is told when nothing links it to this computer
+    /// any more (`NOT_PAIRED`, or `SIGNED_OUT` on no account); `None` while
+    /// something does, or while the device records were not read yet.
+    fn unlinked(&self, peer: &IdentityPublicKey) -> Option<ErrorCode> {
+        // Must-fail control (tests only): a removed device is told only
+        // that it is not let in, and keeps its side.
+        if cfg!(mousse_control = "end-not-told") {
+            return None;
+        }
+        let links = self.links.as_ref()?;
+        // Must-fail control (tests only): a direction turned off reads as
+        // the end of the pairing.
+        let linked = links.linked.contains(peer) && !cfg!(mousse_control = "one-way-off-ends-link");
+        if linked || self.grants.holds_any(peer) {
+            return None;
+        }
+        // Must-fail control (tests only): see `Engine::signed_out`.
+        Some(
+            if links.signed_out && !cfg!(mousse_control = "sign-out-not-told") {
+                ErrorCode::SignedOut
+            } else {
+                ErrorCode::NotPaired
+            },
+        )
     }
 
     /// Whether `conn` is live under a grant that is still live at `now`.
@@ -1838,6 +1884,7 @@ where
                 store,
                 unsaved: false,
                 account_deadline: None,
+                links: None,
                 account_list: None,
                 reconcile: false,
                 paused: false,
@@ -2660,6 +2707,30 @@ where
             .count()
     }
 
+    /// The device `identity` ended its earlier pairing itself, and the grant
+    /// of that goes next: a connection it is pairing again over, waiting
+    /// for the owner's answer, is about the new one and stays open. It is
+    /// live under nothing until it is approved.
+    pub fn keep_pairing_open(&self, identity: &IdentityPublicKey) {
+        // Must-fail control (tests only): it closes with the old grant.
+        if cfg!(mousse_control = "end-closes-pairing") {
+            return;
+        }
+        let mut inner = lock(&self.shared);
+        let inner = &mut *inner;
+        for (conn, gate) in &inner.gates {
+            let grant = inner
+                .grants
+                .binding(*conn)
+                .and_then(|g| inner.grants.get(g));
+            if matches!(gate.state(), GateState::JoinOnly { .. })
+                && grant.is_some_and(|g| g.identity == *identity)
+            {
+                inner.grants.unbind(*conn);
+            }
+        }
+    }
+
     /// Remove a grant. Its connections close at once with `GRANT_REVOKED`,
     /// before the save. `Ok(false)` if there was no such grant. An error
     /// means the removal is in effect now but was not saved: the host keeps
@@ -3383,6 +3454,27 @@ where
             .collect()
     }
 
+    /// What the device records say: the devices something links to this
+    /// computer now (`linked`), and those that were linked before
+    /// (`ended`). A refused device nothing links is told so
+    /// (`NOT_PAIRED`), one linked before at once. Until this is called every
+    /// refusal is `NOT_AUTHORIZED`.
+    pub fn set_links(&self, linked: HashSet<IdentityPublicKey>, ended: HashSet<IdentityPublicKey>) {
+        let mut inner = lock(&self.shared);
+        let links = inner.links.get_or_insert_with(Links::default);
+        links.linked = linked;
+        links.ended = ended;
+    }
+
+    /// Whether this computer is on no account: a device nothing links is
+    /// told `SIGNED_OUT` then, and drops what the account says of this one.
+    pub fn set_signed_out(&self, signed_out: bool) {
+        lock(&self.shared)
+            .links
+            .get_or_insert_with(Links::default)
+            .signed_out = signed_out;
+    }
+
     /// What links devices to this computer besides its own pairings, read
     /// in one step: the live grants from pairings, the devices the account
     /// links now, and the blocked ones. A grant of a pairing still under
@@ -3398,6 +3490,7 @@ where
                 .denials()
                 .map(|d| hex(d.identity.as_bytes()))
                 .collect(),
+            now: now.secs(),
             ..Sources::default()
         };
         for grant in inner.grants.grants().filter(|g| g.is_live(now)) {
@@ -3518,12 +3611,19 @@ async fn ticker<F: CodeExchangeFactory>(shared: Weak<Shared<F>>) {
         // The drivers end their holds on time; this is the backstop.
         inner.end_holds(mono);
         let inner = &mut *inner;
+        let unlinked: HashMap<ConnectionId, Option<ErrorCode>> = inner
+            .gates
+            .iter()
+            .filter(|(_, gate)| matches!(gate.state(), GateState::AwaitingJoinProof { .. }))
+            .map(|(conn, gate)| (*conn, inner.unlinked(gate.peer())))
+            .collect();
         let grants = &inner.grants;
         let overdue: Vec<(ConnectionId, ErrorCode)> = inner
             .gates
             .iter_mut()
             .filter_map(|(conn, gate)| {
                 gate.refresh_refusal(grants, now);
+                gate.set_unlinked(unlinked.get(conn).copied().flatten());
                 gate.on_timeout(mono).map(|code| (*conn, code))
             })
             .collect();
@@ -3563,6 +3663,22 @@ struct Pending {
     /// The peer's `HELLO` is due by then (the join-proof wait), on the
     /// monotonic clock; a connection without one closes.
     hello_by: Millis,
+}
+
+/// Whether `code` refuses the device, not the way it came in on.
+fn refuses_device(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::NotAuthorized | ErrorCode::NotPaired | ErrorCode::SignedOut
+    )
+}
+
+/// What links devices to this computer ([`Host::set_links`]).
+#[derive(Default)]
+struct Links {
+    linked: HashSet<IdentityPublicKey>,
+    ended: HashSet<IdentityPublicKey>,
+    signed_out: bool,
 }
 
 /// What a direct QUIC path must be ([`Host::accept_quic`]).
@@ -3608,7 +3724,9 @@ impl<F: CodeExchangeFactory> HostRole<F> {
         let arrival = Arrival {
             way,
             pairing_open: inner.pairing.open_on(way, now) || inner.direct.open_on(way, now),
+            invited: inner.pairing.any_open(now) || inner.direct.any_open(now),
         };
+        let unlinked = inner.unlinked(&peer);
         let mut gate = ConnectionGate::open_with_limits(
             conn,
             peer,
@@ -3618,6 +3736,18 @@ impl<F: CodeExchangeFactory> HostRole<F> {
             self.shared.clock.mono(),
             self.shared.limits.core(),
         );
+        gate.set_unlinked(unlinked);
+        // A device whose link ended hears it at once: with no invitation
+        // open it has no proof to bring.
+        let ended = inner
+            .links
+            .as_ref()
+            .is_some_and(|l| l.ended.contains(&peer));
+        if let (Some(code), true, false) = (unlinked, ended, arrival.invited) {
+            if matches!(gate.state(), GateState::AwaitingJoinProof { .. }) {
+                gate.close(code);
+            }
+        }
         // The fence at gate registration: a handshake that finished
         // after the fence was set is closed here, whenever its
         // listener let it in. Control (tests only): the listener's
@@ -3681,8 +3811,10 @@ impl<F: CodeExchangeFactory> HostRole<F> {
         let mut guard = lock(&self.shared);
         let inner = &mut *guard;
         // An account phone allowed or blocked while it waited is told so.
+        let unlinked = inner.unlinked(&self.peer);
         if let Some(gate) = inner.gates.get_mut(&self.conn) {
             gate.refresh_refusal(&inner.grants, now);
+            gate.set_unlinked(unlinked);
         }
         // The join-proof wait first: a proof that arrives after it is
         // refused even if the ticker has not run yet.
@@ -3797,8 +3929,8 @@ where
             };
         }
         let verdict = self.check_locked(traffic, message);
-        if verdict == Verdict::Close(ErrorCode::RouteNotAllowed) {
-            lock(&self.shared).note_refusal(self.conn, ErrorCode::RouteNotAllowed);
+        if let Verdict::Close(code) = verdict {
+            lock(&self.shared).note_refusal(self.conn, code);
         }
         if verdict == Verdict::Allow && matches!(traffic, Traffic::Stream) {
             self.caller_opened = true;
@@ -4031,11 +4163,13 @@ where
             out.close = Some(ErrorCode::InvitationInvalid);
             return;
         }
-        if let Some(code) = inner
-            .gates
-            .get_mut(&self.conn)
-            .and_then(|g| g.on_timeout(mono))
-        {
+        let unlinked = inner.unlinked(&self.peer);
+        let code = inner.gates.get_mut(&self.conn).and_then(|g| {
+            g.set_unlinked(unlinked);
+            g.on_timeout(mono)
+        });
+        if let Some(code) = code {
+            inner.note_refusal(self.conn, code);
             out.close = Some(code);
         }
     }

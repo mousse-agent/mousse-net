@@ -309,6 +309,7 @@ fn setup_case(tag: &str, case: Case) -> Fx {
         format!("{port}={class}")
     });
     if remove_grant {
+        also_knows(&mut a, &b_id);
         let list = a.call("grants.list", json!({}));
         let grant = list["grants"]
             .as_array()

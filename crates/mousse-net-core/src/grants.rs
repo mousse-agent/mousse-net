@@ -1085,9 +1085,46 @@ impl GrantTable {
         lifted
     }
 
+    /// Whether the identity holds any grant here, one still pairing and an
+    /// expired one included, or waits for the owner's Allow.
+    pub fn holds_any(&self, identity: &IdentityPublicKey) -> bool {
+        self.by_identity.contains_key(identity)
+            || self.provisional_by_identity.contains_key(identity)
+            || self.is_account_pending(identity)
+    }
+
     /// Whether the identity is denied.
     pub fn is_denied(&self, identity: &IdentityPublicKey) -> bool {
         self.denials.contains_key(identity)
+    }
+
+    /// Whether the identity may not pair with an invitation made at
+    /// `opened`: it was denied then or later. An owner who invites a device
+    /// denied before wants it back: the pairing lifts the older denial
+    /// ([`GrantTable::lift_older_denial`]).
+    pub fn is_denied_since(&self, identity: &IdentityPublicKey, opened: UnixTime) -> bool {
+        // Must-fail controls (tests only): an old denial blocks a new
+        // invitation, and any invitation lifts any denial.
+        if cfg!(mousse_control = "old-block-refuses-pairing") {
+            return self.is_denied(identity);
+        }
+        if cfg!(mousse_control = "any-invitation-lifts-block") {
+            return false;
+        }
+        self.denials.get(identity).is_some_and(|at| *at >= opened)
+    }
+
+    /// The identity pairs with an invitation made at `opened`: a denial
+    /// from before it is lifted.
+    pub(crate) fn lift_older_denial(
+        &mut self,
+        identity: &IdentityPublicKey,
+        opened: UnixTime,
+        now: UnixTime,
+    ) {
+        if self.is_denied(identity) && !self.is_denied_since(identity, opened) {
+            self.undeny(identity, now);
+        }
     }
 
     /// The identity's live grants at `now` (present, not expired, not

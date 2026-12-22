@@ -74,7 +74,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use super::{error, failures, Shared};
+use super::{ending, error, failures, Shared};
 use crate::applog;
 
 /// Whether a route a peer supplied (a ticket hint or a pairback route) may
@@ -937,6 +937,10 @@ pub struct Keep {
     locks: Mutex<HashMap<IdentityPublicKey, Arc<tokio::sync::Mutex<()>>>>,
     kicks: mpsc::UnboundedSender<Kick>,
     callbacks_changed: tokio::sync::Notify,
+    /// The hosts this computer is pairing with ([`Keep::pairing`]), and how
+    /// many times over.
+    pairings: Mutex<HashMap<IdentityPublicKey, usize>>,
+    pairing_began: tokio::sync::Notify,
     /// Per host: how its dials ended.
     ends: Mutex<HashMap<IdentityPublicKey, Ended>>,
     /// Where the keeper is with each host, as `peers.list` shows it.
@@ -983,6 +987,8 @@ impl Keep {
                 locks: Mutex::default(),
                 kicks,
                 callbacks_changed: tokio::sync::Notify::new(),
+                pairings: Mutex::default(),
+                pairing_began: tokio::sync::Notify::new(),
                 ends: Mutex::default(),
                 states: Mutex::default(),
             },
@@ -1034,6 +1040,52 @@ impl Keep {
     pub(super) fn owner_changed(&self, pin: IdentityPublicKey) {
         self.callbacks_changed.notify_waiters();
         self.kick(Kick::Reset(Some(pin)));
+    }
+
+    fn pairings(&self) -> std::sync::MutexGuard<'_, HashMap<IdentityPublicKey, usize>> {
+        self.pairings.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a pairing with `pin` is under way.
+    pub(super) fn is_pairing(&self, pin: &IdentityPublicKey) -> bool {
+        // Must-fail control (tests only): the dials go on beside it.
+        self.pairings().contains_key(pin) && !cfg!(mousse_control = "dials-over-pairing")
+    }
+
+    /// A pairing with `pin` began: until [`Keep::pairing_over`] nothing
+    /// else dials it, and a dial that is out ends. A device keeps one new
+    /// path to a host at a time, so a dial would take the pairing's place;
+    /// and a host that does not know this device any more leaves each dial
+    /// waiting for the proof of a pairing.
+    pub(super) fn pairing(&self, pin: IdentityPublicKey) {
+        *self.pairings().entry(pin).or_default() += 1;
+        self.pairing_began.notify_waiters();
+    }
+
+    /// The pairing with `pin` ended, either way.
+    pub(super) fn pairing_over(&self, pin: IdentityPublicKey) {
+        let mut pairings = self.pairings();
+        if let Some(n) = pairings.get_mut(&pin) {
+            *n -= 1;
+            if *n == 0 {
+                pairings.remove(&pin);
+            }
+        }
+        drop(pairings);
+        self.kick(Kick::Reset(Some(pin)));
+    }
+
+    /// Once a pairing with `pin` is under way.
+    async fn until_pairing(&self, pin: &IdentityPublicKey) {
+        loop {
+            let began = self.pairing_began.notified();
+            tokio::pin!(began);
+            began.as_mut().enable();
+            if self.is_pairing(pin) {
+                return;
+            }
+            began.await;
+        }
     }
 
     /// Queue work for the keeper, including the first hello before it runs.
@@ -1333,14 +1385,23 @@ pub async fn dial(
     };
     let from = current_outbound(shared, &pin);
     shared.failures.begin(&pin);
-    let (conn, used) = match reach(shared, &record).await {
+    let endpoint = shared.engine.account().and_then(|a| a.endpoint_of(&pin));
+    let reached = tokio::select! {
+        biased;
+        () = shared.keep.until_pairing(&pin) => {
+            let e = NetError::Refused("a pairing with the device is under way".into());
+            return Err(DialError::Failed(Failure::of(&e, DialEnd::Callback)));
+        }
+        reached = reach(shared, &record) => reached,
+    };
+    let (conn, used) = match reached {
         Ok(reached) => {
             shared.keep.note_end(pin, route_gen, None);
             reached
         }
         Err(e) => {
             crate::peer::crash_point("dial-failed");
-            return Err(dial_ended(shared, &pin, &record, route_gen, &e));
+            return Err(dial_ended(shared, &pin, &record, route_gen, endpoint, &e));
         }
     };
     let conn_id = conn.conn_id();
@@ -1367,12 +1428,26 @@ pub async fn dial(
 /// The dial of the device of `record` failed with `e`: what is kept and
 /// told of it.
 fn dial_ended(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     pin: &IdentityPublicKey,
     record: &PeerStateRecord,
     route_gen: u64,
+    endpoint: Option<[u8; 16]>,
     e: &NetError,
 ) -> DialError {
+    // The device says that nothing links the two any more. That is about
+    // the pairing and the membership this computer knew when it called.
+    if let Some(code) = ending::over(e) {
+        if code == mousse_net_core::ErrorCode::SignedOut {
+            if let (Some(account), Some(endpoint)) = (shared.engine.account(), endpoint) {
+                account.note_left(&shared.engine, pin, endpoint);
+            }
+        }
+        // Must-fail control (tests only): this side keeps its half.
+        if !cfg!(mousse_control = "end-not-heard") {
+            ending::heard(shared, pin, (record.peer_gen, record.grant));
+        }
+    }
     let now = match find_peer(shared, pin) {
         Ok(now) => now,
         Err(gone) => return gone,
@@ -1393,7 +1468,15 @@ fn dial_ended(
     } else {
         DialEnd::Failed
     };
-    let failure = failures::failure(shared, &now, pin, e, end);
+    let mut failure = failures::failure(shared, &now, pin, e, end);
+    // The Mousse ID links the two, so nothing ended: the device has only
+    // not heard of this computer yet.
+    if ending::over(e) == Some(mousse_net_core::ErrorCode::NotPaired) && !now.is_paired() {
+        failure.why = "not_authorized".into();
+        failure.reason =
+            "the other device does not know this one from the Mousse ID yet; it is tried again"
+                .into();
+    }
     if end == DialEnd::Refused && !matches!(e, NetError::Ssh { .. }) {
         failures::note_refused(shared, pin, record.peer_gen, &failure);
     }
@@ -1575,7 +1658,7 @@ pub(crate) enum DialState {
 pub(crate) enum DialEnd {
     /// It found a path, or one was up already.
     Up,
-    /// A ready inbound callback displaced the dial.
+    /// A ready inbound callback, or a pairing, displaced the dial.
     Callback,
     /// The host refused this device ([`refused`]).
     Refused,
@@ -1789,7 +1872,7 @@ fn refused(e: &NetError, shared: &Shared, pin: &IdentityPublicKey) -> bool {
     // change when the other computer becomes ready.
     matches!(
         crate::peer::reason_of(e).as_str(),
-        "not_authorized" | "grant_revoked"
+        "not_authorized" | "grant_revoked" | "not_paired" | "signed_out"
     ) && !account_link(shared, pin)
 }
 
@@ -1843,7 +1926,8 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
                 if state.due().is_none_or(|due| now < due) {
                     continue;
                 }
-                let has_path = !outbound(&shared, &pin).is_empty()
+                let has_path = shared.keep.is_pairing(&pin)
+                    || !outbound(&shared, &pin).is_empty()
                     || callback_ready(&shared, &super::lock(&shared.core), &pin);
                 let (state, action) =
                     state.step(DialEvent::Look { has_path }, now, waits, attempts + 1);
@@ -1863,6 +1947,10 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
                             } else {
                                 // Paused or forgotten meanwhile: nothing to report.
                                 match result {
+                                    // A pairing took its place.
+                                    Err(DialError::Failed(f)) if f.end == DialEnd::Callback => {
+                                        Ok(DialEnd::Callback)
+                                    }
                                     Err(DialError::Failed(f)) => Err(f),
                                     // Dialled again at once, as a new pairing.
                                     Err(DialError::Stale) => Ok(DialEnd::Callback),

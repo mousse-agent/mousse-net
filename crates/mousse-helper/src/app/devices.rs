@@ -34,6 +34,10 @@
 //!   pairing goes over it. Live traffic moves off it.
 //! - **`peer.route.use_offered {identity, destination}`**, **`peer.route.choose
 //!   {identity, destination}`** ([`path_choice`]).
+//! - **`peer.routes.device {identity, routes}`** → `{changed, route_gen}`:
+//!   every address the device says it has now (`tcp` or `wss`), in place of
+//!   those it said before. They are in use at once, listed with `source:
+//!   "device"`. What the owner typed, removed or disabled stands.
 //! - **`peer.set_ways {identity, ways, policy_gen?}`** → `{ways,
 //!   policy_gen}`: the ways the device may use, for both directions. An
 //!   empty list turns every way off and keeps the pairing.
@@ -41,6 +45,12 @@
 //!   in both directions. Written down first, so a stop part way is finished
 //!   at the next start. A device the account links too stays, under the
 //!   account; `block` keeps it out whatever links it.
+//! - **`plus.device.remove {identity}`** → `{removed, state, device,
+//!   account?}`: the device goes, whatever links it: its pairing here, and
+//!   its place on the Mousse ID, so every computer drops it. `state` is
+//!   `done`, or `waiting` while the device (`device`) or the Mousse ID
+//!   (`account`) has not confirmed yet; both are told until they do. Works
+//!   without a Mousse ID too. This computer itself is `own_device`.
 //! - **`peer.forget {identity}`** → `{forgotten}`: this computer stops
 //!   dialling the device. What lets the device in stays.
 //! - **`peer.replace {old, new}`** → `{replaced}`: `new` is the same
@@ -62,7 +72,7 @@ use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::route_select::{Way, WaySet};
 use mousse_net_core::ErrorCode;
 use mousse_net_io::peer_state::{
-    AddRouteRequest, ForgetFence, PairedPeer, PairedRoute, PeerStateError, PeerStateLock,
+    AddRouteRequest, EndedBy, ForgetFence, PairedPeer, PairedRoute, PeerStateError, PeerStateLock,
     PeerStateRecord, PeerStateStore, RouteEntry, RouteOpOutcome, RouteSource, RouteStatus,
     SshRouteBinding, UnpairEffects,
 };
@@ -72,11 +82,12 @@ use mousse_net_io::{Connection, NetError, Search};
 use serde_json::{json, Map, Value};
 
 use super::paths::{DialState, Kick, QUIC_ROUTE};
-use super::{error, failures, lock, path_choice, paths, recheck, relay, select, Shared};
+use super::{ending, error, failures, lock, path_choice, paths, recheck, relay, select, Shared};
 use crate::applog;
+use crate::limits::ms;
 
 /// The requests this module answers.
-pub(super) const OPS: [&str; 12] = [
+pub(super) const OPS: [&str; 14] = [
     "peers.list",
     "peer.active.select",
     "peer.routes.refresh",
@@ -89,7 +100,12 @@ pub(super) const OPS: [&str; 12] = [
     "peer.route.remove",
     "peer.route.use_offered",
     "peer.route.choose",
+    "peer.routes.device",
+    "plus.device.remove",
 ];
+
+/// Most addresses a device says it has.
+const DEVICE_ROUTES_MAX: usize = 32;
 
 /// Longest `op_id`.
 const OP_ID_MAX: usize = 128;
@@ -156,7 +172,21 @@ pub(super) fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: Map<Str
         }
         "peer.add" => add_device(shared, &id, &map),
         "peer.forget" => forget(shared, &id, &map),
-        "peer.unpair" => unpair(shared, &id, &map),
+        "peer.unpair" => {
+            // Ended here before anything else is read; how the other side
+            // took it follows in the reply.
+            let done = unpair(shared, &id, &map);
+            let pin = read_pin(&id, op, &map);
+            let (Ok(mut reply), Ok(pin)) = (done.clone(), pin) else {
+                return shared.event(done.unwrap_or_else(|e| e));
+            };
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                reply["state"] = json!(ending::settled(&shared, &pin).await);
+                shared.event(reply);
+            });
+            return;
+        }
         "peer.replace" => replace(shared, &id, &map),
         "peer.set_ways" => set_ways(shared, &id, &map),
         "peer.route.add" => {
@@ -169,6 +199,15 @@ pub(super) fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: Map<Str
         }
         "peer.route.remove" => remove_route(shared, &id, &map),
         "peer.route.use_offered" => use_offered(shared, &id, &map),
+        "peer.routes.device" => device_routes(shared, &id, &map),
+        "plus.device.remove" => {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                let done = remove_device(&shared, &id, &map).await;
+                shared.event(done.unwrap_or_else(|e| e));
+            });
+            return;
+        }
         "peer.route.choose" => {
             tokio::spawn(path_choice::choose_op(shared.clone(), id, map));
             return;
@@ -283,7 +322,8 @@ fn list(shared: &Arc<Shared>, id: &Value) -> Result<Value, Value> {
         .filter(|r| r.is_listed())
         .filter_map(|r| Some(peer_json(shared, r, &r.pin().ok()?)))
         .collect();
-    Ok(json!({"re": id, "peers": peers}))
+    let ended = ending::waiting(&records);
+    Ok(json!({"re": id, "peers": peers, "ended": ended}))
 }
 
 fn peer_json(shared: &Shared, record: &PeerStateRecord, pin: &IdentityPublicKey) -> Value {
@@ -682,6 +722,7 @@ async fn add_device_over_ssh(
         .binding(fields)
         .map_err(|e| error(id, e.error, e.reason))?;
     let destination = crate::ssh::address(&binding.route_id);
+    let _pairing = ending::before_pairing(shared, &pin).await;
     let gen = shared.peer_gen(&pin);
     let bound = Bound::to(shared, &binding).map_err(|e| error(id, e.error, e.reason))?;
     let route =
@@ -1336,6 +1377,47 @@ fn use_offered(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Re
     Ok(added_json(id, &record, destination, false))
 }
 
+/// `peer.routes.device`: the addresses the device says it has now.
+fn device_routes(
+    shared: &Arc<Shared>,
+    id: &Value,
+    map: &Map<String, Value>,
+) -> Result<Value, Value> {
+    let op = "peer.routes.device";
+    only_fields(id, op, map, &["identity", "routes"])?;
+    let pin = read_pin(id, op, map)?;
+    if !matches!(map.get("routes"), Some(Value::Array(list)) if list.len() <= DEVICE_ROUTES_MAX) {
+        return Err(error(
+            id,
+            "bad_request",
+            format!("{op} needs routes (a list of at most {DEVICE_ROUTES_MAX} addresses)"),
+        ));
+    }
+    let policy = shared.caller.addr_policy();
+    let said: Vec<(String, Way)> = paths::parse_offered(policy, map.get("routes"))
+        .map_err(|e| error(id, "bad_route", e))?
+        .into_iter()
+        .filter_map(|text| {
+            let way = crate::peer::route_way(policy, &LocalRoute::parse(&text).ok()?);
+            Some((text, way))
+        })
+        .collect();
+    let (record, changed) = shared
+        .peers()
+        .locked(|held| held.set_device_routes(&hex(pin.as_bytes()), &said))
+        .map_err(|e| state_error(id, e))?;
+    if changed {
+        crate::peer::crash_point("device-routes-saved");
+        paths::routes_changed(shared, &pin);
+        shared.keep.kick(Kick::Reset(Some(pin)));
+        // What is up stays up, and moves if one of these is better.
+        if let Some(from) = paths::current_outbound(shared, &pin) {
+            select::start(shared, pin, from, shared.peer_gen(&pin));
+        }
+    }
+    Ok(json!({"re": id, "changed": changed, "route_gen": record.route_gen}))
+}
+
 // ---------------------------------------------------------------------------
 // Ways
 
@@ -1426,6 +1508,9 @@ fn close_outbound(
 struct Ending<'a> {
     shared: &'a Arc<Shared>,
     pin: IdentityPublicKey,
+    /// Who ended it. A device that ended it itself, or a removal finished
+    /// for one that did, stops no join: it is a new pairing's.
+    by: EndedBy,
     /// The tickets of the completion records dropped.
     tickets: Vec<[u8; 32]>,
 }
@@ -1467,6 +1552,11 @@ impl UnpairEffects for Ending<'_> {
         _peer_gen: u64,
     ) -> Result<(), String> {
         crate::peer::crash_point("unpair-intended");
+        if self.by == EndedBy::Device {
+            self.shared.select.forget(&self.pin);
+            self.shared.failures.forget(&self.pin);
+            return Ok(());
+        }
         self.fence();
         self.drop_records(held, identity).map_err(|e| e.to_string())
     }
@@ -1481,15 +1571,16 @@ impl UnpairEffects for Ending<'_> {
         crate::peer::crash_point("unpair-fenced");
         // Under the account the two stay linked, and only what the pairing
         // brought goes.
-        let linked = !block
-            && held
-                .get(identity)
-                .map_err(|e| e.to_string())?
-                .is_some_and(|r| r.account);
+        let record = held.get(identity).map_err(|e| e.to_string())?;
+        let linked = !block && record.as_ref().is_some_and(|r| r.account);
         close_outbound(self.shared, &self.pin, ErrorCode::Cancelled, |entry| {
             !linked || entry.account.is_none()
         });
-        relay::forget_peer(self.shared, &self.pin, linked);
+        // What the relays need of it stays until it was told.
+        let to_tell = self.by == EndedBy::Here && record.is_some_and(|r| r.paired);
+        if linked || !to_tell {
+            relay::forget_peer(self.shared, &self.pin, linked);
+        }
         Ok(())
     }
 
@@ -1497,9 +1588,16 @@ impl UnpairEffects for Ending<'_> {
         &mut self,
         _held: &PeerStateLock<'_>,
         _identity: &str,
-        _local_grant_id: Option<u64>,
+        local_grant_id: Option<u64>,
     ) -> Result<(), String> {
         crate::peer::crash_point("unpair-closed");
+        // Ids only grow: a later one is a new pairing's. Must-fail control
+        // (tests only): a removal finished late takes that one too.
+        let last = if cfg!(mousse_control = "late-removal-takes-new-grant") {
+            u64::MAX
+        } else {
+            local_grant_id.unwrap_or(0)
+        };
         let grants: Vec<GrantId> = self
             .shared
             .host
@@ -1507,7 +1605,11 @@ impl UnpairEffects for Ending<'_> {
             .iter()
             .filter(|g| g.identity == self.pin && g.source == GrantSource::Local)
             .map(|g| g.id)
+            .filter(|id| id.0 <= last)
             .collect();
+        if self.by == EndedBy::Device {
+            self.shared.host.keep_pairing_open(&self.pin);
+        }
         for grant in grants {
             self.shared
                 .removal
@@ -1544,14 +1646,19 @@ impl ForgetFence for Ending<'_> {
 /// Finish the unpair written down for `pin`. A failure leaves it written
 /// down: the device stays unlisted and undialled, and the next try, or the
 /// next start, goes on from there.
-fn finish_unpair(
+pub(super) fn finish_unpair(
     shared: &Arc<Shared>,
     pin: IdentityPublicKey,
     before: Option<&PeerStateRecord>,
 ) -> Result<PeerStateRecord, String> {
+    let by = shared
+        .record(&pin)
+        .and_then(|r| r.unpair_intent)
+        .map_or(EndedBy::Here, |i| i.by);
     let mut ending = Ending {
         shared,
         pin,
+        by,
         tickets: Vec::new(),
     };
     let done = shared.peers().change(|store| {
@@ -1591,6 +1698,18 @@ fn unpair(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Result<
     only_fields(id, op, map, &["identity", "block"])?;
     let pin = read_pin(id, op, map)?;
     let block = flag(id, op, map, "block")?;
+    let known = end_device(shared, id, pin, block)?;
+    Ok(json!({"re": id, "unpaired": known}))
+}
+
+/// End the pairing with `pin` in both directions, written down first.
+/// `false`: there was none. An error is the reply to `id`.
+fn end_device(
+    shared: &Arc<Shared>,
+    id: &Value,
+    pin: IdentityPublicKey,
+    block: bool,
+) -> Result<bool, Value> {
     let identity = hex(pin.as_bytes());
     let before = shared
         .peers()
@@ -1602,8 +1721,7 @@ fn unpair(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Result<
         .is_some_and(|r| r.is_linked() || r.unpair_intent.is_some());
     if !known && !block {
         // Nothing to end; a join under way must still not bring it back.
-        return forget(shared, id, &identity_only(&identity))
-            .map(|_| json!({"re": id, "unpaired": false}));
+        return forget(shared, id, &identity_only(&identity)).map(|_| false);
     }
     if before.is_none() {
         // Blocked without ever being a device: the record is only its floor.
@@ -1611,10 +1729,14 @@ fn unpair(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Result<
     }
     shared
         .peers()
-        .change(|store| store.begin_unpair(&identity, None, block, crate::peer::now_secs()))
+        .locked(|held| {
+            // Which grant it is about is read from the host, not remembered.
+            shared.peers().settle_held(held)?;
+            held.intend_unpair(&identity, block, crate::peer::now_secs())
+        })
         .map_err(|e| state_error(id, e))?;
     match finish_unpair(shared, pin, before.as_ref()) {
-        Ok(_) => Ok(json!({"re": id, "unpaired": known})),
+        Ok(_) => Ok(known),
         Err(e) => {
             applog::line(format!("removing a device stopped part way: {e}"));
             Err(error(
@@ -1624,6 +1746,61 @@ fn unpair(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Result<
             ))
         }
     }
+}
+
+/// `plus.device.remove`: the device goes from this computer and, when it is
+/// on the same Mousse ID, off the Mousse ID, so from every computer of it.
+/// Both end here before anything is answered; what others have to hear is
+/// sent until they confirm.
+async fn remove_device(
+    shared: &Arc<Shared>,
+    id: &Value,
+    map: &Map<String, Value>,
+) -> Result<Value, Value> {
+    let op = "plus.device.remove";
+    only_fields(id, op, map, &["identity"])?;
+    let pin = read_pin(id, op, map)?;
+    if pin == shared.engine.host.identity() {
+        return Err(error(
+            id,
+            "own_device",
+            "this is this computer: sign out here instead",
+        ));
+    }
+    let account = shared.engine.account();
+    let listed = match account {
+        Some(account) => account.remove_device(&shared.engine, &pin).map_err(|e| {
+            applog::line(format!("taking a device off the Mousse ID: {e}"));
+            error(
+                id,
+                "store_failed",
+                "the device could not be removed: saving failed",
+            )
+        })?,
+        None => false,
+    };
+    let known = end_device(shared, id, pin, false)?;
+    if let Some(account) = account {
+        account.unpaired(&pin);
+    }
+    let wait = ms(shared.limits.end_reply_wait_ms());
+    let (device, off) = tokio::join!(ending::settled(shared, &pin), async {
+        match account {
+            Some(account) => account.removal_confirmed(&pin, wait).await,
+            None => true,
+        }
+    });
+    let state = |done: bool| if done { "done" } else { "waiting" };
+    let mut reply = json!({
+        "re": id,
+        "removed": listed || known,
+        "state": state(device == "done" && off),
+        "device": device,
+    });
+    if listed || !off {
+        reply["account"] = json!(state(off));
+    }
+    Ok(reply)
 }
 
 fn identity_only(identity: &str) -> Map<String, Value> {
@@ -1643,15 +1820,18 @@ pub(super) fn forget(
     let mut ending = Ending {
         shared,
         pin,
+        by: EndedBy::Here,
         tickets: Vec::new(),
     };
-    let done = shared
-        .peers()
-        .change(|store: &PeerStateStore| store.forget_peer(&identity, &mut ending));
+    let done = shared.peers().change(|store: &PeerStateStore| {
+        store.forget_peer(&identity, crate::peer::now_secs(), &mut ending)
+    });
     ending.settle();
     let done = done.map_err(|e| state_error(id, e))?;
     crate::peer::crash_point("peer-forgotten");
-    relay::forget_peer(shared, &pin, paths::account_link(shared, &pin));
+    if shared.record(&pin).is_none_or(|r| r.to_tell().is_none()) {
+        relay::forget_peer(shared, &pin, paths::account_link(shared, &pin));
+    }
     close_outbound(shared, &pin, ErrorCode::Cancelled, |_| true);
     ended(shared, &pin);
     if let (Some(before), Some(now)) = (&before, shared.record(&pin)) {
@@ -1743,6 +1923,15 @@ pub(super) fn recover(shared: &Arc<Shared>) {
             }
         }
         Err(e) => logged("reading peers.json", &e),
+    }
+    // Taken off the Mousse ID here, and stopped before the pairing ended.
+    if let Some(account) = shared.engine.account() {
+        for pin in account.to_unpair() {
+            match end_device(shared, &Value::Null, pin, false) {
+                Ok(_) => account.unpaired(&pin),
+                Err(e) => logged("finishing a removal", &e["reason"]),
+            }
+        }
     }
     let dir = &shared.info.state_dir;
     let stale = Some((

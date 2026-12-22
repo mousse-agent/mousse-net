@@ -1,0 +1,557 @@
+//! The end of a pairing reaches the other device.
+//!
+//! - **Ended here** (`peer.unpair`, `plus.device.remove`, a grant removed
+//!   or run out with nothing else pairing the two). The record keeps what
+//!   telling the device takes
+//!   ([`EndedLink`](mousse_net_io::peer_state::EndedLink)) until the device
+//!   is known to know: it answered a `mousse-ended` stream, or it says
+//!   itself that nothing links the two (`NOT_PAIRED`, `SIGNED_OUT`).
+//!   [`run`] calls it, at once and then less and less often, also after a
+//!   restart. A device this computer cannot call hears it when it calls:
+//!   the host refuses it with `NOT_PAIRED`.
+//! - **Ended there** ([`heard`]). The device said so on a call of its own
+//!   ([`serve`]) or refused one of this computer's. Its record goes, unless
+//!   the two paired again since the word was asked for.
+//! - One direction turned off is not an end: the device is refused with
+//!   `NOT_AUTHORIZED`, and both keep the other.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use mousse_net_core::identity::IdentityPublicKey;
+use mousse_net_core::mux::PriorityClass;
+use mousse_net_core::ErrorCode;
+use mousse_net_io::peer_state::PeerStateRecord;
+use mousse_net_io::store::{hex, short_id};
+use mousse_net_io::{CloseReason, Connection, MuxStream, NetError};
+use serde_json::{json, Value};
+use tokio::sync::{watch, Notify};
+use tokio::time::Instant;
+
+use super::{devices, lock, paths, relay, Shared};
+use crate::applog;
+use crate::engine::stream::{self, MessageReader};
+use crate::limits::ms;
+
+/// The label of the stream that says a pairing ended.
+pub const ENDED_LABEL: &str = "mousse-ended";
+
+/// The wire minor that brought it (`spec/wire.md` section 2).
+const ENDED_MIN_MINOR: u64 = 7;
+
+/// How long a device that was refused as not paired any more is still
+/// known here: should it have stopped before it wrote that down, it hears
+/// it again.
+const KEPT_ONCE_TOLD_SECS: u64 = 86_400;
+
+/// How long to wait for the reason a connection ended, once its stream did.
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
+
+/// How long a pairing waits for a call to the device to let go.
+const LET_GO: Duration = Duration::from_secs(1);
+
+/// A device to tell: when next, and how long to wait after that.
+struct Due {
+    at: Instant,
+    wait: Duration,
+    /// The call under way.
+    task: Option<tokio::task::AbortHandle>,
+}
+
+pub(super) struct State {
+    due: Mutex<HashMap<IdentityPublicKey, Due>>,
+    wake: Notify,
+    /// Counts the ends that got through.
+    through: watch::Sender<u64>,
+    /// When this computer last called a device again because it called in
+    /// and was refused.
+    called_back: Mutex<HashMap<IdentityPublicKey, Instant>>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            due: Mutex::default(),
+            wake: Notify::new(),
+            through: watch::Sender::new(0),
+            called_back: Mutex::default(),
+        }
+    }
+}
+
+impl State {
+    fn due(&self) -> std::sync::MutexGuard<'_, HashMap<IdentityPublicKey, Due>> {
+        self.due.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Look at what is to be told again.
+    pub(super) fn look(&self) {
+        self.wake.notify_one();
+    }
+
+    /// `pin` is there now, or was only just removed: tell it at once.
+    pub(super) fn now(&self, pin: &IdentityPublicKey) {
+        self.due().retain(|p, d| p != pin || d.task.is_some());
+        self.look();
+    }
+}
+
+fn first_wait(shared: &Shared) -> Duration {
+    ms(shared.limits.end_retry_first_ms())
+}
+
+/// What still has to be told, or finished, for the device of `record`.
+fn pending(record: &PeerStateRecord) -> bool {
+    record.unpair_intent.is_some() || record.ended.is_some()
+}
+
+/// The task: runs while the helper runs.
+pub(super) async fn run(shared: Arc<Shared>) {
+    loop {
+        let next = if shared.removal.is_paused() {
+            Some(Instant::now() + first_wait(&shared))
+        } else {
+            round(&shared)
+        };
+        tokio::select! {
+            () = shared.ending.wake.notified() => {}
+            () = async {
+                match next {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
+        }
+    }
+}
+
+/// Start what is due; when to look again.
+fn round(shared: &Arc<Shared>) -> Option<Instant> {
+    let records = match shared.peers().store().load() {
+        Ok(records) => records,
+        Err(e) => {
+            applog::line(format!("reading peers.json failed: {e}"));
+            return Some(Instant::now() + first_wait(shared));
+        }
+    };
+    let now = Instant::now();
+    let mut next: Option<Instant> = None;
+    let mut waiting = Vec::new();
+    for record in records.into_iter().filter(pending) {
+        let Ok(pin) = record.pin() else { continue };
+        waiting.push(pin);
+        // Looked at again once the pairing is over.
+        if shared.keep.is_pairing(&pin) {
+            continue;
+        }
+        let mut due = shared.ending.due();
+        let entry = due.entry(pin).or_insert(Due {
+            at: now,
+            wait: first_wait(shared),
+            task: None,
+        });
+        if entry.task.is_some() {
+            continue;
+        }
+        if entry.at <= now {
+            let task = tokio::spawn(attempt(shared.clone(), pin, record));
+            entry.task = Some(task.abort_handle());
+            continue;
+        }
+        let at = entry.at;
+        next = Some(next.map_or(at, |n| n.min(at)));
+    }
+    shared
+        .ending
+        .due()
+        .retain(|pin, d| d.task.is_some() || waiting.contains(pin));
+    next
+}
+
+/// One try for `record`, and when the next one is due.
+async fn attempt(shared: Arc<Shared>, pin: IdentityPublicKey, record: PeerStateRecord) {
+    let through = if record.unpair_intent.is_some() {
+        // A removal that stopped part way (a full disk) is finished first.
+        let done = devices::finish_unpair(&shared, pin, Some(&record));
+        if let Err(e) = &done {
+            applog::line(format!("finishing a removal failed: {e}"));
+        }
+        // What it leaves to tell is due at once.
+        done.map(|_| Duration::ZERO).ok()
+    } else {
+        tell(&shared, &pin, &record).await.then_some(Duration::MAX)
+    };
+    {
+        let mut due = shared.ending.due();
+        if let Some(entry) = due.get_mut(&pin) {
+            entry.task = None;
+            match through {
+                Some(Duration::ZERO) => entry.at = Instant::now(),
+                Some(_) => {}
+                None => {
+                    let longest = ms(shared.limits.end_retry_max_ms());
+                    entry.at = Instant::now() + entry.wait;
+                    entry.wait = (entry.wait * 2).min(longest);
+                }
+            }
+        }
+    }
+    shared.ending.look();
+}
+
+/// Tell the device of `record` that its pairing with this computer ended.
+/// Whether nothing of it is left to tell.
+async fn tell(shared: &Arc<Shared>, pin: &IdentityPublicKey, record: &PeerStateRecord) -> bool {
+    let Some(ended) = &record.ended else {
+        return true;
+    };
+    let old = ended
+        .told_at
+        .is_some_and(|t| t.saturating_add(KEPT_ONCE_TOLD_SECS) <= crate::peer::now_secs());
+    if old {
+        return known(shared, pin, ended.at);
+    }
+    let told = if let Some(conn) = live(shared, pin) {
+        // The account still links the two: over what is up. A connection
+        // from before the pairing cannot end it: the next one can.
+        let told = say(shared, pin, ended.at, &conn).await;
+        if !told {
+            conn.close(ErrorCode::Cancelled);
+        }
+        told
+    } else if let Some(record) = record.to_tell() {
+        call(shared, pin, &record, ended.at).await
+    } else {
+        // It hears it when it calls, or once it is connected.
+        false
+    };
+    told && known(shared, pin, ended.at)
+}
+
+/// A connection to `pin` that is up and may carry an engine stream.
+fn live(shared: &Shared, pin: &IdentityPublicKey) -> Option<Arc<Connection>> {
+    lock(&shared.core)
+        .conns
+        .values()
+        .find(|e| {
+            e.identity == *pin
+                && (!e.inbound || e.caller_opened)
+                && !e.conn.is_closing()
+                && e.conn.supports_minor(ENDED_MIN_MINOR)
+        })
+        .map(|e| e.conn.clone())
+}
+
+/// Call the device once, over the routes it had when the pairing ended,
+/// only to tell it. Whether it knows.
+async fn call(
+    shared: &Arc<Shared>,
+    pin: &IdentityPublicKey,
+    record: &PeerStateRecord,
+    at: u64,
+) -> bool {
+    let Some(_turn) = shared.caller.try_path_turn(pin) else {
+        return false;
+    };
+    let reached = paths::reach(shared, record).await;
+    // Nothing of this call is about a device the app has.
+    shared.select.forget(pin);
+    shared.failures.forget(pin);
+    match reached {
+        Ok((conn, _)) => {
+            let told = say(shared, pin, at, &conn).await;
+            conn.close(ErrorCode::NoError);
+            told
+        }
+        Err(e) => {
+            applog::line(format!(
+                "telling {} that its pairing ended failed: {e}",
+                short_id(pin)
+            ));
+            over(&e).is_some()
+        }
+    }
+}
+
+/// Say it on `conn` and wait for the answer. Whether the device knows.
+async fn say(shared: &Shared, pin: &IdentityPublicKey, at: u64, conn: &Connection) -> bool {
+    if conn.hello_minor().await.is_none() || !conn.supports_minor(ENDED_MIN_MINOR) {
+        return false;
+    }
+    // Paired again while the call was out: there is nothing to say any more.
+    let still = shared
+        .record(pin)
+        .is_some_and(|r| r.ended.is_some_and(|e| e.at == at));
+    if !still {
+        return false;
+    }
+    let Ok(stream) = conn
+        .open_stream(PriorityClass::Interactive, ENDED_LABEL)
+        .await
+    else {
+        return false;
+    };
+    let (reader, writer) = stream.split();
+    if stream::write(&writer, &empty()).await.is_err() {
+        return false;
+    }
+    writer.finish();
+    let wait = ms(shared.limits.removal_answer_wait_ms());
+    match MessageReader::new(reader).next_within(wait).await {
+        Ok(Some(answer)) => answer == empty(),
+        // It heard it and took this computer's access away, which closed
+        // the connection before its answer got here: asked again it may
+        // not be reachable any more.
+        _ => {
+            let closed = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
+            matches!(
+                closed,
+                Ok(CloseReason::Peer(
+                    ErrorCode::GrantRevoked | ErrorCode::NotPaired | ErrorCode::SignedOut
+                ))
+            )
+        }
+    }
+}
+
+/// The whole message, both ways: an empty map.
+fn empty() -> Vec<u8> {
+    crate::plus::proto::map(Vec::new())
+}
+
+/// The device knows of the end at `at`: nothing of it is kept here.
+fn known(shared: &Arc<Shared>, pin: &IdentityPublicKey, at: u64) -> bool {
+    let identity = hex(pin.as_bytes());
+    crate::peer::crash_point("end-told");
+    let name = shared
+        .record(pin)
+        .and_then(|r| r.ended)
+        .and_then(|e| e.name)
+        .unwrap_or_default();
+    let done = shared.peers().locked(|held| held.end_known(&identity, at));
+    match done {
+        Ok(true) => {
+            relay::forget_peer(shared, pin, paths::account_link(shared, pin));
+            relay::refresh_allow(shared);
+            applog::line(format!("{} knows that its pairing ended", short_id(pin)));
+            shared.ending.through.send_modify(|n| *n += 1);
+            shared.event(json!({
+                "ev": "peer.ended",
+                "identity": identity,
+                "name": name,
+                "by": "here",
+            }));
+            true
+        }
+        // Paired again meanwhile, or known already.
+        Ok(false) => true,
+        Err(e) => {
+            applog::line(format!("keeping that a device was told failed: {e}"));
+            false
+        }
+    }
+}
+
+/// `done` once the device `pin` is known to know that its pairing ended,
+/// `waiting` when that takes longer than a reply should.
+pub(super) async fn settled(shared: &Shared, pin: &IdentityPublicKey) -> &'static str {
+    shared.ending.now(pin);
+    let mut through = shared.ending.through.subscribe();
+    let wait = ms(shared.limits.end_reply_wait_ms());
+    let told = || {
+        !shared.record(pin).is_some_and(|r| {
+            r.unpair_intent.is_some() || r.ended.is_some_and(|e| e.told_at.is_none())
+        })
+    };
+    let waited = tokio::time::timeout(wait, async {
+        while !told() {
+            if through.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+    if waited.await.is_ok() {
+        "done"
+    } else {
+        "waiting"
+    }
+}
+
+/// The ended pairings the devices do not know of yet, as `peers.list` shows
+/// them.
+pub(super) fn waiting(records: &[PeerStateRecord]) -> Vec<Value> {
+    records
+        .iter()
+        .filter_map(|r| {
+            let ended = r.ended.as_ref().filter(|e| e.told_at.is_none())?;
+            Some(json!({
+                "identity": r.identity,
+                "name": ended.name.as_deref().unwrap_or(""),
+                "at": ended.at,
+            }))
+        })
+        .collect()
+}
+
+/// A pairing with `pin` starts: a removal of it that stopped part way is
+/// finished, and until the returned guard is dropped nothing else calls it,
+/// neither to say that the last pairing ended nor to keep a path to it.
+pub(super) async fn before_pairing(shared: &Arc<Shared>, pin: &IdentityPublicKey) -> Pairing {
+    shared.keep.pairing(*pin);
+    let pairing = Pairing {
+        shared: shared.clone(),
+        pin: *pin,
+    };
+    if let Some(account) = shared.engine.account() {
+        account.unpaired(pin);
+    }
+    if let Some(record) = shared.record(pin).filter(|r| r.unpair_intent.is_some()) {
+        if let Err(e) = devices::finish_unpair(shared, *pin, Some(&record)) {
+            applog::line(format!("finishing a removal failed: {e}"));
+        }
+    }
+    if let Some(task) = shared.ending.due().remove(pin).and_then(|d| d.task) {
+        task.abort();
+    }
+    // The dial that was out has let go once its lock is free.
+    let lock = shared.keep.lock_for(*pin);
+    let _ = tokio::time::timeout(LET_GO, lock.lock()).await;
+    pairing
+}
+
+/// A pairing of this computer with `pin` under way ([`before_pairing`]).
+#[must_use]
+pub(super) struct Pairing {
+    shared: Arc<Shared>,
+    pin: IdentityPublicKey,
+}
+
+impl Drop for Pairing {
+    fn drop(&mut self) {
+        self.shared.keep.pairing_over(self.pin);
+        self.shared.ending.look();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The other side ended it
+
+/// Whether `e` is the device saying that nothing links the two any more,
+/// and which way.
+pub(super) fn over(e: &NetError) -> Option<ErrorCode> {
+    match e {
+        NetError::Closed(CloseReason::Peer(
+            code @ (ErrorCode::NotPaired | ErrorCode::SignedOut),
+        )) => Some(*code),
+        _ => None,
+    }
+}
+
+/// What a record says of its pairing when a call starts or a connection
+/// comes up: a word that arrives on it is about this pairing only.
+pub(super) type Seen = (u64, Option<u64>);
+
+/// The device `pin` ended the pairing `seen`: its record goes here too, and
+/// nobody is told. `true` once it is gone, or was before; `false` when it
+/// could not be written down, or the two paired again since `seen`.
+pub(super) fn heard(shared: &Arc<Shared>, pin: &IdentityPublicKey, seen: Seen) -> bool {
+    let identity = hex(pin.as_bytes());
+    let before = shared.record(pin);
+    let done = shared
+        .peers()
+        .locked(|held| held.intend_ended_by_peer(&identity, seen, crate::peer::now_secs()));
+    match done {
+        Ok(true) => {}
+        Ok(false) => return !shared.record(pin).is_some_and(|r| r.is_paired()),
+        Err(mousse_net_io::peer_state::PeerStateError::NoPeer) => return true,
+        Err(e) => {
+            applog::line(format!("ending a pairing the device ended failed: {e}"));
+            return false;
+        }
+    }
+    crate::peer::crash_point("end-heard");
+    applog::line(format!(
+        "{} ended its pairing with this computer",
+        short_id(pin)
+    ));
+    if let Err(e) = devices::finish_unpair(shared, *pin, before.as_ref()) {
+        // Written down: it is not listed any more, and finished later.
+        applog::line(format!("removing a device stopped part way: {e}"));
+    }
+    shared.event(json!({
+        "ev": "peer.ended",
+        "identity": identity,
+        "name": before.as_ref().map_or("", |r| r.shown_name()),
+        "by": "device",
+    }));
+    true
+}
+
+/// The device opened a [`ENDED_LABEL`] stream on a connection that came up
+/// while its record said `seen`: its pairing with this computer ended.
+/// Answered once this side has written it down.
+pub(super) async fn serve(
+    shared: Arc<Shared>,
+    pin: IdentityPublicKey,
+    seen: Option<Seen>,
+    stream: MuxStream,
+) {
+    let (reader, writer) = stream.split();
+    let wait = ms(shared.limits.removal_answer_wait_ms());
+    match MessageReader::new(reader).next_within(wait).await {
+        Ok(Some(message)) if message == empty() => {}
+        _ => return writer.reset(ErrorCode::ProtocolError),
+    }
+    // Must-fail control (tests only): it is answered, and nothing ends.
+    let done = cfg!(mousse_control = "end-not-heard")
+        || seen.is_none_or(|seen| heard(&shared, &pin, seen));
+    if !done {
+        return writer.reset(ErrorCode::InternalError);
+    }
+    if stream::write(&writer, &empty()).await.is_ok() {
+        writer.finish();
+    }
+}
+
+/// `identity` called and was refused with `code`.
+///
+/// - Not paired any more: it knows now, and it is there to be called.
+/// - Refused although this computer has it: it may have ended the pairing
+///   and not be able to say so, so this computer's own call, which may be
+///   parked after a refusal, is tried again.
+pub(super) fn refused(shared: &Arc<Shared>, identity: IdentityPublicKey, code: ErrorCode) {
+    let Some(record) = shared.record(&identity) else {
+        return;
+    };
+    if record.ended.as_ref().is_some_and(|e| e.told_at.is_none())
+        && matches!(code, ErrorCode::NotPaired | ErrorCode::SignedOut)
+    {
+        let done = shared
+            .peers()
+            .locked(|held| held.end_told(&record.identity, crate::peer::now_secs()));
+        if let Err(e) = done {
+            applog::line(format!("keeping that a device was told failed: {e}"));
+        }
+        shared.ending.through.send_modify(|n| *n += 1);
+        shared.ending.now(&identity);
+        return;
+    }
+    if !record.is_listed() || !paths::dialable(shared, &record, &identity) {
+        return;
+    }
+    let gap = ms(shared.limits.route_recheck_ms());
+    let mut called = shared
+        .ending
+        .called_back
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    called.retain(|_, at| now < *at + gap);
+    if called.contains_key(&identity) {
+        return;
+    }
+    called.insert(identity, now);
+    drop(called);
+    shared.keep.kick(paths::Kick::Reset(Some(identity)));
+}

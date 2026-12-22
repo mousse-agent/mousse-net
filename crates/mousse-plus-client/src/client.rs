@@ -296,6 +296,9 @@ struct PlusFile {
     revoked: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     rotate_key: bool,
+    /// The links ended here that Plus has not confirmed yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired: Vec<Retired>,
     #[serde(default)]
     link: Option<StoredLink>,
     /// The last link result the app should see (`approved`, `denied`,
@@ -323,6 +326,16 @@ struct PlusFile {
     /// The same for admission tokens, by `relay|registration key`.
     #[serde(default)]
     admission_requests: BTreeMap<String, String>,
+}
+
+/// A link ended here whose end Plus has not confirmed yet.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct Retired {
+    endpoint: String,
+    /// When its key was, or is to be, set aside ([`PlusKeyStore::set_aside`]).
+    at: u64,
+    /// The key was set aside.
+    aside: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -454,7 +467,11 @@ struct Refresh {
 
 struct RetiredLink {
     endpoint: [u8; 16],
-    key: Arc<dyn PlusSigner>,
+    /// When its key was set aside.
+    at: u64,
+    /// The key, when this run ended the link; after a restart it is read
+    /// from where it was set aside.
+    key: Option<Arc<dyn PlusSigner>>,
 }
 
 /// What loading the Plus key found.
@@ -483,6 +500,12 @@ pub trait PlusKeyStore: Send + Sync {
     fn create(&self, fresh: bool) -> Result<Arc<dyn PlusSigner>, String>;
     /// Set a lost key aside at `now` (Unix seconds).
     fn set_aside(&self, now: u64) -> Result<(), String>;
+    /// The key set aside at `at`. A store that keeps none (the default)
+    /// ends a sign-out Plus did not hear of when the client closes.
+    fn load_aside(&self, at: u64) -> KeyLoad {
+        let _ = at;
+        KeyLoad::None
+    }
 }
 
 /// One endpoint's Plus client.
@@ -495,7 +518,8 @@ pub struct Plus {
     settings: Settings,
     log: Log,
     link: watch::Sender<Link>,
-    cleanup: Mutex<Option<tokio::task::AbortHandle>>,
+    /// The tasks telling Plus about links ended here, by endpoint.
+    cleanup: Mutex<Vec<([u8; 16], tokio::task::AbortHandle)>>,
     file: Mutex<()>,
     events: mpsc::UnboundedSender<Json>,
     /// A poll task runs (`.0`), and a link was started while it was
@@ -667,6 +691,24 @@ impl Plus {
                 let _ = plus.refresh_with_retry().await;
             });
         }
+        // Must-fail control (tests only): a sign-out Plus did not hear of
+        // is forgotten with the process.
+        if cfg!(mousse_control = "sign-out-not-kept") {
+            return;
+        }
+        for retired in &file.retired {
+            let endpoint = unhex(&retired.endpoint)
+                .ok()
+                .and_then(|e| e.try_into().ok());
+            if let Some(endpoint) = endpoint {
+                let old = RetiredLink {
+                    endpoint,
+                    at: retired.at,
+                    key: None,
+                };
+                drop(self.start_unlink(old, None, None));
+            }
+        }
     }
 
     /// Run `work` in the background unless the client is closed; kept so
@@ -706,12 +748,8 @@ impl Plus {
         // after this returns is never overwritten by this one.
         drop(self.file.lock().unwrap_or_else(|e| e.into_inner()));
         self.link.send_modify(|_| {});
-        if let Some(task) = self
-            .cleanup
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        let cleanup = std::mem::take(&mut *self.cleanup.lock().unwrap_or_else(|e| e.into_inner()));
+        for (_, task) in cleanup {
             task.abort();
         }
         *self.polling.lock().unwrap_or_else(|e| e.into_inner()) = (false, false);
@@ -975,9 +1013,10 @@ impl Plus {
         self.event(event);
     }
 
-    fn clear_link(&self, rotate: bool) -> Result<(), Failure> {
+    fn clear_link(&self, rotate: bool, retired: Option<Retired>) -> Result<(), Failure> {
         self.link_changing();
         let saved = self.update_checked(|file| {
+            file.retired.extend(retired);
             file.endpoint_id = None;
             file.link_id = None;
             file.link = None;
@@ -999,7 +1038,7 @@ impl Plus {
     /// Forget the link made with a lost key.
     fn forget_link(&self) -> Result<(), Failure> {
         let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
-        self.clear_link(false)?;
+        self.clear_link(false, None)?;
         self.publish_link(LinkState::SignedOut);
         self.event(json!({"ev": "plus.link", "state": "unlinked"}));
         Ok(())
@@ -1011,8 +1050,18 @@ impl Plus {
     ) -> Result<Arc<dyn PlusSigner>, Failure> {
         *slot = None;
         let key = self.update(|file| -> Result<Arc<dyn PlusSigner>, Failure> {
+            // The key of a link Plus is still to hear about goes where it is
+            // found again; unless it is there already (a stop in between).
+            let retired = file.retired.iter_mut().find(|r| !r.aside);
+            let at = match retired {
+                Some(r) => {
+                    r.aside = true;
+                    matches!(self.keys.load_aside(r.at), KeyLoad::None).then_some(r.at)
+                }
+                None => None,
+            };
             self.keys
-                .set_aside(self.now())
+                .set_aside(at.unwrap_or_else(|| self.now()))
                 .map_err(|e| Failure::local("plus_key_set_aside", format!("Plus key: {e}")))?;
             let key = self
                 .keys
@@ -2360,7 +2409,13 @@ impl Plus {
                         KeyLoad::Key(key) => Some(key),
                         _ => None,
                     })?;
-                    Some(RetiredLink { endpoint, key })
+                    // One name per key set aside.
+                    let last = file.retired.iter().map(|r| r.at + 1).max();
+                    Some(RetiredLink {
+                        endpoint,
+                        at: self.now().max(last.unwrap_or(0)),
+                        key: Some(key),
+                    })
                 })
                 .flatten();
             let (mut token, mut cooldown) = (None, None);
@@ -2378,7 +2433,12 @@ impl Plus {
                     }
                 }
             }
-            let saved = self.clear_link(true);
+            let retired = old.as_ref().map(|old| Retired {
+                endpoint: hex(&old.endpoint),
+                at: old.at,
+                aside: false,
+            });
+            let saved = self.clear_link(true, retired);
             self.hook("unlink_saved");
             saved?;
             let rotation = self.rotate_key(&mut key);
@@ -2401,9 +2461,15 @@ impl Plus {
     async fn try_unlink(&self, old: &RetiredLink, token: Option<Arc<str>>) -> Result<(), Failure> {
         let open = || !self.is_closed();
         let result = tokio::time::timeout(Duration::from_secs(3), async {
-            let token = match token {
-                Some(token) => token,
-                None => self.mint_token(old.endpoint, &*old.key, &open).await?.0,
+            let token = match (token, &old.key) {
+                (Some(token), _) => token,
+                (None, Some(key)) => self.mint_token(old.endpoint, &**key, &open).await?.0,
+                (None, None) => match self.keys.load_aside(old.at) {
+                    KeyLoad::Key(key) => self.mint_token(old.endpoint, &*key, &open).await?.0,
+                    // Nothing can speak for that link any more.
+                    KeyLoad::None | KeyLoad::Lost(_) => return Err(Failure::NotLinked),
+                    KeyLoad::Failed(e) => return Err(Failure::local("plus_key_load", e)),
+                },
             };
             let body = proto::unlink_request(&random_bytes::<16>());
             let auth = format!("Bearer {token}");
@@ -2430,6 +2496,8 @@ impl Plus {
         result.unwrap_or(Err(Failure::Transport(TransportError::Timeout)))
     }
 
+    /// Tell Plus that the link `old` ended, until it answers: an outage
+    /// however long, or a restart ([`Plus::start`]), only delays it.
     fn start_unlink(
         self: &Arc<Self>,
         old: RetiredLink,
@@ -2441,46 +2509,43 @@ impl Plus {
         if self.is_closed() {
             return attempt;
         }
-        if let Some(task) = cleanup.take() {
-            task.abort();
-        }
+        cleanup.retain(|(endpoint, task)| *endpoint != old.endpoint && !task.is_finished());
+        let endpoint = old.endpoint;
         let plus = Arc::downgrade(self);
         let mut backoff = Backoff::new(&self.settings);
         let task = tokio::spawn(async move {
-            let deadline = Instant::now() + Duration::from_secs(24 * 60 * 60);
+            let mut attempted = Some(attempted);
+            let mut token = token;
             let now = Instant::now();
-            let retry_after = if token.is_none() && cooldown.is_some_and(|until| until > now) {
-                cooldown.map(|until| until - now)
-            } else {
-                let Some(client) = plus.upgrade() else { return };
-                match client.try_unlink(&old, token).await {
-                    Ok(()) => return,
-                    Err(e) if e.is_signed_out() => return,
-                    Err(e) => {
-                        (client.log)(&format!("Plus unlink: {e}"));
-                        e.retry_after()
-                    }
-                }
-            };
-            let _ = attempted.send(());
-            let mut wait = retry_after.unwrap_or_else(|| backoff.next());
+            let mut wait = cooldown
+                .filter(|until| token.is_none() && *until > now)
+                .map(|until| until - now);
             loop {
-                let next = Instant::now().checked_add(wait.max(Duration::from_millis(100)));
-                let next = next.unwrap_or(deadline).min(deadline);
-                tokio::time::sleep_until(next).await;
-                if next == deadline {
-                    return;
+                if let Some(wait) = wait {
+                    if let Some(attempted) = attempted.take() {
+                        let _ = attempted.send(());
+                    }
+                    tokio::time::sleep(wait.max(Duration::from_millis(100))).await;
                 }
                 let Some(client) = plus.upgrade() else { return };
-                match tokio::time::timeout_at(deadline, client.try_unlink(&old, None)).await {
-                    Ok(Err(e)) if !e.is_signed_out() => {
-                        wait = e.retry_after().unwrap_or_else(|| backoff.next());
+                match client.try_unlink(&old, token.take()).await {
+                    Err(e) if !e.is_signed_out() => {
+                        (client.log)(&format!("Plus unlink: {e}"));
+                        wait = Some(e.retry_after().unwrap_or_else(|| backoff.next()));
                     }
-                    _ => return,
+                    _ => {
+                        let gone = hex(&old.endpoint);
+                        if let Err(e) =
+                            client.update(|file| file.retired.retain(|r| r.endpoint != gone))
+                        {
+                            (client.log)(&format!("Plus unlink: {e}"));
+                        }
+                        return;
+                    }
                 }
             }
         });
-        *cleanup = Some(task.abort_handle());
+        cleanup.push((endpoint, task.abort_handle()));
         attempt
     }
 

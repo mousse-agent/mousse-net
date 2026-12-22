@@ -902,9 +902,13 @@ pub enum DialError {
     /// 10 s), so `within` should allow for that. It comes through the
     /// hosted relay too: the computer lists a waiting device there.
     AwaitingApproval,
-    /// `not_authorized`: the computer refused this device (`NOT_AUTHORIZED`
-    /// or `GRANT_REVOKED`): blocked there, or no longer allowed.
+    /// `not_authorized`: the computer refused this device
+    /// (`NOT_AUTHORIZED`, `GRANT_REVOKED` or `NOT_PAIRED`): blocked there,
+    /// or no longer allowed.
     NotAuthorized,
+    /// `signed_out`: the computer is not signed in to the account any more
+    /// (`SIGNED_OUT`). The list says so too once the servers heard it.
+    SignedOut,
     /// `cancelled`: the computer's owner answered while this connection
     /// waited (`CANCELLED`); the next dial gets the answer.
     Cancelled,
@@ -954,6 +958,7 @@ impl DialError {
         match self {
             Self::AwaitingApproval => "awaiting_approval",
             Self::NotAuthorized => "not_authorized",
+            Self::SignedOut => "signed_out",
             Self::Cancelled => "cancelled",
             Self::RouteNotAllowed => "route_not_allowed",
             Self::Refused(_) => "refused",
@@ -975,7 +980,10 @@ impl DialError {
         match e {
             NetError::Closed(CloseReason::Peer(code)) => match code {
                 ErrorCode::AwaitingApproval => Self::AwaitingApproval,
-                ErrorCode::NotAuthorized | ErrorCode::GrantRevoked => Self::NotAuthorized,
+                ErrorCode::NotAuthorized | ErrorCode::GrantRevoked | ErrorCode::NotPaired => {
+                    Self::NotAuthorized
+                }
+                ErrorCode::SignedOut => Self::SignedOut,
                 ErrorCode::Cancelled => Self::Cancelled,
                 ErrorCode::RouteNotAllowed => Self::RouteNotAllowed,
                 code => Self::Refused(*code),
@@ -1015,6 +1023,7 @@ impl DialError {
             self,
             Self::AwaitingApproval
                 | Self::NotAuthorized
+                | Self::SignedOut
                 | Self::Cancelled
                 | Self::Refused(_)
                 | Self::UpdateNeeded
@@ -1331,6 +1340,8 @@ mod tests {
             (peer(ErrorCode::AwaitingApproval), "awaiting_approval"),
             (peer(ErrorCode::NotAuthorized), "not_authorized"),
             (peer(ErrorCode::GrantRevoked), "not_authorized"),
+            (peer(ErrorCode::NotPaired), "not_authorized"),
+            (peer(ErrorCode::SignedOut), "signed_out"),
             (peer(ErrorCode::Cancelled), "cancelled"),
             (peer(ErrorCode::RouteNotAllowed), "route_not_allowed"),
             (peer(ErrorCode::CertExpired), "refused"),

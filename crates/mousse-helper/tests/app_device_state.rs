@@ -177,6 +177,7 @@ fn a_refusal_is_shown_until_the_device_takes_us_again() {
 fn a_refusal_of_the_pairing_before_does_not_count() {
     let (mut a, mut b) = one_way("late");
     let (a_id, b_id) = (a.id(), b.id());
+    also_knows(&mut a.app, &b_id);
     let grant = a.only(&b_id)["grant"].clone();
     a.app.call("grant.remove", json!({"grant": grant}));
     let hold = b.end.dir.join("held");

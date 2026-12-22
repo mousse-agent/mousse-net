@@ -862,15 +862,22 @@ fn a_host_removed_while_the_join_stores_it_keeps_no_path() {
     removed_during_the_join("lk-rm-late", "link-done-saved");
 }
 
-/// Nothing of B is kept for the relay: no relay entry, no device.
+/// Nothing of B is kept for the relay once B was told that it was removed:
+/// no relay entry, no device.
 fn no_relay_path_to(a: &mut App, host: &relay_link::RelayHost) {
     let b_id = host.b.identity.as_str();
-    let entry = relay_link::relay_peer(&a.dir, b_id);
-    assert_eq!(
-        entry,
-        Value::Null,
-        "a removed host's relay entry came back: {entry}"
-    );
+    let until = std::time::Instant::now() + WAIT;
+    loop {
+        let entry = relay_link::relay_peer(&a.dir, b_id);
+        if entry.is_null() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "a removed host's relay entry stays: {entry}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let kept = peer_of(a, b_id);
     assert!(kept.is_null(), "a removed host came back: {kept}");
 }

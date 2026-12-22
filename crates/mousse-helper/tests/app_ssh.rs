@@ -281,6 +281,15 @@ fn host_for(caller: &mut App, tag: &str) -> (Endpoint, App, u64) {
     (end, host, joined.a_conn)
 }
 
+/// `caller` drops `host` and every address of it, and the host, which hears
+/// of that, lets it in again: only a route added now reaches it.
+fn forget_and_let_in(caller: &mut App, host: &mut App) {
+    caller.call("peer.forget", json!({"identity": host.identity}));
+    host.event("peer.ended", |m| m["identity"] == caller.identity.as_str());
+    let again = json!({"identity": caller.identity, "name": "caller"});
+    host.call("grant.add", again);
+}
+
 /// `test.ssh_dial`: open a path to `identity` over the SSH route alone.
 fn ssh_dial(app: &mut App, route: &str, selector: &str, identity: &str) -> Value {
     app.request(
@@ -1173,13 +1182,13 @@ fn the_ssh_tier_dials_an_owner_ssh_address() {
     let r = fx.remote("b", RemoteOpts::default());
     fx.hosts(&[("box", r.port())]);
     let (_a_end, mut a) = fx.caller("tiera", &[]);
-    let (b_end, b, _) = host_for(&mut a, "tierb");
+    let (b_end, mut b, _) = host_for(&mut a, "tierb");
     r.publish(&[(SEL, &b_end.dir, true)]);
     let route = resolve(&mut a, "box");
     pin(&mut a, &route);
     // B is known by its SSH address alone.
     let identity = b.identity.clone();
-    a.call("peer.forget", json!({"identity": identity}));
+    forget_and_let_in(&mut a, &mut b);
     a.call(
         "peer.add",
         json!({"identity": identity, "name": "hostB", "routes": []}),
@@ -1219,12 +1228,12 @@ fn an_ssh_add_that_stops_leaves_the_whole_device_or_none() {
     let r = fx.remote("b", RemoteOpts::default());
     fx.hosts(&[("box", r.port())]);
     let (a_end, mut a) = fx.caller("addstopa", &[]);
-    let (b_end, b, _) = host_for(&mut a, "addstopb");
+    let (b_end, mut b, _) = host_for(&mut a, "addstopb");
     r.publish(&[(SEL, &b_end.dir, true)]);
     let route = resolve(&mut a, "box");
     pin(&mut a, &route);
     let identity = b.identity.clone();
-    a.call("peer.forget", json!({"identity": identity}));
+    forget_and_let_in(&mut a, &mut b);
     let ssh = json!({"route_id": route, "selector": SEL, "shell": "sh"});
     let add = json!({"identity": identity, "name": "hostB", "ssh": ssh});
     for point in ["ssh-probed", "peer-added"] {
@@ -1273,11 +1282,11 @@ fn an_ssh_failure_only_the_owner_can_fix_is_not_retried() {
     let wait = first.as_millis().to_string();
     let env = [("KEEP_RETRY_FIRST_MS", wait.as_str())];
     let (a_end, mut a) = fx.caller("parka", &env);
-    let (b_end, b, _) = host_for(&mut a, "parkb");
+    let (b_end, mut b, _) = host_for(&mut a, "parkb");
     r.publish(&[(SEL, &b_end.dir, true)]);
     let route = resolve(&mut a, "box");
     let identity = b.identity.clone();
-    a.call("peer.forget", json!({"identity": identity}));
+    forget_and_let_in(&mut a, &mut b);
     a.call(
         "peer.add",
         json!({"identity": identity, "name": "hostB", "routes": []}),

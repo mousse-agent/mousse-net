@@ -1540,6 +1540,27 @@ fn denied_devices_cannot_join() {
     );
 }
 
+/// The owner who invites again wants the device back: a block from before
+/// the invitation does not refuse it, and ends once it paired. Control
+/// `old-block-refuses-pairing`.
+#[test]
+fn an_older_denial_ends_with_the_pairing() {
+    let mut w = world();
+    w.grants.deny(key(2), UnixTime(NOW.secs() - 1));
+    let ticket = w.invite(InvitationKind::InPerson);
+    let mut j = w.joiner(&ticket, 2);
+    w.connect(&mut j, 10, 2);
+    assert!(
+        w.grants.is_denied(&key(2)),
+        "lifted before the owner agreed"
+    );
+    w.host
+        .approve(&ticket.invitation, ConnectionId(10), &mut w.grants, NOW)
+        .unwrap();
+    assert!(!w.grants.is_denied(&key(2)));
+    assert!(w.grants.live_grant(&key(2), NOW).is_some());
+}
+
 #[test]
 fn cancelling_grants_nothing() {
     let mut w = world();

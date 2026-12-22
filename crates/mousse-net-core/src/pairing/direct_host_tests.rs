@@ -367,6 +367,19 @@ fn denied_identities_are_refused_before_any_lookup() {
     );
 }
 
+/// A block from before the invitation does not refuse the device it is
+/// for, and stays until the device paired. Control
+/// `old-block-refuses-pairing`.
+#[test]
+fn an_older_denial_does_not_refuse_the_invited_device() {
+    let mut grants = GrantTable::new();
+    let mut h = host(&Limits::DEFAULT);
+    grants.deny(key(2), UnixTime(T.secs() - 1));
+    let created = create(&mut h);
+    pass(&mut h, &created, &key(2), 3, &mut grants, T);
+    assert!(grants.is_denied(&key(2)), "lifted before the owner agreed");
+}
+
 #[test]
 fn the_next_deadline_is_the_expiry_or_an_earlier_window_end() {
     let mut grants = GrantTable::new();

@@ -58,6 +58,9 @@ pub enum RouteSource {
     Owner,
     Ticket,
     PairbackOffered,
+    /// Said by the device itself since the pairing: in use while it says
+    /// so.
+    Device,
 }
 
 /// Lifecycle state of one route entry.
@@ -255,6 +258,19 @@ pub enum UnpairStep {
     DenialWritten,
 }
 
+/// Who ended a pairing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndedBy {
+    /// The owner, here: the device is to hear of it ([`EndedLink`]).
+    Here,
+    /// The device itself.
+    Device,
+    /// A new key of the same computer took its place: there is nobody left
+    /// to tell.
+    Replaced,
+}
+
 /// Pending durable `unpair` intent replayed at startup after a crash.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnpairIntent {
@@ -263,8 +279,37 @@ pub struct UnpairIntent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_grant_id: Option<u64>,
     pub block: bool,
+    pub by: EndedBy,
     pub started_at: u64,
     pub step: UnpairStep,
+}
+
+/// A pairing that ended here and that the device may not know of yet: what
+/// it takes to tell it. Not a link: nothing is listed, let in or called for
+/// it, except that one call. Gone once the device knows, or the two pair
+/// again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndedLink {
+    /// When it ended.
+    pub at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// This computer could call the device, over `routes` and `ways`: it
+    /// calls once more to say so. Else the device hears it when it calls.
+    pub can_dial: bool,
+    /// The grant the device had: what lets its call through a relay reach
+    /// this computer, to be refused here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub routes: BTreeMap<String, RouteEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_route: Option<String>,
+    #[serde(with = "way_set_serde")]
+    pub ways: WaySet,
+    /// When it first called and was refused as not paired any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told_at: Option<u64>,
 }
 
 /// Unified durable record for one peer endpoint (paired, account, or
@@ -320,6 +365,13 @@ pub struct PeerStateRecord {
     pub applied_ops: Vec<AppliedOp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unpair_intent: Option<UnpairIntent>,
+    /// The pairing ended here, and the device may not know it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<EndedLink>,
+    /// It was blocked when this computer paired with it again: the block at
+    /// the host goes ([`PeerStateLock::block_lifted`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lift_block: bool,
 }
 
 impl PeerStateRecord {
@@ -350,7 +402,61 @@ impl PeerStateRecord {
             routes: BTreeMap::new(),
             applied_ops: Vec::new(),
             unpair_intent: None,
+            ended: None,
+            lift_block: false,
         }
+    }
+
+    /// Whether the two are paired, in either direction, whatever the
+    /// account says.
+    pub fn is_paired(&self) -> bool {
+        self.paired || self.grant.is_some()
+    }
+
+    /// The record to call the device with once more, to tell it that the
+    /// pairing ended. `None` while something links it (an account's
+    /// connection carries the message), while its removal is still under
+    /// way, or when this computer could never call it.
+    pub fn to_tell(&self) -> Option<Self> {
+        let ended = self.ended.as_ref().filter(|e| e.can_dial)?;
+        if self.is_linked() || self.unpair_intent.is_some() {
+            return None;
+        }
+        Some(Self {
+            paired: true,
+            blocked: false,
+            name: ended.name.clone(),
+            routes: ended.routes.clone(),
+            last_route: ended.last_route.clone(),
+            ways: ended.ways,
+            ended: None,
+            ..self.clone()
+        })
+    }
+
+    /// The pairing ends now: keep what telling the device takes. Call
+    /// before the record is stripped.
+    fn note_ended(&mut self, grant: Option<u64>, now: u64) {
+        let grant = self.grant.or(grant);
+        // Must-fail control (tests only): the end stays on this side.
+        if !(self.paired || grant.is_some()) || cfg!(mousse_control = "end-not-kept") {
+            return;
+        }
+        self.ended = Some(EndedLink {
+            at: now,
+            name: self.name.clone(),
+            can_dial: self.paired,
+            grant,
+            routes: self
+                .routes
+                .iter()
+                .filter(|(_, r)| r.status == RouteStatus::Active)
+                .map(|(d, r)| (d.clone(), r.clone()))
+                .collect(),
+            last_route: self.last_route.clone(),
+            ways: self.ways,
+            told_at: None,
+        });
     }
 
     /// Whether something links the device to this computer.
@@ -472,6 +578,7 @@ impl PeerStateRecord {
             self.start_from_every_way();
         }
         self.grant = Some(grant);
+        self.ended = None;
         self.policy_gen = self.policy_gen.saturating_add(1);
     }
 
@@ -501,6 +608,7 @@ impl PeerStateRecord {
         self.last_route = None;
         self.applied_ops.clear();
         self.blocked |= block;
+        self.lift_block &= !block;
         self.routes
             .retain(|_, entry| entry.is_persistent_tombstone());
         // Generation floors (`peer_gen`, `route_gen`, `policy_gen`),
@@ -520,8 +628,12 @@ impl PeerStateRecord {
     }
 
     /// This computer stops dialling the device under its own pairing; what
-    /// lets the device in, and the account's link, stay.
-    fn drop_outbound(&mut self) {
+    /// lets the device in, and the account's link, stay. With no grant left
+    /// either, that is the end of the pairing.
+    fn drop_outbound(&mut self, now: u64) {
+        if self.paired && self.grant.is_none() {
+            self.note_ended(None, now);
+        }
         let (grant, account, name) = (self.grant, self.account, self.name.clone());
         let ways = self.ways;
         self.strip_to_tombstone(false);
@@ -681,6 +793,8 @@ pub struct Sources {
     pub account_known: bool,
     /// The devices blocked here.
     pub denied: BTreeSet<String>,
+    /// When this was read (unix seconds).
+    pub now: u64,
 }
 
 /// External side effects executed idempotently while replaying an
@@ -924,6 +1038,12 @@ impl PeerStateStore {
                 && r.ssh == req.ssh
                 && r.last_error == req.last_error
         }) {
+            // The owner's from now on, whoever named it first.
+            if let Some(entry) = record.routes.get_mut(&req.destination) {
+                if req.source == RouteSource::Owner {
+                    entry.source = RouteSource::Owner;
+                }
+            }
             RouteOpOutcome::AlreadyActive
         } else {
             let next_entry_gen = record
@@ -1259,7 +1379,7 @@ impl PeerStateStore {
             if record.unpair_intent.is_none() {
                 record.grant = record.grant.or(local_grant_id);
             }
-            intend(record, block, now);
+            intend(record, block, EndedBy::Here, now);
             Ok(())
         })
     }
@@ -1330,6 +1450,11 @@ impl PeerStateStore {
             peers[idx].unpair_intent.as_ref().map(|i| i.intent_id),
             Some(intent_id)
         );
+        if intent.by == EndedBy::Here {
+            peers[idx].note_ended(local_grant_id, intent.started_at);
+        } else {
+            peers[idx].ended = None;
+        }
         if !block && peers[idx].account {
             peers[idx].drop_local_only();
         } else {
@@ -1354,6 +1479,7 @@ impl PeerStateStore {
     pub fn forget_peer(
         &self,
         identity: &str,
+        now: u64,
         fence: &mut impl ForgetFence,
     ) -> Result<ForgetResult, PeerStateError> {
         validate_identity(identity)?;
@@ -1371,7 +1497,7 @@ impl PeerStateStore {
                         reason: "unpair is pending".into(),
                     });
                 }
-                record.drop_outbound();
+                record.drop_outbound(now);
                 let out = record.clone();
                 let next_gen = record.peer_gen;
                 guard.write(&peers)?;
@@ -1600,6 +1726,13 @@ impl PeerStateLock<'_> {
             record.start_from_every_way();
         }
         record.refused = None;
+        record.ended = None;
+        // Must-fail control (tests only): a block from before outlives the
+        // owner's new pairing with the device.
+        if !cfg!(mousse_control = "old-block-outlives-pairing") {
+            record.lift_block |= record.blocked;
+            record.blocked = false;
+        }
         record.peer_gen = record.peer_gen.saturating_add(1);
         record.pairing_number = Some(pairing.number);
         record.paired = true;
@@ -1659,6 +1792,48 @@ impl PeerStateLock<'_> {
             }
             Ok(())
         })
+    }
+
+    /// The addresses the device says it has now, as a whole. Each is in
+    /// use from now on, unless the owner removed or disabled it. One it said
+    /// before and does not say any more goes. What the owner added, and what
+    /// only a ticket or a pairing back named, stays as it is. Returns the
+    /// record and whether anything changed.
+    pub fn set_device_routes(
+        &self,
+        identity: &str,
+        routes: &[(String, Way)],
+    ) -> Result<(PeerStateRecord, bool), PeerStateError> {
+        let mut changed = false;
+        let record = self.edit(identity, |record| {
+            if !record.is_listed() || record.blocked {
+                return Err(PeerStateError::NoPeer);
+            }
+            let before = record.routes.clone();
+            record.routes.retain(|destination, r| {
+                r.source != RouteSource::Device
+                    || r.is_persistent_tombstone()
+                    || routes.iter().any(|(d, _)| d == destination)
+                    // Must-fail control (tests only): an address the device
+                    // left stays.
+                    || cfg!(mousse_control = "device-route-stays")
+            });
+            for (destination, way) in routes {
+                say_route(record, destination, *way);
+            }
+            changed = record.routes != before;
+            if !changed {
+                return Ok(());
+            }
+            record.route_gen = record.route_gen.saturating_add(1);
+            let known = |d: &String| record.routes.contains_key(d) || !before.contains_key(d);
+            if !record.last_route.as_ref().is_none_or(known) {
+                record.last_route = None;
+            }
+            record.drop_unusable_choices();
+            Ok(())
+        })?;
+        Ok((record, changed))
     }
 
     /// Remove `destinations` for good: each is a tombstone from now on,
@@ -1860,11 +2035,12 @@ impl PeerStateLock<'_> {
             }
         }
         for record in &mut peers {
-            record.blocked = sources.denied.contains(&record.identity);
+            record.blocked = sources.denied.contains(&record.identity) && !record.lift_block;
             if record.unpair_intent.is_some() {
                 continue;
             }
             let linked = record.is_linked();
+            let (was_paired, had) = (record.is_paired(), record.grant);
             record.grant = record.grant.filter(|id| {
                 sources
                     .grants
@@ -1877,6 +2053,9 @@ impl PeerStateLock<'_> {
                 .any(|(identity, _)| *identity == record.identity);
             if sources.account_known && record.account && !still {
                 record.drop_account();
+            }
+            if was_paired && !record.is_paired() {
+                record.note_ended(had, sources.now);
             }
             // Must-fail control (tests only): a record nothing links any
             // more stays listed.
@@ -1903,9 +2082,69 @@ impl PeerStateLock<'_> {
         now: u64,
     ) -> Result<PeerStateRecord, PeerStateError> {
         self.edit(identity, |record| {
-            intend(record, block, now);
+            intend(record, block, EndedBy::Here, now);
             Ok(())
         })
+    }
+
+    /// The device ended the pairing itself: like
+    /// [`PeerStateLock::intend_unpair`], and nobody is told. `false`, and
+    /// nothing is written, when the pairing is not the one it speaks of:
+    /// `peer_gen` and `grant` are the record's from when its answer was
+    /// asked for or its connection came up.
+    pub fn intend_ended_by_peer(
+        &self,
+        identity: &str,
+        (peer_gen, grant): (u64, Option<u64>),
+        now: u64,
+    ) -> Result<bool, PeerStateError> {
+        let mut ends = false;
+        self.edit(identity, |record| {
+            // Must-fail control (tests only): a late word about an earlier
+            // pairing ends the new one.
+            let same = (record.peer_gen, record.grant) == (peer_gen, grant)
+                || cfg!(mousse_control = "late-end-sticks");
+            ends = record.is_paired() && record.unpair_intent.is_none() && same;
+            if ends {
+                intend(record, false, EndedBy::Device, now);
+            }
+            Ok(())
+        })?;
+        Ok(ends)
+    }
+
+    /// The device knows that the pairing ended at `at`: nothing of it is
+    /// kept any more. `false`: nothing was kept, or another end since.
+    pub fn end_known(&self, identity: &str, at: u64) -> Result<bool, PeerStateError> {
+        let mut now = false;
+        self.edit(identity, |record| {
+            now = record.ended.as_ref().is_some_and(|e| e.at == at);
+            if now {
+                record.ended = None;
+            }
+            Ok(())
+        })?;
+        Ok(now)
+    }
+
+    /// The device called and was refused as not paired any more.
+    pub fn end_told(&self, identity: &str, now: u64) -> Result<(), PeerStateError> {
+        self.edit(identity, |record| {
+            if let Some(ended) = &mut record.ended {
+                ended.told_at.get_or_insert(now);
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The host let go of the block of a device that was paired again.
+    pub fn block_lifted(&self, identity: &str) -> Result<(), PeerStateError> {
+        self.edit(identity, |record| {
+            record.lift_block = false;
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// The device `new` stands in for `old` (the same computer with a new
@@ -1929,7 +2168,7 @@ impl PeerStateLock<'_> {
         }
         self.edit(old, |record| {
             if record.is_linked() {
-                intend(record, record.account, now);
+                intend(record, record.account, EndedBy::Replaced, now);
             }
             Ok(())
         })?;
@@ -1949,7 +2188,7 @@ fn record_of<'a>(peers: &'a mut Vec<PeerStateRecord>, identity: &str) -> &'a mut
     &mut peers[at]
 }
 
-fn intend(record: &mut PeerStateRecord, block: bool, now: u64) {
+fn intend(record: &mut PeerStateRecord, block: bool, by: EndedBy, now: u64) {
     if let Some(intent) = &mut record.unpair_intent {
         intent.block |= block;
         return;
@@ -1959,6 +2198,7 @@ fn intend(record: &mut PeerStateRecord, block: bool, now: u64) {
         intent_id: record.peer_gen,
         local_grant_id: record.grant,
         block,
+        by,
         started_at: now,
         step: UnpairStep::Started,
     });
@@ -1991,6 +2231,44 @@ fn name_route(record: &mut PeerStateRecord, source: RouteSource, route: &PairedR
                     route_gen: 1,
                     refused_op_ids: BTreeSet::new(),
                     ssh: route.ssh.clone(),
+                    ms: None,
+                    last_error: None,
+                    last_good_at: None,
+                },
+            );
+        }
+    }
+}
+
+/// The device of `record` says it is at `destination`. What the owner did
+/// with that address stands; one a ticket or a pairing back named is the
+/// device's own word from now on.
+fn say_route(record: &mut PeerStateRecord, destination: &str, way: Way) {
+    match record.routes.get_mut(destination) {
+        // Must-fail control (tests only): the device brings back what the
+        // owner removed.
+        Some(entry)
+            if entry.is_persistent_tombstone()
+                && !cfg!(mousse_control = "device-undoes-removal") => {}
+        Some(entry)
+            if entry.source == RouteSource::Owner && entry.status == RouteStatus::Active => {}
+        Some(entry) => {
+            if entry.status != RouteStatus::Active {
+                entry.status = RouteStatus::Active;
+                entry.route_gen = entry.route_gen.saturating_add(1);
+            }
+            entry.source = RouteSource::Device;
+        }
+        None => {
+            record.routes.insert(
+                destination.to_owned(),
+                RouteEntry {
+                    way,
+                    source: RouteSource::Device,
+                    status: RouteStatus::Active,
+                    route_gen: 1,
+                    refused_op_ids: BTreeSet::new(),
+                    ssh: None,
                     ms: None,
                     last_error: None,
                     last_good_at: None,
@@ -2508,7 +2786,7 @@ mod tests {
 
         // Forget peer (no Removed/Disabled entries exist).
         let forgotten = store
-            .forget_peer(&id, &mut NoopFence)
+            .forget_peer(&id, 100, &mut NoopFence)
             .unwrap()
             .record
             .unwrap();
@@ -2583,7 +2861,7 @@ mod tests {
 
         // Survives unpair + re-pair (even when reached over it) + reload from disk.
         store
-            .forget_peer(&id, &mut NoopFence)
+            .forget_peer(&id, 100, &mut NoopFence)
             .unwrap()
             .record
             .unwrap();
@@ -2869,7 +3147,7 @@ mod tests {
         let now = store.get(&id).unwrap().unwrap();
         assert_eq!(now.last_route, None);
         assert_eq!(now.routes[MAC].status, RouteStatus::Disabled);
-        store.forget_peer(&id, &mut NoopFence).unwrap();
+        store.forget_peer(&id, 100, &mut NoopFence).unwrap();
         assert!(!store.note(&id, "wss://relay.example/a", Way::Relay, 70));
 
         let _ = fs::remove_dir_all(&dir);
@@ -2930,7 +3208,7 @@ mod tests {
 
         // Unpaired tombstone-only peer rejects new route with NoPeer.
         let tombstone = store
-            .forget_peer(&id, &mut NoopFence)
+            .forget_peer(&id, 100, &mut NoopFence)
             .unwrap()
             .record
             .unwrap();
@@ -3196,7 +3474,7 @@ mod tests {
             Err(PeerStateError::StaleRoute { .. })
         ));
         assert!(matches!(
-            store.forget_peer(&id, &mut NoopFence),
+            store.forget_peer(&id, 100, &mut NoopFence),
             Err(PeerStateError::StaleRoute { .. })
         ));
         assert!(matches!(
@@ -3263,7 +3541,7 @@ mod tests {
             settled: Vec::new(),
             lock_was_released: false,
         };
-        let res = store.forget_peer(&id, &mut fence).unwrap();
+        let res = store.forget_peer(&id, 100, &mut fence).unwrap();
         let tomb = res.record.unwrap();
         assert!(tomb.is_tombstone_only());
         assert!(tomb.peer_gen > r0.peer_gen);
@@ -3501,6 +3779,105 @@ mod tests {
         assert_eq!(after.routes[TAILNET].status, RouteStatus::Removed);
         assert_eq!(after.routes[fresh].status, RouteStatus::Offered);
         assert_eq!(after.dialable_routes().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A word of the device that a pairing ended is about the pairing it
+    /// knew: one made since stays. Control `late-end-sticks`.
+    #[test]
+    fn a_late_word_does_not_end_a_new_pairing() {
+        let dir = temp_dir("late-word");
+        let store = PeerStateStore::in_dir(&dir);
+        let id = peer_hex(0xf6);
+        let first = store.paired(&id, "mac", 1, 10);
+        let seen = (first.peer_gen, first.grant);
+        let held = store.lock().unwrap();
+        held.intend_unpair(&id, false, 11).unwrap();
+        drop(held);
+        store
+            .replay_unpair(&id, &mut RecordingEffects::default())
+            .unwrap();
+        let again = store.paired(&id, "mac", 2, 12);
+        assert_ne!((again.peer_gen, again.grant), seen);
+        let held = store.lock().unwrap();
+        assert!(!held.intend_ended_by_peer(&id, seen, 13).unwrap());
+        assert!(held.get(&id).unwrap().unwrap().is_paired());
+        // About this pairing it counts, and nobody is told of it.
+        let now = (again.peer_gen, again.grant);
+        assert!(held.intend_ended_by_peer(&id, now, 14).unwrap());
+        assert!(!held.intend_ended_by_peer(&id, now, 15).unwrap());
+        let record = held.get(&id).unwrap().unwrap();
+        assert!(record.unpair_intent.is_some() && record.ended.is_none());
+        drop(held);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The addresses a device says it has replace those it said before, and
+    /// nothing else: not what the owner typed, removed or disabled. Controls
+    /// `device-route-stays` and `device-undoes-removal`.
+    #[test]
+    fn what_a_device_says_replaces_only_what_it_said_before() {
+        let dir = temp_dir("device-said");
+        let store = PeerStateStore::in_dir(&dir);
+        let id = peer_hex(0xf5);
+        let r0 = store.paired(&id, "mac", 1, 10);
+        store
+            .add_route(add_req(&id, MAC, Way::Lan, "op", r0.peer_gen, r0.route_gen))
+            .unwrap();
+        let say = |list: &[(&str, Way)]| {
+            let list: Vec<(String, Way)> = list.iter().map(|(d, w)| ((*d).into(), *w)).collect();
+            store.lock().unwrap().set_device_routes(&id, &list).unwrap()
+        };
+        let (public, tunnel) = ("tcp://203.0.113.9:1", "wss://a.example/");
+        let (after, changed) = say(&[
+            (MAC, Way::Lan),
+            (TAILNET, Way::Tailscale),
+            (public, Way::Public),
+        ]);
+        assert!(changed);
+        assert_eq!(after.routes[MAC].source, RouteSource::Owner);
+        for said in [TAILNET, public] {
+            assert_eq!(after.routes[said].source, RouteSource::Device);
+            assert_eq!(after.routes[said].status, RouteStatus::Active);
+        }
+        let held = store.lock().unwrap();
+        held.note_reached(&id, TAILNET, Way::Tailscale, 11).unwrap();
+        drop(held);
+        // The same again is no change, whatever the order.
+        let (same, changed) = say(&[
+            (public, Way::Public),
+            (TAILNET, Way::Tailscale),
+            (MAC, Way::Lan),
+        ]);
+        assert!(!changed);
+        assert_eq!(same.route_gen, after.route_gen);
+
+        // The owner removes one, types another themselves, and the device
+        // moves: it names neither the owner's nor the one before.
+        store.remove_route(&id, public, Way::Public, &[]).unwrap();
+        let now = store.get(&id).unwrap().unwrap();
+        let (after, _) = say(&[(public, Way::Public), (tunnel, Way::Tunnel)]);
+        assert!(now.routes.contains_key(TAILNET));
+        assert!(!after.routes.contains_key(TAILNET), "it left that address");
+        assert_eq!(after.last_route, None);
+        assert_eq!(after.routes[public].status, RouteStatus::Removed);
+        assert_eq!(after.routes[MAC].status, RouteStatus::Active);
+
+        // An address the owner types too is the owner's, and stays.
+        store
+            .add_route(add_req(
+                &id,
+                tunnel,
+                Way::Tunnel,
+                "op-2",
+                after.peer_gen,
+                after.route_gen,
+            ))
+            .unwrap();
+        let (last, _) = say(&[]);
+        assert_eq!(last.routes[tunnel].source, RouteSource::Owner);
+        assert_eq!(last.routes[tunnel].status, RouteStatus::Active);
 
         let _ = fs::remove_dir_all(&dir);
     }

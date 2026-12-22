@@ -1243,6 +1243,11 @@ impl<F: CodeExchangeFactory> DirectJoinerPairing<F> {
             // The pin is being stored; the connection's end changes nothing.
             return Vec::new();
         }
+        // The host holds nothing for this device and has no invitation open.
+        let code = code.map(|c| match c {
+            ErrorCode::NotPaired | ErrorCode::SignedOut => ErrorCode::InvitationInvalid,
+            c => c,
+        });
         self.broken(code, false)
     }
 

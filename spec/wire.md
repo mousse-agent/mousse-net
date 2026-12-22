@@ -155,8 +155,11 @@ later, so minors `1` to `6` are always on and nothing checks for them:
 - Minor `7`, gated on the agreed minor: the `mousse-punch` ready message
   (`{1: 1}`, 9.5, 14.1), sent host → caller before the caller gathers or
   sends any candidates; and the engine stream `mousse-devices` (9.5), on
-  which two computers of one account exchange its signed device list. At
-  agreed minor `6` neither opens one.
+  which two computers of one account exchange its signed device list, and
+  `mousse-ended` (9.5), which says that a pairing ended. At agreed minor
+  `6` neither opens one. The close codes `NOT_PAIRED` and `SIGNED_OUT` (12)
+  come with it; a peer that does not know them reads `INTERNAL_ERROR` and
+  tries again later.
 
 Direct QUIC needs the ready message: it runs only on a connection whose
 `agreed` minor is at least `7`. At agreed minor `6` neither side punches:
@@ -637,7 +640,11 @@ Rules:
 - A **local denial** covers the whole endpoint and always wins: denying an
   identity removes its grants, closes its connections, and blocks new grants
   until the denial is lifted. Lifting a denial grants nothing. It has no
-  effect on other endpoints of the same device.
+  effect on other endpoints of the same device. An invitation the owner
+  makes **after** the denial may still pair the device: the owner wants it
+  back. The denial stays until that pairing grants it access, and goes
+  then. An invitation made before the denial, or in the same second, does
+  not lift it.
 - Grant ids are local and never reused, also across restarts: an endpoint
   stores the next grant id with its grants, because the grant that last
   used an id may already be gone. A grant that replaces another (a new
@@ -683,7 +690,8 @@ the TLS client and the **host** is the TLS server.
    request. A caller that sends no `HELLO` within the join-proof wait
    (10 s) is closed with `NOT_AUTHORIZED`. It sends nothing to say that it
    awaits a proof:
-   - identity denied: close with `NOT_AUTHORIZED`;
+   - identity denied, and no invitation made since is open (section 7):
+     close with `NOT_AUTHORIZED`;
    - a provisional grant (Pair with IP, 10.9), whether or not the identity
      also holds a grant, or else a live grant, whose `ways` do not include
      the connection's way (section 7): if an invitation of that way is open
@@ -703,6 +711,17 @@ the TLS client and the **host** is the TLS server.
      (section 2);
    - otherwise: wait for a `JOIN_PROOF`. If none arrives within **10 s**,
      close with `NOT_AUTHORIZED`.
+
+   **Not linked any more.** Where these close with `NOT_AUTHORIZED` and
+   nothing links the host to the peer, the host closes with `NOT_PAIRED`
+   instead, or with `SIGNED_OUT` while the host itself is on no account.
+   Something links the two while the host lists the peer as paired (a
+   pairing the host made, so it may still call the peer), holds a grant of
+   any kind for it, or has it waiting for Allow. A peer whose pairing with
+   the host ended, and that the host still remembers, is closed so at once
+   when no invitation is open. The peer then drops its own half of the
+   pairing (9.5, `mousse-ended`). `NOT_AUTHORIZED` says only that the peer
+   may not come in; it ends nothing.
 3. The host answers a `JOIN_PROOF` (10.3) with one `AUTHORIZED` or a close:
    - a valid join proof for an open invitation of another way than the
      connection's (10.8) closes it with `ROUTE_NOT_ALLOWED`, live or not;
@@ -985,7 +1004,8 @@ stream (`RESET PROTOCOL_ERROR`).
 | `mousse-grants` | 2 | host, to a caller whose live grant has role `owner` | `{1: [{1: identity key (65), 2: grant id (uint), 3: role (text), 4: name (text)}]}`: every grant on the host, at the stream's start and again on every change |
 | `mousse-removal` | 2 | caller | caller → host: one signed removal envelope; host → caller: `{1: removal id (16), 2: result (0 applied, 1 stale, 2 refused)}`; then both finish |
 | `mousse-punch` | 4 (opened from agreed minor 7, section 2) | caller, one stream per direct QUIC attempt (section 14) | host → caller: ready (`{1: 1}`); caller → host: one offer; host → caller: one answer; then both finish. Each message is at most 4096 bytes. The host sends ready and answers only on a connection bound to a live grant whose `ways` include `quic` and where neither side removed `quic://direct`, never on a join-only one |
-| `mousse-devices` | 7 | either side, between two computers of one account: the caller on every new connection, and either side when its list changes | opener → other: `{1: signed account device list envelope (bytes), 2: [account key link envelope (bytes)]}`; other → opener: the same map with the list it holds then; then both finish. A side answers `RESET NOT_AUTHORIZED` to a peer its own list does not name as a computer. A list counts only by its signature and order (`docs/account-trust-design.md` §5.3) |
+| `mousse-devices` | 7 | either side, between two computers of one account: the caller on every new connection, and either side when its list changes | opener → other: `{1: signed account device list envelope (bytes), 2: [account key link envelope (bytes)]}`; other → opener: the same map with the list it holds then; then both finish. A side answers `RESET NOT_AUTHORIZED` to a peer its own list does not name as a computer. A list counts only by its signature and order (`docs/account-trust-design.md` §5.3). A computer that signed out sends the empty map to the computers that still name it: they stop listing that membership at once, whatever list names it, until a newer list settles it |
+| `mousse-ended` | 7 | either side, on a connection whose opener it lets open streams | opener → other: the empty map `{}`: the pairing between the two ended; other → opener: `{}` once it has written that down; then both finish. Only what paired the two when this connection came up ends: a side that paired with the opener again since answers `RESET INTERNAL_ERROR`, and the opener closes the connection. An account link is not touched. Ending the pairing may close the connection before the answer arrives: a close with `GRANT_REVOKED`, `NOT_PAIRED` or `SIGNED_OUT` counts as the answer |
 
 **The caller key** is one P-256 key per caller and host; a relay admits a
 call by its fingerprint (`relay.md`). The pair secret is one 32-byte
@@ -1679,8 +1699,9 @@ connection, `JOIN_DIRECT` first takes a new pre-authorization place counted
 against the connection's source address; with none free the host closes
 with `INTERNAL_ERROR`. Then, in this order:
 
-- the joiner's identity is the host's own, or denied here: close with
-  `NOT_AUTHORIZED`, whatever the lookup;
+- the joiner's identity is the host's own, or denied here with no
+  invitation made since (section 7): close with `NOT_AUTHORIZED`,
+  whatever the lookup;
 - an invitation that takes attempts with this `L`, of another way than
   the connection's (`lan` or `tailnet`, 10.8): close with
   `ROUTE_NOT_ALLOWED`; nothing is admitted or granted, and the same holds
@@ -2143,6 +2164,8 @@ Carried as uint16 in `RESET`, `GOAWAY` and `CODE_ABORT`. Values never change.
 | 17 | `INTERNAL_ERROR` | Internal failure on the sender, or an unknown code |
 | 18 | `AWAITING_APPROVAL` | Step 2: a client app on the host's Plus account that the owner has not allowed on this host yet (account trust, `docs/account-trust-design.md` §15) |
 | 19 | `ROUTE_NOT_ALLOWED` | Step 2 or pairing: the device's grant, or the invitation it pairs with, does not allow the way this connection came in on (section 7); or a ways edit took that way away. Only this route is refused: a caller skips it and tries its next route |
+| 20 | `NOT_PAIRED` | Step 2: nothing links the two any more (section 8). The peer drops its half of the pairing |
+| 21 | `SIGNED_OUT` | As `NOT_PAIRED`, and the sender is on no account any more: its membership of the account ended too |
 
 ## 13. Test vectors
 

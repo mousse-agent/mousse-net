@@ -57,6 +57,14 @@ impl PlusKeyStore for HelperPlusKeys {
         classify(self.store.load(self.storage == KeyStorage::InsecureFile))
     }
 
+    fn load_aside(&self, at: u64) -> KeyLoad {
+        let store = self.store.aside(at);
+        if !store.exists() {
+            return KeyLoad::None;
+        }
+        classify(store.load(self.storage == KeyStorage::InsecureFile))
+    }
+
     fn has_set_aside(&self) -> bool {
         self.store.has_set_aside()
     }

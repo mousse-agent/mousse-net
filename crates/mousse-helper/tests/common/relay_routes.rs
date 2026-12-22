@@ -204,9 +204,10 @@ pub fn app_cases_run_over_a_relay_route_with_bulk_on_its_own_connection_and_remo
         !b.events("conn.down").iter().any(|m| m["conn"] == b_conn),
         "B's relay connection closed with C's removal"
     );
-    // C is not let through again.
+    // C is not let through again: it is told that nothing pairs the two.
+    c.event("peer.ended", |m| m["identity"] == a.identity.as_str());
     let again = c.request("dial", json!({"identity": a.identity}));
-    assert_eq!(again["error"], "unreachable", "{again}");
+    assert_eq!(again["error"], "no_peer", "{again}");
     b.assert_clean();
     a.assert_clean();
 }
@@ -560,7 +561,7 @@ pub fn removals_reach_the_relay_after_a_restart_too() {
     }
     let grant = a.call("grants.list", json!({}))["grants"][0]["grant"].clone();
     // A crash right after the removal was journaled: the replay at start
-    // runs before any registration, so the relay never lists B again.
+    // ends the pairing. The relay still puts B through, and A tells it.
     std::fs::write(
         a_end.dir.join("revoke.journal"),
         serde_json::to_vec(&json!({"version": 1, "revoke": [grant]})).unwrap(),
@@ -570,7 +571,9 @@ pub fn removals_reach_the_relay_after_a_restart_too() {
     let mut a = a_end.app("hostA", &FAST);
     a.hello();
     wait_registered(&mut a);
-    assert_eq!(relay.call(handle, &b_key), Err("relay_refused"));
+    b.event("peer.ended", |m| m["identity"] == a.identity.as_str());
+    let grants = a.call("grants.list", json!({}));
+    assert_eq!(grants["grants"], json!([]), "{grants}");
 }
 
 /// Every case, by name, for a runner that runs them one by one

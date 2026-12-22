@@ -34,6 +34,7 @@ mod budget;
 mod changes;
 pub use changes::listed_interface_ips;
 mod devices;
+mod ending;
 mod engine_ops;
 mod failures;
 mod frame;
@@ -232,6 +233,8 @@ struct Shared {
     failures: failures::Failures,
     /// The routes being measured again ([`recheck`]).
     recheck: recheck::State,
+    /// The pairings that ended here and the devices to tell ([`ending`]).
+    ending: ending::State,
     /// Every host's ranked ways and their health ([`select`]).
     select: select::Book,
     path_probes: tokio::sync::Semaphore,
@@ -548,6 +551,7 @@ impl App {
             devices: devices::State::default(),
             failures: failures::Failures::default(),
             recheck: recheck::State::default(),
+            ending: ending::State::default(),
             select: select::Book::default(),
             path_probes: path_choice::probe_slots(),
             refusals: refusals::Refusals::in_dir(&info.state_dir),
@@ -595,6 +599,7 @@ impl App {
         tokio::spawn(pairing::prune_completions(shared.clone()));
         tokio::spawn(paths::keep_connected(shared.clone(), kicks));
         tokio::spawn(recheck::run(shared.clone()));
+        tokio::spawn(ending::run(shared.clone()));
         tokio::spawn(changes::forward_renewals(shared.clone()));
         tokio::spawn(watch_served(shared.clone()));
         tokio::spawn(engine_ops::forward_asks(shared.clone()));
@@ -854,6 +859,8 @@ impl Shared {
         if let Err(e) = self.peers().settle() {
             applog::line(format!("settling the device records failed: {e}"));
         }
+        // It may have ended a pairing.
+        self.ending.look();
     }
 
     /// Whether `identity` holds a grant here or this computer pins it.
@@ -2305,6 +2312,11 @@ async fn conn_task(shared: Arc<Shared>, no: u64, conn: Arc<Connection>, inbound:
     // Inbound: the host opens engine streams only once the caller has
     // opened one.
     let (opened, opened_rx) = watch::channel(false);
+    let record = shared.record(conn.peer());
+    let seen = record.as_ref().map(|r| (r.peer_gen, r.grant));
+    if record.is_some_and(|r| r.ended.is_some()) {
+        shared.ending.now(conn.peer());
+    }
     if inbound {
         shared.engine.on_inbound(conn.clone(), opened_rx);
     } else {
@@ -2334,6 +2346,9 @@ async fn conn_task(shared: Arc<Shared>, no: u64, conn: Arc<Connection>, inbound:
                     }
                     relay::KEYS_LABEL if inbound => {
                         tokio::spawn(relay::serve_keys(shared.clone(), conn.clone(), stream));
+                    }
+                    ending::ENDED_LABEL => {
+                        tokio::spawn(ending::serve(shared.clone(), *conn.peer(), seen, stream));
                     }
                     // Direct QUIC (Phase 7): the puncher answers or refuses
                     // it, and a refusal is logged with its reason.

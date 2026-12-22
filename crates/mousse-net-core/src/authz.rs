@@ -63,6 +63,9 @@ pub struct Arrival {
     /// An invitation of that way is open here, so a granted peer whose
     /// grant does not allow the way may be pairing again on it.
     pub pairing_open: bool,
+    /// An invitation of any way is open here: a denied peer may be pairing
+    /// again with one made since.
+    pub invited: bool,
 }
 
 impl Arrival {
@@ -71,6 +74,7 @@ impl Arrival {
         Self {
             way,
             pairing_open: false,
+            invited: false,
         }
     }
 }
@@ -121,7 +125,11 @@ pub fn decide(
     now: UnixTime,
 ) -> Step2 {
     if grants.is_denied(peer) {
-        return Step2::Close(ErrorCode::NotAuthorized);
+        return if arrival.invited {
+            Step2::AwaitJoinProof
+        } else {
+            Step2::Close(ErrorCode::NotAuthorized)
+        };
     }
     // The pairing's grant, else the account's: the first whose ways include
     // this one, so neither takes away a way the other gives. When none
@@ -269,6 +277,9 @@ pub struct ConnectionGate {
     opened_awaiting: bool,
     /// Allowed while this connection waited: told `CANCELLED`.
     allowed_meanwhile: bool,
+    /// Nothing links the peer to this device any more: what it is told
+    /// instead of `NOT_AUTHORIZED` ([`ConnectionGate::set_unlinked`]).
+    unlinked: Option<ErrorCode>,
 }
 
 impl ConnectionGate {
@@ -348,6 +359,7 @@ impl ConnectionGate {
             awaiting_approval,
             opened_awaiting: awaiting_approval,
             allowed_meanwhile: false,
+            unlinked: None,
         }
     }
 
@@ -362,7 +374,21 @@ impl ConnectionGate {
         } else if self.awaiting_approval {
             ErrorCode::AwaitingApproval
         } else {
-            ErrorCode::NotAuthorized
+            self.unlinked.unwrap_or(ErrorCode::NotAuthorized)
+        }
+    }
+
+    /// What links the peer to this device now: `Some` when nothing does
+    /// (`NOT_PAIRED`, or `SIGNED_OUT` while this device is on no account),
+    /// which is then what a refused peer is told; `None` leaves
+    /// `NOT_AUTHORIZED`. Call it when the connection registers and right
+    /// before [`ConnectionGate::check`] or [`ConnectionGate::on_timeout`].
+    pub fn set_unlinked(&mut self, code: Option<ErrorCode>) {
+        self.unlinked = code;
+        if let (GateState::Closed(told @ ErrorCode::NotAuthorized), Some(code)) =
+            (&mut self.state, code)
+        {
+            *told = code;
         }
     }
 
@@ -1035,6 +1061,7 @@ mod tests {
             Arrival {
                 way: Way::Lan,
                 pairing_open: true,
+                invited: true,
             },
             &mut grants,
             NOW,
@@ -1052,6 +1079,7 @@ mod tests {
             Arrival {
                 way: Way::Lan,
                 pairing_open: true,
+                invited: true,
             },
             &mut grants,
             NOW,
@@ -1082,6 +1110,32 @@ mod tests {
             gate.check(Traffic::Stream),
             Verdict::Close(ErrorCode::NotAuthorized)
         );
+    }
+
+    /// A device nothing links to this one any more hears so instead of
+    /// "not authorized": at once when it is refused at the door, and in
+    /// place of any later refusal.
+    #[test]
+    fn a_device_nothing_links_hears_that() {
+        let open = |grants: &mut GrantTable, arrival| {
+            ConnectionGate::open(ConnectionId(1), id(1), arrival, grants, NOW, Millis(0))
+        };
+        let mut denied = table_with(1);
+        denied.deny(id(1), NOW);
+        let mut gate = open(&mut denied, Arrival::on(Way::Lan));
+        gate.set_unlinked(Some(ErrorCode::NotPaired));
+        assert_eq!(gate.state(), &GateState::Closed(ErrorCode::NotPaired));
+
+        for (unlinked, told) in [
+            (Some(ErrorCode::NotPaired), ErrorCode::NotPaired),
+            (Some(ErrorCode::SignedOut), ErrorCode::SignedOut),
+            (None, ErrorCode::NotAuthorized),
+        ] {
+            let mut gate = open(&mut GrantTable::new(), Arrival::on(Way::Lan));
+            assert!(matches!(gate.state(), GateState::AwaitingJoinProof { .. }));
+            gate.set_unlinked(unlinked);
+            assert_eq!(gate.check(Traffic::Stream), Verdict::Close(told));
+        }
     }
 
     #[test]

@@ -361,9 +361,14 @@ fn dial_within() -> Duration {
 /// relay removed for the device, or the relay way turned off, stays so
 /// whatever a new manifest or ticket names.
 pub(super) fn allowed(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> bool {
-    shared
-        .record(pin)
-        .is_some_and(|record| allowed_for(shared, &record, pin, destination))
+    called(shared, pin).is_some_and(|record| allowed_for(shared, &record, pin, destination))
+}
+
+/// The record `pin` is called under: also the one kept only to tell it that
+/// its pairing ended.
+fn called(shared: &Shared, pin: &IdentityPublicKey) -> Option<PeerStateRecord> {
+    let record = shared.record(pin)?;
+    Some(record.to_tell().unwrap_or(record))
 }
 
 fn allowed_for(
@@ -426,7 +431,7 @@ pub(super) fn prune_unlinked(shared: &Shared, records: &[PeerStateRecord]) {
     file.peers.retain(|p| {
         records
             .iter()
-            .any(|r| r.identity == p.identity && r.is_linked())
+            .any(|r| r.identity == p.identity && (r.is_linked() || r.to_tell().is_some()))
     });
     if file.peers.len() != before {
         if let Err(e) = shared.relay.files.save_peers(file) {
@@ -569,6 +574,8 @@ async fn on_removal(shared: &Arc<Shared>) {
         shared.relay.allow.send_replace(AllowSet::default());
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    // First what the removal ended: that caller's key stays, for it to hear.
+    shared.settle_peers();
     prune_keys(shared);
     refresh_allow(shared);
     // The removed pairing's slot and deposit token go now (Phase 4 E-L3).
@@ -1204,6 +1211,41 @@ fn allow_callers(granted: Vec<[u8; 32]>, pending: Vec<[u8; 32]>) -> Vec<[u8; 32]
     callers
 }
 
+/// The grants whose pairing ended and whose device may not know it yet: its
+/// call through a relay still reaches this computer, to hear so there.
+fn ended_grants(shared: &Shared) -> HashSet<(u64, String)> {
+    // Must-fail control (tests only): away from home it never hears.
+    if cfg!(mousse_control = "ended-caller-unlisted") {
+        return HashSet::new();
+    }
+    let records = shared.peers().store().load().unwrap_or_default();
+    let live: HashSet<u64> = shared.host.grants().iter().map(|g| g.id.0).collect();
+    // One its record still names was removed this moment: whether that is
+    // an end is not written down yet.
+    let gone = |r: &PeerStateRecord| {
+        let ended = r.ended.as_ref().and_then(|e| e.grant);
+        ended.or(r.grant.filter(|g| !live.contains(g)))
+    };
+    records
+        .iter()
+        .filter_map(|r| Some((gone(r)?, r.identity.clone())))
+        .collect()
+}
+
+/// The caller key fingerprints of [`ended_grants`].
+fn ended_callers(shared: &Shared) -> Vec<[u8; 32]> {
+    let ended = ended_grants(shared);
+    if ended.is_empty() {
+        return Vec::new();
+    }
+    let file = shared.relay.files.grants().unwrap_or_default();
+    file.keys
+        .iter()
+        .filter(|k| ended.contains(&(k.grant, k.identity.clone())))
+        .filter_map(|k| fixed::<32>(&k.caller))
+        .collect()
+}
+
 fn compute_allow(shared: &Shared) -> AllowSet {
     let (listed, _) = listed_callers(shared);
     let t = now();
@@ -1221,7 +1263,7 @@ fn compute_allow(shared: &Shared) -> AllowSet {
     AllowSet {
         callers: allow_callers(
             listed.into_iter().map(|(_, fp)| fp).collect(),
-            pending_callers(shared),
+            [ended_callers(shared), pending_callers(shared)].concat(),
         ),
         invitations,
     }
@@ -1278,12 +1320,15 @@ fn prune_keys(shared: &Shared) {
         .map(|g| (g.id.0, hex(g.identity.as_bytes())))
         .collect();
     let ids: HashSet<u64> = live.iter().map(|(g, _)| *g).collect();
+    let ended = ended_grants(shared);
     let Ok(mut file) = shared.relay.files.grants() else {
         return;
     };
     let before = (file.keys.len(), file.recovery.len());
-    file.keys
-        .retain(|k| live.contains(&(k.grant, k.identity.clone())));
+    file.keys.retain(|k| {
+        let of = (k.grant, k.identity.clone());
+        live.contains(&of) || ended.contains(&of)
+    });
     let t = now();
     file.recovery
         .retain(|r| ids.contains(&r.grant) && r.expires_at > t);
@@ -2142,7 +2187,7 @@ impl Candidate {
 /// ticket's, then the stale manifest's, each one it may use now
 /// ([`allowed`]), of at most [`PEER_RELAYS_MAX`] relays.
 pub fn candidates(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
-    let Some(record) = shared.record(pin) else {
+    let Some(record) = called(shared, pin) else {
         return Vec::new();
     };
     let mut out = named(shared, pin);
@@ -2315,7 +2360,8 @@ pub async fn setup_leg(
 
 /// Whether `e`, from a relayed pipe that passed step 1, is the pinned
 /// host's own refusal of this device: a `GOAWAY` inside the peer TLS that
-/// says `NOT_AUTHORIZED`, `GRANT_REVOKED` or `UNSUPPORTED_VERSION`, or a
+/// says `NOT_AUTHORIZED`, `GRANT_REVOKED`, `NOT_PAIRED`, `SIGNED_OUT` or
+/// `UNSUPPORTED_VERSION`, or a
 /// version refusal at `HELLO`. No other address or route changes it.
 /// Another major version's ALPN is not one: it came before step 1, from
 /// whatever answered at that address
@@ -2329,7 +2375,11 @@ pub fn host_refused(e: &NetError) -> bool {
             peer_minor: Some(_),
             ..
         } | NetError::Closed(CloseReason::Peer(
-            ErrorCode::NotAuthorized | ErrorCode::GrantRevoked | ErrorCode::UnsupportedVersion
+            ErrorCode::NotAuthorized
+                | ErrorCode::GrantRevoked
+                | ErrorCode::NotPaired
+                | ErrorCode::SignedOut
+                | ErrorCode::UnsupportedVersion
         ))
     )
 }
