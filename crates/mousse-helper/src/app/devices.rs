@@ -1588,7 +1588,7 @@ fn replace(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Result
     };
     let begun = shared.peers().locked(|held| {
         // What links `new` is read from the grants, not remembered.
-        shared.peers().settle_held(held)?;
+        shared.peers().settle_first(held)?;
         held.replace(
             &before.identity,
             &hex(new.as_bytes()),

@@ -122,6 +122,16 @@ impl Peers {
         saved.map(|()| records)
     }
 
+    /// [`Peers::settle_held`] before a change that goes by what links the
+    /// devices. What was settled is in the file also when the save failed
+    /// late: the change goes on, and says itself how its own save went.
+    pub fn settle_first(&self, held: &PeerStateLock<'_>) -> Result<(), PeerStateError> {
+        match self.settle_held(held) {
+            Ok(_) | Err(PeerStateError::Unsettled(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Change the records with `change`, which takes the lock itself, then
     /// have the host follow what they say now, also when `change` failed.
     pub fn change<R, E: From<PeerStateError>>(
