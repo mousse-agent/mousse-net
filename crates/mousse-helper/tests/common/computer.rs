@@ -23,12 +23,6 @@ pub fn until(what: &str, mut ok: impl FnMut() -> bool) {
     }
 }
 
-/// A port nothing listens on now.
-pub fn free_port() -> u16 {
-    let at = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    at.local_addr().unwrap().port()
-}
-
 /// A computer that keeps its profile and its port when it starts again.
 pub struct Computer {
     pub end: Endpoint,
