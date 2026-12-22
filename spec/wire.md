@@ -1005,7 +1005,10 @@ An unknown error code in `RESET` or `GOAWAY` is not a frame error; treat it as
 - **Idle timeout:** close with `IDLE_TIMEOUT` after **45 s** without
   receiving anything.
 - **GOAWAY** ends the connection: the sender sends nothing after it and closes
-  the pipe; the receiver stops sending and closes too.
+  the pipe; the receiver stops sending and closes too, without a `GOAWAY` of
+  its own. So a pipe that ends cleanly with no `GOAWAY` in that direction says
+  that the other side's was read. A pipe given up on for any other reason is
+  cut off, not closed cleanly.
 
 ### 9.5 Engine streams
 
