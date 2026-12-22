@@ -978,7 +978,10 @@ fn a_lan_that_drops_as_it_is_noted_is_still_taken_back() {
     let first = fx.first;
     let reopen = fx.b.event("path.reopen", |m| m["from"] == first);
     let moved = reopen["conn"].as_u64().unwrap();
-    fx.b.call("path.reopened", json!({"conn": moved}));
+    fx.b.call(
+        "peer.active.select",
+        json!({"identity": fx.a.identity, "conn": moved}),
+    );
     let hold = fx.hold.clone().unwrap();
     let until = Instant::now() + Duration::from_secs(20);
     while !hold.exists() {
