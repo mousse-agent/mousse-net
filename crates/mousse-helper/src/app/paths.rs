@@ -647,6 +647,8 @@ async fn reach_automatic(
     // over a timeout of another way, and never ends the dial (it came
     // before step 1).
     let mut found: Option<NetError> = None;
+    // The host's LAN routes were tried in this dial and none answered.
+    let mut lan_silent = false;
     loop {
         let routes_gen = shared.caller.route_generation(&pin);
         let local = local_search(shared, record, &pin);
@@ -681,8 +683,6 @@ async fn reach_automatic(
         // For this recovery only, keep the proven relay ahead of rediscovery.
         // Once up, the selector can still move to a cheaper direct route.
         let relay_first = relay_first && !read_slot;
-        // The host's LAN routes were tried in this round and none answered.
-        let mut lan_silent = false;
         for try_relay in [relay_first, !relay_first] {
             if try_relay {
                 if !order.contains(&Way::Relay) {
@@ -692,10 +692,11 @@ async fn reach_automatic(
                     let (conn, route) = super::relay::reach(shared, &pin).await?;
                     Ok((conn, Via::Relay(Box::new(route))))
                 };
-                let reached = if lan_silent {
+                let reached = if lan_silent && !lan.is_empty() {
+                    let again = lan_returns(shared, pin, lan.clone(), routes_gen, &mut found);
                     tokio::select! {
                         reached = relayed => reached,
-                        reached = lan_returns(shared, pin, lan.clone(), routes_gen) => reached,
+                        reached = again => reached,
                     }
                 } else {
                     relayed.await
@@ -726,9 +727,8 @@ async fn reach_automatic(
                     }
                     Err(e) => {
                         failed(&direct);
-                        lan_silent = !lan.is_empty()
-                            && direct.contains(&Way::Lan)
-                            && !mousse_net_io::caller::route_refused(&e);
+                        lan_silent =
+                            direct.contains(&Way::Lan) && !mousse_net_io::caller::route_refused(&e);
                         found = Some(NetError::more_telling(found.take(), e));
                     }
                 }
@@ -748,27 +748,37 @@ async fn reach_automatic(
 /// which can take many seconds to fail (a relay that never answers), so a
 /// LAN that was away for a moment is used as soon as it is back. Stops
 /// dialling once the owner changed the host's routes (`routes_gen` is the
-/// generation `lan` was read at): a removed one is never tried. Ends with a
-/// path or the host's own refusal, never because the LAN stays silent.
+/// generation `lan` was read at): a removed one is never tried. Dials
+/// nothing while networking is paused. Ends with a path or the host's own
+/// refusal, never because the LAN stays silent; a failure that tells more
+/// than those before it is left in `found` for the dial to report.
 async fn lan_returns(
     shared: &Shared,
     pin: IdentityPublicKey,
     lan: Vec<LocalRoute>,
     routes_gen: u64,
+    found: &mut Option<NetError>,
 ) -> Result<(Connection, Via), NetError> {
     loop {
         tokio::time::sleep(crate::limits::ms(shared.limits.keep_retry_first_ms())).await;
         if shared.caller.route_generation(&pin) != routes_gen {
             return std::future::pending().await;
         }
+        if shared.removal.is_paused() {
+            continue;
+        }
         match shared.caller.search(Search::of(lan.clone()), pin).await {
             Ok((conn, used)) => return Ok((conn, Via::Local(used))),
             Err(e) if super::relay::host_refused(&e) => return Err(e),
-            // Its answer on this way will not change: leave it to the relay.
-            Err(e) if refused_at_alpn(&e) || mousse_net_io::caller::route_refused(&e) => {
-                return std::future::pending().await;
+            Err(e) => {
+                // Its answer on this way will not change: leave it to the
+                // relay.
+                let last = refused_at_alpn(&e) || mousse_net_io::caller::route_refused(&e);
+                *found = Some(NetError::more_telling(found.take(), e));
+                if last {
+                    return std::future::pending().await;
+                }
             }
-            Err(_) => {}
         }
     }
 }
@@ -847,7 +857,12 @@ pub fn remove_route(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) 
         Ok(true)
     });
     match changed {
-        Err(e) => error(id, "store_failed", e.to_string()),
+        Err(e) => {
+            // The approvals may be saved already: a dial out now must not
+            // use what it read before.
+            shared.forget_routes(&identity);
+            error(id, "store_failed", e.to_string())
+        }
         Ok(false) => error(id, "no_peer", "not paired with that identity"),
         Ok(true) => {
             approvals_changed(shared, &identity);
