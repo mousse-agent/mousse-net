@@ -859,6 +859,7 @@ control build fails its tests.
 | `account-ignore-expiry` | `account.grants` | account grants never expire |
 | `account-replaces-paired` | `account.grants` | the account replaces a pairing |
 | `stream-outlives-grant` | `account.provision` | a stream let in under the account grant goes on under the pairing's once the account ends |
+| `account-dial-kept` | `account.provision` | a path dialled for the account's link counts as the pairing's when a pairing lands before it is up, so it outlives a sign-out |
 | `account-grants-stored` | `account.grants` | account grants are written to `grants.json` |
 | `account-keep-on-signout` | `account.helper` | account grants outlive a closed account or unlinked computer |
 | `account-no-relay-entry` | `account.provision` | account phones get no relay caller key |

@@ -600,7 +600,8 @@ fn keep_telling(found: &mut Option<(u8, Failure)>, e: &NetError, failure: Failur
 /// helper at once at that point, as a crash would.
 /// `MOUSSE_HELPER_TEST_HOLD=<point>=<file>` holds it there instead: it
 /// creates `<file>` and waits until the test deletes it (60 s at most).
-/// Returns whether it held there; see [`HoldDone`].
+/// Several `<point>=<file>` are told apart by a comma. Returns whether it
+/// held there; see [`HoldDone`].
 pub(crate) fn crash_point(point: &str) -> bool {
     let mut held = false;
     #[cfg(debug_assertions)]
@@ -608,34 +609,40 @@ pub(crate) fn crash_point(point: &str) -> bool {
         if std::env::var("MOUSSE_HELPER_TEST_CRASH").as_deref() == Ok(point) {
             std::process::exit(86);
         }
-        if let Ok(hold) = std::env::var("MOUSSE_HELPER_TEST_HOLD") {
-            if let Some(file) = hold.strip_prefix(point).and_then(|r| r.strip_prefix('=')) {
-                let file = Path::new(file);
-                if std::fs::write(file, point).is_ok() {
-                    held = true;
-                    let wait = || {
-                        let until = std::time::Instant::now() + Duration::from_secs(60);
-                        while file.exists() && std::time::Instant::now() < until {
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
-                    };
-                    // On a runtime worker, hand its queued tasks to another
-                    // worker first: only the held task may stop, not the
-                    // ones that happened to queue behind it.
-                    let worker = tokio::runtime::Handle::try_current().is_ok_and(|h| {
-                        h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-                    });
-                    if worker {
-                        tokio::task::block_in_place(wait);
-                    } else {
-                        wait();
+        if let Some(file) = hold_file(point) {
+            if std::fs::write(&file, point).is_ok() {
+                held = true;
+                let wait = || {
+                    let until = std::time::Instant::now() + Duration::from_secs(60);
+                    while file.exists() && std::time::Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(20));
                     }
+                };
+                // On a runtime worker, hand its queued tasks to another
+                // worker first: only the held task may stop, not the
+                // ones that happened to queue behind it.
+                let worker = tokio::runtime::Handle::try_current().is_ok_and(|h| {
+                    h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+                });
+                if worker {
+                    tokio::task::block_in_place(wait);
+                } else {
+                    wait();
                 }
             }
         }
     }
     let _ = point;
     held
+}
+
+/// The file that holds the helper at `point` ([`crash_point`]).
+#[cfg(debug_assertions)]
+fn hold_file(point: &str) -> Option<std::path::PathBuf> {
+    let holds = std::env::var("MOUSSE_HELPER_TEST_HOLD").ok()?;
+    holds
+        .split(',')
+        .find_map(|hold| Some(hold.strip_prefix(point)?.strip_prefix('=')?.into()))
 }
 
 /// Test hook (debug builds): once dropped, the work held at `point` by
@@ -654,10 +661,8 @@ impl Drop for HoldDone {
     fn drop(&mut self) {
         #[cfg(debug_assertions)]
         if let Some(point) = self.0 {
-            if let Ok(hold) = std::env::var("MOUSSE_HELPER_TEST_HOLD") {
-                if let Some(file) = hold.strip_prefix(point).and_then(|r| r.strip_prefix('=')) {
-                    let _ = std::fs::write(format!("{file}.done"), point);
-                }
+            if let Some(file) = hold_file(point) {
+                let _ = std::fs::write(format!("{}.done", file.display()), point);
             }
         }
     }

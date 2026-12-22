@@ -487,6 +487,7 @@ pub(super) fn publish_reached(
                 via: relay,
                 reached,
                 last_route,
+                paired: Some(record.paired),
             },
             fields,
         )
@@ -1400,6 +1401,7 @@ pub(super) fn announce(
             super::PathPublication {
                 routes: Some(routes),
                 network: Some(network),
+                paired: Some(record.paired),
                 ..Default::default()
             },
             fields,
