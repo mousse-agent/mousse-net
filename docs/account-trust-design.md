@@ -740,7 +740,15 @@ client on the same folder with the same identity and agreement key.
   taken off never comes back with an old file.
 - It ends with the link: at once when the app signs out, on Plus's word
   that the phone was taken off or the account closed, on a list without the
-  phone, and with a new link. Every `ComputerAccess` stops with it.
+  phone, and with a new link. Every `ComputerAccess` stops with it, for
+  good: it names this phone's membership as well as the computer's (§5.3),
+  so signing in to the same account again does not bring it back. What an
+  ended link left is cleared by its link, so a newer one's list stays.
+- A manifest older than the newest one taken from that computer is not
+  offered: the phone stopped before it kept the newer one.
+- A new list that is saved but could not be made durable is in force all the
+  same, and `sync` still returns the error. A list without the phone ends
+  access here whether or not that could be saved.
 - One that is missing or damaged costs only the start without the servers;
   the link and its state are another file.
 
@@ -963,6 +971,10 @@ control build fails its tests.
 | `account-client-not-kept` | `account.client` | a phone app started while Mousse's servers are away knows no account and no route |
 | `account-client-kept-outlives-link` | `account.client` | what the phone verified goes on after it signed out |
 | `account-client-kept-any-list` | `account.client` | a kept list the phone has since seen replaced counts again |
+| `account-client-access-any-link` | `account.client` | what dialing a computer took works again after a sign-out and a sign-in to the same account |
+| `account-client-late-save-ignored` | `account.client` | a new list whose save failed late is saved but not in force |
+| `account-client-kept-older-manifest` | `account.client` | after a stop the phone offers routes from before the newest ones it took |
+| `account-client-drops-new-link` | `account.client` | clearing what an ended link left takes the next link's list too |
 | `account-replaces-paired` | `account.grants` | the account replaces a pairing |
 | `stream-outlives-grant` | `account.provision` | a stream let in under the account grant goes on under the pairing's once the account ends |
 | `account-dial-kept` | `account.provision` | a path dialled for the account's link counts as the pairing's when a pairing lands before it is up, so it outlives a sign-out |

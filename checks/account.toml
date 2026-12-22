@@ -450,7 +450,7 @@ title = "The client role: a client app on the account posts its statement, verif
 plan = "docs/account-trust-design.md §7, §15"
 targets = ["linux-x64", "macos-arm64", "windows-x64"]
 judge = "cargo-test"
-min_tests = 12
+min_tests = 16
 
 [[check.local]]
 target = "linux-x64"
@@ -501,3 +501,23 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-client-kept-outlives-link"' }
 name = "account-client-kept-any-list"
 breaks = "a kept device list counts at start though the phone has since taken a newer one, so a removed computer is back"
 env = { RUSTFLAGS = '--cfg mousse_control="account-client-kept-any-list"' }
+
+[[check.control]]
+name = "account-client-access-any-link"
+breaks = "what dialing a computer took works again after a sign-out and a sign-in to the same account"
+env = { RUSTFLAGS = '--cfg mousse_control="account-client-access-any-link"' }
+
+[[check.control]]
+name = "account-client-late-save-ignored"
+breaks = "a new list whose save failed late is saved but not in force, so a removed computer stays"
+env = { RUSTFLAGS = '--cfg mousse_control="account-client-late-save-ignored"' }
+
+[[check.control]]
+name = "account-client-kept-older-manifest"
+breaks = "after a stop the phone offers a computer's routes from before the newest ones it took"
+env = { RUSTFLAGS = '--cfg mousse_control="account-client-kept-older-manifest"' }
+
+[[check.control]]
+name = "account-client-drops-new-link"
+breaks = "clearing what an ended link left takes the next link's list too"
+env = { RUSTFLAGS = '--cfg mousse_control="account-client-drops-new-link"' }

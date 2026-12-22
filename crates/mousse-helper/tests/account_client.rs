@@ -28,12 +28,13 @@ use mousse_net_io::caller::Caller;
 use mousse_net_io::conn::Connection;
 use mousse_net_io::limits::Limits;
 use mousse_net_io::pipe::AddrPolicy;
+use mousse_net_io::private::faults::{plan_replaces, Fault};
 use mousse_net_io::relay::RelayDialer;
 use mousse_net_io::rng::{os_rng, random_bytes};
 use mousse_net_io::store::{hex, unhex};
 use mousse_net_io::ManualClock;
 use mousse_plus_client::account_client::{
-    AccountClient, AccountView, ComputerAccess, DialError, KEPT_FILE,
+    AccountClient, AccountView, ComputerAccess, DialError, KEPT_FILE, STATE_FILE,
 };
 use mousse_plus_client::{no_log, Failure, KeyLoad, Plus, PlusKeyStore, PlusSigner, Settings};
 use serde_json::{json, Value};
@@ -257,6 +258,22 @@ impl Phone {
             self.clock.clone(),
             Limits::DEFAULT,
         );
+    }
+
+    /// Sign out in the app.
+    fn sign_out(&self) {
+        let _ = self.rt.block_on(self.plus.unlink());
+        assert!(!self.plus.is_linked());
+    }
+
+    /// Sign in again, to the same account: a new membership.
+    fn sign_in(&mut self, fleet: &Fleet) {
+        let link = self.rt.block_on(self.plus.link_start()).unwrap();
+        let by = link.browser_url.as_deref().unwrap_or(&link.user_code);
+        let endpoint = fleet.plus.approve(by).unwrap();
+        assert_ne!(endpoint, self.endpoint);
+        self.endpoint = endpoint;
+        until("the phone's new link", || self.plus.is_linked());
     }
 
     fn kept_file(&self) -> PathBuf {
@@ -723,13 +740,7 @@ fn what_an_account_phone_kept_ends_with_its_link() {
     assert!(!phone.kept_file().exists(), "left on disk");
     // Linked again: what the old link kept does not count for the new one.
     fleet.plus.refuse_all(None);
-    let link = phone.rt.block_on(phone.plus.link_start()).unwrap();
-    let endpoint = fleet
-        .plus
-        .approve(link.browser_url.as_deref().unwrap_or(&link.user_code))
-        .unwrap();
-    assert_ne!(endpoint, phone.endpoint);
-    until("the phone's new link", || phone.plus.is_linked());
+    phone.sign_in(&fleet);
     std::fs::write(phone.kept_file(), &kept).unwrap();
     phone.restart(&fleet);
     assert!(phone.client.view().is_none(), "the old link's account");
@@ -772,4 +783,142 @@ fn a_kept_list_that_was_replaced_never_counts_again() {
     fleet.plus.refuse_all(None);
     until("the link goes on", || phone.sync().is_ok());
     assert!(phone.kept_file().exists());
+}
+
+/// The app holds on to what dialing its computer took over a sign-out and a
+/// sign-in to the same account. The computer is listed again, as it was, but
+/// that was made for the membership before: it never works again.
+#[test]
+fn what_dialing_took_ends_with_the_sign_in_it_was_made_under() {
+    let fleet = Fleet::start(1);
+    let end = Endpoint::init("account-client-again");
+    let mut app = computer(&fleet, &end, false);
+    let desk = identity_of(&app);
+    let mut phone = phone(&fleet);
+    phone.view_with(&desk);
+    answer(&mut app, &phone.identity, true);
+    let (old, conn) = phone.reach(&desk);
+    drop(conn);
+    phone.sign_out();
+    assert_eq!(old.usable(), Err(DialError::NotListed));
+    phone.sign_in(&fleet);
+    let new = phone.access(&desk);
+    // Control `account-client-access-any-link`.
+    assert_eq!(old.usable(), Err(DialError::NotListed));
+    assert_eq!(phone.dial(&old).err(), Some(DialError::NotListed));
+    assert!(new.usable().is_ok());
+    assert_ne!(
+        old.caller_key().fingerprint(),
+        new.caller_key().fingerprint()
+    );
+    phone.restart(&fleet);
+    let kept = phone.client.kept_computer(&desk).unwrap();
+    assert_eq!(
+        kept.caller_key().fingerprint(),
+        new.caller_key().fingerprint()
+    );
+}
+
+/// A list that takes a computer away is saved, and only making that durable
+/// fails: the sync says so, and the computer is gone all the same, now and
+/// after a restart. Where nothing was saved, the list before holds.
+#[test]
+fn a_list_whose_save_failed_late_is_in_force() {
+    let fleet = Fleet::start(1);
+    let end = Endpoint::init("account-client-late-save");
+    let app = computer(&fleet, &end, false);
+    let desk = identity_of(&app);
+    let mut phone = phone(&fleet);
+    let access = phone.access(&desk);
+    let computer = phone.view_with(&desk).computers[0].statement.endpoint.0;
+    drop(app);
+    fleet.plus.unlink_endpoint(computer);
+
+    let state = phone.dir.join(STATE_FILE);
+    plan_replaces(&state, &[Fault::BeforeRename]);
+    let e = phone.sync().unwrap_err();
+    assert_eq!(e.local_code(), Some("state_file"), "{e}");
+    assert!(access.usable().is_ok(), "nothing was saved");
+
+    plan_replaces(&state, &[Fault::AfterRename]);
+    let e = phone.sync().unwrap_err();
+    assert_eq!(e.local_code(), Some("state_file"), "{e}");
+    // Control `account-client-late-save-ignored`.
+    assert_eq!(access.usable(), Err(DialError::NotListed));
+    assert!(phone.client.view().unwrap().computers.is_empty());
+    fleet.plus.refuse_all(Some("internal"));
+    phone.restart(&fleet);
+    assert!(phone.client.view().unwrap().computers.is_empty());
+    assert!(phone.client.kept_computer(&desk).is_none());
+}
+
+/// The phone takes a newer manifest and stops before it is kept: the older
+/// one that is still on disk is not offered after the start.
+#[test]
+fn routes_since_replaced_are_not_offered_after_a_stop() {
+    let fleet = Fleet::start(1);
+    let end = Endpoint::init("account-client-stop");
+    let app = computer(&fleet, &end, false);
+    let desk = identity_of(&app);
+    let mut phone = phone(&fleet);
+    let old = phone.access(&desk).manifest().sequence;
+    // The computer starts again and issues a newer manifest.
+    drop(app);
+    let url = fleet.plus.url();
+    let mut env: Vec<(&str, &str)> = ENV.to_vec();
+    env.push(("PLUS_URL", &url));
+    let mut app = end.app("desk", &env);
+    app.hello();
+    plan_replaces(&phone.kept_file(), &[Fault::BeforeRename; 1000]);
+    until("the phone takes the newer manifest", || {
+        let taken = phone.rt.block_on(phone.client.computer(&desk));
+        taken.is_ok_and(|a| a.manifest().sequence > old)
+    });
+    fleet.plus.refuse_all(Some("internal"));
+    phone.restart(&fleet);
+    plan_replaces(&phone.kept_file(), &[]);
+    assert!(phone.client.view().is_some(), "the list is kept");
+    // Control `account-client-kept-older-manifest`.
+    let kept = phone.client.kept_computer(&desk);
+    assert_eq!(kept.map(|a| a.manifest().sequence), None);
+    // The servers are back: the newer one is there again, and kept.
+    fleet.plus.refuse_all(None);
+    assert!(phone.access(&desk).manifest().sequence > old);
+    assert!(phone.client.kept_computer(&desk).is_some());
+}
+
+/// The app looks at the account right after a sign-out, and is slow about
+/// it: the device is signed in again, with its new list, before what the
+/// ended link left is cleared. The new list stays, on disk too.
+#[test]
+fn clearing_an_ended_link_leaves_the_next_one_alone() {
+    let fleet = Fleet::start(1);
+    let end = Endpoint::init("account-client-clearing");
+    let app = computer(&fleet, &end, false);
+    let desk = identity_of(&app);
+    let mut phone = phone(&fleet);
+    phone.access(&desk);
+    phone.sign_out();
+    let (seen, looked) = std::sync::mpsc::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    *phone.client.link_seen_gone() = Some(Box::new(move || {
+        seen.send(()).unwrap();
+        let _ = wait.recv();
+    }));
+    let client = phone.client.clone();
+    let slow = std::thread::spawn(move || client.view().is_none());
+    looked.recv_timeout(WAIT).expect("it saw no link");
+    phone.sign_in(&fleet);
+    phone.access(&desk);
+    go.send(()).unwrap();
+    assert!(slow.join().unwrap());
+    // Control `account-client-drops-new-link`.
+    let listed = |phone: &Phone| {
+        let view = phone.client.view();
+        view.is_some_and(|v| v.computers.iter().any(|c| c.statement.identity == desk))
+    };
+    assert!(listed(&phone));
+    fleet.plus.refuse_all(Some("internal"));
+    phone.restart(&fleet);
+    assert!(listed(&phone) && phone.client.kept_computer(&desk).is_some());
 }
