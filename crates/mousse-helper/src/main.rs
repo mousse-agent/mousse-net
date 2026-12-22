@@ -136,7 +136,9 @@
         mousse_control = "route-refusal-ends-search",
         mousse_control = "relay-allow-ignores-ways",
         mousse_control = "punch-any-ipv6",
-        mousse_control = "account-dial-kept"
+        mousse_control = "account-dial-kept",
+        mousse_control = "failed-save-not-followed",
+        mousse_control = "lan-retry-unchecked"
     )
 ))]
 compile_error!("a mousse_control build has a deliberate defect and is for tests only; build it without --release");
@@ -280,6 +282,8 @@ compile_error!("test-in-person lets a typed ticket count as scanned from the hos
     mousse_control = "relay-allow-ignores-ways",
     mousse_control = "punch-any-ipv6",
     mousse_control = "account-dial-kept",
+    mousse_control = "failed-save-not-followed",
+    mousse_control = "lan-retry-unchecked",
     feature = "test-in-person"
 ))]
 const _: () = {

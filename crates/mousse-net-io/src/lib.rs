@@ -295,7 +295,11 @@ pub type SharedSigner = Arc<dyn IdentitySigner + Send + Sync>;
         mousse_control = "direct-name-kept-as-route",
         mousse_control = "direct-name-cap-counts-forbidden",
         mousse_control = "direct-name-forbidden-wins",
-        mousse_control = "direct-cancel-waits-for-dial"
+        mousse_control = "direct-cancel-waits-for-dial",
+        mousse_control = "unpair-stops-at-checkpoint",
+        mousse_control = "forget-keeps-number",
+        mousse_control = "identity-any-case",
+        mousse_control = "tombstones-unlimited"
     )
 ))]
 compile_error!("a mousse_control build has a deliberate defect and is for tests only; build it without --release");
@@ -377,7 +381,11 @@ compile_error!("a mousse_control build has a deliberate defect and is for tests 
     mousse_control = "direct-name-kept-as-route",
     mousse_control = "direct-name-cap-counts-forbidden",
     mousse_control = "direct-name-forbidden-wins",
-    mousse_control = "direct-cancel-waits-for-dial"
+    mousse_control = "direct-cancel-waits-for-dial",
+    mousse_control = "unpair-stops-at-checkpoint",
+    mousse_control = "forget-keeps-number",
+    mousse_control = "identity-any-case",
+    mousse_control = "tombstones-unlimited"
 ))]
 const _: () = {
     let profile = env!("MOUSSE_BUILD_PROFILE").as_bytes();

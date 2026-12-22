@@ -855,6 +855,45 @@ fn removed_during_the_join(tag: &str, point: &str) {
     assert_eq!(status(&mut a, &l.ticket)["pending"], false);
 }
 
+/// The join wrote down that it paired and could not save the device; then
+/// the host is removed, and the helper stops before what the join wrote is
+/// dropped. The next start, which finishes such a join, leaves the host
+/// removed.
+#[test]
+fn a_removed_host_does_not_come_back_from_a_join_that_was_not_saved() {
+    let (_be, mut b) = start("lk-unsaved-b", "hostB");
+    let ae = Endpoint::init("lk-unsaved-a");
+    let (held, fails) = (ae.dir.join("held"), ae.dir.join("saves-fail"));
+    let hold = format!("link-done-saved={}", held.display());
+    let hooks = [
+        ("MOUSSE_HELPER_TEST_HOLD", Path::new(&hold)),
+        ("MOUSSE_HELPER_TEST_PEERS_SAVE_FAILS", &fails),
+        ("MOUSSE_HELPER_TEST_CRASH", Path::new("forget-saved")),
+    ];
+    let mut a = ae.app_raw("peerA", &[], 0, &hooks);
+    hello(&mut a);
+    let l = link(&mut b);
+    let id = join(&mut a, &l.uri(), json!({"approved": [l.route()]}));
+    nth(&a, "join.code_needed", &l.inv, 0);
+    type_code(&mut a, &l.inv, &l.code());
+    let until = std::time::Instant::now() + WAIT;
+    while !held.exists() {
+        assert!(std::time::Instant::now() < until, "the join never held");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::write(&fails, b"fail").unwrap();
+    std::fs::remove_file(&held).unwrap();
+    let reply = a.reply(id);
+    assert!(reply.get("error").is_some(), "{reply}");
+    std::fs::remove_file(&fails).unwrap();
+    let identity = b.identity.clone();
+    a.start("peer.forget", json!({"identity": identity}));
+    assert_eq!(a.exit_within(WAIT), Some(86), "{}", a.err());
+    let mut a = again(&ae, "peerA");
+    let back = peer_of(&mut a, &identity);
+    assert_eq!(back, Value::Null, "a removed host came back");
+}
+
 #[test]
 fn a_host_removed_before_the_join_stores_it_stays_removed() {
     removed_during_the_join("lk-rm-early", "link-paired");

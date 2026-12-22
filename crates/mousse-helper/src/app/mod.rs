@@ -838,6 +838,7 @@ impl Shared {
         if let Err(e) = self.peers().settle() {
             applog::line(format!("settling the device records failed: {e}"));
         }
+        devices::close_ways_off(self);
     }
 
     /// Whether `identity` holds a grant here or this computer pins it.

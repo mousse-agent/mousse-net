@@ -676,8 +676,9 @@ async fn reach_automatic(
 /// which can take many seconds to fail (a relay that never answers), so a
 /// LAN that was away for a moment is used as soon as it is back. Stops
 /// dialling once the owner changed the host's routes (`routes_gen` is their
-/// generation from before the host's record was read): a removed one is never tried. Dials
-/// nothing while networking is paused. Ends with a path or the host's own
+/// generation from before the host's record was read), and calls only what
+/// the record allows at that moment. Dials nothing while networking is
+/// paused. Ends with a path or the host's own
 /// refusal, never because the LAN stays silent; a failure that tells more
 /// than those before it is left in `found` for the dial to report.
 async fn lan_returns(
@@ -695,7 +696,21 @@ async fn lan_returns(
         if shared.removal.is_paused() {
             continue;
         }
-        match shared.caller.search(Search::of(lan.clone()), pin).await {
+        // The generation follows a change of the record a moment later:
+        // each round calls only what the record allows now. Must-fail
+        // control (tests only): what it allowed when the dial began.
+        let mut now = lan.clone();
+        if !cfg!(mousse_control = "lan-retry-unchecked") {
+            let policy = shared.caller.addr_policy();
+            let Ok(record) = find_peer(shared, &pin) else {
+                continue;
+            };
+            now.retain(|route| may_dial(policy, &record, route));
+        }
+        if now.is_empty() {
+            continue;
+        }
+        match shared.caller.search(Search::of(now), pin).await {
             Ok((conn, used)) => return Ok((conn, Via::Local(used))),
             Err(e) if super::relay::host_refused(&e) => return Err(e),
             Err(e) => {
@@ -1155,9 +1170,7 @@ pub(super) fn paired(shared: &Shared, pin: &IdentityPublicKey) -> bool {
 /// paired, or the account links them at this moment; and it is neither
 /// blocked nor being removed.
 pub(super) fn dialable(shared: &Shared, record: &PeerStateRecord, pin: &IdentityPublicKey) -> bool {
-    !record.blocked
-        && record.unpair_intent.is_none()
-        && (record.paired || account_link(shared, pin))
+    !record.blocked && !record.is_leaving() && (record.paired || account_link(shared, pin))
 }
 
 /// The role shown with a path to the device: the one it gave this computer
