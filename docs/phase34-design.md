@@ -1233,7 +1233,10 @@ bulk stays a mux class on the same session.
   `BLOCK_MAX_LIFETIME`, and that the block
   sequence is above the last accepted for that handle and class in this
   boot. It holds at most a current and a pending per class and handle. A
-  refused `LEASE` is answered `LEASE_STATUS` with state 3.
+  refused `LEASE` is answered `LEASE_STATUS` with state 3. After a restart
+  or a lost registration the helper presents the blocks it kept again: it
+  keeps a block before it sends it, so the relay may never have got it. A
+  relay that has it refuses it, and the helper goes on holding it.
 - **Counting** (the shared lease counters, A.9 duties 3 to 7): per lease,
   cumulative, byte-exact across message boundaries. When the current lease
   is spent it is final, the pending lease becomes current, and a snapshot
