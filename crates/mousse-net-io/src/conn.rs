@@ -3898,7 +3898,7 @@ mod tests {
 
     /// Data sent on a QUIC path that gets no acknowledgement closes it as
     /// unresponsive within the dead-path time, long before the mux's own
-    /// liveness (1 s + 4 s) would, and without the close linger even while
+    /// liveness would, and without the close linger even while
     /// the writer is stuck on a pipe that takes nothing. Fails under
     /// `quic-no-dead-path` and `quic-dead-path-lingers`.
     #[tokio::test]
@@ -4339,12 +4339,14 @@ mod tests {
     }
 
     /// The limits of the mux-liveness tests below: the mux's own timers
-    /// run on the manual clock, rechecked every 20 ms of real time.
+    /// run on the manual clock, rechecked every 20 ms of real time. The TCP
+    /// `PONG` wait is set below QUIC's, so a QUIC path that used it shows.
     fn liveness_limits() -> Limits {
         Limits::DEFAULT
             .with_overrides(&[
                 ("QUIC_DEAD_PATH_MS", DEAD_PATH_MS),
                 ("KEEPALIVE_MS", 1_000),
+                ("LIVENESS_PONG_WAIT_MS", 4_000),
                 ("CLOCK_RECHECK_MS", 20),
             ])
             .unwrap()
@@ -4399,8 +4401,9 @@ mod tests {
 
     /// On a slow QUIC path the mux waits longer than the dead-path window
     /// for its `PONG`: an interactive call whose `PONG` would take 6 s
-    /// leaves the connection open (TCP's 1 s + 4 s would have closed it).
-    /// Fails if QUIC paths keep the 4 s `PONG` wait.
+    /// leaves the connection open (the TCP wait here, 1 s + 4 s, would have
+    /// closed it).
+    /// Fails if QUIC paths take the TCP `PONG` wait.
     #[tokio::test]
     async fn mux_liveness_slow_quic_call_outlasts_the_tcp_wait() {
         let (conn, mut peer, clock, acks) = slow_quic_path().await;
@@ -4411,7 +4414,7 @@ mod tests {
     }
 
     /// A quiet QUIC path's keepalive whose `PONG` would take 5 s leaves the
-    /// connection open. Fails if QUIC paths keep the 4 s `PONG` wait.
+    /// connection open. Fails if QUIC paths take the TCP `PONG` wait.
     #[tokio::test]
     async fn mux_liveness_quiet_quic_keepalive_outlasts_the_tcp_wait() {
         let (conn, mut peer, clock, acks) = slow_quic_path().await;
@@ -4456,11 +4459,11 @@ mod tests {
         acks.abort();
     }
 
-    /// TCP and relay paths keep the 1 s + 4 s timing: an unanswered call
-    /// closes once the 4 s `PONG` wait runs out. Fails if the longer QUIC
+    /// TCP and relay paths wait `LIVENESS_PONG_WAIT_MS` (4 s here): an
+    /// unanswered call closes once it runs out. Fails if the longer QUIC
     /// wait reaches connections without a path probe.
     #[tokio::test]
-    async fn mux_liveness_tcp_keeps_the_four_second_wait() {
+    async fn mux_liveness_tcp_keeps_its_own_wait() {
         let (conn, mut peer, _valve, clock) = connected_limits(
             3_600,
             liveness_limits(),
@@ -4468,7 +4471,7 @@ mod tests {
         )
         .await;
         unanswered_call(&conn, &mut peer, &clock).await;
-        let wait = Limits::DEFAULT.core().liveness_pong_wait_ms();
+        let wait = liveness_limits().core().liveness_pong_wait_ms();
         after_mono(&clock, wait - 200).await;
         assert!(is_open(&conn), "{:?}", conn.status());
         after_mono(&clock, 400).await;

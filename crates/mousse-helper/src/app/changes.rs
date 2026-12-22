@@ -50,18 +50,15 @@ pub async fn forward_renewals(shared: Arc<Shared>) {
                 return;
             }
             let gen = shared.peer_gen(&pin);
-            let fence = (
-                gen,
-                super::RouteFence::Search(shared.caller.route_generation(&pin)),
-                shared.net_gen(),
-            );
+            let routes_gen = shared.caller.route_generation(&pin);
+            let fence = (gen, super::RouteFence::Search(routes_gen), shared.net_gen());
             let Ok(record) = paths::find_peer(&shared, &pin) else {
                 return;
             };
             let Some(_turn) = shared.caller.try_path_turn(&pin) else {
                 return;
             };
-            match paths::reach(&shared, &record).await {
+            match paths::reach(&shared, &record, routes_gen).await {
                 Ok((conn, via)) => {
                     if let Some(next) =
                         paths::publish_reached(&shared, &record, Some(no), fence, conn, via)

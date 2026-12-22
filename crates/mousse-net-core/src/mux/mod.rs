@@ -571,7 +571,11 @@ impl Mux {
             let active = s
                 .last_recv_data
                 .is_some_and(|at| now.since(at) < GROWTH_IDLE_MS);
-            let granted = if active && s.recv_consumed >= GROW_AFTER_BYTES {
+            // A room's budget is one initial window per place, so a window
+            // that grows takes places from streams not open yet. Bot, Control
+            // and Engine streams must not lose theirs to it: only App's grow.
+            let may_grow = !self.partitioned || s.budget == Room::App as usize;
+            let granted = if may_grow && active && s.recv_consumed >= GROW_AFTER_BYTES {
                 let free = self.receive_budget[s.budget] - self.receive_reserved[s.budget];
                 (MAX_CREDIT - s.recv_reserved)
                     .min(free)
@@ -1273,6 +1277,65 @@ mod tests {
                 code: ErrorCode::RefusedStream
             }]
         );
+    }
+
+    /// Rooms with a budget of one initial window per place: a busy bot
+    /// stream never takes the places of the others, so all of them open.
+    /// (One that grew to 1 MiB took three more places: 13 of 16 opened.)
+    /// Only App streams grow.
+    #[test]
+    fn a_busy_stream_leaves_every_place_of_its_room_open_except_in_app() {
+        let initial = u64::from(INITIAL_CREDIT);
+        let batch = Limits::DEFAULT.credit_return_bytes();
+        for (label, room, places) in [
+            ("mousse.botsub", Room::Bot, 16),
+            ("mousse.botview", Room::Bot, 16),
+            ("mousse.hello", Room::Control, 4),
+            ("mousse-grants", Room::Engine, 4),
+        ] {
+            let mut c = Mux::new(MuxRole::Caller, Millis(0));
+            let mut h = Mux::with_room_receive_budgets(
+                MuxRole::Host,
+                Millis(0),
+                &Limits::DEFAULT,
+                [32, 16, 4, 4].map(|n| n * initial),
+            );
+            let busy = c.open_stream(PriorityClass::Interactive, label).unwrap();
+            for turn in 0..32 {
+                let now = Millis(turn);
+                c.send(busy, &vec![0; batch as usize]).unwrap();
+                pump(&mut c, &mut h, now);
+                h.release_at(busy, batch, now);
+                pump(&mut h, &mut c, now);
+            }
+            // Everything read came back as credit.
+            assert_eq!(c.send_credit(busy), Some(initial), "{label}");
+            for place in 1..places {
+                c.open_stream(PriorityClass::Interactive, label).unwrap();
+                assert!(
+                    matches!(
+                        pump(&mut c, &mut h, Millis(40))[..],
+                        [MuxEvent::StreamOpened { .. }]
+                    ),
+                    "{label}: place {} of {places} refused",
+                    place + 1
+                );
+            }
+            assert_eq!(
+                h.receive_occupancy(room),
+                (places * initial, places * initial)
+            );
+            // The room's cap still holds.
+            c.open_stream(PriorityClass::Interactive, label).unwrap();
+            assert_eq!(
+                pump(&mut c, &mut h, Millis(40)),
+                [MuxEvent::StreamRefused {
+                    class: PriorityClass::Interactive,
+                    room,
+                    reason: OpenRefusal::ReceiveBudget,
+                }]
+            );
+        }
     }
 
     #[test]
