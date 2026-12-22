@@ -94,6 +94,50 @@ pub struct RouteError {
     pub key_fp: Option<String>,
 }
 
+/// The [`RouteError::code`] of a route where another device answered.
+pub const PIN_MISMATCH: &str = "pin_mismatch";
+
+/// What only the owner can settle about an `ssh` host's key.
+const HOST_KEY_CODES: [&str; 2] = ["host_key_unknown", "host_key_changed"];
+
+impl RouteError {
+    /// Whether waiting alone cannot change it: another device answers
+    /// there, the device refused the way or this computer, or the owner
+    /// has to act.
+    pub fn settled(&self) -> bool {
+        self.code == PIN_MISMATCH
+            || self.proven()
+            || self.code == "auth_denied"
+            || HOST_KEY_CODES.contains(&self.code.as_str())
+    }
+
+    /// Whether the device itself said so, after it proved its key.
+    fn proven(&self) -> bool {
+        matches!(
+            self.code.as_str(),
+            "route_not_allowed" | "not_authorized" | "grant_revoked" | "unsupported_version"
+        )
+    }
+
+    /// Whether this failure takes the place of `kept` on the same route.
+    /// One that may pass (a timeout) never hides one that does not, only
+    /// the device's own answer ends a mismatch, and the same one again
+    /// keeps the time it began.
+    pub fn replaces(&self, kept: &Self) -> bool {
+        // Must-fail control (tests only): a later timeout hides that
+        // another device answered.
+        if cfg!(mousse_control = "timeout-hides-mismatch") {
+            return true;
+        }
+        self.code != kept.code
+            && if kept.code == PIN_MISMATCH {
+                self.proven()
+            } else {
+                self.settled() || !kept.settled()
+            }
+    }
+}
+
 /// One route entry in a peer's `routes` map, keyed by canonical destination.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteEntry {
@@ -195,22 +239,6 @@ pub struct AppliedOp {
     pub applied_at: u64,
 }
 
-/// Where a device's list of ways came from. The account never widens the
-/// owner's own choice; pairing again does, by the ways the new pairing was
-/// made for.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WaysFrom {
-    /// Nothing limited it yet: every way for a device only we dial, the
-    /// kind's default for one the account links.
-    #[default]
-    Default,
-    /// The grants the device got here, and the routes in use then.
-    Pairing,
-    /// The owner set it.
-    Owner,
-}
-
 /// Durable progress checkpoint for a crash-replayable `unpair` intent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -270,23 +298,18 @@ pub struct PeerStateRecord {
     /// Latest pairing number accepted for completion replay fencing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing_number: Option<u64>,
-    /// The device's one list of allowed ways, for both directions. Empty:
-    /// every way is off, and the pairing stays.
+    /// The device's one list of allowed ways, for both directions: every
+    /// way, except those the owner turned off. Empty: every way is off, and
+    /// the pairing stays.
     #[serde(with = "way_set_serde")]
     pub ways: WaySet,
-    #[serde(default)]
-    pub ways_from: WaysFrom,
-    /// The ways in `ways` that only the account's link gave: they go with
-    /// it.
-    #[serde(
-        default,
-        with = "way_set_serde",
-        skip_serializing_if = "way_set_is_empty"
-    )]
-    pub account_ways: WaySet,
     /// The device is blocked here (mirrors the host's denials).
     #[serde(default)]
     pub blocked: bool,
+    /// The device refused this computer. It stands until the device takes
+    /// it again, or the two pair again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<RouteError>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred: Option<PreferredRoute>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -320,9 +343,8 @@ impl PeerStateRecord {
             paired_at: None,
             pairing_number: None,
             ways: WaySet::ALL,
-            ways_from: WaysFrom::Default,
-            account_ways: WaySet::EMPTY,
             blocked: false,
+            refused: None,
             preferred: None,
             last_route: None,
             routes: BTreeMap::new(),
@@ -378,19 +400,34 @@ impl PeerStateRecord {
         self.role.as_deref().unwrap_or("unknown")
     }
 
-    /// The ways of the routes in use.
-    fn active_ways(&self) -> WaySet {
-        self.routes
-            .values()
-            .filter(|r| r.status == RouteStatus::Active)
-            .fold(WaySet::EMPTY, |set, r| set.with(r.way))
+    /// The ways the host holds for the device, while anything links it.
+    pub fn enforced_ways(&self) -> Option<WaySet> {
+        self.is_linked().then_some(self.ways)
     }
 
-    /// The ways the host holds for the device: none while nothing limited
-    /// it (each grant is then on the ways it was made with).
-    pub fn enforced_ways(&self) -> Option<WaySet> {
-        (self.is_linked() && (self.account || self.ways_from != WaysFrom::Default))
-            .then_some(self.ways)
+    /// Every way is on, as for a new device.
+    fn start_from_every_way(&mut self) {
+        if self.ways != WaySet::ALL {
+            self.ways = WaySet::ALL;
+            self.policy_gen = self.policy_gen.saturating_add(1);
+        }
+    }
+
+    /// Whether another device answered at `destination`: it is not dialled
+    /// on its own again ([`RouteError::settled`]).
+    pub fn is_mismatched(&self, destination: &str) -> bool {
+        self.routes.get(destination).is_some_and(|r| {
+            r.last_error
+                .as_ref()
+                .is_some_and(|e| e.code == PIN_MISMATCH)
+        })
+    }
+
+    /// The routes that may be dialled where another device answered.
+    pub fn mismatched(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self.dialable_routes().into_iter().map(|(d, _)| d).collect();
+        out.retain(|d| self.is_mismatched(d));
+        out
     }
 
     /// Clear `last_route` and `preferred` when they no longer may be used.
@@ -428,58 +465,26 @@ impl PeerStateRecord {
             .collect()
     }
 
-    /// Its own grant `grant`, made with `seen`, joins the record: the ways
-    /// it has of its own grow by them, and the account's stay beside.
-    fn add_grant(&mut self, grant: u64, seen: WaySet) {
-        let own = if !self.paired && self.grant.is_none() && self.ways_from == WaysFrom::Default {
-            seen
-        } else if self.ways_from == WaysFrom::Default {
-            // Nothing limited it so far.
-            seen.union(self.active_ways())
-        } else {
-            self.ways.minus(self.account_ways).union(seen)
-        };
-        if self.account && self.ways_from != WaysFrom::Owner {
-            self.ways = self.ways.union(own);
-            self.account_ways = self.ways.minus(own);
-        } else {
-            self.ways = own;
-        }
-        if self.ways_from == WaysFrom::Default {
-            self.ways_from = WaysFrom::Pairing;
+    /// Its grant here is `grant` from now on. A device that paired again
+    /// with it (`invited`) starts from every way.
+    fn add_grant(&mut self, grant: u64, invited: bool) {
+        if invited && self.is_linked() {
+            self.start_from_every_way();
         }
         self.grant = Some(grant);
         self.policy_gen = self.policy_gen.saturating_add(1);
     }
 
-    /// The account links the device from now on, with `ways` besides its
-    /// own. Never past the list the owner chose.
-    fn add_account(&mut self, ways: WaySet) {
-        match self.ways_from {
-            WaysFrom::Owner => {}
-            WaysFrom::Default if !self.is_linked() => self.ways = ways,
-            WaysFrom::Default => self.ways = ways.union(self.active_ways()),
-            WaysFrom::Pairing => {
-                self.account_ways = ways.minus(self.ways);
-                self.ways = self.ways.union(ways);
-            }
-        }
+    /// The account links the device from now on. Its list stays as it is.
+    fn add_account(&mut self) {
         self.account = true;
         self.policy_gen = self.policy_gen.saturating_add(1);
     }
 
-    /// The account links the device no longer: what it has of its own is
-    /// what it had before.
+    /// The account links the device no longer.
     fn drop_account(&mut self) {
         self.account = false;
-        match self.ways_from {
-            WaysFrom::Owner => {}
-            WaysFrom::Default => self.ways = WaySet::ALL,
-            WaysFrom::Pairing => self.ways = self.ways.minus(self.account_ways),
-        }
-        self.account_ways = WaySet::EMPTY;
         self.policy_gen = self.policy_gen.saturating_add(1);
-        self.drop_unusable_choices();
     }
 
     fn strip_to_tombstone(&mut self, block: bool) {
@@ -489,8 +494,7 @@ impl PeerStateRecord {
         self.account = false;
         self.role = None;
         self.ways = WaySet::ALL;
-        self.ways_from = WaysFrom::Default;
-        self.account_ways = WaySet::EMPTY;
+        self.refused = None;
         self.name = None;
         self.paired_at = None;
         self.preferred = None;
@@ -511,6 +515,7 @@ impl PeerStateRecord {
         self.grant = None;
         self.role = None;
         self.paired_at = None;
+        self.refused = None;
         self.applied_ops.clear();
     }
 
@@ -518,11 +523,11 @@ impl PeerStateRecord {
     /// lets the device in, and the account's link, stay.
     fn drop_outbound(&mut self) {
         let (grant, account, name) = (self.grant, self.account, self.name.clone());
-        let (ways, from, linked) = (self.ways, self.ways_from, self.account_ways);
+        let ways = self.ways;
         self.strip_to_tombstone(false);
         if grant.is_some() || account {
             (self.grant, self.account, self.name) = (grant, account, name);
-            (self.ways, self.ways_from, self.account_ways) = (ways, from, linked);
+            self.ways = ways;
         }
     }
 }
@@ -658,8 +663,8 @@ pub struct GrantSeen {
     pub identity: String,
     pub grant: u64,
     pub name: String,
-    /// The ways it was made with.
-    pub ways: WaySet,
+    /// The device paired with an invitation of this computer for it.
+    pub invited: bool,
 }
 
 /// What links devices to this computer besides its own pairings, read
@@ -668,9 +673,8 @@ pub struct GrantSeen {
 pub struct Sources {
     /// The grants from pairings.
     pub grants: Vec<GrantSeen>,
-    /// The devices the account links now, with the name and the default
-    /// ways of each.
-    pub account: Vec<(String, String, WaySet)>,
+    /// The devices the account links now, with the name of each.
+    pub account: Vec<(String, String)>,
     /// `account` is all of them. `false` while the account's list is not
     /// known (just started, or it ran out): a device missing from it may
     /// still be linked.
@@ -900,8 +904,8 @@ impl PeerStateStore {
             }
         }
 
-        // 4. A device this computer may dial, no pending unpair, and the way on.
-        if !record.paired && !record.account {
+        // 4. A device, no pending unpair, and the way on.
+        if !record.is_linked() || record.blocked {
             return Err(PeerStateError::NoPeer);
         }
         if record.unpair_intent.is_some() {
@@ -942,6 +946,12 @@ impl PeerStateStore {
             RouteOpOutcome::Added
         };
 
+        // A device that was only let in so far: a route to it is how this
+        // computer starts to dial it.
+        if !record.paired && !record.account {
+            record.paired = true;
+            record.paired_at = Some(req.now);
+        }
         record.applied_ops.push(AppliedOp {
             op_id: req.op_id,
             destination: req.destination,
@@ -1149,8 +1159,6 @@ impl PeerStateStore {
             record.policy_gen = record.policy_gen.saturating_add(1);
         }
         record.ways = ways;
-        record.ways_from = WaysFrom::Owner;
-        record.account_ways = WaySet::EMPTY;
         record.drop_unusable_choices();
         let out = record.clone();
         guard.write(&peers)?;
@@ -1585,9 +1593,13 @@ impl PeerStateLock<'_> {
         {
             return Ok(false);
         }
-        let inbound = record.grant.is_some() || record.account;
         let routes_before = record.routes.clone();
-        let paired_before = record.paired;
+        // Pairing again starts from every way. A pairing back is part of
+        // the pairing it answers, so it leaves the owner's list alone.
+        if pairing.source != RouteSource::PairbackOffered {
+            record.start_from_every_way();
+        }
+        record.refused = None;
         record.peer_gen = record.peer_gen.saturating_add(1);
         record.pairing_number = Some(pairing.number);
         record.paired = true;
@@ -1608,20 +1620,15 @@ impl PeerStateLock<'_> {
         if record.routes != routes_before {
             record.route_gen = record.route_gen.saturating_add(1);
         }
-        // The ways it needs: a device nothing limited yet keeps every way;
-        // one with a list gains the way it was just paired over, and,
-        // while the owner has not chosen the list, those of its routes.
-        let mut gained = pairing
-            .reached
-            .as_ref()
-            .map_or(WaySet::EMPTY, |r| WaySet::only(r.way));
-        if record.ways_from != WaysFrom::Owner {
-            gained = gained.union(record.active_ways());
-        }
-        record.account_ways = record.account_ways.minus(gained);
-        if (inbound || paired_before) && record.ways.union(gained) != record.ways {
-            record.ways = record.ways.union(gained);
-            record.policy_gen = record.policy_gen.saturating_add(1);
+        // The device proved its key in the pairing.
+        for route in record.routes.values_mut() {
+            if route
+                .last_error
+                .as_ref()
+                .is_some_and(|e| e.code == PIN_MISMATCH)
+            {
+                route.last_error = None;
+            }
         }
         record.drop_unusable_choices();
         self.write(&peers)?;
@@ -1698,6 +1705,7 @@ impl PeerStateLock<'_> {
             entry.last_good_at = Some(now);
             entry.last_error = None;
         }
+        record.refused = None;
         record.last_route = Some(destination.to_owned());
         if *record != before {
             self.write(&peers)?;
@@ -1705,15 +1713,17 @@ impl PeerStateLock<'_> {
         Ok(true)
     }
 
-    /// Note how a try of `destination` ended: the round trip it took, or
-    /// why it failed. Only a route in use keeps either.
+    /// Note how a try of `destination` ended: the round trip it took, when
+    /// it was measured, or why it failed. Only a route in use keeps either. `false`: nothing
+    /// new.
     pub fn note_try(
         &self,
         identity: &str,
         destination: &str,
-        outcome: Result<u64, RouteError>,
+        outcome: Result<Option<u64>, RouteError>,
         now: u64,
-    ) -> Result<(), PeerStateError> {
+    ) -> Result<bool, PeerStateError> {
+        let mut new = false;
         self.edit(identity, |record| {
             let Some(entry) = record
                 .routes
@@ -1724,15 +1734,96 @@ impl PeerStateLock<'_> {
             };
             match outcome {
                 Ok(ms) => {
-                    entry.ms = Some(ms);
+                    new = true;
+                    entry.ms = ms.or(entry.ms);
                     entry.last_good_at = Some(now);
                     entry.last_error = None;
                 }
-                Err(error) => entry.last_error = Some(error),
+                Err(error) => {
+                    if entry.last_error.as_ref().is_none_or(|e| error.replaces(e)) {
+                        new = true;
+                        entry.last_error = Some(error);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(new)
+    }
+
+    /// Note that the device took this computer in, on a route with no
+    /// address of its own (a relay, `destination`): what it refused before
+    /// stands no more.
+    pub fn note_accepted(
+        &self,
+        identity: &str,
+        destination: Option<&str>,
+        now: u64,
+    ) -> Result<(), PeerStateError> {
+        self.edit(identity, |record| {
+            record.refused = None;
+            if let Some(entry) = destination.and_then(|d| record.routes.get_mut(d)) {
+                entry.last_error = None;
+                entry.last_good_at = Some(now);
             }
             Ok(())
         })?;
         Ok(())
+    }
+
+    /// Note that the device refused this computer, on a dial that started
+    /// at `peer_gen`. `false`, and nothing is noted, when the two were
+    /// paired again since: the refusal is about the pairing before.
+    pub fn note_refused(
+        &self,
+        identity: &str,
+        peer_gen: u64,
+        error: RouteError,
+    ) -> Result<bool, PeerStateError> {
+        let mut now = false;
+        self.edit(identity, |record| {
+            // Must-fail control (tests only): a refusal of an earlier
+            // pairing counts against the new one.
+            now = record.can_dial()
+                && (record.peer_gen == peer_gen || cfg!(mousse_control = "late-refusal-sticks"));
+            if now && record.refused.as_ref().map(|r| &r.code) != Some(&error.code) {
+                record.refused = Some(error);
+            }
+            Ok(())
+        })?;
+        Ok(now)
+    }
+
+    /// The owner trusted the key of the `ssh` route `route_id`, or of a
+    /// host it stands for (`same_host`): what waited for that on any
+    /// device's route is over. Returns the devices.
+    pub fn note_trusted(
+        &self,
+        same_host: impl Fn(&str) -> bool,
+    ) -> Result<Vec<String>, PeerStateError> {
+        let mut peers = self.load()?;
+        let mut out = Vec::new();
+        for record in &mut peers {
+            let mut waited = false;
+            for route in record.routes.values_mut() {
+                if route.ssh.as_ref().is_some_and(|s| same_host(&s.route_id))
+                    && route
+                        .last_error
+                        .as_ref()
+                        .is_some_and(|e| HOST_KEY_CODES.contains(&e.code.as_str()))
+                {
+                    route.last_error = None;
+                    waited = true;
+                }
+            }
+            if waited {
+                out.push(record.identity.clone());
+            }
+        }
+        if !out.is_empty() {
+            self.write(&peers)?;
+        }
+        Ok(out)
     }
 
     /// Bring every record in line with what links devices to this computer
@@ -1740,10 +1831,8 @@ impl PeerStateLock<'_> {
     /// after every change of the grants. Writes only when something
     /// changed. Returns the records.
     ///
-    /// A new grant gives the device the ways it was made with, besides
-    /// those it had. When only this computer dialled the device so far,
-    /// nothing had limited its ways: they become the grant's and those of
-    /// the routes in use, so no call that works stops working.
+    /// Nothing that links a device takes a way away: a new one has every
+    /// way, and one that paired again too.
     pub fn settle(&self, sources: &Sources) -> Result<Vec<PeerStateRecord>, PeerStateError> {
         let mut peers = self.load()?;
         let before = peers.clone();
@@ -1754,18 +1843,18 @@ impl PeerStateLock<'_> {
             if record.unpair_intent.is_some() || record.grant == Some(seen.grant) {
                 continue;
             }
-            record.add_grant(seen.grant, seen.ways);
+            record.add_grant(seen.grant, seen.invited);
             if !record.paired {
                 record.name = Some(seen.name.clone());
             }
         }
-        for (identity, name, ways) in &sources.account {
+        for (identity, name) in &sources.account {
             validate_identity(identity)?;
             let record = record_of(&mut peers, identity);
             if record.unpair_intent.is_some() || record.account {
                 continue;
             }
-            record.add_account(*ways);
+            record.add_account();
             if record.name.is_none() {
                 record.name = Some(name.clone());
             }
@@ -1785,7 +1874,7 @@ impl PeerStateLock<'_> {
             let still = sources
                 .account
                 .iter()
-                .any(|(identity, ..)| *identity == record.identity);
+                .any(|(identity, _)| *identity == record.identity);
             if sources.account_known && record.account && !still {
                 record.drop_account();
             }
@@ -2009,11 +2098,6 @@ mod way_serde {
     }
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)] // serde calls it so
-fn way_set_is_empty(ways: &WaySet) -> bool {
-    ways.is_empty()
-}
-
 mod way_set_serde {
     use mousse_net_core::route_select::WaySet;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -2104,13 +2188,14 @@ mod tests {
         }
     }
 
-    fn granted(identity: &str, grant: u64, ways: WaySet) -> Sources {
+    /// A device that paired here with an invitation holds `grant`.
+    fn granted(identity: &str, grant: u64) -> Sources {
         Sources {
             grants: vec![GrantSeen {
                 identity: identity.into(),
                 grant,
                 name: "phone".into(),
-                ways,
+                invited: true,
             }],
             account_known: true,
             ..Sources::default()
@@ -3563,13 +3648,12 @@ mod tests {
         let dir = temp_dir("settle-grant");
         let store = PeerStateStore::in_dir(&dir);
         let id = peer_hex(1);
-        let lan = WaySet::only(Way::Lan);
-        let peers = store.lock().unwrap().settle(&granted(&id, 7, lan)).unwrap();
+        let peers = store.lock().unwrap().settle(&granted(&id, 7)).unwrap();
         assert_eq!(peers.len(), 1);
         assert!(peers[0].is_listed() && !peers[0].can_dial());
         assert_eq!(peers[0].grant, Some(7));
         assert_eq!(peers[0].name.as_deref(), Some("phone"));
-        assert_eq!(peers[0].enforced_ways(), Some(lan));
+        assert_eq!(peers[0].enforced_ways(), Some(WaySet::ALL));
         assert_eq!(store.load().unwrap(), peers, "it is on disk");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3582,7 +3666,7 @@ mod tests {
         let store = PeerStateStore::in_dir(&dir);
         let id = peer_hex(2);
         let held = store.lock().unwrap();
-        held.settle(&granted(&id, 7, WaySet::ALL)).unwrap();
+        held.settle(&granted(&id, 7)).unwrap();
         held.remove_routes(&id, &[(MAC.into(), Way::Lan)], &["op".into()])
             .unwrap();
         let before = held.get(&id).unwrap().unwrap();
@@ -3606,8 +3690,8 @@ mod tests {
         let (id, linked) = (peer_hex(3), peer_hex(4));
         store.paired(&id, "mac", 1, 10);
         let held = store.lock().unwrap();
-        let mut sources = granted(&id, 7, WaySet::ALL);
-        sources.account = vec![(linked.clone(), "desk".into(), WaySet::only(Way::Relay))];
+        let mut sources = granted(&id, 7);
+        sources.account = vec![(linked.clone(), "desk".into())];
         held.settle(&sources).unwrap();
         sources.grants.clear();
         sources.account.clear();
@@ -3632,13 +3716,10 @@ mod tests {
         let store = PeerStateStore::in_dir(&dir);
         let id = peer_hex(5);
         let held = store.lock().unwrap();
-        held.settle(&granted(&id, 7, WaySet::ALL)).unwrap();
+        held.settle(&granted(&id, 7)).unwrap();
         held.intend_unpair(&id, false, 20).unwrap();
         for grant in [7, 8] {
-            let r = held
-                .settle(&granted(&id, grant, WaySet::ALL))
-                .unwrap()
-                .remove(0);
+            let r = held.settle(&granted(&id, grant)).unwrap().remove(0);
             assert_eq!(r.grant, Some(7));
             assert!(!r.is_listed());
         }
@@ -3648,78 +3729,234 @@ mod tests {
 
     // ---- Ways ----
 
-    /// A device only we dial has every way; the first grant narrows it to
-    /// the grant's ways and those of the routes in use, so no working call
-    /// stops. The owner's list is the last word for the account.
+    /// A device starts with every way, and nothing that links it takes one
+    /// away: not a grant, not the account coming or going. Only the owner
+    /// does, and pairing again starts from every way.
     #[test]
-    fn a_grant_narrows_ways_without_cutting_routes_in_use() {
-        let dir = temp_dir("ways-merge");
+    fn only_the_owner_takes_a_way_away() {
+        let dir = temp_dir("ways-owner");
         let store = PeerStateStore::in_dir(&dir);
         let id = peer_hex(6);
+        let settle = |sources: &Sources| {
+            let held = store.lock().unwrap();
+            held.settle(sources).unwrap();
+            held.get(&id).unwrap().unwrap()
+        };
+        let mut sources = granted(&id, 7);
+        assert_eq!(settle(&sources).ways, WaySet::ALL);
+        store.paired(&id, "mac", 1, 10);
+        let lan = WaySet::only(Way::Lan);
+        let set = store.set_ways(&id, lan, None).unwrap();
+        // The account comes and goes, and the device pairs back: the
+        // owner's list stands.
+        sources.account = vec![(id.clone(), "mac".into())];
+        assert_eq!(settle(&sources).ways, lan);
+        sources.account.clear();
+        assert_eq!(settle(&sources).ways, lan);
+        sources.grants[0].grant = 8;
+        sources.grants[0].invited = false;
+        assert_eq!(settle(&sources).ways, lan, "a pairing back");
         let held = store.lock().unwrap();
         held.apply_pairing(&PairedPeer {
-            reached: Some(route(TAILNET, Way::Tailscale, true)),
-            ..pairing(&id, 1)
+            source: RouteSource::PairbackOffered,
+            ..pairing(&id, 2)
         })
         .unwrap();
-        let r = held.get(&id).unwrap().unwrap();
-        assert_eq!((r.ways, r.enforced_ways()), (WaySet::ALL, None));
-        held.settle(&granted(&id, 7, WaySet::only(Way::Lan)))
-            .unwrap();
-        let r = held.get(&id).unwrap().unwrap();
-        let both = WaySet::only(Way::Lan).with(Way::Tailscale);
-        assert_eq!(r.ways, both);
-        assert_eq!(r.enforced_ways(), Some(both));
+        assert_eq!(held.get(&id).unwrap().unwrap().ways, lan, "a pairing back");
         drop(held);
-        store.set_ways(&id, WaySet::only(Way::Lan), None).unwrap();
-        let held = store.lock().unwrap();
-        let mut sources = granted(&id, 7, WaySet::only(Way::Lan));
-        sources.account = vec![(id.clone(), "mac".into(), WaySet::ALL)];
-        let r = held.settle(&sources).unwrap().remove(0);
-        assert!(r.account);
-        assert_eq!(r.ways, WaySet::only(Way::Lan));
-        drop(held);
+        // The device pairs here again with an invitation.
+        sources.grants[0].grant = 9;
+        sources.grants[0].invited = true;
+        let now = settle(&sources);
+        assert_eq!(now.ways, WaySet::ALL);
+        assert!(now.policy_gen > set.policy_gen);
+        // And this computer with one of the device's.
+        store.set_ways(&id, WaySet::EMPTY, None).unwrap();
+        assert_eq!(store.paired(&id, "mac", 3, 20).ways, WaySet::ALL);
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Signing in to one account gives a paired device more ways, and
-    /// signing out takes exactly those back; a pairing or the owner's list
-    /// meanwhile stays.
+    /// A route to a device that was only let in makes it one this computer
+    /// dials. A tombstone and a blocked device take none.
     #[test]
-    fn the_accounts_ways_go_with_the_account() {
-        let dir = temp_dir("ways-account");
+    fn a_route_can_be_added_to_a_device_that_was_only_let_in() {
+        let dir = temp_dir("let-in");
         let store = PeerStateStore::in_dir(&dir);
-        let id = peer_hex(16);
-        let (lan, relay) = (WaySet::only(Way::Lan), WaySet::only(Way::Relay));
-        let lone = granted(&id, 7, lan);
-        let mut linked = granted(&id, 7, lan);
-        linked.account = vec![(id.clone(), "mac".into(), lan.union(relay))];
+        let id = peer_hex(17);
+        let mut sources = granted(&id, 7);
         let settle = |sources: &Sources| {
-            store
-                .lock()
-                .unwrap()
-                .settle(sources)
-                .unwrap()
-                .into_iter()
-                .find(|r| r.identity == id)
+            let held = store.lock().unwrap();
+            held.settle(sources).unwrap();
+            held.get(&id).unwrap().unwrap()
+        };
+        let r = settle(&sources);
+        assert!(!r.can_dial());
+        let add = |op: &str, r: &PeerStateRecord| {
+            store.add_route(add_req(&id, MAC, Way::Lan, op, r.peer_gen, r.route_gen))
+        };
+        add("op-1", &r).unwrap();
+        let r = settle(&sources);
+        assert!(r.can_dial() && r.paired && r.grant == Some(7));
+        assert_eq!(r.dialable_routes().len(), 1);
+        sources.denied.insert(id.clone());
+        let r = settle(&sources);
+        assert!(matches!(add("op-2", &r), Err(PeerStateError::NoPeer)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- Failures ----
+
+    fn failed(code: &str, at: u64) -> RouteError {
+        RouteError {
+            code: code.into(),
+            reason: code.into(),
+            at,
+            key_fp: None,
+        }
+    }
+
+    /// A paired device with a LAN and a tailnet route in use.
+    fn two_routes(store: &PeerStateStore, id: &str) {
+        let held = store.lock().unwrap();
+        held.apply_pairing(&PairedPeer {
+            routes: vec![
+                route(MAC, Way::Lan, true),
+                route(TAILNET, Way::Tailscale, true),
+            ],
+            ..pairing(id, 1)
+        })
+        .unwrap();
+    }
+
+    impl PeerStateStore {
+        fn tried(&self, id: &str, at: &str, outcome: Result<u64, RouteError>) -> PeerStateRecord {
+            let held = self.lock().unwrap();
+            held.note_try(id, at, outcome.map(Some), 90).unwrap();
+            held.get(id).unwrap().unwrap()
+        }
+    }
+
+    /// That another device answers at an address stays known, also after a
+    /// restart, until this one proves its key there or pairs again: no
+    /// timeout and no other route clears it.
+    #[test]
+    fn a_mismatch_stays_until_the_device_proves_its_key() {
+        let dir = temp_dir("mismatch");
+        let store = PeerStateStore::in_dir(&dir);
+        let id = peer_hex(18);
+        two_routes(&store, &id);
+        let r = store.tried(&id, MAC, Err(failed(PIN_MISMATCH, 50)));
+        assert!(r.is_mismatched(MAC) && !r.is_mismatched(TAILNET));
+        for later in ["timeout", "unreachable", "auth_denied", PIN_MISMATCH] {
+            let r = store.tried(&id, MAC, Err(failed(later, 60)));
+            let kept = r.routes[MAC].last_error.clone().unwrap();
+            assert_eq!((kept.code.as_str(), kept.at), (PIN_MISMATCH, 50), "{later}");
+        }
+        assert!(store.note(&id, TAILNET, Way::Tailscale, 70));
+        let again = PeerStateStore::in_dir(&dir).get(&id).unwrap().unwrap();
+        assert!(again.is_mismatched(MAC), "another route clears nothing");
+        // The device itself refused the way there: it has its key.
+        let r = store.tried(&id, MAC, Err(failed("route_not_allowed", 80)));
+        assert!(!r.is_mismatched(MAC));
+        store.tried(&id, MAC, Err(failed(PIN_MISMATCH, 81)));
+        assert!(!store.tried(&id, MAC, Ok(4)).is_mismatched(MAC));
+        store.tried(&id, MAC, Err(failed(PIN_MISMATCH, 82)));
+        assert!(!store.paired(&id, "mac", 2, 90).is_mismatched(MAC));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What the device or its owner has to settle is not hidden by a
+    /// timeout after it, and a soft failure gives way to a settled one.
+    #[test]
+    fn a_failure_that_may_pass_never_hides_one_that_does_not() {
+        let dir = temp_dir("settled");
+        let store = PeerStateStore::in_dir(&dir);
+        let id = peer_hex(19);
+        two_routes(&store, &id);
+        let code = |r: PeerStateRecord| r.routes[MAC].last_error.clone().unwrap().code;
+        for (next, kept) in [
+            ("timeout", "timeout"),
+            ("unreachable", "unreachable"),
+            ("route_not_allowed", "route_not_allowed"),
+            ("timeout", "route_not_allowed"),
+            ("host_key_changed", "host_key_changed"),
+            ("timeout", "host_key_changed"),
+        ] {
+            assert_eq!(code(store.tried(&id, MAC, Err(failed(next, 50)))), kept);
+        }
+        assert_eq!(store.tried(&id, MAC, Ok(3)).routes[MAC].last_error, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The device's refusal stands through a restart until it takes this
+    /// computer again or the two pair again, and one about an earlier
+    /// pairing never counts against the new one.
+    #[test]
+    fn a_refusal_stands_until_the_device_takes_us_and_is_about_one_pairing() {
+        let dir = temp_dir("refused");
+        let store = PeerStateStore::in_dir(&dir);
+        let id = peer_hex(20);
+        two_routes(&store, &id);
+        let gen = store.current_peer_gen(&id).unwrap();
+        let refuse = |gen: u64, at: u64| {
+            let held = store.lock().unwrap();
+            held.note_refused(&id, gen, failed("not_authorized", at))
                 .unwrap()
         };
-        assert_eq!(settle(&lone).ways, lan);
-        assert_eq!(settle(&linked).ways, lan.union(relay));
-        assert_eq!(settle(&lone).ways, lan, "the relay was the account's");
-        // Linked first, then paired over the relay: both ways are its own.
-        assert_eq!(settle(&linked).ways, lan.union(relay));
-        let mut again = linked;
-        again.grants = granted(&id, 8, relay).grants;
-        assert_eq!(settle(&again).ways, lan.union(relay));
-        again.account.clear();
-        assert_eq!(settle(&again).ways, lan.union(relay));
-        // The owner's list is the owner's, whoever else links the device.
-        again.account = vec![(id.clone(), "mac".into(), WaySet::ALL)];
-        settle(&again);
-        store.set_ways(&id, relay, None).unwrap();
-        again.account.clear();
-        assert_eq!(settle(&again).ways, relay);
+        let kept = || {
+            let again = PeerStateStore::in_dir(&dir).get(&id).unwrap().unwrap();
+            again.refused.map(|r| r.at)
+        };
+        assert!(refuse(gen, 50));
+        assert!(refuse(gen, 60));
+        assert_eq!(kept(), Some(50), "since the first");
+        store.tried(&id, MAC, Err(failed("timeout", 61)));
+        assert_eq!(kept(), Some(50));
+        assert!(store.note(&id, MAC, Way::Lan, 62));
+        assert_eq!(kept(), None);
+        assert!(refuse(gen, 63));
+        store.lock().unwrap().note_accepted(&id, None, 64).unwrap();
+        assert_eq!(kept(), None, "over a relay");
+        assert!(refuse(gen, 65));
+        store.paired(&id, "mac", 2, 70);
+        assert_eq!(kept(), None);
+        assert!(!refuse(gen, 71), "about the pairing before");
+        assert_eq!(kept(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Trusting a host's key once frees every device that waited for it,
+    /// and only for it.
+    #[test]
+    fn trusting_a_host_frees_every_device_that_waited_for_it() {
+        let dir = temp_dir("trusted");
+        let store = PeerStateStore::in_dir(&dir);
+        let ids = [peer_hex(21), peer_hex(22), peer_hex(23)];
+        for (id, (route_id, code)) in ids.iter().zip([
+            ("aa", "host_key_unknown"),
+            ("bb", "host_key_changed"),
+            ("aa", "auth_denied"),
+        ]) {
+            let r = store.paired(id, "mac", 1, 10);
+            let at = format!("ssh://mousse-{route_id}");
+            let mut req = add_req(id, &at, Way::Ssh, "op", r.peer_gen, r.route_gen);
+            req.ssh = Some(SshRouteBinding {
+                route_id: route_id.into(),
+                selector: "me@host".into(),
+                shell: "posix".into(),
+            });
+            req.last_error = Some(failed(code, 50));
+            store.add_route(req).unwrap();
+        }
+        let trust = |ok: &str| {
+            let held = store.lock().unwrap();
+            held.note_trusted(|route| route == ok).unwrap()
+        };
+        assert_eq!(trust("aa"), [ids[0].clone()]);
+        assert!(trust("aa").is_empty());
+        assert_eq!(trust("bb"), [ids[1].clone()]);
+        let left = store.get(&ids[2]).unwrap().unwrap();
+        assert!(left.routes["ssh://mousse-aa"].last_error.is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 

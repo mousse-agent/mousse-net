@@ -346,6 +346,7 @@ pub fn reason_of(e: &NetError) -> String {
         NetError::Io(_) => "unreachable".into(),
         NetError::Relay(e) => e.word().into(),
         NetError::Forbidden(_) => "forbidden_address".into(),
+        NetError::NoRoutes => "no_routes".into(),
         // An ssh try names its own reason (Phase 1b §3.5).
         NetError::Ssh { reason, .. } => reason.name().into(),
         _ => "error".into(),
@@ -1043,7 +1044,7 @@ pub async fn dial(
     // The same policy as the app's: the routes in use for the host, or the
     // addresses the owner typed. Its ways hold for both.
     let policy = side.caller.addr_policy().clone();
-    let mut search = crate::app::stored_search(&policy, peer);
+    let mut search = crate::app::stored_search(&policy, peer, &Default::default());
     if !routes.is_empty() {
         search.candidates = owner_routes(&policy, routes)?;
     }

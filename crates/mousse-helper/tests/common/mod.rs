@@ -625,7 +625,7 @@ impl App {
 
     pub fn hello(&mut self) -> Value {
         let name = self.name.clone();
-        let reply = self.call("hello", json!({"proto": [1, 3], "name": name}));
+        let reply = self.call("hello", json!({"proto": [1, 4], "name": name}));
         self.identity = reply["identity"].as_str().unwrap().to_owned();
         reply
     }
@@ -1031,7 +1031,7 @@ pub fn pattern(n: usize, seed: u8) -> Vec<u8> {
 
 /// The route a helper listens at (its `hello` reply).
 pub fn route_of(app: &mut App) -> String {
-    let reply = app.call("hello", json!({"proto": [1, 3]}));
+    let reply = app.call("hello", json!({"proto": [1, 4]}));
     reply["routes"][0].as_str().unwrap().to_owned()
 }
 
@@ -1039,10 +1039,7 @@ pub fn route_of(app: &mut App) -> String {
 /// paired both ways without the ceremony.
 pub fn trust(a: &mut App, b: &mut App, routes: &[&str]) {
     let (identity, name) = (b.identity.clone(), b.name.clone());
-    a.call(
-        "grant.add",
-        json!({"identity": identity, "name": name, "ways": ALL_WAYS}),
-    );
+    a.call("grant.add", json!({"identity": identity, "name": name}));
     let (identity, name) = (a.identity.clone(), a.name.clone());
     b.call(
         "peer.add",
@@ -1066,7 +1063,13 @@ pub fn peer_of(app: &mut App, identity: &str) -> Value {
 pub fn kept_of(app: &mut App, identity: &str) -> Value {
     let mut peer = peer_of(app, identity);
     if peer.is_object() {
-        for field in ["dial_state", "last_route", "relay", "version_refusal"] {
+        for field in [
+            "active",
+            "dial_state",
+            "last_route",
+            "relay",
+            "version_refusal",
+        ] {
             peer[field] = Value::Null;
         }
         for route in peer["routes"].as_array_mut().unwrap() {

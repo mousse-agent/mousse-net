@@ -1881,8 +1881,19 @@ pub async fn from_slot(shared: &Shared, pin: &IdentityPublicKey) -> bool {
         rt.slot_reads.insert(key, t);
     }
     match crate::engine::mailbox::read_slot(&plus, pin, &secret).await {
-        Ok((manifest, _inbox)) => super::take_manifest(shared, pin, &manifest),
+        Ok((manifest, _inbox)) => {
+            shared.failures.slot(pin, None);
+            super::take_manifest(shared, pin, &manifest)
+        }
         Err(e) => {
+            use super::super::failures::{PLUS_UNREACHABLE, SLOT_NOT_FOUND};
+            let gone = matches!(&e, crate::plus::Failure::Plus(e) if e.code == "not_found");
+            let miss = if gone {
+                SLOT_NOT_FOUND
+            } else {
+                PLUS_UNREACHABLE
+            };
+            shared.failures.slot(pin, Some(miss));
             applog::line(format!("no manifest from the directory slot: {e}"));
             false
         }

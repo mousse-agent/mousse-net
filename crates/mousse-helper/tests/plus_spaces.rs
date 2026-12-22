@@ -27,7 +27,7 @@ fn b64(bytes: &[u8]) -> String {
 
 fn plus_app(end: &Endpoint, url: &str) -> App {
     let mut app = end.app("plus", &[("PLUS_URL", url), ("PLUS_RETRY_FIRST_MS", "100")]);
-    app.call("hello", json!({"proto": [1, 3], "name": "spaces"}));
+    app.call("hello", json!({"proto": [1, 4], "name": "spaces"}));
     app
 }
 

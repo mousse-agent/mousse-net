@@ -258,7 +258,7 @@ fn a_request_while_paused_is_refused() {
     c.hello();
     let added = p.b.call(
         "grant.add",
-        json!({"identity": c.identity, "name": "C", "role": "viewer", "ways": ALL_WAYS}),
+        json!({"identity": c.identity, "name": "C", "role": "viewer"}),
     );
     block_table(&p.b_end);
     let removed = p.b.call("grant.remove", json!({"grant": added["grant"]}));
@@ -310,7 +310,7 @@ fn a_grant_is_answered_only_once_saved() {
     block_table(&p.a_end);
     let added = p.a.request(
         "grant.add",
-        json!({"identity": c_identity, "name": "C", "role": "viewer", "ways": ALL_WAYS}),
+        json!({"identity": c_identity, "name": "C", "role": "viewer"}),
     );
     assert_eq!(added["error"], json!("store_failed"), "{added}");
     let reply = add_connected(&mut p.a, p.a_conn, "owner");
@@ -368,7 +368,7 @@ fn an_existing_narrower_grant_is_returned_as_it_is() {
     let b_identity = p.b.identity.clone();
     let added = p.b.call(
         "grant.add",
-        json!({"identity": a_identity, "name": "hostA", "role": "viewer", "ways": ALL_WAYS}),
+        json!({"identity": a_identity, "name": "hostA", "role": "viewer"}),
     );
     let reply = add_connected(&mut p.b, p.b_conn, "owner");
     assert_eq!(
@@ -401,7 +401,7 @@ fn a_denied_identity_is_refused() {
     let a_identity = p.a.identity.clone();
     let added = p.b.call(
         "grant.add",
-        json!({"identity": a_identity, "name": "hostA", "role": "viewer", "ways": ALL_WAYS}),
+        json!({"identity": a_identity, "name": "hostA", "role": "viewer"}),
     );
     p.b.kill();
     let grant = added["grant"].to_string();
@@ -422,7 +422,7 @@ fn a_denied_identity_is_refused() {
     assert!(dial.get("error").is_some(), "{dial}");
     let reply = b.request(
         "grant.add",
-        json!({"identity": a_identity, "name": "hostA", "ways": ALL_WAYS}),
+        json!({"identity": a_identity, "name": "hostA"}),
     );
     assert_eq!(reply["error"], json!("refused"), "{reply}");
     assert!(

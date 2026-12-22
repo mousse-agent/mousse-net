@@ -771,7 +771,7 @@ impl<F: CodeExchangeFactory> HostPairing<F> {
             identity: joiner.identity,
             name: joiner.name,
             role: role.clone(),
-            ways: WaySet::only(inv.params.way),
+            ways: WaySet::ALL,
             authorizing_owner: inv.params.authorizing_owner,
             expires_at: inv.params.grant_expires_at,
             enrolled_by: Some(*invitation),

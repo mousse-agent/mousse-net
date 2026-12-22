@@ -57,7 +57,7 @@ struct Both {
 
 fn hello(app: &mut App) -> Value {
     let name = app.name.clone();
-    let reply = app.call("hello", json!({"proto": [1, 3], "name": name}));
+    let reply = app.call("hello", json!({"proto": [1, 4], "name": name}));
     app.identity = reply["identity"].as_str().unwrap().to_owned();
     reply
 }
@@ -118,10 +118,10 @@ fn both_ways_hooked(tag: &str, env: &[(&str, &str)], hook: Hook<'_>) -> Both {
     let raw: Vec<(&str, &Path)> = var.iter().map(|(k, v)| (*k, Path::new(v))).collect();
     let mut a = start_raw(&a_end, "hostA", env, 0, &raw);
     let mut b = start(&b_end, "peerB", &[], 0);
-    let a_port = a.call("hello", json!({"proto": [1, 3]}))["port"]
+    let a_port = a.call("hello", json!({"proto": [1, 4]}))["port"]
         .as_u64()
         .unwrap() as u16;
-    let b_port = b.call("hello", json!({"proto": [1, 3]}))["port"]
+    let b_port = b.call("hello", json!({"proto": [1, 4]}))["port"]
         .as_u64()
         .unwrap() as u16;
 
@@ -298,6 +298,7 @@ fn outbound_state(both: &mut Both) -> (Value, Value) {
         // How the peer comes in here is not A's way to it.
         row["grant"] = Value::Null;
         row["dial_state"] = Value::Null;
+        row["active"] = Value::Null;
         for route in row["routes"].as_array_mut().unwrap() {
             route["last_good_at"] = Value::Null;
             route["ms"] = Value::Null;
@@ -797,7 +798,7 @@ fn a_crash_before_the_save_keeps_the_peer_out() {
     std::fs::write(both.a_end.dir.join("grants.json"), table).unwrap();
     both.a = start(&both.a_end, "hostA", &[], both.a_port);
     assert_eq!(
-        both.a.call("hello", json!({"proto": [1, 3]}))["paused"],
+        both.a.call("hello", json!({"proto": [1, 4]}))["paused"],
         Value::Null
     );
     assert!(

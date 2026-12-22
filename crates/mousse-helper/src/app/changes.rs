@@ -3,8 +3,9 @@
 //! - **Renewals.** The caller renews each outbound path before its
 //!   deadline. The new path is announced as `conn.up`, then
 //!   `path.reopen {identity, from, conn}`: the app reopens its channels on
-//!   `conn` and sends `path.reopened {conn}`, and only then does the old
-//!   path close with `PATH_REPLACED`. A renewal try that fails is
+//!   `conn` and sends `peer.active.select {identity, conn}`
+//!   ([`super::devices`]), and only then does the old path close with
+//!   `PATH_REPLACED`. A renewal try that fails is
 //!   `path.renew_failed {identity, why, reason}` (with `peer_minor` when
 //!   the host shares no version with this computer); the caller tries again
 //!   later, until the old path's deadline.
@@ -26,7 +27,7 @@ use mousse_net_io::watch::{InterfaceSource, NetChange};
 use mousse_net_io::{Clock, ManualClock, SystemClock};
 use serde_json::{json, Map, Value};
 
-use super::{error, paths, Core, Shared};
+use super::{error, paths, Shared};
 use crate::applog;
 
 /// Take the caller's renewals for as long as the channel runs.
@@ -88,36 +89,6 @@ pub async fn forward_renewals(shared: Arc<Shared>) {
                 }
             }
         });
-    }
-}
-
-/// `path.reopened {conn}`: the app reopened its channels on the renewed
-/// path `conn`. It becomes current; the old path closes with
-/// `PATH_REPLACED`. Only an outbound handle the caller holds as the
-/// candidate counts (announced by `path.reopen`, or a dial while a path was
-/// up): the host numbers its connections apart from the caller, so an
-/// inbound connection from the same peer can carry the renewed path's id.
-pub fn reopened(shared: &Shared, core: &mut Core, id: &Value, map: &Map<String, Value>) -> Value {
-    let Some(no) = map.get("conn").and_then(Value::as_u64) else {
-        return error(id, "bad_request", "path.reopened needs conn");
-    };
-    let Some(entry) = core.conns.get_mut(&no) else {
-        return error(id, "no_conn", "no such connection");
-    };
-    if entry.inbound || !entry.reopen || entry.conn.is_closing() {
-        return error(
-            id,
-            "not_renewed",
-            "not a renewed or newly dialled outbound path",
-        );
-    }
-    match shared.caller.reopened(&entry.conn) {
-        Ok(()) => {
-            entry.reopen = false;
-            shared.select.wake.notify_waiters();
-            json!({"re": id})
-        }
-        Err(e) => error(id, "not_renewed", e.to_string()),
     }
 }
 

@@ -2,7 +2,7 @@
 //!
 //! - A path nearing its deadline is renewed: the new path is announced
 //!   with `path.reopen`, and the old one closes with `PATH_REPLACED` only
-//!   once the app said `path.reopened`.
+//!   once the app said `peer.active.select`.
 //! - After a wake (a jump of the monotonic clock) a path that no longer
 //!   answers is closed and the host redialled at once; after an interface
 //!   change, a host that was down is redialled at once, not after its
@@ -133,7 +133,7 @@ fn to_renewal(a: &mut App, b: &mut App, deadline: i64) {
 }
 
 /// A path due for renewal is renewed while the old one keeps working; the
-/// old one closes with `PATH_REPLACED` only after `path.reopened`.
+/// old one closes with `PATH_REPLACED` only after `peer.active.select`.
 #[test]
 fn a_renewed_path_replaces_the_old_one_once_reopened() {
     let a_end = Endpoint::init("rna");
@@ -181,18 +181,27 @@ fn a_renewed_path_replaces_the_old_one_once_reopened() {
         b.events("conn.down")
     );
 
-    let unknown = b.request("path.reopened", json!({"conn": 999}));
+    let unknown = b.request(
+        "peer.active.select",
+        json!({"identity": a.identity, "conn": 999}),
+    );
     assert_eq!(unknown["error"], "no_conn", "{unknown}");
-    b.call("path.reopened", json!({"conn": new}));
+    b.call(
+        "peer.active.select",
+        json!({"identity": a.identity, "conn": new}),
+    );
     let down = b.event("conn.down", |m| m["conn"] == old);
     assert_eq!(down["reason"], "path_replaced", "{down}");
-    // Current now: nothing left to reopen.
-    let again = b.request("path.reopened", json!({"conn": new}));
-    assert_eq!(again["error"], "not_renewed", "{again}");
+    // Current now: saying so again changes nothing.
+    let again = b.request(
+        "peer.active.select",
+        json!({"identity": a.identity, "conn": new}),
+    );
+    assert_eq!(again["active"]["out"]["conn"], new, "{again}");
     assert!(b.events("conn.down").iter().all(|m| m["conn"] != new));
 }
 
-/// `path.reopened` takes only the outbound handle `path.reopen` announced.
+/// Only the outbound handle `path.reopen` announced replaces the path in use.
 /// The host numbers its connections apart from the caller, so with the
 /// peer also dialling in, an inbound connection carries the renewed path's
 /// id; naming it must not switch paths or close the working one. (Each
@@ -235,8 +244,14 @@ fn only_the_announced_renewal_can_be_reopened() {
         .map(|m| m["conn"].as_u64().unwrap())
         .collect();
     for no in inbound.iter().copied().chain([old]) {
-        let r = b.request("path.reopened", json!({"conn": no}));
-        assert_eq!(r["error"], "not_renewed", "conn {no}: {r}");
+        let r = b.request(
+            "peer.active.select",
+            json!({"identity": a.identity, "conn": no}),
+        );
+        // It is the path the app says it uses, and no more than that.
+        let out = &r["active"]["out"];
+        assert_eq!((&out["conn"], &out["selected"]), (&json!(no), &json!(true)));
+        assert_eq!(out["reversed"], json!(no != old), "conn {no}: {r}");
     }
     assert!(
         b.events("conn.down").iter().all(|m| m["conn"] != old),
@@ -244,13 +259,16 @@ fn only_the_announced_renewal_can_be_reopened() {
         b.events("conn.down")
     );
 
-    b.call("path.reopened", json!({"conn": new}));
+    b.call(
+        "peer.active.select",
+        json!({"identity": a.identity, "conn": new}),
+    );
     let down = b.event("conn.down", |m| m["conn"] == old);
     assert_eq!(down["reason"], "path_replaced", "{down}");
 }
 
 /// A path the app dialled while another was up waits as the candidate,
-/// as a renewed one does: `path.reopened` on it switches paths, though no
+/// as a renewed one does: `peer.active.select` on it switches paths, though no
 /// `path.reopen` announced it.
 #[test]
 fn a_path_dialled_while_one_is_up_can_be_reopened() {
@@ -277,13 +295,20 @@ fn a_path_dialled_while_one_is_up_can_be_reopened() {
         b.events("conn.down")
     );
 
-    let r = b.request("path.reopened", json!({"conn": new}));
+    let r = b.request(
+        "peer.active.select",
+        json!({"identity": a.identity, "conn": new}),
+    );
     assert!(r.get("error").is_none(), "{r}");
     let down = b.event("conn.down", |m| m["conn"] == old);
     assert_eq!(down["reason"], "path_replaced", "{down}");
-    // The old one was current, never a candidate.
-    let again = b.request("path.reopened", json!({"conn": new}));
-    assert_eq!(again["error"], "not_renewed", "{again}");
+    // Current now: saying so again changes nothing.
+    let again = b.request(
+        "peer.active.select",
+        json!({"identity": a.identity, "conn": new}),
+    );
+    assert_eq!(again["active"]["out"]["conn"], new, "{again}");
+    assert!(b.events("conn.down").iter().all(|m| m["conn"] != new));
 }
 
 /// A renewal names the path it replaces among this side's own outbound

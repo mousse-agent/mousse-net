@@ -832,7 +832,7 @@ fn an_ipc_client_that_sends_nothing_is_closed() {
 
 /// The ws listener's port from `hello`.
 fn ws_port_of(app: &mut App) -> u16 {
-    app.call("hello", json!({"proto": [1, 3]}))["ws_port"]
+    app.call("hello", json!({"proto": [1, 4]}))["ws_port"]
         .as_u64()
         .expect("no ws listener") as u16
 }
@@ -950,7 +950,7 @@ fn the_pipe_handoff_keeps_the_bytes_read_with_the_request() {
     );
     b.call(
         "grant.add",
-        json!({"identity": mousse_net_io::store::hex(caller.identity().as_bytes()), "name": "laptop", "ways": ALL_WAYS}),
+        json!({"identity": mousse_net_io::store::hex(caller.identity().as_bytes()), "name": "laptop"}),
     );
     let pin = mousse_net_io::store::identity_from_hex(&b.identity).unwrap();
     let token: Value =

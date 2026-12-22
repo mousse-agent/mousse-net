@@ -78,6 +78,7 @@ use std::sync::{Arc, MutexGuard};
 
 use mousse_net_core::grants::{Grant, GrantId, Role};
 use mousse_net_core::pairing::{Arrival, InvitationId, InvitationKind, PairingCode, Ticket};
+use mousse_net_core::route_select::WaySet;
 use mousse_net_core::ErrorCode;
 use mousse_net_io::peer_state::PeerStateLock;
 use mousse_net_io::store::{
@@ -1162,6 +1163,15 @@ fn settle(shared: &Shared, tickets: &[[u8; 32]]) {
 }
 
 fn add_grant(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
+    // The ways are the device's one list (`peer.set_ways`), not a grant's.
+    if let Err(reply) = super::devices::only_fields(
+        id,
+        "grant.add",
+        map,
+        &["identity", "name", "receipt", "role"],
+    ) {
+        return reply;
+    }
     let identity = match str_field(map, "identity").map(identity_from_hex) {
         Some(Ok(identity)) => identity,
         _ => return error(id, "bad_request", "grant.add needs identity (hex)"),
@@ -1180,18 +1190,12 @@ fn add_grant(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
         Ok(role) => role,
         Err(e) => return error(id, "bad_request", e),
     };
-    // Required: the ways the device may come in on (SSH add gives `ssh`,
-    // pairing back the ways it may use).
-    let ways = match roles::optional_ways(map) {
-        Ok(Some(ways)) => ways,
-        Ok(None) => return error(id, "bad_request", "grant.add needs ways"),
-        Err(e) => return error(id, "bad_request", e),
-    };
     // Absent: owner for a new grant. An existing pairing grant comes back
-    // with its own role and ways; an account grant stays beside it.
+    // with its own role; an account grant stays beside it. A new device has
+    // every way, one that is known keeps its list.
     match shared
         .host
-        .add_grant_as(identity, name.to_owned(), receipt, role, ways)
+        .add_grant_as(identity, name.to_owned(), receipt, role, WaySet::ALL)
     {
         Ok((grant, already)) => granted_json(shared, id, &grant, already),
         Err(e @ NetError::Store(_)) => error(

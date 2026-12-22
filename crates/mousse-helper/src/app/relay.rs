@@ -98,7 +98,7 @@ use super::relay_store::{
 /// Hosted relays from Plus (Phase 4).
 #[path = "hosted.rs"]
 pub mod hosted;
-use super::{error, AppInfo, Shared};
+use super::{error, paths, AppInfo, Shared};
 use crate::applog;
 
 /// The engine stream a caller opens to enroll its caller key.
@@ -2071,6 +2071,11 @@ fn take_manifest(shared: &Shared, pin: &IdentityPublicKey, bytes: &[u8]) -> bool
     });
     if !newer {
         return false;
+    }
+    shared.failures.slot(&pin, None);
+    paths::device_changed(shared, &pin);
+    if let Some(shared) = shared.me.upgrade() {
+        super::recheck::refused(&shared, pin);
     }
     shared.event(json!({
         "ev": "peer.manifest",

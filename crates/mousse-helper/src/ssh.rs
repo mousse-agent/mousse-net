@@ -291,6 +291,16 @@ impl Ssh {
             .map_err(|e| fail("no_route", format!("SSH route {id}: {e}")))
     }
 
+    /// Whether the routes `a` and `b` log in at one host: the same name and
+    /// port, as `ssh` reads them.
+    pub fn same_host(&self, a: &str, b: &str) -> bool {
+        a == b
+            || match (self.route(a), self.route(b)) {
+                (Ok(a), Ok(b)) => a.hostname == b.hostname && a.port == b.port,
+                _ => false,
+            }
+    }
+
     fn target(&self, id: &str) -> Result<SshTarget, Fail> {
         Ok(self.target_and_shell(id)?.0)
     }

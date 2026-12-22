@@ -172,7 +172,7 @@ fn one_allow_reaches_the_ticked_computers_only() {
     let mut a = computer(&ea, &standin);
     let mut b = computer(&eb, &standin);
     let mut c = computer(&ec, &standin);
-    let hello = a.request("hello", json!({"proto": [1, 3], "name": "account"}));
+    let hello = a.request("hello", json!({"proto": [1, 4], "name": "account"}));
     assert!(
         hello["features"]
             .as_array()
@@ -448,7 +448,7 @@ fn an_older_plus_turns_sharing_off() {
     let phone = device(&standin, AccountKind::ClientApp);
     let card = asked(&a, &phone.identity);
     wait_for("sharing known unsupported", || {
-        let hello = a.request("hello", json!({"proto": [1, 3], "name": "account"}));
+        let hello = a.request("hello", json!({"proto": [1, 4], "name": "account"}));
         let listed = hello["features"]
             .as_array()
             .unwrap()

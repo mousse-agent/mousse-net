@@ -35,6 +35,7 @@ mod changes;
 pub use changes::listed_interface_ips;
 mod devices;
 mod engine_ops;
+mod failures;
 mod frame;
 mod netgen;
 mod out;
@@ -42,6 +43,7 @@ mod pairing;
 mod path_choice;
 mod paths;
 mod quic;
+mod recheck;
 mod refusals;
 mod relay;
 mod relay_store;
@@ -94,7 +96,7 @@ use crate::revoke::Removal;
 /// [`devices`]). A `hello` below it is `unsupported_proto`: every 1.3
 /// request is baseline, and only what depends on how this helper runs is listed in
 /// the reply's `features` (`front`, and account trust's while it is on).
-const PROTO: (u64, u64) = (1, 3);
+const PROTO: (u64, u64) = (1, 4);
 
 /// `serve --front`: the app binds the front addresses and runs mDNS
 /// (`hello` `front`, `front.*`; Phase 1b §1.6). Listed only with `--front`.
@@ -213,6 +215,8 @@ pub struct App {
 }
 
 struct Shared {
+    /// Itself, for what outlives the call that made it.
+    me: std::sync::Weak<Shared>,
     core: Mutex<Core>,
     wake_writer: Notify,
     ended: watch::Sender<Option<End>>,
@@ -224,6 +228,10 @@ struct Shared {
     keep: paths::Keep,
     /// The device requests under way (see [`devices`]).
     devices: devices::State,
+    /// How reaching each device failed ([`failures`]).
+    failures: failures::Failures,
+    /// The routes being measured again ([`recheck`]).
+    recheck: recheck::State,
     /// Every host's ranked ways and their health ([`select`]).
     select: select::Book,
     path_probes: tokio::sync::Semaphore,
@@ -284,8 +292,8 @@ struct ConnEntry {
     inbound: bool,
     /// An outbound path the caller holds as its host's candidate, not yet
     /// reopened: announced by `path.reopen` (a renewal) or by `conn.up`
-    /// while another path to the host was up (a dial). The only handles
-    /// `path.reopened` accepts.
+    /// while another path to the host was up (a dial). The app takes it
+    /// over with `peer.active.select`.
     reopen: bool,
     /// Inbound: the caller has opened a stream, so the host may open one.
     caller_opened: bool,
@@ -301,6 +309,10 @@ struct ConnEntry {
     /// The exact route it was dialled on, as `conn.up` named it (`address`,
     /// or a relay's `destination`).
     address: Option<String>,
+    /// Whose relay it goes through (`conn.up`'s `relay_kind`).
+    relay_kind: Option<String>,
+    /// The round trip last measured on it.
+    ms: Option<u64>,
     /// A direct QUIC path (`conn.up`'s route kind `quic`).
     quic: bool,
     /// The QUIC network generation when it was published: a path that ends
@@ -385,6 +397,9 @@ struct Core {
     dial_route_gen: HashMap<IdentityPublicKey, u64>,
     // Active automatic caller pins. Never written to the pairing store.
     automatic: HashMap<IdentityPublicKey, GrantId>,
+    /// The connection the app told it uses for each device
+    /// (`peer.active.select`), while that is up.
+    selected: HashMap<IdentityPublicKey, u64>,
     /// Per peer, how often a join to it was made void: by `peer.forget`,
     /// or by a removal of its grant here, which keeps the peer and its
     /// paths. A join reads it before it starts and stores the peer only if
@@ -494,7 +509,8 @@ impl App {
         let denied_by = host.clone();
         let direct_denied: mousse_net_io::tls::DeniedCheck =
             Arc::new(move |identity| denied_by.is_denied(identity));
-        let shared = Arc::new(Shared {
+        let shared = Arc::new_cyclic(|me| Shared {
+            me: me.clone(),
             core: Mutex::new(Core {
                 hello: false,
                 roles: false,
@@ -516,6 +532,7 @@ impl App {
                 peer_gen: HashMap::new(),
                 dial_route_gen: HashMap::new(),
                 automatic: HashMap::new(),
+                selected: HashMap::new(),
                 join_gen: HashMap::new(),
                 join_seq: 0,
                 join_voided: HashMap::new(),
@@ -529,6 +546,8 @@ impl App {
             pairing: Mutex::new(pairing::State::new(info.name.clone())),
             keep,
             devices: devices::State::default(),
+            failures: failures::Failures::default(),
+            recheck: recheck::State::default(),
             select: select::Book::default(),
             path_probes: path_choice::probe_slots(),
             refusals: refusals::Refusals::in_dir(&info.state_dir),
@@ -575,6 +594,7 @@ impl App {
         tokio::spawn(pairing::watch_pause(shared.clone()));
         tokio::spawn(pairing::prune_completions(shared.clone()));
         tokio::spawn(paths::keep_connected(shared.clone(), kicks));
+        tokio::spawn(recheck::run(shared.clone()));
         tokio::spawn(changes::forward_renewals(shared.clone()));
         tokio::spawn(watch_served(shared.clone()));
         tokio::spawn(engine_ops::forward_asks(shared.clone()));
@@ -967,6 +987,13 @@ impl Shared {
         self.publish(conn, false, Some(gen), PathPublication::default(), fields)
     }
 
+    /// The round trip just measured on connection `no`.
+    fn note_rtt(&self, no: u64, ms: u64) {
+        if let Some(entry) = lock(&self.core).conns.get_mut(&no) {
+            entry.ms = Some(ms);
+        }
+    }
+
     /// Note that outbound connection `no` runs through a relay route.
     fn set_via(&self, no: u64, route: mousse_net_core::relay_endpoint::RelayRoute) {
         if let Some(entry) = lock(&self.core).conns.get_mut(&no) {
@@ -988,6 +1015,13 @@ impl Shared {
         let held = (path.last_route.is_some() || path.via.is_some())
             .then(|| self.peers().store().lock().ok())
             .flatten();
+        // Must-fail control (tests only): the device calling in counts as it
+        // taking this computer.
+        if cfg!(mousse_control = "inbound-clears-refusal") && inbound {
+            if let Ok(held) = self.peers().store().lock() {
+                paths::note_relayed(self, &held, &identity, None);
+            }
+        }
         // Whether a relay may be used can depend on the account. Checked
         // before the core lock, with changes of the record locked out until
         // publication.
@@ -1067,9 +1101,14 @@ impl Shared {
                 ));
                 return Err(Stale::Rerouted);
             }
+            // Through a relay the device proved its key as well.
+            if let (Some(held), true) = (&held, path.via.is_some()) {
+                let shown = fields.pointer("/route/destination").and_then(Value::as_str);
+                paths::note_relayed(self, held, &identity, shown);
+            }
             let quic = fields.pointer("/route/kind").and_then(Value::as_str)
                 == Some(RouteKind::Quic.name());
-            // Under the core lock `path.reopened` takes, so the app can
+            // Under the core lock `peer.active.select` takes, so the app can
             // reopen this path as soon as it sees `conn.up`.
             let reopen = !inbound && self.caller.is_reopening(&conn);
             let conn = Arc::new(conn);
@@ -1108,6 +1147,11 @@ impl Shared {
                     .or_else(|| fields.pointer("/route/destination"))
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                relay_kind: fields
+                    .pointer("/route/relay_kind")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                ms: None,
                 quic,
                 net_gen: self.net_gen(),
                 gen,
@@ -1134,6 +1178,7 @@ impl Shared {
             // Every connection carries calls both ways (wire minor 5).
             fields["both"] = json!(true);
             core.out.conn_event(no, &fields);
+            core.out.json(&paths::changed_event(&identity));
             self.queued(&core);
             tokio::spawn(conn_task(self.clone(), no, conn.clone(), inbound));
             if agreed_at.is_none() {
@@ -1155,6 +1200,11 @@ impl Shared {
             }
             no
         };
+        drop(held);
+        if inbound {
+            // It may have turned a way on again since this computer called.
+            recheck::refused(self, identity);
+        }
         Ok(no)
     }
 
@@ -1186,6 +1236,10 @@ impl Shared {
             "reason": close_word(reason),
         });
         core.out.conn_event(no, &event);
+        core.out.json(&paths::changed_event(&entry.identity));
+        if core.selected.get(&entry.identity) == Some(&no) {
+            core.selected.remove(&entry.identity);
+        }
         self.queued(&core);
         drop(core);
         relay::conn_gone(self, no);
@@ -1512,10 +1566,6 @@ impl Shared {
                 let reply = paths::set_callback(self, &mut core, &id, &map);
                 self.reply(&mut core, reply);
             }
-            "path.reopened" => {
-                let reply = changes::reopened(self, &mut core, &id, &map);
-                self.reply(&mut core, reply);
-            }
             "conn.rtt" => {
                 // `direct-status`: the connection's best round trip of three
                 // pings, in ms, or null when it did not answer in time.
@@ -1523,10 +1573,8 @@ impl Shared {
                     .keys()
                     .find(|k| !matches!(k.as_str(), "op" | "id" | "conn"))
                     .cloned();
-                let conn = map
-                    .get("conn")
-                    .and_then(Value::as_u64)
-                    .and_then(|no| core.conns.get(&no).map(|e| e.conn.clone()));
+                let no = map.get("conn").and_then(Value::as_u64);
+                let conn = no.and_then(|no| core.conns.get(&no).map(|e| e.conn.clone()));
                 match conn {
                     _ if unknown.is_some() => {
                         let field = unknown.unwrap_or_default();
@@ -1542,7 +1590,10 @@ impl Shared {
                             let within =
                                 crate::limits::ms(crate::limits::get().net.io().wake_ping_ms());
                             let best = mousse_net_io::upgrade::round_trip(&conn, within).await;
-                            let ms = best.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                            let ms = best.map(path_choice::millis);
+                            if let (Some(no), Some(ms)) = (no, ms) {
+                                shared.note_rtt(no, ms);
+                            }
                             shared.event(json!({"re": id, "ms": ms}));
                         });
                     }
@@ -2497,6 +2548,13 @@ async fn ssh_op(shared: Arc<Shared>, id: Value, op: String, map: Map<String, Val
                 reason: e.to_string(),
             });
         }
+    }
+    if op == "ssh.trust" && done.is_ok() {
+        // Every device that waited for this host's key is tried again.
+        devices::ssh_trusted(
+            &shared,
+            map.get("route_id").and_then(Value::as_str).unwrap_or(""),
+        );
     }
     let reply = match done {
         Ok(mut reply) => {

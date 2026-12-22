@@ -442,7 +442,7 @@ fn relayed_case(tag: &str, delay: Duration, class: Option<&'static str>) -> Fx {
 }
 
 /// The relayed path keeps carrying streams until the app moves them; once
-/// it said `path.reopened`, the relayed path closes with `PATH_REPLACED`
+/// it said `peer.active.select`, the relayed path closes with `PATH_REPLACED`
 /// and the direct one carries them.
 #[test]
 fn a_direct_path_that_turns_healthy_takes_over_with_streams_intact() {
@@ -462,7 +462,10 @@ fn a_direct_path_that_turns_healthy_takes_over_with_streams_intact() {
         .events("conn.down")
         .iter()
         .all(|m| m["conn"] != relayed));
-    fx.b.call("path.reopened", json!({"conn": direct}));
+    fx.b.call(
+        "peer.active.select",
+        json!({"identity": fx.a.identity, "conn": direct}),
+    );
     let down = fx.b.event("conn.down", |m| m["conn"] == relayed);
     assert_eq!(down["reason"], "path_replaced", "{down}");
     carry(&mut fx.b, direct, &mut fx.a, b"after the move");
@@ -500,7 +503,10 @@ fn a_healthy_wss_tunnel_is_used_before_relay_and_quic() {
     std::fs::remove_file(&fx.held).unwrap();
     let reopen = fx.b.event("path.reopen", |m| m["from"] == tunnel);
     let quic = reopen["conn"].as_u64().unwrap();
-    fx.b.call("path.reopened", json!({"conn": quic}));
+    fx.b.call(
+        "peer.active.select",
+        json!({"identity": fx.a.identity, "conn": quic}),
+    );
     let down = fx.b.event("conn.down", |m| m["conn"] == tunnel);
     assert_eq!(down["reason"], "path_replaced", "{down}");
     carry(&mut fx.b, quic, &mut fx.a, b"over direct QUIC");
@@ -761,7 +767,10 @@ fn a_slower_lan_path_still_takes_over() {
     let direct = reopen["conn"].as_u64().unwrap();
     let up = fx.b.event("conn.up", |m| m["conn"] == direct);
     assert_eq!(up["route"]["class"], "lan", "{up}");
-    fx.b.call("path.reopened", json!({"conn": direct}));
+    fx.b.call(
+        "peer.active.select",
+        json!({"identity": fx.a.identity, "conn": direct}),
+    );
     let down = fx.b.event("conn.down", |m| m["conn"] == relayed);
     assert_eq!(down["reason"], "path_replaced", "{down}");
     carry(&mut fx.b, direct, &mut fx.a, b"on the LAN");
@@ -774,7 +783,10 @@ fn the_relay_carries_the_host_again_when_the_direct_path_drops() {
     fx.proxy.restore();
     let reopen = fx.b.event("path.reopen", |m| m["from"] == relayed);
     let direct = reopen["conn"].as_u64().unwrap();
-    fx.b.call("path.reopened", json!({"conn": direct}));
+    fx.b.call(
+        "peer.active.select",
+        json!({"identity": fx.a.identity, "conn": direct}),
+    );
     fx.b.event("conn.down", |m| m["conn"] == relayed);
     fx.proxy.cut();
     fx.b.event("conn.down", |m| m["conn"] == direct);
@@ -1153,7 +1165,10 @@ fn a_route_probe_leaves_the_pending_handoff_intact() {
         json!({"identity": fx.a.identity, "destination": "tcp://127.0.0.1:2"}),
     );
     assert!(refused.get("error").is_some(), "{refused}");
-    fx.b.call("path.reopened", json!({"conn": relay}));
+    fx.b.call(
+        "peer.active.select",
+        json!({"identity": fx.a.identity, "conn": relay}),
+    );
     let old = fx.b.event("conn.down", |event| event["conn"] == lan);
     assert_eq!(old["reason"], "path_replaced", "{old}");
     carry(&mut fx.b, relay, &mut fx.a, b"relay remains usable");
@@ -1170,7 +1185,10 @@ fn a_route_probe_leaves_the_pending_handoff_intact() {
     let up =
         fx.b.event("conn.up", |event| event["conn"] == renewed["conn"]);
     assert_eq!(up["route"]["destination"], destination, "{up}");
-    fx.b.call("path.reopened", json!({"conn": up["conn"]}));
+    fx.b.call(
+        "peer.active.select",
+        json!({"identity": fx.a.identity, "conn": up["conn"]}),
+    );
     carry(
         &mut fx.b,
         up["conn"].as_u64().unwrap(),
@@ -1187,7 +1205,10 @@ fn a_route_probe_leaves_the_pending_handoff_intact() {
     let automatic =
         fx.b.event("conn.up", |event| event["conn"] == automatic["conn"]);
     assert_eq!(automatic["route"]["class"], "lan", "{automatic}");
-    fx.b.call("path.reopened", json!({"conn": automatic["conn"]}));
+    fx.b.call(
+        "peer.active.select",
+        json!({"identity": fx.a.identity, "conn": automatic["conn"]}),
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -1246,10 +1267,8 @@ fn keeper_with_inbound_lan(tag: &str, exit: CallbackExit) {
         Duration::ZERO,
     );
     if !matches!(exit, CallbackExit::OneWayWithProbe) {
-        host.b.call(
-            "grant.add",
-            json!({"identity": a_id, "name": "peerA", "ways": ALL_WAYS}),
-        );
+        host.b
+            .call("grant.add", json!({"identity": a_id, "name": "peerA"}));
     }
     trust(&mut a, &mut host.b, &[&proxy.route]);
     let inbound = a.event("conn.up", |event| {
@@ -1386,7 +1405,10 @@ fn preferred_route_survives_fallback_and_restart() {
     let up = fx.b.event("conn.up", |event| event["conn"] == next["conn"]);
     assert_eq!(up["route"]["address"], fx.proxy.route, "{up}");
     assert_eq!(up["selectedPath"], true, "{up}");
-    fx.b.call("path.reopened", json!({"conn": up["conn"]}));
+    fx.b.call(
+        "peer.active.select",
+        json!({"identity": fx.a.identity, "conn": up["conn"]}),
+    );
     fx.restart_b();
     let saved = peer_of(&mut fx.b, &fx.a.identity.clone());
     assert_eq!(saved["preferred"], fx.proxy.route.as_str(), "{saved}");
@@ -1414,7 +1436,10 @@ fn clearing_preference_rejects_a_published_candidates_ack() {
         json!({"identity": fx.a.identity, "destination": null}),
     );
     assert!(cleared["preferred"].is_null(), "{cleared}");
-    let ack = fx.b.request("path.reopened", json!({"conn": relay}));
+    let ack = fx.b.request(
+        "peer.active.select",
+        json!({"identity": fx.a.identity, "conn": relay}),
+    );
     assert!(ack.get("error").is_some(), "{ack}");
     fx.b.event("conn.down", |event| event["conn"] == relay);
     carry(&mut fx.b, lan, &mut fx.a, b"the existing LAN path survived");
@@ -1452,7 +1477,10 @@ fn removing_the_relay_waits_for_the_announced_handoff() {
     assert!(rtt["ms"].is_u64(), "{rtt}");
     fx.a.send(handle, b"in-flight reply", true);
     assert_eq!(fx.b.until_fin(call, WAIT), b"in-flight reply");
-    fx.b.call("path.reopened", json!({"conn": lan["conn"]}));
+    fx.b.call(
+        "peer.active.select",
+        json!({"identity": fx.a.identity, "conn": lan["conn"]}),
+    );
     let down = fx.b.event("conn.down", |event| event["conn"] == relay);
     assert_eq!(down["reason"], "path_replaced", "{down}");
     carry(

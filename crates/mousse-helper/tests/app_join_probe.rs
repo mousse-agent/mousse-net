@@ -79,7 +79,7 @@ fn start(tag: &str, name: &str, env: &[(&str, &str)]) -> (Endpoint, App) {
     let end = Endpoint::init(tag);
     let mut app = end.app(name, env);
     app.hello();
-    app.call("hello", json!({"proto": [1, 3]}));
+    app.call("hello", json!({"proto": [1, 4]}));
     (end, app)
 }
 
@@ -269,7 +269,7 @@ fn only_approved_destinations_are_dialled() {
         ],
     );
     b.hello();
-    b.call("hello", json!({"proto": [1, 3]}));
+    b.call("hello", json!({"proto": [1, 4]}));
     let invite = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let ticket = with_routes(
         &invite,
@@ -456,7 +456,7 @@ fn probes_are_capped_and_cancel_frees_the_slot() {
 #[test]
 fn a_pause_ends_a_probe_once() {
     let mut p = pair_up("jp-pause", &[], &[("REMOVAL_RETRY_MS", "60000")]);
-    p.b.call("hello", json!({"proto": [1, 3]}));
+    p.b.call("hello", json!({"proto": [1, 4]}));
     // B, the prober, pauses: it removes a grant it cannot save.
     let c_end = Endpoint::init("jp-pause-c");
     let mut c = c_end.app("peerC", &[]);
@@ -722,7 +722,7 @@ fn a_trusted_tunnel_to_the_wrong_host_is_not_reachable() {
     let root = pki.root_file(&b_end.dir);
     let mut b = b_end.app("peerB", &[("TEST_EXTRA_ROOT", root.to_str().unwrap())]);
     b.hello();
-    b.call("hello", json!({"proto": [1, 3]}));
+    b.call("hello", json!({"proto": [1, 4]}));
     let invite = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let probe = |b: &mut App, port: u16| {
         let route = tunnel::route(port);
@@ -759,7 +759,7 @@ fn routes_are_tried_in_the_join_order() {
     let root = pki.root_file(&b_end.dir);
     let mut b = b_end.app("peerB", &[("TEST_EXTRA_ROOT", root.to_str().unwrap())]);
     b.hello();
-    b.call("hello", json!({"proto": [1, 3]}));
+    b.call("hello", json!({"proto": [1, 4]}));
     let wss = tunnel::route(tunnels.stand_in(&pki, a_ws));
     let invite = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     // The wss route alone answers: the stand-in works.

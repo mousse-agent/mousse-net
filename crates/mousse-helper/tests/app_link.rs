@@ -44,7 +44,7 @@ fn start(tag: &str, name: &str) -> (Endpoint, App) {
 
 fn hello(app: &mut App) -> Value {
     let name = app.name.clone();
-    let reply = app.call("hello", json!({"proto": [1, 3], "name": name}));
+    let reply = app.call("hello", json!({"proto": [1, 4], "name": name}));
     app.identity = reply["identity"].as_str().unwrap().to_owned();
     reply
 }
@@ -529,10 +529,7 @@ fn a_changed_expiry_spends_one_attempt_on_each_side() {
 /// `AUTHORIZED {live}`.
 fn swapped(a: &mut App, b: &mut App, c: &mut App) -> Ticket {
     let (identity, name) = (a.identity.clone(), a.name.clone());
-    c.call(
-        "grant.add",
-        json!({"identity": identity, "name": name, "ways": ALL_WAYS}),
-    );
+    c.call("grant.add", json!({"identity": identity, "name": name}));
     let route = hello(c)["routes"][0].as_str().unwrap().to_owned();
     let mut t = link(b).ticket;
     t.host_identity = identity_from_hex(&c.identity).unwrap();
@@ -927,11 +924,8 @@ fn a_grant_removal_also_drops_the_completion_record() {
     let (ae, l) = stopped_after_record("lk-ungrant-a", &mut b);
     let mut a = again(&ae, "peerA");
     let identity = b.identity.clone();
-    let grant = a.call(
-        "grant.add",
-        json!({"identity": identity, "name": "hostB", "ways": ALL_WAYS}),
-    )["grant"]
-        .clone();
+    let grant =
+        a.call("grant.add", json!({"identity": identity, "name": "hostB"}))["grant"].clone();
     let removed = a.call("grant.remove", json!({"grant": grant}));
     assert_eq!(removed["removed"], true);
     let s = status(&mut a, &l.ticket);
@@ -951,11 +945,7 @@ fn a_grant_removal_also_drops_the_completion_record() {
 /// for B.
 fn one_way(a: &mut App, b: &mut App) -> (Value, Value) {
     let (identity, name) = (a.identity.clone(), a.name.clone());
-    let grant = b.call(
-        "grant.add",
-        json!({"identity": identity, "name": name, "ways": ALL_WAYS}),
-    )["grant"]
-        .clone();
+    let grant = b.call("grant.add", json!({"identity": identity, "name": name}))["grant"].clone();
     let route = hello(b)["routes"][0].as_str().unwrap().to_owned();
     let identity = b.identity.clone();
     a.call(
@@ -1043,8 +1033,8 @@ fn the_helper_speaks_1_3_and_refuses_what_is_below() {
         let refused = app.request("hello", json!({"proto": [1, minor]}));
         assert_eq!(refused["error"], "unsupported_proto", "{refused}");
     }
-    let hello = app.call("hello", json!({"proto": [1, 3]}));
-    assert_eq!(hello["proto"], json!([1, 3]));
+    let hello = app.call("hello", json!({"proto": [1, 4]}));
+    assert_eq!(hello["proto"], json!([1, 4]));
     assert_eq!(hello["features"], json!([]), "{hello}");
 }
 

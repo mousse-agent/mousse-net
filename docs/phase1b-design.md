@@ -233,7 +233,7 @@ is an allowlist: an address in none of the first three rows is
   or a wake starts the waits over. At most `LAN_PROBE_PARALLEL` probes
   run, one per host. A LAN path that passes step 1 with the pinned key
   takes over as a renewal does: `conn.up`, then `path.reopen {from}`; the
-  old path stays until the app answers `path.reopened`. There is no
+  old path stays until the app answers `peer.active.select`. There is no
   round-trip race. A pin mismatch leaves the live path alone. A probe
   never runs beside a dial, a renewal or another new path for the host,
   and it is dropped if the computer pauses, the host is forgotten or its

@@ -23,7 +23,7 @@ const TUNNEL: &str = "wss://t.example:443/mousse-net/1";
 /// Negotiate protocol 1.3 (after `hello`, which sets the identity).
 fn hello12(app: &mut App) -> Value {
     app.hello();
-    app.call("hello", json!({"proto": [1, 3]}))
+    app.call("hello", json!({"proto": [1, 4]}))
 }
 
 fn routes_in(reply: &Value) -> Vec<String> {
@@ -116,7 +116,7 @@ fn each_way_carries_only_its_own_hints() {
     assert!(link["code"].is_string(), "{link}");
 
     // Every offered route, in way order: what this computer reports.
-    let hello = a.call("hello", json!({"proto": [1, 3]}));
+    let hello = a.call("hello", json!({"proto": [1, 4]}));
     assert_eq!(hello["routes"], json!([lan, TUNNEL, relay_hint]), "{hello}");
     // No way: refused, nothing made.
     let none = a.request("invite.create", json!({}));

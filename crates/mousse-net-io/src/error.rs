@@ -59,6 +59,8 @@ pub enum NetError {
     StreamReset(mousse_net_core::ErrorCode),
     /// A local call was refused (unknown stream, wrong state).
     Refused(String),
+    /// A search had no route it may dial. Nothing was tried.
+    NoRoutes,
     /// No place for another stream: the connection or the endpoint has as
     /// many open as its limit allows. Open it once one ends.
     StreamLimit,
@@ -89,7 +91,8 @@ impl NetError {
     ///    reachability problem);
     /// 3. any other certificate failure, the clock window first;
     /// 4. the host refusing the way it was reached on (`ROUTE_NOT_ALLOWED`);
-    /// 5. anything else: a timeout, an address that did not answer.
+    /// 5. anything else: a timeout, an address that did not answer;
+    /// 6. that there was nothing to try.
     pub fn telling(&self) -> u8 {
         match self {
             NetError::Version { .. } => 6,
@@ -99,6 +102,7 @@ impl NetError {
             NetError::PeerCertificate(CertError::OutsideWindow) => 4,
             NetError::PeerCertificate(_) => 3,
             NetError::Closed(CloseReason::Peer(ErrorCode::RouteNotAllowed)) => 2,
+            NetError::NoRoutes => 0,
             _ => 1,
         }
     }
@@ -178,6 +182,7 @@ impl fmt::Display for NetError {
             NetError::StreamReset(c) => write!(f, "stream reset ({})", c.name()),
             NetError::Refused(e) => write!(f, "refused: {e}"),
             NetError::StreamLimit => f.write_str("too many open streams"),
+            NetError::NoRoutes => f.write_str("no route to try"),
             NetError::Relay(e) => write!(f, "{e}"),
             NetError::Ssh { reason, detail } if detail.is_empty() => write!(f, "ssh: {reason}"),
             NetError::Ssh { reason, detail } => write!(f, "ssh: {reason} ({detail})"),

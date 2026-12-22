@@ -323,10 +323,7 @@ fn a_refusal_from_before_a_reset_does_not_park_the_host() {
     // The keeper's dial is out, and A holds it for its proof window.
     std::thread::sleep(Duration::from_millis(500));
     let (b_identity, b_name) = (b.identity.clone(), b.name.clone());
-    a.call(
-        "grant.add",
-        json!({"identity": b_identity, "name": b_name, "ways": ALL_WAYS}),
-    );
+    a.call("grant.add", json!({"identity": b_identity, "name": b_name}));
     // The route added again: the keeper starts over.
     let added = add_route(&mut b, &identity, a_route.as_str());
     assert_eq!(added["already"], true, "{added}");
@@ -784,9 +781,12 @@ fn a_host_reached_over_the_tailnet_moves_to_the_lan_and_back() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(
         downs(&fx.b, first).is_empty(),
-        "closed before path.reopened"
+        "closed before the app moved"
     );
-    fx.b.call("path.reopened", json!({"conn": moved}));
+    fx.b.call(
+        "peer.active.select",
+        json!({"identity": fx.a.identity, "conn": moved}),
+    );
     let down = fx.b.event("conn.down", |m| m["conn"] == first);
     assert_eq!(down["reason"], "path_replaced", "{down}");
     assert_eq!(peer_of(&mut fx.b, &a_id)["last_route"], lan.route.as_str());
@@ -823,7 +823,10 @@ fn a_lan_that_dropped_is_backed_off_then_taken_back() {
     let first = fx.first;
     let reopen = fx.b.event("path.reopen", |m| m["from"] == first);
     let moved = reopen["conn"].as_u64().unwrap();
-    fx.b.call("path.reopened", json!({"conn": moved}));
+    fx.b.call(
+        "peer.active.select",
+        json!({"identity": fx.a.identity, "conn": moved}),
+    );
     fx.b.event("conn.down", |m| m["conn"] == first);
     let seen = outbound_ups(&fx.b, &a_id);
     lan.drop_all();

@@ -205,7 +205,7 @@ fn host_on(
     if extra.contains(&("ACCOUNT_COMPUTERS", "1")) {
         let reply = app.call(
             "hello",
-            json!({"proto":[1,3], "name":"hostA","features":["grant-roles"]}),
+            json!({"proto":[1,4], "name":"hostA","features":["grant-roles"]}),
         );
         app.identity = reply["identity"].as_str().unwrap().to_owned();
     } else {
@@ -352,7 +352,10 @@ fn automatic_computers_punch_direct_quic_over_the_hosted_relay() {
     b.event("conn.up", |m| {
         m["dir"] == "in" && m["identity"] == identity && m["route"]["kind"] == "quic"
     });
-    let reply = a.call("path.reopened", json!({"conn": quic}));
+    let reply = a.call(
+        "peer.active.select",
+        json!({"identity": b.identity, "conn": quic}),
+    );
     assert!(reply.get("error").is_none(), "{reply}");
     a.event("conn.down", |m| m["conn"] == relayed["conn"]);
     let h = a.open(quic.as_u64().unwrap(), "mousse.rpc", "interactive");
@@ -375,7 +378,8 @@ fn automatic_computer_manual_pairback_survives_sign_out() {
     sign_in(&mut a, &fleet);
     sign_in_count(&mut b, &fleet, 2);
     a.event("conn.up", |m| m["dir"] == "in");
-    let fields = json!({"identity": b.identity, "name": "Desk", "receipt": "ab".repeat(16), "role": "view", "ways": ALL_WAYS});
+    let fields =
+        json!({"identity": b.identity, "name": "Desk", "receipt": "ab".repeat(16), "role": "view"});
     let added = a.call("grant.add", fields.clone());
     assert_eq!(added["already"], false, "{added}");
     assert_eq!(added["role"], "view");
@@ -455,7 +459,7 @@ fn a_one_way_pairing_beside_the_account_outlives_sign_out() {
     let (a_id, b_id) = (a.identity.clone(), b.identity.clone());
     b.call(
         "grant.add",
-        json!({"identity": a_id, "name": "left", "ways": ALL_WAYS, "role": "client"}),
+        json!({"identity": a_id, "name": "left", "role": "client"}),
     );
     let route = route_of(&mut b);
     a.call(
@@ -519,9 +523,9 @@ fn entries(app: &mut App) -> Entries {
 }
 
 /// Journey: two computers paired by hand sign in to one Mousse ID, both
-/// restart, and sign out again. Each lists the other once all along: with
-/// more ways while signed in, and with exactly the ways of the pairing
-/// after. Neither needs a new pairing, and both still reach the other after
+/// restart, and sign out again. Each lists the other once all along, and
+/// the way the owner of one of them turned off stays off: signing in gives
+/// nothing back, and signing out takes nothing away. Neither needs a new pairing, and both still reach the other after
 /// one more restart.
 #[test]
 fn a_hand_made_pair_keeps_its_entry_and_ways_through_sign_in_and_out() {
@@ -536,7 +540,16 @@ fn a_hand_made_pair_keeps_its_entry_and_ways_through_sign_in_and_out() {
     pair_apps(&mut a, &mut b);
     pair_apps(&mut b, &mut a);
     let (a_id, b_id) = (a.identity.clone(), b.identity.clone());
-    let own = |id: &String| vec![(id.clone(), vec![("local".to_owned(), json!(["lan"]))])];
+    let left = ["lan", "tailnet", "quic", "tunnel", "ssh", "relay"];
+    set_ways(&mut a, &b_id, &left);
+    let ways_at = |id: &String| {
+        if *id == b_id {
+            json!(left)
+        } else {
+            json!(ALL_WAYS)
+        }
+    };
+    let own = |id: &String| vec![(id.clone(), vec![("local".to_owned(), ways_at(id))])];
     let reach = |a: &mut App, b: &mut App| {
         for (from, to) in [(&*a, &b_id), (&*b, &a_id)] {
             from.event("conn.up", |m| m["dir"] == "out" && m["identity"] == *to);
@@ -557,10 +570,7 @@ fn a_hand_made_pair_keeps_its_entry_and_ways_through_sign_in_and_out() {
                 .iter()
                 .map(|(s, _)| s.as_str())
                 .eq(["account", "local"])
-            && all[0].1.iter().any(|(_, ways)| {
-                let ways = ways.as_array().unwrap();
-                ways.contains(&json!("relay")) && ways.contains(&json!("lan"))
-            })
+            && all[0].1.iter().all(|(_, ways)| *ways == ways_at(id))
     };
     for round in 0..2 {
         until("each lists the other once, with the account beside", || {
@@ -600,7 +610,7 @@ fn a_removed_pairing_falls_back_to_the_account() {
     let (a_id, b_id) = (a.identity.clone(), b.identity.clone());
     let added = b.call(
         "grant.add",
-        json!({"identity": a_id, "name": "left", "ways": ALL_WAYS, "role": "client"}),
+        json!({"identity": a_id, "name": "left", "role": "client"}),
     );
     let route = route_of(&mut b);
     a.call(
@@ -640,10 +650,7 @@ fn a_stream_ends_with_its_own_grant_though_another_stays() {
     let ends = [Endpoint::init("own-left"), Endpoint::init("own-right")];
     let (mut a, mut b) = linked(&fleet, [&ends[0], &ends[1]]);
     let (a_id, b_id) = (a.identity.clone(), b.identity.clone());
-    b.call(
-        "grant.add",
-        json!({"identity": a_id, "name": "left", "ways": ALL_WAYS}),
-    );
+    b.call("grant.add", json!({"identity": a_id, "name": "left"}));
     // A is paired with B before it dials, so the path is the pairing's.
     let route = route_of(&mut b);
     a.call(
@@ -662,7 +669,7 @@ fn a_stream_ends_with_its_own_grant_though_another_stays() {
     });
     a.call(
         "grant.add",
-        json!({"identity": b_id, "name": "right", "ways": ALL_WAYS, "role": "work"}),
+        json!({"identity": b_id, "name": "right", "role": "work"}),
     );
 
     a.call("plus.unlink", json!({}));
@@ -690,10 +697,7 @@ fn a_caller_key_is_kept_for_the_pairing_over_an_account_connection() {
     let ends = [Endpoint::init("keys-left"), Endpoint::init("keys-right")];
     let (mut a, mut b) = linked(&fleet, [&ends[0], &ends[1]]);
     let (a_id, b_id) = (a.identity.clone(), b.identity.clone());
-    let added = b.call(
-        "grant.add",
-        json!({"identity": a_id, "name": "left", "ways": ["relay"]}),
-    );
+    let added = b.call("grant.add", json!({"identity": a_id, "name": "left"}));
     let route = route_of(&mut b);
     a.call(
         "peer.add",
@@ -732,7 +736,7 @@ fn automatic_computer_retries_a_lan_refusal_until_the_peer_is_ready() {
     let mut env = ENV.to_vec();
     env.extend([("PLUS_URL", url.as_str()), ("ACCOUNT_COMPUTERS", "1")]);
     let mut a = left.app_with("caller", &env, 0, Some(&browse));
-    let hello = a.call("hello", json!({"proto":[1,3],"features":["grant-roles"]}));
+    let hello = a.call("hello", json!({"proto":[1,4],"features":["grant-roles"]}));
     a.identity = hello["identity"].as_str().unwrap().to_owned();
     let started = a.call("plus.link.start", json!({}));
     fleet
@@ -748,10 +752,7 @@ fn automatic_computer_retries_a_lan_refusal_until_the_peer_is_ready() {
         m["identity"] == b.identity && m["why"] == "not_authorized"
     });
     assert!(failed["retry_ms"].is_number(), "{failed}");
-    b.call(
-        "grant.add",
-        json!({"identity":a.identity,"name":"caller", "ways": ALL_WAYS}),
-    );
+    b.call("grant.add", json!({"identity":a.identity,"name":"caller"}));
     let up = a.event("conn.up", |m| {
         m["dir"] == "out" && m["identity"] == b.identity
     });

@@ -60,7 +60,7 @@ impl Link {
 /// Greet `app` with protocol 1.3: the `hello` reply.
 pub fn greet(app: &mut App) -> Value {
     let name = app.name.clone();
-    let reply = app.call("hello", json!({"proto": [1, 3], "name": name}));
+    let reply = app.call("hello", json!({"proto": [1, 4], "name": name}));
     app.identity = reply["identity"].as_str().unwrap().to_owned();
     reply
 }

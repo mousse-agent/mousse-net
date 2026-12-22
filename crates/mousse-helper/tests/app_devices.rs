@@ -9,136 +9,15 @@
 //! or not begun, and no device that is only half linked.
 
 mod common;
+#[path = "common/computer.rs"]
+mod computer;
 
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::*;
+use computer::*;
 use serde_json::{json, Value};
-
-const FAST: [(&str, &str); 4] = [
-    ("KEEP_RETRY_FIRST_MS", "100"),
-    ("KEEP_RETRY_MAX_MS", "300"),
-    ("QUIC", "0"),
-    ("JOIN_PROOF_WAIT_MS", "1000"),
-];
-
-fn until(what: &str, mut ok: impl FnMut() -> bool) {
-    let start = Instant::now();
-    while !ok() {
-        assert!(start.elapsed() < WAIT, "never: {what}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// A computer that keeps its profile and its port when it starts again.
-struct Computer {
-    end: Endpoint,
-    name: &'static str,
-    port: u16,
-    app: App,
-}
-
-impl Computer {
-    fn new(tag: &str, name: &'static str) -> Self {
-        let end = Endpoint::init(&format!("dev-{tag}-{name}"));
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let app = Self::start(&end, name, port, &[]);
-        Self {
-            end,
-            name,
-            port,
-            app,
-        }
-    }
-
-    fn start(end: &Endpoint, name: &str, port: u16, hooks: &[(&str, &Path)]) -> App {
-        let mut app = end.app_raw(name, &FAST, port, hooks);
-        app.hello();
-        app
-    }
-
-    fn restart(&mut self) {
-        self.restart_with(&[]);
-    }
-
-    fn restart_with(&mut self, hooks: &[(&str, &Path)]) {
-        self.app.kill();
-        self.app = Self::start(&self.end, self.name, self.port, hooks);
-    }
-
-    /// Start again so that it stops at `point`, and ask for `op` there.
-    /// Returns once it stopped.
-    fn stop_at(&mut self, point: &str, op: &str, fields: Value) {
-        self.restart_with(&[("MOUSSE_HELPER_TEST_CRASH", Path::new(point))]);
-        self.app.start(op, fields);
-        assert_eq!(
-            self.app.exit_within(WAIT),
-            Some(86),
-            "{op} never stopped at {point}: {}",
-            self.app.err()
-        );
-    }
-
-    fn id(&self) -> String {
-        self.app.identity.clone()
-    }
-
-    fn route(&self) -> String {
-        format!("tcp://127.0.0.1:{}", self.port)
-    }
-
-    /// The one device it lists, which is `other`.
-    fn only(&mut self, other: &str) -> Value {
-        let list = self.app.call("peers.list", json!({}))["peers"].clone();
-        let list = list.as_array().unwrap();
-        assert_eq!(list.len(), 1, "{} lists: {list:?}", self.name);
-        assert_eq!(list[0]["identity"], other, "{list:?}");
-        list[0].clone()
-    }
-
-    fn connected_to(&mut self, other: &str) -> bool {
-        peer_of(&mut self.app, other)["dial_state"]["state"] == "connected"
-    }
-
-    /// The live connections with `other`, whoever opened them.
-    fn live(&self, other: &str) -> usize {
-        let of = |ev: &str| {
-            let mut all = self.app.events(ev);
-            all.retain(|m| m["identity"] == other);
-            all
-        };
-        let down = of("conn.down");
-        of("conn.up")
-            .iter()
-            .filter(|up| down.iter().all(|d| d["conn"] != up["conn"]))
-            .count()
-    }
-}
-
-/// Two computers, each paired with the other by hand on the LAN.
-fn pair(tag: &str) -> (Computer, Computer) {
-    let mut a = Computer::new(tag, "hostA");
-    let mut b = Computer::new(tag, "peerB");
-    pair_apps(&mut a.app, &mut b.app);
-    pair_apps(&mut b.app, &mut a.app);
-    (a, b)
-}
-
-/// Each goes on calling the other, over connections of its own.
-fn both_connected(a: &mut Computer, b: &mut Computer) {
-    let (a_id, b_id) = (a.id(), b.id());
-    until("A is connected to B", || a.connected_to(&b_id));
-    until("B is connected to A", || b.connected_to(&a_id));
-}
-
-fn ways(app: &mut Computer, other: &str, ways: &[&str]) -> Value {
-    set_ways(&mut app.app, other, ways)
-}
 
 // ---------------------------------------------------------------------
 // Journeys: two computers, a restart of both, and both lists at the end
@@ -197,11 +76,12 @@ fn a_way_off_is_off_for_both_directions_until_it_is_on_again() {
     let on = ways(&mut a, &b_id, &["lan"]);
     assert_eq!(on["ways"], json!(["lan"]), "{on}");
     both_connected(&mut a, &mut b);
-    for (at, other) in [(&mut a, &b_id), (&mut b, &a_id)] {
+    let all = json!(ALL_WAYS);
+    for (at, other, list) in [(&mut a, &b_id, json!(["lan"])), (&mut b, &a_id, all)] {
         let row = at.only(other);
         assert_eq!(row["paired"], true, "{row}");
         assert_eq!(row["sources"], json!(["local"]), "{row}");
-        assert_eq!(row["ways"], json!(["lan"]), "{row}");
+        assert_eq!(row["ways"], list, "{row}");
     }
 }
 
@@ -520,7 +400,7 @@ fn a_start_repairs_or_drops_a_half_linked_device() {
     a.restart();
     let again = a.only(&b_id);
     assert_eq!(again["grant"], row["grant"], "{again}");
-    assert_eq!(again["ways"], json!(["lan"]), "{again}");
+    assert_eq!(again["ways"], json!(ALL_WAYS), "{again}");
     until("B gets in", || b.connected_to(&a_id));
 
     // The other way round: the record of a grant that is gone.
@@ -546,6 +426,7 @@ fn a_start_repairs_or_drops_a_half_linked_device() {
 fn a_route_is_added_only_after_it_answered_and_nothing_changed() {
     let (mut a, b) = pair("ops");
     let b_id = b.id();
+    ways(&mut a, &b_id, &["lan", "public"]);
     let before = kept_of(&mut a.app, &b_id);
     let row = peer_of(&mut a.app, &b_id);
     let mut ask = |target: Value, op: &str, change: Value| {
@@ -631,14 +512,14 @@ fn ways_are_set_only_for_a_device_that_is_there_and_as_last_read() {
     let stranger = Computer::new("setw", "stranger").id();
     let unknown = set(&stranger, json!([]), Value::Null);
     assert_eq!(unknown["error"], "no_peer", "{unknown}");
-    let same = set(&b_id, json!(["lan"]), json!(gen));
+    let same = set(&b_id, json!(ALL_WAYS), json!(gen));
     assert_eq!(
         (&same["changed"], &same["policy_gen"]),
         (&json!(false), &json!(gen))
     );
-    let more = set(&b_id, json!(["lan", "relay"]), json!(gen));
-    assert_eq!(more["ways"], json!(["lan", "relay"]), "{more}");
-    assert_eq!(more["policy_gen"], gen + 1, "{more}");
+    let less = set(&b_id, json!(["lan", "relay"]), json!(gen));
+    assert_eq!(less["ways"], json!(["lan", "relay"]), "{less}");
+    assert_eq!(less["policy_gen"], gen + 1, "{less}");
 }
 
 /// The operations this list replaced are gone.
@@ -652,6 +533,7 @@ fn the_old_operations_are_unknown() {
         "approvals.list",
         "grant.set_ways",
         "path.preference",
+        "path.reopened",
     ] {
         let reply = a.app.request(op, json!({}));
         assert_eq!(reply["error"], "unknown_op", "{op}: {reply}");

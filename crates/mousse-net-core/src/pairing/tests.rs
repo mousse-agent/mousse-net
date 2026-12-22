@@ -1202,7 +1202,7 @@ fn a_granted_device_can_pair_again_by_link() {
 /// An invitation pairs over its own way only. A joiner on another way is
 /// refused with `ROUTE_NOT_ALLOWED` before anything changes: its old grant
 /// and that grant's connections stay. On the invitation's way it pairs, and
-/// the new grant allows that way alone.
+/// the new grant allows every way.
 #[test]
 fn an_invitation_pairs_over_its_own_way_only() {
     // Control `invite-way-unchecked` pairs the joiner over the LAN and
@@ -1251,7 +1251,7 @@ fn an_invitation_pairs_over_its_own_way_only() {
         Some(InvitationStatus::Open)
     );
 
-    // Over the tunnel it pairs; the new grant is the tunnel's alone.
+    // Over the tunnel it pairs; the new grant has every way.
     let mut j = w.joiner(&ticket, 2);
     let actions = w.connect_on(&mut j, 11, 2, Way::Tunnel);
     assert!(actions.contains(&HostAction::AdmittedJoinOnly {
@@ -1263,7 +1263,7 @@ fn an_invitation_pairs_over_its_own_way_only() {
         .unwrap();
     let new = w.grants.live_grant(&key(2), NOW).unwrap();
     assert_ne!(new.id, old);
-    assert_eq!(new.ways, WaySet::only(Way::Tunnel));
+    assert_eq!(new.ways, WaySet::ALL);
     assert_eq!(w.grants.binding_way(ConnectionId(11)), Some(Way::Tunnel));
     assert!(!w.host.open_on(Way::Tunnel, NOW));
 }

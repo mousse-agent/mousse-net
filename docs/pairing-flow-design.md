@@ -60,10 +60,10 @@ through another paired one (#11), and setting up a tunnel (#10).
    helper ignores fields it does not know and would answer with a wider
    ticket or an `owner` grant.
 
-## 1. App ↔ helper protocol 1.3
+## 1. App ↔ helper protocol 1.4
 
-1.3 is the only protocol: a `hello` asking for an earlier one is answered
-`unsupported_proto`. Everything below is baseline in every 1.3 helper. 1.3
+1.4 is the only protocol: a `hello` asking for an earlier one is answered
+`unsupported_proto`. Everything below is baseline in every 1.4 helper. 1.4
 is the one record per device ([`device-record.md`](device-record.md)).
 
 - The `hello` reply always carries `features: string[]`, and lists only
@@ -72,7 +72,7 @@ is the one record per device ([`device-record.md`](device-record.md)).
   while account trust is on (`docs/account-trust-design.md` §8.2). The
   app's own `hello` may list `grant-roles` to take streams of grants whose
   role is not `owner`.
-- What follows was once listed as a feature each; every 1.3 helper now
+- What follows was once listed as a feature each; every 1.4 helper now
   serves all of it, and none of these names appears in `features`:
 
   | Former feature | Covers |

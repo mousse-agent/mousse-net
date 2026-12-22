@@ -305,7 +305,10 @@ fn a_relayed_session_moves_to_quic_with_streams_intact() {
         "interactive",
         b"before the move",
     );
-    let reply = fx.b.call("path.reopened", json!({"conn": quic}));
+    let reply = fx.b.call(
+        "peer.active.select",
+        json!({"identity": fx.a.identity, "conn": quic}),
+    );
     assert!(reply.get("error").is_none(), "{reply}");
     let down = fx.b.event("conn.down", |m| m["conn"] == relayed);
     assert_eq!(down["reason"], "path_replaced", "{down}");
@@ -440,7 +443,7 @@ fn the_default_build_punches() {
     assert_eq!(up["route"]["kind"], "quic", "{up}");
 }
 
-/// Moved to QUIC: returns (relayed, quic) after `path.reopened`.
+/// Moved to QUIC: returns (relayed, quic) after `peer.active.select`.
 fn move_to_quic(fx: &mut Fx) -> (u64, u64) {
     let relayed = nth_up(&fx.b, 0)["conn"].as_u64().unwrap();
     let reopen = fx.b.event("path.reopen", |m| m["from"] == relayed);
@@ -469,7 +472,10 @@ fn a_transfer_in_flight_crosses_the_handoff() {
     let ah = incoming["handle"].as_u64().unwrap() as u32;
     fx.a.accept(ah);
     fx.a.credit(ah, 1 << 24);
-    let reply = fx.b.call("path.reopened", json!({"conn": quic}));
+    let reply = fx.b.call(
+        "peer.active.select",
+        json!({"identity": fx.a.identity, "conn": quic}),
+    );
     assert!(reply.get("error").is_none(), "{reply}");
     fx.b.event("conn.down", |m| m["conn"] == relayed);
     fx.b.send(h, tail, true);
@@ -482,7 +488,10 @@ fn a_transfer_in_flight_crosses_the_handoff() {
 fn the_relay_carries_the_host_again_when_the_quic_path_dies() {
     let mut fx = setup("q4", "1");
     let (_relayed, quic) = move_to_quic(&mut fx);
-    fx.b.call("path.reopened", json!({"conn": quic}));
+    fx.b.call(
+        "peer.active.select",
+        json!({"identity": fx.a.identity, "conn": quic}),
+    );
     // A goes away and comes back: the QUIC path dies with it.
     fx.a.kill();
     let mut env = FAST.to_vec();
@@ -514,6 +523,14 @@ fn a_work_grant_without_quic_way_gets_no_punch_and_keeps_relay() {
     let why = fx.b.event("path.direct", |m| m["kind"] == "quic");
     assert_eq!(why["conn"], relayed, "{why}");
     assert_eq!(why["why"], "host_off", "{why}");
+    // The route says so too, and not that it only failed.
+    let a_id = fx.a.identity.clone();
+    let row = peer_of(&mut fx.b, &a_id);
+    let quic = row["routes"].as_array().unwrap().iter();
+    let quic = quic.clone().find(|r| r["way"] == "quic");
+    let error = &quic.unwrap_or_else(|| panic!("{row}"))["last_error"];
+    assert_eq!(error["code"], "route_not_allowed", "{row}");
+    assert!(error["reason"].is_string(), "{row}");
     wait_until("A logs why it refused the punch", || {
         log_of(&fx.a).contains("refused direct QUIC from")
     });
@@ -565,7 +582,10 @@ fn a_work_grant_on_self_hosted_relay_punches_without_manual_quic_route() {
     fx.a.event("conn.up", |m| {
         m["dir"] == "in" && m["route"]["kind"] == "quic"
     });
-    let reply = fx.b.call("path.reopened", json!({"conn": quic}));
+    let reply = fx.b.call(
+        "peer.active.select",
+        json!({"identity": fx.a.identity, "conn": quic}),
+    );
     assert!(reply.get("error").is_none(), "{reply}");
     fx.b.event("conn.down", |m| m["conn"] == relayed);
     carry(
@@ -601,7 +621,10 @@ fn a_work_grant_with_manual_quic_route_on_self_hosted_relay_punches() {
     fx.a.event("conn.up", |m| {
         m["dir"] == "in" && m["route"]["kind"] == "quic"
     });
-    let reply = fx.b.call("path.reopened", json!({"conn": quic}));
+    let reply = fx.b.call(
+        "peer.active.select",
+        json!({"identity": fx.a.identity, "conn": quic}),
+    );
     assert!(reply.get("error").is_none(), "{reply}");
     fx.b.event("conn.down", |m| m["conn"] == relayed);
     carry(
@@ -699,7 +722,7 @@ fn a_v1_self_hosted_relay_without_lan_backs_off_cleanly() {
 fn hello_grant_roles(app: &mut App, name: &str) {
     let reply = app.call(
         "hello",
-        json!({"proto": [1, 3], "name": name, "features": ["grant-roles"]}),
+        json!({"proto": [1, 4], "name": name, "features": ["grant-roles"]}),
     );
     assert!(reply.get("error").is_none(), "hello: {reply}");
     app.identity = reply["identity"].as_str().unwrap().to_owned();
@@ -1536,7 +1559,10 @@ fn with_the_local_network_off_and_no_observation_the_session_stays_relayed() {
 fn a_quic_path_cut_mid_transfer_falls_back_to_the_relay_quickly() {
     let mut fx = setup("q7", "1");
     let (relayed, quic) = move_to_quic(&mut fx);
-    let reply = fx.b.call("path.reopened", json!({"conn": quic}));
+    let reply = fx.b.call(
+        "peer.active.select",
+        json!({"identity": fx.a.identity, "conn": quic}),
+    );
     assert!(reply.get("error").is_none(), "{reply}");
     fx.b.event("conn.down", |m| m["conn"] == relayed);
     // A transfer in flight on the QUIC path.

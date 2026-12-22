@@ -48,13 +48,19 @@ may come in on and what this computer may dial. A way that is off carries
 no connection with that device, whichever side starts it. There is no
 state for a way that is off in one direction only.
 
-- A device this computer only dials starts with every way.
-- When a grant is added, the list becomes the grant's ways and the ways of
-  the routes in use, so nothing that works stops working.
-- The account adds its ways while the device is on it. Signing out takes
-  back exactly the ways the account added.
-- Once the owner sets the list, the account never widens it. Pairing again
-  does.
+- A new device starts with every way, whichever way it was paired over and
+  whether it was paired by hand or came with the account. So turning
+  Tailscale on later is enough to use it. The way an invitation was made
+  for decides only which routes its ticket names.
+- Only the owner takes a way away (`peer.set_ways`). Signing in or out and
+  a grant made again leave the list as it is. A new pairing by invitation,
+  link or SSH starts from every way again.
+- What this computer listens on stays the outer limit.
+- Turning a way off is one step. The list is written first, so no dial that
+  starts then takes the way. A dial under way ends without opening, and the
+  open connections of that way close, whoever opened them, before the
+  answer. The routes of the way stay in the record, unused, so turning it
+  on again is enough.
 - An empty list keeps the pairing. Nothing connects in either direction,
   and the dial state is `parked` with `why: "ways_off"`. Turning a way on
   goes on without a new pairing.
@@ -80,6 +86,53 @@ only the route it went over.
   `op_id` answers the first outcome.
 - **Removing** moves live traffic off the route.
 
+## Finding a device on the LAN
+
+A computer looks for the devices it dials on the LAN with mDNS, also when
+its own LAN route is off: looking does not depend on being reachable. With
+the route off it neither listens there nor advertises. Nothing is looked
+for without a device to dial, and a helper started on loopback never looks.
+
+## When a device can't be reached
+
+`dial`, `dial.failed` and `dial_state` say `why` (a code) and `reason` (a
+sentence). `routes_tried` names the routes that failed. Each route keeps
+its own `last_error {code, reason, at}`, also after a restart.
+
+- **`no_routes`**: there was nothing to try. `missing` lists what would
+  help: `lan_off`, `no_manifest` (it named no relay), `slot_not_found` (no
+  entry in the directory), `plus_unreachable` (the directory did not
+  answer).
+- **`pin_mismatch`**: another device answers at a route. That route is not
+  dialled again, also after a restart, until the owner asks, the route is
+  edited or the network changes. The other routes are tried as before. With
+  nothing else to try the device is `parked`. It clears when the device
+  proves its key there, or pairs again. A time-out never clears or hides it.
+- **`not_authorized`, `grant_revoked`**: the device refuses this computer.
+  It is `parked` and says so, with `since`, until the device takes this
+  computer again or the two pair again. A call from the device does not
+  clear it. A refusal that arrives after the two paired again is dropped,
+  and the dial starts over.
+- **`route_not_allowed`**: the other side has this way off. The route is
+  tried again when the device calls in or names its relays anew, when the
+  owner asks, and every `ROUTE_RECHECK_MS` while the device is connected
+  another way.
+- **An SSH host key** that is unknown or changed parks the device.
+  `ssh.trust` frees every device that waits for that server.
+
+## What is in use
+
+`active` in `peers.list` has `out`, the connection this computer's calls go
+over, and `in`, the newest one the device opened. Each is `{conn, way,
+address, ms, relay_kind?}`; `address` is null where this computer doesn't
+know it. `out` also has `selected` (the app chose it) and `reversed` (the
+device opened it).
+
+`peer.active.select` says which connection the app uses. For a new path
+announced with `path.reopen` this completes the move: the old path closes
+with `PATH_REPLACED`. For any other live connection it is noted and nothing
+closes. Selecting the same one again changes nothing.
+
 ## Relays
 
 - A device linked by the account only uses Mousse's relays. A relay it
@@ -97,7 +150,7 @@ network.
 
 ## Operations
 
-Unknown fields are `bad_request`. The app-channel protocol is 1.3.
+Unknown fields are `bad_request`. The app-channel protocol is 1.4.
 
 | Operation | Answer |
 |---|---|
@@ -109,11 +162,15 @@ Unknown fields are `bad_request`. The app-channel protocol is 1.3.
 | `peer.route.choose {identity, destination}` | `{preferred, conn?, route?, ms?}`; `"lan"` or null as destination |
 | `path.try {identity, destination}` | `{destination, route, ms}`; stores nothing |
 | `peer.set_ways {identity, ways, policy_gen?}` | `{ways, policy_gen, changed}` |
+| `peer.active.select {identity, conn}` | `{active}`; `no_conn`, `not_renewed`, `route_not_allowed` |
+| `peer.routes.refresh {identity, asked?}` | `{routes}`: those being measured. Without `asked`, at most once per `ROUTE_REFRESH_GAP_MS` |
 | `peer.unpair {identity, block?}` | `{unpaired}` |
 | `peer.forget {identity}` | `{forgotten}`; what lets the device in stays |
 | `peer.replace {old, new}` | `{replaced}`; `new` is the same computer with new keys |
 
-`peer.routes.changed {identity}` says to read the device again.
+`peer.routes.changed {identity}` says to read the device again: a route, the
+ways, the SSH route, `dial_state`, `last_error`, a round trip or `active`
+changed.
 
 `peer.replace` is for a computer that lost its keys and paired again. In
 one write under the lock, the old identity gets its unpair and the new one
@@ -147,3 +204,9 @@ its own profile and sockets, restart both part way and read what both list.
 | `dial-ignores-ways` | A dial takes a way that is off. |
 | `account-names-relays` | A device linked by the account only brings its own relays. |
 | `choice-ignores-changes` | A choice of route ignores what changed while it was tried. |
+| `timeout-hides-mismatch` | A time-out hides that another device answers at a route. |
+| `mismatch-redialled` | A route where another device answered is dialled again and again. |
+| `inbound-clears-refusal` | A device that refuses this computer looks fine once it calls in. |
+| `late-refusal-sticks` | A refusal of the pairing before counts against the new one. |
+| `browse-needs-lan-on` | A computer with its own LAN route off does not look for the others there. |
+| `ways-leave-dials` | A call under way opens after its way was turned off. |

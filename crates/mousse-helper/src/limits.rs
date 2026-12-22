@@ -99,6 +99,10 @@ mousse_net_core::define_limits! {
         keep_retry_first_ms = "KEEP_RETRY_FIRST_MS": 1_000, [10, 60_000];
         /// Keep connected: longest wait between redials of a host that could not be reached; not below the first wait.
         keep_retry_max_ms = "KEEP_RETRY_MAX_MS": 60_000, [10, 3_600_000];
+        /// How often a route is tried again whose way the other device turned off (`route_not_allowed`), while that device is connected some other way.
+        route_recheck_ms = "ROUTE_RECHECK_MS": 300_000, [10, 3_600_000];
+        /// The shortest time between two `peer.routes.refresh` of one device that measure its routes, unless the owner asked.
+        route_refresh_gap_ms = "ROUTE_REFRESH_GAP_MS": 30_000, [10, 3_600_000];
         /// Direct QUIC (Phase 7), on by default and used whenever it works. 0 is an emergency kill switch, not a user setting: no UDP socket, `mousse-punch` refused, no attempts.
         quic = "QUIC": 1, [0, 1];
         /// Direct QUIC over the local network: 1 (the default) offers this device's LAN addresses to owner peers and pings their on-link LAN candidates; 0 turns the local network off for punching (public and IPv6 paths only). Independent of the TCP `lan` route.

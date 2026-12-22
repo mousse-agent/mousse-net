@@ -206,11 +206,7 @@ fn a_grant_removal_while_a_relay_link_join_has_paired_stores_nothing() {
         &[("MOUSSE_HELPER_TEST_HOLD", Path::new(&hold))],
     );
     let b_id = host.b.identity.clone();
-    let grant = a.call(
-        "grant.add",
-        json!({"identity": b_id, "name": "hostB", "ways": ALL_WAYS}),
-    )["grant"]
-        .clone();
+    let grant = a.call("grant.add", json!({"identity": b_id, "name": "hostB"}))["grant"].clone();
     let link = host.link();
     let id = host.join(&mut a, &link);
     held(&file);
@@ -608,11 +604,7 @@ fn a_grant_removal_lets_an_in_flight_outbound_dial_finish() {
     // A comes back through B's tunnel hop.
     set_ways(&mut b, &a.identity.clone(), &["lan", "tunnel"]);
     let b_id = b.identity.clone();
-    let grant = a.call(
-        "grant.add",
-        json!({"identity": b_id, "name": "hostB", "ways": ALL_WAYS}),
-    )["grant"]
-        .clone();
+    let grant = a.call("grant.add", json!({"identity": b_id, "name": "hostB"}))["grant"].clone();
 
     // Restart B on a new port so A dials it only through HoldProxy.
     b.kill();
@@ -641,7 +633,10 @@ fn a_grant_removal_lets_an_in_flight_outbound_dial_finish() {
         "grant.remove killed an in-flight outbound dial: {reply}"
     );
     let current = reply["conn"].as_u64().expect("replacement connection");
-    a.call("path.reopened", json!({"conn": current}));
+    a.call(
+        "peer.active.select",
+        json!({"identity": b.identity, "conn": current}),
+    );
 
     // An inbound grant edit leaves the dial running, but changing the
     // owner's choice still fences a dial already using that choice.
@@ -728,11 +723,7 @@ fn held_relay_dial(tag: &str, take_relay: bool) {
     );
     let b_id = host.b.identity.clone();
     let destination = host.destination();
-    let grant = a.call(
-        "grant.add",
-        json!({"identity": b_id, "name": "hostB", "ways": ALL_WAYS}),
-    )["grant"]
-        .clone();
+    let grant = a.call("grant.add", json!({"identity": b_id, "name": "hostB"}))["grant"].clone();
     let link = host.link();
     let first = joined_via_relay(&mut a, &host, &link);
     assert!(relay_in_use(&mut a, &host));
@@ -813,11 +804,7 @@ fn a_grant_removal_lets_a_relayed_connection_upgrade_to_direct() {
     });
     a.event("peer.manifest", |m| m["identity"] == b_id.as_str());
     wait_relay_route(&mut a, &b_id, &relay.destination());
-    let grant = a.call(
-        "grant.add",
-        json!({"identity": b_id, "name": "hostB", "ways": ALL_WAYS}),
-    )["grant"]
-        .clone();
+    let grant = a.call("grant.add", json!({"identity": b_id, "name": "hostB"}))["grant"].clone();
 
     // Restart B on a new port behind HoldProxy (initially holding).
     b.kill();

@@ -100,7 +100,7 @@ fn joiner(tag: &str, map: &str) -> Joiner {
         &[("MOUSSE_HELPER_INTERFACES_FILE", &interfaces)],
     );
     app.hello();
-    app.call("hello", json!({"proto": [1, 3]}));
+    app.call("hello", json!({"proto": [1, 4]}));
     Joiner { end, app, egress }
 }
 
@@ -536,7 +536,7 @@ fn a_spent_link_is_attempts_exhausted_on_the_check() {
     let b_end = Endpoint::init("jc-ex-b");
     let mut b = b_end.app("peerB", &[]);
     b.hello();
-    b.call("hello", json!({"proto": [1, 3]}));
+    b.call("hello", json!({"proto": [1, 4]}));
     let link = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let inv = link["invitation"].as_str().unwrap().to_owned();
     let uri = link["uri"].as_str().unwrap().to_owned();
@@ -596,7 +596,7 @@ fn a_pending_outcome_past_expiry_checks_as_the_join_does() {
         &[("MOUSSE_HELPER_MANUAL_CLOCK", Path::new("1"))],
     );
     b.hello();
-    b.call("hello", json!({"proto": [1, 3]}));
+    b.call("hello", json!({"proto": [1, 4]}));
     let invite = a.call("invite.create", json!({"way": "lan"}));
     let ticket = invite["uri"].as_str().unwrap().to_owned();
     let parsed = Ticket::from_fragment(&ticket).unwrap();

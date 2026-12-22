@@ -163,6 +163,15 @@ impl CodeEntry for NoCode {
 /// Candidates that arrive while a search runs (a browse).
 pub type LaterCandidates = Pin<Box<dyn Future<Output = Vec<LocalRoute>> + Send>>;
 
+/// Told how a route of a search failed ([`Search::failed`]).
+pub type RouteFailed = std::sync::Arc<dyn Fn(&LocalRoute, &NetError) + Send + Sync>;
+
+fn note_failed(failed: &Option<RouteFailed>, route: &LocalRoute, e: &NetError) {
+    if let Some(failed) = failed {
+        failed(route, e);
+    }
+}
+
 /// What one search dials (Phase 1b §1.4).
 #[derive(Default)]
 pub struct Search {
@@ -176,6 +185,9 @@ pub struct Search {
     /// The ways the device may be reached on (its one list, for both
     /// directions); `None`: every way. A name counts once it is resolved.
     pub ways: Option<WaySet>,
+    /// Told each route that failed, and how, as it does: the search itself
+    /// returns only the most telling failure.
+    pub failed: Option<RouteFailed>,
 }
 
 impl Search {
@@ -642,7 +654,7 @@ fn way_on(ways: Option<WaySet>, way: Way) -> bool {
 /// control (`route-refusal-ends-search`): the refusal ends the search.
 fn after_refusal(
     policy: &AddrPolicy,
-    (given, ways): (Vec<LocalRoute>, Option<WaySet>),
+    (given, ways, failed): (Vec<LocalRoute>, Option<WaySet>, Option<RouteFailed>),
     taken: &[LocalRoute],
     reached: &Reached,
     later: Option<LaterCandidates>,
@@ -685,6 +697,7 @@ fn after_refusal(
         candidates,
         later,
         ways,
+        failed,
     })
 }
 
@@ -1471,7 +1484,11 @@ where
         let mut refused_ways: Vec<Way> = Vec::new();
         loop {
             let gen = self.route_generation(&pin);
-            let given = (search.candidates.clone(), search.ways);
+            let given = (
+                search.candidates.clone(),
+                search.ways,
+                search.failed.clone(),
+            );
             let (passed, reached, taken, later) = match self.race_step1(search, pin).await {
                 Ok(raced) => raced,
                 // The most telling of the refused ways and this round's
@@ -1484,7 +1501,11 @@ where
                 taken: taken.clone(),
                 gen,
             };
-            match self.search_passed(found).await {
+            let passed = self.search_passed(found).await;
+            if let Err(e) = &passed {
+                note_failed(&given.2, &reached.route, e);
+            }
+            match passed {
                 // The rest of the search, a browse still running included.
                 Err(e) if route_refused(&e) => {
                     match after_refusal(
@@ -1519,7 +1540,11 @@ where
         // Every way refused so far: a later round never dials one again.
         let mut refused_ways: Vec<Way> = Vec::new();
         loop {
-            let given = (search.candidates.clone(), search.ways);
+            let given = (
+                search.candidates.clone(),
+                search.ways,
+                search.failed.clone(),
+            );
             let mut tried = None;
             let (passed, reached, taken, later) =
                 match self.race_step1_tried(search, pin, &mut tried).await {
@@ -1541,7 +1566,11 @@ where
                 gen,
             };
             let count = tried.unwrap_or(0).max(1);
-            match self.search_passed(found).await {
+            let passed = self.search_passed(found).await;
+            if let Err(e) = &passed {
+                note_failed(&given.2, &reached.route, e);
+            }
+            match passed {
                 Err(e) if route_refused(&e) => {
                     let before = refused.as_ref().map_or(0, |(_, n)| *n);
                     match after_refusal(
@@ -1671,7 +1700,11 @@ where
         // Every way refused so far: a later round never dials one again.
         let mut refused_ways: Vec<Way> = Vec::new();
         loop {
-            let given = (search.candidates.clone(), search.ways);
+            let given = (
+                search.candidates.clone(),
+                search.ways,
+                search.failed.clone(),
+            );
             let (passed, reached, taken, later) = match self.race_step1(search, pin).await {
                 Ok(raced) => raced,
                 // The most telling of the refused ways and this round's
@@ -1736,6 +1769,7 @@ where
             candidates,
             mut later,
             ways,
+            failed,
         } = search;
         let reserved = usize::try_from(io.dial_lan_reserved())
             .unwrap_or(0)
@@ -1950,7 +1984,10 @@ where
                         }
                         // Resolved to nothing that may be dialled: a try
                         // that failed.
-                        Err(e) => found = Some(NetError::more_telling(found.take(), e)),
+                        Err(e) => {
+                            note_failed(&failed, &route, &e);
+                            found = Some(NetError::more_telling(found.take(), e));
+                        }
                     }
                     continue;
                 }
@@ -2020,8 +2057,14 @@ where
                 {
                     return Err(NetError::PeerCertificate(CertError::PinMismatch));
                 }
-                Err(e) => found = Some(NetError::more_telling(found.take(), e)),
+                Err(e) => {
+                    note_failed(&failed, &route, &e);
+                    found = Some(NetError::more_telling(found.take(), e));
+                }
             }
+        }
+        if taken.is_empty() {
+            return Err(NetError::NoRoutes);
         }
         Err(found.unwrap_or_else(|| {
             NetError::Refused(format!(

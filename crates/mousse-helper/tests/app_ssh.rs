@@ -1309,6 +1309,19 @@ fn an_ssh_failure_only_the_owner_can_fix_is_not_retried() {
         .filter(|m| m["identity"] == identity.as_str() && m["why"] == "host_key_unknown")
         .count();
     assert_eq!(ssh_failures, 1, "keep connected logged in again");
+    // It says so for as long as it waits. Trusting the key is all it takes.
+    let state = peer_of(&mut a, &identity)["dial_state"].clone();
+    assert_eq!(
+        (&state["state"], &state["why"]),
+        (&json!("parked"), &json!("host_key_unknown")),
+        "{state}"
+    );
+    assert!(state["reason"].is_string(), "{state}");
+    pin(&mut a, &route);
+    let up = a.event("conn.up", |m| {
+        m["dir"] == "out" && m["identity"] == identity.as_str()
+    });
+    assert_eq!(up["route"]["kind"], "ssh", "{up}");
 }
 
 // ---------------------------------------------------------------------

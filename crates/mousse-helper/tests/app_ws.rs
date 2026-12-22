@@ -314,7 +314,7 @@ fn a_granted_caller_goes_live_over_ws() {
     let caller = new_caller();
     a.call(
         "grant.add",
-        json!({"identity": hex(caller.identity().as_bytes()), "name": "laptop", "ways": ALL_WAYS}),
+        json!({"identity": hex(caller.identity().as_bytes()), "name": "laptop"}),
     );
     let host = identity_of(&a);
     let rt = runtime();
@@ -433,7 +433,7 @@ fn wss_through_a_tls_terminating_stand_in_goes_live() {
     let caller = new_caller();
     a.call(
         "grant.add",
-        json!({"identity": hex(caller.identity().as_bytes()), "name": "laptop", "ways": ALL_WAYS}),
+        json!({"identity": hex(caller.identity().as_bytes()), "name": "laptop"}),
     );
     let host = identity_of(&a);
     let rt = runtime();
@@ -513,10 +513,7 @@ fn granted_caller(a: &mut App) -> (SessionCertificate, String) {
     .current()
     .unwrap();
     let me = hex(cert.identity().as_bytes());
-    a.call(
-        "grant.add",
-        json!({"identity": me, "name": "laptop", "ways": ALL_WAYS}),
-    );
+    a.call("grant.add", json!({"identity": me, "name": "laptop"}));
     (cert, me)
 }
 

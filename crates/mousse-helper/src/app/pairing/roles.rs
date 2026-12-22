@@ -1,13 +1,11 @@
-//! Grant roles and ways on the app channel (`docs/pairing-flow-design.md`
-//! §8): the role field of `invite.create`, `approval.answer` and
-//! `grant.add`, `grant.set_role`; the ways field of `grant.add` and
-//! `grant.add_connected`. A device's ways are changed with `peer.set_ways`
-//! ([`super::super::devices`]).
+//! Grant roles on the app channel (`docs/pairing-flow-design.md` §8): the
+//! role field of `invite.create`, `approval.answer` and `grant.add`, and
+//! `grant.set_role`. A device's ways are not a grant's: they are one list,
+//! changed with `peer.set_ways` ([`super::super::devices`]).
 
 use std::sync::Arc;
 
 use mousse_net_core::grants::{Grant, GrantId, Role};
-use mousse_net_core::route_select::WaySet;
 use mousse_net_io::RoleEditError;
 use serde_json::{json, Map, Value};
 
@@ -15,24 +13,6 @@ use super::super::{cut_role, error, Shared};
 
 /// The fields `grant.set_role` takes.
 const SET_ROLE_FIELDS: [&str; 5] = ["op", "id", "grant", "expected_revision", "role"];
-
-/// The optional `ways` field of a request: `Ok(None)` when absent, an
-/// error text when it is not a list of way names (`lan`, `tailnet`,
-/// `public`, `quic`, `tunnel`, `ssh`, `relay`), each at most once, not
-/// empty.
-pub(super) fn optional_ways(map: &Map<String, Value>) -> Result<Option<WaySet>, String> {
-    let Some(value) = map.get("ways") else {
-        return Ok(None);
-    };
-    let Some(list) = value.as_array() else {
-        return Err("ways is a list of way names".into());
-    };
-    let names: Option<Vec<&str>> = list.iter().map(Value::as_str).collect();
-    let names = names.ok_or("ways is a list of way names")?;
-    WaySet::from_names(names)
-        .map(Some)
-        .map_err(|e| e.to_string())
-}
 
 /// The optional `role` field of a request: `Ok(None)` when absent, an
 /// error text when it is not a valid role name.

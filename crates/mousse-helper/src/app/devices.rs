@@ -7,6 +7,15 @@
 //!
 //! - **`peers.list {}`** → `{peers}`: every device something links here
 //!   (its pairing, its grant or the account). Nothing half made is listed.
+//!   Each says how this computer's own connection stands (`dial_state`,
+//!   with why in words after a failure), how each route failed last, and
+//!   which connection is in use in each direction (`active`).
+//! - **`peer.active.select {identity, conn}`** → `{active}`: the app uses
+//!   `conn` for the device from now on. For a path announced with
+//!   `path.reopen` it takes the old path's place, which closes with
+//!   `PATH_REPLACED`; `not_renewed` leaves everything as it was. Any other
+//!   live connection of the device, one it opened included, is only noted.
+//! - **`peer.routes.refresh {identity, asked?}`** ([`recheck`]).
 //! - **`peer.add {identity, name, role?, routes?, offered?, ssh?}`** →
 //!   `{already, ms?}`: this computer may dial the device (a pairing back,
 //!   or an SSH add). With `ssh: {route_id, selector, shell?}` the route is
@@ -37,7 +46,9 @@
 //! - **`peer.replace {old, new}`** → `{replaced}`: `new` is the same
 //!   computer as `old` with new keys: `old` is unpaired in one step with
 //!   the check that `new` is linked, so never both and never neither.
-//! - Event **`peer.routes.changed {identity}`**: read the device again.
+//! - Event **`peer.routes.changed {identity}`**: something `peers.list`
+//!   says about the device changed (a route, its last failure or round
+//!   trip, the choice, the ways, `dial_state` or `active`): read it again.
 //!
 //! [`recover`] runs before anything is served: it finishes or undoes what a
 //! stop left half done.
@@ -61,12 +72,14 @@ use mousse_net_io::{Connection, NetError, Search};
 use serde_json::{json, Map, Value};
 
 use super::paths::{DialState, Kick, QUIC_ROUTE};
-use super::{error, lock, path_choice, paths, relay, select, Shared};
+use super::{error, failures, lock, path_choice, paths, recheck, relay, select, Shared};
 use crate::applog;
 
 /// The requests this module answers.
-pub(super) const OPS: [&str; 10] = [
+pub(super) const OPS: [&str; 12] = [
     "peers.list",
+    "peer.active.select",
+    "peer.routes.refresh",
     "peer.add",
     "peer.forget",
     "peer.unpair",
@@ -131,6 +144,8 @@ impl Drop for Adding<'_> {
 pub(super) fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: Map<String, Value>) {
     let done = match op {
         "peers.list" => only_fields(&id, op, &map, &[]).and_then(|()| list(shared, &id)),
+        "peer.active.select" => select_active(shared, &id, &map),
+        "peer.routes.refresh" => recheck::refresh(shared, &id, &map),
         "peer.add" if map.contains_key("ssh") => {
             let shared = shared.clone();
             tokio::spawn(async move {
@@ -219,7 +234,12 @@ fn text_field<'a>(
         .ok_or_else(|| error(id, "bad_request", format!("{op} needs {field}")))
 }
 
-fn flag(id: &Value, op: &str, map: &Map<String, Value>, field: &str) -> Result<bool, Value> {
+pub(super) fn flag(
+    id: &Value,
+    op: &str,
+    map: &Map<String, Value>,
+    field: &str,
+) -> Result<bool, Value> {
     match map.get(field) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(on)) => Ok(*on),
@@ -249,7 +269,7 @@ pub(super) fn state_error(id: &Value, e: PeerStateError) -> Value {
     reply
 }
 
-fn no_peer(id: &Value) -> Value {
+pub(super) fn no_peer(id: &Value) -> Value {
     error(id, "no_peer", "not paired with that identity")
 }
 
@@ -286,6 +306,7 @@ fn peer_json(shared: &Shared, record: &PeerStateRecord, pin: &IdentityPublicKey)
         "ways": record.ways.names(),
         "blocked": record.blocked,
         "dial_state": dials.then(|| dial_state(shared, record, pin)),
+        "active": active_json(&lock(&shared.core), pin),
         "preferred": record.preferred,
         "last_route": record.last_route,
         "routes": routes_json(shared, record, pin),
@@ -300,8 +321,14 @@ fn peer_json(shared: &Shared, record: &PeerStateRecord, pin: &IdentityPublicKey)
     })
 }
 
-/// How this computer's own connection to the device stands.
-fn dial_state(shared: &Shared, record: &PeerStateRecord, pin: &IdentityPublicKey) -> Value {
+/// How this computer's own connection to the device stands. A refusal by
+/// the device, and another device answering at its routes, are said until
+/// they are over, whatever failed since.
+pub(super) fn dial_state(
+    shared: &Shared,
+    record: &PeerStateRecord,
+    pin: &IdentityPublicKey,
+) -> Value {
     if record.ways.is_empty() {
         return json!({"state": "parked", "why": "ways_off", "reason": "every way is off for this device"});
     }
@@ -309,7 +336,11 @@ fn dial_state(shared: &Shared, record: &PeerStateRecord, pin: &IdentityPublicKey
         return json!({"state": "connected", "conn": conn});
     }
     let (state, last) = shared.keep.state_of(pin);
+    // Only the LAN is looked over now and then: nothing is dialled.
+    let others = failures::only_others_answer(shared, record, pin);
+    let left_alone = others && !failures::mismatch_due(shared, record, pin);
     let mut out = match state {
+        _ if left_alone => json!({"state": "parked"}),
         Some(DialState::Dialling { .. }) => json!({"state": "dialing"}),
         Some(DialState::Parked) => json!({"state": "parked"}),
         Some(DialState::Waiting { due, .. }) => {
@@ -321,14 +352,141 @@ fn dial_state(shared: &Shared, record: &PeerStateRecord, pin: &IdentityPublicKey
         }
         None => json!({"state": "waiting", "retry_ms": 0}),
     };
-    if let Some(failure) = last {
-        out["why"] = json!(failure.why);
-        out["reason"] = json!(failure.reason);
-        if let Some(minor) = failure.peer_minor {
-            out["peer_minor"] = json!(minor);
-        }
+    if let Some(refused) = &record.refused {
+        out["why"] = json!(refused.code);
+        out["reason"] = json!(refused.reason);
+        out["since"] = json!(refused.at);
+    } else if others {
+        let failure = failures::others_answer(record);
+        out["why"] = json!(failure.0);
+        out["reason"] = json!(failure.1);
+    } else if let Some(failure) = last {
+        failure.describe(&mut out);
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// The connections in use
+
+/// The connection in use with the device in each direction: `out`, the one
+/// this computer's calls go over, and `in`, the newest the device opened.
+fn active_json(core: &super::Core, pin: &IdentityPublicKey) -> Value {
+    let live = |entry: &super::ConnEntry| {
+        entry.identity == *pin
+            && !entry.conn.is_closing()
+            && (!entry.inbound || entry.conn.status().is_live())
+    };
+    let selected = core
+        .selected
+        .get(pin)
+        .copied()
+        .filter(|no| core.conns.get(no).is_some_and(live));
+    let newest = |inbound: bool| {
+        core.conns
+            .iter()
+            .filter(|(_, e)| live(e) && e.inbound == inbound && !e.reopen)
+            .map(|(no, _)| *no)
+            .max()
+    };
+    let shown = |no: u64| {
+        let entry = &core.conns[&no];
+        let mut out = json!({
+            "conn": no,
+            "way": entry_way(entry).map(Way::name),
+            "address": entry.address,
+            "ms": entry.ms,
+        });
+        if let Some(kind) = &entry.relay_kind {
+            out["relay_kind"] = json!(kind);
+        }
+        out
+    };
+    let mut active = json!({});
+    if let Some(no) = selected.or_else(|| newest(false)) {
+        active["out"] = shown(no);
+        active["out"]["selected"] = json!(selected.is_some());
+        // The device opened it: this computer's calls go back over it.
+        active["out"]["reversed"] = json!(core.conns[&no].inbound);
+    }
+    if let Some(no) = newest(true) {
+        active["in"] = shown(no);
+    }
+    active
+}
+
+fn entry_way(entry: &super::ConnEntry) -> Option<Way> {
+    select::way_of(entry.quic, entry.via.is_some(), entry.class.as_deref())
+}
+
+/// `peer.active.select`. A path the caller holds as the device's candidate
+/// (announced by `path.reopen`, or a dial while a path was up) becomes
+/// current, and the old one closes. Decided and noted under the peers lock
+/// and the core lock, so no removal or ways edit falls in between.
+fn select_active(
+    shared: &Arc<Shared>,
+    id: &Value,
+    map: &Map<String, Value>,
+) -> Result<Value, Value> {
+    let op = "peer.active.select";
+    only_fields(id, op, map, &["identity", "conn"])?;
+    let pin = read_pin(id, op, map)?;
+    let no = map
+        .get("conn")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| error(id, "bad_request", format!("{op} needs conn (a number)")))?;
+    let held = shared
+        .peers()
+        .store()
+        .lock()
+        .map_err(|e| state_error(id, e))?;
+    let identity = hex(pin.as_bytes());
+    let record = held
+        .get(&identity)
+        .map_err(|e| state_error(id, e))?
+        .filter(PeerStateRecord::is_listed)
+        .ok_or_else(|| no_peer(id))?;
+    let mut core = lock(&shared.core);
+    let gen = core.peer_gen.get(&pin).copied().unwrap_or(0);
+    let entry = core
+        .conns
+        .get_mut(&no)
+        .filter(|e| e.identity == pin)
+        .ok_or_else(|| error(id, "no_conn", "no such connection with this device"))?;
+    if entry.conn.is_closing()
+        || (!entry.inbound && entry.gen != gen)
+        || (entry.inbound && !entry.conn.status().is_live())
+    {
+        return Err(error(id, "no_conn", format!("connection {no} is closing")));
+    }
+    if let Some(way) = entry_way(entry).filter(|way| !record.ways.contains(*way)) {
+        return Err(state_error(id, PeerStateError::WayNotAllowed { way }));
+    }
+    if entry.reopen {
+        shared
+            .caller
+            .reopened(&entry.conn)
+            .map_err(|e| error(id, "not_renewed", e.to_string()))?;
+        entry.reopen = false;
+        shared.select.wake.notify_waiters();
+    }
+    let reached = entry.address.clone().filter(|_| !entry.inbound);
+    core.selected.insert(pin, no);
+    let active = active_json(&core, &pin);
+    drop(core);
+    // The route it is on is tried first next time.
+    if let Some(at) = reached.filter(|at| record.is_active(at)) {
+        let noted = held.edit(&identity, |record| {
+            record.last_route = Some(at);
+            Ok(())
+        });
+        if let Err(e) = noted {
+            applog::line(format!("remembering a working route failed: {e}"));
+        }
+    }
+    drop(held);
+    paths::device_changed(shared, &pin);
+    Ok(json!({"re": id, "active": active}))
 }
 
 fn route_row(destination: &str, entry: &RouteEntry) -> Value {
@@ -371,14 +529,15 @@ fn routes_json(shared: &Shared, record: &PeerStateRecord, pin: &IdentityPublicKe
         rows.push(row);
     }
     let given = |destination: &str, way: Way, source: &str| {
+        let note = shared.failures.named(pin, destination);
         json!({
             "destination": destination,
             "way": way.name(),
             "source": source,
             "status": RouteStatus::Active,
-            "ms": null,
-            "last_error": null,
-            "last_good_at": null,
+            "ms": note.ms,
+            "last_error": note.last_error,
+            "last_good_at": note.last_good_at,
         })
     };
     for relay in &named {
@@ -523,14 +682,6 @@ async fn add_device_over_ssh(
         .binding(fields)
         .map_err(|e| error(id, e.error, e.reason))?;
     let destination = crate::ssh::address(&binding.route_id);
-    if let Some(record) = shared.record(&pin).filter(|r| r.is_listed()) {
-        if !record.ways.contains(Way::Ssh) && record.paired {
-            return Err(state_error(
-                id,
-                PeerStateError::WayNotAllowed { way: Way::Ssh },
-            ));
-        }
-    }
     let gen = shared.peer_gen(&pin);
     let bound = Bound::to(shared, &binding).map_err(|e| error(id, e.error, e.reason))?;
     let route =
@@ -853,7 +1004,12 @@ async fn add_route(
     };
     let (peer_gen, route_gen) = (gen("peer_gen")?, gen("route_gen")?);
     let offline = flag(id, op, map, "allow_offline")?;
-    let record = paths::find_peer(shared, &pin).map_err(|_| no_peer(id))?;
+    // A device that was only let in so far too: the route is how this
+    // computer starts to dial it.
+    let record = shared
+        .record(&pin)
+        .filter(|r| r.is_listed() && !r.blocked)
+        .ok_or_else(|| no_peer(id))?;
     // Done before: the first outcome, without another try.
     if let Some(done) = record.applied_ops.iter().find(|o| o.op_id == op_id) {
         return Ok(added_json(
@@ -1145,6 +1301,24 @@ pub(super) fn forget_ssh_route(shared: &Arc<Shared>, uri: &str) -> Result<(), Pe
     Ok(())
 }
 
+/// The key of the host of the `ssh` route `route_id` was trusted: every
+/// device that waited for that is dialled again.
+pub(super) fn ssh_trusted(shared: &Arc<Shared>, route_id: &str) {
+    let waited = shared
+        .peers()
+        .store()
+        .lock()
+        .and_then(|held| held.note_trusted(|other| shared.ssh.same_host(route_id, other)));
+    let waited = match waited {
+        Ok(waited) => waited,
+        Err(e) => return applog::line(format!("noting a trusted ssh key failed: {e}")),
+    };
+    for pin in waited.iter().filter_map(|i| identity_from_hex(i).ok()) {
+        paths::device_changed(shared, &pin);
+        shared.keep.kick(Kick::Retry(pin));
+    }
+}
+
 fn use_offered(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Result<Value, Value> {
     let op = "peer.route.use_offered";
     only_fields(id, op, map, &["identity", "destination"])?;
@@ -1205,15 +1379,19 @@ fn set_ways(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Resul
     crate::peer::crash_point("ways-saved");
     // The host's copy follows with the write and ends what came in on a way
     // now off. What this computer opened ends here.
-    paths::routes_changed(shared, &pin);
-    close_outbound(shared, &pin, ErrorCode::RouteNotAllowed, |entry| {
-        select::way_of(entry.quic, entry.via.is_some(), entry.class.as_deref())
-            .is_some_and(|way| !record.ways.contains(way))
-    });
+    // Written first, so no dial that starts now takes a way that is off; one
+    // that started before ends unpublished, or is closed here. Must-fail
+    // control (tests only): neither.
+    if !cfg!(mousse_control = "ways-leave-dials") {
+        paths::routes_changed(shared, &pin);
+        close_outbound(shared, &pin, ErrorCode::RouteNotAllowed, |entry| {
+            entry_way(entry).is_some_and(|way| !record.ways.contains(way))
+        });
+    }
     super::reset_unserved(shared);
     relay::refresh_allow(shared);
     shared.select.wake.notify_waiters();
-    shared.keep.callback_changed(pin);
+    shared.keep.owner_changed(pin);
     if let Some(from) = paths::current_outbound(shared, &pin) {
         select::start(shared, pin, from, shared.peer_gen(&pin));
     }
@@ -1261,6 +1439,7 @@ impl Ending<'_> {
         core.void_joins(self.pin);
         drop(core);
         self.shared.select.forget(&self.pin);
+        self.shared.failures.forget(&self.pin);
     }
 
     fn drop_records(&mut self, held: &PeerStateLock<'_>, identity: &str) -> Result<(), NetError> {

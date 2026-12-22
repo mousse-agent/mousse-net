@@ -123,13 +123,6 @@ impl WaySet {
     pub const EMPTY: WaySet = WaySet(0);
     /// Every way.
     pub const ALL: WaySet = WaySet((1 << Way::ALL.len()) - 1);
-    /// An approved Plus phone (account choice): same Wi-Fi, direct QUIC
-    /// and the computer's relay. Never the owner's tunnel by default.
-    pub const ACCOUNT_PHONE: WaySet = WaySet::of(&[Way::Lan, Way::Quic, Way::Relay]);
-    /// An automatic link to another computer of the account: every
-    /// direct way, QUIC and the relay. Never the tunnel or SSH by default.
-    pub const ACCOUNT_COMPUTER: WaySet =
-        WaySet::of(&[Way::Lan, Way::Tailscale, Way::Public, Way::Quic, Way::Relay]);
 
     /// The set of `ways`.
     pub const fn of(ways: &[Way]) -> WaySet {
@@ -502,13 +495,6 @@ mod tests {
     #[test]
     fn way_sets_name_their_ways_in_order_and_refuse_bad_lists() {
         assert_eq!(WaySet::ALL.iter().collect::<Vec<_>>(), Way::ALL.to_vec());
-        assert_eq!(WaySet::ACCOUNT_PHONE.names(), ["lan", "quic", "relay"]);
-        assert_eq!(
-            WaySet::ACCOUNT_COMPUTER.names(),
-            ["lan", "tailnet", "public", "quic", "relay"]
-        );
-        assert!(!WaySet::ACCOUNT_PHONE.contains(Way::Tunnel));
-        assert!(!WaySet::ACCOUNT_COMPUTER.contains(Way::Tunnel));
         // Any order in, `Way::ALL` order out.
         let set = WaySet::from_names(["relay", "tunnel"]).unwrap();
         assert_eq!(set.names(), ["tunnel", "relay"]);

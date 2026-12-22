@@ -17,7 +17,7 @@
 //!   that reason.
 //! - **Switching.** As every candidate path: proven by its authenticated `HELLO`,
 //!   `conn.up`, `path.reopen {from}`, the app reopens with
-//!   `path.reopened`, and only then does the relayed path close with
+//!   `peer.active.select`, and only then does the relayed path close with
 //!   `PATH_REPLACED`. The QUIC path has no relay route, so bulk rides it.
 
 use std::collections::HashMap;
@@ -32,7 +32,7 @@ use mousse_net_core::punch::{
 use mousse_net_core::route_select::Way;
 use mousse_net_core::ErrorCode;
 use mousse_net_io::conn::MuxStream;
-use mousse_net_io::peer_state::PeerStateRecord;
+use mousse_net_io::peer_state::{PeerStateRecord, RouteError};
 use mousse_net_io::punch::{
     Denied, Leg, PeerBlock, Ports, PunchError, PunchRefusal, PunchReport, Puncher, ViewFn,
     PUNCH_FEATURE,
@@ -43,7 +43,7 @@ use mousse_net_io::watch::NetChange;
 use mousse_net_io::{Connection, RouteClass};
 use serde_json::json;
 
-use super::{paths, Shared};
+use super::{path_choice, paths, Shared};
 use crate::applog;
 use crate::limits::HelperLimits;
 
@@ -595,6 +595,32 @@ pub(super) fn punch_miss(e: &PunchError) -> paths::DirectMiss {
     }
 }
 
+/// Keep with the device's direct QUIC route why it did not come up. A host
+/// says only that direct QUIC is off there, not whether for this computer
+/// alone: either way it doesn't allow it.
+fn note_miss(shared: &Shared, pin: &IdentityPublicKey, net_gen: u64, e: &PunchError) {
+    if shared.net_gen() != net_gen {
+        return;
+    }
+    let now = crate::peer::now_secs();
+    let miss = punch_miss(e);
+    let (code, reason) = if matches!(e, PunchError::HostDisabled) {
+        (
+            "route_not_allowed".into(),
+            "direct QUIC is off on the other side".into(),
+        )
+    } else {
+        (miss.why, miss.reason)
+    };
+    let error = RouteError {
+        code,
+        reason,
+        at: now,
+        key_fp: None,
+    };
+    path_choice::note_outcome(shared, pin, paths::QUIC_ROUTE, Err(error), now);
+}
+
 /// The reason an added QUIC route shows when no relayed session carries the
 /// host: a punch learns this computer's and the host's public addresses
 /// through one.
@@ -778,6 +804,7 @@ pub(super) async fn attempt(
         }
         Err(e) => {
             applog::line(format!("no direct QUIC to {} yet: {e}", short_id(&pin)));
+            note_miss(shared, &pin, net_gen, &e);
             paths::direct_missed(shared, &pin, from, net_gen, punch_miss(&e));
             return Tried::Failed;
         }
@@ -814,6 +841,8 @@ pub(super) async fn attempt(
     let Some(no) = paths::announce(shared, pin, from, fence, conn, route, &shown, record) else {
         return Tried::Later;
     };
+    let now = crate::peer::now_secs();
+    path_choice::note_outcome(shared, &pin, paths::QUIC_ROUTE, Ok(None), now);
     // Must-fail control (`punch-bulk-stays-on-relay`): bulk on the QUIC
     // path still goes through the relay's companion.
     if cfg!(mousse_control = "punch-bulk-stays-on-relay") {

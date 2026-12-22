@@ -584,7 +584,7 @@ impl GrantTable {
         if new.ways.is_empty() {
             return Err(GrantError::NoWays);
         }
-        let ways = self.enroll_ways(&new.identity, new.ways);
+        let ways = self.enroll_ways(&new.identity, new.ways, new.enrolled_by.is_some());
         let mut events = Vec::new();
         if let Some(old) = self.held(&new.identity).local {
             events.extend(self.remove(old));
@@ -708,7 +708,7 @@ impl GrantTable {
         let Some(mut grant) = self.provisional.remove(&id) else {
             return Err(GrantError::UnknownGrant);
         };
-        grant.ways = self.enroll_ways(&identity, grant.enrolled_ways);
+        grant.ways = self.enroll_ways(&identity, grant.enrolled_ways, true);
         self.provisional_by_identity.remove(&identity);
         self.account_pending.remove(&identity);
         self.index(grant);
@@ -842,14 +842,17 @@ impl GrantTable {
         })
     }
 
-    /// The ways a new pairing gives `identity`, which comes with `ways`: a
-    /// device that has its list already keeps it and gains the pairing's
-    /// ways, on every grant it holds. Nothing is taken away, so nothing
-    /// closes.
-    fn enroll_ways(&mut self, identity: &IdentityPublicKey, ways: WaySet) -> WaySet {
+    /// The ways a new grant gives `identity`, which comes with `ways`. A
+    /// device that has its list already keeps it, and gains `ways` on every
+    /// grant it holds only when it paired again (`invited`). Nothing is
+    /// taken away, so nothing closes.
+    fn enroll_ways(&mut self, identity: &IdentityPublicKey, ways: WaySet, invited: bool) -> WaySet {
         let Some(kept) = self.peer_ways.get_mut(identity) else {
             return ways;
         };
+        if !invited {
+            return *kept;
+        }
         *kept = kept.union(ways);
         let now = *kept;
         for id in self.held(identity).ids() {
@@ -1275,11 +1278,7 @@ impl GrantTable {
                         continue;
                     }
                 }
-                let ways = if s.kind == AccountKind::Computer {
-                    WaySet::ACCOUNT_COMPUTER
-                } else {
-                    WaySet::ACCOUNT_PHONE
-                };
+                let ways = WaySet::ALL;
                 let role = self
                     .account_choices
                     .get(&s.identity)
@@ -1517,13 +1516,7 @@ impl GrantTable {
         }
         let p = p.clone();
         let name = account_name(&p.platform);
-        // A phone gets the phone's default ways; a computer that asked to
-        // connect ("Your devices") a computer's.
-        let ways = if self.account_computers.contains_key(identity) {
-            WaySet::ACCOUNT_COMPUTER
-        } else {
-            WaySet::ACCOUNT_PHONE
-        };
+        let ways = WaySet::ALL;
         let expires_at = if cfg!(mousse_control = "account-ignore-expiry") {
             None
         } else {
@@ -2028,17 +2021,21 @@ mod tests {
         assert_eq!(t.get(a).unwrap().ways, WaySet::ALL);
     }
 
-    /// A new pairing of a device that has its list adds its way to it, on
-    /// every grant the device holds; without a list the pairing's ways are
-    /// all it gets.
+    /// A new pairing of a device that has its list adds its ways to it, on
+    /// every grant the device holds. A grant made any other way leaves the
+    /// list as the owner set it.
     #[test]
-    fn pairing_again_adds_its_way_to_the_devices_list() {
+    fn only_pairing_again_adds_to_the_devices_list() {
         let mut t = GrantTable::new();
         t.add(with_ways(1, WaySet::only(Way::Lan)), NOW).unwrap();
         let (a, _) = t.add(with_ways(1, WaySet::only(Way::Tunnel)), NOW).unwrap();
         assert_eq!(t.get(a).unwrap().ways, WaySet::only(Way::Tunnel));
         t.set_peer_ways(&id(1), Some(WaySet::only(Way::Relay)));
-        let (b, _) = t.add(with_ways(1, WaySet::only(Way::Lan)), NOW).unwrap();
+        let (b, _) = t.add(with_ways(1, WaySet::ALL), NOW).unwrap();
+        assert_eq!(t.get(b).unwrap().ways, WaySet::only(Way::Relay));
+        let mut again = with_ways(1, WaySet::only(Way::Lan));
+        again.enrolled_by = Some(InvitationId([2; 16]));
+        let (b, _) = t.add(again, NOW).unwrap();
         let both = WaySet::of(&[Way::Lan, Way::Relay]);
         assert_eq!(t.get(b).unwrap().ways, both);
         assert_eq!(t.get(b).unwrap().enrolled_ways, WaySet::only(Way::Lan));
@@ -2531,11 +2528,15 @@ mod account_tests {
             .add(local_phone(&w, WaySet::only(Way::Tunnel)), NOW)
             .unwrap();
         let account = t.live_account(&phone, NOW).unwrap().id;
-        assert!(!WaySet::ACCOUNT_PHONE.contains(Way::Ssh));
         let on = |way| decide(&t, &phone, Arrival::on(way), NOW);
         assert!(matches!(on(Way::Tunnel), Step2::Live { grant, .. } if grant == local));
         assert!(matches!(on(Way::Lan), Step2::Live { grant, .. } if grant == account));
-        assert_eq!(on(Way::Ssh), Step2::RouteNotAllowed { grant: local });
+        // The owner's list is one for both grants.
+        t.set_peer_ways(&phone, Some(WaySet::of(&[Way::Tunnel, Way::Lan])));
+        assert_eq!(
+            decide(&t, &phone, Arrival::on(Way::Ssh), NOW),
+            Step2::RouteNotAllowed { grant: local }
+        );
     }
 
     /// Every way the account can take its grant back leaves the pairing
@@ -2578,12 +2579,11 @@ mod account_tests {
         }
     }
 
-    /// An account device's ways start at its kind's default (a computer's
-    /// every direct way, QUIC and the relay; a phone's LAN, QUIC and the
-    /// relay; never the tunnel). Its own list is followed instead, through
-    /// a refresh, a restart and a new agreement key.
+    /// An account device starts with every way. Its own list is followed
+    /// once there is one, through a refresh, a restart and a new agreement
+    /// key.
     #[test]
-    fn an_account_device_follows_its_list_or_its_kinds_default() {
+    fn an_account_device_has_every_way_until_its_list_says_otherwise() {
         let w = world();
         let me = me_of(&w.me);
         let other = id(&w.other_computer);
@@ -2593,9 +2593,8 @@ mod account_tests {
         t.sync_account_with_computers(&all, &me, NOW, true);
         let phone = id(&w.phone);
         let ways = |t: &GrantTable, who: &IdentityPublicKey| t.live_grant(who, NOW).unwrap().ways;
-        assert_eq!(ways(&t, &phone), WaySet::ACCOUNT_PHONE);
-        assert_eq!(ways(&t, &other), WaySet::ACCOUNT_COMPUTER);
-        assert!(!WaySet::ACCOUNT_COMPUTER.contains(Way::Tunnel));
+        assert_eq!(ways(&t, &phone), WaySet::ALL);
+        assert_eq!(ways(&t, &other), WaySet::ALL);
         assert_eq!(
             t.account_members(NOW).unwrap(),
             &BTreeSet::from([id(&w.phone), other])
@@ -2756,10 +2755,7 @@ mod account_tests {
             NOW,
         )
         .unwrap();
-        assert_eq!(
-            t.live_grant(&id(&w.phone), NOW).unwrap().ways,
-            WaySet::ACCOUNT_PHONE
-        );
+        assert_eq!(t.live_grant(&id(&w.phone), NOW).unwrap().ways, WaySet::ALL);
         allowed_meanwhile.refresh_refusal(&t, NOW);
         assert_eq!(
             allowed_meanwhile.check(crate::authz::Traffic::Stream),

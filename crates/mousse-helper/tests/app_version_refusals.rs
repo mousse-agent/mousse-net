@@ -67,7 +67,7 @@ fn a_host_refused_for_version_is_reported_kept_retried_and_cleared_once_it_updat
     let old = [("MOUSSE_NET_TEST_HELLO_MAJOR", Path::new(OTHER_MAJOR))];
     let mut a = ae.app_raw("hostA", &[], 0, &old);
     let port = a.hello()["port"].as_u64().unwrap() as u16;
-    let hello = a.call("hello", json!({"proto": [1, 3]}));
+    let hello = a.call("hello", json!({"proto": [1, 4]}));
     let route = hello["routes"][0].as_str().unwrap().to_owned();
     let longest = 1_500;
     let mut b = be.app(
@@ -197,7 +197,7 @@ fn another_majors_alpn_reaches_the_app_as_update_required() {
     let next = [("MOUSSE_NET_TEST_ALPN_MAJOR", Path::new(OTHER_MAJOR))];
     let mut a = ae.app_raw("hostA", &[], 0, &next);
     let port = a.hello()["port"].as_u64().unwrap() as u16;
-    let hello = a.call("hello", json!({"proto": [1, 3]}));
+    let hello = a.call("hello", json!({"proto": [1, 4]}));
     let route = hello["routes"][0].as_str().unwrap().to_owned();
     let mut b = be.app(
         "peerB",

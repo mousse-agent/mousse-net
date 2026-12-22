@@ -21,7 +21,7 @@ fn hello_roles(app: &mut App) {
     let name = app.name.clone();
     let reply = app.call(
         "hello",
-        json!({"proto": [1, 3], "name": name, "features": ["grant-roles"]}),
+        json!({"proto": [1, 4], "name": name, "features": ["grant-roles"]}),
     );
     app.identity = reply["identity"].as_str().unwrap().to_owned();
 }
@@ -247,7 +247,7 @@ fn grant_add_takes_a_role_and_never_changes_an_existing_grant() {
     let (_ae, mut a, _be, b) = started("grrd");
     let made = a.call(
         "grant.add",
-        json!({"identity": b.identity, "name": "peerB", "role": "viewer", "ways": ALL_WAYS}),
+        json!({"identity": b.identity, "name": "peerB", "role": "viewer"}),
     );
     assert_eq!(
         (&made["role"], &made["already"]),
@@ -255,7 +255,7 @@ fn grant_add_takes_a_role_and_never_changes_an_existing_grant() {
     );
     let again = a.call(
         "grant.add",
-        json!({"identity": b.identity, "name": "peerB", "role": "owner", "ways": ALL_WAYS}),
+        json!({"identity": b.identity, "name": "peerB", "role": "owner"}),
     );
     assert_eq!(
         (&again["role"], &again["already"]),
@@ -264,7 +264,7 @@ fn grant_add_takes_a_role_and_never_changes_an_existing_grant() {
     assert_eq!(again["grant"], made["grant"]);
     let bad = a.request(
         "grant.add",
-        json!({"identity": b.identity, "name": "peerB", "role": "", "ways": ALL_WAYS}),
+        json!({"identity": b.identity, "name": "peerB", "role": ""}),
     );
     assert_eq!(bad["error"], "bad_request", "{bad}");
 }
@@ -413,7 +413,7 @@ fn a_restricted_grant_ends_by(tag: &str, op: &str, opted: bool) {
     if opted {
         hello_roles(&mut a);
     } else {
-        let reply = a.call("hello", json!({"proto": [1, 3], "name": "hostA"}));
+        let reply = a.call("hello", json!({"proto": [1, 4], "name": "hostA"}));
         a.identity = reply["identity"].as_str().unwrap().to_owned();
     }
     let mut b = b_end.app("peerB", &[]);
@@ -604,7 +604,7 @@ fn a_1_2_app_that_did_not_opt_in_never_gets_streams_of_a_restricted_grant() {
     let a_end = Endpoint::init("grrha");
     let b_end = Endpoint::init("grrhb");
     let mut a = a_end.app("hostA", &[]);
-    let reply = a.call("hello", json!({"proto": [1, 3], "name": "hostA"}));
+    let reply = a.call("hello", json!({"proto": [1, 4], "name": "hostA"}));
     a.identity = reply["identity"].as_str().unwrap().to_owned();
     let mut b = b_end.app("peerB", &[]);
     b.hello();
@@ -620,7 +620,7 @@ fn a_call_from_the_host_under_a_restricted_grant_is_refused_to_an_app_that_did_n
     let p = pair_as(&mut a, &mut b, None, None);
     let added = b.call(
         "grant.add",
-        json!({"identity": a.identity, "name": "hostA", "role": "member", "ways": ALL_WAYS}),
+        json!({"identity": a.identity, "name": "hostA", "role": "member"}),
     );
     assert_eq!(added["role"], "member", "{added}");
     let h = b.open(p.b_conn, "mousse.rpc", "interactive");
@@ -645,7 +645,7 @@ fn every_stream_carries_its_grant_role_and_revision() {
     let p = pair_as(&mut a, &mut b, None, Some("member"));
     let added = b.call(
         "grant.add",
-        json!({"identity": a.identity, "name": "hostA", "role": "owner", "ways": ALL_WAYS}),
+        json!({"identity": a.identity, "name": "hostA", "role": "owner"}),
     );
     let h = b.open(p.b_conn, "mousse.rpc", "interactive");
     b.send(h, b"to A", true);
@@ -741,7 +741,7 @@ fn a_call_waiting_on_a_cut_path_is_never_delivered() {
     let p = pair_as(&mut a, &mut b, None, None);
     let added = b.call(
         "grant.add",
-        json!({"identity": a.identity, "name": "hostA", "ways": ALL_WAYS}),
+        json!({"identity": a.identity, "name": "hostA"}),
     );
     let h = b.open(p.b_conn, "mousse.rpc", "interactive");
     b.send(h, b"first", true);
@@ -781,7 +781,7 @@ fn a_role_edit_cuts_the_calls_served_on_the_reverse_path() {
     let p = pair_as(&mut a, &mut b, None, None);
     let added = b.call(
         "grant.add",
-        json!({"identity": a.identity, "name": "hostA", "ways": ALL_WAYS}),
+        json!({"identity": a.identity, "name": "hostA"}),
     );
     let h = b.open(p.b_conn, "mousse.rpc", "interactive");
     b.send(h, b"first", true);
@@ -879,7 +879,7 @@ fn a_demoted_owner_gets_no_grant_list() {
     d.hello();
     a.call(
         "grant.add",
-        json!({"identity": d.identity, "name": "peerD", "ways": ALL_WAYS}),
+        json!({"identity": d.identity, "name": "peerD"}),
     );
     std::thread::sleep(Duration::from_secs(3));
     assert!(

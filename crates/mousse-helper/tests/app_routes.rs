@@ -676,6 +676,7 @@ async fn a_running_browse_does_not_hold_back_the_tailnet() {
     with_tailnet(&mut caller, &[tail]);
     let search = Search {
         ways: None,
+        failed: None,
         candidates: vec![tcp(tail)],
         later: Some(Box::pin(std::future::pending())),
     };
@@ -737,6 +738,7 @@ async fn a_browse_result_fits_when_the_candidates_are_full() {
     let host = e.addr;
     let search = Search {
         ways: None,
+        failed: None,
         candidates: dead.iter().map(|a| tcp(*a)).collect(),
         later: Some(Box::pin(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1910,7 +1912,7 @@ fn a_routes_config_list_edit_reaches_the_next_ticket() {
     );
     let ticket = Ticket::from_fragment(invite["uri"].as_str().unwrap()).unwrap();
     assert_eq!(ticket.routes, ["wss://b.example:443/mousse-net/1"]);
-    let hello = b.call("hello", json!({"proto": [1, 3]}));
+    let hello = b.call("hello", json!({"proto": [1, 4]}));
     assert_eq!(hello["routes"], json!(["wss://b.example:443/mousse-net/1"]));
 }
 

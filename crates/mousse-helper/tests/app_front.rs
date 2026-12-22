@@ -52,7 +52,7 @@ fn front_app(end: &Endpoint, env: &[(&str, &str)], port: u16) -> App {
 
 /// A 1.2 hello: the reply, with `identity` noted.
 fn hello(app: &mut App) -> Value {
-    let reply = app.call("hello", json!({"proto": [1, 3]}));
+    let reply = app.call("hello", json!({"proto": [1, 4]}));
     app.identity = reply["identity"].as_str().unwrap().to_owned();
     reply
 }
@@ -337,7 +337,7 @@ fn a_port_the_app_moves_to_is_kept_and_announced() {
     );
     let mdns = a.event("front.mdns", |m| m["port"] == moved);
     assert_eq!(mdns["name"], name);
-    let again = a.call("hello", json!({"proto": [1, 3]}));
+    let again = a.call("hello", json!({"proto": [1, 4]}));
     assert_eq!(again["port"], moved);
     assert_eq!(again["front"]["listen_port"], moved);
 
@@ -362,7 +362,7 @@ fn a_fixed_port_is_never_moved() {
         json!({"bound": [FRONT_IP], "port": free_port()}),
     );
     assert_eq!(refused["error"], "bad_request", "{refused}");
-    let again = a.call("hello", json!({"proto": [1, 3]}));
+    let again = a.call("hello", json!({"proto": [1, 4]}));
     assert_eq!(again["port"], port);
     assert_eq!(again["front"]["listen_port"], port);
     assert_eq!(again["routes"], json!([]));

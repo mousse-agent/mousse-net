@@ -13,7 +13,7 @@ plan = "spec/wire.md §7 (ways), §8 (step 2) and §10.8 (an invitation's way)"
 
 [[check]]
 id = "grant-ways.engine"
-title = "A grant lets its device in on its ways only: step 2 refuses another way with ROUTE_NOT_ALLOWED and never binds it (unless an invitation of that way is open, then only a pairing gets in); an invitation pairs over its own way, refuses a joiner on another before any grant changes, and grants that way alone; a ways edit closes only the grant's connections on a way taken away; a punch needs quic in the grant's ways and its refusal leaves the relay connection up; a dialer refused one route goes on with its other ways"
+title = "A grant lets its device in on its ways only: step 2 refuses another way with ROUTE_NOT_ALLOWED and never binds it (unless an invitation of that way is open, then only a pairing gets in); an invitation pairs over its own way, refuses a joiner on another before any grant changes, and grants every way; a ways edit closes only the grant's connections on a way taken away; a punch needs quic in the grant's ways and its refusal leaves the relay connection up; a dialer refused one route goes on with its other ways"
 plan = "spec/wire.md §7, §8, §10.8, §14"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
 min_tests = 780
@@ -32,7 +32,7 @@ control = [
 
 [[check]]
 id = "grant-ways.helper"
-title = "On the app channel: an account phone comes in on the LAN and not through the tunnel; a tunnel pairing is live on the tunnel and refused on the LAN, and its dialer keeps trying (route_not_allowed is never the host refusing it); peer.set_ways closes only the connection on the way taken away and keeps other devices and the ws listener; an SSH grant comes in over the pipe and not the LAN; the own-relay allow-set lists only grants that allow the relay; grants.list, grant.add and grant.add_connected carry ways"
+title = "On the app channel: an account phone has every way until the owner takes one, and is then refused there alone; a pairing over the tunnel left with the tunnel only is live there and refused on the LAN, and its dialer keeps trying (route_not_allowed is never the host refusing it); peer.set_ways closes only the connection on the way taken away and keeps other devices and the ws listener; a device left with SSH only comes in over the pipe and not the LAN; the own-relay allow-set lists only grants that allow the relay; a grant gives every way however it was made, takes no list of its own, and made again does not give back what the owner took"
 plan = "spec/wire.md §7 and §8"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
 min_tests = 6

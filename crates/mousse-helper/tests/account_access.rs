@@ -71,7 +71,7 @@ fn an_account_phone_gets_full_access_and_loses_it_when_unlinked() {
     let standin = PlusStandIn::start();
     let end = Endpoint::init("account-phone");
     let mut app = computer(&end, &standin, true);
-    let hello = app.request("hello", json!({"proto": [1, 3], "name": "account"}));
+    let hello = app.request("hello", json!({"proto": [1, 4], "name": "account"}));
     assert!(
         hello["features"]
             .as_array()

@@ -789,10 +789,11 @@ pub async fn run(
         // The ssh tier opens SSH routes set up by `ssh.resolve` (Phase 1b §3).
         let ssh = Arc::new(crate::ssh::Ssh::new(endpoint.dir()));
         caller.use_ssh_dialer(Arc::new(crate::ssh::Dialer(ssh.clone())));
-        // mDNS only where the helper advertises too (never on loopback,
-        // never with LAN off); debug builds may read a browse file instead.
+        // Looking on the LAN does not need this computer's own LAN route.
         let browse = crate::app::browse_source(
-            opts.mdns && lan_on,
+            opts.mdns,
+            stored.as_ref().map(|config| config.lan),
+            opts.listen_ip.is_loopback(),
             front.as_ref().map(|(front, _)| front.clone()),
         )
         .map(|source| {

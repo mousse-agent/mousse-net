@@ -97,7 +97,7 @@ connection number.
 - Dial and renewal try the preferred route before falling back to the
   automatic order. While a fallback carries traffic, the helper retries
   the preferred route. A replacement becomes current when the desktop
-  finishes the pairing's handoff and acknowledges `path.reopened`.
+  finishes the pairing's handoff and acknowledges `peer.active.select`.
 
 Measured RTT is informational. The automatic order uses the costs above,
 including Direct QUIC when discovery through a relay is available.

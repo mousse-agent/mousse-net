@@ -3386,11 +3386,10 @@ where
                     identity,
                     grant: grant.id.0,
                     name: grant.name.clone(),
-                    ways: grant.enrolled_ways,
+                    invited: grant.enrolled_by.is_some(),
                 }),
                 GrantSource::Account { .. } => {
-                    out.account
-                        .push((identity, grant.name.clone(), grant.enrolled_ways));
+                    out.account.push((identity, grant.name.clone()));
                 }
             }
         }

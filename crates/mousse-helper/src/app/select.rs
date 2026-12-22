@@ -576,7 +576,7 @@ mod quic_way_tests {
 
 fn direct_search_miss(error: &NetError, tried: Option<usize>) -> paths::DirectMiss {
     let mut miss = paths::DirectMiss::of("direct", error);
-    if tried == Some(0) && matches!(error, NetError::Refused(_)) {
+    if tried == Some(0) && matches!(error, NetError::NoRoutes) {
         miss.why = "no_candidates".into();
         miss.reason = "No eligible local or direct address was found".into();
     }
@@ -585,7 +585,7 @@ fn direct_search_miss(error: &NetError, tried: Option<usize>) -> paths::DirectMi
 
 #[test]
 fn only_an_empty_search_reports_no_candidates() {
-    let error = NetError::Refused("empty search".into());
+    let error = NetError::NoRoutes;
     let pending = NetError::Timeout("search");
     assert_eq!(
         direct_search_miss(&pending, Some(0)).why,

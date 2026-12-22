@@ -594,8 +594,9 @@ adopted_into, enrolled_by, granted_at, expires_at?}`:
   of its source address (`lan`, `tailnet` or `public`; loopback counts as
   `lan`), a WebSocket through the owner's tunnel is `tunnel`, the SSH pipe
   is `ssh`, a relay circuit is `relay`, a direct QUIC path (14) is `quic`.
-  A pairing's grant has the invitation's way alone (10.8, 10.9); a grant
-  made another way names its ways when it is made.
+  A new grant has every way, whichever way the pairing went over (10.8,
+  10.9). Only the owner takes a way away, and a grant made again for the
+  same device keeps the owner's list.
 - `source`: `local` (until rosters exist).
 - `authorizing owner`: the **profile id** of the profile that approved it:
   16 random bytes (128 bits), drawn once when the profile is created and
@@ -1561,8 +1562,8 @@ routes:
 1. Mark the invitation consumed.
 2. Add the grant (identity, the name from `JOIN_PROOF`, the role and
    authorizing owner fixed in the invitation, or, in person, the role the
-   owner chose with the approval, 10.4; `ways` the invitation's way
-   alone). If the identity already holds
+   owner chose with the approval, 10.4; `ways` as in
+   section 7: every way for a new device). If the identity already holds
    a grant on this endpoint (for example two invitations joined at the same
    time), the new grant replaces it (section 7).
 3. Bind this connection to the new grant; it becomes live.

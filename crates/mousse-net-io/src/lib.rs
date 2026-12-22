@@ -63,7 +63,7 @@ pub use caller::{
     is_lan_route, route_rank, route_way, Caller, CandidateSource, CodeEntry, DirectCancel,
     DirectCancelFailed, DirectDialFailure, DirectJoin, DirectJoinEvent, DirectJoined, DirectPins,
     DirectResumed, DirectSetup, Found, JoinOutcome, LaterCandidates, NoCode, PathEvent, Reached,
-    RouteClass, Search, Step1,
+    RouteClass, RouteFailed, Search, Step1,
 };
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use conn::{
@@ -236,6 +236,12 @@ pub type SharedSigner = Arc<dyn IdentitySigner + Send + Sync>;
         mousse_control = "dial-ignores-ways",
         mousse_control = "account-names-relays",
         mousse_control = "choice-ignores-changes",
+        mousse_control = "timeout-hides-mismatch",
+        mousse_control = "late-refusal-sticks",
+        mousse_control = "mismatch-redialled",
+        mousse_control = "inbound-clears-refusal",
+        mousse_control = "browse-needs-lan-on",
+        mousse_control = "ways-leave-dials",
         mousse_control = "quic-accept-unpunched",
         mousse_control = "quic-skip-outer-pin",
         mousse_control = "quic-resumption-on",
@@ -335,6 +341,12 @@ compile_error!("a mousse_control build has a deliberate defect and is for tests 
     mousse_control = "dial-ignores-ways",
     mousse_control = "account-names-relays",
     mousse_control = "choice-ignores-changes",
+    mousse_control = "timeout-hides-mismatch",
+    mousse_control = "late-refusal-sticks",
+    mousse_control = "mismatch-redialled",
+    mousse_control = "inbound-clears-refusal",
+    mousse_control = "browse-needs-lan-on",
+    mousse_control = "ways-leave-dials",
     mousse_control = "quic-accept-unpunched",
     mousse_control = "quic-skip-outer-pin",
     mousse_control = "quic-resumption-on",
@@ -456,6 +468,18 @@ pub const CONTROL: Option<&str> = if cfg!(mousse_control = "skip-pin-check") {
     Some("account-names-relays")
 } else if cfg!(mousse_control = "choice-ignores-changes") {
     Some("choice-ignores-changes")
+} else if cfg!(mousse_control = "timeout-hides-mismatch") {
+    Some("timeout-hides-mismatch")
+} else if cfg!(mousse_control = "late-refusal-sticks") {
+    Some("late-refusal-sticks")
+} else if cfg!(mousse_control = "mismatch-redialled") {
+    Some("mismatch-redialled")
+} else if cfg!(mousse_control = "inbound-clears-refusal") {
+    Some("inbound-clears-refusal")
+} else if cfg!(mousse_control = "browse-needs-lan-on") {
+    Some("browse-needs-lan-on")
+} else if cfg!(mousse_control = "ways-leave-dials") {
+    Some("ways-leave-dials")
 } else if cfg!(mousse_control = "accept-legs-unbounded") {
     Some("accept-legs-unbounded")
 } else if cfg!(mousse_control = "ws-allow-origin") {

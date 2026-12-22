@@ -891,7 +891,7 @@ fn a_removal_that_cannot_drop_a_record_is_not_reported_done() {
     let b_identity = r.b.identity.clone();
     let added = r.a.call(
         "grant.add",
-        json!({"identity": b_identity, "name": "peerB", "ways": ALL_WAYS}),
+        json!({"identity": b_identity, "name": "peerB"}),
     );
     let removed =
         r.a.request("grant.remove", json!({"grant": added["grant"]}));

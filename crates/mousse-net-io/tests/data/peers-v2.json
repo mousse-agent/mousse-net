@@ -17,7 +17,6 @@
         "lan",
         "tailnet"
       ],
-      "ways_from": "owner",
       "blocked": false,
       "preferred": "tcp://192.168.0.9:38753",
       "last_route": "tcp://192.168.0.9:38753",

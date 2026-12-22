@@ -369,7 +369,7 @@ The inner session is the same pinned TLS session as on every other route
 | Unwanted disclosure | A peer punches only when the `quic` way is allowed on both sides: the host's grant for the caller has `quic` in its `ways`, the caller's policy allows `quic` for the host, and neither side removed `quic://direct`. The grant's role plays no part, so any paired device the owner allows (an account computer included) may learn the other's addresses. From minor 7 the host sends ready before the caller gathers or sends candidates; the caller checks again before it sends, and the host checks again once the whole offer is queued and before it reads a byte of it, so a host that refuses, or whose permission was taken away meanwhile, never reads a candidate. Below minor 7 neither side punches, and a host refuses `mousse-punch` unread. A QUIC path is published either way only while the rule still allows it. Every skip and refusal is logged with its reason. Direct QUIC is on by default over any relay in use and `MOUSSE_NET_QUIC=0` is an emergency kill switch ([`privacy.md`](privacy.md)). |
 
 - **Switching is the existing renewal rule.** The QUIC path is a candidate
-  until the app reopens its channels on it (`path.reopened`); only then
+  until the app reopens its channels on it (`peer.active.select`); only then
   does the relayed path close with `PATH_REPLACED`. A LAN path still wins
   outright; a QUIC path takes over unless the relay is quicker by more
   than 30 ms. When the QUIC path dies, the caller redials relay first.

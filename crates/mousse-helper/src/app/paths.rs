@@ -32,8 +32,11 @@
 //!   `KEEP_RETRY_MAX_MS`; each failure is a `dial.failed` event. A host
 //!   that refuses this device (`not_authorized`, `grant_revoked`) is not
 //!   tried again until something changes: `dial`, `peer.add`, a change of
-//!   its routes or ways, networking resuming, a path to it coming up
-//!   some other way, or a restart. Only a refusal from a dial that started
+//!   its routes or ways, the network, networking resuming, an outbound
+//!   path to it coming up some other way, or a restart. The device calling
+//!   in is not one of those: it says nothing about whether it takes this
+//!   computer. The refusal is kept with the device and shown until it does,
+//!   or the two pair again. Only a refusal from a dial that started
 //!   after the last of those parks it: one from a dial already out when
 //!   something changed is stale, and the host is tried again at once
 //!   (`dial` itself waits for a dial already out and takes its outcome, so
@@ -41,7 +44,10 @@
 //!   host that shares no version with this computer
 //!   (`unsupported_version`) is never parked: it is tried again at
 //!   `KEEP_RETRY_MAX_MS`, so it is found once it updates, and `dial` tries
-//!   it at once ("Check again"). Losing the last outbound path to a host
+//!   it at once ("Check again"). Where another device answers at every
+//!   route of a host and no relay is left, the host counts as parked too:
+//!   those routes are left alone ([`super::failures`]), and only the LAN is
+//!   looked over at `KEEP_RETRY_MAX_MS`. Losing the last outbound path to a host
 //!   makes it due again after `KEEP_RETRY_FIRST_MS` at most. Each host's
 //!   place in this is one [`DialState`]. A host with every way off is not
 //!   dialled at all, until one is on again.
@@ -55,7 +61,7 @@ use std::time::Duration;
 
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::pairing::Route;
-use mousse_net_core::route_select::{Step, Way};
+use mousse_net_core::route_select::{Step, Way, WaySet};
 use mousse_net_io::caller::refused_at_alpn;
 use mousse_net_io::discovery::{BrowseSource, CachedBrowse};
 use mousse_net_io::peer_state::{
@@ -68,7 +74,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use super::{error, Shared};
+use super::{error, failures, Shared};
 use crate::applog;
 
 /// Whether a route a peer supplied (a ticket hint or a pairback route) may
@@ -299,9 +305,14 @@ pub(super) fn record_reached_route(
     way: Way,
 ) -> bool {
     let identity = hex(pin.as_bytes());
-    let Ok(Some(record)) = held.get(&identity) else {
+    let Ok(Some(mut record)) = held.get(&identity) else {
         return false;
     };
+    // Must-fail control (tests only): a way turned off since the dial
+    // started still counts as on.
+    if cfg!(mousse_control = "ways-leave-dials") {
+        record.ways = WaySet::ALL;
+    }
     if !dialable(shared, &record, pin)
         || !record.ways.contains(way)
         || !may_dial(shared.caller.addr_policy(), &record, route)
@@ -328,7 +339,13 @@ fn stored_route(text: &str, owner: bool) -> Option<LocalRoute> {
 /// browse: the route that worked last, the owner's, then the others, each
 /// one it may use. The caller dials them by class, so this order counts
 /// only within a class.
-pub(crate) fn stored_search(policy: &AddrPolicy, record: &PeerStateRecord) -> Search {
+///
+/// Routes in `left_out` are not dialled.
+pub(crate) fn stored_search(
+    policy: &AddrPolicy,
+    record: &PeerStateRecord,
+    left_out: &HashSet<String>,
+) -> Search {
     let last = record
         .last_route
         .as_deref()
@@ -352,6 +369,11 @@ pub(crate) fn stored_search(policy: &AddrPolicy, record: &PeerStateRecord) -> Se
             }
         }
     }
+    // Must-fail control (tests only): a route where another device answered
+    // is dialled again on its own.
+    if !cfg!(mousse_control = "mismatch-redialled") {
+        out.retain(|route| !left_out.contains(&route.uri()));
+    }
     let mut search = Search::of(out);
     search.ways = Some(record.ways);
     search
@@ -359,13 +381,14 @@ pub(crate) fn stored_search(policy: &AddrPolicy, record: &PeerStateRecord) -> Se
 
 /// Add the browse to `search`: fresh cached results now, as candidates,
 /// and a new browse's as they arrive. Only hosts under the automatic rule
-/// (a LAN address) count. Without a browse source (LAN off, or a loopback
-/// helper) nothing is browsed, nor with the LAN off for this device.
+/// (a LAN address) count. Without a browse source ([`browse_source`]) nothing
+/// is browsed, nor with the LAN off for this device.
 pub(super) fn with_browse(
     mut search: Search,
     policy: &AddrPolicy,
     browse: Option<&Arc<CachedBrowse>>,
     record: &PeerStateRecord,
+    left_out: &HashSet<String>,
 ) -> Search {
     let Some(browse) = browse
         .filter(|_| record.ways.contains(Way::Lan) && !cfg!(mousse_control = "no-rediscovery"))
@@ -376,18 +399,21 @@ pub(super) fn with_browse(
         let route = LocalRoute::tcp(addr);
         if policy.automatic(&route)
             && may_dial(policy, record, &route)
+            && !left_out.contains(&route.uri())
             && !search.candidates.contains(&route)
         {
             search.candidates.push(route);
         }
     }
     let (browse, policy, record) = (browse.clone(), policy.clone(), record.clone());
+    let left_out = left_out.clone();
     search.later = Some(Box::pin(async move {
         match browse.addresses().await {
             Ok(found) => found
                 .into_iter()
                 .map(LocalRoute::tcp)
                 .filter(|r| policy.automatic(r) && may_dial(&policy, &record, r))
+                .filter(|r| !left_out.contains(&r.uri()))
                 .collect(),
             Err(e) => {
                 applog::line(format!("browse failed: {e}"));
@@ -414,12 +440,16 @@ impl CandidateSource for StoreCandidates {
             .flatten()
             .filter(PeerStateRecord::can_dial);
         match record {
-            Some(record) => with_browse(
-                stored_search(&self.policy, &record),
-                &self.policy,
-                self.browse.as_ref(),
-                &record,
-            ),
+            Some(record) => {
+                let out = record.mismatched().into_iter().map(str::to_owned).collect();
+                with_browse(
+                    stored_search(&self.policy, &record, &out),
+                    &self.policy,
+                    self.browse.as_ref(),
+                    &record,
+                    &out,
+                )
+            }
             // Not paired any more: nothing to dial.
             None => Search::default(),
         }
@@ -435,7 +465,30 @@ pub(super) fn routes_changed(shared: &Shared, pin: &IdentityPublicKey) {
 
 /// What `peers.list` says about `pin` changed: the app reads it again.
 pub(super) fn device_changed(shared: &Shared, pin: &IdentityPublicKey) {
-    shared.event(json!({"ev": "peer.routes.changed", "identity": hex(pin.as_bytes())}));
+    shared.event(changed_event(pin));
+}
+
+pub(super) fn changed_event(pin: &IdentityPublicKey) -> Value {
+    json!({"ev": "peer.routes.changed", "identity": hex(pin.as_bytes())})
+}
+
+/// A path to `pin` came up through the relay the app knows as `shown`:
+/// what the relay failed with before, and a refusal of this computer, stand
+/// no more.
+pub(super) fn note_relayed(
+    shared: &Shared,
+    held: &PeerStateLock<'_>,
+    pin: &IdentityPublicKey,
+    shown: Option<&str>,
+) {
+    let now = crate::peer::now_secs();
+    let identity = hex(pin.as_bytes());
+    if let Err(e) = held.note_accepted(&identity, shown, now) {
+        applog::line(format!("remembering a working relay failed: {e}"));
+    }
+    if let Some(shown) = shown {
+        shared.failures.note_named(pin, shown, Ok(None), now);
+    }
 }
 
 /// How a dial reached its host.
@@ -611,6 +664,7 @@ async fn reach_automatic(
                     Ok((conn, route)) => return Ok((conn, Via::Relay(Box::new(route)))),
                     Err(e) if super::relay::host_refused(&e) => return Err(e),
                     Err(e) => {
+                        failures::relays_failed(shared, &pin, &e);
                         failed(&[Way::Relay]);
                         found = Some(NetError::more_telling(found.take(), e));
                     }
@@ -641,7 +695,7 @@ async fn reach_automatic(
         // Every way failed: the host's directory slot may hold a newer
         // manifest (a rotated handle or a moved relay, Phase 4 §B.12).
         if read_slot || !super::relay::hosted::from_slot(shared, &pin).await {
-            return Err(found.unwrap_or_else(|| NetError::Refused("no route to try".into())));
+            return Err(found.unwrap_or(NetError::NoRoutes));
         }
         read_slot = true;
     }
@@ -758,15 +812,24 @@ async fn move_off(shared: Arc<Shared>, pin: IdentityPublicKey, destination: Stri
 /// The route that stands for direct QUIC, which has no address of its own.
 pub(super) use mousse_net_core::route_select::QUIC_ROUTE;
 
-/// The search for `record`'s host on its own routes and the browse.
+/// The search for `record`'s host on its own routes and the browse, without
+/// the routes where another device answered ([`failures::left_out`]). How
+/// each route fails is kept with it.
 pub(super) fn local_search(shared: &Shared, record: &PeerStateRecord) -> Search {
     let policy = shared.caller.addr_policy();
-    with_browse(
-        stored_search(policy, record),
+    let Ok(pin) = record.pin() else {
+        return Search::default();
+    };
+    let out = failures::left_out(shared, record, &pin);
+    let mut search = with_browse(
+        stored_search(policy, record, &out),
         policy,
         shared.info.browse.as_ref(),
         record,
-    )
+        &out,
+    );
+    search.failed = Some(failures::watch(shared, record, pin));
+    search
 }
 
 /// `{kind, class, address}` for `conn.up` and `path.direct`: `address` is
@@ -783,7 +846,10 @@ pub fn route_json(reached: &Reached) -> Value {
 pub enum DialError {
     NoPeer(String),
     Paused,
-    Failed(NetError),
+    Failed(Failure),
+    /// The device was paired again meanwhile: how this dial ended is about
+    /// the pairing before.
+    Stale,
     /// Another dial to the host ended this way while this one waited its
     /// turn.
     Same(Failure),
@@ -800,15 +866,38 @@ pub struct Failure {
     /// Refused for version at `HELLO`: the newest minor version the host
     /// speaks.
     pub peer_minor: Option<u64>,
+    /// Nothing could be tried (`no_routes`): what is missing for a route.
+    pub missing: Vec<&'static str>,
+    /// The routes that were tried.
+    pub routes_tried: Vec<String>,
+    pub end: DialEnd,
 }
 
 impl Failure {
-    fn of(e: &NetError) -> Self {
+    pub(super) fn of(e: &NetError, end: DialEnd) -> Self {
         Failure {
             why: crate::peer::reason_of(e),
             reason: crate::peer::describe(e),
             version: matches!(e, NetError::Version { .. }),
             peer_minor: peer_minor_of(e),
+            missing: Vec::new(),
+            routes_tried: Vec::new(),
+            end,
+        }
+    }
+
+    /// `why`, `reason` and what goes with them, into an event or a reply.
+    pub(super) fn describe(&self, out: &mut Value) {
+        out["why"] = json!(self.why);
+        out["reason"] = json!(self.reason);
+        if let Some(minor) = self.peer_minor {
+            out["peer_minor"] = json!(minor);
+        }
+        if self.why == "no_routes" {
+            out["missing"] = json!(self.missing);
+        }
+        if !self.routes_tried.is_empty() {
+            out["routes_tried"] = json!(self.routes_tried);
         }
     }
 }
@@ -825,16 +914,12 @@ fn peer_minor_of(e: &NetError) -> Option<u64> {
 /// version with this computer (with `peer_minor` when its `HELLO` named
 /// one; none when it was refused at the TLS ALPN, another major version),
 /// else `unreachable`.
-fn dial_failed(id: &Value, f: Failure) -> Value {
+fn dial_failed(id: &Value, f: &Failure) -> Value {
     let mut reply = json!({
         "re": id,
         "error": if f.version { "unsupported_version" } else { "unreachable" },
-        "reason": f.reason,
-        "why": f.why,
     });
-    if let Some(peer_minor) = f.peer_minor {
-        reply["peer_minor"] = json!(peer_minor);
-    }
+    f.describe(&mut reply);
     reply
 }
 
@@ -852,10 +937,21 @@ pub struct Keep {
     locks: Mutex<HashMap<IdentityPublicKey, Arc<tokio::sync::Mutex<()>>>>,
     kicks: mpsc::UnboundedSender<Kick>,
     callbacks_changed: tokio::sync::Notify,
-    /// Per host: how many dials have ended, and how the last one failed.
-    ends: Mutex<HashMap<IdentityPublicKey, (u64, Option<Failure>)>>,
+    /// Per host: how its dials ended.
+    ends: Mutex<HashMap<IdentityPublicKey, Ended>>,
     /// Where the keeper is with each host, as `peers.list` shows it.
     states: Mutex<HashMap<IdentityPublicKey, DialState>>,
+}
+
+/// How the dials to one host ended.
+#[derive(Clone, Default)]
+struct Ended {
+    /// How many have.
+    dials: u64,
+    /// How the last one failed.
+    failure: Option<Failure>,
+    /// The generation of the host's routes the last one went by.
+    routes: u64,
 }
 
 /// Something the keeper should look at.
@@ -866,6 +962,9 @@ pub enum Kick {
     /// Something changed: try now and start the waits over, one host or
     /// all of them. A refusal from a dial already out is stale.
     Reset(Option<IdentityPublicKey>),
+    /// The device calls in on a path that can carry calls back, or does no
+    /// more: whether one is up is looked at again.
+    Callback(IdentityPublicKey),
     /// The app's `dial`: try now and start the waits over. A dial already
     /// out is the app's dial too (it waits for it and takes its outcome),
     /// so its refusal still parks the host.
@@ -900,29 +999,39 @@ impl Keep {
             .clone()
     }
 
-    fn ended(&self, pin: IdentityPublicKey) -> (u64, Option<Failure>) {
+    fn ended(&self, pin: IdentityPublicKey) -> Ended {
         self.ends
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&pin)
             .cloned()
-            .unwrap_or((0, None))
+            .unwrap_or_default()
     }
 
-    fn note_end(&self, pin: IdentityPublicKey, failure: Option<Failure>) {
+    fn note_end(&self, pin: IdentityPublicKey, routes: u64, failure: Option<Failure>) {
         let mut ends = self.ends.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = ends.entry(pin).or_insert((0, None));
-        *entry = (entry.0 + 1, failure);
+        let entry = ends.entry(pin).or_default();
+        *entry = Ended {
+            dials: entry.dials + 1,
+            failure,
+            routes,
+        };
     }
 
     /// Where the keeper is with `pin`, and how the last dial failed.
     pub(super) fn state_of(&self, pin: &IdentityPublicKey) -> (Option<DialState>, Option<Failure>) {
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        (states.get(pin).copied(), self.ended(*pin).1)
+        (states.get(pin).copied(), self.ended(*pin).failure)
     }
 
     /// Recheck availability both while waiting and during a keeper dial.
     pub(super) fn callback_changed(&self, pin: IdentityPublicKey) {
+        self.callbacks_changed.notify_waiters();
+        self.kick(Kick::Callback(pin));
+    }
+
+    /// The owner changed what `pin` may be reached on.
+    pub(super) fn owner_changed(&self, pin: IdentityPublicKey) {
         self.callbacks_changed.notify_waiters();
         self.kick(Kick::Reset(Some(pin)));
     }
@@ -991,7 +1100,7 @@ async fn wait_for_callback(shared: &Shared, pin: &IdentityPublicKey) {
 
 /// The outbound connections to `pin`, by number.
 /// The outbound connections to `pin`, oldest first: while a renewed path
-/// waits for `path.reopened`, the older one is still current.
+/// waits for the app to take it over, the older one is still current.
 fn outbound(shared: &Shared, pin: &IdentityPublicKey) -> Vec<u64> {
     let mut out: Vec<u64> = super::lock(&shared.core)
         .conns
@@ -1159,7 +1268,7 @@ pub async fn dial(
     // path this dial opens from being published.
     let gen = shared.peer_gen(&pin);
     let before: HashSet<u64> = outbound(shared, &pin).into_iter().collect();
-    let ended_before = shared.keep.ended(pin).0;
+    let ended_before = shared.keep.ended(pin).dials;
     let lock = shared.keep.lock_for(pin);
     let _turn = lock.lock().await;
     let now = outbound(shared, &pin);
@@ -1174,9 +1283,15 @@ pub async fn dial(
             already: true,
         });
     }
-    if fresh && !cfg!(mousse_control = "dial-again-behind") {
-        if let (ended, Some(failure)) = shared.keep.ended(pin) {
-            if ended > ended_before {
+    // A route the owner wants tried once more was not in that other dial.
+    let due = || {
+        find_peer(shared, &pin).is_ok_and(|record| failures::mismatch_due(shared, &record, &pin))
+    };
+    if fresh && !cfg!(mousse_control = "dial-again-behind") && !due() {
+        // Nor were routes added while it was out.
+        let last = shared.keep.ended(pin);
+        if let Some(failure) = last.failure {
+            if last.dials > ended_before && last.routes == shared.dial_route_generation(&pin) {
                 // Removed meanwhile: that is what it says, not how the
                 // other dial went.
                 find_peer(shared, &pin)?;
@@ -1212,24 +1327,31 @@ pub async fn dial(
                 already: true,
             })
             .ok_or_else(|| {
-                DialError::Failed(NetError::Refused("route change in progress".into()))
+                let e = NetError::Refused("route change in progress".into());
+                DialError::Failed(Failure::of(&e, DialEnd::Failed))
             });
     };
     let from = current_outbound(shared, &pin);
-    let reached = reach(shared, &record).await;
-    shared
-        .keep
-        .note_end(pin, reached.as_ref().err().map(Failure::of));
-    let (conn, used) = reached.map_err(DialError::Failed)?;
+    shared.failures.begin(&pin);
+    let (conn, used) = match reach(shared, &record).await {
+        Ok(reached) => {
+            shared.keep.note_end(pin, route_gen, None);
+            reached
+        }
+        Err(e) => {
+            crate::peer::crash_point("dial-failed");
+            return Err(dial_ended(shared, &pin, &record, route_gen, &e));
+        }
+    };
     let conn_id = conn.conn_id();
     let display = match &used {
         Via::Local(reached) => format!("at {}", reached.route),
         Via::Relay(candidate) => format!("through relay {}", candidate.route.endpoint),
     };
+    crate::peer::crash_point("dial-publish");
     let no = publish_reached(shared, &record, from, fence, conn, used).ok_or_else(|| {
-        DialError::Failed(NetError::Refused(
-            "peer or routes changed while the path opened".into(),
-        ))
+        let e = NetError::Refused("peer or routes changed while the path opened".into());
+        DialError::Failed(Failure::of(&e, DialEnd::Failed))
     })?;
     applog::line(format!(
         "connected {} (out) {display} conn_id={conn_id}",
@@ -1240,6 +1362,43 @@ pub async fn dial(
         conn: no,
         already: false,
     })
+}
+
+/// The dial of the device of `record` failed with `e`: what is kept and
+/// told of it.
+fn dial_ended(
+    shared: &Shared,
+    pin: &IdentityPublicKey,
+    record: &PeerStateRecord,
+    route_gen: u64,
+    e: &NetError,
+) -> DialError {
+    let now = match find_peer(shared, pin) {
+        Ok(now) => now,
+        Err(gone) => return gone,
+    };
+    // Must-fail control (tests only): the refusal of an earlier pairing
+    // counts against the new one.
+    if now.peer_gen != record.peer_gen && !cfg!(mousse_control = "late-refusal-sticks") {
+        applog::line(format!(
+            "dial {} ended after it was paired again: {e}",
+            short_id(pin)
+        ));
+        return DialError::Stale;
+    }
+    let end = if refused(e, shared, pin) {
+        DialEnd::Refused
+    } else if matches!(e, NetError::Version { .. }) {
+        DialEnd::Version
+    } else {
+        DialEnd::Failed
+    };
+    let failure = failures::failure(shared, &now, pin, e, end);
+    if end == DialEnd::Refused && !matches!(e, NetError::Ssh { .. }) {
+        failures::note_refused(shared, pin, record.peer_gen, &failure);
+    }
+    shared.keep.note_end(*pin, route_gen, Some(failure.clone()));
+    DialError::Failed(failure)
 }
 
 /// Why a try to move a relayed path to a direct one ended without moving
@@ -1307,7 +1466,7 @@ pub(super) fn direct_missed(
     shared.event_at(net_gen, event);
 }
 
-/// Whether an outbound path to `pin` waits for `path.reopened`.
+/// Whether an outbound path to `pin` waits for the app to take it over.
 pub(super) fn candidate_waiting(shared: &Shared, pin: &IdentityPublicKey) -> bool {
     super::lock(&shared.core)
         .conns
@@ -1369,13 +1528,22 @@ pub async fn dial_op(shared: Arc<Shared>, id: Value, identity: String) {
     let reply = match identity_from_hex(&identity) {
         Err(_) => error(&id, "bad_request", "dial needs identity (hex)"),
         Ok(pin) => {
+            shared.failures.asked(&pin);
             shared.keep.kick(Kick::Retry(pin));
-            match dial(&shared, pin, true).await {
+            let mut done = dial(&shared, pin, true).await;
+            if matches!(done, Err(DialError::Stale)) {
+                // Under the new pairing.
+                done = dial(&shared, pin, true).await;
+            }
+            super::recheck::refused(&shared, pin);
+            match done {
                 Ok(d) => json!({"re": id, "conn": d.conn, "already": d.already}),
                 Err(DialError::NoPeer(why)) => error(&id, "no_peer", why),
                 Err(DialError::Paused) => super::pairing::paused(&shared, &id),
-                Err(DialError::Failed(e)) => dial_failed(&id, Failure::of(&e)),
-                Err(DialError::Same(f)) => dial_failed(&id, f),
+                Err(DialError::Failed(f) | DialError::Same(f)) => dial_failed(&id, &f),
+                Err(DialError::Stale) => {
+                    error(&id, "stale_route", "the device was paired again meanwhile")
+                }
             }
         }
     };
@@ -1413,6 +1581,8 @@ pub(crate) enum DialEnd {
     Refused,
     /// The host shares no version with this computer.
     Version,
+    /// Another device answers at every route, and no relay is left.
+    Mismatch,
     /// Anything else: unreachable, timed out.
     Failed,
 }
@@ -1428,6 +1598,8 @@ pub(crate) enum DialEvent {
     /// Something changed: try now and start the waits over
     /// (`Kick::Reset`).
     Reset,
+    /// The device calls in, or does no more (`Kick::Callback`).
+    Callback,
     /// Try now and start the waits over, joining a dial already out
     /// (`Kick::Retry`).
     Retry,
@@ -1538,6 +1710,16 @@ impl DialState {
                         },
                         A::Report(Some(waits.longest)),
                     ),
+                    // Its routes are not dialled again on their own; it may
+                    // still turn up elsewhere on the LAN.
+                    DialEnd::Mismatch if changed => (reset, A::None),
+                    DialEnd::Mismatch => (
+                        Self::Waiting {
+                            due: now + waits.longest,
+                            wait: waits.longest,
+                        },
+                        A::Report(None),
+                    ),
                     DialEnd::Failed => (
                         Self::Waiting {
                             due: now + wait,
@@ -1570,6 +1752,7 @@ impl DialState {
                 A::None,
             ),
             (Self::Waiting { .. } | Self::Parked, E::Reset | E::Retry) => (reset, A::None),
+            (Self::Waiting { .. }, E::Callback) => (reset, A::None),
             // A path came up some other way: the host takes this device
             // again.
             (Self::Parked, E::PathUp) => (
@@ -1619,9 +1802,13 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
         longest: crate::limits::ms(limits.keep_retry_max_ms()),
     };
     let (done_tx, mut done) =
-        mpsc::unbounded_channel::<(IdentityPublicKey, u64, Result<DialEnd, NetError>)>();
+        mpsc::unbounded_channel::<(IdentityPublicKey, u64, Result<DialEnd, Failure>)>();
     let mut hosts: HashMap<IdentityPublicKey, DialState> = HashMap::new();
     let mut attempts: u64 = 0;
+    // What `peers.list` last said about each host's dials.
+    let mut shown: HashMap<IdentityPublicKey, (String, String)> = HashMap::new();
+    // The hosts reported as answered by another device, once each.
+    let mut mismatched: HashSet<IdentityPublicKey> = HashSet::new();
     // Other background work can signal before the app completes hello.
     loop {
         match kicks.recv().await {
@@ -1676,7 +1863,9 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
                             } else {
                                 // Paused or forgotten meanwhile: nothing to report.
                                 match result {
-                                    Err(DialError::Failed(e)) => Err(e),
+                                    Err(DialError::Failed(f)) => Err(f),
+                                    // Dialled again at once, as a new pairing.
+                                    Err(DialError::Stale) => Ok(DialEnd::Callback),
                                     _ => Ok(DialEnd::Up),
                                 }
                             }
@@ -1692,6 +1881,7 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone_from(&hosts);
+        tell_states(&shared, &hosts, &mut shown);
         let next = hosts
             .values()
             .filter_map(DialState::due)
@@ -1725,7 +1915,11 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
                         move_host(&mut hosts, &pin, DialEvent::Reset);
                     }
                 }
-                Some(Kick::Retry(pin)) => move_host(&mut hosts, &pin, DialEvent::Retry),
+                Some(Kick::Retry(pin)) => {
+                    mismatched.remove(&pin);
+                    move_host(&mut hosts, &pin, DialEvent::Retry);
+                }
+                Some(Kick::Callback(pin)) => move_host(&mut hosts, &pin, DialEvent::Callback),
                 Some(Kick::PathUp(pin)) => move_host(&mut hosts, &pin, DialEvent::PathUp),
                 Some(Kick::PathLost(pin)) => move_host(&mut hosts, &pin, DialEvent::PathLost),
             },
@@ -1733,9 +1927,7 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
                 let Some(state) = hosts.get(&pin).copied() else { continue };
                 let end = match &result {
                     Ok(end) => *end,
-                    Err(e) if refused(e, &shared, &pin) => DialEnd::Refused,
-                    Err(NetError::Version { .. }) => DialEnd::Version,
-                    Err(_) => DialEnd::Failed,
+                    Err(failure) => failure.end,
                 };
                 let (state, action) = state.step(
                     DialEvent::Ended { attempt, end },
@@ -1744,23 +1936,53 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
                     attempts + 1,
                 );
                 hosts.insert(pin, state);
-                if let (Err(e), DialAction::Report(retry)) = (result, action) {
-                        let retry_ms = retry.map(|wait| wait.as_millis() as u64);
-                        applog::line(format!("dial {} failed: {e}", short_id(&pin)));
-                        let mut event = json!({
-                            "ev": "dial.failed",
-                            "identity": hex(pin.as_bytes()),
-                            "why": crate::peer::reason_of(&e),
-                            "reason": crate::peer::describe(&e),
-                            "retry_ms": retry_ms,
-                        });
-                        if let Some(peer_minor) = peer_minor_of(&e) {
-                            event["peer_minor"] = json!(peer_minor);
-                        }
-                        shared.event(event);
+                let again = if end == DialEnd::Mismatch {
+                    !mismatched.insert(pin)
+                } else {
+                    mismatched.remove(&pin);
+                    false
+                };
+                if let (Err(failure), DialAction::Report(retry), false) = (result, action, again) {
+                    let retry_ms = retry.map(|wait| wait.as_millis() as u64);
+                    applog::line(format!(
+                        "dial {} failed: {}",
+                        short_id(&pin),
+                        failure.reason
+                    ));
+                    let mut event = json!({
+                        "ev": "dial.failed",
+                        "identity": hex(pin.as_bytes()),
+                        "retry_ms": retry_ms,
+                    });
+                    failure.describe(&mut event);
+                    shared.event(event);
                 }
             }
             () = sleep => {}
+        }
+    }
+}
+
+/// Tell the app to read the devices whose `dial_state` says something else
+/// than in `shown`.
+fn tell_states(
+    shared: &Shared,
+    hosts: &HashMap<IdentityPublicKey, DialState>,
+    shown: &mut HashMap<IdentityPublicKey, (String, String)>,
+) {
+    shown.retain(|pin, _| hosts.contains_key(pin));
+    for pin in hosts.keys() {
+        let Some(record) = shared.record(pin) else {
+            continue;
+        };
+        let state = super::devices::dial_state(shared, &record, pin);
+        let word = |key: &str| state[key].as_str().unwrap_or("").to_owned();
+        let now = (word("state"), word("why"));
+        if shown.get(pin) != Some(&now) {
+            // The first look at a device is no change.
+            if shown.insert(*pin, now).is_some() {
+                device_changed(shared, pin);
+            }
         }
     }
 }
@@ -1782,25 +2004,51 @@ impl BrowseSource for FileBrowse {
     }
 }
 
-/// The browse source: in debug builds the file named by
-/// `MOUSSE_HELPER_BROWSE_FILE` if set, else when `mdns` (never on a
-/// loopback-only helper) the app through `front`, or mDNS without one,
-/// else none.
+/// The browse source, or none on a helper that listens on loopback alone and
+/// has no routes of its own set (`lan`: what `routes.json` says of the LAN).
+/// Looking for a device does not depend on being reachable: with this
+/// computer's own LAN route off it still finds the others there, though it
+/// neither advertises nor listens. In debug builds the file named by
+/// `MOUSSE_HELPER_BROWSE_FILE` is read instead. Must-fail control (tests
+/// only): a computer looks only where it is reachable itself.
 pub fn browse_source(
     mdns: bool,
+    lan: Option<bool>,
+    loopback: bool,
     front: Option<Arc<crate::front::Front>>,
 ) -> Option<Arc<dyn BrowseSource>> {
+    if cfg!(mousse_control = "browse-needs-lan-on") && lan == Some(false) {
+        return None;
+    }
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("MOUSSE_HELPER_BROWSE_FILE") {
         return Some(Arc::new(FileBrowse(path.into())));
     }
-    if !mdns {
+    if !mdns || (lan.is_none() && loopback) {
         return None;
     }
     Some(match front {
         Some(front) => Arc::new(crate::front::FrontBrowse(front)),
         None => Arc::new(mousse_net_io::discovery::MdnsBrowse),
     })
+}
+
+#[cfg(test)]
+mod browse_tests {
+    use super::browse_source;
+
+    /// Who looks for devices on the LAN: every computer but one started on
+    /// loopback alone, or without mDNS.
+    #[test]
+    fn a_computer_looks_on_the_lan_also_with_its_own_route_there_off() {
+        let looks = |mdns, lan, loopback| browse_source(mdns, lan, loopback, None).is_some();
+        assert!(looks(true, Some(true), false));
+        assert!(looks(true, Some(false), false));
+        assert!(looks(true, Some(false), true));
+        assert!(looks(true, None, false));
+        assert!(!looks(true, None, true));
+        assert!(!looks(false, Some(true), false));
+    }
 }
 
 #[cfg(test)]
@@ -1861,6 +2109,11 @@ mod dial_state_tests {
             ("a path up some other way unparks", S::Parked, E::PathUp, waiting(t + secs(1), 1), A::None),
             ("parked: no look dials", S::Parked, free, S::Parked, A::None),
             ("parked: a path lost changes nothing", S::Parked, E::PathLost, S::Parked, A::None),
+            ("another device answers: the longest wait, told once", dialling(7, 1, false), ended(7, DialEnd::Mismatch), waiting(t + secs(60), 60), A::Report(None)),
+            ("another device answered before a change: at once", dialling(7, 1, true), ended(7, DialEnd::Mismatch), waiting(t, 1), A::None),
+            ("the device calls in while waiting: look again", waiting(t + secs(30), 32), E::Callback, waiting(t, 1), A::None),
+            ("the device calls in: a refusal stands", S::Parked, E::Callback, S::Parked, A::None),
+            ("the device calls in while dialling: a refusal still parks", dialling(7, 8, false), E::Callback, dialling(7, 8, false), A::None),
             ("a path lost: due within the first wait", waiting(t + secs(30), 32), E::PathLost, waiting(t + secs(1), 1), A::None),
             ("a path lost keeps an earlier due date", waiting(t, 4), E::PathLost, waiting(t, 1), A::None),
             ("a path up while waiting", waiting(t + secs(2), 4), E::PathUp, waiting(t + secs(2), 4), A::None),

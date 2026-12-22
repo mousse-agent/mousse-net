@@ -38,7 +38,7 @@ fn start(tag: &str, name: &str) -> (Endpoint, App, String) {
     let end = Endpoint::init(tag);
     let mut app = end.app(name, &[]);
     app.hello();
-    let hello = app.call("hello", json!({"proto": [1, 3]}));
+    let hello = app.call("hello", json!({"proto": [1, 4]}));
     let device = hello["device"].as_str().unwrap_or_default().to_owned();
     assert!(
         device.len() == 16

@@ -12,7 +12,7 @@ plan = "docs/device-record.md"
 
 [[check]]
 id = "device-record.file"
-title = "peers.json: every change is one write that says what it was decided against; an older pairing never replays over a newer one or an unpair; a grant without a record gets one and a record nothing links is no device; the account's ways come and go with the account; a removed route stays removed until it is added or paired over; a later format is refused and left as it is"
+title = "peers.json: every change is one write that says what it was decided against; an older pairing never replays over a newer one or an unpair; a grant without a record gets one and a record nothing links is no device; pairing and the account never take a way from a device or give back one the owner took; a mismatch or a refusal is kept with the pairing it is about until the device proves its key or takes this computer again, and a failure that may pass never hides it; a removed route stays removed until it is added or paired over; a later format is refused and left as it is"
 plan = "docs/device-record.md"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
 min_tests = 25
@@ -24,6 +24,7 @@ local = [
 control = [
   { name = "older-pairing-replays", breaks = "an older pairing's completion record is applied again and brings back what was removed since", env = { RUSTFLAGS = '--cfg mousse_control="older-pairing-replays"' } },
   { name = "half-link-stays", breaks = "a record nothing links any more stays a listed device", env = { RUSTFLAGS = '--cfg mousse_control="half-link-stays"' } },
+  { name = "timeout-hides-mismatch", breaks = "a time-out at a route hides that another device answers there", env = { RUSTFLAGS = '--cfg mousse_control="timeout-hides-mismatch"' } },
 ]
 
 [[check]]
@@ -57,8 +58,27 @@ control = [
 ]
 
 [[check]]
+id = "device-record.state"
+title = "Two real helpers, both restarted part way, and what both list at the end: another computer at a device's address is named and not called again until the owner asks; a refusal is shown, with a sentence, until the device takes this computer again, and one of the pairing before does not count; a device that was only let in gets a route and is called; a way the other side turned off is shown on its route and looked at again when the device calls; a computer finds the others on the LAN with its own LAN route off; a call under way does not outlive its way; a Connect takes a route added while another call was out; the list says which connection each direction is on, and the app picks one"
+plan = "docs/device-record.md"
+targets = ["windows-x64", "macos-arm64", "linux-x64"]
+min_tests = 9
+local = [
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_device_state", "--no-fail-fast"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_device_state", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_device_state", "--no-fail-fast"] },
+]
+control = [
+  { name = "mismatch-redialled", breaks = "a route where another device answered is dialled again and again", env = { RUSTFLAGS = '--cfg mousse_control="mismatch-redialled"' } },
+  { name = "inbound-clears-refusal", breaks = "a device that refuses this computer looks fine as soon as it calls in", env = { RUSTFLAGS = '--cfg mousse_control="inbound-clears-refusal"' } },
+  { name = "late-refusal-sticks", breaks = "a refusal of the pairing before counts against the new one", env = { RUSTFLAGS = '--cfg mousse_control="late-refusal-sticks"' } },
+  { name = "browse-needs-lan-on", breaks = "a computer with its own LAN route off does not look for the others there", env = { RUSTFLAGS = '--cfg mousse_control="browse-needs-lan-on"' } },
+  { name = "ways-leave-dials", breaks = "a call under way opens after its way was turned off, and what was open stays", env = { RUSTFLAGS = '--cfg mousse_control="ways-leave-dials"' } },
+]
+
+[[check]]
 id = "device-record.account"
-title = "A hand-made pair keeps its one entry through sign-in, a restart of both and sign-out, with the account's ways only while signed in; a computer linked by the account only names no relay of its own"
+title = "A hand-made pair keeps its one entry through sign-in, a restart of both and sign-out, and the ways as the owner set them all along; a computer linked by the account only names no relay of its own"
 plan = "docs/device-record.md"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
 min_tests = 20

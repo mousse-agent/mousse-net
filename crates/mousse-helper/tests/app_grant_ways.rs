@@ -66,7 +66,7 @@ fn pin_of(app: &App) -> IdentityPublicKey {
 
 /// `hello` at 1.2: the listener's port and the loopback ws port.
 fn ports(app: &mut App) -> (u16, u16) {
-    let hello = app.call("hello", json!({"proto": [1, 3]}));
+    let hello = app.call("hello", json!({"proto": [1, 4]}));
     let port = hello["port"].as_u64().unwrap() as u16;
     let ws_port = hello["ws_port"].as_u64().expect("no ws_port") as u16;
     (port, ws_port)
@@ -260,12 +260,12 @@ fn allow_waiting(app: &mut App) {
     }
 }
 
-/// A phone on the computer's Plus account gets the phone default ways,
-/// `lan`, `quic` and `relay`: it goes live over the LAN, and over the
-/// tunnel's ws hop it is refused with `route_not_allowed`. (Its relay path
-/// is `account_client.rs`'s, through the hosted relays.)
+/// A phone on the computer's Plus account may use every way, until the owner
+/// takes one from it: with the tunnel off it stays live over the LAN, and
+/// over the tunnel's ws hop it is refused with `route_not_allowed`. (Its
+/// relay path is `account_client.rs`'s, through the hosted relays.)
 #[test]
-fn an_account_phone_comes_in_on_the_lan_and_not_through_a_tunnel() {
+fn an_account_phone_has_every_way_until_the_owner_takes_one() {
     let standin = PlusStandIn::start();
     let end = Endpoint::init("gw-acct");
     let mut a = account_computer(&end, &standin);
@@ -275,7 +275,7 @@ fn an_account_phone_comes_in_on_the_lan_and_not_through_a_tunnel() {
         allow_waiting(&mut a);
         row_of(&mut a, &phone.identity).filter(|g| g["source"] == "account")
     });
-    assert_eq!(row["ways"], json!(["lan", "quic", "relay"]), "{row}");
+    assert_eq!(row["ways"], json!(ALL_WAYS), "{row}");
 
     let caller = Caller::new(
         Arc::new(phone.identity_key.clone()),
@@ -290,7 +290,11 @@ fn an_account_phone_comes_in_on_the_lan_and_not_through_a_tunnel() {
         rt.block_on(over_lan(&caller, port, host)).ok()
     });
     assert_stays_live(&lan, "the phone's LAN connection");
-    // Refused through the tunnel's hop, and only there.
+    let ws = rt.block_on(over_ws(&caller, ws_port, host)).unwrap();
+    assert_stays_live(&ws, "the phone's connection over ws");
+    // Refused through the tunnel's hop once that way is off, and only there.
+    let left = ["lan", "tailnet", "public", "quic", "ssh", "relay"];
+    set_ways(&mut a, &phone.identity, &left);
     let before = refusals(&end, "tunnel");
     assert_route_refused(
         rt.block_on(over_ws(&caller, ws_port, host)),
@@ -307,7 +311,8 @@ fn an_account_phone_comes_in_on_the_lan_and_not_through_a_tunnel() {
 // ---------------------------------------------------------------------
 
 /// B pairs with A over A's tunnel (its managed tunnel, a TLS stand-in in
-/// front of A's ws listener). B's grant is the tunnel alone: B is live
+/// front of A's ws listener). That gives B every way; the owner of A then
+/// leaves it the tunnel alone: B is live
 /// there; on A's LAN route it is refused with `route_not_allowed`, and B
 /// takes that as a refusal of the way, not of the device: its search goes
 /// on to the tunnel, and with the LAN alone it keeps trying.
@@ -349,7 +354,8 @@ fn a_tunnel_pairing_is_live_on_the_tunnel_and_refused_on_the_lan() {
     });
     assert_eq!(up["route"]["kind"], "ws", "{up}");
     let row = row_of(&mut a, &b_id).unwrap();
-    assert_eq!(row["ways"], json!(["tunnel"]), "{row}");
+    assert_eq!(row["ways"], json!(ALL_WAYS), "{row}");
+    set_ways(&mut a, &b_id, &["tunnel"]);
 
     // B learns A's LAN address. After a restart, B's search takes the LAN
     // first: A refuses that way, and B goes on to the tunnel.
@@ -424,15 +430,13 @@ fn set_ways_closes_only_the_connection_on_the_way_taken_away() {
     let host = pin_of(&a);
     let (x, y) = (new_caller(), new_caller());
     let (x_id, y_id) = (hex(x.identity().as_bytes()), hex(y.identity().as_bytes()));
-    let added = a.call(
-        "grant.add",
-        json!({"identity": x_id, "name": "X", "ways": ["lan", "tunnel"]}),
-    );
-    assert_eq!(added["ways"], json!(["lan", "tunnel"]), "{added}");
-    a.call(
-        "grant.add",
-        json!({"identity": y_id, "name": "Y", "ways": ["tunnel"]}),
-    );
+    for (id, name, ways) in [
+        (&x_id, "X", &["lan", "tunnel"][..]),
+        (&y_id, "Y", &["tunnel"]),
+    ] {
+        a.call("grant.add", json!({"identity": id, "name": name}));
+        assert_eq!(set_ways(&mut a, id, ways)["ways"], json!(ways));
+    }
     let rt = runtime();
     let x_lan = rt.block_on(over_lan(&x, port, host)).unwrap();
     let x_ws = rt.block_on(over_ws(&x, ws_port, host)).unwrap();
@@ -691,7 +695,7 @@ fn write_launchers(bin_dir: &Path, mousse_home: &Path) {
 /// A selector: 26 characters of `[a-z2-7]`.
 const SEL: &str = "abcdefghijklmnopqrstuvwx23";
 
-/// A grant of `["ssh"]` (what an SSH add gives) lets its device in over the
+/// A device the owner left only `ssh` comes in over the
 /// SSH pipe and not over the LAN: the device's LAN dials fail with
 /// `route_not_allowed`, and its SSH route goes live.
 #[test]
@@ -705,11 +709,9 @@ fn an_ssh_grant_comes_in_over_the_pipe_and_not_over_the_lan() {
     fx.host("box", sshd.port());
     let a_end = Endpoint::init("gw-ssha");
     let mut a = fx.caller(&a_end, "peerA");
-    let added = b.call(
-        "grant.add",
-        json!({"identity": a.identity, "name": "peerA", "ways": ["ssh"]}),
-    );
-    assert_eq!(added["ways"], json!(["ssh"]), "{added}");
+    let a_id = a.identity.clone();
+    b.call("grant.add", json!({"identity": a_id, "name": "peerA"}));
+    set_ways(&mut b, &a_id, &["ssh"]);
     // A knows B at its LAN address: its dials there are refused.
     let lan = format!("tcp://127.0.0.1:{b_port}");
     a.call(
@@ -741,7 +743,6 @@ fn an_ssh_grant_comes_in_over_the_pipe_and_not_over_the_lan() {
     let conn = reply["conn"].as_u64().unwrap_or_else(|| panic!("{reply}"));
     let up = a.event("conn.up", |m| m["conn"] == conn);
     assert_eq!(up["route"]["kind"], "ssh", "{up}");
-    let a_id = a.identity.clone();
     let inbound = b.event("conn.up", |m| {
         m["dir"] == "in" && m["identity"] == a_id.as_str()
     });
@@ -772,8 +773,8 @@ fn the_relay_allow_set_lists_only_grants_that_allow_the_relay() {
     let (a_id, b_id) = (a.identity.clone(), b.identity.clone());
     // B's caller key reached A: only the ways keep it off the relay.
     b.event("peer.keys", |m| m["identity"] == a_id.as_str());
+    set_ways(&mut a, &b_id, &["lan"]);
     let row = row_of(&mut a, &b_id).unwrap();
-    assert_eq!(row["ways"], json!(["lan"]), "{row}");
     assert_eq!(row["relay"], "way_off", "{row}");
     let handle = relay.handle_of(&a_end.dir);
     let key = caller_key_of(&b_end.dir, &a_id);
@@ -794,57 +795,37 @@ fn the_relay_allow_set_lists_only_grants_that_allow_the_relay() {
 // 6. The grant ops carry ways
 // ---------------------------------------------------------------------
 
-/// `grants.list` rows carry `ways`; `grant.add` needs `ways`;
-/// `grant.add_connected` grants the connection's own way without `ways`,
-/// and the ways given with them.
+/// Letting a device in gives it every way, however it was let in, and says
+/// so. No grant op takes a list: only the owner's `peer.set_ways` takes a
+/// way away, and a grant made again does not give it back.
 #[test]
-fn the_grant_ops_carry_ways() {
+fn a_grant_gives_every_way_and_only_the_owner_takes_one() {
     let mut p = pair_up("gw-ops", &[], &[]);
     let b_id = p.b.identity.clone();
     let row = row_of(&mut p.a, &b_id).unwrap();
-    assert_eq!(row["ways"], json!(["lan"]), "{row}");
+    assert_eq!(row["ways"], json!(ALL_WAYS), "{row}");
 
     let other = new_caller();
     let other_id = hex(other.identity().as_bytes());
-    for bad in [
-        json!({"identity": other_id, "name": "other"}),
-        json!({"identity": other_id, "name": "other", "ways": []}),
-        json!({"identity": other_id, "name": "other", "ways": ["wifi"]}),
-    ] {
-        let reply = p.a.request("grant.add", bad.clone());
-        assert_eq!(reply["error"], "bad_request", "{bad}: {reply}");
-    }
+    let named = json!({"identity": other_id, "name": "other", "ways": ["ssh"]});
+    let reply = p.a.request("grant.add", named);
+    assert_eq!(reply["error"], "bad_request", "{reply}");
     assert!(row_of(&mut p.a, &other_id).is_none());
-    let added = p.a.call(
-        "grant.add",
-        json!({"identity": other_id, "name": "other", "ways": ["ssh"]}),
-    );
-    assert_eq!(added["ways"], json!(["ssh"]), "{added}");
+    let fields = json!({"identity": other_id, "name": "other"});
+    let added = p.a.call("grant.add", fields.clone());
+    assert_eq!(added["ways"], json!(ALL_WAYS), "{added}");
+    set_ways(&mut p.a, &other_id, &["ssh"]);
+    let again = p.a.call("grant.add", fields);
+    assert_eq!(again["ways"], json!(["ssh"]), "{again}");
     assert_eq!(row_of(&mut p.a, &other_id).unwrap()["ways"], json!(["ssh"]));
 
-    // B grants A on its outbound LAN connection: the LAN.
+    // B grants A back on its own outbound connection.
     let a_id = p.a.identity.clone();
-    let own = p.b.call(
-        "grant.add_connected",
-        json!({"conn": p.b_conn, "name": "hostA", "role": "owner"}),
-    );
-    assert_eq!(own["ways"], json!(["lan"]), "{own}");
-    assert_eq!(row_of(&mut p.b, &a_id).unwrap()["ways"], json!(["lan"]));
-
-    // C, on its own outbound LAN connection, grants A the ways it names.
-    let (_c_end, mut c, _, c_conn) = another_peer(&mut p.a, "gw-opsc", &[]);
-    let named = c.call(
-        "grant.add_connected",
-        json!({"conn": c_conn, "name": "hostA", "role": "owner", "ways": ["lan", "relay"]}),
-    );
-    assert_eq!(named["ways"], json!(["lan", "relay"]), "{named}");
-    assert_eq!(
-        row_of(&mut c, &a_id).unwrap()["ways"],
-        json!(["lan", "relay"])
-    );
-    let bad = c.request(
-        "grant.add_connected",
-        json!({"conn": c_conn, "name": "hostA", "role": "owner", "ways": ["wifi"]}),
-    );
-    assert_eq!(bad["error"], "bad_request", "{bad}");
+    let mut fields = json!({"conn": p.b_conn, "name": "hostA", "role": "owner"});
+    let own = p.b.call("grant.add_connected", fields.clone());
+    assert_eq!(own["ways"], json!(ALL_WAYS), "{own}");
+    assert_eq!(row_of(&mut p.b, &a_id).unwrap()["ways"], json!(ALL_WAYS));
+    fields["ways"] = json!(["lan"]);
+    let named = p.b.request("grant.add_connected", fields);
+    assert_eq!(named["error"], "bad_request", "{named}");
 }

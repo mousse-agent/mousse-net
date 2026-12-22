@@ -38,7 +38,7 @@ pub(super) enum Choice {
 impl Choice {
     /// `"lan"`, a relay's destination or a route's canonical text. Direct
     /// QUIC is found through a relayed session, so it cannot be chosen.
-    fn parse(text: &str) -> Result<Self, String> {
+    pub(super) fn parse(text: &str) -> Result<Self, String> {
         if text == "lan" {
             return Ok(Self::Lan);
         }
@@ -208,7 +208,7 @@ pub(super) async fn reach(
 }
 
 /// The best round trip on `conn`.
-async fn round_trip(conn: &Connection) -> Result<Duration, NetError> {
+pub(super) async fn round_trip(conn: &Connection) -> Result<Duration, NetError> {
     let within = crate::limits::ms(crate::limits::get().net.io().wake_ping_ms());
     mousse_net_io::upgrade::round_trip(conn, within)
         .await
@@ -216,7 +216,7 @@ async fn round_trip(conn: &Connection) -> Result<Duration, NetError> {
 }
 
 /// Reach `choice` and measure it, within [`TRY_LIMIT`].
-async fn measured(
+pub(super) async fn measured(
     shared: &Shared,
     record: &PeerStateRecord,
     pin: IdentityPublicKey,
@@ -232,7 +232,7 @@ async fn measured(
     .unwrap_or(Err(NetError::Timeout("route try")))
 }
 
-fn millis(rtt: Duration) -> u64 {
+pub(super) fn millis(rtt: Duration) -> u64 {
     u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX)
 }
 
@@ -247,13 +247,31 @@ pub(super) fn note_try(
         return;
     };
     let now = crate::peer::now_secs();
-    let outcome = outcome.map_err(|e| route_error(e, now));
-    let noted = shared
-        .peers()
-        .store()
-        .lock()
-        .and_then(|held| held.note_try(&hex(pin.as_bytes()), destination, outcome, now));
-    if noted.is_ok() {
+    let outcome = outcome.map(Some).map_err(|e| route_error(e, now));
+    note_outcome(shared, pin, destination, outcome, now);
+}
+
+/// Keep how a try of `destination` ended: the round trip when it was
+/// measured, or why it failed.
+pub(super) fn note_outcome(
+    shared: &Shared,
+    pin: &IdentityPublicKey,
+    destination: &str,
+    outcome: Result<Option<u64>, RouteError>,
+    now: u64,
+) {
+    let identity = hex(pin.as_bytes());
+    let noted = shared.peers().store().lock().and_then(|held| {
+        let own = held
+            .get(&identity)?
+            .is_some_and(|r| r.routes.contains_key(destination));
+        if own {
+            held.note_try(&identity, destination, outcome, now)
+        } else {
+            Ok(shared.failures.note_named(pin, destination, outcome, now))
+        }
+    });
+    if matches!(noted, Ok(true)) {
         paths::device_changed(shared, pin);
     }
 }
@@ -340,6 +358,7 @@ async fn try_route(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -
     if shared.removal.is_paused() {
         return error(id, "paused", "networking is paused");
     }
+    shared.failures.asked(&pin);
     if let Err((code, why)) = usable(shared, &record, &pin, &choice) {
         return error(id, code, why);
     }
@@ -379,7 +398,7 @@ fn stale(id: &Value) -> Value {
 
 /// What must be the same after a try as before it: the device and its
 /// routes and ways, as the record has them, and the network.
-struct Generations {
+pub(super) struct Generations {
     record: (u64, u64, u64),
     peer: u64,
     routes: u64,
@@ -387,7 +406,7 @@ struct Generations {
 }
 
 impl Generations {
-    fn now(shared: &Shared, pin: &IdentityPublicKey, record: &PeerStateRecord) -> Self {
+    pub(super) fn now(shared: &Shared, pin: &IdentityPublicKey, record: &PeerStateRecord) -> Self {
         Self {
             record: (record.peer_gen, record.route_gen, record.policy_gen),
             peer: shared.peer_gen(pin),
@@ -396,7 +415,7 @@ impl Generations {
         }
     }
 
-    fn still(&self, shared: &Shared, pin: &IdentityPublicKey) -> bool {
+    pub(super) fn still(&self, shared: &Shared, pin: &IdentityPublicKey) -> bool {
         shared
             .record(pin)
             .is_some_and(|r| self.record == (r.peer_gen, r.route_gen, r.policy_gen))
@@ -437,6 +456,7 @@ async fn choose(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> V
     if shared.removal.is_paused() {
         return error(id, "paused", "networking is paused");
     }
+    shared.failures.asked(&pin);
     let way = match usable(shared, &record, &pin, &choice) {
         Ok(way) => way,
         Err((code, why)) => return error(id, code, why),
@@ -559,7 +579,7 @@ fn commit(
     }
     drop(core);
     shared.select.wake.notify_waiters();
-    shared.keep.callback_changed(*pin);
+    shared.keep.owner_changed(*pin);
     paths::device_changed(shared, pin);
     Ok(shared.caller.route_generation(pin))
 }

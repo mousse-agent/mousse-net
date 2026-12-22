@@ -304,7 +304,7 @@ app can show; `reason` is the text. Neither carries a secret. The codes:
     peer stopped answering (no answer in time after a probe `PING`: the
     liveness check in `mousse-net-core`'s mux, or the check after a
     wake).
-- **Paths:** `path.reopened {conn}`.
+- **Paths:** `peer.active.select {identity, conn}`.
   - Events: `path.reopen {identity, from, conn}` and `path.renew_failed`.
 - **Streams:** `stream.open {conn, label, class}` returns `{handle}`.
   - Also `stream.accept {handle}`, `stream.reset {handle, code}`, DATA
@@ -519,7 +519,7 @@ Only revocation aborts handlers.
    by each call's deadline and by the connection's effective deadline. If
    that deadline cuts a call off, it is collected with `result.get` on the
    new connection.
-5. Send `path.reopened`. The old connection closes with `PATH_REPLACED`.
+5. Send `peer.active.select`. The old connection closes with `PATH_REPLACED`.
 
 If the candidate fails before step 3, it is dropped and the old path
 stays. `PATH_REPLACED` never aborts a handler.
@@ -1389,12 +1389,13 @@ Not touched: `sync/session.ts`, `sync/supervisor.ts`, `transports/*`,
 1. **Renewals in app mode.** The helper takes the caller's renewals from
    the start. A renewed path is announced as `conn.up {dir: "out"}`, then
    `path.reopen {identity, from, conn}` (`from` is null when the old path
-   is already gone). `path.reopened {conn}` makes it current and closes
-   the old one with `PATH_REPLACED`; it answers `no_conn`, or
-   `not_renewed` for a path that is not a renewed one waiting (an inbound
-   path, or one already current). An outbound path a `dial` opened while
+   is already gone). `peer.active.select {identity, conn}` makes it
+   current and closes the old one with `PATH_REPLACED`; it answers
+   `no_conn`, or `not_renewed` for a renewed path that can't take over any
+   more. For any other live path it notes which one the app uses and closes
+   nothing ([`device-record.md`](device-record.md)). An outbound path a `dial` opened while
    another was up waits the same way, announced by its `conn.up` alone,
-   and `path.reopened` takes it too. A failed try is `path.renew_failed
+   and `peer.active.select` takes it too. A failed try is `path.renew_failed
    {identity, why, reason}`, and the caller tries again on the session's
    schedule. While networking is paused, a renewed path is closed at once
    and reported as `path.renew_failed {why: "paused"}`. `dial` reuses the
