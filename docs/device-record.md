@@ -160,8 +160,7 @@ only the route it went over.
   at stays in its routes, with `source: "found"`, so it is tried again after
   another way worked since and also when nothing on the network says where
   the device is. The last 4 that worked are kept, over a new pairing too,
-  and one can be removed like any other. Looking for a device there doesn't
-  depend on whether this computer lets others in over the LAN.
+  and one can be removed like any other.
 - **Generations.** `peer_gen` counts pairings, `route_gen` route changes
   and `policy_gen` changes of the ways. A change that was decided against
   older numbers is `stale_route`, and a dial or a try that started before a
