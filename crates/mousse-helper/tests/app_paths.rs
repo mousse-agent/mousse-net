@@ -608,7 +608,14 @@ struct Fwd {
 }
 
 fn forwarder(target: &str, delay: Duration) -> Fwd {
+    forwarder_from(target, delay, Vec::new())
+}
+
+/// [`forwarder`], each connection to the target coming from the next of the
+/// ports `from`, if there are any: a target tells by them which way it is.
+fn forwarder_from(target: &str, delay: Duration, from: Vec<u16>) -> Fwd {
     use std::net::TcpStream;
+    let from = Arc::new(Mutex::new(from));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let target = target.trim_start_matches("tcp://").to_owned();
@@ -624,9 +631,14 @@ fn forwarder(target: &str, delay: Duration) -> Fwd {
             }
             count.fetch_add(1, Ordering::SeqCst);
             let (target, keep) = (target.clone(), keep.clone());
+            let port = from.lock().unwrap().pop();
             std::thread::spawn(move || {
                 std::thread::sleep(delay);
-                let Ok(outbound) = TcpStream::connect(&target) else {
+                let outbound = match port {
+                    Some(port) => connect_from(port, &target),
+                    None => TcpStream::connect(&target),
+                };
+                let Ok(outbound) = outbound else {
                     return;
                 };
                 {
@@ -653,6 +665,20 @@ fn forwarder(target: &str, delay: Duration) -> Fwd {
         held,
         accepted,
     }
+}
+
+/// Connect to `target` from the local port `port`.
+fn connect_from(port: u16, target: &str) -> std::io::Result<std::net::TcpStream> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let stream = rt.block_on(async {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.bind(([127, 0, 0, 1], port).into())?;
+        socket.connect(target.parse().unwrap()).await?.into_std()
+    })?;
+    stream.set_nonblocking(false)?;
+    Ok(stream)
 }
 
 impl Fwd {
@@ -815,6 +841,98 @@ fn a_host_reached_over_the_tailnet_moves_to_the_lan_and_back() {
         "the LAN was tried again before its backoff: {:?}",
         lost.elapsed()
     );
+}
+
+/// Journey, as reported: B can't be reached on the LAN itself and found A
+/// there. The cable goes out and B moves to A's Tailscale address; both
+/// start again. The cable comes back, but nothing answers B's lookup on the
+/// LAN, and A turns Tailscale off for B. B goes back to the LAN address that
+/// worked, and still knows it after another start of both.
+#[test]
+fn a_lan_address_that_worked_is_known_after_the_tailnet_took_over() {
+    let (a_end, b_end) = (Endpoint::init("lnka"), Endpoint::init("lnkb"));
+    let found = b_end.dir.join("browse-hosts.txt");
+    std::fs::write(&found, "").unwrap();
+    std::fs::write(b_end.dir.join("routes.json"), r#"{"lan": false}"#).unwrap();
+    // A listens on the first of these ports, and takes what comes from the
+    // others for the tailnet.
+    let held: Vec<TcpListener> = (0..60)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let mut ports: Vec<u16> = held
+        .iter()
+        .map(|l| l.local_addr().unwrap().port())
+        .collect();
+    drop(held);
+    let a_port = ports.remove(0);
+    let a_route = format!("tcp://127.0.0.1:{a_port}");
+    let a_map: Vec<String> = ports.iter().map(|p| format!("{p}=tailnet")).collect();
+    let a_map = a_map.join(",");
+    let lan = forwarder(&a_route, Duration::ZERO);
+    let tail = forwarder_from(&a_route, Duration::ZERO, ports);
+    let b_map = format!("{}=tailnet", tail.port);
+    let start_a = || {
+        let env = [("TEST_CLASS_MAP", a_map.as_str()), ("QUIC", "0")];
+        let mut a = a_end.app_raw("hostA", &env, a_port, &[]);
+        a.hello();
+        a
+    };
+    let start_b = || {
+        let env = [
+            ("TEST_CLASS_MAP", b_map.as_str()),
+            ("KEEP_RETRY_FIRST_MS", "100"),
+            ("KEEP_RETRY_MAX_MS", "400"),
+            ("BROWSE_CACHE_MS", "0"),
+            ("QUIC", "0"),
+        ];
+        let browse = [("MOUSSE_HELPER_BROWSE_FILE", found.as_path())];
+        let mut b = b_end.app_raw("peerB", &env, 0, &browse);
+        b.hello();
+        b
+    };
+    let (mut a, mut b) = (start_a(), start_b());
+    let (a_id, b_id) = (a.identity.clone(), b.identity.clone());
+    let on = |b: &mut App, way: &str| {
+        let start = Instant::now();
+        loop {
+            let row = peer_of(b, &a_id);
+            let conn = &row["dial_state"]["conn"];
+            let mut ups = b.events("conn.up").into_iter();
+            if ups.any(|m| m["conn"] == *conn && m["route"]["class"] == way) {
+                return row;
+            }
+            assert!(start.elapsed() < WAIT, "never on {way}: {row}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    std::fs::write(&found, lan.route.trim_start_matches("tcp://")).unwrap();
+    trust(&mut a, &mut b, &[]);
+    on(&mut b, "lan");
+    add_route(&mut b, &a_id, tail.route.as_str());
+
+    std::fs::write(&found, "").unwrap();
+    lan.cut();
+    on(&mut b, "tailnet");
+    b.kill();
+    a.kill();
+    (a, b) = (start_a(), start_b());
+    on(&mut b, "tailnet");
+
+    lan.restore();
+    let left = ["lan", "public", "quic", "tunnel", "ssh", "relay"];
+    set_ways(&mut a, &b_id, &left);
+    // Control `found-address-forgotten`.
+    on(&mut b, "lan");
+    b.kill();
+    a.kill();
+    (a, b) = (start_a(), start_b());
+    let row = on(&mut b, "lan");
+    let routes = row["routes"].as_array().unwrap();
+    let kept = routes.iter().find(|r| r["destination"] == lan.route);
+    let kept = kept.unwrap_or_else(|| panic!("the owner sees it: {row}"));
+    assert_eq!(kept["source"], "found", "{kept}");
+    let row = peer_of(&mut a, &b_id);
+    assert_eq!(row["ways"].as_array().unwrap().len(), left.len(), "{row}");
 }
 
 /// A LAN that dropped its path is backed off (its health), so the redial
