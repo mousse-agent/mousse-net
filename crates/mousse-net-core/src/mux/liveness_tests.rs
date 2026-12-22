@@ -596,8 +596,9 @@ fn several_uploads_on_a_very_slow_uplink_do_not_trip_the_check() {
 /// The network between two healthy computers goes quiet for some seconds
 /// (Wi-Fi) with a call waiting: the TCP connection survives, so the link
 /// does too, and the call is answered. TCP's own wait between tries doubles,
-/// so the answer comes well after the network is back: after 4 s of nothing,
-/// at 6.2 s (Linux tries again after 200 ms, Windows after 300 ms). Checked
+/// so the answer can come well after the network is back: after 4 s of
+/// nothing, at 6.2 s with a first retry after 200 ms (usual on Linux), at
+/// 4.5 s with one after 300 ms (usual on Windows). Real timers vary. Checked
 /// from a call and from the keepalive of a quiet link.
 #[test]
 fn a_short_network_stall_does_not_trip_the_check() {

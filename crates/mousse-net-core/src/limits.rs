@@ -220,7 +220,7 @@ define_limits! {
         idle_timeout_ms = "IDLE_TIMEOUT_MS": 45_000, [30_000, 45_000];
         /// A call that sent on a stream the peer has not finished, and has heard nothing from the peer for this long, sends a PING to check the link (local; no wire change).
         liveness_call_probe_ms = "LIVENESS_CALL_PROBE_MS": 1_000, [100, 15_000];
-        /// After a probe PING (a waiting call's or the keepalive), how long the peer has to send anything before the connection closes as unresponsive (local; GOAWAY carries IDLE_TIMEOUT). Long enough for TCP to carry the probe after a network that was down for some seconds: its tries double their wait, and Linux makes one 12.6 s after the first loss, Windows 9.3 s after.
+        /// After a probe PING (a waiting call's or the keepalive), how long the peer has to send anything before the connection closes as unresponsive (local; GOAWAY carries IDLE_TIMEOUT). Long enough for TCP to carry the probe after a network that was down for some seconds: its tries double their wait, and with usual timers Linux makes one 12.6 s after the first loss, Windows 9.3 s after.
         liveness_pong_wait_ms = "LIVENESS_PONG_WAIT_MS": 13_000, [1_000, 30_000];
         /// The slowest link the liveness check allows for: a probe's wait grows by the time the bytes the peer has not yet returned as credit take at this rate, so a healthy upload on a slow uplink never trips it (local).
         liveness_slow_link_bytes_per_sec = "LIVENESS_SLOW_LINK_BYTES_PER_SEC": 32_768, [1_024, 125_000_000];
