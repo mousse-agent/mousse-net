@@ -933,8 +933,10 @@ An unknown error code in `RESET` or `GOAWAY` is not a frame error; treat it as
   Each room gets 256 KiB per configured connection place. An initial
   reservation or growth in one room cannot spend another room's budget.
   Only App streams get extra credit: a window that grows takes places from
-  streams of its room that are not open yet, and every configured Bot,
-  Control and Engine place must stay open to a new stream.
+  streams of its room that are not open yet, so growth never takes a
+  configured Bot, Control or Engine place. Unread data of an ended stream
+  still counts until it is read or dropped, and can refuse an `OPEN` until
+  then.
 - By default, `mousse-net-core` returns credit in batches of at least 65 536
   bytes consumed by the application. After the application has consumed
   131 072 bytes on an App stream, each return may grant up to four extra bytes
