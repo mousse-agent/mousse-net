@@ -71,7 +71,7 @@ use mousse_net_core::relay_endpoint::{
 use mousse_net_core::route_select::Way;
 use mousse_net_core::{ConnectionId, ErrorCode};
 use mousse_net_io::caller::route_refused;
-use mousse_net_io::peer_state::{PeerStateLock, PeerStateRecord, RouteError};
+use mousse_net_io::peer_state::{EndedLink, PeerStateLock, PeerStateRecord, RouteError};
 use mousse_net_io::pipe::AddrPolicy;
 use mousse_net_io::pool::{Ended, Failure as Attempt, RaceError};
 use mousse_net_io::relay::{
@@ -1232,6 +1232,22 @@ fn ended_grants(shared: &Shared) -> HashSet<(u64, String)> {
         .collect()
 }
 
+/// The caller key fingerprints of the computers taken off the Mousse ID
+/// here that may not know it yet: one that calls through a relay is there to
+/// be called back.
+fn taken_off_callers(shared: &Shared) -> Vec<[u8; 32]> {
+    let Some(account) = shared.engine.account() else {
+        return Vec::new();
+    };
+    let records = shared.peers().store().load().unwrap_or_default();
+    let untold = |e: &EndedLink| e.told_at.is_none() && e.membership.is_some() && !e.can_dial;
+    records
+        .iter()
+        .filter(|r| r.ended.as_ref().is_some_and(untold))
+        .filter_map(|r| account.parting_caller(&shared.engine, &r.pin().ok()?))
+        .collect()
+}
+
 /// The caller key fingerprints of [`ended_grants`].
 fn ended_callers(shared: &Shared) -> Vec<[u8; 32]> {
     let ended = ended_grants(shared);
@@ -1263,7 +1279,12 @@ fn compute_allow(shared: &Shared) -> AllowSet {
     AllowSet {
         callers: allow_callers(
             listed.into_iter().map(|(_, fp)| fp).collect(),
-            [ended_callers(shared), pending_callers(shared)].concat(),
+            [
+                ended_callers(shared),
+                taken_off_callers(shared),
+                pending_callers(shared),
+            ]
+            .concat(),
         ),
         invitations,
     }
@@ -1584,8 +1605,8 @@ impl crate::engine::mailbox::PairSource for Pairs {
 
 /// Caller: the pair secret the host `pin` sent on `mousse-keys`.
 fn caller_pair_secret(shared: &Shared, pin: &IdentityPublicKey) -> Option<PairSecret> {
-    if super::paths::automatic(shared, pin) {
-        return shared.engine.account()?.outgoing(pin);
+    if by_account(shared, pin) {
+        return account_secret(shared, pin);
     }
     let key = hex(pin.as_bytes());
     let file = shared.relay.files.peers().ok()?;
@@ -1779,14 +1800,34 @@ fn pairing_number(shared: &Shared, pin: &IdentityPublicKey) -> u64 {
         .unwrap_or(0)
 }
 
+/// Whether this computer calls `pin` as a computer of the account: it is
+/// linked so, or was, and is only called to tell it that it was taken off.
+fn by_account(shared: &Shared, pin: &IdentityPublicKey) -> bool {
+    super::paths::automatic(shared, pin) || parting(shared, pin)
+}
+
+/// Whether the account alone linked `pin`, until it was taken off here.
+fn parting(shared: &Shared, pin: &IdentityPublicKey) -> bool {
+    shared.record(pin).is_some_and(|r| {
+        !r.is_linked()
+            && r.ended
+                .is_some_and(|e| e.membership.is_some() && !e.can_dial)
+    })
+}
+
+/// The pair secret for a call [`by_account`].
+fn account_secret(shared: &Shared, pin: &IdentityPublicKey) -> Option<PairSecret> {
+    let account = shared.engine.account()?;
+    if parting(shared, pin) {
+        return account.parting_outgoing(&shared.engine, pin);
+    }
+    account.outgoing(pin)
+}
+
 /// This device's caller key for the host `pin` (one per pairing).
 fn caller_key(shared: &Shared, pin: &IdentityPublicKey) -> Result<Arc<RelayClientKey>, String> {
-    if super::paths::automatic(shared, pin) {
-        let pair = shared
-            .engine
-            .account()
-            .and_then(|a| a.outgoing(pin))
-            .ok_or("computer link ended")?;
+    if by_account(shared, pin) {
+        let pair = account_secret(shared, pin).ok_or("computer link ended")?;
         return Ok(Arc::new(RelayClientKey::new(
             mousse_net_core::account::caller_key(&pair),
         )));
@@ -1825,7 +1866,7 @@ pub async fn ensure_keys(shared: &Arc<Shared>, conn: &Connection) {
         return;
     }
     let pin = *conn.peer();
-    if super::paths::automatic(shared, &pin) {
+    if by_account(shared, &pin) {
         return;
     }
     let failed = |why: String| {

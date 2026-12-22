@@ -71,6 +71,12 @@ then tell it.
   it when it calls: it is refused with `NOT_PAIRED`. Its key stays listed
   at this computer's relays for that, in the room the devices with access
   leave.
+- **Taken off the Mousse ID** (`plus.device.remove`). The same holds for a
+  computer the account linked, paired as well or not: `ended` then has the
+  `membership` that ended, and the stream names it. No refusal says that, so
+  such a computer is called back when it calls. Once Mousse's servers
+  confirmed the removal they tell it, and unless a pairing ended too it
+  counts as told.
 - **Hearing.** The device drops its own half and says `peer.ended {by:
   "device"}`. The word ends the pairing that was there when the connection
   came up or the call began, and no later one.
@@ -231,7 +237,7 @@ Unknown fields are `bad_request`. The app-channel protocol is 1.4.
 | `peer.active.select {identity, conn}` | `{active}`; `no_conn`, `not_renewed`, `route_not_allowed` |
 | `peer.routes.refresh {identity, asked?}` | `{routes}`: those being measured. Without `asked`, at most once per `ROUTE_REFRESH_GAP_MS` |
 | `peer.unpair {identity, block?}` | `{unpaired, state}`; `state` is `done` once the device knows, or `waiting` when that takes longer than `END_REPLY_WAIT_MS` |
-| `plus.device.remove {identity}` | `{removed, state, device, account?}`; the device goes whatever links it, off the Mousse ID too. `device` and `account` are `done` or `waiting`, and `state` is `done` when both are. No Mousse ID is needed. `own_device` for this computer |
+| `plus.device.remove {identity}` | `{removed, state, device, account?}`; the device goes whatever links it, off the Mousse ID too. `device` and `account` are `done` or `waiting` (`device` is `done` once it knows, or once Mousse's servers will tell it), and `state` is `done` when both are. No Mousse ID is needed. `own_device` for this computer |
 | `peer.routes.device {identity, routes}` | `{changed, route_gen}`; `tcp` and `wss` only, at most 32 |
 | `peer.forget {identity}` | `{forgotten}`; what lets the device in stays |
 | `peer.replace {old, new}` | `{replaced}`; `new` is the same computer with new keys |

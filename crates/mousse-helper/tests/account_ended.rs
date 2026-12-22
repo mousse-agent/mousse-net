@@ -287,3 +287,221 @@ fn a_pairing_made_while_the_removal_waits_stands() {
     let ids: [Value; 2] = [json!(peers(&mut a)), json!(peers(&mut b))];
     assert_eq!(ids, [json!([b_id]), json!([a_id])]);
 }
+
+/// What `app` still has to tell computers it removed.
+fn untold(app: &mut App) -> Vec<String> {
+    let list = app.call("peers.list", json!({}));
+    let all = list["ended"].as_array().unwrap().iter();
+    all.map(|r| r["identity"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Journey: two computers linked by the Mousse ID alone. One is off and the
+/// servers cannot be reached; the other removes it. The answer says that
+/// nobody was told. The two meet again, still without the servers, after a
+/// restart of the first: the removed one drops it then.
+#[test]
+fn a_computer_linked_only_by_the_account_hears_of_its_removal() {
+    let fleet = Fleet::start(1);
+    let desks = Desk::pair("only");
+    let (mut a, mut b) = (desks[0].start(&fleet), desks[1].start(&fleet));
+    let a_ep = sign_in(&mut a, &fleet);
+    sign_in(&mut b, &fleet);
+    until("linked", || all_linked(&mut [&mut a, &mut b]));
+    b.kill();
+    fleet.plus.refuse_all(Some("internal"));
+    let b_id = b.identity.clone();
+    let removed = a.call("plus.device.remove", json!({"identity": b_id}));
+    assert_eq!(
+        (&removed["state"], &removed["device"], &removed["account"]),
+        (&json!("waiting"), &json!("waiting"), &json!("waiting")),
+        "{removed}"
+    );
+    a.kill();
+    a = desks[0].start(&fleet);
+    assert!(lists_nothing(&mut a));
+    assert_eq!(untold(&mut a), std::slice::from_ref(&b_id));
+
+    b = desks[1].start(&fleet);
+    // Control `taken-off-untold`.
+    until("the removed computer hears of it", || lists_nothing(&mut b));
+    until("nothing is left to tell", || untold(&mut a).is_empty());
+    assert_eq!(removing(&mut a), std::slice::from_ref(&b_id));
+
+    fleet.plus.refuse_all(None);
+    until("the servers know too", || {
+        fleet.plus.linked_endpoints() == [a_ep]
+    });
+    assert!(lists_nothing(&mut a) && lists_nothing(&mut b));
+}
+
+/// The same with the two away from each other: only the relay is between
+/// them, and the servers say nothing of the account.
+#[test]
+fn a_removed_computer_away_from_home_hears_of_it_through_the_relay() {
+    let fleet = Fleet::start(1);
+    let desks = Desk::pair("away");
+    for desk in &desks {
+        std::fs::write(desk.end.dir.join("browse.txt"), "").unwrap();
+    }
+    let (mut a, mut b) = (desks[0].start(&fleet), desks[1].start(&fleet));
+    sign_in(&mut a, &fleet);
+    sign_in(&mut b, &fleet);
+    until("linked", || all_linked(&mut [&mut a, &mut b]));
+    for (app, other) in [(&a, &b), (&b, &a)] {
+        app.event("conn.up", |m| {
+            m["dir"] == "out" && m["identity"] == other.identity && m["route"]["kind"] == "relay"
+        });
+    }
+    b.kill();
+    for path in ["/v1/account/devices", "/v1/account/unlink"] {
+        fleet.plus.refuse_path(path, Some("internal"));
+    }
+    let removed = a.call("plus.device.remove", json!({"identity": b.identity}));
+    assert_eq!(removed["device"], "waiting", "{removed}");
+    b = desks[1].start(&fleet);
+    until("the removed computer hears of it", || lists_nothing(&mut b));
+    until("nothing is left to tell", || untold(&mut a).is_empty());
+}
+
+/// The servers tell the removed computer as well: once they confirmed the
+/// removal there is nothing left for this one to say, though the other is
+/// still off.
+#[test]
+fn a_confirmed_removal_leaves_nothing_to_tell() {
+    let fleet = Fleet::start(1);
+    let desks = Desk::pair("servers");
+    let (mut a, mut b) = (desks[0].start(&fleet), desks[1].start(&fleet));
+    sign_in(&mut a, &fleet);
+    sign_in(&mut b, &fleet);
+    until("linked", || all_linked(&mut [&mut a, &mut b]));
+    b.kill();
+    let removed = a.call("plus.device.remove", json!({"identity": b.identity}));
+    assert_eq!(removed["state"], "done", "{removed}");
+    assert_eq!(untold(&mut a), Vec::<String>::new());
+    b = desks[1].start(&fleet);
+    until("the removed computer hears of it", || lists_nothing(&mut b));
+}
+
+/// A computer is removed while it is off and signs in again before it hears
+/// of that. What the other one then says is about the membership before: the
+/// new link stays.
+#[test]
+fn word_of_an_old_removal_leaves_a_new_link_alone() {
+    let fleet = Fleet::start(1);
+    let desks = Desk::pair("anew");
+    let (mut a, mut b) = (desks[0].start(&fleet), desks[1].start(&fleet));
+    let a_ep = sign_in(&mut a, &fleet);
+    sign_in(&mut b, &fleet);
+    until("linked", || all_linked(&mut [&mut a, &mut b]));
+    b.kill();
+    fleet.plus.refuse_all(Some("internal"));
+    let (a_id, b_id) = (a.identity.clone(), b.identity.clone());
+    a.call("plus.device.remove", json!({"identity": b_id}));
+    a.kill();
+    fleet.plus.refuse_all(None);
+    for path in ["/v1/account/devices", "/v1/account/unlink"] {
+        fleet.plus.refuse_path_for(a_ep, path, Some("internal"));
+    }
+    b = desks[1].start(&fleet);
+    sign_out(&mut b);
+    sign_in(&mut b, &fleet);
+    let lists_a = |b: &mut App| peers(b) == std::slice::from_ref(&a_id);
+    until("signed in again", || lists_a(&mut b));
+
+    a = desks[0].start(&fleet);
+    until("it was told of the removal", || untold(&mut a).is_empty());
+    // Control `old-removal-ends-new-link`.
+    assert!(lists_a(&mut b));
+    assert_eq!(removing(&mut a), std::slice::from_ref(&b_id));
+
+    for path in ["/v1/account/devices", "/v1/account/unlink"] {
+        fleet.plus.refuse_path_for(a_ep, path, None);
+    }
+    until("linked anew", || all_linked(&mut [&mut a, &mut b]));
+    until("the old removal is confirmed", || {
+        removing(&mut a).is_empty()
+    });
+    assert!(all_linked(&mut [&mut a, &mut b]));
+}
+
+/// A computer signs out, and signs in again before the other one has read
+/// what it said: that was about the membership before. The two are paired
+/// by hand as well, so their connection carries it.
+#[test]
+fn an_old_sign_out_read_late_leaves_the_new_link_alone() {
+    let fleet = Fleet::start(1);
+    let desks = Desk::pair("late");
+    let once = desks[1].end.dir.join("once");
+    std::fs::create_dir(&once).unwrap();
+    let held = once.join("held");
+    let hold = format!("sign-out-read={}", held.display());
+    let mut a = desks[0].start(&fleet);
+    let mut b = desks[1].start_with(&fleet, &[("MOUSSE_HELPER_TEST_HOLD", Path::new(&hold))]);
+    pair_apps(&mut a, &mut b);
+    pair_apps(&mut b, &mut a);
+    sign_in(&mut a, &fleet);
+    sign_in(&mut b, &fleet);
+    until("linked", || all_linked(&mut [&mut a, &mut b]));
+    reach_directly(&mut a, &mut b);
+    sign_out(&mut a);
+    until("the sign-out is being read", || held.exists());
+    sign_in(&mut a, &fleet);
+    until("linked anew", || all_linked(&mut [&mut a, &mut b]));
+    let done = desks[1].end.dir.join("once").join("held.done");
+    std::fs::remove_file(&held).unwrap();
+    until("the old word was read", || done.exists());
+    // Control `old-sign-out-ends-new-link`.
+    assert!(all_linked(&mut [&mut a, &mut b]));
+}
+
+/// Journey: a device is removed while the servers cannot be reached, and
+/// this computer signs out before they are back. The app still sees that the
+/// removal waits; the next sign-in to the same Mousse ID finishes it, and
+/// the removed device is back on no computer.
+#[test]
+fn a_removal_outlives_a_sign_out() {
+    let fleet = Fleet::start(1);
+    let desks = Desk::group("outlives", ["left", "middle", "right"]);
+    let [mut a, mut b, mut c] = [0, 1, 2].map(|i: usize| desks[i].start(&fleet));
+    sign_in(&mut a, &fleet);
+    let b_ep = sign_in(&mut b, &fleet);
+    let c_ep = sign_in(&mut c, &fleet);
+    until("linked", || all_linked(&mut [&mut a, &mut b, &mut c]));
+    b.kill();
+    let unlink = "/v1/account/unlink";
+    fleet.plus.refuse_path(unlink, Some("internal"));
+    let b_id = b.identity.clone();
+    let removed = a.call("plus.device.remove", json!({"identity": b_id}));
+    assert_eq!(removed["account"], "waiting", "{removed}");
+    let waits = |a: &mut App| {
+        let status = a.call("account.status", json!({}));
+        let all = status["removing"].as_array().unwrap().clone();
+        assert!(all.iter().all(|r| r["name"].is_string()), "{status}");
+        all.len() == 1 && all[0]["identity"] == b_id.as_str()
+    };
+    assert!(waits(&mut a));
+    sign_out(&mut a);
+    // Control `sign-out-drops-removals`.
+    assert!(waits(&mut a));
+    a.kill();
+    a = desks[0].start(&fleet);
+    assert!(waits(&mut a) && lists_nothing(&mut a));
+    assert!(peers(&mut c).contains(&b_id));
+
+    let a_ep = sign_in(&mut a, &fleet);
+    let c_id = c.identity.clone();
+    until("signed in again", || peers(&mut a).contains(&c_id));
+    assert!(waits(&mut a) && !peers(&mut a).contains(&b_id));
+    assert!(fleet.plus.linked_endpoints().contains(&b_ep));
+    fleet.plus.refuse_path(unlink, None);
+    until("gone from the third computer too", || {
+        all_linked(&mut [&mut a, &mut c])
+    });
+    assert_eq!(removing(&mut a), Vec::<String>::new());
+    let mut left = fleet.plus.linked_endpoints();
+    left.sort_unstable();
+    let mut want = [a_ep, c_ep];
+    want.sort_unstable();
+    assert_eq!(left, want);
+}

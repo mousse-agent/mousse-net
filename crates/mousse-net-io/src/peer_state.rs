@@ -314,6 +314,12 @@ pub struct EndedLink {
     /// When it first called and was refused as not paired any more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub told_at: Option<u64>,
+    /// The device was taken off this computer's account too: the membership
+    /// that ended (its endpoint id, hex). What is said names it, so a device
+    /// that is on the account anew goes by its new one. Without `can_dial`
+    /// it is called as a computer of the account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership: Option<String>,
 }
 
 /// Unified durable record for one peer endpoint (paired, account, or
@@ -433,7 +439,8 @@ impl PeerStateRecord {
     /// connection carries the message), while its removal is still under
     /// way, or when this computer could never call it.
     pub fn to_tell(&self) -> Option<Self> {
-        let ended = self.ended.as_ref().filter(|e| e.can_dial)?;
+        let calls = |e: &&EndedLink| e.can_dial || e.membership.is_some();
+        let ended = self.ended.as_ref().filter(calls)?;
         if self.is_linked() || self.unpair_intent.is_some() {
             return None;
         }
@@ -457,7 +464,16 @@ impl PeerStateRecord {
         if !(self.paired || grant.is_some()) || cfg!(mousse_control = "end-not-kept") {
             return;
         }
+        let membership = self.ended.take().and_then(|e| e.membership);
         self.ended = Some(EndedLink {
+            membership,
+            ..self.end_of(grant, now)
+        });
+    }
+
+    /// What telling the device takes, as the record is now.
+    fn end_of(&self, grant: Option<u64>, now: u64) -> EndedLink {
+        EndedLink {
             at: now,
             name: self.name.clone(),
             can_dial: self.paired,
@@ -471,7 +487,8 @@ impl PeerStateRecord {
             last_route: self.last_route.clone(),
             ways: self.ways,
             told_at: None,
-        });
+            membership: None,
+        }
     }
 
     /// Whether something links the device to this computer.
@@ -631,6 +648,11 @@ impl PeerStateRecord {
     fn add_account(&mut self) {
         self.account = true;
         self.account_over = false;
+        // On the account anew: only what a pairing left is still to be told.
+        self.ended = self.ended.take().and_then(|mut e| {
+            let only_member = e.membership.take().is_some() && !e.can_dial && e.grant.is_none();
+            (!only_member).then_some(e)
+        });
         self.policy_gen = self.policy_gen.saturating_add(1);
     }
 
@@ -2255,6 +2277,33 @@ impl PeerStateLock<'_> {
         })
     }
 
+    /// The device was taken off the account here, as its member `endpoint`:
+    /// until it is known to know, that is to be told. `before` is its record
+    /// from before the account link went, for how to reach it.
+    pub fn note_taken_off(
+        &self,
+        identity: &str,
+        endpoint: &str,
+        before: Option<&PeerStateRecord>,
+        now: u64,
+    ) -> Result<(), PeerStateError> {
+        // Must-fail control (tests only): nobody tells the device.
+        if cfg!(mousse_control = "taken-off-untold") {
+            return Ok(());
+        }
+        validate_identity(identity)?;
+        let mut peers = self.load()?;
+        let record = record_of(&mut peers, identity);
+        let of = before.filter(|b| b.is_linked()).unwrap_or(&*record);
+        let grant = of.grant.or(record.ended.as_ref().and_then(|e| e.grant));
+        let ended = EndedLink {
+            membership: Some(endpoint.to_owned()),
+            ..of.end_of(grant, now)
+        };
+        record.ended = Some(ended);
+        self.write(&peers)
+    }
+
     /// The device ended the pairing itself: like
     /// [`PeerStateLock::intend_unpair`], and nobody is told. `false`, and
     /// nothing is written, when the pairing is not the one it speaks of:
@@ -2375,7 +2424,10 @@ fn intend(record: &mut PeerStateRecord, block: bool, by: EndedBy, now: u64) {
         step: UnpairStep::Started,
     });
     // What telling the device takes, before anything of it goes.
-    record.ended = None;
+    record.ended = record
+        .ended
+        .take()
+        .filter(|e| e.membership.is_some() && by != EndedBy::Replaced);
     if by == EndedBy::Here {
         record.note_ended(None, now);
     }

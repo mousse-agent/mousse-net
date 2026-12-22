@@ -308,7 +308,8 @@ pub type SharedSigner = Arc<dyn IdentitySigner + Send + Sync>;
         mousse_control = "identity-any-case",
         mousse_control = "tombstones-unlimited",
         mousse_control = "unheard-refusal-counts",
-        mousse_control = "late-add-lifts-block"
+        mousse_control = "late-add-lifts-block",
+        mousse_control = "taken-off-untold"
     )
 ))]
 compile_error!("a mousse_control build has a deliberate defect and is for tests only; build it without --release");
@@ -403,7 +404,8 @@ compile_error!("a mousse_control build has a deliberate defect and is for tests 
     mousse_control = "identity-any-case",
     mousse_control = "tombstones-unlimited",
     mousse_control = "unheard-refusal-counts",
-    mousse_control = "late-add-lifts-block"
+    mousse_control = "late-add-lifts-block",
+    mousse_control = "taken-off-untold"
 ))]
 const _: () = {
     let profile = env!("MOUSSE_BUILD_PROFILE").as_bytes();

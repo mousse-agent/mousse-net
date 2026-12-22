@@ -85,6 +85,7 @@ use super::paths::{DialState, Kick, QUIC_ROUTE};
 use super::{ending, error, failures, lock, path_choice, paths, recheck, relay, select, Shared};
 use crate::applog;
 use crate::limits::ms;
+use crate::plus::account::Removing;
 
 /// The requests this module answers.
 pub(super) const OPS: [&str; 14] = [
@@ -1626,7 +1627,9 @@ impl UnpairEffects for Ending<'_> {
             !linked || entry.account.is_none()
         });
         // What the relays need of it stays until it was told.
-        let to_tell = self.by == EndedBy::Here && record.is_some_and(|r| r.paired);
+        let to_tell = record
+            .and_then(|r| r.ended)
+            .is_some_and(|e| e.can_dial || e.membership.is_some());
         if linked || !to_tell {
             relay::forget_peer(self.shared, &self.pin, linked);
         }
@@ -1841,17 +1844,28 @@ async fn remove_device(
         ));
     }
     let account = shared.engine.account();
-    let listed = match account {
-        Some(account) => account.remove_device(&shared.engine, &pin).map_err(|e| {
-            applog::line(format!("taking a device off the Mousse ID: {e}"));
-            error(
-                id,
-                "store_failed",
-                "the device could not be removed: saving failed",
-            )
-        })?,
-        None => false,
+    let before = shared.record(&pin);
+    let name = before
+        .as_ref()
+        .filter(|r| r.is_linked())
+        .map(|r| r.shown_name());
+    let taken = match account {
+        Some(account) => account
+            .remove_device(&shared.engine, &pin, name)
+            .map_err(|e| {
+                applog::line(format!("taking a device off the Mousse ID: {e}"));
+                error(
+                    id,
+                    "store_failed",
+                    "the device could not be removed: saving failed",
+                )
+            })?,
+        None => None,
     };
+    if let Some(taken) = &taken {
+        note_taken_off(shared, taken, before.as_ref()).map_err(|e| state_error(id, e))?;
+    }
+    let listed = taken.is_some();
     let known = end_device(shared, id, pin, false)?;
     if let Some(account) = account {
         account.unpaired(&pin);
@@ -1864,6 +1878,11 @@ async fn remove_device(
         }
     });
     let state = |done: bool| if done { "done" } else { "waiting" };
+    // A phone is never called: only the servers tell it.
+    let device = match &taken {
+        Some(taken) if !taken.computer && !off => "waiting",
+        _ => device,
+    };
     let mut reply = json!({
         "re": id,
         "removed": listed || known,
@@ -1874,6 +1893,35 @@ async fn remove_device(
         reply["account"] = json!(state(off));
     }
     Ok(reply)
+}
+
+/// A computer that was taken off the Mousse ID is to hear so from this one,
+/// however else it hears of it.
+fn note_taken_off(
+    shared: &Shared,
+    taken: &Removing,
+    before: Option<&PeerStateRecord>,
+) -> Result<(), PeerStateError> {
+    if !taken.computer {
+        return Ok(());
+    }
+    let noted = shared.peers().locked(|held| {
+        shared.peers().settle_first(held)?;
+        held.note_taken_off(
+            &taken.identity,
+            &taken.endpoint,
+            before,
+            crate::peer::now_secs(),
+        )
+    });
+    match noted {
+        // It is in the file, and the removal goes on.
+        Err(PeerStateError::Unsettled(e)) => {
+            applog::line(format!("saving a removal failed late, going on: {e}"));
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 fn identity_only(identity: &str) -> Map<String, Value> {
@@ -1997,7 +2045,11 @@ pub(super) fn recover(shared: &Arc<Shared>) {
     }
     // Taken off the Mousse ID here, and stopped before the pairing ended.
     if let Some(account) = shared.engine.account() {
-        for pin in account.to_unpair() {
+        for (pin, taken) in account.to_unpair() {
+            if let Err(e) = note_taken_off(shared, &taken, shared.record(&pin).as_ref()) {
+                logged("finishing a removal", &e);
+                continue;
+            }
             match end_device(shared, &Value::Null, pin, false) {
                 Ok(_) => account.unpaired(&pin),
                 Err(e) => logged("finishing a removal", &e["reason"]),

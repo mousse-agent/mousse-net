@@ -6,9 +6,9 @@
 //! stream, sends what it holds (`{1: the signed list, 2: the key chain}`)
 //! and finishes; the host takes it if it is newer, answers with what it
 //! holds then, and finishes. Later either side opens another one when its
-//! list changed. One that is on no account sends, and answers, an empty
-//! message (`{}`): the other one then counts it as gone from its list, also
-//! before Plus says so. A computer sends its list to, and takes one from, only a
+//! list changed. One that is on no account sends, and answers, which
+//! membership of it ended (`{3: endpoint}`): if the other one's list still
+//! names that one, it counts as gone, also before Plus says so. A computer sends its list to, and takes one from, only a
 //! computer its own list names. Trust comes from the signature alone
 //! ([`super::account::Account::take_from_peer`]).
 
@@ -20,7 +20,6 @@ use mousse_net_io::store::short_id;
 use mousse_net_io::{Connection, MuxStream};
 use tokio::sync::watch;
 
-use super::account::signed_out_message;
 use crate::applog;
 use crate::engine::stream::{self, MessageReader};
 use crate::engine::Engine;
@@ -68,7 +67,10 @@ pub async fn share(
         let listed = lists.borrow_and_update().clone();
         let message = match listed {
             Some(listed) if listed.names(conn.peer()) => listed.message(),
-            None if engine.signed_out() => signed_out_message(),
+            None => match account.signed_out(&engine) {
+                Some(message) => message,
+                None => continue,
+            },
             _ => continue,
         };
         exchange(&engine, &conn, &message).await;
@@ -99,8 +101,8 @@ async fn exchange(engine: &Engine, conn: &Connection, message: &[u8]) {
 pub async fn serve(engine: Arc<Engine>, conn: Arc<Connection>, stream: MuxStream) {
     let (reader, writer) = stream.split();
     let held = || engine.account().and_then(|a| a.listed().borrow().clone());
-    if engine.signed_out() {
-        if stream::write(&writer, &signed_out_message()).await.is_ok() {
+    if let Some(message) = engine.account().and_then(|a| a.signed_out(&engine)) {
+        if stream::write(&writer, &message).await.is_ok() {
             writer.finish();
         }
         return;

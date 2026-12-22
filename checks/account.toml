@@ -227,19 +227,24 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-kept-list-deletes"' }
 
 [[check]]
 id = "account.ended"
-title = "Two and three real computers on one Mousse ID, restarted part way: a computer that signs out is gone from the others at once, also without Mousse's servers and when they were off, and the servers hear of it later; a device taken off the Mousse ID is gone from every computer, its pairing by hand too, and the answer says what still has to hear"
+title = "Two and three real computers on one Mousse ID, restarted part way: a computer that signs out is gone from the others at once, also without Mousse's servers and when they were off, and the servers hear of it later; a device taken off the Mousse ID is gone from every computer, its pairing by hand too, and the answer says what still has to hear, waits over a sign-out, and is said of that membership only"
 plan = "docs/account-trust-design.md §5.3"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
-min_tests = 6
+min_tests = 12
 local = [
-  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "account_ended", "--no-fail-fast"] },
-  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "account_ended", "--no-fail-fast"] },
-  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "account_ended", "--no-fail-fast"] },
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--bin", "mousse-helper", "--test", "account_ended", "--no-fail-fast"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--bin", "mousse-helper", "--test", "account_ended", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--bin", "mousse-helper", "--test", "account_ended", "--no-fail-fast"] },
 ]
 control = [
   { name = "sign-out-not-told", breaks = "a computer that signed out answers the others as a stranger, so they go on listing it", env = { RUSTFLAGS = '--cfg mousse_control="sign-out-not-told"' } },
   { name = "left-still-listed", breaks = "a device that said it signed out stays, because the last list names it", env = { RUSTFLAGS = '--cfg mousse_control="left-still-listed"' } },
   { name = "sign-out-not-kept", breaks = "a sign-out the servers did not hear of is forgotten with the process", env = { RUSTFLAGS = '--cfg mousse_control="sign-out-not-kept"' } },
+  { name = "taken-off-untold", breaks = "a computer linked only by the Mousse ID and taken off it while it was off is never told, and goes on listing this one", env = { RUSTFLAGS = '--cfg mousse_control="taken-off-untold"' } },
+  { name = "old-removal-ends-new-link", breaks = "word of a removal from before ends the link of a computer that signed in again since", env = { RUSTFLAGS = '--cfg mousse_control="old-removal-ends-new-link"' } },
+  { name = "old-sign-out-ends-new-link", breaks = "word of a sign-out from before ends the link of a computer that signed in again since", env = { RUSTFLAGS = '--cfg mousse_control="old-sign-out-ends-new-link"' } },
+  { name = "sign-out-drops-removals", breaks = "a device taken off while the servers were away is back on the other computers once this one signs out", env = { RUSTFLAGS = '--cfg mousse_control="sign-out-drops-removals"' } },
+  { name = "removal-any-account", breaks = "a removal kept over a sign-out is put to another Mousse ID, which knows no such device, and is dropped", env = { RUSTFLAGS = '--cfg mousse_control="removal-any-account"' } },
 ]
 
 [[check]]
