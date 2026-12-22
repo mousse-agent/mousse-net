@@ -167,6 +167,17 @@ fn host_with(
     clock: bool,
     extra: &[(&str, &str)],
 ) -> App {
+    host_on(fleet, end, (access, clock), extra, 0)
+}
+
+/// [`host_with`] on `port` (0: any), the same one when it starts again.
+fn host_on(
+    fleet: &Fleet,
+    end: &Endpoint,
+    (access, clock): (bool, bool),
+    extra: &[(&str, &str)],
+    port: u16,
+) -> App {
     let url = fleet.plus.url();
     let mut env: Vec<(&str, &str)> = ENV
         .iter()
@@ -188,7 +199,7 @@ fn host_with(
     } else {
         Vec::new()
     };
-    let mut app = end.app_raw("hostA", &env, 0, &raw);
+    let mut app = end.app_raw("hostA", &env, port, &raw);
     if extra.contains(&("ACCOUNT_COMPUTERS", "1")) {
         let reply = app.call(
             "hello",
@@ -199,6 +210,11 @@ fn host_with(
         app.hello();
     }
     app
+}
+
+fn free_port() -> u16 {
+    let any = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    any.local_addr().unwrap().port()
 }
 
 fn sign_in(app: &mut App, fleet: &Fleet) {
@@ -473,6 +489,102 @@ fn a_one_way_pairing_beside_the_account_outlives_sign_out() {
     until("B has no way to dial A", || {
         b.request("dial", json!({"identity": a_id}))["error"] == "no_peer"
     });
+}
+
+/// The entries of `app` for other computers: whose, and each one's grants
+/// (where they come from, and their ways).
+type Entries = Vec<(String, Vec<(String, Value)>)>;
+
+fn entries(app: &mut App) -> Entries {
+    let list = app.call("peers.list", json!({}));
+    let mut all: Vec<String> = list["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["identity"].as_str().unwrap().to_owned())
+        .collect();
+    all.sort();
+    all.into_iter()
+        .map(|id| {
+            let mut grants: Vec<(String, Value)> = grants_of(app, &id)
+                .into_iter()
+                .map(|(source, grant)| (source, grant["ways"].clone()))
+                .collect();
+            grants.sort_by(|a, b| a.0.cmp(&b.0));
+            (id, grants)
+        })
+        .collect()
+}
+
+/// Journey: two computers paired by hand sign in to one Mousse ID, both
+/// restart, and sign out again. Each lists the other once all along: with
+/// more ways while signed in, and with exactly the ways of the pairing
+/// after. Neither needs a new pairing, and both still reach the other after
+/// one more restart.
+#[test]
+fn a_hand_made_pair_keeps_its_entry_and_ways_through_sign_in_and_out() {
+    let fleet = Fleet::start(1);
+    let ends = [Endpoint::init("hand-left"), Endpoint::init("hand-right")];
+    let ports = [free_port(), free_port()];
+    let start = |i: usize| {
+        let opts = [("ACCOUNT_COMPUTERS", "1")];
+        host_on(&fleet, &ends[i], (true, false), &opts, ports[i])
+    };
+    let (mut a, mut b) = (start(0), start(1));
+    pair_apps(&mut a, &mut b);
+    pair_apps(&mut b, &mut a);
+    let (a_id, b_id) = (a.identity.clone(), b.identity.clone());
+    let own = |id: &String| vec![(id.clone(), vec![("paired".to_owned(), json!(["lan"]))])];
+    let reach = |a: &mut App, b: &mut App| {
+        for (from, to) in [(&*a, &b_id), (&*b, &a_id)] {
+            from.event("conn.up", |m| m["dir"] == "out" && m["identity"] == *to);
+        }
+        a.call("dial", json!({"identity": b_id}));
+        b.call("dial", json!({"identity": a_id}));
+    };
+    assert_eq!((entries(&mut a), entries(&mut b)), (own(&b_id), own(&a_id)));
+
+    sign_in(&mut a, &fleet);
+    sign_in_count(&mut b, &fleet, 2);
+    let both_sources = |app: &mut App, id: &String| {
+        let all = entries(app);
+        all.len() == 1
+            && all[0].0 == *id
+            && all[0]
+                .1
+                .iter()
+                .map(|(s, _)| s.as_str())
+                .eq(["account", "paired"])
+            && all[0].1.iter().any(|(_, ways)| {
+                let ways = ways.as_array().unwrap();
+                ways.contains(&json!("relay")) && ways.contains(&json!("lan"))
+            })
+    };
+    for round in 0..2 {
+        until("each lists the other once, with the account beside", || {
+            both_sources(&mut a, &b_id) && both_sources(&mut b, &a_id)
+        });
+        if round == 0 {
+            a.kill();
+            b.kill();
+            (a, b) = (start(0), start(1));
+        }
+    }
+    reach(&mut a, &mut b);
+
+    a.call("plus.unlink", json!({}));
+    b.call("plus.unlink", json!({}));
+    for restarted in [false, true] {
+        if restarted {
+            a.kill();
+            b.kill();
+            (a, b) = (start(0), start(1));
+        }
+        until("only the pairing is left, with its own ways", || {
+            entries(&mut a) == own(&b_id) && entries(&mut b) == own(&a_id)
+        });
+    }
+    reach(&mut a, &mut b);
 }
 
 /// Removing the pairing of a computer the account links too: its
