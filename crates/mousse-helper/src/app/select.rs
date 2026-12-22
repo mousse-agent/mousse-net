@@ -381,9 +381,18 @@ async fn climb(shared: Arc<Shared>, pin: IdentityPublicKey, gen: u64) {
             ways.push(on);
             ways.sort();
         }
+        // Test hook: the path ends here, after its way was read.
+        #[cfg(debug_assertions)]
+        crate::peer::crash_point(&format!("climb-on-{}", on.name()));
         let now = now_ms();
         let step = shared.select.with(pin, ways, backoff(&shared), |s| {
             if s.current() != Some(on) {
+                // What is up counts, not what was noted: a path that ended
+                // just as this loop noted it would otherwise stay the
+                // current one, and no cheaper way be tried again.
+                if let Some(gone) = s.current() {
+                    s.closed(gone);
+                }
                 s.proven(on);
             }
             s.step(now)
