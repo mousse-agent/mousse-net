@@ -26,7 +26,7 @@ mod tunnel;
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -51,6 +51,8 @@ struct Proxy {
     route: String,
     cut: Arc<AtomicBool>,
     socks: Arc<Mutex<Vec<TcpStream>>>,
+    /// Connections made to it, those it cut at once included.
+    tries: Arc<AtomicUsize>,
 }
 
 impl Proxy {
@@ -59,9 +61,11 @@ impl Proxy {
         let route = format!("tcp://{}", listener.local_addr().unwrap());
         let cut = Arc::new(AtomicBool::new(false));
         let socks = Arc::new(Mutex::new(Vec::new()));
-        let (gone, kept) = (cut.clone(), socks.clone());
+        let tries = Arc::new(AtomicUsize::new(0));
+        let (gone, kept, count) = (cut.clone(), socks.clone(), tries.clone());
         std::thread::spawn(move || {
             for inbound in listener.incoming().flatten() {
+                count.fetch_add(1, Ordering::SeqCst);
                 if gone.load(Ordering::SeqCst) {
                     continue;
                 }
@@ -82,7 +86,16 @@ impl Proxy {
                 pump(outbound, inbound, delay);
             }
         });
-        Self { route, cut, socks }
+        Self {
+            route,
+            cut,
+            socks,
+            tries,
+        }
+    }
+
+    fn tries(&self) -> usize {
+        self.tries.load(Ordering::SeqCst)
     }
 
     /// Pass connections again.
@@ -130,6 +143,10 @@ struct Fx {
     a: App,
     b: App,
     proxy: Proxy,
+    /// Connections the relay had taken before B started again.
+    relay_before: usize,
+    /// While this file exists, B cannot save its peers.
+    peers_save_fails: std::path::PathBuf,
     /// How B was last started, to start it again.
     b_env: Vec<(&'static str, String)>,
     b_files: Vec<(&'static str, std::path::PathBuf)>,
@@ -299,6 +316,12 @@ fn setup_case(tag: &str, case: Case) -> Fx {
     if let Some((root, _)) = &tunnel {
         files.push(("MOUSSE_NET_TEST_EXTRA_ROOT", root.as_path()));
     }
+    let peers_save_fails = b_end.dir.join("peers-save-fails");
+    files.push((
+        "MOUSSE_HELPER_TEST_PEERS_SAVE_FAILS",
+        peers_save_fails.as_path(),
+    ));
+    let relay_before = relay.connections();
     b = b_end.app_raw("peerB", &env, 0, &files);
     b.hello();
     let b_env = env.iter().map(|(k, v)| (*k, (*v).to_owned())).collect();
@@ -313,6 +336,8 @@ fn setup_case(tag: &str, case: Case) -> Fx {
         a,
         b,
         proxy,
+        relay_before,
+        peers_save_fails,
     }
 }
 
@@ -725,6 +750,151 @@ fn a_silent_relay_does_not_hold_back_a_working_direct_route() {
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(outs(&fx.b).len(), 1, "{:?}", outs(&fx.b));
     assert!(fx.b.events("conn.down").is_empty());
+}
+
+/// The LAN is away when B dials, and B is trying it again while the relay
+/// holds its circuit without an answer.
+fn away_behind_a_silent_relay(tag: &str, b_env: &[(&'static str, &'static str)]) -> Fx {
+    let mut env = vec![RELAY_STALLS];
+    env.extend_from_slice(b_env);
+    let fx = setup_case(
+        tag,
+        Case {
+            relay_silent: true,
+            direct_cut: true,
+            b_env: env,
+            ..Case::default()
+        },
+    );
+    wait_until("B's relay try", || {
+        fx._relay.connections() > fx.relay_before
+    });
+    let before = fx.proxy.tries();
+    wait_until("B trying the LAN again", || fx.proxy.tries() > before + 1);
+    assert!(outs(&fx.b).is_empty(), "{:?}", outs(&fx.b));
+    assert!(
+        fx.b.events("dial.failed").is_empty(),
+        "the relay try is still out"
+    );
+    fx
+}
+
+/// B's records also hold an address of A's that is gone, which takes a
+/// whole dial limit to fail: short, so B tries the LAN about twice a second.
+const QUICK_TRIES: (&str, &str) = ("DIAL_TIMEOUT_MS", "300");
+
+/// With [`QUICK_TRIES`], B dials the LAN no more: a try already out may
+/// still end.
+fn no_more_lan_tries(fx: &Fx, why: &str) {
+    std::thread::sleep(Duration::from_millis(500));
+    let settled = fx.proxy.tries();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(fx.proxy.tries(), settled, "the LAN was dialled {why}");
+}
+
+/// The owner removes the LAN route while B tries it again: it is not
+/// dialled any more, also when only half of the removal could be saved.
+#[test]
+fn a_removed_lan_route_is_not_tried_again_behind_a_silent_relay() {
+    let mut fx = away_behind_a_silent_relay("rf9", &[QUICK_TRIES]);
+    std::fs::write(&fx.peers_save_fails, b"").unwrap();
+    let removed = fx.b.request(
+        "peer.route.remove",
+        json!({"identity": fx.a.identity, "destination": fx.proxy.route}),
+    );
+    assert_eq!(removed["error"], "store_failed", "{removed}");
+    no_more_lan_tries(&fx, "after its removal");
+}
+
+/// The owner replaces A's address while a dial that read the old one is on
+/// its first way, the preferred relay: that dial may try the old address
+/// once, and does not go on trying it.
+#[test]
+fn an_address_replaced_during_a_dial_is_not_tried_again_and_again() {
+    let mut fx = setup_case(
+        "rf11",
+        Case {
+            relay_silent: true,
+            direct_cut: true,
+            b_env: vec![("VIA_RELAY_DIAL_MS", "3000"), QUICK_TRIES],
+            ..Case::default()
+        },
+    );
+    let a_id = fx.a.identity.clone();
+    fx.b.call(
+        "path.preference",
+        json!({
+            "identity": a_id,
+            "preference": {"way": "relay", "destination": fx._relay.destination()},
+        }),
+    );
+    // The next dial starts with the preferred relay.
+    let failed = fx.b.events("dial.failed").len();
+    wait_until("the dial before the preference to end", || {
+        fx.b.events("dial.failed").len() > failed
+    });
+    let circuits = fx._relay.connections();
+    wait_until("the preferred relay's try", || {
+        fx._relay.connections() > circuits
+    });
+    let old = fx.proxy.tries();
+    let failed = fx.b.events("dial.failed").len();
+    let elsewhere = Proxy::to(1, Duration::ZERO);
+    elsewhere.cut();
+    fx.b.call(
+        "peer.addresses.set",
+        json!({"identity": a_id, "routes": [elsewhere.route]}),
+    );
+    wait_until("that dial to end", || {
+        fx.b.events("dial.failed").len() > failed
+    });
+    let again = fx.proxy.tries() - old;
+    assert!(again <= 1, "the replaced address was dialled {again} times");
+    wait_until("the new address dialled", || elsewhere.tries() > 0);
+}
+
+/// A removal that cannot be saved pauses networking: B dials nothing while
+/// it lasts.
+#[test]
+fn a_pause_stops_the_lan_tries_behind_a_silent_relay() {
+    let mut fx = away_behind_a_silent_relay("rf10", &[QUICK_TRIES]);
+    // Another device's grant: A's own would also change A's routes.
+    let c_end = Endpoint::init("rf10c");
+    let mut c = c_end.app("peerC", &FAST);
+    c.hello();
+    pair_apps(&mut fx.b, &mut c);
+    let grant = fx.b.call("grants.list", json!({}))["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["identity"] == c.identity.as_str())
+        .unwrap()["grant"]
+        .clone();
+    let table = fx._b_end.dir.join("grants.json");
+    std::fs::remove_file(&table).unwrap();
+    std::fs::create_dir_all(table.join("in-the-way")).unwrap();
+    let removed = fx.b.call("grant.remove", json!({"grant": grant}));
+    assert_eq!(removed["paused"], true, "{removed}");
+    no_more_lan_tries(&fx, "while networking was paused");
+}
+
+/// The LAN is away when B dials and the relay takes B's circuit without
+/// ever answering: once the LAN is back B is on it within seconds, without
+/// waiting out the relay's dial limit.
+#[test]
+fn a_silent_relay_does_not_hold_back_a_lan_that_returns() {
+    let mut fx = away_behind_a_silent_relay("rf8", &[]);
+    fx.proxy.restore();
+    let back = Instant::now();
+    let first = nth_up(&fx.b, 0);
+    assert_eq!(first["route"]["class"], "lan", "{first}");
+    assert!(
+        back.elapsed() < Duration::from_secs(5),
+        "on the LAN after {:?}",
+        back.elapsed()
+    );
+    let direct = first["conn"].as_u64().unwrap();
+    carry(&mut fx.b, direct, &mut fx.a, b"back on the LAN");
 }
 
 /// The host itself refuses B on the direct route while the relay is
