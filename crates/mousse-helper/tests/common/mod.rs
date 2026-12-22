@@ -91,6 +91,20 @@ pub fn temp_dir(tag: &str) -> PathBuf {
     }
 }
 
+/// A port for a helper that keeps it over restarts. Below the range systems
+/// hand out by themselves, so no other test's connection takes it while the
+/// helper is down.
+pub fn free_port() -> u16 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let port = 20_000 + ((std::process::id().wrapping_mul(61).wrapping_add(n)) % 12_000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
 /// One endpoint's state directory, removed on drop.
 pub struct Endpoint {
     pub dir: PathBuf,
