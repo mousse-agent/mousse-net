@@ -712,6 +712,9 @@ pub enum PeerStateError {
     InvalidInput(String),
     /// [`MAX_REMOVED_ROUTES`] addresses of the device are removed already.
     TooManyRemoved,
+    /// The device is blocked, and what a pairing back brought is about the
+    /// pairing before.
+    Blocked,
     /// The save failed and the file is as it was.
     Store(NetError),
     /// The save failed after the new content was in place: it is what the
@@ -729,6 +732,7 @@ impl PeerStateError {
             Self::WayNotAllowed { .. } => "route_not_allowed",
             Self::InvalidInput(_) => "bad_request",
             Self::TooManyRemoved => "too_many_removed",
+            Self::Blocked => "blocked",
             Self::Store(_) | Self::Unsettled(_) => "store_error",
         }
     }
@@ -746,6 +750,9 @@ impl fmt::Display for PeerStateError {
                 write!(f, "way {} is not allowed for this peer", way.name())
             }
             Self::InvalidInput(reason) => write!(f, "invalid input: {reason}"),
+            Self::Blocked => {
+                f.write_str("the device is blocked: pair with it again to let it back")
+            }
             Self::TooManyRemoved => write!(
                 f,
                 "{MAX_REMOVED_ROUTES} addresses of this device are removed already; use one again before removing another it never had"
@@ -1853,6 +1860,16 @@ impl PeerStateLock<'_> {
             && !cfg!(mousse_control = "older-pairing-replays")
         {
             return Ok(false);
+        }
+        // A pairing back is part of the pairing it answers. Only a pairing
+        // completed since the block lifts it: with the device's grant the
+        // block is gone by now, and the owner's own join has another source.
+        // Must-fail control (tests only): a late pairing back does too.
+        if pairing.source == RouteSource::PairbackOffered
+            && record.blocked
+            && !cfg!(mousse_control = "late-add-lifts-block")
+        {
+            return Err(PeerStateError::Blocked);
         }
         let routes_before = record.routes.clone();
         // Pairing again starts from every way. A pairing back is part of

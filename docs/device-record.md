@@ -90,7 +90,9 @@ then tell it.
 **Nothing old blocks pairing.** A pairing finishes a removal that stopped
 part way, calls off the telling, and replaces what is left of the last one.
 An invitation the owner makes after a block pairs the device and lifts the
-block; one made before it does not. While this computer pairs with a
+block; one made before it does not. What an app adds to pair back
+(`peer.add` without `ssh`) is part of the pairing it answers: arriving after
+the block, it is refused as `blocked`. While this computer pairs with a
 device nothing else of it calls the device: a dial under way ends, and the
 next one waits for the pairing. A device that hears of an end while its
 owner is asked about the new pairing keeps the new one open.
@@ -219,7 +221,7 @@ Unknown fields are `bad_request`. The app-channel protocol is 1.4.
 | Operation | Answer |
 |---|---|
 | `peers.list {}` | `{peers, ended: [{identity, name, at}]}` |
-| `peer.add {identity, name, role?, routes?, offered?, ssh?}` | `{already, ms?}` |
+| `peer.add {identity, name, role?, routes?, offered?, ssh?}` | `{already, ms?}`; `blocked` without `ssh` for a device that is blocked, until the two pair again |
 | `peer.route.add {identity, target, op_id, peer_gen, route_gen, allow_offline?}` | `{destination, way, ms, already, peer_gen, route_gen, policy_gen}` |
 | `peer.route.remove {identity, destination}` | `{removed}` |
 | `peer.route.use_offered {identity, destination}` | as `peer.route.add` |
@@ -292,6 +294,7 @@ its own profile and sockets, restart both part way and read what both list.
 | `ended-caller-unlisted` | A removed device away from home never hears of it: the relay no longer lets it through. |
 | `old-block-refuses-pairing` | A block from before the invitation refuses the device it is for. |
 | `old-block-outlives-pairing` | A block from before stays after the device paired again. |
+| `late-add-lifts-block` | A pairing back from before a block lifts it. |
 | `any-invitation-lifts-block` | An open invitation from before a block lets the blocked device in. |
 | `late-removal-takes-new-grant` | A removal that finishes late takes the new pairing along. |
 | `dials-over-pairing` | A call to the device takes the place of the pairing under way. |

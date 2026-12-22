@@ -428,6 +428,33 @@ fn a_new_pairing_lifts_an_older_block() {
     }
 }
 
+/// Journey: the owner blocked a device while what its app sent to pair back
+/// was still on its way. That comes in late and does not lift the block:
+/// only a pairing made since does.
+#[test]
+fn a_pairing_back_that_comes_late_lifts_no_block() {
+    let (mut a, mut b) = pair("late");
+    let b_id = b.id();
+    let late = json!({"identity": b_id, "name": "peerB", "routes": [b.route()]});
+    let block = json!({"identity": b_id, "block": true});
+    a.app.call("peer.unpair", block);
+    for _ in 0..2 {
+        // Control `late-add-lifts-block`.
+        let reply = a.app.request("peer.add", late.clone());
+        assert_eq!(reply["error"], "blocked", "{reply}");
+        assert!(lists_nothing(&mut a));
+        a.restart();
+    }
+    // The time of an invitation and of a block is kept in seconds.
+    std::thread::sleep(Duration::from_millis(1100));
+    until("B drops A", || lists_nothing(&mut b));
+    pair_apps(&mut a.app, &mut b.app);
+    a.app.call("peer.add", late);
+    let row = a.only(&b_id);
+    let now = (&row["paired"], &row["blocked"]);
+    assert_eq!(now, (&json!(true), &json!(false)), "{row}");
+}
+
 /// `plus.device.remove` needs no Mousse ID: a device paired by hand goes on
 /// both sides, and asking again is no error. This computer itself cannot be
 /// removed.

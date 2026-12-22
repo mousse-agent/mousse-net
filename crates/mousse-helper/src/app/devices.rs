@@ -707,8 +707,11 @@ fn added_device(
 
 /// Store what `peer.add` gave: a new pairing, or the newer name, role and
 /// routes of one that stands. Returns whether it stood already.
-fn store_device(shared: &Shared, mut peer: PairedPeer) -> Result<bool, NetError> {
+fn store_device(shared: &Shared, mut peer: PairedPeer) -> Result<bool, PeerStateError> {
     shared.peers().locked(|held| {
+        // Its grant here, made just before, is on the same record, and a
+        // block that a new pairing lifted is gone from it.
+        shared.peers().settle_first(held)?;
         let before = held.get(&peer.identity)?;
         let already = before.is_some_and(|r| r.paired && r.is_listed());
         if already && peer.reached.is_none() {
@@ -722,7 +725,6 @@ fn store_device(shared: &Shared, mut peer: PairedPeer) -> Result<bool, NetError>
             peer.number = crate::peer::next_number(&shared.info.state_dir, held, &peer.identity)?;
             held.apply_pairing(&peer)?;
         }
-        // Its grant here, made just before, is on the same record.
         shared.peers().settle_held(held)?;
         Ok(already)
     })
@@ -730,14 +732,9 @@ fn store_device(shared: &Shared, mut peer: PairedPeer) -> Result<bool, NetError>
 
 fn add_device(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Result<Value, Value> {
     let (pin, peer) = added_device(shared, id, map)?;
-    let already = store_device(shared, peer).map_err(|e| stored_error(id, &e))?;
+    let already = store_device(shared, peer).map_err(|e| state_error(id, e))?;
     device_added(shared, &pin);
     Ok(json!({"re": id, "already": already}))
-}
-
-fn stored_error(id: &Value, e: &NetError) -> Value {
-    applog::line(format!("storing a device failed: {e}"));
-    error(id, "store_failed", e.to_string())
 }
 
 fn device_added(shared: &Shared, pin: &IdentityPublicKey) {
@@ -791,7 +788,7 @@ async fn add_device_over_ssh(
         ssh: Some(binding),
     });
     peer.source = RouteSource::Owner;
-    let already = store_device(shared, peer).map_err(|e| stored_error(id, &e))?;
+    let already = store_device(shared, peer).map_err(|e| state_error(id, e))?;
     bound.keep();
     device_added(shared, &pin);
     tried.keep(shared);

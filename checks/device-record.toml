@@ -122,6 +122,7 @@ control = [
   { name = "late-removal-takes-new-grant", breaks = "a removal that finishes late takes the new pairing along", env = { RUSTFLAGS = '--cfg mousse_control="late-removal-takes-new-grant"' } },
   { name = "end-closes-pairing", breaks = "a device that hears of the end while the two pair again closes the new pairing with the old one", env = { RUSTFLAGS = '--cfg mousse_control="end-closes-pairing"' } },
   { name = "dials-over-pairing", breaks = "a call to the device takes the place of the pairing under way", env = { RUSTFLAGS = '--cfg mousse_control="dials-over-pairing"' } },
+  { name = "late-add-lifts-block", breaks = "a pairing back from before a block lifts it", env = { RUSTFLAGS = '--cfg mousse_control="late-add-lifts-block"' } },
 ]
 
 [[check]]
