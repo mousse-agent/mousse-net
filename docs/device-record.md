@@ -39,14 +39,19 @@ account.
 both directions follow them, whatever the save answered:
 
 - A save that failed before the new content was in place changed nothing.
-  The request answers `store_failed`.
+  The request answers `store_failed`, and connections and dials under way
+  go on.
 - One that failed after that (making it durable failed) is in the file. The
   request answers `store_failed` as well, and what it narrows holds at
   once: the connections of both directions close and dials under way end.
 - Once an unpair is written down, nothing it ends waits for a later save.
   Its connections close and its grant goes also when no more can be saved.
+  It stays written down until the grant table without the grant is on disk,
+  and until then every try answers `store_failed`.
 - Forgetting a device counts past every pairing with it that is saved and
   not in its record yet, so finishing one after a stop brings nothing back.
+  While one of those files can't be read, forgetting answers `store_failed`
+  and changes nothing: it could still be read after a restart.
 
 A stored file names its format in `version`. A later format gets a new
 number and must read the earlier ones. A file with a version this build does not know

@@ -163,6 +163,9 @@ impl CodeEntry for NoCode {
 /// Candidates that arrive while a search runs (a browse).
 pub type LaterCandidates = Pin<Box<dyn Future<Output = Vec<LocalRoute>> + Send>>;
 
+/// Whether a candidate may be used at this moment.
+pub type StillAllowed = Arc<dyn Fn(&LocalRoute) -> bool + Send + Sync>;
+
 /// What one search dials (Phase 1b §1.4).
 #[derive(Default)]
 pub struct Search {
@@ -176,6 +179,9 @@ pub struct Search {
     /// The ways the device may be reached on (its one list, for both
     /// directions); `None`: every way. A name counts once it is resolved.
     pub ways: Option<WaySet>,
+    /// Asked right before a candidate is tried: whether it may still be
+    /// used. `None`: every candidate may, as when the search was built.
+    pub still: Option<StillAllowed>,
 }
 
 impl Search {
@@ -642,7 +648,7 @@ fn way_on(ways: Option<WaySet>, way: Way) -> bool {
 /// control (`route-refusal-ends-search`): the refusal ends the search.
 fn after_refusal(
     policy: &AddrPolicy,
-    (given, ways): (Vec<LocalRoute>, Option<WaySet>),
+    (given, ways, still): (Vec<LocalRoute>, Option<WaySet>, Option<StillAllowed>),
     taken: &[LocalRoute],
     reached: &Reached,
     later: Option<LaterCandidates>,
@@ -685,6 +691,7 @@ fn after_refusal(
         candidates,
         later,
         ways,
+        still,
     })
 }
 
@@ -1471,7 +1478,7 @@ where
         let mut refused_ways: Vec<Way> = Vec::new();
         loop {
             let gen = self.route_generation(&pin);
-            let given = (search.candidates.clone(), search.ways);
+            let given = (search.candidates.clone(), search.ways, search.still.clone());
             let (passed, reached, taken, later) = match self.race_step1(search, pin).await {
                 Ok(raced) => raced,
                 // The most telling of the refused ways and this round's
@@ -1519,7 +1526,7 @@ where
         // Every way refused so far: a later round never dials one again.
         let mut refused_ways: Vec<Way> = Vec::new();
         loop {
-            let given = (search.candidates.clone(), search.ways);
+            let given = (search.candidates.clone(), search.ways, search.still.clone());
             let mut tried = None;
             let (passed, reached, taken, later) =
                 match self.race_step1_tried(search, pin, &mut tried).await {
@@ -1671,7 +1678,7 @@ where
         // Every way refused so far: a later round never dials one again.
         let mut refused_ways: Vec<Way> = Vec::new();
         loop {
-            let given = (search.candidates.clone(), search.ways);
+            let given = (search.candidates.clone(), search.ways, search.still.clone());
             let (passed, reached, taken, later) = match self.race_step1(search, pin).await {
                 Ok(raced) => raced,
                 // The most telling of the refused ways and this round's
@@ -1736,6 +1743,7 @@ where
             candidates,
             mut later,
             ways,
+            still,
         } = search;
         let reserved = usize::try_from(io.dial_lan_reserved())
             .unwrap_or(0)
@@ -1882,6 +1890,10 @@ where
                     let Some((route, targets)) = queues[t].pop_front() else {
                         break;
                     };
+                    // It may have waited here for a whole try of another.
+                    if still.as_ref().is_some_and(|still| !still(&route)) {
+                        continue;
+                    }
                     let within = dialing.opener.within(route.kind());
                     let d = dialing.clone();
                     let handle = tries.spawn(async move {

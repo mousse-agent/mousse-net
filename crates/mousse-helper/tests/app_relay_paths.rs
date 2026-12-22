@@ -913,17 +913,141 @@ fn no_more_lan_tries(fx: &Fx, why: &str) {
 }
 
 /// The owner removes the LAN route while B tries it again: it is not
-/// dialled any more, also when only half of the removal could be saved.
+/// dialled any more, also when saving the removal failed late.
 #[test]
 fn a_removed_lan_route_is_not_tried_again_behind_a_silent_relay() {
     let mut fx = away_behind_a_silent_relay("rf9", &[QUICK_TRIES]);
-    std::fs::write(&fx.peers_save_fails, b"").unwrap();
+    std::fs::write(&fx.peers_save_fails, b"late").unwrap();
     let removed = fx.b.request(
         "peer.route.remove",
         json!({"identity": fx.a.identity, "destination": fx.proxy.route}),
     );
     assert_eq!(removed["error"], "store_failed", "{removed}");
     no_more_lan_tries(&fx, "after its removal");
+}
+
+/// A removal whose save failed before anything was written changed nothing:
+/// the dial under way goes on, and takes the LAN once it is back, long
+/// before the relay's limit.
+#[test]
+fn a_change_that_was_not_saved_leaves_the_dial_under_way() {
+    let mut fx = away_behind_a_silent_relay("rf18", &[QUICK_TRIES]);
+    std::fs::write(&fx.peers_save_fails, b"fail").unwrap();
+    let a_id = fx.a.identity.clone();
+    for (op, fields) in [
+        (
+            "peer.set_ways",
+            json!({"identity": a_id, "ways": ["relay"]}),
+        ),
+        (
+            "peer.route.remove",
+            json!({"identity": a_id, "destination": fx.proxy.route}),
+        ),
+    ] {
+        let reply = fx.b.request(op, fields);
+        assert_eq!(reply["error"], "store_failed", "{op}: {reply}");
+    }
+    std::fs::remove_file(&fx.peers_save_fails).unwrap();
+    fx.proxy.restore();
+    let start = Instant::now();
+    let up = nth_up(&fx.b, 0);
+    assert_eq!(up["route"]["address"], fx.proxy.route.as_str(), "{up}");
+    assert!(start.elapsed() < Duration::from_secs(10), "it was cut off");
+}
+
+/// Addresses are tried one at a time, and one of them is removed while it
+/// waits for its turn behind another: it is not called any more.
+#[test]
+fn a_route_removed_while_it_waits_its_turn_is_not_called() {
+    let mut fx = setup_case(
+        "rf19",
+        Case {
+            b_env: vec![
+                RELAY_STALLS,
+                ("DIAL_PARALLEL", "1"),
+                ("DIAL_TIMEOUT_MS", "1500"),
+            ],
+            ..Case::default()
+        },
+    );
+    let a_id = fx.a.identity.clone();
+    // Two addresses that take a call and never answer it.
+    let dumb = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = u64::from(dumb.local_addr().unwrap().port());
+    let silent = [
+        Proxy::to(port, Duration::ZERO),
+        Proxy::to(port, Duration::ZERO),
+    ];
+    fx.b.call(
+        "peer.add",
+        json!({"identity": a_id, "name": "hostA",
+               "routes": [silent[0].route, silent[1].route]}),
+    );
+    fx.b.kill();
+    fx._relay.cut();
+    fx.proxy.cut();
+    let circuits = fx._relay.connections();
+    fx.restart_b();
+    // The relay holds its circuit; the LAN is tried again beside it.
+    wait_until("the relay's try", || fx._relay.connections() > circuits);
+    let before = [silent[0].tries(), silent[1].tries()];
+    wait_until("the LAN's second try", || {
+        silent.iter().zip(before).all(|(s, n)| s.tries() > n)
+    });
+    // The moment one is called, the other is still waiting.
+    let now = [silent[0].tries(), silent[1].tries()];
+    let first = loop {
+        if let Some(n) = (0..2).find(|n| silent[*n].tries() > now[*n]) {
+            break n;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let other = &silent[1 - first];
+    let calls = other.tries();
+    fx.b.call(
+        "peer.route.remove",
+        json!({"identity": a_id, "destination": other.route}),
+    );
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(other.tries(), calls, "a removed address was called");
+}
+
+/// The relay a device names and direct QUIC are on its list without being
+/// stored: they can be removed however many addresses were removed before.
+#[test]
+fn what_the_list_shows_can_always_be_removed() {
+    let mut fx = setup("rf20", Duration::ZERO, None);
+    let a_id = fx.a.identity.clone();
+    let remove = |fx: &mut Fx, destination: &str| {
+        fx.b.request(
+            "peer.route.remove",
+            json!({"identity": a_id, "destination": destination}),
+        )
+    };
+    let listed = peer_of(&mut fx.b, &a_id)["routes"].clone();
+    let file = std::fs::read_to_string(fx._b_end.dir.join("peers.json")).unwrap();
+    let named: Vec<String> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["destination"].as_str().unwrap().to_owned())
+        .filter(|d| !file.contains(d.as_str()))
+        .collect();
+    assert!(!named.is_empty(), "{listed}");
+    let mut n = 0;
+    let full = loop {
+        let reply = remove(&mut fx, &format!("tcp://10.9.0.{n}:9"));
+        if reply["error"] == "too_many_removed" {
+            break true;
+        }
+        assert_eq!(reply["removed"], true, "{reply}");
+        n += 1;
+    };
+    assert!(full && n > 100, "{n}");
+    for destination in named {
+        let reply = remove(&mut fx, &destination);
+        assert_eq!(reply["removed"], true, "{destination}: {reply}");
+    }
 }
 
 /// The same once the removal is saved.
