@@ -788,7 +788,7 @@ fn a_dial_stops_trying_the_lan_once_the_account_link_ends() {
         ("VIA_RELAY_DIAL_MS", "2000"),
     ]);
     let mut a = ends[0].app_with("hostA", &env, 0, Some(&browse));
-    let hello = a.call("hello", json!({"proto":[1,3],"features":["grant-roles"]}));
+    let hello = a.call("hello", json!({"proto":[1,4],"features":["grant-roles"]}));
     a.identity = hello["identity"].as_str().unwrap().to_owned();
     let mut b = host_with(&fleet, &ends[1], true, false, &[("ACCOUNT_COMPUTERS", "1")]);
     sign_in(&mut a, &fleet);

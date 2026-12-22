@@ -729,14 +729,15 @@ async fn reach_automatic(
 /// which can take many seconds to fail (a relay that never answers), so a
 /// LAN that was away for a moment is used as soon as it is back. Stops
 /// dialling once the owner changed the host's routes (`routes_gen` is their
-/// generation from before the host's record was read): a removed one is never tried. Dials
+/// generation from before the host's record was read): a removed one is
+/// never tried. Leaves out an address where another device answered. Dials
 /// nothing while networking is paused. Ends with a path or the host's own
 /// refusal, never because the LAN stays silent; a failure that tells more
 /// than those before it is left in `found` for the dial to report.
 async fn lan_returns(
     shared: &Shared,
     pin: IdentityPublicKey,
-    lan: Vec<LocalRoute>,
+    mut lan: Vec<LocalRoute>,
     routes_gen: u64,
     found: &mut Option<NetError>,
 ) -> Result<(Connection, Via), NetError> {
@@ -748,7 +749,18 @@ async fn lan_returns(
         if shared.removal.is_paused() {
             continue;
         }
-        match shared.caller.search(Search::of(lan.clone()), pin).await {
+        // An address where another device answered is not called again.
+        let Ok(record) = find_peer(shared, &pin) else {
+            return std::future::pending().await;
+        };
+        let out = failures::left_out(shared, &record, &pin);
+        lan.retain(|route| !out.contains(&route.uri()));
+        if lan.is_empty() {
+            return std::future::pending().await;
+        }
+        let mut search = Search::of(lan.clone());
+        search.failed = Some(failures::watch(shared, &record, pin));
+        match shared.caller.search(search, pin).await {
             Ok((conn, used)) => return Ok((conn, Via::Local(used))),
             Err(e) if super::relay::host_refused(&e) => return Err(e),
             Err(e) => {

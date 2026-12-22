@@ -53,6 +53,8 @@ struct Proxy {
     socks: Arc<Mutex<Vec<TcpStream>>>,
     /// Connections made to it, those it cut at once included.
     tries: Arc<AtomicUsize>,
+    /// The port it leads to.
+    port: Arc<AtomicUsize>,
 }
 
 impl Proxy {
@@ -62,14 +64,18 @@ impl Proxy {
         let cut = Arc::new(AtomicBool::new(false));
         let socks = Arc::new(Mutex::new(Vec::new()));
         let tries = Arc::new(AtomicUsize::new(0));
+        let port = Arc::new(AtomicUsize::new(port as usize));
         let (gone, kept, count) = (cut.clone(), socks.clone(), tries.clone());
+        let to = port.clone();
         std::thread::spawn(move || {
             for inbound in listener.incoming().flatten() {
                 count.fetch_add(1, Ordering::SeqCst);
                 if gone.load(Ordering::SeqCst) {
                     continue;
                 }
-                let Ok(outbound) = TcpStream::connect(("127.0.0.1", port as u16)) else {
+                let Ok(outbound) =
+                    TcpStream::connect(("127.0.0.1", to.load(Ordering::SeqCst) as u16))
+                else {
                     continue;
                 };
                 let _ = inbound.set_nodelay(true);
@@ -91,6 +97,7 @@ impl Proxy {
             cut,
             socks,
             tries,
+            port,
         }
     }
 
@@ -925,6 +932,26 @@ fn a_lan_route_removed_for_good_is_not_tried_again_behind_a_silent_relay() {
         json!({"identity": fx.a.identity, "destination": fx.proxy.route}),
     );
     no_more_lan_tries(&fx, "after its removal");
+}
+
+/// The address answers again while B tries it, and it is another device's
+/// now: B says so, and does not call it again.
+#[test]
+fn a_lan_that_returns_as_another_device_is_not_tried_again() {
+    let mut fx = away_behind_a_silent_relay("rf15", &[QUICK_TRIES]);
+    let other_end = Endpoint::init("rf15x");
+    let mut other = other_end.app("hostX", &FAST);
+    let port = other.hello()["port"].as_u64().unwrap();
+    fx.proxy.port.store(port as usize, Ordering::SeqCst);
+    fx.proxy.restore();
+    let (a_id, route) = (fx.a.identity.clone(), fx.proxy.route.clone());
+    wait_until("B says another device answers there", || {
+        routes_in_use(&mut fx.b, &a_id).iter().any(|r| {
+            r["destination"] == route.as_str() && r["last_error"]["code"] == "pin_mismatch"
+        })
+    });
+    no_more_lan_tries(&fx, "though another device answers there");
+    assert!(outs(&fx.b).is_empty(), "{:?}", outs(&fx.b));
 }
 
 /// The owner turns the LAN off for A while B tries it again: it is not
