@@ -896,6 +896,53 @@ fn a_removed_lan_route_is_not_tried_again_behind_a_silent_relay() {
     no_more_lan_tries(&fx, "after its removal");
 }
 
+/// The owner replaces A's address while a dial that read the old one is on
+/// its first way, the preferred relay: that dial may try the old address
+/// once, and does not go on trying it.
+#[test]
+fn an_address_replaced_during_a_dial_is_not_tried_again_and_again() {
+    let mut fx = setup_case(
+        "rf11",
+        Case {
+            relay_silent: true,
+            direct_cut: true,
+            b_env: vec![("VIA_RELAY_DIAL_MS", "3000"), QUICK_TRIES],
+            ..Case::default()
+        },
+    );
+    let a_id = fx.a.identity.clone();
+    fx.b.call(
+        "path.preference",
+        json!({
+            "identity": a_id,
+            "preference": {"way": "relay", "destination": fx._relay.destination()},
+        }),
+    );
+    // The next dial starts with the preferred relay.
+    let failed = fx.b.events("dial.failed").len();
+    wait_until("the dial before the preference to end", || {
+        fx.b.events("dial.failed").len() > failed
+    });
+    let circuits = fx._relay.connections();
+    wait_until("the preferred relay's try", || {
+        fx._relay.connections() > circuits
+    });
+    let old = fx.proxy.tries();
+    let failed = fx.b.events("dial.failed").len();
+    let elsewhere = Proxy::to(1, Duration::ZERO);
+    elsewhere.cut();
+    fx.b.call(
+        "peer.addresses.set",
+        json!({"identity": a_id, "routes": [elsewhere.route]}),
+    );
+    wait_until("that dial to end", || {
+        fx.b.events("dial.failed").len() > failed
+    });
+    let again = fx.proxy.tries() - old;
+    assert!(again <= 1, "the replaced address was dialled {again} times");
+    wait_until("the new address dialled", || elsewhere.tries() > 0);
+}
+
 /// A removal that cannot be saved pauses networking: B dials nothing while
 /// it lasts.
 #[test]

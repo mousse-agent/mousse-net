@@ -606,10 +606,13 @@ pub(super) fn current_outbound(shared: &Shared, pin: &IdentityPublicKey) -> Opti
 /// directory slot was read (a moved relay, Phase 4 §B.12). Ways backing
 /// off after a failure are skipped while another is due. A refusal by the
 /// host itself ends it. While the relay is tried, a LAN that failed just
-/// before is tried again ([`lan_returns`]).
+/// before is tried again ([`lan_returns`]). `routes_gen` is the caller's
+/// route generation from before `record` was read, so a change of the
+/// routes since then shows.
 pub(super) async fn reach(
     shared: &Shared,
     record: &PeerRecord,
+    routes_gen: u64,
 ) -> Result<(Connection, Via), NetError> {
     let pin = record.pin()?;
     let relay_first = shared.select.take_relay_recovery(&pin);
@@ -623,7 +626,7 @@ pub(super) async fn reach(
             Err(error) => chosen = Some(error),
         }
     }
-    let reached = match reach_automatic(shared, record, pin, relay_first).await {
+    let reached = match reach_automatic(shared, record, pin, routes_gen, relay_first).await {
         Err(e) if !super::relay::host_refused(&e) => Err(NetError::more_telling(chosen, e)),
         other => other,
     };
@@ -639,6 +642,7 @@ async fn reach_automatic(
     shared: &Shared,
     record: &PeerRecord,
     pin: IdentityPublicKey,
+    routes_gen: u64,
     relay_first: bool,
 ) -> Result<(Connection, Via), NetError> {
     let mut read_slot = false;
@@ -650,7 +654,6 @@ async fn reach_automatic(
     // The host's LAN routes were tried in this dial and none answered.
     let mut lan_silent = false;
     loop {
-        let routes_gen = shared.caller.route_generation(&pin);
         let local = local_search(shared, record, &pin);
         let lan = super::select::lan_routes(shared, &local);
         let ways = super::select::ways(shared, record, &local);
@@ -747,8 +750,8 @@ async fn reach_automatic(
 /// `KEEP_RETRY_FIRST_MS` apart, until one answers: runs beside a relay try,
 /// which can take many seconds to fail (a relay that never answers), so a
 /// LAN that was away for a moment is used as soon as it is back. Stops
-/// dialling once the owner changed the host's routes (`routes_gen` is the
-/// generation `lan` was read at): a removed one is never tried. Dials
+/// dialling once the owner changed the host's routes (`routes_gen` is their
+/// generation from before the host's record was read): a removed one is never tried. Dials
 /// nothing while networking is paused. Ends with a path or the host's own
 /// refusal, never because the LAN stays silent; a failure that tells more
 /// than those before it is left in `found` for the dial to report.
@@ -945,13 +948,10 @@ async fn move_off(shared: Arc<Shared>, pin: IdentityPublicKey, destination: Stri
             }
         }
     };
-    let fence = (
-        gen,
-        super::RouteFence::Search(shared.caller.route_generation(&pin)),
-        shared.net_gen(),
-    );
+    let routes_gen = shared.caller.route_generation(&pin);
+    let fence = (gen, super::RouteFence::Search(routes_gen), shared.net_gen());
     let moved = match find_peer(&shared, &pin) {
-        Ok(record) => match reach(&shared, &record).await {
+        Ok(record) => match reach(&shared, &record, routes_gen).await {
             Ok((conn, via)) => {
                 let from = current_outbound(&shared, &pin);
                 publish_reached(&shared, &record, from, fence, conn, via)
@@ -1423,6 +1423,7 @@ pub async fn dial(
         super::RouteFence::KeeperDial(route_gen)
     };
     let fence = (gen, routes, shared.net_gen());
+    let routes_gen = shared.caller.route_generation(&pin);
     let record = find_peer(shared, &pin)?;
     if super::path_choice::preference(shared, &pin).is_none() {
         if let Some(conn) = live_tunnel(shared, &pin) {
@@ -1445,7 +1446,7 @@ pub async fn dial(
             });
     };
     let from = current_outbound(shared, &pin);
-    let reached = reach(shared, &record).await;
+    let reached = reach(shared, &record, routes_gen).await;
     shared
         .keep
         .note_end(pin, reached.as_ref().err().map(Failure::of));
