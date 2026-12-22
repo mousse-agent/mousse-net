@@ -62,8 +62,8 @@ mousse_net_core::define_limits! {
         streams_per_connection = "STREAMS_PER_CONNECTION": 32, [1, 1_024];
         /// Streams all connections of one endpoint (one helper) may have open together, both directions counted; a peer's open beyond it is refused with REFUSED_STREAM.
         streams_per_endpoint = "STREAMS_PER_ENDPOINT": 128, [1, 1_024];
-        /// Engine streams (labels starting `mousse-`) per connection, counted apart from the two caps above so they never take the app's places (tighten only).
-        engine_streams_per_connection = "OWN_STREAMS_PER_CONNECTION": 4, [1, 4];
+        /// Engine streams (labels starting `mousse-`) per connection, counted apart from the two caps above so they never take the app's places (tighten only). As many as a connection can need at once: one refused is not opened again.
+        engine_streams_per_connection = "OWN_STREAMS_PER_CONNECTION": 8, [1, 8];
         /// The app's control streams (label `mousse.hello`: its hello, pairing back and reverse access, open as long as the connection) per connection, counted apart from the app's caps so a connection's own hello never takes a call's place, and never taking the app's; a peer's open beyond it is refused with REFUSED_STREAM (tighten only).
         control_streams_per_connection = "CONTROL_STREAMS_PER_CONNECTION": 4, [1, 4];
         /// Bot streams (labels `mousse.botsub`, `mousse.botrpc`, `mousse.botview`) per connection, counted apart from the app's caps so thread streams never take their places, and never taking the app's; a peer's open beyond it is refused with REFUSED_STREAM. At most STREAMS_PER_CONNECTION's default, so a connection queues at most twice its app streams' initial credit.
@@ -320,14 +320,14 @@ mod tests {
         assert!(Limits::DEFAULT
             .with_overrides(&[("MAX_PEER_STREAMS", 1)])
             .is_ok());
-        // 1 024 app + 16 bot + 4 control + 4 engine places can't fit 1 024.
+        // 1 024 app + 16 bot + 4 control + 8 engine places can't fit 1 024.
         assert!(matches!(
             Limits::DEFAULT.with_overrides(&[("STREAMS_PER_CONNECTION", 1_024)]),
             Err(LimitError::Conflict(_))
         ));
         assert!(Limits::DEFAULT
             .with_overrides(&[
-                ("STREAMS_PER_CONNECTION", 1_000),
+                ("STREAMS_PER_CONNECTION", 996),
                 ("BOT_STREAMS_PER_CONNECTION", 16),
             ])
             .is_ok());

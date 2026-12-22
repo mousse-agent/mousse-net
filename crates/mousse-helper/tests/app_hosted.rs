@@ -11,6 +11,8 @@
 //! The check cell `phase4.helper-plus` runs these with the rest of the
 //! Plus client's tests (`cargo test -p mousse-helper plus`).
 
+#[path = "common/account_device.rs"]
+mod account_device;
 mod common;
 #[path = "common/hosted.rs"]
 mod hosted;
@@ -20,8 +22,10 @@ mod test_issuer_standin;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use account_device::device;
 use common::*;
 use hosted::Fleet;
+use mousse_net_core::account::AccountKind;
 use serde_json::{json, Value};
 
 /// These tests pin relay-route behaviour (which route a session uses, its
@@ -412,6 +416,85 @@ fn plus_hosted_mousse_relay_routes_show_no_address_and_ops_take_the_key() {
     let on = add_route(&mut b, &host, key.as_str());
     assert_eq!(on["destination"], key.as_str(), "{on}");
     wait_relay_route(&mut b, &host, &key);
+}
+
+/// A way to `target` on which everything arrives `delay` late.
+fn far_away(target: &str, delay: Duration) -> String {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let route = format!("tcp://{}", listener.local_addr().unwrap());
+    let target = target.trim_start_matches("tcp://").to_owned();
+    let pump = move |mut from: TcpStream, mut to: TcpStream| {
+        let (late, due) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
+        std::thread::spawn(move || {
+            for (at, bytes) in due {
+                std::thread::sleep(at.saturating_duration_since(Instant::now()));
+                if to.write_all(&bytes).is_err() {
+                    break;
+                }
+            }
+            let _ = to.shutdown(Shutdown::Both);
+        });
+        std::thread::spawn(move || {
+            let mut buf = [0; 16_384];
+            while let Ok(n) = from.read(&mut buf) {
+                if n == 0
+                    || late
+                        .send((Instant::now() + delay, buf[..n].to_vec()))
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    };
+    std::thread::spawn(move || {
+        for near in listener.incoming().flatten() {
+            let Ok(far) = TcpStream::connect(&target) else {
+                continue;
+            };
+            pump(near.try_clone().unwrap(), far.try_clone().unwrap());
+            pump(far, near);
+        }
+    });
+    route
+}
+
+/// Two computers of one account that are paired as well have the most to
+/// say when they connect: the caller key, the list of the account's devices
+/// from each, the grants and the manifest. When a phone signs in just then and
+/// the way is slow, all of it is out at once. None of it is refused: what is
+/// refused is not said again.
+#[test]
+fn everything_said_as_two_computers_connect_gets_through_on_a_slow_way() {
+    let fleet = Fleet::start(1);
+    let (a_end, b_end) = (Endpoint::init("slowa"), Endpoint::init("slowb"));
+    let mut a = funded_host(&fleet, &a_end, &[], &[]);
+    let mut b = app(&b_end, "peerB", &fleet.plus.url(), false, &[]);
+    link(&mut b, &fleet);
+    let (a_id, b_id) = (a.identity.clone(), b.identity.clone());
+    for (app, other) in [(&mut a, &b_id), (&mut b, &a_id)] {
+        let start = Instant::now();
+        loop {
+            let list = app.call("account.devices", json!({}));
+            let mut members = list["members"].as_array().into_iter().flatten();
+            if members.any(|m| m["identity"] == *other) {
+                break;
+            }
+            assert!(start.elapsed() < WAIT, "not on the other's list: {list}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let way = far_away(&route_of(&mut a), Duration::from_millis(500));
+    trust(&mut a, &mut b, &[&way]);
+    b.event("conn.up", |m| m["dir"] == "out" && m["identity"] == a_id);
+    device(&fleet.plus, AccountKind::ClientApp);
+    wait_sequence_above(&mut b, &a_id, 0);
+    std::thread::sleep(Duration::from_secs(2));
+    for log in [a_end.log(), b_end.log()] {
+        assert!(!log.contains("stream refused"), "{log}");
+    }
 }
 
 /// Plus-hosted relays track separate interactive and bulk leases, so a

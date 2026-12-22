@@ -949,14 +949,14 @@ An unknown error code in `RESET` or `GOAWAY` is not a frame error; treat it as
   `OPEN` is answered with `RESET REFUSED_STREAM`; the connection stays up.
 - A side may keep fewer, counting its own streams too (the reference
   implementation keeps 32 per connection and 128 per endpoint, to bound
-  its receive credit. Its engine streams have 4 places per
+  its receive credit. Its engine streams have 8 places per
   connection of their own, its application's control streams
   (`mousse.hello`, open as long as the connection) 4 per connection, and
   its application's bot streams 16 per connection and 64 per endpoint,
   each counted apart from the 32 and the 128 and from each other, so none
   waits behind the rest or takes their places. Its limit on streams
-  opened by its peer covers all 56 places. The default receive budget is
-  56 initial windows, or 14 MiB). It
+  opened by its peer covers all 60 places. The default receive budget is
+  60 initial windows, or 15 MiB). It
   answers an `OPEN` past its own
   limit the same way: `RESET REFUSED_STREAM`, connection up. A sender that
   gets `REFUSED_STREAM` may open the stream again once one of its streams
