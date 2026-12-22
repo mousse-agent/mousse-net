@@ -21,10 +21,12 @@
 //! [`DialError::AwaitingApproval`]. The app shows "Waiting for Allow on
 //! <computer>" and dials again later; nothing else is wrong.
 //!
-//! A [`ComputerAccess`] stays tied to its client: once a sync no longer
-//! names the computer, fails closed, or the list runs out, it dials no
-//! more ([`ComputerAccess::usable`]). Connections it made before that are
-//! the app's to close.
+//! A [`ComputerAccess`] stays tied to its client: once a newer list no
+//! longer names the computer or this device, or this device is signed out,
+//! it dials no more ([`ComputerAccess::usable`]). Connections it made
+//! before that are the app's to close. A list Plus did not renew, or an
+//! answer that does not check out, ends nothing: an outage never cuts a
+//! device off (§5.3).
 //!
 //! The reason codes of the [`Failure::Local`] errors here: `account_state`
 //! (this link's state was lost, or Plus named another account for it: link
@@ -82,6 +84,9 @@ const FILE_VERSION: u32 = 1;
 fn lost() -> Failure {
     Failure::local("account_state", "account state lost: link Plus again")
 }
+
+/// The error once a newer list leaves this device out.
+const NOT_ON_ACCOUNT: &str = "this device is not on the account";
 
 /// Why a sync stopped: the Plus link moved on while it ran.
 fn moved() -> Failure {
@@ -374,10 +379,10 @@ impl Latest {
         self.view.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// The time left for using `computer`'s statement: an error once the
-    /// last list no longer names the computer with it (gone, or listed
-    /// again with new keys) or has run out.
-    fn left_for(&self, computer: &MemberStatement) -> Result<Duration, DialError> {
+    /// Whether `computer`'s statement still counts: an error once the last
+    /// list no longer names the computer with it (gone, or listed again
+    /// with new keys). How old the list is does not matter.
+    fn names(&self, computer: &MemberStatement) -> Result<(), DialError> {
         let view = self.view.lock().unwrap_or_else(|e| e.into_inner());
         let Some(view) = view.as_ref() else {
             return Err(DialError::NotListed);
@@ -389,11 +394,14 @@ impl Latest {
         {
             return Err(DialError::NotListed);
         }
-        let now = self.clock.now();
-        if now >= view.not_after {
-            return Err(DialError::Expired);
+        // Must-fail control (tests only): a list Plus did not renew in time
+        // cuts this device off.
+        if cfg!(mousse_control = "account-client-outage-cuts-off")
+            && self.clock.now() >= view.not_after
+        {
+            return Err(DialError::NotListed);
         }
-        Ok(Duration::from_secs(view.not_after.0 - now.0))
+        Ok(())
     }
 }
 
@@ -404,7 +412,8 @@ pub struct AccountView {
     pub account: AccountId,
     /// The list's order.
     pub order: Order,
-    /// When it stops counting: no computer of it is to be used after.
+    /// Until when Plus vouches for it. Its computers stay usable after
+    /// that, until a newer list says otherwise.
     pub not_after: UnixTime,
     /// This device's statement, as the list names it.
     pub me: MemberStatement,
@@ -571,19 +580,17 @@ impl AccountClient {
                     .collect();
                 let _ = self.update(|f| f.manifests.retain(|m| listed.contains(&m.computer)));
             }
-            // Fails closed: the list, the key or the link no longer holds
-            // (signed out: unlinked, or the account closed).
-            Err(e) if e.is_signed_out() || matches!(e, Failure::Bad(_)) => self.latest.set(None),
+            // Signed out (unlinked, or the account closed), another link, or
+            // a newer list without this device: nothing holds any more.
             Err(e)
-                if matches!(
-                    e.local_code(),
-                    Some("account_state" | "account_key" | "link_moved")
-                ) =>
+                if e.is_signed_out()
+                    || matches!(e, Failure::Bad(why) if why == NOT_ON_ACCOUNT)
+                    || matches!(e.local_code(), Some("account_state" | "link_moved")) =>
             {
                 self.latest.set(None)
             }
-            // Plus out of reach, or a local write: the last list holds
-            // until it runs out.
+            // Plus out of reach, an answer that does not check out, or a
+            // local write: the last list holds.
             Err(_) => {}
         }
         result
@@ -728,7 +735,7 @@ impl AccountClient {
                     f.statement = None;
                     f.request = None;
                 })?;
-                Err(Failure::Bad("this device is not on the account".into()))
+                Err(Failure::Bad(NOT_ON_ACCOUNT.into()))
             }
             Err(e) => Err(Failure::Bad(format!("device list refused: {e}"))),
         }
@@ -806,9 +813,8 @@ impl AccountClient {
     /// directory slot read, and the manifest in it checked as signed by
     /// it, not past its `expires_at` and never older than one already taken
     /// from it. The routes and the relay caller key it gives are in the
-    /// returned [`ComputerAccess`]. Nothing once the list has run out, or
-    /// if a sync meanwhile no longer names the computer with the same
-    /// statement.
+    /// returned [`ComputerAccess`]. Nothing if a sync meanwhile no longer
+    /// names the computer with the same statement.
     pub async fn computer(&self, computer: &IdentityPublicKey) -> Result<ComputerAccess, Failure> {
         let bad = |e: DialError| Failure::Bad(e.to_string());
         let view = self.latest.view().ok_or(bad(DialError::NotListed))?;
@@ -818,7 +824,7 @@ impl AccountClient {
             .find(|c| c.statement.identity == *computer)
             .map(|c| c.statement.clone())
             .ok_or_else(|| Failure::Bad("not a computer on the account".into()))?;
-        self.latest.left_for(&statement).map_err(bad)?;
+        self.latest.names(&statement).map_err(bad)?;
         let secret = pair_secret(&self.agreement, &view.me, &statement)
             .map_err(|e| Failure::Bad(format!("pair secret: {e:?}")))?;
         let got = self
@@ -849,8 +855,8 @@ impl AccountClient {
             .find(|m| m.computer == key)
             .map(|m| m.sequence);
         check_slot(seen, &manifest, self.clock.now()).map_err(Failure::Bad)?;
-        // Still the computer's current statement, and the list still runs.
-        self.latest.left_for(&statement).map_err(bad)?;
+        // Still the computer's current statement.
+        self.latest.names(&statement).map_err(bad)?;
         let sequence = manifest.sequence;
         self.update(
             |f| match f.manifests.iter_mut().find(|m| m.computer == key) {
@@ -866,7 +872,6 @@ impl AccountClient {
             statement,
             manifest,
             caller: RelayClientKey::new(caller_key(&secret)),
-            not_after: view.not_after,
             latest: self.latest.clone(),
         })
     }
@@ -882,7 +887,6 @@ pub struct ComputerAccess {
     statement: MemberStatement,
     manifest: Manifest,
     caller: RelayClientKey,
-    not_after: UnixTime,
     latest: Arc<Latest>,
 }
 
@@ -937,8 +941,6 @@ pub enum DialError {
     /// `not_listed`: the last sync no longer names the computer, or failed
     /// closed. Sync again; access is gone until a list names it.
     NotListed,
-    /// `expired`: the device list ran out. Sync again.
-    Expired,
     /// `timeout`: the time given ran out first.
     Timeout,
     /// `failed`: anything else (the computer's TLS did not match its pin,
@@ -961,7 +963,6 @@ impl DialError {
             Self::UpdateNeeded => "update_needed",
             Self::Unreachable(_) => "unreachable",
             Self::NotListed => "not_listed",
-            Self::Expired => "expired",
             Self::Timeout => "timeout",
             Self::Failed(_) => "failed",
         }
@@ -1049,27 +1050,12 @@ impl ComputerAccess {
         &self.caller
     }
 
-    /// When the list this came from runs out: not to be used after.
-    pub fn not_after(&self) -> UnixTime {
-        self.not_after
-    }
-
-    /// Whether this may still be used: the last sync names the computer
-    /// and neither its list nor the one this came from has run out. Apps
-    /// that dial with [`ComputerAccess::routes`] and
+    /// Whether this may still be used: the last list names the computer.
+    /// Apps that dial with [`ComputerAccess::routes`] and
     /// [`ComputerAccess::caller_key`] check it before every dial and drop
     /// this once it fails.
     pub fn usable(&self) -> Result<(), DialError> {
-        self.left().map(|_| ())
-    }
-
-    fn left(&self) -> Result<Duration, DialError> {
-        let left = self.latest.left_for(&self.statement)?;
-        let now = self.latest.clock.now();
-        if now >= self.not_after {
-            return Err(DialError::Expired);
-        }
-        Ok(left.min(Duration::from_secs(self.not_after.0 - now.0)))
+        self.latest.names(&self.statement)
     }
 
     /// The computer's relay routes, from its manifest.
@@ -1099,8 +1085,8 @@ impl ComputerAccess {
         caller: &Caller,
         within: Duration,
     ) -> Result<Connection, DialError> {
-        let left = self.left()?;
-        let deadline = tokio::time::Instant::now() + within.min(left);
+        self.usable()?;
+        let deadline = tokio::time::Instant::now() + within;
         let budget = |now: tokio::time::Instant| deadline.saturating_duration_since(now);
         let mut targets = dialer
             .targets(
@@ -1411,7 +1397,6 @@ mod tests {
                 "failed",
             ),
             (DialError::NotListed, "not_listed"),
-            (DialError::Expired, "expired"),
         ];
         for (outcome, word) in cases {
             assert_eq!(outcome.word(), word, "{outcome:?}");
@@ -1467,8 +1452,8 @@ mod tests {
     }
 
     /// Access follows the last sync: a computer it no longer names, one it
-    /// names again with new keys (a new link), a sync that failed closed
-    /// and a list that ran out all stop it.
+    /// names again with new keys (a new link) and the end of the link stop
+    /// it; a list Plus did not renew in time does not.
     #[test]
     fn access_follows_the_last_sync() {
         use mousse_net_core::identity::SoftwareKey;
@@ -1484,11 +1469,11 @@ mod tests {
         );
         let desk = statement(&desk_key, 1, AccountKind::Computer);
         let other = statement(&other_key, 2, AccountKind::Computer);
-        assert_eq!(latest.left_for(&desk), Err(DialError::NotListed));
+        assert_eq!(latest.names(&desk), Err(DialError::NotListed));
         let until = UnixTime(clock.now().0 + 60);
         latest.set(Some(view_of(&[&desk], until)));
-        assert!(latest.left_for(&desk).is_ok());
-        assert_eq!(latest.left_for(&other), Err(DialError::NotListed));
+        assert!(latest.names(&desk).is_ok());
+        assert_eq!(latest.names(&other), Err(DialError::NotListed));
         // The same statement posted again later (only `issued_at` moves)
         // gives the same pair material: still current.
         let reposted = MemberStatement {
@@ -1496,17 +1481,18 @@ mod tests {
             ..desk.clone()
         };
         latest.set(Some(view_of(&[&reposted], until)));
-        assert!(latest.left_for(&desk).is_ok());
+        assert!(latest.names(&desk).is_ok());
         // The computer linked again: same identity, new endpoint and keys.
         // Access derived from the old statement stops.
         let relinked = statement(&desk_key, 3, AccountKind::Computer);
         latest.set(Some(view_of(&[&relinked], until)));
-        assert_eq!(latest.left_for(&desk), Err(DialError::NotListed));
-        assert!(latest.left_for(&relinked).is_ok());
+        assert_eq!(latest.names(&desk), Err(DialError::NotListed));
+        assert!(latest.names(&relinked).is_ok());
+        // Control `account-client-outage-cuts-off` ends it here.
         clock.advance(61);
-        assert_eq!(latest.left_for(&relinked), Err(DialError::Expired));
+        assert!(latest.names(&relinked).is_ok());
         latest.set(None);
-        assert_eq!(latest.left_for(&relinked), Err(DialError::NotListed));
+        assert_eq!(latest.names(&relinked), Err(DialError::NotListed));
     }
 
     /// A slot's manifest counts only before its `expires_at`, and never

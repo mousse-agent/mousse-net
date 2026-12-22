@@ -22,7 +22,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, watch, Notify};
 
 use crate::peers::Peers;
-use crate::plus::Plus;
+use crate::plus::{list_share, Plus};
 use crate::revoke::Removal;
 
 /// The prefix of engine-owned stream labels.
@@ -233,7 +233,12 @@ impl Engine {
     /// An inbound connection is live. `opened` turns true once the caller
     /// has opened a stream (a host opens none before that).
     pub fn on_inbound(self: &Arc<Self>, conn: Arc<Connection>, opened: watch::Receiver<bool>) {
-        tokio::spawn(removals::publish_grants(self.clone(), conn, opened));
+        tokio::spawn(removals::publish_grants(
+            self.clone(),
+            conn.clone(),
+            opened.clone(),
+        ));
+        tokio::spawn(list_share::share(self.clone(), conn, Some(opened)));
     }
 
     /// An outbound connection is live: deliver what waits for its host.
@@ -243,7 +248,8 @@ impl Engine {
             list.retain(|w| w.strong_count() > 0);
             list.push(Arc::downgrade(&conn));
         }
-        tokio::spawn(removals::deliver(self.clone(), conn));
+        tokio::spawn(removals::deliver(self.clone(), conn.clone()));
+        tokio::spawn(list_share::share(self.clone(), conn, None));
     }
 
     /// A stream with a `mousse-` label. Handled here or refused.
@@ -253,6 +259,8 @@ impl Engine {
             tokio::spawn(removals::serve_removal(self.clone(), stream));
         } else if !inbound && label == GRANTS_LABEL {
             tokio::spawn(removals::receive_grants(self.clone(), conn, stream));
+        } else if label == list_share::LIST_LABEL {
+            tokio::spawn(list_share::serve(self.clone(), conn, stream));
         } else {
             stream.writer.reset(ErrorCode::RefusedStream);
         }

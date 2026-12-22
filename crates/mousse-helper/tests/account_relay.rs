@@ -108,9 +108,8 @@ fn an_account_phone_gets_a_relay_entry_and_a_slot_and_loses_both_when_unlinked()
     let (manifest, _inbox) = pairmail::split_slot(&plain).unwrap();
     Manifest::open(&Envelope::decode(manifest).unwrap(), &computer.identity).unwrap();
 
-    // On disk: the checkpoint, pin and slot records, never the phones'
-    // signed statements (their pair material comes from the verified list
-    // in memory).
+    // On disk: the checkpoint, pin, the last signed list and slot records,
+    // never a phone's pair material (derived again from the list).
     let saved = std::fs::read_to_string(end.dir.join("account.json")).unwrap();
     let keys: Vec<String> = serde_json::from_str::<serde_json::Map<String, Value>>(&saved)
         .unwrap()
@@ -130,20 +129,19 @@ fn an_account_phone_gets_a_relay_entry_and_a_slot_and_loses_both_when_unlinked()
                 "checkpoint",
                 "key_changed",
                 "lost",
-                "slots"
+                "slots",
+                "kept",
+                "chain"
             ]
             .contains(&key.as_str()),
             "account.json keeps {key:?}: {saved}"
         );
     }
-    for envelope in fleet.plus.account_statements(STANDIN_ACCOUNT) {
-        let m = SignedMember::decode(&envelope).unwrap();
-        if m.statement().kind == AccountKind::ClientApp {
-            assert!(
-                !saved.contains(&mousse_net_io::store::hex(&envelope)),
-                "a phone's statement on disk: {saved}"
-            );
-        }
+    for part in [secret.slot_key(), secret.deposit_token()] {
+        assert!(
+            !saved.contains(&mousse_net_io::store::hex(part.as_slice())),
+            "pair material on disk: {saved}"
+        );
     }
 
     // Dashboard Devices → Unlink: the grant, the relay entry and the slot go.
@@ -851,7 +849,7 @@ fn secret_of(fleet: &Fleet, phone: &Device) -> mousse_net_core::pairmail::PairSe
 }
 
 #[test]
-fn expiry_or_turning_account_access_off_never_deletes_a_slot() {
+fn a_day_without_plus_or_account_access_off_never_deletes_a_slot() {
     let fleet = Fleet::start(1);
     let end = Endpoint::init("account-slot-keep");
     let mut app = host(&fleet, &end, true, true);
@@ -861,12 +859,20 @@ fn expiry_or_turning_account_access_off_never_deletes_a_slot() {
     until("the phone's slot is written", || {
         fleet.plus.slot_ciphertext(slot).is_some()
     });
-    // A day passes on the monotonic clock: the grant ends, the slot stays.
+    until("the phone has access", || {
+        relay_status(&mut app, &phone.identity).is_some()
+    });
+    // A day passes on the monotonic clock and Plus serves no list: the
+    // phone keeps its access, and the slot stays.
+    fleet
+        .plus
+        .refuse_path("/v1/account/devices", Some("internal"));
     app.call("test.clock", json!({"advance_mono_ms": 90_000_000u64}));
-    until("the grant ends", || {
-        relay_status(&mut app, &phone.identity).is_none()
+    until("the computer works on the last list", || {
+        app.call("account.status", json!({}))["state"] == "kept"
     });
     std::thread::sleep(Duration::from_secs(2));
+    assert!(relay_status(&mut app, &phone.identity).is_some());
     assert!(
         fleet.plus.slot_ciphertext(slot).is_some(),
         "slot kept after expiry"
@@ -1003,6 +1009,38 @@ fn a_restart_while_plus_is_down_keeps_every_slot() {
     });
     std::thread::sleep(Duration::from_secs(2));
     assert!(fleet.plus.slot_ciphertext(slot).is_some(), "slot lost");
+}
+
+/// The servers were restored from a backup without this computer's statement:
+/// their list leaves it out, so no list is kept. Restarted before it could
+/// post a new one, it knows of no phone at all, and still deletes nothing.
+/// Control `account-slots-unconfirmed` deletes every slot.
+#[test]
+fn a_restart_with_no_list_in_force_keeps_every_slot() {
+    let fleet = Fleet::start(1);
+    let end = Endpoint::init("account-unlisted-slots");
+    let mut app = host(&fleet, &end, true, false);
+    sign_in(&mut app, &fleet);
+    let phone = device(&fleet.plus, AccountKind::ClientApp);
+    let slot = secret_of(&fleet, &phone).slot_id();
+    until("the phone's slot is written", || {
+        fleet.plus.slot_ciphertext(slot).is_some()
+    });
+    fleet
+        .plus
+        .refuse_path("/v1/account/member", Some("internal"));
+    fleet.plus.restore_account_lists();
+    until("the list leaves this computer out", || {
+        app.call("account.status", json!({}))["state"] == "error"
+    });
+    app.kill();
+    let mut app = host(&fleet, &end, true, false);
+    std::thread::sleep(Duration::from_secs(4));
+    assert_ne!(app.call("account.status", json!({}))["state"], "kept");
+    assert!(
+        fleet.plus.slot_ciphertext(slot).is_some(),
+        "slot burned with no list in force"
+    );
 }
 
 #[test]

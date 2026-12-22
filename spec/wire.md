@@ -154,7 +154,9 @@ later, so minors `1` to `6` are always on and nothing checks for them:
   two values (9.1, 9.3). A format break (above).
 - Minor `7`, gated on the agreed minor: the `mousse-punch` ready message
   (`{1: 1}`, 9.5, 14.1), sent host → caller before the caller gathers or
-  sends any candidates.
+  sends any candidates; and the engine stream `mousse-devices` (9.5), on
+  which two computers of one account exchange its signed device list. At
+  agreed minor `6` neither opens one.
 
 Direct QUIC needs the ready message: it runs only on a connection whose
 `agreed` minor is at least `7`. At agreed minor `6` neither side punches:
@@ -983,6 +985,7 @@ stream (`RESET PROTOCOL_ERROR`).
 | `mousse-grants` | 2 | host, to a caller whose live grant has role `owner` | `{1: [{1: identity key (65), 2: grant id (uint), 3: role (text), 4: name (text)}]}`: every grant on the host, at the stream's start and again on every change |
 | `mousse-removal` | 2 | caller | caller → host: one signed removal envelope; host → caller: `{1: removal id (16), 2: result (0 applied, 1 stale, 2 refused)}`; then both finish |
 | `mousse-punch` | 4 (opened from agreed minor 7, section 2) | caller, one stream per direct QUIC attempt (section 14) | host → caller: ready (`{1: 1}`); caller → host: one offer; host → caller: one answer; then both finish. Each message is at most 4096 bytes. The host sends ready and answers only on a connection bound to a live grant whose `ways` include `quic` and where neither side removed `quic://direct`, never on a join-only one |
+| `mousse-devices` | 7 | either side, between two computers of one account: the caller on every new connection, and either side when its list changes | opener → other: `{1: signed account device list envelope (bytes), 2: [account key link envelope (bytes)]}`; other → opener: the same map with the list it holds then; then both finish. A side answers `RESET NOT_AUTHORIZED` to a peer its own list does not name as a computer. A list counts only by its signature and order (`docs/account-trust-design.md` §5.3) |
 
 **The caller key** is one P-256 key per caller and host; a relay admits a
 call by its fingerprint (`relay.md`). The pair secret is one 32-byte

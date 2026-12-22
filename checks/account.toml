@@ -67,6 +67,11 @@ breaks = "a list that does not name this device grants anyway, so a computer not
 env = { RUSTFLAGS = '--cfg mousse_control="account-skip-self"' }
 
 [[check.control]]
+name = "account-peer-list-old-key"
+breaks = "a list another computer hands over counts under an account key that has ended, so a stolen old key signs new members in"
+env = { RUSTFLAGS = '--cfg mousse_control="account-peer-list-old-key"' }
+
+[[check.control]]
 name = "account-shared-caller-key"
 breaks = "one caller key serves every computer, so a relay links one phone's calls to several computers"
 env = { RUSTFLAGS = '--cfg mousse_control="account-shared-caller-key"' }
@@ -105,9 +110,19 @@ breaks = "a phone that left the list keeps its grant and its live sessions"
 env = { RUSTFLAGS = '--cfg mousse_control="account-keep-removed"' }
 
 [[check.control]]
-name = "account-ignore-expiry"
-breaks = "account grants never expire, so a computer cut off from Plus honours an unlinked phone forever"
-env = { RUSTFLAGS = '--cfg mousse_control="account-ignore-expiry"' }
+name = "account-late-admission"
+breaks = "a list past its time lets new devices in, so a computer cut off from Plus admits whoever that old list names"
+env = { RUSTFLAGS = '--cfg mousse_control="account-late-admission"' }
+
+[[check.control]]
+name = "account-outage-cuts-off"
+breaks = "a list past its time ends the access of the devices let in before, so an outage of Plus cuts them off"
+env = { RUSTFLAGS = '--cfg mousse_control="account-outage-cuts-off"' }
+
+[[check.control]]
+name = "account-let-in-role-forgotten"
+breaks = "a computer let in before comes back with the default role after a restart, so an outage raises what it may do"
+env = { RUSTFLAGS = '--cfg mousse_control="account-let-in-role-forgotten"' }
 
 [[check.control]]
 name = "account-replaces-paired"
@@ -121,7 +136,7 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-grants-stored"' }
 
 [[check]]
 id = "account.helper"
-title = "A computer with account access: an account phone gets full access with no pairing and loses it on unlink, account deletion or a new key chain; a second computer gets nothing; off by default"
+title = "A computer with account access: an account phone gets full access with no pairing and loses it on unlink or account deletion; an outage of Plus, a restart or a new key chain ends no access and lets nobody new in; a second computer gets nothing"
 plan = "docs/account-trust-design.md §5, P1–P5"
 targets = ["linux-x64", "macos-arm64", "windows-x64"]
 judge = "cargo-test"
@@ -149,13 +164,13 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-keep-on-signout"' }
 
 [[check.control]]
 name = "account-wall-clock-only"
-breaks = "account grants end only on the wall clock, so setting the clock back keeps an expired list granting"
+breaks = "a list ends only on the wall clock, so setting the clock back keeps an old list letting new devices in"
 env = { RUSTFLAGS = '--cfg mousse_control="account-wall-clock-only"' }
 
 [[check.control]]
-name = "account-restore-offline"
-breaks = "after a restart the last list grants again before a fresh list from Plus has verified"
-env = { RUSTFLAGS = '--cfg mousse_control="account-restore-offline"' }
+name = "account-kept-list-admits"
+breaks = "after a restart the list kept on disk lets new devices in before Plus has answered"
+env = { RUSTFLAGS = '--cfg mousse_control="account-kept-list-admits"' }
 
 [[check.control]]
 name = "account-damaged-as-new"
@@ -169,8 +184,46 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-binding-outlives-link"' }
 
 [[check.control]]
 name = "account-expiry-unchecked"
-breaks = "the watchdog drops account grants for a deadline it read outside the host lock, so an old timer ends a new binding's fresh grants"
+breaks = "the watchdog acts on a deadline it read outside the host lock, so an old timer ends what a new binding just let in"
 env = { RUSTFLAGS = '--cfg mousse_control="account-expiry-unchecked"' }
+
+[[check]]
+id = "account.outage"
+title = "Two computers on one Mousse ID, each a real helper with its own profile: Mousse's servers and relay gone for longer than a list lasts and a restart of both end no link, and they connect directly; one without the servers hears from the other who left and who joined, and an older list never takes a newer one's place; a crash while a list is taken ends in the old or the new one; on the kept list slots are written and none is deleted"
+plan = "docs/account-trust-design.md §5.3, §7.2"
+targets = ["linux-x64", "macos-arm64", "windows-x64"]
+judge = "cargo-test"
+min_tests = 4
+
+[[check.local]]
+target = "linux-x64"
+host = "linux-x86_64"
+command = ["cargo", "test", "-p", "mousse-helper", "--test", "account_outage", "--no-fail-fast"]
+
+[[check.local]]
+target = "macos-arm64"
+host = "macos-aarch64"
+command = ["cargo", "test", "-p", "mousse-helper", "--test", "account_outage", "--no-fail-fast"]
+
+[[check.local]]
+target = "windows-x64"
+host = "windows-x86_64"
+command = ["cargo", "test", "-p", "mousse-helper", "--test", "account_outage", "--no-fail-fast"]
+
+[[check.control]]
+name = "account-list-not-kept"
+breaks = "the last signed list is not put in force after a restart, so a restart during an outage cuts every linked device off"
+env = { RUSTFLAGS = '--cfg mousse_control="account-list-not-kept"' }
+
+[[check.control]]
+name = "account-let-in-not-kept"
+breaks = "the computers let in are not remembered over a restart, so during an outage they are strangers again"
+env = { RUSTFLAGS = '--cfg mousse_control="account-let-in-not-kept"' }
+
+[[check.control]]
+name = "account-kept-list-deletes"
+breaks = "directory slots are deleted on the list kept on disk, which retires a phone's slot for good without Plus's word"
+env = { RUSTFLAGS = '--cfg mousse_control="account-kept-list-deletes"' }
 
 [[check]]
 id = "account.approval"
@@ -351,7 +404,7 @@ env = { RUSTFLAGS = '--cfg mousse_control="account-pending-unlisted"' }
 
 [[check]]
 id = "account.client"
-title = "The client role: a client app on the account posts its statement, verifies the list (pin, chain, replay checkpoint), derives the pair secret, reads the computer's slot and checked manifest (signed by it, unexpired, never older than one already taken), and reaches it through its hosted relay with the per-pair caller key, no pairing, once the computer's owner allows it; every dial outcome (awaiting_approval, not_authorized, cancelled, refused, relay_refused, relay_limit, relay_removed, update_needed, unreachable, timeout, not_listed, expired, failed) is its own; it loses access on unlink, account close and expiry"
+title = "The client role: a client app on the account posts its statement, verifies the list (pin, chain, replay checkpoint), derives the pair secret, reads the computer's slot and checked manifest (signed by it, unexpired, never older than one already taken), and reaches it through its hosted relay with the per-pair caller key, no pairing, once the computer's owner allows it; every dial outcome (awaiting_approval, not_authorized, cancelled, refused, relay_refused, relay_limit, relay_removed, update_needed, unreachable, timeout, not_listed, failed) is its own; it loses access on unlink and account close, and an outage of Plus longer than its list lasts ends nothing"
 plan = "docs/account-trust-design.md §7, §15"
 targets = ["linux-x64", "macos-arm64", "windows-x64"]
 judge = "cargo-test"
@@ -371,6 +424,11 @@ command = ["cargo", "test", "-p", "mousse-helper", "--test", "account_client", "
 target = "windows-x64"
 host = "windows-x86_64"
 command = ["cargo", "test", "-p", "mousse-helper", "--test", "account_client", "--no-fail-fast"]
+
+[[check.control]]
+name = "account-client-outage-cuts-off"
+breaks = "the client drops every computer once its list's time is over, so an outage of Plus cuts it off"
+env = { RUSTFLAGS = '--cfg mousse_control="account-client-outage-cuts-off"' }
 
 [[check.control]]
 name = "account-client-no-checkpoint"

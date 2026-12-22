@@ -303,7 +303,7 @@ fn a_list_not_signed_by_the_pinned_key_is_refused() {
 }
 
 #[test]
-fn a_list_for_another_account_drops_access() {
+fn a_list_for_another_account_is_ignored() {
     // Control `account-foreign-account` makes it pass.
     let key = soft(0x31);
     let c = Device::new(0x10, OTHER_ACCOUNT, 0x01, AccountKind::Computer);
@@ -311,7 +311,7 @@ fn a_list_for_another_account_drops_access() {
     l.account = OTHER_ACCOUNT;
     let err = check(&l.sign(&key), &pin_of(&key), &computer().me(), None).unwrap_err();
     assert_eq!(err, ListError::OtherAccount);
-    assert!(err.drops_access());
+    assert!(!err.drops_access());
 }
 
 #[test]
@@ -334,7 +334,7 @@ fn a_list_that_does_not_name_this_device_as_it_is_drops_access() {
 }
 
 #[test]
-fn an_older_list_is_ignored_and_a_contradicting_one_drops_access() {
+fn an_older_list_and_a_contradicting_one_are_ignored() {
     // Control `account-old-order` makes both pass.
     let (key, c, p) = (soft(0x31), computer(), phone());
     let pin = pin_of(&key);
@@ -353,7 +353,7 @@ fn an_older_list_is_ignored_and_a_contradicting_one_drops_access() {
     let same_order = list(&key, vec![c.listed()], (2, 1)).sign(&key);
     let err = check(&same_order, &pin, &c.me(), Some(&now.last())).unwrap_err();
     assert_eq!(err, ListError::Inconsistent);
-    assert!(err.drops_access());
+    assert!(!err.drops_access());
     // The same members at the same order only extend the expiry.
     let refresh = list(&key, vec![p.listed(), c.listed()], (2, 1)).sign(&key);
     assert!(check(&refresh, &pin, &c.me(), Some(&now.last())).is_ok());
@@ -446,6 +446,72 @@ fn a_list_signed_by_the_previous_key_counts_until_its_time() {
         verify_list(&bytes, &pin, &c.me(), None, UnixTime(T + 3600), SKEW),
         Err(ListError::UnknownKey)
     );
+}
+
+/// A list from another computer counts by its order and by a key that signs
+/// now: past its own time it still says who left, but one signed by a key
+/// past its end is refused, however new it says it is.
+#[test]
+fn a_peers_list_counts_past_its_time_but_never_under_an_ended_key() {
+    // Controls `account-old-order` and `account-peer-list-old-key`.
+    let (k1, k2, c, p) = (soft(0x31), soft(0x32), computer(), phone());
+    let late = UnixTime(T + 10 * DAY);
+    let peer = |bytes: &[u8], pin: &KeyPin, last: Option<&Last>, now: UnixTime| {
+        verify_peer_list(bytes, pin, &c.me(), last, now, SKEW)
+    };
+    let pin = pin_of(&k1);
+    let held = list(&k1, vec![p.listed(), c.listed()], (1, 1)).sign(&k1);
+    let held = check(&held, &pin, &c.me(), None).unwrap().last();
+    let newer = list(&k1, vec![c.listed()], (1, 2)).sign(&k1);
+    let v = peer(&newer, &pin, Some(&held), late).unwrap();
+    assert!(v.not_after <= late, "it lets nobody new in");
+    let gone = list(&k1, vec![p.listed()], (1, 3)).sign(&k1);
+    assert!(matches!(
+        peer(&gone, &pin, Some(&held), late),
+        Err(ListError::NotMember(_))
+    ));
+    let newest = v.last();
+    let older = list(&k1, vec![p.listed(), c.listed()], (1, 1)).sign(&k1);
+    assert_eq!(
+        peer(&older, &pin, Some(&newest), late),
+        Err(ListError::Stale)
+    );
+    // Issued in the future: refused as from Plus.
+    assert_eq!(
+        peer(&newer, &pin, None, UnixTime(T - SKEW - 1)),
+        Err(ListError::NotYetValid)
+    );
+    // The account key moved on at T + 3600: until then the old key signs.
+    let rotated = pin
+        .advance(&[genesis(&k1), rotate(&k1, &k2, 2, T + 3600)])
+        .unwrap();
+    assert!(peer(&newer, &rotated, Some(&held), UnixTime(T + 3599)).is_ok());
+    assert_eq!(
+        peer(&newer, &rotated, Some(&held), UnixTime(T + 3600)),
+        Err(ListError::UnknownKey)
+    );
+}
+
+/// The list this device kept counts by the time it was issued at, under the
+/// pin it was checked with: not by the clock now, and never one that was
+/// changed on disk.
+#[test]
+fn a_kept_list_is_checked_as_when_it_was_issued() {
+    let (k1, k2, c, p) = (soft(0x31), soft(0x32), computer(), phone());
+    let pin = pin_of(&k1);
+    let bytes = list(&k1, vec![p.listed(), c.listed()], (1, 1)).sign(&k1);
+    let v = verify_kept_list(&bytes, &pin, &c.me()).unwrap();
+    assert_eq!(v.members.len(), 2);
+    assert_eq!(v.not_after, UnixTime(T + DAY));
+    let mut forged = bytes.clone();
+    *forged.last_mut().unwrap() ^= 1;
+    assert!(verify_kept_list(&forged, &pin, &c.me()).is_err());
+    assert!(verify_kept_list(&bytes, &pin_of(&k2), &c.me()).is_err());
+    let without = list(&k1, vec![p.listed()], (1, 1)).sign(&k1);
+    assert!(matches!(
+        verify_kept_list(&without, &pin, &c.me()),
+        Err(ListError::NotMember(_))
+    ));
 }
 
 // --- Pair material -----------------------------------------------------------

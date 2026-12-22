@@ -1490,6 +1490,33 @@ fn plus_hosted_a_signed_out_restart_after_a_crash_releases_before_removing() {
     assert_eq!(fleet.plus.request_count("/v1/relay-admission"), asked);
 }
 
+/// Signed out, with the files of the ended link still there (their cleanup
+/// is held): a computer paired now is told of no hosted relay. (It was sent
+/// the manifest signed before, which still named one.) Control
+/// `hosted-state-outlives-link` names it.
+#[test]
+fn plus_hosted_a_signed_out_computer_names_no_hosted_relay() {
+    let mut fleet = Fleet::start(1);
+    let front = fleet.add_front(0);
+    fleet.list_front(front);
+    let (a_end, b_end) = (Endpoint::init("hcna"), Endpoint::init("hcnb"));
+    let (mut a, marker, _) = paused_restart(&fleet, &a_end, &[]);
+    a.call("plus.unlink", json!({}));
+    a.event("plus.link", |m| m["state"] == "unlinked");
+    let mut b = app(&b_end, "peerB", &fleet.plus.url(), false, &[]);
+    pair_apps(&mut a, &mut b);
+    let mut manifest = Value::Null;
+    within("A's manifest at B", WAIT, || {
+        manifest = peer_of(&mut b, &a.identity)["relay"]["manifest"].clone();
+        manifest.is_object()
+    });
+    assert_eq!(hosted_files_left(&a_end).len(), 2, "cleaned up already");
+    let relays = routes_in_use(&mut b, &a.identity);
+    let relays: Vec<_> = relays.iter().filter(|r| r["way"] == "relay").collect();
+    assert!(relays.is_empty(), "{relays:?} from {manifest}");
+    std::fs::remove_file(&marker).unwrap();
+}
+
 /// The hosted files' handles on `end`: `(salt, holds a token, blocks)`.
 fn lease_entries(end: &Endpoint) -> Vec<(String, bool, usize)> {
     let Ok(bytes) = std::fs::read(end.dir.join("hosted-leases.json")) else {

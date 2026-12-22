@@ -705,13 +705,13 @@ fn endpoints(relay: &HostedRelay) -> Vec<RelayEndpoint> {
 pub fn manifest_routes(shared: &Shared) -> Vec<ManifestRoute> {
     let file = load(shared);
     // Another link's handles are not this one's routes (until the next
-    // step starts the state over).
-    if let Some(linked) = current_link(shared) {
-        if file.link.as_deref() != Some(linked.as_str())
-            && !cfg!(mousse_control = "hosted-state-outlives-link")
-        {
-            return Vec::new();
-        }
+    // step starts the state over), and signed out there are none, also
+    // before the ended link's files are cleaned up.
+    let linked = current_link(shared);
+    if (linked.is_none() || file.link != linked)
+        && !cfg!(mousse_control = "hosted-state-outlives-link")
+    {
+        return Vec::new();
     }
     match shared.relay.seed() {
         Ok(seed) => routes_of(seed, &file, now()),

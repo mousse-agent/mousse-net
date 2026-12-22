@@ -720,9 +720,9 @@ pub struct VerifiedList {
     pub order: Order,
     /// When Plus signed it.
     pub issued_at: UnixTime,
-    /// When it stops counting: the account grants' expiry. For a list
-    /// signed by the previous key, no later than that key's `previous
-    /// until`.
+    /// When it stops letting anybody new in. For a list signed by the
+    /// previous key, no later than that key's `previous until`. Devices let
+    /// in before stay in (§5.3).
     pub not_after: UnixTime,
     /// The list's own `not after` (key 7).
     pub list_not_after: UnixTime,
@@ -796,13 +796,12 @@ pub enum ListError {
 
 impl ListError {
     /// Whether the stored list and every account grant must be dropped
-    /// (Plus says this device is not a member), rather than this list
-    /// merely ignored.
+    /// rather than this list merely ignored: only a newer signed list that
+    /// does not name this device ends its links. A list for another
+    /// account, or one that contradicts the last, is a fault of whoever
+    /// served it.
     pub fn drops_access(self) -> bool {
-        matches!(
-            self,
-            ListError::OtherAccount | ListError::Inconsistent | ListError::NotMember(_)
-        )
+        matches!(self, ListError::NotMember(_))
     }
 }
 
@@ -829,7 +828,21 @@ impl fmt::Display for ListError {
 
 impl std::error::Error for ListError {}
 
-/// Check a device list (design §5.1), in order; any failure refuses it.
+/// Where a device list came from, which decides the clock its times are
+/// checked by (design §5.1, §5.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListFrom {
+    /// Plus, now.
+    Plus { now: UnixTime, skew_secs: u64 },
+    /// Another computer of the account, now: it may be past its `not
+    /// after` (it still says who left), but its signer may not.
+    Peer { now: UnixTime, skew_secs: u64 },
+    /// This device's own disk: checked by the time it was issued at.
+    Kept,
+}
+
+/// Check a device list Plus served (design §5.1), in order; any failure
+/// refuses it.
 pub fn verify_list(
     bytes: &[u8],
     pin: &KeyPin,
@@ -837,6 +850,40 @@ pub fn verify_list(
     last: Option<&Last>,
     now: UnixTime,
     skew_secs: u64,
+) -> Result<VerifiedList, ListError> {
+    verify_list_from(bytes, pin, me, last, ListFrom::Plus { now, skew_secs })
+}
+
+/// Check a device list another computer of the account handed over (design
+/// §5.3): as [`verify_list`], except that a list past its `not after` is
+/// not refused, since a newer one still says who left. The caller lets
+/// nobody new in on such a list ([`VerifiedList::not_after`]). The key that
+/// signed it must count now: an account key past its end signs nothing.
+pub fn verify_peer_list(
+    bytes: &[u8],
+    pin: &KeyPin,
+    me: &Me,
+    last: Option<&Last>,
+    now: UnixTime,
+    skew_secs: u64,
+) -> Result<VerifiedList, ListError> {
+    verify_list_from(bytes, pin, me, last, ListFrom::Peer { now, skew_secs })
+}
+
+/// Check the device list this device verified before and kept on its own
+/// disk (design §5.3), against the pin it was verified under then. Its
+/// times are read as when it was issued: how long ago that was says
+/// nothing against the devices it let in.
+pub fn verify_kept_list(bytes: &[u8], pin: &KeyPin, me: &Me) -> Result<VerifiedList, ListError> {
+    verify_list_from(bytes, pin, me, None, ListFrom::Kept)
+}
+
+fn verify_list_from(
+    bytes: &[u8],
+    pin: &KeyPin,
+    me: &Me,
+    last: Option<&Last>,
+    from: ListFrom,
 ) -> Result<VerifiedList, ListError> {
     // 1. Parse, domain, key, signature.
     let (record, signature) = open_envelope(bytes).map_err(ListError::Format)?;
@@ -861,7 +908,17 @@ pub fn verify_list(
     if raw_members.len() > ACCOUNT_MEMBERS_MAX {
         return Err(ListError::TooMany);
     }
-    let (signer, signer_until) = pin.key_for(&kid, now).ok_or(ListError::UnknownKey)?;
+    let (now, skew_secs) = match from {
+        ListFrom::Plus { now, skew_secs } | ListFrom::Peer { now, skew_secs } => (now, skew_secs),
+        ListFrom::Kept => (issued_at, 0),
+    };
+    // Must-fail control (tests only): a peer's list counts whenever its
+    // key counted at the time it names.
+    let signed_at = match from {
+        ListFrom::Peer { .. } if cfg!(mousse_control = "account-peer-list-old-key") => issued_at,
+        _ => now,
+    };
+    let (signer, signer_until) = pin.key_for(&kid, signed_at).ok_or(ListError::UnknownKey)?;
     if cfg!(mousse_control = "account-any-signer") {
         // Must-fail control (tests only): skip the list signature.
     } else {
@@ -877,7 +934,7 @@ pub fn verify_list(
     if not_after <= issued_at || not_after.0 - issued_at.0 > ACCOUNT_LIST_MAX_LIFETIME_SECS {
         return Err(ListError::Lifetime);
     }
-    if now >= not_after {
+    if now >= not_after && !matches!(from, ListFrom::Peer { .. }) {
         return Err(ListError::Expired);
     }
 

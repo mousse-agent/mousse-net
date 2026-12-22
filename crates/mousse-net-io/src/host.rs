@@ -815,8 +815,6 @@ where
         self.kinds.get(&conn).copied().unwrap_or(ListenerKind::Tcp)
     }
 
-    /// Past the account grants' monotonic deadline: remove them all and
-    /// close their connections.
     /// After account state was dropped: save if anything saved went
     /// (`had`); if only phones waiting for Allow went (`waiting`), nothing
     /// is saved, but watchers are told at once, so their approval cards
@@ -832,15 +830,26 @@ where
         }
     }
 
+    /// Past the account list's monotonic deadline: it lets nobody new in
+    /// any more. The devices it let in before stay (account trust §5.3).
     fn enforce_account_deadline(&mut self, mono: Millis) {
         if self.account_deadline.is_some_and(|d| mono >= d) {
             self.account_deadline = None;
-            self.account_list = None;
+            self.close_account_admission();
+        }
+    }
+
+    fn close_account_admission(&mut self) {
+        self.account_list = None;
+        // Must-fail control (tests only): the end of the list's time cuts
+        // off everyone it let in.
+        if cfg!(mousse_control = "account-outage-cuts-off") {
             let events = self.grants.drop_account();
             self.apply_grant_events(events);
-            // A failed save is reported and retried by the ticker; the
-            // grants are gone in memory either way.
-            let _ = self.persist();
+            self.bump_grants();
+        } else if self.grants.close_account_admission() {
+            // Nothing saved changed; the cards of waiting devices end.
+            self.bump_grants();
         }
     }
 
@@ -2717,16 +2726,17 @@ where
     }
 
     /// Bring the account grants in line with a verified device list
-    /// (docs/account-trust-design.md §5.2): client apps on it get `owner`
-    /// grants that expire with it; those that left lose theirs, and their
-    /// connections close at once with `GRANT_REVOKED`. Returns the
-    /// identities that gained an account grant, and whether the table was
-    /// saved (account grants themselves are never written to disk).
+    /// (docs/account-trust-design.md §5.2): devices that left it lose their
+    /// grants, and their connections close at once with `GRANT_REVOKED`.
+    /// Returns the identities that gained an account grant, and whether the
+    /// table was saved (account grants themselves are never written to
+    /// disk).
     ///
-    /// `deadline` is when the grants end on the monotonic clock: set under
-    /// the same lock as the grants, so no grant is ever live without it, and
-    /// one already passed installs nothing. Returns first whether the list
-    /// was installed (`false`: its deadline had passed).
+    /// `deadline` is until when, on the monotonic clock, the list lets in a
+    /// device that was not let in before: set under the same lock as the
+    /// grants, so a clock set back never keeps that open. With one already
+    /// passed, only devices let in before hold a grant (§5.3). Returns first
+    /// whether the list was installed.
     pub fn sync_account(
         &self,
         list: &VerifiedList,
@@ -2762,11 +2772,11 @@ where
         inner.settle_account_drop(had, waiting)
     }
 
-    /// The account grants of binding `epoch` reached the deadline
-    /// `deadline` someone observed outside the lock: checked here, under the
-    /// install lock, that the binding is still `epoch`, that `deadline` is
-    /// the one in force and that it has passed, and only then are the
-    /// account grants dropped. `true` if that binding's `deadline` has
+    /// The account list of binding `epoch` reached the deadline `deadline`
+    /// someone observed outside the lock: checked here, under the install
+    /// lock, that the binding is still `epoch`, that `deadline` is the one
+    /// in force and that it has passed, and only then does it stop letting
+    /// new devices in. `true` if that binding's `deadline` has
     /// ended (now, or already at the host's own gate); `false`, and nothing
     /// changed, if the binding or its deadline has moved on since.
     pub fn expire_account_if(&self, epoch: u64, deadline: Millis) -> bool {
@@ -2802,11 +2812,13 @@ where
         epoch: u64,
         still: &dyn Fn() -> bool,
     ) -> (bool, Vec<IdentityPublicKey>, Result<(), NetError>) {
-        self.sync_account_for_peers(list, me, deadline, epoch, still, false)
+        self.sync_account_for_peers(list, me, deadline, epoch, still, (false, true))
     }
 
     /// As sync_account_if, also linking the account's other computers when
-    /// `automatic` (the local app enforces the account computer policy).
+    /// `automatic` (the local app enforces the account computer policy), and
+    /// letting nobody new in unless `admit` (the list is the one this
+    /// computer kept on its disk).
     pub fn sync_account_for_peers(
         &self,
         list: &VerifiedList,
@@ -2814,7 +2826,7 @@ where
         deadline: Option<Millis>,
         epoch: u64,
         still: &dyn Fn() -> bool,
-        automatic: bool,
+        (automatic, admit): (bool, bool),
     ) -> (bool, Vec<IdentityPublicKey>, Result<(), NetError>) {
         let mut inner = lock(&self.shared);
         if self.shared.account_epoch.load(Ordering::SeqCst) != epoch || !still() {
@@ -2824,24 +2836,21 @@ where
         // install can let a passed deadline through.
         let mono = self.shared.clock.mono();
         let now = self.shared.clock.now();
-        inner.account_deadline = deadline;
-        inner.account_list = None;
-        if deadline.is_some_and(|d| mono >= d) {
-            inner.enforce_account_deadline(mono);
-            return (false, Vec::new(), Ok(()));
-        }
-        inner.account_list = Some((list.order, list.members_digest));
-        let accounted = |t: &GrantTable| -> Vec<(IdentityPublicKey, Option<UnixTime>)> {
+        let admit = admit && deadline.is_none_or(|d| mono < d);
+        inner.account_deadline = deadline.filter(|_| admit);
+        inner.account_list = admit.then_some((list.order, list.members_digest));
+        let accounted = |t: &GrantTable| -> Vec<(IdentityPublicKey, GrantId)> {
             t.grants()
                 .filter(|g| g.source != GrantSource::Local)
-                .map(|g| (g.identity, g.expires_at))
+                .map(|g| (g.identity, g.id))
                 .collect()
         };
         let before = accounted(&inner.grants);
         let choices: Vec<_> = inner.grants.account_choices().cloned().collect();
+        let let_in: Vec<_> = inner.grants.account_let_in().cloned().collect();
         let events = inner
             .grants
-            .sync_account_with_computers(list, me, now, automatic);
+            .sync_account_with_computers(list, me, now, automatic, admit);
         let after = accounted(&inner.grants);
         let joined = after
             .iter()
@@ -2849,7 +2858,10 @@ where
             .map(|(id, _)| *id)
             .collect();
         inner.apply_grant_events(events);
-        let saved = if before != after || inner.grants.account_choices().ne(&choices) {
+        let saved = if before != after
+            || inner.grants.account_choices().ne(&choices)
+            || inner.grants.account_let_in().ne(&let_in)
+        {
             inner.persist()
         } else {
             Ok(())
@@ -2857,9 +2869,18 @@ where
         (true, joined, saved)
     }
 
-    /// End every account grant at the monotonic time `deadline` (or never,
-    /// `None`), whatever the wall clock says: checked at the gate and by
-    /// the ticker.
+    /// The list in force lets nobody new in from now on: its account can
+    /// not be asked any more (its key changed). Everyone it let in before
+    /// stays (account trust §5.3).
+    pub fn close_account_admission(&self) {
+        let mut inner = lock(&self.shared);
+        inner.account_deadline = None;
+        inner.close_account_admission();
+    }
+
+    /// Let nobody new in on the account's list from the monotonic time
+    /// `deadline` on (`None`: no such time), whatever the wall clock says:
+    /// checked at the gate and by the ticker.
     pub fn set_account_deadline(&self, deadline: Option<Millis>) {
         let mut inner = lock(&self.shared);
         let mono = self.shared.clock.mono();
@@ -3371,7 +3392,7 @@ where
         let inner = lock(&self.shared);
         let now = self.shared.clock.now();
         let mut out = Sources {
-            account_known: inner.grants.account_members(now).is_some(),
+            account_known: inner.grants.account_members().is_some(),
             denied: inner
                 .grants
                 .denials()
@@ -3570,7 +3591,7 @@ impl<F: CodeExchangeFactory> HostRole<F> {
         let (conn, peer) = (self.conn, self.peer);
         let mut guard = lock(&self.shared);
         let inner = &mut *guard;
-        // An account grant past its monotonic deadline lets nothing in.
+        // An account list past its monotonic deadline lets nobody new in.
         inner.enforce_account_deadline(self.shared.clock.mono());
         // A computer of the account dialing with no grant ("Your
         // devices" Connect) asks the owner, as a listed phone does; a
@@ -4176,7 +4197,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn account_grants_past_their_deadline_are_never_installed() {
+    async fn an_account_list_past_its_deadline_lets_nobody_new_in() {
         use mousse_net_core::account::{
             AccountId, AccountKind, EndpointId, ListMember, Me, MemberStatement, Order,
             SignedMember, VerifiedList,
@@ -4236,12 +4257,14 @@ mod tests {
                 .collect(),
             members_digest: [0; 32],
         };
-        // A deadline already passed: nothing is installed, not for a moment.
+        // A deadline already passed: nobody new gets in or is asked about,
+        // not for a moment. Control `account-late-admission`.
         clock.advance_mono(10_000);
         let past = Millis(clock.mono().0 - 1);
         let (accepted, joined, _) = host.sync_account(&list, &me, Some(past));
-        assert!(!accepted);
+        assert!(accepted);
         assert!(joined.is_empty());
+        assert!(host.account_pending().is_empty());
         assert!(!host
             .grants()
             .iter()
@@ -4265,11 +4288,12 @@ mod tests {
             .grants()
             .iter()
             .any(|g| g.identity == phone_key.public_key()));
-        // A deadline ahead, the phone allowed here: installed with it.
+        // The phone allowed here before: it is in, passed deadline or not.
         choose(&host, &list.members[1].member);
-        let (accepted, joined, _) = host.sync_account(&list, &me, Some(ahead));
+        let (accepted, joined, _) = host.sync_account(&list, &me, Some(past));
         assert!(accepted);
         assert_eq!(joined, vec![phone_key.public_key()]);
+        assert!(host.sync_account(&list, &me, Some(ahead)).0);
         // An expiry observed for another binding, or for a deadline no
         // longer in force, or not yet passed, ends nothing.
         let now_epoch = host.account_epoch();
@@ -4421,7 +4445,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn account_grants_end_at_the_monotonic_deadline_whatever_the_wall_clock() {
+    async fn an_account_list_admits_until_its_monotonic_deadline_whatever_the_wall_clock() {
         use mousse_net_core::account::{
             AccountId, AccountKind, EndpointId, ListMember, Me, MemberStatement, Order,
             SignedMember, VerifiedList,
@@ -4450,12 +4474,14 @@ mod tests {
             };
             SignedMember::sign(st, k).unwrap()
         };
-        let (me_key, phone_key) = (
+        let (me_key, phone_key, new_key) = (
+            SoftwareKey::generate(&mut os_rng()),
             SoftwareKey::generate(&mut os_rng()),
             SoftwareKey::generate(&mut os_rng()),
         );
         let me_m = member(&me_key, 1, AccountKind::Computer);
         let phone = member(&phone_key, 2, AccountKind::ClientApp);
+        let new = member(&new_key, 3, AccountKind::ClientApp);
         let s = me_m.statement();
         let me = Me {
             account: s.account,
@@ -4473,7 +4499,7 @@ mod tests {
             issued_at: clock.now(),
             not_after,
             list_not_after: not_after,
-            members: [me_m, phone]
+            members: [me_m, phone, new]
                 .into_iter()
                 .map(|member| ListMember {
                     member,
@@ -4491,17 +4517,25 @@ mod tests {
         };
         assert!(has(&host));
         host.set_account_deadline(Some(Millis(clock.mono().0 + 60_000)));
-        // The wall clock goes back an hour; a minute passes.
+        assert_eq!(host.account_pending().len(), 1);
+        // The wall clock goes back an hour; a minute passes: nobody waits
+        // any more, a late Allow lets nobody in, and the phone allowed
+        // before stays.
         clock.advance(-3_600);
         clock.advance_mono(61_000);
         let start = std::time::Instant::now();
-        while has(&host) {
+        while !host.account_pending().is_empty() {
             assert!(
                 start.elapsed() < std::time::Duration::from_secs(5),
                 "the host never ended it"
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        assert!(host
+            .allow_account(&new_key.public_key(), &EndpointId([3; 16]), Role::owner())
+            .is_err());
+        // Control `account-outage-cuts-off` ends it.
+        assert!(has(&host));
     }
 
     struct Live {

@@ -53,6 +53,29 @@ fn grant_of(app: &mut App, identity: &str) -> Option<Value> {
         .cloned()
 }
 
+/// Whether `identity` has access here, allowing nobody who waits.
+fn let_in(app: &mut App, identity: &str) -> bool {
+    let grants = app.call("grants.list", json!({}));
+    let grants = grants["grants"].as_array().unwrap();
+    grants.iter().any(|g| g["identity"] == identity)
+}
+
+/// The card of the account phone `identity` waiting for an answer here.
+fn waiting(app: &mut App, identity: &str) -> Option<String> {
+    let pending = app.call("account.pending", json!({}));
+    let cards = pending["pending"].as_array().unwrap();
+    let card = cards.iter().find(|p| p["identity"] == identity)?;
+    Some(card["request"].as_str().unwrap().to_owned())
+}
+
+fn until(what: &str, mut ok: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !ok() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Wait until `cond` holds for the grant of `identity` (or its absence).
 fn wait_grant(app: &mut App, identity: &str, what: &str, cond: impl Fn(Option<&Value>) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -144,7 +167,7 @@ fn deleting_the_account_drops_every_account_grant() {
 }
 
 #[test]
-fn a_new_key_chain_stops_account_access_until_signing_in_again() {
+fn a_new_key_chain_lets_nobody_new_in_and_ends_no_link() {
     let standin = PlusStandIn::start();
     let end = Endpoint::init("account-keychange");
     let mut app = computer(&end, &standin, true);
@@ -154,12 +177,17 @@ fn a_new_key_chain_stops_account_access_until_signing_in_again() {
     });
     standin.new_account_chain();
     // The next list is signed by a key outside the pinned chain.
-    device(&standin, AccountKind::ClientApp);
-    wait_grant(&mut app, &phone, "key changed drops grants", |g| {
-        g.is_none()
+    let late = device(&standin, AccountKind::ClientApp).identity;
+    until("the new chain is seen", || {
+        app.call("account.status", json!({}))["state"] == "key_changed"
     });
-    let status = app.call("account.status", json!({}));
-    assert_eq!(status["state"], "key_changed", "{status}");
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        waiting(&mut app, &late).is_none(),
+        "asked about a new phone"
+    );
+    assert!(!let_in(&mut app, &late));
+    assert!(let_in(&mut app, &phone), "a changed key ended a link");
 }
 
 /// On by default: an account phone can be explicitly allowed.
@@ -194,7 +222,7 @@ fn account_access_opts_out_with_zero() {
 }
 
 #[test]
-fn after_a_restart_nothing_is_granted_until_plus_answers() {
+fn after_a_restart_without_plus_only_devices_let_in_before_have_access() {
     let standin = PlusStandIn::start();
     let end = Endpoint::init("account-restart");
     let mut app = computer(&end, &standin, true);
@@ -202,8 +230,13 @@ fn after_a_restart_nothing_is_granted_until_plus_answers() {
     wait_grant(&mut app, &phone, "phone gets an account grant", |g| {
         g.is_some()
     });
+    // A second phone is on the list too, and nobody answered its card.
+    let asked = device(&standin, AccountKind::ClientApp).identity;
+    until("the second phone's card", || {
+        waiting(&mut app, &asked).is_some()
+    });
     drop(app);
-    // Plus answers nothing: after the restart, no account grant.
+    // Plus answers nothing after the restart.
     standin.refuse_all(Some("internal"));
     let url = standin.url();
     let mut app = end.app(
@@ -216,20 +249,25 @@ fn after_a_restart_nothing_is_granted_until_plus_answers() {
         ],
     );
     app.hello();
+    // At once, with no wait for Plus. Control `account-list-not-kept`.
+    assert!(let_in(&mut app, &phone), "an outage cut the phone off");
+    let status = app.call("account.status", json!({}));
+    assert_eq!(status["state"], "kept", "{status}");
+    assert!(status["issuedAt"].is_u64(), "{status}");
+    // Control `account-kept-list-admits`: the kept list asks about nobody.
     std::thread::sleep(Duration::from_secs(3));
-    assert!(
-        grant_of(&mut app, &phone).is_none(),
-        "granted before Plus answered"
-    );
-    // Plus answers: the fresh list grants again.
+    assert!(waiting(&mut app, &asked).is_none(), "asked without Plus");
+    assert!(!let_in(&mut app, &asked));
+    assert!(let_in(&mut app, &phone));
+    // Plus answers: the second phone is asked about again.
     standin.refuse_all(None);
-    wait_grant(&mut app, &phone, "granted once Plus answers", |g| {
-        g.is_some_and(|g| g["source"] == "account")
-    });
+    until("the card is back", || waiting(&mut app, &asked).is_some());
+    assert!(let_in(&mut app, &phone));
+    assert_eq!(app.call("account.status", json!({}))["state"], "active");
 }
 
 #[test]
-fn a_clock_moved_back_does_not_extend_account_access() {
+fn a_clock_moved_back_does_not_keep_a_list_admitting() {
     let standin = PlusStandIn::start();
     standin.set_account_list_secs(60);
     let end = Endpoint::init("account-clock");
@@ -260,6 +298,11 @@ fn a_clock_moved_back_does_not_extend_account_access() {
     wait_grant(&mut app, &phone, "phone gets an account grant", |g| {
         g.is_some()
     });
+    let asked = device(&standin, AccountKind::ClientApp).identity;
+    until("the second phone's card", || {
+        waiting(&mut app, &asked).is_some()
+    });
+    let card = waiting(&mut app, &asked).unwrap();
     // Plus goes away, the wall clock is set back an hour, and a minute
     // passes: the list's 60 s are over on the monotonic clock.
     drop(standin);
@@ -267,41 +310,37 @@ fn a_clock_moved_back_does_not_extend_account_access() {
         "test.clock",
         json!({"advance_secs": -3600, "advance_mono_ms": 61_000}),
     );
-    wait_grant(&mut app, &phone, "the monotonic deadline ends it", |g| {
-        g.is_none()
+    until("the monotonic deadline ends the card", || {
+        waiting(&mut app, &asked).is_none()
     });
+    let late = app.request(
+        "approval.answer",
+        json!({"request": card, "yes": true, "role": "owner"}),
+    );
+    assert_ne!(late["ok"], true, "{late}");
+    assert!(!let_in(&mut app, &asked));
+    assert!(let_in(&mut app, &phone), "the time over ended a link");
 }
 
 /// A computer's own connection to a phone on its account, on which the phone
-/// opened a call. The account's list runs out while Plus does not answer, so
-/// the phone's access ends, and the next list brings it back under the same
-/// grant id before the computer got to the calls the end cut (held at
-/// `served-reset`). The call from before still ends: the time without access
-/// is not forgotten. The connection, which is the computer's own, stays, and
-/// a new call on it is served.
+/// opened a call. The list's time runs out while Plus does not answer: the
+/// call goes on, and a new one on the same connection is served.
 #[test]
-fn a_call_from_before_an_account_lapse_ends_though_the_same_grant_is_back() {
+fn a_call_outlives_an_outage_of_plus() {
     let standin = PlusStandIn::start();
     standin.set_account_list_secs(6);
-    let (end, phone_end) = (Endpoint::init("lapse"), Endpoint::init("lapse-phone"));
+    let (end, phone_end) = (Endpoint::init("outage"), Endpoint::init("outage-phone"));
     let mut phone = phone_end.app("phone", &[]);
     phone.hello();
     let key = mousse_net_io::keystore::IdentityStore::new(&phone_end.dir)
         .load(true)
         .unwrap();
     device_with_key(&standin, AccountKind::ClientApp, key.software_key().clone());
-    let hold = end.dir.join("hold");
-    let held_at = format!("served-reset={}", hold.display());
-    let mut app = computer_with(
-        &end,
-        &standin,
-        &[("MOUSSE_HELPER_TEST_HOLD", std::path::Path::new(&held_at))],
-    );
+    let mut app = computer(&end, &standin, true);
     let id = phone.identity.clone();
     wait_grant(&mut app, &id, "the phone gets an account grant", |g| {
         g.is_some()
     });
-    let grant = grant_of(&mut app, &id).unwrap()["grant"].clone();
 
     // The computer dials and calls the phone, which calls back on that
     // connection.
@@ -321,23 +360,14 @@ fn a_call_from_before_an_account_lapse_ends_though_the_same_grant_is_back() {
     });
 
     standin.refuse_all(Some("internal"));
-    let deadline = Instant::now() + WAIT;
-    while !hold.exists() {
-        assert!(Instant::now() < deadline, "the lapse cuts the call");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    standin.set_account_list_secs(600);
-    standin.expire_account_cache();
-    standin.refuse_all(None);
-    wait_grant(&mut app, &id, "the same grant is back", |g| {
-        g.is_some_and(|g| g["grant"] == grant)
+    until("the list's time is over", || {
+        let status = app.call("account.status", json!({}));
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        status["state"] == "kept" && status["notAfter"].as_u64().unwrap() < now
     });
-    std::fs::remove_file(&hold).unwrap();
-
-    let reset = app.event("stream.reset", |m| m["handle"] == served);
-    assert_eq!(reset["code"], "grant_revoked", "{reset}");
-    let reset = phone.event("stream.reset", |m| m["handle"] == call);
-    assert_eq!(reset["code"], "grant_revoked", "{reset}");
+    std::thread::sleep(Duration::from_secs(1));
+    phone.send(call, b" and after", true);
+    assert_eq!(app.until_fin(served, WAIT), b"before and after");
 
     let next = phone.open(at_phone, "mousse.rpc", "interactive");
     phone.send(next, b"again", true);
@@ -345,24 +375,8 @@ fn a_call_from_before_an_account_lapse_ends_though_the_same_grant_is_back() {
     app.accept(again);
     app.credit(again, 1 << 20);
     assert_eq!(app.until_fin(again, WAIT), b"again");
+    assert!(app.events("stream.reset").is_empty());
     assert!(app.events("conn.down").is_empty());
-}
-
-/// [`computer`] with account access, and the debug-build test hooks `raw`.
-fn computer_with(end: &Endpoint, standin: &PlusStandIn, raw: &[(&str, &std::path::Path)]) -> App {
-    let url = standin.url();
-    let env = [
-        ("PLUS_URL", url.as_str()),
-        ("PLUS_RETRY_FIRST_MS", "100"),
-        ("PLUS_ACCOUNT_POLL_SECS", "1"),
-    ];
-    let mut app = end.app_raw("account", &env, 0, raw);
-    app.hello();
-    let link = app.call("plus.link.start", json!({}));
-    let approval = link["browser_url"].as_str().or(link["user_code"].as_str());
-    standin.approve(approval.unwrap()).unwrap();
-    app.event("plus.link", |m| m["state"] == "approved");
-    app
 }
 
 /// A computer with account access, returning its endpoint id too.
@@ -453,9 +467,8 @@ fn grant_remove_refuses_an_account_grant() {
     assert!(grant_of(&mut app, &phone).is_some());
 }
 
-/// Restart `end`'s helper with Plus unreachable at `url`.
 #[test]
-fn an_identical_list_after_the_monotonic_deadline_grants_nothing() {
+fn an_identical_list_after_the_monotonic_deadline_admits_nobody() {
     let standin = PlusStandIn::start();
     standin.set_account_list_secs(60);
     standin.release_held_requests();
@@ -487,6 +500,10 @@ fn an_identical_list_after_the_monotonic_deadline_grants_nothing() {
     wait_grant(&mut app, &phone, "phone gets an account grant", |g| {
         g.is_some()
     });
+    let asked = device(&standin, AccountKind::ClientApp).identity;
+    until("the second phone's card", || {
+        waiting(&mut app, &asked).is_some()
+    });
     // The list's minute runs out on the monotonic clock while the wall
     // clock reads five minutes behind (within the skew, so the same signed
     // list still verifies); Plus keeps answering that same list.
@@ -494,12 +511,18 @@ fn an_identical_list_after_the_monotonic_deadline_grants_nothing() {
         "test.clock",
         json!({"advance_secs": -300, "advance_mono_ms": 61_000}),
     );
-    wait_grant(&mut app, &phone, "the deadline ends it", |g| g.is_none());
-    std::thread::sleep(Duration::from_secs(3));
-    assert!(
-        grant_of(&mut app, &phone).is_none(),
-        "re-armed by the same list"
-    );
+    until("the deadline ends the card", || {
+        waiting(&mut app, &asked).is_none()
+    });
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        assert!(
+            waiting(&mut app, &asked).is_none(),
+            "re-armed by the same list"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(let_in(&mut app, &phone), "the time over ended a link");
 }
 
 #[test]
@@ -514,12 +537,16 @@ fn a_list_refreshed_at_the_same_order_reaches_the_computer_before_its_own_expire
     wait_grant(&mut app, &phone, "phone gets an account grant", |g| {
         g.is_some()
     });
+    let asked = device(&standin, AccountKind::ClientApp).identity;
+    until("the second phone's card", || {
+        waiting(&mut app, &asked).is_some()
+    });
     let until = Instant::now() + Duration::from_secs(12);
     while Instant::now() < until {
         let _ = standin.account_list(common::plus_standin::STANDIN_ACCOUNT);
         assert!(
-            grant_of(&mut app, &phone).is_some(),
-            "access lapsed while a fresh list was waiting at Plus"
+            waiting(&mut app, &asked).is_some(),
+            "the list lapsed while a fresh one was waiting at Plus"
         );
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -870,10 +897,10 @@ fn a_late_unlink_leaves_a_newer_link_and_its_grants() {
 }
 
 /// The watchdog reads an expired deadline and pauses before acting; the
-/// computer links again meanwhile and installs fresh grants. Released, the
-/// old timer ends nothing of the new binding.
+/// computer links again meanwhile and asks about the phone afresh. Released,
+/// the old timer ends nothing of the new binding.
 #[test]
-fn an_old_expiry_never_ends_a_new_bindings_grants() {
+fn an_old_expiry_never_ends_a_new_bindings_cards() {
     let standin = PlusStandIn::start();
     standin.set_account_list_secs(60);
     let end = Endpoint::init("account-oldexpiry");
@@ -924,16 +951,16 @@ fn an_old_expiry_never_ends_a_new_bindings_grants() {
         )
         .unwrap();
     std::thread::sleep(Duration::from_millis(500));
-    wait_grant(&mut app, &phone, "granted under the new binding", |g| {
-        g.is_some_and(|g| g["source"] == "account")
+    until("the phone's card under the new binding", || {
+        waiting(&mut app, &phone).is_some()
     });
     // The old timer goes on.
     std::fs::remove_file(&pause).unwrap();
     let until = Instant::now() + Duration::from_secs(3);
     while Instant::now() < until {
         assert!(
-            grant_of(&mut app, &phone).is_some(),
-            "the old expiry ended the new binding's grant"
+            waiting(&mut app, &phone).is_some(),
+            "the old expiry ended the new binding's card"
         );
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -1010,7 +1037,9 @@ fn an_old_expiry_never_overwrites_a_new_bindings_status() {
                 .unwrap(),
         )
         .unwrap();
-    app.event("plus.link", |m| m["state"] == "approved");
+    until("the phone's card under the new binding", || {
+        waiting(&mut app, &phone).is_some()
+    });
     wait_grant(&mut app, &phone, "granted under the new binding", |g| {
         g.is_some_and(|g| g["source"] == "account")
     });

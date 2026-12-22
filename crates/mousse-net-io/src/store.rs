@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 
 use mousse_net_core::account::{AccountId, EndpointId};
 use mousse_net_core::grants::{
-    AccountChoice, Denial, Grant, GrantId, GrantSource, GrantTable, OwnerRef, Role,
+    AccountChoice, Denial, Grant, GrantId, GrantSource, GrantTable, LetIn, OwnerRef, Role,
 };
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::pairing::{InvitationId, JoinerRecord};
@@ -276,6 +276,11 @@ struct GrantFile {
     /// only account state kept here. An older helper ignores them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     account_choices: Vec<AccountChoiceRecord>,
+    /// The account's computers let in here with no Allow, and their roles
+    /// (account trust §5.3): on a list past its time only these keep their
+    /// access.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    account_let_in: Vec<LetInRecord>,
     /// Detect the retired automatic approval setting when loading older files.
     #[serde(flatten, skip_serializing)]
     legacy_fields: HashMap<String, serde_json::Value>,
@@ -284,6 +289,16 @@ struct GrantFile {
     /// default); only `false` is written. An older helper ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account_accept_shared: Option<bool>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct LetInRecord {
+    identity: String,
+    account: String,
+    /// Its endpoint on the account, and this computer's own.
+    endpoint: String,
+    local: String,
+    role: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -436,6 +451,18 @@ fn file_of(table: &GrantTable) -> GrantFile {
                 via: c.via.map(|v| hex(&v.0)),
                 intent: c.intent.map(|i| hex(&i)),
                 grant: c.grant.map(|g| g.0),
+            })
+            .collect(),
+        account_let_in: table
+            .account_let_in()
+            // Must-fail control (tests only): nobody is remembered.
+            .filter(|_| !cfg!(mousse_control = "account-let-in-not-kept"))
+            .map(|l| LetInRecord {
+                identity: hex(l.identity.as_bytes()),
+                account: hex(&l.account.0),
+                endpoint: hex(&l.endpoint.0),
+                local: hex(&l.local.0),
+                role: l.role.as_str().to_owned(),
             })
             .collect(),
         legacy_fields: HashMap::new(),
@@ -738,6 +765,19 @@ fn table_of(file: GrantFile, origin: &Path) -> Result<GrantTable, NetError> {
             grant: c.grant.map(GrantId),
         });
     }
+    let endpoint_of =
+        |text: &str| -> Option<EndpointId> { Some(EndpointId(unhex(text).ok()?.try_into().ok()?)) };
+    let mut let_in = Vec::with_capacity(file.account_let_in.len());
+    for l in file.account_let_in {
+        let bad = || bad("account computer let in");
+        let_in.push(LetIn {
+            identity: identity_from_hex(&l.identity)?,
+            account: AccountId(endpoint_of(&l.account).ok_or_else(bad)?.0),
+            endpoint: endpoint_of(&l.endpoint).ok_or_else(bad)?,
+            local: endpoint_of(&l.local).ok_or_else(bad)?,
+            role: Role::new(&l.role).map_err(|_| bad())?,
+        });
+    }
     let mut table = GrantTable::restore(grants, denials, file.next_grant_id)
         .map_err(|e| NetError::Store(format!("{}: {e}", origin.display())))?;
     table
@@ -745,6 +785,9 @@ fn table_of(file: GrantFile, origin: &Path) -> Result<GrantTable, NetError> {
         .map_err(|e| NetError::Store(format!("{}: {e}", origin.display())))?;
     table
         .restore_account(choices)
+        .map_err(|e| NetError::Store(format!("{}: {e}", origin.display())))?;
+    table
+        .restore_let_in(let_in)
         .map_err(|e| NetError::Store(format!("{}: {e}", origin.display())))?;
     table.set_account_accept_shared(file.account_accept_shared.unwrap_or(true));
     Ok(table)
@@ -1466,6 +1509,39 @@ mod tests {
         assert_ne!(newer, text);
         fs::write(dir.join("grants.json"), newer).unwrap();
         assert!(store.load().unwrap().account_choices().next().is_some());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The computers the account let in are kept, each with its role; one
+    /// listed twice is damage.
+    #[test]
+    fn computers_let_in_by_the_account_survive_a_save_and_load() {
+        use mousse_net_core::account::{AccountId, EndpointId};
+        // Control `account-let-in-not-kept` writes none.
+        let dir = temp_dir("account-let-in");
+        let store = GrantStore::in_dir(&dir);
+        let let_in = LetIn {
+            identity: SoftwareKey::from_secret_bytes(&[5; 32])
+                .unwrap()
+                .public_key(),
+            account: AccountId([1; 16]),
+            endpoint: EndpointId([2; 16]),
+            local: EndpointId([3; 16]),
+            role: Role::new("view").unwrap(),
+        };
+        let mut table = GrantTable::new();
+        table.restore_let_in(vec![let_in.clone()]).unwrap();
+        store.save(&table).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.account_let_in().collect::<Vec<_>>(), [&let_in]);
+        assert_eq!(loaded.grants().count(), 0);
+
+        let file = dir.join("grants.json");
+        let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let rows = v["account_let_in"].as_array_mut().unwrap();
+        rows.push(rows[0].clone());
+        fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
+        assert!(store.load().is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 

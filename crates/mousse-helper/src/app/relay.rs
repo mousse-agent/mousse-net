@@ -1890,6 +1890,9 @@ pub fn send_manifest(shared: &Arc<Shared>, no: u64, conn: Arc<Connection>) {
         if conn.hello_minor().await.is_none() {
             return;
         }
+        // What it names may have ended since it was signed: signed out, no
+        // hosted relay is named, also before its files are cleaned up.
+        rebuild_manifest(&shared);
         let Some((_, envelope)) = guard(&shared.relay.manifest).clone() else {
             return;
         };

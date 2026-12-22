@@ -31,7 +31,7 @@ use mousse_net_io::pipe::AddrPolicy;
 use mousse_net_io::relay::RelayDialer;
 use mousse_net_io::rng::{os_rng, random_bytes};
 use mousse_net_io::store::{hex, unhex};
-use mousse_net_io::{Clock, ManualClock};
+use mousse_net_io::ManualClock;
 use mousse_plus_client::account_client::{AccountClient, AccountView, ComputerAccess, DialError};
 use mousse_plus_client::{no_log, Failure, KeyLoad, Plus, PlusKeyStore, PlusSigner, Settings};
 use serde_json::{json, Value};
@@ -382,8 +382,7 @@ fn an_account_phone_the_owner_blocked_is_not_authorized() {
 }
 
 /// The other ways an allowed phone fails to dial, each its own outcome:
-/// out of time, the wrong pin, the computer offline, its relay down, and
-/// the list run out.
+/// out of time, the wrong pin, the computer offline, and its relay down.
 #[test]
 fn each_way_an_allowed_phone_fails_to_dial_is_its_own_outcome() {
     let mut fleet = Fleet::start(1);
@@ -417,11 +416,6 @@ fn each_way_an_allowed_phone_fails_to_dial_is_its_own_outcome() {
     until("the relay is down", || {
         matches!(phone.dial(&access), Err(DialError::Unreachable(_)))
     });
-
-    let left = access.not_after().0 - phone.clock.now().0;
-    phone.clock.advance(left as i64 + 1);
-    assert_eq!(phone.dial(&access).err(), Some(DialError::Expired));
-    assert_eq!(access.usable(), Err(DialError::Expired));
 }
 
 #[test]
@@ -439,8 +433,12 @@ fn an_account_phone_loses_the_computer_when_the_account_is_closed() {
     phone.shut_out(&access, conn);
 }
 
+/// Plus stops answering for longer than a list lasts, on both sides: the
+/// phone's connection goes on, and it gets in again.
 #[test]
-fn an_account_phone_loses_the_computer_when_the_list_expires() {
+fn an_outage_longer_than_the_list_never_cuts_an_account_phone_off() {
+    // Controls `account-client-outage-cuts-off` (the phone) and
+    // `account-outage-cuts-off` (the computer) cut it off.
     let fleet = Fleet::start(1);
     fleet.plus.set_account_list_secs(60);
     let end = Endpoint::init("account-client-expiry");
@@ -451,10 +449,25 @@ fn an_account_phone_loses_the_computer_when_the_list_expires() {
     phone.view_with(&identity_of(&app));
     answer(&mut app, &phone.identity, true);
     let (access, conn) = phone.reach(&desk);
-    // Plus goes quiet; the computer's 60 s run out on its monotonic clock.
-    fleet.plus.refuse_all(Some("internal"));
-    app.call("test.clock", json!({"advance_mono_ms": 61_000}));
-    phone.shut_out(&access, conn);
+    // Plus stops answering about the account; the list's 60 s run out on
+    // both sides (the relay's own admission is another matter).
+    fleet
+        .plus
+        .refuse_path("/v1/account/devices", Some("internal"));
+    // In steps, so the connection's own idle timer sees its pings.
+    for _ in 0..14 {
+        app.call("test.clock", json!({"advance_mono_ms": 5_000}));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    phone.clock.advance(70);
+    until("the computer works on the last list", || {
+        app.call("account.status", json!({}))["state"] == "kept"
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(phone.sync().is_err(), "Plus answered");
+    assert!(!conn.is_closing(), "the connection ended with the list");
+    drop(conn);
+    until("the phone gets in again", || phone.dial(&access).is_ok());
 }
 
 /// The phone keeps the same replay checkpoint as a computer: an older list

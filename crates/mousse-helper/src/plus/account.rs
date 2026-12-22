@@ -16,13 +16,19 @@
 //!   takes effect in memory at once; new grants wait until the state that
 //!   backs them is saved, and while a revocation is not saved, account
 //!   access stays closed.
-//! - **Time.** Grants end at the list's `not after` on the wall clock and at
-//!   a deadline on the monotonic clock that never moves later for the same
-//!   list, enforced by the host at its gate.
-//! - **Online first after every start.** The installed list lives in memory
-//!   only: after a restart nothing is granted until a fresh list from Plus
-//!   verifies (§5.3). Only the replay checkpoint, the pin and the slot
-//!   bookkeeping are kept on disk.
+//! - **Time.** A list lets a device in for the first time only until its
+//!   `not after` on the wall clock, and until a deadline on the monotonic
+//!   clock that never moves later for the same list, enforced by the host
+//!   at its gate.
+//! - **An outage cuts nobody off (§5.3).** Devices let in before keep their
+//!   access past that time. The last list that verified is kept on disk
+//!   with the key it verified under ([`Kept`]), saved in one step with the
+//!   replay checkpoint, and is in force again right after a restart
+//!   ([`Account::restore`]), for the devices let in before only. Only a
+//!   newer signed list, a sign-out here or a removal here ends a link.
+//! - **The account's computers tell each other** ([`super::list_share`]):
+//!   each hands the other its list and the key chain; the newer list counts
+//!   on both, never an older one ([`Account::take_from_peer`]).
 //! - **Lost state fails closed.** Only a first link starts with no state.
 //!   Every field of `account.json` (format 2) is always written, required
 //!   at every depth with unknown fields refused, and has one meaning for
@@ -44,11 +50,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mousse_net_core::account::{
-    caller_key, pair_secret, verify_approval, verify_list, AccountId, AccountKind, AgreementKey,
-    Approval, ChainError, EndpointId, KeyPin, Last, ListError, Me, MemberStatement, Order,
-    SignedApproval, SignedMember, VerifiedList,
+    caller_key, pair_secret, verify_approval, verify_kept_list, verify_list, verify_peer_list,
+    AccountId, AccountKind, AgreementKey, Approval, ChainError, EndpointId, KeyPin, Last,
+    ListError, Me, MemberStatement, Order, SignedApproval, SignedMember, VerifiedList,
+    ACCOUNT_KEY_CHAIN_MAX,
 };
-use mousse_net_core::cbor::Value;
+use mousse_net_core::cbor::{Fields, Value};
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::pairmail::{self, PairSecret};
 use mousse_net_core::time::UnixTime;
@@ -72,8 +79,9 @@ use mousse_plus_client::Replay;
 /// The account state file, in the endpoint's folder.
 pub const ACCOUNT_FILE: &str = "account.json";
 
-/// 2: every field required at every depth, unknown fields refused.
-const FILE_VERSION: u32 = 2;
+/// 2: every field required at every depth, unknown fields refused. 3: the
+/// last list and the key chain are kept.
+const FILE_VERSION: u32 = 3;
 /// How long Plus may hold a device list request (§4.4).
 const WAIT_SECS: u64 = 50;
 
@@ -106,11 +114,30 @@ struct StateFile {
     /// account (§5.1).
     #[serde(deserialize_with = "present")]
     checkpoint: Option<Checkpoint>,
+    /// The list the checkpoint is of, as it was signed: in force again after
+    /// a restart (§5.3). `null` before the first list, and once a newer one
+    /// left this computer out.
+    #[serde(deserialize_with = "present")]
+    kept: Option<Kept>,
+    /// The key chain the pin was read from (envelopes, hex), for the
+    /// account's other computers.
+    chain: Vec<String>,
     /// The pinned key is gone from Plus's chain; only a new link clears it.
     key_changed: bool,
     /// The directory slots this computer wrote for its client apps, by
     /// slot id (empty before the pin).
     slots: Vec<SlotRecord>,
+}
+
+/// The last list that verified.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Kept {
+    /// Its envelope (hex).
+    list: String,
+    /// The pin it verified under (`KeyPin` CBOR, hex): a later rotation of
+    /// the account key ends nobody's access here.
+    key: String,
 }
 
 /// What a link's state knows of the account key.
@@ -170,6 +197,8 @@ struct SlotRecord {
 struct Ticket {
     gen: u64,
     rev: u64,
+    /// Plus itself served the list in this run: only then is a slot deleted.
+    live: bool,
 }
 
 /// One confirmed client app's pair material (§7.1), derived from the
@@ -259,6 +288,8 @@ fn validate(f: &StateFile) -> Result<(), String> {
                 || f.request.is_some()
                 || f.posted
                 || f.key_changed
+                || f.kept.is_some()
+                || !f.chain.is_empty()
                 || !f.slots.is_empty()
             {
                 return Err("enrolment went past first use, but no key is pinned".into());
@@ -276,6 +307,16 @@ fn validate(f: &StateFile) -> Result<(), String> {
                         .ok_or("statement does not decode")?;
                 }
                 _ => return Err("statement, request and posted disagree".into()),
+            }
+            if let Some(kept) = &f.kept {
+                if f.checkpoint.is_none() {
+                    return Err("a list is kept, but no checkpoint".into());
+                }
+                unhex(&kept.list).map_err(|_| "kept list is not hex")?;
+                pin_key(&kept.key)?;
+            }
+            if f.chain.len() > ACCOUNT_KEY_CHAIN_MAX || f.chain.iter().any(|l| unhex(l).is_err()) {
+                return Err("the key chain is not a list of envelopes".into());
             }
             for (i, r) in f.slots.iter().enumerate() {
                 fixed::<32>(&Some(r.slot.clone())).ok_or("slot id is not an id")?;
@@ -429,9 +470,13 @@ pub enum State {
     Unsupported,
     /// Working: the list is current.
     Active,
+    /// The last signed list is in force, but Plus does not confirm it: not
+    /// yet since the start, or the last round failed (why). The devices let
+    /// in before have their access.
+    Kept(String),
     /// Plus started a new account key chain: sign in again.
     KeyChanged,
-    /// The last round failed; the installed list counts until its expiry.
+    /// The last round failed, and no list is in force.
     Error(String),
 }
 
@@ -442,6 +487,7 @@ impl State {
             State::SignedOut => "signed_out",
             State::Unsupported => "unsupported",
             State::Active => "active",
+            State::Kept(_) => "kept",
             State::KeyChanged => "key_changed",
             State::Error(_) => "error",
         }
@@ -470,10 +516,11 @@ pub struct Account {
     pairs: Mutex<Vec<ClientPair>>,
     /// Wakes the provisioning worker: the confirmed clients changed.
     provision: tokio::sync::Notify,
-    /// The link (endpoint id) whose client list a fresh verified list
-    /// confirmed in this run: until then, provisioning does nothing, and
-    /// above all deletes nothing (§7.2).
-    confirmed: Mutex<Option<[u8; 16]>>,
+    /// The link (endpoint id) whose client list a verified list confirmed
+    /// in this run, and whether Plus itself served that list: until then,
+    /// provisioning does nothing, and before Plus did it deletes nothing
+    /// (§7.2).
+    confirmed: Mutex<Option<([u8; 16], bool)>>,
     /// Raised on every new link and sign-out: slot work started under an
     /// older generation sends and commits nothing more.
     link_gen: std::sync::atomic::AtomicU64,
@@ -493,6 +540,58 @@ pub struct Account {
     view: Mutex<Option<(u64, VerifiedList, Me, bool)>>,
     /// Wakes the approvals fetcher: a list was installed.
     fetch: tokio::sync::Notify,
+    /// Held while a list is checked and put in force, so one from Plus and
+    /// one from another computer never pass each other.
+    taking: Mutex<()>,
+    /// The list in force, for the account's other computers
+    /// ([`super::list_share`]).
+    listed: tokio::sync::watch::Sender<Option<Arc<Listed>>>,
+}
+
+/// The list in force: its envelope, the key chain, and the account's other
+/// computers on it.
+pub struct Listed {
+    list: Vec<u8>,
+    chain: Vec<Vec<u8>>,
+    computers: std::collections::BTreeSet<IdentityPublicKey>,
+}
+
+impl Listed {
+    /// What another computer is told: `{1: list, 2: key chain}`.
+    pub fn message(&self) -> Vec<u8> {
+        crate::plus::proto::map(vec![
+            (1, Value::Bytes(self.list.clone())),
+            (
+                2,
+                Value::Array(self.chain.iter().cloned().map(Value::Bytes).collect()),
+            ),
+        ])
+    }
+
+    /// Whether `identity` is another computer of the account.
+    pub fn names(&self, identity: &IdentityPublicKey) -> bool {
+        self.computers.contains(identity)
+    }
+}
+
+/// Read a [`Listed::message`].
+fn read_listed(message: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
+    let mut f = Fields::decode(message).map_err(|e| e.to_string())?;
+    let list = f.bytes(1).map_err(|e| e.to_string())?;
+    let chain = f
+        .array(2)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|v| match v {
+            Value::Bytes(b) => Ok(b),
+            _ => Err("a chain link is not bytes".to_owned()),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    f.finish().map_err(|e| e.to_string())?;
+    if chain.len() > ACCOUNT_KEY_CHAIN_MAX {
+        return Err("the key chain is too long".into());
+    }
+    Ok((list, chain))
 }
 
 /// The timing of the installed list, all of it scoped to one account
@@ -504,9 +603,9 @@ struct Timing {
     /// The installed list's signed `not after` and its monotonic deadline
     /// (ms).
     deadline: Option<(u64, u64)>,
-    /// The list the host accepted, in memory only: its envelope, and when
-    /// it reaches half its lifetime on the monotonic clock (ms).
-    installed: Option<(Vec<u8>, u64)>,
+    /// When the list from Plus the host accepted reaches half its lifetime
+    /// on the monotonic clock (ms).
+    installed: Option<u64>,
     /// The earliest half-life seen for the latest signed expiry:
     /// `(not after, monotonic ms)`.
     half_life: Option<(u64, u64)>,
@@ -517,8 +616,21 @@ struct Status {
     state: State,
     account: Option<[u8; 16]>,
     order: Option<Order>,
+    /// When Plus signed the list in force, and until when it lets a new
+    /// device in.
+    issued_at: Option<u64>,
     not_after: Option<u64>,
     members: Vec<Json>,
+}
+
+impl Status {
+    /// No list is in force.
+    fn clear_list(&mut self) {
+        self.members.clear();
+        self.order = None;
+        self.issued_at = None;
+        self.not_after = None;
+    }
 }
 
 impl Account {
@@ -563,6 +675,7 @@ impl Account {
                 state: State::Off,
                 account: None,
                 order: None,
+                issued_at: None,
                 not_after: None,
                 members: Vec::new(),
             }),
@@ -579,7 +692,138 @@ impl Account {
             shared: Arc::new(super::shared_allow::Shared::load(dir)),
             view: Mutex::new(None),
             fetch: tokio::sync::Notify::new(),
+            taking: Mutex::new(()),
+            listed: tokio::sync::watch::Sender::new(None),
         })
+    }
+
+    /// The list in force and its changes, for the account's other
+    /// computers.
+    pub fn listed(&self) -> tokio::sync::watch::Receiver<Option<Arc<Listed>>> {
+        self.listed.subscribe()
+    }
+
+    /// Put the list kept on disk in force again (§5.3), before the host
+    /// serves anything: every device on it that was let in here before has
+    /// its access back, whatever the clock says and whether or not Plus
+    /// answers. Nobody new gets in on it. Nothing happens when this
+    /// computer is not signed in as it was then.
+    pub fn restore(&self, engine: &Engine) {
+        // Must-fail control (tests only): online first after every start.
+        if cfg!(mousse_control = "account-list-not-kept") {
+            return;
+        }
+        let _one = self.taking.lock().unwrap_or_else(|e| e.into_inner());
+        let file = self.snapshot();
+        let held = engine.plus().and_then(|p| p.endpoint_id());
+        if held.is_none() || fixed::<16>(&file.endpoint) != held {
+            return;
+        }
+        let (Some(kept), Some(me)) = (&file.kept, me_of(engine, self, &file)) else {
+            return;
+        };
+        let checked = unhex(&kept.list)
+            .map_err(|e| e.to_string())
+            .and_then(|list| {
+                let v = verify_kept_list(&list, &pin_key(&kept.key)?, &me)
+                    .map_err(|e| e.to_string())?;
+                Ok((v, list))
+            });
+        let (v, list) = match checked {
+            Ok(checked) => checked,
+            Err(why) => {
+                applog::line(format!(
+                    "account trust: the kept list does not count: {why}"
+                ));
+                return;
+            }
+        };
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .account = Some(me.account.0);
+        self.confirm_clients(&v, &me, false);
+        let clocks = (engine.clock.now().0, engine.clock.mono().0);
+        let epoch = engine.host.account_epoch();
+        apply(
+            engine,
+            self,
+            (&v, &me, &list),
+            clocks,
+            (epoch, &|| true),
+            Source::Kept,
+        );
+        if file.key_changed {
+            self.set_state(State::KeyChanged);
+        }
+    }
+
+    /// Take the list another computer of the account handed over
+    /// ([`Listed::message`]): in force here if it is newer than the one held
+    /// and signed by a key that counts now, else ignored. Only from a
+    /// computer on the list held here. Whether it took effect.
+    pub fn take_from_peer(
+        &self,
+        engine: &Engine,
+        peer: &IdentityPublicKey,
+        message: &[u8],
+    ) -> Result<bool, String> {
+        let held = self.listed.borrow().clone();
+        if !held.as_ref().is_some_and(|l| l.names(peer)) {
+            return Err("not a computer of this account".into());
+        }
+        let (list, chain) = read_listed(message)?;
+        if held.is_some_and(|l| l.list == list) {
+            return Ok(false);
+        }
+        let Some(plus) = engine.plus() else {
+            return Ok(false);
+        };
+        let file = self.snapshot();
+        let Some(me) = me_of(engine, self, &file) else {
+            return Ok(false);
+        };
+        let bound = Bound::new(plus, self, me.endpoint.0, engine.host.account_epoch());
+        if file.key_changed || !bound.holds() {
+            return Ok(false);
+        }
+        match take(engine, &bound, &me, &list, Some(&chain), Source::Peer) {
+            Ok(Taken::Installed { changed, .. }) => {
+                if changed {
+                    applog::line("account trust: a newer device list came from another computer");
+                }
+                Ok(changed)
+            }
+            Ok(Taken::Left) => {
+                applog::line(
+                    "account trust: a newer device list from another computer leaves this one out",
+                );
+                Ok(true)
+            }
+            Ok(Taken::Refused(ListError::Stale)) => Ok(false),
+            Ok(Taken::Refused(e)) => Err(e.to_string()),
+            Ok(Taken::NeedChain | Taken::KeyChanged) => Ok(false),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// The account's other devices as `v` names them, with their pair
+    /// material; `live`: Plus served the list in this run.
+    fn confirm_clients(&self, v: &VerifiedList, me: &Me, live: bool) {
+        let clients: Vec<MemberStatement> = v
+            .members
+            .iter()
+            .map(|m| m.member.statement())
+            .filter(|s| s.identity != me.identity)
+            .cloned()
+            .collect();
+        match self.pairs_for(me, &clients) {
+            Ok(pairs) => self.confirm(me.endpoint.0, pairs, live),
+            Err(e) => {
+                applog::line(format!("account trust: client pair material: {e}"));
+                self.unconfirm();
+            }
+        }
     }
 
     // ----- Approval of account phones (docs/account-trust-design.md §15) --
@@ -1001,13 +1245,12 @@ impl Account {
         Some(next.1)
     }
 
-    /// A list the host installed under binding `epoch`: kept with its
-    /// half-life (the earliest for the same expiry in this binding), which
-    /// is returned. `None`, and nothing changed, for another binding.
+    /// A list from Plus the host installed under binding `epoch`: its
+    /// half-life (the earliest for the same expiry in this binding) is
+    /// noted and returned. `None`, and nothing changed, for another binding.
     fn note_installed(
         &self,
         epoch: u64,
-        bytes: &[u8],
         not_after: u64,
         issued_at: u64,
         (now, mono): (u64, u64),
@@ -1018,7 +1261,7 @@ impl Account {
         }
         let next = next_half_life(t.half_life, not_after, issued_at, now, mono);
         t.half_life = Some(next);
-        t.installed = Some((bytes.to_vec(), next.1));
+        t.installed = Some(next.1);
         Some(next.1)
     }
 
@@ -1027,9 +1270,10 @@ impl Account {
         self.link_gen.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// A fresh verified list confirmed `link`'s client apps as `pairs`. A
-    /// first confirmation or a changed set raises the revision.
-    fn confirm(&self, link: [u8; 16], pairs: Vec<ClientPair>) {
+    /// A verified list confirmed `link`'s client apps as `pairs`; `live`:
+    /// Plus served it in this run. A first confirmation or a changed one
+    /// raises the revision.
+    fn confirm(&self, link: [u8; 16], pairs: Vec<ClientPair>, live: bool) {
         let mut confirmed = self.confirmed.lock().unwrap_or_else(|e| e.into_inner());
         let mut current = self.pairs.lock().unwrap_or_else(|e| e.into_inner());
         let same = |a: &[ClientPair], b: &[ClientPair]| {
@@ -1038,11 +1282,11 @@ impl Account {
                     .zip(b)
                     .all(|(x, y)| x.identity == y.identity && x.caller == y.caller)
         };
-        if *confirmed != Some(link) || !same(&current, &pairs) {
+        if *confirmed != Some((link, live)) || !same(&current, &pairs) {
             self.confirm_rev.fetch_add(1, Ordering::SeqCst);
         }
         *current = pairs;
-        *confirmed = Some(link);
+        *confirmed = Some((link, live));
     }
 
     /// Nothing is confirmed any more (a new key chain, a list that cannot
@@ -1053,14 +1297,19 @@ impl Account {
         self.confirm_rev.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// The standing for slot work on `link`: only while a fresh verified
-    /// list has confirmed its clients in this run (§7.2).
+    /// The standing for slot work on `link`: only while a verified list
+    /// has confirmed its clients in this run (§7.2).
     fn ticket(&self, link: [u8; 16]) -> Option<Ticket> {
         let confirmed = self.confirmed.lock().unwrap_or_else(|e| e.into_inner());
-        if *confirmed != Some(link) && !cfg!(mousse_control = "account-slots-unconfirmed") {
+        let live = confirmed.filter(|(l, _)| *l == link).map(|(_, live)| live);
+        // Must-fail control (tests only): no list is waited for.
+        if live.is_none() && !cfg!(mousse_control = "account-slots-unconfirmed") {
             return None;
         }
         Some(Ticket {
+            // Must-fail control (tests only): the list kept on disk counts
+            // for deletions too.
+            live: live.unwrap_or(true) || cfg!(mousse_control = "account-kept-list-deletes"),
             gen: self.link_gen.load(Ordering::SeqCst),
             rev: self.confirm_rev.load(Ordering::SeqCst),
         })
@@ -1151,10 +1400,11 @@ impl Account {
             "account": s.account.map(|a| hex(&a)),
             "epoch": s.order.map(|o| o.epoch),
             "sequence": s.order.map(|o| o.sequence),
+            "issuedAt": s.issued_at,
             "notAfter": s.not_after,
         });
         // `why`, not `error`: an `error` key marks a failed request.
-        if let State::Error(why) = &s.state {
+        if let State::Error(why) | State::Kept(why) = &s.state {
             v["why"] = json!(why);
         }
         v["sharedIgnored"] = json!(self.shared.ignored());
@@ -1192,6 +1442,15 @@ impl Account {
             })
             .collect();
         json!({ "members": members })
+    }
+
+    /// The state after a round that failed for `why`.
+    fn failed(&self, why: impl Into<String>) -> State {
+        if self.listed.borrow().is_some() {
+            State::Kept(why.into())
+        } else {
+            State::Error(why.into())
+        }
     }
 
     fn set_state(&self, state: State) {
@@ -1401,11 +1660,6 @@ pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
     let poll = Duration::from_secs(limits.plus_account_poll_secs());
     let unsupported = Duration::from_secs(limits.plus_account_unsupported_secs());
     let mut backoff = Backoff::new(&super::settings());
-    if cfg!(mousse_control = "account-restore-offline") {
-        // Must-fail control (tests only): the last list grants again at
-        // start, before Plus has answered.
-        restore_for_control(&engine, &account);
-    }
     tokio::spawn(watchdog(engine.clone(), account.clone()));
     tokio::spawn(provision(engine.clone(), plus.clone(), account.clone()));
     tokio::spawn(super::shared_allow::run(
@@ -1452,7 +1706,7 @@ pub async fn run(engine: Arc<Engine>, plus: Arc<Plus>, account: Arc<Account>) {
             }
             Err(e) => {
                 applog::line(format!("account trust: {e}"));
-                account.set_state(State::Error(e.word()));
+                account.set_state(account.failed(e.word()));
                 Next::Wait(e.retry_after().unwrap_or_else(|| backoff.next()))
             }
         };
@@ -1480,13 +1734,16 @@ fn sign_out(engine: &Engine, account: &Account) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    if let Err(e) = account.update(|f| f.slots.clear()) {
+    if let Err(e) = account.update(|f| {
+        f.slots.clear();
+        f.kept = None;
+    }) {
         account.revocation_unsaved(engine, &e);
     }
 }
 
-/// Ends the account grants at their monotonic deadline (the host checks it
-/// too, at its gate).
+/// Ends what the list in force lets in anew at its monotonic deadline (the
+/// host checks it too, at its gate).
 async fn watchdog(engine: Arc<Engine>, account: Arc<Account>) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
@@ -1509,35 +1766,6 @@ async fn watchdog(engine: Arc<Engine>, account: Arc<Account>) {
     }
 }
 
-/// Must-fail control only: what an offline restore would do, from the
-/// list the control build also keeps on disk.
-fn restore_for_control(engine: &Engine, account: &Account) {
-    let file = account.snapshot();
-    let (Some(me), Some(pin), Ok(list)) = (
-        me_of(engine, account, &file),
-        match &file.pin {
-            Pin::Pinned { key } => pin_key(key).ok(),
-            _ => None,
-        },
-        std::fs::read(account.dir.join("account-list.control")),
-    ) else {
-        return;
-    };
-    let (now, mono) = (engine.clock.now(), engine.clock.mono());
-    if let Ok(v) = verify_list(&list, &pin, &me, None, now, skew()) {
-        let epoch = engine.host.account_epoch();
-        apply(
-            engine,
-            account,
-            &v,
-            &me,
-            &list,
-            (now.0, mono.0),
-            (epoch, &|| true),
-        );
-    }
-}
-
 fn me_of(engine: &Engine, account: &Account, file: &StateFile) -> Option<Me> {
     let agreement = account.agreement().ok()?;
     Some(Me {
@@ -1556,6 +1784,7 @@ pub const ACCOUNT_REQUEST_PREFIX: &str = "account-";
 /// ended: signed out, unlinked, the account closed, access off), the
 /// owner's account choices go too; a later sign-in asks again.
 fn drop_grants(engine: &Engine, account: &Account, forget: bool) {
+    account.listed.send_replace(None);
     *account.view.lock().unwrap_or_else(|e| e.into_inner()) = None;
     {
         let mut t = account.timing();
@@ -1574,11 +1803,26 @@ fn drop_grants(engine: &Engine, account: &Account, forget: bool) {
     account.announce(engine);
 }
 
-/// The installed list of binding `epoch` ran out on the monotonic clock at
-/// `deadline` (`(not after, ms)`): its grants go, checked in the host's
-/// install lock against the binding and deadline in force (a newer binding
-/// or list keeps its grants), and its deadline stays, so the same signed
-/// list, answered again, grants nothing (only a later `not after` can).
+/// Account access goes on for the devices let in before, and lets nobody
+/// new in: this link's Plus cannot be asked any more (its key changed).
+fn hold(engine: &Engine, account: &Account, state: State) {
+    *account.view.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    {
+        let mut t = account.timing();
+        t.installed = None;
+        t.deadline = None;
+    }
+    engine.host.close_account_admission();
+    account.set_state(state);
+    account.announce(engine);
+}
+
+/// The list of binding `epoch` ran out on the monotonic clock at `deadline`
+/// (`(not after, ms)`): it lets nobody new in, checked in the host's install
+/// lock against the binding and deadline in force (a newer binding or list
+/// is not touched), and its deadline stays, so the same signed list,
+/// answered again, lets nobody in either (only a later `not after` can).
+/// The devices it let in before stay (§5.3).
 fn expire(engine: &Engine, account: &Account, epoch: u64, deadline: (u64, u64)) {
     let ended = cfg!(mousse_control = "account-expiry-unchecked")
         || engine.host.expire_account_if(epoch, Millis(deadline.1));
@@ -1598,10 +1842,9 @@ fn expire(engine: &Engine, account: &Account, epoch: u64, deadline: (u64, u64)) 
     *account.view.lock().unwrap_or_else(|e| e.into_inner()) = None;
     applog::line("account trust: the device list ran out on the monotonic clock");
     let mut s = account.status.lock().unwrap_or_else(|e| e.into_inner());
-    s.state = State::Error("expired".into());
-    s.members.clear();
-    s.order = None;
-    s.not_after = None;
+    if s.state == State::Active {
+        s.state = State::Kept("expired".into());
+    }
 }
 
 // Pause after the host expires the grants and before publishing the status.
@@ -1620,7 +1863,7 @@ fn status_pause_for_tests() {
 }
 
 /// This computer's account grants end (signed out, unlinked, account
-/// closed, a new key chain): every account grant goes now.
+/// closed, a newer list without it): every account grant goes now.
 fn leave(engine: &Engine, account: &Account, state: State) {
     drop_grants(engine, account, true);
     let mut s = account.status.lock().unwrap_or_else(|e| e.into_inner());
@@ -1628,9 +1871,7 @@ fn leave(engine: &Engine, account: &Account, state: State) {
         s.account = None;
     }
     s.state = state;
-    s.members.clear();
-    s.order = None;
-    s.not_after = None;
+    s.clear_list();
 }
 
 /// What a round's work is bound to: the Plus link (endpoint) it learned
@@ -1786,7 +2027,7 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
     let still = || bound.holds();
     let file = account.snapshot();
     if file.key_changed {
-        leave(engine, account, State::KeyChanged);
+        hold(engine, account, State::KeyChanged);
         return Ok(Next::Wait(Duration::from_secs(
             crate::limits::helper().plus_account_unsupported_secs(),
         )));
@@ -1806,11 +2047,10 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
         .account = Some(account_id);
 
     // The account key, pinned on first use (§4.3).
-    let mut pin = match &file.pin {
+    match &file.pin {
         Pin::FirstUse => first_use(&bound).await?,
-        Pin::Pinned { key } => match pin_key(key) {
-            Ok(pin) => pin,
-            Err(why) => {
+        Pin::Pinned { key } => {
+            if let Err(why) = pin_key(key) {
                 // Never a first use: a new root needs a signed rotation, or
                 // a new link. (Checked at load too; this is the copy in
                 // memory.)
@@ -1821,9 +2061,9 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
                 leave(engine, account, State::Error(LOST.into()));
                 return Err(Failure::local("account_state", why));
             }
-        },
+        }
         Pin::Lost { .. } => return Ok(lost_wait(engine, account)),
-    };
+    }
 
     post_statement(engine, &bound, &me, &still).await?;
 
@@ -1831,10 +2071,7 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
     let last = last_of(&account.snapshot());
     let half_life = {
         let t = account.timing();
-        t.installed
-            .as_ref()
-            .filter(|_| t.epoch == bound.epoch)
-            .map(|(_, half)| *half)
+        t.installed.filter(|_| t.epoch == bound.epoch)
     };
     let (known, wait) = devices_request(
         half_life,
@@ -1846,135 +2083,186 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
         answer = plus.account_devices_for(endpoint, &still, known, wait) => bound.settle(answer)?,
         () = bound.moved_on() => return Err(moved()),
     };
-    // The wall and monotonic clocks, sampled together before the list is
-    // checked: its deadline and half-life are counted from this sample.
-    let (now, mono) = (engine.clock.now(), engine.clock.mono());
-    let mut checked = verify_list(&list, &pin, &me, last.as_ref(), now, skew());
-    if checked == Err(ListError::UnknownKey) {
+    let mut taken = take(engine, &bound, &me, &list, None, Source::Plus)?;
+    if matches!(taken, Taken::NeedChain) {
         // A rotation: follow the chain from the pinned key (§4.3).
-        match pin.advance(&keys(&bound).await?) {
-            Ok(next) => {
-                pin = next;
-                checked = verify_list(&list, &pin, &me, last.as_ref(), now, skew());
-                if checked.is_err() {
-                    // The installed list again, under the new pin, in
-                    // memory first: grants it no longer supports go now.
-                    let installed_list = {
-                        let t = account.timing();
-                        t.installed
-                            .as_ref()
-                            .filter(|_| t.epoch == bound.epoch)
-                            .map(|(l, _)| l.clone())
-                    };
-                    let installed = installed_list.as_ref().and_then(|l| {
-                        verify_list(l, &pin, &me, None, now, skew())
-                            .ok()
-                            .map(|v| (v, l.clone()))
-                    });
-                    match installed {
-                        Some((v, l)) => {
-                            if let Err(e) = engine.host.revoke_account_missing(&v, &me) {
-                                applog::line(format!("account trust: grant table not saved: {e}"));
-                            }
-                            apply(
-                                engine,
-                                account,
-                                &v,
-                                &me,
-                                &l,
-                                (now.0, mono.0),
-                                (bound.epoch, &still),
-                            );
-                        }
-                        None => leave(engine, account, State::Error("rotated".into())),
-                    }
-                }
-                let key = hex(&pin.to_cbor());
-                if let Err(e) = account.update(|f| f.pin = Pin::Pinned { key }) {
-                    account.revocation_unsaved(engine, &e);
-                    return Err(e);
-                }
-            }
-            Err(ChainError::KeyChanged) => {
-                // Nothing confirmed any more: slots stay as they are, and
-                // slot work in flight stops.
-                account.unconfirm();
-                leave(engine, account, State::KeyChanged);
-                if let Err(e) = account.update(|f| f.key_changed = true) {
-                    account.revocation_unsaved(engine, &e);
-                    return Err(e);
-                }
-                return Ok(Next::Again(true));
-            }
-            Err(e) => return Err(Failure::Bad(e.to_string())),
-        }
+        let chain = keys(&bound).await?;
+        taken = take(engine, &bound, &me, &list, Some(&chain), Source::Plus)?;
     }
-    match checked {
-        Ok(v) => {
-            let changed = last.map(|l| l.order) != Some(v.order);
-            // Phones that left, or changed, lose their grants now; new and
-            // extended grants wait for the save below.
-            if let Err(e) = engine.host.revoke_account_missing(&v, &me) {
-                applog::line(format!("account trust: grant table not saved: {e}"));
-            }
-            let checkpoint = Checkpoint::of(&v.last());
-            // A list that names this computer confirms who its client apps
-            // are (in memory: their pair material is derived from it).
-            let clients: Vec<MemberStatement> = v
-                .members
-                .iter()
-                .map(|m| m.member.statement())
-                .filter(|s| s.identity != me.identity)
-                .cloned()
-                .collect();
-            if let Err(e) = account.update(|f| f.checkpoint = Some(checkpoint)) {
-                account.revocation_unsaved(engine, &e);
-                return Err(e);
-            }
-            if cfg!(mousse_control = "account-restore-offline") {
-                let _ = write_atomic(&account.dir.join("account-list.control"), &list);
-            }
-            account.unsaved_revocation.store(false, Ordering::SeqCst);
-            match account.pairs_for(&me, &clients) {
-                Ok(pairs) => account.confirm(endpoint, pairs),
-                Err(e) => {
-                    applog::line(format!("account trust: client pair material: {e}"));
-                    account.unconfirm();
-                }
-            }
-            let installed = apply(
-                engine,
-                account,
-                &v,
-                &me,
-                &list,
-                (now.0, mono.0),
-                (bound.epoch, &still),
-            );
-            // Slots follow on their own worker: directory I/O never holds
-            // up the next list (and so the next revocation).
-            account.provision.notify_one();
+    match taken {
+        Taken::Installed { changed, installed } => {
             if installed {
                 let timing = account.timing();
                 if timing.epoch != bound.epoch || timing.installed.is_none() {
                     return Err(moved());
                 }
+            }
+            Ok(Next::Again(changed))
+        }
+        Taken::Left | Taken::KeyChanged => Ok(Next::Again(true)),
+        Taken::Refused(e) => {
+            applog::line(format!("account trust: device list refused: {e}"));
+            account.set_state(account.failed(e.to_string()));
+            Ok(Next::Wait(Duration::from_secs(
+                crate::limits::helper().plus_account_poll_secs(),
+            )))
+        }
+        Taken::NeedChain => Err(Failure::Bad(ListError::UnknownKey.to_string())),
+    }
+}
+
+/// Where a list came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    /// Plus, in this run.
+    Plus,
+    /// Another computer of the account.
+    Peer,
+    /// This computer's own disk, after a restart.
+    Kept,
+}
+
+/// What became of a list ([`take`]).
+enum Taken {
+    /// It is the one held now: whether its order is new, and whether the
+    /// host took it.
+    Installed { changed: bool, installed: bool },
+    /// Signed by a key this computer does not know: the chain is needed.
+    NeedChain,
+    /// It is newer and leaves this computer out: account access ended.
+    Left,
+    /// It does not count, and changed nothing.
+    Refused(ListError),
+    /// Plus's chain does not continue the pinned one.
+    KeyChanged,
+}
+
+/// Check a list from Plus or from another computer and put it in force:
+/// leavers go first, in memory; then the list, its checkpoint and the key it
+/// was checked with are saved in one step; then the host's grants follow.
+/// `chain`: the key chain that came with it, followed from the pinned key
+/// only. A chain another computer sent that does not continue it is
+/// ignored: only Plus's own says that the key changed. No waiting in here:
+/// one list at a time ([`Account::taking`]).
+fn take(
+    engine: &Engine,
+    bound: &Bound<'_>,
+    me: &Me,
+    list: &[u8],
+    chain: Option<&[Vec<u8>]>,
+    source: Source,
+) -> Result<Taken, Failure> {
+    let account = bound.account;
+    let still = || bound.holds();
+    let _one = account.taking.lock().unwrap_or_else(|e| e.into_inner());
+    if !still() {
+        return Err(moved());
+    }
+    let file = account.snapshot();
+    let Pin::Pinned { key } = &file.pin else {
+        return Err(moved());
+    };
+    let held = pin_key(key).map_err(|why| Failure::local("account_state", why))?;
+    // Another list may have been taken since this one was asked for.
+    let last = last_of(&file);
+    let mut pin = held.clone();
+    match chain.map(|c| held.advance(c)) {
+        None => {}
+        Some(Ok(next)) => pin = next,
+        Some(Err(_)) if source == Source::Peer => {}
+        Some(Err(ChainError::KeyChanged)) => {
+            // Nothing confirmed any more: slots stay as they are, and slot
+            // work in flight stops. The devices let in before stay in; the
+            // owner is asked to sign in again.
+            account.unconfirm();
+            hold(engine, account, State::KeyChanged);
+            if let Err(e) = account.update(|f| f.key_changed = true) {
+                account.revocation_unsaved(engine, &e);
+                return Err(e);
+            }
+            return Ok(Taken::KeyChanged);
+        }
+        Some(Err(e)) => return Err(Failure::Bad(e.to_string())),
+    }
+    let rotated = pin != held;
+    // The pin, and the chain it came from, as they are saved.
+    let key = hex(&pin.to_cbor());
+    let links: Vec<String> = match chain.filter(|_| rotated) {
+        Some(c) => c.iter().map(|l| hex(l)).collect(),
+        None => file.chain.clone(),
+    };
+    // The wall and monotonic clocks, sampled together before the list is
+    // checked: its deadline and half-life are counted from this sample.
+    let (now, mono) = (engine.clock.now(), engine.clock.mono());
+    let checked = match source {
+        Source::Peer => verify_peer_list(list, &pin, me, last.as_ref(), now, skew()),
+        Source::Plus | Source::Kept => verify_list(list, &pin, me, last.as_ref(), now, skew()),
+    };
+    match checked {
+        Ok(v) => {
+            let next = v.last();
+            // Nothing new from another computer: what is in force stays.
+            if source == Source::Peer
+                && last.is_some_and(|l| (next.order, next.not_after) <= (l.order, l.not_after))
+            {
+                return Ok(Taken::Installed {
+                    changed: false,
+                    installed: false,
+                });
+            }
+            let changed = last.map(|l| l.order) != Some(v.order);
+            // Phones that left, or changed, lose their grants now; new and
+            // extended grants wait for the save below.
+            if let Err(e) = engine.host.revoke_account_missing(&v, me) {
+                applog::line(format!("account trust: grant table not saved: {e}"));
+            }
+            crate::peer::crash_point("account-list-checked");
+            let saved = account.update(|f| {
+                f.checkpoint = Some(Checkpoint::of(&next));
+                f.kept = Some(Kept {
+                    list: hex(list),
+                    key: key.clone(),
+                });
+                f.pin = Pin::Pinned { key };
+                f.chain = links;
+            });
+            if let Err(e) = saved {
+                account.revocation_unsaved(engine, &e);
+                return Err(e);
+            }
+            account.unsaved_revocation.store(false, Ordering::SeqCst);
+            crate::peer::crash_point("account-list-saved");
+            // A list that names this computer confirms who its client apps
+            // are (in memory: their pair material is derived from it).
+            account.confirm_clients(&v, me, source == Source::Plus);
+            let installed = apply(
+                engine,
+                account,
+                (&v, me, list),
+                (now.0, mono.0),
+                (bound.epoch, &still),
+                source,
+            );
+            // Slots follow on their own worker: directory I/O never holds
+            // up the next list (and so the next revocation).
+            account.provision.notify_one();
+            if installed && now < v.not_after {
                 // Approvals are fetched on their own worker: never in the
                 // way of the next list (and so the next revocation).
                 let mut view = account.view.lock().unwrap_or_else(|e| e.into_inner());
                 let was_changed = view
                     .as_ref()
                     .is_some_and(|(e, _, _, c)| *e == bound.epoch && *c);
-                *view = Some((bound.epoch, v.clone(), me.clone(), changed || was_changed));
+                *view = Some((bound.epoch, v, me.clone(), changed || was_changed));
                 drop(view);
                 account.fetch.notify_one();
             }
-            Ok(Next::Again(changed))
+            Ok(Taken::Installed { changed, installed })
         }
+        Err(ListError::UnknownKey) if chain.is_none() => Ok(Taken::NeedChain),
         Err(e) if e.drops_access() => {
             leave(engine, account, State::Error(format!("{e}")));
-            // Not a member, or a list that cannot count: no slot changes,
-            // and slot work in flight stops.
+            // Not a member: no slot changes, and slot work in flight stops.
             account.unconfirm();
             let saved = account.update(|f| {
                 if let ListError::NotMember(checkpoint) = e {
@@ -1983,6 +2271,9 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
                     // lost our statement (a restore) or never had it: post
                     // a new one next round.
                     f.checkpoint = Some(Checkpoint::of(&checkpoint));
+                    f.kept = None;
+                    f.pin = Pin::Pinned { key };
+                    f.chain = links;
                     f.posted = false;
                     f.statement = None;
                     f.request = None;
@@ -1992,25 +2283,37 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
                 account.revocation_unsaved(engine, &e);
                 return Err(e);
             }
-            Ok(Next::Again(true))
+            Ok(Taken::Left)
         }
         Err(e) => {
-            applog::line(format!("account trust: device list refused: {e}"));
-            account.set_state(State::Error(format!("{e}")));
-            Ok(Next::Wait(Duration::from_secs(
-                crate::limits::helper().plus_account_poll_secs(),
-            )))
+            if rotated && source == Source::Plus {
+                // The key moved on, and the list in force was signed before:
+                // it lets nobody new in, and those let in stay in.
+                hold(engine, account, account.failed("rotated"));
+                if let Err(e) = account.update(|f| {
+                    f.pin = Pin::Pinned { key };
+                    f.chain = links;
+                }) {
+                    account.revocation_unsaved(engine, &e);
+                    return Err(e);
+                }
+            }
+            Ok(Taken::Refused(e))
         }
     }
 }
 
 /// Pin the account key Plus serves now (first use, §4.3) and save it,
 /// only for a link that still holds once the chain arrives.
-async fn first_use(bound: &Bound<'_>) -> Result<KeyPin, Failure> {
-    let pin = KeyPin::first_use(&keys(bound).await?).map_err(|e| Failure::Bad(e.to_string()))?;
-    let key = hex(&pin.to_cbor());
-    bound.account.update(|f| f.pin = Pin::Pinned { key })?;
-    Ok(pin)
+async fn first_use(bound: &Bound<'_>) -> Result<(), Failure> {
+    let chain = keys(bound).await?;
+    let pin = KeyPin::first_use(&chain).map_err(|e| Failure::Bad(e.to_string()))?;
+    bound.account.update(|f| {
+        f.pin = Pin::Pinned {
+            key: hex(&pin.to_cbor()),
+        };
+        f.chain = chain.iter().map(|l| hex(l)).collect();
+    })
 }
 
 /// The provisioning worker: brings the slots in line with the committed
@@ -2050,8 +2353,8 @@ async fn sync_slots(engine: &Engine, plus: &Plus, account: &Account) -> Result<(
     let Some(link) = fixed::<16>(&account.snapshot().endpoint) else {
         return Ok(());
     };
-    // Nothing, and above all no deletion, until a fresh verified list has
-    // confirmed this link's client apps in this run (§7.2).
+    // Nothing until a verified list has confirmed this link's client apps
+    // in this run (§7.2).
     let Some(ticket) = account.ticket(link) else {
         return Ok(());
     };
@@ -2071,7 +2374,10 @@ async fn sync_slots(engine: &Engine, plus: &Plus, account: &Account) -> Result<(
     // Each record on its own: one that fails is retried later and never
     // holds up the others.
     let mut failed = None;
-    for rec in account.snapshot().slots {
+    let file = account.snapshot();
+    // Deleting a slot retires its id for good: only on a list Plus itself
+    // served in this run, never on the kept one or another computer's.
+    for rec in file.slots.into_iter().filter(|_| ticket.live) {
         let Some(slot) = fixed::<32>(&Some(rec.slot.clone())) else {
             continue;
         };
@@ -2083,8 +2389,13 @@ async fn sync_slots(engine: &Engine, plus: &Plus, account: &Account) -> Result<(
             failed.get_or_insert(e);
         }
     }
+    // A write tells the listed devices how to reach this computer: any list
+    // still in time says who they are.
+    let in_time = file
+        .checkpoint
+        .is_some_and(|c| engine.clock.now().0 < c.not_after);
     // Deletions need no manifest; writes do.
-    if let Some(manifest) = engine.manifest() {
+    if let Some(manifest) = engine.manifest().filter(|_| ticket.live || in_time) {
         let digest = hex(&Sha256::digest(&manifest));
         for (slot, pair) in wanted {
             // Retain a disabled computer's slot without publishing updates.
@@ -2342,34 +2653,38 @@ async fn post_statement(
     account.update(|f| f.posted = true)
 }
 
-/// Hand a verified list (`bytes`, its envelope) to the host's grant table,
-/// and tell the app about client apps that joined. `now` and `mono` are the
-/// wall and monotonic times sampled together when it was checked: the
-/// absolute deadline and half-life come from them, however long the save
-/// in between took. Gives nothing while a revocation is not saved.
-#[allow(clippy::too_many_arguments)]
-/// Install a verified list: whether the host took it.
+/// Hand a verified list, with who checked it and its envelope, to the
+/// host's grant table, and tell the app about client apps that joined:
+/// whether the host took it. `now` and `mono` are the wall and monotonic
+/// times sampled together when it was checked: the absolute deadline and
+/// half-life come from them, however long the save in between took. Gives
+/// nothing while a revocation is not saved.
 fn apply(
     engine: &Engine,
     account: &Account,
-    list: &VerifiedList,
-    me: &Me,
-    bytes: &[u8],
+    (list, me, bytes): (&VerifiedList, &Me, &[u8]),
     (now, mono): (u64, u64),
     (epoch, still): (u64, &dyn Fn() -> bool),
+    source: Source,
 ) -> bool {
     if account.unsaved_revocation.load(Ordering::SeqCst) {
         return false;
     }
-    // The binding the list came under has ended: nothing of it is noted.
-    let Some(deadline) =
-        account.note_deadline(epoch, list.not_after.0, list.issued_at.0, (now, mono))
-    else {
-        return false;
+    // The kept list lets nobody new in, whatever the clock says: how long
+    // this computer was off is not known.
+    let admit = source != Source::Kept || cfg!(mousse_control = "account-kept-list-admits");
+    let deadline = if source == Source::Kept {
+        None
+    } else {
+        // The binding the list came under has ended: nothing of it is noted.
+        let noted = account.note_deadline(epoch, list.not_after.0, list.issued_at.0, (now, mono));
+        let Some(deadline) = noted else {
+            return false;
+        };
+        // The grants and the deadline together, under the host's lock: one
+        // already passed lets nobody new in.
+        (!cfg!(mousse_control = "account-wall-clock-only")).then_some(Millis(deadline))
     };
-    // The grants and their deadline together, under the host's lock: no
-    // grant is live without it, and one already passed installs nothing.
-    let deadline = (!cfg!(mousse_control = "account-wall-clock-only")).then_some(Millis(deadline));
     // ... and only while the binding the list was fetched under holds,
     // checked under that same lock.
     let checked = || {
@@ -2382,9 +2697,10 @@ fn apply(
     // Every computer of the account is linked, paired here or not: the
     // account's grant stands beside a pairing's and never replaces it.
     let automatic = crate::limits::helper().account_computers() == 1;
-    let (accepted, joined, saved) = engine
-        .host
-        .sync_account_for_peers(list, me, deadline, epoch, &checked, automatic);
+    let (accepted, joined, saved) =
+        engine
+            .host
+            .sync_account_for_peers(list, me, deadline, epoch, &checked, (automatic, admit));
     // Only a list the host took counts as installed (for the next poll's
     // half-life), and only in the binding it was taken under: a binding
     // that ended after the host answered keeps nothing of it.
@@ -2395,13 +2711,9 @@ fn apply(
         }
         return false;
     }
-    account.note_installed(
-        epoch,
-        bytes,
-        list.not_after.0,
-        list.issued_at.0,
-        (now, mono),
-    );
+    if source == Source::Plus {
+        account.note_installed(epoch, list.not_after.0, list.issued_at.0, (now, mono));
+    }
     if let Err(e) = saved {
         applog::line(format!("account trust: grant table not saved: {e}"));
     }
@@ -2425,10 +2737,32 @@ fn apply(
             return false;
         }
         let mut s = account.status.lock().unwrap_or_else(|e| e.into_inner());
-        s.state = State::Active;
+        match source {
+            Source::Plus => s.state = State::Active,
+            Source::Kept => s.state = State::Kept("starting".into()),
+            // Plus's own answer says how it is doing.
+            Source::Peer => {}
+        }
         s.order = Some(list.order);
+        s.issued_at = Some(list.issued_at.0);
         s.not_after = Some(list.not_after.0);
         s.members = members;
+        account.listed.send_replace(Some(Arc::new(Listed {
+            list: bytes.to_vec(),
+            chain: account
+                .snapshot()
+                .chain
+                .iter()
+                .filter_map(|l| unhex(l).ok())
+                .collect(),
+            computers: list
+                .members
+                .iter()
+                .map(|m| m.member.statement())
+                .filter(|s| s.kind == AccountKind::Computer && s.identity != me.identity)
+                .map(|s| s.identity)
+                .collect(),
+        })));
     }
     for identity in joined {
         let platform = list
@@ -2746,6 +3080,8 @@ mod tests {
                 deleting: false,
                 pending: true,
             }],
+            kept: None,
+            chain: Vec::new(),
         }
     }
 
@@ -2907,14 +3243,14 @@ mod tests {
         }
     }
 
-    /// The format is version 2; an older file is damage by its version.
+    /// The format is version 3; an older file is damage by its version.
     #[test]
     fn an_older_format_is_refused_by_its_version() {
         let mut v = serde_json::to_value(enrolled()).unwrap();
-        assert_eq!(v["version"], json!(2));
-        v["version"] = json!(1);
+        assert_eq!(v["version"], json!(3));
+        v["version"] = json!(2);
         let why = read_json(&v).unwrap_err();
-        assert!(why.contains("version 1"), "{why}");
+        assert!(why.contains("version 2"), "{why}");
     }
 
     /// Slot records too: each field present and meaningful, and none
@@ -3010,7 +3346,7 @@ mod tests {
         let account = Account::new(&dir, KeyStorage::InsecureFile, "test", None);
         let link = [1; 16];
         assert!(account.ticket(link).is_none(), "nothing confirmed yet");
-        account.confirm(link, Vec::new());
+        account.confirm(link, Vec::new(), true);
         let ticket = account.ticket(link).unwrap();
         assert!(account.holds(ticket));
         // A new key chain (or a list that cannot count) clears it: the
@@ -3018,7 +3354,7 @@ mod tests {
         // a later list confirms the same clients again.
         account.unconfirm();
         assert!(!account.holds(ticket));
-        account.confirm(link, Vec::new());
+        account.confirm(link, Vec::new(), true);
         assert!(!account.holds(ticket));
         let record = SlotRecord {
             slot: "aa".into(),
@@ -3042,7 +3378,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let account = Account::new(&dir, KeyStorage::InsecureFile, "test", None);
-        account.confirm([1; 16], Vec::new());
+        account.confirm([1; 16], Vec::new(), true);
         let old = account.ticket([1; 16]).unwrap();
         account.new_link_generation();
         let done = account
@@ -3092,7 +3428,7 @@ mod tests {
         assert!(first_use(&bound).await.is_err_and(|e| is_moved(&e)));
         assert_eq!(account.snapshot().pin, Pin::FirstUse);
         // A slot answer under another link than the one held now.
-        account.confirm(link, Vec::new());
+        account.confirm(link, Vec::new(), true);
         let mut other = link;
         other[0] ^= 1;
         let fence = Fence {
@@ -3121,7 +3457,7 @@ mod tests {
             Some(65_000)
         );
         assert_eq!(
-            account.note_installed(0, b"a", 1_060, 1_000, (1_000, 5_000)),
+            account.note_installed(0, 1_060, 1_000, (1_000, 5_000)),
             Some(35_000)
         );
         // The same list again in the same binding: the earliest stays.
@@ -3130,7 +3466,7 @@ mod tests {
             Some(65_000)
         );
         assert_eq!(
-            account.note_installed(0, b"a", 1_060, 1_000, (990, 15_000)),
+            account.note_installed(0, 1_060, 1_000, (990, 15_000)),
             Some(35_000)
         );
         // The binding ends (a new link): binding 1.
@@ -3139,7 +3475,7 @@ mod tests {
         assert!(account.timing().deadline.is_none());
         // A late write from binding 0 changes nothing.
         assert_eq!(
-            account.note_installed(0, b"a", 1_060, 1_000, (1_000, 5_000)),
+            account.note_installed(0, 1_060, 1_000, (1_000, 5_000)),
             None
         );
         assert_eq!(account.note_deadline(0, 1_060, 1_000, (1_000, 5_000)), None);
@@ -3151,13 +3487,13 @@ mod tests {
             Some(110_000)
         );
         assert_eq!(
-            account.note_installed(1, b"b", 1_060, 1_000, (1_000, 50_000)),
+            account.note_installed(1, 1_060, 1_000, (1_000, 50_000)),
             Some(80_000)
         );
         // An earlier expiry too.
         account.reset_timing(2);
         assert_eq!(
-            account.note_installed(2, b"c", 1_040, 1_000, (1_000, 60_000)),
+            account.note_installed(2, 1_040, 1_000, (1_000, 60_000)),
             Some(80_000)
         );
         let _ = std::fs::remove_dir_all(&dir);

@@ -416,7 +416,7 @@ report bodies are signed envelopes under that key (A.9).
 |---|---|
 | Unlink an endpoint | Bearer tokens, admission renewals and new blocks stop at once. Blocks already held (at most a current and a pending per class and handle, on one relay) run out or expire. A live relay registration ends when its admission token has expired and it holds no usable block (§B.4): at most one admission token lifetime (1 h by default) or the held blocks' expiry, whichever is later. Its directory slots and inbox are deleted. |
 | Remove a deposit token from an inbox | Deposits with it, and state queries with it, are `unauthorized` at once; its waiting messages are deleted. |
-| Unlink a client app, or delete the account (added 2026-12-14) | Its account grants end on every online computer within seconds (long-poll), and on a computer that cannot reach Plus at the device list's `not after` (`account-trust-design.md` §6.3). |
+| Unlink a client app, or delete the account (added 2026-12-14) | Its account grants end on every online computer within seconds (long-poll), and on a computer that cannot reach Plus when another computer of the account hands it the newer list or Plus answers it again (`account-trust-design.md` §5.3). |
 
 ## A.4 Accounts and endpoints API
 

@@ -771,7 +771,10 @@ pub async fn run(
             // account grant checked under the old link outlives it.
             let (a, host) = (account.clone(), engine.host.clone());
             plus.on_link_change(std::sync::Arc::new(move || a.end_binding(&host)));
-            engine.attach_account(account);
+            engine.attach_account(account.clone());
+            // Before anything is served: a device let in before is not
+            // turned away because Plus has not answered yet.
+            account.restore(&engine);
         }
     }
     let app = if opts.app {
