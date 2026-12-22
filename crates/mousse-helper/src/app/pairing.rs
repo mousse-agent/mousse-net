@@ -1369,8 +1369,12 @@ pub fn host_event(shared: &Arc<Shared>, event: HostEvent) {
             Some(value) => value,
             None => return,
         },
-        HostEvent::Refused { identity, code } => {
-            super::ending::refused(shared, identity, code);
+        HostEvent::Refused {
+            identity,
+            code,
+            end,
+        } => {
+            super::ending::refused(shared, identity, code, end.as_ref());
             return;
         }
         // A device on a way its grant does not allow: logged, nothing to

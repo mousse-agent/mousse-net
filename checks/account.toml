@@ -247,6 +247,11 @@ control = [
   { name = "removal-any-account", breaks = "a removal kept over a sign-out is put to another Mousse ID, which knows no such device, and is dropped", env = { RUSTFLAGS = '--cfg mousse_control="removal-any-account"' } },
 ]
 
+[[check.control]]
+name = "stale-refusal-counts"
+breaks = "a refusal from before a removal counts as word of it"
+env = { RUSTFLAGS = '--cfg mousse_control="stale-refusal-counts"' }
+
 [[check]]
 id = "account.approval"
 title = "An account phone new to a computer is asked about with the approval card and gets nothing until Allow; Allow gives the chosen role and survives lists and restarts; Not now, Block, and leaving the account; account.devices says which phones are blocked here, and account.unblock asks a blocked phone again at once with a new card"

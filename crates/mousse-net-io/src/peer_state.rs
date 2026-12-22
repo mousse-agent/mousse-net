@@ -296,6 +296,9 @@ pub struct UnpairIntent {
 pub struct EndedLink {
     /// When it ended.
     pub at: u64,
+    /// The record's `peer_gen` when it ended ([`EndedLink::end`]).
+    #[serde(default)]
+    pub peer_gen: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// This computer could call the device, over `routes` and `ways`: it
@@ -320,6 +323,24 @@ pub struct EndedLink {
     /// it is called as a computer of the account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub membership: Option<String>,
+}
+
+/// Which end an [`EndedLink`] is. Whatever is heard of an end names it: a
+/// word about one end says nothing of a later one with the same device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndName {
+    peer_gen: u64,
+    membership: Option<String>,
+}
+
+impl EndedLink {
+    /// The name of this end.
+    pub fn end(&self) -> EndName {
+        EndName {
+            peer_gen: self.peer_gen,
+            membership: self.membership.clone(),
+        }
+    }
 }
 
 /// Unified durable record for one peer endpoint (paired, account, or
@@ -475,6 +496,7 @@ impl PeerStateRecord {
     fn end_of(&self, grant: Option<u64>, now: u64) -> EndedLink {
         EndedLink {
             at: now,
+            peer_gen: self.peer_gen,
             name: self.name.clone(),
             can_dial: self.paired,
             grant,
@@ -2308,6 +2330,7 @@ impl PeerStateLock<'_> {
         let grant = of.grant.or(record.ended.as_ref().and_then(|e| e.grant));
         let ended = EndedLink {
             membership: Some(endpoint.to_owned()),
+            peer_gen: record.peer_gen,
             ..of.end_of(grant, now)
         };
         record.ended = Some(ended);
@@ -2340,12 +2363,12 @@ impl PeerStateLock<'_> {
         Ok(ends)
     }
 
-    /// The device knows that the pairing ended at `at`: nothing of it is
-    /// kept any more. `false`: nothing was kept, or another end since.
-    pub fn end_known(&self, identity: &str, at: u64) -> Result<bool, PeerStateError> {
+    /// The device knows of the end `end`: nothing of it is kept any more.
+    /// `false`: nothing was kept, or another end since.
+    pub fn end_known(&self, identity: &str, end: &EndName) -> Result<bool, PeerStateError> {
         let mut now = false;
         self.edit(identity, |record| {
-            now = record.ended.as_ref().is_some_and(|e| e.at == at);
+            now = record.ended.as_ref().is_some_and(|e| e.end() == *end);
             if now {
                 record.ended = None;
             }
@@ -2354,10 +2377,11 @@ impl PeerStateLock<'_> {
         Ok(now)
     }
 
-    /// The device called and was refused as not paired any more.
-    pub fn end_told(&self, identity: &str, now: u64) -> Result<(), PeerStateError> {
+    /// The device called and was refused, and heard of the end `end` so.
+    /// Another end since is still to be told.
+    pub fn end_told(&self, identity: &str, end: &EndName, now: u64) -> Result<(), PeerStateError> {
         self.edit(identity, |record| {
-            if let Some(ended) = &mut record.ended {
+            if let Some(ended) = record.ended.as_mut().filter(|e| e.end() == *end) {
                 ended.told_at.get_or_insert(now);
             }
             Ok(())

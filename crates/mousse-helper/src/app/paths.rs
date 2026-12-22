@@ -381,8 +381,11 @@ pub(crate) fn stored_search(
 
 /// Whether a route may be dialled by what the device's record says at the
 /// moment it is asked: a candidate that waited its turn is checked again.
-fn still_allowed(dir: &Path, policy: &AddrPolicy, pin: &IdentityPublicKey) -> StillAllowed {
-    let (dir, policy, identity) = (dir.to_path_buf(), policy.clone(), hex(pin.as_bytes()));
+/// `record`: what the dial goes by. The last call to a device, only to tell
+/// it that this pairing ended, goes on; no other does once it ended.
+fn still_allowed(dir: &Path, policy: &AddrPolicy, record: &PeerStateRecord) -> StillAllowed {
+    let (dir, policy, identity) = (dir.to_path_buf(), policy.clone(), record.identity.clone());
+    let peer_gen = record.peer_gen;
     Arc::new(move |route| {
         // Must-fail control (tests only): as it was when the search began.
         cfg!(mousse_control = "queued-route-unchecked")
@@ -390,7 +393,10 @@ fn still_allowed(dir: &Path, policy: &AddrPolicy, pin: &IdentityPublicKey) -> St
                 .get(&identity)
                 .ok()
                 .flatten()
-                .filter(PeerStateRecord::can_dial)
+                .and_then(|now| match now.can_dial() {
+                    true => Some(now),
+                    false => now.to_tell().filter(|_| now.peer_gen == peer_gen),
+                })
                 .is_some_and(|record| may_dial(&policy, &record, route))
     })
 }
@@ -465,7 +471,7 @@ impl CandidateSource for StoreCandidates {
                     &record,
                     &out,
                 );
-                search.still = Some(still_allowed(&self.dir, &self.policy, pin));
+                search.still = Some(still_allowed(&self.dir, &self.policy, &record));
                 search
             }
             // Not paired any more: nothing to dial.
@@ -793,7 +799,7 @@ async fn lan_returns(
         let mut search = Search::of(now);
         search.failed = Some(failures::watch(shared, &record, pin));
         let policy = shared.caller.addr_policy();
-        search.still = Some(still_allowed(&shared.info.state_dir, policy, &pin));
+        search.still = Some(still_allowed(&shared.info.state_dir, policy, &record));
         match shared.caller.search(search, pin).await {
             Ok((conn, used)) => return Ok((conn, Via::Local(used))),
             Err(e) if super::relay::host_refused(&e) => return Err(e),
@@ -935,7 +941,7 @@ pub(super) fn local_search(shared: &Shared, record: &PeerStateRecord) -> Search 
         &out,
     );
     search.failed = Some(failures::watch(shared, record, pin));
-    search.still = Some(still_allowed(&shared.info.state_dir, policy, &pin));
+    search.still = Some(still_allowed(&shared.info.state_dir, policy, record));
     search
 }
 
