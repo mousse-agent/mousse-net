@@ -335,9 +335,17 @@ fn a_removal_that_cannot_be_saved_further_ends_everything_at_once() {
         assert_eq!(list["peers"], json!([]), "{when}: {list}");
         let grants = a.app.call("grants.list", json!({}));
         assert_eq!(grants["grants"], json!([]), "{when}: {grants}");
-        let refused = b.app.request("dial", json!({"identity": a_id}));
-        let ended = refused["why"] == "not_paired" || refused["error"] == "no_peer";
-        assert!(ended, "{when}: {refused}");
+        // A dial may still be on its way to the A that was stopped: that one
+        // ends as dropped, the next one gets A's answer.
+        until(when, || {
+            let refused = b.app.request("dial", json!({"identity": a_id}));
+            let ended = refused["why"] == "not_paired" || refused["error"] == "no_peer";
+            assert!(
+                ended || refused["why"] == "connection_dropped",
+                "{when}: {refused}"
+            );
+            ended
+        });
     };
     out(&mut a, "everything between them ended");
     a.restart_with(&[("MOUSSE_HELPER_TEST_PEERS_SAVE_FAILS", &fails)]);
