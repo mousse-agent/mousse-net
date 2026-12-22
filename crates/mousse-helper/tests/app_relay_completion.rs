@@ -247,7 +247,6 @@ fn a_removal_that_could_not_finish_brings_nothing_back_and_ends_at_the_next_star
     };
     mode(0o555);
     let removed = a.request("peer.unpair", json!({"identity": b_id}));
-    mode(0o755);
     assert_eq!(removed["error"], "store_failed", "{removed}");
     assert!(
         record_path(&a_end, &link).exists(),
@@ -261,6 +260,8 @@ fn a_removal_that_could_not_finish_brings_nothing_back_and_ends_at_the_next_star
     };
     gone(&mut a, "after the removal");
     a.kill();
+    // Only now: the computer tries again by itself while it runs.
+    mode(0o755);
     let mut a = host.joiner(&a_end, &[], &[]);
     gone(&mut a, "after a restart");
     assert!(
