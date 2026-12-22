@@ -220,8 +220,8 @@ async fn tell(shared: &Arc<Shared>, pin: &IdentityPublicKey, record: &PeerStateR
             conn.close(ErrorCode::Cancelled);
         }
         told
-    } else if let Some(record) = record.to_tell() {
-        call(shared, pin, &record, ended.at).await
+    } else if record.to_tell().is_some() {
+        call(shared, pin, ended.at).await
     } else {
         // It hears it when it calls, or once it is connected.
         false
@@ -245,17 +245,20 @@ fn live(shared: &Shared, pin: &IdentityPublicKey) -> Option<Arc<Connection>> {
 
 /// Call the device once, over the routes it had when the pairing ended,
 /// only to tell it. Whether it knows.
-async fn call(
-    shared: &Arc<Shared>,
-    pin: &IdentityPublicKey,
-    record: &PeerStateRecord,
-    at: u64,
-) -> bool {
+async fn call(shared: &Arc<Shared>, pin: &IdentityPublicKey, at: u64) -> bool {
     let Some(_turn) = shared.caller.try_path_turn(pin) else {
         return false;
     };
     let routes_gen = shared.caller.route_generation(pin);
-    let reached = paths::reach(shared, record, routes_gen).await;
+    // Read again after the generation: the two may have paired meanwhile.
+    let Some(record) = shared
+        .record(pin)
+        .filter(|r| r.ended.as_ref().is_some_and(|e| e.at == at))
+        .and_then(|r| r.to_tell())
+    else {
+        return false;
+    };
+    let reached = paths::reach(shared, &record, routes_gen).await;
     // Nothing of this call is about a device the app has.
     shared.select.forget(pin);
     shared.failures.forget(pin);

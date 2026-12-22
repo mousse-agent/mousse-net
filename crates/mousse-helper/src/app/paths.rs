@@ -749,7 +749,9 @@ async fn lan_returns(
         if shared.removal.is_paused() {
             continue;
         }
-        // An address where another device answered is not called again.
+        // A device whose pairing ended, one that is only being told so
+        // included, is not called again here. Nor is an address where
+        // another device answered.
         let Ok(record) = find_peer(shared, &pin) else {
             return std::future::pending().await;
         };

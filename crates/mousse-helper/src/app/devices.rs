@@ -1838,7 +1838,7 @@ pub(super) fn forget(
         store.forget_peer(&identity, crate::peer::now_secs(), &mut ending)
     });
     ending.settle();
-    let done = done.map_err(|e| state_error(id, e))?;
+    let done = done.map_err(|e| taken_error(shared, &pin, id, e))?;
     crate::peer::crash_point("peer-forgotten");
     if shared.record(&pin).is_none_or(|r| r.to_tell().is_none()) {
         relay::forget_peer(shared, &pin, paths::account_link(shared, &pin));
