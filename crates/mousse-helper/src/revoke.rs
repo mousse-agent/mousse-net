@@ -321,6 +321,22 @@ impl Removal {
         self.remove_detailed(grant).map(|(removed, _)| removed)
     }
 
+    /// [`Removal::remove`] for a device whose removal is written down in
+    /// its record, which ends the grant again at the next start: the grant
+    /// stops here now also when the journal cannot be written. An error
+    /// says it may still be in the saved table.
+    pub fn remove_written_down(self: &Arc<Self>, grant: GrantId) -> Result<(), String> {
+        let Err(JournalFailed(e)) = self.remove(grant) else {
+            return Ok(());
+        };
+        let _steps = self.steps.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, removed)) = self.host.remove_grant_of(grant) else {
+            return Ok(());
+        };
+        self.removed.send_modify(|n| *n += 1);
+        removed.map_err(|saving| format!("{e}; {saving}"))
+    }
+
     /// [`Removal::remove`], with what was removed. The grant, committed or
     /// provisional (the app got a Pair with IP grant's id with `enrolled`),
     /// is found and removed by one host call under one lock, so a first

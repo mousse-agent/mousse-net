@@ -284,6 +284,10 @@ struct PathPublication {
     reached: Option<(mousse_net_io::relay::RelayTarget, tokio::time::Instant)>,
     /// The own route it was reached on, and the way that is.
     last_route: Option<(LocalRoute, mousse_net_core::route_select::Way)>,
+    /// What the dial knew the device as when it started. A pairing that
+    /// landed since does not make the path its own: what the account
+    /// opened ends with the account.
+    paired: Option<bool>,
 }
 
 struct ConnEntry {
@@ -854,6 +858,7 @@ impl Shared {
         if let Err(e) = self.peers().settle() {
             applog::line(format!("settling the device records failed: {e}"));
         }
+        devices::close_ways_off(self);
     }
 
     /// Whether `identity` holds a grant here or this computer pins it.
@@ -1030,7 +1035,11 @@ impl Shared {
         });
         // Read before the core lock: a forget after this bumps the peer's
         // generation, which is checked under it.
-        let paired = inbound || paths::paired(self, &identity);
+        let paired = inbound
+            || match path.paired {
+                Some(paired) if !cfg!(mousse_control = "account-dial-kept") => paired,
+                _ => paths::paired(self, &identity),
+            };
         let no = {
             let mut core = lock(&self.core);
             // Checked under the lock `watch_pause` closes connections
@@ -1049,8 +1058,11 @@ impl Shared {
             } else {
                 core.automatic.get(&identity).copied()
             };
+            // Dialled for the account's link, which is gone since.
+            let unlinked = path.paired == Some(false) && !paired && account.is_none();
             if let Some(gen) = gen {
                 if core.peer_gen.get(&identity).copied().unwrap_or(0) != gen
+                    || unlinked
                     || account.is_some_and(|id| self.host.served_grant(id).is_none())
                 {
                     drop(core);

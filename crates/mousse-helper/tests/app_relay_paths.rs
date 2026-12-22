@@ -220,6 +220,8 @@ struct Case {
     /// version (`MOUSSE_NET_TEST_ALPN_MAJOR`): every direct dial fails at
     /// the TLS ALPN.
     next_major_direct: bool,
+    /// B stops at this point ([`Fx::held`]).
+    hold_at: Option<&'static str>,
     /// B stops here each time it won a direct QUIC path, before it uses it,
     /// while the file [`Fx::held`] exists.
     hold_quic: bool,
@@ -238,6 +240,7 @@ fn setup_case(tag: &str, case: Case) -> Fx {
         manual_clock,
         interfaces,
         next_major_direct,
+        hold_at,
         hold_quic,
     } = case;
     let relay = Relay::start();
@@ -360,9 +363,18 @@ fn setup_case(tag: &str, case: Case) -> Fx {
         env.push(("IFACE_POLL_MS", "100"));
         files.push(("MOUSSE_HELPER_INTERFACES_FILE", file.as_path()));
     }
-    let held = b_end.dir.join("quic-publish");
-    let hold = std::path::PathBuf::from(format!("quic-publish={}", held.display()));
-    if hold_quic {
+    let hold_at = if hold_quic {
+        Some("quic-publish")
+    } else {
+        hold_at
+    };
+    let held = b_end.dir.join("held");
+    let hold = std::path::PathBuf::from(format!(
+        "{}={}",
+        hold_at.unwrap_or_default(),
+        held.display()
+    ));
+    if hold_at.is_some() {
         files.push(("MOUSSE_HELPER_TEST_HOLD", hold.as_path()));
     }
     if let Some((root, _)) = &tunnel {
@@ -872,6 +884,15 @@ fn a_silent_relay_does_not_hold_back_a_working_direct_route() {
 /// The LAN is away when B dials, and B is trying it again while the relay
 /// holds its circuit without an answer.
 fn away_behind_a_silent_relay(tag: &str, b_env: &[(&'static str, &'static str)]) -> Fx {
+    away_and_held_at(tag, b_env, None)
+}
+
+/// [`away_behind_a_silent_relay`], with B stopping at `hold_at`.
+fn away_and_held_at(
+    tag: &str,
+    b_env: &[(&'static str, &'static str)],
+    hold_at: Option<&'static str>,
+) -> Fx {
     let mut env = vec![RELAY_STALLS];
     env.extend_from_slice(b_env);
     let fx = setup_case(
@@ -880,6 +901,7 @@ fn away_behind_a_silent_relay(tag: &str, b_env: &[(&'static str, &'static str)])
             relay_silent: true,
             direct_cut: true,
             b_env: env,
+            hold_at,
             ..Case::default()
         },
     );
@@ -976,6 +998,28 @@ fn a_removed_devices_lan_is_not_tried_again_behind_a_silent_relay() {
     fx.proxy.restore();
     no_more_lan_tries(&fx, "after its device was removed and it came back");
     assert!(outs(&fx.b).is_empty(), "{:?}", outs(&fx.b));
+}
+
+/// A removal of the route, or of its way, holds for the tries of the LAN
+/// from the moment it is saved, before the dials under way are told.
+#[test]
+fn the_lan_is_not_tried_again_from_the_moment_a_change_is_saved() {
+    for (tag, point) in [("rf16r", "route-removed"), ("rf16w", "ways-saved")] {
+        let mut fx = away_and_held_at(tag, &[QUICK_TRIES], Some(point));
+        let a_id = fx.a.identity.clone();
+        let change = if point == "route-removed" {
+            let fields = json!({"identity": a_id, "destination": fx.proxy.route});
+            fx.b.start("peer.route.remove", fields)
+        } else {
+            let fields = json!({"identity": a_id, "ways": ["relay"]});
+            fx.b.start("peer.set_ways", fields)
+        };
+        wait_until("the change is saved", || fx.held.exists());
+        no_more_lan_tries(&fx, "after the change was saved");
+        std::fs::remove_file(&fx.held).unwrap();
+        let reply = fx.b.reply(change);
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
 }
 
 /// The owner replaces A's address while a dial that read the old one is on
@@ -1715,4 +1759,47 @@ fn removing_the_relay_waits_for_the_announced_handoff() {
         &mut fx.a,
         b"LAN still serves calls",
     );
+}
+
+/// Two relays that fail for different reasons each keep their own: one
+/// takes the call and never answers, the other is not there any more.
+#[test]
+fn each_relay_that_fails_keeps_its_own_reason() {
+    let silent = Relay::start();
+    let mut gone = Relay::start();
+    let a_end = Endpoint::init("rwa");
+    let b_end = Endpoint::init("rwb");
+    let mut a = a_end.app("hostA", &FAST);
+    a.hello();
+    for relay in [&silent, &gone] {
+        let enrolled = a.call("relay.enroll", json!({"link": relay.link()}));
+        assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
+    }
+    let mut b = b_end.app("peerB", &FAST);
+    b.hello();
+    pair_apps(&mut a, &mut b);
+    set_ways(&mut a, &b.identity.clone(), &ALL_WAYS);
+    b.event("peer.manifest", |m| m["identity"] == a.identity.as_str());
+    for relay in [&silent, &gone] {
+        wait_relay_route(&mut b, &a.identity, &relay.destination());
+    }
+    let id = a.identity.clone();
+    a.kill();
+    silent.cut();
+    gone.stop();
+    let reply = b.request("dial", json!({"identity": id}));
+    assert!(reply["error"].is_string(), "{reply}");
+    let tried = reply["routes_tried"].as_array().cloned();
+    let tried = tried.unwrap_or_else(|| panic!("{reply}"));
+    let list = b.call("peers.list", json!({}));
+    let row = list["peers"].as_array().unwrap().iter();
+    let row = row.clone().find(|p| p["identity"] == id.as_str()).unwrap();
+    let why = |at: &str| {
+        assert!(tried.iter().any(|t| t == at), "{at} is missing: {reply}");
+        let mut routes = row["routes"].as_array().unwrap().iter();
+        let route = routes.find(|r| r["destination"] == at);
+        route.unwrap_or_else(|| panic!("no {at}: {row}"))["last_error"]["code"].clone()
+    };
+    assert_eq!(why(&silent.destination()), "relay_timeout", "{row}");
+    assert_eq!(why(&gone.destination()), "relay_unreachable", "{row}");
 }

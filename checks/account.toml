@@ -374,6 +374,11 @@ name = "account-unbound-answers"
 breaks = "an answer that arrives after the link moved on (a roster, a key chain) still changes state and installs grants"
 env = { RUSTFLAGS = '--cfg mousse_control="account-unbound-answers"' }
 
+[[check.control]]
+name = "account-dial-kept"
+breaks = "a path dialled for the account's link counts as the pairing's when a pairing lands before it is up, so it outlives a sign-out"
+env = { RUSTFLAGS = '--cfg mousse_control="account-dial-kept"' }
+
 [[check]]
 id = "account.relay_pending"
 title = "A phone waiting for Allow is listed at the computer's relay after every granted caller, so through the hosted relay it hears AWAITING_APPROVAL; allowed, it gets in; blocked or gone from the list, its relay entry goes"
