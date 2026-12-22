@@ -1658,7 +1658,7 @@ fn with_the_local_network_off_and_no_observation_the_session_stays_relayed() {
 }
 
 /// UDP cut mid-transfer: B's QUIC path is declared dead in about 3 s
-/// (the dead-path watchdog, not the mux's 5 s liveness plus its
+/// (the dead-path watchdog, not the mux's own liveness plus its
 /// stretchers) and the session is back on the relay well under 5 s.
 /// Fails under `quic-no-dead-path`.
 #[test]
