@@ -234,6 +234,11 @@ its own profile and sockets, restart both part way and read what both list.
 | `unpair-stops-at-checkpoint` | An unpair that cannot save a checkpoint leaves the connections and the grant. |
 | `failed-save-not-followed` | A change whose save failed late is listed, and what this computer opened does not follow it. |
 | `forget-keeps-number` | A pairing saved before a device was forgotten brings it back after a stop. |
+| `unpair-trusts-memory` | A removal counts as done while the saved grants still let the device in. |
+| `forget-uncounted` | A number found for a forgotten device is dropped because another file could not be read. |
+| `failed-save-ends-dial` | A change that was not saved ends the dial under way. |
+| `queued-route-unchecked` | An address removed while it waits its turn in a round is called once more. |
+| `listed-route-stays` | A relay the device offers now cannot be removed once 128 addresses were. |
 | `lan-retry-unchecked` | A dial behind a silent relay goes on calling an address after its removal was saved (check `pairing-relay-completion.relay-completion`). |
 | `relays-share-a-reason` | Every relay that failed is shown with the same reason (check `pairing-relay-completion.relay-completion`). |
 | `identity-any-case` | An identity in another spelling reads as a second device. |
