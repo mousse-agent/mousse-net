@@ -884,6 +884,13 @@ fn a_removed_host_does_not_come_back_from_a_join_that_was_not_saved() {
     assert!(reply.get("error").is_some(), "{reply}");
     std::fs::remove_file(&fails).unwrap();
     let identity = b.identity.clone();
+    // The records of the other kind of pairing cannot be read for now: what
+    // was found of this one still counts, so the host is not removed yet.
+    let direct = ae.dir.join("direct-joins");
+    std::fs::write(&direct, b"in the way").unwrap();
+    let refused = a.request("peer.forget", json!({"identity": identity}));
+    assert_eq!(refused["error"], "store_failed", "{refused}");
+    std::fs::remove_file(&direct).unwrap();
     a.start("peer.forget", json!({"identity": identity}));
     assert_eq!(a.exit_within(WAIT), Some(86), "{}", a.err());
     let mut a = again(&ae, "peerA");

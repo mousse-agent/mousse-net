@@ -791,18 +791,40 @@ pub(crate) fn next_number(
     held: &PeerStateLock<'_>,
     identity: &str,
 ) -> Result<u64, NetError> {
-    let mut next = held.next_pairing_number(identity)?;
-    for (_, record) in CompletionStore::in_dir(dir).list()? {
-        if record.peer.identity == identity {
-            next = next.max(record.peer.number.saturating_add(1));
-        }
-    }
-    for record in crate::direct::Completions::in_dir(dir).list()? {
-        if record.peer.identity == identity {
-            next = next.max(record.peer.number.saturating_add(1));
-        }
-    }
-    Ok(next)
+    let saved = CompletionStore::in_dir(dir).list()?;
+    let direct = crate::direct::Completions::in_dir(dir).list()?;
+    let last = highest_number(&saved, &direct, identity);
+    Ok(held
+        .next_pairing_number(identity)?
+        .max(last.saturating_add(1)))
+}
+
+/// The highest number of a completion record naming `identity`, applied or
+/// not; 0 without one. An error when a record is there that cannot be read
+/// now: it may be readable, and replayed, later.
+pub(crate) fn last_number(
+    dir: &Path,
+    held: &PeerStateLock<'_>,
+    identity: &str,
+) -> Result<u64, NetError> {
+    held.check_dir(dir)?;
+    let saved = CompletionStore::in_dir(dir).list_all()?;
+    let direct = crate::direct::Completions::in_dir(dir).list_all()?;
+    Ok(highest_number(&saved, &direct, identity))
+}
+
+fn highest_number(
+    saved: &[([u8; 32], CompletionRecord)],
+    direct: &[crate::direct::DirectCompletion],
+    identity: &str,
+) -> u64 {
+    let saved = saved.iter().map(|(_, r)| &r.peer);
+    saved
+        .chain(direct.iter().map(|r| &r.peer))
+        .filter(|p| p.identity == identity)
+        .map(|p| p.number)
+        .max()
+        .unwrap_or(0)
 }
 
 /// The routes a ticket brings, and the one the join went over. A hint the

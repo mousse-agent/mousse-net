@@ -322,6 +322,45 @@ fn a_removal_that_cannot_be_saved_further_ends_everything_at_once() {
     assert!(!kept.contains("unpair_intent"), "{kept}");
 }
 
+/// Neither the removal's journal nor the grant table can be written while a
+/// device is removed, so the saved table still lets it in. However often the
+/// removal is asked for, it stays written down until a table without the
+/// device is saved: stopped before that, the next start keeps it out.
+#[test]
+fn a_removal_is_not_done_while_the_saved_grants_still_let_the_device_in() {
+    let (mut a, mut b) = pair("rmgrant");
+    let (a_id, b_id) = (a.id(), b.id());
+    both_connected(&mut a, &mut b);
+    let (table, journal) = (
+        a.end.dir.join("grants.json"),
+        a.end.dir.join("revoke.journal"),
+    );
+    let old = std::fs::read(&table).unwrap();
+    std::fs::remove_file(&table).unwrap();
+    for file in [&table, &journal] {
+        std::fs::create_dir_all(file.join("in-the-way")).unwrap();
+    }
+    for again in 0..3 {
+        let reply = a.app.request("peer.unpair", json!({"identity": b_id}));
+        assert_eq!(reply["error"], "store_failed", "try {again}: {reply}");
+        let list = a.app.call("peers.list", json!({}));
+        assert_eq!(list["peers"], json!([]), "try {again}: {list}");
+    }
+    // It stops with the old table still the saved one.
+    a.app.kill();
+    for file in [&table, &journal] {
+        std::fs::remove_dir_all(file).unwrap();
+    }
+    std::fs::write(&table, &old).unwrap();
+    a.restart();
+    let grants = a.app.call("grants.list", json!({}));
+    assert_eq!(grants["grants"], json!([]), "the removed device is back");
+    let refused = b.app.request("dial", json!({"identity": a_id}));
+    assert_eq!(refused["why"], "not_authorized", "{refused}");
+    let kept = std::fs::read_to_string(a.end.dir.join("peers.json")).unwrap();
+    assert!(!kept.contains("unpair_intent"), "{kept}");
+}
+
 /// A change that narrows what a device may do is in the file, and making it
 /// durable failed: the list shows it, and both directions follow it at once
 /// although the request says it was not saved. One that failed before that

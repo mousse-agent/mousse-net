@@ -492,7 +492,13 @@ fn a_stop_after_the_completion_is_saved_still_pairs() {
         let up = r.b.call("dial", json!({"identity": a_identity}));
         assert!(up["conn"].is_u64(), "{up}");
     }
-    assert!(has_grant(&mut r.a, &r.b.identity.clone()));
+    // A's grant is final once something came through under it.
+    let b_identity = r.b.identity.clone();
+    let end = Instant::now() + WAIT;
+    while !has_grant(&mut r.a, &b_identity) {
+        assert!(Instant::now() < end, "A let go of B: {}", r.a_end.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// A ticket invitation's approval is the 1.1 one: no `kind`,
