@@ -23,6 +23,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use common::*;
+use mousse_net_core::relay_endpoint::RelayRoute;
 use relay_fixture::TestRelay as Relay;
 use relay_link::{Link, RelayHost};
 use serde_json::{json, Value};
@@ -333,6 +334,57 @@ fn a_new_relay_pairing_after_an_earlier_pair_secret_is_reached_with_its_tag() {
     let mut a = host.joiner(&a_end, &[], &no_keys());
     let up = relay_link::dial_up(&mut a, &b_id);
     assert_eq!(up["route"]["kind"], "relay", "{up}");
+}
+
+/// A relay that failed keeps its reason also when the next one reaches the
+/// device, and the device refuses the relay way, which ends the dial.
+#[test]
+fn a_relay_that_failed_before_the_device_refused_keeps_its_reason() {
+    let mut host = RelayHost::start("rc-refused");
+    let mut other = Relay::start();
+    let enrolled = host.b.call("relay.enroll", json!({"link": other.link()}));
+    assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
+    let a_end = Endpoint::init("rc-refused-a");
+    let mut a = host.joiner(&a_end, &[], &no_keys());
+    let (a_id, b_id) = (a.identity.clone(), host.b.identity.clone());
+    let link = host.link();
+    joined_via_relay(&mut a, &host, &link);
+    // The last relay of the ticket is called first: that one goes.
+    let mut hints = link.ticket.routes.iter().rev();
+    let first = hints.find_map(|r| RelayRoute::parse_hint(r)).unwrap();
+    let first = first.endpoint.destination();
+    let (mut gone, mut there) = (host.destination(), other.destination());
+    let host_first = first == gone;
+    if !host_first {
+        std::mem::swap(&mut gone, &mut there);
+    }
+    let error_of = |a: &mut App, at: &str| {
+        let row = peer_of(a, &b_id);
+        let mut routes = row["routes"].as_array().unwrap().iter();
+        let route = routes.find(|r| r["destination"] == at);
+        route.map(|r| r["last_error"]["code"].clone())
+    };
+    wait_until("A knows both relays", || {
+        error_of(&mut a, &gone).is_some() && error_of(&mut a, &there).is_some()
+    });
+    drop(a);
+    set_ways(&mut host.b, &a_id, &["ssh"]);
+    if host_first {
+        host.relay.stop();
+    } else {
+        other.stop();
+    }
+    // The tag still lets A through the relay to B itself.
+    let mut a = host.joiner(&a_end, &[], &no_keys());
+    wait_until("B refused the relay way", || {
+        error_of(&mut a, &there) == Some(json!("route_not_allowed"))
+    });
+    assert_eq!(
+        error_of(&mut a, &gone),
+        Some(json!("relay_unreachable")),
+        "{}",
+        peer_of(&mut a, &b_id)
+    );
 }
 
 // ---------------------------------------------------------------------------

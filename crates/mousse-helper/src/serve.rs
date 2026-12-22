@@ -1309,7 +1309,7 @@ fn on_event(state: &State, event: HostEvent) {
             way,
             grant,
         } => print_line(route_refused_line(&identity, way, grant)),
-        HostEvent::Refused { identity, code } => {
+        HostEvent::Refused { identity, code, .. } => {
             print_line(format!("refused {}: {}", short_id(&identity), code.name()));
         }
     }

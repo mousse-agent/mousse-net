@@ -39,14 +39,19 @@ account.
 both directions follow them, whatever the save answered:
 
 - A save that failed before the new content was in place changed nothing.
-  The request answers `store_failed`.
+  The request answers `store_failed`, and connections and dials under way
+  go on.
 - One that failed after that (making it durable failed) is in the file. The
   request answers `store_failed` as well, and what it narrows holds at
   once: the connections of both directions close and dials under way end.
 - Once an unpair is written down, nothing it ends waits for a later save.
   Its connections close and its grant goes also when no more can be saved.
+  It stays written down until the grant table without the grant is on disk,
+  and until then every try answers `store_failed`.
 - Forgetting a device counts past every pairing with it that is saved and
   not in its record yet, so finishing one after a stop brings nothing back.
+  While one of those files can't be read, forgetting answers `store_failed`
+  and changes nothing: it could still be read after a restart.
 
 A stored file names its format in `version`. A later format gets a new
 number and must read the earlier ones. A file with a version this build does not know
@@ -60,6 +65,14 @@ Ending a pairing on one side ends it on both. `peer.unpair`,
 `plus.device.remove`, and a grant removed or run out with nothing else
 pairing the two, all take the device off here first, in one write, and
 then tell it.
+
+**The rule: everything that ends or marks a link names that link.** An
+identity is not a link: the same device can be unlinked and linked again
+before a late message, a finished save or an object from before is looked at.
+So each of them carries the pairing (`peer_gen` and the grant), the Mousse
+ID membership (its endpoint id), or both, and changes nothing once the link
+it names is not the one there is. That is checked under the same lock as the
+change.
 
 - **What is kept.** The record is a tombstone with `ended`: when, the name,
   and the routes and grant that telling the device takes. It is not listed
@@ -89,7 +102,8 @@ then tell it.
   long as the record is there; a new pairing clears them.
 - **One direction off is not an end.** While either side still pairs the
   two, the refusal is `NOT_AUTHORIZED` and both keep the other half.
-- A device refused with `NOT_PAIRED` is taken as told. The tombstone keeps
+- A device refused with `NOT_PAIRED` is taken as told of the end that the
+  refusal was about, and of no later one. The tombstone keeps
   `ended` for a day more, for a device that stopped before it wrote that
   down.
 
@@ -311,6 +325,7 @@ its own profile and sockets, restart both part way and read what both list.
 | `removed-reads-signed-out` | On a computer with no Mousse ID, a removal reads as a sign-out. |
 | `removed-despite-grant` | A device is told that it was removed while it has a grant the records do not name yet. |
 | `unheard-refusal-counts` | A refusal that never reached the device counts as told. |
+| `crossing-close-counts` | A refusal counts as told when the device closed for its own reason without reading it. |
 | `removed-while-paused` | A paused computer tells devices that they were removed. |
 | `removed-while-pairing` | A device that calls while the two pair again is told that it was removed. |
 | `device-route-stays` | An address the device no longer names stays. |
@@ -318,6 +333,11 @@ its own profile and sockets, restart both part way and read what both list.
 | `unpair-stops-at-checkpoint` | An unpair that cannot save a checkpoint leaves the connections and the grant. |
 | `failed-save-not-followed` | A change whose save failed late is listed, and what this computer opened does not follow it. |
 | `forget-keeps-number` | A pairing saved before a device was forgotten brings it back after a stop. |
+| `unpair-trusts-memory` | A removal counts as done while the saved grants still let the device in. |
+| `forget-uncounted` | A number found for a forgotten device is dropped because another file could not be read. |
+| `failed-save-ends-dial` | A change that was not saved ends the dial under way. |
+| `queued-route-unchecked` | An address removed while it waits its turn in a round is called once more. |
+| `listed-route-stays` | A relay the device offers now cannot be removed once 128 addresses were. |
 | `lan-retry-unchecked` | A dial behind a silent relay goes on calling an address after its removal was saved (check `pairing-relay-completion.relay-completion`). |
 | `relays-share-a-reason` | Every relay that failed is shown with the same reason (check `pairing-relay-completion.relay-completion`). |
 | `identity-any-case` | An identity in another spelling reads as a second device. |

@@ -71,7 +71,7 @@ use crate::conn::{
 use crate::endpoint::Endpoint;
 use crate::error::NetError;
 use crate::limits::{ms, Limits};
-use crate::peer_state::{GrantSeen, Sources};
+use crate::peer_state::{EndName, GrantSeen, Sources};
 use crate::pipe::Pipe;
 use crate::preauth::{ListenerKind, PreAuth, PreAuthFull, PreAuthSlot, PreAuthStats, SourceKey};
 use crate::rng::os_rng;
@@ -209,6 +209,9 @@ pub enum HostEvent {
         identity: IdentityPublicKey,
         /// What it was told.
         code: ErrorCode,
+        /// The end that says ([`DeviceLinks::ended`]): the one there was
+        /// when the refusal was decided.
+        end: Option<EndName>,
     },
     /// A device came in on a way its grant does not allow and was refused
     /// with `ROUTE_NOT_ALLOWED`.
@@ -467,7 +470,10 @@ struct Inner<F: CodeExchangeFactory> {
     holds: HashMap<ConnectionId, Millis>,
     /// Connections closed with a refusal of the device, until they are gone
     /// ([`HostEvent::Refused`]).
-    refused: HashMap<ConnectionId, ErrorCode>,
+    refused: HashMap<ConnectionId, (ErrorCode, Option<EndName>)>,
+    /// The end each connection is refused for, should it be
+    /// ([`Inner::unlinked_on`]).
+    ends: HashMap<ConnectionId, EndName>,
     /// Provisional grants whose removal by their device's cancel could not
     /// be stored: put back, and committing nothing until a cancel removes
     /// them for good.
@@ -686,7 +692,8 @@ where
             return;
         };
         if refuses_device(code) {
-            self.refused.insert(conn, code);
+            let end = self.ends.get(&conn).cloned();
+            self.refused.insert(conn, (code, end));
             return;
         }
         if code != ErrorCode::RouteNotAllowed {
@@ -946,6 +953,18 @@ where
             return Some(ErrorCode::InternalError);
         }
         Some(code)
+    }
+
+    /// [`Inner::unlinked`] for `peer` on `conn`, and the end that says: what
+    /// the device hears is about the ends there are now, not a later one.
+    fn unlinked_on(&mut self, conn: ConnectionId, peer: &IdentityPublicKey) -> Option<ErrorCode> {
+        let code = self.unlinked(peer);
+        let ended = self.links.as_ref().and_then(|l| l.devices.ended.get(peer));
+        match ended.filter(|_| code.is_some()).cloned() {
+            Some(end) => self.ends.insert(conn, end),
+            None => self.ends.remove(&conn),
+        };
+        code
     }
 
     /// Whether `conn` is live under a grant that is still live at `now`.
@@ -1910,6 +1929,7 @@ where
                 direct_conns: HashSet::new(),
                 holds: HashMap::new(),
                 refused: HashMap::new(),
+                ends: HashMap::new(),
                 held_places: Vec::new(),
                 cancel_pending: HashSet::new(),
                 listened: HashMap::new(),
@@ -3663,11 +3683,15 @@ async fn ticker<F: CodeExchangeFactory>(shared: Weak<Shared<F>>) {
         // The drivers end their holds on time; this is the backstop.
         inner.end_holds(mono);
         let inner = &mut *inner;
-        let unlinked: HashMap<ConnectionId, Option<ErrorCode>> = inner
+        let awaiting: Vec<(ConnectionId, IdentityPublicKey)> = inner
             .gates
             .iter()
             .filter(|(_, gate)| matches!(gate.state(), GateState::AwaitingJoinProof { .. }))
-            .map(|(conn, gate)| (*conn, inner.unlinked(gate.peer())))
+            .map(|(conn, gate)| (*conn, *gate.peer()))
+            .collect();
+        let unlinked: HashMap<ConnectionId, Option<ErrorCode>> = awaiting
+            .into_iter()
+            .map(|(conn, peer)| (conn, inner.unlinked_on(conn, &peer)))
             .collect();
         let grants = &inner.grants;
         let overdue: Vec<(ConnectionId, ErrorCode)> = inner
@@ -3734,6 +3758,8 @@ pub struct DeviceLinks {
     pub pairing_over: HashSet<IdentityPublicKey>,
     /// The account linked them, and does no longer.
     pub account_over: HashSet<IdentityPublicKey>,
+    /// The ends they are still to be told of.
+    pub ended: HashMap<IdentityPublicKey, EndName>,
 }
 
 #[derive(Default)]
@@ -3787,7 +3813,7 @@ impl<F: CodeExchangeFactory> HostRole<F> {
             pairing_open: inner.pairing.open_on(way, now) || inner.direct.open_on(way, now),
             invited: inner.pairing.any_open(now) || inner.direct.any_open(now),
         };
-        let unlinked = inner.unlinked(&peer);
+        let unlinked = inner.unlinked_on(conn, &peer);
         let mut gate = ConnectionGate::open_with_limits(
             conn,
             peer,
@@ -3868,7 +3894,7 @@ impl<F: CodeExchangeFactory> HostRole<F> {
         let mut guard = lock(&self.shared);
         let inner = &mut *guard;
         // An account phone allowed or blocked while it waited is told so.
-        let unlinked = inner.unlinked(&self.peer);
+        let unlinked = inner.unlinked_on(self.conn, &self.peer);
         if let Some(gate) = inner.gates.get_mut(&self.conn) {
             gate.refresh_refusal(&inner.grants, now);
             gate.set_unlinked(unlinked);
@@ -4220,7 +4246,7 @@ where
             out.close = Some(ErrorCode::InvitationInvalid);
             return;
         }
-        let unlinked = inner.unlinked(&self.peer);
+        let unlinked = inner.unlinked_on(self.conn, &self.peer);
         let code = inner.gates.get_mut(&self.conn).and_then(|g| {
             g.set_unlinked(unlinked);
             g.on_timeout(mono)
@@ -4244,6 +4270,7 @@ where
         let mut guard = lock(&shared);
         let inner = &mut *guard;
         inner.gates.remove(&self.conn);
+        inner.ends.remove(&self.conn);
         inner.conns.remove(&self.conn);
         inner.slots.remove(&self.conn);
         inner.kinds.remove(&self.conn);
@@ -4271,9 +4298,14 @@ where
     fn on_gone(&mut self, heard: bool) {
         let mut inner = lock(&self.shared);
         let refused = inner.refused.remove(&self.conn);
-        if let Some(code) = refused.filter(|_| heard) {
+        if let Some((code, end)) = refused.filter(|_| heard) {
             let identity = self.peer;
-            let _ = inner.events.send(HostEvent::Refused { identity, code });
+            let refused = HostEvent::Refused {
+                identity,
+                code,
+                end,
+            };
+            let _ = inner.events.send(refused);
         }
     }
 }
@@ -4309,6 +4341,7 @@ mod tests {
             linked: HashSet::new(),
             pairing_over: [removed, both].into(),
             account_over: [left, both].into(),
+            ended: HashMap::new(),
         };
         host.set_links(links.clone());
         assert_eq!(told(&removed), Some(ErrorCode::NotPaired));

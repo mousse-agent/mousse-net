@@ -496,6 +496,10 @@ start".
   `previous until` has passed is refused, whatever its age, so a stolen old
   key stays worthless. A chain another computer sends can only continue the
   pinned key; only Plus itself can say that the key changed.
+- **Everything that ends or marks a link names that link**
+  ([`device-record.md`](device-record.md)): the account, and the membership
+  of the device, of this computer, or of both. A word or a removal about a
+  membership that is not the one there is changes nothing.
 - **A sign-out is told directly.** A computer on no account that is called
   by one that still names it answers that it signed out (`SIGNED_OUT`, or
   the membership that ended on `mousse-devices`), and right after a sign-out it says so
@@ -953,6 +957,8 @@ control build fails its tests.
 | `old-sign-out-ends-new-link` | `account.ended` | word of an earlier sign-out ends the link of a computer that signed in again |
 | `sign-out-drops-removals` | `account.ended` | a removal Plus has not confirmed goes with a sign-out |
 | `removal-any-account` | `account.ended` | a removal is put to another Mousse ID, which knows no such device |
+| `any-removal-waits` | `account.ended` | a removal that waits for one Mousse ID makes a confirmed one on another say that it waits |
+| `stale-refusal-counts` | `account.ended` | a refusal from before a removal counts as word of it |
 | `account-client-outage-cuts-off` | `account.client` | the phone drops a computer once its list's time is over |
 | `account-client-not-kept` | `account.client` | a phone app started while Mousse's servers are away knows no account and no route |
 | `account-client-kept-outlives-link` | `account.client` | what the phone verified goes on after it signed out |

@@ -193,6 +193,9 @@ impl Peers {
             if record.account_over {
                 links.account_over.insert(pin);
             }
+            if let Some(ended) = &record.ended {
+                links.ended.insert(pin, ended.end());
+            }
             let ways = record.enforced_ways();
             if ways.is_some() {
                 limited.insert(pin);

@@ -172,6 +172,9 @@ fn note_failed(failed: &Option<RouteFailed>, route: &LocalRoute, e: &NetError) {
     }
 }
 
+/// Whether a candidate may be used at this moment.
+pub type StillAllowed = Arc<dyn Fn(&LocalRoute) -> bool + Send + Sync>;
+
 /// What one search dials (Phase 1b §1.4).
 #[derive(Default)]
 pub struct Search {
@@ -188,6 +191,9 @@ pub struct Search {
     /// Told each route that failed, and how, as it does: the search itself
     /// returns only the most telling failure.
     pub failed: Option<RouteFailed>,
+    /// Asked right before a candidate is tried: whether it may still be
+    /// used. `None`: every candidate may, as when the search was built.
+    pub still: Option<StillAllowed>,
 }
 
 impl Search {
@@ -654,7 +660,12 @@ fn way_on(ways: Option<WaySet>, way: Way) -> bool {
 /// control (`route-refusal-ends-search`): the refusal ends the search.
 fn after_refusal(
     policy: &AddrPolicy,
-    (given, ways, failed): (Vec<LocalRoute>, Option<WaySet>, Option<RouteFailed>),
+    (given, ways, failed, still): (
+        Vec<LocalRoute>,
+        Option<WaySet>,
+        Option<RouteFailed>,
+        Option<StillAllowed>,
+    ),
     taken: &[LocalRoute],
     reached: &Reached,
     later: Option<LaterCandidates>,
@@ -698,6 +709,7 @@ fn after_refusal(
         later,
         ways,
         failed,
+        still,
     })
 }
 
@@ -1488,6 +1500,7 @@ where
                 search.candidates.clone(),
                 search.ways,
                 search.failed.clone(),
+                search.still.clone(),
             );
             let (passed, reached, taken, later) = match self.race_step1(search, pin).await {
                 Ok(raced) => raced,
@@ -1544,6 +1557,7 @@ where
                 search.candidates.clone(),
                 search.ways,
                 search.failed.clone(),
+                search.still.clone(),
             );
             let mut tried = None;
             let (passed, reached, taken, later) =
@@ -1704,6 +1718,7 @@ where
                 search.candidates.clone(),
                 search.ways,
                 search.failed.clone(),
+                search.still.clone(),
             );
             let (passed, reached, taken, later) = match self.race_step1(search, pin).await {
                 Ok(raced) => raced,
@@ -1770,6 +1785,7 @@ where
             mut later,
             ways,
             failed,
+            still,
         } = search;
         let reserved = usize::try_from(io.dial_lan_reserved())
             .unwrap_or(0)
@@ -1916,6 +1932,10 @@ where
                     let Some((route, targets)) = queues[t].pop_front() else {
                         break;
                     };
+                    // It may have waited here for a whole try of another.
+                    if still.as_ref().is_some_and(|still| !still(&route)) {
+                        continue;
+                    }
                     let within = dialing.opener.within(route.kind());
                     let d = dialing.clone();
                     let handle = tries.spawn(async move {

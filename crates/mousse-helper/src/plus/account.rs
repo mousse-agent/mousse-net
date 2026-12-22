@@ -931,14 +931,13 @@ impl Account {
     /// without waiting for Plus. Nothing changes when this computer is a
     /// member under another id by now.
     pub fn taken_off(&self, engine: &Engine, by: &IdentityPublicKey, endpoint: [u8; 16]) {
-        let held = engine.plus().and_then(|p| p.endpoint_id());
+        let held = crate::peer::crash_point("taken-off-heard");
+        let _done = crate::peer::HoldDone::new("taken-off-heard", held);
         // Must-fail control (tests only): a removal from before ends the
         // membership there is now.
-        if held != Some(endpoint) && !cfg!(mousse_control = "old-removal-ends-new-link") {
-            return;
-        }
+        let own = (!cfg!(mousse_control = "old-removal-ends-new-link")).then_some(endpoint);
         if let Some(at) = self.endpoint_of(by) {
-            if self.drop_member(engine, at, |_| {}).unwrap_or(true) {
+            if self.drop_member(engine, own, at, |_| {}).unwrap_or(true) {
                 applog::line(format!(
                     "account trust: {} took this computer off the account",
                     short_id(by)
@@ -958,7 +957,9 @@ impl Account {
         endpoint: [u8; 16],
     ) -> bool {
         // Not saved: access is closed until it is, which is an end too.
-        let gone = self.drop_member(engine, endpoint, |_| {}).unwrap_or(true);
+        let gone = self
+            .drop_member(engine, None, endpoint, |_| {})
+            .unwrap_or(true);
         if gone {
             applog::line(format!(
                 "account trust: {} signed out of the account",
@@ -969,11 +970,14 @@ impl Account {
     }
 
     /// `endpoint` left: written down with `also`, then its access and what
-    /// is shown of it go, all at once. `false`: it is not on the list in
+    /// is shown of it go, all at once. `own`: the membership of this
+    /// computer that this is about, if it is about one. `false`: this
+    /// computer has another one by now, or `endpoint` is not on the list in
     /// force. An error: not saved, and account access stays closed.
     fn drop_member(
         &self,
         engine: &Engine,
+        own: Option<[u8; 16]>,
         endpoint: [u8; 16],
         also: impl FnOnce(&mut StateFile),
     ) -> Result<bool, Failure> {
@@ -989,10 +993,17 @@ impl Account {
         else {
             return Ok(false);
         };
+        let mut named = true;
         let saved = self.update(|f| {
-            f.left.push(key.clone());
-            also(f);
+            named = own.is_none_or(|own| f.endpoint == Some(hex(&own)));
+            if named {
+                f.left.push(key.clone());
+                also(f);
+            }
         });
+        if !named {
+            return Ok(false);
+        }
         if let Err(e) = saved {
             self.revocation_unsaved(engine, &e);
             return Err(e);
@@ -1052,11 +1063,16 @@ impl Account {
         name: Option<&str>,
     ) -> Result<Option<Removing>, Failure> {
         let key = hex(identity.as_bytes());
+        // Read first: the removal is about the member of this link's list.
+        let StateFile {
+            account, endpoint, ..
+        } = self.snapshot();
         let member = {
             let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
             s.members.iter().find(|m| m["identity"] == key).cloned()
         };
-        let (Some(member), Some(account)) = (member, self.snapshot().account) else {
+        let (Some(member), Some(account), Some(own)) = (member, account, fixed::<16>(&endpoint))
+        else {
             return Ok(None);
         };
         let text = |field: &str| member[field].as_str().unwrap_or_default().to_owned();
@@ -1073,7 +1089,7 @@ impl Account {
             unpair: true,
         };
         let kept = entry.clone();
-        let done = self.drop_member(engine, endpoint, |f| f.removing.push(kept))?;
+        let done = self.drop_member(engine, Some(own), endpoint, |f| f.removing.push(kept))?;
         crate::peer::crash_point("device-taken-off");
         self.removal.notify_one();
         Ok(done.then_some(entry))
@@ -1083,15 +1099,17 @@ impl Account {
     /// confirmed by Plus: what calling it once more takes, only to tell it.
     fn parting(&self, engine: &Engine, identity: &IdentityPublicKey) -> Option<ClientPair> {
         let file = self.snapshot();
-        let key = hex(identity.as_bytes());
-        let entry = file.removing.iter().rev().find(|r| r.identity == key)?;
         let me = me_of(engine, self, &file)?;
         let (v, _) = read_kept_whole(file.kept.as_ref()?, &me).ok()?;
         let member = v
             .members
             .iter()
             .map(|m| m.member.statement())
-            .find(|s| s.identity == *identity && hex(&s.endpoint.0) == entry.endpoint)?;
+            .filter(|s| s.identity == *identity)
+            .find(|s| {
+                let endpoint = hex(&s.endpoint.0);
+                file.removing.iter().any(|r| r.endpoint == endpoint)
+            })?;
         self.pairs_for(&me, std::slice::from_ref(member))
             .ok()?
             .pop()
@@ -1158,13 +1176,31 @@ impl Account {
         }
     }
 
-    /// Whether Plus confirmed the removal of `identity`, waiting at most
-    /// `within` for it.
-    pub async fn removal_confirmed(&self, identity: &IdentityPublicKey, within: Duration) -> bool {
+    /// Whether Plus confirmed the removal `taken`, waiting at most `within`
+    /// for it. `None`: `identity` was not on the Mousse ID now, so any
+    /// earlier removal of it from this same Mousse ID. One that waits for
+    /// another Mousse ID says nothing here.
+    pub async fn removal_confirmed(
+        &self,
+        identity: &IdentityPublicKey,
+        taken: Option<&Removing>,
+        within: Duration,
+    ) -> bool {
         let identity = hex(identity.as_bytes());
+        let account = self.snapshot().account;
+        let waits = |r: &Removing| {
+            // Must-fail control (tests only): any removal of the device.
+            if cfg!(mousse_control = "any-removal-waits") {
+                return r.identity == identity;
+            }
+            match taken {
+                Some(taken) => r.endpoint == taken.endpoint,
+                None => r.identity == identity && Some(&r.account) == account.as_ref(),
+            }
+        };
         let mut done = self.removals_done.subscribe();
         let waited = tokio::time::timeout(within, async {
-            while self.removing().iter().any(|r| r.identity == identity) {
+            while self.removing().iter().any(waits) {
                 if done.changed().await.is_err() {
                     return;
                 }

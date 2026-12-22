@@ -486,7 +486,8 @@ pub(crate) trait Role: Send + 'static {
     fn on_closed(&mut self, reason: &CloseReason);
     /// The pipe is gone, last of all. `heard`: this side closed, its
     /// `GOAWAY` went out, and the peer then closed as one that read it
-    /// does. `false` says nothing: it may have read it or not.
+    /// does: cleanly, without a `GOAWAY` of its own. `false` says nothing:
+    /// it may have read it or not.
     fn on_gone(&mut self, _heard: bool) {}
     /// The peer's `GOAWAY` arrived, with this code; [`Role::on_closed`]
     /// follows once the connection is torn down.
@@ -1535,6 +1536,7 @@ pub(crate) fn spawn<P: Pipe>(
         conn_id: start.conn_id,
         inbound: start.side == MuxRole::Host,
         reason: None,
+        peer_closed_itself: false,
         before_close: VecDeque::new(),
         fences: Vec::new(),
         probe: start.probe,
@@ -1585,6 +1587,8 @@ struct Driver {
     /// The peer dialled this endpoint.
     inbound: bool,
     reason: Option<CloseReason>,
+    /// The peer sent a `GOAWAY` of its own while this side closed.
+    peer_closed_itself: bool,
     /// Encoded frames a closing step produced, sent before the GOAWAY.
     before_close: VecDeque<Vec<u8>>,
     /// Who waits for [`Cmd::Fence`]. Dropped (which answers too) when the
@@ -1765,9 +1769,9 @@ impl Driver {
         // stopped, so the pipe does not stay open.
         drop(slot);
         drop(ask_rx);
-        if self.reason == Some(CloseReason::Unresponsive)
-            && !cfg!(mousse_control = "quic-dead-path-lingers")
-        {
+        if !open && self.reason != Some(CloseReason::PipeClosed) {
+            // Given up on: cut off, not closed. A clean end without a
+            // `GOAWAY` would say that the peer's was read (wire.md 9.4).
             // Dropping both halves closes the pipe at once (a QUIC pipe
             // that was not shut down closes without its drain).
             writer.abort();
@@ -1778,22 +1782,31 @@ impl Driver {
         // closes too, within the same linger. A socket closed with unread
         // data resets the connection, and the reset can destroy what the
         // peer has not read yet: the GOAWAY that says why.
+        let within = self.limits.close_linger;
         let drain = async {
             loop {
                 match rd.read(&mut buf).await {
                     Ok(0) => return true,
-                    Ok(_) => {}
+                    Ok(n) => {
+                        inbuf.extend_from_slice(&buf[..n]);
+                        self.note_own_close(&mut inbuf);
+                    }
                     // Cut off, not closed.
                     Err(_) => return false,
                 }
             }
         };
         let linger = async { tokio::join!(&mut writer, drain) };
-        let ended = tokio::time::timeout(self.limits.close_linger, linger).await;
+        let ended = tokio::time::timeout(within, linger).await;
         if ended.is_err() {
             writer.abort();
         }
+        // The peer sent no `GOAWAY` of its own: it closed because it read
+        // this side's. Must-fail control (tests only): a peer that closed
+        // itself counts too.
+        let read = !self.peer_closed_itself || cfg!(mousse_control = "crossing-close-counts");
         let heard = open
+            && read
             && matches!(self.reason, Some(CloseReason::Local(_)))
             && matches!(ended, Ok((Ok(true), true)));
         // Must-fail control (tests only): a close that was only asked for
@@ -2327,23 +2340,21 @@ impl Driver {
                 self.close(code);
             }
             if self.mux.is_closing() {
-                inbuf.clear();
+                self.note_own_close(inbuf);
                 return;
             }
             // Nothing is accepted after the deadline, even if the timer has
             // not fired yet.
             if self.expired() {
                 self.close(ErrorCode::CertExpired);
-                inbuf.clear();
-                return;
+                continue;
             }
             let (frame, used) = match decode_frame(inbuf) {
                 Ok(Some(parsed)) => parsed,
                 Ok(None) => return,
                 Err(e) => {
                     self.close(e.code());
-                    inbuf.clear();
-                    return;
+                    continue;
                 }
             };
             // A peer's GOAWAY counts where it is read: the role acts on its
@@ -2376,6 +2387,23 @@ impl Driver {
             }
             inbuf.drain(..used);
         }
+    }
+
+    /// While this side closes, nothing the peer sent counts any more, except
+    /// that it closed itself: it may not have read this side's `GOAWAY`.
+    fn note_own_close(&mut self, inbuf: &mut Vec<u8>) {
+        while !self.peer_closed_itself {
+            match decode_frame(inbuf) {
+                Ok(Some((frame, used))) => {
+                    self.peer_closed_itself = matches!(frame, Frame::GoAway { .. });
+                    inbuf.drain(..used);
+                }
+                Ok(None) => return,
+                // What it sent cannot be read, so not that either.
+                Err(_) => self.peer_closed_itself = true,
+            }
+        }
+        inbuf.clear();
     }
 
     /// The `HELLO` rule (core's [`HelloState`]: the peer's first `HELLO`
@@ -3092,10 +3120,15 @@ mod tests {
 
     /// A close counts as heard only when the `GOAWAY` went out and the peer
     /// closed after it: not when the peer is cut off first, nor when nothing
-    /// could be written.
+    /// could be written, nor when the peer closed for a reason of its own.
     #[tokio::test]
     async fn a_close_counts_as_heard_only_when_the_peer_closed_after_it() {
-        for (peer_reads, pipe_takes) in [(true, true), (false, true), (false, false)] {
+        for (peer_reads, pipe_takes, peer_closes) in [
+            (true, true, false),
+            (false, true, false),
+            (false, false, false),
+            (false, true, true),
+        ] {
             let (tx, rx) = oneshot::channel();
             let role = OpenRole { gone: Some(tx) };
             let limits = Limits::DEFAULT;
@@ -3113,10 +3146,94 @@ mod tests {
             } else {
                 conn.close(ErrorCode::NotPaired);
                 conn.closed().await;
+                if peer_closes {
+                    peer.mux.close(ErrorCode::NoError);
+                    peer.flush().await;
+                    peer.tls.shutdown().await.unwrap();
+                }
                 drop(peer);
             }
             let heard = within("the end", rx).await.unwrap();
-            assert_eq!(heard, peer_reads, "reads {peer_reads}, takes {pipe_takes}");
+            assert_eq!(
+                heard, peer_reads,
+                "reads {peer_reads}, takes {pipe_takes}, closes {peer_closes}"
+            );
+        }
+    }
+
+    /// A driver over `tls`, and what its role is told at the end.
+    fn driven<P: Pipe>(
+        tls: TlsStream<P>,
+        shake: tls::Handshake,
+        side: MuxRole,
+        clock: &Arc<ManualClock>,
+    ) -> (Connection, oneshot::Receiver<bool>) {
+        let (tx, rx) = oneshot::channel();
+        let (cmd_tx, cmd_rx) = channel();
+        let start = Start {
+            tls,
+            side,
+            conn: ConnectionId(1),
+            peer: shake.peer.identity,
+            kx_group: shake.kx_group,
+            conn_id: shake.conn_id,
+            deadline: UnixTime(clock.now().0 + 3_600),
+            clock: clock.clone(),
+            limits: Limits::DEFAULT,
+            streams: StreamAdmission::new(&Limits::DEFAULT),
+            probe: None,
+        };
+        let role = Box::new(OpenRole { gone: Some(tx) });
+        (spawn(start, role, cmd_tx, cmd_rx), rx)
+    }
+
+    /// One end refuses the other, which at the same moment closes because it
+    /// is done: neither heard the other. When only the first closes, it was
+    /// heard.
+    #[tokio::test]
+    async fn closes_that_cross_are_not_heard() {
+        for cross in [true, false] {
+            let clock = Arc::new(ManualClock::new());
+            let cert = || {
+                let key = Arc::new(SoftwareKey::generate(&mut os_rng()));
+                CertManager::new(key, clock.clone()).current().unwrap()
+            };
+            let (ours, theirs) = (cert(), cert());
+            let (io, other) = tokio::io::duplex(1 << 20);
+            let valve = Valve::default();
+            let pipe = HeldPipe {
+                io,
+                valve: valve.clone(),
+            };
+            let policy = TlsPolicy::default;
+            let (connected, accepted) = tokio::join!(
+                tls::connect(pipe, &ours, *theirs.identity(), clock.clone(), policy()),
+                tls::accept(other, &theirs, clock.clone(), policy()),
+            );
+            let (tls, shake) = connected.unwrap();
+            let (refuses, heard) = driven(tls, shake, MuxRole::Caller, &clock);
+            let (tls, shake) = accepted.unwrap();
+            let (leaves, other_heard) = driven(tls, shake, MuxRole::Host, &clock);
+            assert!(refuses.hello_minor().await.is_some());
+            assert!(leaves.hello_minor().await.is_some());
+            if cross {
+                valve.close();
+            }
+            refuses.close(ErrorCode::NotPaired);
+            if cross {
+                leaves.close(ErrorCode::NoError);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                valve.open();
+            }
+            // Control `crossing-close-counts`.
+            assert_eq!(within("the end", heard).await.unwrap(), !cross);
+            assert!(!within("the other end", other_heard).await.unwrap());
+            let why = if cross {
+                CloseReason::Local(ErrorCode::NoError)
+            } else {
+                CloseReason::Peer(ErrorCode::NotPaired)
+            };
+            assert_eq!(leaves.closed().await, why, "cross {cross}");
         }
     }
 
