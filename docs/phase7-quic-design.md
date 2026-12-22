@@ -490,13 +490,14 @@ Then Phase 7 adds:
   unchanged.
   On a direct QUIC path the mux's own liveness check waits
   `max(LIVENESS_PONG_WAIT_MS, max(QUIC_DEAD_PATH_MS, QUIC_DEAD_PATH_MAX_MS) + 1 s)`
-  (11 s by default; a floor set above the cap is the real window) for
-  its `PONG` instead of 4 s, so it never fires before the watchdog on a
+  (13 s by default; a floor set above the cap is the real window) for
+  its `PONG`, so it never fires before the watchdog on a
   slow path: the watchdog decides transport cuts, and the mux check is
   left to catch a peer whose transport acknowledges but whose mux never
   answers. A fixed bound, not one that follows the live window, because
   the window can only grow to its cap, and a fixed value keeps the
-  wedged-peer bound simple to state. TCP and relay paths keep 1 s + 4 s.
+  wedged-peer bound simple to state. TCP and relay paths wait
+  1 s + `LIVENESS_PONG_WAIT_MS`.
 - An `Unresponsive` path closes at once: no `GOAWAY`, no
   `CLOSE_LINGER_MS`, and the QUIC connection closes without its drain,
   with QUIC application code 5 (the mux's `IDLE_TIMEOUT`) and reason

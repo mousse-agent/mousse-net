@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::route_select::{Backoff, Selector, Step, Way};
+use mousse_net_io::pipe::LocalRoute;
 use mousse_net_io::store::{short_id, PeerRecord};
 use mousse_net_io::{route_way, NetError, Search};
 use tokio::time::Instant;
@@ -186,6 +187,18 @@ pub fn only(shared: &Shared, mut search: Search, only: &[Way]) -> Search {
         search.later = None;
     }
     search
+}
+
+/// The routes of `search` known to lead over the LAN (a name's way is
+/// known only once it resolved: left out).
+pub(super) fn lan_routes(shared: &Shared, search: &Search) -> Vec<LocalRoute> {
+    let policy = shared.caller.addr_policy();
+    search
+        .candidates
+        .iter()
+        .filter(|route| route_way(policy, route) == Some(Way::Lan))
+        .cloned()
+        .collect()
 }
 
 /// Start `pin`'s climb from the outbound path `from` (published at peer
