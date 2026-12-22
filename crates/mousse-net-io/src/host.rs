@@ -815,15 +815,24 @@ where
         self.kinds.get(&conn).copied().unwrap_or(ListenerKind::Tcp)
     }
 
+    /// Whether watchers are to hear that account access ends though no grant
+    /// goes: phones wait for Allow, or (`forget`) it was not known yet that
+    /// the account links nobody. This computer may have stopped after the
+    /// grants went and before its device records followed.
+    fn account_end_is_news(&self, forget: bool) -> bool {
+        (forget && self.grants.account_members().is_none())
+            || self.grants.account_pending().next().is_some()
+    }
+
     /// After account state was dropped: save if anything saved went
-    /// (`had`); if only phones waiting for Allow went (`waiting`), nothing
+    /// (`had`); if none went but it is still news (`news`), nothing
     /// is saved, but watchers are told at once, so their approval cards
     /// end and their relay entries go now, not at the next periodic check.
-    fn settle_account_drop(&mut self, had: bool, waiting: bool) -> Result<(), NetError> {
+    fn settle_account_drop(&mut self, had: bool, news: bool) -> Result<(), NetError> {
         if had {
             self.persist()
         } else {
-            if waiting {
+            if news {
                 self.bump_grants();
             }
             Ok(())
@@ -2766,10 +2775,10 @@ where
             .grants()
             .any(|g| g.source != GrantSource::Local);
         let had = had || inner.grants.account_choices().next().is_some();
-        let waiting = inner.grants.account_pending().next().is_some();
+        let news = inner.account_end_is_news(true);
         let events = inner.grants.forget_account();
         inner.apply_grant_events(events);
-        inner.settle_account_drop(had, waiting)
+        inner.settle_account_drop(had, news)
     }
 
     /// The account list of binding `epoch` reached the deadline `deadline`
@@ -3090,7 +3099,7 @@ where
             .grants()
             .any(|g| g.source != GrantSource::Local)
             || (forget && inner.grants.account_choices().next().is_some());
-        let waiting = inner.grants.account_pending().next().is_some();
+        let news = inner.account_end_is_news(forget);
         inner.account_list = None;
         let events = if forget {
             inner.grants.forget_account()
@@ -3098,7 +3107,7 @@ where
             inner.grants.drop_account()
         };
         inner.apply_grant_events(events);
-        inner.settle_account_drop(had, waiting)
+        inner.settle_account_drop(had, news)
     }
 
     /// Tests: commit the provisional grant `grant` now, as its device's
@@ -4175,6 +4184,39 @@ mod tests {
                 changes.has_changed().unwrap(),
                 "watchers not told (forget: {forget})"
             );
+        }
+    }
+
+    /// A computer that stopped right after a sign-out has no account grant
+    /// left when it starts again. That the account links nobody is told
+    /// once all the same, so its device records follow.
+    #[tokio::test]
+    async fn a_sign_out_cut_short_is_told_at_the_next_start() {
+        for unlinked in [true, false] {
+            let config = HostConfig {
+                name: "desk".into(),
+                state_dir: None,
+                owner: OwnerRef([1; OwnerRef::LEN]),
+                limits: Limits::DEFAULT,
+                clock: Arc::new(ManualClock::new()),
+                ticket_identity: None,
+                streams: None,
+            };
+            let key = Arc::new(SoftwareKey::generate(&mut os_rng()));
+            let (host, _events) = Host::new(key, config, CpaceExchangeFactory).unwrap();
+            let mut changes = host.grants_changed();
+            let mut told = || {
+                if unlinked {
+                    host.end_account_binding().unwrap();
+                } else {
+                    host.drop_account(true).unwrap();
+                }
+                let told = changes.has_changed().unwrap();
+                changes.borrow_and_update();
+                told
+            };
+            assert!(told(), "not told (unlinked: {unlinked})");
+            assert!(!told(), "told twice (unlinked: {unlinked})");
         }
     }
 
