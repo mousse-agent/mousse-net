@@ -227,11 +227,11 @@ and a final write stalled on credit with FIN queued behind it.
     `mousse.botrpc`, `mousse.botview`) have places of their own, 16 per
     connection and 64 per helper, the app's control streams
     (`mousse.hello`, open as long as the connection) 4 per connection, and
-    engine streams 4 per connection. That keeps initial credit at or below
-    14 MiB per connection (56 streams) and 48 MiB per helper for app and
-    bot streams (192 streams), plus 2 MiB per connection for control and
+    engine streams 8 per connection. That keeps initial credit at or below
+    15 MiB per connection (60 streams) and 48 MiB per helper for app and
+    bot streams (192 streams), plus 3 MiB per connection for control and
     engine streams. Each connection raises its mux's `MAX_PEER_STREAMS`,
-    where lower, to all of the places its admission gives (56 by default),
+    where lower, to all of the places its admission gives (60 by default),
     so the mux never refuses an open
     before its room's cap is looked at.
   - A peer's open beyond a cap is reset; E2 names the reset code in
