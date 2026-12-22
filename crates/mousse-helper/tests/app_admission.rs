@@ -832,7 +832,7 @@ fn an_ipc_client_that_sends_nothing_is_closed() {
 
 /// The ws listener's port from `hello`.
 fn ws_port_of(app: &mut App) -> u16 {
-    app.call("hello", json!({"proto": [1, 2]}))["ws_port"]
+    app.call("hello", json!({"proto": [1, 3]}))["ws_port"]
         .as_u64()
         .expect("no ws listener") as u16
 }

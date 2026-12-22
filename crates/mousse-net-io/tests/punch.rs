@@ -363,8 +363,7 @@ async fn a_non_owner_grant_with_quic_way_punches() {
     let grant = s.host.host.grants()[0].clone();
     s.host
         .host
-        .set_ways(grant.id, grant.revision, WaySet::ALL)
-        .unwrap();
+        .set_peer_ways(&grant.identity, Some(WaySet::ALL));
     let relayed = s.redial().await;
     let (conn, _reached) = within(
         "punch",
@@ -394,8 +393,7 @@ async fn a_non_owner_grant_without_quic_way_gets_no_punch_or_candidates() {
     let grant = s.host.host.grants()[0].clone();
     s.host
         .host
-        .set_ways(grant.id, grant.revision, WaySet::ALL.without(Way::Quic))
-        .unwrap();
+        .set_peer_ways(&grant.identity, Some(WaySet::ALL.without(Way::Quic)));
     // Intercept the host's inbound relayed connection so we count every
     // byte the caller transmits on `mousse-punch` when refused.
     let received = Arc::new(AtomicUsize::new(0));
@@ -593,8 +591,7 @@ async fn a_revoke_while_the_offer_arrives_reads_none_of_it() {
             let grant = s.host.host.grants()[0].clone();
             s.host
                 .host
-                .set_ways(grant.id, grant.revision, WaySet::ALL.without(Way::Quic))
-                .unwrap();
+                .set_peer_ways(&grant.identity, Some(WaySet::ALL.without(Way::Quic)));
         }
         let _ = wr.write(rest).await;
         let reset = within("reset", rd.reset_by_peer()).await;
@@ -777,8 +774,7 @@ async fn host_revoking_quic_after_ready_refuses_offer_without_arming() {
             let grant = s.host.host.grants()[0].clone();
             s.host
                 .host
-                .set_ways(grant.id, grant.revision, WaySet::ALL.without(Way::Quic))
-                .unwrap();
+                .set_peer_ways(&grant.identity, Some(WaySet::ALL.without(Way::Quic)));
         }
 
         let offer = Offer {
@@ -931,8 +927,7 @@ async fn a_grant_without_the_quic_way_gets_no_punch_and_keeps_its_relay() {
     let grant = s.host.host.grants()[0].clone();
     s.host
         .host
-        .set_ways(grant.id, grant.revision, WaySet::ALL.without(Way::Quic))
-        .unwrap();
+        .set_peer_ways(&grant.identity, Some(WaySet::ALL.without(Way::Quic)));
     // The relayed connection is still live under the grant.
     assert!(!s.relayed.is_closing());
     let err = within(

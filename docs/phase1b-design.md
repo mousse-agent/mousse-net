@@ -1,5 +1,8 @@
 # Phase 1b design: user routes, the CLI and "Send link"
 
+> The parts about `peers.json`, approvals, a device's addresses, its ways
+> and its relay choices are replaced by [`device-record.md`](device-record.md).
+
 Status: **frozen** after the final review (2026-11-18). No more review
 rounds; implementation follows §15. Scope: PLAN
 "Phase 1b" (`tcp` to a tailnet or port forward, `ssh-stdio`, `ws` through a

@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::NetError;
 use crate::pipe::{classify, AddrClass, AddrPolicy, LocalRoute, RouteKind};
-use crate::store::write_atomic;
+use crate::store::{from_versioned, to_versioned, write_atomic};
 
 /// Most route hints a ticket carries (wire 10.2).
 const MAX_ADVERTISED: usize = mousse_net_core::pairing::MAX_ROUTES;
@@ -239,6 +239,10 @@ fn is_link_local(ip: &IpAddr) -> bool {
     }
 }
 
+/// The format of `routes.json`. A later one gets a new number and reads
+/// this one.
+const ROUTES_VERSION: u32 = 1;
+
 /// Where `routes.json` lives.
 #[derive(Clone, Debug)]
 pub struct RoutesStore {
@@ -261,14 +265,14 @@ impl RoutesStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(NetError::Store(format!("{}: {e}", self.path.display()))),
         };
-        serde_json::from_slice(&bytes)
+        from_versioned(ROUTES_VERSION, &bytes)
             .map(Some)
             .map_err(|e| NetError::Store(format!("{}: {e}", self.path.display())))
     }
 
     /// Write the config atomically.
     pub fn save(&self, config: &RoutesConfig) -> Result<(), NetError> {
-        let bytes = serde_json::to_vec_pretty(config)
+        let bytes = to_versioned(ROUTES_VERSION, config)
             .map_err(|e| NetError::Store(format!("{}: {e}", self.path.display())))?;
         write_atomic(&self.path, &bytes)
     }
@@ -290,6 +294,33 @@ mod tests {
 
     fn any() -> Vec<IpAddr> {
         vec![ip("0.0.0.0")]
+    }
+
+    /// `routes.json` names its format: one from before it did still reads,
+    /// one of a later format is refused rather than misread.
+    #[test]
+    fn the_config_file_has_a_version() {
+        let dir = std::env::temp_dir().join(format!("mousse-routes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = RoutesStore::in_dir(&dir);
+        let config = RoutesConfig {
+            lan: true,
+            port: Some(4242),
+            ..RoutesConfig::default()
+        };
+        store.save(&config).unwrap();
+        assert_eq!(store.load().unwrap(), Some(config.clone()));
+        let file = dir.join("routes.json");
+        let mut kept: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(kept["version"], ROUTES_VERSION);
+        kept.as_object_mut().unwrap().remove("version");
+        std::fs::write(&file, kept.to_string()).unwrap();
+        assert_eq!(store.load().unwrap(), Some(config));
+        kept["version"] = 99.into();
+        std::fs::write(&file, kept.to_string()).unwrap();
+        assert!(store.load().is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Ten LAN addresses fill a ticket: the tunnel after them is cut from

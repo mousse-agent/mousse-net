@@ -30,13 +30,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use mousse_net_io::peer_state::SshRouteBinding;
 use mousse_net_io::pipe::ssh::{
     self as sshpipe, config_path, find_marker, MarkerSearch, RemoteShell, SshParams, SshReason,
     SshTarget, SshWindow, MARKER,
 };
 use mousse_net_io::pipe::{BoxPipe, DialFuture, LocalRoute, RouteDialer};
 use mousse_net_io::rng::random_bytes;
-use mousse_net_io::store::{hex, write_atomic};
+use mousse_net_io::store::{from_versioned, hex, to_versioned, write_atomic};
 use mousse_net_io::NetError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -129,6 +130,10 @@ impl From<NetError> for Fail {
     }
 }
 
+/// The format of a route's file. A later one gets a new number and reads
+/// this one.
+const ROUTE_VERSION: u32 = 1;
+
 /// What `ssh.resolve` found, kept beside the config.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct RouteFile {
@@ -140,8 +145,8 @@ struct RouteFile {
     /// `ssh -G`'s `userknownhostsfile`, for the `in_user_known_hosts` hint.
     #[serde(default)]
     user_known_hosts: Vec<String>,
-    /// The remote profile's selector and shell, once `peer.addresses.set`
-    /// bound the route to a paired host (§7).
+    /// The remote profile's selector and shell, once `peer.route.add` (or
+    /// `peer.add`) bound the route to a host (§7).
     #[serde(default)]
     selector: Option<String>,
     #[serde(default)]
@@ -282,7 +287,8 @@ impl Ssh {
     fn route(&self, id: &str) -> Result<RouteFile, Fail> {
         let bytes = std::fs::read(self.meta_path(id))
             .map_err(|_| fail("no_route", format!("no SSH route {id}")))?;
-        serde_json::from_slice(&bytes).map_err(|e| fail("no_route", format!("SSH route {id}: {e}")))
+        from_versioned(ROUTE_VERSION, &bytes)
+            .map_err(|e| fail("no_route", format!("SSH route {id}: {e}")))
     }
 
     fn target(&self, id: &str) -> Result<SshTarget, Fail> {
@@ -309,7 +315,7 @@ impl Ssh {
         let _held = self.files_lock();
         let mut route = self.route(id)?;
         route.shell = Some(shell.name().to_owned());
-        let meta = serde_json::to_vec(&route).map_err(|e| fail("store_failed", e.to_string()))?;
+        let meta = to_versioned(ROUTE_VERSION, &route).map_err(|e| fail("store_failed", e))?;
         write_atomic(&self.meta_path(id), &meta).map_err(|e| fail("store_failed", e.to_string()))
     }
 
@@ -400,7 +406,7 @@ impl Ssh {
                 .filter(|_| same)
                 .and_then(|b| b.shell.clone()),
         };
-        let meta = serde_json::to_vec(&route).map_err(|e| fail("store_failed", e.to_string()))?;
+        let meta = to_versioned(ROUTE_VERSION, &route).map_err(|e| fail("store_failed", e))?;
         write_atomic(&self.meta_path(&id), &meta)
             .map_err(|e| fail("store_failed", e.to_string()))?;
         let pinned = if same {
@@ -714,7 +720,7 @@ impl Ssh {
 
     /// `ssh.forget {route_id}`: the route's config, record, pin and kept
     /// key go.
-    fn forget(&self, id: &str) -> Result<(), Fail> {
+    pub fn forget(&self, id: &str) -> Result<(), Fail> {
         let held = self.files_lock();
         self.kept_lock().remove(id);
         self.write_pin_held(&held, id, None)?;
@@ -756,13 +762,19 @@ impl Ssh {
         .await
     }
 
-    /// `peer.addresses.set`'s SSH entry `{route_id, selector, shell}` (§7):
+    /// An SSH route `{route_id, selector, shell}` of a device (§7):
     /// the route set up by `ssh.resolve` now reaches the remote profile
     /// `selector`, through its shell (`sh`, `cmd` or `powershell`, as
-    /// `ssh.run` answered; `sh` when not given). Returns the address stored
-    /// for the peer, `ssh://mousse-<route_id>`.
-    pub fn bind(&self, fields: &Map<String, Value>) -> Result<String, Fail> {
+    /// `ssh.run` answered; `sh` when not given), which are checked here and
+    /// written by [`Ssh::rebind`].
+    pub fn binding(&self, fields: &Map<String, Value>) -> Result<SshRouteBinding, Fail> {
         let text = |k: &str| fields.get(k).and_then(Value::as_str);
+        if let Some(other) = fields
+            .keys()
+            .find(|k| !matches!(k.as_str(), "route_id" | "selector" | "shell"))
+        {
+            return Err(fail("bad_request", format!("no such field {other:?}")));
+        }
         let id = route_id(text("route_id").unwrap_or(""))?;
         let selector = text("selector")
             .filter(|s| crate::pipe::is_selector(s))
@@ -770,18 +782,51 @@ impl Ssh {
         let given = text("shell").unwrap_or("sh");
         let shell = RemoteShell::parse(given)
             .ok_or_else(|| fail("bad_route", format!("unknown shell {given:?}")))?;
-        let _held = self.files_lock();
-        let mut route = self.route(&id)?;
-        route.selector = Some(selector.to_owned());
-        route.shell = Some(shell.name().to_owned());
-        let meta = serde_json::to_vec(&route).map_err(|e| fail("store_failed", e.to_string()))?;
-        write_atomic(&self.meta_path(&id), &meta)
-            .map_err(|e| fail("store_failed", e.to_string()))?;
-        Ok(format!("ssh://{}", alias(&id)))
+        self.route(&id)?;
+        Ok(SshRouteBinding {
+            route_id: id,
+            selector: selector.to_owned(),
+            shell: shell.name().to_owned(),
+        })
     }
 
-    /// The route id and selector an `ssh` address names, if it is one
-    /// `peer.addresses.set` bound.
+    /// Point the route `id` at `to`'s remote profile, or at none. Returns
+    /// what it pointed at before.
+    pub fn rebind(
+        &self,
+        id: &str,
+        to: Option<&SshRouteBinding>,
+    ) -> Result<Option<SshRouteBinding>, Fail> {
+        let _held = self.files_lock();
+        let mut route = self.route(id)?;
+        let before = bound_to(id, &route);
+        if before.as_ref() == to {
+            return Ok(before);
+        }
+        route.selector = to.map(|b| b.selector.clone());
+        route.shell = to.map(|b| b.shell.clone());
+        let meta = to_versioned(ROUTE_VERSION, &route).map_err(|e| fail("store_failed", e))?;
+        write_atomic(&self.meta_path(id), &meta)
+            .map_err(|e| fail("store_failed", e.to_string()))?;
+        Ok(before)
+    }
+
+    /// The routes pointed at a remote profile now.
+    pub fn bindings(&self) -> Vec<SshRouteBinding> {
+        std::fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let id = route_id(name.to_str()?.strip_suffix(".json")?).ok()?;
+                bound_to(&id, &self.route(&id).ok()?)
+            })
+            .collect()
+    }
+
+    /// The route id and selector an `ssh` address names, if it is one a
+    /// device's route bound.
     fn bound(&self, route: &LocalRoute) -> Option<(String, String)> {
         let LocalRoute::Ssh { target, .. } = route else {
             return None;
@@ -846,6 +891,20 @@ fn waiting<'a>(
             "ms": u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
         }))
     }
+}
+
+/// What route `id`'s record says it points at.
+fn bound_to(id: &str, route: &RouteFile) -> Option<SshRouteBinding> {
+    Some(SshRouteBinding {
+        route_id: id.to_owned(),
+        selector: route.selector.clone()?,
+        shell: route.shell.clone().unwrap_or_else(|| "sh".into()),
+    })
+}
+
+/// The address of route `id`, as a device's record has it.
+pub fn address(id: &str) -> String {
+    format!("ssh://{}", alias(id))
 }
 
 /// `mousse-<route_id>`.

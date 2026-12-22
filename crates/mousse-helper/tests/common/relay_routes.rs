@@ -156,19 +156,12 @@ pub fn app_cases_run_over_a_relay_route_with_bulk_on_its_own_connection_and_remo
     pair_relayed(&mut a, &mut b);
     pair_relayed(&mut a, &mut c);
     // Each caller enrolled its own caller key; each got the manifest and
-    // was asked about the relay route.
+    // uses its relay with nothing to answer.
     wait_listed(&mut a, &b.identity.clone());
     wait_listed(&mut a, &c.identity.clone());
     let dest = relay.destination();
     for peer in [&mut b, &mut c] {
-        let offered = peer.event("peer.relay.offered", |m| {
-            m["identity"] == a.identity.as_str()
-        });
-        assert_eq!(offered["destination"], dest.as_str());
-        peer.call(
-            "peer.relay.allow",
-            json!({"identity": a.identity, "destination": dest}),
-        );
+        wait_relay_route(peer, &a.identity, &dest);
     }
 
     restart(&mut a, &a_end, "hostA", &FAST);
@@ -239,7 +232,7 @@ pub fn caller_keys_are_per_pairing() {
     );
 }
 
-pub fn a_relay_route_is_dialled_only_once_its_destination_is_approved() {
+pub fn a_removed_relay_is_dialled_only_once_it_is_added_again() {
     let mut one = Relay::start();
     let two = Relay::start();
     let a_end = Endpoint::init("raa");
@@ -253,60 +246,47 @@ pub fn a_relay_route_is_dialled_only_once_its_destination_is_approved() {
     pair_relayed(&mut a, &mut b);
     wait_listed(&mut a, &b.identity.clone());
     b.event("peer.manifest", |m| m["identity"] == a.identity.as_str());
-    let routes = peer_of(&mut b, &a.identity.clone())["relay"]["routes"].clone();
-    assert_eq!(routes.as_array().unwrap().len(), 2, "{routes}");
-    assert!(routes
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|r| r["approved"] == false && r["from"] == "manifest"));
+    // Both relays are B's to use, with nothing to answer.
+    for relay in [&one, &two] {
+        wait_relay_route(&mut b, &a.identity, &relay.destination());
+    }
+    // The owner takes both away.
+    for relay in [&one, &two] {
+        b.call(
+            "peer.route.remove",
+            json!({"identity": a.identity, "destination": relay.destination()}),
+        );
+    }
 
     restart(&mut a, &a_end, "hostA", &FAST);
     wait_registered(&mut a);
-    // Nothing approved: no relay is dialled. (A's own registrations are
-    // the connections there so far.)
+    // Both removed: no relay is dialled. (A's own registrations are the
+    // connections there so far.)
     let base = (one.connections(), two.connections());
     let reply = b.request("dial", json!({"identity": a.identity}));
     assert_eq!(reply["error"], "unreachable", "{reply}");
     assert_eq!((one.connections(), two.connections()), base);
 
-    // One approved, and down: the other destination is not tried.
-    b.call(
-        "peer.relay.allow",
-        json!({"identity": a.identity, "destination": one.destination()}),
-    );
+    // One added again, and down: the other one is not tried.
+    add_route(&mut b, &a.identity, one.destination());
     one.stop();
     let reply = b.request("dial", json!({"identity": a.identity}));
     assert_eq!(reply["error"], "unreachable", "{reply}");
-    assert_eq!(
-        two.connections(),
-        base.1,
-        "an unapproved destination was dialled"
-    );
+    assert_eq!(two.connections(), base.1, "a removed relay was dialled");
 
-    // Approving the second lets it through.
-    b.call(
-        "peer.relay.allow",
-        json!({"identity": a.identity, "destination": two.destination()}),
-    );
+    // Adding the second again lets it through.
+    add_route(&mut b, &a.identity, two.destination());
     let up = dial_up(&mut b, &a.identity.clone());
     assert_eq!(up["route"]["destination"], two.destination().as_str());
-    let approvals = b.call("approvals.list", json!({"identity": a.identity}));
-    assert_eq!(approvals["approvals"].as_array().unwrap().len(), 2);
-    assert!(approvals["approvals"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|x| x["source"] == "manifest"));
     // Bulk rides a second call through the same relay.
     let conn = up["conn"].as_u64().unwrap();
     carry(&mut b, conn, &mut a, "bulk", &[7; 10_000]);
-    // Removing the approval ends the path through it at once, its bulk
+    // Removing the relay ends the path through it at once, its bulk
     // companion's call too, with A still there, and nothing dials it again:
     // not the keep-connected redials, not a bulk stream.
     let before = two.connections();
     b.call(
-        "peer.relay.disallow",
+        "peer.route.remove",
         json!({"identity": a.identity, "destination": two.destination()}),
     );
     b.event("conn.down", |m| m["conn"] == conn);
@@ -335,13 +315,7 @@ pub fn removing_a_relay_ends_the_sessions_through_it() {
     b.hello();
     pair_relayed(&mut a, &mut b);
     wait_listed(&mut a, &b.identity.clone());
-    b.event("peer.relay.offered", |m| {
-        m["identity"] == a.identity.as_str()
-    });
-    b.call(
-        "peer.relay.allow",
-        json!({"identity": a.identity, "destination": relay.destination()}),
-    );
+    wait_relay_route(&mut b, &a.identity, &relay.destination());
     restart(&mut a, &a_end, "hostA", &FAST);
     wait_registered(&mut a);
     let up = dial_up(&mut b, &a.identity.clone());
@@ -605,7 +579,7 @@ pub fn removals_reach_the_relay_after_a_restart_too() {
 pub const CASES: &[(&str, fn())] = &[
     ("app_cases_run_over_a_relay_route_with_bulk_on_its_own_connection_and_removal_closes_only_that_caller", app_cases_run_over_a_relay_route_with_bulk_on_its_own_connection_and_removal_closes_only_that_caller),
     ("caller_keys_are_per_pairing", caller_keys_are_per_pairing),
-    ("a_relay_route_is_dialled_only_once_its_destination_is_approved", a_relay_route_is_dialled_only_once_its_destination_is_approved),
+    ("a_removed_relay_is_dialled_only_once_it_is_added_again", a_removed_relay_is_dialled_only_once_it_is_added_again),
     ("relay_only_pairing_recovers_with_one_grant_and_only_for_that_grant", relay_only_pairing_recovers_with_one_grant_and_only_for_that_grant),
     ("a_grant_rides_a_recovery_circuit_only_for_its_own_invitation", a_grant_rides_a_recovery_circuit_only_for_its_own_invitation),
     ("a_grant_that_does_not_re_pair_is_closed_while_another_invitation_is_open", a_grant_that_does_not_re_pair_is_closed_while_another_invitation_is_open),

@@ -45,35 +45,32 @@
 //!   [`crate::peer::join_routes`]); a `PAIRED` for its ticket leaves a
 //!   completion record that `join.status` replays and `join.ack` drops.
 //!   `approved` lists the ticket's hints beyond the automatic rule that the
-//!   owner approved at Connect (Phase 1b §1.3): only those and private
-//!   literals are dialled, and a join that pairs stores them as `ticket`
-//!   approvals (a link join through its completion record). A link join's
-//!   record also holds its writes for the ticket's approved relay routes:
-//!   the hints, their approvals and, when it went through a relay, the
-//!   ticket's tag sealed for this endpoint, so a relay-only pairing that
-//!   stopped part way is still reachable (pairing-flow design §9). They
-//!   are replayed under the peers lock before the join or `join.status`
-//!   reports it done; the tag only before the host's keys arrive, before
-//!   it expires and from the host's newest record.
+//!   owner approved at Connect (Phase 1b §1.3): only those, private
+//!   literals and the ticket's own relays are dialled. A join that pairs
+//!   writes everything it stores into its completion record first: the
+//!   whole pairing (name, role, routes, the route it went over) and what
+//!   is kept for the ticket's relays, with the ticket's tag sealed for this
+//!   endpoint when it went through one (pairing-flow design §9). The record
+//!   is then applied to the device's own, once, under the peers lock. A
+//!   helper that stopped part way applies it at its next start, before it
+//!   serves anything, so no pairing is ever half stored.
 //! - **Grants:** `grants.list` (each with its role revision), `grant.add
 //!   {role?}` (idempotent; it stands beside what the account gives the device),
 //!   `grant.set_role` (an in-place role edit, see [`roles`]),
 //!   `grant.remove` (journaled, see [`crate::revoke`]); events
 //!   `grant.closed`, `grant.role_changed`, `store.failed`, `net.paused`
 //!   and `net.resumed`. `grant.remove` also drops this computer's
-//!   approvals, completion records and remembered routes for that
-//!   identity. `grant.revoke_local` (see
+//!   completion records for that identity. `grant.revoke_local` (see
 //!   [`revoke_local`]) removes the grant through
 //!   the same journal and keeps all of those: it ends only the peer's use
 //!   of this computer, and this computer can still call the peer.
 //! - **Asked for access:** `grant.add_connected {conn, name, role}` grants
 //!   the peer of one of this channel's live connections, by the identity
 //!   that connection authenticated (see [`connected`]).
-//! - **Peers:** `peers.list`, `peer.add` (idempotent), `peer.forget`,
-//!   `peer.addresses.set`, `approvals.list`, and `dial`, whose `conn.up`
-//!   carries the role the peer gave this device and the route it came up on
-//!   (see [`super::paths`]). `peer.add {offered}` keeps the routes a host
-//!   offered beyond the automatic rule as suggestions.
+//! - **Dialling:** `dial`, whose `conn.up` carries the role the peer gave
+//!   this device and the route it came up on (see [`super::paths`]). The
+//!   devices themselves, their routes and their ways are
+//!   [`super::devices`].
 //! - **Session:** `config.set {name}`.
 
 use std::collections::HashMap;
@@ -82,9 +79,9 @@ use std::sync::{Arc, MutexGuard};
 use mousse_net_core::grants::{Grant, GrantId, Role};
 use mousse_net_core::pairing::{Arrival, InvitationId, InvitationKind, PairingCode, Ticket};
 use mousse_net_core::ErrorCode;
+use mousse_net_io::peer_state::PeerStateLock;
 use mousse_net_io::store::{
-    hex, identity_from_hex, short_id, unhex, Approval, ApprovalStore, CompletionRecord,
-    CompletionRelay, CompletionStore, PeerRecord, PeerStore, PeersLock, APPROVAL_SOURCE_TICKET,
+    hex, identity_from_hex, short_id, unhex, CompletionRecord, CompletionRelay, CompletionStore,
 };
 use mousse_net_io::{ApprovalRequest, CodeEntry, HostEvent, NetError, NoCode};
 use serde_json::{json, Map, Value};
@@ -105,7 +102,7 @@ mod revoke_local;
 mod roles;
 
 /// The requests this module answers.
-pub const OPS: [&str; 29] = [
+pub const OPS: [&str; 22] = [
     "config.set",
     "invite.create",
     "routes.available",
@@ -123,18 +120,11 @@ pub const OPS: [&str; 29] = [
     "join.ack",
     "grants.list",
     "grant.set_role",
-    "grant.set_ways",
     "grant.add",
     "grant.remove",
     "grant.revoke_local",
-    "peers.list",
-    "peer.add",
-    "peer.forget",
-    "peer.addresses.set",
-    "peer.route.remove",
     "grant.add_connected",
     "dial",
-    "approvals.list",
 ];
 
 /// Pairing state of one channel.
@@ -187,15 +177,6 @@ pub fn set_name(shared: &Shared, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A role as stored: older records hold its debug form (`Role("owner")`).
-pub(super) fn role_text(stored: &str) -> String {
-    stored
-        .strip_prefix("Role(\"")
-        .and_then(|r| r.strip_suffix("\")"))
-        .unwrap_or(stored)
-        .to_owned()
-}
-
 fn invitation_hex(id: &InvitationId) -> String {
     hex(&id.0)
 }
@@ -217,9 +198,9 @@ fn grant_json(shared: &Shared, g: &Grant) -> Value {
         "relay": super::relay::grant_status(shared, g.id.0),
         "grant": g.id.0,
         // `account`: a device on this computer's Plus account
-        // (docs/account-trust-design.md §8.2); `paired` otherwise.
+        // (docs/account-trust-design.md §8.2); `local`: a pairing.
         "source": match g.source {
-            mousse_net_core::grants::GrantSource::Local => "paired",
+            mousse_net_core::grants::GrantSource::Local => "local",
             mousse_net_core::grants::GrantSource::Account { .. } => "account",
         },
         "identity": hex(g.identity.as_bytes()),
@@ -260,25 +241,6 @@ fn version_refusal(shared: &Shared, identity: &str) -> Value {
         .refusals
         .get(identity)
         .map_or(Value::Null, |r| r.json())
-}
-
-fn peer_json(shared: &Shared, p: &PeerRecord) -> Value {
-    json!({
-        "relay": p.pin().map(|pin| super::relay::peer_json(shared, &pin)).unwrap_or(Value::Null),
-        "identity": p.identity,
-        "name": p.name,
-        "role": role_text(&p.role),
-        "routes": p.routes,
-        "addresses": p.addresses,
-        "offered": p.offered,
-        "last_route": p.last_route,
-        "paired_at": p.paired_at,
-        "version_refusal": version_refusal(shared, &p.identity),
-    })
-}
-
-fn peers(shared: &Shared) -> PeerStore {
-    PeerStore::in_dir(&shared.info.state_dir)
 }
 
 fn str_field<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -347,6 +309,7 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
         }
         "join.ack" => join_ack(shared, &id, map),
         "grants.list" => {
+            shared.settle_peers();
             let grants: Vec<Value> = shared
                 .host
                 .grants()
@@ -359,21 +322,9 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
             Some(reply) => reply,
             None => return,
         },
-        "grant.set_ways" => roles::set_ways(shared, &id, map),
         "grant.add" => add_grant(shared, &id, map),
         "grant.remove" => remove_grant(shared, &id, map),
         "grant.revoke_local" => revoke_local::revoke_local(shared, &id, map),
-        "approvals.list" => super::paths::list_approvals(shared, &id, map),
-        "peers.list" => match peers(shared).load() {
-            Ok(list) => {
-                json!({"re": id, "peers": list.iter().map(|p| peer_json(shared, p)).collect::<Vec<_>>()})
-            }
-            Err(e) => error(&id, "store_failed", e.to_string()),
-        },
-        "peer.add" => add_peer(shared, &id, map),
-        "peer.forget" => forget_peer(shared, &id, map),
-        "peer.addresses.set" => super::paths::set_addresses(shared, &id, map),
-        "peer.route.remove" => super::paths::remove_route(shared, &id, map),
         "grant.add_connected" => connected::add_connected(shared, &id, map),
         "dial" => match str_field(map, "identity") {
             Some(_) if shared.removal.is_paused() => paused(shared, &id),
@@ -651,14 +602,6 @@ fn start_join(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Opt
         }
         Some(_) => return Some(error(id, "bad_request", "approved is a list of routes")),
     };
-    // A Mousse relay approved by its key stands for its fleet endpoints.
-    let approved: Vec<String> = approved
-        .into_iter()
-        .flat_map(|a| match a.starts_with(super::relay::MOUSSE_RELAY_PREFIX) {
-            true => super::relay::destinations(shared, &a).unwrap_or_default(),
-            false => vec![a],
-        })
-        .collect();
     let arrival = match admit(shared, id, &ticket, &came) {
         Ok(arrival) => arrival,
         Err(reply) => return Some(reply),
@@ -782,8 +725,8 @@ fn admit(shared: &Shared, id: &Value, ticket: &Ticket, came: &Came) -> Result<Ar
 }
 
 /// What a join of `ticket` dials, in order: the ticket's private-range
-/// hints and the ones the owner approved (§1.3), then its relay routes the
-/// owner approved (Phase 3 B.7).
+/// hints and the ones the owner approved (§1.3), then its relay routes
+/// (Phase 3 B.7).
 struct JoinPlan {
     /// `approved`, in canonical form.
     approved_routes: Vec<String>,
@@ -795,7 +738,7 @@ struct JoinPlan {
 fn join_plan(shared: &Shared, ticket: &Ticket, approved: &[String]) -> JoinPlan {
     let policy = shared.caller.addr_policy().clone();
     let approved_routes = super::paths::canonical_list(Some(&json!(approved)));
-    let relays = super::relay::join_candidates(ticket, approved);
+    let relays = super::relay::join_candidates(ticket);
     let candidates: Vec<JoinRoute> =
         super::paths::ticket_candidates(&policy, &ticket.routes, &approved_routes)
             .into_iter()
@@ -919,21 +862,25 @@ async fn join(
                 "route": route,
             }));
         };
-        // A link join keeps its relay writes in its completion record and
-        // makes them under the peers lock with the rest (pairing-flow
-        // design §9).
-        let replay = |held: &PeersLock<'_>, done: &CompletionRecord| {
+        // What it stores is written down in its completion record and
+        // applied under the peers lock (pairing-flow design §9).
+        let replay = |held: &PeerStateLock<'_>, done: &CompletionRecord| {
             super::relay::replay_completion(&shared, held, done)
         };
-        let prepare = |held: &PeersLock<'_>, at: u64, relay: Option<&mut CompletionRelay>| {
-            super::relay::prepare_completion(&shared, held, &ticket, at, relay)
+        let prepare = |_: &PeerStateLock<'_>, at: u64, relay: Option<&mut CompletionRelay>| {
+            super::relay::prepare_completion(&ticket, at, relay);
+            Ok(())
         };
-        let link = (ticket.kind == InvitationKind::SendLink).then(|| crate::peer::LinkJoin {
-            approved: approved.as_slice(),
-            relay: super::relay::completion_relay(&ticket, &approved, sealed.as_deref()),
+        let relay_name = |route: &mousse_net_core::relay_endpoint::RelayRoute| {
+            super::relay::kept_name(&shared, route)
+        };
+        let writes = crate::peer::JoinWrites {
+            approved: approved_routes.as_slice(),
+            relay: super::relay::completion_relay(&ticket, sealed.as_deref()),
             prepare: &prepare,
             replay: &replay,
-        });
+            relay_name: &relay_name,
+        };
         match typed {
             Some(typed) => {
                 let mut codes = ChannelCode {
@@ -943,13 +890,13 @@ async fn join(
                 };
                 crate::peer::join_routes(
                     &shared.caller,
-                    &peers(&shared),
+                    shared.peers().store(),
                     &ticket,
                     arrival,
                     &name,
                     &candidates,
                     pinned,
-                    link,
+                    &writes,
                     &mut codes,
                     progress,
                     wanted,
@@ -959,13 +906,13 @@ async fn join(
             None => {
                 crate::peer::join_routes(
                     &shared.caller,
-                    &peers(&shared),
+                    shared.peers().store(),
                     &ticket,
                     arrival,
                     &name,
                     &candidates,
                     pinned,
-                    link,
+                    &writes,
                     &mut NoCode,
                     progress,
                     wanted,
@@ -983,33 +930,24 @@ async fn join(
     }
     let reply = match result {
         Ok((conn, record, already, reached)) => {
-            let role = (record.role != "unknown").then(|| role_text(&record.role));
+            let role = record.role.clone().filter(|role| role != "unknown");
             applog::line(format!(
                 "joined {} ({})",
                 short_id(&ticket.host_identity),
                 if already { "already paired" } else { "paired" }
             ));
-            // A link join stored its approvals with its completion record.
-            if ticket.kind == InvitationKind::InPerson && !already {
-                let over = match &reached {
-                    JoinedVia::Local(reached) => reached.route.uri(),
-                    JoinedVia::Relay(route) => route.endpoint.destination(),
-                };
-                let added =
-                    mousse_net_core::route_select::added_at_pairing(&approved_routes, &over);
-                store_ticket_approvals(&shared, &ticket, &added);
-            }
-            shared.forget_routes(&ticket.host_identity);
-            let linked = ticket.kind == InvitationKind::SendLink && !already;
-            if linked {
+            // The host may use what the grants say now.
+            shared.settle_peers();
+            super::paths::routes_changed(&shared, &ticket.host_identity);
+            if !already {
                 crate::peer::crash_point("link-joined");
             }
-            // A link join that paired made its relay writes with its
-            // completion record, under the peers lock; others make them
-            // now. Must-fail controls: they are made now as well, after the
-            // lock was let go (so after a removal meanwhile too), or only
-            // now.
-            let after = !linked
+            // A join that paired made its relay writes with its completion
+            // record, under the peers lock; one that was paired already
+            // makes them now. Must-fail controls: they are made now as
+            // well, after the lock was let go (so after a removal meanwhile
+            // too), or only now.
+            let after = already
                 || cfg!(mousse_control = "relay-replay-after-forget")
                 || cfg!(mousse_control = "completion-omits-relay-admission");
             let (route, via) = match reached {
@@ -1020,14 +958,7 @@ async fn join(
                 }
             };
             if after {
-                super::relay::after_join(
-                    &shared,
-                    &ticket,
-                    &approved,
-                    via.as_ref(),
-                    sealed.as_deref(),
-                    !already,
-                );
+                super::relay::after_join(&shared, &ticket, via.as_ref(), sealed.as_deref());
             }
             let fields = json!({"dir": "out", "role": role, "route": route});
             match shared.add_outbound(conn, gen, fields) {
@@ -1038,7 +969,7 @@ async fn join(
                     json!({
                         "re": id,
                         "identity": hex(ticket.host_identity.as_bytes()),
-                        "name": record.name,
+                        "name": record.shown_name(),
                         "role": role,
                         "already": already,
                         "conn": no,
@@ -1112,9 +1043,9 @@ fn ticket_hash(map: &Map<String, Value>) -> Option<[u8; 32]> {
 }
 
 /// `join.status {ticket_hash}`: how a link join of that ticket stands. A
-/// completion record is replayed first (Phase 1b §5.4): the host's row,
-/// its approvals and the settled pending mark, so `done` is only answered
-/// once all three are stored.
+/// completion record is replayed first (Phase 1b §5.4): the host's record,
+/// what is kept for its relays and the settled pending mark, so `done` is
+/// only answered once all three are stored.
 fn join_status(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
     let Some(hash) = ticket_hash(map) else {
         return error(id, "bad_request", "join.status needs ticket_hash (hex)");
@@ -1125,7 +1056,7 @@ fn join_status(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
     ));
     // Must-fail control: recovery saves the pin alone.
     let full = !cfg!(mousse_control = "done-pin-only");
-    let replay = |held: &PeersLock<'_>, done: &CompletionRecord| {
+    let replay = |held: &PeerStateLock<'_>, done: &CompletionRecord| {
         super::relay::replay_completion(shared, held, done)
     };
     let done =
@@ -1137,7 +1068,8 @@ fn join_status(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
         if let Err(e) = shared.caller.settle_stored(&hash) {
             return error(id, "store_failed", e.to_string());
         }
-        if let Ok(identity) = identity_from_hex(&done.host_identity) {
+        shared.settle_peers();
+        if let Ok(identity) = identity_from_hex(&done.peer.identity) {
             shared.keep.kick(super::paths::Kick::Reset(Some(identity)));
         }
     }
@@ -1148,9 +1080,9 @@ fn join_status(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
     json!({
         "re": id,
         "done": done.map(|d| json!({
-            "identity": d.host_identity,
+            "identity": d.peer.identity,
             "name": d.peer.name,
-            "role": role_text(&d.peer.role),
+            "role": d.peer.role,
         })),
         "pending": record.is_some_and(|r| r.outcome_pending),
         "attempts_left": record.map_or(shared.caller.attempts_per_flow(), |r| r.attempts_left),
@@ -1188,56 +1120,23 @@ pub async fn prune_completions(shared: Arc<Shared>) {
     }
 }
 
-/// An in-person join paired: the ticket's hints the owner approved become
-/// `ticket` approvals for its host (§1.3). Private literals need none.
-fn store_ticket_approvals(shared: &Shared, ticket: &Ticket, approved: &[String]) {
-    let policy = shared.caller.addr_policy().clone();
-    let key = hex(ticket.host_identity.as_bytes());
-    let at = crate::peer::now_secs();
-    let entries: Vec<Approval> = super::paths::ticket_candidates(&policy, &ticket.routes, approved)
-        .into_iter()
-        .filter(|r| !policy.automatic(r) && approved.contains(&r.uri()))
-        .map(|r| Approval {
-            identity: key.clone(),
-            destination: r.uri(),
-            source: APPROVAL_SOURCE_TICKET.into(),
-            at,
-        })
-        .collect();
-    if entries.is_empty() {
-        return;
-    }
-    let peers = peers(shared);
-    let stored = peers
-        .lock()
-        .and_then(|held| ApprovalStore::in_dir(&shared.info.state_dir).add(&held, &entries));
-    if let Err(e) = stored {
-        applog::line(format!("saving approvals failed: {e}"));
-    }
-}
-
 /// The host `identity` lost its grant here: no completion record may bring
 /// it back (Phase 1b §5.4). Under the peers lock: the join generation a
 /// join checks before it stores the host advances, so a join that has not
-/// stored its record yet stores nothing; the host's pairings end on its
-/// relay entry, so a record a failed delete leaves restores no relay
-/// writes; and its records are deleted. The peer stays paired, so its
-/// paths, their dials and renewals (`Core::peer_gen`) are left alone.
+/// stored its record yet stores nothing; and the host's records are
+/// deleted. One a failed delete leaves changes nothing either: its number
+/// is not above the pairing the host's record has. The peer stays paired,
+/// so its paths, their dials and renewals (`Core::peer_gen`) are left
+/// alone.
 ///
 /// Returns the drop of its Pair with IP records (see
 /// [`crate::peer::Dropped`]); the other failures are logged.
 fn forget_completions(shared: &Shared, identity: &str) -> Result<(), NetError> {
-    let peers = peers(shared);
-    let held = peers.lock();
+    let held = shared.peers().store().lock();
     if let Ok(pin) = identity_from_hex(identity) {
         super::lock(&shared.core).void_joins(pin);
     }
     let held = held?;
-    if let Err(e) = super::relay::end_pairings(shared, &held, identity) {
-        applog::line(format!(
-            "ending the removed host's relay pairings failed: {e}"
-        ));
-    }
     let dropped = crate::peer::drop_completions(&shared.info.state_dir, &held, identity);
     drop(held);
     match dropped {
@@ -1294,13 +1193,7 @@ fn add_grant(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
         .host
         .add_grant_as(identity, name.to_owned(), receipt, role, ways)
     {
-        Ok((grant, already)) => json!({
-            "re": id,
-            "grant": grant.id.0,
-            "role": grant.role.as_str(),
-            "ways": grant.ways.names(),
-            "already": already,
-        }),
+        Ok((grant, already)) => granted_json(shared, id, &grant, already),
         Err(e @ NetError::Store(_)) => error(
             id,
             "store_failed",
@@ -1308,6 +1201,24 @@ fn add_grant(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
         ),
         Err(e) => error(id, "refused", e.to_string()),
     }
+}
+
+/// The reply to a grant made or found: with the ways its device may use
+/// now, which are its record's.
+fn granted_json(shared: &Shared, id: &Value, grant: &Grant, already: bool) -> Value {
+    shared.settle_peers();
+    // The same identity's grant as the host has it now.
+    let ways = shared
+        .host
+        .live_local(&grant.identity)
+        .map_or(grant.ways, |g| g.ways);
+    json!({
+        "re": id,
+        "grant": grant.id.0,
+        "role": grant.role.as_str(),
+        "ways": ways.names(),
+        "already": already,
+    })
 }
 
 fn remove_grant(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
@@ -1325,7 +1236,7 @@ fn remove_grant(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value 
         super::reset_unserved(shared);
     }
     if let Some(what) = what.filter(|w| !w.still_granted) {
-        // Its approvals go too (§1.3), with any completion record.
+        // Any completion record naming it goes too.
         let dropped = forget_completions(shared, &hex(what.identity.as_bytes()));
         shared.clear_route_cache_after_grant_removal(&what.identity);
         if let Err(e) = dropped {
@@ -1341,6 +1252,7 @@ fn remove_grant(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value 
             );
         }
     }
+    shared.settle_peers();
     match removed {
         Ok(Removed::Gone) => json!({"re": id, "removed": false}),
         Ok(Removed::ManagedByAccount) => error(
@@ -1355,131 +1267,6 @@ fn remove_grant(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value 
             error(id, "journal_failed", "Couldn't remove; try again")
         }
     }
-}
-
-fn add_peer(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
-    let identity = match str_field(map, "identity").map(identity_from_hex) {
-        Some(Ok(identity)) => identity,
-        _ => return error(id, "bad_request", "peer.add needs identity (hex)"),
-    };
-    let Some(name) = str_field(map, "name") else {
-        return error(id, "bad_request", "peer.add needs name");
-    };
-    // The routes a host sends when it pairs back: private ranges only;
-    // the others it offered are suggestions, never dialled (§1.3).
-    let policy = shared.caller.addr_policy().clone();
-    let routes = match super::paths::parse_routes(&policy, map.get("routes")) {
-        Ok(routes) => routes,
-        Err(e) => return error(id, "bad_route", e),
-    };
-    let offered = match super::paths::parse_offered(&policy, map.get("offered")) {
-        Ok(offered) => offered,
-        Err(e) => return error(id, "bad_route", e),
-    };
-    // 1a grants are owner grants (`grant.add` makes no other).
-    let role = str_field(map, "role").unwrap_or("owner").to_owned();
-    let mut already = false;
-    let updated = peers(shared).update(|list| {
-        let key = hex(identity.as_bytes());
-        match list.iter_mut().find(|p| p.identity == key) {
-            Some(p) => {
-                already = true;
-                p.name = name.to_owned();
-                p.role = role.clone();
-                for r in &routes {
-                    if !p.routes.contains(r) {
-                        p.routes.push(r.clone());
-                    }
-                }
-                for r in &offered {
-                    if !p.offered.contains(r) {
-                        p.offered.push(r.clone());
-                    }
-                }
-            }
-            None => list.push(PeerRecord {
-                name: name.to_owned(),
-                identity: key,
-                role: role.clone(),
-                routes: routes.clone(),
-                last_route: None,
-                addresses: Vec::new(),
-                offered: offered.clone(),
-                paired_at: crate::peer::now_secs(),
-            }),
-        }
-    });
-    match updated {
-        Ok(()) => {
-            shared.keep.kick(super::paths::Kick::Reset(Some(identity)));
-            json!({"re": id, "already": already})
-        }
-        Err(e) => error(id, "store_failed", e.to_string()),
-    }
-}
-
-fn forget_peer(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
-    let identity = match str_field(map, "identity").map(identity_from_hex) {
-        Some(Ok(identity)) => identity,
-        _ => return error(id, "bad_request", "peer.forget needs identity (hex)"),
-    };
-    let key = hex(identity.as_bytes());
-    let mut forgotten = false;
-    // The row, its approvals and any completion record naming it go
-    // together, under the peers lock.
-    let store = peers(shared);
-    let updated = store.lock().and_then(|held| {
-        held.update(|list| {
-            let before = list.len();
-            list.retain(|p| p.identity != key);
-            forgotten = list.len() != before;
-        })?;
-        // Under the peers lock, which a join checks the generation under
-        // before it stores the host: it stores before this or not at all.
-        {
-            let mut core = super::lock(&shared.core);
-            *core.peer_gen.entry(identity).or_default() += 1;
-            core.void_joins(identity);
-        }
-        shared.select.forget(&identity);
-        super::path_choice::forget(shared, &identity);
-        crate::peer::drop_completions(&shared.info.state_dir, &held, &key)
-    });
-    let direct = match updated {
-        Ok(dropped) => {
-            settle(shared, &dropped.tickets);
-            dropped.direct
-        }
-        Err(e) => return error(id, "store_failed", e.to_string()),
-    };
-    shared.forget_routes(&identity);
-    super::relay::forget_peer(shared, &identity);
-    // Its outbound connections go with it, and so do those still opening:
-    // a dial or renewal that started before publishes nothing.
-    let core = super::lock(&shared.core);
-    for entry in core.conns.values() {
-        if !entry.inbound && entry.identity == identity {
-            entry.conn.close(ErrorCode::Cancelled);
-        }
-    }
-    drop(core);
-    if super::paths::account_link(shared, &identity) {
-        // The account still links it: dialled again under that.
-        shared.keep.kick(super::paths::Kick::Reset(Some(identity)));
-    }
-    if let Err(e) = direct {
-        // The host stays journaled, so fenced, until the drop finishes on a
-        // later removal or at start.
-        applog::line(format!(
-            "dropping the Pair with IP records of a forgotten host failed: {e}"
-        ));
-        return error(
-            id,
-            "store_failed",
-            "the device is forgotten, but records naming it could not be dropped yet; they stay blocked and are dropped later",
-        );
-    }
-    json!({"re": id, "forgotten": forgotten})
 }
 
 /// A host event, as app events.
@@ -1533,6 +1320,8 @@ pub fn host_event(shared: &Shared, event: HostEvent) {
                 short_id(&identity)
             ));
             super::relay::on_enrolled(shared, &invitation, grant.0);
+            // Listed before the app hears of it.
+            shared.settle_peers();
             let mut st = state(shared);
             st.invitations.retain(|i| *i != invitation);
             st.approvals.retain(|_, r| r.invitation != invitation);

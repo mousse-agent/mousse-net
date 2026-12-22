@@ -6,20 +6,16 @@
 //!   builds: loopback too). A ticket's other `tcp` and `wss` hints are
 //!   dialled only when the owner approved them at Connect (`join
 //!   {approved}`); its plain `ws` and `ssh` hints are skipped. Other
-//!   pairback routes are kept as suggestions (`peer.add {offered}`), never
-//!   dialled. The owner's own addresses (`peer.addresses.set`) may be of
-//!   any kind; none may name a `forbidden` address.
-//! - **Approvals.** `<state>/approvals.json` holds every destination
-//!   dialled beyond the automatic rule, with its source: `ticket` (added
-//!   when an approved join succeeds) or `owner` (`peer.addresses.set` adds
-//!   its own and drops the ones it no longer lists). `peer.forget` and
-//!   `grant.remove` drop the peer's. A store from 1.0 has no file, so its
-//!   routes count only under the automatic rule.
-//! - **Candidates**, built from the store for every search, renewals
-//!   included: the last working route, the owner's addresses, the hints;
-//!   each must pass the automatic rule or have an approval for that peer,
-//!   the last working route too. The browse source (mDNS, cached) adds
-//!   the hosts it found, under the automatic rule only: fresh cached
+//!   pairback routes are kept as offers (`peer.add {offered}`), never
+//!   dialled until the owner uses one. The owner's own routes
+//!   (`peer.route.add`) may be of any kind; none may name a `forbidden`
+//!   address.
+//! - **One record.** What may be dialled for a device is its record in
+//!   `peers.json` ([`crate::peers`]), read for every search, renewals
+//!   included: its routes in use, the one that worked last first, and the
+//!   ways the owner allows for it. A route the owner removed is never
+//!   dialled again, whoever names it. The browse source (mDNS, cached)
+//!   adds the hosts it found, under the automatic rule only: fresh cached
 //!   results at once, a new browse's as they arrive.
 //! - **Dialling** is [`Caller::search`](mousse_net_io::Caller::search):
 //!   LAN first, then tailnet, public and tunnel, then SSH; the last
@@ -27,16 +23,16 @@
 //!   on, the host's own refusal stops the search.
 //! - **Moving to the LAN** ([`super::lan`]): a host reached any other way
 //!   is probed on its LAN candidates in the background, and a LAN path
-//!   that answers as the host takes over. Any change to a host's addresses or approvals bumps the
-//!   caller's route generation for it ([`Caller::forget_routes`]), and a
-//!   last working route that lost its approval is dropped.
+//!   that answers as the host takes over. Any change to a host's routes or
+//!   ways bumps the caller's route generation for it
+//!   ([`Caller::forget_routes`]).
 //! - **Keep connected.** Once the app said `hello`, the helper keeps one
 //!   outbound path to every paired host. A host that cannot be reached is
 //!   tried again after `KEEP_RETRY_FIRST_MS`, doubling up to
 //!   `KEEP_RETRY_MAX_MS`; each failure is a `dial.failed` event. A host
 //!   that refuses this device (`not_authorized`, `grant_revoked`) is not
-//!   tried again until something changes: `dial`, `peer.add`,
-//!   `peer.addresses.set`, networking resuming, a path to it coming up
+//!   tried again until something changes: `dial`, `peer.add`, a change of
+//!   its routes or ways, networking resuming, a path to it coming up
 //!   some other way, or a restart. Only a refusal from a dial that started
 //!   after the last of those parks it: one from a dial already out when
 //!   something changed is stale, and the host is tried again at once
@@ -47,12 +43,13 @@
 //!   `KEEP_RETRY_MAX_MS`, so it is found once it updates, and `dial` tries
 //!   it at once ("Check again"). Losing the last outbound path to a host
 //!   makes it due again after `KEEP_RETRY_FIRST_MS` at most. Each host's
-//!   place in this is one [`DialState`].
+//!   place in this is one [`DialState`]. A host with every way off is not
+//!   dialled at all, until one is on again.
 //! - **Browse file.** Debug builds read hosts from the file named by
 //!   `MOUSSE_HELPER_BROWSE_FILE` instead of mDNS: one `ip:port` per line.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -61,11 +58,11 @@ use mousse_net_core::pairing::Route;
 use mousse_net_core::route_select::{Step, Way};
 use mousse_net_io::caller::refused_at_alpn;
 use mousse_net_io::discovery::{BrowseSource, CachedBrowse};
-use mousse_net_io::pipe::{AddrPolicy, LocalRoute, RouteKind};
-use mousse_net_io::store::{
-    hex, identity_from_hex, short_id, Approval, ApprovalStore, PeerRecord, PeerStore,
-    APPROVAL_SOURCE_OWNER, APPROVAL_SOURCE_REMOVED,
+use mousse_net_io::peer_state::{
+    PeerStateLock, PeerStateRecord, PeerStateStore, RouteSource, RouteStatus,
 };
+use mousse_net_io::pipe::{AddrPolicy, LocalRoute, RouteKind};
+use mousse_net_io::store::{hex, identity_from_hex, short_id};
 use mousse_net_io::{CandidateSource, Connection, NetError, Reached, Search};
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
@@ -112,8 +109,8 @@ pub enum HintDecision {
     Automatic(LocalRoute),
     /// Dialled only once the owner approved its canonical text.
     Approval(LocalRoute),
-    /// A relay route, dialled only once its destination
-    /// (`relay://host:port`) is approved.
+    /// A relay route, dialled without a question: the ticket's own computer
+    /// named it.
     Relay(mousse_net_core::relay_endpoint::RelayRoute),
     /// Never dialled from a ticket, and why: `reserved`, `unknown_scheme`,
     /// `malformed`, `forbidden_address` or `unsupported_transport` (a
@@ -276,102 +273,49 @@ pub fn parse_offered(policy: &AddrPolicy, value: Option<&Value>) -> Result<Vec<S
     Ok(out)
 }
 
-/// The owner's addresses (`peer.addresses.set`): any kind, none naming a
-/// forbidden address. The error is `(error, reason)`.
-pub fn parse_owner_routes(
-    policy: &AddrPolicy,
-    value: Option<&Value>,
-) -> Result<Vec<String>, (&'static str, String)> {
-    let mut out = Vec::new();
-    for route in route_list(value).map_err(|e| ("bad_route", e))? {
-        if policy.names_forbidden(&route) {
-            return Err((
-                "forbidden_address",
-                format!("{} names an address that is never dialled", route.uri()),
-            ));
-        }
-        out.push(route.uri());
-    }
-    Ok(out)
-}
-
-/// What may be dialled for one peer beyond the automatic rule.
-pub(super) struct Allowed {
-    approvals: Vec<Approval>,
-    /// The control build counts a 1.0 store's routes as approved.
-    trust_stored: bool,
-}
-
-impl Allowed {
-    pub(super) fn load(dir: &Path) -> Self {
-        let store = ApprovalStore::in_dir(dir);
-        Self {
-            approvals: store.load().unwrap_or_default(),
-            trust_stored: cfg!(mousse_control = "upgrade-trusts-routes") && !store.exists(),
-        }
-    }
-
-    /// Whether the owner removed `destination` for the peer `identity`.
-    /// A removed route is never dialled, whoever supplies it again: a new
-    /// manifest, a pairing, the browse or the last working route.
-    pub(super) fn removed(&self, identity: &str, destination: &str) -> bool {
-        self.approvals.iter().any(|a| {
-            a.identity == identity
-                && a.destination == destination
-                && a.source == APPROVAL_SOURCE_REMOVED
-        })
-    }
-
-    /// Whether `route` may be dialled for the peer `identity`.
-    fn allows(&self, policy: &AddrPolicy, identity: &str, route: &LocalRoute) -> bool {
-        let uri = route.uri();
-        if self.removed(identity, &uri) {
-            return false;
-        }
-        if policy.automatic(route) {
-            return true;
-        }
-        if policy.names_forbidden(route) {
-            return false;
-        }
-        self.trust_stored
-            || self.approvals.iter().any(|a| {
-                a.identity == identity
-                    && a.destination == uri
-                    && a.source != APPROVAL_SOURCE_REMOVED
-            })
-    }
-}
-
-/// Recheck the reached route and remember it while approval edits are locked out.
-pub(super) fn record_reached_route(
-    shared: &Shared,
-    core: &mut super::Core,
-    held: &mousse_net_io::store::PeersLock<'_>,
-    pin: &IdentityPublicKey,
-    route: LocalRoute,
-) -> bool {
-    let identity = hex(pin.as_bytes());
-    if !Allowed::load(&shared.info.state_dir).allows(shared.caller.addr_policy(), &identity, &route)
+/// Whether `route` may be dialled for the device of `record`: one of its
+/// routes in use, or one the automatic rule allows, on a way that is on,
+/// and never one the owner removed or a forbidden address. A name's way is
+/// known only once it resolved; the search checks it then
+/// ([`Search::ways`]).
+pub(super) fn may_dial(policy: &AddrPolicy, record: &PeerStateRecord, route: &LocalRoute) -> bool {
+    let uri = route.uri();
+    if record.is_off(&uri)
+        || mousse_net_io::route_way(policy, route).is_some_and(|way| !record.ways.contains(way))
     {
         return false;
     }
-    let uri = route.uri();
-    let mut stored = false;
-    let _ = held.update(|peers| {
-        if let Some(peer) = peers.iter_mut().find(|peer| peer.identity == identity) {
-            peer.last_route = Some(uri.clone());
-            stored = true;
-        }
-    });
-    if !stored && core.automatic.contains_key(pin) {
-        core.automatic_last_route.insert(*pin, uri);
+    policy.automatic(route) || (!policy.names_forbidden(route) && record.is_active(&uri))
+}
+
+/// Recheck the route a path came up on and remember it, while changes of
+/// the records are locked out by `held`. `false`: it may not be used any
+/// more.
+pub(super) fn record_reached_route(
+    shared: &Shared,
+    held: &PeerStateLock<'_>,
+    pin: &IdentityPublicKey,
+    route: &LocalRoute,
+    way: Way,
+) -> bool {
+    let identity = hex(pin.as_bytes());
+    let Ok(Some(record)) = held.get(&identity) else {
+        return false;
+    };
+    if !dialable(shared, &record, pin)
+        || !record.ways.contains(way)
+        || !may_dial(shared.caller.addr_policy(), &record, route)
+    {
+        return false;
+    }
+    if let Err(e) = held.note_reached(&identity, &route.uri(), way, crate::peer::now_secs()) {
+        applog::line(format!("remembering a working route failed: {e}"));
     }
     true
 }
 
-/// A stored route: an owner's address of any kind, or a hint by the
-/// wire's grammar.
+/// A route as stored: the owner's may be of any kind, any other is read by
+/// the wire's grammar.
 fn stored_route(text: &str, owner: bool) -> Option<LocalRoute> {
     if owner {
         LocalRoute::parse(text).ok()
@@ -380,71 +324,70 @@ fn stored_route(text: &str, owner: bool) -> Option<LocalRoute> {
     }
 }
 
-/// The search for `record`'s host from the store as it is now, without
-/// the browse: the last working route, the owner's addresses, the hints,
-/// each allowed by the automatic rule or an approval. The caller dials
-/// them by class, so this order counts only within a class.
-pub fn stored_search(policy: &AddrPolicy, dir: &Path, record: &PeerRecord) -> Search {
-    let allowed = Allowed::load(dir);
-    let may = |route: &LocalRoute| allowed.allows(policy, &record.identity, route);
+/// The search for `record`'s host from the record alone, without the
+/// browse: the route that worked last, the owner's, then the others, each
+/// one it may use. The caller dials them by class, so this order counts
+/// only within a class.
+pub(crate) fn stored_search(policy: &AddrPolicy, record: &PeerStateRecord) -> Search {
     let last = record
         .last_route
         .as_deref()
         .and_then(|r| stored_route(r, true))
-        // The control build dials the last working route unchecked.
-        .filter(|r| cfg!(mousse_control = "unapproved-last-route") || may(r));
+        .filter(|r| may_dial(policy, record, r));
     let mut out: Vec<LocalRoute> = last.into_iter().collect();
-    if cfg!(mousse_control = "no-rediscovery") && !out.is_empty() {
-        // The control build tries only the last working route. A pairing
-        // that has none yet (its first dial) still uses its addresses, so
-        // the control breaks finding a host that moved and nothing else.
-        return Search::of(out);
-    }
-    let owner = record.addresses.iter().map(|r| (r, true));
-    let hints = record.routes.iter().map(|r| (r, false));
-    for (text, is_owner) in owner.chain(hints) {
-        if let Some(route) = stored_route(text, is_owner) {
-            if may(&route) && !out.contains(&route) {
-                out.push(route);
+    // The control build tries only the last working route. A pairing that
+    // has none yet (its first dial) still uses its addresses, so the
+    // control breaks finding a host that moved and nothing else.
+    if !cfg!(mousse_control = "no-rediscovery") || out.is_empty() {
+        for owner in [true, false] {
+            let routes = record.routes.iter().filter(|(_, r)| {
+                r.status == RouteStatus::Active && (r.source == RouteSource::Owner) == owner
+            });
+            for (text, _) in routes {
+                if let Some(route) = stored_route(text, owner) {
+                    if may_dial(policy, record, &route) && !out.contains(&route) {
+                        out.push(route);
+                    }
+                }
             }
         }
     }
-    Search::of(out)
+    let mut search = Search::of(out);
+    search.ways = Some(record.ways);
+    search
 }
 
 /// Add the browse to `search`: fresh cached results now, as candidates,
 /// and a new browse's as they arrive. Only hosts under the automatic rule
 /// (a LAN address) count. Without a browse source (LAN off, or a loopback
-/// helper) nothing is browsed.
+/// helper) nothing is browsed, nor with the LAN off for this device.
 pub(super) fn with_browse(
     mut search: Search,
     policy: &AddrPolicy,
     browse: Option<&Arc<CachedBrowse>>,
-    allowed: &Allowed,
-    identity: &str,
+    record: &PeerStateRecord,
 ) -> Search {
-    let Some(browse) = browse.filter(|_| !cfg!(mousse_control = "no-rediscovery")) else {
+    let Some(browse) = browse
+        .filter(|_| record.ways.contains(Way::Lan) && !cfg!(mousse_control = "no-rediscovery"))
+    else {
         return search;
     };
     for addr in browse.cached().unwrap_or_default() {
         let route = LocalRoute::tcp(addr);
-        if allowed.allows(policy, identity, &route) && !search.candidates.contains(&route) {
+        if policy.automatic(&route)
+            && may_dial(policy, record, &route)
+            && !search.candidates.contains(&route)
+        {
             search.candidates.push(route);
         }
     }
-    let removed: Vec<String> = allowed
-        .approvals
-        .iter()
-        .filter(|a| a.identity == identity && a.source == APPROVAL_SOURCE_REMOVED)
-        .map(|a| a.destination.clone())
-        .collect();
-    let (browse, policy) = (browse.clone(), policy.clone());
+    let (browse, policy, record) = (browse.clone(), policy.clone(), record.clone());
     search.later = Some(Box::pin(async move {
         match browse.addresses().await {
             Ok(found) => found
                 .into_iter()
                 .map(LocalRoute::tcp)
-                .filter(|r| policy.automatic(r) && !removed.contains(&r.uri()))
+                .filter(|r| policy.automatic(r) && may_dial(&policy, &record, r))
                 .collect(),
             Err(e) => {
                 applog::line(format!("browse failed: {e}"));
@@ -455,7 +398,7 @@ pub(super) fn with_browse(
     search
 }
 
-/// Renewals build their search from the store, as every dial does, with
+/// Renewals build their search from the record, as every dial does, with
 /// the browse.
 pub struct StoreCandidates {
     pub dir: PathBuf,
@@ -465,19 +408,17 @@ pub struct StoreCandidates {
 
 impl CandidateSource for StoreCandidates {
     fn search(&self, pin: &IdentityPublicKey) -> Search {
-        let key = hex(pin.as_bytes());
-        let stored = PeerStore::in_dir(&self.dir)
-            .load()
+        let record = PeerStateStore::in_dir(&self.dir)
+            .get(&hex(pin.as_bytes()))
             .ok()
-            .and_then(|peers| peers.into_iter().find(|p| p.identity == key))
-            .map(|record| stored_search(&self.policy, &self.dir, &record));
-        match stored {
-            Some(search) => with_browse(
-                search,
+            .flatten()
+            .filter(PeerStateRecord::can_dial);
+        match record {
+            Some(record) => with_browse(
+                stored_search(&self.policy, &record),
                 &self.policy,
                 self.browse.as_ref(),
-                &Allowed::load(&self.dir),
-                &key,
+                &record,
             ),
             // Not paired any more: nothing to dial.
             None => Search::default(),
@@ -485,38 +426,16 @@ impl CandidateSource for StoreCandidates {
     }
 }
 
-/// After the approvals of `identity` changed: drop its last working route
-/// if that lost its approval, and bump the caller's route generation.
-pub(super) fn approvals_changed(shared: &Shared, identity: &IdentityPublicKey) {
-    let dir = &shared.info.state_dir;
-    let policy = shared.caller.addr_policy().clone();
-    let allowed = Allowed::load(dir);
-    let key = hex(identity.as_bytes());
-    let _ = PeerStore::in_dir(dir).update(|list| {
-        if let Some(p) = list.iter_mut().find(|p| p.identity == key) {
-            // The control build keeps a last route that lost its approval.
-            let keep = cfg!(mousse_control = "unapproved-last-route")
-                || p.last_route
-                    .as_deref()
-                    .and_then(|r| stored_route(r, true))
-                    .is_some_and(|r| allowed.allows(&policy, &key, &r));
-            if !keep {
-                p.last_route = None;
-            }
-        }
-    });
-    if !cfg!(mousse_control = "unapproved-last-route") {
-        let mut core = super::lock(&shared.core);
-        let keep = core
-            .automatic_last_route
-            .get(identity)
-            .and_then(|r| stored_route(r, true))
-            .is_some_and(|r| allowed.allows(&policy, &key, &r));
-        if !keep {
-            core.automatic_last_route.remove(identity);
-        }
-    }
-    shared.forget_routes(identity);
+/// The routes or the ways of `pin` changed: dials and renewals built on
+/// what they were end unpublished, and the app reads the device again.
+pub(super) fn routes_changed(shared: &Shared, pin: &IdentityPublicKey) {
+    shared.forget_routes(pin);
+    device_changed(shared, pin);
+}
+
+/// What `peers.list` says about `pin` changed: the app reads it again.
+pub(super) fn device_changed(shared: &Shared, pin: &IdentityPublicKey) {
+    shared.event(json!({"ev": "peer.routes.changed", "identity": hex(pin.as_bytes())}));
 }
 
 /// How a dial reached its host.
@@ -537,7 +456,7 @@ impl Via {
 /// Publish the selected connection and identify its actual outbound predecessor.
 pub(super) fn publish_reached(
     shared: &Arc<Shared>,
-    record: &PeerRecord,
+    record: &PeerStateRecord,
     from: Option<u64>,
     (peer, routes, network): (u64, super::RouteFence, u64),
     conn: Connection,
@@ -546,13 +465,13 @@ pub(super) fn publish_reached(
     let pin = *conn.peer();
     let route = via.json();
     let (last_route, relay, reached) = match via {
-        Via::Local(used) => (Some(used.route), None, None),
+        Via::Local(used) => (Some((used.route, used.class.way())), None, None),
         Via::Relay(candidate) => {
             crate::peer::crash_point("relay-publish");
             (None, Some(candidate.route), candidate.reached)
         }
     };
-    let role = super::pairing::role_text(&record.role);
+    let role = role_of(record);
     let fields = json!({"dir": "out", "role": role, "route": route});
     if conn.is_closing() {
         return None;
@@ -608,7 +527,7 @@ pub(super) fn current_outbound(shared: &Shared, pin: &IdentityPublicKey) -> Opti
 /// host itself ends it.
 pub(super) async fn reach(
     shared: &Shared,
-    record: &PeerRecord,
+    record: &PeerStateRecord,
 ) -> Result<(Connection, Via), NetError> {
     let pin = record.pin()?;
     let relay_first = shared.select.take_relay_recovery(&pin);
@@ -618,8 +537,13 @@ pub(super) async fn reach(
     if let Some(choice) = super::path_choice::preference(shared, &pin) {
         match super::path_choice::reach(shared, record, pin, &choice, None).await {
             Ok(found) => return Ok(found),
-            Err(error) if super::relay::host_refused(&error) => return Err(error),
-            Err(error) => chosen = Some(error),
+            Err(error) => {
+                super::path_choice::drop_refused(shared, &pin, &choice, &error);
+                if super::relay::host_refused(&error) {
+                    return Err(error);
+                }
+                chosen = Some(error);
+            }
         }
     }
     let reached = match reach_automatic(shared, record, pin, relay_first).await {
@@ -636,7 +560,7 @@ pub(super) async fn reach(
 
 async fn reach_automatic(
     shared: &Shared,
-    record: &PeerRecord,
+    record: &PeerStateRecord,
     pin: IdentityPublicKey,
     relay_first: bool,
 ) -> Result<(Connection, Via), NetError> {
@@ -647,7 +571,7 @@ async fn reach_automatic(
     // before step 1).
     let mut found: Option<NetError> = None;
     loop {
-        let local = local_search(shared, record, &pin);
+        let local = local_search(shared, record);
         let ways = super::select::ways(shared, record, &local);
         let now = super::select::now_ms();
         let order = shared
@@ -723,98 +647,21 @@ async fn reach_automatic(
     }
 }
 
-/// `peer.route.remove {identity, destination}`: the owner removes a route
-/// for good. Its approvals and the address go, and a tombstone keeps every
-/// other source (a new manifest, a pairing, the browse, the last working
-/// route) from bringing it back, restarts included. Only setting it again
-/// with `peer.addresses.set` lifts it. `destination` is canonical, as
-/// `approvals.list` shows it (`"quic"` for direct QUIC).
-/// Debug builds: saving `peers.json` in `peer.route.remove` fails while the
-/// file named by `MOUSSE_HELPER_TEST_PEERS_SAVE_FAILS` exists.
-fn peers_save_fails_for_tests() -> bool {
-    #[cfg(debug_assertions)]
-    if let Some(marker) = std::env::var_os("MOUSSE_HELPER_TEST_PEERS_SAVE_FAILS") {
-        return std::path::Path::new(&marker).exists();
+/// Take `pin`'s traffic off the routes `gone`, which were just removed:
+/// a path being handed over on one of them ends, and the live paths on them
+/// move to another route, or close when there is none.
+pub(super) fn leave_routes(shared: &Arc<Shared>, pin: IdentityPublicKey, gone: &[String]) {
+    let core = super::lock(&shared.core);
+    for entry in core.conns.values().filter(|entry| {
+        entry.identity == pin && entry.reopen && gone.iter().any(|d| on_route(entry, d))
+    }) {
+        entry.conn.close(mousse_net_core::ErrorCode::Cancelled);
     }
-    false
-}
-
-pub fn remove_route(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Value {
-    let identity = match map
-        .get("identity")
-        .and_then(Value::as_str)
-        .map(identity_from_hex)
-    {
-        Some(Ok(identity)) => identity,
-        _ => return error(id, "bad_request", "peer.route.remove needs identity (hex)"),
-    };
-    let Some(destination) = map.get("destination").and_then(Value::as_str) else {
-        return error(id, "bad_request", "peer.route.remove needs destination");
-    };
-    // A Mousse relay's key stands for every endpoint its fleet entry lists.
-    let all: Vec<String> = if destination == "quic" {
-        vec![QUIC_ROUTE.to_owned()]
-    } else if destination.starts_with(super::relay::MOUSSE_RELAY_PREFIX) {
-        match super::relay::destinations(shared, destination) {
-            Some(all) => all,
-            None => return error(id, "bad_request", "no relay with that key in the fleet"),
-        }
-    } else {
-        vec![destination.to_owned()]
-    };
-    let shown = destination.to_owned();
-    let key = hex(identity.as_bytes());
-    let dir = &shared.info.state_dir;
-    let at = crate::peer::now_secs();
-    let store = PeerStore::in_dir(dir);
-    let account = account_link(shared, &identity);
-    let changed = store.lock().and_then(|held| {
-        if !account && !held.load()?.iter().any(|p| p.identity == key) {
-            return Ok(false);
-        }
-        ApprovalStore::in_dir(dir).update(&held, |list| {
-            for destination in &all {
-                list.retain(|a| a.identity != key || a.destination != *destination);
-                list.push(Approval {
-                    identity: key.clone(),
-                    destination: destination.clone(),
-                    source: APPROVAL_SOURCE_REMOVED.into(),
-                    at,
-                });
-            }
-        })?;
-        if peers_save_fails_for_tests() {
-            return Err(NetError::Store("peers.json: test failure".into()));
-        }
-        held.update(|list| {
-            if let Some(p) = list.iter_mut().find(|p| p.identity == key) {
-                p.addresses.retain(|a| !all.contains(a));
-                if p.last_route.as_ref().is_some_and(|r| all.contains(r)) {
-                    p.last_route = None;
-                }
-            }
-        })?;
-        Ok(true)
-    });
-    match changed {
-        Err(e) => error(id, "store_failed", e.to_string()),
-        Ok(false) => error(id, "no_peer", "not paired with that identity"),
-        Ok(true) => {
-            approvals_changed(shared, &identity);
-            let core = super::lock(&shared.core);
-            for entry in core.conns.values().filter(|entry| {
-                entry.identity == identity && entry.reopen && all.iter().any(|d| on_route(entry, d))
-            }) {
-                entry.conn.close(mousse_net_core::ErrorCode::Cancelled);
-            }
-            drop(core);
-            for destination in &all {
-                tokio::spawn(move_off(shared.clone(), identity, destination.clone()));
-            }
-            shared.keep.kick(Kick::Reset(Some(identity)));
-            json!({"re": id, "removed": shown})
-        }
+    drop(core);
+    for destination in gone {
+        tokio::spawn(move_off(shared.clone(), pin, destination.clone()));
     }
+    shared.keep.kick(Kick::Reset(Some(pin)));
 }
 
 fn on_route(entry: &super::ConnEntry, destination: &str) -> bool {
@@ -908,38 +755,17 @@ async fn move_off(shared: Arc<Shared>, pin: IdentityPublicKey, destination: Stri
     }
 }
 
-/// The approval that stands for an added direct QUIC way.
+/// The route that stands for direct QUIC, which has no address of its own.
 pub(super) use mousse_net_core::route_select::QUIC_ROUTE;
 
-/// Whether the owner added direct QUIC (`"quic"` in `peer.addresses.set`)
-/// for `record`'s host.
-/// A punch learns public addresses through a live relayed session, so an
-/// added QUIC route needs a relay route too.
-pub(super) fn quic_added(shared: &Shared, record: &PeerRecord) -> bool {
-    Allowed::load(&shared.info.state_dir)
-        .approvals
-        .iter()
-        .any(|a| {
-            a.identity == record.identity
-                && a.source == APPROVAL_SOURCE_OWNER
-                && a.destination == QUIC_ROUTE
-        })
-}
-
 /// The search for `record`'s host on its own routes and the browse.
-pub(super) fn local_search(
-    shared: &Shared,
-    record: &PeerRecord,
-    pin: &IdentityPublicKey,
-) -> Search {
-    let _ = pin;
+pub(super) fn local_search(shared: &Shared, record: &PeerStateRecord) -> Search {
     let policy = shared.caller.addr_policy();
     with_browse(
-        stored_search(policy, &shared.info.state_dir, record),
+        stored_search(policy, record),
         policy,
         shared.info.browse.as_ref(),
-        &Allowed::load(&shared.info.state_dir),
-        &record.identity,
+        record,
     )
 }
 
@@ -951,39 +777,6 @@ pub fn route_json(reached: &Reached) -> Value {
         "class": reached.class.name(),
         "address": reached.route.uri(),
     })
-}
-
-/// `approvals.list {identity?}`.
-pub fn list_approvals(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
-    let only = map
-        .get("identity")
-        .and_then(Value::as_str)
-        .map(str::to_lowercase);
-    match ApprovalStore::in_dir(&shared.info.state_dir).load() {
-        Ok(list) => {
-            // A Mousse relay's endpoints show once, under its key.
-            let mut out: Vec<Value> = Vec::new();
-            for a in list
-                .into_iter()
-                .filter(|a| only.as_ref().is_none_or(|i| *i == a.identity))
-            {
-                let destination = super::relay::shown_approval(shared, &a.destination);
-                if out.iter().any(|o| {
-                    o["identity"] == a.identity.as_str() && o["destination"] == destination.as_str()
-                }) {
-                    continue;
-                }
-                out.push(json!({
-                    "identity": a.identity,
-                    "destination": destination,
-                    "source": a.source,
-                    "at": a.at,
-                }));
-            }
-            json!({"re": id, "approvals": out})
-        }
-        Err(e) => error(id, "store_failed", e.to_string()),
-    }
 }
 
 /// Why a dial ended without a new connection.
@@ -1061,6 +854,8 @@ pub struct Keep {
     callbacks_changed: tokio::sync::Notify,
     /// Per host: how many dials have ended, and how the last one failed.
     ends: Mutex<HashMap<IdentityPublicKey, (u64, Option<Failure>)>>,
+    /// Where the keeper is with each host, as `peers.list` shows it.
+    states: Mutex<HashMap<IdentityPublicKey, DialState>>,
 }
 
 /// Something the keeper should look at.
@@ -1090,6 +885,7 @@ impl Keep {
                 kicks,
                 callbacks_changed: tokio::sync::Notify::new(),
                 ends: Mutex::default(),
+                states: Mutex::default(),
             },
             receiver,
         )
@@ -1117,6 +913,12 @@ impl Keep {
         let mut ends = self.ends.lock().unwrap_or_else(|e| e.into_inner());
         let entry = ends.entry(pin).or_insert((0, None));
         *entry = (entry.0 + 1, failure);
+    }
+
+    /// Where the keeper is with `pin`, and how the last dial failed.
+    pub(super) fn state_of(&self, pin: &IdentityPublicKey) -> (Option<DialState>, Option<Failure>) {
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        (states.get(pin).copied(), self.ended(*pin).1)
     }
 
     /// Recheck availability both while waiting and during a keeper dial.
@@ -1238,10 +1040,12 @@ pub(super) fn sync_automatic(shared: &Shared) {
         })
         .map(|g| (g.identity, g.id))
         .collect();
-    let paired: HashSet<IdentityPublicKey> = PeerStore::in_dir(&shared.info.state_dir)
-        .load()
+    let paired: HashSet<IdentityPublicKey> = shared
+        .peers()
+        .listed()
         .unwrap_or_default()
         .iter()
+        .filter(|p| p.paired)
         .filter_map(|p| p.pin().ok())
         .collect();
     let mut core = super::lock(&shared.core);
@@ -1251,7 +1055,6 @@ pub(super) fn sync_automatic(shared: &Shared) {
     let old = std::mem::replace(&mut core.automatic, current);
     for (pin, id) in &old {
         if core.automatic.get(pin) != Some(id) {
-            core.automatic_last_route.remove(pin);
             // A paired peer keeps its pairing's paths and dials: only what
             // was dialled under the account link ends with it.
             if !paired.contains(pin) {
@@ -1275,13 +1078,34 @@ pub(super) fn sync_automatic(shared: &Shared) {
 }
 
 /// Whether this computer is paired with the host `pin` (it may dial it
-/// whatever the account says). A store that cannot be read counts as
+/// whatever the account says). A record that cannot be read counts as
 /// paired: a pairing's credentials are never swapped for the account's.
 pub(super) fn paired(shared: &Shared, pin: &IdentityPublicKey) -> bool {
-    let key = hex(pin.as_bytes());
-    PeerStore::in_dir(&shared.info.state_dir)
-        .load()
-        .map_or(true, |list| list.iter().any(|p| p.identity == key))
+    shared
+        .peers()
+        .store()
+        .get(&hex(pin.as_bytes()))
+        .map_or(true, |p| p.is_some_and(|p| p.paired && p.is_listed()))
+}
+
+/// Whether this computer may dial the device of `record` now: they are
+/// paired, or the account links them at this moment; and it is neither
+/// blocked nor being removed.
+pub(super) fn dialable(shared: &Shared, record: &PeerStateRecord, pin: &IdentityPublicKey) -> bool {
+    !record.blocked
+        && record.unpair_intent.is_none()
+        && (record.paired || account_link(shared, pin))
+}
+
+/// The role shown with a path to the device: the one it gave this computer
+/// when they paired. An account computer's is a label only: what it lets
+/// this computer do is its own to decide.
+pub(super) fn role_of(record: &PeerStateRecord) -> String {
+    match &record.role {
+        Some(role) => role.clone(),
+        None if record.account && !record.paired => "work".into(),
+        None => record.role_name().to_owned(),
+    }
 }
 
 /// Whether this computer dials `pin` under the account link: they share an
@@ -1305,32 +1129,17 @@ pub(super) fn account_link(shared: &Shared, pin: &IdentityPublicKey) -> bool {
         })
 }
 
-pub(super) fn find_peer(shared: &Shared, pin: &IdentityPublicKey) -> Result<PeerRecord, DialError> {
-    let key = hex(pin.as_bytes());
-    PeerStore::in_dir(&shared.info.state_dir)
-        .load()
+/// The record of a device this computer may dial.
+pub(super) fn find_peer(
+    shared: &Shared,
+    pin: &IdentityPublicKey,
+) -> Result<PeerStateRecord, DialError> {
+    shared
+        .peers()
+        .store()
+        .get(&hex(pin.as_bytes()))
         .map_err(|e| DialError::NoPeer(e.to_string()))?
-        .into_iter()
-        .find(|p| p.identity == key)
-        .or_else(|| {
-            let core = super::lock(&shared.core);
-            let grant = core.automatic.get(pin).copied()?;
-            let last_route = core.automatic_last_route.get(pin).cloned();
-            drop(core);
-            let g = shared.host.served_grant(grant)?;
-            // The role is a label here: direct QUIC follows the ways, and
-            // an account computer's grant has `quic` by default.
-            Some(PeerRecord {
-                identity: key,
-                name: g.name,
-                role: "work".into(),
-                routes: vec![],
-                addresses: vec![],
-                offered: vec![],
-                last_route,
-                paired_at: g.granted_at.secs(),
-            })
-        })
+        .filter(|p| dialable(shared, p, pin))
         .ok_or_else(|| DialError::NoPeer("not paired with that identity".into()))
 }
 
@@ -1368,6 +1177,9 @@ pub async fn dial(
     if fresh && !cfg!(mousse_control = "dial-again-behind") {
         if let (ended, Some(failure)) = shared.keep.ended(pin) {
             if ended > ended_before {
+                // Removed meanwhile: that is what it says, not how the
+                // other dial went.
+                find_peer(shared, &pin)?;
                 return Err(DialError::Same(failure));
             }
         }
@@ -1513,9 +1325,9 @@ pub(super) fn announce(
     conn: Connection,
     route: Value,
     shown: &str,
-    record: &PeerRecord,
+    record: &PeerStateRecord,
 ) -> Option<u64> {
-    let role = super::pairing::role_text(&record.role);
+    let role = role_of(record);
     let fields = json!({"dir": "out", "role": role, "route": route});
     let no = shared
         .publish(
@@ -1568,113 +1380,6 @@ pub async fn dial_op(shared: Arc<Shared>, id: Value, identity: String) {
         }
     };
     shared.event(reply);
-}
-
-/// `peer.addresses.set {identity, routes}`: the addresses the owner added
-/// for a paired host, in place of the ones before. Any route kind; none
-/// may name a forbidden address. Each becomes an `owner` approval, and the
-/// owner approvals it no longer lists go.
-pub fn set_addresses(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
-    let identity = match map
-        .get("identity")
-        .and_then(Value::as_str)
-        .map(identity_from_hex)
-    {
-        Some(Ok(identity)) => identity,
-        _ => return error(id, "bad_request", "peer.addresses.set needs identity (hex)"),
-    };
-    // An SSH address set up by `ssh.resolve` comes as `{route_id,
-    // selector, shell}` (§7); it is stored as its route's own alias,
-    // `ssh://mousse-<route_id>`, which the ssh tier's dialer opens.
-    // `"quic"` adds direct QUIC (a way with no address of its own).
-    let mut quic = false;
-    let given = match map.get("routes") {
-        Some(Value::Array(list)) => {
-            let mut out = Vec::with_capacity(list.len());
-            for entry in list {
-                match entry {
-                    Value::String(way) if way == "quic" || way == QUIC_ROUTE => quic = true,
-                    Value::Object(fields) => match shared.ssh.bind(fields) {
-                        Ok(uri) => out.push(Value::String(uri)),
-                        Err(f) => return error(id, f.error, f.reason),
-                    },
-                    other => out.push(other.clone()),
-                }
-            }
-            Some(Value::Array(out))
-        }
-        other => other.cloned(),
-    };
-    let routes = match parse_owner_routes(shared.caller.addr_policy(), given.as_ref()) {
-        Ok(routes) => routes,
-        Err((code, e)) => return error(id, code, e),
-    };
-    // A punch learns public addresses through a relayed session: direct QUIC
-    // needs a relay route to go with it.
-    if quic && super::relay::candidates(shared, &identity).is_empty() {
-        return error(id, "needs_relay", super::quic::NEEDS_RELAY);
-    }
-    let key = hex(identity.as_bytes());
-    let dir = &shared.info.state_dir;
-    let at = crate::peer::now_secs();
-    let mut approved = routes.clone();
-    if quic {
-        approved.push(QUIC_ROUTE.to_owned());
-    }
-    let routes = approved;
-    // The row and its owner approvals change together, under the peers
-    // lock.
-    let store = PeerStore::in_dir(dir);
-    let changed = store.lock().and_then(|held| {
-        if !held.load()?.iter().any(|p| p.identity == key) {
-            return Ok(false);
-        }
-        ApprovalStore::in_dir(dir).update(&held, |list| {
-            // Setting an address lifts its tombstone ([`remove_route`]).
-            list.retain(|a| {
-                a.identity != key
-                    || match a.source.as_str() {
-                        APPROVAL_SOURCE_OWNER => routes.contains(&a.destination),
-                        APPROVAL_SOURCE_REMOVED => !routes.contains(&a.destination),
-                        _ => true,
-                    }
-            });
-            for r in &routes {
-                let has = list.iter().any(|a| {
-                    a.identity == key && a.source == APPROVAL_SOURCE_OWNER && a.destination == *r
-                });
-                if !has {
-                    list.push(Approval {
-                        identity: key.clone(),
-                        destination: r.clone(),
-                        source: APPROVAL_SOURCE_OWNER.into(),
-                        at,
-                    });
-                }
-            }
-        })?;
-        held.update(|list| {
-            if let Some(p) = list.iter_mut().find(|p| p.identity == key) {
-                p.addresses = routes
-                    .iter()
-                    .filter(|r| *r != QUIC_ROUTE)
-                    .cloned()
-                    .collect();
-            }
-        })?;
-        Ok(true)
-    });
-    match changed {
-        Err(e) => error(id, "store_failed", e.to_string()),
-        Ok(false) => error(id, "no_peer", "not paired with that identity"),
-        Ok(true) => {
-            approvals_changed(shared, &identity);
-            shared.keep.kick(Kick::Reset(Some(identity)));
-            let quic = routes.iter().any(|r| r == QUIC_ROUTE);
-            let routes: Vec<&String> = routes.iter().filter(|r| *r != QUIC_ROUTE).collect();
-            json!({"re": id, "routes": routes, "quic": quic})
-        }
-    }
 }
 
 /// Where the keeper is with one paired host. Every change is a
@@ -1928,15 +1633,26 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
     loop {
         let now = Instant::now();
         if !shared.removal.is_paused() {
-            let peers = PeerStore::in_dir(&shared.info.state_dir)
-                .load()
-                .unwrap_or_default();
-            let mut pins: Vec<IdentityPublicKey> =
-                peers.iter().filter_map(|p| p.pin().ok()).collect();
-            pins.extend(super::lock(&shared.core).automatic.keys().copied());
-            hosts.retain(|pin, r| r.dialling() || pins.contains(pin));
-            for pin in pins {
+            let peers: Vec<(IdentityPublicKey, bool)> = shared
+                .peers()
+                .listed()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|p| Some((p.pin().ok()?, p)))
+                .filter(|(pin, p)| dialable(&shared, p, pin))
+                .map(|(pin, p)| (pin, p.ways.is_empty()))
+                .collect();
+            hosts.retain(|pin, r| r.dialling() || peers.iter().any(|(p, _)| p == pin));
+            for (pin, off) in peers {
                 let state = *hosts.entry(pin).or_insert(DialState::new(now, waits));
+                // Every way off: nothing is dialled until one is on again,
+                // which resets the wait.
+                if off {
+                    if !state.dialling() {
+                        hosts.insert(pin, DialState::Parked);
+                    }
+                    continue;
+                }
                 if state.due().is_none_or(|due| now < due) {
                     continue;
                 }
@@ -1970,6 +1686,12 @@ pub async fn keep_connected(shared: Arc<Shared>, mut kicks: mpsc::UnboundedRecei
                 });
             }
         }
+        shared
+            .keep
+            .states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone_from(&hosts);
         let next = hosts
             .values()
             .filter_map(DialState::due)
@@ -2079,43 +1801,6 @@ pub fn browse_source(
         Some(front) => Arc::new(crate::front::FrontBrowse(front)),
         None => Arc::new(mousse_net_io::discovery::MdnsBrowse),
     })
-}
-
-/// `ssh.forget`: the route's address `uri` leaves every peer's owner
-/// addresses, and its approvals go with it (§1.3).
-pub(super) fn forget_address(shared: &Shared, uri: &str) -> Result<(), NetError> {
-    let dir = &shared.info.state_dir;
-    let mut touched: Vec<String> = Vec::new();
-    PeerStore::in_dir(dir).lock().and_then(|held| {
-        ApprovalStore::in_dir(dir).update(&held, |list| {
-            list.retain(|a| {
-                if a.destination == uri {
-                    touched.push(a.identity.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-            // Test hook: between this change's load and its save.
-            crate::peer::crash_point("ssh-forget-approvals");
-        })?;
-        held.update(|list| {
-            for p in list.iter_mut() {
-                if p.addresses.iter().any(|a| a == uri) {
-                    p.addresses.retain(|a| a != uri);
-                    touched.push(p.identity.clone());
-                }
-            }
-        })
-    })?;
-    touched.sort();
-    touched.dedup();
-    for key in touched {
-        if let Ok(identity) = identity_from_hex(&key) {
-            approvals_changed(shared, &identity);
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

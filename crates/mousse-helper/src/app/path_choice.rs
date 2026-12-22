@@ -1,54 +1,89 @@
-use std::path::PathBuf;
+//! The route the owner chose for a device (`peer.route.choose`), and trying
+//! one route on its own (`path.try`).
+//!
+//! The choice is kept in the device's record. It is tried before every
+//! other route; while it does not answer, the device is reached as if none
+//! was chosen. A route is chosen only once it answered: the try comes
+//! first, and the choice is stored only if nothing about the device, its
+//! routes, its ways or the network changed meanwhile.
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use mousse_net_core::identity::IdentityPublicKey;
+use mousse_net_core::route_select::Way;
+use mousse_net_io::peer_state::{PeerStateRecord, PreferredRoute, RouteError};
 use mousse_net_io::pipe::LocalRoute;
-use mousse_net_io::store::{hex, identity_from_hex, write_atomic_checked, PeerRecord};
+use mousse_net_io::store::hex;
 use mousse_net_io::{route_way, Caller, Connection, NetError};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use super::{error, lock, paths, relay, select, Shared};
+use super::{devices, error, lock, paths, relay, select, Shared};
 use paths::Via;
 
 pub(super) const TRY_LIMIT: Duration = Duration::from_secs(10);
 const PROBE_LIMIT: usize = 4;
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "way", rename_all = "snake_case", deny_unknown_fields)]
+/// One way to reach a device, as the owner chooses it.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Choice {
-    Lan {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        address: Option<String>,
-    },
-    Direct {
-        address: String,
-    },
-    Relay {
-        destination: String,
-    },
+    /// Wherever the device is found on the LAN.
+    Lan,
+    /// One exact route of its own.
+    Direct { address: String },
+    /// One of its relays, as the app sees it.
+    Relay { destination: String },
 }
 
 impl Choice {
-    fn parse(value: Value) -> Result<Self, String> {
-        let choice: Self = serde_json::from_value(value).map_err(|error| error.to_string())?;
-        match &choice {
-            Self::Lan {
-                address: Some(address),
-            }
-            | Self::Direct { address } => {
-                let route = LocalRoute::parse(address).map_err(|error| error.to_string())?;
-                if route.uri() != *address {
-                    return Err("use the canonical route address".into());
-                }
-            }
-            Self::Relay { destination } if destination.is_empty() || destination.len() > 512 => {
-                return Err("invalid relay destination".into());
-            }
-            _ => {}
+    /// `"lan"`, a relay's destination or a route's canonical text. Direct
+    /// QUIC is found through a relayed session, so it cannot be chosen.
+    fn parse(text: &str) -> Result<Self, String> {
+        if text == "lan" {
+            return Ok(Self::Lan);
         }
-        Ok(choice)
+        if text == "quic" || text == paths::QUIC_ROUTE {
+            return Err(
+                "direct QUIC is used on its own whenever it works; it cannot be chosen".into(),
+            );
+        }
+        if relay::is_relay_destination(text) {
+            return Ok(Self::Relay {
+                destination: text.to_owned(),
+            });
+        }
+        let route = LocalRoute::parse(text).map_err(|e| e.to_string())?;
+        if route.uri() != text {
+            return Err("use the route's canonical text".into());
+        }
+        Ok(Self::Direct {
+            address: text.to_owned(),
+        })
+    }
+
+    fn of(preferred: &PreferredRoute) -> Option<Self> {
+        match preferred {
+            PreferredRoute::Lan => Some(Self::Lan),
+            PreferredRoute::Destination(text) => Self::parse(text).ok(),
+        }
+    }
+
+    /// As it is stored.
+    fn stored(&self) -> PreferredRoute {
+        match self {
+            Self::Lan => PreferredRoute::Lan,
+            Self::Direct { address: text } | Self::Relay { destination: text } => {
+                PreferredRoute::Destination(text.clone())
+            }
+        }
+    }
+
+    /// The route it names, if it names one.
+    fn destination(&self) -> Option<&str> {
+        match self {
+            Self::Lan => None,
+            Self::Direct { address: text } | Self::Relay { destination: text } => Some(text),
+        }
     }
 
     pub(super) fn matches_live(&self, shared: &Shared, no: u64) -> bool {
@@ -60,13 +95,7 @@ impl Choice {
 
     pub(super) fn matches_entry(&self, entry: &super::ConnEntry) -> bool {
         match self {
-            Self::Lan { address } => {
-                !entry.quic
-                    && entry.class.as_deref() == Some("lan")
-                    && address
-                        .as_ref()
-                        .is_none_or(|address| entry.address.as_ref() == Some(address))
-            }
+            Self::Lan => !entry.quic && entry.class.as_deref() == Some("lan"),
             Self::Direct { address } => {
                 entry.class.as_deref() != Some("relay") && entry.address.as_deref() == Some(address)
             }
@@ -78,139 +107,91 @@ impl Choice {
     }
 }
 
-fn file(shared: &Shared, pin: &IdentityPublicKey) -> PathBuf {
-    shared
-        .info
-        .state_dir
-        .join(format!("route-preference-{}.json", hex(&pin.fingerprint())))
-}
-
-fn legacy_file(shared: &Shared, pin: &IdentityPublicKey) -> PathBuf {
-    shared
-        .info
-        .state_dir
-        .join(format!("route-preference-{}.json", hex(pin.as_bytes())))
-}
-
+/// The route the owner chose for `pin`, if one stands.
 pub(super) fn preference(shared: &Shared, pin: &IdentityPublicKey) -> Option<Choice> {
-    let bytes = match std::fs::read(file(shared, pin)) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::read(legacy_file(shared, pin)).ok()?
-        }
-        Err(_) => return None,
-    };
-    serde_json::from_slice(&bytes).ok()
+    Choice::of(shared.record(pin)?.preferred.as_ref()?)
 }
 
-pub(super) fn forget(shared: &Shared, pin: &IdentityPublicKey) {
-    let _ = std::fs::remove_file(file(shared, pin));
-    let _ = std::fs::remove_file(legacy_file(shared, pin));
-}
-
-fn save(
+/// The way `choice` takes to `record`'s device, or why it cannot be used
+/// now (an error code and its words).
+fn usable(
     shared: &Shared,
-    pin: &IdentityPublicKey,
-    choice: Option<&Choice>,
-    (peer, routes): (u64, u64),
-) -> Result<u64, NetError> {
-    let mut core = lock(&shared.core);
-    if core.peer_gen.get(pin).copied().unwrap_or(0) != peer
-        || shared.caller.route_generation(pin) != routes
-    {
-        return Err(NetError::Refused("peer or routes changed".into()));
-    }
-    if preference(shared, pin).as_ref() == choice {
-        return Ok(routes);
-    }
-    let bytes = serde_json::to_vec(&choice).map_err(|error| NetError::Store(error.to_string()))?;
-    let result = match write_atomic_checked(&file(shared, pin), &bytes) {
-        Ok(()) => Ok(()),
-        Err(failure) if failure.in_place => Err(failure.error),
-        Err(failure) => return Err(failure.error),
-    };
-    let _ = std::fs::remove_file(legacy_file(shared, pin));
-    shared.routes_edited(&mut core, pin);
-    // Publication and ACK take this same lock. A candidate published for
-    // the old preference can no longer retire the working path.
-    for entry in core
-        .conns
-        .values()
-        .filter(|entry| entry.identity == *pin && entry.reopen)
-    {
-        entry.conn.close(mousse_net_core::ErrorCode::Cancelled);
-    }
-    shared.select.wake.notify_waiters();
-    shared.keep.callback_changed(*pin);
-    result.map(|()| shared.caller.route_generation(pin))
-}
-
-fn approved(
-    shared: &Shared,
-    record: &PeerRecord,
+    record: &PeerStateRecord,
     pin: &IdentityPublicKey,
     choice: &Choice,
-) -> bool {
+) -> Result<Way, (&'static str, String)> {
+    let off = |way: Way| {
+        (
+            "route_not_allowed",
+            format!("{} is turned off for this device", way.name()),
+        )
+    };
     match choice {
-        Choice::Lan { address: None } => true,
-        Choice::Lan {
-            address: Some(address),
-        }
-        | Choice::Direct { address } => {
+        Choice::Lan if record.ways.contains(Way::Lan) => Ok(Way::Lan),
+        Choice::Lan => Err(off(Way::Lan)),
+        Choice::Direct { address } => {
             let policy = shared.caller.addr_policy();
-            paths::local_search(shared, record, pin)
+            let found = paths::local_search(shared, record)
                 .candidates
-                .iter()
-                .any(|route| {
-                    route.uri() == *address
-                        && (matches!(choice, Choice::Direct { .. })
-                            || route_way(policy, route)
-                                == Some(mousse_net_core::route_select::Way::Lan))
-                })
+                .into_iter()
+                .find(|route| route.uri() == *address);
+            // A name counts as public until a dial finds where it leads.
+            let way = |route: &LocalRoute| {
+                record
+                    .routes
+                    .get(address)
+                    .map(|r| r.way)
+                    .or_else(|| route_way(policy, route))
+                    .unwrap_or(Way::Public)
+            };
+            match (found, LocalRoute::parse(address)) {
+                (Some(route), _) => Ok(way(&route)),
+                (None, Ok(route)) if record.is_active(address) => Err(off(way(&route))),
+                _ => Err(("bad_route", "this device has no such route".into())),
+            }
         }
-        Choice::Relay { destination } => relay::candidates(shared, pin)
-            .iter()
-            .any(|candidate| candidate.shown_destination() == *destination),
+        Choice::Relay { destination } => {
+            if relay::candidates(shared, pin)
+                .iter()
+                .any(|c| c.shown_destination() == *destination)
+            {
+                Ok(Way::Relay)
+            } else if record.ways.contains(Way::Relay) {
+                Err(("bad_route", "this device has no such relay".into()))
+            } else {
+                Err(off(Way::Relay))
+            }
+        }
     }
 }
 
 pub(super) async fn reach(
     shared: &Shared,
-    record: &PeerRecord,
+    record: &PeerStateRecord,
     pin: IdentityPublicKey,
     choice: &Choice,
     probe: Option<&Caller>,
 ) -> Result<(Connection, Via), NetError> {
     let caller = probe.unwrap_or(&shared.caller);
     let attempt = async {
-        if let Choice::Relay { destination } = choice {
-            let (conn, candidate) =
-                relay::reach_destination(shared, &pin, destination, probe).await?;
-            return Ok::<_, NetError>((conn, Via::Relay(Box::new(candidate))));
-        }
-        let mut search = paths::local_search(shared, record, &pin);
-        match choice {
-            Choice::Lan { address } => {
-                let policy = caller.addr_policy().clone();
-                let address = address.clone();
-                let lan = move |route: &LocalRoute| {
-                    route_way(&policy, route) == Some(mousse_net_core::route_select::Way::Lan)
-                        && address
-                            .as_ref()
-                            .is_none_or(|address| route.uri() == *address)
-                };
-                search.candidates.retain(&lan);
-                search.later = search.later.map(|later| {
-                    let filtered: mousse_net_io::caller::LaterCandidates =
-                        Box::pin(async move { later.await.into_iter().filter(lan).collect() });
-                    filtered
-                });
+        let mut search = match choice {
+            Choice::Relay { destination } => {
+                let (conn, candidate) =
+                    relay::reach_destination(shared, &pin, destination, probe).await?;
+                return Ok::<_, NetError>((conn, Via::Relay(Box::new(candidate))));
             }
+            Choice::Lan => select::only(shared, paths::local_search(shared, record), &[Way::Lan]),
             Choice::Direct { address } => {
+                let mut search = paths::local_search(shared, record);
                 search.candidates.retain(|route| route.uri() == *address);
                 search.later = None;
+                search
             }
-            Choice::Relay { .. } => unreachable!("relay handled above"),
+        };
+        if *choice == Choice::Lan {
+            let policy = caller.addr_policy().clone();
+            let lan = move |route: &LocalRoute| route_way(&policy, route) == Some(Way::Lan);
+            search.candidates.retain(&lan);
         }
         let (conn, reached) = caller.search(search, pin).await?;
         Ok((conn, Via::Local(reached)))
@@ -226,186 +207,395 @@ pub(super) async fn reach(
     .unwrap_or(Err(NetError::Timeout("preferred route")))
 }
 
-fn read_pin(map: &Map<String, Value>) -> Result<IdentityPublicKey, &'static str> {
-    let text = map
-        .get("identity")
-        .and_then(Value::as_str)
-        .filter(|text| text.len() <= 132)
-        .ok_or("needs a peer identity")?;
-    identity_from_hex(text).map_err(|_| "invalid peer identity")
+/// The best round trip on `conn`.
+async fn round_trip(conn: &Connection) -> Result<Duration, NetError> {
+    let within = crate::limits::ms(crate::limits::get().net.io().wake_ping_ms());
+    mousse_net_io::upgrade::round_trip(conn, within)
+        .await
+        .ok_or(NetError::Timeout("route measurement"))
 }
 
-pub(super) async fn preference_op(shared: Arc<Shared>, id: Value, map: Map<String, Value>) {
-    let reply = update_preference(&shared, &id, &map);
+/// Reach `choice` and measure it, within [`TRY_LIMIT`].
+async fn measured(
+    shared: &Shared,
+    record: &PeerStateRecord,
+    pin: IdentityPublicKey,
+    choice: &Choice,
+    probe: Option<&Caller>,
+) -> Result<(Connection, Via, u64), NetError> {
+    tokio::time::timeout(TRY_LIMIT, async {
+        let (conn, via) = reach(shared, record, pin, choice, probe).await?;
+        let rtt = round_trip(&conn).await?;
+        Ok((conn, via, millis(rtt)))
+    })
+    .await
+    .unwrap_or(Err(NetError::Timeout("route try")))
+}
+
+fn millis(rtt: Duration) -> u64 {
+    u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Keep how the try of `destination` ended with its route.
+pub(super) fn note_try(
+    shared: &Shared,
+    pin: &IdentityPublicKey,
+    destination: Option<&str>,
+    outcome: Result<u64, &NetError>,
+) {
+    let Some(destination) = destination else {
+        return;
+    };
+    let now = crate::peer::now_secs();
+    let outcome = outcome.map_err(|e| route_error(e, now));
+    let noted = shared
+        .peers()
+        .store()
+        .lock()
+        .and_then(|held| held.note_try(&hex(pin.as_bytes()), destination, outcome, now));
+    if noted.is_ok() {
+        paths::device_changed(shared, pin);
+    }
+}
+
+/// `e` as it is kept with a route.
+pub(super) fn route_error(e: &NetError, at: u64) -> RouteError {
+    RouteError {
+        code: crate::peer::reason_of(e),
+        reason: crate::peer::describe(e),
+        at,
+        key_fp: None,
+    }
+}
+
+/// The chosen route `choice` failed with `e`. When the device itself
+/// refused it (its way is off there now, or another device answers there),
+/// it is not the owner's choice any more: the route keeps why, and the
+/// cheapest working one is used again. Anything else may pass.
+pub(super) fn drop_refused(
+    shared: &Shared,
+    pin: &IdentityPublicKey,
+    choice: &Choice,
+    e: &NetError,
+) {
+    let why = crate::peer::reason_of(e);
+    let Some(destination) = choice.destination() else {
+        return;
+    };
+    if !matches!(why.as_str(), "route_not_allowed" | "pin_mismatch") {
+        return;
+    }
+    let preferred = choice.stored();
+    let now = crate::peer::now_secs();
+    let identity = hex(pin.as_bytes());
+    let dropped = shared.peers().store().lock().and_then(|held| {
+        held.note_try(&identity, destination, Err(route_error(e, now)), now)?;
+        held.edit(&identity, |record| {
+            if record.preferred.as_ref() == Some(&preferred) {
+                record.preferred = None;
+            }
+            Ok(())
+        })
+    });
+    if dropped.is_ok() {
+        paths::device_changed(shared, pin);
+    }
+}
+
+/// `path.try {identity, destination}` → `{destination, route, ms}`: reach
+/// the device on this one route and measure it. The path is closed again;
+/// nothing is chosen and no live path is touched.
+pub(super) async fn try_op(shared: Arc<Shared>, id: Value, map: Map<String, Value>) {
+    let reply = try_route(&shared, &id, &map).await;
     shared.event(reply);
 }
 
-fn update_preference(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Value {
-    let pin = match read_pin(map) {
-        Ok(pin) => pin,
-        Err(why) => return error(id, "bad_request", why),
-    };
-    if let Some(value) = map.get("preference") {
-        let choice = match value {
-            Value::Null => None,
-            other => match Choice::parse(other.clone()) {
-                Ok(choice) => Some(choice),
-                Err(why) => return error(id, "bad_route", why),
-            },
-        };
-        // A setting change never waits behind a long dial. Invalidate it at publication.
-        if let Err(reply) = store_choice(shared, id, pin, choice.as_ref()) {
-            return reply;
-        }
-    } else if paths::find_peer(shared, &pin).is_err() {
-        return error(id, "no_peer", "not paired with that identity");
-    }
-    json!({"re": id, "preference": preference(shared, &pin)})
-}
-
-fn store_choice(
-    shared: &Arc<Shared>,
+/// The device and the choice a request names.
+fn asked(
+    shared: &Shared,
     id: &Value,
-    pin: IdentityPublicKey,
-    choice: Option<&Choice>,
-) -> Result<u64, Value> {
-    let gen = shared.peer_gen(&pin);
-    let routes = shared.caller.route_generation(&pin);
+    op: &str,
+    map: &Map<String, Value>,
+) -> Result<(IdentityPublicKey, PeerStateRecord, Option<Choice>), Value> {
+    devices::only_fields(id, op, map, &["identity", "destination"])?;
+    let pin = devices::read_pin(id, op, map)?;
+    let choice = match map.get("destination") {
+        Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            Some(Choice::parse(text).map_err(|why| error(id, "bad_route", why))?)
+        }
+        _ => return Err(error(id, "bad_request", format!("{op} needs destination"))),
+    };
     let record = paths::find_peer(shared, &pin)
         .map_err(|_| error(id, "no_peer", "not paired with that identity"))?;
-    if choice.is_some_and(|choice| !approved(shared, &record, &pin, choice)) {
-        return Err(error(
-            id,
-            "bad_route",
-            "route is not approved for this peer",
-        ));
-    }
-    let generation = save(shared, &pin, choice, (gen, routes))
-        .map_err(|reason| error(id, "store_failed", reason.to_string()))?;
-    if let Some(from) = paths::current_outbound(shared, &pin) {
-        select::start(shared, pin, from, gen);
-    }
-    Ok(generation)
+    Ok((pin, record, choice))
 }
 
-pub(super) async fn try_op(shared: Arc<Shared>, id: Value, mut map: Map<String, Value>) {
-    let reply = try_route(&shared, &id, &mut map).await;
-    shared.event(reply);
-}
-
-async fn try_route(shared: &Arc<Shared>, id: &Value, map: &mut Map<String, Value>) -> Value {
-    let pin = match read_pin(map) {
-        Ok(pin) => pin,
-        Err(why) => return error(id, "bad_request", why),
-    };
-    let Some(activate) = map.remove("activate").and_then(|value| value.as_bool()) else {
-        return error(id, "bad_request", "path.try needs activate");
-    };
-    map.remove("op");
-    map.remove("id");
-    map.remove("identity");
-    let choice = match Choice::parse(Value::Object(std::mem::take(map))) {
-        Ok(choice) => choice,
-        Err(why) => return error(id, "bad_route", why),
+async fn try_route(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Value {
+    let (pin, record, choice) = match asked(shared, id, "path.try", map) {
+        Ok((pin, record, Some(choice))) => (pin, record, choice),
+        Ok(_) => return error(id, "bad_request", "path.try needs destination"),
+        Err(reply) => return reply,
     };
     if shared.removal.is_paused() {
         return error(id, "paused", "networking is paused");
     }
-    let peer_gen = shared.peer_gen(&pin);
-    let net_gen = shared.net_gen();
-    let Ok(record) = paths::find_peer(shared, &pin) else {
-        return error(id, "no_peer", "not paired with that identity");
-    };
-    if !approved(shared, &record, &pin, &choice) {
-        return error(id, "bad_route", "route is not approved for this peer");
+    if let Err((code, why)) = usable(shared, &record, &pin, &choice) {
+        return error(id, code, why);
     }
+    let Ok(_permit) = shared.path_probes.try_acquire() else {
+        return error(id, "busy", "too many route measurements in progress");
+    };
+    let before = Generations::now(shared, &pin, &record);
+    let probe = shared.caller.isolated();
+    let result = measured(shared, &record, pin, &choice, Some(&probe)).await;
+    if !before.still(shared, &pin) {
+        return stale(id);
+    }
+    note_try(
+        shared,
+        &pin,
+        choice.destination(),
+        result.as_ref().map(|(_, _, ms)| *ms),
+    );
+    match result {
+        Ok((_, via, ms)) => json!({
+            "re": id,
+            "destination": map.get("destination"),
+            "route": via.json(),
+            "ms": ms,
+        }),
+        Err(e) => error(id, &crate::peer::reason_of(&e), crate::peer::describe(&e)),
+    }
+}
+
+fn stale(id: &Value) -> Value {
+    error(
+        id,
+        "stale_route",
+        "the device, its routes or the network changed during the try",
+    )
+}
+
+/// What must be the same after a try as before it: the device and its
+/// routes and ways, as the record has them, and the network.
+struct Generations {
+    record: (u64, u64, u64),
+    peer: u64,
+    routes: u64,
+    net: u64,
+}
+
+impl Generations {
+    fn now(shared: &Shared, pin: &IdentityPublicKey, record: &PeerStateRecord) -> Self {
+        Self {
+            record: (record.peer_gen, record.route_gen, record.policy_gen),
+            peer: shared.peer_gen(pin),
+            routes: shared.caller.route_generation(pin),
+            net: shared.net_gen(),
+        }
+    }
+
+    fn still(&self, shared: &Shared, pin: &IdentityPublicKey) -> bool {
+        shared
+            .record(pin)
+            .is_some_and(|r| self.record == (r.peer_gen, r.route_gen, r.policy_gen))
+            && shared.peer_gen(pin) == self.peer
+            && shared.caller.route_generation(pin) == self.routes
+            && shared.net_gen() == self.net
+            && !shared.removal.is_paused()
+    }
+}
+
+/// `peer.route.choose {identity, destination}` → `{preferred, conn?, route?,
+/// ms?}`: use this route (`"lan"`: wherever it is found on the LAN) before
+/// every other, or with `null` let the cheapest working one be used again.
+///
+/// The route is tried first and chosen only if it answered; the device
+/// moves to it at once. A try that fails, or finds the device, a route, a
+/// way or the network changed meanwhile, leaves the choice as it was.
+pub(super) async fn choose_op(shared: Arc<Shared>, id: Value, map: Map<String, Value>) {
+    let reply = choose(&shared, &id, &map).await;
+    shared.event(reply);
+}
+
+async fn choose(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Value {
+    let (pin, record, choice) = match asked(shared, id, "peer.route.choose", map) {
+        Ok(asked) => asked,
+        Err(reply) => return reply,
+    };
+    let before = Generations::now(shared, &pin, &record);
+    let Some(choice) = choice else {
+        if let Err(reply) = commit(shared, id, &pin, &before, None) {
+            return reply;
+        }
+        if let Some(from) = paths::current_outbound(shared, &pin) {
+            select::start(shared, pin, from, before.peer);
+        }
+        return json!({"re": id, "preferred": null});
+    };
+    if shared.removal.is_paused() {
+        return error(id, "paused", "networking is paused");
+    }
+    let way = match usable(shared, &record, &pin, &choice) {
+        Ok(way) => way,
+        Err((code, why)) => return error(id, code, why),
+    };
+    // In use already: measured where it is. A dial or a try of another
+    // route under way ends with the choice.
+    let live = paths::current_outbound(shared, &pin)
+        .filter(|no| choice.matches_live(shared, *no))
+        .and_then(|no| Some((no, lock(&shared.core).conns.get(&no)?.conn.clone())));
+    if let Some((no, conn)) = live {
+        if let Ok(rtt) = round_trip(&conn).await {
+            if let Err(reply) = commit(shared, id, &pin, &before, Some((&choice, way))) {
+                return reply;
+            }
+            note_try(shared, &pin, choice.destination(), Ok(millis(rtt)));
+            select::start(shared, pin, no, before.peer);
+            return json!({
+                "re": id,
+                "preferred": choice.stored(),
+                "conn": no,
+                "ms": millis(rtt),
+            });
+        }
+    }
+    // A dial under way takes its turn first; the owner's choice waits for it.
     let gate = shared.keep.lock_for(pin);
-    let _dial = if activate {
-        match gate.try_lock() {
-            Ok(turn) => Some(turn),
-            Err(_) => return error(id, "busy", "a dial is already in progress"),
-        }
-    } else {
-        None
+    let Ok(_dial) = tokio::time::timeout(TRY_LIMIT, gate.lock()).await else {
+        return error(id, "busy", "a dial is already in progress");
     };
-    let _turn = if activate {
-        match shared.caller.try_path_turn(&pin) {
-            Some(turn) => Some(turn),
-            None => return error(id, "busy", "a route change is already in progress"),
-        }
-    } else {
-        None
+    let Some(_turn) = shared.caller.try_path_turn(&pin) else {
+        return error(id, "busy", "a route change is already in progress");
     };
-    let (route_gen, _permit) = if activate {
-        match store_choice(shared, id, pin, Some(&choice)) {
-            Ok(generation) => (generation, None),
-            Err(reply) => return reply,
-        }
-    } else {
-        match shared.path_probes.try_acquire() {
-            Ok(permit) => (shared.caller.route_generation(&pin), Some(permit)),
-            Err(_) => return error(id, "busy", "too many route measurements in progress"),
-        }
-    };
-    let Ok(record) = paths::find_peer(shared, &pin) else {
-        return error(id, "no_peer", "not paired with that identity");
-    };
-    let probe = (!activate).then(|| shared.caller.isolated());
     let from = paths::current_outbound(shared, &pin);
-    let result = tokio::time::timeout(TRY_LIMIT, async {
-        let (conn, via) = reach(shared, &record, pin, &choice, probe.as_ref()).await?;
-        let within = crate::limits::ms(crate::limits::get().net.io().wake_ping_ms());
-        let rtt = mousse_net_io::upgrade::round_trip(&conn, within)
-            .await
-            .ok_or(NetError::Timeout("route measurement"))?;
-        Ok::<_, NetError>((conn, via, rtt))
-    })
-    .await;
-    let (conn, via, rtt) = match result {
-        Ok(Ok(found)) => found,
-        Ok(Err(error_reason)) => {
-            return error(
-                id,
-                &crate::peer::reason_of(&error_reason),
-                error_reason.to_string(),
-            )
+    let (conn, via, ms) = match measured(shared, &record, pin, &choice, None).await {
+        Ok(found) => found,
+        Err(e) => {
+            if before.still(shared, &pin) {
+                note_try(shared, &pin, choice.destination(), Err(&e));
+            }
+            return error(id, &crate::peer::reason_of(&e), crate::peer::describe(&e));
         }
-        Err(_) => return error(id, "timeout", "route try timed out"),
     };
-    if shared.net_gen() != net_gen
-        || shared.peer_gen(&pin) != peer_gen
-        || shared.caller.route_generation(&pin) != route_gen
-        || shared.removal.is_paused()
-    {
-        return error(
-            id,
-            "stale_route",
-            "the peer or network changed during the try",
-        );
-    }
+    // Test hook: the route answered, and nothing is chosen yet.
+    crate::peer::crash_point("route-probed");
+    let routes = match commit(shared, id, &pin, &before, Some((&choice, way))) {
+        Ok(routes) => routes,
+        Err(reply) => {
+            conn.close(mousse_net_core::ErrorCode::Cancelled);
+            return reply;
+        }
+    };
     let route = via.json();
-    let ms = u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX);
-    if !activate {
-        return json!({"re": id, "route": route, "ms": ms});
-    }
     let Some(no) = paths::publish_reached(
         shared,
         &record,
         from,
-        (peer_gen, super::RouteFence::Search(route_gen), net_gen),
+        (before.peer, super::RouteFence::Search(routes), before.net),
         conn,
         via,
     ) else {
-        return error(
-            id,
-            "stale_route",
-            "the peer or network changed during the try",
-        );
+        return stale(id);
     };
-    select::start(shared, pin, no, peer_gen);
-    json!({"re": id, "route": route, "ms": ms, "conn": no})
+    note_try(shared, &pin, choice.destination(), Ok(ms));
+    select::start(shared, pin, no, before.peer);
+    json!({
+        "re": id,
+        "preferred": choice.stored(),
+        "conn": no,
+        "route": route,
+        "ms": ms,
+    })
+}
+
+/// Store the choice, if everything is still as in `before`: decided and
+/// written under the peers lock. Dials and candidates that began on the old
+/// choice end. Returns the caller's route generation for a path on the new
+/// one, or the error reply.
+fn commit(
+    shared: &Shared,
+    id: &Value,
+    pin: &IdentityPublicKey,
+    before: &Generations,
+    choice: Option<(&Choice, Way)>,
+) -> Result<u64, Value> {
+    let (peer_gen, route_gen, policy_gen) = before.record;
+    // Must-fail control (tests only): what changed during the try is not
+    // looked at.
+    let blind = cfg!(mousse_control = "choice-ignores-changes");
+    if !blind && !before.still(shared, pin) {
+        return Err(stale(id));
+    }
+    // An entry of its own only for a route that has none yet.
+    let identity = hex(pin.as_bytes());
+    let (peer_gen, route_gen, policy_gen) = match shared.record(pin).filter(|_| blind) {
+        Some(r) => (r.peer_gen, r.route_gen, r.policy_gen),
+        None => (peer_gen, route_gen, policy_gen),
+    };
+    shared
+        .peers()
+        .change(|store| {
+            store.choose_preferred(
+                &identity,
+                choice.map(|(choice, _)| choice.stored()),
+                choice.map(|(_, way)| way),
+                peer_gen,
+                route_gen,
+                policy_gen,
+            )
+        })
+        .map_err(|e| devices::state_error(id, e))?;
+    let mut core = lock(&shared.core);
+    shared.routes_edited(&mut core, pin);
+    // A candidate on its way in on the old choice must not take over.
+    for entry in core
+        .conns
+        .values()
+        .filter(|entry| entry.identity == *pin && entry.reopen)
+    {
+        entry.conn.close(mousse_net_core::ErrorCode::Cancelled);
+    }
+    drop(core);
+    shared.select.wake.notify_waiters();
+    shared.keep.callback_changed(*pin);
+    paths::device_changed(shared, pin);
+    Ok(shared.caller.route_generation(pin))
 }
 
 pub(super) fn probe_slots() -> tokio::sync::Semaphore {
     tokio::sync::Semaphore::new(PROBE_LIMIT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the owner may choose, as it is written and read back.
+    #[test]
+    fn a_choice_is_lan_a_route_or_a_relay() {
+        let of = |text: &str| Choice::parse(text);
+        assert_eq!(of("lan"), Ok(Choice::Lan));
+        for text in [
+            "tcp://192.168.1.7:38753",
+            "wss://a.example:443/mousse-net/1",
+        ] {
+            let choice = of(text).unwrap();
+            assert_eq!(choice.destination(), Some(text));
+            assert_eq!(Choice::of(&choice.stored()), Some(choice));
+        }
+        let relay = of("relay://relay.example:443").unwrap();
+        assert!(matches!(relay, Choice::Relay { .. }));
+        assert_eq!(Choice::of(&relay.stored()), Some(relay));
+        for text in [
+            "quic",
+            "quic://direct",
+            "",
+            "nowhere",
+            "TCP://192.168.1.7:1",
+        ] {
+            assert!(of(text).is_err(), "{text:?}");
+        }
+    }
 }

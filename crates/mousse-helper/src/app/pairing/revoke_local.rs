@@ -20,6 +20,8 @@
 //! save failed. Errors: `bad_request` (also for a field it does not take),
 //! `journal_failed`.
 
+use std::sync::Arc;
+
 use mousse_net_core::grants::GrantId;
 use serde_json::{json, Map, Value};
 
@@ -31,7 +33,7 @@ use crate::revoke::Removed;
 const FIELDS: [&str; 3] = ["id", "op", "grant"];
 
 /// Answer `grant.revoke_local`.
-pub(super) fn revoke_local(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
+pub(super) fn revoke_local(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Value {
     if let Some(unknown) = map.keys().find(|k| !FIELDS.contains(&k.as_str())) {
         return error(
             id,
@@ -73,8 +75,9 @@ pub(super) fn revoke_local(shared: &Shared, id: &Value, map: &Map<String, Value>
             "identity".into(),
             json!(mousse_net_io::store::hex(identity.as_bytes())),
         );
-        super::forget_peer(shared, id, &fields);
+        let _ = super::super::devices::forget(shared, id, &fields);
     }
+    shared.settle_peers();
     match removed {
         Ok(Removed::Gone) => json!({"re": id, "removed": false}),
         Ok(Removed::ManagedByAccount) => error(

@@ -54,8 +54,6 @@
         mousse_control = "loopback-routes",
         mousse_control = "plain-ws-from-ticket",
         mousse_control = "unapproved-public",
-        mousse_control = "unapproved-last-route",
-        mousse_control = "upgrade-trusts-routes",
         mousse_control = "resolve-again",
         mousse_control = "unlisted-allowed",
         mousse_control = "stale-renewal-routes",
@@ -198,8 +196,6 @@ compile_error!("test-in-person lets a typed ticket count as scanned from the hos
     mousse_control = "loopback-routes",
     mousse_control = "plain-ws-from-ticket",
     mousse_control = "unapproved-public",
-    mousse_control = "unapproved-last-route",
-    mousse_control = "upgrade-trusts-routes",
     mousse_control = "resolve-again",
     mousse_control = "unlisted-allowed",
     mousse_control = "stale-renewal-routes",
@@ -307,6 +303,7 @@ mod front;
 mod ipc;
 mod limits;
 mod peer;
+mod peers;
 mod pipe;
 mod plus;
 mod revoke;

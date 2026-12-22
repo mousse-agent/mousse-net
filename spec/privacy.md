@@ -129,7 +129,7 @@ is no load balancer or CDN in front of a self-hosted relay. If an operator
 puts one there, that party sees what the relay sees (above) and nothing
 more, because the peer TLS runs end to end inside.
 
-**How users are told.** Where a relay route is approved, the app must say
+**How users are told.** Where a relay route is shown, the app must say
 that the relay's operator can see which of their devices connect, when and
 how much, and never what is said.
 
@@ -181,7 +181,7 @@ A session that starts through a relay may move to a direct QUIC path
   is on, the public address the relay saw. A relayed session hid these. A
   successful punch also shows each side the other's UDP source.
 - **Who may learn them: devices with `quic` allowed on both sides.**
-  Direct QUIC is on by default over any approved relay (Mousse-hosted or
+  Direct QUIC is on by default over any relay in use (Mousse-hosted or
   self-hosted) and is gated by each device's allowed `ways` including
   `quic` and neither side having removed `quic://direct`. The grant's
   role plays no part, and Mousse Plus is not needed. Both ends learn each other's public and LAN

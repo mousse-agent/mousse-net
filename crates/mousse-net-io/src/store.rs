@@ -1,6 +1,6 @@
-//! Local state files: the host's grant table, the caller's paired hosts and
-//! the destinations approved for them, and the joiner's flow records and
-//! completion records.
+//! Local state files: the host's grant table, and the joiner's flow records
+//! and completion records. The devices themselves are in
+//! [`crate::peer_state`].
 //!
 //! Every write goes to a temporary file in the same directory, is flushed to
 //! disk, then renamed over the old file, so a crash leaves either the old or
@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 
 use mousse_net_core::account::{AccountId, EndpointId};
 use mousse_net_core::grants::{
-    AccountChoice, ComputerWays, Denial, Grant, GrantId, GrantSource, GrantTable, OwnerRef, Role,
+    AccountChoice, Denial, Grant, GrantId, GrantSource, GrantTable, OwnerRef, Role,
 };
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::pairing::{InvitationId, JoinerRecord};
@@ -38,6 +38,7 @@ use mousse_net_core::UnixTime;
 use serde::{Deserialize, Serialize};
 
 use crate::error::NetError;
+use crate::peer_state::PairedPeer;
 use crate::rng::random_bytes;
 
 /// Lowercase hex.
@@ -227,7 +228,8 @@ struct GrantRecord {
     /// written before roles could be edited, and for revision 1.
     #[serde(default = "first_revision", skip_serializing_if = "is_first_revision")]
     revision: u64,
-    /// The ways the device may come in on (`Way::name`s, in order).
+    /// The ways the grant was made with (`Way::name`s, in order): what
+    /// the device may use now is its list in `peers.json`.
     /// Absent in files written before grants had ways: such a grant loads
     /// with every way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,11 +276,6 @@ struct GrantFile {
     /// only account state kept here. An older helper ignores them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     account_choices: Vec<AccountChoiceRecord>,
-    /// The owner's ways for automatic links to the account's other
-    /// computers ([`mousse_net_core::grants::ComputerWays`]). Absent when
-    /// there are none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    computer_ways: Vec<ComputerWaysRecord>,
     /// Detect the retired automatic approval setting when loading older files.
     #[serde(flatten, skip_serializing)]
     legacy_fields: HashMap<String, serde_json::Value>,
@@ -310,21 +307,6 @@ struct AccountChoiceRecord {
     /// first grant, and in files of older helpers, which drop it on save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grant: Option<u64>,
-    /// The ways the device may come in on here. Absent in files written
-    /// before choices had ways: its kind's default, decided at each list
-    /// (lan, quic and relay for a phone; lan, tailnet, public, quic and
-    /// relay for a computer).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    ways: Option<Vec<String>>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct ComputerWaysRecord {
-    identity: String,
-    account: String,
-    /// The other computer's endpoint on the account.
-    endpoint: String,
-    ways: Vec<String>,
 }
 
 /// An enrollment the host is saving.
@@ -413,15 +395,12 @@ fn file_of(table: &GrantTable) -> GrantFile {
         })
     };
     let restricted = local().any(|g| g.role.as_str() != Role::OWNER || g.revision > 1);
-    // A grant on fewer than every way, provisional or not, or an account
-    // device's ways the owner edited: a helper from before ways (versions 2
-    // and 3) would serve the device on every way and drop its ways on its
-    // next save.
+    // A grant made for fewer than every way, provisional or not: a helper
+    // from before ways (versions 2 and 3) would serve the device on every
+    // way and drop its ways on its next save.
     let narrowed = local()
         .chain(table.provisional_grants())
-        .any(|g| g.ways != WaySet::ALL)
-        || table.account_choices().any(|c| c.ways.is_some())
-        || table.computer_ways().next().is_some();
+        .any(|g| g.enrolled_ways != WaySet::ALL);
     // Must-fail control (tests only): the version is not raised, so an
     // older helper loads a restricted grant and serves it as owner, or a
     // narrowed one on every way.
@@ -457,16 +436,6 @@ fn file_of(table: &GrantTable) -> GrantFile {
                 via: c.via.map(|v| hex(&v.0)),
                 intent: c.intent.map(|i| hex(&i)),
                 grant: c.grant.map(|g| g.0),
-                ways: c.ways.map(names_of),
-            })
-            .collect(),
-        computer_ways: table
-            .computer_ways()
-            .map(|c| ComputerWaysRecord {
-                identity: hex(c.identity.as_bytes()),
-                account: hex(&c.account.0),
-                endpoint: hex(&c.endpoint.0),
-                ways: names_of(c.ways),
             })
             .collect(),
         legacy_fields: HashMap::new(),
@@ -654,7 +623,7 @@ fn record_of(g: &Grant) -> GrantRecord {
         enrolled_by: g.enrolled_by.map(|i| hex(&i.0)),
         direct: g.direct,
         revision: g.revision,
-        ways: Some(names_of(g.ways)),
+        ways: Some(names_of(g.enrolled_ways)),
     }
 }
 
@@ -682,16 +651,18 @@ fn table_of(file: GrantFile, origin: &Path) -> Result<GrantTable, NetError> {
         if g.source != "local" {
             return Err(bad("grant source"));
         }
+        let ways = match &g.ways {
+            // A grant stored before grants had ways: every way.
+            None => WaySet::ALL,
+            Some(names) => ways_of(names).ok_or_else(|| bad("grant ways"))?,
+        };
         Ok(Grant {
             id: GrantId(g.id),
             identity: identity_from_hex(&g.identity)?,
             name: g.name,
             role: Role::new(&g.role).map_err(|_| bad("role"))?,
-            ways: match &g.ways {
-                // A grant stored before grants had ways: every way.
-                None => WaySet::ALL,
-                Some(names) => ways_of(names).ok_or_else(|| bad("grant ways"))?,
-            },
+            ways,
+            enrolled_ways: ways,
             // Revision 0 is refused by `GrantTable::restore`.
             revision: g.revision,
             source: GrantSource::Local,
@@ -745,12 +716,6 @@ fn table_of(file: GrantFile, origin: &Path) -> Result<GrantTable, NetError> {
                     .ok_or_else(|| bad("account choice endpoint"))?,
             ),
             role: Role::new(&c.role).map_err(|_| bad("account choice role"))?,
-            ways: match &c.ways {
-                // A choice stored before choices had ways: its kind's
-                // default, decided at each list.
-                None => None,
-                Some(names) => Some(ways_of(names).ok_or_else(|| bad("account choice ways"))?),
-            },
             chosen_at: UnixTime(c.chosen_at),
             via: match c.via {
                 None => None,
@@ -781,160 +746,8 @@ fn table_of(file: GrantFile, origin: &Path) -> Result<GrantTable, NetError> {
     table
         .restore_account(choices)
         .map_err(|e| NetError::Store(format!("{}: {e}", origin.display())))?;
-    let mut computer_ways = Vec::with_capacity(file.computer_ways.len());
-    for c in file.computer_ways {
-        let id16 = |text: &str| -> Option<[u8; 16]> { unhex(text).ok()?.try_into().ok() };
-        computer_ways.push(ComputerWays {
-            identity: identity_from_hex(&c.identity)?,
-            account: AccountId(id16(&c.account).ok_or_else(|| bad("computer ways account"))?),
-            endpoint: EndpointId(id16(&c.endpoint).ok_or_else(|| bad("computer ways endpoint"))?),
-            ways: ways_of(&c.ways).ok_or_else(|| bad("computer ways"))?,
-        });
-    }
-    table
-        .restore_computer_ways(computer_ways)
-        .map_err(|e| NetError::Store(format!("{}: {e}", origin.display())))?;
     table.set_account_accept_shared(file.account_accept_shared.unwrap_or(true));
     Ok(table)
-}
-
-/// A host this device paired with.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PeerRecord {
-    /// The host's display name, from `PAIRED`.
-    pub name: String,
-    /// The host's identity key (hex SEC1). This is the pin.
-    pub identity: String,
-    /// The role the host granted.
-    pub role: String,
-    /// Route hints from the ticket, or from the host when it paired back.
-    pub routes: Vec<String>,
-    /// The route that last worked.
-    pub last_route: Option<String>,
-    /// Addresses the owner added for this host (Phase 1a
-    /// `peer.addresses.set`), tried before the hints.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub addresses: Vec<String>,
-    /// Routes the host offered when it paired back that the automatic rule
-    /// does not cover (Phase 1b §1.3): kept as suggestions and never
-    /// dialled; the owner's Use moves one to `addresses`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub offered: Vec<String>,
-    /// When pairing finished (local clock).
-    pub paired_at: u64,
-}
-
-impl PeerRecord {
-    /// The pinned identity.
-    pub fn pin(&self) -> Result<IdentityPublicKey, NetError> {
-        identity_from_hex(&self.identity)
-    }
-
-    /// Routes to try: the last working one, then the addresses the owner
-    /// added, then the hints (Phase 1a §6).
-    pub fn routes_to_try(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.last_route.iter().cloned().collect();
-        for r in self.addresses.iter().chain(&self.routes) {
-            if !out.contains(r) {
-                out.push(r.clone());
-            }
-        }
-        out
-    }
-}
-
-#[derive(Serialize, Deserialize, Default)]
-struct PeerFile {
-    version: u32,
-    peers: Vec<PeerRecord>,
-}
-
-/// The caller's paired hosts on disk. Every change reads, changes and
-/// writes the file under an exclusive lock on `peers.lock` in the same
-/// folder, so processes on one endpoint (a join storing a pin, a dial
-/// noting the route that worked) never undo each other's writes.
-#[derive(Clone, Debug)]
-pub struct PeerStore {
-    path: PathBuf,
-    lock_path: PathBuf,
-}
-
-impl PeerStore {
-    /// `peers.json` in `dir`.
-    pub fn in_dir(dir: &Path) -> Self {
-        Self {
-            path: dir.join("peers.json"),
-            lock_path: dir.join("peers.lock"),
-        }
-    }
-
-    /// The folder `peers.json` is in.
-    pub fn dir(&self) -> &Path {
-        self.path.parent().unwrap_or(Path::new("."))
-    }
-
-    /// All paired hosts.
-    pub fn load(&self) -> Result<Vec<PeerRecord>, NetError> {
-        let Some(bytes) = read_optional(&self.path)? else {
-            return Ok(Vec::new());
-        };
-        let file: PeerFile =
-            serde_json::from_slice(&bytes).map_err(|e| store_err(&self.path, e.into()))?;
-        for p in &file.peers {
-            p.pin()?;
-        }
-        Ok(file.peers)
-    }
-
-    /// Note that `route` reached the host pinned as `identity`: set
-    /// `last_route` on its record as stored now, under the lock, and
-    /// change nothing else, so a re-pair of the same host meanwhile keeps
-    /// its name, role and routes. With no record for it, nothing changes.
-    pub fn note_route(&self, identity: &IdentityPublicKey, route: String) -> Result<(), NetError> {
-        self.update(|peers| {
-            if let Some(p) = peers
-                .iter_mut()
-                .find(|p| p.pin().ok().as_ref() == Some(identity))
-            {
-                p.last_route = Some(route);
-            }
-        })
-    }
-
-    /// Insert or replace (by identity) one host.
-    pub fn upsert(&self, record: PeerRecord) -> Result<(), NetError> {
-        self.update(|peers| {
-            peers.retain(|p| p.identity != record.identity);
-            peers.push(record);
-        })
-    }
-
-    /// Change the list with `change` and write it, all under the lock: no
-    /// other writer runs between the read and the write.
-    pub fn update(&self, change: impl FnOnce(&mut Vec<PeerRecord>)) -> Result<(), NetError> {
-        self.lock()?.update(change)
-        // The lock goes with the guard.
-    }
-
-    /// Hold the lock on `peers.json` until the guard drops, for changes
-    /// that go with it: `approvals.json` and the completion records in
-    /// `joins/` change only under it.
-    pub fn lock(&self) -> Result<PeersLock<'_>, NetError> {
-        if let Some(dir) = self.lock_path.parent() {
-            fs::create_dir_all(dir).map_err(|e| store_err(dir, e))?;
-        }
-        Ok(PeersLock {
-            store: self,
-            _file: hold_lock(&self.lock_path)?,
-        })
-    }
-
-    fn write(&self, peers: Vec<PeerRecord>) -> Result<(), NetError> {
-        let file = PeerFile { version: 1, peers };
-        let bytes =
-            serde_json::to_vec_pretty(&file).map_err(|e| store_err(&self.path, e.into()))?;
-        write_atomic(&self.path, &bytes)
-    }
 }
 
 pub(crate) mod sealed {
@@ -942,13 +755,13 @@ pub(crate) mod sealed {
 }
 
 /// Proof that the caller holds the exclusive OS lock on `peers.lock`.
-/// Implemented only by [`PeersLock`] and [`crate::peer_state::PeerStateLock`].
+/// Implemented only by [`crate::peer_state::PeerStateLock`].
 pub trait PeersLockHold: sealed::Sealed {
     /// Path of the held `peers.lock` file.
     fn lock_path(&self) -> &Path;
 
     /// Ensure this lock guards `dir`'s `peers.lock` before reading or mutating
-    /// companion stores (`approvals.json`, `joins/`, `direct-joins/`).
+    /// companion stores (`joins/`, `direct-joins/`).
     fn check_dir(&self, dir: &Path) -> Result<(), NetError> {
         let held_path = self.lock_path();
         if held_path.file_name().and_then(|n| n.to_str()) != Some("peers.lock") {
@@ -972,266 +785,82 @@ pub trait PeersLockHold: sealed::Sealed {
     }
 }
 
-/// `peers.json` held under its lock ([`PeerStore::lock`]).
-pub struct PeersLock<'a> {
-    store: &'a PeerStore,
-    _file: File,
-}
-
-impl sealed::Sealed for PeersLock<'_> {}
-impl PeersLockHold for PeersLock<'_> {
-    fn lock_path(&self) -> &Path {
-        &self.store.lock_path
-    }
-}
-
-impl PeersLock<'_> {
-    /// All paired hosts.
-    pub fn load(&self) -> Result<Vec<PeerRecord>, NetError> {
-        self.store.load()
-    }
-
-    /// Change the list with `change` and write it.
-    pub fn update(&self, change: impl FnOnce(&mut Vec<PeerRecord>)) -> Result<(), NetError> {
-        let mut peers = self.store.load()?;
-        change(&mut peers);
-        self.store.write(peers)
-    }
-}
-
-/// Where an approval came from (Phase 1b §1.3): approved at Connect.
-pub const APPROVAL_SOURCE_TICKET: &str = "ticket";
-/// Where an approval came from: an address the owner set
-/// (`peer.addresses.set`).
-pub const APPROVAL_SOURCE_OWNER: &str = "owner";
-/// `source` of a tombstone: the owner removed this destination, so it is
-/// never dialled again for that peer, whoever offers it.
-pub const APPROVAL_SOURCE_REMOVED: &str = "removed";
-
-/// A destination the owner approved for a peer (Phase 1b §1.3).
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Approval {
-    /// The peer's identity (hex SEC1).
-    pub identity: String,
-    /// The destination, canonical (scheme, lower-case host, explicit port).
-    pub destination: String,
-    /// `ticket` (approved at Connect) or `owner` (an address the owner set).
-    pub source: String,
-    /// When it was approved (Unix seconds).
-    pub at: u64,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-struct ApprovalFile {
-    version: u32,
-    approvals: Vec<Approval>,
-}
-
-/// `approvals.json`: the destinations approved per peer, owner-only. It is
-/// changed only while `peers.json` is locked ([`PeerStore::lock`]), so a
-/// peer and its approvals change together.
-#[derive(Clone, Debug)]
-pub struct ApprovalStore {
-    path: PathBuf,
-}
-
-/// Told the approvals list each time it is saved (and when
-/// [`ApprovalStore::publish`] asks), while the saver still holds the peers
-/// lock every change of the list is made under.
-pub type ApprovalsFollower = Arc<dyn Fn(&[Approval]) + Send + Sync>;
-
-/// The follower of each state folder's approvals, by folder.
-fn approval_followers() -> &'static Mutex<HashMap<PathBuf, ApprovalsFollower>> {
-    static FOLLOWERS: std::sync::OnceLock<Mutex<HashMap<PathBuf, ApprovalsFollower>>> =
-        std::sync::OnceLock::new();
-    FOLLOWERS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-impl ApprovalStore {
-    /// `approvals.json` in `dir`.
-    pub fn in_dir(dir: &Path) -> Self {
-        Self {
-            path: dir.join("approvals.json"),
-        }
-    }
-
-    /// Whether the file exists. A store from before approvals existed has
-    /// none, so nothing in it counts as approved.
-    pub fn exists(&self) -> bool {
-        self.path.exists()
-    }
-
-    /// Have `follower` told the list as each change of it is saved, and on
-    /// [`ApprovalStore::publish`]: the one way the list leaves the store to
-    /// be acted on, always in the order the changes were made (each under
-    /// the peers lock). `None` stops it.
-    pub fn set_follower(&self, follower: Option<ApprovalsFollower>) {
-        let key = self.follower_key();
-        let mut followers = approval_followers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match follower {
-            Some(follower) => followers.insert(key, follower),
-            None => followers.remove(&key),
-        };
-    }
-
-    /// Tell the follower the list as it is now, under the peers lock (so
-    /// no change is saved meanwhile).
-    pub fn publish(&self, held: &PeersLock<'_>) -> Result<(), NetError> {
-        held.check_dir(self.dir())?;
-        let list = self.load()?;
-        self.tell_follower(&list);
-        Ok(())
-    }
-
-    /// The folder's key: its canonical path where it has one, so every
-    /// spelling of the folder reaches one follower.
-    fn follower_key(&self) -> PathBuf {
-        let dir = self.dir();
-        fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
-    }
-
-    fn tell_follower(&self, list: &[Approval]) {
-        let follower = approval_followers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&self.follower_key())
-            .cloned();
-        if let Some(follower) = follower {
-            follower(list);
-        }
-    }
-
-    /// Every approval; none when there is no file.
-    pub fn load(&self) -> Result<Vec<Approval>, NetError> {
-        let Some(bytes) = read_optional(&self.path)? else {
-            return Ok(Vec::new());
-        };
-        let file: ApprovalFile =
-            serde_json::from_slice(&bytes).map_err(|e| store_err(&self.path, e.into()))?;
-        Ok(file.approvals)
-    }
-
-    /// Add `entries`, skipping any already there for the same peer and
-    /// destination. Writes only if something was added.
-    pub fn add(&self, held: &PeersLock<'_>, entries: &[Approval]) -> Result<(), NetError> {
-        held.check_dir(self.dir())?;
-        let mut list = self.load()?;
-        let before = list.len();
-        for e in entries {
-            if !list
-                .iter()
-                .any(|a| a.identity == e.identity && a.destination == e.destination)
-            {
-                list.push(e.clone());
-            }
-        }
-        if list.len() == before {
-            return Ok(());
-        }
-        self.write(list)
-    }
-
-    /// Change the list with `change`; written only if it changed.
-    /// Returns whether it did.
-    pub fn update(
-        &self,
-        held: &PeersLock<'_>,
-        change: impl FnOnce(&mut Vec<Approval>),
-    ) -> Result<bool, NetError> {
-        held.check_dir(self.dir())?;
-        let before = self.load()?;
-        let mut list = before.clone();
-        change(&mut list);
-        if list == before {
-            return Ok(false);
-        }
-        self.write(list)?;
-        Ok(true)
-    }
-
-    /// Remove every approval for the peer `identity` (hex). Its tombstones
-    /// stay: a route the owner removed stays removed if the peer is paired
-    /// again.
-    pub fn remove_identity(
-        &self,
-        held: &impl PeersLockHold,
-        identity: &str,
-    ) -> Result<(), NetError> {
-        held.check_dir(self.dir())?;
-        let mut list = self.load()?;
-        let before = list.len();
-        list.retain(|a| a.identity != identity || a.source == APPROVAL_SOURCE_REMOVED);
-        if list.len() == before {
-            return Ok(());
-        }
-        self.write(list)
-    }
-
-    fn dir(&self) -> &Path {
-        self.path.parent().unwrap_or(Path::new("."))
-    }
-
-    /// Save the list and tell the follower (every change is saved here,
-    /// under the peers lock its callers hold). A save that renamed the file
-    /// and then failed to make it durable still tells it: the file has
-    /// the new list.
-    fn write(&self, approvals: Vec<Approval>) -> Result<(), NetError> {
-        let file = ApprovalFile {
-            version: 1,
-            approvals,
-        };
-        let bytes =
-            serde_json::to_vec_pretty(&file).map_err(|e| store_err(&self.path, e.into()))?;
-        let written = write_atomic_checked(&self.path, &bytes);
-        if written.as_ref().map_or_else(|f| f.in_place, |()| true) {
-            self.tell_follower(&file.approvals);
-        }
-        written.map_err(|f| f.error)
-    }
-}
-
 /// The outcome a [`CompletionRecord`] holds: the ticket's own `PAIRED`.
 pub const COMPLETION_PAIRED: &str = "paired";
 
-/// A "Send link" join that ended with a `PAIRED` for its ticket (Phase 1b
-/// §5.4), kept in `joins/<ticket hash>.done` before the pin is saved. It
+/// The version of a completion record's file. A later format gets a new
+/// number and reads this one.
+const COMPLETION_VERSION: u32 = 1;
+
+/// A join that ended with a `PAIRED` for its ticket (Phase 1b §5.4), kept
+/// in `joins/<ticket hash>.done` before the device's record is written. It
 /// holds every write the join makes after it, so a helper that stopped
-/// part way can make them again ([`CompletionStore`]).
+/// part way makes them at its next start ([`CompletionStore`]).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CompletionRecord {
     /// The ticket hash (hex).
     pub ticket_hash: String,
-    /// The host's identity (hex SEC1).
-    pub host_identity: String,
     /// Always [`COMPLETION_PAIRED`].
     pub outcome: String,
-    /// The host as the join stores it in `peers.json`.
-    pub peer: PeerRecord,
-    /// The approvals the join stores in `approvals.json`.
-    pub approvals: Vec<Approval>,
+    /// The pairing, applied to the device's record at most once
+    /// ([`crate::peer_state::PeerStateLock::apply_pairing`]).
+    pub peer: PairedPeer,
     /// The ticket's expiry (Unix seconds): a record the app never
     /// acknowledges is dropped `JOIN_DONE_KEEP_SECS` after it.
     pub expires_at: u64,
-    /// When the join finished (Unix seconds).
-    pub at: u64,
-    /// What the join keeps for the ticket's relay routes the owner
-    /// approved (pairing-flow design §9). Absent when there were none,
-    /// and in records from before it; a helper from before it ignores it.
+    /// What the join keeps for the ticket's relay routes (pairing-flow
+    /// design §9). Absent when there were none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<CompletionRelay>,
 }
 
-/// The relay part of a [`CompletionRecord`]: the writes a "Send link" join
-/// makes for the ticket's approved relay routes, so a relay-only pairing
-/// that stopped part way can still be reached again.
+/// A stored file whose content knows nothing of its version. A file
+/// written before it had one reads as version 1.
+#[derive(Serialize, Deserialize)]
+struct Versioned<T> {
+    #[serde(default = "first_version")]
+    version: u32,
+    #[serde(flatten)]
+    body: T,
+}
+
+fn first_version() -> u32 {
+    1
+}
+
+/// `body` as the bytes of a file of format `version`.
+pub fn to_versioned<T: Serialize>(version: u32, body: &T) -> Result<Vec<u8>, String> {
+    serde_json::to_vec_pretty(&Versioned { version, body }).map_err(|e| e.to_string())
+}
+
+/// The content of a file [`to_versioned`] wrote as `version`. Another
+/// version is an error, never read as this one.
+pub fn from_versioned<T: serde::de::DeserializeOwned>(
+    version: u32,
+    bytes: &[u8],
+) -> Result<T, String> {
+    let file: Versioned<T> = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if file.version != version {
+        return Err(format!("unsupported version {}", file.version));
+    }
+    Ok(file.body)
+}
+
+/// A record as its file holds it.
+#[derive(Serialize, Deserialize)]
+struct CompletionFile {
+    version: u32,
+    #[serde(flatten)]
+    record: CompletionRecord,
+}
+
+/// The relay part of a [`CompletionRecord`]: what the join keeps for the
+/// ticket's relay routes, so a relay-only pairing that stopped part way can
+/// still be reached again.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CompletionRelay {
-    /// The ticket's approved `relay://` hints, kept with the host.
+    /// The ticket's `relay://` hints, kept with the host.
     pub routes: Vec<String>,
-    /// Their destinations (`relay://<endpoint>`), approved for the host.
-    pub destinations: Vec<String>,
     /// The ticket's invitation tag, sealed for this endpoint (hex), when
     /// the join went through a relay: the way back through it until the
     /// host answers `mousse-keys`. Never stored in the clear.
@@ -1240,11 +869,6 @@ pub struct CompletionRelay {
     /// After this (Unix seconds) the tag is not restored.
     #[serde(default)]
     pub tag_expires_at: u64,
-    /// The pairing's number with its host, kept on the host's relay entry
-    /// too: a record of an older pairing, or of one that ended, never
-    /// replaces what a newer one stored.
-    #[serde(default)]
-    pub pairing: u64,
 }
 
 /// The completion records in the `joins` folder, beside the flow records.
@@ -1273,19 +897,30 @@ impl CompletionStore {
         let hash = record_hash(record)?;
         crate::private::make_private_dir_durably(&self.dir).map_err(|e| store_err(&self.dir, e))?;
         let path = self.path(&hash);
-        let bytes = serde_json::to_vec_pretty(record).map_err(|e| store_err(&path, e.into()))?;
+        let file = CompletionFile {
+            version: COMPLETION_VERSION,
+            record: record.clone(),
+        };
+        let bytes = serde_json::to_vec_pretty(&file).map_err(|e| store_err(&path, e.into()))?;
         write_atomic(&path, &bytes)
     }
 
-    /// The record for `ticket_hash`, if any. One that does not parse, or
-    /// is filed under another ticket's name, is an error.
+    /// The record for `ticket_hash`, if any. One that does not parse, is
+    /// of another version, or is filed under another ticket's name, is an
+    /// error.
     pub fn load(&self, ticket_hash: &[u8; 32]) -> Result<Option<CompletionRecord>, NetError> {
         let path = self.path(ticket_hash);
         let Some(bytes) = read_optional(&path)? else {
             return Ok(None);
         };
-        let record: CompletionRecord =
+        let CompletionFile { version, record } =
             serde_json::from_slice(&bytes).map_err(|e| store_err(&path, e.into()))?;
+        if version != COMPLETION_VERSION {
+            return Err(NetError::Store(format!(
+                "{}: unsupported version {version}",
+                path.display()
+            )));
+        }
         if record_hash(&record)? != *ticket_hash {
             return Err(NetError::Store(format!(
                 "{}: the record is for another ticket",
@@ -1338,7 +973,7 @@ impl CompletionStore {
         held.check_dir(self.state_dir())?;
         let mut removed = Vec::new();
         for (hash, record) in self.list()? {
-            if record.host_identity == identity && self.remove(&hash)? {
+            if record.peer.identity == identity && self.remove(&hash)? {
                 removed.push(hash);
             }
         }
@@ -1349,39 +984,27 @@ impl CompletionStore {
         Ok(removed)
     }
 
-    /// The owner disallowed `destination` for the host `identity` (hex):
-    /// take it out of that host's records, so no replay approves it again.
-    pub fn drop_destination(
-        &self,
-        held: &impl PeersLockHold,
-        identity: &str,
-        destination: &str,
-    ) -> Result<(), NetError> {
-        held.check_dir(self.state_dir())?;
-        for (_, mut record) in self.list()? {
-            if record.host_identity != identity {
-                continue;
-            }
-            let before = record.clone();
-            record.approvals.retain(|a| a.destination != destination);
-            if let Some(relay) = &mut record.relay {
-                relay.destinations.retain(|d| d != destination);
-            }
-            if record != before {
-                self.save(&record)?;
-            }
-        }
-        Ok(())
-    }
-
     fn state_dir(&self) -> &Path {
         self.dir.parent().unwrap_or(Path::new("."))
     }
 
     /// Delete the records whose ticket expired more than `keep_secs`
-    /// before `now` (Unix seconds). Returns how many went.
+    /// before `now` (Unix seconds), and any that does not read (another
+    /// version's): nothing can finish it. Returns how many went.
     pub fn prune(&self, now: u64, keep_secs: u64) -> Result<usize, NetError> {
         let mut pruned = 0;
+        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let hash = name
+                .to_str()
+                .and_then(|n| n.strip_suffix(".done"))
+                .and_then(|stem| unhex(stem).ok())
+                .and_then(|b| <[u8; 32]>::try_from(b).ok());
+            if hash.is_some_and(|hash| self.load(&hash).is_err() && entry.path().is_file()) {
+                fs::remove_file(entry.path()).map_err(|e| store_err(&entry.path(), e))?;
+                pruned += 1;
+            }
+        }
         for (hash, record) in self.list()? {
             if is_stale(&record, now, keep_secs) && self.remove(&hash)? {
                 pruned += 1;
@@ -1600,6 +1223,7 @@ impl FlowRecords for FlowRecordStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::peer_state::{PeerStateStore, RouteSource};
     use crate::rng::os_rng;
     use mousse_net_core::grants::NewGrant;
     use mousse_net_core::identity::SoftwareKey;
@@ -1845,20 +1469,16 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Ways are stored with grants, account choices and automatic
-    /// computer links. A file from before ways loads its grants with every
-    /// way and its account choices with the phone default.
+    /// A grant is stored with the ways it was made with, never with the
+    /// device's list in force. A file from before ways loads with every
+    /// way, and a list that is not one of ways is refused.
     #[test]
-    fn ways_survive_a_save_and_load_and_old_files_get_defaults() {
-        use mousse_net_core::account::{AccountId, EndpointId};
+    fn a_grants_own_ways_survive_a_save_and_load() {
         use mousse_net_core::route_select::{Way, WaySet};
         let dir = temp_dir("ways");
         let store = GrantStore::in_dir(&dir);
-        let phone = SoftwareKey::generate(&mut os_rng()).public_key();
-        let computer = SoftwareKey::generate(&mut os_rng()).public_key();
         let laptop = SoftwareKey::generate(&mut os_rng()).public_key();
         let tunnel = WaySet::only(Way::Tunnel);
-        let edited = WaySet::of(&[Way::Lan, Way::Tunnel, Way::Relay]);
         let mut table = GrantTable::new();
         let (gid, _) = table
             .add(
@@ -1874,142 +1494,18 @@ mod tests {
                 UnixTime(100),
             )
             .unwrap();
-        table
-            .restore_account(vec![AccountChoice {
-                identity: phone,
-                account: AccountId([1; 16]),
-                endpoint: EndpointId([2; 16]),
-                role: Role::owner(),
-                ways: Some(edited),
-                chosen_at: UnixTime(100),
-                via: None,
-                intent: None,
-                grant: None,
-            }])
-            .unwrap();
-        table
-            .restore_computer_ways(vec![ComputerWays {
-                identity: computer,
-                account: AccountId([1; 16]),
-                endpoint: EndpointId([3; 16]),
-                ways: WaySet::of(&[Way::Lan, Way::Ssh]),
-            }])
-            .unwrap();
+        table.set_peer_ways(&laptop, Some(WaySet::ALL));
         store.save(&table).unwrap();
-        let loaded = store.load().unwrap();
-        assert_eq!(loaded.get(gid).unwrap().ways, tunnel);
-        assert_eq!(loaded.account_choices().next().unwrap().ways, Some(edited));
-        assert_eq!(
-            loaded.computer_ways().next().unwrap().ways,
-            WaySet::of(&[Way::Lan, Way::Ssh])
-        );
+        assert_eq!(store.load().unwrap().get(gid).unwrap().ways, tunnel);
         let text = fs::read_to_string(dir.join("grants.json")).unwrap();
         let mut file: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(file["grants"][0]["ways"], serde_json::json!(["tunnel"]));
-        // An older file: no ways anywhere.
-        for g in file["grants"].as_array_mut().unwrap() {
-            g.as_object_mut().unwrap().remove("ways");
-        }
-        for c in file["account_choices"].as_array_mut().unwrap() {
-            c.as_object_mut().unwrap().remove("ways");
-        }
+        file["grants"][0].as_object_mut().unwrap().remove("ways");
         fs::write(dir.join("grants.json"), file.to_string()).unwrap();
-        let old = store.load().unwrap();
-        assert_eq!(old.get(gid).unwrap().ways, WaySet::ALL);
-        // A choice from before ways keeps none: its kind's default is
-        // decided at each list (a computer's is wider than a phone's), and
-        // a save writes none either.
-        assert_eq!(old.account_choices().next().unwrap().ways, None);
-        store.save(&old).unwrap();
-        let saved: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(dir.join("grants.json")).unwrap()).unwrap();
-        assert!(saved["account_choices"][0].get("ways").is_none());
-        // A list that is not one of ways is refused.
+        assert_eq!(store.load().unwrap().get(gid).unwrap().ways, WaySet::ALL);
         file["grants"][0]["ways"] = serde_json::json!(["wifi"]);
         fs::write(dir.join("grants.json"), file.to_string()).unwrap();
         assert!(store.load().is_err());
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// A computer allowed here before choices had ways: its stored choice
-    /// has none, and at the next list it gets a computer's ways (every
-    /// direct way, QUIC and the relay), not a phone's.
-    #[test]
-    fn an_old_computer_choice_gets_a_computers_ways_at_the_next_list() {
-        use mousse_net_core::account::{
-            AccountId, AccountKind, EndpointId, ListMember, Me, MemberStatement, Order,
-            SignedMember, VerifiedList,
-        };
-        use mousse_net_core::route_select::WaySet;
-        let dir = temp_dir("old-computer-choice");
-        let store = GrantStore::in_dir(&dir);
-        let member = |seed: u8| {
-            let id = SoftwareKey::from_secret_bytes(&[seed; 32]).unwrap();
-            let statement = MemberStatement {
-                account: AccountId([1; 16]),
-                endpoint: EndpointId([seed; 16]),
-                plus_key: id.public_key(),
-                identity: id.public_key(),
-                agreement: id.public_key(),
-                kind: AccountKind::Computer,
-                issued_at: UnixTime(100),
-            };
-            SignedMember::sign(statement, &id).unwrap()
-        };
-        let (me, other) = (member(3), member(5));
-        let o = other.statement().clone();
-        let mut table = GrantTable::new();
-        table
-            .restore_account(vec![AccountChoice {
-                identity: o.identity,
-                account: o.account,
-                endpoint: o.endpoint,
-                role: Role::owner(),
-                ways: Some(WaySet::ACCOUNT_COMPUTER),
-                chosen_at: UnixTime(100),
-                via: None,
-                intent: None,
-                grant: None,
-            }])
-            .unwrap();
-        store.save(&table).unwrap();
-        // As a helper from before ways wrote it.
-        let mut file: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(dir.join("grants.json")).unwrap()).unwrap();
-        file["account_choices"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("ways");
-        fs::write(dir.join("grants.json"), file.to_string()).unwrap();
-        let mut loaded = store.load().unwrap();
-        let s = me.statement();
-        let me_now = Me {
-            account: s.account,
-            endpoint: s.endpoint,
-            identity: s.identity,
-            agreement: s.agreement,
-            kind: s.kind,
-        };
-        let list = VerifiedList {
-            order: Order {
-                epoch: 1,
-                sequence: 1,
-            },
-            issued_at: UnixTime(100),
-            not_after: UnixTime(10_000),
-            list_not_after: UnixTime(10_000),
-            members: [me.clone(), other.clone()]
-                .into_iter()
-                .map(|member| ListMember {
-                    member,
-                    platform: "Desk".into(),
-                })
-                .collect(),
-            members_digest: [0; 32],
-        };
-        loaded.sync_account(&list, &me_now, UnixTime(200));
-        let g = loaded.live_grant(&o.identity, UnixTime(200)).unwrap();
-        assert_eq!(g.ways, WaySet::ACCOUNT_COMPUTER);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2198,59 +1694,6 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// An account device's ways the owner edited (`grant.set_ways`) make
-    /// the file one a helper from before ways refuses, also when the edit
-    /// equals a default: an automatic computer link's stored ways, or an
-    /// allowed device's choice. A choice on its kind's default does not.
-    #[test]
-    fn an_owners_ways_edit_on_an_account_device_makes_the_file_unreadable_by_an_older_helper() {
-        // Control `restricted-store-readable-by-old-helper` keeps version 2.
-        use mousse_net_core::account::{AccountId, EndpointId};
-        use mousse_net_core::route_select::WaySet;
-        let dir = temp_dir("account-ways");
-        let store = GrantStore::in_dir(&dir);
-        let choice = |ways: Option<WaySet>| AccountChoice {
-            identity: SoftwareKey::generate(&mut os_rng()).public_key(),
-            account: AccountId([1; 16]),
-            endpoint: EndpointId([2; 16]),
-            role: Role::owner(),
-            ways,
-            chosen_at: UnixTime(1),
-            via: None,
-            intent: None,
-            grant: None,
-        };
-        // On its kind's default: readable by a helper from before ways.
-        let mut table = GrantTable::new();
-        table.restore_account(vec![choice(None)]).unwrap();
-        store.save(&table).unwrap();
-        assert!(loader_accepts(&dir, &[2, 3]));
-        // Edited, to exactly the phone default (a computer narrowed to it).
-        let mut table = GrantTable::new();
-        table
-            .restore_account(vec![choice(Some(WaySet::ACCOUNT_PHONE))])
-            .unwrap();
-        store.save(&table).unwrap();
-        assert!(!loader_accepts(&dir, &[2, 3]));
-        assert_eq!(
-            store.load().unwrap().account_choices().next().unwrap().ways,
-            Some(WaySet::ACCOUNT_PHONE)
-        );
-        // An automatic computer link's edited ways alone.
-        let mut table = GrantTable::new();
-        table
-            .restore_computer_ways(vec![ComputerWays {
-                identity: SoftwareKey::generate(&mut os_rng()).public_key(),
-                account: AccountId([1; 16]),
-                endpoint: EndpointId([3; 16]),
-                ways: WaySet::ACCOUNT_COMPUTER,
-            }])
-            .unwrap();
-        store.save(&table).unwrap();
-        assert!(!loader_accepts(&dir, &[2, 3]));
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
     /// A grant edited back to owner keeps a revision above 1, which an
     /// older helper would drop on its next save: owner rev 1, viewer rev 2,
     /// owner rev 3. The file stays one an older helper refuses, in
@@ -2387,119 +1830,6 @@ mod tests {
             let again = store.hold(&[1; 32]).unwrap();
             drop((again, other));
         }
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// Writers that run at once each keep their change: none writes back a
-    /// list it read before another's write.
-    #[test]
-    fn concurrent_peer_writers_lose_nothing() {
-        let dir = temp_dir("peers-race");
-        let ids: Vec<String> = (0..24)
-            .map(|_| hex(SoftwareKey::generate(&mut os_rng()).public_key().as_bytes()))
-            .collect();
-        let start = std::sync::Barrier::new(ids.len());
-        std::thread::scope(|scope| {
-            for id in &ids {
-                let (dir, start) = (&dir, &start);
-                scope.spawn(move || {
-                    // Its own store value, as another process would have.
-                    let store = PeerStore::in_dir(dir);
-                    start.wait();
-                    store
-                        .upsert(PeerRecord {
-                            name: "host".into(),
-                            identity: id.clone(),
-                            role: "owner".into(),
-                            routes: Vec::new(),
-                            last_route: None,
-                            addresses: Vec::new(),
-                            offered: Vec::new(),
-                            paired_at: 1,
-                        })
-                        .unwrap();
-                });
-            }
-        });
-        let mut kept: Vec<String> = PeerStore::in_dir(&dir)
-            .load()
-            .unwrap()
-            .into_iter()
-            .map(|p| p.identity)
-            .collect();
-        kept.sort();
-        let mut want = ids.clone();
-        want.sort();
-        assert_eq!(kept, want);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    fn peer(id: &str, name: &str, role: &str) -> PeerRecord {
-        PeerRecord {
-            name: name.into(),
-            identity: id.into(),
-            role: role.into(),
-            routes: vec!["tcp://10.0.0.2:7443".into()],
-            last_route: None,
-            addresses: Vec::new(),
-            offered: Vec::new(),
-            paired_at: 1,
-        }
-    }
-
-    /// A dial that read the host's record before the host was paired
-    /// again notes its route on the record as it is now: the re-pair's
-    /// name and role stay, also when the two run at once.
-    #[test]
-    fn a_dial_never_undoes_a_re_pair_of_the_same_host() {
-        let dir = temp_dir("repair-dial");
-        let store = PeerStore::in_dir(&dir);
-        let key = SoftwareKey::generate(&mut os_rng()).public_key();
-        let id = hex(key.as_bytes());
-        store.upsert(peer(&id, "old", "member")).unwrap();
-
-        // In turn: the dial's copy is stale by the time it notes the route.
-        let stale = store.load().unwrap().remove(0);
-        store.upsert(peer(&id, "new", "owner")).unwrap();
-        store
-            .note_route(&stale.pin().unwrap(), "tcp://10.0.0.9:7443".into())
-            .unwrap();
-        let now = store.load().unwrap();
-        assert_eq!(now.len(), 1);
-        assert_eq!(
-            (now[0].name.as_str(), now[0].role.as_str()),
-            ("new", "owner")
-        );
-        assert_eq!(now[0].last_route.as_deref(), Some("tcp://10.0.0.9:7443"));
-
-        // At once: one re-pair and several dials of the same host.
-        let start = std::sync::Barrier::new(5);
-        std::thread::scope(|scope| {
-            let (dir, start, id) = (&dir, &start, &id);
-            scope.spawn(move || {
-                let store = PeerStore::in_dir(dir);
-                start.wait();
-                for i in 0..40 {
-                    store
-                        .upsert(peer(id, &format!("repair-{i}"), "owner"))
-                        .unwrap();
-                }
-            });
-            for d in 0..4 {
-                scope.spawn(move || {
-                    let store = PeerStore::in_dir(dir);
-                    start.wait();
-                    for _ in 0..40 {
-                        store
-                            .note_route(&key, format!("tcp://10.0.1.{d}:7443"))
-                            .unwrap();
-                    }
-                });
-            }
-        });
-        let now = store.load().unwrap();
-        assert_eq!(now.len(), 1);
-        assert_eq!(now[0].name, "repair-39");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2650,56 +1980,21 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[test]
-    fn peers_upsert_by_identity() {
-        let dir = temp_dir("peers");
-        let store = PeerStore::in_dir(&dir);
-        let id = hex(SoftwareKey::generate(&mut os_rng()).public_key().as_bytes());
-        let mut record = PeerRecord {
-            name: "mac".into(),
-            identity: id.clone(),
-            role: "owner".into(),
-            routes: vec!["tcp://10.0.0.2:7443".into()],
-            last_route: None,
-            addresses: Vec::new(),
-            offered: Vec::new(),
-            paired_at: 1,
-        };
-        store.upsert(record.clone()).unwrap();
-        record.last_route = Some("tcp://10.0.0.3:7443".into());
-        store.upsert(record.clone()).unwrap();
-        let peers = store.load().unwrap();
-        assert_eq!(peers, vec![record.clone()]);
-        assert_eq!(
-            record.routes_to_try(),
-            vec!["tcp://10.0.0.3:7443", "tcp://10.0.0.2:7443"]
-        );
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    fn completion(
-        hash: u8,
-        host: &str,
-        at: u64,
-        relay: Option<CompletionRelay>,
-    ) -> CompletionRecord {
+    fn completion(hash: u8, host: &str, relay: Option<CompletionRelay>) -> CompletionRecord {
         CompletionRecord {
             ticket_hash: hex(&[hash; 32]),
-            host_identity: host.into(),
             outcome: COMPLETION_PAIRED.into(),
-            peer: PeerRecord {
-                name: "hostB".into(),
+            peer: PairedPeer {
                 identity: host.into(),
+                name: "hostB".into(),
                 role: "owner".into(),
-                routes: vec!["tcp://10.0.0.2:7443".into()],
-                last_route: Some("tcp://10.0.0.2:7443".into()),
-                addresses: Vec::new(),
-                offered: Vec::new(),
-                paired_at: at,
+                number: 1,
+                at: 100,
+                source: RouteSource::Ticket,
+                routes: Vec::new(),
+                reached: None,
             },
-            approvals: Vec::new(),
-            expires_at: at + 900,
-            at,
+            expires_at: 1_000,
             relay,
         }
     }
@@ -2707,80 +2002,28 @@ mod tests {
     fn relay_part() -> CompletionRelay {
         CompletionRelay {
             routes: vec!["relay://relay.example:443/AAAA/BBBB".into()],
-            destinations: vec!["relay://relay.example:443".into()],
             join_tag: Some("5ea1ed".into()),
             tag_expires_at: 1_700_000_600,
-            pairing: 1_700_000_000,
         }
     }
 
-    /// A completion record as a helper from before the relay part writes
-    /// and reads it.
-    #[derive(Serialize, Deserialize)]
-    struct CompletionBefore {
-        ticket_hash: String,
-        host_identity: String,
-        outcome: String,
-        peer: PeerRecord,
-        approvals: Vec<Approval>,
-        expires_at: u64,
-        at: u64,
-    }
-
+    /// The file carries its version, and one of another version is never
+    /// read as this one.
     #[test]
-    fn a_completion_record_keeps_its_relay_part_through_a_save() {
+    fn a_completion_record_is_versioned_and_keeps_its_relay_part() {
         let dir = temp_dir("done-relay");
         let store = CompletionStore::in_dir(&dir);
-        let record = completion(5, "ab", 1_700_000_000, Some(relay_part()));
+        let record = completion(5, "ab", Some(relay_part()));
         store.save(&record).unwrap();
         assert_eq!(store.load(&[5; 32]).unwrap(), Some(record));
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_completion_record_from_before_the_relay_part_still_loads() {
-        let dir = temp_dir("done-old");
-        let store = CompletionStore::in_dir(&dir);
-        let record = completion(6, "ab", 1_700_000_000, None);
-        let old = CompletionBefore {
-            ticket_hash: record.ticket_hash.clone(),
-            host_identity: record.host_identity.clone(),
-            outcome: record.outcome.clone(),
-            peer: record.peer.clone(),
-            approvals: Vec::new(),
-            expires_at: record.expires_at,
-            at: record.at,
-        };
-        fs::create_dir_all(dir.join("joins")).unwrap();
-        fs::write(store.path(&[6; 32]), serde_json::to_vec(&old).unwrap()).unwrap();
-        assert_eq!(store.load(&[6; 32]).unwrap(), Some(record));
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_helper_from_before_reads_a_record_with_the_relay_part() {
-        let dir = temp_dir("done-new");
-        let store = CompletionStore::in_dir(&dir);
-        let record = completion(7, "ab", 1_700_000_000, Some(relay_part()));
-        store.save(&record).unwrap();
-        let bytes = fs::read(store.path(&[7; 32])).unwrap();
-        let old: CompletionBefore = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(old.peer, record.peer);
-        assert_eq!((old.at, old.expires_at), (record.at, record.expires_at));
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_record_with_no_relay_part_is_written_as_before() {
-        let dir = temp_dir("done-same");
-        let store = CompletionStore::in_dir(&dir);
-        store
-            .save(&completion(8, "ab", 1_700_000_000, None))
-            .unwrap();
-        let bytes = fs::read(store.path(&[8; 32])).unwrap();
-        let fields: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_slice(&bytes).unwrap();
-        assert!(!fields.contains_key("relay"), "{fields:?}");
+        let path = store.path(&[5; 32]);
+        let mut file: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(file["version"], COMPLETION_VERSION);
+        file["version"] = 99.into();
+        fs::write(&path, file.to_string()).unwrap();
+        assert!(store.load(&[5; 32]).is_err());
+        assert!(store.list().unwrap().is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2789,41 +2032,13 @@ mod tests {
         let dir = temp_dir("done-sync");
         let store = CompletionStore::in_dir(&dir);
         store
-            .save(&completion(1, "ab", 100, Some(relay_part())))
+            .save(&completion(1, "ab", Some(relay_part())))
             .unwrap();
-        let peers = PeerStore::in_dir(&dir);
+        let peers = PeerStateStore::in_dir(&dir);
         let held = peers.lock().unwrap();
         crate::private::faults::fail_syncs(&dir.join("joins"), 1);
         assert!(store.remove_naming(&held, "ab").is_err());
         drop(held);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_disallowed_destination_leaves_only_that_hosts_records() {
-        let dir = temp_dir("done-disallow");
-        let store = CompletionStore::in_dir(&dir);
-        let destination = "relay://relay.example:443";
-        let approval = |host: &str| Approval {
-            identity: host.into(),
-            destination: destination.into(),
-            source: "ticket".into(),
-            at: 100,
-        };
-        let mut mine = completion(1, "ab", 100, Some(relay_part()));
-        mine.approvals = vec![approval("ab")];
-        let mut other = completion(2, "cd", 100, Some(relay_part()));
-        other.approvals = vec![approval("cd")];
-        store.save(&mine).unwrap();
-        store.save(&other).unwrap();
-        let peers = PeerStore::in_dir(&dir);
-        let held = peers.lock().unwrap();
-        store.drop_destination(&held, "ab", destination).unwrap();
-        drop(held);
-        let mine = store.load(&[1; 32]).unwrap().unwrap();
-        assert!(mine.approvals.is_empty());
-        assert!(mine.relay.unwrap().destinations.is_empty());
-        assert_eq!(store.load(&[2; 32]).unwrap(), Some(other));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

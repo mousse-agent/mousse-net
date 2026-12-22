@@ -71,10 +71,11 @@ use crate::conn::{
 use crate::endpoint::Endpoint;
 use crate::error::NetError;
 use crate::limits::{ms, Limits};
+use crate::peer_state::{GrantSeen, Sources};
 use crate::pipe::Pipe;
 use crate::preauth::{ListenerKind, PreAuth, PreAuthFull, PreAuthSlot, PreAuthStats, SourceKey};
 use crate::rng::os_rng;
-use crate::store::{EnrollmentSaveError, GrantStore, PendingEnrollment};
+use crate::store::{hex, EnrollmentSaveError, GrantStore, PendingEnrollment};
 use crate::tls::{self, TlsPolicy};
 use crate::SharedSigner;
 
@@ -3330,94 +3331,70 @@ where
         }
     }
 
-    /// Change the ways of grant `grant` in place, if its revision is still
-    /// `expected_revision`. Returns the grant as it is now and whether it
-    /// changed; the same ways at the current revision change nothing. A
-    /// Plus phone's account choice, or an automatic computer link's stored
-    /// ways, change with it.
-    ///
-    /// The check, the save and admission run under one lock, and the edit
-    /// is saved before it takes effect: only then are the grant's
-    /// connections on a way taken away closed with `ROUTE_NOT_ALLOWED`
-    /// ([`HostEvent::ChannelsClosed`]); its other connections, other
-    /// devices and every listener stay. A save that failed with the old
-    /// table in place changes nothing. A save whose outcome is unknown
-    /// keeps the edit in memory, closes the grant's connections and serves
-    /// the grant under neither set until the stored table is read back or
-    /// saved again ([`HostEvent::RoleChanged`] says when), as a role edit
-    /// does. Refused while the admission fence is set.
-    pub fn set_ways(
-        &self,
-        grant: GrantId,
-        expected_revision: u64,
-        ways: WaySet,
-    ) -> Result<(Grant, bool), RoleEditError> {
+    /// The one list of ways of the device `identity`, from its durable
+    /// record: every grant it holds here, now and later, takes exactly
+    /// these ([`GrantTable::set_peer_ways`]). `None`: each grant is on the
+    /// ways it was made with. Only the device's connections on a way no
+    /// longer listed close, with `ROUTE_NOT_ALLOWED`
+    /// ([`HostEvent::ChannelsClosed`]). The caller keeps the list and gives
+    /// it again after a restart, before the host serves anything.
+    pub fn set_peer_ways(&self, identity: &IdentityPublicKey, ways: Option<WaySet>) {
+        let mut inner = lock(&self.shared);
+        if inner.grants.peer_ways(identity) == ways {
+            return;
+        }
+        let events = inner.grants.set_peer_ways(identity, ways);
+        inner.apply_grant_events(events);
+        inner.bump_grants();
+    }
+
+    /// The device's one list of ways, if it has one here.
+    pub fn peer_ways(&self, identity: &IdentityPublicKey) -> Option<WaySet> {
+        lock(&self.shared).grants.peer_ways(identity)
+    }
+
+    /// Every device with a list of ways here.
+    pub fn peers_with_ways(&self) -> Vec<IdentityPublicKey> {
+        lock(&self.shared)
+            .grants
+            .peers_with_ways()
+            .copied()
+            .collect()
+    }
+
+    /// What links devices to this computer besides its own pairings, read
+    /// in one step: the live grants from pairings, the devices the account
+    /// links now, and the blocked ones. A grant of a pairing still under
+    /// way (Pair with IP) is not one yet. The device records are brought
+    /// in line with it ([`crate::peer_state::PeerStateLock::settle`]).
+    pub fn link_sources(&self) -> Sources {
+        let inner = lock(&self.shared);
         let now = self.shared.clock.now();
-        let mut guard = lock(&self.shared);
-        let inner = &mut *guard;
-        if !inner.serving() {
-            return Err(RoleEditError::NotServing);
-        }
-        if inner.paused {
-            return Err(RoleEditError::Paused);
-        }
-        if inner.is_suspended(grant) {
-            inner.persist().map_err(RoleEditError::Unsettled)?;
-        }
-        let mut table = inner.grants.clone();
-        let edit = table
-            .set_ways(grant, expected_revision, ways, now)
-            .map_err(|e| match e {
-                GrantError::UnknownGrant => RoleEditError::NoGrant,
-                GrantError::RevisionConflict => RoleEditError::RevisionConflict,
-                other => RoleEditError::Refused(other.to_string()),
-            })?;
-        let current = |table: &GrantTable| table.get(grant).cloned().ok_or(RoleEditError::NoGrant);
-        if !edit.changed {
-            return Ok((current(&inner.grants)?, false));
-        }
-        let saved = match &inner.store {
-            Some(store) => store.save_checked(&table),
-            None => Ok(()),
+        let mut out = Sources {
+            account_known: inner.grants.account_members(now).is_some(),
+            denied: inner
+                .grants
+                .denials()
+                .map(|d| hex(d.identity.as_bytes()))
+                .collect(),
+            ..Sources::default()
         };
-        match saved {
-            Ok(()) => {
-                inner.grants = table;
-                inner.unsaved = false;
-                inner.apply_grant_events(edit.events);
-                inner.bump_grants();
-                inner.settle_roles();
-                Ok((current(&inner.grants)?, true))
-            }
-            Err(failure) if !failure.in_place => {
-                let _ = inner
-                    .events
-                    .send(HostEvent::StoreFailed(failure.error.to_string()));
-                Err(RoleEditError::NotSaved(failure.error))
-            }
-            Err(failure) => {
-                let _ = inner
-                    .events
-                    .send(HostEvent::StoreFailed(failure.error.to_string()));
-                inner.grants = table;
-                inner.unsaved = true;
-                inner.suspended.insert(grant);
-                inner.apply_grant_events(edit.events);
-                let bound: Vec<ConnectionId> = inner
-                    .gates
-                    .iter()
-                    .filter(
-                        |(_, g)| matches!(g.state(), GateState::Live { grant: b } if *b == grant),
-                    )
-                    .map(|(c, _)| *c)
-                    .collect();
-                for conn in &bound {
-                    inner.close_conn(*conn, ErrorCode::InternalError);
+        for grant in inner.grants.grants().filter(|g| g.is_live(now)) {
+            let identity = hex(grant.identity.as_bytes());
+            match grant.source {
+                GrantSource::Local => out.grants.push(GrantSeen {
+                    identity,
+                    grant: grant.id.0,
+                    name: grant.name.clone(),
+                    ways: grant.enrolled_ways,
+                }),
+                GrantSource::Account { .. } => {
+                    out.account
+                        .push((identity, grant.name.clone(), grant.enrolled_ways));
                 }
-                inner.bump_grants();
-                Err(RoleEditError::Unsettled(failure.error))
             }
         }
+        out
     }
 
     /// Save the grant table now. A failure is reported as
@@ -4191,7 +4168,6 @@ mod tests {
                 account: s.account,
                 endpoint: s.endpoint,
                 role: Role::owner(),
-                ways: Some(mousse_net_core::route_select::WaySet::ACCOUNT_PHONE),
                 chosen_at: host.shared.clock.now(),
                 via: None,
                 intent: None,

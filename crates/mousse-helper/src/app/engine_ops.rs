@@ -570,7 +570,7 @@ fn avatar_part(map: &Map<String, Value>) -> Result<AvatarPart, Refusal> {
 
 /// Whether a stored role is `owner`.
 pub fn is_owner(stored: &str) -> bool {
-    super::pairing::role_text(stored) == mousse_net_core::grants::Role::OWNER
+    stored == mousse_net_core::grants::Role::OWNER
 }
 
 #[cfg(test)]

@@ -29,13 +29,18 @@ replaces every separate flap memory.
 
 - A Plus computer (reached through the Mousse ID account) gets LAN, direct
   QUIC and its managed relay.
-- Every other link (QR, tunnel, Tailscale) gets LAN.
-- Anything else exists only once the person adds it. On the helper that is
-  `peer.addresses.set` (an approval), `peer.relay.allow`, or `"quic"` in
-  `peer.addresses.set`; on the phone, Enable on a listed route.
+- Every other link (QR, tunnel, Tailscale) gets LAN and the route it paired
+  over. On the helper it also gets the relays the device names, and direct
+  QUIC through them ([`device-record.md`](device-record.md)).
+- Anything else exists only once the person adds it: `peer.route.add` or
+  `peer.route.use_offered` on the helper, Enable on a listed route on the
+  phone.
 - `peer.route.remove` (helper) and Remove (phone) leave a tombstone: no new
-  manifest, pairing, learned address, browse result or restart brings that
-  route back. Setting it again is the only way back.
+  manifest, learned address, browse result or restart brings that route
+  back. On the helper, adding it again or a new pairing that goes over it
+  does.
+- The device's ways (`peer.set_ways`) come on top: a way that is off is not
+  dialled, whatever routes there are.
 
 Direct QUIC is punched through a live relayed session, which is how both
 ends learn their public addresses. An added QUIC route therefore needs a
@@ -79,17 +84,16 @@ The helper advertises the `path-choice` app-channel feature. The desktop
 keeps the pairing that requested activation associated with the returned
 connection number.
 
-- `path.try {identity, way, address?, destination?, activate}`. Use
-  `way: "lan"` for same-network discovery or an exact approved LAN address,
-  `way: "direct"` with a canonical approved address, or `way: "relay"` with
-  an approved relay destination. With `activate: false`, the reply contains
-  `{route, ms}`. The helper measures an authorized session on a separate
-  caller and closes it after measurement. With `activate: true`, the helper
-  saves the preference and the reply also contains `conn` on success.
-- `path.preference {identity}` returns `{preference}`. Pass a route target
-  as `preference` to set it, or pass `null` to clear it. The preference
-  belongs to this profile and peer identity. It survives a helper restart
-  or a failed path.
+- `path.try {identity, destination}` measures one route of the device and
+  stores nothing: `{destination, route, ms}`. The session is a separate one
+  and closes after the measurement.
+- `peer.route.choose {identity, destination}` tries the route and makes it
+  the preferred one: `{preferred, conn?, route?, ms?}`. `"lan"` as the
+  destination prefers the same network, null goes back to automatic. A
+  route that does not answer can't be chosen, and a choice made while the
+  device's routes changed is `stale_route`. The choice is part of the
+  device's record, so it survives a restart or a failed path. A preferred
+  route the other computer refuses is dropped.
 - Dial and renewal try the preferred route before falling back to the
   automatic order. While a fallback carries traffic, the helper retries
   the preferred route. A replacement becomes current when the desktop

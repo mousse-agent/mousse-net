@@ -625,7 +625,7 @@ impl App {
 
     pub fn hello(&mut self) -> Value {
         let name = self.name.clone();
-        let reply = self.call("hello", json!({"proto": [1, 2], "name": name}));
+        let reply = self.call("hello", json!({"proto": [1, 3], "name": name}));
         self.identity = reply["identity"].as_str().unwrap().to_owned();
         reply
     }
@@ -920,13 +920,83 @@ pub fn grant_row(a: &mut App, identity: &str) -> Value {
         .unwrap_or_else(|| panic!("no grant of {identity}: {list}"))
 }
 
-/// `a` lets the device `identity` in on `ways` (`grant.set_ways`).
-pub fn set_ways(a: &mut App, identity: &str, ways: &[&str]) -> Value {
-    let row = grant_row(a, identity);
-    a.call(
-        "grant.set_ways",
-        json!({"grant": row["grant"], "expected_revision": row["revision"], "ways": ways}),
+/// `app` uses `ways` with the device `identity`, both ways round
+/// (`peer.set_ways`).
+pub fn set_ways(app: &mut App, identity: &str, ways: &[&str]) -> Value {
+    app.call("peer.set_ways", json!({"identity": identity, "ways": ways}))
+}
+
+/// Ask `app` for `peer.route.add` of `target` to the device `identity`, by
+/// the generations its list shows now. `offline`: also when the device does
+/// not answer there.
+pub fn ask_route(app: &mut App, identity: &str, target: Value, offline: bool) -> Value {
+    static OPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let op = OPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let peer = peer_of(app, identity);
+    app.request(
+        "peer.route.add",
+        json!({
+            "identity": identity,
+            "target": target,
+            "op_id": format!("test-{op}"),
+            "peer_gen": peer["peer_gen"],
+            "route_gen": peer["route_gen"],
+            "allow_offline": offline,
+        }),
     )
+}
+
+/// Add the route `target` to the device `identity`, answering or not.
+pub fn add_route(app: &mut App, identity: &str, target: impl Into<Value>) -> Value {
+    let reply = ask_route(app, identity, target.into(), true);
+    assert!(reply.get("error").is_none(), "peer.route.add: {reply}");
+    reply
+}
+
+/// The routes `app` lists for the device `identity` that are in use.
+pub fn routes_in_use(app: &mut App, identity: &str) -> Vec<Value> {
+    peer_of(app, identity)["routes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["status"] == "active")
+        .cloned()
+        .collect()
+}
+
+/// `app` reaches the device `identity` at the addresses `routes` and at no
+/// other address. Its relays, and direct QUIC through them, stay.
+pub fn set_routes(app: &mut App, identity: &str, routes: &[&str]) {
+    let before = routes_in_use(app, identity);
+    for route in routes {
+        add_route(app, identity, *route);
+    }
+    for route in before {
+        let destination = route["destination"].as_str().unwrap();
+        let by_relay = matches!(route["way"].as_str(), Some("relay" | "quic"));
+        if !by_relay && !routes.contains(&destination) {
+            app.call(
+                "peer.route.remove",
+                json!({"identity": identity, "destination": destination}),
+            );
+        }
+    }
+}
+
+/// Wait until `app` lists the relay `destination` as in use for `identity`.
+pub fn wait_relay_route(app: &mut App, identity: &str, destination: &str) {
+    let start = Instant::now();
+    loop {
+        let routes = routes_in_use(app, identity);
+        if routes.iter().any(|r| r["destination"] == destination) {
+            return;
+        }
+        assert!(
+            start.elapsed() < WAIT,
+            "{destination} is not a relay of {identity}: {routes:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// The inbound connections A announced for `identity`.
@@ -961,7 +1031,7 @@ pub fn pattern(n: usize, seed: u8) -> Vec<u8> {
 
 /// The route a helper listens at (its `hello` reply).
 pub fn route_of(app: &mut App) -> String {
-    let reply = app.call("hello", json!({"proto": [1, 2]}));
+    let reply = app.call("hello", json!({"proto": [1, 3]}));
     reply["routes"][0].as_str().unwrap().to_owned()
 }
 
@@ -990,6 +1060,22 @@ pub fn peer_of(app: &mut App, identity: &str) -> Value {
         .find(|p| p["identity"] == identity)
         .cloned()
         .unwrap_or(Value::Null)
+}
+
+/// [`peer_of`] without what dialling changes on its own.
+pub fn kept_of(app: &mut App, identity: &str) -> Value {
+    let mut peer = peer_of(app, identity);
+    if peer.is_object() {
+        for field in ["dial_state", "last_route", "relay", "version_refusal"] {
+            peer[field] = Value::Null;
+        }
+        for route in peer["routes"].as_array_mut().unwrap() {
+            for field in ["ms", "last_error", "last_good_at"] {
+                route[field] = Value::Null;
+            }
+        }
+    }
+    peer
 }
 
 /// The outbound `conn.up` events for `identity` so far.

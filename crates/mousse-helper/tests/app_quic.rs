@@ -129,10 +129,7 @@ fn setup_full(
         // B finds A at its new route, so A lists B's caller key at the
         // relay and B learns the relay from A's manifest.
         let route = route_of(&mut a);
-        b.call(
-            "peer.addresses.set",
-            json!({"identity": a.identity, "routes": [route]}),
-        );
+        set_routes(&mut b, &a.identity, &[&route]);
     }
     let b_id = b.identity.clone();
     wait_until("A lists B's caller key", || {
@@ -144,10 +141,7 @@ fn setup_full(
             .any(|g| g["identity"] == b_id.as_str() && g["relay"] == "listed")
     });
     b.event("peer.manifest", |m| m["identity"] == a.identity.as_str());
-    b.call(
-        "peer.relay.allow",
-        json!({"identity": a.identity, "destination": relay.destination()}),
-    );
+    wait_relay_route(&mut b, &a.identity, &relay.destination());
     // A again, on a new port: B's stored route stops answering.
     if restart_a {
         a.kill();
@@ -188,10 +182,7 @@ fn setup_full(
     let route = format!("tcp://{}", dead.local_addr().unwrap());
     drop(dead);
     // Direct QUIC is a way the owner adds (the hosts here are not Plus).
-    b.call(
-        "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [route, "quic"]}),
-    );
+    set_routes(&mut b, &a.identity, &[&route, "quic"]);
     let b_log = b.dir.join("helper.log");
     b.kill();
     // The tests read the restarted B's log: lines from the setup (an
@@ -346,16 +337,16 @@ fn changing_route_preference_discards_a_punch_awaiting_publication() {
     let hold = fx.b.dir.join("quic-publish");
     let done = hold.with_extension("done");
     let a_id = fx.a.identity.clone();
-    let manual = json!({"way": "relay", "destination": fx.relay.destination()});
-    let check_edit = |b: &mut App, preference: Value| {
+    let relay = fx.relay.destination();
+    let check_edit = |b: &mut App, choice: Value| {
         wait_until("the won QUIC punch is held before publication", || {
             hold.exists()
         });
         let reply = b.call(
-            "path.preference",
-            json!({"identity": a_id, "preference": preference}),
+            "peer.route.choose",
+            json!({"identity": a_id, "destination": choice}),
         );
-        assert_eq!(reply["preference"], preference, "{reply}");
+        assert_eq!(reply["preferred"], choice, "{reply}");
         std::fs::remove_file(&hold).unwrap();
         wait_until("the held QUIC attempt returned", || done.exists());
 
@@ -370,13 +361,13 @@ fn changing_route_preference_discards_a_punch_awaiting_publication() {
         assert!(reopens.is_empty(), "{reopens:?}");
         std::fs::remove_file(&done).unwrap();
     };
-    check_edit(&mut fx.b, manual);
+    check_edit(&mut fx.b, json!(relay));
 
-    // With a preferred LAN route unavailable, the next climb may punch
-    // in fallback. Clearing that preference must also fence its result.
+    // Without the choice the climb starts again. Changing the choice
+    // during it, also to the one it has, drops its result as well.
     fx.b.call(
-        "path.preference",
-        json!({"identity": a_id, "preference": {"way": "lan"}}),
+        "peer.route.choose",
+        json!({"identity": a_id, "destination": null}),
     );
     check_edit(&mut fx.b, Value::Null);
 }
@@ -528,7 +519,7 @@ fn a_work_grant_without_quic_way_gets_no_punch_and_keeps_relay() {
     });
     let refused = line_with(&log_of(&fx.a), "refused direct QUIC from");
     assert!(
-        refused.contains(": way_off (the peer has no live grant here whose ways include quic)"),
+        refused.contains(": way_off (direct QUIC is turned off for this peer here)"),
         "{refused}"
     );
     assert!(
@@ -708,7 +699,7 @@ fn a_v1_self_hosted_relay_without_lan_backs_off_cleanly() {
 fn hello_grant_roles(app: &mut App, name: &str) {
     let reply = app.call(
         "hello",
-        json!({"proto": [1, 2], "name": name, "features": ["grant-roles"]}),
+        json!({"proto": [1, 3], "name": name, "features": ["grant-roles"]}),
     );
     assert!(reply.get("error").is_none(), "hello: {reply}");
     app.identity = reply["identity"].as_str().unwrap().to_owned();
@@ -789,10 +780,7 @@ fn setup_self_hosted_raw(
             .any(|g| g["identity"] == b_id.as_str() && g["relay"] == "listed")
     });
     b.event("peer.manifest", |m| m["identity"] == a.identity.as_str());
-    b.call(
-        "peer.relay.allow",
-        json!({"identity": a.identity, "destination": relay.destination()}),
-    );
+    wait_relay_route(&mut b, &a.identity, &relay.destination());
     a.kill();
     let a_ifaces = a_end.dir.join("ifaces");
     let mut a_raw = a_raw.to_vec();
@@ -813,14 +801,11 @@ fn setup_self_hosted_raw(
     let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let route = format!("tcp://{}", dead.local_addr().unwrap());
     drop(dead);
-    let mut routes = vec![route];
+    let mut routes = vec![route.as_str()];
     if manual_quic {
-        routes.push("quic".into());
+        routes.push("quic");
     }
-    b.call(
-        "peer.addresses.set",
-        json!({"identity": a.identity, "routes": routes}),
-    );
+    set_routes(&mut b, &a.identity, &routes);
     if remove_quic {
         let removed = b.call(
             "peer.route.remove",
@@ -867,6 +852,7 @@ fn a_host_that_removed_quic_route_refuses_inbound_punch() {
     pair_as(&mut a, &mut b, Some("work"));
     pair_as(&mut b, &mut a, Some("work"));
     set_ways(&mut a, &b.identity.clone(), &["lan", "quic", "relay"]);
+    set_ways(&mut b, &a.identity.clone(), &["lan", "quic", "relay"]);
     let b_id = b.identity.clone();
     wait_until("A lists B's caller key", || {
         let list = a.call("grants.list", json!({}));
@@ -877,10 +863,7 @@ fn a_host_that_removed_quic_route_refuses_inbound_punch() {
             .any(|g| g["identity"] == b_id.as_str() && g["relay"] == "listed")
     });
     b.event("peer.manifest", |m| m["identity"] == a.identity.as_str());
-    b.call(
-        "peer.relay.allow",
-        json!({"identity": a.identity, "destination": relay.destination()}),
-    );
+    wait_relay_route(&mut b, &a.identity, &relay.destination());
     // Remove quic://direct on A (the host) for B (the caller).
     let removed = a.call(
         "peer.route.remove",
@@ -902,10 +885,7 @@ fn a_host_that_removed_quic_route_refuses_inbound_punch() {
     let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let route = format!("tcp://{}", dead.local_addr().unwrap());
     drop(dead);
-    b.call(
-        "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [route]}),
-    );
+    set_routes(&mut b, &a.identity, &[&route]);
     b.kill();
     b = b_end.app("peerB", &env);
     hello_grant_roles(&mut b, "peerB");
@@ -1087,6 +1067,7 @@ fn a_route_removed_while_a_punch_is_claimed_publishes_no_quic_path() {
     pair_as(&mut a, &mut b, Some("work"));
     pair_as(&mut b, &mut a, Some("work"));
     set_ways(&mut a, &b.identity.clone(), &["lan", "quic", "relay"]);
+    set_ways(&mut b, &a.identity.clone(), &["lan", "quic", "relay"]);
     let b_id = b.identity.clone();
     wait_until("A lists B's caller key", || {
         let list = a.call("grants.list", json!({}));
@@ -1097,17 +1078,11 @@ fn a_route_removed_while_a_punch_is_claimed_publishes_no_quic_path() {
             .any(|g| g["identity"] == b_id.as_str() && g["relay"] == "listed")
     });
     b.event("peer.manifest", |m| m["identity"] == a.identity.as_str());
-    b.call(
-        "peer.relay.allow",
-        json!({"identity": a.identity, "destination": relay.destination()}),
-    );
+    wait_relay_route(&mut b, &a.identity, &relay.destination());
     let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let route = format!("tcp://{}", dead.local_addr().unwrap());
     drop(dead);
-    b.call(
-        "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [route]}),
-    );
+    set_routes(&mut b, &a.identity, &[&route]);
     b.kill();
     // A again, on a new port, holding each won QUIC path before it is
     // published.
@@ -1161,7 +1136,7 @@ fn a_route_removed_while_a_punch_is_claimed_publishes_no_quic_path() {
 /// refused as `route_removed` and no QUIC path comes up. Fails if the QUIC
 /// policy is updated only after every write succeeded.
 #[test]
-fn a_saved_quic_removal_holds_when_a_later_write_fails() {
+fn a_quic_removal_that_could_not_be_saved_changes_nothing() {
     let env = {
         let mut e = FAST.to_vec();
         e.push(("QUIC", "1"));
@@ -1179,6 +1154,7 @@ fn a_saved_quic_removal_holds_when_a_later_write_fails() {
     pair_as(&mut a, &mut b, Some("work"));
     pair_as(&mut b, &mut a, Some("work"));
     set_ways(&mut a, &b.identity.clone(), &["lan", "quic", "relay"]);
+    set_ways(&mut b, &a.identity.clone(), &["lan", "quic", "relay"]);
     let b_id = b.identity.clone();
     wait_until("A lists B's caller key", || {
         let list = a.call("grants.list", json!({}));
@@ -1189,17 +1165,11 @@ fn a_saved_quic_removal_holds_when_a_later_write_fails() {
             .any(|g| g["identity"] == b_id.as_str() && g["relay"] == "listed")
     });
     b.event("peer.manifest", |m| m["identity"] == a.identity.as_str());
-    b.call(
-        "peer.relay.allow",
-        json!({"identity": a.identity, "destination": relay.destination()}),
-    );
+    wait_relay_route(&mut b, &a.identity, &relay.destination());
     let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let route = format!("tcp://{}", dead.local_addr().unwrap());
     drop(dead);
-    b.call(
-        "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [route]}),
-    );
+    set_routes(&mut b, &a.identity, &[&route]);
     b.kill();
     let fails = a_end.dir.join("peers-save-fails");
     a.kill();
@@ -1224,7 +1194,22 @@ fn a_saved_quic_removal_holds_when_a_later_write_fails() {
         json!({"identity": b.identity, "destination": "quic://direct"}),
     );
     assert_eq!(removed["error"], "store_failed", "{removed}");
+    let quic = |app: &mut App, id: &str| {
+        let peer = peer_of(app, id);
+        let rows = peer["routes"].as_array().unwrap().clone();
+        rows.into_iter()
+            .find(|r| r["destination"] == "quic://direct")
+            .map_or(json!("active"), |r| r["status"].clone())
+    };
+    assert_eq!(quic(&mut a, &b.identity.clone()), "active");
+    // Once it can be saved it holds, and B stays on the relay.
     std::fs::remove_file(&fails).unwrap();
+    let removed = a.call(
+        "peer.route.remove",
+        json!({"identity": b.identity, "destination": "quic://direct"}),
+    );
+    assert_eq!(removed["removed"], true, "{removed}");
+    assert_eq!(quic(&mut a, &b.identity.clone()), "removed");
     b = b_end.app("peerB", &env);
     hello_grant_roles(&mut b, "peerB");
     let relayed = nth_up(&b, 0);
@@ -1247,108 +1232,6 @@ fn a_saved_quic_removal_holds_when_a_later_write_fails() {
         "interactive",
         b"still relayed",
     );
-}
-
-/// `ssh.forget` changes A's approvals (B has the forgotten SSH address)
-/// and is paused between loading them and saving its change. A
-/// `quic://direct` removal for B is asked for in that gap. Whatever order
-/// they end in, the saved removal holds: B's later punch is refused as
-/// `route_removed`. Fails if the forget can apply the approvals it loaded
-/// before the removal after the removal applied its own.
-#[test]
-fn an_older_approvals_snapshot_never_undoes_a_quic_removal() {
-    let env = {
-        let mut e = FAST.to_vec();
-        e.push(("QUIC", "1"));
-        e
-    };
-    let relay = Relay::start_udp();
-    let a_end = Endpoint::init("qsfa");
-    let b_end = Endpoint::init("qsfb");
-    let mut a = a_end.app("hostA", &env);
-    hello_grant_roles(&mut a, "hostA");
-    let enrolled = a.call("relay.enroll", json!({"link": relay.link()}));
-    assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
-    let mut b = b_end.app("peerB", &env);
-    hello_grant_roles(&mut b, "peerB");
-    pair_as(&mut a, &mut b, Some("work"));
-    pair_as(&mut b, &mut a, Some("work"));
-    set_ways(&mut a, &b.identity.clone(), &["lan", "quic", "relay"]);
-    let b_id = b.identity.clone();
-    wait_until("A lists B's caller key", || {
-        let list = a.call("grants.list", json!({}));
-        list["grants"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|g| g["identity"] == b_id.as_str() && g["relay"] == "listed")
-    });
-    b.event("peer.manifest", |m| m["identity"] == a.identity.as_str());
-    b.call(
-        "peer.relay.allow",
-        json!({"identity": a.identity, "destination": relay.destination()}),
-    );
-    // B is one of the peers an `ssh.forget` of this route touches on A.
-    let route_id = "0123456789abcdef01234567";
-    let ssh = format!("ssh://mousse-{route_id}");
-    let set = a.call(
-        "peer.addresses.set",
-        json!({"identity": b.identity, "routes": [ssh]}),
-    );
-    assert!(set.get("error").is_none(), "{set}");
-    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let route = format!("tcp://{}", dead.local_addr().unwrap());
-    drop(dead);
-    b.call(
-        "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [route]}),
-    );
-    b.kill();
-    let held = a_end.dir.join("ssh-forget-approvals");
-    let hold = format!("ssh-forget-approvals={}", held.display());
-    a.kill();
-    a = a_end.app_raw(
-        "hostA",
-        &env,
-        0,
-        &[("MOUSSE_HELPER_TEST_HOLD", std::path::Path::new(&hold))],
-    );
-    hello_grant_roles(&mut a, "hostA");
-    wait_until("A registered again", || {
-        let list = a.call("relay.list", json!({}));
-        list["relays"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|r| r["state"] == "registered")
-    });
-    let forget = a.start("ssh.forget", json!({"route_id": route_id}));
-    wait_until("the forget is paused with its approvals loaded", || {
-        held.exists()
-    });
-    let remove = a.start(
-        "peer.route.remove",
-        json!({"identity": b.identity, "destination": "quic://direct"}),
-    );
-    std::thread::sleep(Duration::from_millis(500));
-    std::fs::remove_file(&held).unwrap();
-    let removed = a.reply(remove);
-    assert!(removed.get("error").is_none(), "{removed}");
-    let forgot = a.reply(forget);
-    assert!(forgot.get("error").is_none(), "{forgot}");
-    b = b_end.app("peerB", &env);
-    hello_grant_roles(&mut b, "peerB");
-    let relayed = nth_up(&b, 0);
-    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
-    let why = b.event("path.direct", |m| m["kind"] == "quic");
-    assert_eq!(why["why"], "host_off", "{why}");
-    assert!(b.events("path.reopen").is_empty());
-    assert!(a
-        .events("conn.up")
-        .iter()
-        .all(|m| m["route"]["kind"] != "quic"));
-    let refused = line_with(&log_of(&a), "refused direct QUIC from");
-    assert!(refused.contains(": route_removed ("), "{refused}");
 }
 
 /// A (host) and B (caller), each a peer of the other, B's own routes to A
@@ -1379,6 +1262,7 @@ fn quic_pair(tag: &str, relay_back: bool) -> (QuicPair, u64) {
     pair_as(&mut a, &mut b, Some("work"));
     pair_as(&mut b, &mut a, Some("work"));
     set_ways(&mut a, &b.identity.clone(), &["lan", "quic", "relay"]);
+    set_ways(&mut b, &a.identity.clone(), &["lan", "quic", "relay"]);
     let b_id = b.identity.clone();
     wait_until("A lists B's caller key", || {
         let list = a.call("grants.list", json!({}));
@@ -1389,10 +1273,7 @@ fn quic_pair(tag: &str, relay_back: bool) -> (QuicPair, u64) {
             .any(|g| g["identity"] == b_id.as_str() && g["relay"] == "listed")
     });
     b.event("peer.manifest", |m| m["identity"] == a.identity.as_str());
-    b.call(
-        "peer.relay.allow",
-        json!({"identity": a.identity, "destination": relay.destination()}),
-    );
+    wait_relay_route(&mut b, &a.identity, &relay.destination());
     if relay_back {
         let enrolled = b.call("relay.enroll", json!({"link": relay.link()}));
         assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
@@ -1407,18 +1288,12 @@ fn quic_pair(tag: &str, relay_back: bool) -> (QuicPair, u64) {
                 .any(|g| g["identity"] == a_id.as_str() && g["relay"] == "listed")
         });
         a.event("peer.manifest", |m| m["identity"] == b.identity.as_str());
-        a.call(
-            "peer.relay.allow",
-            json!({"identity": b.identity, "destination": relay.destination()}),
-        );
+        wait_relay_route(&mut a, &b.identity, &relay.destination());
     }
     let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let route = format!("tcp://{}", dead.local_addr().unwrap());
     drop(dead);
-    b.call(
-        "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [route]}),
-    );
+    set_routes(&mut b, &a.identity, &[&route]);
     b.kill();
     a.kill();
     a = a_end.app("hostA", &env);
@@ -1526,11 +1401,7 @@ fn a_quic_path_after_a_re_enable_stays_up() {
     assert!(removed.get("error").is_none(), "{removed}");
     p.b.kill();
     p.a.event("conn.down", |m| m["conn"] == old);
-    let routes = p.a.call(
-        "peer.addresses.set",
-        json!({"identity": p.b.identity, "routes": ["quic"]}),
-    );
-    assert!(routes.get("error").is_none(), "{routes}");
+    set_routes(&mut p.a, &p.b.identity, &["quic"]);
     p.b = p.b_end.app("peerB", &p.env);
     hello_grant_roles(&mut p.b, "peerB");
     let up = p.a.event("conn.up", |m| {

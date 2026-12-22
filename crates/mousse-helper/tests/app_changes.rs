@@ -401,10 +401,7 @@ fn after_a_wake_a_dead_path_is_closed_and_the_host_redialled_at_once() {
 
     // The path dies without closing, and the host is at another address.
     relay.set(FREEZE);
-    b.call(
-        "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [a_route]}),
-    );
+    add_route(&mut b, &a.identity, a_route.as_str());
     // Asleep for 20 s: within the idle timeout, so only the ping finds it.
     b.call("test.clock", json!({"advance_mono_ms": 20_000}));
     let soon = Duration::from_secs(6);
@@ -445,10 +442,7 @@ fn a_dead_path_with_a_call_waiting_closes_as_unresponsive_within_seconds() {
 
     // The path dies without closing; the host is still at its own address.
     relay.set(FREEZE);
-    b.call(
-        "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [a_route]}),
-    );
+    add_route(&mut b, &a.identity, a_route.as_str());
     let start = std::time::Instant::now();
     let call = b.open(old, "mousse.rpc", "interactive");
     b.send(call, b"are you there?", false);

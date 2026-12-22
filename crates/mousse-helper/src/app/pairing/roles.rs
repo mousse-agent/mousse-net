@@ -1,7 +1,8 @@
 //! Grant roles and ways on the app channel (`docs/pairing-flow-design.md`
 //! §8): the role field of `invite.create`, `approval.answer` and
 //! `grant.add`, `grant.set_role`; the ways field of `grant.add` and
-//! `grant.add_connected`, and `grant.set_ways`.
+//! `grant.add_connected`. A device's ways are changed with `peer.set_ways`
+//! ([`super::super::devices`]).
 
 use std::sync::Arc;
 
@@ -10,13 +11,10 @@ use mousse_net_core::route_select::WaySet;
 use mousse_net_io::RoleEditError;
 use serde_json::{json, Map, Value};
 
-use super::super::{cut_role, error, reset_unserved, Shared};
+use super::super::{cut_role, error, Shared};
 
 /// The fields `grant.set_role` takes.
 const SET_ROLE_FIELDS: [&str; 5] = ["op", "id", "grant", "expected_revision", "role"];
-
-/// The fields `grant.set_ways` takes.
-const SET_WAYS_FIELDS: [&str; 5] = ["op", "id", "grant", "expected_revision", "ways"];
 
 /// The optional `ways` field of a request: `Ok(None)` when absent, an
 /// error text when it is not a list of way names (`lan`, `tailnet`,
@@ -34,58 +32,6 @@ pub(super) fn optional_ways(map: &Map<String, Value>) -> Result<Option<WaySet>, 
     WaySet::from_names(names)
         .map(Some)
         .map_err(|e| e.to_string())
-}
-
-/// `grant.set_ways {grant, expected_revision, ways}` → `{grant, ways,
-/// revision, changed}`: the grant's device may come in on these ways only
-/// from now on. Its live connections on a way taken away close with
-/// `route_not_allowed`, and the device's streams on them end before the
-/// reply; its other connections, with every stream on them, other devices
-/// and listeners stay.
-pub(super) fn set_ways(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
-    if let Some(unknown) = map.keys().find(|k| !SET_WAYS_FIELDS.contains(&k.as_str())) {
-        return error(id, "bad_request", format!("unknown field {unknown:?}"));
-    }
-    let (Some(grant), Some(expected)) = (
-        map.get("grant").and_then(Value::as_u64),
-        map.get("expected_revision").and_then(Value::as_u64),
-    ) else {
-        return error(
-            id,
-            "bad_request",
-            "grant.set_ways needs grant and expected_revision",
-        );
-    };
-    let ways = match optional_ways(map) {
-        Ok(Some(ways)) => ways,
-        Ok(None) => return error(id, "bad_request", "grant.set_ways needs ways"),
-        Err(e) => return error(id, "bad_request", e),
-    };
-    if shared.removal.is_paused() {
-        return super::paused(shared, id);
-    }
-    let edited = shared.host.set_ways(GrantId(grant), expected, ways);
-    if matches!(edited, Ok((_, true)) | Err(RoleEditError::Unsettled(_))) {
-        // The peer's streams on the connections the edit closed end before
-        // the reply; those on its other connections stay.
-        reset_unserved(shared);
-    }
-    match edited {
-        Ok((now, changed)) => {
-            if changed {
-                // The relay allow-set follows at once, not at the next check.
-                super::super::relay::refresh_allow(shared);
-            }
-            json!({
-            "re": id,
-            "grant": grant,
-            "ways": now.ways.names(),
-            "revision": now.revision,
-            "changed": changed,
-            })
-        }
-        Err(e) => edit_error(shared, id, e),
-    }
 }
 
 /// The optional `role` field of a request: `Ok(None)` when absent, an

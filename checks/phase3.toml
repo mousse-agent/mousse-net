@@ -326,7 +326,7 @@ steps = "on the relay machine: mousse-check relay-inspect --state <state dir> --
 
 [[check]]
 id = "phase3.relay-routes"
-title = "The app channel's cases over a relay route; bulk on its own outer connection and peer session; removing one caller closes only its circuits, also when the removal is replayed at start; caller keys per pairing; a relay route is dialled only after its destination is approved, per destination; relay-only pairing whose circuit dropped after PAIRED recovers with one grant, and only that grant rides the recovery circuit, also while another invitation is open; disallowing a destination ends the paths through it, bulk included; removing an own relay ends the sessions through it; a caller's pair secret is not in a plain file"
+title = "The app channel's cases over a relay route; bulk on its own outer connection and peer session; removing one caller closes only its circuits, also when the removal is replayed at start; caller keys per pairing; a removed relay is dialled only once it is added again; relay-only pairing whose circuit dropped after PAIRED recovers with one grant, and only that grant rides the recovery circuit, also while another invitation is open; removing a destination ends the paths through it, bulk included; removing an own relay ends the sessions through it; a caller's pair secret is not in a plain file"
 plan = "docs/phase34-design.md §B.5 to §B.8, §B.11, §B.12 and Part F (E-R3)"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
 min_tests = 9
@@ -338,11 +338,8 @@ local = [
 control = [
   { name = "shared-caller-key", breaks = "a device uses one caller key for every host", env = { RUSTFLAGS = '--cfg mousse_control="shared-caller-key"' } },
   { name = "close-all-on-removal", breaks = "a removal empties the allow-set before listing the rest again, closing every caller's circuits", env = { RUSTFLAGS = '--cfg mousse_control="close-all-on-removal"' } },
-  { name = "manifest-unapproved", breaks = "manifest relay routes are dialled without the destination's approval", env = { RUSTFLAGS = '--cfg mousse_control="manifest-unapproved"' } },
-  { name = "blanket-approval", breaks = "one approved relay destination of a host approves every other one", env = { RUSTFLAGS = '--cfg mousse_control="blanket-approval"' } },
   { name = "no-pairing-recovery", breaks = "a consumed relay invitation's tag leaves the allow-set at once", env = { RUSTFLAGS = '--cfg mousse_control="no-pairing-recovery"' } },
   { name = "recovery-makes-grant", breaks = "a join circuit admits a granted identity other than the grant its invitation made", env = { RUSTFLAGS = '--cfg mousse_control="recovery-makes-grant"' } },
-  { name = "disallow-keeps-paths", breaks = "disallowing a relay destination leaves the paths through it up", env = { RUSTFLAGS = '--cfg mousse_control="disallow-keeps-paths"' } },
   { name = "remove-keeps-sessions", breaks = "removing an own relay leaves the sessions through it up", env = { RUSTFLAGS = '--cfg mousse_control="remove-keeps-sessions"' } },
 ]
 
@@ -375,7 +372,6 @@ local = [
 control = [
   { name = "no-overlap", breaks = "a rotation drops the old key and its route at once", env = { RUSTFLAGS = '--cfg mousse_control="no-overlap"' } },
   { name = "stale-manifest-dropped", breaks = "routes of a manifest past its expiry are not dialled", env = { RUSTFLAGS = '--cfg mousse_control="stale-manifest-dropped"' } },
-  { name = "prompt-on-key-change", breaks = "a new relay key or handle at an approved destination needs approval again", env = { RUSTFLAGS = '--cfg mousse_control="prompt-on-key-change"' } },
   { name = "chain-full-ignored", breaks = "the helper keeps a rotation the relay refused as chain_full and sends SUCCESSOR again", env = { RUSTFLAGS = '--cfg mousse_control="chain-full-ignored"' } },
   { name = "relay-overlap-ignored", breaks = "the overlap ignores the shorter one the relay advertises", env = { RUSTFLAGS = '--cfg mousse_control="relay-overlap-ignored"' } },
 ]
@@ -398,7 +394,6 @@ waits = [{ slice = "E-R3 cross", paths = ["crates/mousse-helper/tests/app_relay_
 device_steps = "Mac, from ~/mousse-net-runs-internal/<track> at the build under test, debug profile: cargo build -p mousse-relay; two relays, each mousse-relay --state <dir> init --public <Mac LAN IP>:<port>, then mousse-relay --state <dir> run --listen <Mac LAN IP>:<port>; six links of the first (init prints one, mousse-relay --state <dir> enroll the rest) and one of the second. The Mac only listens; the PC dials. PC: mousse-check config-digest phase3.relay-routes-cross --target pc-to-mac-lan, then cargo test -p mousse-helper --test app_relay_remote -- --ignored --exact routes_cross --nocapture with MOUSSE_RELAY_TEST_LINKS=<the seven links>, MOUSSE_RELAY_TEST_HOST_BUILD=<the Mac build, <commit>+debug> and MOUSSE_RELAY_TEST_RESULT=<file>; it ends PASS phase3.relay-routes-cross or FAIL phase3.relay-routes-cross reason=<word>. Sign the file with mousse-check sign --device-key <key> --config <digest>. Controls: the same with fresh links, the control's RUSTFLAGS on the PC build (its own CARGO_TARGET_DIR) and --control <name> on config-digest; the result names the control and must say FAIL."
 control = [
   { name = "close-all-on-removal", breaks = "a removal closes every caller's circuits", env = { RUSTFLAGS = '--cfg mousse_control="close-all-on-removal"' } },
-  { name = "manifest-unapproved", breaks = "manifest relay routes are dialled without approval", env = { RUSTFLAGS = '--cfg mousse_control="manifest-unapproved"' } },
 ]
 
 [[check]]

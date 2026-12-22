@@ -57,7 +57,7 @@ struct Both {
 
 fn hello(app: &mut App) -> Value {
     let name = app.name.clone();
-    let reply = app.call("hello", json!({"proto": [1, 2], "name": name}));
+    let reply = app.call("hello", json!({"proto": [1, 3], "name": name}));
     app.identity = reply["identity"].as_str().unwrap().to_owned();
     reply
 }
@@ -118,10 +118,10 @@ fn both_ways_hooked(tag: &str, env: &[(&str, &str)], hook: Hook<'_>) -> Both {
     let raw: Vec<(&str, &Path)> = var.iter().map(|(k, v)| (*k, Path::new(v))).collect();
     let mut a = start_raw(&a_end, "hostA", env, 0, &raw);
     let mut b = start(&b_end, "peerB", &[], 0);
-    let a_port = a.call("hello", json!({"proto": [1, 2]}))["port"]
+    let a_port = a.call("hello", json!({"proto": [1, 3]}))["port"]
         .as_u64()
         .unwrap() as u16;
-    let b_port = b.call("hello", json!({"proto": [1, 2]}))["port"]
+    let b_port = b.call("hello", json!({"proto": [1, 3]}))["port"]
         .as_u64()
         .unwrap() as u16;
 
@@ -281,29 +281,31 @@ fn grant_of(app: &mut App, identity: &str) -> Option<Value> {
         .cloned()
 }
 
-fn approvals_for(app: &mut App, identity: &str) -> Value {
-    app.call("approvals.list", json!({"identity": identity}))["approvals"].clone()
-}
-
 fn link_status(app: &mut App, link: &Ticket) -> Value {
     app.call("join.status", json!({"ticket_hash": hex(&link.hash())}))
 }
 
 /// What A keeps for calling B: its row (less the route keep connected
 /// notes and B's relay manifest, which B renews; the relay secret is
-/// checked on its own), its approvals and whether the link's completion
-/// record still answers.
-fn outbound_state(both: &mut Both) -> (Value, Value, Value) {
+/// checked on its own) and whether the link's completion record still
+/// answers.
+fn outbound_state(both: &mut Both) -> (Value, Value) {
     let identity = both.b.identity.clone();
     let mut row = peer_of(&mut both.a, &identity);
     if row.is_object() {
         row["last_route"] = Value::Null;
         row["relay"] = Value::Null;
+        // How the peer comes in here is not A's way to it.
+        row["grant"] = Value::Null;
+        row["dial_state"] = Value::Null;
+        for route in row["routes"].as_array_mut().unwrap() {
+            route["last_good_at"] = Value::Null;
+            route["ms"] = Value::Null;
+        }
     }
-    let approvals = approvals_for(&mut both.a, &identity);
     let link = both.link.clone();
     let done = link_status(&mut both.a, &link)["done"].clone();
-    (row, approvals, done)
+    (row, done)
 }
 
 /// A dials B and B serves a call from A on that connection.
@@ -373,8 +375,8 @@ fn revoking_locally_ends_the_peers_use_of_this_computer_and_keeps_its_own() {
     let mut both = both_ways("rl-one", &[]);
     let b_identity = both.b.identity.clone();
     let kept = outbound_state(&mut both);
-    assert!(kept.0.is_object() && kept.2.is_object(), "{kept:?}");
-    assert_eq!(kept.1.as_array().unwrap().len(), 1, "{kept:?}");
+    assert!(kept.0.is_object() && kept.1.is_object(), "{kept:?}");
+    assert!(!routes_in_use(&mut both.a, &b_identity).is_empty());
 
     let reply = both
         .a
@@ -399,7 +401,7 @@ fn revoking_locally_ends_the_peers_use_of_this_computer_and_keeps_its_own() {
         !caller_key_listed(&dir, grant)
     });
 
-    // A's use of B stays: its row, approvals, completion record and relay
+    // A's use of B stays: its row, routes, completion record and relay
     // secrets, and A still calls B.
     assert_eq!(
         outbound_state(&mut both),
@@ -427,17 +429,17 @@ fn revoking_locally_ends_the_peers_use_of_this_computer_and_keeps_its_own() {
 }
 
 /// What `grant.remove` takes on the same pairing, and `grant.revoke_local`
-/// keeps: this computer's approvals and completion record for the peer.
+/// keeps: this computer's completion record for the peer. Its routes to the
+/// peer stay with both.
 #[test]
-fn grant_remove_also_drops_this_computers_approvals_and_completion_record() {
+fn grant_remove_also_drops_this_computers_completion_record() {
     let mut both = both_ways("rl-cmp", &[]);
     let b_identity = both.b.identity.clone();
-    let (row, _, _) = outbound_state(&mut both);
+    let (row, _) = outbound_state(&mut both);
     let reply = both.a.call("grant.remove", json!({"grant": both.grant}));
     assert_eq!(reply["removed"], true, "{reply}");
     assert!(grant_of(&mut both.a, &b_identity).is_none());
-    let (row_after, approvals, done) = outbound_state(&mut both);
-    assert_eq!(approvals, json!([]), "grant.remove kept the approvals");
+    let (row_after, done) = outbound_state(&mut both);
     assert_eq!(done, Value::Null, "grant.remove kept the completion record");
     // The row itself stays with both: neither forgets the peer.
     assert_eq!(row_after, row);
@@ -795,7 +797,7 @@ fn a_crash_before_the_save_keeps_the_peer_out() {
     std::fs::write(both.a_end.dir.join("grants.json"), table).unwrap();
     both.a = start(&both.a_end, "hostA", &[], both.a_port);
     assert_eq!(
-        both.a.call("hello", json!({"proto": [1, 2]}))["paused"],
+        both.a.call("hello", json!({"proto": [1, 3]}))["paused"],
         Value::Null
     );
     assert!(

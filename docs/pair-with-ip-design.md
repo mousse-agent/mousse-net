@@ -639,7 +639,7 @@ What the helper serves; it lists `pair-with-ip` and
   drops its completions too.
 - **The typed address and the address policy.** The typed address is read
   with the route grammar and checked against the address policy as an
-  owner address is (`peer.addresses.set`): the person typed it, so it
+  owner address is (`peer.route.add`): the person typed it, so it
   counts as approved, and it is refused with `bad_address` only where the
   policy never dials (unspecified, multicast, reserved and documentation
   ranges, and loopback outside tests). The same check runs again before

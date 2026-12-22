@@ -137,7 +137,20 @@ fn wait_sequence_above(app: &mut App, host: &str, above: u64) -> u64 {
     }
 }
 
-/// Pair `peer` with `a`, enroll its caller key and allow `a`'s relay.
+/// The relays among the listed `routes`.
+fn relays(routes: &Value) -> Vec<Value> {
+    let of = |r: &&Value| r["way"] == "relay";
+    routes
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(of)
+        .cloned()
+        .collect()
+}
+
+/// Pair `peer` with `a` and enroll its caller key: `peer` then uses `a`'s
+/// relay.
 fn pair_and_allow(a: &mut App, peer: &mut App, relay: &Relay) -> u64 {
     pair_apps(a, peer);
     // The peer comes in through the relay as well as on the LAN.
@@ -145,10 +158,7 @@ fn pair_and_allow(a: &mut App, peer: &mut App, relay: &Relay) -> u64 {
     wait_listed(a, &peer.identity.clone());
     let host = a.identity.clone();
     let seq = wait_sequence_above(peer, &host, 0);
-    peer.call(
-        "peer.relay.allow",
-        json!({"identity": host, "destination": relay.destination()}),
-    );
+    wait_relay_route(peer, &host, &relay.destination());
     seq
 }
 
@@ -170,16 +180,15 @@ pub fn a_manual_rotation_asks_nothing_and_an_offline_caller_comes_back_through_t
     // C is offline through the rotation.
     c.kill();
 
-    let offered = b.events("peer.relay.offered").len();
+    let routes = peer_of(&mut b, &host)["routes"].clone();
     let rotated = rotate(&mut a, &id);
     assert_eq!(rotated["relay"]["new_key_pending"], true, "{rotated}");
     wait_rotated(&mut a);
     relay.wait_live(2);
-    // B, online, gets the new manifest at once and is asked nothing: the
+    // B, online, gets the new manifest at once. Its routes stay: the
     // destination is the same.
     wait_sequence_above(&mut b, &host, seq_b);
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(b.events("peer.relay.offered").len(), offered);
+    assert_eq!(relays(&peer_of(&mut b, &host)["routes"]), relays(&routes));
 
     // A reachable only by relay; both keys register again.
     a.kill();

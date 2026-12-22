@@ -482,6 +482,9 @@ pub async fn run(
         clock.clone(),
         endpoint.dir().to_path_buf(),
     );
+    // A `peers.json` that does not read stops the start: serving without it
+    // would forget what each device may use.
+    engine.peers.store().load().map_err(|e| e.to_string())?;
     // Plus (Phase 4): nothing is fetched before ready; the client starts
     // its background work once attached.
     // Plus judges every signed request and token on its own clock, so the
@@ -836,6 +839,18 @@ pub async fn run(
         tokio::spawn(async move {
             while let Some(event) = engine_events.recv().await {
                 print_line(format!("engine: {event}"));
+            }
+        });
+        // The device records follow the grants here too.
+        engine.peers.end_pending(&removal);
+        engine.peers.settle().map_err(|e| e.to_string())?;
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            let mut grants = engine.host.grants_changed();
+            while grants.changed().await.is_ok() {
+                if let Err(e) = engine.peers.settle() {
+                    print_line(format!("settling the device records failed: {e}"));
+                }
             }
         });
         None

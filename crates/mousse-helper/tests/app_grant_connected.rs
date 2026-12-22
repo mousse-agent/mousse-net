@@ -414,15 +414,16 @@ fn a_denied_identity_is_refused() {
     );
     let mut b = p.b_end.app("peerB", &[]);
     b.hello();
-    let conn = b.wait("B's path to A again", WAIT, |st| {
-        st.messages
-            .iter()
-            .find(|m| {
-                m["ev"] == "conn.up" && m["dir"] == "out" && m["identity"] == a_identity.as_str()
-            })
-            .map(|m| m["conn"].as_u64().unwrap())
-    });
-    let reply = add_connected(&mut b, conn, "owner");
+    // Blocked: B lists A so, dials it no more, and grants it nothing.
+    let peer = peer_of(&mut b, &a_identity);
+    assert_eq!(peer["blocked"], true, "{peer}");
+    assert!(peer["dial_state"].is_null(), "{peer}");
+    let dial = b.request("dial", json!({"identity": a_identity}));
+    assert!(dial.get("error").is_some(), "{dial}");
+    let reply = b.request(
+        "grant.add",
+        json!({"identity": a_identity, "name": "hostA", "ways": ALL_WAYS}),
+    );
     assert_eq!(reply["error"], json!("refused"), "{reply}");
     assert!(
         reply["reason"]

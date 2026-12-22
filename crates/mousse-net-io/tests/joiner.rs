@@ -540,8 +540,7 @@ async fn a_version_refusal_after_a_refused_way_is_reported() {
     drop(pair(&caller, &mut host, "laptop").await);
     let g = host.host.grants()[0].clone();
     host.host
-        .set_ways(g.id, g.revision, WaySet::only(Way::Tailscale))
-        .unwrap();
+        .set_peer_ways(&g.identity, Some(WaySet::only(Way::Tailscale)));
     let (next, task) = next_major_route().await;
     let next = LocalRoute::from_route(next).unwrap();
     let next_port = next.uri().rsplit(':').next().unwrap().to_owned();
@@ -828,8 +827,7 @@ async fn a_route_the_grant_does_not_allow_is_skipped_not_the_host() {
     drop(pair(&caller, &mut host, "laptop").await);
     let g = host.host.grants()[0].clone();
     host.host
-        .set_ways(g.id, g.revision, WaySet::only(Way::Tailscale))
-        .unwrap();
+        .set_peer_ways(&g.identity, Some(WaySet::only(Way::Tailscale)));
     // A second listener of the same host, whose connections come in on the
     // tailnet.
     let tail = tokio::net::TcpListener::bind((LOOPBACK, 0)).await.unwrap();
@@ -886,8 +884,7 @@ async fn a_refused_route_keeps_the_browse_still_running() {
     drop(pair(&caller, &mut host, "laptop").await);
     let g = host.host.grants()[0].clone();
     host.host
-        .set_ways(g.id, g.revision, WaySet::only(Way::Lan))
-        .unwrap();
+        .set_peer_ways(&g.identity, Some(WaySet::only(Way::Lan)));
     // A second listener of the same host, on the tailnet: refused.
     let tail = tokio::net::TcpListener::bind((LOOPBACK, 0)).await.unwrap();
     let tail_addr = tail.local_addr().unwrap();
@@ -920,6 +917,7 @@ async fn a_refused_route_keeps_the_browse_still_running() {
             tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
             vec![browse]
         })),
+        ..Search::default()
     };
     let (conn, reached) = within("search", caller.search(search, host.identity()))
         .await
@@ -943,8 +941,7 @@ async fn a_way_refused_earlier_is_not_dialled_from_the_browse() {
     drop(pair(&caller, &mut host, "laptop").await);
     let g = host.host.grants()[0].clone();
     host.host
-        .set_ways(g.id, g.revision, WaySet::only(Way::Lan))
-        .unwrap();
+        .set_peer_ways(&g.identity, Some(WaySet::only(Way::Lan)));
     // Two tailnet listeners of the same host; the second counts its dials.
     let tailnet_listener = || async {
         let listener = tokio::net::TcpListener::bind((LOOPBACK, 0)).await.unwrap();
@@ -988,6 +985,7 @@ async fn a_way_refused_earlier_is_not_dialled_from_the_browse() {
             tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
             found
         })),
+        ..Search::default()
     };
     let (conn, reached) = within("search", caller.search(search, host.identity()))
         .await
@@ -998,6 +996,69 @@ async fn a_way_refused_earlier_is_not_dialled_from_the_browse() {
         0,
         "a refused way was dialled again"
     );
+    open_echo(&conn).await;
+    host.stop().await;
+}
+
+/// The device's ways count for the dials to it as well: a route of a way
+/// that is off is never dialled, a name that leads only to one neither,
+/// and with every way off nothing is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_way_that_is_off_is_never_dialled() {
+    use mousse_net_core::route_select::{Way, WaySet};
+    use mousse_net_io::caller::Search;
+    use mousse_net_io::pipe::{AddrPolicy, LocalRoute};
+    struct Fixed(std::net::SocketAddr);
+    impl mousse_net_io::pipe::Resolver for Fixed {
+        fn resolve<'a>(&'a self, _: &'a str, _: u16) -> mousse_net_io::pipe::ResolveFuture<'a> {
+            let addr = self.0;
+            Box::pin(async move { Ok(vec![addr]) })
+        }
+    }
+    let mut host = TestHost::start(new_signer()).await;
+    let mut caller = new_caller(new_signer());
+    drop(pair(&caller, &mut host, "laptop").await);
+    // A listener on the tailnet that counts its dials.
+    let tail = std::net::TcpListener::bind((LOOPBACK, 0)).unwrap();
+    tail.set_nonblocking(true).unwrap();
+    let tail_addr = tail.local_addr().unwrap();
+    caller.use_addr_policy(
+        AddrPolicy::debug()
+            .with_class_map(&format!("{}=tailnet", tail_addr.port()))
+            .unwrap(),
+    );
+    caller.use_resolver(Arc::new(Fixed(tail_addr)));
+    let lan = LocalRoute::from_route(host.route()).unwrap();
+    let route = |text: String| LocalRoute::parse(&text).unwrap();
+    let off = vec![
+        route(format!("tcp://{tail_addr}")),
+        route(format!("tcp://mac.example:{}", tail_addr.port())),
+    ];
+    let search = |candidates: Vec<LocalRoute>, ways: WaySet| Search {
+        candidates,
+        ways: Some(ways),
+        ..Search::default()
+    };
+    let lan_only = WaySet::only(Way::Lan);
+    let mut all = off.clone();
+    all.push(lan.clone());
+    let refused = within(
+        "search",
+        caller.search(search(off, lan_only), host.identity()),
+    )
+    .await;
+    assert!(refused.is_err());
+    let none = search(all.clone(), WaySet::EMPTY);
+    let refused = within("search", caller.search(none, host.identity())).await;
+    assert!(refused.is_err());
+    let (conn, reached) = within(
+        "search",
+        caller.search(search(all, lan_only), host.identity()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reached.route, lan);
+    assert!(tail.accept().is_err(), "a way that is off was dialled");
     open_echo(&conn).await;
     host.stop().await;
 }

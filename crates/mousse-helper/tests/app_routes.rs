@@ -1,8 +1,8 @@
 //! E7: user routes (Phase 1b §1). The check cell `phase1b.routes` runs this
 //! file: the route grammar and the allowlist classifier, who may supply
-//! which route and the approvals that record it, resolving a name once and
+//! which route and the record of it, resolving a name once and
 //! dialling the classified address, the bounded tiered search, renewals
-//! and the last working route filtered by approvals, the addresses bound
+//! and the last working route once it is removed, the addresses bound
 //! and advertised, `routes.config` and `routes.test`.
 //!
 //! The engine cases run a `Host` and a `Caller` in this process, with
@@ -675,6 +675,7 @@ async fn a_running_browse_does_not_hold_back_the_tailnet() {
     );
     with_tailnet(&mut caller, &[tail]);
     let search = Search {
+        ways: None,
         candidates: vec![tcp(tail)],
         later: Some(Box::pin(std::future::pending())),
     };
@@ -735,6 +736,7 @@ async fn a_browse_result_fits_when_the_candidates_are_full() {
     with_tailnet(&mut caller, &dead);
     let host = e.addr;
     let search = Search {
+        ways: None,
         candidates: dead.iter().map(|a| tcp(*a)).collect(),
         later: Some(Box::pin(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1328,11 +1330,13 @@ fn port_of(route: &str) -> u16 {
     route.rsplit(':').next().unwrap().parse().unwrap()
 }
 
-fn approvals(app: &mut App, identity: &str) -> Vec<Value> {
-    app.call("approvals.list", json!({"identity": identity}))["approvals"]
-        .as_array()
-        .unwrap()
-        .clone()
+/// The routes in use `app` lists for `identity`: destination and source.
+fn in_use(app: &mut App, identity: &str) -> Vec<(String, String)> {
+    let text = |v: &Value| v.as_str().unwrap().to_owned();
+    routes_in_use(app, identity)
+        .iter()
+        .map(|r| (text(&r["destination"]), text(&r["source"])))
+        .collect()
 }
 
 fn inbound_ups(app: &App, identity: &str) -> usize {
@@ -1343,7 +1347,7 @@ fn inbound_ups(app: &App, identity: &str) -> usize {
 }
 
 /// A ticket's public hint is dialled only after the owner approved it at
-/// Connect, and the approval is then stored with its source.
+/// Connect, and is then the device's route, with its source.
 #[test]
 fn a_tickets_public_hint_is_dialled_only_when_approved() {
     let a_end = Endpoint::init("upa");
@@ -1376,15 +1380,14 @@ fn a_tickets_public_hint_is_dialled_only_when_approved() {
         dialled_route(&up),
         json!({"kind": "tcp", "class": "public"})
     );
-    let stored = approvals(&mut b, &a.identity);
-    assert_eq!(stored.len(), 1, "{stored:?}");
-    assert_eq!(stored[0]["destination"], a_route.as_str());
-    assert_eq!(stored[0]["source"], "ticket");
+    assert_eq!(
+        in_use(&mut b, &a.identity),
+        [(a_route, "ticket".to_owned())]
+    );
 }
 
 /// Of the hints approved at Connect, only the route the pairing completed
-/// over counts as added (stored as a `ticket` approval); the others stay in
-/// the record, listed and off.
+/// over is added; the others are not dialled later.
 #[test]
 fn only_the_route_a_pairing_completed_over_is_added() {
     let a_end = Endpoint::init("pca");
@@ -1412,10 +1415,10 @@ fn only_the_route_a_pairing_completed_over_is_added() {
     );
     let joined = b.reply(join);
     assert!(joined.get("error").is_none(), "{joined}");
-    let stored = approvals(&mut b, &a.identity);
-    assert_eq!(stored.len(), 1, "{stored:?}");
-    assert_eq!(stored[0]["destination"], a_route.as_str());
-    assert_eq!(stored[0]["source"], "ticket");
+    assert_eq!(
+        in_use(&mut b, &a.identity),
+        [(a_route, "ticket".to_owned())]
+    );
 }
 
 /// A ticket's plain `ws` hint is skipped, approved or not: plain ws is the
@@ -1489,19 +1492,34 @@ fn a_peer_never_names_ssh_and_its_offers_are_not_dialled() {
                "offered": [offer, "wss://t.example/mousse-net/1"]}),
     );
     let stored = peer_of(&mut b, &host);
-    assert_eq!(
-        stored["offered"],
-        json!([offer, "wss://t.example:443/mousse-net/1"])
+    let offered: Vec<&Value> = stored["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .inspect(|r| {
+            assert_eq!(
+                (&r["status"], &r["source"]),
+                (&json!("offered"), &json!("pairback_offered")),
+                "{stored}"
+            );
+        })
+        .map(|r| &r["destination"])
+        .collect();
+    assert_eq!(offered.len(), 2, "{stored}");
+    assert!(offered.contains(&&json!(offer)), "{stored}");
+    assert!(
+        offered.contains(&&json!("wss://t.example:443/mousse-net/1")),
+        "{stored}"
     );
     b.event("dial.failed", |m| m["identity"] == host.as_str());
     assert_eq!(dead_taken.load(Ordering::SeqCst), 0, "an offer was dialled");
 }
 
-/// The owner's addresses may be of every kind; each is an `owner`
-/// approval, the ones dropped from the list lose theirs, and the host is
-/// reached over the approved public address.
+/// The owner's routes may be of every kind, are listed with their source,
+/// and the host is reached over the public one. A removed one stays listed
+/// as removed, and `peer.forget` ends them all.
 #[test]
-fn owner_addresses_of_every_kind_are_owner_approvals() {
+fn the_owners_routes_are_of_every_kind() {
     let a_end = Endpoint::init("oaa");
     let b_end = Endpoint::init("oab");
     let mut a = a_end.app("hostA", &[]);
@@ -1511,48 +1529,50 @@ fn owner_addresses_of_every_kind_are_owner_approvals() {
     let mut b = b_end.app("peerB", &[("TEST_CLASS_MAP", &map)]);
     b.hello();
     trust(&mut a, &mut b, &[]);
-    let set = b.call(
-        "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [
-            a_route,
-            "wss://127.0.0.1:9/mousse-net/1",
-            "ws://127.0.0.1:9/mousse-net/1",
-            "ssh://me@Box",
-        ]}),
+    let (wss, ws) = (
+        "wss://127.0.0.1:9/mousse-net/1",
+        "ws://127.0.0.1:9/mousse-net/1",
     );
+    // One that does not answer is stored only when the owner says so.
+    let refused = ask_route(&mut b, &a.identity, json!(wss), false);
+    assert_eq!(refused["can_save_offline"], true, "{refused}");
+    assert!(in_use(&mut b, &a.identity).is_empty());
+    let added = ask_route(&mut b, &a.identity, json!(a_route), false);
     assert_eq!(
-        set["routes"],
-        json!([
-            a_route,
-            "wss://127.0.0.1:9/mousse-net/1",
-            "ws://127.0.0.1:9/mousse-net/1",
-            "ssh://me@box"
-        ])
+        (&added["destination"], &added["way"], &added["already"]),
+        (&json!(a_route), &json!("public"), &json!(false)),
+        "{added}"
     );
-    let stored = approvals(&mut b, &a.identity);
-    assert_eq!(stored.len(), 4, "{stored:?}");
-    assert!(stored.iter().all(|s| s["source"] == "owner"));
+    assert!(added["ms"].is_u64(), "{added}");
+    add_route(&mut b, &a.identity, wss);
+    add_route(&mut b, &a.identity, ws);
+    // An SSH route is set up with its fields, never typed as an address.
+    let ssh = ask_route(&mut b, &a.identity, json!("ssh://me@Box"), true);
+    assert_eq!(ssh["error"], "bad_route", "{ssh}");
+    let mut stored = in_use(&mut b, &a.identity);
+    stored.sort();
+    let mut all = [&a_route, wss, ws].map(|r: &str| (r.to_owned(), "owner".to_owned()));
+    all.sort();
+    assert_eq!(stored, all);
     wait_outbound(&b, &a.identity, 0);
     let up = b.event("conn.up", |m| m["dir"] == "out");
     assert_eq!(
         dialled_route(&up),
         json!({"kind": "tcp", "class": "public"})
     );
-    b.call(
-        "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [a_route]}),
+    set_routes(&mut b, &a.identity, &[&a_route]);
+    assert_eq!(
+        in_use(&mut b, &a.identity),
+        [(a_route.clone(), "owner".to_owned())]
     );
-    let stored = approvals(&mut b, &a.identity);
-    assert_eq!(stored.len(), 1, "{stored:?}");
-    assert_eq!(stored[0]["destination"], a_route.as_str());
     b.call("peer.forget", json!({"identity": a.identity}));
-    assert!(approvals(&mut b, &a.identity).is_empty());
+    assert!(peer_of(&mut b, &a.identity).is_null());
 }
 
-/// A last working route that lost its approval is dropped, and neither the
+/// A last working route that is removed is not kept, and neither the
 /// keeper nor a restart dials it.
 #[test]
-fn a_last_route_that_lost_its_approval_is_not_dialled() {
+fn a_removed_last_route_is_not_dialled() {
     let a_end = Endpoint::init("lra");
     let b_end = Endpoint::init("lrb");
     let mut a = a_end.app("hostA", &[]);
@@ -1567,10 +1587,7 @@ fn a_last_route_that_lost_its_approval_is_not_dialled() {
     let mut b = b_end.app("peerB", &env);
     b.hello();
     trust(&mut a, &mut b, &[]);
-    b.call(
-        "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [a_route]}),
-    );
+    set_routes(&mut b, &a.identity, &[&a_route]);
     wait_outbound(&b, &a.identity, 0);
     assert_eq!(peer_of(&mut b, &a.identity)["last_route"], a_route.as_str());
     let up = b.event("conn.up", |m| m["dir"] == "out");
@@ -1578,10 +1595,7 @@ fn a_last_route_that_lost_its_approval_is_not_dialled() {
         dialled_route(&up),
         json!({"kind": "tcp", "class": "tailnet"})
     );
-    b.call(
-        "peer.addresses.set",
-        json!({"identity": a.identity, "routes": []}),
-    );
+    set_routes(&mut b, &a.identity, &[]);
     assert!(peer_of(&mut b, &a.identity)["last_route"].is_null());
     b.kill();
     let seen = inbound_ups(&a, &b.identity);
@@ -1592,53 +1606,8 @@ fn a_last_route_that_lost_its_approval_is_not_dialled() {
     assert_eq!(
         inbound_ups(&a, &b.identity),
         seen,
-        "dialled without approval"
+        "a removed route was dialled"
     );
-}
-
-/// A store from 1.0 has no `approvals.json`: its stored routes count only
-/// under the automatic rule, so a tailnet route stays undialled.
-#[test]
-fn a_1_0_stores_routes_count_only_under_the_automatic_rule() {
-    let a_end = Endpoint::init("u1a");
-    let b_end = Endpoint::init("u1b");
-    let mut a = a_end.app("hostA", &[]);
-    a.hello();
-    let a_route = route_of(&mut a);
-    let mut b = b_end.app("peerB", &[]);
-    b.hello();
-    let b_identity = b.identity.clone();
-    b.kill();
-    a.call(
-        "grant.add",
-        json!({"identity": b_identity, "name": "peerB", "ways": ALL_WAYS}),
-    );
-    let peers = json!({"version": 1, "peers": [{
-        "name": "hostA",
-        "identity": a.identity,
-        "role": "owner",
-        "routes": [a_route],
-        "last_route": a_route,
-        "paired_at": 1,
-    }]});
-    std::fs::write(
-        b_end.dir.join("peers.json"),
-        serde_json::to_vec(&peers).unwrap(),
-    )
-    .unwrap();
-    let map = format!("{}=tailnet", port_of(&a_route));
-    let mut b = b_end.app("peerB", &[("TEST_CLASS_MAP", &map)]);
-    b.hello();
-    b.event("dial.failed", |m| m["identity"] == a.identity.as_str());
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(inbound_ups(&a, &b_identity), 0, "a 1.0 route was trusted");
-    assert!(approvals(&mut b, &a.identity).is_empty());
-    assert!(!b_end.dir.join("approvals.json").exists());
-    // The same store's private (here: loopback) route is still dialled.
-    b.kill();
-    let mut b = b_end.app("peerB", &[]);
-    b.hello();
-    wait_outbound(&b, &a.identity, 0);
 }
 
 /// `conn.up` names the route on both sides: `tcp` over the LAN class.
@@ -1941,7 +1910,7 @@ fn a_routes_config_list_edit_reaches_the_next_ticket() {
     );
     let ticket = Ticket::from_fragment(invite["uri"].as_str().unwrap()).unwrap();
     assert_eq!(ticket.routes, ["wss://b.example:443/mousse-net/1"]);
-    let hello = b.call("hello", json!({"proto": [1, 2]}));
+    let hello = b.call("hello", json!({"proto": [1, 3]}));
     assert_eq!(hello["routes"], json!(["wss://b.example:443/mousse-net/1"]));
 }
 
@@ -1978,10 +1947,7 @@ fn an_inbound_connection_takes_the_class_of_the_port_it_arrived_on() {
     let mut b = b_end.app("peerB", &[("TEST_CLASS_MAP", &map)]);
     b.hello();
     trust(&mut a, &mut b, &[]);
-    b.call(
-        "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [a_route]}),
-    );
+    set_routes(&mut b, &a.identity, &[&a_route]);
     let out = b.event("conn.up", |m| m["dir"] == "out");
     assert_eq!(
         dialled_route(&out),
@@ -2045,10 +2011,7 @@ fn a_renewed_path_carries_its_route() {
     let mut b = b_end.app_raw("peerB", &[("TEST_CLASS_MAP", &map)], 0, &clock);
     b.hello();
     trust(&mut a, &mut b, &[]);
-    b.call(
-        "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [a_route]}),
-    );
+    set_routes(&mut b, &a.identity, &[&a_route]);
     let a_id = a.identity.clone();
     let first = b.event("conn.up", |m| {
         m["dir"] == "out" && m["identity"] == a_id.as_str()
@@ -2124,10 +2087,7 @@ fn a_renewal_on_the_tailnet_moves_to_the_lan_the_browse_found() {
     );
     b.hello();
     trust(&mut a, &mut b, &[]);
-    b.call(
-        "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [tail]}),
-    );
+    set_routes(&mut b, &a.identity, &[&tail]);
     let a_id = a.identity.clone();
     let first = b.event("conn.up", |m| {
         m["dir"] == "out" && m["identity"] == a_id.as_str()

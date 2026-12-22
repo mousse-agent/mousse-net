@@ -162,7 +162,24 @@ impl WaySet {
         WaySet(self.0 | (1 << (way as u8)))
     }
 
+    /// The ways in either set.
+    pub const fn union(self, other: WaySet) -> WaySet {
+        WaySet(self.0 | other.0)
+    }
+
+    /// The ways in both sets.
+    pub const fn intersect(self, other: WaySet) -> WaySet {
+        WaySet(self.0 & other.0)
+    }
+
+    /// The ways in this set and not in `other`.
+    #[must_use]
+    pub const fn minus(self, other: WaySet) -> WaySet {
+        WaySet(self.0 & !other.0)
+    }
+
     /// The set without `way`.
+    #[must_use]
     pub const fn without(self, way: Way) -> WaySet {
         WaySet(self.0 & !(1 << (way as u8)))
     }

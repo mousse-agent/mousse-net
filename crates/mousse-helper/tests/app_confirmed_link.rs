@@ -31,14 +31,14 @@ fn counting_listener() -> (String, Arc<AtomicUsize>) {
     (format!("tcp://{addr}"), count)
 }
 
-/// `app` on a new endpoint, greeted with protocol 1.2, and the device id its
+/// `app` on a new endpoint, greeted with protocol 1.3, and the device id its
 /// helper gives for its own screen (`hello.device`): exactly 16 lowercase hex
 /// digits, so a person compares the whole id.
 fn start(tag: &str, name: &str) -> (Endpoint, App, String) {
     let end = Endpoint::init(tag);
     let mut app = end.app(name, &[]);
     app.hello();
-    let hello = app.call("hello", json!({"proto": [1, 2]}));
+    let hello = app.call("hello", json!({"proto": [1, 3]}));
     let device = hello["device"].as_str().unwrap_or_default().to_owned();
     assert!(
         device.len() == 16

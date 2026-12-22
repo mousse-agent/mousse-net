@@ -28,7 +28,7 @@ use mousse_net_core::grants::{validate_name, Grant, Role, MAX_NAME_LEN};
 use mousse_net_core::route_select::{Way, WaySet};
 use mousse_net_io::store::identity_from_hex;
 use mousse_net_io::ConnectedGrantError;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 use super::super::{error, lock, Shared};
 use super::roles::{optional_role, optional_ways};
@@ -153,11 +153,5 @@ fn reply(shared: &Shared, id: &Value, mut grant: Grant, asked: Role, already: bo
             let _ = editing.finish().await;
         });
     }
-    json!({
-        "re": id,
-        "grant": grant.id.0,
-        "role": grant.role.as_str(),
-        "ways": grant.ways.names(),
-        "already": already,
-    })
+    super::granted_json(shared, id, &grant, already)
 }

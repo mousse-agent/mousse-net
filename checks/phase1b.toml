@@ -23,7 +23,7 @@ plan = "docs/PLAN.md#phase-1b-user-routes-cli-and-send-link"
 
 [[check]]
 id = "phase1b.routes"
-title = "Route grammar (wss path, loopback-only ws); allowlist classify; approval policy and stored provenance; resolve once and dial the classified address; bounded tiered dial; renewals and last_route filtered by approvals; only selected interfaces bound and served addresses advertised; routes.test"
+title = "Route grammar (wss path, loopback-only ws); allowlist classify; only routes in the device's record are dialled; resolve once and dial the classified address; bounded tiered dial; renewals and last_route filtered by the record; only selected interfaces bound and served addresses advertised; routes.test"
 plan = "docs/phase1b-design.md §1, §2 and §15 (E7)"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
 min_tests = 30
@@ -38,8 +38,6 @@ control = [
   { name = "loopback-routes", breaks = "a release-policy build dials a ticket's loopback hint", env = { RUSTFLAGS = '--cfg mousse_control="loopback-routes"' } },
   { name = "plain-ws-from-ticket", breaks = "a ticket's plain ws hint is dialled", env = { RUSTFLAGS = '--cfg mousse_control="plain-ws-from-ticket"' } },
   { name = "unapproved-public", breaks = "a ticket's public hint is dialled without approval", env = { RUSTFLAGS = '--cfg mousse_control="unapproved-public"' } },
-  { name = "unapproved-last-route", breaks = "last_route and renewals skip the approval filter", env = { RUSTFLAGS = '--cfg mousse_control="unapproved-last-route"' } },
-  { name = "upgrade-trusts-routes", breaks = "a 1.0 store's routes count as approved", env = { RUSTFLAGS = '--cfg mousse_control="upgrade-trusts-routes"' } },
   { name = "resolve-again", breaks = "the pipe resolves the name again instead of dialling the classified address", env = { RUSTFLAGS = '--cfg mousse_control="resolve-again"' } },
   { name = "unlisted-allowed", breaks = "classify treats unlisted ranges as public", env = { RUSTFLAGS = '--cfg mousse_control="unlisted-allowed"' } },
   { name = "stale-renewal-routes", breaks = "renewals dial the remembered list after an edit", env = { RUSTFLAGS = '--cfg mousse_control="stale-renewal-routes"' } },

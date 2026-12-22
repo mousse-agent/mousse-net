@@ -118,7 +118,7 @@ fn hint_entry(
             kind = Some(k);
             (
                 Some("relay"),
-                "approval_required",
+                "automatic",
                 Some(shown_destination(k, &route.relay, &route.endpoint)),
                 None,
                 "unknown",

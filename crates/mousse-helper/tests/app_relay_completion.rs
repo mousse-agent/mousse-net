@@ -1,12 +1,11 @@
 //! What a "Send link" pairing through a relay keeps, over later pairings,
-//! removals, disallows, crashes and failed writes (pairing-flow design §9,
+//! removals, removed relays, crashes and failed writes (pairing-flow design §9,
 //! `pairing-relay-completion`).
 //!
 //! Each pairing with a host takes a number that only grows, kept on the
 //! host's relay entry: a completion record of an older pairing, or of one
 //! that ended with a removal of the host's grant, restores no tag over a
-//! newer one. A destination the owner disallowed is not approved again by
-//! a replay. The way back through the relay is the caller key first, then
+//! newer one. A relay the owner removed is not brought back by a replay. The way back through the relay is the caller key first, then
 //! the ticket's tag, so a crash once the host answered `mousse-keys`, or a
 //! pair secret from an earlier pairing, strands nothing.
 
@@ -82,11 +81,11 @@ fn host_removes(host: &mut RelayHost, a_identity: &str) {
     assert_eq!(removed["removed"], true, "{removed}");
 }
 
-fn approved_here(a: &App, host: &RelayHost) -> bool {
-    let b_id = host.b.identity.as_str();
-    relay_link::approvals(&a.dir)
+/// Whether A lists the host's relay as a route in use.
+fn relay_in_use(a: &mut App, host: &RelayHost) -> bool {
+    routes_in_use(a, &host.b.identity)
         .iter()
-        .any(|x| x["identity"] == b_id && x["destination"] == host.destination())
+        .any(|r| r["destination"] == host.destination())
 }
 
 /// The ticket's relay hint.
@@ -158,35 +157,35 @@ fn an_older_pairings_record_leaves_the_newer_acknowledged_pairings_tag() {
 }
 
 // ---------------------------------------------------------------------------
-// G: a disallow outlasts a replay
+// G: a removed relay outlasts a replay
 
 #[test]
-fn a_disallowed_relay_is_not_approved_again_by_a_replay() {
+fn a_removed_relay_is_not_used_again_by_a_replay() {
     let mut host = RelayHost::start("rc-disallow");
     let a_end = Endpoint::init("rc-disallow-a");
     let link = host.join_crashing(&a_end, "link-done-saved");
     let mut a = host.joiner(&a_end, &[], &[]);
     let b_id = host.b.identity.clone();
     relay_link::status(&mut a, &link);
-    assert!(approved_here(&a, &host), "the replay approved nothing");
+    assert!(relay_in_use(&mut a, &host), "the replay named no relay");
     a.call(
-        "peer.relay.disallow",
+        "peer.route.remove",
         json!({"identity": b_id, "destination": host.destination()}),
     );
-    assert!(!approved_here(&a, &host), "the disallow kept the approval");
+    assert!(!relay_in_use(&mut a, &host), "the relay is still in use");
     let s = relay_link::status(&mut a, &link);
     assert_eq!(s["done"]["identity"], b_id.as_str(), "{s}");
     assert!(
-        !approved_here(&a, &host),
-        "a replay approved a disallowed relay again"
+        !relay_in_use(&mut a, &host),
+        "a replay brought a removed relay back"
     );
-    // Restarted, the record still approves nothing.
+    // Restarted, the record still brings nothing back.
     drop(a);
     let mut a = host.joiner(&a_end, &[], &[]);
     relay_link::status(&mut a, &link);
     assert!(
-        !approved_here(&a, &host),
-        "a replay after a restart approved a disallowed relay again"
+        !relay_in_use(&mut a, &host),
+        "a replay after a restart brought a removed relay back"
     );
 }
 
@@ -225,60 +224,55 @@ fn a_grant_removal_while_a_relay_link_join_has_paired_stores_nothing() {
     );
     assert!(!record_path(&a_end, &link).exists(), "a record was kept");
     assert_eq!(peer_of(&mut a, &b_id), Value::Null);
-    assert!(!approved_here(&a, &host), "the relay was approved");
+    assert!(!relay_in_use(&mut a, &host), "the relay is in use");
     let entry = relay_link::relay_peer(&a.dir, &b_id);
     assert!(entry["join_tag"].is_null(), "a tag was kept: {entry}");
     let s = relay_link::status(&mut a, &link);
     assert_eq!(s["done"], Value::Null, "{s}");
 }
 
-/// The record of a host whose grant was removed could not be deleted: a
-/// replay of it restores none of its relay writes. Unix: the delete is
-/// made to fail with the folder's permissions.
+/// A removal whose last writes fail (the finished join's record stays) is
+/// still a removal: the device is gone from the list at once, a replay of
+/// the join brings nothing of it back, and the next start finishes it.
 #[cfg(unix)]
 #[test]
-fn a_record_a_grant_removal_failed_to_delete_restores_no_relay_writes() {
+fn a_removal_that_could_not_finish_brings_nothing_back_and_ends_at_the_next_start() {
     let mut host = RelayHost::start("rc-rm-stuck");
     let a_end = Endpoint::init("rc-rm-stuck-a");
     let link = host.join_crashing(&a_end, "link-done-saved");
     let mut a = host.joiner(&a_end, &[], &[]);
     let b_id = host.b.identity.clone();
-    let grant = a.call(
-        "grant.add",
-        json!({"identity": b_id, "name": "hostB", "ways": ALL_WAYS}),
-    )["grant"]
-        .clone();
+    assert_eq!(peer_of(&mut a, &b_id)["paired"], true);
     let joins = a_end.dir.join("joins");
     let mode = |m: u32| {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&joins, std::fs::Permissions::from_mode(m)).unwrap();
     };
     mode(0o555);
-    let removed = a.request("grant.remove", json!({"grant": grant}));
+    let removed = a.request("peer.unpair", json!({"identity": b_id}));
     mode(0o755);
-    assert_eq!(removed["removed"], true, "{removed}");
+    assert_eq!(removed["error"], "store_failed", "{removed}");
     assert!(
         record_path(&a_end, &link).exists(),
         "the record went, so this checks nothing"
     );
-    relay_link::status(&mut a, &link);
+    let gone = |a: &mut App, when: &str| {
+        let s = relay_link::status(a, &link);
+        assert!(peer_of(a, &b_id).is_null(), "{when}: listed again: {s}");
+        let dial = a.request("dial", json!({"identity": b_id}));
+        assert_eq!(dial["error"], "no_peer", "{when}: {dial}");
+    };
+    gone(&mut a, "after the removal");
+    a.kill();
+    let mut a = host.joiner(&a_end, &[], &[]);
+    gone(&mut a, "after a restart");
+    assert!(
+        !record_path(&a_end, &link).exists(),
+        "the start did not finish the removal"
+    );
+    assert!(relay_link::device_record(&a.dir, &b_id)["unpair_intent"].is_null());
     let entry = relay_link::relay_peer(&a.dir, &b_id);
-    assert!(
-        entry["join_tag"].is_null(),
-        "a removed pairing's tag came back: {entry}"
-    );
-    let routes = entry["ticket_routes"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    assert!(
-        routes.is_empty(),
-        "a removed pairing's relay route came back: {entry}"
-    );
-    assert!(
-        !approved_here(&a, &host),
-        "a removed pairing's relay was approved again"
-    );
+    assert!(entry.is_null(), "its relay is still kept: {entry}");
 }
 
 // ---------------------------------------------------------------------------
@@ -377,7 +371,7 @@ fn a_relay_link_tags_time_runs_from_when_it_paired() {
         a.err()
     );
     let r = record(&a_end, &link);
-    let at = r["at"].as_u64().unwrap();
+    let at = r["peer"]["at"].as_u64().unwrap();
     let expires = r["relay"]["tag_expires_at"].as_u64().unwrap();
     // The record is kept a day past the ticket, so the 600 s run out first.
     assert!(
@@ -493,7 +487,7 @@ fn a_blocked_write_keeps_the_record(tag: &str, file: &str) {
     let b_id = host.b.identity.clone();
     let s = relay_link::status(&mut a, &link);
     assert_eq!(s["done"]["identity"], b_id.as_str(), "{s}");
-    assert!(approved_here(&a, &host), "the relay was not approved");
+    assert!(relay_in_use(&mut a, &host), "the relay is not in use");
     let entry = relay_link::relay_peer(&a.dir, &b_id);
     assert_eq!(entry["ticket_routes"], json!([hint(&link)]), "{entry}");
     assert!(entry["join_tag"].is_string(), "no tag: {entry}");
@@ -502,11 +496,6 @@ fn a_blocked_write_keeps_the_record(tag: &str, file: &str) {
 #[test]
 fn a_failed_relay_entry_write_keeps_the_record_until_it_works() {
     a_blocked_write_keeps_the_record("rc-block-peers", "relay-peers.json");
-}
-
-#[test]
-fn a_failed_approval_write_keeps_the_record_until_it_works() {
-    a_blocked_write_keeps_the_record("rc-block-approvals", "approvals.json");
 }
 
 // ---------------------------------------------------------------------------
@@ -630,14 +619,12 @@ fn a_grant_removal_lets_an_in_flight_outbound_dial_finish() {
     b = b_end.app("hostB", &relay_link::FAST);
     let b_port = relay_link::greet(&mut b)["port"].as_u64().unwrap() as u16;
     let proxy = HoldProxy::to(b_port, false);
-    a.call(
-        "peer.addresses.set",
-        json!({"identity": b_id, "routes": [proxy.route]}),
-    );
-    // Establish an initial outbound path through the proxy so keep-connected
-    // is idle and `last_route` points at the proxy.
-    let first = relay_link::dial_up(&mut a, &b_id);
-    assert!(first["conn"].is_u64(), "{first}");
+    set_routes(&mut a, &b_id, &[&proxy.route]);
+    // Adding it left an outbound path through the proxy: keep-connected is
+    // idle and `last_route` points at the proxy.
+    a.event("conn.up", |m| {
+        m["dir"] == "out" && m["route"]["address"] == proxy.route
+    });
 
     // Hold the next dial, run `grant.remove` while it is in flight, then
     // release the proxy. The outbound dial must still finish.
@@ -659,15 +646,15 @@ fn a_grant_removal_lets_an_in_flight_outbound_dial_finish() {
     // An inbound grant edit leaves the dial running, but changing the
     // owner's choice still fences a dial already using that choice.
     a.call(
-        "path.preference",
-        json!({"identity": b_id, "preference": {"way": "lan", "address": proxy.route}}),
+        "peer.route.choose",
+        json!({"identity": b_id, "destination": proxy.route}),
     );
     proxy.set_hold(true);
     let stale = a.start("dial", json!({"identity": b_id}));
     proxy.wait_held();
     a.call(
-        "path.preference",
-        json!({"identity": b_id, "preference": null}),
+        "peer.route.choose",
+        json!({"identity": b_id, "destination": null}),
     );
     proxy.set_hold(false);
 
@@ -678,7 +665,7 @@ fn a_grant_removal_lets_an_in_flight_outbound_dial_finish() {
 }
 
 #[test]
-fn a_grant_removal_rejects_a_dial_that_lost_its_route_approval() {
+fn a_dial_in_flight_on_a_route_that_is_removed_is_rejected() {
     let a_end = Endpoint::init("rc-rm-approved-a");
     let b_end = Endpoint::init("rc-rm-approved-b");
     let mut a = a_end.app("peerA", &relay_link::FAST);
@@ -689,38 +676,30 @@ fn a_grant_removal_rejects_a_dial_that_lost_its_route_approval() {
     // A comes back through B's tunnel hop.
     set_ways(&mut b, &a.identity.clone(), &["lan", "tunnel"]);
     let b_id = b.identity.clone();
-    let grant = a.call(
-        "grant.add",
-        json!({"identity": b_id, "name": "hostB", "ways": ALL_WAYS}),
-    )["grant"]
-        .clone();
 
     b.kill();
     b = b_end.app("hostB", &relay_link::FAST);
     let ws_port = relay_link::greet(&mut b)["ws_port"].as_u64().unwrap() as u16;
     let proxy = HoldProxy::to(ws_port, false);
-    // The WebSocket hop requires owner approval even on loopback.
     let address = proxy.route.strip_prefix("tcp://").unwrap();
     let route = format!("ws://{address}/mousse-net/1");
-    a.call(
-        "peer.addresses.set",
-        json!({"identity": b_id, "routes": [route]}),
-    );
+    set_routes(&mut a, &b_id, &[&route]);
     let first = relay_link::dial_up(&mut a, &b_id);
     assert_eq!(first["route"]["address"], route, "{first}");
     a.call(
-        "path.preference",
-        json!({"identity": b_id, "preference": {"way": "direct", "address": route}}),
+        "peer.route.choose",
+        json!({"identity": b_id, "destination": route}),
     );
     let connections = a.events("conn.up");
 
     proxy.set_hold(true);
     let stale = a.start("dial", json!({"identity": b_id}));
     proxy.wait_held();
-    let removed = a.call("grant.remove", json!({"grant": grant}));
+    let removed = a.call(
+        "peer.route.remove",
+        json!({"identity": b_id, "destination": route}),
+    );
     assert_eq!(removed["removed"], true, "{removed}");
-    let approved = a.call("approvals.list", json!({"identity": b_id}));
-    assert_eq!(approved["approvals"], json!([]), "{approved}");
     proxy.set_hold(false);
 
     let rejected = a.reply(stale);
@@ -730,13 +709,14 @@ fn a_grant_removal_rejects_a_dial_that_lost_its_route_approval() {
         "{rejected}"
     );
     assert_eq!(a.events("conn.up"), connections);
-    let rtt = a.call("conn.rtt", json!({"conn": first["conn"]}));
-    assert!(rtt["ms"].is_u64(), "{rtt}");
+    // It was the only route: the live path on it ends as well.
+    a.event("conn.down", |m| m["conn"] == first["conn"]);
 }
 
-/// The same completed relay dial loses its peer-specific approval in both
-/// cases. Only enrollment of the relay here leaves independent approval.
-fn held_relay_dial_after_grant_removal(tag: &str, own_relay: bool) {
+/// A relay dial that is through and about to be announced, while either the
+/// relay is taken away from the device (the dial is dropped) or only what
+/// lets the device in here is removed (the dial stands).
+fn held_relay_dial(tag: &str, take_relay: bool) {
     let mut host = RelayHost::start(tag);
     let a_end = Endpoint::init(&format!("{tag}-a"));
     let file = a_end.dir.join("held");
@@ -746,10 +726,6 @@ fn held_relay_dial_after_grant_removal(tag: &str, own_relay: bool) {
         &[],
         &[("MOUSSE_HELPER_TEST_HOLD", Path::new(&hold))],
     );
-    if own_relay {
-        let enrolled = a.call("relay.enroll", json!({"link": host.relay.link()}));
-        assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
-    }
     let b_id = host.b.identity.clone();
     let destination = host.destination();
     let grant = a.call(
@@ -759,34 +735,33 @@ fn held_relay_dial_after_grant_removal(tag: &str, own_relay: bool) {
         .clone();
     let link = host.link();
     let first = joined_via_relay(&mut a, &host, &link);
-    assert!(approved_here(&a, &host));
+    assert!(relay_in_use(&mut a, &host));
     a.call(
-        "path.preference",
-        json!({"identity": b_id, "preference": {"way": "relay", "destination": destination}}),
+        "peer.route.choose",
+        json!({"identity": b_id, "destination": destination}),
     );
 
     let dial = a.start("dial", json!({"identity": b_id}));
     held(&file);
     let connections = a.events("conn.up");
     let handoffs = a.events("path.reopen");
-    let removed = a.call("grant.remove", json!({"grant": grant}));
+    let removed = if take_relay {
+        a.call(
+            "peer.route.remove",
+            json!({"identity": b_id, "destination": destination}),
+        )
+    } else {
+        a.call("grant.remove", json!({"grant": grant}))
+    };
     assert_eq!(removed["removed"], true, "{removed}");
-    assert!(!approved_here(&a, &host));
-    assert_eq!(
-        relay_link::approvals(&a.dir).iter().any(|approval| {
-            approval["identity"] == a.identity.as_str()
-                && approval["destination"] == destination
-                && approval["source"] == "owner"
-        }),
-        own_relay,
-    );
+    assert_eq!(relay_in_use(&mut a, &host), !take_relay);
     std::fs::remove_file(&file).unwrap();
 
     let reply = a.reply(dial);
-    if own_relay {
+    if !take_relay {
         let conn = reply["conn"]
             .as_u64()
-            .expect("the owner approval still applies");
+            .unwrap_or_else(|| panic!("the relay is still in use: {reply}"));
         let up = a.event("conn.up", |event| event["conn"] == conn);
         assert_eq!(up["route"]["destination"], destination, "{up}");
         assert_eq!(up["selectedPath"], true, "{up}");
@@ -797,19 +772,19 @@ fn held_relay_dial_after_grant_removal(tag: &str, own_relay: bool) {
         );
         assert_eq!(a.events("conn.up"), connections);
         assert_eq!(a.events("path.reopen"), handoffs);
-        let rtt = a.call("conn.rtt", json!({"conn": first}));
-        assert!(rtt["ms"].is_u64(), "{rtt}");
+        // The relay was its only way: what was open over it ends too.
+        a.event("conn.down", |event| event["conn"] == first);
     }
 }
 
 #[test]
-fn a_grant_removal_rejects_a_held_relay_dial_with_no_remaining_approval() {
-    held_relay_dial_after_grant_removal("rc-rm-relay", false);
+fn a_held_relay_dial_is_dropped_when_the_relay_is_removed() {
+    held_relay_dial("rc-rm-relay", true);
 }
 
 #[test]
-fn a_grant_removal_keeps_a_held_relay_dial_approved_by_own_enrollment() {
-    held_relay_dial_after_grant_removal("rc-rm-own-relay", true);
+fn a_grant_removal_keeps_a_held_relay_dial() {
+    held_relay_dial("rc-rm-grant", false);
 }
 
 #[test]
@@ -837,10 +812,7 @@ fn a_grant_removal_lets_a_relayed_connection_upgrade_to_direct() {
             .any(|g| g["identity"] == a_id.as_str() && g["relay"] == "listed")
     });
     a.event("peer.manifest", |m| m["identity"] == b_id.as_str());
-    a.call(
-        "peer.relay.allow",
-        json!({"identity": b_id, "destination": relay.destination()}),
-    );
+    wait_relay_route(&mut a, &b_id, &relay.destination());
     let grant = a.call(
         "grant.add",
         json!({"identity": b_id, "name": "hostB", "ways": ALL_WAYS}),
@@ -860,10 +832,7 @@ fn a_grant_removal_lets_a_relayed_connection_upgrade_to_direct() {
             .all(|r| r["state"] == "registered")
     });
     let proxy = HoldProxy::to(b_port, true);
-    a.call(
-        "peer.addresses.set",
-        json!({"identity": b_id, "routes": [proxy.route]}),
-    );
+    set_routes(&mut a, &b_id, &[&proxy.route]);
     a.kill();
     a = a_end.app("peerA", &env);
     relay_link::greet(&mut a);
@@ -909,7 +878,7 @@ fn a_direct_link_pairing_blocks_an_earlier_unreplayed_relay_records_tag() {
         "relay-peers.json already had B"
     );
 
-    // Pairing 2: direct "Send link" join with NO approved relay route.
+    // Pairing 2: direct "Send link" join with no relay route.
     // A uses no class map, so B's loopback TCP route is automatic.
     let mut a = a_end.app_raw("peerA", &relay_link::FAST, 0, &no_keys());
     relay_link::greet(&mut a);
@@ -966,11 +935,11 @@ fn a_same_second_in_person_join_takes_a_number_above_an_unreplayed_link_record()
     assert_eq!(reply["error"], "store", "{reply}");
     std::fs::remove_dir(&relay_peers).unwrap();
     let mut rec1 = record(&a_end, &l1);
-    assert!(rec1["relay"]["pairing"].as_u64().unwrap() > 0, "{rec1}");
+    assert!(rec1["peer"]["number"].as_u64().unwrap() > 0, "{rec1}");
     // Pairings in one second take numbers above the clock: this record's
     // is as if several came before it in that second.
-    let p1 = rec1["relay"]["pairing"].as_u64().unwrap() + 1_000;
-    rec1["relay"]["pairing"] = json!(p1);
+    let p1 = rec1["peer"]["number"].as_u64().unwrap() + 1_000;
+    rec1["peer"]["number"] = json!(p1);
     std::fs::write(
         record_path(&a_end, &l1),
         serde_json::to_vec_pretty(&rec1).unwrap(),
@@ -1004,7 +973,9 @@ fn a_same_second_in_person_join_takes_a_number_above_an_unreplayed_link_record()
     let reply2 = a.reply(id2);
     assert!(reply2.get("error").is_none(), "{reply2}");
     let entry_after = relay_link::relay_peer(&a.dir, &b_id);
-    let p2 = entry_after["pairing"].as_u64().unwrap();
+    let p2 = relay_link::device_record(&a.dir, &b_id)["pairing_number"]
+        .as_u64()
+        .unwrap();
     let tag2 = entry_after["join_tag"].clone();
     assert!(
         p2 > p1,
@@ -1060,7 +1031,9 @@ fn a_stalled_older_keys_exchange_does_not_overwrite_a_newer_pair_secret() {
         .iter_mut()
         .find(|p| p["identity"] == b_id.as_str())
         .unwrap();
-    let p1 = entry["pairing"].as_u64().unwrap();
+    let p1 = relay_link::device_record(&a_end.dir, &b_id)["pairing_number"]
+        .as_u64()
+        .unwrap();
     entry["keys_pairing"] = json!(p1 + 1);
     entry["pair_secret"] = json!(newer_secret);
     std::fs::write(&path, serde_json::to_vec_pretty(&peers_file).unwrap()).unwrap();
@@ -1117,59 +1090,6 @@ fn relay_recovery_falls_back_to_the_tag_when_call_times_out() {
     );
     let up = a.event("conn.up", |m| m["conn"] == reply["conn"]);
     assert_eq!(up["route"]["kind"], "relay", "{up}");
-}
-
-// ---------------------------------------------------------------------------
-// A grant removal also ends a record from before pairing numbers
-
-#[cfg(unix)]
-#[test]
-fn a_pre_pairing_number_record_that_failed_to_delete_restores_no_relay_writes() {
-    let mut host = RelayHost::start("rc-rm-zero");
-    let a_end = Endpoint::init("rc-rm-zero-a");
-    let link = host.join_crashing(&a_end, "link-done-saved");
-    // Strip the pairing number from the saved completion record so it
-    // matches a record written before pairing numbers existed (pairing = 0).
-    let rec_path = record_path(&a_end, &link);
-    let mut rec: Value = serde_json::from_slice(&std::fs::read(&rec_path).unwrap()).unwrap();
-    rec["relay"].as_object_mut().unwrap().remove("pairing");
-    std::fs::write(&rec_path, serde_json::to_vec_pretty(&rec).unwrap()).unwrap();
-
-    let mut a = host.joiner(&a_end, &[], &[]);
-    let b_id = host.b.identity.clone();
-    let grant = a.call(
-        "grant.add",
-        json!({"identity": b_id, "name": "hostB", "ways": ALL_WAYS}),
-    )["grant"]
-        .clone();
-    let joins = a_end.dir.join("joins");
-    let mode = |m: u32| {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&joins, std::fs::Permissions::from_mode(m)).unwrap();
-    };
-    mode(0o555);
-    let removed = a.request("grant.remove", json!({"grant": grant}));
-    mode(0o755);
-    assert_eq!(removed["removed"], true, "{removed}");
-    assert!(rec_path.exists(), "the record went, so this checks nothing");
-    relay_link::status(&mut a, &link);
-    let entry = relay_link::relay_peer(&a.dir, &b_id);
-    assert!(
-        entry["join_tag"].is_null(),
-        "a removed pairing-0 record's tag came back: {entry}"
-    );
-    let routes = entry["ticket_routes"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    assert!(
-        routes.is_empty(),
-        "a removed pairing-0 record's relay route came back: {entry}"
-    );
-    assert!(
-        !approved_here(&a, &host),
-        "a removed pairing-0 record's relay was approved again"
-    );
 }
 
 // ---------------------------------------------------------------------------

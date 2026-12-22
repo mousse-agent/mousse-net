@@ -36,7 +36,19 @@ struct Silent {
 }
 
 fn silent() -> Silent {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    silent_on(TcpListener::bind("127.0.0.1:0").unwrap())
+}
+
+/// [`silent`], written before the route of any helper here, so tried before
+/// it: a port the system hands out is a higher one.
+fn silent_first() -> Silent {
+    let listener = (0..200)
+        .find_map(|i| TcpListener::bind(("127.0.0.1", 10_000 + i * 47)).ok())
+        .expect("a free port under 20000");
+    silent_on(listener)
+}
+
+fn silent_on(listener: TcpListener) -> Silent {
     let route = format!("tcp://{}", listener.local_addr().unwrap());
     let accepted = Arc::new(AtomicUsize::new(0));
     let count = accepted.clone();
@@ -213,7 +225,7 @@ fn a_silent_candidate_is_given_up_after_the_dial_timeout() {
     );
     b.hello();
     let a_route = route_of(&mut a);
-    let hole = silent();
+    let hole = silent_first();
     let start = Instant::now();
     trust(&mut a, &mut b, &[&hole.route, &a_route]);
     let reply = b.call("dial", json!({"identity": a.identity}));
@@ -230,16 +242,23 @@ fn the_hosts_own_refusal_stops_the_search() {
     let b_end = Endpoint::init("refb");
     let mut a = a_end.app("hostA", &[("JOIN_PROOF_WAIT_MS", "1000")]);
     a.hello();
-    let mut b = b_end.app("peerB", &[("DIAL_PARALLEL", "1")]);
-    b.hello();
     let a_route = route_of(&mut a);
     let hole = silent();
+    // A route of a later tier than A's.
+    let port = hole.route.rsplit(':').next().unwrap();
+    let map = format!("{port}=tailnet");
+    let mut b = b_end.app("peerB", &[("DIAL_PARALLEL", "1")]);
+    b.hello();
     // B knows A, but A holds no grant for B.
     let (identity, name) = (a.identity.clone(), a.name.clone());
     b.call(
         "peer.add",
         json!({"identity": identity, "name": name, "routes": [a_route, hole.route]}),
     );
+    b.kill();
+    let tried = hole.accepted();
+    let mut b = b_end.app("peerB", &[("DIAL_PARALLEL", "1"), ("TEST_CLASS_MAP", &map)]);
+    b.hello();
     let reply = b.request("dial", json!({"identity": a.identity}));
     assert_eq!(reply["error"], "unreachable", "{reply}");
     assert_eq!(reply["why"], "not_authorized", "{reply}");
@@ -247,7 +266,7 @@ fn the_hosts_own_refusal_stops_the_search() {
     assert_eq!(failed["why"], "not_authorized", "{failed}");
     assert!(failed["retry_ms"].is_null(), "not retried: {failed}");
     std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(hole.accepted(), 0, "no candidate after the refusal");
+    assert_eq!(hole.accepted(), tried, "no candidate after the refusal");
     assert_eq!(b.events("dial.failed").len(), 1, "parked after the refusal");
 }
 
@@ -308,10 +327,9 @@ fn a_refusal_from_before_a_reset_does_not_park_the_host() {
         "grant.add",
         json!({"identity": b_identity, "name": b_name, "ways": ALL_WAYS}),
     );
-    b.call(
-        "peer.addresses.set",
-        json!({"identity": identity, "routes": []}),
-    );
+    // The route added again: the keeper starts over.
+    let added = add_route(&mut b, &identity, a_route.as_str());
+    assert_eq!(added["already"], true, "{added}");
     let failed = b.event("dial.failed", |m| m["identity"] == identity.as_str());
     assert_eq!(failed["why"], "not_authorized", "{failed}");
     assert_eq!(failed["retry_ms"], 0, "tried again at once: {failed}");
@@ -336,22 +354,27 @@ const PRIVATE: [&str; 5] = [
     "tcp://[fd00::5]:7443",
 ];
 
-/// `peer.addresses.set` takes the owner's addresses of every kind but none
-/// that names a forbidden address (Phase 1b §1.3), and keeps them in
-/// `peers.json` across a restart.
+/// The routes in use `app` lists for `identity`, sorted.
+fn addresses(app: &mut App, identity: &str) -> Vec<String> {
+    let mut out: Vec<String> = routes_in_use(app, identity)
+        .iter()
+        .map(|r| r["destination"].as_str().unwrap().to_owned())
+        .collect();
+    out.sort();
+    out
+}
+
+/// `peer.route.add` takes no route that names a forbidden address (Phase 1b
+/// §1.3), and a device keeps its routes in `peers.json` across a restart.
 #[test]
-fn peer_addresses_set_refuses_forbidden_addresses_and_they_persist() {
+fn a_route_add_refuses_forbidden_addresses_and_routes_persist() {
     let b_end = Endpoint::init("addrb");
     let mut b = b_end.app("peerB", &[]);
     b.hello();
     let host = some_identity();
     b.call(
         "peer.add",
-        json!({"identity": host, "name": "far", "routes": []}),
-    );
-    b.call(
-        "peer.addresses.set",
-        json!({"identity": host, "routes": PRIVATE}),
+        json!({"identity": host, "name": "far", "routes": PRIVATE}),
     );
     for bad in [
         "tcp://203.0.113.9:7443",
@@ -359,22 +382,22 @@ fn peer_addresses_set_refuses_forbidden_addresses_and_they_persist() {
         "tcp://[fe80::1]:7443",
         "tcp://0.0.0.0:7443",
     ] {
-        let reply = b.request(
-            "peer.addresses.set",
-            json!({"identity": host, "routes": ["tcp://10.0.0.1:1", bad]}),
-        );
+        let reply = ask_route(&mut b, &host, json!(bad), true);
         assert_eq!(reply["error"], "forbidden_address", "{bad}: {reply}");
     }
     let unknown = b.request(
-        "peer.addresses.set",
-        json!({"identity": some_identity(), "routes": PRIVATE}),
+        "peer.route.add",
+        json!({"identity": some_identity(), "target": PRIVATE[0], "op_id": "x",
+               "peer_gen": 1, "route_gen": 1}),
     );
     assert_eq!(unknown["error"], "no_peer", "{unknown}");
-    assert_eq!(peer_of(&mut b, &host)["addresses"], json!(PRIVATE));
+    let mut sorted = PRIVATE.to_vec();
+    sorted.sort();
+    assert_eq!(addresses(&mut b, &host), sorted);
     b.kill();
     let mut b = b_end.app("peerB", &[]);
     b.hello();
-    assert_eq!(peer_of(&mut b, &host)["addresses"], json!(PRIVATE));
+    assert_eq!(addresses(&mut b, &host), sorted);
 }
 
 /// The routes a host sends when it pairs back (`peer.add`) are private
@@ -397,7 +420,9 @@ fn pairback_routes_are_private_range_only() {
         "peer.add",
         json!({"identity": host, "name": "far", "routes": PRIVATE}),
     );
-    assert_eq!(peer_of(&mut b, &host)["routes"], json!(PRIVATE));
+    let mut sorted = PRIVATE.to_vec();
+    sorted.sort();
+    assert_eq!(addresses(&mut b, &host), sorted);
 }
 
 /// A ticket's hints outside private ranges are never dialled.
@@ -441,19 +466,16 @@ fn a_path_to_each_paired_host_is_kept_from_the_stored_candidates() {
     b.hello();
     let a_route = route_of(&mut a);
     trust(&mut a, &mut b, &[]);
-    b.call(
-        "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [a_route]}),
-    );
+    set_routes(&mut b, &a.identity, &[&a_route]);
     wait_outbound(&b, &a.identity, 0);
     let stored = peer_of(&mut b, &a.identity);
-    assert_eq!(stored["addresses"], json!([a_route]));
+    assert_eq!(addresses(&mut b, &a.identity), [a_route.as_str()]);
     assert_eq!(stored["last_route"], a_route.as_str());
     b.kill();
     let mut b = b_end.app("peerB", &[]);
     b.hello();
     wait_outbound(&b, &a.identity, 0);
-    assert_eq!(peer_of(&mut b, &a.identity)["addresses"], json!([a_route]));
+    assert_eq!(addresses(&mut b, &a.identity), [a_route.as_str()]);
 }
 
 /// The app's `hello` is already waiting on stdin when the helper starts,
@@ -471,10 +493,7 @@ fn a_hello_waiting_at_start_always_starts_the_keeper() {
     b.hello();
     let a_route = route_of(&mut a);
     trust(&mut a, &mut b, &[]);
-    b.call(
-        "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [a_route]}),
-    );
+    set_routes(&mut b, &a.identity, &[&a_route]);
     wait_outbound(&b, &a.identity, 0);
     for _ in 0..STARTS {
         b.kill();
@@ -709,10 +728,7 @@ fn off_lan_with(tag: &str, b_env: &[(&str, &str)], hold: Option<&str>) -> OffLan
     let mut b = b_end.app_raw("peerB", &env, 0, &raw);
     b.hello();
     trust(&mut a, &mut b, &[]);
-    b.call(
-        "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [tail.route, "ssh://me@box"]}),
-    );
+    set_routes(&mut b, &a.identity, &[&tail.route]);
     let a_id = a.identity.clone();
     let up = b.event("conn.up", |m| {
         m["dir"] == "out" && m["identity"] == a_id.as_str()
@@ -866,10 +882,7 @@ fn a_change_while_a_lan_probe_opens_leaves_no_lan_path() {
             }
             _ => {
                 let tail = fx.tail.route.clone();
-                fx.b.call(
-                    "peer.addresses.set",
-                    json!({"identity": a_id, "routes": [tail]}),
-                );
+                set_routes(&mut fx.b, &a_id, &[&tail]);
             }
         }
         // Nothing for a later probe to find: a LAN path now can only be
@@ -904,10 +917,7 @@ fn a_route_edit_just_before_a_lan_path_is_announced_leaves_no_lan_path() {
     }
     let a_id = fx.a.identity.clone();
     let tail = fx.tail.route.clone();
-    fx.b.call(
-        "peer.addresses.set",
-        json!({"identity": a_id, "routes": [tail]}),
-    );
+    set_routes(&mut fx.b, &a_id, &[&tail]);
     list_browse(&fx, &[]);
     std::fs::remove_file(&hold).unwrap();
     std::thread::sleep(Duration::from_millis(800));

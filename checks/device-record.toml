@@ -1,0 +1,72 @@
+# One durable record per device (docs/device-record.md): how it is linked,
+# its ways and its routes, with nothing half linked after a stop.
+#
+# Owner check: `mousse-check device-record` shows PASS in every target cell,
+# with no INCOMPLETE. Format: checks/README.md.
+
+phase = "device-record"
+title = "One record per device, never half linked"
+plan = "docs/device-record.md"
+
+[defer]
+
+[[check]]
+id = "device-record.file"
+title = "peers.json: every change is one write that says what it was decided against; an older pairing never replays over a newer one or an unpair; a grant without a record gets one and a record nothing links is no device; the account's ways come and go with the account; a removed route stays removed until it is added or paired over; a later format is refused and left as it is"
+plan = "docs/device-record.md"
+targets = ["windows-x64", "macos-arm64", "linux-x64"]
+min_tests = 25
+local = [
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "--lib", "peer_state", "--no-fail-fast"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-net-io", "--lib", "peer_state", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "--lib", "peer_state", "--no-fail-fast"] },
+]
+control = [
+  { name = "older-pairing-replays", breaks = "an older pairing's completion record is applied again and brings back what was removed since", env = { RUSTFLAGS = '--cfg mousse_control="older-pairing-replays"' } },
+  { name = "half-link-stays", breaks = "a record nothing links any more stays a listed device", env = { RUSTFLAGS = '--cfg mousse_control="half-link-stays"' } },
+]
+
+[[check]]
+id = "device-record.dial"
+title = "A dial tries only the ways that are on: a route of another way is never opened, also one a name resolves to, and with every way off nothing is"
+plan = "docs/device-record.md"
+targets = ["windows-x64", "macos-arm64", "linux-x64"]
+min_tests = 1
+local = [
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "--test", "joiner", "a_way_that_is_off_is_never_dialled", "--no-fail-fast"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-net-io", "--test", "joiner", "a_way_that_is_off_is_never_dialled", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "--test", "joiner", "a_way_that_is_off_is_never_dialled", "--no-fail-fast"] },
+]
+control = [
+  { name = "dial-ignores-ways", breaks = "a dial takes a way that is off", env = { RUSTFLAGS = '--cfg mousse_control="dial-ignores-ways"' } },
+]
+
+[[check]]
+id = "device-record.journeys"
+title = "Two real helpers, both restarted part way, and what both list at the end: a way off is off for both directions until it is on again; a removed route stays removed until a pairing goes over it, while the other side still calls; an unpaired device is gone and pairs again at once; a computer with new keys replaces its old entry in one step. Stopped at each point of a pairing back, a route or ways change, an unpair, a replace or a forget, the next start has the whole change or none. A choice that answers after a change chooses nothing"
+plan = "docs/device-record.md"
+targets = ["windows-x64", "macos-arm64", "linux-x64"]
+min_tests = 12
+local = [
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_devices", "--no-fail-fast"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_devices", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_devices", "--no-fail-fast"] },
+]
+control = [
+  { name = "choice-ignores-changes", breaks = "a choice of route ignores what changed while it was tried", env = { RUSTFLAGS = '--cfg mousse_control="choice-ignores-changes"' } },
+]
+
+[[check]]
+id = "device-record.account"
+title = "A hand-made pair keeps its one entry through sign-in, a restart of both and sign-out, with the account's ways only while signed in; a computer linked by the account only names no relay of its own"
+plan = "docs/device-record.md"
+targets = ["windows-x64", "macos-arm64", "linux-x64"]
+min_tests = 20
+local = [
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "account_relay", "--no-fail-fast"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "account_relay", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "account_relay", "--no-fail-fast"] },
+]
+control = [
+  { name = "account-names-relays", breaks = "a device linked by the account only brings its own relays", env = { RUSTFLAGS = '--cfg mousse_control="account-names-relays"' } },
+]

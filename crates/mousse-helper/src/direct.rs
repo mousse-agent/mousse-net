@@ -3,12 +3,12 @@
 //! and the completion records `join.status` lists by invitation.
 //!
 //! - **Pins** ([`DirectStore`], the io joiner's `DirectPins`): under the
-//!   peers lock, the host's row (its pin, name and role) with the typed
-//!   address as an owner address, an owner approval for that address when
-//!   the automatic rule does not cover it (a tailnet address), then the
-//!   completion record keyed by the invitation, each written durably
-//!   before the join is reported paired. A crash part way leaves the
-//!   joiner's pending record, so the next recovery stores it all again.
+//!   peers lock, the completion record keyed by the invitation, which holds
+//!   the whole pairing, then the host's own record (its pin, name and role,
+//!   and the typed address in use as the owner's), each written durably
+//!   before the join is reported paired. A crash between the two is
+//!   finished at the next start, once: a pairing has a number, and one
+//!   already in the host's record is never applied again.
 //! - **Completion records** in `direct-joins/<invitation>.done`: listed by
 //!   `join.status {}`, dropped by `join.ack {invitation}` and by a removal
 //!   of the host.
@@ -23,11 +23,11 @@ use std::sync::{Arc, Mutex};
 
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::pairing::{DirectAddress, DirectPaired, InvitationId};
-use mousse_net_io::pipe::{AddrPolicy, LocalRoute};
-use mousse_net_io::store::{
-    hex, unhex, write_atomic, Approval, ApprovalStore, PeerRecord, PeerStore, PeersLock,
-    PeersLockHold, APPROVAL_SOURCE_OWNER,
+use mousse_net_io::peer_state::{
+    PairedPeer, PairedRoute, PeerStateLock, PeerStateStore, RouteSource,
 };
+use mousse_net_io::pipe::{AddrPolicy, LocalRoute};
+use mousse_net_io::store::{from_versioned, hex, to_versioned, unhex, write_atomic, PeersLockHold};
 use mousse_net_io::tls::DeniedCheck;
 use mousse_net_io::{DirectPins, DirectRecordStore, DirectRecords, DirectSetup, NetError};
 use serde::{Deserialize, Serialize};
@@ -41,7 +41,7 @@ pub fn owner_route(policy: &AddrPolicy, address: &DirectAddress) -> Option<Local
 }
 
 /// The typed address, parsed with the route grammar and checked against
-/// the address policy as an owner route is (`peer.addresses.set`): what the
+/// the address policy as an owner route is (`peer.route.add`): what the
 /// person typed counts as approved, unless it is never dialled. A name is
 /// checked when it is dialled, address by address, against the policy then.
 pub fn typed_address(policy: &AddrPolicy, text: &str) -> Result<DirectAddress, &'static str> {
@@ -79,21 +79,20 @@ pub fn typable_host_name(os: &str) -> Option<String> {
     Some(name.to_owned())
 }
 
+/// The version written to a completion record. A later format gets a new
+/// number and reads this one.
+const COMPLETION_VERSION: u32 = 1;
+
 /// One completed Pair with IP join, kept until the app acknowledges it.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DirectCompletion {
+    pub version: u32,
     /// The invitation id `I` (hex).
     pub invitation: String,
-    /// The host's identity (hex SEC1).
-    pub host_identity: String,
-    /// The host's name, from `PAIRED`.
-    pub name: String,
-    /// The role it granted.
-    pub role: String,
-    /// The typed address, stored as an owner address.
+    /// The typed address, in use as the owner's.
     pub route: String,
-    /// When the join finished (Unix seconds).
-    pub at: u64,
+    /// The pairing, applied to the host's record at most once.
+    pub peer: PairedPeer,
 }
 
 impl DirectCompletion {
@@ -101,9 +100,9 @@ impl DirectCompletion {
     pub fn json(&self) -> serde_json::Value {
         serde_json::json!({
             "invitation": self.invitation,
-            "identity": self.host_identity,
-            "name": self.name,
-            "role": self.role,
+            "identity": self.peer.identity,
+            "name": self.peer.name,
+            "role": self.peer.role,
             "route": self.route,
         })
     }
@@ -143,11 +142,13 @@ impl Completions {
                 continue;
             };
             match serde_json::from_slice::<DirectCompletion>(&bytes) {
-                Ok(record) if record.invitation == stem => out.push(record),
+                Ok(record) if record.version == COMPLETION_VERSION && record.invitation == stem => {
+                    out.push(record)
+                }
                 _ => continue,
             }
         }
-        out.sort_by_key(|r| r.at);
+        out.sort_by_key(|r| r.peer.at);
         Ok(out)
     }
 
@@ -179,7 +180,7 @@ impl Completions {
     pub fn remove_naming(&self, held: &impl PeersLockHold, identity: &str) -> Result<(), NetError> {
         held.check_dir(self.dir.parent().unwrap_or(Path::new(".")))?;
         for record in self.list()? {
-            if record.host_identity == identity {
+            if record.peer.identity == identity {
                 if let Some(invitation) = parse_invitation(&record.invitation) {
                     self.remove(&invitation)?;
                 }
@@ -246,7 +247,7 @@ impl FlowFence {
     /// fence.
     fn write(
         &self,
-        _held: &PeersLock<'_>,
+        _held: &PeerStateLock<'_>,
         host: &IdentityPublicKey,
         mut write: impl FnMut() -> Result<(), NetError>,
     ) -> Result<(), NetError> {
@@ -337,7 +338,7 @@ impl DirectRecords for FencedRecords {
         let Some(r) = record.filter(|_| !cfg!(mousse_control = "direct-receipt-unfenced")) else {
             return self.inner.swap_pending(lookup, address, expected, record);
         };
-        let peers = PeerStore::in_dir(&self.dir);
+        let peers = PeerStateStore::in_dir(&self.dir);
         let held = peers.lock()?;
         self.fence.write(&held, &r.host, || {
             self.inner.swap_pending(lookup, address, expected, Some(r))
@@ -359,14 +360,10 @@ pub struct DirectStore {
 impl DirectStore {
     fn store_paired(&self, paired: &DirectPaired) -> Result<(), NetError> {
         let route = owner_route(&self.policy, &paired.address)
-            .ok_or_else(|| NetError::Store("the typed address is never dialled".into()))?
-            .uri();
-        let identity = hex(paired.identity.as_bytes());
-        let role = paired.role.as_str().to_owned();
-        let at = crate::peer::now_secs();
-        let peers = PeerStore::in_dir(&self.dir);
+            .ok_or_else(|| NetError::Store("the typed address is never dialled".into()))?;
+        let peers = PeerStateStore::in_dir(&self.dir);
         let held = peers.lock()?;
-        let write = || self.write_paired(&held, paired, &identity, &role, &route, at);
+        let write = || self.write_paired(&held, paired, &route);
         // Must-fail control (tests only): the pin is written unfenced.
         if cfg!(mousse_control = "direct-pin-after-removal") {
             return write();
@@ -374,66 +371,72 @@ impl DirectStore {
         self.fence.write(&held, &paired.identity, write)
     }
 
-    /// The host's row, its owner approval and the completion record.
+    /// The completion record, then the host's record.
     fn write_paired(
         &self,
-        held: &PeersLock<'_>,
+        held: &PeerStateLock<'_>,
         paired: &DirectPaired,
-        identity: &str,
-        role: &str,
-        route: &str,
-        at: u64,
+        route: &LocalRoute,
     ) -> Result<(), NetError> {
-        held.update(
-            |list| match list.iter_mut().find(|p| p.identity == identity) {
-                Some(p) => {
-                    p.name = paired.name.clone();
-                    p.role = role.to_owned();
-                    if !p.addresses.iter().any(|a| a == route) {
-                        p.addresses.push(route.to_owned());
-                    }
+        let identity = hex(paired.identity.as_bytes());
+        let invitation = hex(&paired.invitation.0);
+        let completions = Completions::in_dir(&self.dir);
+        // Stored before a crash: the same pairing, with the number it has.
+        let before = completions
+            .list()?
+            .into_iter()
+            .find(|r| r.invitation == invitation && r.peer.identity == identity);
+        let record = match before {
+            Some(record) => record,
+            None => {
+                let destination = PairedRoute {
+                    ssh: None,
+                    destination: route.uri(),
+                    way: crate::peer::route_way(&self.policy, route),
+                    active: true,
+                };
+                DirectCompletion {
+                    version: COMPLETION_VERSION,
+                    invitation,
+                    route: route.uri(),
+                    peer: PairedPeer {
+                        number: crate::peer::next_number(&self.dir, held, &identity)?,
+                        identity,
+                        name: paired.name.clone(),
+                        role: paired.role.as_str().to_owned(),
+                        at: crate::peer::now_secs(),
+                        // The person typed the address: that approves it.
+                        source: RouteSource::Owner,
+                        routes: vec![destination.clone()],
+                        reached: Some(destination),
+                    },
                 }
-                None => list.push(PeerRecord {
-                    name: paired.name.clone(),
-                    identity: identity.to_owned(),
-                    role: role.to_owned(),
-                    routes: Vec::new(),
-                    last_route: None,
-                    addresses: vec![route.to_owned()],
-                    offered: Vec::new(),
-                    paired_at: at,
-                }),
-            },
-        )?;
-        // A LAN literal needs no approval; a tailnet (or other) address is
-        // the owner's, approved by typing it.
-        let automatic = LocalRoute::parse(route).is_ok_and(|r| self.policy.automatic(&r));
-        if !automatic {
-            ApprovalStore::in_dir(&self.dir).add(
-                held,
-                &[Approval {
-                    identity: identity.to_owned(),
-                    destination: route.to_owned(),
-                    source: APPROVAL_SOURCE_OWNER.into(),
-                    at,
-                }],
-            )?;
-        }
+            }
+        };
         // Must-fail control (tests only): the pin alone, with no completion
         // record for `join.status`.
-        if cfg!(mousse_control = "direct-done-pin-only") {
-            return Ok(());
+        if !cfg!(mousse_control = "direct-done-pin-only") {
+            completions.save(&paired.invitation, &record)?;
         }
-        let record = DirectCompletion {
-            invitation: hex(&paired.invitation.0),
-            host_identity: identity.to_owned(),
-            name: paired.name.clone(),
-            role: role.to_owned(),
-            route: route.to_owned(),
-            at,
-        };
-        Completions::in_dir(&self.dir).save(&paired.invitation, &record)
+        crate::peer::crash_point("direct-done-saved");
+        held.apply_pairing(&record.peer)?;
+        Ok(())
     }
+}
+
+/// Apply every completed Pair with IP join to its host's record, under the
+/// peers lock: one that stopped between the two writes is finished, and
+/// the others change nothing. A host whose removal still has records to
+/// drop is left out.
+pub fn replay_completions(dir: &Path, held: &PeerStateLock<'_>) -> Result<(), NetError> {
+    held.check_dir(dir)?;
+    let leaving = ForgetJournal::in_dir(dir).load()?;
+    for record in Completions::in_dir(dir).list()? {
+        if !leaving.contains(&record.peer.identity) {
+            held.apply_pairing(&record.peer)?;
+        }
+    }
+    Ok(())
 }
 
 impl DirectPins for DirectStore {
@@ -480,6 +483,10 @@ pub struct ForgetJournal {
     path: PathBuf,
 }
 
+/// The format of `direct-forget.json`. A later one gets a new number and
+/// reads this one.
+const FORGET_VERSION: u32 = 1;
+
 #[derive(Default, Serialize, Deserialize)]
 struct ForgetFile {
     hosts: Vec<String>,
@@ -495,7 +502,7 @@ impl ForgetJournal {
     /// The hosts listed (hex identities).
     pub fn load(&self) -> Result<Vec<String>, NetError> {
         match fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice::<ForgetFile>(&bytes)
+            Ok(bytes) => from_versioned::<ForgetFile>(FORGET_VERSION, &bytes)
                 .map(|f| f.hosts)
                 .map_err(|e| store_err(&self.path, e)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -504,8 +511,8 @@ impl ForgetJournal {
     }
 
     fn save(&self, hosts: Vec<String>) -> Result<(), NetError> {
-        let bytes =
-            serde_json::to_vec(&ForgetFile { hosts }).map_err(|e| store_err(&self.path, e))?;
+        let bytes = to_versioned(FORGET_VERSION, &ForgetFile { hosts })
+            .map_err(|e| store_err(&self.path, e))?;
         write_atomic(&self.path, &bytes)
     }
 

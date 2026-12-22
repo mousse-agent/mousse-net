@@ -139,7 +139,7 @@ fn wait_sequence_above(app: &mut App, host: &str, above: u64) -> u64 {
 }
 
 /// Pair `peer` with `host`, wait for its caller key and the host's
-/// manifest, and approve the destinations given.
+/// manifest, and for the destinations given among its relays.
 fn pair_and_allow(host: &mut App, peer: &mut App, destinations: &[String]) -> u64 {
     pair_apps(host, peer);
     // The peer comes in through the relays as well as on the LAN.
@@ -148,7 +148,7 @@ fn pair_and_allow(host: &mut App, peer: &mut App, destinations: &[String]) -> u6
     let h = host.identity.clone();
     let seq = wait_sequence_above(peer, &h, 0);
     for d in destinations {
-        peer.call("peer.relay.allow", json!({"identity": h, "destination": d}));
+        wait_relay_route(peer, &h, d);
     }
     seq
 }
@@ -327,15 +327,13 @@ fn plus_hosted_the_less_loaded_relay_is_primary_and_the_backup_takes_over_when_i
         &mut b,
         &[fleet.destination(0), fleet.destination(1)],
     );
-    let routes = peer_of(&mut b, &host)["relay"]["routes"].clone();
+    let routes = routes_in_use(&mut b, &host);
     for i in 0..2 {
         assert!(
             routes
-                .as_array()
-                .unwrap()
                 .iter()
-                .any(|r| r["relay"] == relay_hex(&fleet, i) && r["from"] == "manifest"),
-            "relay {i} not in the manifest: {routes}"
+                .any(|r| r["destination"] == fleet.destination(i) && r["source"] == "device"),
+            "relay {i} is not one of the host's: {routes:?}"
         );
     }
     // Relay 1 stops: relay 0 is primary at once.
@@ -358,7 +356,7 @@ fn plus_hosted_the_less_loaded_relay_is_primary_and_the_backup_takes_over_when_i
 }
 
 /// Both computers are linked: the host's hosted relay is a Mousse relay to
-/// the caller too. Its routes, approvals and paths show only the relay's
+/// the caller too. Its routes and paths show only the relay's
 /// opaque key, never an address, and the caller's relay ops take the key.
 #[test]
 fn plus_hosted_mousse_relay_routes_show_no_address_and_ops_take_the_key() {
@@ -378,17 +376,15 @@ fn plus_hosted_mousse_relay_routes_show_no_address_and_ops_take_the_key() {
     let host = a.identity.clone();
     pair_and_allow(&mut a, &mut b, std::slice::from_ref(&key));
     let peer = peer_of(&mut b, &host);
-    let routes = peer["relay"]["routes"].as_array().unwrap().clone();
+    let routes = peer["routes"].as_array().unwrap().clone();
     let mine: Vec<&Value> = routes
         .iter()
         .filter(|r| r["destination"] == key.as_str())
         .collect();
     assert_eq!(mine.len(), 1, "{peer}");
     assert_eq!(mine[0]["relay_kind"], "mousse", "{peer}");
-    assert_eq!(mine[0]["approved"], true, "{peer}");
+    assert_eq!(mine[0]["status"], "active", "{peer}");
     assert!(!peer.to_string().contains(&address), "{peer}");
-    let approvals = b.call("approvals.list", json!({"identity": host}));
-    assert!(!approvals.to_string().contains(&address), "{approvals}");
     // Through the relay: both sides name it by its key.
     a.kill();
     let a = app(&a_end, "hostA", &url, false, &[]);
@@ -402,21 +398,20 @@ fn plus_hosted_mousse_relay_routes_show_no_address_and_ops_take_the_key() {
     assert_eq!(inbound["route"]["destination"], key.as_str(), "{inbound}");
     // The caller's ops take the key.
     let off = b.call(
-        "peer.relay.disallow",
+        "peer.route.remove",
         json!({"identity": host, "destination": key}),
     );
-    assert_eq!(off["changed"], true, "{off}");
+    assert_eq!(off["removed"], true, "{off}");
     let peer = peer_of(&mut b, &host);
-    assert!(peer["relay"]["routes"]
+    assert!(peer["routes"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|r| r["destination"] == key.as_str() && r["approved"] == false));
-    let on = b.call(
-        "peer.relay.allow",
-        json!({"identity": host, "destination": key}),
-    );
-    assert_eq!(on["changed"], true, "{on}");
+        .any(|r| r["destination"] == key.as_str() && r["status"] == "removed"));
+    assert!(!peer.to_string().contains(&address), "{peer}");
+    let on = add_route(&mut b, &host, key.as_str());
+    assert_eq!(on["destination"], key.as_str(), "{on}");
+    wait_relay_route(&mut b, &host, &key);
 }
 
 /// Plus-hosted relays track separate interactive and bulk leases, so a
@@ -583,17 +578,14 @@ fn plus_hosted_bulk_open_in_flight_at_teardown_dials_no_companion() {
     }
 
     // The connection goes down: B takes the relay away, which closes its
-    // connection through it, then approves it again, so a bulk companion
+    // connection through it, then adds it again, so a bulk companion
     // dial for the dead connection would get through to A.
     b.call(
-        "peer.relay.disallow",
+        "peer.route.remove",
         json!({"identity": a.identity, "destination": key}),
     );
     b.event("conn.down", |m| m["conn"] == b_conn);
-    b.call(
-        "peer.relay.allow",
-        json!({"identity": a.identity, "destination": key}),
-    );
+    add_route(&mut b, &a.identity, key.as_str());
     std::fs::remove_file(&marker).unwrap();
 
     let open_reply = b.reply(open_id);

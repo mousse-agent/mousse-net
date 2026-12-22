@@ -1,5 +1,8 @@
 # Phase 1a design: the engine inside the desktop app
 
+> The parts about `peers.json`, approvals, a device's addresses, its ways
+> and its relay choices are replaced by [`device-record.md`](device-record.md).
+
 Status: design, frozen (2026-11-18). Scope: PLAN "Phase 1a" (two desktops
 on a LAN, in-person pairing only).
 

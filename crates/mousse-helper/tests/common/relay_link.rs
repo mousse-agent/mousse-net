@@ -57,10 +57,10 @@ impl Link {
     }
 }
 
-/// Greet `app` with protocol 1.2: the `hello` reply.
+/// Greet `app` with protocol 1.3: the `hello` reply.
 pub fn greet(app: &mut App) -> Value {
     let name = app.name.clone();
-    let reply = app.call("hello", json!({"proto": [1, 2], "name": name}));
+    let reply = app.call("hello", json!({"proto": [1, 3], "name": name}));
     app.identity = reply["identity"].as_str().unwrap().to_owned();
     reply
 }
@@ -214,15 +214,17 @@ pub fn relay_peer(dir: &Path, identity: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// The approvals in `dir`.
-pub fn approvals(dir: &Path) -> Vec<Value> {
-    match std::fs::read(dir.join("approvals.json")) {
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap()["approvals"]
-            .as_array()
-            .unwrap()
-            .clone(),
-        Err(_) => Vec::new(),
-    }
+/// The record of the device `identity` in `dir`'s `peers.json`.
+pub fn device_record(dir: &Path, identity: &str) -> Value {
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("peers.json")).unwrap()).unwrap();
+    file["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["identity"] == identity)
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 /// `dial` until it works: the outbound connection's `conn.up`.

@@ -1,0 +1,61 @@
+{
+  "version": 2,
+  "peers": [
+    {
+      "identity": "IDENTITY",
+      "peer_gen": 3,
+      "route_gen": 5,
+      "policy_gen": 2,
+      "paired": true,
+      "grant": 7,
+      "account": true,
+      "role": "owner",
+      "name": "mac",
+      "paired_at": 1700000000,
+      "pairing_number": 2,
+      "ways": [
+        "lan",
+        "tailnet"
+      ],
+      "ways_from": "owner",
+      "blocked": false,
+      "preferred": "tcp://192.168.0.9:38753",
+      "last_route": "tcp://192.168.0.9:38753",
+      "routes": {
+        "ssh://mousse-r1": {
+          "way": "ssh",
+          "source": "owner",
+          "status": "removed",
+          "route_gen": 2,
+          "refused_op_ids": [
+            "op-1"
+          ]
+        },
+        "tcp://192.168.0.9:38753": {
+          "way": "lan",
+          "source": "ticket",
+          "status": "active",
+          "route_gen": 1,
+          "ms": 4,
+          "last_good_at": 1700000100
+        },
+        "tcp://203.0.113.9:38753": {
+          "way": "public",
+          "source": "pairback_offered",
+          "status": "offered",
+          "route_gen": 1
+        }
+      },
+      "applied_ops": [
+        {
+          "op_id": "op-1",
+          "destination": "ssh://mousse-r1",
+          "outcome": {
+            "kind": "added"
+          },
+          "applied_at": 1700000050
+        }
+      ]
+    }
+  ]
+}

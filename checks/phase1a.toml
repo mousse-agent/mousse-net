@@ -53,7 +53,7 @@ local = [
 ]
 control = [
   { name = "stop-on-mismatch", breaks = "the caller gives up at the first candidate with another identity", env = { RUSTFLAGS = '--cfg mousse_control="stop-on-mismatch"' } },
-  { name = "public-routes", breaks = "pairback and peer.addresses.set accept public addresses", env = { RUSTFLAGS = '--cfg mousse_control="public-routes"' } },
+  { name = "public-routes", breaks = "pairback and the owner's routes accept public addresses", env = { RUSTFLAGS = '--cfg mousse_control="public-routes"' } },
   { name = "dial-again-behind", breaks = "a dial that waited behind another dial to the same host dials again instead of taking its outcome", env = { RUSTFLAGS = '--cfg mousse_control="dial-again-behind"' } },
   { name = "no-lan-upgrade", breaks = "a host reached over the tailnet never moves to the LAN", env = { RUSTFLAGS = '--cfg mousse_control="no-lan-upgrade"' } },
 ]

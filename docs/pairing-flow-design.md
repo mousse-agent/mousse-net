@@ -60,10 +60,11 @@ through another paired one (#11), and setting up a tunnel (#10).
    helper ignores fields it does not know and would answer with a wider
    ticket or an `owner` grant.
 
-## 1. App ↔ helper protocol 1.2
+## 1. App ↔ helper protocol 1.3
 
-1.2 is the only protocol: a `hello` asking for 1.0 or 1.1 is answered
-`unsupported_proto`. Everything below is baseline in every 1.2 helper.
+1.3 is the only protocol: a `hello` asking for an earlier one is answered
+`unsupported_proto`. Everything below is baseline in every 1.3 helper. 1.3
+is the one record per device ([`device-record.md`](device-record.md)).
 
 - The `hello` reply always carries `features: string[]`, and lists only
   what depends on how the helper runs: `front` (started with `--front`),
@@ -71,7 +72,7 @@ through another paired one (#11), and setting up a tunnel (#10).
   while account trust is on (`docs/account-trust-design.md` §8.2). The
   app's own `hello` may list `grant-roles` to take streams of grants whose
   role is not `owner`.
-- What follows was once listed as a feature each; every 1.2 helper now
+- What follows was once listed as a feature each; every 1.3 helper now
   serves all of it, and none of these names appears in `features`:
 
   | Former feature | Covers |
@@ -290,11 +291,10 @@ ticket order:
 - `way`: the class the receiver can infer (`lan`, `tailnet`, `public`,
   `tunnel`, `relay`) or `null`. A DNS-named `tcp` hint is `null`: the wire
   carries only the text, not where the host took it from.
-- `eligibility`: `automatic` (a private `tcp` literal), `approval_required`
-  or `skip`.
+- `eligibility`: `automatic` (a private `tcp` literal, or a relay hint),
+  `approval_required` or `skip`.
 - `destination`: for `approval_required`, the canonical text the owner
-  approves: the full `tcp` or `wss` route, or `relay://host:port`.
-  Otherwise `null`.
+  approves: the full `tcp` or `wss` route. Otherwise `null`.
 - `reason`: for `skip`, one of `reserved`, `unknown_scheme`, `malformed`,
   `forbidden_address`, `unsupported_transport` (a valid `mdns:` hint, which
   this helper does not dial from a ticket). Otherwise `null`. A relay hint
@@ -672,11 +672,11 @@ open:
 ## 9. Relay-only completion recovery
 
 A "Send link" join over a relay saves its completion record first and the
-relay route, its approval and the sealed temporary tag afterwards. A crash
+relay route and the sealed temporary tag afterwards. A crash
 between them leaves a paired device that cannot reconnect, and with a
 relay-only ticket there is no direct route to fall back on.
 
-The fix stores the approved relay route and destination and the sealed
+The fix stores the relay route and destination and the sealed
 tag with the completion record, replays them before the pairing is
 reported complete, and never brings back a tag after the caller key was
 enrolled for that pairing, the peer was removed, a newer pairing stored
@@ -688,13 +688,13 @@ finish" when it knows.
 As built:
 
 - The record (`joins/<ticket hash>.done`) gets an optional `relay` field:
-  the ticket's approved `relay://` hints, their destinations, and, when
+  the ticket's `relay://` hints, their destinations, and, when
   the join went through a relay, the ticket's tag sealed for this
   endpoint (the same sealing as `relay-peers.json`), with the time after
   which it is not restored and the pairing's number (below). That time is
   the earlier of `VIA_RELAY_REJOIN_SECS` after PAIRED and
   `JOIN_DONE_KEEP_SECS` after the ticket's expiry. A link join with no
-  relay route approved keeps the field too, with no routes and no tag,
+  relay route keeps the field too, with no routes and no tag,
   only for its pairing's number. A helper from before ignores the field,
   and this one reads records without it.
 - A join tries a ticket's relay routes only once the ticket's tag is
@@ -702,14 +702,14 @@ As built:
   fails (the relay seed is unavailable), the relay routes are dropped and
   the join tries the rest; with nothing left it answers `store`.
 - The join makes these writes under the peers lock, right after the
-  host's row and approvals and before it replies; `join.status` replays
+  device's record and before it replies; `join.status` replays
   them the same way before it answers `done`. Each write is idempotent.
   A failed write stops the replay and keeps the record: `join.status`
   answers `store_failed`, and the join answers with the reason it gives
   every failed store, `store`. A later `join.status` that can write
-  answers `done`. In-person joins and "already paired" link joins still
-  make their relay writes after the join, as before. A join that went
-  directly keeps the approved relay route and its approval, and no tag.
+  answers `done`. In-person joins leave a completion record too. "Already
+  paired" link joins still make their relay writes after the join. A join
+  that went directly keeps the relay route, and no tag.
 - Each pairing with a host takes a number that only grows (above the
   host's last one, and no lower than the PAIRED time in seconds). It is
   kept on the host's entry in `relay-peers.json` under the peers lock, so
@@ -719,7 +719,7 @@ As built:
   only from the host's newest pairing, before its time, and while the
   host has not answered `mousse-keys` for that pairing, so an older
   record, acknowledged or not, never replaces a newer pairing's tag. The
-  route and its approval are restored all the same.
+  route is restored all the same.
 - The entry also keeps the pairing the stored pair secret was sent in.
   A pair secret from an earlier pairing does not keep a newer pairing's
   tag out; a secret that arrives for a pairing retires that pairing's tag
@@ -744,21 +744,9 @@ As built:
   number 1, so a record from before pairing numbers ends too), so a
   record whose delete failed restores no relay writes. Deletions are
   followed by a sync of the `joins` folder.
-- `peer.relay.disallow` drops the approval and takes the destination out
-  of that host's records under the peers lock, so no replay approves it
-  again until the owner allows it.
-- Known limit, older helpers: there is no guard against running a helper
-  from before this change on newer state. It ignores the record's `relay`
-  field, so after a downgrade an unacknowledged relay link join's row and
-  approvals come back but its relay route and tag do not, and that
-  pairing is not reached through the relay until it pairs again. When it
-  saves `relay-peers.json` it drops the pairing numbers and ended marks;
-  back on this helper, a stored tag then counts as older than a stored
-  pair secret (it is not used), and a record whose delete failed before
-  the downgrade can restore its relay writes.
-- Known limit: a link join already past PAIRED when the owner disallows
-  its relay can still approve it as it finishes; disallowing again after
-  the join replies holds.
+- A relay the owner removed (`peer.route.remove`) stays removed: the
+  device's record says so, and a replay does not bring it back unless the
+  pairing it replays went over that relay and is newer than the removal.
 - Its check is `pairing-relay-completion.relay-completion` in
   `checks/pairing-relay-completion.toml`: the kit wants each check id to
   start with its manifest's name.

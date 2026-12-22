@@ -91,7 +91,7 @@ use mousse_net_core::pairing::{
     Arrival, CodeExchangeFactory, CpaceExchangeFactory, InvitationKind, JoinerAction, JoinerName,
     JoinerPairing, JoinerRecord, JoinerState, PairedHost, PairingCode, Ticket,
 };
-use mousse_net_core::route_select::Way;
+use mousse_net_core::route_select::{Way, WaySet};
 use mousse_net_core::session::{CandidatePhase, PeerSession, SessionEvent};
 use mousse_net_core::session_cert::{CertError, SessionCertificate};
 use mousse_net_core::{ConnectionId, ErrorCode, Millis};
@@ -173,6 +173,9 @@ pub struct Search {
     /// More `tcp` candidates found while the search runs (an mDNS browse);
     /// they join their class as they arrive, after the others.
     pub later: Option<LaterCandidates>,
+    /// The ways the device may be reached on (its one list, for both
+    /// directions); `None`: every way. A name counts once it is resolved.
+    pub ways: Option<WaySet>,
 }
 
 impl Search {
@@ -624,6 +627,12 @@ type Raced = (
     Option<LaterCandidates>,
 );
 
+/// Whether a search limited to `ways` may dial `way`. Must-fail control
+/// (`dial-ignores-ways`): a dial takes a way that is off.
+fn way_on(ways: Option<WaySet>, way: Way) -> bool {
+    cfg!(mousse_control = "dial-ignores-ways") || ways.is_none_or(|w| w.contains(way))
+}
+
 /// After a host refused the route `reached` with `ROUTE_NOT_ALLOWED`: the
 /// search left to run, the candidates given (`given`) and those the
 /// search took (`taken`, a browse's among them) without that route and
@@ -633,7 +642,7 @@ type Raced = (
 /// control (`route-refusal-ends-search`): the refusal ends the search.
 fn after_refusal(
     policy: &AddrPolicy,
-    given: Vec<LocalRoute>,
+    (given, ways): (Vec<LocalRoute>, Option<WaySet>),
     taken: &[LocalRoute],
     reached: &Reached,
     later: Option<LaterCandidates>,
@@ -672,7 +681,11 @@ fn after_refusal(
     if candidates.is_empty() && later.is_none() {
         return None;
     }
-    Some(Search { candidates, later })
+    Some(Search {
+        candidates,
+        later,
+        ways,
+    })
 }
 
 /// Whether `route` is a LAN candidate as far as is known without a lookup.
@@ -1458,7 +1471,7 @@ where
         let mut refused_ways: Vec<Way> = Vec::new();
         loop {
             let gen = self.route_generation(&pin);
-            let given = search.candidates.clone();
+            let given = (search.candidates.clone(), search.ways);
             let (passed, reached, taken, later) = match self.race_step1(search, pin).await {
                 Ok(raced) => raced,
                 // The most telling of the refused ways and this round's
@@ -1506,7 +1519,7 @@ where
         // Every way refused so far: a later round never dials one again.
         let mut refused_ways: Vec<Way> = Vec::new();
         loop {
-            let given = search.candidates.clone();
+            let given = (search.candidates.clone(), search.ways);
             let mut tried = None;
             let (passed, reached, taken, later) =
                 match self.race_step1_tried(search, pin, &mut tried).await {
@@ -1658,7 +1671,7 @@ where
         // Every way refused so far: a later round never dials one again.
         let mut refused_ways: Vec<Way> = Vec::new();
         loop {
-            let given = search.candidates.clone();
+            let given = (search.candidates.clone(), search.ways);
             let (passed, reached, taken, later) = match self.race_step1(search, pin).await {
                 Ok(raced) => raced,
                 // The most telling of the refused ways and this round's
@@ -1722,6 +1735,7 @@ where
         let Search {
             candidates,
             mut later,
+            ways,
         } = search;
         let reserved = usize::try_from(io.dial_lan_reserved())
             .unwrap_or(0)
@@ -1754,6 +1768,7 @@ where
         // name not resolved yet may be LAN: it comes right after LAN.
         let mut candidates: Vec<(Option<usize>, LocalRoute)> = candidates
             .into_iter()
+            .filter(|route| route_way(&policy, route).is_none_or(|w| way_on(ways, w)))
             .map(|route| (route_rank(&policy, &route), route))
             .collect();
         candidates.sort_by_key(|(class, _)| class.map_or(1, |c| 2 * c));
@@ -1780,7 +1795,16 @@ where
                     ranking.spawn(async move {
                         let targets = tokio::time::timeout(within, opener.targets(&route))
                             .await
-                            .unwrap_or(Err(NetError::Timeout("resolve the candidate")));
+                            .unwrap_or(Err(NetError::Timeout("resolve the candidate")))
+                            .and_then(|mut found| {
+                                found.retain(|(_, class)| way_on(ways, class.way()));
+                                if found.is_empty() {
+                                    // It leads only to ways that are off.
+                                    let off = CloseReason::Local(ErrorCode::RouteNotAllowed);
+                                    return Err(NetError::Closed(off));
+                                }
+                                Ok(found)
+                            });
                         (route, targets)
                     });
                 }
@@ -1933,6 +1957,9 @@ where
                 Woke::Later(found) => {
                     later = None;
                     for route in found {
+                        if route_way(&policy, &route).is_some_and(|w| !way_on(ways, w)) {
+                            continue;
+                        }
                         let class = route_rank(&policy, &route);
                         if taken.contains(&route) || !fits(class, &taken, wide_taken) {
                             continue;

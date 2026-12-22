@@ -32,7 +32,7 @@ use mousse_net_core::removal::{
 };
 use mousse_net_core::ErrorCode;
 use mousse_net_io::rng::random_bytes;
-use mousse_net_io::store::{hex, identity_from_hex, short_id, unhex, write_atomic, PeerStore};
+use mousse_net_io::store::{hex, identity_from_hex, short_id, unhex, write_atomic};
 use mousse_net_io::{Connection, MuxStream};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -397,12 +397,12 @@ impl Engine {
 
     /// The hosts where this device has role `owner`: `(identity, name)`.
     pub fn owner_hosts(&self) -> Vec<(IdentityPublicKey, String)> {
-        PeerStore::in_dir(&self.state_dir)
-            .load()
+        self.peers
+            .listed()
             .unwrap_or_default()
             .into_iter()
-            .filter(|p| crate::app::role_is_owner(&p.role))
-            .filter_map(|p| p.pin().ok().map(|pin| (pin, p.name)))
+            .filter(|p| p.paired && crate::app::role_is_owner(p.role_name()))
+            .filter_map(|p| p.pin().ok().map(|pin| (pin, p.shown_name().to_owned())))
             .collect()
     }
 

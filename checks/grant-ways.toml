@@ -32,7 +32,7 @@ control = [
 
 [[check]]
 id = "grant-ways.helper"
-title = "On the app channel: an account phone comes in on the LAN and not through the tunnel; a tunnel pairing is live on the tunnel and refused on the LAN, and its dialer keeps trying (route_not_allowed is never the host refusing it); grant.set_ways closes only the connection on the way taken away and keeps other devices and the ws listener; an SSH grant comes in over the pipe and not the LAN; the own-relay allow-set lists only grants that allow the relay; grants.list, grant.add and grant.add_connected carry ways"
+title = "On the app channel: an account phone comes in on the LAN and not through the tunnel; a tunnel pairing is live on the tunnel and refused on the LAN, and its dialer keeps trying (route_not_allowed is never the host refusing it); peer.set_ways closes only the connection on the way taken away and keeps other devices and the ws listener; an SSH grant comes in over the pipe and not the LAN; the own-relay allow-set lists only grants that allow the relay; grants.list, grant.add and grant.add_connected carry ways"
 plan = "spec/wire.md §7 and §8"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
 min_tests = 6

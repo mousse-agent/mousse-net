@@ -420,7 +420,7 @@ fn a_grant_made_another_way_ends_the_card_at_once() {
         started.elapsed()
     );
     assert!(pending(&mut app).is_empty());
-    assert_eq!(grant_of(&mut app, &phone).unwrap()["source"], "paired");
+    assert_eq!(grant_of(&mut app, &phone).unwrap()["source"], "local");
 }
 
 /// Signing out ends the binding: the choices go, and after signing in

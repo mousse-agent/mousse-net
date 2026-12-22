@@ -223,8 +223,6 @@ pub type SharedSigner = Arc<dyn IdentitySigner + Send + Sync>;
         mousse_control = "no-pin-relay",
         mousse_control = "shared-caller-key",
         mousse_control = "close-all-on-removal",
-        mousse_control = "manifest-unapproved",
-        mousse_control = "blanket-approval",
         mousse_control = "no-pairing-recovery",
         mousse_control = "recovery-makes-grant",
         mousse_control = "no-repair-on-join-circuit",
@@ -232,9 +230,12 @@ pub type SharedSigner = Arc<dyn IdentitySigner + Send + Sync>;
         mousse_control = "relay-overlap-ignored",
         mousse_control = "chain-full-ignored",
         mousse_control = "stale-manifest-dropped",
-        mousse_control = "prompt-on-key-change",
-        mousse_control = "disallow-keeps-paths",
         mousse_control = "remove-keeps-sessions",
+        mousse_control = "older-pairing-replays",
+        mousse_control = "half-link-stays",
+        mousse_control = "dial-ignores-ways",
+        mousse_control = "account-names-relays",
+        mousse_control = "choice-ignores-changes",
         mousse_control = "quic-accept-unpunched",
         mousse_control = "quic-skip-outer-pin",
         mousse_control = "quic-resumption-on",
@@ -321,8 +322,6 @@ compile_error!("a mousse_control build has a deliberate defect and is for tests 
     mousse_control = "no-pin-relay",
     mousse_control = "shared-caller-key",
     mousse_control = "close-all-on-removal",
-    mousse_control = "manifest-unapproved",
-    mousse_control = "blanket-approval",
     mousse_control = "no-pairing-recovery",
     mousse_control = "recovery-makes-grant",
     mousse_control = "no-repair-on-join-circuit",
@@ -330,9 +329,12 @@ compile_error!("a mousse_control build has a deliberate defect and is for tests 
     mousse_control = "relay-overlap-ignored",
     mousse_control = "chain-full-ignored",
     mousse_control = "stale-manifest-dropped",
-    mousse_control = "prompt-on-key-change",
-    mousse_control = "disallow-keeps-paths",
     mousse_control = "remove-keeps-sessions",
+    mousse_control = "older-pairing-replays",
+    mousse_control = "half-link-stays",
+    mousse_control = "dial-ignores-ways",
+    mousse_control = "account-names-relays",
+    mousse_control = "choice-ignores-changes",
     mousse_control = "quic-accept-unpunched",
     mousse_control = "quic-skip-outer-pin",
     mousse_control = "quic-resumption-on",
@@ -428,10 +430,6 @@ pub const CONTROL: Option<&str> = if cfg!(mousse_control = "skip-pin-check") {
     Some("shared-caller-key")
 } else if cfg!(mousse_control = "close-all-on-removal") {
     Some("close-all-on-removal")
-} else if cfg!(mousse_control = "manifest-unapproved") {
-    Some("manifest-unapproved")
-} else if cfg!(mousse_control = "blanket-approval") {
-    Some("blanket-approval")
 } else if cfg!(mousse_control = "no-pairing-recovery") {
     Some("no-pairing-recovery")
 } else if cfg!(mousse_control = "recovery-makes-grant") {
@@ -446,12 +444,18 @@ pub const CONTROL: Option<&str> = if cfg!(mousse_control = "skip-pin-check") {
     Some("chain-full-ignored")
 } else if cfg!(mousse_control = "stale-manifest-dropped") {
     Some("stale-manifest-dropped")
-} else if cfg!(mousse_control = "prompt-on-key-change") {
-    Some("prompt-on-key-change")
-} else if cfg!(mousse_control = "disallow-keeps-paths") {
-    Some("disallow-keeps-paths")
 } else if cfg!(mousse_control = "remove-keeps-sessions") {
     Some("remove-keeps-sessions")
+} else if cfg!(mousse_control = "older-pairing-replays") {
+    Some("older-pairing-replays")
+} else if cfg!(mousse_control = "half-link-stays") {
+    Some("half-link-stays")
+} else if cfg!(mousse_control = "dial-ignores-ways") {
+    Some("dial-ignores-ways")
+} else if cfg!(mousse_control = "account-names-relays") {
+    Some("account-names-relays")
+} else if cfg!(mousse_control = "choice-ignores-changes") {
+    Some("choice-ignores-changes")
 } else if cfg!(mousse_control = "accept-legs-unbounded") {
     Some("accept-legs-unbounded")
 } else if cfg!(mousse_control = "ws-allow-origin") {

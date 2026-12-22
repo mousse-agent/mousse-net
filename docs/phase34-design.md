@@ -1,5 +1,8 @@
 # Phase 3 and 4 design: the relay and the engine's side of Plus
 
+> The parts about `peers.json`, approvals, a device's addresses, its ways
+> and its relay choices are replaced by [`device-record.md`](device-record.md).
+
 Status: **frozen** (2026-11-19), after three council rounds and the final
 review. **Amended 2026-12-14** by `docs/account-trust-design.md`: Plus is
 now a trust anchor for one thing, the signed account device list that lets

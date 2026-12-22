@@ -6,12 +6,15 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mousse_net_core::pairing::{Arrival, InvitationKind, Route, Ticket, CODE_FAILED_MESSAGE};
+use mousse_net_core::route_select::Way;
 use mousse_net_core::session_cert::CertError;
 use mousse_net_core::ErrorCode;
-use mousse_net_io::pipe::{route_uri, AddrClass, AddrPolicy, BoxPipe, LocalRoute, RouteKind};
+use mousse_net_io::peer_state::{
+    PairedPeer, PairedRoute, PeerStateLock, PeerStateRecord, PeerStateStore, RouteSource,
+};
+use mousse_net_io::pipe::{AddrClass, AddrPolicy, BoxPipe, LocalRoute, RouteKind};
 use mousse_net_io::store::{
-    hex, is_stale, short_id, Approval, ApprovalStore, CompletionRecord, CompletionRelay,
-    CompletionStore, PeerRecord, PeerStore, PeersLock, PeersLockHold, APPROVAL_SOURCE_TICKET,
+    hex, is_stale, short_id, CompletionRecord, CompletionRelay, CompletionStore, PeersLockHold,
     COMPLETION_PAIRED,
 };
 use mousse_net_io::{
@@ -49,8 +52,8 @@ impl CallerSide {
         })
     }
 
-    fn peers(&self) -> PeerStore {
-        PeerStore::in_dir(self.endpoint.dir())
+    fn peers(&self) -> PeerStateStore {
+        PeerStateStore::in_dir(self.endpoint.dir())
     }
 }
 
@@ -134,27 +137,6 @@ fn approve_hints(policy: &AddrPolicy, ticket: &Ticket) -> Vec<String> {
     }
 }
 
-/// Keep the hints the owner approved as `ticket` approvals for the host.
-fn store_approvals(
-    peers: &PeerStore,
-    ticket: &Ticket,
-    approved: &[String],
-) -> Result<(), NetError> {
-    let identity = hex(ticket.host_identity.as_bytes());
-    let at = now_secs();
-    let entries: Vec<Approval> = approved
-        .iter()
-        .map(|d| Approval {
-            identity: identity.clone(),
-            destination: d.clone(),
-            source: APPROVAL_SOURCE_TICKET.into(),
-            at,
-        })
-        .collect();
-    let held = peers.lock()?;
-    ApprovalStore::in_dir(peers.dir()).add(&held, &entries)
-}
-
 /// Routes from a ticket or the peer store: hints this version cannot use
 /// (unknown or reserved schemes, mDNS names without a browser) are skipped.
 pub(crate) fn usable_routes(hints: &[String]) -> Vec<LocalRoute> {
@@ -164,30 +146,50 @@ pub(crate) fn usable_routes(hints: &[String]) -> Vec<LocalRoute> {
         .collect()
 }
 
-/// The relay writes of a link completion record (pairing-flow design §9),
-/// made under the peers lock `held`, after the host's row and approvals.
+/// The relay writes of a completion record (pairing-flow design §9), made
+/// under the peers lock `held`, after the host's record.
 pub(crate) type ReplayRelay<'a> =
-    dyn Fn(&PeersLock<'_>, &CompletionRecord) -> Result<(), NetError> + Send + Sync + 'a;
+    dyn Fn(&PeerStateLock<'_>, &CompletionRecord) -> Result<(), NetError> + Send + Sync + 'a;
 
-/// Readies a link join's relay writes under the peers lock, at the PAIRED
-/// time (Unix seconds): fills in the relay part's pairing number and tag
-/// expiry, if there is a relay part. It writes nothing.
-pub(crate) type PrepareRelay<'a> = dyn Fn(&PeersLock<'_>, u64, Option<&mut CompletionRelay>) -> Result<(), NetError>
+/// Readies a join's relay writes under the peers lock, at the PAIRED time
+/// (Unix seconds): fills in the relay part's tag expiry, if there is one.
+/// It writes nothing.
+pub(crate) type PrepareRelay<'a> = dyn Fn(&PeerStateLock<'_>, u64, Option<&mut CompletionRelay>) -> Result<(), NetError>
     + Send
     + Sync
     + 'a;
 
-/// An app's "Send link" join ([`join_routes`]).
-pub(crate) struct LinkJoin<'a> {
+/// What a finished join stores besides the host's own answer
+/// ([`join_routes`]).
+pub(crate) struct JoinWrites<'a> {
     /// The destinations the owner approved at Connect.
     pub approved: &'a [String],
     /// The relay part of the completion record, with the sealed tag; the
     /// tag is kept only if the join goes through a relay.
     pub relay: Option<CompletionRelay>,
-    /// Numbers the relay part once the pairing is made.
+    /// Readies the relay part once the pairing is made.
     pub prepare: &'a PrepareRelay<'a>,
     /// Makes the relay writes of a completion record.
     pub replay: &'a ReplayRelay<'a>,
+    /// The destination a relay is kept under in the host's record.
+    pub relay_name: &'a RelayName<'a>,
+}
+
+/// The destination a relay route is known by in a device's record.
+pub(crate) type RelayName<'a> =
+    dyn Fn(&mousse_net_core::relay_endpoint::RelayRoute) -> String + Send + Sync + 'a;
+
+impl<'a> JoinWrites<'a> {
+    /// A join on the command line, which keeps nothing for relays.
+    fn local(approved: &'a [String]) -> Self {
+        Self {
+            approved,
+            relay: None,
+            prepare: &|_, _, _| Ok(()),
+            replay: &|_, _| Ok(()),
+            relay_name: &|route| route.endpoint.destination(),
+        }
+    }
 }
 
 /// Where a join dials: a route of this computer's own, or a relay with the
@@ -369,7 +371,7 @@ pub struct Joined {
     /// The connection the join ended on.
     pub conn: Connection,
     /// The host as stored.
-    pub record: PeerRecord,
+    pub record: PeerStateRecord,
     /// The host answered that this device already had access, which this
     /// ticket did not give: the role stored is the one from before (or
     /// `unknown`), not confirmed by this join.
@@ -378,7 +380,7 @@ pub struct Joined {
 
 /// The line `join` prints for `joined`.
 pub fn joined_line(joined: &Joined, host: &mousse_net_core::identity::IdentityPublicKey) -> String {
-    outcome_line(&joined.record.name, joined.already_paired, host)
+    outcome_line(joined.record.shown_name(), joined.already_paired, host)
 }
 
 fn outcome_line(
@@ -435,7 +437,7 @@ pub async fn join(
         println!("joining; the host owner is asked to confirm");
     }
     let candidates: Vec<JoinRoute> = candidates.into_iter().map(JoinRoute::Local).collect();
-    let (conn, record, already_paired, reached) = join_routes(
+    let (conn, record, already_paired, _) = join_routes(
         &side.caller,
         &side.peers(),
         ticket,
@@ -443,21 +445,12 @@ pub async fn join(
         name,
         &candidates,
         false,
-        None,
+        &JoinWrites::local(&approved),
         &mut TypedCode,
         |_| {},
         || true,
     )
     .await?;
-    let over = match &reached {
-        JoinedVia::Local(reached) => reached.route.uri(),
-        JoinedVia::Relay(route) => route.endpoint.destination(),
-    };
-    let approved = mousse_net_core::route_select::added_at_pairing(&approved, &over);
-    if !already_paired && !approved.is_empty() {
-        store_approvals(&side.peers(), ticket, &approved)
-            .map_err(|e| Failure::new(e.to_string(), "store"))?;
-    }
     Ok(Joined {
         conn,
         record,
@@ -475,15 +468,16 @@ pub async fn join(
 /// ticket's expiry learns whether a lost `PAIRED` enrolled it. Otherwise a
 /// send link may end "already paired" only for a host pinned before.
 ///
-/// `link`: an app join of a "Send link" ticket (Phase 1b §5.4), with the
-/// destinations the owner approved at Connect. It never takes the
-/// consented path: `consented` is ignored, the host counts as pinned only
-/// if `peers.json` held its pin before the join, and a ticket past its
-/// expiry is learned only from a pending record the flow store holds.
-/// Only a `PAIRED` for the ticket completes it: a completion record is
-/// written first, then the pin, the approvals and the settled mark. An
-/// "already paired" answer is existing access only and changes nothing
-/// stored.
+/// A "Send link" ticket never takes the consented path: `consented` is
+/// ignored, the host counts as pinned only if it was paired before the
+/// join, and a ticket past its expiry is learned only from a pending
+/// record the flow store holds.
+///
+/// Only a `PAIRED` for the ticket stores a pairing: a completion record is
+/// written first, then the host's record in one write, then what `writes`
+/// keeps for the relays, then the settled mark ([`finish_join`]). An
+/// "already paired" answer is existing access only: it changes nothing of
+/// a host this device has a pairing with.
 ///
 /// `wanted`: false once the host was removed since the join started. It is
 /// asked under the peers lock, just before anything is stored, and a
@@ -492,30 +486,29 @@ pub async fn join(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn join_routes<C: CodeEntry>(
     caller: &Caller,
-    peers: &PeerStore,
+    peers: &PeerStateStore,
     ticket: &Ticket,
     arrival: Arrival,
     name: &str,
     candidates: &[JoinRoute],
     consented: bool,
-    link: Option<LinkJoin<'_>>,
+    writes: &JoinWrites<'_>,
     codes: &mut C,
     mut progress: impl FnMut(&str),
     wanted: impl Fn() -> bool,
-) -> Result<(Connection, PeerRecord, bool, JoinedVia), Failure> {
-    let held = peers.load().is_ok_and(|ps| {
-        ps.iter()
-            .any(|p| p.pin().ok() == Some(ticket.host_identity))
-    });
-    let link = link.filter(|_| ticket.kind == InvitationKind::SendLink);
-    let (pinned, resume) = match link {
-        None => (consented || held, consented),
+) -> Result<(Connection, PeerStateRecord, bool, JoinedVia), Failure> {
+    let held = peers
+        .get(&hex(ticket.host_identity.as_bytes()))
+        .is_ok_and(|p| p.is_some_and(|p| p.paired && p.is_listed()));
+    let (pinned, resume) = if ticket.kind == InvitationKind::SendLink {
         // Must-fail controls: the app's consent counts as a pin, or makes
         // up a pending outcome past the ticket's expiry.
-        Some(_) => (
+        (
             held || (consented && cfg!(mousse_control = "journal-pins-link")),
             consented && cfg!(mousse_control = "fabricate-pending-kind2"),
-        ),
+        )
+    } else {
+        (consented || held, consented)
     };
     // Refusals the ticket and its flow record already give come before
     // any dial: an expired ticket, no tries left, the wrong arrival.
@@ -552,73 +545,16 @@ pub(crate) async fn join_routes<C: CodeEntry>(
                 .join_with_redial(pipe, ticket, arrival, name, codes, pinned, redial)
                 .await
         };
-        let joined = match (joined, &link) {
-            (Ok((conn, outcome)), Some(link)) => {
-                let via_relay = matches!(route, JoinRoute::Relay { .. });
-                let (record, already) = match finish_link(
-                    caller, peers, ticket, &hint, link, via_relay, outcome, &wanted,
-                ) {
-                    Ok(done) => done,
-                    Err(f) => {
-                        conn.close(ErrorCode::Cancelled);
-                        return Err(f);
-                    }
-                };
-                if let JoinRoute::Local(route) = route {
-                    caller.remember_local_routes(ticket.host_identity, vec![route.clone()]);
-                }
-                return Ok((conn, record, already, reached));
-            }
-            (joined, _) => joined,
-        };
         match joined {
             Ok((conn, outcome)) => {
-                let already = matches!(outcome, JoinOutcome::AlreadyPaired);
-                // Built from the stored record as it is under the lock, so
-                // a write by another process meanwhile is not undone.
-                let mut stored = None;
-                let store = |e: NetError| Failure::new(e.to_string(), "store");
-                let held = match peers.lock() {
-                    Ok(held) if wanted() => held,
-                    Ok(held) => {
-                        drop(held);
-                        conn.close(ErrorCode::Cancelled);
-                        return Err(removed_meanwhile(caller, &ticket.hash()));
-                    }
-                    Err(e) => return Err(store(e)),
-                };
-                held.update(|peers| {
-                    let existing = peers
-                        .iter()
-                        .find(|p| p.pin().ok() == Some(ticket.host_identity));
-                    let (host_name, role) = match outcome {
-                        JoinOutcome::Paired(host) => (host.name, host.role.as_str().to_owned()),
-                        JoinOutcome::AlreadyPaired => match existing {
-                            Some(p) => (p.name.clone(), p.role.clone()),
-                            None => (short_id(&ticket.host_identity), "unknown".into()),
-                        },
+                let (record, already) =
+                    match finish_join(caller, peers, ticket, &reached, writes, outcome, &wanted) {
+                        Ok(done) => done,
+                        Err(f) => {
+                            conn.close(ErrorCode::Cancelled);
+                            return Err(f);
+                        }
                     };
-                    let record = PeerRecord {
-                        name: host_name,
-                        identity: hex(ticket.host_identity.as_bytes()),
-                        role,
-                        routes: ticket.routes.clone(),
-                        last_route: Some(hint.clone()),
-                        addresses: existing.map(|p| p.addresses.clone()).unwrap_or_default(),
-                        offered: existing.map(|p| p.offered.clone()).unwrap_or_default(),
-                        paired_at: now_secs(),
-                    };
-                    peers.retain(|p| p.pin().ok() != Some(ticket.host_identity));
-                    peers.push(record.clone());
-                    stored = Some(record);
-                })
-                .map_err(store)?;
-                drop(held);
-                let record = stored.expect("the update ran");
-                // The pin is stored: the join's outcome is no longer pending.
-                caller
-                    .pin_stored(ticket)
-                    .map_err(|e| Failure::new(e.to_string(), "store"))?;
                 if let JoinRoute::Local(route) = route {
                     caller.remember_local_routes(ticket.host_identity, vec![route.clone()]);
                 }
@@ -727,118 +663,198 @@ impl Drop for HoldDone {
     }
 }
 
-/// The end of an app's "Send link" join (Phase 1b §5.4 and §3.6). The
-/// completion record also holds the writes for the ticket's approved relay
-/// routes, with the sealed tag when the join went through a relay
-/// (`via_relay`), so they are replayed with the rest (pairing-flow design
-/// §9). The relay part takes the pairing's number under the same peers
-/// lock.
-#[allow(clippy::too_many_arguments)]
-fn finish_link(
+/// The end of a join (Phase 1b §5.4 and §3.6), under one hold of the peers
+/// lock. A `PAIRED` is written down first as a completion record, which
+/// holds the whole pairing and what is kept for the ticket's relay routes
+/// (with the sealed tag when the join went through a relay), then applied
+/// ([`replay_held`]). A helper that stops part way applies it at its next
+/// start, once.
+fn finish_join(
     caller: &Caller,
-    peers: &PeerStore,
+    peers: &PeerStateStore,
     ticket: &Ticket,
-    hint: &str,
-    link: &LinkJoin<'_>,
-    via_relay: bool,
+    reached: &JoinedVia,
+    writes: &JoinWrites<'_>,
     outcome: JoinOutcome,
     wanted: &impl Fn() -> bool,
-) -> Result<(PeerRecord, bool), Failure> {
-    let approved = link.approved;
+) -> Result<(PeerStateRecord, bool), Failure> {
     let store = |e: NetError| Failure::new(e.to_string(), "store");
     let hash = ticket.hash();
     let identity = hex(ticket.host_identity.as_bytes());
-    let existing = peers
-        .load()
-        .map_err(store)?
-        .into_iter()
-        .find(|p| p.identity == identity);
-    let host = match outcome {
-        JoinOutcome::Paired(host) => host,
+    let already = matches!(outcome, JoinOutcome::AlreadyPaired);
+    let removed = |held: PeerStateLock<'_>| {
+        drop(held);
+        Err(removed_meanwhile(caller, &hash))
+    };
+    if !already {
+        crash_point("link-paired");
+    }
+    // Checked against a removal of the host under the lock: a removal
+    // meanwhile would otherwise be undone here, or drop the record before
+    // it is made and leave this join's path to a removed host.
+    let held = peers.lock().map_err(|e| store(e.into()))?;
+    // Must-fail control: the host's removal during the join is not seen.
+    if !wanted() && !cfg!(mousse_control = "join-ignores-removal") {
+        return removed(held);
+    }
+    let mut existing = held.get(&identity).map_err(|e| store(e.into()))?;
+    let (host_name, role) = match outcome {
+        JoinOutcome::Paired(host) => (host.name, host.role.as_str().to_owned()),
         JoinOutcome::AlreadyPaired => {
-            // Existing access, not this ticket's: no completion record, and
-            // the stored row stays as it is.
-            caller.settle_stored(&hash).map_err(store)?;
-            let record = existing.unwrap_or(PeerRecord {
-                name: short_id(&ticket.host_identity),
-                identity,
-                role: "unknown".into(),
-                routes: Vec::new(),
-                last_route: None,
-                addresses: Vec::new(),
-                offered: Vec::new(),
-                paired_at: 0,
-            });
-            return Ok((record, true));
+            // Existing access, not this ticket's: what is stored stays as
+            // it is.
+            if let Some(record) = existing.take_if(|p| p.paired && p.is_listed()) {
+                drop(held);
+                caller.settle_stored(&hash).map_err(store)?;
+                return Ok((record, true));
+            }
+            // A link never pairs with a host by this answer.
+            if ticket.kind == InvitationKind::SendLink {
+                return removed(held);
+            }
+            let name = existing
+                .and_then(|p| p.name)
+                .unwrap_or_else(|| short_id(&ticket.host_identity));
+            (name, "unknown".into())
         }
     };
-    crash_point("link-paired");
     let now = caller.now().secs();
-    let peer = PeerRecord {
-        name: host.name,
+    let (routes, reached) = ticket_routes(caller.addr_policy(), ticket, writes, reached);
+    let peer = PairedPeer {
         identity: identity.clone(),
-        role: host.role.as_str().to_owned(),
-        routes: ticket.routes.clone(),
-        last_route: Some(hint.to_owned()),
-        addresses: existing.map(|p| p.addresses).unwrap_or_default(),
-        offered: Vec::new(),
-        paired_at: now,
+        name: host_name,
+        role,
+        number: next_number(peers_dir(peers), &held, &identity).map_err(store)?,
+        at: now,
+        source: RouteSource::Ticket,
+        routes,
+        reached: Some(reached.clone()),
     };
     let mut done = CompletionRecord {
         ticket_hash: hex(&hash),
-        host_identity: identity,
         outcome: COMPLETION_PAIRED.into(),
         peer: peer.clone(),
-        approvals: ticket_approvals(
-            ticket,
-            &mousse_net_core::route_select::added_at_pairing(approved, hint),
-            now,
-        ),
         expires_at: ticket.expires_at.secs(),
-        at: now,
-        relay: link.relay.clone().map(|mut relay| {
-            if !via_relay {
+        relay: writes.relay.clone().map(|mut relay| {
+            if reached.way != Way::Relay {
                 relay.join_tag = None;
             }
             relay
         }),
     };
-    // The record, the row and the approvals are written under one peers
-    // lock, checked against a removal of the host under it: a removal
-    // meanwhile would otherwise be undone by the replay, or drop the
-    // record before it and leave this join's path to a removed host.
-    let held = peers.lock().map_err(store)?;
-    // Must-fail control: the host's removal during the join is not seen.
-    if !wanted() && !cfg!(mousse_control = "join-ignores-removal") {
-        drop(held);
-        return Err(removed_meanwhile(caller, &hash));
-    }
-    // The pairing's number, and the tag's expiry from the PAIRED time.
-    (link.prepare)(&held, now, done.relay.as_mut()).map_err(store)?;
+    // The tag's expiry counts from the PAIRED time.
+    (writes.prepare)(&held, now, done.relay.as_mut()).map_err(store)?;
     // Must-fail control: the pin is saved with no completion record first.
-    if cfg!(mousse_control = "no-completion-record") {
+    if already {
+        // This ticket paired nothing, so `join.status` never lists it.
+        held.apply_pairing(&peer).map_err(|e| store(e.into()))?;
+    } else if cfg!(mousse_control = "no-completion-record") {
         crash_point("link-done-saved");
-        held.update(|list| merge_peer(list, peer.clone()))
-            .map_err(store)?;
-        ApprovalStore::in_dir(peers.dir())
-            .add(&held, &done.approvals)
-            .map_err(store)?;
+        held.apply_pairing(&peer).map_err(|e| store(e.into()))?;
     } else {
-        CompletionStore::in_dir(peers.dir())
+        CompletionStore::in_dir(peers_dir(peers))
             .save(&done)
             .map_err(store)?;
         crash_point("link-done-saved");
-        if replay_held(peers.dir(), &held, &hash, true, None, link.replay)
+        if replay_held(peers_dir(peers), &held, &hash, true, None, writes.replay)
             .map_err(store)?
             .is_none()
         {
-            drop(held);
-            return Err(removed_meanwhile(caller, &hash));
+            return removed(held);
         }
     }
+    let record = held
+        .get(&identity)
+        .map_err(|e| store(e.into()))?
+        .ok_or_else(|| Failure::new("the pairing was not stored", "store"))?;
     drop(held);
     caller.settle_stored(&hash).map_err(store)?;
-    Ok((peer, false))
+    Ok((record, already))
+}
+
+/// The folder a store's files are in.
+fn peers_dir(peers: &PeerStateStore) -> &Path {
+    peers.path().parent().unwrap_or(Path::new("."))
+}
+
+/// The number the next pairing with `identity` (hex) takes, under the
+/// peers lock: above its record's and above every completion record that
+/// still names it, applied or not.
+pub(crate) fn next_number(
+    dir: &Path,
+    held: &PeerStateLock<'_>,
+    identity: &str,
+) -> Result<u64, NetError> {
+    let mut next = held.next_pairing_number(identity)?;
+    for (_, record) in CompletionStore::in_dir(dir).list()? {
+        if record.peer.identity == identity {
+            next = next.max(record.peer.number.saturating_add(1));
+        }
+    }
+    for record in crate::direct::Completions::in_dir(dir).list()? {
+        if record.peer.identity == identity {
+            next = next.max(record.peer.number.saturating_add(1));
+        }
+    }
+    Ok(next)
+}
+
+/// The routes a ticket brings, and the one the join went over. A hint the
+/// automatic rule allows is in use, as is one the owner approved at
+/// Connect and the join went over; every other route is only offered.
+/// Relay routes are not among them: the relays a device uses are kept with
+/// its relay state, and only one the join went over is named here.
+fn ticket_routes(
+    policy: &AddrPolicy,
+    ticket: &Ticket,
+    writes: &JoinWrites<'_>,
+    reached: &JoinedVia,
+) -> (Vec<PairedRoute>, PairedRoute) {
+    use crate::app::HintDecision;
+    let reached = match reached {
+        JoinedVia::Local(reached) => PairedRoute {
+            ssh: None,
+            destination: reached.route.uri(),
+            way: reached.class.way(),
+            active: true,
+        },
+        JoinedVia::Relay(route) => PairedRoute {
+            ssh: None,
+            destination: (writes.relay_name)(route),
+            way: Way::Relay,
+            active: true,
+        },
+    };
+    let used =
+        mousse_net_core::route_select::added_at_pairing(writes.approved, &reached.destination);
+    let mut routes: Vec<PairedRoute> = Vec::new();
+    for hint in &ticket.routes {
+        let (route, active) = match crate::app::hint_decision(policy, hint) {
+            HintDecision::Automatic(route) => (route, true),
+            HintDecision::Approval(route) => {
+                let active = used.contains(&route.uri());
+                (route, active)
+            }
+            HintDecision::Relay(_) | HintDecision::Skip(_) => continue,
+        };
+        let destination = route.uri();
+        if routes.iter().any(|r| r.destination == destination) {
+            continue;
+        }
+        routes.push(PairedRoute {
+            ssh: None,
+            way: route_way(policy, &route),
+            destination,
+            active,
+        });
+    }
+    (routes, reached)
+}
+
+/// The way `route` takes. A name whose address is not known yet counts as
+/// public, until a dial finds where it leads.
+pub(crate) fn route_way(policy: &AddrPolicy, route: &LocalRoute) -> Way {
+    mousse_net_io::route_way(policy, route).unwrap_or(Way::Public)
 }
 
 /// The join's host was removed (`peer.forget`) while it ran: nothing is
@@ -859,50 +875,15 @@ fn removed_meanwhile(caller: &Caller, ticket_hash: &[u8; 32]) -> Failure {
     )
 }
 
-/// The approvals a link join stores: each approved destination that is one
-/// of the ticket's hints, canonical. Any other is ignored.
-fn ticket_approvals(ticket: &Ticket, approved: &[String], now: u64) -> Vec<Approval> {
-    let canonical = |text: &str| match Route::parse(text) {
-        Ok(route) => route_uri(&route),
-        Err(_) => text.to_owned(),
-    };
-    let hints: Vec<String> = ticket.routes.iter().map(|h| canonical(h)).collect();
-    let mut out: Vec<Approval> = Vec::new();
-    for a in approved {
-        let destination = canonical(a);
-        if hints.contains(&destination) && !out.iter().any(|o| o.destination == destination) {
-            out.push(Approval {
-                identity: hex(ticket.host_identity.as_bytes()),
-                destination,
-                source: APPROVAL_SOURCE_TICKET.into(),
-                at: now,
-            });
-        }
-    }
-    out
-}
-
-/// Put `record` in place of the stored row for its host, keeping the
-/// addresses the owner set on that row.
-fn merge_peer(list: &mut Vec<PeerRecord>, mut record: PeerRecord) {
-    if let Some(old) = list.iter().find(|p| p.identity == record.identity) {
-        if !old.addresses.is_empty() {
-            record.addresses = old.addresses.clone();
-        }
-    }
-    list.retain(|p| p.identity != record.identity);
-    list.push(record);
-}
-
 /// Make the writes of the completion record for `ticket_hash` again, under
-/// the peers lock: the host's row in `peers.json` (merged as the join
-/// merges it), then its approvals, then its relay writes (`relay`). Each
+/// the peers lock: the pairing in the host's record in `peers.json`, once
+/// and never over a later pairing, then its relay writes (`relay`). Each
 /// is idempotent, and an error stops the replay, so the record is only
 /// reported done once all of them are stored. Returns the record, or
 /// `None` if there is none: never made, acknowledged, dropped by a
 /// removal of its host, or past `stale` (`(now, keep_secs)`), in which
 /// case it is deleted here. `full`: false only for the `done-pin-only`
-/// must-fail control, which saves the pin without routes or approvals.
+/// must-fail control, which saves the pin without its routes.
 pub(crate) fn replay_completion(
     dir: &Path,
     ticket_hash: &[u8; 32],
@@ -910,7 +891,7 @@ pub(crate) fn replay_completion(
     stale: Option<(u64, u64)>,
     relay: &ReplayRelay<'_>,
 ) -> Result<Option<CompletionRecord>, NetError> {
-    let peers = PeerStore::in_dir(dir);
+    let peers = PeerStateStore::in_dir(dir);
     let held = peers.lock()?;
     replay_held(dir, &held, ticket_hash, full, stale, relay)
 }
@@ -918,7 +899,7 @@ pub(crate) fn replay_completion(
 /// [`replay_completion`], under the peers lock `held`.
 fn replay_held(
     dir: &Path,
-    held: &PeersLock<'_>,
+    held: &PeerStateLock<'_>,
     ticket_hash: &[u8; 32],
     full: bool,
     stale: Option<(u64, u64)>,
@@ -934,14 +915,21 @@ fn replay_held(
             return Ok(None);
         }
     }
+    // The device is being removed: its removal, which finishes at the next
+    // start, takes this record too.
+    if held
+        .get(&record.peer.identity)?
+        .is_some_and(|r| r.unpair_intent.is_some())
+    {
+        return Ok(None);
+    }
     let mut peer = record.peer.clone();
     if !full {
         peer.routes.clear();
-        peer.last_route = None;
+        peer.reached = None;
     }
-    held.update(|list| merge_peer(list, peer))?;
+    held.apply_pairing(&peer)?;
     if full {
-        ApprovalStore::in_dir(dir).add(held, &record.approvals)?;
         crash_point("link-row-saved");
         relay(held, &record)?;
     }
@@ -960,8 +948,8 @@ pub(crate) struct Dropped {
 }
 
 /// The host `identity` (hex) was removed (`peer.forget`, or a removal of
-/// its grant): delete its approvals and every completion record naming it,
-/// under the peers lock, so no replay brings it back. The link records go
+/// its grant): delete every completion record naming it, under the peers
+/// lock, so no replay brings it back. The link records go
 /// whatever becomes of the Pair with IP ones. `held` is the peers lock the
 /// removal holds.
 pub(crate) fn drop_completions(
@@ -978,7 +966,6 @@ pub(crate) fn drop_completions(
             direct: Ok(()),
         });
     }
-    ApprovalStore::in_dir(dir).remove_identity(held, identity)?;
     // Any Pair with IP record naming the host: its completions and the
     // kept pending records of joins to it; no recovery pairs with it again.
     let direct = crate::direct::forget_pending(dir, held, identity);
@@ -1024,12 +1011,13 @@ fn describe_close(reason: &CloseReason) -> String {
 }
 
 /// Find a paired host by name or by the start of its fingerprint.
-pub fn find_peer(side: &CallerSide, query: &str) -> Result<PeerRecord, String> {
+pub fn find_peer(side: &CallerSide, query: &str) -> Result<PeerStateRecord, String> {
     let peers = side.peers().load().map_err(|e| e.to_string())?;
-    let matches: Vec<PeerRecord> = peers
+    let matches: Vec<PeerStateRecord> = peers
         .into_iter()
+        .filter(|p| p.paired && p.is_listed())
         .filter(|p| {
-            p.name == query
+            p.shown_name() == query
                 || p.pin()
                     .map(|pin| short_id(&pin).starts_with(&query.to_lowercase()))
                     .unwrap_or(false)
@@ -1048,32 +1036,42 @@ pub fn find_peer(side: &CallerSide, query: &str) -> Result<PeerRecord, String> {
 /// skipped; the stored pin never changes.
 pub async fn dial(
     side: &CallerSide,
-    peer: &PeerRecord,
+    peer: &PeerStateRecord,
     routes: &[String],
 ) -> Result<Connection, String> {
     let pin = peer.pin().map_err(|e| e.to_string())?;
-    // The same policy as the app's: the stored routes the automatic rule or
-    // an approval allows, or the addresses the owner typed.
+    // The same policy as the app's: the routes in use for the host, or the
+    // addresses the owner typed. Its ways hold for both.
     let policy = side.caller.addr_policy().clone();
-    let candidates = if routes.is_empty() {
-        crate::app::stored_search(&policy, side.endpoint.dir(), peer).candidates
-    } else {
-        owner_routes(&policy, routes)?
-    };
+    let mut search = crate::app::stored_search(&policy, peer);
+    if !routes.is_empty() {
+        search.candidates = owner_routes(&policy, routes)?;
+    }
     let (conn, used) = side
         .caller
-        .search(mousse_net_io::Search::of(candidates), pin)
+        .search(search, pin)
         .await
         .map_err(|e| describe(&e))?;
     // Only the route is noted, on the record as stored now: a re-pair of
     // this host meanwhile keeps its name, role and routes.
-    let _ = side.peers().note_route(&pin, used.route.uri());
+    let peers = side.peers();
+    if let Ok(held) = peers.lock() {
+        let _ = held.note_reached(
+            &peer.identity,
+            &used.route.uri(),
+            used.class.way(),
+            now_secs(),
+        );
+    }
     Ok(conn)
 }
 
 /// `peers`: the hosts this endpoint paired with.
 pub fn print_peers(dir: &Path) -> Result<(), String> {
-    let peers = PeerStore::in_dir(dir).load().map_err(|e| e.to_string())?;
+    let mut peers = PeerStateStore::in_dir(dir)
+        .load()
+        .map_err(|e| e.to_string())?;
+    peers.retain(|p| p.paired && p.is_listed());
     if peers.is_empty() {
         println!("no paired hosts");
     }
@@ -1081,9 +1079,13 @@ pub fn print_peers(dir: &Path) -> Result<(), String> {
         let id = p.pin().map(|k| short_id(&k)).unwrap_or_default();
         println!(
             "{id}  {}  {}  {}",
-            crate::printable(&p.name),
-            p.role,
-            p.routes_to_try().join(" ")
+            crate::printable(p.shown_name()),
+            p.role_name(),
+            p.dialable_routes()
+                .iter()
+                .map(|(destination, _)| *destination)
+                .collect::<Vec<_>>()
+                .join(" ")
         );
     }
     Ok(())
@@ -1526,10 +1528,10 @@ mod tests {
 
         let read = side.peers().load().unwrap().remove(0);
         let mut again = read.clone();
-        again.name = "desk again".into();
-        again.role = "Member".into();
+        again.name = Some("desk again".into());
+        again.role = Some("Member".into());
         again.last_route = None;
-        side.peers().upsert(again).unwrap();
+        side.peers().lock().unwrap().write(&[again]).unwrap();
 
         let Ok(_conn) = dial(&side, &read, &[]).await else {
             panic!("the dial failed");
@@ -1537,7 +1539,7 @@ mod tests {
         let now = side.peers().load().unwrap();
         assert_eq!(now.len(), 1);
         assert_eq!(
-            (now[0].name.as_str(), now[0].role.as_str()),
+            (now[0].shown_name(), now[0].role_name()),
             ("desk again", "Member")
         );
         assert_eq!(now[0].last_route.as_deref(), Some(route.as_str()));
@@ -1558,27 +1560,24 @@ mod tests {
         CompletionStore::in_dir(&dir)
             .save(&CompletionRecord {
                 ticket_hash: hex(&ticket),
-                host_identity: host.clone(),
                 outcome: COMPLETION_PAIRED.into(),
-                peer: PeerRecord {
-                    name: "host".into(),
+                peer: PairedPeer {
                     identity: host.clone(),
+                    name: "host".into(),
                     role: "owner".into(),
+                    number: 1,
+                    at: now_secs(),
+                    source: RouteSource::Ticket,
                     routes: Vec::new(),
-                    last_route: None,
-                    addresses: Vec::new(),
-                    offered: Vec::new(),
-                    paired_at: 0,
+                    reached: None,
                 },
-                approvals: Vec::new(),
                 expires_at: now_secs() + 3_600,
-                at: now_secs(),
                 relay: None,
             })
             .unwrap();
         std::fs::write(dir.join("direct").join("damaged.pending"), b"damaged").unwrap();
 
-        let peers = PeerStore::in_dir(&dir);
+        let peers = PeerStateStore::in_dir(&dir);
         let held = peers.lock().unwrap();
         let dropped = drop_completions(&dir, &held, &host).unwrap();
         drop(held);

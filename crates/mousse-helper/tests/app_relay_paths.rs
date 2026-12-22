@@ -239,10 +239,7 @@ fn setup_case(tag: &str, case: Case) -> Fx {
             .any(|g| g["identity"] == b_id.as_str() && g["relay"] == "listed")
     });
     b.event("peer.manifest", |m| m["identity"] == a.identity.as_str());
-    b.call(
-        "peer.relay.allow",
-        json!({"identity": a.identity, "destination": relay.destination()}),
-    );
+    wait_relay_route(&mut b, &a.identity, &relay.destination());
     // A again, on a new port: the route in B's ticket stops answering, and
     // the proxy is B's only way to A directly.
     a.kill();
@@ -287,10 +284,25 @@ fn setup_case(tag: &str, case: Case) -> Fx {
         Some((route, _, _)) => route,
         None => tunnel.as_ref().map_or(&proxy.route, |(_, route)| route),
     };
-    b.call(
-        "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [route]}),
-    );
+    if next_major_direct {
+        // Adding this route by hand tries it and is refused: it comes with
+        // the device instead.
+        b.call(
+            "peer.add",
+            json!({"identity": a.identity, "name": "hostA", "routes": [route]}),
+        );
+        for old in routes_in_use(&mut b, &a.identity) {
+            let destination = old["destination"].as_str().unwrap();
+            if destination.starts_with("tcp://") && destination != route.as_str() {
+                b.call(
+                    "peer.route.remove",
+                    json!({"identity": a.identity, "destination": destination}),
+                );
+            }
+        }
+    } else {
+        set_routes(&mut b, &a.identity, &[route]);
+    }
     b.kill();
     let map = class.map(|class| {
         let port = proxy.route.rsplit(':').next().unwrap();
@@ -544,24 +556,20 @@ fn a_removed_relay_stays_removed_and_a_tunnel_link_never_tries_relay_or_quic() {
     );
     assert!(removed.get("error").is_none(), "{removed}");
     // With the relay removed, adding direct QUIC is refused: it needs one.
-    let quic = fx.b.request(
-        "peer.addresses.set",
-        json!({"identity": a_id, "routes": ["quic"]}),
-    );
+    let quic = ask_route(&mut fx.b, &a_id, json!("quic"), true);
     assert_eq!(quic["error"], "needs_relay", "{quic}");
-    let tombstone = |b: &mut App| {
-        let list = b.call("approvals.list", json!({"identity": a_id}));
-        list["approvals"]
+    let removed = |b: &mut App| {
+        peer_of(b, &a_id)["routes"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|a| a["source"] == "removed")
+            .any(|r| r["status"] == "removed")
     };
-    assert!(tombstone(&mut fx.b));
+    assert!(removed(&mut fx.b));
     // A restart of B, which reads the host's stored manifest again: the
     // tunnel again, never the relay.
     fx.restart_b();
-    assert!(tombstone(&mut fx.b));
+    assert!(removed(&mut fx.b));
     let up = nth_up(&fx.b, 0);
     assert_eq!(up["route"]["class"], "tunnel", "{up}");
     std::thread::sleep(Duration::from_millis(1_500));
@@ -953,16 +961,20 @@ fn a_replay_after_the_hosts_keys_arrived_brings_back_no_tag() {
 }
 
 /// Past the time the host keeps its recovery entry, a replay still stores
-/// the route and its approval, but not the tag.
+/// the route, but not the tag.
 #[test]
 fn a_replay_after_the_tag_expired_keeps_the_route_and_not_the_tag() {
     let rejoin = [("VIA_RELAY_REJOIN_SECS", "600")];
     let mut host = relay_link::RelayHost::start("rlc-expired");
     let a_end = Endpoint::init("rlc-expired-a");
     let link = host.join_crashing_with(&a_end, "link-done-saved", &rejoin);
-    let clock = [("MOUSSE_HELPER_MANUAL_CLOCK", std::path::Path::new("1"))];
-    let mut a = host.joiner(&a_end, &rejoin, &clock);
-    a.call("test.clock", json!({"advance_secs": 601}));
+    // The helper starts again only after the tag's time.
+    let path = record_path(&a_end, &link);
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(record["relay"]["join_tag"].is_string(), "{record}");
+    record["relay"]["tag_expires_at"] = json!(1);
+    std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    let mut a = host.joiner(&a_end, &rejoin, &[]);
     let b_id = host.b.identity.clone();
     let s = relay_link::status(&mut a, &link);
     assert_eq!(s["done"]["identity"], b_id.as_str(), "{s}");
@@ -975,22 +987,17 @@ fn a_replay_after_the_tag_expired_keeps_the_route_and_not_the_tag() {
         .unwrap()
         .clone();
     assert_eq!(entry["ticket_routes"], json!([hint]), "{entry}");
-    assert!(
-        relay_link::approvals(&a.dir)
-            .iter()
-            .any(|x| x["identity"] == b_id.as_str() && x["destination"] == host.destination()),
-        "the relay was not approved again"
-    );
+    wait_relay_route(&mut a, &b_id, &host.destination());
     assert!(
         entry["join_tag"].is_null(),
         "an expired tag came back: {entry}"
     );
 }
 
-/// A record written by a helper from before the relay part still replays:
-/// the host is stored and reported done, and no tag is made up.
+/// A record without a relay part still replays: the host is stored and
+/// reported done, and no tag is made up.
 #[test]
-fn a_relay_link_record_from_before_still_replays() {
+fn a_relay_link_record_without_a_relay_part_still_replays() {
     let mut host = relay_link::RelayHost::start("rlc-old");
     let a_end = Endpoint::init("rlc-old-a");
     let link = host.join_crashing(&a_end, "link-done-saved");
@@ -1026,11 +1033,7 @@ fn on_a_tunnel_quic_is_set_up_through_a_relay_leg_that_carries_nothing() {
     let up = nth_up(&fx.b, 0);
     assert_eq!(up["route"]["class"], "tunnel", "{up}");
     let tunnel = up["route"]["address"].as_str().unwrap().to_owned();
-    let added = fx.b.call(
-        "peer.addresses.set",
-        json!({"identity": a_id, "routes": [tunnel, "quic"]}),
-    );
-    assert!(added.get("error").is_none(), "{added}");
+    set_routes(&mut fx.b, &a_id, &[&tunnel, "quic"]);
     let reopen = fx.b.event("path.reopen", |m| m["from"] == up["conn"]);
     let quic = fx.b.event("conn.up", |m| m["conn"] == reopen["conn"]);
     assert_eq!(quic["route"]["kind"], "quic", "{quic}");
@@ -1062,9 +1065,9 @@ fn removing_the_route_in_use_moves_the_live_path_off_it() {
     assert_eq!(next["route"]["kind"], "relay", "{next}");
 }
 
-/// Adding a removed relay again (`peer.relay.allow`) lifts its tombstone.
+/// A removed relay is in use again once it is added again.
 #[test]
-fn allowing_a_removed_relay_again_lifts_its_tombstone() {
+fn adding_a_removed_relay_again_brings_it_back() {
     let mut fx = setup("rf-ra", Duration::ZERO, None);
     let a_id = fx.a.identity.clone();
     let destination = fx._relay.destination();
@@ -1072,22 +1075,18 @@ fn allowing_a_removed_relay_again_lifts_its_tombstone() {
         "peer.route.remove",
         json!({"identity": a_id, "destination": destination}),
     );
-    let approvals = |b: &mut App| {
-        b.call("approvals.list", json!({"identity": a_id}))["approvals"]
+    let status = |b: &mut App| {
+        peer_of(b, &a_id)["routes"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|a| a["destination"] == destination.as_str())
-            .map(|a| a["source"].as_str().unwrap().to_owned())
+            .filter(|r| r["destination"] == destination.as_str())
+            .map(|r| r["status"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
-    assert_eq!(approvals(&mut fx.b), ["removed"]);
-    let allowed = fx.b.call(
-        "peer.relay.allow",
-        json!({"identity": a_id, "destination": destination}),
-    );
-    assert!(allowed.get("error").is_none(), "{allowed}");
-    assert_eq!(approvals(&mut fx.b), ["manifest"]);
+    assert_eq!(status(&mut fx.b), ["removed"]);
+    add_route(&mut fx.b, &a_id, destination.as_str());
+    assert_eq!(status(&mut fx.b), ["active"]);
 }
 
 /// A probe can complete while an existing route change waits for the app.
@@ -1103,29 +1102,34 @@ fn a_route_probe_leaves_the_pending_handoff_intact() {
     let lan = nth_up(&fx.b, 0)["conn"].as_u64().unwrap();
     let destination = fx._relay.destination();
     let candidate = fx.b.call(
-        "path.try",
-        json!({"identity": fx.a.identity, "way": "relay", "destination": destination, "activate": true}),
+        "peer.route.choose",
+        json!({"identity": fx.a.identity, "destination": destination}),
     );
     let relay = candidate["conn"]
         .as_u64()
         .expect("relay activation returns a candidate");
-    let remote_lan = fx.a.event("conn.up", |event| {
-        event["dir"] == "in" && event["route"]["class"] == "lan"
-    });
+    // The setup tried its route as well: B's own connection is the last.
+    let on_lan = |app: &App| -> Vec<Value> {
+        let mut up = app.events("conn.up");
+        up.retain(|event| event["dir"] == "in" && event["route"]["class"] == "lan");
+        up
+    };
+    let before = on_lan(&fx.a);
+    let remote_lan = before.last().expect("B is connected over the LAN").clone();
     let remote_relay = fx.a.event("conn.up", |event| {
         event["dir"] == "in" && event["route"]["kind"] == "relay"
     });
     let probe = fx.b.call(
         "path.try",
-        json!({"identity": fx.a.identity, "way": "lan", "address": fx.proxy.route, "activate": false}),
+        json!({"identity": fx.a.identity, "destination": fx.proxy.route}),
     );
     assert!(probe["ms"].is_u64(), "{probe}");
     assert_eq!(probe["route"]["address"], fx.proxy.route);
     assert!(probe.get("conn").is_none(), "{probe}");
     let remote_probe = fx.a.event("conn.up", |event| {
         event["dir"] == "in"
-            && event["conn"] != remote_lan["conn"]
             && event["route"]["class"] == "lan"
+            && before.iter().all(|old| old["conn"] != event["conn"])
     });
     fx.a.event("conn.down", |event| event["conn"] == remote_probe["conn"]);
     assert!(fx
@@ -1146,7 +1150,7 @@ fn a_route_probe_leaves_the_pending_handoff_intact() {
     );
     let refused = fx.b.request(
         "path.try",
-        json!({"identity": fx.a.identity, "way": "direct", "address": "tcp://127.0.0.1:2", "activate": false}),
+        json!({"identity": fx.a.identity, "destination": "tcp://127.0.0.1:2"}),
     );
     assert!(refused.get("error").is_some(), "{refused}");
     fx.b.call("path.reopened", json!({"conn": relay}));
@@ -1174,10 +1178,10 @@ fn a_route_probe_leaves_the_pending_handoff_intact() {
         b"preferred relay renewed",
     );
     let cleared = fx.b.call(
-        "path.preference",
-        json!({"identity": fx.a.identity, "preference": null}),
+        "peer.route.choose",
+        json!({"identity": fx.a.identity, "destination": null}),
     );
-    assert!(cleared["preference"].is_null(), "{cleared}");
+    assert!(cleared["preferred"].is_null(), "{cleared}");
     let automatic =
         fx.b.event("path.reopen", |event| event["from"] == up["conn"]);
     let automatic =
@@ -1261,7 +1265,7 @@ fn keeper_with_inbound_lan(tag: &str, exit: CallbackExit) {
         assert_eq!(inbound["both"], true);
         let probe = host.b.call(
             "path.try",
-            json!({"identity": a_id, "way": "lan", "address": proxy.route, "activate": false}),
+            json!({"identity": a_id, "destination": proxy.route}),
         );
         assert!(probe["ms"].is_u64(), "{probe}");
         let measured = a.event("conn.up", |event| {
@@ -1317,10 +1321,8 @@ fn keeper_with_inbound_lan(tag: &str, exit: CallbackExit) {
         }
         CallbackExit::ChooseRelay => {
             a.call(
-                "path.preference",
-                json!({"identity": b_id, "preference": {
-                    "way": "relay", "destination": host.destination()
-                }}),
+                "peer.route.choose",
+                json!({"identity": b_id, "destination": host.destination()}),
             );
         }
         CallbackExit::OneWayWithProbe => {}
@@ -1363,10 +1365,9 @@ fn keeper_still_dials_with_one_way_lan_and_a_measurement() {
 fn preferred_route_survives_fallback_and_restart() {
     let mut fx = setup("rchoice-fallback", Duration::ZERO, None);
     let lan = nth_up(&fx.b, 0)["conn"].as_u64().unwrap();
-    let preference = json!({"way":"direct", "address":fx.proxy.route});
     fx.b.call(
-        "path.preference",
-        json!({"identity": fx.a.identity, "preference": preference}),
+        "peer.route.choose",
+        json!({"identity": fx.a.identity, "destination": fx.proxy.route}),
     );
     fx.proxy.cut();
     fx.b.event("conn.down", |event| event["conn"] == lan);
@@ -1386,22 +1387,9 @@ fn preferred_route_survives_fallback_and_restart() {
     assert_eq!(up["route"]["address"], fx.proxy.route, "{up}");
     assert_eq!(up["selectedPath"], true, "{up}");
     fx.b.call("path.reopened", json!({"conn": up["conn"]}));
-    let pin = mousse_net_io::store::identity_from_hex(&fx.a.identity).unwrap();
-    let filename = format!(
-        "route-preference-{}.json",
-        mousse_net_io::store::hex(&pin.fingerprint())
-    );
-    let compact = fx.b.dir.join(filename);
-    let legacy =
-        fx.b.dir
-            .join(format!("route-preference-{}.json", fx.a.identity));
-    assert!(compact.is_file(), "expected {}", compact.display());
-    // A preference written by an earlier helper is still read on restart.
-    std::fs::rename(compact, legacy).unwrap();
     fx.restart_b();
-    let saved =
-        fx.b.call("path.preference", json!({"identity": fx.a.identity}));
-    assert_eq!(saved["preference"], preference);
+    let saved = peer_of(&mut fx.b, &fx.a.identity.clone());
+    assert_eq!(saved["preferred"], fx.proxy.route.as_str(), "{saved}");
     let again = nth_up(&fx.b, 0);
     assert_eq!(again["route"]["address"], fx.proxy.route, "{again}");
     assert_eq!(again["selectedPath"], true, "{again}");
@@ -1414,18 +1402,18 @@ fn clearing_preference_rejects_a_published_candidates_ack() {
     let mut fx = setup("rchoice-clear", Duration::ZERO, None);
     let lan = nth_up(&fx.b, 0)["conn"].as_u64().unwrap();
     let relay = fx.b.call(
-        "path.try",
-        json!({"identity": fx.a.identity, "way": "relay", "destination": fx._relay.destination(), "activate": true}),
+        "peer.route.choose",
+        json!({"identity": fx.a.identity, "destination": fx._relay.destination()}),
     );
     let relay = relay["conn"].as_u64().unwrap();
     fx.b.event("path.reopen", |event| {
         event["from"] == lan && event["conn"] == relay
     });
     let cleared = fx.b.call(
-        "path.preference",
-        json!({"identity": fx.a.identity, "preference": null}),
+        "peer.route.choose",
+        json!({"identity": fx.a.identity, "destination": null}),
     );
-    assert!(cleared["preference"].is_null(), "{cleared}");
+    assert!(cleared["preferred"].is_null(), "{cleared}");
     let ack = fx.b.request("path.reopened", json!({"conn": relay}));
     assert!(ack.get("error").is_some(), "{ack}");
     fx.b.event("conn.down", |event| event["conn"] == relay);

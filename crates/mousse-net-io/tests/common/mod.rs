@@ -285,8 +285,10 @@ pub async fn pair(caller: &Caller, host: &mut TestHost, name: &str) -> Connectio
 /// paired over the LAN.
 pub fn allow_every_way(host: &mousse_net_io::Host) {
     for g in host.grants() {
-        host.set_ways(g.id, g.revision, mousse_net_core::route_select::WaySet::ALL)
-            .unwrap();
+        host.set_peer_ways(
+            &g.identity,
+            Some(mousse_net_core::route_select::WaySet::ALL),
+        );
     }
 }
 

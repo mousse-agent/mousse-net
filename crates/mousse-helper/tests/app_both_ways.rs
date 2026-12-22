@@ -85,9 +85,9 @@ fn removing_the_grant_cuts_the_hosts_calls_and_keeps_the_connection() {
     a.send(h, b"open call", false);
     let incoming = incoming_on_b(&b, j.b_conn, 0);
     let bh = incoming["handle"].as_u64().unwrap();
-    // B changes the ways A may come in on. A came in on none of them: this
-    // is B's own connection, and A's call on it goes on.
-    let edited = set_ways(&mut b, &a.identity, &["relay"]);
+    // B turns other ways off. The one this connection uses stays on, so A's
+    // call on it goes on.
+    let edited = set_ways(&mut b, &a.identity, &["lan", "relay"]);
     assert_eq!(edited["changed"], true, "{edited}");
     b.accept(bh as u32);
     b.credit(bh as u32, 1 << 20);

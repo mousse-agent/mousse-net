@@ -26,12 +26,12 @@ fn hello_comes_first_and_the_helpers_own_lines_go_to_its_log() {
         );
     }
     assert_eq!(
-        a.request("hello", json!({"proto": [1, 2], "profile": "another"}))["error"],
+        a.request("hello", json!({"proto": [1, 3], "profile": "another"}))["error"],
         "wrong_profile"
     );
     // The lower minor wins.
     let hello = a.call("hello", json!({"proto": [1, 7], "name": "x"}));
-    assert_eq!(hello["proto"], json!([1, 2]));
+    assert_eq!(hello["proto"], json!([1, 3]));
     let identity = hello["identity"].as_str().unwrap();
     assert!(
         !identity.is_empty() && identity.chars().all(|c| c.is_ascii_hexdigit()),

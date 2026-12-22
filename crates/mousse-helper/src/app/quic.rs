@@ -6,7 +6,7 @@
 //!   `mousse-punch` streams are refused, no attempts. On: one [`Puncher`] for the helper; won host-side
 //!   connections are served as any inbound connection.
 //! - **Who.** A peer punches when direct QUIC is one of its ways: on the
-//!   caller, an approved relay route or an added `quic://`, never one
+//!   caller, a relay route or an added `quic://`, never one
 //!   removed; on the host, a live grant whose `ways` include `quic` and no
 //!   `quic://direct` removed for that peer. The grant's role plays no part,
 //!   and neither does Plus. Each skip and refusal logs its reason.
@@ -20,6 +20,7 @@
 //!   `path.reopened`, and only then does the relayed path close with
 //!   `PATH_REPLACED`. The QUIC path has no relay route, so bulk rides it.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -31,12 +32,13 @@ use mousse_net_core::punch::{
 use mousse_net_core::route_select::Way;
 use mousse_net_core::ErrorCode;
 use mousse_net_io::conn::MuxStream;
+use mousse_net_io::peer_state::PeerStateRecord;
 use mousse_net_io::punch::{
-    Denied, Leg, Ports, PunchError, PunchRefusal, PunchReport, Puncher, ViewFn, PUNCH_FEATURE,
+    Denied, Leg, PeerBlock, Ports, PunchError, PunchRefusal, PunchReport, Puncher, ViewFn,
+    PUNCH_FEATURE,
 };
 use mousse_net_io::quic::{CloseSummary, Socket, SocketConfig};
-use mousse_net_io::store::PeerRecord;
-use mousse_net_io::store::{short_id, PeerStore};
+use mousse_net_io::store::short_id;
 use mousse_net_io::watch::NetChange;
 use mousse_net_io::{Connection, RouteClass};
 use serde_json::json;
@@ -143,13 +145,13 @@ impl Quic {
         Ok(())
     }
 
-    /// Deny direct QUIC to exactly the peers in `removed`, and in the same
+    /// Deny direct QUIC to exactly the peers in `blocked`, and in the same
     /// step mark the inbound QUIC paths of each newly denied peer closing:
     /// from then on they take no new stream and carry no data, and their
     /// teardown is the connection's own. Only those paths, the ones
     /// published before this step, are touched: a path published after a
     /// later re-enable is a new admission.
-    fn deny(&self, removed: std::collections::HashSet<IdentityPublicKey>) {
+    fn deny(&self, blocked: HashMap<IdentityPublicKey, PeerBlock>) {
         let Some(puncher) = &self.puncher else {
             return;
         };
@@ -157,7 +159,7 @@ impl Quic {
             .inbound
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let denied = puncher.set_blocked_peers(removed);
+        let denied = puncher.set_blocked_peers(blocked);
         paths.retain(|(peer, path)| {
             let Some(conn) = path.upgrade() else {
                 return false;
@@ -455,45 +457,22 @@ fn punch_view(limits: &HelperLimits, loopback: bool, ifaces: fn() -> Vec<Iface>)
     })
 }
 
-/// Make the puncher's policy ([`Puncher::peer_policy`]) follow the
-/// approvals `list`: every peer with a `quic://direct` tombstone there is
-/// denied direct QUIC, and no other. The approvals store calls this with
-/// each list it saves, under the peers lock every change is made under, so
-/// the policy follows the saves in their order and an older list never
-/// replaces a newer one ([`follow_saved_approvals`]). A newly denied
-/// peer's armed attempts end at once and its inbound QUIC paths are marked
-/// closing before this returns ([`Quic::deny`]).
-fn follow_approvals(shared: &Arc<Shared>, list: &[mousse_net_io::store::Approval]) {
-    let removed = list
-        .iter()
-        .filter(|a| {
-            a.destination == paths::QUIC_ROUTE
-                && a.source == mousse_net_io::store::APPROVAL_SOURCE_REMOVED
-        })
-        .filter_map(|a| mousse_net_io::store::identity_from_hex(&a.identity).ok())
-        .collect();
-    shared.quic.deny(removed);
-}
-
-/// Make the approvals store the one source of the QUIC policy: it tells
-/// [`follow_approvals`] each list it saves, and the list as it is now,
-/// both under the peers lock. Nothing else loads approvals to apply them.
-fn follow_saved_approvals(shared: &Arc<Shared>) {
-    let dir = &shared.info.state_dir;
-    let store = mousse_net_io::store::ApprovalStore::in_dir(dir);
+/// Make the puncher's policy ([`Puncher::peer_policy`]) follow the device
+/// records: every device whose `quic://direct` was removed, or whose QUIC
+/// way is off, is denied direct QUIC, and no other. The records tell it
+/// after each change, under the peers lock every change is made under, so
+/// an older state never replaces a newer one. A newly denied peer's armed
+/// attempts end at once and its inbound QUIC paths are marked closing
+/// before this returns ([`Quic::deny`]).
+fn follow_records(shared: &Arc<Shared>) {
     let weak = Arc::downgrade(shared);
-    store.set_follower(Some(Arc::new(
-        move |list: &[mousse_net_io::store::Approval]| {
-            if let Some(shared) = weak.upgrade() {
-                follow_approvals(&shared, list);
-            }
-        },
-    )));
-    let published = PeerStore::in_dir(dir)
-        .lock()
-        .and_then(|held| store.publish(&held));
-    if let Err(e) = published {
-        applog::line(format!("direct QUIC: reading the approvals failed: {e}"));
+    let followed = shared.peers().follow_quic(Box::new(move |off| {
+        if let Some(shared) = weak.upgrade() {
+            shared.quic.deny(off);
+        }
+    }));
+    if let Err(e) = followed {
+        applog::line(format!("direct QUIC: reading the devices failed: {e}"));
     }
 }
 
@@ -502,7 +481,7 @@ pub fn serve_host(shared: &Arc<Shared>) {
     let Some(puncher) = shared.quic.puncher() else {
         return;
     };
-    follow_saved_approvals(shared);
+    follow_records(shared);
     let weak: Weak<Shared> = Arc::downgrade(shared);
     puncher.serve_host(
         shared.host.clone(),
@@ -630,7 +609,7 @@ pub(super) async fn attempt(
     from: u64,
     (gen, routes): (u64, super::RouteFence),
     on: Way,
-    record: &PeerRecord,
+    record: &PeerStateRecord,
 ) -> Tried {
     let net_gen = shared.net_gen();
     let miss = |why: &str, reason: &str| paths::DirectMiss {
@@ -683,7 +662,7 @@ pub(super) async fn attempt(
         }
     } else if super::relay::candidates(shared, &pin).is_empty() {
         applog::line(format!(
-            "skipping direct QUIC to {}: needs_relay (no approved relay route)",
+            "skipping direct QUIC to {}: needs_relay (no relay route)",
             short_id(&pin)
         ));
         paths::direct_missed(

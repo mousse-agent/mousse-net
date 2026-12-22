@@ -584,9 +584,12 @@ adopted_into, enrolled_by, granted_at, expires_at?}`:
 - `name`: 1 to 128 bytes of UTF-8. The app uses `<computer> (<profile>)`.
 - `role`: 1 to 32 bytes of `[a-z0-9-]`. `owner` and `client` are defined
   now; the application gives them meaning.
-- `ways`: the **ways** the device may come in on, a non-empty set of
-  `lan`, `tailnet`, `public`, `quic`, `tunnel`, `ssh`, `relay` (listed in
-  that order, each once). A connection's way is fixed by how it reached the
+- `ways`: the **ways** the device may come in on, a set of `lan`,
+  `tailnet`, `public`, `quic`, `tunnel`, `ssh`, `relay` (listed in that
+  order, each once). A way is on or off for both directions: a host that
+  also dials the device dials it only on these ways. The set may be empty:
+  the device stays paired and nothing connects in either direction.
+  A connection's way is fixed by how it reached the
   host, never by anything the peer sends: a TCP connection takes the class
   of its source address (`lan`, `tailnet` or `public`; loopback counts as
   `lan`), a WebSocket through the owner's tunnel is `tunnel`, the SSH pipe
@@ -648,12 +651,10 @@ Rules:
   does not apply. The peer connects again and is served under the new role.
 - **Editing the ways in place.** The owner may change a grant's `ways` the
   same way: same id and everything else, the revision one higher, the edit
-  stored before it takes effect. Then only the grant's connections bound on
-  a way the edit took away close, with `ROUTE_NOT_ALLOWED`; its other
-  connections stay, with every stream open on them, and so does every
-  other grant's. The host's own connections to that device are bound to no
-  grant here (section 8, step 5), so a ways edit leaves them and the
-  streams the device opened on them alone.
+  stored before it takes effect. Then the connections with that device on a
+  way the edit took away close, with `ROUTE_NOT_ALLOWED`, whichever side
+  dialled them. Its other connections stay, with every stream open on them,
+  and so does every other grant's.
 
 **Removal from another device (later phases).** Phase 0 removes grants only
 locally. When removal messages are added, an endpoint accepts one only from
@@ -1220,9 +1221,10 @@ A `relay` hint names a relay and the host's handle there: `<host>:<port>`
 by the `tcp` rules, then the relay id and the handle, each 32 bytes in
 base64url without padding, the whole hint at most 255 bytes. The relay id
 pins the relay's own TLS key; the host is still checked against the
-ticket's pin inside. A joiner dials it only if the owner approved its
-destination, `relay://<lower-case host>:<port>`. Vectors: `ticket.json`
-`relay_hints`.
+ticket's pin inside. The relay's address must classify as public or
+tailnet. A joiner dials it when no direct route answers, unless the owner
+took `relay://<lower-case host>:<port>` off for that host. Vectors:
+`ticket.json` `relay_hints`.
 
 Whichever route reaches it, the host is checked against the ticket's pin. A
 pin mismatch on a LAN candidate means another endpoint holds that address
@@ -2162,10 +2164,10 @@ grant includes `quic` among its `ways` (section 7) and for which the host
 has not removed `quic://direct`; for any other it resets the
 `mousse-punch` stream with `REFUSED_STREAM` before the caller sends any
 candidates, and the connection it came on stays up. The grant's role plays
-no part, and neither does the kind of relay: any approved relay, self-hosted
+no part, and neither does the kind of relay: any relay in use, self-hosted
 or Mousse-hosted, carries the setup. A caller punches when its own policy
-allows the `quic` way for the host (an approved relay route or an added
-`quic://`, and no removed `quic://direct`). Each side checks again after
+allows the `quic` way for the host (the way is on, there is a relay route
+or an added `quic://`, and no removed `quic://direct`). Each side checks again after
 the ready message: the caller before it gathers and again before it sends
 its offer, the host once the whole offer is queued (within one 4 s wait
 from the ready message) and before it reads a byte of it, so a permission

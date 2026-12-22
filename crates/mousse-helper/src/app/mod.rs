@@ -33,6 +33,7 @@
 mod budget;
 mod changes;
 pub use changes::listed_interface_ips;
+mod devices;
 mod engine_ops;
 mod frame;
 mod netgen;
@@ -57,7 +58,7 @@ pub fn role_is_owner(stored: &str) -> bool {
     engine_ops::is_owner(stored)
 }
 
-pub(crate) use paths::{stored_search, ticket_candidates};
+pub(crate) use paths::{hint_decision, stored_search, ticket_candidates, HintDecision};
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -69,9 +70,10 @@ use mousse_net_core::grants::{GrantId, Role};
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::PriorityClass;
 use mousse_net_core::ErrorCode;
+use mousse_net_io::peer_state::PeerStateRecord;
 use mousse_net_io::pipe::{LocalRoute, RouteKind};
 use mousse_net_io::pool::Ended;
-use mousse_net_io::store::{hex, short_id, PeerStore};
+use mousse_net_io::store::{hex, short_id};
 use mousse_net_io::{
     Caller, CloseReason, Connection, HelloSeen, Host, HostEvent, ListenerKind, MuxStream, NetError,
     RouteClass, StreamAdmission, StreamReader, StreamWriter,
@@ -88,11 +90,11 @@ use crate::engine::{Engine, ENGINE_PREFIX};
 use crate::limits::HelperLimits;
 use crate::revoke::Removal;
 
-/// The protocol this helper speaks: 1.2 (`docs/pairing-flow-design.md` §1).
-/// A `hello` below 1.2 is `unsupported_proto`: every 1.2 request is
-/// baseline, and only what depends on how this helper runs is listed in
+/// The protocol this helper speaks: 1.3 (one record per device,
+/// [`devices`]). A `hello` below it is `unsupported_proto`: every 1.3
+/// request is baseline, and only what depends on how this helper runs is listed in
 /// the reply's `features` (`front`, and account trust's while it is on).
-const PROTO: (u64, u64) = (1, 2);
+const PROTO: (u64, u64) = (1, 3);
 
 /// `serve --front`: the app binds the front addresses and runs mDNS
 /// (`hello` `front`, `front.*`; Phase 1b §1.6). Listed only with `--front`.
@@ -220,6 +222,8 @@ struct Shared {
     admission: Arc<StreamAdmission>,
     pairing: Mutex<pairing::State>,
     keep: paths::Keep,
+    /// The device requests under way (see [`devices`]).
+    devices: devices::State,
     /// Every host's ranked ways and their health ([`select`]).
     select: select::Book,
     path_probes: tokio::sync::Semaphore,
@@ -270,7 +274,8 @@ struct PathPublication {
     via: Option<mousse_net_core::relay_endpoint::RelayRoute>,
     /// The relay address that won the race, and when it was ready.
     reached: Option<(mousse_net_io::relay::RelayTarget, tokio::time::Instant)>,
-    last_route: Option<LocalRoute>,
+    /// The own route it was reached on, and the way that is.
+    last_route: Option<(LocalRoute, mousse_net_core::route_select::Way)>,
 }
 
 struct ConnEntry {
@@ -380,8 +385,6 @@ struct Core {
     dial_route_gen: HashMap<IdentityPublicKey, u64>,
     // Active automatic caller pins. Never written to the pairing store.
     automatic: HashMap<IdentityPublicKey, GrantId>,
-    // Last approval-checked direct route reached for an active automatic peer.
-    automatic_last_route: HashMap<IdentityPublicKey, String>,
     /// Per peer, how often a join to it was made void: by `peer.forget`,
     /// or by a removal of its grant here, which keeps the peer and its
     /// paths. A join reads it before it starts and stores the peer only if
@@ -513,7 +516,6 @@ impl App {
                 peer_gen: HashMap::new(),
                 dial_route_gen: HashMap::new(),
                 automatic: HashMap::new(),
-                automatic_last_route: HashMap::new(),
                 join_gen: HashMap::new(),
                 join_seq: 0,
                 join_voided: HashMap::new(),
@@ -526,6 +528,7 @@ impl App {
             removal,
             pairing: Mutex::new(pairing::State::new(info.name.clone())),
             keep,
+            devices: devices::State::default(),
             select: select::Book::default(),
             path_probes: path_choice::probe_slots(),
             refusals: refusals::Refusals::in_dir(&info.state_dir),
@@ -538,6 +541,9 @@ impl App {
             limits,
             engine,
         });
+        // Before anything is served: what a stop left half done is
+        // finished or undone, and no half link is left.
+        devices::recover(&shared);
         quic::serve_host(&shared);
         tokio::spawn(watch_hellos(
             shared.clone(),
@@ -812,15 +818,28 @@ impl Shared {
         }
     }
 
+    /// The device records.
+    fn peers(&self) -> &crate::peers::Peers {
+        &self.engine.peers
+    }
+
+    /// The record of the device `pin` as it is now.
+    fn record(&self, pin: &IdentityPublicKey) -> Option<PeerStateRecord> {
+        self.peers().get(pin)
+    }
+
+    /// Bring the device records in line with the grants, after a change of
+    /// either ([`crate::peers::Peers::settle`]).
+    fn settle_peers(&self) {
+        if let Err(e) = self.peers().settle() {
+            applog::line(format!("settling the device records failed: {e}"));
+        }
+    }
+
     /// Whether `identity` holds a grant here or this computer pins it.
     fn paired(&self, identity: &IdentityPublicKey) -> bool {
-        if self.host.live_grant(identity).is_some() {
-            return true;
-        }
-        let key = hex(identity.as_bytes());
-        mousse_net_io::store::PeerStore::in_dir(&self.info.state_dir)
-            .load()
-            .is_ok_and(|list| list.iter().any(|p| p.identity == key))
+        self.host.live_grant(identity).is_some()
+            || self.record(identity).is_some_and(|p| p.is_listed())
     }
 
     /// A paired device's refusal for version was kept: an incoming one
@@ -901,8 +920,7 @@ impl Shared {
         self.publish(conn, inbound, None, PathPublication::default(), fields)
     }
 
-    /// The routes of `pin` changed (an address set, an approval given or
-    /// taken back, the host forgotten): the caller's route generation is
+    /// The routes or ways of `pin` changed: the caller's route generation is
     /// bumped under the core lock, which a path that must still match it
     /// is published under ([`Shared::add_outbound_routed`]).
     fn forget_routes(&self, pin: &IdentityPublicKey) {
@@ -967,15 +985,14 @@ impl Shared {
         let identity = *conn.peer();
         // Pairing mutations take the peer store before the core lock.
         // Recheck and remember the reached route before announcing it.
-        let peers = (path.last_route.is_some() || path.via.is_some())
-            .then(|| PeerStore::in_dir(&self.info.state_dir));
-        let held = peers.as_ref().and_then(|store| store.lock().ok());
-        // Relay approval can consult account state. Check it before taking
-        // the core lock, with approval edits blocked until publication.
-        let relay_approved = path.via.as_ref().is_none_or(|route| {
-            held.is_some()
-                && (cfg!(mousse_control = "manifest-unapproved")
-                    || relay::approved(self, &identity, &route.endpoint.destination()))
+        let held = (path.last_route.is_some() || path.via.is_some())
+            .then(|| self.peers().store().lock().ok())
+            .flatten();
+        // Whether a relay may be used can depend on the account. Checked
+        // before the core lock, with changes of the record locked out until
+        // publication.
+        let relay_allowed = path.via.as_ref().is_none_or(|route| {
+            held.is_some() && relay::allowed(self, &identity, &route.endpoint.destination())
         });
         // Read before the core lock: a forget after this bumps the peer's
         // generation, which is checked under it.
@@ -1033,18 +1050,19 @@ impl Shared {
                 ));
                 return Err(Stale::Rerouted);
             }
-            // Grant removal can drop approvals without fencing an outbound dial.
-            if !relay_approved
-                || path.last_route.is_some_and(|route| {
+            // The record is read again: the route or its way may have gone
+            // since the dial started.
+            if !relay_allowed
+                || path.last_route.as_ref().is_some_and(|(route, way)| {
                     !held.as_ref().is_some_and(|held| {
-                        paths::record_reached_route(self, &mut core, held, &identity, route)
+                        paths::record_reached_route(self, held, &identity, route, *way)
                     })
                 })
             {
                 drop(core);
                 conn.close(ErrorCode::Cancelled);
                 applog::line(format!(
-                    "closed a new path to {}: its route is no longer approved",
+                    "closed a new path to {}: its route may not be used any more",
                     short_id(&identity)
                 ));
                 return Err(Stale::Rerouted);
@@ -1486,13 +1504,9 @@ impl Shared {
                     ),
                 }
             }
-            "path.try" | "path.preference" => {
+            "path.try" => {
                 drop(core);
-                if op == "path.try" {
-                    tokio::spawn(path_choice::try_op(self.clone(), id, map.take()));
-                } else {
-                    tokio::spawn(path_choice::preference_op(self.clone(), id, map.take()));
-                }
+                tokio::spawn(path_choice::try_op(self.clone(), id, map.take()));
             }
             "path.callback" => {
                 let reply = paths::set_callback(self, &mut core, &id, &map);
@@ -1582,6 +1596,11 @@ impl Shared {
                 drop(core);
                 pairing::on_request(self, id, op, &map);
             }
+            op if devices::OPS.contains(&op) => {
+                drop(core);
+                let op = op.to_owned();
+                devices::on_request(self, id, &op, map.take());
+            }
             op if relay::OPS.contains(&op) => {
                 drop(core);
                 relay::on_request(self, id, op, &map);
@@ -1645,7 +1664,7 @@ impl Shared {
         }
         let mut reply = json!({
             "re": id,
-            // A higher minor gets 1.2: the lower one wins.
+            // A higher minor gets 1.3: the lower one wins.
             "proto": [PROTO.0, PROTO.1],
             "build": crate::BUILD,
             "identity": hex(self.info.identity.as_bytes()),
@@ -2112,6 +2131,7 @@ async fn watch_served(shared: Arc<Shared>) {
         if cfg!(debug_assertions) && !unserved(&shared, &lock(&shared.core)).is_empty() {
             crate::peer::crash_point("served-reset");
         }
+        shared.settle_peers();
         paths::sync_automatic(&shared);
         reset_unserved(&shared);
     }
@@ -2179,7 +2199,7 @@ fn closed_code(shared: &Shared, entry: &ConnEntry) -> Option<ErrorCode> {
 
 /// Reset the [`unserved`] streams under the core lock streams are
 /// delivered under. `grant.remove`, `grant.revoke_local` and
-/// `grant.set_ways` call it before they reply, so no data from a stream
+/// `peer.set_ways` call it before they reply, so no data from a stream
 /// they ended reaches the app after the reply.
 fn reset_unserved(shared: &Shared) {
     reset_ended(shared, &mut lock(&shared.core));
@@ -2469,9 +2489,9 @@ async fn ssh_op(shared: Arc<Shared>, id: Value, op: String, map: Map<String, Val
     let events = shared.clone();
     let mut done = ssh.handle(&op, &map, move |ev| events.event(ev)).await;
     if op == "ssh.forget" && done.is_ok() {
-        // The route's address and approvals go too (§1.3).
+        // No device keeps a route through it.
         let id = map.get("route_id").and_then(Value::as_str).unwrap_or("");
-        if let Err(e) = paths::forget_address(&shared, &format!("ssh://mousse-{id}")) {
+        if let Err(e) = devices::forget_ssh_route(&shared, &format!("ssh://mousse-{id}")) {
             done = Err(crate::ssh::Fail {
                 error: "store_failed",
                 reason: e.to_string(),

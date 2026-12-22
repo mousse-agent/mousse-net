@@ -9,6 +9,8 @@ mod account_device;
 mod common;
 #[path = "common/hosted.rs"]
 mod hosted;
+#[path = "common/relay.rs"]
+mod relay;
 #[path = "../../mousse-relay-plus/tests/support/test_issuer_standin.rs"]
 mod test_issuer_standin;
 
@@ -203,7 +205,7 @@ fn host_on(
     if extra.contains(&("ACCOUNT_COMPUTERS", "1")) {
         let reply = app.call(
             "hello",
-            json!({"proto":[1,2], "name":"hostA","features":["grant-roles"]}),
+            json!({"proto":[1,3], "name":"hostA","features":["grant-roles"]}),
         );
         app.identity = reply["identity"].as_str().unwrap().to_owned();
     } else {
@@ -380,7 +382,7 @@ fn automatic_computer_manual_pairback_survives_sign_out() {
     assert_eq!(a.call("grant.add", fields)["already"], true);
     a.call("plus.unlink", json!({}));
     let grant = &a.call("grants.list", json!({}))["grants"][0];
-    assert_eq!(grant["source"], "paired");
+    assert_eq!(grant["source"], "local");
     assert_eq!(grant["grant"], added["grant"]);
     assert_eq!(grant["receipt"], "ab".repeat(16));
 }
@@ -460,7 +462,7 @@ fn a_one_way_pairing_beside_the_account_outlives_sign_out() {
         "peer.add",
         json!({"identity": b_id, "name": "right", "routes": [route]}),
     );
-    assert_eq!(sources(&mut b, &a_id), ["account", "paired"]);
+    assert_eq!(sources(&mut b, &a_id), ["account", "local"]);
     assert_eq!(sources(&mut a, &b_id), ["account"]);
 
     // The path the account made is there still, and ends with the account.
@@ -474,7 +476,7 @@ fn a_one_way_pairing_beside_the_account_outlives_sign_out() {
     a.event("conn.down", |m| m["conn"] == linked["conn"]);
     wait_outbound(&a, &b_id, seen);
     until("only the pairing is left", || {
-        sources(&mut b, &a_id) == ["paired"] && sources(&mut a, &b_id).is_empty()
+        sources(&mut b, &a_id) == ["local"] && sources(&mut a, &b_id).is_empty()
     });
     let up = a.wait("the pairing's own path", WAIT, |st| {
         st.messages
@@ -534,7 +536,7 @@ fn a_hand_made_pair_keeps_its_entry_and_ways_through_sign_in_and_out() {
     pair_apps(&mut a, &mut b);
     pair_apps(&mut b, &mut a);
     let (a_id, b_id) = (a.identity.clone(), b.identity.clone());
-    let own = |id: &String| vec![(id.clone(), vec![("paired".to_owned(), json!(["lan"]))])];
+    let own = |id: &String| vec![(id.clone(), vec![("local".to_owned(), json!(["lan"]))])];
     let reach = |a: &mut App, b: &mut App| {
         for (from, to) in [(&*a, &b_id), (&*b, &a_id)] {
             from.event("conn.up", |m| m["dir"] == "out" && m["identity"] == *to);
@@ -554,7 +556,7 @@ fn a_hand_made_pair_keeps_its_entry_and_ways_through_sign_in_and_out() {
                 .1
                 .iter()
                 .map(|(s, _)| s.as_str())
-                .eq(["account", "paired"])
+                .eq(["account", "local"])
             && all[0].1.iter().any(|(_, ways)| {
                 let ways = ways.as_array().unwrap();
                 ways.contains(&json!("relay")) && ways.contains(&json!("lan"))
@@ -679,9 +681,9 @@ fn a_stream_ends_with_its_own_grant_though_another_stays() {
     assert!(a.events("conn.down").iter().all(|m| m["conn"] != conn));
 }
 
-/// A paired computer that comes in on a way only its account grant allows
-/// still enrolls its caller key, for the pairing: the account's own key
-/// would end with the account.
+/// A paired computer the account links too, coming in on a way the account
+/// gave, enrolls its caller key for the pairing: the account's own key would
+/// end with the account.
 #[test]
 fn a_caller_key_is_kept_for_the_pairing_over_an_account_connection() {
     let fleet = Fleet::start(1);
@@ -703,13 +705,6 @@ fn a_caller_key_is_kept_for_the_pairing_over_an_account_connection() {
         up["route"]["kind"], "tcp",
         "the LAN, the account's way: {up}"
     );
-    let rows = grants_of(&mut b, &a_id);
-    let serving = |source: &str| {
-        let (_, row) = rows.iter().find(|(s, _)| s == source).unwrap();
-        row["connections"].as_u64().unwrap()
-    };
-    assert!(serving("account") >= 1, "{rows:?}");
-    assert_eq!(serving("paired"), 0, "{rows:?}");
     until("the pairing's caller key is listed", || {
         grants_of(&mut b, &a_id)
             .iter()
@@ -737,7 +732,7 @@ fn automatic_computer_retries_a_lan_refusal_until_the_peer_is_ready() {
     let mut env = ENV.to_vec();
     env.extend([("PLUS_URL", url.as_str()), ("ACCOUNT_COMPUTERS", "1")]);
     let mut a = left.app_with("caller", &env, 0, Some(&browse));
-    let hello = a.call("hello", json!({"proto":[1,2],"features":["grant-roles"]}));
+    let hello = a.call("hello", json!({"proto":[1,3],"features":["grant-roles"]}));
     a.identity = hello["identity"].as_str().unwrap().to_owned();
     let started = a.call("plus.link.start", json!({}));
     fleet
@@ -781,11 +776,11 @@ fn automatic_computer_removed_relay_stays_removed() {
         json!({"identity": b.identity, "destination": dest}),
     );
     let stopped = b.call(
-        "peer.relay.disallow",
+        "peer.route.remove",
         json!({"identity": a.identity, "destination": dest}),
     );
-    assert_eq!(stopped["changed"], true, "{stopped}");
-    assert_eq!(removed["removed"], dest, "{removed}");
+    assert_eq!(stopped["removed"], true, "{stopped}");
+    assert_eq!(removed["removed"], true, "{removed}");
     a.event("conn.down", |m| m["conn"] == up["conn"]);
     b.event("conn.down", |m| m["conn"] == other["conn"]);
     let peers = [b.identity.clone(), a.identity.clone()];
@@ -793,6 +788,49 @@ fn automatic_computer_removed_relay_stays_removed() {
         let reply = app.request("dial", json!({"identity": peer}));
         assert_eq!(reply["error"], "unreachable", "{reply}");
     }
+}
+
+/// A computer the account alone links runs a relay of its own and names it:
+/// the other neither lists it nor connects to it, and goes on through the
+/// Mousse relay. Paired by hand, it may use it.
+#[test]
+fn a_computer_linked_by_the_account_brings_no_relay_of_its_own() {
+    let fleet = Fleet::start(1);
+    let own = relay::TestRelay::start();
+    let (left, right) = (Endpoint::init("names-left"), Endpoint::init("names-right"));
+    let opts = [("ACCOUNT_COMPUTERS", "1")];
+    let mut a = host_with(&fleet, &left, true, false, &opts);
+    let mut b = host_with(&fleet, &right, true, false, &opts);
+    let enrolled = b.call("relay.enroll", json!({"link": own.link()}));
+    assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
+    let registered = own.connections();
+    sign_in(&mut a, &fleet);
+    sign_in_count(&mut b, &fleet, 2);
+    let b_id = b.identity.clone();
+    let relays = |app: &mut App| {
+        let routes = routes_in_use(app, &b_id);
+        let named = routes.iter().filter(|r| r["way"] == "relay");
+        named
+            .map(|r| r["destination"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    a.event("conn.up", |m| m["dir"] == "out" && m["identity"] == b_id);
+    until("B's manifest is here", || {
+        peer_of(&mut a, &b_id)["relay"]["manifest"].is_object()
+    });
+    let listed = relays(&mut a);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(listed[0].starts_with("mousse-relay:"), "{listed:?}");
+    assert_eq!(
+        own.connections(),
+        registered,
+        "A connected to B's own relay"
+    );
+
+    pair_apps(&mut b, &mut a);
+    until("the relay B names is in use once they are paired", || {
+        relays(&mut a).contains(&own.destination())
+    });
 }
 
 /// The phone's pair secret with the account's computer.

@@ -84,7 +84,7 @@ fn two_apps_pair_both_ways_with_their_names_and_roles() {
         json!({"identity": a.identity, "name": "Desk", "receipt": receipt, "ways": ALL_WAYS}),
     );
     assert_eq!(added["already"], false);
-    let b_hello = b.call("hello", json!({"proto": [1, 2]}));
+    let b_hello = b.call("hello", json!({"proto": [1, 3]}));
     a.call(
         "peer.add",
         json!({"identity": b.identity, "name": "Laptop (Work)", "routes": b_hello["routes"]}),
@@ -219,7 +219,7 @@ fn a_declined_or_cancelled_invitation_pairs_nothing() {
 }
 
 fn hello_routes(app: &mut App) -> Value {
-    app.call("hello", json!({"proto": [1, 2]}))["routes"].clone()
+    app.call("hello", json!({"proto": [1, 3]}))["routes"].clone()
 }
 
 /// `app` restarted on a new port: tell `peer` where it is now.

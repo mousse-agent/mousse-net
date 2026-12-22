@@ -20,7 +20,7 @@ local = [
   { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_revoke_local", "--no-fail-fast"] },
 ]
 control = [
-  { name = "local-revoke-forgets-peer", breaks = "the outbound peer record, its approvals, relay secrets and completion record go with the grant", env = { RUSTFLAGS = '--cfg mousse_control="local-revoke-forgets-peer"' } },
+  { name = "local-revoke-forgets-peer", breaks = "the outbound pairing, its routes, relay secrets and completion record go with the grant", env = { RUSTFLAGS = '--cfg mousse_control="local-revoke-forgets-peer"' } },
   { name = "local-revoke-keeps-inbound-access", breaks = "the reply says removed but the grant survives and the peer still gets in", env = { RUSTFLAGS = '--cfg mousse_control="local-revoke-keeps-inbound-access"' } },
   { name = "no-revoke-journal", breaks = "the removal is not journaled, so a crash between change and save re-admits the peer", env = { RUSTFLAGS = '--cfg mousse_control="no-revoke-journal"' } },
 ]

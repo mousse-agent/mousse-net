@@ -1114,8 +1114,11 @@ pub fn resume(shared: &Arc<Shared>) {
     // First the drops of records a removal could not finish, under the
     // peers lock, which is taken before the pause's lock, never under it.
     let dir = &shared.info.state_dir;
-    let retried = mousse_net_io::store::PeerStore::in_dir(dir)
+    let retried = shared
+        .peers()
+        .store()
         .lock()
+        .map_err(mousse_net_io::NetError::from)
         .and_then(|held| crate::direct::retry_forgets(dir, &held));
     if retried.is_err() {
         applog::line(

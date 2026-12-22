@@ -1,12 +1,11 @@
 //! Which path a host is reached on: one ranked list and one loop
 //! ([`mousse_net_core::route_select`], the same code the phone runs).
 //!
-//! - **Ways.** A host's ways are what its candidates allow: the stored
-//!   routes (each under the automatic LAN rule or an approval, and never
-//!   one the owner removed), LAN from the browse, a relay when an approved
-//!   relay route exists, and direct QUIC whenever an approved relay route
-//!   exists or the owner added `quic://` (unless the owner removed it).
-//!   Each way's cost and health live in a [`Selector`] per host.
+//! - **Ways.** A host's ways are what its candidates allow, of those the
+//!   owner has on for it: its routes in use, LAN from the browse, a relay
+//!   when it names one, and direct QUIC whenever it names a relay or the
+//!   owner added `quic://` (unless the owner removed it). Each way's cost
+//!   and health live in a [`Selector`] per host.
 //! - **Dialling** ([`super::paths::reach`]): the host's own routes as one
 //!   search, which dials them in cost order, then the relay. A way that
 //!   failed is skipped until its backoff ends, unless nothing else is due.
@@ -23,9 +22,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mousse_net_core::identity::IdentityPublicKey;
-use mousse_net_core::route_select::{Backoff, Selector, Step, Way};
+use mousse_net_core::route_select::{Backoff, Selector, Step, Way, WaySet};
+use mousse_net_io::peer_state::PeerStateRecord;
 use mousse_net_io::punch::Denied;
-use mousse_net_io::store::{short_id, PeerRecord};
+use mousse_net_io::store::short_id;
 use mousse_net_io::{route_way, NetError, Search};
 use tokio::time::Instant;
 
@@ -111,7 +111,7 @@ pub fn backoff(shared: &Shared) -> Backoff {
 
 /// The ways `record`'s host may be reached on, cheapest first, given the
 /// search on its own routes.
-pub fn ways(shared: &Shared, record: &PeerRecord, local: &Search) -> Vec<Way> {
+pub fn ways(shared: &Shared, record: &PeerStateRecord, local: &Search) -> Vec<Way> {
     ways_and_quic(shared, record, local).0
 }
 
@@ -119,7 +119,7 @@ pub fn ways(shared: &Shared, record: &PeerRecord, local: &Search) -> Vec<Way> {
 /// them or left it out.
 fn ways_and_quic(
     shared: &Shared,
-    record: &PeerRecord,
+    record: &PeerStateRecord,
     local: &Search,
 ) -> (Vec<Way>, Result<(), Denied>) {
     let Ok(pin) = record.pin() else {
@@ -144,6 +144,7 @@ fn ways_and_quic(
     if quic.is_ok() {
         ways.push(Way::Quic);
     }
+    ways.retain(|way| record.ways.contains(*way));
     ways.sort();
     ways.dedup();
     (ways, quic)
@@ -151,12 +152,12 @@ fn ways_and_quic(
 
 /// Whether this device may use direct QUIC to `record`'s host now, and if
 /// not why. The one caller-side decision: the puncher's policy for the
-/// peer (the switch, a removed `quic://direct`), then a way to set a punch
-/// up (an approved relay route, `has_relay`, or an added `quic://`). The
+/// peer (the switch, a removed `quic://direct`, the way off), then a way to set a punch
+/// up (a relay it may use, `has_relay`, or an added `quic://`). The
 /// host's own grant check is its side of the same rule.
 pub(super) fn quic_policy(
     shared: &Shared,
-    record: &PeerRecord,
+    record: &PeerStateRecord,
     pin: &IdentityPublicKey,
     has_relay: bool,
 ) -> Result<(), Denied> {
@@ -167,11 +168,11 @@ pub(super) fn quic_policy(
             "direct QUIC is off here (MOUSSE_NET_QUIC=0)",
         )),
     };
-    quic_way(peer, has_relay, || paths::quic_added(shared, record))
+    quic_way(peer, has_relay, || record.is_active(paths::QUIC_ROUTE))
 }
 
-/// Direct QUIC is a way when the peer's policy allows it and an approved
-/// relay can set the punch up, or the owner added `quic://`.
+/// Direct QUIC is a way when the peer's policy allows it and a relay can
+/// set the punch up, or the owner added `quic://`.
 fn quic_way(
     peer: Result<(), Denied>,
     has_relay: bool,
@@ -183,17 +184,14 @@ fn quic_way(
     } else {
         Err(Denied::new(
             "needs_relay",
-            "no approved relay route, and no quic:// added",
+            "no relay route, and no quic:// added",
         ))
     }
 }
 
 /// [`ways`] for `record`'s host now.
-fn ways_now(shared: &Shared, record: &PeerRecord) -> Vec<Way> {
-    let Ok(pin) = record.pin() else {
-        return Vec::new();
-    };
-    ways(shared, record, &paths::local_search(shared, record, &pin))
+fn ways_now(shared: &Shared, record: &PeerStateRecord) -> Vec<Way> {
+    ways(shared, record, &paths::local_search(shared, record))
 }
 
 /// The way a published outbound path is on.
@@ -229,6 +227,9 @@ pub fn only(shared: &Shared, mut search: Search, only: &[Way]) -> Search {
     if !only.contains(&Way::Lan) {
         search.later = None;
     }
+    // A name is known to be on one of them only once it resolved.
+    let asked = only.iter().fold(WaySet::EMPTY, |set, way| set.with(*way));
+    search.ways = Some(search.ways.map_or(asked, |ways| ways.intersect(asked)));
     search
 }
 
@@ -349,7 +350,7 @@ async fn climb(shared: Arc<Shared>, pin: IdentityPublicKey, gen: u64) {
             }
             continue;
         }
-        let local = paths::local_search(&shared, &record, &pin);
+        let local = paths::local_search(&shared, &record);
         let (mut ways, quic) = ways_and_quic(&shared, &record, &local);
         // Once per change: why direct QUIC is not one of the ways now.
         let quic_skip = (on != Way::Quic).then_some(quic.err()).flatten();
@@ -413,7 +414,7 @@ async fn try_cheaper(
     pin: IdentityPublicKey,
     from: u64,
     (gen, routes): (u64, super::RouteFence),
-    record: &PeerRecord,
+    record: &PeerStateRecord,
     local: Search,
     tries: &[Way],
     on: Way,

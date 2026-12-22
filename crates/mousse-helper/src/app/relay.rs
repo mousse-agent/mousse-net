@@ -28,11 +28,11 @@
 //!
 //! **Calling through a relay.** After direct routes and browse, the dial
 //! tries relay routes: the manifest's (fresh first, stale last) and those
-//! of the ticket this device joined with. A route is dialled only when its
-//! destination (`relay://host:port`) is approved for that host: by the
-//! ticket at Connect, by the owner, or by the owner allowing a manifest
-//! route (`peer.relay.allow`). Its addresses must classify as public or
-//! tailnet (debug builds also take loopback). Bulk streams on a relay
+//! of the ticket this device joined with. The relays a device paired by
+//! hand names are used without a question, for that device only; a device
+//! linked by the account only uses Mousse's. One the owner removed, or the
+//! `relay` way being off, is never dialled. Its addresses must classify as
+//! public or tailnet (debug builds also take loopback). Bulk streams on a relay
 //! connection go over a second relay call of class bulk with its own peer
 //! session.
 //!
@@ -44,9 +44,9 @@
 //! rotation is journaled and finished across restarts: the old key stays
 //! current until the relay has registered the new one.
 //!
-//! **Ending paths.** Disallowing a relay destination closes the paths to
-//! that host through it (and every dial checks the approval as it is
-//! then); removing an own relay closes the sessions through it.
+//! **Ending paths.** Removing a host's relay closes the paths to that host
+//! through it (and every dial reads the device's record as it is then);
+//! removing an own relay closes the sessions through it.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -68,8 +68,10 @@ use mousse_net_core::relay_endpoint::{
     encode_keys_request, RelayEndpoint, RelayRoute, CALLER_KEY_INFO, PAIR_SECRET_INFO,
     REGISTRATION_KEY_INFO,
 };
+use mousse_net_core::route_select::Way;
 use mousse_net_core::{ConnectionId, ErrorCode};
 use mousse_net_io::caller::route_refused;
+use mousse_net_io::peer_state::{PeerStateLock, PeerStateRecord};
 use mousse_net_io::pipe::AddrPolicy;
 use mousse_net_io::pool::{Ended, Failure as Attempt, RaceError};
 use mousse_net_io::relay::{
@@ -81,8 +83,7 @@ use mousse_net_io::Step1;
 
 use crate::engine::stream as engine_stream;
 use mousse_net_io::store::{
-    hex, identity_from_hex, short_id, unhex, Approval, ApprovalStore, CompletionRecord,
-    CompletionRelay, CompletionStore, PeerStore, PeersLock,
+    hex, identity_from_hex, short_id, unhex, CompletionRecord, CompletionRelay,
 };
 use mousse_net_io::{CloseReason, ConnStatus, Connection, MuxStream, NetError};
 use serde_json::{json, Map, Value};
@@ -105,19 +106,16 @@ pub const KEYS_LABEL: &str = "mousse-keys";
 /// The engine stream a host opens to send its manifest.
 pub const MANIFEST_LABEL: &str = "mousse-manifest";
 
+/// How many relays one device may bring: the ones its newest manifest
+/// names first count, then its ticket's.
+const PEER_RELAYS_MAX: usize = 8;
+
 /// The clock skew every check allows (wire.md 5.3): an old key leaves the
 /// manifest this much before the relay could drop it.
 const CLOCK_SKEW_SECS: u64 = 600;
 
 /// The requests this module answers.
-pub const OPS: [&str; 6] = [
-    "relay.enroll",
-    "relay.list",
-    "relay.remove",
-    "relay.rotate",
-    "peer.relay.allow",
-    "peer.relay.disallow",
-];
+pub const OPS: [&str; 4] = ["relay.enroll", "relay.list", "relay.remove", "relay.rotate"];
 
 /// A join circuit: the relay, the registration's salt and the circuit id.
 type JoinCircuit = (String, String, [u8; 16]);
@@ -207,7 +205,7 @@ pub(crate) fn shown_destination(
     }
 }
 
-/// The approved destinations a destination the app gave stands for: a
+/// The destinations a destination the app gave stands for: a
 /// Mousse relay's key is every endpoint its fleet entry and this
 /// computer's hosted registrations list; `relay://host:port` is itself.
 /// `None` for neither.
@@ -221,15 +219,6 @@ pub(crate) fn destinations(shared: &Shared, text: &str) -> Option<Vec<String>> {
         return (!all.is_empty()).then_some(all);
     }
     RelayEndpoint::from_destination(text).map(|e| vec![e.destination()])
-}
-
-/// An approval's destination as the app sees it: the opaque key when the
-/// fleet lists that endpoint for a relay.
-pub(crate) fn shown_approval(shared: &Shared, destination: &str) -> String {
-    RelayEndpoint::from_destination(destination)
-        .and_then(|e| hosted::fleet_relay_at(shared, &e))
-        .map(|relay| mousse_destination(&relay))
-        .unwrap_or_else(|| destination.to_owned())
 }
 
 enum BulkState {
@@ -362,174 +351,125 @@ fn dial_within() -> Duration {
 }
 
 // ---------------------------------------------------------------------------
-// Approvals
+// Which relays a device may be reached through
 
-/// Where an approval came from, beside Phase 1b's `ticket` and `owner`: a
-/// relay route in a host's manifest the owner approved (Phase 3 §B.11).
-pub const APPROVAL_SOURCE_MANIFEST: &str = "manifest";
-
-/// Every approval in `approvals.json` (Phase 1b §1.3), the relay ones
-/// included.
-fn approvals(shared: &Shared) -> Vec<Approval> {
-    ApprovalStore::in_dir(&shared.info.state_dir)
-        .load()
-        .unwrap_or_default()
+/// Whether calls to `pin` may go through the relay at `destination` now.
+///
+/// Nobody is asked: a device paired by hand uses the relays it names
+/// itself, for that device only, and one linked only by the Mousse ID uses
+/// the Mousse relays only. What the owner decided stands above both: a
+/// relay removed for the device, or the relay way turned off, stays so
+/// whatever a new manifest or ticket names.
+pub(super) fn allowed(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> bool {
+    shared
+        .record(pin)
+        .is_some_and(|record| allowed_for(shared, &record, pin, destination))
 }
 
-/// Whether `destination` is approved for `pin` by a peer-specific approval,
-/// the owner's relay enrollment, or the automatic account relay policy.
-pub(super) fn approved(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> bool {
-    let Ok(list) = ApprovalStore::in_dir(&shared.info.state_dir).load() else {
-        return false;
-    };
-    let account = super::paths::account_link(shared, pin);
-    let pin = hex(pin.as_bytes());
-    let me = hex(shared.info.identity.as_bytes());
-    // A relay the owner removed for this host stays removed, whatever a
-    // new manifest or ticket lists.
-    let removed = |a: &mousse_net_io::store::Approval| {
-        a.source == mousse_net_io::store::APPROVAL_SOURCE_REMOVED
-    };
-    if list
-        .iter()
-        .any(|a| a.destination == destination && a.identity == pin && removed(a))
-    {
-        return false;
-    }
-    // Automatic trust covers only endpoints independently listed by
-    // this binding's Plus fleet, and never a removed destination.
-    if account
-        && RelayEndpoint::from_destination(destination)
-            .is_some_and(|e| hosted::fleet_relay_at(shared, &e).is_some())
-    {
-        return true;
-    }
-    let exact = list.iter().any(|a| {
-        a.destination == destination
-            && !removed(a)
-            && (a.identity == pin || (a.identity == me && a.source == "owner"))
-    });
-    if exact {
-        return true;
-    }
-    // The control build approves every relay destination of a host once
-    // one is approved.
-    cfg!(mousse_control = "blanket-approval")
-        && list
-            .iter()
-            .any(|a| a.identity == pin && a.destination.starts_with("relay://"))
-}
-
-/// Approve `destination` for `identity` (hex), unless it is already. Like
-/// every approval change, under the peers lock.
-fn add_approval(
+fn allowed_for(
     shared: &Shared,
-    identity: &str,
+    record: &PeerStateRecord,
+    pin: &IdentityPublicKey,
     destination: &str,
-    source: &str,
-) -> Result<(), String> {
-    let peers = PeerStore::in_dir(&shared.info.state_dir);
-    let held = peers.lock().map_err(|e| e.to_string())?;
-    ApprovalStore::in_dir(&shared.info.state_dir)
-        .add(
-            &held,
-            &[Approval {
-                identity: identity.into(),
-                destination: destination.into(),
-                source: source.into(),
-                at: now(),
-            }],
-        )
-        .map_err(|e| e.to_string())
-}
-
-/// `peer.relay.allow`: the owner adds this relay route, which lifts a
-/// removal tombstone for it (as setting an address again does).
-fn allow_again(shared: &Shared, identity: &str, destination: &str) -> Result<(), String> {
-    let peers = PeerStore::in_dir(&shared.info.state_dir);
-    let held = peers.lock().map_err(|e| e.to_string())?;
-    ApprovalStore::in_dir(&shared.info.state_dir)
-        .update(&held, |list| {
-            list.retain(|a| {
-                !(a.identity == identity
-                    && a.destination == destination
-                    && a.source == mousse_net_io::store::APPROVAL_SOURCE_REMOVED)
-            });
-            if !list
-                .iter()
-                .any(|a| a.identity == identity && a.destination == destination)
-            {
-                list.push(Approval {
-                    identity: identity.into(),
-                    destination: destination.into(),
-                    source: APPROVAL_SOURCE_MANIFEST.into(),
-                    at: now(),
-                });
-            }
-        })
-        .map(|_| ())
-        .map_err(|e| e.to_string())
-}
-
-/// `peer.relay.disallow`: drop the approval of `destination` for
-/// `identity`, and take it out of that host's link completion records, so
-/// no replay of one approves it again until the owner does. Under the
-/// peers lock. Whether there was an approval.
-fn disallow(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> Result<bool, String> {
-    let account = super::paths::account_link(shared, pin);
-    let identity = hex(pin.as_bytes());
-    let peers = PeerStore::in_dir(&shared.info.state_dir);
-    let held = peers.lock().map_err(|e| e.to_string())?;
-    CompletionStore::in_dir(&shared.info.state_dir)
-        .drop_destination(&held, &identity, destination)
-        .map_err(|e| e.to_string())?;
-    ApprovalStore::in_dir(&shared.info.state_dir)
-        .update(&held, |list| {
-            // Fleet approval is implicit, so deleting a stored approval
-            // alone would let the next dial put the route back.
-            let same = |a: &Approval| a.identity == identity && a.destination == destination;
-            if list
-                .iter()
-                .any(|a| same(a) && a.source == mousse_net_io::store::APPROVAL_SOURCE_REMOVED)
-            {
-                return;
-            }
-            list.retain(|a| !same(a));
-            if account {
-                list.push(Approval {
-                    identity,
-                    destination: destination.into(),
-                    source: mousse_net_io::store::APPROVAL_SOURCE_REMOVED.into(),
-                    at: now(),
-                });
-            }
-        })
-        .map_err(|e| e.to_string())
-}
-
-/// Drop the approval of `destination` for `identity`; whether there was one.
-fn remove_approval(shared: &Shared, identity: &str, destination: &str) -> Result<bool, String> {
-    let peers = PeerStore::in_dir(&shared.info.state_dir);
-    let held = peers.lock().map_err(|e| e.to_string())?;
-    ApprovalStore::in_dir(&shared.info.state_dir)
-        .update(&held, |list| {
-            list.retain(|a| !(a.identity == identity && a.destination == destination))
-        })
-        .map_err(|e| e.to_string())
-}
-
-/// `peer.forget` and a removal delete that peer's entries (Phase 1b §1.3);
-/// a forget also drops what this device keeps about the host's relays.
-pub fn forget_peer(shared: &Shared, pin: &IdentityPublicKey) {
-    let key = hex(pin.as_bytes());
-    if let Ok(held) = PeerStore::in_dir(&shared.info.state_dir).lock() {
-        let _ = ApprovalStore::in_dir(&shared.info.state_dir).remove_identity(&held, &key);
+) -> bool {
+    if !super::paths::dialable(shared, record, pin) || !record.ways.contains(Way::Relay) {
+        return false;
     }
+    // A Mousse relay is kept under its key, whatever endpoints it has.
+    let fleet = RelayEndpoint::from_destination(destination)
+        .and_then(|endpoint| hosted::fleet_relay_at(shared, &endpoint));
+    let kept = fleet.map_or_else(
+        || destination.to_owned(),
+        |relay| mousse_destination(&relay),
+    );
+    if record.is_off(&kept) {
+        return false;
+    }
+    may_name(record, fleet.is_some())
+}
+
+/// Whether a device may bring this relay: one paired by hand any, one only
+/// the account links the Mousse relays. Must-fail control (tests only): the
+/// account's devices bring relays of their own.
+fn may_name(record: &PeerStateRecord, mousse: bool) -> bool {
+    record.paired || mousse || cfg!(mousse_control = "account-names-relays")
+}
+
+/// `peer.forget` or an unpair: what this device keeps as the host's relay
+/// caller goes. With `linked` the account still links the two, and only
+/// what came from the pairing goes.
+pub fn forget_peer(shared: &Shared, pin: &IdentityPublicKey, linked: bool) {
+    let key = hex(pin.as_bytes());
     let _io = guard(&shared.relay.io);
     if let Ok(mut file) = shared.relay.files.peers() {
-        file.peers.retain(|p| p.identity != key);
+        if linked {
+            for p in file.peers.iter_mut().filter(|p| p.identity == key) {
+                p.pair_secret = None;
+                p.join_tag = None;
+                p.ticket_routes.clear();
+            }
+        } else {
+            file.peers.retain(|p| p.identity != key);
+        }
         let _ = shared.relay.files.save_peers(file);
     }
+}
+
+/// Drop what is kept for devices nothing links any more: at start, for a
+/// removal that stopped before [`forget_peer`] ran.
+pub(super) fn prune_unlinked(shared: &Shared, records: &[PeerStateRecord]) {
+    let _io = guard(&shared.relay.io);
+    let Ok(mut file) = shared.relay.files.peers() else {
+        return;
+    };
+    let before = file.peers.len();
+    file.peers.retain(|p| {
+        records
+            .iter()
+            .any(|r| r.identity == p.identity && r.is_linked())
+    });
+    if file.peers.len() != before {
+        if let Err(e) = shared.relay.files.save_peers(file) {
+            applog::line(format!(
+                "dropping relay entries of removed devices failed: {e}"
+            ));
+        }
+    }
+}
+
+/// Whether `text` is a relay as the app sees one: a Mousse relay's opaque
+/// key, or `relay://host:port`.
+pub(super) fn is_relay_destination(text: &str) -> bool {
+    text.strip_prefix(MOUSSE_RELAY_PREFIX)
+        .is_some_and(|id| fixed::<32>(id).is_some_and(|b| hex(&b) == id))
+        || RelayEndpoint::from_destination(text).is_some()
+}
+
+/// Whether `destination` is an endpoint of a Mousse relay, which the app
+/// only ever sees by its key.
+pub(super) fn is_fleet_endpoint(shared: &Shared, destination: &str) -> bool {
+    RelayEndpoint::from_destination(destination)
+        .is_some_and(|endpoint| hosted::fleet_relay_at(shared, &endpoint).is_some())
+}
+
+/// The name a relay `destination` is listed under: the key of the Mousse
+/// relay whose endpoint it is, else itself.
+pub(super) fn listed_name(shared: &Shared, destination: &str) -> String {
+    RelayEndpoint::from_destination(destination)
+        .and_then(|endpoint| hosted::fleet_relay_at(shared, &endpoint))
+        .map_or_else(
+            || destination.to_owned(),
+            |relay| mousse_destination(&relay),
+        )
+}
+
+/// The destination `route`'s relay is kept under in a device's record.
+pub(super) fn kept_name(shared: &Shared, route: &RelayRoute) -> String {
+    shown_destination(
+        relay_kind(shared, &route.relay, &route.endpoint),
+        &route.relay,
+        &route.endpoint,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1089,26 +1029,6 @@ fn close_sessions(shared: &Shared, relay: &str) {
             .filter_map(|no| core.conns.get(no).map(|e| e.conn.clone()))
             .collect()
     };
-    for conn in conns {
-        conn.close(ErrorCode::Cancelled);
-    }
-}
-
-/// Close the outbound paths to `pin` through `destination`; their bulk
-/// companions go with them.
-pub(super) fn close_relay_paths(shared: &Shared, pin: &IdentityPublicKey, destination: &str) {
-    let conns: Vec<Arc<Connection>> = super::lock(&shared.core)
-        .conns
-        .values()
-        .filter(|e| {
-            !e.inbound
-                && e.identity == *pin
-                && e.via
-                    .as_ref()
-                    .is_some_and(|r| r.endpoint.destination() == destination)
-        })
-        .map(|e| e.conn.clone())
-        .collect();
     for conn in conns {
         conn.close(ErrorCode::Cancelled);
     }
@@ -1776,6 +1696,11 @@ fn peer_entry(shared: &Shared, pin: &IdentityPublicKey) -> Result<PeerRelay, Str
     if let Some(p) = file.peers.iter().find(|p| p.identity == key) {
         return Ok(p.clone());
     }
+    // A removal drops the entry after it wrote the device's end down, so
+    // work still under way must not make it anew.
+    if !shared.record(pin).is_some_and(|r| r.is_listed()) {
+        return Err("this device is not linked any more".into());
+    }
     let entry = PeerRelay {
         identity: key,
         salt: hex(&random_bytes::<16>()),
@@ -1799,6 +1724,14 @@ fn update_peer(
         change(p);
     }
     shared.relay.files.save_peers(file)
+}
+
+/// The number of the newest pairing with `pin`; 0 when there was none.
+fn pairing_number(shared: &Shared, pin: &IdentityPublicKey) -> u64 {
+    shared
+        .record(pin)
+        .and_then(|p| p.pairing_number)
+        .unwrap_or(0)
 }
 
 /// This device's caller key for the host `pin` (one per pairing).
@@ -1860,7 +1793,7 @@ pub async fn ensure_keys(shared: &Arc<Shared>, conn: &Connection) {
     let (had, pairing) = match peer_entry(shared, &pin) {
         Ok(p) => (
             open_secret(shared, &pin, SEALED_PAIR_SECRET, p.pair_secret.as_deref()),
-            p.pairing,
+            pairing_number(shared, &pin),
         ),
         Err(e) => return failed(e),
     };
@@ -2129,10 +2062,8 @@ fn take_manifest(shared: &Shared, pin: &IdentityPublicKey, bytes: &[u8]) -> bool
         }
     };
     let mut newer = false;
-    let mut before = None;
     let _ = update_peer(shared, &pin, |p| {
         if manifest.sequence > p.sequence {
-            before = stored_manifest(p, &pin);
             p.sequence = manifest.sequence;
             p.manifest = Some(hex(bytes));
             newer = true;
@@ -2141,46 +2072,11 @@ fn take_manifest(shared: &Shared, pin: &IdentityPublicKey, bytes: &[u8]) -> bool
     if !newer {
         return false;
     }
-    if cfg!(mousse_control = "prompt-on-key-change") {
-        // The control build treats a new relay key or handle at an
-        // approved destination as a new destination.
-        let known: Vec<_> = before
-            .iter()
-            .flat_map(|m| m.routes.iter().map(|r| r.handle))
-            .collect();
-        for r in &manifest.routes {
-            if !known.contains(&r.handle) {
-                for e in &r.endpoints {
-                    let _ = remove_approval(shared, &hex(pin.as_bytes()), &e.destination());
-                }
-            }
-        }
-    }
-    let mut offered: Vec<(String, RelayKind)> = Vec::new();
-    for r in &manifest.routes {
-        for e in &r.endpoints {
-            let kind = relay_kind(shared, &r.relay(), e);
-            let shown = shown_destination(kind, &r.relay(), e);
-            if !approved(shared, &pin, &e.destination())
-                && !offered.iter().any(|(d, _)| *d == shown)
-            {
-                offered.push((shown, kind));
-            }
-        }
-    }
     shared.event(json!({
         "ev": "peer.manifest",
         "identity": hex(pin.as_bytes()),
         "manifest": manifest_json(&manifest),
     }));
-    for (destination, kind) in offered {
-        shared.event(json!({
-            "ev": "peer.relay.offered",
-            "identity": hex(pin.as_bytes()),
-            "destination": destination,
-            "relay_kind": kind.as_str(),
-        }));
-    }
     true
 }
 
@@ -2234,9 +2130,21 @@ impl Candidate {
     }
 }
 
-/// The relay routes to try for `pin`, approved and in order: the fresh
-/// manifest's, the ticket's, then the stale manifest's.
+/// The relay routes to try for `pin`, in order: the fresh manifest's, the
+/// ticket's, then the stale manifest's, each one it may use now
+/// ([`allowed`]), of at most [`PEER_RELAYS_MAX`] relays.
 pub fn candidates(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
+    let Some(record) = shared.record(pin) else {
+        return Vec::new();
+    };
+    let mut out = named(shared, pin);
+    out.retain(|c| allowed_for(shared, &record, pin, &c.route.endpoint.destination()));
+    out
+}
+
+/// Every relay route the device `pin` names itself, allowed or not, in the
+/// order of [`candidates`].
+fn named(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
     let Ok(entry) = peer_entry(shared, pin) else {
         return Vec::new();
     };
@@ -2245,29 +2153,19 @@ pub fn candidates(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
     let mut stale = Vec::new();
     if let Some(m) = stored_manifest(&entry, pin) {
         let is_stale = m.is_stale(t);
-        for r in &m.routes {
-            for route in r.routes() {
-                let ok = cfg!(mousse_control = "manifest-unapproved")
-                    || approved(shared, pin, &route.endpoint.destination());
-                if !ok {
-                    continue;
-                }
-                let candidate = Candidate::new(shared, route);
-                if is_stale {
-                    if !cfg!(mousse_control = "stale-manifest-dropped") {
-                        stale.push(candidate);
-                    }
-                } else {
-                    fresh.push(candidate);
-                }
+        for route in m.routes.iter().flat_map(ManifestRoute::routes) {
+            let candidate = Candidate::new(shared, route);
+            if !is_stale {
+                fresh.push(candidate);
+            } else if !cfg!(mousse_control = "stale-manifest-dropped") {
+                stale.push(candidate);
             }
         }
     }
-    for hint in &entry.ticket_routes {
+    // The newest ticket's hints come last in the list.
+    for hint in entry.ticket_routes.iter().rev() {
         if let Some(route) = RelayRoute::parse_hint(hint) {
-            if approved(shared, pin, &route.endpoint.destination())
-                && !fresh.iter().any(|c| c.route == route)
-            {
+            if !fresh.iter().any(|c| c.route == route) {
                 let mut ticket = Candidate::new(shared, route);
                 ticket.from_ticket = true;
                 fresh.push(ticket);
@@ -2275,6 +2173,18 @@ pub fn candidates(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
         }
     }
     fresh.extend(stale);
+    let mut relays: Vec<String> = Vec::new();
+    fresh.retain(|c| {
+        let destination = c.route.endpoint.destination();
+        if relays.contains(&destination) {
+            return true;
+        }
+        let room = relays.len() < PEER_RELAYS_MAX;
+        if room {
+            relays.push(destination);
+        }
+        room
+    });
     fresh
 }
 
@@ -2435,7 +2345,7 @@ pub async fn dial_route(
     }
 }
 
-/// Dial the approved candidates at one destination, preserving their relay
+/// Dial the candidates at one destination, preserving their relay
 /// metadata. With `probe`, the pipe is admitted on that caller instead.
 pub(super) async fn reach_destination(
     shared: &Shared,
@@ -2449,7 +2359,7 @@ pub(super) async fn reach_destination(
         .collect();
     if at.is_empty() {
         return Err(NetError::Refused(
-            "no approved relay at that destination".into(),
+            "no relay of this device at that destination".into(),
         ));
     }
     let mut tries = RelayTries::among(at, Class::Interactive);
@@ -2502,11 +2412,9 @@ impl RelayTries {
         shared: &Shared,
         pin: &IdentityPublicKey,
     ) -> Result<RelayPassed, NetError> {
-        // Every dial, a bulk companion's too, needs the approval as it is now.
-        self.candidates.retain(|c| {
-            cfg!(mousse_control = "manifest-unapproved")
-                || approved(shared, pin, &c.route.endpoint.destination())
-        });
+        // Every dial, a bulk companion's too, is checked as things are now.
+        self.candidates
+            .retain(|c| allowed(shared, pin, &c.route.endpoint.destination()));
         if self.candidates.is_empty() {
             return Err(self
                 .last
@@ -2806,16 +2714,22 @@ pub(super) fn drop_companion(shared: &Shared, no: u64) {
 // ---------------------------------------------------------------------------
 // Joining through a relay
 
-/// The ticket's relay routes the owner approved at Connect.
-pub fn join_candidates(ticket: &Ticket, approved: &[String]) -> Vec<(RelayRoute, [u8; 32])> {
+/// The ticket's relay routes, with its invitation tag. They are dialled
+/// without a question, for this join only: the ticket's own computer named
+/// them, and nothing but that computer passes the handshake there.
+pub fn join_candidates(ticket: &Ticket) -> Vec<(RelayRoute, [u8; 32])> {
     let tag = invitation_tag(&ticket.invitation, &ticket.secret);
-    ticket
+    let mut out: Vec<(RelayRoute, [u8; 32])> = Vec::new();
+    for route in ticket
         .routes
         .iter()
         .filter_map(|h| RelayRoute::parse_hint(h))
-        .filter(|r| approved.contains(&r.endpoint.destination()))
-        .map(|r| (r, tag))
-        .collect()
+    {
+        if out.len() < PEER_RELAYS_MAX && !out.iter().any(|(r, _)| *r == route) {
+            out.push((route, tag));
+        }
+    }
+    out
 }
 
 /// Dial a join circuit for `route`, racing its addresses.
@@ -2865,232 +2779,121 @@ pub fn seal_join_tag(shared: &Shared, ticket: &Ticket) -> Result<String, String>
     seal_secret(shared, &ticket.host_identity, SEALED_JOIN_TAG, &tag)
 }
 
-/// A join that made no completion record finished: an in-person join, or
-/// one that found this device paired already. The ticket's relay hints
-/// the owner approved, and their approvals, are kept with the host, even
-/// when the join went another way. A new pairing (`paired`) takes the
-/// next number on the host's relay entry, above its link records not
-/// replayed yet, so no older link record's tag replaces its own. When it went through a relay (`via`), the sealed tag
-/// is kept until the host answers `mousse-keys` for it, also when the pair
-/// secret stored is from an earlier pairing.
+/// Keep the relay hints `hints` with the entry `p`, the newest last.
+fn keep_hints<'a>(p: &mut PeerRelay, hints: impl IntoIterator<Item = &'a String>) {
+    for hint in hints {
+        p.ticket_routes.retain(|h| h != hint);
+        p.ticket_routes.push(hint.clone());
+    }
+    let over = p.ticket_routes.len().saturating_sub(PEER_RELAYS_MAX);
+    p.ticket_routes.drain(..over);
+}
+
+/// A join that found this device paired already finished: it made no
+/// completion record. The ticket's relay hints are kept with the host,
+/// also when the join went another way. When it went through a relay
+/// (`via`), the sealed tag is kept until the host answers `mousse-keys` for
+/// it, also when the pair secret stored is from an earlier pairing.
 pub fn after_join(
     shared: &Shared,
     ticket: &Ticket,
-    approved: &[String],
     via: Option<&RelayRoute>,
     sealed: Option<&str>,
-    paired: bool,
 ) {
     let key = hex(ticket.host_identity.as_bytes());
-    let candidates = join_candidates(ticket, approved);
+    let hints: Vec<String> = join_candidates(ticket)
+        .iter()
+        .map(|(route, _)| route.to_hint())
+        .collect();
+    let number = pairing_number(shared, &ticket.host_identity);
     let kept = (|| -> Result<(), String> {
-        let peers = PeerStore::in_dir(&shared.info.state_dir);
-        let held = peers.lock().map_err(|e| e.to_string())?;
-        // A link record not replayed yet may hold a number above the
-        // entry's, also one taken in this same second.
-        let recorded = if paired {
-            recorded_pairing(shared, &held, &key)
-                .map_err(|e| e.to_string())?
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        {
-            let _io = guard(&shared.relay.io);
-            let mut file = shared.relay.files.peers()?;
-            let p = entry_mut(&mut file, &key);
-            for (route, _) in &candidates {
-                let hint = route.to_hint();
-                if !p.ticket_routes.contains(&hint) {
-                    p.ticket_routes.push(hint);
-                }
-            }
-            if paired {
-                p.pairing = p.pairing.max(recorded);
-                p.pairing = p.next_pairing(now());
-            }
-            if let (Some(_), Some(sealed)) = (via, sealed) {
-                if p.pair_secret.is_none() || p.pairing > p.keys_pairing {
-                    p.join_tag = Some(sealed.to_owned());
-                    p.tag_pairing = p.pairing;
-                }
-            }
-            shared.relay.files.save_peers(file)?;
-        }
-        let mut approvals: Vec<Approval> = Vec::new();
-        for (route, _) in &candidates {
-            let destination = route.endpoint.destination();
-            if !approvals.iter().any(|a| a.destination == destination) {
-                approvals.push(Approval {
-                    identity: key.clone(),
-                    destination,
-                    source: "ticket".into(),
-                    at: now(),
-                });
+        let _io = guard(&shared.relay.io);
+        let mut file = shared.relay.files.peers()?;
+        let p = entry_mut(&mut file, &key);
+        keep_hints(p, &hints);
+        if let (Some(_), Some(sealed)) = (via, sealed) {
+            if p.pair_secret.is_none() || number > p.keys_pairing {
+                p.join_tag = Some(sealed.to_owned());
+                p.tag_pairing = number;
             }
         }
-        ApprovalStore::in_dir(&shared.info.state_dir)
-            .add(&held, &approvals)
-            .map_err(|e| e.to_string())
+        shared.relay.files.save_peers(file)
     })();
     if let Err(e) = kept {
         applog::line(format!("keeping a ticket's relay routes failed: {e}"));
     }
 }
 
-/// What a "Send link" join keeps in its completion record for the
-/// ticket's relay routes the owner approved (pairing-flow design §9): the
-/// hints, their destinations and the ticket's tag, `sealed` for this
-/// endpoint ([`seal_join_tag`]). The pairing's number and the tag's
-/// expiry are filled in once it paired ([`prepare_completion`]). A join
-/// with no relay route approved gets one too, with no routes and no tag,
-/// so every link pairing takes a number: a newer pairing of any kind ends
-/// the tag of an older one whose record is not replayed yet.
-pub fn completion_relay(
-    ticket: &Ticket,
-    approved: &[String],
-    sealed: Option<&str>,
-) -> Option<CompletionRelay> {
+/// What a join keeps in its completion record for the ticket's relay
+/// routes (pairing-flow design §9): the hints and the ticket's tag,
+/// `sealed` for this endpoint ([`seal_join_tag`]). The tag's expiry is
+/// filled in once it paired ([`prepare_completion`]).
+pub fn completion_relay(ticket: &Ticket, sealed: Option<&str>) -> Option<CompletionRelay> {
     // Must-fail control: the record holds no relay writes, which are made
     // after it as before, so a crash between the two loses them.
     if cfg!(mousse_control = "completion-omits-relay-admission") {
         return None;
     }
-    let candidates = join_candidates(ticket, approved);
-    let mut relay = CompletionRelay::default();
-    let Some((_, tag)) = candidates.first() else {
-        return Some(relay);
-    };
-    for (route, _) in &candidates {
-        let hint = route.to_hint();
-        if !relay.routes.contains(&hint) {
-            relay.routes.push(hint);
-        }
-        let destination = route.endpoint.destination();
-        if !relay.destinations.contains(&destination) {
-            relay.destinations.push(destination);
-        }
-    }
-    // Must-fail control: the tag is written in the clear.
-    relay.join_tag = if cfg!(mousse_control = "completion-stores-clear-tag") {
-        Some(hex(tag))
-    } else {
-        sealed.map(str::to_owned)
-    };
-    Some(relay)
+    let candidates = join_candidates(ticket);
+    let (_, tag) = candidates.first()?;
+    Some(CompletionRelay {
+        routes: candidates
+            .iter()
+            .map(|(route, _)| route.to_hint())
+            .collect(),
+        // Must-fail control: the tag is written in the clear.
+        join_tag: if cfg!(mousse_control = "completion-stores-clear-tag") {
+            Some(hex(tag))
+        } else {
+            sealed.map(str::to_owned)
+        },
+        ..CompletionRelay::default()
+    })
 }
 
-/// The newest pairing number in the host `identity`'s (hex) completion
-/// records: one a failed write has not replayed yet is above the number
-/// on its relay entry. `None` when no record of the host has a relay part.
-/// Under the peers lock `_held`.
-fn recorded_pairing(
-    shared: &Shared,
-    _held: &PeersLock<'_>,
-    identity: &str,
-) -> Result<Option<u64>, NetError> {
-    Ok(CompletionStore::in_dir(&shared.info.state_dir)
-        .list()?
-        .iter()
-        .filter(|(_, r)| r.host_identity == identity)
-        .filter_map(|(_, r)| r.relay.as_ref().map(|relay| relay.pairing))
-        .max())
-}
-
-/// A link join paired at `at` (Unix seconds, the PAIRED time), under the
-/// peers lock: the record's relay part, if there is one, takes the next
-/// pairing number for the host, above its relay entry's and its other
-/// records', and the tag's expiry. The replay of the record, under the
-/// same lock, keeps the number on the relay entry. Nothing is written
-/// here, so a relay entry that cannot be saved keeps the record (it is
-/// reported `store`, and replayed later); one that cannot be read numbers
-/// from the records and the clock, so its record is at worst not the
-/// newest and restores no tag. The tag is restored no later than the host
-/// keeps its recovery entry or the record is kept, whichever ends first.
-pub fn prepare_completion(
-    shared: &Shared,
-    held: &PeersLock<'_>,
-    ticket: &Ticket,
-    at: u64,
-    relay: Option<&mut CompletionRelay>,
-) -> Result<(), NetError> {
+/// A join paired at `at` (Unix seconds, the PAIRED time): the record's
+/// relay part, if there is one, takes the tag's expiry. The tag is restored
+/// no later than the host keeps its recovery entry or the record is kept,
+/// whichever ends first.
+pub fn prepare_completion(ticket: &Ticket, at: u64, relay: Option<&mut CompletionRelay>) {
     let Some(relay) = relay else {
-        return Ok(());
+        return;
     };
-    let key = hex(ticket.host_identity.as_bytes());
-    let entry = {
-        let _io = guard(&shared.relay.io);
-        shared
-            .relay
-            .files
-            .peers()
-            .ok()
-            .and_then(|file| file.peers.into_iter().find(|p| p.identity == key))
-            .unwrap_or_default()
-    };
-    let newest = entry
-        .pairing
-        .max(recorded_pairing(shared, held, &key)?.unwrap_or(0));
     let limits = limits();
-    relay.pairing = PeerRelay {
-        pairing: newest,
-        ..PeerRelay::default()
-    }
-    .next_pairing(at);
     relay.tag_expires_at = at.saturating_add(limits.via_relay_rejoin_secs()).min(
         ticket
             .expires_at
             .secs()
             .saturating_add(limits.join_done_keep_secs()),
     );
-    Ok(())
-}
-
-/// The host `identity` (hex) lost its grant here, which drops its
-/// completion records (Phase 1b §1.3): the pairings numbered so far end,
-/// also one only a record holds, so a record of one restores no relay
-/// writes, also one a failed delete left behind. The end is at least 1, so
-/// a record from before pairing numbers (number 0) ends too. Under the
-/// peers lock `held`.
-pub fn end_pairings(shared: &Shared, held: &PeersLock<'_>, identity: &str) -> Result<(), NetError> {
-    let recorded = recorded_pairing(shared, held, identity)?;
-    let _io = guard(&shared.relay.io);
-    let mut file = shared.relay.files.peers().map_err(NetError::Store)?;
-    if recorded.is_none() && !file.peers.iter().any(|p| p.identity == identity) {
-        return Ok(());
-    }
-    let p = entry_mut(&mut file, identity);
-    let ended = p.pairing.max(recorded.unwrap_or(0)).max(1);
-    if p.ended == ended {
-        return Ok(());
-    }
-    p.ended = ended;
-    p.pairing = ended;
-    shared.relay.files.save_peers(file).map_err(NetError::Store)
 }
 
 /// Make the relay writes of the completion record `record` again, under
-/// the peers lock `held` (a removal of the host deletes the record under
-/// it, so nothing is restored after one): the hints go into the host's
-/// entry in `relay-peers.json`, then their destinations become `ticket`
-/// approvals. Nothing is restored from a pairing that ended
-/// ([`end_pairings`]). The sealed tag goes back only before it expires,
-/// from the host's newest pairing, and while the host has not answered
-/// `mousse-keys` for that pairing. Each write is idempotent; an error is
-/// returned, so the pairing is not reported complete.
+/// the peers lock `held`: the hints go into the host's entry in
+/// `relay-peers.json`. Only the pairing the host's record is on now
+/// restores anything: one the host was removed after, or a newer one
+/// replaced, does not. The sealed tag goes back only before it expires, and
+/// while the host has not answered `mousse-keys` for that pairing. Each
+/// write is idempotent; an error is returned, so the pairing is not
+/// reported complete.
 pub fn replay_completion(
     shared: &Shared,
-    held: &PeersLock<'_>,
+    held: &PeerStateLock<'_>,
     record: &CompletionRecord,
 ) -> Result<(), NetError> {
-    let Some(relay) = &record.relay else {
-        return Ok(());
-    };
-    let pin = identity_from_hex(&record.host_identity)?;
-    let dir = &shared.info.state_dir;
+    let none = CompletionRelay::default();
+    let relay = record.relay.as_ref().unwrap_or(&none);
+    let pin = identity_from_hex(&record.peer.identity)?;
     // Must-fail control: a tag past its time, or from an older pairing, or
     // after the host's keys arrived for it, comes back.
     let retired_too = cfg!(mousse_control = "completion-replays-retired-tag");
+    let number = record.peer.number;
+    let current = held
+        .get(&record.peer.identity)?
+        .is_some_and(|p| p.paired && (retired_too || p.pairing_number == Some(number)));
+    if !current {
+        return Ok(());
+    }
     let tag = match relay.join_tag.as_deref() {
         // The control build wrote it in the clear.
         Some(clear) if cfg!(mousse_control = "completion-stores-clear-tag") => {
@@ -3098,31 +2901,35 @@ pub fn replay_completion(
         }
         tag => tag.map(str::to_owned),
     };
-    let routes: Vec<&String> = relay
-        .routes
-        .iter()
-        .filter(|h| RelayRoute::parse_hint(h).is_some())
-        .collect();
+    let _io = guard(&shared.relay.io);
+    let mut file = shared.relay.files.peers().map_err(NetError::Store)?;
+    if record.relay.is_none()
+        && !file
+            .peers
+            .iter()
+            .any(|p| p.identity == record.peer.identity)
     {
-        let _io = guard(&shared.relay.io);
-        let mut file = shared.relay.files.peers().map_err(NetError::Store)?;
-        let p = entry_mut(&mut file, &record.host_identity);
-        if p.ended > 0 && relay.pairing <= p.ended {
-            return Ok(());
-        }
-        for hint in &routes {
-            if !p.ticket_routes.contains(hint) {
-                p.ticket_routes.push((*hint).clone());
-            }
-        }
-        let newest = relay.pairing >= p.pairing;
-        p.pairing = p.pairing.max(relay.pairing);
-        let live = retired_too
-            || (now() <= relay.tag_expires_at && newest && relay.pairing > p.keys_pairing);
-        if let Some(tag) = tag.filter(|_| live) {
-            p.join_tag = Some(tag);
-            p.tag_pairing = relay.pairing;
-        }
+        return Ok(());
+    }
+    let p = entry_mut(&mut file, &record.peer.identity);
+    let before = p.clone();
+    // The tag of a pairing before this one opens nothing any more.
+    if !retired_too && p.tag_pairing < number {
+        p.join_tag = None;
+    }
+    keep_hints(
+        p,
+        relay
+            .routes
+            .iter()
+            .filter(|h| RelayRoute::parse_hint(h).is_some()),
+    );
+    let live = retired_too || (now() <= relay.tag_expires_at && number > p.keys_pairing);
+    if let Some(tag) = tag.filter(|_| live) {
+        p.join_tag = Some(tag);
+        p.tag_pairing = number;
+    }
+    if *p != before {
         shared
             .relay
             .files
@@ -3130,82 +2937,59 @@ pub fn replay_completion(
             .map_err(NetError::Store)?;
     }
     crate::peer::crash_point("link-relay-routes-saved");
-    let approvals: Vec<Approval> = relay
-        .destinations
-        .iter()
-        .filter(|d| RelayEndpoint::from_destination(d).is_some())
-        .map(|destination| Approval {
-            identity: record.host_identity.clone(),
-            destination: destination.clone(),
-            source: "ticket".into(),
-            at: record.at,
-        })
-        .collect();
-    ApprovalStore::in_dir(dir).add(held, &approvals)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // `peers.list` and `grants.list` additions
 
-/// What `peers.list` shows about a host's relays.
+/// One relay a device names, as `peers.list` shows it.
+pub(super) struct Named {
+    /// As the app sees it: a Mousse relay's opaque key, else
+    /// `relay://host:port`.
+    pub shown: String,
+    pub kind: RelayKind,
+    pub from_ticket: bool,
+    /// Its endpoints' own destinations.
+    pub destinations: Vec<String>,
+}
+
+/// The relays the device `pin` names, each once, in the order they are
+/// tried. A Mousse relay shows once, whatever endpoints it has. Of a device
+/// only the account links, only the Mousse relays.
+pub(super) fn relays_of(
+    shared: &Shared,
+    record: &PeerStateRecord,
+    pin: &IdentityPublicKey,
+) -> Vec<Named> {
+    let mut out: Vec<Named> = Vec::new();
+    for c in named(shared, pin) {
+        let destination = c.route.endpoint.destination();
+        if !may_name(record, c.kind == RelayKind::Mousse) {
+            continue;
+        }
+        let shown = c.shown_destination();
+        match out.iter_mut().find(|n| n.shown == shown) {
+            Some(n) if n.destinations.contains(&destination) => {}
+            Some(n) => n.destinations.push(destination),
+            None => out.push(Named {
+                shown,
+                kind: c.kind,
+                from_ticket: c.from_ticket,
+                destinations: vec![destination],
+            }),
+        }
+    }
+    out
+}
+
+/// What `peers.list` shows about a host's relay state, besides its routes.
 pub fn peer_json(shared: &Shared, pin: &IdentityPublicKey) -> Value {
     let Ok(entry) = peer_entry(shared, pin) else {
         return Value::Null;
     };
-    let manifest = stored_manifest(&entry, pin);
-    let mut routes: Vec<Value> = Vec::new();
-    let approvals = approvals(shared);
-    let pin_hex = hex(pin.as_bytes());
-    let tickets: Vec<_> = entry
-        .ticket_routes
-        .iter()
-        .filter_map(|r| RelayRoute::parse_hint(r))
-        .collect();
-    // A Mousse relay shows once, under its opaque key, approved when any of
-    // its endpoints is.
-    let mut push = |endpoint: &RelayEndpoint, relay: &RelayId, from: &str| {
-        let kind = relay_kind(shared, relay, endpoint);
-        let shown = shown_destination(kind, relay, endpoint);
-        let destination = endpoint.destination();
-        let source = approvals
-            .iter()
-            .find(|a| a.identity == pin_hex && a.destination == destination)
-            .map(|a| a.source.clone());
-        let ok = approved(shared, pin, &destination);
-        if let Some(route) = routes
-            .iter_mut()
-            .find(|r| r["destination"] == shown.as_str() && r["relay"] == hex(&relay.0))
-        {
-            if ok {
-                route["approved"] = json!(true);
-            }
-            if route["source"].is_null() {
-                route["source"] = json!(source);
-            }
-            return;
-        }
-        routes.push(json!({
-            "destination": shown,
-            "relay": hex(&relay.0),
-            "relay_kind": kind.as_str(),
-            "from": from,
-            "approved": ok,
-            "source": source,
-        }));
-    };
-    if let Some(m) = &manifest {
-        for r in &m.routes {
-            for e in &r.endpoints {
-                push(e, &r.relay(), "manifest");
-            }
-        }
-    }
-    for route in &tickets {
-        push(&route.endpoint, &route.relay, "ticket");
-    }
     json!({
-        "routes": routes,
-        "manifest": manifest.as_ref().map(manifest_json),
+        "manifest": stored_manifest(&entry, pin).as_ref().map(manifest_json),
         "keys": entry.pair_secret.is_some(),
         "caller": caller_fingerprint(shared, pin),
     })
@@ -3270,56 +3054,13 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
             Some(relay) => rotate(shared, &id, relay),
             None => error(&id, "bad_request", "relay.rotate needs relay (its id)"),
         },
-        "peer.relay.allow" | "peer.relay.disallow" => {
-            let identity = str_field(map, "identity").map(identity_from_hex);
-            let all = str_field(map, "destination").and_then(|d| destinations(shared, d));
-            match (identity, all) {
-                (Some(Ok(pin)), Some(all)) => {
-                    let key = hex(pin.as_bytes());
-                    let mut changed = false;
-                    let mut failed = None;
-                    for destination in &all {
-                        let done = if op == "peer.relay.allow" {
-                            allow_again(shared, &key, destination).map(|()| true)
-                        } else {
-                            disallow(shared, &pin, destination)
-                        };
-                        match done {
-                            Ok(c) => changed |= c,
-                            Err(e) => failed = Some(e),
-                        }
-                        if op == "peer.relay.disallow"
-                            && !cfg!(mousse_control = "disallow-keeps-paths")
-                        {
-                            // Paths through it end now, not only new dials.
-                            close_relay_paths(shared, &pin, destination);
-                        }
-                    }
-                    if op == "peer.relay.allow" {
-                        shared.keep.kick(super::paths::Kick::Reset(Some(pin)));
-                    }
-                    match failed {
-                        None => json!({"re": id, "changed": changed}),
-                        Some(e) => error(&id, "store_failed", e),
-                    }
-                }
-                _ => error(
-                    &id,
-                    "bad_request",
-                    format!(
-                        "{op} needs identity (hex) and destination (relay://host:port or \
-                         {MOUSSE_RELAY_PREFIX}<relay id>)"
-                    ),
-                ),
-            }
-        }
         other => error(&id, "unknown_op", format!("unknown op {other:?}")),
     };
     shared.event(reply);
 }
 
 /// `relay.enroll {link}`: register on the relay with a new key and the
-/// link's code, keep it, and approve its destination.
+/// link's code, and keep it.
 async fn enroll(shared: Arc<Shared>, id: Value, link: EnrollmentLink) {
     let reply = match enroll_inner(&shared, &link).await {
         Ok(relay) => json!({"re": id, "relay": relay}),
@@ -3386,8 +3127,6 @@ async fn enroll_inner(
             .save_relays(file)
             .map_err(|e| ("store_failed", e))?;
     }
-    let me = hex(shared.info.identity.as_bytes());
-    let _ = add_approval(shared, &me, &endpoint.destination(), "owner");
     guard(&shared.relay.status).insert(
         relay.relay.clone(),
         Status {
@@ -3415,18 +3154,14 @@ fn remove_relay(shared: &Arc<Shared>, id: &Value, relay: &str) -> Value {
         }
         found
     };
-    let Some(found) = removed else {
+    if removed.is_none() {
         return error(id, "no_relay", "No such relay");
-    };
+    }
     stop_registrations(shared, &relay, None);
     if !cfg!(mousse_control = "remove-keeps-sessions") {
         close_sessions(shared, &relay);
     }
     guard(&shared.relay.status).remove(&relay);
-    if let Some(e) = RelayEndpoint::parse(&found.endpoint) {
-        let me = hex(shared.info.identity.as_bytes());
-        let _ = remove_approval(shared, &me, &e.destination());
-    }
     rebuild_manifest(shared);
     json!({"re": id, "removed": true})
 }
@@ -3748,6 +3483,7 @@ mod tests {
             name: "phone".into(),
             role: Role::owner(),
             ways: mousse_net_core::route_select::WaySet::ALL,
+            enrolled_ways: mousse_net_core::route_select::WaySet::ALL,
             revision: 1,
             source,
             authorizing_owner: OwnerRef([1; 16]),

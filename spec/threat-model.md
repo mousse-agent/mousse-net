@@ -326,7 +326,11 @@ WebSocket tunnel the owner runs, and SSH.
   destination outside private-range literals is dialled only after the
   owner approved it; the approval is stored with where it came from. A name
   is resolved once, and the address dialled is the one that was classified,
-  so a name cannot be re-pointed between the check and the dial.
+  so a name cannot be re-pointed between the check and the dial. A relay is
+  the exception: the relays a device paired by hand names are used without
+  a question, for that device only. Such a relay learns this computer's IP
+  address and the times it dials, and never what is said. Its address must
+  be public or tailnet. A device linked by the account only never names one.
 - **Listening only where the owner chose.** The listener binds only the
   interfaces the owner selected.
 - **No remote command from a peer.** A peer's routes can never make a
@@ -362,7 +366,7 @@ The inner session is the same pinned TLS session as on every other route
 | State exhaustion | A bounded set of armed attempts that expire, their own pre-auth budget (`PREAUTH_QUIC`), relay token state bounded by circuits. |
 | Revocation | Removing a grant cancels its armed attempts and closes its QUIC paths with its other connections. |
 | Path flapping | A QUIC path that dies within 60 s holds attempts off (60 s doubling to 30 min), tracked apart from the LAN; at most 5 attempts per network. |
-| Unwanted disclosure | A peer punches only when the `quic` way is allowed on both sides: the host's grant for the caller has `quic` in its `ways`, the caller's policy allows `quic` for the host, and neither side removed `quic://direct`. The grant's role plays no part, so any paired device the owner allows (an account computer included) may learn the other's addresses. From minor 7 the host sends ready before the caller gathers or sends candidates; the caller checks again before it sends, and the host checks again once the whole offer is queued and before it reads a byte of it, so a host that refuses, or whose permission was taken away meanwhile, never reads a candidate. Below minor 7 neither side punches, and a host refuses `mousse-punch` unread. A QUIC path is published either way only while the rule still allows it. Every skip and refusal is logged with its reason. Direct QUIC is on by default over any approved relay and `MOUSSE_NET_QUIC=0` is an emergency kill switch ([`privacy.md`](privacy.md)). |
+| Unwanted disclosure | A peer punches only when the `quic` way is allowed on both sides: the host's grant for the caller has `quic` in its `ways`, the caller's policy allows `quic` for the host, and neither side removed `quic://direct`. The grant's role plays no part, so any paired device the owner allows (an account computer included) may learn the other's addresses. From minor 7 the host sends ready before the caller gathers or sends candidates; the caller checks again before it sends, and the host checks again once the whole offer is queued and before it reads a byte of it, so a host that refuses, or whose permission was taken away meanwhile, never reads a candidate. Below minor 7 neither side punches, and a host refuses `mousse-punch` unread. A QUIC path is published either way only while the rule still allows it. Every skip and refusal is logged with its reason. Direct QUIC is on by default over any relay in use and `MOUSSE_NET_QUIC=0` is an emergency kill switch ([`privacy.md`](privacy.md)). |
 
 - **Switching is the existing renewal rule.** The QUIC path is a candidate
   until the app reopens its channels on it (`path.reopened`); only then

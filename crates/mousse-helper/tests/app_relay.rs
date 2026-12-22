@@ -22,8 +22,8 @@ fn caller_keys_are_per_pairing() {
 }
 
 #[test]
-fn a_relay_route_is_dialled_only_once_its_destination_is_approved() {
-    routes::a_relay_route_is_dialled_only_once_its_destination_is_approved();
+fn a_removed_relay_is_dialled_only_once_it_is_added_again() {
+    routes::a_removed_relay_is_dialled_only_once_it_is_added_again();
 }
 
 #[test]
@@ -70,10 +70,7 @@ fn a_refused_direct_way_goes_on_to_the_relay() {
     b.hello();
     pair_apps(&mut a, &mut b);
     b.event("peer.manifest", |m| m["identity"] == a.identity.as_str());
-    b.call(
-        "peer.relay.allow",
-        json!({"identity": a.identity, "destination": relay.destination()}),
-    );
+    wait_relay_route(&mut b, &a.identity, &relay.destination());
     // A lets B in through the relay only.
     let reply = set_ways(&mut a, &b.identity.clone(), &["relay"]);
     assert_eq!(reply["ways"], json!(["relay"]), "{reply}");

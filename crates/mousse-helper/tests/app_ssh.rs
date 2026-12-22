@@ -94,14 +94,19 @@ impl Fx {
     /// A helper in app mode whose `ssh -G` reads the test config.
     fn caller(&self, tag: &str, env: &[(&str, &str)]) -> (Endpoint, App) {
         let end = Endpoint::init(tag);
-        let mut app = end.app_raw(
+        let mut app = self.again(&end, tag, env);
+        app.hello();
+        (end, app)
+    }
+
+    /// The caller's app on `end`, started again.
+    fn again(&self, end: &Endpoint, tag: &str, env: &[(&str, &str)]) -> App {
+        end.app_raw(
             tag,
             env,
             0,
             &[("MOUSSE_NET_TEST_SSH_CONFIG", self.user_config.as_path())],
-        );
-        app.hello();
-        (end, app)
+        )
     }
 
     /// A remote: a home with Mousse's launchers, served by a test sshd.
@@ -1158,10 +1163,10 @@ fn ssh_limits_can_only_be_tightened() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The caller's `ssh` tier: an SSH address the owner set with
-/// `peer.addresses.set {route_id, selector, shell}` is what `dial` reaches
-/// the host over; a shell it does not know is refused; `ssh.forget` drops
-/// the address and its approval.
+/// The caller's `ssh` tier: an SSH route the owner added with
+/// `peer.route.add {target: {route_id, selector, shell}}` is what `dial`
+/// reaches the host over; a shell it does not know is refused;
+/// `ssh.forget` drops the route for good.
 #[test]
 fn the_ssh_tier_dials_an_owner_ssh_address() {
     let fx = Fx::new("tier");
@@ -1179,17 +1184,16 @@ fn the_ssh_tier_dials_an_owner_ssh_address() {
         "peer.add",
         json!({"identity": identity, "name": "hostB", "routes": []}),
     );
-    let bash = a.request(
-        "peer.addresses.set",
-        json!({"identity": identity, "routes": [{"route_id": route, "selector": SEL, "shell": "bash"}]}),
-    );
+    let target = |shell: &str| json!({"route_id": route, "selector": SEL, "shell": shell});
+    let bash = ask_route(&mut a, &identity, target("bash"), false);
     assert_eq!(error_of(&bash), "bad_route", "{bash}");
-    let set = a.call(
-        "peer.addresses.set",
-        json!({"identity": identity, "routes": [{"route_id": route, "selector": SEL, "shell": "sh"}]}),
-    );
+    let set = ask_route(&mut a, &identity, target("sh"), false);
     let uri = format!("ssh://mousse-{route}");
-    assert_eq!(set["routes"], json!([uri]));
+    assert_eq!(set["destination"], uri.as_str(), "{set}");
+    assert_eq!(set["way"], "ssh", "{set}");
+    let listed = routes_in_use(&mut a, &identity);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["ssh"], target("sh"), "{listed:?}");
     let reply = a.call("dial", json!({"identity": identity}));
     let conn = reply["conn"].as_u64().unwrap_or_else(|| panic!("{reply}"));
     let up = a.event("conn.up", |m| m["conn"] == conn);
@@ -1203,7 +1207,57 @@ fn the_ssh_tier_dials_an_owner_ssh_address() {
         );
     }
     a.call("ssh.forget", json!({"route_id": route}));
-    assert_eq!(peer_of(&mut a, &identity)["addresses"], json!([]));
+    assert!(routes_in_use(&mut a, &identity).is_empty());
+}
+
+/// An SSH add stopped after the route answered leaves no device; stopped
+/// once it is written, it leaves the whole one: paired, with its route and
+/// the remote profile, and reached over SSH.
+#[test]
+fn an_ssh_add_that_stops_leaves_the_whole_device_or_none() {
+    let fx = Fx::new("addstop");
+    let r = fx.remote("b", RemoteOpts::default());
+    fx.hosts(&[("box", r.port())]);
+    let (a_end, mut a) = fx.caller("addstopa", &[]);
+    let (b_end, b, _) = host_for(&mut a, "addstopb");
+    r.publish(&[(SEL, &b_end.dir, true)]);
+    let route = resolve(&mut a, "box");
+    pin(&mut a, &route);
+    let identity = b.identity.clone();
+    a.call("peer.forget", json!({"identity": identity}));
+    let ssh = json!({"route_id": route, "selector": SEL, "shell": "sh"});
+    let add = json!({"identity": identity, "name": "hostB", "ssh": ssh});
+    for point in ["ssh-probed", "peer-added"] {
+        a.kill();
+        let config = fx.user_config.as_path();
+        a = a_end.app_raw(
+            "addstopa",
+            &[],
+            0,
+            &[
+                ("MOUSSE_NET_TEST_SSH_CONFIG", config),
+                ("MOUSSE_HELPER_TEST_CRASH", Path::new(point)),
+            ],
+        );
+        a.hello();
+        a.start("peer.add", add.clone());
+        assert_eq!(a.exit_within(WAIT), Some(86), "{point}: {}", a.err());
+        a = fx.again(&a_end, "addstopa", &[]);
+        a.hello();
+        let list = a.call("peers.list", json!({}))["peers"].clone();
+        let kept = route_file(&a_end, &route);
+        if point == "ssh-probed" {
+            assert_eq!(list, json!([]), "a device from an add that was not written");
+            assert_eq!(kept["selector"], Value::Null, "{kept}");
+        } else {
+            assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+            assert_eq!(list[0]["paired"], true, "{list}");
+            assert_eq!(routes_in_use(&mut a, &identity)[0]["ssh"], ssh, "{list}");
+            assert_eq!(kept["selector"], SEL, "{kept}");
+            let up = a.call("dial", json!({"identity": identity}));
+            assert!(up["conn"].is_u64(), "{up}");
+        }
+    }
 }
 
 /// An SSH failure only the owner can fix (here no pinned key) parks the
@@ -1215,43 +1269,34 @@ fn an_ssh_failure_only_the_owner_can_fix_is_not_retried() {
     let fx = Fx::new("park");
     let r = fx.remote("b", RemoteOpts::default());
     fx.hosts(&[("box", r.port())]);
-    // A first wait long enough that no keeper retry falls between the
-    // steps below: each dial is the one a step starts.
-    let first = Duration::from_millis(1500);
-    let (_a_end, mut a) = fx.caller(
-        "parka",
-        &[("KEEP_RETRY_FIRST_MS", &first.as_millis().to_string())],
-    );
+    let first = Duration::from_millis(500);
+    let wait = first.as_millis().to_string();
+    let env = [("KEEP_RETRY_FIRST_MS", wait.as_str())];
+    let (a_end, mut a) = fx.caller("parka", &env);
     let (b_end, b, _) = host_for(&mut a, "parkb");
     r.publish(&[(SEL, &b_end.dir, true)]);
-    // No probe or trust: the route has no pinned key.
     let route = resolve(&mut a, "box");
     let identity = b.identity.clone();
     a.call("peer.forget", json!({"identity": identity}));
-    let failures = |st: &St| -> Vec<Value> {
-        st.messages
-            .iter()
-            .filter(|m| m["ev"] == "dial.failed" && m["identity"] == identity.as_str())
-            .cloned()
-            .collect()
-    };
-    let before = a.wait("the failures so far", WAIT, |st| Some(failures(st).len()));
     a.call(
         "peer.add",
         json!({"identity": identity, "name": "hostB", "routes": []}),
     );
-    // The dial `peer.add` starts has no route and ends before the address
-    // is set; otherwise it could read the SSH address, fail, and be
-    // followed by the dial `peer.addresses.set` asks for: two logins for
-    // one change, not a retry.
-    let no_route = a.wait("the dial peer.add starts", WAIT, |st| {
-        failures(st).get(before).cloned()
-    });
-    assert_ne!(no_route["why"], "host_key_unknown", "{no_route}");
-    a.call(
-        "peer.addresses.set",
-        json!({"identity": identity, "routes": [{"route_id": route, "selector": SEL, "shell": "sh"}]}),
-    );
+    // Without a pinned key an add says why and stores nothing: only the
+    // owner can fix it, so it is not offered for later either.
+    let target = json!({"route_id": route, "selector": SEL, "shell": "sh"});
+    let refused = ask_route(&mut a, &identity, target.clone(), true);
+    assert_eq!(error_of(&refused), "host_key_unknown", "{refused}");
+    assert!(refused.get("can_save_offline").is_none(), "{refused}");
+    assert!(routes_in_use(&mut a, &identity).is_empty());
+    pin(&mut a, &route);
+    let added = ask_route(&mut a, &identity, target, false);
+    assert!(added["ms"].is_u64(), "{added}");
+    // The key is lost while the helper is down: its next dial fails.
+    a.kill();
+    std::fs::remove_file(a_end.dir.join("ssh").join("known_hosts")).unwrap();
+    let mut a = fx.again(&a_end, "parka", &env);
+    a.hello();
     let failed = a.event("dial.failed", |m| {
         m["identity"] == identity.as_str() && m["why"] == "host_key_unknown"
     });
@@ -1370,7 +1415,7 @@ fn ssh_run_names_the_sh_shell() {
 /// (`SSH_TARGET_CONNECTS`, 5): the key fetch, `profiles` in the `sh` form
 /// and again in the Windows form, `prepare`, then the pipe dial, which
 /// runs `mousse-helper pipe` in the learned form and carries the session.
-/// `peer.addresses.set` takes the Windows shell.
+/// `peer.route.add` takes the Windows shell.
 #[test]
 fn a_windows_remote_is_added_and_dialled_within_the_window() {
     let fx = Fx::new("winadd");
@@ -1393,8 +1438,28 @@ fn a_windows_remote_is_added_and_dialled_within_the_window() {
         assert_eq!(got["shell"], name, "{got}");
         let prepare = json!({"op": "prepare"});
         a.call("ssh.run", json!({"route_id": route, "request": prepare}));
-        let reply = ssh_dial(&mut a, &route, SEL, &b.identity);
-        let conn = reply["conn"].as_u64().unwrap_or_else(|| panic!("{reply}"));
+        // SSH is the only way there.
+        let identity = b.identity.clone();
+        for lan in routes_in_use(&mut a, &identity) {
+            a.call(
+                "peer.route.remove",
+                json!({"identity": identity, "destination": lan["destination"]}),
+            );
+        }
+        a.event("conn.down", |_| true);
+        let before = r.sshd.commands().len();
+        let target = json!({"route_id": route, "selector": SEL, "shell": name});
+        let set = ask_route(&mut a, &identity, target, false);
+        assert_eq!(set["destination"], format!("ssh://mousse-{route}"), "{set}");
+        let up = a.event("conn.up", |m| {
+            m["dir"] == "out" && m["route"]["class"] == "ssh"
+        });
+        let conn = up["conn"].as_u64().unwrap();
+        assert_eq!(
+            r.sshd.commands().len(),
+            before + 1,
+            "the try's connection is the one used"
+        );
         assert!(
             a.events("ssh.waiting").is_empty(),
             "the add waited in the window"
@@ -1407,13 +1472,6 @@ fn a_windows_remote_is_added_and_dialled_within_the_window() {
             "{pipe}"
         );
         exchange(&mut a, conn, &mut b, pairing, 200_000);
-
-        let identity = b.identity.clone();
-        let set = a.call(
-            "peer.addresses.set",
-            json!({"identity": identity, "routes": [{"route_id": route, "selector": SEL, "shell": name}]}),
-        );
-        assert_eq!(set["routes"], json!([format!("ssh://mousse-{route}")]));
     }
 }
 

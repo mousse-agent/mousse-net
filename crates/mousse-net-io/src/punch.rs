@@ -16,7 +16,7 @@
 //! Removing a grant disarms its attempts; its QUIC connections are host
 //! connections like any other and close with the grant.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -485,6 +485,15 @@ fn whole_message(buf: &[u8]) -> bool {
     len > MAX_PUNCH_MESSAGE || buf.len() >= 4 + len
 }
 
+/// Why this device does no direct QUIC with one peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerBlock {
+    /// Its `quic://direct` route was removed here.
+    RouteRemoved,
+    /// Its `quic` way is off here.
+    WayOff,
+}
+
 /// Why this host refused one `mousse-punch` stream. Names no address.
 #[derive(Clone, Debug)]
 pub struct PunchRefusal {
@@ -669,7 +678,7 @@ struct HostState {
     /// epoch ended, by (id, epoch): kept for its report.
     ended: HashMap<(PunchAttemptId, u64), EndedReport>,
     /// Peers whose `quic://direct` route was removed on this host.
-    blocked_peers: HashSet<IdentityPublicKey>,
+    blocked_peers: HashMap<IdentityPublicKey, PeerBlock>,
 }
 
 /// Canonical CBOR map `{1: 1}` sent host → caller on `mousse-punch` once
@@ -991,7 +1000,7 @@ impl Puncher {
                 epoch: 0,
                 pending: Vec::new(),
                 ended: HashMap::new(),
-                blocked_peers: HashSet::new(),
+                blocked_peers: HashMap::new(),
             }),
             host_wake: Arc::new(Notify::new()),
             admission: Admission::new(),
@@ -1097,8 +1106,7 @@ impl Puncher {
     }
 
     /// Whether `peer` may use direct QUIC with this device now, and if not
-    /// why: the switch, and this device's own removal of `quic://direct`
-    /// for it. The one decision every step takes it from, on both sides:
+    /// why: the switch, and this device's own block of it ([`PeerBlock`]). The one decision every step takes it from, on both sides:
     /// the caller's choice of ways and its offer, the host's offer read and
     /// arm, and publishing a QUIC path either way.
     pub fn peer_policy(&self, peer: &IdentityPublicKey) -> Result<(), Denied> {
@@ -1113,13 +1121,17 @@ impl Puncher {
         if !self.enabled() && !cfg!(mousse_control = "punch-ignores-kill-switch") {
             return Err(Denied::new("off", "direct QUIC is off here"));
         }
-        if st.blocked_peers.contains(peer) {
-            return Err(Denied::new(
+        match st.blocked_peers.get(peer) {
+            Some(PeerBlock::RouteRemoved) => Err(Denied::new(
                 "route_removed",
                 "quic://direct was removed for this peer here",
-            ));
+            )),
+            Some(PeerBlock::WayOff) => Err(Denied::new(
+                "way_off",
+                "direct QUIC is turned off for this peer here",
+            )),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Why an offer on `conn` may not be taken now, if it may not:
@@ -2195,7 +2207,7 @@ impl Puncher {
     /// Whether `peer` is blocked from punching into this host because its
     /// `quic://direct` route was removed locally.
     pub fn is_peer_blocked(&self, peer: &IdentityPublicKey) -> bool {
-        lock(&self.host).blocked_peers.contains(peer)
+        lock(&self.host).blocked_peers.contains_key(peer)
     }
 
     /// Block or unblock `peer` from punching into this host. Blocking also
@@ -2203,7 +2215,7 @@ impl Puncher {
     pub fn set_peer_blocked(&self, peer: IdentityPublicKey, blocked: bool) {
         let mut st = lock(&self.host);
         if blocked {
-            st.blocked_peers.insert(peer);
+            st.blocked_peers.insert(peer, PeerBlock::RouteRemoved);
             let ended: Vec<PunchAttemptId> = st
                 .attempts
                 .iter()
@@ -2219,11 +2231,18 @@ impl Puncher {
         }
     }
 
-    /// Make `peers` exactly the peers whose `quic://direct` this device
-    /// removed. Newly removed ones lose their armed attempts. Returns them.
-    pub fn set_blocked_peers(&self, peers: HashSet<IdentityPublicKey>) -> Vec<IdentityPublicKey> {
+    /// Make `peers` exactly the peers this device does no direct QUIC with.
+    /// Newly blocked ones lose their armed attempts. Returns them.
+    pub fn set_blocked_peers(
+        &self,
+        peers: HashMap<IdentityPublicKey, PeerBlock>,
+    ) -> Vec<IdentityPublicKey> {
         let mut st = lock(&self.host);
-        let added: Vec<IdentityPublicKey> = peers.difference(&st.blocked_peers).copied().collect();
+        let added: Vec<IdentityPublicKey> = peers
+            .keys()
+            .filter(|p| !st.blocked_peers.contains_key(p))
+            .copied()
+            .collect();
         st.blocked_peers = peers;
         let ended: Vec<PunchAttemptId> = st
             .attempts

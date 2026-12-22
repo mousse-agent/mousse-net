@@ -33,7 +33,7 @@ use mousse_net_io::store::{hex, identity_from_hex};
 use mousse_net_io::{Host, HostConfig, SystemClock};
 use serde_json::{json, Value};
 
-/// A helper on a new endpoint, greeted with protocol 1.2. Bind the result
+/// A helper on a new endpoint, greeted with protocol 1.3. Bind the result
 /// as `(end, app)` so the app stops before its folder goes.
 fn start(tag: &str, name: &str) -> (Endpoint, App) {
     let end = Endpoint::init(tag);
@@ -44,7 +44,7 @@ fn start(tag: &str, name: &str) -> (Endpoint, App) {
 
 fn hello(app: &mut App) -> Value {
     let name = app.name.clone();
-    let reply = app.call("hello", json!({"proto": [1, 2], "name": name}));
+    let reply = app.call("hello", json!({"proto": [1, 3], "name": name}));
     app.identity = reply["identity"].as_str().unwrap().to_owned();
     reply
 }
@@ -172,14 +172,13 @@ fn grants_for(app: &mut App, identity: &str) -> Vec<Value> {
         .collect()
 }
 
-fn approvals(dir: &Path) -> Vec<Value> {
-    match std::fs::read(dir.join("approvals.json")) {
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap()["approvals"]
-            .as_array()
-            .unwrap()
-            .clone(),
-        Err(_) => Vec::new(),
-    }
+/// The routes in use for `identity`: destination and source.
+fn kept_routes(a: &mut App, identity: &str) -> Vec<(String, String)> {
+    let text = |v: &Value| v.as_str().unwrap().to_owned();
+    routes_in_use(a, identity)
+        .iter()
+        .map(|r| (text(&r["destination"]), text(&r["source"])))
+        .collect()
 }
 
 fn now_secs() -> u64 {
@@ -257,13 +256,10 @@ fn a_link_pairs_with_the_code_the_host_shows_and_no_tap() {
     assert_eq!(s["done"]["name"], "hostB");
     assert_eq!(s["done"]["role"], "owner");
     assert_eq!(s["pending"], false);
-    let peer = peer_of(&mut a, &b.identity.clone());
-    assert_eq!(peer["routes"], json!(l.ticket.routes));
-    let kept = approvals(&a.dir);
-    assert_eq!(kept.len(), 1, "{kept:?}");
-    assert_eq!(kept[0]["identity"], b.identity.as_str());
-    assert_eq!(kept[0]["destination"], route.as_str());
-    assert_eq!(kept[0]["source"], "ticket");
+    assert_eq!(
+        kept_routes(&mut a, &b.identity),
+        [(route, "ticket".to_owned())]
+    );
 
     let ack = a.call("join.ack", json!({"ticket_hash": hash_of(&l.ticket)}));
     assert_eq!(ack["removed"], true);
@@ -740,8 +736,9 @@ fn stopped_after_record(tag: &str, b: &mut App) -> (Endpoint, Link) {
 fn a_crash_after_the_completion_record_is_replayed_with_routes_and_approvals() {
     let (_be, mut b) = start("lk-replay-b", "hostB");
     let (ae, l) = stopped_after_record("lk-replay-a", &mut b);
+    // The start finished the pairing, before the app asked for anything.
     let mut a = again(&ae, "peerA");
-    assert_eq!(peer_of(&mut a, &b.identity.clone()), Value::Null);
+    assert_eq!(peer_of(&mut a, &b.identity.clone())["paired"], true);
     let s = status(&mut a, &l.ticket);
     assert_eq!(s["done"]["identity"], b.identity.as_str(), "{s}");
     assert_eq!(s["done"]["name"], "hostB");
@@ -757,16 +754,15 @@ fn a_crash_after_the_completion_record_is_replayed_with_routes_and_approvals() {
         assert!(start.elapsed() < WAIT, "no caller key enrolled: {peer}");
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
-    assert_eq!(peer["routes"], json!(l.ticket.routes), "{peer}");
     assert_eq!(peer["last_route"], l.route().as_str());
-    let kept = approvals(&a.dir);
-    assert_eq!(kept.len(), 1, "{kept:?}");
-    assert_eq!(kept[0]["identity"], b.identity.as_str());
-    assert_eq!(kept[0]["destination"], l.route().as_str());
+    assert_eq!(
+        kept_routes(&mut a, &b.identity),
+        [(l.route(), "ticket".to_owned())]
+    );
     // Replaying again changes nothing.
+    let peer = kept_of(&mut a, &b.identity);
     status(&mut a, &l.ticket);
-    assert_eq!(peer_of(&mut a, &b.identity.clone()), peer);
-    assert_eq!(approvals(&a.dir), kept);
+    assert_eq!(kept_of(&mut a, &b.identity), peer);
     // And the replayed peer can be dialled.
     let identity = b.identity.clone();
     a.call("dial", json!({"identity": identity}));
@@ -797,7 +793,6 @@ fn a_replay_after_the_host_was_removed_restores_nothing() {
     assert_eq!(s["done"], Value::Null, "a removed host came back: {s}");
     assert_eq!(s["pending"], false);
     assert_eq!(peer_of(&mut a, &identity), Value::Null);
-    assert!(approvals(&a.dir).is_empty());
 }
 
 /// A link join that A's owner removes the host from while A holds at
@@ -846,7 +841,6 @@ fn removed_during_the_join(tag: &str, point: &str) {
     let s = status(&mut a, &l.ticket);
     assert_eq!(s["done"], Value::Null, "{s}");
     assert_eq!(s["pending"], false, "the removed join stayed pending: {s}");
-    assert!(approvals(&a.dir).is_empty());
     // A repeat of the link is refused and does not bring the host back.
     let again = a.request(
         "join",
@@ -858,7 +852,6 @@ fn removed_during_the_join(tag: &str, point: &str) {
         Value::Null,
         "a repeat brought the removed host back"
     );
-    assert!(approvals(&a.dir).is_empty());
     assert_eq!(status(&mut a, &l.ticket)["pending"], false);
 }
 
@@ -872,8 +865,8 @@ fn a_host_removed_while_the_join_stores_it_keeps_no_path() {
     removed_during_the_join("lk-rm-late", "link-done-saved");
 }
 
-/// Nothing of B is kept for the relay: no relay entry, no approval.
-fn no_relay_path_to(a: &App, host: &relay_link::RelayHost) {
+/// Nothing of B is kept for the relay: no relay entry, no device.
+fn no_relay_path_to(a: &mut App, host: &relay_link::RelayHost) {
     let b_id = host.b.identity.as_str();
     let entry = relay_link::relay_peer(&a.dir, b_id);
     assert_eq!(
@@ -881,11 +874,8 @@ fn no_relay_path_to(a: &App, host: &relay_link::RelayHost) {
         Value::Null,
         "a removed host's relay entry came back: {entry}"
     );
-    let kept = relay_link::approvals(&a.dir);
-    assert!(
-        kept.iter().all(|x| x["identity"] != b_id),
-        "a removed host's approval came back: {kept:?}"
-    );
+    let kept = peer_of(a, b_id);
+    assert!(kept.is_null(), "a removed host came back: {kept}");
 }
 
 #[test]
@@ -899,7 +889,7 @@ fn a_relay_link_replay_after_the_host_was_removed_restores_nothing() {
     let s = relay_link::status(&mut a, &link);
     assert_eq!(s["done"], Value::Null, "a removed host came back: {s}");
     assert_eq!(peer_of(&mut a, &identity), Value::Null);
-    no_relay_path_to(&a, &host);
+    no_relay_path_to(&mut a, &host);
 }
 
 /// The host is removed once a relay-only link join stored it and before
@@ -926,7 +916,7 @@ fn a_host_removed_as_a_relay_link_join_ends_keeps_no_relay_path() {
     let reply = a.reply(id);
     assert_eq!(reply["error"], "forgotten", "{reply}");
     assert_eq!(peer_of(&mut a, &identity), Value::Null);
-    no_relay_path_to(&a, &host);
+    no_relay_path_to(&mut a, &host);
     let s = relay_link::status(&mut a, &link);
     assert_eq!(s["done"], Value::Null, "{s}");
 }
@@ -946,7 +936,13 @@ fn a_grant_removal_also_drops_the_completion_record() {
     assert_eq!(removed["removed"], true);
     let s = status(&mut a, &l.ticket);
     assert_eq!(s["done"], Value::Null, "{s}");
-    assert_eq!(peer_of(&mut a, &identity), Value::Null);
+    // Only what let B in here is gone: the pairing the start finished stays.
+    let peer = peer_of(&mut a, &identity);
+    assert_eq!(
+        (&peer["paired"], &peer["grant"]),
+        (&json!(true), &Value::Null),
+        "{peer}"
+    );
 }
 
 /// The result of A adding B one way (as over SSH): B grants A, A holds
@@ -967,17 +963,7 @@ fn one_way(a: &mut App, b: &mut App) -> (Value, Value) {
         json!({"identity": identity, "name": "B over SSH", "routes": [route]}),
     );
     wait_outbound(a, &identity, 0);
-    (grant, row_of(a, &identity))
-}
-
-/// A's stored row for `identity`, less `last_route` (keep connected
-/// notes the route it dials) and `relay` (its relay keys arrive on the
-/// first connection, Phase 3 §B.12).
-fn row_of(app: &mut App, identity: &str) -> Value {
-    let mut row = peer_of(app, identity);
-    row["last_route"] = Value::Null;
-    row["relay"] = Value::Null;
-    row
+    (grant, kept_of(a, &identity))
 }
 
 #[test]
@@ -997,7 +983,7 @@ fn a_crash_after_connect_with_a_held_pin_grants_nothing() {
     let on_b = grants_for(&mut b, &a.identity.clone());
     assert_eq!(on_b.len(), 1);
     assert_eq!(on_b[0]["grant"], grant);
-    assert_eq!(row_of(&mut a, &b.identity.clone()), row);
+    assert_eq!(kept_of(&mut a, &b.identity.clone()), row);
 }
 
 #[test]
@@ -1022,7 +1008,7 @@ fn a_damaged_link_after_a_one_way_add_changes_no_grant() {
     assert_eq!(on_b.len(), 1);
     assert_eq!(on_b[0]["grant"], grant);
     assert!(grants(&mut a).is_empty());
-    assert_eq!(row_of(&mut a, &b.identity.clone()), row);
+    assert_eq!(kept_of(&mut a, &b.identity.clone()), row);
 }
 
 #[test]
@@ -1046,19 +1032,19 @@ fn an_unacknowledged_completion_record_goes_after_its_time() {
     assert_eq!(peer_of(&mut a, &b.identity.clone())["name"], "hostB");
 }
 
-/// The helper speaks 1.2 only: an app below it is `unsupported_proto`.
-/// What 1.2 has is baseline, so `features` lists only what depends on how
+/// The helper speaks 1.3 only: an app below it is `unsupported_proto`.
+/// What 1.3 has is baseline, so `features` lists only what depends on how
 /// this helper runs: nothing for a plain one.
 #[test]
-fn the_helper_speaks_1_2_and_refuses_1_1_and_1_0() {
+fn the_helper_speaks_1_3_and_refuses_what_is_below() {
     let end = Endpoint::init("lk-proto");
     let mut app = end.app("hostA", &[]);
-    for minor in [0, 1] {
+    for minor in [0, 1, 2] {
         let refused = app.request("hello", json!({"proto": [1, minor]}));
         assert_eq!(refused["error"], "unsupported_proto", "{refused}");
     }
-    let hello = app.call("hello", json!({"proto": [1, 2]}));
-    assert_eq!(hello["proto"], json!([1, 2]));
+    let hello = app.call("hello", json!({"proto": [1, 3]}));
+    assert_eq!(hello["proto"], json!([1, 3]));
     assert_eq!(hello["features"], json!([]), "{hello}");
 }
 

@@ -1,7 +1,7 @@
 //! The ways a grant lets its device in on, at the helper: a device comes
 //! in only on its grant's ways, and is refused on any other with
 //! `route_not_allowed`; a dialing app skips that way and goes on with its
-//! other routes; `grant.set_ways` closes only the connections on a way it
+//! other routes; `peer.set_ways` closes only the connections on a way it
 //! takes away; the own-relay allow-set lists only grants that allow the
 //! relay; and the grant ops carry `ways`.
 //!
@@ -66,7 +66,7 @@ fn pin_of(app: &App) -> IdentityPublicKey {
 
 /// `hello` at 1.2: the listener's port and the loopback ws port.
 fn ports(app: &mut App) -> (u16, u16) {
-    let hello = app.call("hello", json!({"proto": [1, 2]}));
+    let hello = app.call("hello", json!({"proto": [1, 3]}));
     let port = hello["port"].as_u64().unwrap() as u16;
     let ws_port = hello["ws_port"].as_u64().expect("no ws_port") as u16;
     (port, ws_port)
@@ -355,8 +355,8 @@ fn a_tunnel_pairing_is_live_on_the_tunnel_and_refused_on_the_lan() {
     // first: A refuses that way, and B goes on to the tunnel.
     let lan = format!("tcp://127.0.0.1:{port}");
     b.call(
-        "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [lan]}),
+        "peer.add",
+        json!({"identity": a.identity, "name": "hostA", "routes": [lan]}),
     );
     b.kill();
     let before = refusals(&a_end, "lan");
@@ -404,7 +404,7 @@ fn a_tunnel_pairing_is_live_on_the_tunnel_and_refused_on_the_lan() {
 }
 
 // ---------------------------------------------------------------------
-// 3. grant.set_ways closes only what it takes away
+// 3. peer.set_ways closes only what it takes away
 // ---------------------------------------------------------------------
 
 /// Device X is live on the LAN and over ws, device Y over ws, each with a
@@ -414,7 +414,7 @@ fn a_tunnel_pairing_is_live_on_the_tunnel_and_refused_on_the_lan() {
 /// only those: X's LAN connection and Y's ws connection stay live with
 /// their streams, and the ws listener still takes Y's next connection.
 /// Removing X's grant then ends the stream every ways edit left open. The
-/// reply, a same-set edit, a stale revision and malformed requests.
+/// reply, a same-set edit, a stale list and malformed requests.
 #[test]
 fn set_ways_closes_only_the_connection_on_the_way_taken_away() {
     let end = Endpoint::init("gw-set");
@@ -467,17 +467,17 @@ fn set_ways_closes_only_the_connection_on_the_way_taken_away() {
         }
     }
 
-    let row = row_of(&mut a, &x_id).unwrap();
-    let (grant, revision) = (row["grant"].clone(), row["revision"].as_u64().unwrap());
+    let grant = row_of(&mut a, &x_id).unwrap()["grant"].clone();
+    let shown = peer_of(&mut a, &x_id)["policy_gen"].as_u64().unwrap();
     let reply = a.call(
-        "grant.set_ways",
-        json!({"grant": grant, "expected_revision": revision, "ways": ["lan"]}),
+        "peer.set_ways",
+        json!({"identity": x_id, "policy_gen": shown, "ways": ["lan"]}),
     );
-    let now = reply["revision"].as_u64().unwrap();
-    assert!(now > revision, "{reply}");
+    let now = reply["policy_gen"].as_u64().unwrap();
+    assert!(now > shown, "{reply}");
     assert_eq!(
-        (&reply["grant"], &reply["ways"], &reply["changed"]),
-        (&grant, &json!(["lan"]), &json!(true)),
+        (&reply["ways"], &reply["changed"]),
+        (&json!(["lan"]), &json!(true)),
         "{reply}"
     );
     let closed = rt
@@ -501,49 +501,50 @@ fn set_ways_closes_only_the_connection_on_the_way_taken_away() {
     );
     // X is refused over ws from now on.
     assert_route_refused(rt.block_on(over_ws(&x, ws_port, host)), "X over ws");
-    let row = row_of(&mut a, &x_id).unwrap();
-    assert_eq!(
-        (&row["ways"], &row["revision"]),
-        (&json!(["lan"]), &json!(now))
-    );
+    let kept = |a: &mut App| {
+        let peer = peer_of(a, &x_id);
+        assert_eq!(
+            (&peer["ways"], &peer["policy_gen"]),
+            (&json!(["lan"]), &json!(now)),
+            "{peer}"
+        );
+        assert_eq!(row_of(a, &x_id).unwrap()["ways"], json!(["lan"]));
+    };
+    kept(&mut a);
 
-    // The same set at the new revision: no change.
+    // The same set by the list as it is now: no change.
     let same = a.call(
-        "grant.set_ways",
-        json!({"grant": grant, "expected_revision": now, "ways": ["lan"]}),
+        "peer.set_ways",
+        json!({"identity": x_id, "policy_gen": now, "ways": ["lan"]}),
     );
     assert_eq!(same["changed"], false, "{same}");
     assert_eq!(same["ways"], json!(["lan"]), "{same}");
-    // A stale revision.
+    // A list from before the edit.
     let stale = a.request(
-        "grant.set_ways",
-        json!({"grant": grant, "expected_revision": revision, "ways": ["lan", "tunnel"]}),
+        "peer.set_ways",
+        json!({"identity": x_id, "policy_gen": shown, "ways": ["lan", "tunnel"]}),
     );
-    assert_eq!(stale["error"], "revision_conflict", "{stale}");
+    assert_eq!(stale["error"], "stale_route", "{stale}");
     // Malformed.
-    let current = row_of(&mut a, &x_id).unwrap()["revision"].clone();
     for bad in [
-        json!({"grant": grant, "expected_revision": current, "ways": []}),
-        json!({"grant": grant, "expected_revision": current, "ways": ["wifi"]}),
-        json!({"grant": grant, "expected_revision": current, "ways": ["lan", "lan"]}),
-        json!({"grant": grant, "expected_revision": current, "ways": "lan"}),
-        json!({"grant": grant, "expected_revision": current, "ways": ["lan"], "role": "owner"}),
-        json!({"grant": grant, "expected_revision": current}),
+        json!({"identity": x_id, "ways": ["wifi"]}),
+        json!({"identity": x_id, "ways": ["lan", "lan"]}),
+        json!({"identity": x_id, "ways": "lan"}),
+        json!({"identity": x_id, "ways": ["lan"], "role": "owner"}),
+        json!({"identity": x_id, "ways": ["lan"], "policy_gen": "1"}),
+        json!({"identity": x_id}),
+        json!({"identity": "x", "ways": ["lan"]}),
     ] {
-        let reply = a.request("grant.set_ways", bad.clone());
+        let reply = a.request("peer.set_ways", bad.clone());
         assert_eq!(reply["error"], "bad_request", "{bad}: {reply}");
     }
     let unknown = a.request(
-        "grant.set_ways",
-        json!({"grant": 9999, "expected_revision": 1, "ways": ["lan"]}),
+        "peer.set_ways",
+        json!({"identity": hex(new_caller().identity().as_bytes()), "ways": ["lan"]}),
     );
-    assert_eq!(unknown["error"], "no_grant", "{unknown}");
-    // Nothing of that changed the grant.
-    let row = row_of(&mut a, &x_id).unwrap();
-    assert_eq!(
-        (&row["ways"], &row["revision"]),
-        (&json!(["lan"]), &current)
-    );
+    assert_eq!(unknown["error"], "no_peer", "{unknown}");
+    // Nothing of that changed the device.
+    kept(&mut a);
 
     // The stream those edits left open ends with the grant.
     assert_carries(&a, &rt, &mut x_lan_call, "X's LAN stream, at the end");
@@ -754,7 +755,7 @@ fn an_ssh_grant_comes_in_over_the_pipe_and_not_over_the_lan() {
 
 /// A grant whose ways leave out `relay` is not in the own relay's
 /// allow-set: its row says `way_off` and the relay does not take its
-/// caller key; once `grant.set_ways` adds `relay` it is listed and the
+/// caller key; once `peer.set_ways` adds `relay` it is listed and the
 /// relay takes the key, and taking `relay` away again lists it out.
 #[test]
 fn the_relay_allow_set_lists_only_grants_that_allow_the_relay() {
@@ -778,18 +779,11 @@ fn the_relay_allow_set_lists_only_grants_that_allow_the_relay() {
     let key = caller_key_of(&b_end.dir, &a_id);
     assert_eq!(relay.call(handle, &key), Err("relay_refused"));
 
-    let set = |a: &mut App, ways: &[&str]| {
-        let row = row_of(a, &b_id).unwrap();
-        a.call(
-            "grant.set_ways",
-            json!({"grant": row["grant"], "expected_revision": row["revision"], "ways": ways}),
-        )
-    };
-    set(&mut a, &["lan", "relay"]);
+    set_ways(&mut a, &b_id, &["lan", "relay"]);
     until("the relay takes B's key", || relay.call(handle, &key).ok());
     assert_eq!(row_of(&mut a, &b_id).unwrap()["relay"], "listed");
 
-    set(&mut a, &["lan"]);
+    set_ways(&mut a, &b_id, &["lan"]);
     until("the relay refuses B's key again", || {
         (relay.call(handle, &key) == Err("relay_refused")).then_some(())
     });

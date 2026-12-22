@@ -21,6 +21,7 @@ use mousse_net_io::{Clock, Connection, Host, MuxStream, SharedSigner};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch, Notify};
 
+use crate::peers::Peers;
 use crate::plus::Plus;
 use crate::revoke::Removal;
 
@@ -35,6 +36,8 @@ pub struct Engine {
     pub clock: Arc<dyn Clock>,
     /// The endpoint's folder (peers, flow records, the admin store).
     pub state_dir: PathBuf,
+    /// The record of every device, and what follows them.
+    pub peers: Peers,
     events: mpsc::UnboundedSender<Value>,
     /// Serializes changes to the admin store.
     admin_lock: Mutex<()>,
@@ -83,6 +86,7 @@ impl Engine {
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<Value>) {
         let (events, rx) = mpsc::unbounded_channel();
         let engine = Arc::new(Self {
+            peers: Peers::new(host.clone(), state_dir.clone()),
             host,
             removal,
             signer,

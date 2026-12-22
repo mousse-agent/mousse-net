@@ -8,6 +8,7 @@
 
 mod common;
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -181,11 +182,14 @@ fn pairs_from_the_ops_end_to_end() {
     let peer = peer_of(&mut r.b, &r.a.identity);
     let route = format!("tcp://{}", inv["address"].as_str().unwrap());
     assert!(
-        peer["addresses"]
+        peer["routes"]
             .as_array()
             .unwrap()
-            .contains(&json!(route)),
-        "the typed address is an owner address: {peer}"
+            .iter()
+            .any(|r| r["destination"] == route.as_str()
+                && r["source"] == "owner"
+                && r["status"] == "active"),
+        "the typed address is the owner's route: {peer}"
     );
 
     // The first stream commits the grant.
@@ -232,7 +236,10 @@ fn a_typed_name_pairs_and_keeps_the_address_it_reached() {
     assert!(joined.get("error").is_none(), "{joined}");
     assert_eq!(joined["identity"], r.a.identity.as_str(), "{joined}");
     let peer = peer_of(&mut r.b, &r.a.identity);
-    let kept = peer["addresses"].as_array().unwrap().clone();
+    let kept: Vec<Value> = routes_in_use(&mut r.b, &r.a.identity)
+        .iter()
+        .map(|r| r["destination"].clone())
+        .collect();
     let reached = [format!("tcp://{address}"), format!("tcp://[::1]:{port}")];
     assert!(
         kept.len() == 1 && reached.iter().any(|a| kept[0] == a.as_str()),
@@ -451,6 +458,41 @@ fn join_status_lists_the_completion_until_acknowledged() {
     assert_eq!(acked["removed"], true, "{acked}");
     let status = r.b.call("join.status", json!({}));
     assert_eq!(status["direct"], json!([]), "{status}");
+}
+
+/// B stops once the pairing with a typed address is written down, before
+/// the device is: the next start lists it whole, paired with its route, and
+/// reaches it. Stopped again and started, it is still the one device.
+#[test]
+fn a_stop_after_the_completion_is_saved_still_pairs() {
+    let mut r = rig("pip-stop", &[]);
+    r.b.kill();
+    let crash = [("MOUSSE_HELPER_TEST_CRASH", Path::new("direct-done-saved"))];
+    r.b = r.b_end.app_raw("peerB", &[], 0, &crash);
+    r.b.hello();
+    let inv = invite(&mut r.a);
+    let invitation = inv["invitation"].as_str().unwrap().to_owned();
+    join(&mut r.b, &inv, inv["code"].as_str().unwrap());
+    let ask = approval_for(&r.a, &invitation, |_| true);
+    r.a.call(
+        "approval.answer",
+        json!({"request": ask["request"], "yes": true}),
+    );
+    assert_eq!(r.b.exit_within(WAIT), Some(86), "{}", r.b.err());
+
+    let a_identity = r.a.identity.clone();
+    for _ in 0..2 {
+        restart_b(&mut r);
+        let list = r.b.call("peers.list", json!({}))["peers"].clone();
+        let list = list.as_array().unwrap();
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0]["identity"], a_identity.as_str(), "{list:?}");
+        assert_eq!(list[0]["paired"], true, "{list:?}");
+        assert_eq!(routes_in_use(&mut r.b, &a_identity).len(), 1, "{list:?}");
+        let up = r.b.call("dial", json!({"identity": a_identity}));
+        assert!(up["conn"].is_u64(), "{up}");
+    }
+    assert!(has_grant(&mut r.a, &r.b.identity.clone()));
 }
 
 /// A ticket invitation's approval is the 1.1 one: no `kind`,

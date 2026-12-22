@@ -21,7 +21,7 @@ fn hello_roles(app: &mut App) {
     let name = app.name.clone();
     let reply = app.call(
         "hello",
-        json!({"proto": [1, 2], "name": name, "features": ["grant-roles"]}),
+        json!({"proto": [1, 3], "name": name, "features": ["grant-roles"]}),
     );
     app.identity = reply["identity"].as_str().unwrap().to_owned();
 }
@@ -413,7 +413,7 @@ fn a_restricted_grant_ends_by(tag: &str, op: &str, opted: bool) {
     if opted {
         hello_roles(&mut a);
     } else {
-        let reply = a.call("hello", json!({"proto": [1, 2], "name": "hostA"}));
+        let reply = a.call("hello", json!({"proto": [1, 3], "name": "hostA"}));
         a.identity = reply["identity"].as_str().unwrap().to_owned();
     }
     let mut b = b_end.app("peerB", &[]);
@@ -604,7 +604,7 @@ fn a_1_2_app_that_did_not_opt_in_never_gets_streams_of_a_restricted_grant() {
     let a_end = Endpoint::init("grrha");
     let b_end = Endpoint::init("grrhb");
     let mut a = a_end.app("hostA", &[]);
-    let reply = a.call("hello", json!({"proto": [1, 2], "name": "hostA"}));
+    let reply = a.call("hello", json!({"proto": [1, 3], "name": "hostA"}));
     a.identity = reply["identity"].as_str().unwrap().to_owned();
     let mut b = b_end.app("peerB", &[]);
     b.hello();

@@ -100,7 +100,7 @@ fn joiner(tag: &str, map: &str) -> Joiner {
         &[("MOUSSE_HELPER_INTERFACES_FILE", &interfaces)],
     );
     app.hello();
-    app.call("hello", json!({"proto": [1, 2]}));
+    app.call("hello", json!({"proto": [1, 3]}));
     Joiner { end, app, egress }
 }
 
@@ -224,7 +224,7 @@ fn a_mixed_ticket_is_inspected_in_order_with_no_traffic() {
                 let mut relay_entry = entry(
                     &first[4],
                     json!("relay"),
-                    "approval_required",
+                    "automatic",
                     json!(format!("relay://127.0.0.1:{}", relay.port())),
                     Value::Null,
                 );
@@ -360,11 +360,7 @@ fn the_join_after_a_check_dials_only_automatic_and_approved_hints() {
         0,
         "an unapproved hint was dialled"
     );
-    assert_eq!(
-        relay_n.load(Ordering::SeqCst),
-        0,
-        "an unapproved relay was dialled"
-    );
+    assert_eq!(relay_n.load(Ordering::SeqCst), 0, "the relay was dialled");
     assert_eq!(
         egress_log(&b.egress),
         "",
@@ -464,7 +460,7 @@ fn refusals_come_before_any_traffic() {
 /// A relay hint whose literal address the relay dialler refuses (the
 /// wildcard address, or a LAN address, which only an own relay may use) is
 /// `skip` / `forbidden_address`, as `join` never dials it; a debug
-/// loopback relay and a named relay stay `approval_required`, and the name
+/// loopback relay and a named relay are `automatic`, and the name
 /// is not looked up.
 #[test]
 fn a_relay_literal_the_dialler_refuses_is_forbidden() {
@@ -513,12 +509,12 @@ fn a_relay_literal_the_dialler_refuses_is_forbidden() {
             forbidden.clone(),
             forbidden,
             (
-                json!("approval_required"),
+                json!("automatic"),
                 json!(format!("relay://127.0.0.1:{}", relay.port())),
                 Value::Null
             ),
             (
-                json!("approval_required"),
+                json!("automatic"),
                 json!("relay://relay.example:7443"),
                 Value::Null
             ),
@@ -540,7 +536,7 @@ fn a_spent_link_is_attempts_exhausted_on_the_check() {
     let b_end = Endpoint::init("jc-ex-b");
     let mut b = b_end.app("peerB", &[]);
     b.hello();
-    b.call("hello", json!({"proto": [1, 2]}));
+    b.call("hello", json!({"proto": [1, 3]}));
     let link = a.call("invite.create", json!({"kind": "link", "way": "lan"}));
     let inv = link["invitation"].as_str().unwrap().to_owned();
     let uri = link["uri"].as_str().unwrap().to_owned();
@@ -600,7 +596,7 @@ fn a_pending_outcome_past_expiry_checks_as_the_join_does() {
         &[("MOUSSE_HELPER_MANUAL_CLOCK", Path::new("1"))],
     );
     b.hello();
-    b.call("hello", json!({"proto": [1, 2]}));
+    b.call("hello", json!({"proto": [1, 3]}));
     let invite = a.call("invite.create", json!({"way": "lan"}));
     let ticket = invite["uri"].as_str().unwrap().to_owned();
     let parsed = Ticket::from_fragment(&ticket).unwrap();
@@ -746,7 +742,7 @@ fn a_mousse_relay_hint_shows_only_its_key() {
     assert_eq!(hints[0]["route"], key.as_str());
     assert_eq!(hints[0]["destination"], key.as_str());
     assert_eq!(hints[0]["relay_kind"], "mousse");
-    assert_eq!(hints[0]["eligibility"], "approval_required");
+    assert_eq!(hints[0]["eligibility"], "automatic");
     for at in [first, second] {
         assert!(
             !reply.to_string().contains(&at.port().to_string()),
