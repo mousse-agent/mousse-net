@@ -825,6 +825,62 @@ fn automatic_computer_retries_a_lan_refusal_until_the_peer_is_ready() {
     assert_eq!(up["route"]["kind"], "tcp");
 }
 
+/// A computer linked by the account alone is away on the LAN, and its relay
+/// takes a circuit without ever answering. Once the account link ends, the
+/// dial that is out tries its LAN address no more.
+#[test]
+fn a_dial_stops_trying_the_lan_once_the_account_link_ends() {
+    let mut fleet = Fleet::start(1);
+    let ends = [Endpoint::init("ends-left"), Endpoint::init("ends-right")];
+    // Where A finds B on the LAN: every connection is closed at once.
+    let lan = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let browse = ends[0].dir.join("browse.txt");
+    std::fs::write(&browse, lan.local_addr().unwrap().to_string()).unwrap();
+    let tries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = tries.clone();
+    std::thread::spawn(move || {
+        for _ in lan.incoming() {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let tried = || tries.load(std::sync::atomic::Ordering::SeqCst);
+    let url = fleet.plus.url();
+    let mut env = ENV.to_vec();
+    env.extend([
+        ("PLUS_URL", url.as_str()),
+        ("ACCOUNT_COMPUTERS", "1"),
+        // Past the wait below. The first dial may skip the LAN, which
+        // failed just before: the next one does not.
+        ("VIA_RELAY_DIAL_MS", "2000"),
+    ]);
+    let mut a = ends[0].app_with("hostA", &env, 0, Some(&browse));
+    let hello = a.call("hello", json!({"proto":[1,4],"features":["grant-roles"]}));
+    a.identity = hello["identity"].as_str().unwrap().to_owned();
+    let mut b = host_with(&fleet, &ends[1], true, false, &[("ACCOUNT_COMPUTERS", "1")]);
+    sign_in(&mut a, &fleet);
+    sign_in_count(&mut b, &fleet, 2);
+    let up = a.event("conn.up", |m| {
+        m["dir"] == "out" && m["identity"] == b.identity
+    });
+    assert_eq!(up["route"]["kind"], "relay", "{up}");
+    // The relay is gone; what is at its address now never answers.
+    let addr = fleet.relays[0].addr;
+    fleet.stop_relay(0);
+    let silent = std::net::TcpListener::bind(addr).unwrap();
+    a.event("conn.down", |m| m["conn"] == up["conn"]);
+    let before = tried();
+    until("A trying the LAN again and again", || tried() > before + 5);
+    a.call("plus.unlink", json!({}));
+    until("A's link to B ends", || {
+        sources(&mut a, &b.identity).is_empty()
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let settled = tried();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(tried(), settled, "the LAN was dialled after the link ended");
+    drop(silent);
+}
+
 #[test]
 fn automatic_computer_removed_relay_stays_removed() {
     let fleet = Fleet::start(1);

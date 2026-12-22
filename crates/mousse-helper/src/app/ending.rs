@@ -254,7 +254,8 @@ async fn call(
     let Some(_turn) = shared.caller.try_path_turn(pin) else {
         return false;
     };
-    let reached = paths::reach(shared, record).await;
+    let routes_gen = shared.caller.route_generation(pin);
+    let reached = paths::reach(shared, record, routes_gen).await;
     // Nothing of this call is about a device the app has.
     shared.select.forget(pin);
     shared.failures.forget(pin);

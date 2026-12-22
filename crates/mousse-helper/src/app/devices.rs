@@ -308,6 +308,16 @@ pub(super) fn state_error(id: &Value, e: PeerStateError) -> Value {
     reply
 }
 
+/// [`state_error`] for a change that takes something away from `pin`: when
+/// saving failed the records may hold the change already, so a dial out now
+/// must not go on with what it read before.
+fn taken_error(shared: &Shared, pin: &IdentityPublicKey, id: &Value, e: PeerStateError) -> Value {
+    if matches!(e, PeerStateError::Store(_)) {
+        shared.forget_routes(pin);
+    }
+    state_error(id, e)
+}
+
 pub(super) fn no_peer(id: &Value) -> Value {
     error(id, "no_peer", "not paired with that identity")
 }
@@ -1260,12 +1270,13 @@ fn remove_route(
     if std::env::var_os("MOUSSE_HELPER_TEST_PEERS_SAVE_FAILS")
         .is_some_and(|marker| std::path::Path::new(&marker).exists())
     {
-        return Err(error(id, "store_failed", "saving peers.json failed (test)"));
+        let failed = NetError::Store("saving peers.json failed (test)".into());
+        return Err(taken_error(shared, &pin, id, failed.into()));
     }
     shared
         .peers()
         .locked(|held| held.remove_routes(&record.identity, &gone, &refused))
-        .map_err(|e| state_error(id, e))?;
+        .map_err(|e| taken_error(shared, &pin, id, e))?;
     crate::peer::crash_point("route-removed");
     left_routes(shared, pin, &record, &gone);
     Ok(json!({"re": id, "removed": true}))
@@ -1457,7 +1468,7 @@ fn set_ways(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Resul
     let record = shared
         .peers()
         .change(|store| store.set_ways(&before.identity, ways, expected))
-        .map_err(|e| state_error(id, e))?;
+        .map_err(|e| taken_error(shared, &pin, id, e))?;
     crate::peer::crash_point("ways-saved");
     // The host's copy follows with the write and ends what came in on a way
     // now off. What this computer opened ends here.
@@ -1734,7 +1745,7 @@ fn end_device(
             shared.peers().settle_held(held)?;
             held.intend_unpair(&identity, block, crate::peer::now_secs())
         })
-        .map_err(|e| state_error(id, e))?;
+        .map_err(|e| taken_error(shared, &pin, id, e))?;
     match finish_unpair(shared, pin, before.as_ref()) {
         Ok(_) => Ok(known),
         Err(e) => {
@@ -1881,7 +1892,7 @@ fn replace(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Result
                 crate::peer::now_secs(),
             )
         })
-        .map_err(|e| state_error(id, e))?;
+        .map_err(|e| taken_error(shared, &old, id, e))?;
     match finish_unpair(shared, old, Some(&before)) {
         Ok(_) => Ok(json!({"re": id, "replaced": true})),
         Err(e) => {

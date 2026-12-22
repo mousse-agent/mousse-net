@@ -851,8 +851,8 @@ fn the_pipe_ends_when_the_helper_closes() {
     fx.hosts(&[("box", r.port())]);
     // A's own liveness probe must not close the path inside the bound
     // below, or a pipe that outlives its helper would go unnoticed (the
-    // `pipe-outlives-helper` control passed at ~5 s through the default
-    // 1 s probe plus 4 s pong wait). Only the pipe ending may close it.
+    // `pipe-outlives-helper` control passed at ~5 s through a 1 s
+    // probe plus a 4 s pong wait). Only the pipe ending may close it.
     let (_a_end, mut a) = fx.caller(
         "endinga",
         &[
