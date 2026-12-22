@@ -300,6 +300,119 @@ fn a_stop_anywhere_in_a_removal_is_finished_at_the_next_start() {
     }
 }
 
+/// The file that says A's device records cannot be saved while it exists:
+/// before (`fail`) or after (`late`) the new content is in place.
+fn saves_fail(a: &Computer) -> std::path::PathBuf {
+    a.end.dir.join("saves-fail")
+}
+
+/// A removal is written down and nothing after it can be saved: both sides'
+/// connections end at once and B cannot get in again, also after A starts
+/// again and still cannot save. The first start that can finishes it.
+#[test]
+fn a_removal_that_cannot_be_saved_further_ends_everything_at_once() {
+    let (mut a, mut b) = pair("rmfail");
+    let (a_id, b_id) = (a.id(), b.id());
+    let (fails, once) = (saves_fail(&a), a.end.dir.join("once"));
+    // Held once: a later try of the removal finds no folder for its file.
+    std::fs::create_dir(&once).unwrap();
+    let held = once.join("held");
+    let hold = format!("unpair-intended={}", held.display());
+    a.restart_with(&[
+        ("MOUSSE_HELPER_TEST_HOLD", Path::new(&hold)),
+        ("MOUSSE_HELPER_TEST_PEERS_SAVE_FAILS", &fails),
+    ]);
+    both_connected(&mut a, &mut b);
+    let removal = a.app.start("peer.unpair", json!({"identity": b_id}));
+    until("the removal is written down", || held.exists());
+    std::fs::write(&fails, b"fail").unwrap();
+    std::fs::remove_dir_all(&once).unwrap();
+    let reply = a.app.reply(removal);
+    assert_eq!(reply["error"], "store_failed", "{reply}");
+    let mut out = |a: &mut Computer, when: &str| {
+        until(when, || a.live(&b_id) == 0 && b.live(&a_id) == 0);
+        let list = a.app.call("peers.list", json!({}));
+        assert_eq!(list["peers"], json!([]), "{when}: {list}");
+        let grants = a.app.call("grants.list", json!({}));
+        assert_eq!(grants["grants"], json!([]), "{when}: {grants}");
+        let refused = b.app.request("dial", json!({"identity": a_id}));
+        let ended = refused["why"] == "not_paired" || refused["error"] == "no_peer";
+        assert!(ended, "{when}: {refused}");
+    };
+    out(&mut a, "everything between them ended");
+    a.restart_with(&[("MOUSSE_HELPER_TEST_PEERS_SAVE_FAILS", &fails)]);
+    out(&mut a, "nothing comes back while it cannot be saved");
+    std::fs::remove_file(&fails).unwrap();
+    a.restart();
+    out(&mut a, "nothing comes back once it could");
+    let kept = std::fs::read_to_string(a.end.dir.join("peers.json")).unwrap();
+    assert!(!kept.contains("unpair_intent"), "{kept}");
+}
+
+/// A change that narrows what a device may do is in the file, and making it
+/// durable failed: the list shows it, and both directions follow it at once
+/// although the request says it was not saved. One that failed before that
+/// changes nothing.
+#[test]
+fn a_change_whose_save_failed_late_holds_for_both_directions() {
+    for (op, more) in [
+        ("peer.set_ways", json!({"ways": []})),
+        ("peer.unpair", json!({})),
+        ("peer.forget", json!({})),
+    ] {
+        let (mut a, mut b) = pair(&format!("late{}", op.len()));
+        let (a_id, b_id) = (a.id(), b.id());
+        let fails = saves_fail(&a);
+        a.restart_with(&[("MOUSSE_HELPER_TEST_PEERS_SAVE_FAILS", &fails)]);
+        both_connected(&mut a, &mut b);
+        let mut fields = more;
+        fields["identity"] = json!(b_id);
+        // The connection A opened ends; the one B did as well, unless only
+        // A's own pairing was forgotten.
+        let left = |c: &Computer, other: &str, dir: &str| {
+            let down = c.app.events("conn.down");
+            c.app
+                .events("conn.up")
+                .iter()
+                .filter(|m| m["identity"] == other && m["dir"] == dir)
+                .filter(|up| down.iter().all(|d| d["conn"] != up["conn"]))
+                .count()
+        };
+        until("both directions are up", || {
+            left(&a, &b_id, "out") == 1 && left(&a, &b_id, "in") == 1
+        });
+        let before = a.only(&b_id)["ways"].clone();
+        std::fs::write(&fails, b"fail").unwrap();
+        let reply = a.app.request(op, fields.clone());
+        assert_eq!(reply["error"], "store_failed", "{op}: {reply}");
+        let row = a.only(&b_id);
+        assert_eq!(
+            (&row["paired"], &row["ways"]),
+            (&json!(true), &before),
+            "{op}: {row}"
+        );
+        std::fs::write(&fails, b"late").unwrap();
+        let reply = a.app.request(op, fields);
+        assert_eq!(reply["error"], "store_failed", "{op}: {reply}");
+        until("what A opened ended", || left(&a, &b_id, "out") == 0);
+        if op != "peer.forget" {
+            until("what B opened ended", || left(&a, &b_id, "in") == 0);
+        }
+        std::fs::remove_file(&fails).unwrap();
+        a.restart();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(left(&a, &b_id, "out"), 0, "{op}");
+        let list = a.app.call("peers.list", json!({}));
+        let row = &list["peers"][0];
+        match op {
+            "peer.set_ways" => assert_eq!(row["ways"], json!([]), "{list}"),
+            "peer.unpair" => assert_eq!(list["peers"], json!([]), "{list}"),
+            _ => assert_eq!(row["paired"], false, "{list}"),
+        }
+        let _ = a_id;
+    }
+}
+
 /// A change of ways or of a route is there after a stop right behind it,
 /// and one stopped before it was written never happened.
 #[test]

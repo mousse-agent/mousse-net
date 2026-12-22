@@ -26,13 +26,27 @@ lost reply never leaves anything between linked and not linked:
   never replays over a newer one or over an unpair.
 - An unpair is written into the record before anything is taken away. A
   start finishes it, and until then the device is neither listed, let in
-  nor dialled.
+  nor dialled. When the account links the device as well and it is not
+  blocked, only the pairing goes and the device stays one all along.
 - An SSH add writes the pairing and its route in one step, after the route
   answered. A stop before that leaves no device.
 
 This runs at the start, before the app's `hello` is answered and before
 anything is served or dialled, and after every change of a grant or of the
 account.
+
+**A save that fails.** The records in the file are what the list shows, and
+both directions follow them, whatever the save answered:
+
+- A save that failed before the new content was in place changed nothing.
+  The request answers `store_failed`.
+- One that failed after that (making it durable failed) is in the file. The
+  request answers `store_failed` as well, and what it narrows holds at
+  once: the connections of both directions close and dials under way end.
+- Once an unpair is written down, nothing it ends waits for a later save.
+  Its connections close and its grant goes also when no more can be saved.
+- Forgetting a device counts past every pairing with it that is saved and
+  not in its record yet, so finishing one after a stop brings nothing back.
 
 A stored file names its format in `version`. A later format gets a new
 number and must read the earlier ones. A file with a version this build does not know
@@ -125,7 +139,9 @@ only the route it went over.
   older numbers is `stale_route`, and a dial or a try that started before a
   change never publishes a connection the change forbids. Repeating an
   `op_id` answers the first outcome.
-- **Removing** moves live traffic off the route.
+- **Removing** moves live traffic off the route. An address the device has
+  can always be removed. Up to 128 removed ones are remembered per device,
+  and after that removing one it never had is `too_many_removed`.
 - **Said by the device.** Paired computers tell each other the addresses
   they have (Tailscale, public, tunnel). `peer.routes.device` takes the
   whole set: a new address is added with the source `device`, one the
@@ -245,7 +261,7 @@ each, the next start is checked for a whole device or none.
 | Adding or removing a route | `route-probed`, `route-added`, `route-removed` |
 | Ways | `ways-saved` |
 | Unpair and replace | `unpair-intended`, `unpair-fenced`, `unpair-closed`, `unpair-revoked` |
-| Forget | `peer-forgotten` |
+| Forget | `forget-saved`, `peer-forgotten` |
 | Telling the device, and hearing it | `end-told`, `end-heard` |
 | Taking a device off the Mousse ID | `device-taken-off` |
 | Addresses the device named | `device-routes-saved` |
@@ -289,3 +305,10 @@ its own profile and sockets, restart both part way and read what both list.
 | `removed-while-pairing` | A device that calls while the two pair again is told that it was removed. |
 | `device-route-stays` | An address the device no longer names stays. |
 | `device-undoes-removal` | An address the owner removed comes back because the device names it. |
+| `unpair-stops-at-checkpoint` | An unpair that cannot save a checkpoint leaves the connections and the grant. |
+| `failed-save-not-followed` | A change whose save failed late is listed, and what this computer opened does not follow it. |
+| `forget-keeps-number` | A pairing saved before a device was forgotten brings it back after a stop. |
+| `lan-retry-unchecked` | A dial behind a silent relay goes on calling an address after its removal was saved (check `pairing-relay-completion.relay-completion`). |
+| `relays-share-a-reason` | Every relay that failed is shown with the same reason (check `pairing-relay-completion.relay-completion`). |
+| `identity-any-case` | An identity in another spelling reads as a second device. |
+| `tombstones-unlimited` | Addresses a device never had are remembered as removed without a limit. |

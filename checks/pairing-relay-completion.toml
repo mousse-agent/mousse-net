@@ -26,4 +26,6 @@ control = [
   { name = "completion-replays-retired-tag", breaks = "a replay brings back a tag after the host's keys arrived, after it expired, or from an older pairing", env = { RUSTFLAGS = '--cfg mousse_control="completion-replays-retired-tag"' } },
   { name = "completion-stores-clear-tag", breaks = "the completion record holds the ticket's tag in the clear", env = { RUSTFLAGS = '--cfg mousse_control="completion-stores-clear-tag"' } },
   { name = "no-repair-on-join-circuit", breaks = "a device the host still grants cannot pair again through a relay join circuit with a new invitation", env = { RUSTFLAGS = '--cfg mousse_control="no-repair-on-join-circuit"' } },
+  { name = "lan-retry-unchecked", breaks = "a dial behind a silent relay goes on calling an address after its removal, or the end of its way, was saved", env = { RUSTFLAGS = '--cfg mousse_control="lan-retry-unchecked"' } },
+  { name = "relays-share-a-reason", breaks = "every relay that failed is shown with the same reason", env = { RUSTFLAGS = '--cfg mousse_control="relays-share-a-reason"' } },
 ]

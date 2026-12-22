@@ -505,6 +505,62 @@ fn a_one_way_pairing_beside_the_account_outlives_sign_out() {
     });
 }
 
+/// A pairing lands while a dial for the account's link is about to come up:
+/// what that dial opened is the account's, and ends when it signs out.
+/// Control `account-dial-kept`.
+#[test]
+fn a_dial_for_the_account_does_not_become_the_pairings() {
+    let fleet = Fleet::start(1);
+    let ends = [
+        Endpoint::init("crossed-left"),
+        Endpoint::init("crossed-right"),
+    ];
+    let (hold, adding) = (ends[0].dir.join("held"), ends[0].dir.join("adding"));
+    let at = format!(
+        "relay-publish={},peer-added={}",
+        hold.display(),
+        adding.display()
+    );
+    let url = fleet.plus.url();
+    let mut env = ENV.to_vec();
+    env.extend([("PLUS_URL", url.as_str()), ("ACCOUNT_COMPUTERS", "1")]);
+    let hooks = [("MOUSSE_HELPER_TEST_HOLD", std::path::Path::new(&at))];
+    let mut a = ends[0].app_raw("hostA", &env, 0, &hooks);
+    a.hello();
+    let mut b = host_with(&fleet, &ends[1], true, false, &[("ACCOUNT_COMPUTERS", "1")]);
+    let (a_id, b_id) = (a.identity.clone(), b.identity.clone());
+    // B serves that dial under the pairing's grant: only A can end it.
+    b.call(
+        "grant.add",
+        json!({"identity": a_id, "name": "left", "ways": ALL_WAYS, "role": "client"}),
+    );
+    sign_in(&mut b, &fleet);
+    sign_in_count(&mut a, &fleet, 2);
+    until("A's dial is about to come up", || hold.exists());
+    // The pairing is stored, and the dials under way are not stale yet.
+    // Nothing answers at its address: only the relay is left.
+    let added = a.start(
+        "peer.add",
+        json!({"identity": b_id, "name": "right", "routes": ["tcp://127.0.0.1:9"]}),
+    );
+    until("the pairing is stored", || adding.exists());
+    std::fs::remove_file(&hold).unwrap();
+    until("that dial came up", || outbound_ups(&a, &b_id) > 0);
+    std::fs::remove_file(&adding).unwrap();
+    assert!(a.reply(added).get("error").is_none());
+    let relayed: Vec<Value> = a
+        .events("conn.up")
+        .into_iter()
+        .filter(|m| m["dir"] == "out" && m["route"]["kind"] == "relay")
+        .collect();
+    a.call("plus.unlink", json!({}));
+    for up in relayed {
+        // By A itself, not because its relay went with the account.
+        let down = a.event("conn.down", |m| m["conn"] == up["conn"]);
+        assert_eq!(down["reason"], "cancelled", "{down}");
+    }
+}
+
 /// The entries of `app` for other computers: whose, and each one's grants
 /// (where they come from, and their ways).
 type Entries = Vec<(String, Vec<(String, Value)>)>;

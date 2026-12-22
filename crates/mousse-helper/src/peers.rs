@@ -91,8 +91,8 @@ impl Peers {
             };
             for grant in self.host.grants() {
                 if grant.identity == pin && grant.source == GrantSource::Local {
-                    if let Err(e) = removal.remove(grant.id) {
-                        applog::line(format!("journaling a removal failed: {}", e.0));
+                    if let Err(e) = removal.remove_written_down(grant.id) {
+                        applog::line(format!("ending a removed device's grant failed: {e}"));
                     }
                 }
             }
@@ -116,19 +116,32 @@ impl Peers {
         &self,
         held: &PeerStateLock<'_>,
     ) -> Result<Vec<PeerStateRecord>, PeerStateError> {
-        let mut records = held.settle(&self.host.link_sources())?;
-        for record in records.iter_mut().filter(|r| r.lift_block) {
-            let lifted = identity_from_hex(&record.identity).and_then(|pin| self.host.undeny(&pin));
+        let (mut records, saved) = held.settled(&self.host.link_sources())?;
+        // A block goes only once the pairing that lifts it is saved.
+        for record in records.iter_mut().filter(|r| r.lift_block && saved.is_ok()) {
+            let lifted = identity_from_hex(&record.identity)
+                .and_then(|pin| self.host.undeny(&pin))
+                .map_err(PeerStateError::from)
+                .and_then(|_| held.block_lifted(&record.identity));
             match lifted {
-                Ok(_) => {
-                    held.block_lifted(&record.identity)?;
-                    record.lift_block = false;
-                }
+                Ok(()) => record.lift_block = false,
                 Err(e) => applog::line(format!("lifting an old block failed: {e}")),
             }
         }
+        // Also when they could not be saved: what links a device ended
+        // whatever the file says.
         self.mirror(&records);
-        Ok(records)
+        saved.map(|()| records)
+    }
+
+    /// [`Peers::settle_held`] before a change that goes by what links the
+    /// devices. What was settled is in the file also when the save failed
+    /// late: the change goes on, and says itself how its own save went.
+    pub fn settle_first(&self, held: &PeerStateLock<'_>) -> Result<(), PeerStateError> {
+        match self.settle_held(held) {
+            Ok(_) | Err(PeerStateError::Unsettled(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Change the records with `change`, which takes the lock itself, then

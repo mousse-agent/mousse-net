@@ -29,8 +29,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::NetError;
 use crate::store::{
-    hold_lock, identity_from_hex, read_optional, sealed, store_err, write_atomic, CompletionStore,
-    PeersLockHold,
+    hold_lock, identity_from_hex, read_optional, sealed, store_err, write_atomic_checked,
+    CompletionStore, PeersLockHold,
 };
 
 /// The version written to `peers.json`. A later format gets a new number
@@ -50,6 +50,10 @@ pub const PEER_STATE_LOCK: &str = "peers.lock";
 
 /// Default bounded size of each peer's recent `applied_ops` ledger.
 pub const DEFAULT_APPLIED_OPS_LIMIT: usize = 64;
+
+/// How many addresses of one device are remembered as removed before one it
+/// never had can no longer be added to them.
+pub const MAX_REMOVED_ROUTES: usize = 128;
 
 /// Who introduced a route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -475,15 +479,24 @@ impl PeerStateRecord {
         self.paired || self.grant.is_some() || self.account
     }
 
+    /// Whether the device is on its way out: its removal is written down
+    /// and not finished, and nothing links it that stays. The account does,
+    /// unless the device is blocked as well.
+    pub fn is_leaving(&self) -> bool {
+        self.unpair_intent
+            .as_ref()
+            .is_some_and(|intent| intent.block || !self.account)
+    }
+
     /// Whether the device is one: linked, and not on its way out. Only
     /// these are listed.
     pub fn is_listed(&self) -> bool {
-        self.is_linked() && self.unpair_intent.is_none()
+        self.is_linked() && !self.is_leaving()
     }
 
     /// Whether this computer may dial the device at all.
     pub fn can_dial(&self) -> bool {
-        (self.paired || self.account) && !self.blocked && self.unpair_intent.is_none()
+        (self.paired || self.account) && !self.blocked && !self.is_leaving()
     }
 
     /// Whether this record only retains generation floors / tombstones.
@@ -568,7 +581,7 @@ impl PeerStateRecord {
     }
 
     /// Routes eligible to be dialed: `Active` and allowed by `ways`.
-    /// Empty while `unpair_intent` is pending, blocked, or unpaired.
+    /// Empty while the device is on its way out, blocked, or unpaired.
     pub fn dialable_routes(&self) -> Vec<(&str, &RouteEntry)> {
         if !self.can_dial() {
             return Vec::new();
@@ -687,11 +700,23 @@ impl PeerStateRecord {
 #[derive(Debug)]
 pub enum PeerStateError {
     NoPeer,
-    StaleRoute { reason: String },
-    RefusedOp { op_id: String },
-    WayNotAllowed { way: Way },
+    StaleRoute {
+        reason: String,
+    },
+    RefusedOp {
+        op_id: String,
+    },
+    WayNotAllowed {
+        way: Way,
+    },
     InvalidInput(String),
+    /// [`MAX_REMOVED_ROUTES`] addresses of the device are removed already.
+    TooManyRemoved,
+    /// The save failed and the file is as it was.
     Store(NetError),
+    /// The save failed after the new content was in place: it is what the
+    /// file says now, and may not survive a power loss.
+    Unsettled(NetError),
 }
 
 impl PeerStateError {
@@ -703,7 +728,8 @@ impl PeerStateError {
             Self::RefusedOp { .. } => "stale_route",
             Self::WayNotAllowed { .. } => "route_not_allowed",
             Self::InvalidInput(_) => "bad_request",
-            Self::Store(_) => "store_error",
+            Self::TooManyRemoved => "too_many_removed",
+            Self::Store(_) | Self::Unsettled(_) => "store_error",
         }
     }
 }
@@ -720,7 +746,11 @@ impl fmt::Display for PeerStateError {
                 write!(f, "way {} is not allowed for this peer", way.name())
             }
             Self::InvalidInput(reason) => write!(f, "invalid input: {reason}"),
-            Self::Store(err) => write!(f, "{err}"),
+            Self::TooManyRemoved => write!(
+                f,
+                "{MAX_REMOVED_ROUTES} addresses of this device are removed already; use one again before removing another it never had"
+            ),
+            Self::Store(err) | Self::Unsettled(err) => write!(f, "{err}"),
         }
     }
 }
@@ -736,7 +766,7 @@ impl From<NetError> for PeerStateError {
 impl From<PeerStateError> for NetError {
     fn from(value: PeerStateError) -> Self {
         match value {
-            PeerStateError::Store(e) => e,
+            PeerStateError::Store(e) | PeerStateError::Unsettled(e) => e,
             other => Self::Store(other.to_string()),
         }
     }
@@ -867,6 +897,10 @@ pub trait UnpairEffects {
 
 /// External replay-fence actions run during [`PeerStateStore::forget_peer`].
 pub trait ForgetFence {
+    /// The highest number of a saved pairing with `identity`, applied to
+    /// its record or not; 0 when there is none.
+    fn last_number(&mut self, held: &PeerStateLock<'_>, identity: &str) -> Result<u64, NetError>;
+
     /// Called while `peers.lock` is held, right after the tombstone and
     /// bumped `peer_gen` are written. Void any in-flight joins for `identity`
     /// and advance any in-memory generation floor to at least `peer_gen`.
@@ -894,8 +928,8 @@ pub struct ForgetResult {
     pub record: Option<PeerStateRecord>,
     /// Tickets of deleted `joins/*.done` completion records.
     pub tickets: Vec<[u8; 32]>,
-    /// Outcome of [`ForgetFence::drop_completions_locked`]. Link completion
-    /// records are dropped regardless of this result.
+    /// What could not be saved or dropped for good. The device is forgotten
+    /// all the same, and whatever could be dropped is.
     pub extra: Result<(), NetError>,
 }
 
@@ -904,6 +938,8 @@ pub struct ForgetResult {
 struct WriteFault {
     fail_on_step: Option<UnpairStep>,
     fail_on_finalize: bool,
+    /// Every write fails; `true`: once the new content is in place.
+    fail_writes: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1154,7 +1190,7 @@ impl PeerStateStore {
             .find(|p| p.identity == identity)
             .ok_or(PeerStateError::NoPeer)?;
 
-        tombstone_route(record, destination, way_if_missing, refused_op_ids);
+        tombstone_route(record, destination, way_if_missing, refused_op_ids)?;
         let out = record.clone();
         guard.write(&peers)?;
         Ok(out)
@@ -1443,46 +1479,58 @@ impl PeerStateStore {
             return Ok(peers[idx].clone());
         };
         let start_peer_gen = peers[idx].peer_gen;
-        let intent_id = intent.intent_id;
-        let local_grant_id = intent.local_grant_id;
-        let block = intent.block;
-        let mut step = intent.step;
-
-        if step < UnpairStep::Fenced {
-            effects.void_joins_and_completions(&guard, identity, start_peer_gen)?;
-            step = UnpairStep::Fenced;
+        let UnpairIntent {
+            intent_id,
+            local_grant_id,
+            block,
+            step: done,
+            ..
+        } = intent;
+        // The removal is written down, so nothing that follows waits for
+        // another write: a part that fails, or a checkpoint that cannot be
+        // saved, never keeps the parts after it from taking effect. Only the
+        // end of the removal does: it is not written while a part is not
+        // done, and the next replay starts at the first such part.
+        let mut failed: Option<String> = None;
+        let steps = [
+            UnpairStep::Fenced,
+            UnpairStep::ConnectionsClosed,
+            UnpairStep::GrantRevoked,
+            UnpairStep::DenialWritten,
+        ];
+        for step in steps {
+            if step <= done || (step == UnpairStep::DenialWritten && !block) {
+                continue;
+            }
+            let ended = match step {
+                UnpairStep::Started => Ok(()),
+                UnpairStep::Fenced => {
+                    effects.void_joins_and_completions(&guard, identity, start_peer_gen)
+                }
+                UnpairStep::ConnectionsClosed => {
+                    effects.close_connections(&guard, identity, local_grant_id, block)
+                }
+                UnpairStep::GrantRevoked => effects.revoke_grant(&guard, identity, local_grant_id),
+                UnpairStep::DenialWritten => effects.write_denial(&guard, identity),
+            };
+            if let Err(e) = ended {
+                failed = failed.or(Some(e));
+            }
+            if failed.is_some() {
+                continue;
+            }
             if let Some(i) = peers[idx].unpair_intent.as_mut() {
                 i.step = step;
             }
-            self.write_step(&guard, &peers, step)
-                .map_err(|e| e.to_string())?;
+            let saved = self.write_step(&guard, &peers, step);
+            // Must-fail control (tests only): a checkpoint that cannot be
+            // saved leaves the connections and the grant.
+            if cfg!(mousse_control = "unpair-stops-at-checkpoint") {
+                saved.map_err(|e| e.to_string())?;
+            }
         }
-        if step < UnpairStep::ConnectionsClosed {
-            effects.close_connections(&guard, identity, local_grant_id, block)?;
-            step = UnpairStep::ConnectionsClosed;
-            if let Some(i) = peers[idx].unpair_intent.as_mut() {
-                i.step = step;
-            }
-            self.write_step(&guard, &peers, step)
-                .map_err(|e| e.to_string())?;
-        }
-        if step < UnpairStep::GrantRevoked {
-            effects.revoke_grant(&guard, identity, local_grant_id)?;
-            step = UnpairStep::GrantRevoked;
-            if let Some(i) = peers[idx].unpair_intent.as_mut() {
-                i.step = step;
-            }
-            self.write_step(&guard, &peers, step)
-                .map_err(|e| e.to_string())?;
-        }
-        if block && step < UnpairStep::DenialWritten {
-            effects.write_denial(&guard, identity)?;
-            step = UnpairStep::DenialWritten;
-            if let Some(i) = peers[idx].unpair_intent.as_mut() {
-                i.step = step;
-            }
-            self.write_step(&guard, &peers, step)
-                .map_err(|e| e.to_string())?;
+        if let Some(e) = failed {
+            return Err(e);
         }
 
         // Still under the same exclusive lock and owning the same intent_id.
@@ -1490,11 +1538,6 @@ impl PeerStateStore {
             peers[idx].unpair_intent.as_ref().map(|i| i.intent_id),
             Some(intent_id)
         );
-        if intent.by == EndedBy::Here {
-            peers[idx].note_ended(local_grant_id, intent.started_at);
-        } else {
-            peers[idx].ended = None;
-        }
         if !block && peers[idx].account {
             peers[idx].drop_local_only();
         } else {
@@ -1530,35 +1573,51 @@ impl PeerStateStore {
             .to_path_buf();
         let guard = self.lock()?;
         let mut peers = guard.load()?;
-        let (out, next_peer_gen) = match peers.iter_mut().find(|p| p.identity == identity) {
-            Some(record) => {
+        // A pairing with the device that is saved and not dropped yet is
+        // older than this: replayed after a stop, it changes nothing. One
+        // that cannot be read cannot be replayed either.
+        let last = fence.last_number(&guard, identity).unwrap_or(0);
+        let record = match peers.iter().position(|p| p.identity == identity) {
+            Some(at) => {
+                let record = &mut peers[at];
                 if record.unpair_intent.is_some() {
                     return Err(PeerStateError::StaleRoute {
                         reason: "unpair is pending".into(),
                     });
                 }
                 record.drop_outbound(now);
-                let out = record.clone();
-                let next_gen = record.peer_gen;
-                guard.write(&peers)?;
-                (Some(out), next_gen)
+                record
             }
-            None => {
-                peers.push(PeerStateRecord::empty(identity));
-                let out = peers.last().expect("just pushed tombstone").clone();
-                guard.write(&peers)?;
-                (Some(out), 1)
+            None => record_of(&mut peers, identity),
+        };
+        // Must-fail control (tests only): the number stays as it was.
+        if last > record.pairing_number.unwrap_or(0)
+            && !cfg!(mousse_control = "forget-keeps-number")
+        {
+            record.pairing_number = Some(last);
+        }
+        let out = record.clone();
+        // Once it is what the file says, the rest follows.
+        let saved = match guard.write(&peers) {
+            Err(PeerStateError::Unsettled(e)) => Err(e),
+            other => {
+                other?;
+                Ok(())
             }
         };
-        fence.void_joins(identity, next_peer_gen);
+        fence.void_joins(identity, out.peer_gen);
         let extra = fence.drop_completions_locked(&guard, identity);
-        let tickets = CompletionStore::in_dir(&state_dir).remove_naming(&guard, identity)?;
+        let (tickets, named) =
+            match CompletionStore::in_dir(&state_dir).remove_naming(&guard, identity) {
+                Ok(tickets) => (tickets, Ok(())),
+                Err(e) => (Vec::new(), Err(e)),
+            };
         drop(guard);
         fence.settle_tickets(&tickets);
         Ok(ForgetResult {
-            record: out,
+            record: Some(out),
             tickets,
-            extra,
+            extra: saved.and(extra).and(named),
         })
     }
 
@@ -1622,7 +1681,13 @@ impl PeerStateStore {
             serde_json::from_slice(&bytes).map_err(|e| store_err(&self.path, e.into()))?;
         let mut seen = BTreeSet::new();
         for peer in &file.peers {
-            peer.pin()?;
+            // Must-fail control (tests only): any spelling reads.
+            if cfg!(mousse_control = "identity-any-case") {
+                peer.pin()?;
+            } else {
+                validate_identity(&peer.identity)
+                    .map_err(|e| NetError::Store(format!("{}: {e}", self.path.display())))?;
+            }
             if !seen.insert(&peer.identity) {
                 return Err(NetError::Store(format!(
                     "{}: duplicate peer identity {}",
@@ -1662,8 +1727,38 @@ impl PeerStateStore {
         };
         let bytes =
             serde_json::to_vec_pretty(&file).map_err(|e| store_err(&self.path, e.into()))?;
-        write_atomic(&self.path, &bytes)?;
+        let fault = self.write_fault_now();
+        if fault == Some(false) {
+            return Err(NetError::Store("the save failed (test)".into()).into());
+        }
+        write_atomic_checked(&self.path, &bytes).map_err(|f| {
+            if f.in_place {
+                PeerStateError::Unsettled(f.error)
+            } else {
+                PeerStateError::Store(f.error)
+            }
+        })?;
+        if fault == Some(true) {
+            let late = "making the save durable failed (test)";
+            return Err(PeerStateError::Unsettled(NetError::Store(late.into())));
+        }
         Ok(())
+    }
+
+    /// Test hook: whether every save fails now, before (`false`) or after
+    /// (`true`) the new content is in place. In debug builds
+    /// `MOUSSE_HELPER_TEST_PEERS_SAVE_FAILS=<file>` says so while `<file>`
+    /// exists, after when it holds `late`.
+    fn write_fault_now(&self) -> Option<bool> {
+        #[cfg(test)]
+        if let Some(fault) = &self.write_fault {
+            return fault.lock().unwrap().fail_writes;
+        }
+        #[cfg(debug_assertions)]
+        if let Some(marker) = std::env::var_os("MOUSSE_HELPER_TEST_PEERS_SAVE_FAILS") {
+            return fs::read(marker).ok().map(|text| text == b"late");
+        }
+        None
     }
 }
 
@@ -1891,7 +1986,7 @@ impl PeerStateLock<'_> {
                 return Err(PeerStateError::NoPeer);
             }
             for (destination, way) in destinations {
-                tombstone_route(record, destination, *way, refused_op_ids);
+                tombstone_route(record, destination, *way, refused_op_ids)?;
             }
             Ok(())
         })
@@ -2050,6 +2145,17 @@ impl PeerStateLock<'_> {
     /// Nothing that links a device takes a way away: a new one has every
     /// way, and one that paired again too.
     pub fn settle(&self, sources: &Sources) -> Result<Vec<PeerStateRecord>, PeerStateError> {
+        let (peers, saved) = self.settled(sources)?;
+        saved.map(|()| peers)
+    }
+
+    /// [`PeerStateLock::settle`], returning the records also when saving
+    /// them failed: what links the devices is what `sources` says either
+    /// way, and the next settle writes it.
+    pub fn settled(
+        &self,
+        sources: &Sources,
+    ) -> Result<(Vec<PeerStateRecord>, Result<(), PeerStateError>), PeerStateError> {
         let mut peers = self.load()?;
         let before = peers.clone();
         for seen in &sources.grants {
@@ -2077,17 +2183,17 @@ impl PeerStateLock<'_> {
         }
         for record in &mut peers {
             record.blocked = sources.denied.contains(&record.identity) && !record.lift_block;
-            if record.unpair_intent.is_some() {
-                continue;
-            }
+            let ending = record.unpair_intent.is_some();
             let linked = record.is_linked();
             let (was_paired, had) = (record.is_paired(), record.grant);
-            record.grant = record.grant.filter(|id| {
-                sources
-                    .grants
-                    .iter()
-                    .any(|g| g.grant == *id && g.identity == record.identity)
-            });
+            if !ending {
+                record.grant = record.grant.filter(|id| {
+                    sources
+                        .grants
+                        .iter()
+                        .any(|g| g.grant == *id && g.identity == record.identity)
+                });
+            }
             let still = sources
                 .account
                 .iter()
@@ -2100,17 +2206,20 @@ impl PeerStateLock<'_> {
                 record.note_ended(had, sources.now);
             }
             // Must-fail control (tests only): a record nothing links any
-            // more stays listed.
-            if linked && !record.is_linked() && !cfg!(mousse_control = "half-link-stays") {
+            // more stays listed. An unpair under way ends its record itself.
+            if !ending && linked && !record.is_linked() && !cfg!(mousse_control = "half-link-stays")
+            {
                 record.strip_to_tombstone(false);
             }
         }
         // A tombstone that holds nothing back is still kept: its floors
         // are what makes a late answer stale.
-        if peers != before {
-            self.write(&peers)?;
-        }
-        Ok(peers)
+        let saved = if peers == before {
+            Ok(())
+        } else {
+            self.write(&peers)
+        };
+        Ok((peers, saved))
     }
 
     /// Write down that the device is to be unpaired, bumping `peer_gen`:
@@ -2232,7 +2341,11 @@ fn record_of<'a>(peers: &'a mut Vec<PeerStateRecord>, identity: &str) -> &'a mut
 
 fn intend(record: &mut PeerStateRecord, block: bool, by: EndedBy, now: u64) {
     if let Some(intent) = &mut record.unpair_intent {
-        intent.block |= block;
+        if block && !intent.block {
+            // What the account linked ends now as well.
+            intent.block = true;
+            intent.step = UnpairStep::Started;
+        }
         return;
     }
     record.peer_gen = record.peer_gen.saturating_add(1);
@@ -2244,6 +2357,16 @@ fn intend(record: &mut PeerStateRecord, block: bool, by: EndedBy, now: u64) {
         started_at: now,
         step: UnpairStep::Started,
     });
+    // What telling the device takes, before anything of it goes.
+    record.ended = None;
+    if by == EndedBy::Here {
+        record.note_ended(None, now);
+    }
+    if !record.is_leaving() {
+        // The account keeps the device: only what the pairing brought is on
+        // its way out, and it is gone from the record at once.
+        record.drop_local_only();
+    }
 }
 
 /// Add `route` to the record, unless it has the destination already: an
@@ -2321,7 +2444,21 @@ fn say_route(record: &mut PeerStateRecord, destination: &str, way: Way) {
 }
 
 /// Make `destination` a tombstone and clear what pointed at it.
-fn tombstone_route(record: &mut PeerStateRecord, destination: &str, way: Way, refused: &[String]) {
+fn tombstone_route(
+    record: &mut PeerStateRecord,
+    destination: &str,
+    way: Way,
+    refused: &[String],
+) -> Result<(), PeerStateError> {
+    // An address the device has can always go. One it never had needs room:
+    // every such entry stays for good. Must-fail control (tests only): no
+    // limit.
+    if !record.routes.contains_key(destination) && !cfg!(mousse_control = "tombstones-unlimited") {
+        let removed = |r: &&RouteEntry| r.status == RouteStatus::Removed;
+        if record.routes.values().filter(removed).count() >= MAX_REMOVED_ROUTES {
+            return Err(PeerStateError::TooManyRemoved);
+        }
+    }
     let entry = record
         .routes
         .entry(destination.to_owned())
@@ -2355,6 +2492,7 @@ fn tombstone_route(record: &mut PeerStateRecord, destination: &str, way: Way, re
     {
         record.preferred = None;
     }
+    Ok(())
 }
 
 /// The route a pairing went over is in use again and tried first, also
@@ -2551,6 +2689,9 @@ mod tests {
     #[derive(Default)]
     struct NoopFence;
     impl ForgetFence for NoopFence {
+        fn last_number(&mut self, _: &PeerStateLock<'_>, _: &str) -> Result<u64, NetError> {
+            Ok(0)
+        }
         fn void_joins(&mut self, _identity: &str, _peer_gen: u64) {}
     }
 
@@ -3540,6 +3681,9 @@ mod tests {
             lock_was_released: bool,
         }
         impl ForgetFence for RecordingFence {
+            fn last_number(&mut self, _: &PeerStateLock<'_>, _: &str) -> Result<u64, NetError> {
+                Ok(0)
+            }
             fn void_joins(&mut self, identity: &str, peer_gen: u64) {
                 self.voided = Some((identity.to_owned(), peer_gen));
             }
@@ -3600,44 +3744,225 @@ mod tests {
 
     // ---- R4: effect-to-checkpoint and final-write crash windows ----
 
+    const ALL_STEPS: [UnpairStep; 4] = [
+        UnpairStep::Fenced,
+        UnpairStep::ConnectionsClosed,
+        UnpairStep::GrantRevoked,
+        UnpairStep::DenialWritten,
+    ];
+
+    /// A checkpoint that cannot be saved keeps nothing after it from taking
+    /// effect, and the later write says it all.
     #[test]
-    fn unpair_recovers_when_effect_succeeds_but_checkpoint_fails() {
+    fn an_unpair_goes_on_when_a_checkpoint_cannot_be_saved() {
         let dir = temp_dir("r4-checkpoint-fail");
         let fault = std::sync::Arc::new(std::sync::Mutex::new(WriteFault {
             fail_on_step: Some(UnpairStep::Fenced),
-            fail_on_finalize: false,
+            ..WriteFault::default()
         }));
         let store = PeerStateStore::in_dir(&dir).with_write_fault(fault);
         let id = peer_hex(0xf1);
         store.paired(&id, "acct", 1, 10);
         store.begin_unpair(&id, Some(9), true, 20).unwrap();
+        let mut effects = RecordingEffects::default();
+        let done = store.replay_unpair(&id, &mut effects).unwrap();
+        assert_eq!(effects.calls, ALL_STEPS);
+        assert!(done.is_tombstone_only() && done.blocked);
+        assert!(store.pending_unpairs().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
-        // Effect returns Ok(()) for Fenced, then persisting the Fenced checkpoint fails.
-        let mut first = RecordingEffects::default();
-        assert!(store.replay_unpair(&id, &mut first).is_err());
-        assert_eq!(first.calls, vec![UnpairStep::Fenced]);
+    /// Nothing can be saved once the unpair is written down: everything it
+    /// ends ends all the same, now and at the next start. A device the
+    /// account links stays one, without its pairing.
+    #[test]
+    fn an_unpair_that_cannot_be_saved_further_still_takes_effect() {
+        for account in [false, true] {
+            let dir = temp_dir(&format!("r4-nothing-saved-{account}"));
+            let fault = std::sync::Arc::new(std::sync::Mutex::new(WriteFault::default()));
+            let store = PeerStateStore::in_dir(&dir).with_write_fault(fault.clone());
+            let id = peer_hex(0xf3);
+            store.paired(&id, "mac", 1, 10);
+            let held = store.lock().unwrap();
+            held.edit(&id, |r| {
+                r.account = account;
+                Ok(())
+            })
+            .unwrap();
+            drop(held);
+            store.begin_unpair(&id, Some(9), false, 20).unwrap();
+            fault.lock().unwrap().fail_writes = Some(false);
+            for _start in 0..2 {
+                let mut effects = RecordingEffects::default();
+                assert!(store.replay_unpair(&id, &mut effects).is_err());
+                assert_eq!(effects.calls, ALL_STEPS[..3]);
+                let r = store.get(&id).unwrap().unwrap();
+                assert!(r.unpair_intent.is_some());
+                assert_eq!((r.is_listed(), r.can_dial()), (account, account));
+                assert!(!account || !r.paired);
+            }
+            // The account goes meanwhile: nothing links it any more.
+            fault.lock().unwrap().fail_writes = None;
+            let none = Sources {
+                account_known: true,
+                ..Sources::default()
+            };
+            let left = store.lock().unwrap().settle(&none).unwrap().remove(0);
+            assert!(!left.is_listed() && !left.can_dial());
+            let mut effects = RecordingEffects::default();
+            assert!(store
+                .replay_unpair(&id, &mut effects)
+                .unwrap()
+                .is_tombstone_only());
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 
-        // Reopen fresh from disk: step is still Started.
-        let restarted = PeerStateStore::in_dir(&dir);
-        let pending = restarted.pending_unpairs().unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].1.step, UnpairStep::Started);
+    /// Blocked while a plain unpair that keeps the account's link is under
+    /// way: every part runs again, for the account's side as well.
+    #[test]
+    fn a_block_starts_an_unpair_under_way_again() {
+        let dir = temp_dir("unpair-then-block");
+        let store = PeerStateStore::in_dir(&dir);
+        let id = peer_hex(0xf4);
+        store.paired(&id, "mac", 1, 10);
+        let held = store.lock().unwrap();
+        held.edit(&id, |r| {
+            r.account = true;
+            Ok(())
+        })
+        .unwrap();
+        held.intend_unpair(&id, false, 20).unwrap();
+        held.edit(&id, |r| {
+            r.unpair_intent.as_mut().unwrap().step = UnpairStep::GrantRevoked;
+            Ok(())
+        })
+        .unwrap();
+        assert!(held.get(&id).unwrap().unwrap().is_listed());
+        assert!(!held.intend_unpair(&id, true, 21).unwrap().is_listed());
+        drop(held);
+        let mut effects = RecordingEffects::default();
+        store.replay_unpair(&id, &mut effects).unwrap();
+        assert_eq!(effects.calls, ALL_STEPS);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
-        // Recovery repeats Fenced idempotently and finishes cleanly.
-        let mut second = RecordingEffects::default();
-        let done = restarted.replay_unpair(&id, &mut second).unwrap();
-        assert!(done.is_tombstone_only());
-        assert!(done.blocked);
-        assert_eq!(
-            second.calls,
-            vec![
-                UnpairStep::Fenced,
-                UnpairStep::ConnectionsClosed,
-                UnpairStep::GrantRevoked,
-                UnpairStep::DenialWritten,
-            ]
-        );
+    /// A pairing was saved with its number, but not into the record, when
+    /// the device is forgotten, and a stop follows before that save is
+    /// dropped: its replay brings nothing back. A new pairing does.
+    #[test]
+    fn a_pairing_saved_before_the_device_was_forgotten_brings_nothing_back() {
+        struct Stops;
+        impl ForgetFence for Stops {
+            fn last_number(&mut self, _: &PeerStateLock<'_>, _: &str) -> Result<u64, NetError> {
+                Ok(5)
+            }
+            fn void_joins(&mut self, _: &str, _: u64) {}
+        }
+        for known in [false, true] {
+            let dir = temp_dir(&format!("forget-number-{known}"));
+            let store = PeerStateStore::in_dir(&dir);
+            let id = peer_hex(0xf5);
+            if known {
+                store
+                    .lock()
+                    .unwrap()
+                    .apply_pairing(&pairing(&id, 1))
+                    .unwrap();
+            }
+            store.forget_peer(&id, 12, &mut Stops).unwrap();
+            let held = store.lock().unwrap();
+            assert!(!held.apply_pairing(&pairing(&id, 5)).unwrap());
+            assert!(!held.get(&id).unwrap().unwrap().is_listed());
+            assert!(held.apply_pairing(&pairing(&id, 6)).unwrap());
+            assert!(held.get(&id).unwrap().unwrap().is_listed());
+            drop(held);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 
+    /// A save that fails once the new content is in place says so, and the
+    /// record is what the file says. A forgotten device's fence follows it.
+    #[test]
+    fn a_save_that_fails_late_is_told_apart_and_holds() {
+        let dir = temp_dir("late-save");
+        let fault = std::sync::Arc::new(std::sync::Mutex::new(WriteFault::default()));
+        let store = PeerStateStore::in_dir(&dir).with_write_fault(fault.clone());
+        let id = peer_hex(0xf6);
+        store.paired(&id, "mac", 1, 10);
+        let ways = |ways| store.set_ways(&id, ways, None);
+        fault.lock().unwrap().fail_writes = Some(false);
+        assert!(matches!(ways(WaySet::EMPTY), Err(PeerStateError::Store(_))));
+        assert_eq!(store.get(&id).unwrap().unwrap().ways, WaySet::ALL);
+        fault.lock().unwrap().fail_writes = Some(true);
+        assert!(matches!(
+            ways(WaySet::EMPTY),
+            Err(PeerStateError::Unsettled(_))
+        ));
+        assert_eq!(store.get(&id).unwrap().unwrap().ways, WaySet::EMPTY);
+
+        #[derive(Default)]
+        struct Fenced(bool);
+        impl ForgetFence for Fenced {
+            fn last_number(&mut self, _: &PeerStateLock<'_>, _: &str) -> Result<u64, NetError> {
+                Ok(0)
+            }
+            fn void_joins(&mut self, _: &str, _: u64) {
+                self.0 = true;
+            }
+        }
+        let mut fence = Fenced::default();
+        assert!(store
+            .forget_peer(&id, 12, &mut fence)
+            .unwrap()
+            .extra
+            .is_err());
+        assert!(fence.0);
+        assert!(!store.get(&id).unwrap().unwrap().is_listed());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// One device, one spelling: a record under another would be a second
+    /// one of the same device.
+    #[test]
+    fn an_identity_that_is_not_lower_case_is_refused() {
+        let dir = temp_dir("identity-case");
+        let store = PeerStateStore::in_dir(&dir);
+        let id = peer_hex(0xf7);
+        store.paired(&id, "mac", 1, 10);
+        let text = fs::read_to_string(store.path()).unwrap();
+        fs::write(store.path(), text.replace(&id, &id.to_uppercase())).unwrap();
+        assert!(matches!(store.load(), Err(PeerStateError::Store(_))));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An address the device has can always be removed; ones it never had
+    /// only up to the limit, and what was removed before stays so.
+    #[test]
+    fn addresses_a_device_never_had_are_not_removed_without_end() {
+        let dir = temp_dir("tombstone-limit");
+        let store = PeerStateStore::in_dir(&dir);
+        let id = peer_hex(0xf8);
+        let r = store.paired(&id, "mac", 1, 10);
+        store
+            .add_route(add_req(&id, MAC, Way::Lan, "op-1", r.peer_gen, r.route_gen))
+            .unwrap();
+        let held = store.lock().unwrap();
+        let remove = |n: usize| {
+            let gone = (format!("tcp://10.0.{}.{}:9", n / 250, n % 250), Way::Lan);
+            held.remove_routes(&id, &[gone], &[])
+        };
+        for n in 0..MAX_REMOVED_ROUTES {
+            remove(n).unwrap();
+        }
+        let over = remove(MAX_REMOVED_ROUTES);
+        assert!(matches!(over, Err(PeerStateError::TooManyRemoved)));
+        remove(0).unwrap();
+        let r = held.remove_routes(&id, &[(MAC.into(), Way::Lan)], &[]);
+        let r = r.unwrap();
+        assert!(r.is_off(MAC) && r.is_off("tcp://10.0.0.0:9"));
+        assert_eq!(r.routes.len(), MAX_REMOVED_ROUTES + 1);
+        drop(held);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3645,8 +3970,8 @@ mod tests {
     fn unpair_recovers_when_final_write_fails_without_rerunning_effects() {
         let dir = temp_dir("r4-finalize-fail");
         let fault = std::sync::Arc::new(std::sync::Mutex::new(WriteFault {
-            fail_on_step: None,
             fail_on_finalize: true,
+            ..WriteFault::default()
         }));
         let store = PeerStateStore::in_dir(&dir).with_write_fault(fault);
         let id = peer_hex(0xf2);

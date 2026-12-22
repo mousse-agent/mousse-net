@@ -28,6 +28,10 @@ control = [
   { name = "late-end-sticks", breaks = "a late word about an earlier pairing ends the new one", env = { RUSTFLAGS = '--cfg mousse_control="late-end-sticks"' } },
   { name = "device-route-stays", breaks = "an address the device no longer names stays", env = { RUSTFLAGS = '--cfg mousse_control="device-route-stays"' } },
   { name = "device-undoes-removal", breaks = "an address the owner removed comes back because the device names it", env = { RUSTFLAGS = '--cfg mousse_control="device-undoes-removal"' } },
+  { name = "unpair-stops-at-checkpoint", breaks = "an unpair that cannot save a checkpoint leaves the connections and the grant", env = { RUSTFLAGS = '--cfg mousse_control="unpair-stops-at-checkpoint"' } },
+  { name = "forget-keeps-number", breaks = "a pairing saved before a device was forgotten brings it back after a stop", env = { RUSTFLAGS = '--cfg mousse_control="forget-keeps-number"' } },
+  { name = "identity-any-case", breaks = "an identity in another spelling reads as a second device", env = { RUSTFLAGS = '--cfg mousse_control="identity-any-case"' } },
+  { name = "tombstones-unlimited", breaks = "addresses a device never had are remembered as removed without a limit", env = { RUSTFLAGS = '--cfg mousse_control="tombstones-unlimited"' } },
 ]
 
 [[check]]
@@ -58,6 +62,7 @@ local = [
 ]
 control = [
   { name = "choice-ignores-changes", breaks = "a choice of route ignores what changed while it was tried", env = { RUSTFLAGS = '--cfg mousse_control="choice-ignores-changes"' } },
+  { name = "failed-save-not-followed", breaks = "a change whose save failed late is listed, and what this computer opened does not follow it", env = { RUSTFLAGS = '--cfg mousse_control="failed-save-not-followed"' } },
 ]
 
 [[check]]

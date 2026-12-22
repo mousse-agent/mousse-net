@@ -299,7 +299,7 @@ pub(super) fn state_error(id: &Value, e: PeerStateError) -> Value {
             reply["reason"] = json!(format!("{} is turned off for this device", way.name()));
             reply["way"] = json!(way.name());
         }
-        PeerStateError::Store(_) => {
+        PeerStateError::Store(_) | PeerStateError::Unsettled(_) => {
             applog::line(format!("a change of the device records failed: {e}"));
             reply["error"] = json!("store_failed");
         }
@@ -312,10 +312,48 @@ pub(super) fn state_error(id: &Value, e: PeerStateError) -> Value {
 /// saving failed the records may hold the change already, so a dial out now
 /// must not go on with what it read before.
 fn taken_error(shared: &Shared, pin: &IdentityPublicKey, id: &Value, e: PeerStateError) -> Value {
-    if matches!(e, PeerStateError::Store(_)) {
+    if matches!(e, PeerStateError::Store(_) | PeerStateError::Unsettled(_)) {
         shared.forget_routes(pin);
     }
     state_error(id, e)
+}
+
+/// After a request to narrow what `pin` may do: whatever `saved` answers,
+/// what the record says now holds from here on in both directions. A save
+/// that failed late is in the file, so the device list shows it and the
+/// host follows it already ([`crate::peers::Peers::change`]); `follow` has
+/// this computer's own side follow as well. One that failed before that
+/// changed nothing. `Ok` is the record as it reads now.
+fn narrowed<R>(
+    shared: &Shared,
+    pin: &IdentityPublicKey,
+    id: &Value,
+    saved: Result<R, PeerStateError>,
+    follow: impl FnOnce(&PeerStateRecord),
+) -> Result<PeerStateRecord, Value> {
+    let late = matches!(saved, Err(PeerStateError::Unsettled(_)));
+    // Must-fail control (tests only): a failed save is only reported.
+    if saved.is_ok() || (late && !cfg!(mousse_control = "failed-save-not-followed")) {
+        // Written first, so no dial that starts now takes what is gone; one
+        // that started before ends unpublished, or is closed by `follow`.
+        // Must-fail control (tests only): neither.
+        if !cfg!(mousse_control = "ways-leave-dials") {
+            paths::routes_changed(shared, pin);
+        }
+        if let Some(record) = shared.record(pin) {
+            follow(&record);
+            saved.map_err(|e| state_error(id, e))?;
+            return Ok(record);
+        }
+    }
+    match saved {
+        Ok(_) => Err(error(
+            id,
+            "store_failed",
+            "the device record cannot be read",
+        )),
+        Err(e) => Err(taken_error(shared, pin, id, e)),
+    }
 }
 
 pub(super) fn no_peer(id: &Value) -> Value {
@@ -1265,20 +1303,13 @@ fn remove_route(
     {
         return Ok(json!({"re": id, "removed": false}));
     }
-    // Test hook: the change cannot be saved while that file exists.
-    #[cfg(debug_assertions)]
-    if std::env::var_os("MOUSSE_HELPER_TEST_PEERS_SAVE_FAILS")
-        .is_some_and(|marker| std::path::Path::new(&marker).exists())
-    {
-        let failed = NetError::Store("saving peers.json failed (test)".into());
-        return Err(taken_error(shared, &pin, id, failed.into()));
-    }
-    shared
+    let saved = shared
         .peers()
-        .locked(|held| held.remove_routes(&record.identity, &gone, &refused))
-        .map_err(|e| taken_error(shared, &pin, id, e))?;
+        .locked(|held| held.remove_routes(&record.identity, &gone, &refused));
     crate::peer::crash_point("route-removed");
-    left_routes(shared, pin, &record, &gone);
+    narrowed(shared, &pin, id, saved, |_| {
+        left_routes(shared, pin, &record, &gone);
+    })?;
     Ok(json!({"re": id, "removed": true}))
 }
 
@@ -1290,7 +1321,6 @@ fn left_routes(
     record: &PeerStateRecord,
     gone: &[(String, Way)],
 ) {
-    paths::routes_changed(shared, &pin);
     let gone: Vec<String> = gone.iter().map(|(d, _)| d.clone()).collect();
     paths::leave_routes(shared, pin, &gone);
     drop_ssh(shared, record, |d| gone.iter().any(|g| g == d));
@@ -1345,10 +1375,14 @@ pub(super) fn forget_ssh_route(shared: &Arc<Shared>, uri: &str) -> Result<(), Pe
     for record in using {
         let pin = record.pin()?;
         let refused = shared.devices.of(&pin, &gone);
-        shared
+        let saved = shared
             .peers()
-            .locked(|held| held.remove_routes(&record.identity, &gone, &refused))?;
-        left_routes(shared, pin, &record, &gone);
+            .locked(|held| held.remove_routes(&record.identity, &gone, &refused));
+        if matches!(saved, Ok(_) | Err(PeerStateError::Unsettled(_))) {
+            paths::routes_changed(shared, &pin);
+            left_routes(shared, pin, &record, &gone);
+        }
+        saved?;
     }
     Ok(())
 }
@@ -1465,35 +1499,42 @@ fn set_ways(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Resul
         .record(&pin)
         .filter(PeerStateRecord::is_listed)
         .ok_or_else(|| no_peer(id))?;
-    let record = shared
+    let saved = shared
         .peers()
-        .change(|store| store.set_ways(&before.identity, ways, expected))
-        .map_err(|e| taken_error(shared, &pin, id, e))?;
+        .change(|store| store.set_ways(&before.identity, ways, expected));
     crate::peer::crash_point("ways-saved");
     // The host's copy follows with the write and ends what came in on a way
     // now off. What this computer opened ends here.
-    // Written first, so no dial that starts now takes a way that is off; one
-    // that started before ends unpublished, or is closed here. Must-fail
-    // control (tests only): neither.
-    if !cfg!(mousse_control = "ways-leave-dials") {
-        paths::routes_changed(shared, &pin);
-        close_outbound(shared, &pin, ErrorCode::RouteNotAllowed, |entry| {
-            entry_way(entry).is_some_and(|way| !record.ways.contains(way))
-        });
-    }
-    super::reset_unserved(shared);
-    relay::refresh_allow(shared);
-    shared.select.wake.notify_waiters();
-    shared.keep.owner_changed(pin);
-    if let Some(from) = paths::current_outbound(shared, &pin) {
-        select::start(shared, pin, from, shared.peer_gen(&pin));
-    }
+    let record = narrowed(shared, &pin, id, saved, |_| {
+        close_ways_off(shared);
+        super::reset_unserved(shared);
+        relay::refresh_allow(shared);
+        shared.select.wake.notify_waiters();
+        shared.keep.owner_changed(pin);
+        if let Some(from) = paths::current_outbound(shared, &pin) {
+            select::start(shared, pin, from, shared.peer_gen(&pin));
+        }
+    })?;
     Ok(json!({
         "re": id,
         "ways": record.ways.names(),
         "policy_gen": record.policy_gen,
         "changed": record.ways != before.ways,
     }))
+}
+
+/// A device's one list of ways holds for what this computer opened as well:
+/// what runs on a way the host no longer takes from it ends here.
+pub(super) fn close_ways_off(shared: &Shared) {
+    if cfg!(mousse_control = "ways-leave-dials") {
+        return;
+    }
+    for entry in lock(&shared.core).conns.values().filter(|e| !e.inbound) {
+        let ways = shared.host.peer_ways(&entry.identity);
+        if entry_way(entry).is_some_and(|way| ways.is_some_and(|ways| !ways.contains(way))) {
+            entry.conn.close(ErrorCode::RouteNotAllowed);
+        }
+    }
 }
 
 /// Close the connections this computer opened to `pin` that `which` picks,
@@ -1624,8 +1665,8 @@ impl UnpairEffects for Ending<'_> {
         for grant in grants {
             self.shared
                 .removal
-                .remove(grant)
-                .map_err(|e| format!("journaling the removal failed: {}", e.0))?;
+                .remove_written_down(grant)
+                .map_err(|e| format!("ending its grant failed: {e}"))?;
         }
         Ok(())
     }
@@ -1641,7 +1682,13 @@ impl UnpairEffects for Ending<'_> {
 }
 
 impl ForgetFence for Ending<'_> {
+    fn last_number(&mut self, held: &PeerStateLock<'_>, identity: &str) -> Result<u64, NetError> {
+        let dir = &self.shared.info.state_dir;
+        Ok(crate::peer::next_number(dir, held, identity)?.saturating_sub(1))
+    }
+
     fn void_joins(&mut self, _identity: &str, _peer_gen: u64) {
+        crate::peer::crash_point("forget-saved");
         self.fence();
     }
 
@@ -1738,14 +1785,12 @@ fn end_device(
         // Blocked without ever being a device: the record is only its floor.
         forget(shared, id, &identity_only(&identity))?;
     }
-    shared
-        .peers()
-        .locked(|held| {
-            // Which grant it is about is read from the host, not remembered.
-            shared.peers().settle_held(held)?;
-            held.intend_unpair(&identity, block, crate::peer::now_secs())
-        })
-        .map_err(|e| taken_error(shared, &pin, id, e))?;
+    let begun = shared.peers().locked(|held| {
+        // Which grant it is about is read from the host, not remembered.
+        shared.peers().settle_first(held)?;
+        held.intend_unpair(&identity, block, crate::peer::now_secs())
+    });
+    written_down(shared, &pin, id, begun)?;
     match finish_unpair(shared, pin, before.as_ref()) {
         Ok(_) => Ok(known),
         Err(e) => {
@@ -1756,6 +1801,26 @@ fn end_device(
                 "the device is removed, but not everything could be saved yet; Mousse finishes it at the next start or when you remove it again",
             ))
         }
+    }
+}
+
+/// Whether the removal of `pin` is written down after the save that
+/// answered `begun`. One that failed late is, and goes on: everything it
+/// ends must end now.
+fn written_down<R>(
+    shared: &Shared,
+    pin: &IdentityPublicKey,
+    id: &Value,
+    begun: Result<R, PeerStateError>,
+) -> Result<(), Value> {
+    match begun {
+        Err(PeerStateError::Unsettled(e)) if !cfg!(mousse_control = "failed-save-not-followed") => {
+            applog::line(format!("saving a removal failed late, going on: {e}"));
+            Ok(())
+        }
+        other => other
+            .map(|_| ())
+            .map_err(|e| taken_error(shared, pin, id, e)),
     }
 }
 
@@ -1862,7 +1927,7 @@ pub(super) fn forget(
         return Err(error(
             id,
             "store_failed",
-            "the device is forgotten, but records naming it could not be dropped yet; they stay blocked and are dropped later",
+            "the device is forgotten, but not everything could be saved yet; what still names it stays blocked and is dropped later",
         ));
     }
     Ok(json!({"re": id, "forgotten": before.is_some_and(|r| r.paired)}))
@@ -1881,18 +1946,16 @@ fn replace(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Result
     let Some(before) = before else {
         return Ok(json!({"re": id, "replaced": false}));
     };
-    shared
-        .peers()
-        .locked(|held| {
-            // What links `new` is read from the grants, not remembered.
-            shared.peers().settle_held(held)?;
-            held.replace(
-                &before.identity,
-                &hex(new.as_bytes()),
-                crate::peer::now_secs(),
-            )
-        })
-        .map_err(|e| taken_error(shared, &old, id, e))?;
+    let begun = shared.peers().locked(|held| {
+        // What links `new` is read from the grants, not remembered.
+        shared.peers().settle_first(held)?;
+        held.replace(
+            &before.identity,
+            &hex(new.as_bytes()),
+            crate::peer::now_secs(),
+        )
+    });
+    written_down(shared, &old, id, begun)?;
     match finish_unpair(shared, old, Some(&before)) {
         Ok(_) => Ok(json!({"re": id, "replaced": true})),
         Err(e) => {
