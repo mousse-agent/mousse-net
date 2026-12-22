@@ -169,11 +169,12 @@ fn a_connection_closed_meanwhile_grants_nothing() {
     assert_eq!(reply["error"], json!("no_conn"), "{reply}");
 }
 
-/// A's inbound connection from B, closed by an edit of B's grant and then
-/// by its removal, is refused while its entry is still there: no grant is
-/// answered or made, and the edited grant keeps its role.
+/// A's inbound connection from B still stands after an edit of B's grant: a
+/// request on it answers with that grant, whose role stays as edited. Once
+/// B's grant is removed it is closed and refused while its entry is still
+/// there: no grant is answered or made.
 #[test]
-fn an_inbound_connection_closed_by_an_edit_or_a_removal_grants_nothing() {
+fn an_inbound_connection_closed_by_a_removal_grants_nothing() {
     let mut p = paired_with("gcin", "owner", &down_held(), &[]);
     let b_identity = p.b.identity.clone();
     let grant = grants_of(&mut p.a, &b_identity)[0]["grant"].clone();
@@ -181,29 +182,14 @@ fn an_inbound_connection_closed_by_an_edit_or_a_removal_grants_nothing() {
         "grant.set_role",
         json!({"grant": grant, "expected_revision": 1, "role": "viewer"}),
     );
-    assert_closing(&add_connected(&mut p.a, p.a_conn, "owner"));
-    let grants = grants_of(&mut p.a, &b_identity);
-    assert_eq!(grants.len(), 1, "{grants:?}");
+    let kept = add_connected(&mut p.a, p.a_conn, "owner");
     assert_eq!(
-        (&grants[0]["role"], &grants[0]["revision"]),
-        (&json!("viewer"), &json!(2)),
-        "{grants:?}"
+        (&kept["grant"], &kept["role"]),
+        (&grant, &json!("viewer")),
+        "{kept}"
     );
-    // B comes back on a new path, and A removes B's grant.
-    let old = p.a_conn;
-    let again = p.a.wait("B's new path to A", WAIT, |st| {
-        st.messages
-            .iter()
-            .find(|m| {
-                m["ev"] == "conn.up"
-                    && m["dir"] == "in"
-                    && m["identity"] == b_identity.as_str()
-                    && m["conn"].as_u64() != Some(old)
-            })
-            .map(|m| m["conn"].as_u64().unwrap())
-    });
     p.a.call("grant.remove", json!({"grant": grant}));
-    assert_closing(&add_connected(&mut p.a, again, "owner"));
+    assert_closing(&add_connected(&mut p.a, p.a_conn, "owner"));
     assert!(grants_of(&mut p.a, &b_identity).is_empty());
 }
 
@@ -233,12 +219,8 @@ fn an_outbound_connection_the_peer_closed_grants_nothing() {
     let mut p = paired_with("gcga", "owner", &[], &down_held());
     let a_identity = p.a.identity.clone();
     let b_identity = p.b.identity.clone();
-    let grant = grants_of(&mut p.a, &b_identity)[0]["grant"].clone();
-    // A's edit closes its side of the path with GOAWAY.
-    p.a.call(
-        "grant.set_role",
-        json!({"grant": grant, "expected_revision": 1, "role": "viewer"}),
-    );
+    // A turns the way off, which closes its side of the path with GOAWAY.
+    set_ways(&mut p.a, &b_identity, &["relay"]);
     let a_conn = p.a_conn;
     p.a.event("conn.down", |m| m["conn"].as_u64() == Some(a_conn));
     // A's side is done; the GOAWAY reached B before A's pipe closed.

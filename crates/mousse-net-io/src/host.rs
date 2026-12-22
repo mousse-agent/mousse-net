@@ -370,9 +370,9 @@ pub enum RoleEditError {
     Unsettled(NetError),
 }
 
-/// A role edit made by [`Host::edit_role`] whose closed connections may
-/// still send what was queued before the edit.
-#[must_use = "finish() waits until nothing queued under the old role can leave"]
+/// A role edit made by [`Host::edit_role`]. If its save may not have
+/// landed, the connections it closed may still send what was queued before.
+#[must_use = "finish() waits for the connections it closed and tells the host's listeners"]
 pub struct RoleEditing {
     #[allow(clippy::type_complexity)]
     result: Result<(Grant, bool, Option<HostEvent>), RoleEditError>,
@@ -3319,21 +3319,20 @@ where
     /// changed; the same role at the current revision changes nothing.
     ///
     /// The check, the save and admission run under one lock. The edit is
-    /// saved before it takes effect: only after the save works are the
-    /// grant's connections closed with `CANCELLED`
-    /// ([`HostEvent::ChannelsClosed`]) and [`HostEvent::RoleChanged`]
-    /// sent. A save that failed with the old table in place changes
-    /// nothing. A save whose outcome is unknown keeps the edit in memory,
-    /// closes the grant's connections and serves the grant under neither
+    /// saved before it takes effect, and then [`HostEvent::RoleChanged`] is
+    /// sent. The grant's connections stay, with every stream on them: they
+    /// are live under the grant, and [`Host::grant_of`] gives its role as
+    /// it is at each call. A save that failed with the old table in place
+    /// changes nothing. A save whose outcome is unknown keeps the edit in
+    /// memory, closes the grant's connections with `CANCELLED`
+    /// ([`HostEvent::ChannelsClosed`]) and serves the grant under neither
     /// role until the stored table is read back or saved again; the caller
     /// is told [`RoleEditError::Unsettled`], never that the edit is done.
     /// A grant waiting so is saved again first on the next edit.
     ///
-    /// Before it returns, every connection the edit closed has dropped
-    /// what was queued on it: nothing queued under the old role (a
-    /// `mousse-grants` list, say) is sent after the caller hears the
-    /// result. While the admission fence is set (a removal failed to
-    /// save) nothing is edited: [`RoleEditError::Paused`].
+    /// Before it returns, every connection such an edit closed has dropped
+    /// what was queued on it. While the admission fence is set (a removal
+    /// failed to save) nothing is edited: [`RoleEditError::Paused`].
     pub async fn set_role(
         &self,
         grant: GrantId,
@@ -3345,9 +3344,9 @@ where
             .await
     }
 
-    /// [`Host::set_role`] in two steps, for a caller that cuts paths of its
-    /// own between them: this one commits (or not) and closes the
-    /// connections, [`RoleEditing::finish`] waits for their fences and
+    /// [`Host::set_role`] in two steps, for a caller that has something of
+    /// its own to end between them: this one commits (or not),
+    /// [`RoleEditing::finish`] waits for the fences of what it closed and
     /// gives the result. [`RoleEditing::outcome`] reads it before.
     pub fn edit_role(&self, grant: GrantId, expected_revision: u64, role: Role) -> RoleEditing {
         let mut fences = Vec::new();
@@ -3398,21 +3397,20 @@ where
         if !edit.changed {
             return Ok((current(&inner.grants)?, false, None));
         }
-        let events = edit.events;
         let saved = match &inner.store {
             Some(store) => store.save_checked(&table),
             None => Ok(()),
         };
-        let closed: Vec<ConnectionId> = events
-            .iter()
-            .flat_map(|GrantEvent::CloseChannels { channels, .. }| channels.iter().copied())
-            .collect();
         match saved {
             Ok(()) => {
                 inner.grants = table;
                 inner.unsaved = false;
-                inner.apply_grant_events(events);
-                inner.fence_conns(&closed, fences);
+                // Must-fail control (tests only): the edit closes the
+                // device's connections, with every call on them.
+                if cfg!(mousse_control = "role-edit-cuts-calls") {
+                    let events = inner.grants.cut(grant);
+                    inner.apply_grant_events(events);
+                }
                 inner.bump_grants();
                 // The whole table is on disk: earlier unsettled edits too.
                 inner.settle_roles();
@@ -3438,6 +3436,11 @@ where
                 inner.grants = table;
                 inner.unsaved = true;
                 inner.suspended.insert(grant);
+                let events = inner.grants.cut(grant);
+                let closed: Vec<ConnectionId> = events
+                    .iter()
+                    .flat_map(|GrantEvent::CloseChannels { channels, .. }| channels.iter().copied())
+                    .collect();
                 inner.apply_grant_events(events);
                 let bound: Vec<ConnectionId> = inner
                     .gates
@@ -4342,6 +4345,7 @@ mod tests {
             linked: [removed].into(),
             ..links
         });
+        // Control `one-way-off-ends-link`.
         assert_eq!(told(&removed), None);
     }
 
@@ -5415,21 +5419,28 @@ mod tests {
     }
 
     /// A role edit is saved, then takes effect in place: same grant id,
-    /// revision 2, its connection closed with `CANCELLED` (not
-    /// `GRANT_REVOKED`), and a restart keeps it.
+    /// revision 2, on the connection that is open, whose streams go on, and
+    /// a restart keeps it. Control `role-edit-cuts-calls`.
     #[tokio::test]
-    async fn a_role_edit_is_saved_kept_in_place_and_closes_with_cancelled() {
+    async fn a_role_edit_is_saved_and_keeps_the_grant_and_its_connection() {
         let dir = fresh_dir("role-edit");
         let (host, mut events) = host_in(Some(dir.clone()));
         let (caller, id, hosted, dialled) = connected(&host).await;
+        let call = dialled
+            .open_stream(PriorityClass::Interactive, "terminal")
+            .await
+            .unwrap();
+        call.writer.write(b"before").await.unwrap();
+        let mut served = within("the call", hosted.accept_stream()).await.unwrap();
+        assert_eq!(served.reader.read().await.unwrap().unwrap(), b"before");
         let (now, changed) = host.set_role(id, 1, role("viewer")).await.unwrap();
         assert!(changed);
         assert_eq!((now.id, now.role.as_str(), now.revision), (id, "viewer", 2));
-        assert_eq!(
-            within("closed", dialled.closed()).await,
-            CloseReason::Peer(ErrorCode::Cancelled)
-        );
-        drop(hosted);
+        assert_eq!(host.grant_of(hosted.id()).as_ref(), Some(&now));
+        call.writer.write(b"after").await.unwrap();
+        let after = within("after the edit", served.reader.read()).await;
+        assert_eq!(after.unwrap().unwrap(), b"after");
+        assert!(!hosted.is_closing() && !dialled.is_closing());
         assert_eq!(
             next_role_event(&mut events).await,
             HostEvent::RoleChanged {

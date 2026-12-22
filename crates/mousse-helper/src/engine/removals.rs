@@ -2,13 +2,16 @@
 //!
 //! **Host side.** To every caller whose grant has role `owner`, on wire
 //! minor 2, the host opens `mousse-grants` once the caller has opened a
-//! stream, and sends its grant list then and on every change. A caller's
+//! stream, and sends its grant list then and on every change. The list
+//! follows the role on a connection that stays: it ends when the grant is
+//! no owner's any more, and starts again once it is. A caller's
 //! `mousse-removal` carries one signed removal; the host decides it under
 //! its admission lock ([`crate::revoke::Removal::apply_signed`]) and
 //! answers `{1: removal id, 2: result}`.
 //!
 //! **Admin side.** The admin device's hosts are the peers whose `PAIRED`
-//! gave it role `owner`. It keeps each host's last grant list. When the user
+//! gave it role `owner`, or that sent it a grant list since, which a host
+//! does only for an owner. It keeps each host's last grant list. When the user
 //! removes device X, a removal is signed for each host whose last list named
 //! a grant for X, naming that grant id, and only for hosts the user
 //! confirmed. A host whose list did not name X gets nothing ("Not known on
@@ -17,23 +20,24 @@
 //! until the host answers, or by mail (Part D.3), until
 //! `MOUSSE_NET_REMOVAL_MAX_AGE_SECS` passes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard, Weak};
 
-use mousse_net_core::grants::GrantId;
+use mousse_net_core::grants::{GrantId, Role};
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::PriorityClass;
 use mousse_net_core::removal::{
     GrantList, Removal as RemovalRecord, RemovalAnswer, RemovalId, RemovalResult, SignedRemoval,
     GRANTS_LABEL, REMOVAL_LABEL,
 };
-use mousse_net_core::ErrorCode;
+use mousse_net_core::{ConnectionId, ErrorCode};
+use mousse_net_io::peer_state::PeerStateError;
 use mousse_net_io::rng::random_bytes;
 use mousse_net_io::store::{hex, identity_from_hex, short_id, unhex, write_atomic};
-use mousse_net_io::{Connection, MuxStream};
+use mousse_net_io::{Connection, MuxStream, StreamWriter};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -85,10 +89,20 @@ fn gets_grant_list(engine: &Engine, conn: &Connection) -> bool {
     engine.is_owner_conn(conn)
 }
 
+/// The grant list sent to one caller.
+pub(super) struct ListStream {
+    /// Held weakly: the list never keeps the connection open.
+    conn: Weak<Connection>,
+    writer: StreamWriter,
+    /// Not ended here yet.
+    open: bool,
+}
+
 /// Send this host's grant list on `mousse-grants` to the caller of the
 /// inbound connection `conn`, once `opened` says the caller has opened a
-/// stream, and again on every change, while the caller's grant has role
-/// `owner` and the connection lasts.
+/// stream, and again on every change, for as long as the caller's grant has
+/// role `owner`: a role edit that takes it away ends the stream, one that
+/// gives it opens a new one. Ends with the connection (`opened` closes).
 pub async fn publish_grants(
     engine: Arc<Engine>,
     conn: Arc<Connection>,
@@ -97,40 +111,117 @@ pub async fn publish_grants(
     if opened.wait_for(|o| *o).await.is_err() {
         return;
     }
-    if !gets_grant_list(&engine, &conn) {
-        return;
+    let id = conn.id();
+    let weak = Arc::downgrade(&conn);
+    drop(conn);
+    let over = async { while opened.changed().await.is_ok() {} };
+    tokio::select! {
+        () = follow_role(&engine, id, &weak) => {}
+        () = over => {}
     }
+    engine.lists().remove(&id);
+}
+
+/// Keep `conn`'s caller on the grant list while it is an owner.
+async fn follow_role(engine: &Engine, id: ConnectionId, conn: &Weak<Connection>) {
     let mut changes = engine.host.grants_changed();
-    let stream = match conn
-        .open_stream(PriorityClass::Interactive, GRANTS_LABEL)
-        .await
-    {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    // Held weakly from here: the stream never keeps the connection open.
-    let conn = Arc::downgrade(&conn);
-    let (_reader, writer) = stream.split();
     loop {
         changes.borrow_and_update();
-        // A demotion closes the connection with `CANCELLED` under the host
-        // lock (which drops what was queued on it), and the edit is
-        // answered only once nothing queued can leave, so a list written
-        // after this check passed cannot reach a demoted caller; a change
-        // seen here ends the stream.
-        let owner = conn.upgrade().is_some_and(|c| gets_grant_list(&engine, &c));
-        if !owner {
-            writer.reset(ErrorCode::Cancelled);
+        let Some(live) = conn.upgrade() else { return };
+        if gets_grant_list(engine, &live) {
+            let Ok(stream) = live
+                .open_stream(PriorityClass::Interactive, GRANTS_LABEL)
+                .await
+            else {
+                return;
+            };
+            drop(live);
+            if !send_lists(engine, id, conn, stream, &mut changes).await {
+                return;
+            }
+            continue;
+        }
+        drop(live);
+        // Must-fail control (tests only): a device made an owner gets the
+        // list only on its next connection.
+        if cfg!(mousse_control = "widened-owner-waits") || changes.changed().await.is_err() {
             return;
+        }
+    }
+}
+
+/// Send the grant list on `stream` now and on every change. `true`: a role
+/// edit ended it, and another may bring it back on this connection.
+async fn send_lists(
+    engine: &Engine,
+    id: ConnectionId,
+    conn: &Weak<Connection>,
+    stream: MuxStream,
+    changes: &mut tokio::sync::watch::Receiver<u64>,
+) -> bool {
+    let (_reader, writer) = stream.split();
+    let list = ListStream {
+        conn: conn.clone(),
+        writer: writer.clone(),
+        open: true,
+    };
+    engine.lists().insert(id, list);
+    let ended = || engine.lists().get(&id).is_none_or(|l| !l.open);
+    loop {
+        changes.borrow_and_update();
+        // An edit after this check resets the stream before it is answered
+        // ([`Engine::end_grant_lists`]), which drops a list written here.
+        engine.end_grant_lists();
+        if ended() {
+            return true;
         }
         let list = GrantList::of(engine.host.grants().iter());
         if stream::write(&writer, &list.encode()).await.is_err() {
-            return;
+            return ended();
         }
         tokio::select! {
-            changed = changes.changed() => if changed.is_err() { return },
-            () = writer.closing() => return,
+            changed = changes.changed() => if changed.is_err() { return false },
+            () = writer.closing() => return false,
         }
+    }
+}
+
+/// Wait until nothing queued on a list [`Engine::end_grant_lists`] ended
+/// can leave any more. A connection that does not even take the frame it is
+/// writing is closed: what it holds would go out later.
+pub async fn lists_drained(conns: Vec<Arc<Connection>>) {
+    let wait = ms(crate::limits::get().net.io().close_linger_ms());
+    for conn in conns {
+        if tokio::time::timeout(wait, conn.fence()).await.is_err() {
+            conn.close(ErrorCode::Cancelled);
+            conn.fence().await;
+        }
+    }
+}
+
+impl Engine {
+    pub(super) fn lists(&self) -> MutexGuard<'_, HashMap<ConnectionId, ListStream>> {
+        self.grant_lists.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// End the grant list of every caller that is no owner now, dropping
+    /// what was queued on it: a role edit calls this before it is answered.
+    /// Returns their connections, for [`lists_drained`].
+    pub fn end_grant_lists(&self) -> Vec<Arc<Connection>> {
+        let mut conns = Vec::new();
+        for list in self.lists().values_mut() {
+            let Some(conn) = list.conn.upgrade() else {
+                continue;
+            };
+            if gets_grant_list(self, &conn) {
+                continue;
+            }
+            if std::mem::take(&mut list.open) {
+                list.writer.reset(ErrorCode::Cancelled);
+            }
+            conns.push(conn);
+        }
+        conns
     }
 }
 
@@ -406,12 +497,42 @@ impl Engine {
             .collect()
     }
 
-    /// A grant list from `host` arrived on `mousse-grants`. Kept only if
-    /// `host` gave this device role `owner`. Asks the app again for any
+    /// Whether this device keeps the grant list `host` sent: they are
+    /// paired. A host sends its list only to an owner, so one that gave
+    /// this device another role when they paired has made it an owner
+    /// since, and is noted as that.
+    fn keeps_list(&self, host: &IdentityPublicKey) -> bool {
+        if self.owner_hosts().iter().any(|(h, _)| h == host) {
+            return true;
+        }
+        // Must-fail control (tests only): the role given at the pairing
+        // counts for good.
+        if cfg!(mousse_control = "widened-list-dropped") {
+            return false;
+        }
+        let noted: Result<bool, PeerStateError> = self.peers.locked(|held| {
+            let host = hex(host.as_bytes());
+            if !held.get(&host)?.is_some_and(|p| p.paired && p.is_listed()) {
+                return Ok(false);
+            }
+            held.edit(&host, |record| {
+                record.role = Some(Role::OWNER.into());
+                Ok(())
+            })?;
+            Ok(true)
+        });
+        noted.unwrap_or_else(|e| {
+            applog::line(format!("a grant list was not kept: {e}"));
+            false
+        })
+    }
+
+    /// A grant list from `host` arrived on `mousse-grants`
+    /// ([`Engine::keeps_list`]). Asks the app again for any
     /// removal the user made while this host's list did not name the
     /// device.
     pub fn on_grant_list(self: &Arc<Self>, host: &IdentityPublicKey, list: &GrantList) {
-        if !self.owner_hosts().iter().any(|(h, _)| h == host) {
+        if !self.keeps_list(host) {
             return;
         }
         let _admin = self.admin_lock.lock().unwrap_or_else(|e| e.into_inner());

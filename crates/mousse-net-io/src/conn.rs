@@ -1347,10 +1347,12 @@ impl Connection {
         (!self.is_closing()).then_some(LivePermit { _gate: gate })
     }
 
-    /// Wait until nothing queued on this connection before the call can
-    /// still be sent. Call it after [`Connection::close`]: it returns once
-    /// the close dropped the queue and the frame being written, if any,
-    /// went out (or the connection ended).
+    /// Wait until nothing dropped from this connection's queue before the
+    /// call can still be sent. Call it after [`Connection::close`], which
+    /// drops everything, or [`StreamWriter::reset`], which drops what was
+    /// queued on that stream: it returns once the frame being written, if
+    /// any, went out (or the connection ended). On a connection that stays
+    /// open that takes as long as the pipe takes to accept the frame.
     pub async fn fence(&self) {
         let (tx, rx) = oneshot::channel();
         if self.cmd.send(Cmd::Fence(tx)).is_ok() {
@@ -1651,9 +1653,10 @@ impl Driver {
                 give_up = Some(Instant::now() + self.limits.close_linger);
             }
             // The writer asks again only after its last frame went out, and
-            // a closing mux has dropped its queue: nothing from before can
-            // leave any more.
-            if slot.is_some() && self.mux.is_closing() {
+            // what was dropped before the fence was asked for (a stream
+            // reset, everything on a close) is not in the queue any more:
+            // none of it can leave now.
+            if slot.is_some() {
                 for fence in self.fences.drain(..) {
                     let _ = fence.send(());
                 }
@@ -3363,6 +3366,57 @@ mod tests {
             .await
         );
         assert_eq!(data_of(&peer.frames[from..]), [b"held".as_slice()]);
+    }
+
+    /// A fence asked for after a stream's reset, on a connection that
+    /// stays: it waits for the frame being written, nothing more of that
+    /// stream leaves, and the other streams go on. Control
+    /// `role-edit-unfenced`.
+    #[tokio::test]
+    async fn a_fence_after_a_reset_waits_for_the_frame_in_flight_and_the_connection_stays() {
+        let (conn, mut peer, valve, _clock) = connected(3_600).await;
+        let open = |label| conn.open_stream(PriorityClass::Interactive, label);
+        let ended = open("mousse-grants").await.unwrap();
+        let stays = open("terminal").await.unwrap();
+        for stream in [&ended, &stays] {
+            stream.writer.write(b"open").await.unwrap();
+        }
+        let opened = |peer: &Peer| data_of(&peer.frames).len() == 2;
+        while !opened(&peer) {
+            let got = within(
+                "the opens",
+                peer.read_until(|f| matches!(f, Frame::Data { .. })),
+            );
+            assert!(got.await);
+        }
+
+        valve.close();
+        ended.writer.write(b"held").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        ended.writer.write(b"queued").await.unwrap();
+        stays.writer.write(b"other").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        ended.writer.reset(ErrorCode::Cancelled);
+        let fence = conn.fence();
+        tokio::pin!(fence);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut fence)
+                .await
+                .is_err(),
+            "the fence was answered while a frame was still held"
+        );
+        let from = peer.frames.len();
+        valve.open();
+        within("the fence", fence).await;
+        stays.writer.write(b"last").await.unwrap();
+        let last = |f: &Frame| matches!(f, Frame::Data { payload, .. } if payload == b"last");
+        assert!(within("the other stream", peer.read_until(last)).await);
+        assert_eq!(
+            data_of(&peer.frames[from..]),
+            [b"held".as_slice(), b"other", b"last"]
+        );
+        assert!(!conn.is_closing());
     }
 
     /// The peer's `GOAWAY` makes the handle read closing: nobody here

@@ -9,14 +9,14 @@ pub mod mailbox;
 pub mod removals;
 pub mod stream;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use mousse_net_core::grants::Role;
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::removal::{GRANTS_LABEL, REMOVAL_LABEL};
-use mousse_net_core::ErrorCode;
+use mousse_net_core::{ConnectionId, ErrorCode};
 use mousse_net_io::{Clock, Connection, Host, MuxStream, SharedSigner};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch, Notify};
@@ -46,6 +46,8 @@ pub struct Engine {
     /// Outbound connections, held weakly: the engine never keeps a
     /// connection open that the app let go of.
     outbound: Mutex<Vec<Weak<Connection>>>,
+    /// The grant list each caller of this host gets.
+    grant_lists: Mutex<HashMap<ConnectionId, removals::ListStream>>,
     /// Wakes the mailbox task early (a new removal to deposit).
     mail_wake: Notify,
     /// The Plus client, when `MOUSSE_NET_PLUS_URL` is set.
@@ -96,6 +98,7 @@ impl Engine {
             admin_lock: Mutex::new(()),
             delivering: Mutex::new(HashSet::new()),
             outbound: Mutex::new(Vec::new()),
+            grant_lists: Mutex::new(HashMap::new()),
             mail_wake: Notify::new(),
             plus: OnceLock::new(),
             plus_started: OnceLock::new(),

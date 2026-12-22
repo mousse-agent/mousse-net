@@ -1603,7 +1603,8 @@ invitation made; self-hosted keys added only by an authorized key."
 
 On wire minor 2 the host opens `mousse-grants` to every caller whose grant
 has role `owner`, and sends `{1: [{1: identity key (65), 2: grant id
-(uint), 3: role, 4: name}]}` at connection start and on every change.
+(uint), 3: role, 4: name}]}` at connection start and on every change. An
+edit of the caller's role ends or starts it on the open connection.
 Grant ids are the host's local ids, never reused (wire.md §7), so a grant
 id names one pairing. A grant that replaces another (a new pairing of the
 same device) takes a new id; E-L4 adds that sentence to wire.md §7, which

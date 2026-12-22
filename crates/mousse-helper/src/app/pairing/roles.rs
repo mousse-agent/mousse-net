@@ -9,7 +9,8 @@ use mousse_net_core::grants::{Grant, GrantId, Role};
 use mousse_net_io::RoleEditError;
 use serde_json::{json, Map, Value};
 
-use super::super::{cut_role, error, Shared};
+use super::super::{cut_unsettled, error, reset_unserved, Shared};
+use crate::engine::removals::lists_drained;
 
 /// The fields `grant.set_role` takes.
 const SET_ROLE_FIELDS: [&str; 5] = ["op", "id", "grant", "expected_revision", "role"];
@@ -27,9 +28,12 @@ pub(super) fn optional_role(map: &Map<String, Value>) -> Result<Option<Role>, St
 }
 
 /// `grant.set_role {grant, expected_revision, role}` → `{grant, role,
-/// revision, changed}`. `None`: the reply comes later, once every
-/// connection the edit closed has dropped what was queued on it under the
-/// old role.
+/// revision, changed}`. The device's connections and the app's calls stay:
+/// the app checks what a device may do at every call. What this helper
+/// itself gives an owner follows the new role before the reply: the grant
+/// list ends here, and signed removals and a new list read the grant as it
+/// is. `None`: the reply comes later, once nothing queued under the old role
+/// can reach the device.
 pub(super) fn set_role(
     shared: &Arc<Shared>,
     id: &Value,
@@ -66,21 +70,26 @@ pub(super) fn set_role(
         .into_iter()
         .find(|g| g.id == GrantId(grant))
         .map(|g| g.identity);
-    // The host commits and closes its connections under the old role;
-    // this channel cuts its own at once, before any of them is waited on.
     let editing = shared.host.edit_role(GrantId(grant), expected, role);
-    let cut = match editing.outcome() {
-        Ok((now, true)) => cut_role(shared, &now.identity, GrantId(grant)),
-        Err(RoleEditError::Unsettled(_)) => match &identity {
-            // The grant is served under neither role now: cut what this
-            // channel serves under it too.
-            Some(identity) => cut_role(shared, identity, GrantId(grant)),
-            None => Vec::new(),
-        },
-        _ => Vec::new(),
-    };
+    let (mut lists, mut cut) = (Vec::new(), Vec::new());
+    match editing.outcome() {
+        Ok((_, true)) => {
+            lists = shared.engine.end_grant_lists();
+            // An app that takes only owners' calls gets no more of these.
+            reset_unserved(shared);
+        }
+        // The grant is served under neither role now: the host closed its
+        // connections, and what this channel serves under it goes too.
+        Err(RoleEditError::Unsettled(_)) => {
+            if let Some(identity) = &identity {
+                cut = cut_unsettled(shared, identity, GrantId(grant));
+            }
+        }
+        _ => {}
+    }
     let (shared, id) = (shared.clone(), id.clone());
     tokio::spawn(async move {
+        lists_drained(lists).await;
         let result = editing.finish().await;
         for conn in cut {
             conn.fence().await;

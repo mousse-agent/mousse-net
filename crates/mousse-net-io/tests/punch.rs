@@ -85,19 +85,6 @@ struct Setup {
     relayed: Connection,
     host_punch: Arc<Puncher>,
     caller_punch: Arc<Puncher>,
-    addr: SocketAddr,
-}
-
-impl Setup {
-    /// A new "relayed" connection to the host.
-    async fn redial(&self) -> Connection {
-        let pipe = tokio::net::TcpStream::connect(self.addr).await.unwrap();
-        let conn = within("relayed dial", self.caller.dial(pipe, self.host.identity()))
-            .await
-            .unwrap();
-        conn.hello_minor().await;
-        conn
-    }
 }
 
 async fn setup() -> Setup {
@@ -144,7 +131,6 @@ async fn setup_with(make: impl Fn(Arc<dyn mousse_net_io::Clock>) -> Arc<Puncher>
         relayed,
         host_punch,
         caller_punch,
-        addr,
     }
 }
 
@@ -364,11 +350,10 @@ async fn a_non_owner_grant_with_quic_way_punches() {
     s.host
         .host
         .set_peer_ways(&grant.identity, Some(WaySet::ALL));
-    let relayed = s.redial().await;
     let (conn, _reached) = within(
         "punch",
         s.caller_punch
-            .punch(&s.caller, &relayed, s.host.identity(), || Ok(())),
+            .punch(&s.caller, &s.relayed, s.host.identity(), || Ok(())),
     )
     .await
     .unwrap();

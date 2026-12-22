@@ -365,8 +365,9 @@ pub enum GrantEvent {
         /// The channels it had authorized.
         channels: Vec<ConnectionId>,
         /// [`ErrorCode::GrantRevoked`] when the grant is gone;
-        /// [`ErrorCode::Cancelled`] when its role was edited in place and
-        /// the channels must authorize again under the new role;
+        /// [`ErrorCode::Cancelled`] when it is not known which role a role
+        /// edit left on disk, so it is served under neither
+        /// ([`GrantTable::cut`]);
         /// [`ErrorCode::RouteNotAllowed`] when its ways were edited and
         /// these channels' way is no longer one of them.
         code: ErrorCode,
@@ -383,8 +384,6 @@ pub struct RoleEdit {
     /// Whether the role changed. `false`: the grant already had that role
     /// at the expected revision, and nothing happened.
     pub changed: bool,
-    /// The channels to close (with `CANCELLED`) because the role changed.
-    pub events: Vec<GrantEvent>,
 }
 
 /// Why a grant-table operation was refused.
@@ -799,9 +798,9 @@ impl GrantTable {
     /// Edit a live grant's role in place, if its revision is still
     /// `expected_revision`. Everything else about the grant stays: its id,
     /// identity, name, receipt, authorizing owner and times (and what the
-    /// I/O layer keeps with it). A change raises the revision by one,
-    /// unbinds the grant's channels and asks for them to close with
-    /// `CANCELLED`: they were authorized under the old role.
+    /// I/O layer keeps with it). A change raises the revision by one.
+    /// The grant's channels stay bound to it: they are live under the
+    /// grant, and whatever a role gives is checked when it is used.
     ///
     /// The same role at the expected revision changes nothing
     /// (`changed: false`). Another revision is
@@ -852,7 +851,6 @@ impl GrantTable {
                 role,
                 revision: grant.revision,
                 changed: false,
-                events: Vec::new(),
             });
         }
         let revision = grant
@@ -873,13 +871,18 @@ impl GrantTable {
                 let_in.role = role.clone();
             }
         }
-        let events = self.unbind_where(id, ErrorCode::Cancelled, |_| true);
         Ok(RoleEdit {
             role,
             revision,
             changed: true,
-            events,
         })
+    }
+
+    /// Unbind every channel of grant `id`, and ask for them to close with
+    /// `CANCELLED`: the grant is there, and served under no role until it
+    /// is known which one is on disk.
+    pub fn cut(&mut self, id: GrantId) -> Vec<GrantEvent> {
+        self.unbind_where(id, ErrorCode::Cancelled, |_| true)
     }
 
     /// The ways a new grant gives `identity`, which comes with `ways`. A
@@ -1982,8 +1985,10 @@ mod tests {
         Role::new(name).unwrap()
     }
 
+    /// Only [`GrantTable::cut`] closes a grant's channels; an edit of its
+    /// role leaves them bound.
     #[test]
-    fn a_role_edit_keeps_the_grant_and_closes_its_channels_with_cancelled() {
+    fn a_role_edit_keeps_the_grant_and_its_channels() {
         let mut t = GrantTable::new();
         let mut new = new_grant(1, None);
         new.enrolled_by = Some(InvitationId([7; 16]));
@@ -1997,14 +2002,6 @@ mod tests {
         let edit = t.set_role(a, 1, role("viewer"), UnixTime(1_500)).unwrap();
         assert!(edit.changed);
         assert_eq!(edit.revision, 2);
-        assert_eq!(
-            edit.events,
-            vec![GrantEvent::CloseChannels {
-                grant: a,
-                channels: vec![ConnectionId(10)],
-                code: ErrorCode::Cancelled
-            }]
-        );
         let after = t.get(a).cloned().unwrap();
         assert_eq!(
             after,
@@ -2014,6 +2011,15 @@ mod tests {
                 ..before
             },
             "only the role and the revision change"
+        );
+        assert_eq!(t.binding(ConnectionId(10)), Some(a));
+        assert_eq!(
+            t.cut(a),
+            vec![GrantEvent::CloseChannels {
+                grant: a,
+                channels: vec![ConnectionId(10)],
+                code: ErrorCode::Cancelled
+            }]
         );
         assert_eq!(t.binding(ConnectionId(10)), None);
         assert_eq!(t.binding(ConnectionId(11)), Some(b));
@@ -2048,7 +2054,6 @@ mod tests {
         let edit = t.set_role(a, 1, Role::owner(), NOW).unwrap();
         assert!(!edit.changed);
         assert_eq!(edit.revision, 1);
-        assert!(edit.events.is_empty());
         assert_eq!(t.binding(ConnectionId(10)), Some(a));
     }
 
@@ -2719,17 +2724,18 @@ mod account_tests {
         assert_eq!(closed(&events), vec![(local, vec![ConnectionId(4)])]);
         assert_eq!(t.live_account(&phone, NOW), Some(&account));
         t.bind(ConnectionId(6), again, Way::Tunnel, NOW).unwrap();
-        // A role edit of one leaves the other's connections.
+        // A role edit of one is that one's alone, and closes nothing.
         let edit = t
             .set_role(again, 1, Role::new("client").unwrap(), NOW)
             .unwrap();
-        assert_eq!(closed(&edit.events), vec![(again, vec![ConnectionId(6)])]);
-        t.bind(ConnectionId(7), again, Way::Tunnel, NOW).unwrap();
+        assert!(edit.changed);
+        assert_eq!(t.binding(ConnectionId(6)), Some(again));
+        assert_eq!(t.live_account(&phone, NOW), Some(&account));
         // The phone leaves the account: only the account's connection
         // closes.
         let events = t.sync_account(&list(&[&w.me], 2), &me, NOW);
         assert_eq!(closed(&events), vec![(account.id, vec![ConnectionId(5)])]);
-        assert_eq!(t.binding(ConnectionId(7)), Some(again));
+        assert_eq!(t.binding(ConnectionId(6)), Some(again));
         assert!(t.live_account(&phone, NOW).is_none());
         // Allowed again, then the pairing ends: the account's grant answers
         // for the device.
@@ -2739,7 +2745,7 @@ mod account_tests {
         let account = t.live_account(&phone, NOW).unwrap().id;
         t.bind(ConnectionId(8), account, Way::Lan, NOW).unwrap();
         let events = t.remove(again);
-        assert_eq!(closed(&events), vec![(again, vec![ConnectionId(7)])]);
+        assert_eq!(closed(&events), vec![(again, vec![ConnectionId(6)])]);
         assert_eq!(t.live_grant(&phone, NOW).unwrap().id, account);
         // A block ends both at once.
         let (last, _) = t.add(local_phone(&w, WaySet::ALL), NOW).unwrap();

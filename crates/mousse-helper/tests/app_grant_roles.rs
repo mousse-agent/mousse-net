@@ -1,7 +1,8 @@
 //! Grant roles on the app channel (`docs/pairing-flow-design.md` §8):
 //! choosing the role at invitation, approval and `grant.add`, editing it in
-//! place with `grant.set_role`, cutting what was served under the old role,
-//! and serving a role other than `owner` only to an app that opted in.
+//! place with `grant.set_role` while the connection and the calls on it go
+//! on, what follows the role at once, and serving a role other than `owner`
+//! only to an app that opted in.
 //! The check cell `pairing-roles.grant-roles` runs this file.
 //!
 //! A is the host; B (and C) joined it.
@@ -98,15 +99,41 @@ fn grant_of(app: &mut App, identity: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// The `n`th (from 0) outbound connection `app` announced to `identity`.
-fn outbound(app: &App, identity: &str, n: usize) -> u64 {
-    app.wait("an outbound conn.up", WAIT, |st| {
-        st.messages
-            .iter()
-            .filter(|m| m["ev"] == "conn.up" && m["dir"] == "out" && m["identity"] == identity)
-            .nth(n)
-            .map(|m| m["conn"].as_u64().unwrap())
-    })
+/// `app`'s connections stood since it paired: `n` came up, none went down,
+/// and no call was reset.
+fn assert_undisturbed(app: &App, n: usize) {
+    assert_eq!(app.events("conn.up").len(), n, "a connection came up");
+    for ev in ["conn.down", "stream.reset"] {
+        assert_eq!(app.events(ev), Vec::<Value>::new());
+    }
+}
+
+/// `grant.set_role` of `identity`'s grant on `app`, from what it is now.
+fn set_role(app: &mut App, identity: &str, role: &str) {
+    let g = grant_of(app, identity);
+    let edited = app.call(
+        "grant.set_role",
+        json!({"grant": g["grant"], "expected_revision": g["revision"], "role": role}),
+    );
+    let revision = g["revision"].as_u64().unwrap() + 1;
+    assert_eq!(
+        edited,
+        json!({"re": edited["re"], "grant": g["grant"], "role": role, "revision": revision, "changed": true})
+    );
+    let changed = app.event("grant.role_changed", |m| {
+        m["grant"] == g["grant"] && m["revision"] == revision
+    });
+    assert_eq!(changed["role"], role);
+}
+
+/// `bytes` more on the call `from` opened as `sent` reach `to`'s end `got`.
+fn carries(from: &App, sent: u32, to: &App, got: u32, bytes: &[u8]) {
+    let before = to.st().rx.get(&got).map_or(0, |rx| rx.bytes.len());
+    from.send(sent, bytes, false);
+    to.wait("the call's bytes", WAIT, |st| {
+        let rx = st.rx.get(&got)?;
+        (rx.bytes.get(before..)? == bytes).then_some(())
+    });
 }
 
 /// The `stream.incoming` on `app` for its `n`th stream on `conn`.
@@ -269,48 +296,61 @@ fn grant_add_takes_a_role_and_never_changes_an_existing_grant() {
     assert_eq!(bad["error"], "bad_request", "{bad}");
 }
 
-/// An edit keeps the grant and closes its connection with `CANCELLED`;
-/// a removal beside it still closes with `GRANT_REVOKED`.
+/// A call is open in each direction on one connection, and each side edits
+/// what it gives the other, from owner to work and back. The connection
+/// stays the same one and both calls go on carrying bytes, on both sides.
+/// Only a removal ends them. Control `role-edit-cuts-calls`.
 #[test]
-fn a_role_edit_cancels_where_a_removal_revokes() {
-    let (_ae, mut a, _be, mut b) = started("grre");
-    let pb = pair_as(&mut a, &mut b, None, None);
-    let (_ce, mut c) = {
-        let end = Endpoint::init("grrec");
-        let mut app = end.app("peerC", &[]);
-        app.hello();
-        (end, app)
-    };
-    let pc = pair_as(&mut a, &mut c, None, None);
-    let grant_b = grant_of(&mut a, &b.identity)["grant"].clone();
-    let grant_c = grant_of(&mut a, &c.identity)["grant"].clone();
+fn a_role_edit_keeps_the_connection_and_the_calls_both_ways() {
+    let (_ae, mut a, be, b) = started("grre");
+    drop(b);
+    let mut b = be.app("peerB", &[]);
+    hello_roles(&mut b);
+    let p = pair_as(&mut a, &mut b, None, None);
+    b.call(
+        "grant.add",
+        json!({"identity": a.identity, "name": "hostA"}),
+    );
+    let from_b = b.open(p.b_conn, "mousse.rpc", "interactive");
+    let at_a = a.incoming(p.a_conn, 0);
+    a.accept(at_a);
+    a.credit(at_a, 1 << 18);
+    let from_a = a.open(p.a_conn, "mousse.rpc", "interactive");
+    let at_b = b.incoming(p.b_conn, 0);
+    b.accept(at_b);
+    b.credit(at_b, 1 << 18);
+    let ups = (a.events("conn.up").len(), b.events("conn.up").len());
+    let (a_identity, b_identity) = (a.identity.clone(), b.identity.clone());
 
-    let edited = a.call(
-        "grant.set_role",
-        json!({"grant": grant_b, "expected_revision": 1, "role": "member"}),
-    );
-    assert_eq!(
-        edited,
-        json!({"re": edited["re"], "grant": grant_b, "role": "member", "revision": 2, "changed": true})
-    );
-    let changed = a.event("grant.role_changed", |m| m["grant"] == grant_b);
-    assert_eq!(
-        (&changed["role"], &changed["revision"]),
-        (&json!("member"), &json!(2))
-    );
-    let down = a.event("conn.down", |m| m["conn"] == pb.a_conn);
-    assert_eq!(down["reason"], "cancelled", "{down}");
-    assert_eq!(grant_of(&mut a, &b.identity)["grant"], grant_b);
+    for role in ["work", "owner"] {
+        set_role(&mut a, &b_identity, role);
+        set_role(&mut b, &a_identity, role);
+        carries(&b, from_b, &a, at_a, format!("b as {role}").as_bytes());
+        carries(&a, from_a, &b, at_b, format!("a as {role}").as_bytes());
+        // A call opened now names the role as it is now.
+        let next = b.open(p.b_conn, "mousse.rpc", "interactive");
+        let n = a.events("stream.incoming").len();
+        b.send(next, b"next", true);
+        let latest = a.wait("the next call", WAIT, |st| {
+            let mut all = st.messages.iter().filter(|m| m["ev"] == "stream.incoming");
+            all.next_back().filter(|m| m["role"] == role).cloned()
+        });
+        assert_eq!(latest["conn"], p.a_conn, "{latest} after {n}");
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_undisturbed(&a, ups.0);
+    assert_undisturbed(&b, ups.1);
 
-    a.call("grant.remove", json!({"grant": grant_c}));
-    let down = a.event("conn.down", |m| m["conn"] == pc.a_conn);
+    let grant = grant_of(&mut a, &b_identity)["grant"].clone();
+    a.call("grant.remove", json!({"grant": grant}));
+    let down = a.event("conn.down", |m| m["conn"] == p.a_conn);
     assert_eq!(down["reason"], "grant_revoked", "{down}");
 }
 
 /// B's caller key on A, and the pair secret A answered it with, belong to
-/// B's grant, which an edit keeps in place: after the edit and B's new
-/// path, A holds the same key with the same salt (so the same pair
-/// secret), and B the same sealed secret, without a new `peer.keys`.
+/// B's grant, which an edit keeps in place: after the edit A holds the same
+/// key with the same salt (so the same pair secret), and B the same sealed
+/// secret, without a new `peer.keys`.
 #[test]
 fn an_edit_keeps_the_caller_key_and_the_pair_secret() {
     let relay = relay_fixture::TestRelay::start();
@@ -355,8 +395,6 @@ fn an_edit_keeps_the_caller_key_and_the_pair_secret() {
         "grant.set_role",
         json!({"grant": grant, "expected_revision": row["revision"], "role": "member"}),
     );
-    // B's new path confirms its key again.
-    outbound(&b, &a.identity, 1);
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(keys(), keys_before);
     assert_eq!(secret(), secret_before);
@@ -581,22 +619,30 @@ fn a_stale_revision_is_refused_and_the_same_role_is_no_change() {
     }
 }
 
-/// B's grant on A is narrowed, B reconnects and calls A: an app that
-/// did not opt in to `grant-roles` never gets the stream.
+/// B calls A as an owner, and B's grant on A is narrowed: an app that did
+/// not opt in to `grant-roles` cannot tell what B may do from then on, so
+/// the call ends before the edit is answered, and it never gets another.
+/// The connection stays.
 fn refused_to(a: &mut App, b: &mut App) {
-    pair_as(a, b, None, None);
-    let grant = grant_of(a, &b.identity)["grant"].clone();
-    a.call(
-        "grant.set_role",
-        json!({"grant": grant, "expected_revision": 1, "role": "member"}),
+    let p = pair_as(a, b, None, None);
+    let open = b.open(p.b_conn, "mousse.rpc", "interactive");
+    let served = a.incoming(p.a_conn, 0);
+    set_role(a, &b.identity.clone(), "member");
+    let ended = a.events("stream.reset");
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert_eq!(
+        (&ended[0]["handle"], &ended[0]["code"]),
+        (&json!(served), &json!("cancelled"))
     );
-    // The keeper reconnects after CANCELLED.
-    let conn = outbound(b, &a.identity, 1);
-    let h = b.open(conn, "mousse.rpc", "interactive");
+    let reset = b.event("stream.reset", |m| m["handle"] == open);
+    assert_eq!(reset["code"], "cancelled", "{reset}");
+
+    let h = b.open(p.b_conn, "mousse.rpc", "interactive");
     b.send(h, b"for an owner only", true);
     let reset = b.event("stream.reset", |m| m["handle"] == h);
     assert_eq!(reset["code"], "refused_stream", "{reset}");
-    assert!(a.events("stream.incoming").is_empty());
+    assert_eq!(a.events("stream.incoming").len(), 1);
+    assert!(a.events("conn.down").is_empty());
 }
 
 #[test]
@@ -667,15 +713,14 @@ fn every_stream_carries_its_grant_role_and_revision() {
 }
 
 /// A's app has stopped reading: B's bulk fills what A's helper writes to
-/// it, and a second stream B opens is announced behind it. A narrows B's
-/// grant meanwhile. Once A reads again, the cut stream's announcement
-/// never arrives: the app hears of no stream under the old revision after
-/// the edit, and of no reset for a stream it never saw.
+/// it, and a second stream B opens is announced behind it. A turns off the
+/// way B came in on meanwhile. Once A reads again, the cut stream's
+/// announcement never arrives: the app hears of no stream after its
+/// connection is gone, and of no reset for a stream it never saw.
 #[test]
-fn an_announcement_waiting_under_the_old_role_never_reaches_the_app() {
+fn an_announcement_waiting_on_a_cut_path_never_reaches_the_app() {
     let (_ae, mut a, _be, mut b) = started("grrq");
     let p = pair_as(&mut a, &mut b, None, None);
-    let grant = grant_of(&mut a, &b.identity)["grant"].clone();
     let bulk = b.open(p.b_conn, "mousse.blob", "bulk");
     let first = a.incoming(p.a_conn, 0);
     a.accept(first);
@@ -690,14 +735,14 @@ fn an_announcement_waiting_under_the_old_role_never_reaches_the_app() {
     let late = b.open(p.b_conn, "mousse.rpc", "interactive");
     b.send(late, b"late", false);
     std::thread::sleep(Duration::from_millis(500));
-    let edit = a.start(
-        "grant.set_role",
-        json!({"grant": grant, "expected_revision": 1, "role": "member"}),
+    let cut = a.start(
+        "peer.set_ways",
+        json!({"identity": b.identity, "ways": ["relay"]}),
     );
     std::thread::sleep(Duration::from_millis(1000));
     a.resume();
-    let reply = a.reply(edit);
-    assert_eq!(reply["changed"], json!(true), "{reply}");
+    let reply = a.reply(cut);
+    assert_eq!(reply["error"], json!(null), "{reply}");
     a.event("conn.down", |m| m["conn"] == p.a_conn);
     let announced: Vec<Value> = a
         .events("stream.incoming")
@@ -707,7 +752,7 @@ fn an_announcement_waiting_under_the_old_role_never_reaches_the_app() {
     assert_eq!(
         announced.len(),
         1,
-        "a stream cut by the edit was announced: {announced:?}"
+        "a stream cut with its connection was announced: {announced:?}"
     );
     let resets: Vec<Value> = a
         .events("stream.reset")
@@ -717,11 +762,11 @@ fn an_announcement_waiting_under_the_old_role_never_reaches_the_app() {
     assert!(resets.is_empty(), "{resets:?}");
 }
 
-/// A opens a call on B's connection to it just before B narrows its grant
-/// for A; B's helper has accepted the call and not served it yet (a test
-/// hold keeps it there, and keeps the closed connection's entry). The
-/// edit cut that path: the call is never delivered on it, under either
-/// revision.
+/// A opens a call on B's connection to it just before B turns off the way
+/// it runs over; B's helper has accepted the call and not served it yet (a
+/// test hold keeps it there, and keeps the closed connection's entry). A
+/// still holds its grant, but that path is cut: the call is never delivered
+/// on it.
 #[test]
 fn a_call_waiting_on_a_cut_path_is_never_delivered() {
     let a_end = Endpoint::init("grrka");
@@ -739,7 +784,7 @@ fn a_call_waiting_on_a_cut_path_is_never_delivered() {
     );
     hello_roles(&mut b);
     let p = pair_as(&mut a, &mut b, None, None);
-    let added = b.call(
+    b.call(
         "grant.add",
         json!({"identity": a.identity, "name": "hostA"}),
     );
@@ -749,11 +794,7 @@ fn a_call_waiting_on_a_cut_path_is_never_delivered() {
     let call = a.open(p.a_conn, "mousse.rpc", "interactive");
     a.send(call, b"late call", false);
     std::thread::sleep(Duration::from_millis(300));
-    let edited = b.call(
-        "grant.set_role",
-        json!({"grant": added["grant"], "expected_revision": 1, "role": "member"}),
-    );
-    assert_eq!(edited["changed"], json!(true), "{edited}");
+    set_ways(&mut b, &a.identity, &["relay"]);
     // Past the hold, while B still keeps the closed connection's entry.
     std::thread::sleep(Duration::from_millis(2500));
     let delivered: Vec<Value> = b
@@ -763,41 +804,8 @@ fn a_call_waiting_on_a_cut_path_is_never_delivered() {
         .collect();
     assert!(
         delivered.is_empty(),
-        "a call was delivered on a path the edit cut: {delivered:?}"
+        "a call was delivered on a cut path: {delivered:?}"
     );
-}
-
-/// B narrows its grant for A while A has a call open on B's connection:
-/// the call is reset with `CANCELLED` and B's connection to A, which
-/// served it, closes with `CANCELLED`.
-#[test]
-fn a_role_edit_cuts_the_calls_served_on_the_reverse_path() {
-    let a_end = Endpoint::init("grrja");
-    let b_end = Endpoint::init("grrjb");
-    let mut a = a_end.app("hostA", &[]);
-    hello_roles(&mut a);
-    let mut b = b_end.app("peerB", &[]);
-    hello_roles(&mut b);
-    let p = pair_as(&mut a, &mut b, None, None);
-    let added = b.call(
-        "grant.add",
-        json!({"identity": a.identity, "name": "hostA"}),
-    );
-    let h = b.open(p.b_conn, "mousse.rpc", "interactive");
-    b.send(h, b"first", true);
-    incoming(&a, p.a_conn, 0);
-    let call = a.open(p.a_conn, "mousse.rpc", "interactive");
-    a.send(call, b"open call", false);
-    let served = incoming(&b, p.b_conn, 0);
-    let bh = served["handle"].clone();
-    b.call(
-        "grant.set_role",
-        json!({"grant": added["grant"], "expected_revision": 1, "role": "member"}),
-    );
-    let reset = b.event("stream.reset", |m| m["handle"] == bh);
-    assert_eq!(reset["code"], "cancelled", "{reset}");
-    let down = b.event("conn.down", |m| m["conn"] == p.b_conn);
-    assert_eq!(down["reason"], "cancelled", "{down}");
 }
 
 #[test]
@@ -831,59 +839,136 @@ fn plan_names(admin: &mut App, host: &str, device: &str) -> bool {
         .any(|h| h["host"] == host && h["grant"].is_u64())
 }
 
-/// B, an owner, gets A's grant list on `mousse-grants`. Once A narrows B's
-/// grant, B gets no list again: a grant made after the edit never reaches
-/// it.
-#[test]
-fn a_demoted_owner_gets_no_grant_list() {
-    let (_ae, mut a, _be, mut b) = started("grrl");
-    let p = pair_as(&mut a, &mut b, None, None);
-    let (_ce, mut c) = {
-        let end = Endpoint::init("grrlc");
-        let mut app = end.app("peerC", &[]);
-        app.hello();
-        (end, app)
-    };
-    pair_as(&mut a, &mut c, None, None);
-    // B opens a stream so A may open `mousse-grants` (wire.md 8, step 4).
-    b.open(p.b_conn, "mousse.hello", "interactive");
-    let (host, phone) = (a.identity.clone(), c.identity.clone());
+/// Wait until `admin`'s stored grant list from `host` names `device`.
+fn plan_comes_to_name(admin: &mut App, host: &str, device: &str) {
     let deadline = std::time::Instant::now() + WAIT;
-    while !plan_names(&mut b, &host, &phone) {
-        assert!(std::time::Instant::now() < deadline, "no list from A");
+    while !plan_names(admin, host, device) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no list from the host"
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
+}
 
-    let grant = grant_of(&mut a, &b.identity)["grant"].clone();
-    a.call(
-        "grant.set_role",
-        json!({"grant": grant, "expected_revision": 1, "role": "member"}),
-    );
-    // The edit cut B's path; B comes back on a new one, live under the
-    // member grant, and opens a stream on it as before.
-    let old = p.b_conn;
-    let again = b.wait("B's new path to A", WAIT, |st| {
-        st.messages
-            .iter()
-            .find(|m| {
-                m["ev"] == "conn.up"
-                    && m["dir"] == "out"
-                    && m["identity"] == host.as_str()
-                    && m["conn"].as_u64() != Some(old)
-            })
-            .map(|m| m["conn"].as_u64().unwrap())
-    });
-    b.open(again, "mousse.hello", "interactive");
-    let d_end = Endpoint::init("grrld");
-    let mut d = d_end.app("peerD", &[]);
-    d.hello();
-    a.call(
-        "grant.add",
-        json!({"identity": d.identity, "name": "peerD"}),
-    );
-    std::thread::sleep(Duration::from_secs(3));
+/// A new device `name` that `a` lets in, kept for as long as the test needs
+/// its identity.
+fn let_in(a: &mut App, name: &str) -> (Endpoint, App, String) {
+    let end = Endpoint::init(name);
+    let mut app = end.app(name, &[]);
+    app.hello();
+    let identity = app.identity.clone();
+    a.call("grant.add", json!({"identity": identity, "name": name}));
+    (end, app, identity)
+}
+
+/// B, an owner, gets A's grant list on `mousse-grants`. Once A narrows B's
+/// grant, the open list ends and B gets none again: a grant made after the
+/// edit never reaches it. Once A makes it an owner again it has the list
+/// back. All on one connection, with B's call to A open throughout.
+/// Controls `demoted-owner-keeps-grants` and `widened-owner-waits`.
+#[test]
+fn the_grant_list_follows_the_role_without_a_new_connection() {
+    let (_ae, mut a, _be, mut b) = started("grrl");
+    let p = pair_as(&mut a, &mut b, None, None);
+    let (_ce, _c, phone) = let_in(&mut a, "grrlc");
+    // B opens a stream so A may open `mousse-grants` (wire.md 8, step 4).
+    let call = b.open(p.b_conn, "mousse.hello", "interactive");
+    let served = a.incoming(p.a_conn, 0);
+    a.accept(served);
+    a.credit(served, 1 << 16);
+    let ups = (a.events("conn.up").len(), b.events("conn.up").len());
+    let (host, admin) = (a.identity.clone(), b.identity.clone());
+    plan_comes_to_name(&mut b, &host, &phone);
+
+    set_role(&mut a, &admin, "member");
+    let (_de, _d, tablet) = let_in(&mut a, "grrld");
+    std::thread::sleep(Duration::from_secs(2));
     assert!(
-        !plan_names(&mut b, &host, &d.identity),
+        !plan_names(&mut b, &host, &tablet),
         "a demoted owner got a grant list made after the edit"
     );
+
+    set_role(&mut a, &admin, "owner");
+    plan_comes_to_name(&mut b, &host, &tablet);
+    // And again at once, over and over: the last role counts.
+    for role in ["member", "owner", "member", "owner"] {
+        set_role(&mut a, &admin, role);
+    }
+    let (_ee, _e, laptop) = let_in(&mut a, "grrle");
+    plan_comes_to_name(&mut b, &host, &laptop);
+    carries(&b, call, &a, served, b"still here");
+    assert_undisturbed(&a, ups.0);
+    assert_undisturbed(&b, ups.1);
+}
+
+/// B paired with A as `member`. A makes it an owner: B gets A's grant list
+/// on the connection it has and keeps it, also after a restart of both, so
+/// it can remove a device on A. Control `widened-list-dropped`.
+#[test]
+fn a_device_made_an_owner_can_remove_on_the_host() {
+    let (ae, mut a, be, mut b) = started("grrw");
+    let p = pair_as(&mut a, &mut b, None, Some("member"));
+    let (_ce, _c, phone) = let_in(&mut a, "grrwc");
+    b.open(p.b_conn, "mousse.hello", "interactive");
+    let (host, admin) = (a.identity.clone(), b.identity.clone());
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!plan_names(&mut b, &host, &phone), "a member got the list");
+
+    set_role(&mut a, &admin, "owner");
+    plan_comes_to_name(&mut b, &host, &phone);
+    assert!(b.events("conn.down").is_empty());
+
+    a.kill();
+    b.kill();
+    let mut a = ae.app("hostA", &[]);
+    hello_roles(&mut a);
+    let mut b = be.app("peerB", &[]);
+    b.hello();
+    assert!(
+        plan_names(&mut b, &host, &phone),
+        "forgotten at the restart"
+    );
+    assert_eq!(grant_of(&mut a, &admin)["role"], "owner");
+}
+
+/// B, an owner of A, has A's list and signs a removal of C right after A
+/// narrowed B's grant. It goes out on the connection that stayed, and A
+/// refuses it: C keeps its grant. Once B is an owner again, a removal it
+/// signs is applied, on the same connection. Control
+/// `demoted-signer-removes`.
+#[test]
+fn a_removal_signed_right_after_the_narrowing_is_refused() {
+    let (_ae, mut a, _be, mut b) = started("grrx");
+    let p = pair_as(&mut a, &mut b, None, None);
+    let (_ce, _c, phone) = let_in(&mut a, "grrxc");
+    let (_de, _d, tablet) = let_in(&mut a, "grrxd");
+    b.open(p.b_conn, "mousse.hello", "interactive");
+    let (host, admin) = (a.identity.clone(), b.identity.clone());
+    plan_comes_to_name(&mut b, &host, &tablet);
+    let remove = |a: &mut App, b: &mut App, device: &str| {
+        let grant = grant_of(a, device)["grant"].clone();
+        let confirmed = b.call(
+            "removal.confirm",
+            json!({"identity": device, "name": "D", "hosts": [{"host": host, "grant": grant}]}),
+        );
+        let id = confirmed["removals"][0]["id"].clone();
+        b.event("removal.state", |m| m["id"] == id && m["state"] == "done")["result"].clone()
+    };
+
+    set_role(&mut a, &admin, "member");
+    assert_eq!(remove(&mut a, &mut b, &phone), "refused");
+    assert!(grant_of(&mut a, &phone)["grant"].is_u64());
+    set_role(&mut a, &admin, "owner");
+    assert_eq!(remove(&mut a, &mut b, &tablet), "applied");
+    let left = a.call("grants.list", json!({}));
+    assert!(
+        !left["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["identity"] == tablet.as_str()),
+        "{left}"
+    );
+    assert!(a.events("conn.down").iter().all(|m| m["conn"] != p.a_conn));
 }

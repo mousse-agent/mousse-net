@@ -50,8 +50,8 @@ through another paired one (#11), and setting up a tunnel (#10).
 6. **The access level is the grant's `role`** (§8). The engine reads no
    order into role names and keeps treating only `owner` specially. The
    role is fixed when a link invitation is made and chosen with the answer
-   for an in-person approval. A role edit keeps the grant and closes its
-   paths.
+   for an in-person approval. A role edit keeps the grant and its
+   connections.
 7. **No prompt after the code for "Send link".** The showing owner is
    present when the invitation is made and picks the level there. A prompt
    after the code exchange would change the ceremony and need wire minor 4;
@@ -575,21 +575,19 @@ revision, changed}`
   including the table kept in an enrollment journal. An older helper
   treats every grant as `owner`.
 
-### 8.3 Cutting work under the old role
+### 8.3 What an edit does to open connections
 
-A role edit closes every path that serves the peer under that grant with
-`CANCELLED`: inbound connections bound to the grant, and outbound or
-renewing paths on which this computer serves the peer's streams. Streams
-queued under the old revision are dropped behind a fence, not delivered.
-`GRANT_REVOKED` keeps meaning that the grant is gone.
+A role edit ends no connection and no call: the peer stays connected, in
+both directions, and what the app has open with it goes on. The app checks
+what a device may do at every call, so closing the connection would protect
+nothing. It would only show the device as offline for a moment.
 
-The peer's keep-connected reconnects: `cancelled` does not park it, and
-its first retry is `KEEP_RETRY_FIRST_MS` away at most.
+What the helper itself gives an `owner` follows the new role before the edit
+is answered: the grant list and signed removals (§8.4).
 
-Closing connections does not stop work the app already started. The app
-that asks for the edit first stops serving that grant, cancels its running
-calls, subscriptions, terminals and jobs, and checks the revision again
-before queued work commits.
+An app that narrows a role ends for itself what the new role no longer
+allows (subscriptions, terminals, jobs), and checks the role again before
+queued work commits.
 
 ### 8.4 Enforcing the role
 
@@ -601,8 +599,10 @@ before queued work commits.
 - Standalone `mousse-helper serve` opens a terminal only for a role it
   names as allowed.
 - A demotion from `owner` ends that peer's `mousse-grants` stream and
-  drops what was queued for it. A signed removal from a signer without a
-  live `owner` grant is refused, also when it was signed earlier.
+  drops what was queued for it, on the connection that stays. Making it
+  `owner` starts the stream there, without a new connection. A signed removal
+  from a signer without a live `owner` grant is refused, also when it was
+  signed earlier.
 - How the caller learns its role after an edit: the serving app says it in
   its `mousse.hello` reply. `AUTHORIZED` stays as it is. The serving side
   enforces from its own grant only.
@@ -617,7 +617,8 @@ open:
   signer cannot remove. It is served again when a later save of the table
   succeeds, or when the helper's periodic re-read finds the stored role and
   revision equal to the ones in memory. The edit's reply is
-  `store_failed`, and the helper cuts the grant's paths as for an edit.
+  `store_failed`, and the helper closes every path that serves the peer
+  under the grant with `CANCELLED`, in both directions.
   A further edit of a suspended grant first saves the table again and is
   refused with `store_failed` if that fails.
 - **Refusals.** An edit the grant table refuses for another reason (the
@@ -629,26 +630,28 @@ open:
   and an older helper still loads it; revision 1 is not written. So an
   older helper never rewrites an edited grant back to revision 1, after
   which a stale edit against an old revision could apply again.
-- **Answering an edit.** The host commits the edit and closes the grant's
-  connections under its lock; the app channel then cuts its own paths (see
-  below). The reply is sent only once every connection closed has dropped
-  what was queued on it and finished the frame it was writing (a fence,
-  bounded by `close_linger`): nothing queued under the old role, a
-  `mousse-grants` list included, leaves after the reply.
-  `grant.role_changed` is sent at the same point.
+- **Answering an edit.** The host commits the edit under its lock; the
+  helper then ends the grant list of a peer that is no owner any more. The
+  reply is sent only once that connection has finished the frame it was
+  writing (a fence): no list queued under the old role leaves after the
+  reply. A connection that does not take the frame within `close_linger` is
+  closed. `grant.role_changed` is sent at the same point.
 - **Paused.** An edit is refused with `paused` while a removal that failed
   to save holds networking paused. The host sets its fence under the lock
   the signed removal saved under, so no edit commits between the failed
   save and the pause.
-- **Cut paths.** A connection the edit closes reads as closing at once, and
-  no stream is handed to the app on a closing connection, one the peer
-  opened before the edit included. A `stream.incoming` still waiting to be
-  written for a stream the edit cut is dropped with that stream's data, and
-  no `stream.reset` is sent for a stream the app never heard of.
+- **Cut paths.** A connection this computer closes (its way was turned off,
+  an edit may not have been saved) reads as closing at once, and no stream is
+  handed to the app on a closing connection, one the peer opened before
+  included. A `stream.incoming` still waiting to be written for a stream that
+  was cut is dropped with that stream's data, and no `stream.reset` is sent
+  for a stream the app never heard of.
 - **What a stream ends with.** A stream the peer opened lasts while its
-  connection still serves the grant and the role it was let in under. The
-  revision only guards edits: a ways edit raises it and ends no stream but
-  those on a connection whose way it took away, and those before its reply.
+  connection still serves the grant it was let in under. The role it was
+  announced with is the one at that moment; `grant.role_changed` names the
+  new one. One exception: with an app that did not list `grant-roles`, an
+  edit away from `owner` resets the peer's streams with `CANCELLED`, as that
+  app cannot tell what the peer may do from then on.
   An account grant that was gone and came back under its old id (its list
   ran out, and the next one lists the phone again) does not carry on a
   stream from before. A stream this app opened lasts while its connection
@@ -662,10 +665,14 @@ open:
   is reset with `CANCELLED`, not `GRANT_REVOKED`: the grant still exists.
 - **Grant list.** A host opens and keeps `mousse-grants` only for a caller
   whose grant is `owner`, checked when the stream opens and again before
-  each list. Signer standing is checked separately, on every removal.
-- **Renewals.** A stream is checked against the grant's current role and
-  revision when it is handed to the app, so a stream on a path that was
-  renewing during the edit is served under the new role.
+  each list. A device that paired with another role and gets a list takes it
+  as the host's word that it is an owner now, and notes that. A device whose
+  role was narrowed keeps the role it knew for that host; a removal it signs
+  there is answered `refused`. Signer standing is checked separately, on
+  every removal.
+- **Renewals.** A stream is handed to the app with the grant's current role
+  and revision, so one on a path that was renewing during the edit is served
+  under the new role.
 - **Standalone `serve`.** The terminal is opened for `owner` only
   (`serve.rs` `TERMINAL_ROLES`).
 
@@ -832,16 +839,18 @@ which is the file's `phase`. The role checks are therefore in
 | | `no-revoke-journal` (existing) | the removal is not journaled |
 | `pairing.grant-roles` | `approval-uses-invitation-role` | the chosen role is ignored |
 | | `role-edit-ignores-revision` | a stale edit is applied |
-| | `role-edit-keeps-reverse-path` | a path under the old role stays open |
+| | `role-edit-cuts-calls` | an edit closes the device's connections |
+| | `widened-owner-waits` | a device made an owner gets no list before it connects again |
+| | `widened-list-dropped` | a device made an owner drops the list |
 | | `restricted-grant-served-to-legacy-app` | an app without `grant-roles` gets the traffic |
 | | `restricted-grant-opens-standalone-terminal` | `serve` ignores the role |
 | | `demoted-owner-keeps-grants` | any granted caller gets `mousse-grants` |
 | | `demoted-signer-removes` | a demoted signer still removes |
 | | `restricted-store-readable-by-old-helper` | the store version is not raised |
-| | `role-edit-unfenced` | queued data leaves after the reply |
+| | `role-edit-unfenced` | a queued grant list leaves after the reply |
 | | `role-edit-while-paused` | an edit commits while paused |
-| | `role-edit-keeps-queued-announcement` | a waiting `stream.incoming` is written |
-| | `role-edit-delivers-on-closing-path` | a call on a cut path is delivered |
+| | `cut-keeps-queued-announcement` | a waiting `stream.incoming` is written |
+| | `closing-path-delivers` | a call on a cut path is delivered |
 | | `grant-served-while-not-serving` | a grant is served unsaved or expired |
 | | `suspended-reads-as-revoked` | a suspended grant's streams read revoked |
 | | `answer-role-sticks-to-invitation` | a failed answer's role is kept |
@@ -855,7 +864,8 @@ which is the file's `phase`. The role checks are therefore in
 | `pairing.relay-completion` | `completion-omits-relay-admission` | the crash window stays |
 | | `completion-replays-retired-tag` | a retired tag comes back |
 | | `completion-stores-clear-tag` | the tag is stored unsealed |
-| | `relay-replay-after-forget` | a replay restores a removed peer |
+| | `no-repair-on-join-circuit` | a device still granted cannot pair again over a join circuit |
+| `account.provision` | `relay-replay-after-forget` | a join that ends late brings back the relay of an ended pairing |
 
 ## 12. Acceptance for pull requests 1 and 2
 

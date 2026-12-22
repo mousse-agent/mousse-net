@@ -22,7 +22,7 @@ use mousse_net_core::authz::{
 use mousse_net_core::control::{
     negotiate_version, AuthorizedState, ControlMessage, VersionSupport,
 };
-use mousse_net_core::grants::{GrantEvent, GrantTable, NewGrant, OwnerRef, Role};
+use mousse_net_core::grants::{GrantTable, NewGrant, OwnerRef, Role};
 use mousse_net_core::identity::{IdentityPublicKey, SoftwareKey};
 use mousse_net_core::mux::Frame;
 use mousse_net_core::pairing::{
@@ -436,17 +436,10 @@ impl World {
                     .grants
                     .set_role(grant.0, grant.1, role, now)
                     .expect("set_role");
-                let mut out = vec![json!({ "role_set": {
+                vec![json!({ "role_set": {
                     "role": edit.role.as_str(),
                     "changed": edit.changed,
-                } })];
-                for e in edit.events {
-                    let GrantEvent::CloseChannels { channels, code, .. } = e;
-                    for c in channels {
-                        out.extend(self.host_close(c.0, code));
-                    }
-                }
-                out
+                } })]
             }
             (name, "start") => {
                 let ticket = Ticket::decode(&unhex(&step["ticket"])).expect("ticket");
@@ -1420,7 +1413,7 @@ fn approved_role_then_edited() -> J {
     r.event(connect("a", 2, exporter_pair("approved_role/conn2")));
     r.finish(
         "approved_role_then_edited",
-        "Events new in this flow (the conventions predate them): host/approve with `role` approves with that role chosen for this enrollment's grant (without it, the invitation's role); host/set_role edits the role of the joiner's grant in place to `role` at its current revision (wire.md 7) and outputs role_set with the grant's role and whether it changed, then a close with the edit's code for each channel the grant had authorized. The invitation offers the role client. The owner approves the device in person and chooses member with the approval: the grant is made with member and PAIRED says member; the invitation keeps client. The connection breaks before PAIRED arrives, and the owner then edits the grant's role in place to viewer (role_set; no channel is bound, so none closes). The joiner reconnects with the same ticket: step 2 finds the live grant (AUTHORIZED live), and the grant's enrollment receipt names this invitation, so the answer to the proof is PAIRED with the grant's role as it is now, viewer, not the invitation's or the approval's. The grant stays viewer.",
+        "Events new in this flow (the conventions predate them): host/approve with `role` approves with that role chosen for this enrollment's grant (without it, the invitation's role); host/set_role edits the role of the joiner's grant in place to `role` at its current revision (wire.md 7) and outputs role_set with the grant's role and whether it changed; no channel closes. The invitation offers the role client. The owner approves the device in person and chooses member with the approval: the grant is made with member and PAIRED says member; the invitation keeps client. The connection breaks before PAIRED arrives, and the owner then edits the grant's role in place to viewer (role_set). The joiner reconnects with the same ticket: step 2 finds the live grant (AUTHORIZED live), and the grant's enrollment receipt names this invitation, so the answer to the proof is PAIRED with the grant's role as it is now, viewer, not the invitation's or the approval's. The grant stays viewer.",
         1,
     )
 }

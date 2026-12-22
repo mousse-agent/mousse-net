@@ -69,7 +69,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use zeroize::Zeroize;
 
-use mousse_net_core::grants::{GrantId, Role};
+use mousse_net_core::grants::GrantId;
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::PriorityClass;
 use mousse_net_core::ErrorCode;
@@ -361,16 +361,14 @@ struct StreamEntry {
 }
 
 /// What a stream the peer opened was let in under: this computer's grant
-/// for the peer and the role it had. The stream lasts while its connection
-/// still serves that grant with that role. The grant's revision is not part
-/// of it: a ways edit raises the revision, but ends only the connections on
-/// a way it took away.
+/// for the peer. The stream lasts while its connection still serves that
+/// grant. The grant's role is not part of it: the app checks what the
+/// device may do at every call, and an edit ends no call.
 struct Served {
     grant: GrantId,
     /// How often that grant had come back after it was gone: an account
     /// grant can come back under its old id.
     returns: u64,
-    role: Role,
 }
 
 struct Core {
@@ -2070,9 +2068,9 @@ fn serve_host_stream(shared: &Arc<Shared>, no: u64, conn: &Connection, stream: M
 
 /// A stream the caller opened on its connection to this computer: passed
 /// to the app as `stream.incoming` with the grant the connection is live
-/// under, read under the core lock a role edit cuts streams under. A
-/// connection no longer live under a served grant (closed by a removal or
-/// a role edit, or its grant waiting for an edit to settle) refuses it.
+/// under, read under the core lock streams are cut under. A connection no
+/// longer live under a served grant (closed by a removal, or its grant
+/// waiting for a role edit to settle) refuses it.
 fn serve_peer_stream(shared: &Arc<Shared>, no: u64, conn: &Connection, stream: MuxStream) {
     let core = lock(&shared.core);
     let grant = shared.host.grant_of(conn.id());
@@ -2089,11 +2087,11 @@ fn deliver(
     grant: Option<mousse_net_core::grants::Grant>,
     stream: MuxStream,
 ) {
-    // A connection closing (a role edit cut it, the peer went away) gets
+    // A connection closing (its way was turned off, the peer went away) gets
     // no new stream, not even one its peer opened before. Must-fail
     // control (tests only): it does.
     let closing = core.conns.get(&no).is_some_and(|e| e.conn.is_closing())
-        && !cfg!(mousse_control = "role-edit-delivers-on-closing-path");
+        && !cfg!(mousse_control = "closing-path-delivers");
     let grant = if closing { None } else { grant };
     let Some(grant) = grant.filter(|g| may_serve(&core, g)) else {
         drop(core);
@@ -2109,7 +2107,6 @@ fn deliver(
         entry.served = Some(Served {
             grant: grant.id,
             returns: shared.host.grant_returns(grant.id),
-            role: grant.role.clone(),
         });
     }
     let event = json!({
@@ -2124,7 +2121,7 @@ fn deliver(
     });
     // Tagged with its stream, so a reset before it is written takes it
     // back. Must-fail control (tests only): it is not, and stays queued.
-    if cfg!(mousse_control = "role-edit-keeps-queued-announcement") {
+    if cfg!(mousse_control = "cut-keeps-queued-announcement") {
         core.out.json(&event);
     } else {
         core.out.announce(handle, &event);
@@ -2132,16 +2129,17 @@ fn deliver(
     shared.queued(&core);
 }
 
-/// Cut what this channel serves `identity` after its grant's role was
-/// edited, under the core lock streams are delivered under: every stream
-/// served under the old role is reset and dropped with what was queued for
-/// it ([`reset_ended`]), and every outbound connection to `identity` (each
-/// may carry streams the peer opens under the grant) closes with
+/// Cut what this channel serves `identity` under a grant whose role edit
+/// may not have been saved, under the core lock streams are delivered
+/// under: the grant is served under neither role until that is known.
+/// Every stream served under it is reset and dropped with what was queued
+/// for it ([`reset_ended`]), and every outbound connection to `identity`
+/// (each may carry streams the peer opens under the grant) closes with
 /// `CANCELLED`, unless those streams are served under the peer's other
-/// grant (its pairing's, when the account's was edited). The host closed the
-/// inbound connections bound to the grant already. Returns the outbound
+/// grant (its pairing's, when the account's was edited). The host closed
+/// the inbound connections bound to the grant already. Returns the outbound
 /// connections it closed, for their fences.
-fn cut_role(
+fn cut_unsettled(
     shared: &Shared,
     identity: &IdentityPublicKey,
     edited: GrantId,
@@ -2152,11 +2150,6 @@ fn cut_role(
             && g.source == mousse_net_core::grants::GrantSource::Local
     });
     let mut core = lock(&shared.core);
-    // Must-fail control (tests only): streams and paths under the old role
-    // stay.
-    if cfg!(mousse_control = "role-edit-keeps-reverse-path") {
-        return Vec::new();
-    }
     reset_ended(shared, &mut core);
     if !serves {
         return Vec::new();
@@ -2199,10 +2192,11 @@ async fn watch_served(shared: Arc<Shared>) {
 ///
 /// Whoever opened it, a stream ends once this computer closed its
 /// connection ([`closed_code`]). One the peer opened also ends
-/// ([`served_code`]) once its connection no longer serves the grant and
-/// role it was let in under ([`Served`]). A caller's connection here
-/// serves the grant it is bound to, and stops for good when that grant
-/// goes, its role is edited or the connection's way is taken away. This
+/// ([`served_code`]) once its connection no longer serves the grant it was
+/// let in under ([`Served`]), or once that grant's role is one the app never
+/// opted in to. A caller's connection here serves the grant it is bound to,
+/// and stops for good when that grant goes or the connection's way is taken
+/// away. A role edit ends nothing by itself. This
 /// computer's own connection to a host serves the host's live grant; no way
 /// is checked on it, as the ways are those the peer may come in on. While
 /// networking is paused, all the peer opened end.
@@ -2236,7 +2230,7 @@ fn unserved(shared: &Shared, core: &Core) -> Vec<(u32, StreamWriter, ErrorCode)>
                     .filter(|g| shared.host.grant_returns(g.id) == served.returns)
             };
             let suspended = !paused && shared.host.is_suspended(served.grant);
-            served_code(now.map(|g| g.role), &served.role, bound, suspended)
+            served_code(now.map(|g| may_serve(core, &g)), bound, suspended)
                 .or_else(|| closed_code(shared, entry))
                 .and_then(ended)
         })
@@ -2256,9 +2250,9 @@ fn closed_code(shared: &Shared, entry: &ConnEntry) -> Option<ErrorCode> {
 }
 
 /// Reset the [`unserved`] streams under the core lock streams are
-/// delivered under. `grant.remove`, `grant.revoke_local` and
-/// `peer.set_ways` call it before they reply, so no data from a stream
-/// they ended reaches the app after the reply.
+/// delivered under. `grant.remove`, `grant.revoke_local`,
+/// `grant.set_role` and `peer.set_ways` call it before they reply, so no
+/// data from a stream they ended reaches the app after the reply.
 fn reset_unserved(shared: &Shared) {
     reset_ended(shared, &mut lock(&shared.core));
 }
@@ -2283,26 +2277,21 @@ fn end_stream(core: &mut Core, handle: u32, writer: &StreamWriter, code: ErrorCo
     }
 }
 
-/// How a stream served under a grant with `role` ends, now that the grant
-/// is served with the role `now` (`None`: not served) and the stream's
-/// connection does or does not serve it (`bound`), or `None` if it stays.
-/// The grant is gone (or not served): revoked. Its role was edited, or its
-/// connection ended (its way was taken away): cancelled, also while an edit
-/// waits to settle (`suspended`: the grant is still there, served neither
-/// as it was nor as edited), which is not a removal. Must-fail controls
-/// (tests only): a new role is not looked at; a grant waiting so reads as
-/// revoked.
-fn served_code(now: Option<Role>, role: &Role, bound: bool, suspended: bool) -> Option<ErrorCode> {
+/// How a stream the peer opened ends, or `None` if it stays. `now`: its
+/// grant is served (`None`: it is not), and may reach the app with the role
+/// it has now ([`may_serve`]). `bound`: the stream's connection serves it.
+/// The grant is gone (or not served): revoked. Its role is one the app does
+/// not take, or its connection ended (its way was taken away): cancelled,
+/// also while a role edit waits to settle (`suspended`: the grant is still
+/// there, served neither as it was nor as edited), which is not a removal.
+/// Must-fail control (tests only): a grant waiting so reads as revoked.
+fn served_code(now: Option<bool>, bound: bool, suspended: bool) -> Option<ErrorCode> {
     match now {
         None if suspended && !cfg!(mousse_control = "suspended-reads-as-revoked") => {
             Some(ErrorCode::Cancelled)
         }
         None => Some(ErrorCode::GrantRevoked),
-        Some(_) if !bound => Some(ErrorCode::Cancelled),
-        Some(now) if now != *role && !cfg!(mousse_control = "role-edit-keeps-reverse-path") => {
-            Some(ErrorCode::Cancelled)
-        }
-        Some(_) => None,
+        Some(reaches) => (!bound || !reaches).then_some(ErrorCode::Cancelled),
     }
 }
 
@@ -2646,25 +2635,20 @@ async fn ssh_dial_op(shared: Arc<Shared>, id: Value, map: Map<String, Value>) {
 mod served_tests {
     use super::*;
 
-    /// A stream stays while its connection serves its grant with its role;
-    /// a new role, a connection that ended and an edit waiting to settle
-    /// cancel it; only a grant that is gone revokes it.
+    /// A stream stays while its connection serves its grant, whatever its
+    /// role, as long as the app takes that role; a role it does not take, a
+    /// connection that ended and an edit waiting to settle cancel it; only a
+    /// grant that is gone revokes it.
     #[test]
-    fn an_edit_cancels_where_a_removal_revokes() {
-        let role = |name: &str| Role::new(name).unwrap();
-        let ends = |now: Option<&str>, bound, suspended| {
-            served_code(now.map(role), &role("viewer"), bound, suspended)
-        };
-        assert_eq!(ends(Some("viewer"), true, false), None);
+    fn only_a_grant_that_is_gone_revokes_a_stream() {
+        let cancelled = Some(ErrorCode::Cancelled);
+        assert_eq!(served_code(Some(true), true, false), None);
+        assert_eq!(served_code(Some(false), true, false), cancelled);
+        assert_eq!(served_code(Some(true), false, false), cancelled);
+        assert_eq!(served_code(None, false, true), cancelled);
         assert_eq!(
-            ends(Some("member"), true, false),
-            Some(ErrorCode::Cancelled)
+            served_code(None, false, false),
+            Some(ErrorCode::GrantRevoked)
         );
-        assert_eq!(
-            ends(Some("viewer"), false, false),
-            Some(ErrorCode::Cancelled)
-        );
-        assert_eq!(ends(None, false, true), Some(ErrorCode::Cancelled));
-        assert_eq!(ends(None, false, false), Some(ErrorCode::GrantRevoked));
     }
 }

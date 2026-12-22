@@ -656,9 +656,17 @@ Rules:
   local **revision**, 1 when the grant is made, one higher after each edit;
   an edit names the revision it was made against and is refused if that is
   not the current one. The revision is local and never sent. An edit is
-  stored before it takes effect, and then closes every connection bound to
-  the grant with `CANCELLED`: the grant is not gone, so `GRANT_REVOKED`
-  does not apply. The peer connects again and is served under the new role.
+  stored before it takes effect. The connections bound to the grant stay,
+  with every stream on them: the app checks what a role allows when it is
+  asked for something. What this protocol itself gives an `owner` follows
+  the new role at once, on the connections that are open: an edit away from
+  `owner` resets an open `mousse-grants` stream (9.5) with `CANCELLED`, so
+  that nothing queued on it is sent any more, and no removal the peer signed
+  is accepted (below), also one signed before; an edit to `owner` opens
+  `mousse-grants` as on a new connection. If it is not known which role the
+  store holds (a save that may not have landed), the endpoint serves the
+  grant under neither and closes its connections with `CANCELLED`: the grant
+  is not gone, so `GRANT_REVOKED` does not apply.
 - **Editing the ways in place.** The owner may change a grant's `ways` the
   same way: same id and everything else, the revision one higher, the edit
   stored before it takes effect. Then the connections with that device on a
@@ -1011,7 +1019,7 @@ stream (`RESET PROTOCOL_ERROR`).
 |---|---|---|---|
 | `mousse-keys` | 1 | caller, on every new connection to a host, as its first stream | caller → host: `{1: caller relay public key (65, SEC1)}`; host → caller: `{1: pair secret (32)}`; then both finish. The host answers only on a connection bound to a live grant |
 | `mousse-manifest` | 1 | host, once the caller has opened a stream, and again on every change | one signed manifest envelope (below); then the host finishes |
-| `mousse-grants` | 2 | host, to a caller whose live grant has role `owner` | `{1: [{1: identity key (65), 2: grant id (uint), 3: role (text), 4: name (text)}]}`: every grant on the host, at the stream's start and again on every change |
+| `mousse-grants` | 2 | host, to a caller whose live grant has role `owner` | `{1: [{1: identity key (65), 2: grant id (uint), 3: role (text), 4: name (text)}]}`: every grant on the host, at the stream's start and again on every change. Reset with `CANCELLED` when the caller's role is no longer `owner`, and opened again on the same connection once it is (section 7). A caller that was given another role when it was paired takes the stream as the host's word that it is an owner now |
 | `mousse-removal` | 2 | caller | caller → host: one signed removal envelope; host → caller: `{1: removal id (16), 2: result (0 applied, 1 stale, 2 refused)}`; then both finish |
 | `mousse-punch` | 4 (opened from agreed minor 7, section 2) | caller, one stream per direct QUIC attempt (section 14) | host → caller: ready (`{1: 1}`); caller → host: one offer; host → caller: one answer; then both finish. Each message is at most 4096 bytes. The host sends ready and answers only on a connection bound to a live grant whose `ways` include `quic` and where neither side removed `quic://direct`, never on a join-only one |
 | `mousse-devices` | 7 | either side, between two computers of one account: the caller on every new connection, and either side when its list changes | opener → other: `{1: signed account device list envelope (bytes), 2: [account key link envelope (bytes)]}`; other → opener: the same map with the list it holds then; then both finish. A side answers `RESET NOT_AUTHORIZED` to a peer its own list does not name as a computer. A list counts only by its signature and order (`docs/account-trust-design.md` §5.3). A computer that signed out sends the empty map to the computers that still name it: they stop listing that membership at once, whatever list names it, until a newer list settles it |
