@@ -42,11 +42,7 @@ struct Computer {
 impl Computer {
     fn new(tag: &str, name: &'static str) -> Self {
         let end = Endpoint::init(&format!("dev-{tag}-{name}"));
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = free_port();
         let app = Self::start(&end, name, port, &[]);
         Self {
             end,
