@@ -222,11 +222,6 @@ fn host_hooked(
     app
 }
 
-fn free_port() -> u16 {
-    let any = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    any.local_addr().unwrap().port()
-}
-
 fn sign_in(app: &mut App, fleet: &Fleet) {
     sign_in_count(app, fleet, 1)
 }

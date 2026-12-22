@@ -38,10 +38,7 @@ impl Desk {
     pub fn group<const N: usize>(tag: &str, names: [&'static str; N]) -> [Desk; N] {
         let desks = names.map(|name| Desk {
             end: Endpoint::init(&format!("{tag}-{name}")),
-            port: std::net::TcpListener::bind("127.0.0.1:0")
-                .and_then(|l| l.local_addr())
-                .unwrap()
-                .port(),
+            port: free_port(),
             name,
         });
         for at in &desks {
