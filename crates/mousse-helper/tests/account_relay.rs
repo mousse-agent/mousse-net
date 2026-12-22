@@ -778,6 +778,9 @@ fn automatic_computer_retries_a_lan_refusal_until_the_peer_is_ready() {
     // B registered its membership, then restarted before it could load A's.
     let mut b = host(&fleet, &right, true, false);
     sign_in(&mut b, &fleet);
+    until("B is in the account's list", || {
+        b.call("account.status", json!({}))["state"] == "active"
+    });
     b.kill();
     let mut b = right.app(
         "hostB",
