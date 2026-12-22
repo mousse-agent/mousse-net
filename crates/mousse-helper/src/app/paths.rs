@@ -524,10 +524,14 @@ pub(super) fn current_outbound(shared: &Shared, pin: &IdentityPublicKey) -> Opti
 /// cheapest class first), then its relay routes, then once more after its
 /// directory slot was read (a moved relay, Phase 4 §B.12). Ways backing
 /// off after a failure are skipped while another is due. A refusal by the
-/// host itself ends it.
+/// host itself ends it. While the relay is tried, a LAN that failed just
+/// before is tried again ([`lan_returns`]). `routes_gen` is the caller's
+/// route generation from before `record` was read, so a change of the
+/// routes since then shows.
 pub(super) async fn reach(
     shared: &Shared,
     record: &PeerStateRecord,
+    routes_gen: u64,
 ) -> Result<(Connection, Via), NetError> {
     let pin = record.pin()?;
     let relay_first = shared.select.take_relay_recovery(&pin);
@@ -546,7 +550,7 @@ pub(super) async fn reach(
             }
         }
     }
-    let reached = match reach_automatic(shared, record, pin, relay_first).await {
+    let reached = match reach_automatic(shared, record, pin, routes_gen, relay_first).await {
         Err(e) if !super::relay::host_refused(&e) => Err(NetError::more_telling(chosen, e)),
         other => other,
     };
@@ -562,6 +566,7 @@ async fn reach_automatic(
     shared: &Shared,
     record: &PeerStateRecord,
     pin: IdentityPublicKey,
+    routes_gen: u64,
     relay_first: bool,
 ) -> Result<(Connection, Via), NetError> {
     let mut read_slot = false;
@@ -570,8 +575,11 @@ async fn reach_automatic(
     // over a timeout of another way, and never ends the dial (it came
     // before step 1).
     let mut found: Option<NetError> = None;
+    // The host's LAN routes were tried in this dial and none answered.
+    let mut lan_silent = false;
     loop {
         let local = local_search(shared, record);
+        let lan = super::select::lan_routes(shared, &local);
         let ways = super::select::ways(shared, record, &local);
         let now = super::select::now_ms();
         let order = shared
@@ -607,8 +615,21 @@ async fn reach_automatic(
                 if !order.contains(&Way::Relay) {
                     continue;
                 }
-                match super::relay::reach(shared, &pin).await {
-                    Ok((conn, route)) => return Ok((conn, Via::Relay(Box::new(route)))),
+                let relayed = async {
+                    let (conn, route) = super::relay::reach(shared, &pin).await?;
+                    Ok((conn, Via::Relay(Box::new(route))))
+                };
+                let reached = if lan_silent && !lan.is_empty() {
+                    let again = lan_returns(shared, pin, lan.clone(), routes_gen, &mut found);
+                    tokio::select! {
+                        reached = relayed => reached,
+                        reached = again => reached,
+                    }
+                } else {
+                    relayed.await
+                };
+                match reached {
+                    Ok(found) => return Ok(found),
                     Err(e) if super::relay::host_refused(&e) => return Err(e),
                     Err(e) => {
                         failed(&[Way::Relay]);
@@ -633,6 +654,8 @@ async fn reach_automatic(
                     }
                     Err(e) => {
                         failed(&direct);
+                        lan_silent =
+                            direct.contains(&Way::Lan) && !mousse_net_io::caller::route_refused(&e);
                         found = Some(NetError::more_telling(found.take(), e));
                     }
                 }
@@ -644,6 +667,46 @@ async fn reach_automatic(
             return Err(found.unwrap_or_else(|| NetError::Refused("no route to try".into())));
         }
         read_slot = true;
+    }
+}
+
+/// Try the LAN routes `lan` of the host `pin` again and again,
+/// `KEEP_RETRY_FIRST_MS` apart, until one answers: runs beside a relay try,
+/// which can take many seconds to fail (a relay that never answers), so a
+/// LAN that was away for a moment is used as soon as it is back. Stops
+/// dialling once the owner changed the host's routes (`routes_gen` is their
+/// generation from before the host's record was read): a removed one is never tried. Dials
+/// nothing while networking is paused. Ends with a path or the host's own
+/// refusal, never because the LAN stays silent; a failure that tells more
+/// than those before it is left in `found` for the dial to report.
+async fn lan_returns(
+    shared: &Shared,
+    pin: IdentityPublicKey,
+    lan: Vec<LocalRoute>,
+    routes_gen: u64,
+    found: &mut Option<NetError>,
+) -> Result<(Connection, Via), NetError> {
+    loop {
+        tokio::time::sleep(crate::limits::ms(shared.limits.keep_retry_first_ms())).await;
+        if shared.caller.route_generation(&pin) != routes_gen {
+            return std::future::pending().await;
+        }
+        if shared.removal.is_paused() {
+            continue;
+        }
+        match shared.caller.search(Search::of(lan.clone()), pin).await {
+            Ok((conn, used)) => return Ok((conn, Via::Local(used))),
+            Err(e) if super::relay::host_refused(&e) => return Err(e),
+            Err(e) => {
+                // Its answer on this way will not change: leave it to the
+                // relay.
+                let last = refused_at_alpn(&e) || mousse_net_io::caller::route_refused(&e);
+                *found = Some(NetError::more_telling(found.take(), e));
+                if last {
+                    return std::future::pending().await;
+                }
+            }
+        }
     }
 }
 
@@ -727,13 +790,10 @@ async fn move_off(shared: Arc<Shared>, pin: IdentityPublicKey, destination: Stri
             }
         }
     };
-    let fence = (
-        gen,
-        super::RouteFence::Search(shared.caller.route_generation(&pin)),
-        shared.net_gen(),
-    );
+    let routes_gen = shared.caller.route_generation(&pin);
+    let fence = (gen, super::RouteFence::Search(routes_gen), shared.net_gen());
     let moved = match find_peer(&shared, &pin) {
-        Ok(record) => match reach(&shared, &record).await {
+        Ok(record) => match reach(&shared, &record, routes_gen).await {
             Ok((conn, via)) => {
                 let from = current_outbound(&shared, &pin);
                 publish_reached(&shared, &record, from, fence, conn, via)
@@ -1194,6 +1254,7 @@ pub async fn dial(
         super::RouteFence::KeeperDial(route_gen)
     };
     let fence = (gen, routes, shared.net_gen());
+    let routes_gen = shared.caller.route_generation(&pin);
     let record = find_peer(shared, &pin)?;
     if super::path_choice::preference(shared, &pin).is_none() {
         if let Some(conn) = live_tunnel(shared, &pin) {
@@ -1216,7 +1277,7 @@ pub async fn dial(
             });
     };
     let from = current_outbound(shared, &pin);
-    let reached = reach(shared, &record).await;
+    let reached = reach(shared, &record, routes_gen).await;
     shared
         .keep
         .note_end(pin, reached.as_ref().err().map(Failure::of));
