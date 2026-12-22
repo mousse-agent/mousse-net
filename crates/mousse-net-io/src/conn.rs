@@ -484,6 +484,10 @@ pub(crate) trait Role: Send + 'static {
     fn may_open(&self) -> bool;
     /// The connection ended.
     fn on_closed(&mut self, reason: &CloseReason);
+    /// The pipe is gone, last of all. `heard`: this side closed, its
+    /// `GOAWAY` went out, and the peer then closed as one that read it
+    /// does. `false` says nothing: it may have read it or not.
+    fn on_gone(&mut self, _heard: bool) {}
     /// The peer's `GOAWAY` arrived, with this code; [`Role::on_closed`]
     /// follows once the connection is torn down.
     fn on_goaway(&mut self, _code: ErrorCode) {}
@@ -1636,6 +1640,9 @@ impl Driver {
         let mut inbuf: Vec<u8> = Vec::new();
         // Once closing, the writer has this long to take the GOAWAY.
         let mut give_up: Option<Instant> = None;
+        // The pipe outlived the loop: the `GOAWAY` was handed to the writer
+        // before anything ended.
+        let mut open = false;
         loop {
             if self.expired() {
                 self.close(ErrorCode::CertExpired);
@@ -1684,6 +1691,7 @@ impl Driver {
             self.sweep_permits();
             self.sweep_finished();
             if self.before_close.is_empty() && self.mux.is_closed() {
+                open = true;
                 break;
             }
             // An unresponsive path takes nothing: no GOAWAY, no linger
@@ -1763,20 +1771,35 @@ impl Driver {
             // Dropping both halves closes the pipe at once (a QUIC pipe
             // that was not shut down closes without its drain).
             writer.abort();
+            self.role.on_gone(false);
             return;
         }
         // Meanwhile, what the peer still sends is read and dropped until it
         // closes too, within the same linger. A socket closed with unread
         // data resets the connection, and the reset can destroy what the
         // peer has not read yet: the GOAWAY that says why.
-        let drain = async { while matches!(rd.read(&mut buf).await, Ok(n) if n > 0) {} };
+        let drain = async {
+            loop {
+                match rd.read(&mut buf).await {
+                    Ok(0) => return true,
+                    Ok(_) => {}
+                    // Cut off, not closed.
+                    Err(_) => return false,
+                }
+            }
+        };
         let linger = async { tokio::join!(&mut writer, drain) };
-        if tokio::time::timeout(self.limits.close_linger, linger)
-            .await
-            .is_err()
-        {
+        let ended = tokio::time::timeout(self.limits.close_linger, linger).await;
+        if ended.is_err() {
             writer.abort();
         }
+        let heard = open
+            && matches!(self.reason, Some(CloseReason::Local(_)))
+            && matches!(ended, Ok((Ok(true), true)));
+        // Must-fail control (tests only): a close that was only asked for
+        // counts as heard.
+        self.role
+            .on_gone(heard || cfg!(mousse_control = "unheard-refusal-counts"));
     }
 
     /// The next frame to send: the messages a closing step produced, then
@@ -2616,14 +2639,15 @@ fn is_goaway(frame: &[u8]) -> bool {
 /// the write or flush of any other frame is still pending when the deadline
 /// passes, the writer gives up the pipe, so those bytes never leave after
 /// it. After `GOAWAY`, or when the driver has nothing more, it shuts the
-/// pipe down.
+/// pipe down. Whether the `GOAWAY` went out.
 async fn writer_task<P: Pipe>(
     mut wr: WriteHalf<TlsStream<P>>,
     ask: mpsc::Sender<oneshot::Sender<Vec<u8>>>,
     clock: Arc<dyn Clock>,
     deadline: Deadline,
     limits: DriverLimits,
-) {
+) -> bool {
+    let mut last = false;
     loop {
         let (tx, rx) = oneshot::channel();
         if ask.send(tx).await.is_err() {
@@ -2650,18 +2674,20 @@ async fn writer_task<P: Pipe>(
             // take more of the frame only while the deadline has not passed.
             tokio::select! {
                 biased;
-                () = past(&*clock, deadline, limits.deadline_poll) => return,
+                () = past(&*clock, deadline, limits.deadline_poll) => return false,
                 result = send => result.is_ok(),
             }
         };
         if !sent {
-            return;
+            return false;
         }
         if goaway {
+            last = true;
             break;
         }
     }
     let _ = tokio::time::timeout(limits.close_linger, wr.shutdown()).await;
+    last
 }
 
 async fn sleep_until_some(at: Option<Instant>) {
@@ -2837,7 +2863,11 @@ mod tests {
 
     /// Lets everything through. A `CODE_EXCHANGE` ends the flow the way a
     /// joiner's third failed attempt does: `CODE_ABORT`, then close.
-    struct OpenRole;
+    #[derive(Default)]
+    struct OpenRole {
+        /// Told what [`Role::on_gone`] was.
+        gone: Option<oneshot::Sender<bool>>,
+    }
 
     impl Role for OpenRole {
         fn on_start(&mut self, _out: &mut Outbox) {}
@@ -2861,6 +2891,12 @@ mod tests {
         }
 
         fn on_closed(&mut self, _reason: &CloseReason) {}
+
+        fn on_gone(&mut self, heard: bool) {
+            if let Some(gone) = self.gone.take() {
+                let _ = gone.send(heard);
+            }
+        }
     }
 
     /// The other end, writing and reading raw frames. Every frame received
@@ -2967,6 +3003,17 @@ mod tests {
         streams: Arc<StreamAdmission>,
         probe: Option<PathProbe>,
     ) -> (Connection, Peer, Valve, Arc<ManualClock>) {
+        connected_as(deadline_in, limits, streams, probe, OpenRole::default()).await
+    }
+
+    /// [`connected_probed`], with its role.
+    async fn connected_as(
+        deadline_in: u64,
+        limits: Limits,
+        streams: Arc<StreamAdmission>,
+        probe: Option<PathProbe>,
+        role: OpenRole,
+    ) -> (Connection, Peer, Valve, Arc<ManualClock>) {
         let clock = Arc::new(ManualClock::new());
         let cert = |clock: Arc<ManualClock>| {
             CertManager::new(Arc::new(SoftwareKey::generate(&mut os_rng())), clock)
@@ -3007,7 +3054,7 @@ mod tests {
                 streams,
                 probe,
             },
-            Box::new(OpenRole),
+            Box::new(role),
             cmd_tx,
             cmd_rx,
         );
@@ -3041,6 +3088,36 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A close counts as heard only when the `GOAWAY` went out and the peer
+    /// closed after it: not when the peer is cut off first, nor when nothing
+    /// could be written.
+    #[tokio::test]
+    async fn a_close_counts_as_heard_only_when_the_peer_closed_after_it() {
+        for (peer_reads, pipe_takes) in [(true, true), (false, true), (false, false)] {
+            let (tx, rx) = oneshot::channel();
+            let role = OpenRole { gone: Some(tx) };
+            let limits = Limits::DEFAULT;
+            let streams = StreamAdmission::new(&limits);
+            let (conn, mut peer, valve, _clock) =
+                connected_as(3_600, limits, streams, None, role).await;
+            if !pipe_takes {
+                valve.close();
+            }
+            if peer_reads {
+                conn.close(ErrorCode::NotPaired);
+                let goaway = |f: &Frame| matches!(f, Frame::GoAway { .. });
+                assert!(within("the GOAWAY", peer.read_until(goaway)).await);
+                peer.tls.shutdown().await.unwrap();
+            } else {
+                conn.close(ErrorCode::NotPaired);
+                conn.closed().await;
+                drop(peer);
+            }
+            let heard = within("the end", rx).await.unwrap();
+            assert_eq!(heard, peer_reads, "reads {peer_reads}, takes {pipe_takes}");
+        }
     }
 
     /// A clock that jumps past either deadline while nothing is due, as

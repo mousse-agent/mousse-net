@@ -201,9 +201,9 @@ pub enum HostEvent {
     StoreFailed(String),
     /// Pair with IP (wire.md 10.9).
     Direct(DirectEvent),
-    /// A device was refused: nothing it brought lets it in
-    /// (`NOT_AUTHORIZED`), or nothing links it to this computer any more
-    /// (`NOT_PAIRED`, `SIGNED_OUT`).
+    /// A device was refused, and heard it ([`Role::on_gone`]): nothing it
+    /// brought lets it in (`NOT_AUTHORIZED`), or nothing links it to this
+    /// computer any more (`NOT_PAIRED`, `SIGNED_OUT`).
     Refused {
         /// The device.
         identity: IdentityPublicKey,
@@ -465,6 +465,9 @@ struct Inner<F: CodeExchangeFactory> {
     /// Connections held after a `JOIN_DIRECT` that found nothing, until
     /// this monotonic time; then they close with `INVITATION_INVALID`.
     holds: HashMap<ConnectionId, Millis>,
+    /// Connections closed with a refusal of the device, until they are gone
+    /// ([`HostEvent::Refused`]).
+    refused: HashMap<ConnectionId, ErrorCode>,
     /// Provisional grants whose removal by their device's cancel could not
     /// be stored: put back, and committing nothing until a cancel removes
     /// them for good.
@@ -676,17 +679,14 @@ where
     }
 
     /// `conn` was refused with `code`: when that is `ROUTE_NOT_ALLOWED`
-    /// for a grant that does not allow its way, or a refusal of the device
-    /// itself, say so.
-    fn note_refusal(&self, conn: ConnectionId, code: ErrorCode) {
+    /// for a grant that does not allow its way, say so. A refusal of the
+    /// device itself is said once the device heard it.
+    fn note_refusal(&mut self, conn: ConnectionId, code: ErrorCode) {
         let Some(gate) = self.gates.get(&conn) else {
             return;
         };
         if refuses_device(code) {
-            let _ = self.events.send(HostEvent::Refused {
-                identity: *gate.peer(),
-                code,
-            });
+            self.refused.insert(conn, code);
             return;
         }
         if code != ErrorCode::RouteNotAllowed {
@@ -1909,6 +1909,7 @@ where
                 ),
                 direct_conns: HashSet::new(),
                 holds: HashMap::new(),
+                refused: HashMap::new(),
                 held_places: Vec::new(),
                 cancel_pending: HashSet::new(),
                 listened: HashMap::new(),
@@ -4264,6 +4265,15 @@ where
                     .direct
                     .on_connection_closed(self.conn, peer_code, &mut inner.grants, now);
             inner.apply_direct(actions, true);
+        }
+    }
+
+    fn on_gone(&mut self, heard: bool) {
+        let mut inner = lock(&self.shared);
+        let refused = inner.refused.remove(&self.conn);
+        if let Some(code) = refused.filter(|_| heard) {
+            let identity = self.peer;
+            let _ = inner.events.send(HostEvent::Refused { identity, code });
         }
     }
 }

@@ -156,14 +156,14 @@ control = [
 
 [[check]]
 id = "device-record.ended-answer"
-title = "What a refused device is told: that its pairing ended only when it did, never while a grant or a pairing links it, never when it is blocked or was never known, nor by a paused computer; a sign-out reads as one only where the Mousse ID linked the two"
+title = "What a refused device is told: that its pairing ended only when it did, never while a grant or a pairing links it, never when it is blocked or was never known, nor by a paused computer; a sign-out reads as one only where the Mousse ID linked the two; it counts as told only once it heard it"
 plan = "spec/wire.md §8"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
-min_tests = 1
+min_tests = 2
 local = [
-  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "--lib", "only_a_device_whose_link_ended", "--no-fail-fast"] },
-  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-net-io", "--lib", "only_a_device_whose_link_ended", "--no-fail-fast"] },
-  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "--lib", "only_a_device_whose_link_ended", "--no-fail-fast"] },
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "--lib", "--no-fail-fast", "--", "only_a_device_whose_link_ended", "a_close_counts_as_heard"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-net-io", "--lib", "--no-fail-fast", "--", "only_a_device_whose_link_ended", "a_close_counts_as_heard"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "--lib", "--no-fail-fast", "--", "only_a_device_whose_link_ended", "a_close_counts_as_heard"] },
 ]
 control = [
   { name = "blocked-reads-removed", breaks = "a blocked device is told that it was removed", env = { RUSTFLAGS = '--cfg mousse_control="blocked-reads-removed"' } },
@@ -171,4 +171,5 @@ control = [
   { name = "removed-reads-signed-out", breaks = "on a computer with no Mousse ID, a removal reads as a sign-out", env = { RUSTFLAGS = '--cfg mousse_control="removed-reads-signed-out"' } },
   { name = "removed-despite-grant", breaks = "a device is told that it was removed while it has a grant the records do not name yet", env = { RUSTFLAGS = '--cfg mousse_control="removed-despite-grant"' } },
   { name = "removed-while-paused", breaks = "a paused computer tells devices that they were removed", env = { RUSTFLAGS = '--cfg mousse_control="removed-while-paused"' } },
+  { name = "unheard-refusal-counts", breaks = "a refusal that never reached the device counts as told", env = { RUSTFLAGS = '--cfg mousse_control="unheard-refusal-counts"' } },
 ]

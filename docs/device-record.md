@@ -301,6 +301,7 @@ its own profile and sockets, restart both part way and read what both list.
 | `unknown-reads-removed` | A device never known here is told that it was removed. |
 | `removed-reads-signed-out` | On a computer with no Mousse ID, a removal reads as a sign-out. |
 | `removed-despite-grant` | A device is told that it was removed while it has a grant the records do not name yet. |
+| `unheard-refusal-counts` | A refusal that never reached the device counts as told. |
 | `removed-while-paused` | A paused computer tells devices that they were removed. |
 | `removed-while-pairing` | A device that calls while the two pair again is told that it was removed. |
 | `device-route-stays` | An address the device no longer names stays. |
