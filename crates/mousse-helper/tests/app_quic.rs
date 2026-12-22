@@ -226,6 +226,8 @@ fn pair_as(a: &mut App, b: &mut App, role: Option<&str>) {
     );
     let join = b.reply(join_id);
     assert!(join.get("error").is_none(), "join: {join}");
+    // A lists B once its own app hears of the pairing, not when B does.
+    a.event("enrolled", |m| m["invitation"] == invitation.as_str());
     if let Some(role) = role {
         assert_eq!(join["role"], role, "{join}");
     }
