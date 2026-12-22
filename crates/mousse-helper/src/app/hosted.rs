@@ -208,8 +208,6 @@ fn leases_load(shared: &Shared) -> LeasesFile {
 /// Change the leases file for link generation `gen`; nothing happens once
 /// that link ended or was replaced.
 fn leases_update(shared: &Shared, gen: u64, change: impl FnOnce(&mut LeasesFile)) {
-    #[cfg(debug_assertions)]
-    leases_write_pause_for_tests();
     let _io = HOSTED_IO.lock().unwrap_or_else(|e| e.into_inner());
     if !bound_to(shared, gen) {
         return;
@@ -217,28 +215,6 @@ fn leases_update(shared: &Shared, gen: u64, change: impl FnOnce(&mut LeasesFile)
     let mut file = leases_load(shared);
     change(&mut file);
     write_leases(shared, file);
-}
-
-/// Debug builds only: a write to the leases file waits here, before it
-/// takes the files' lock, while the file named by
-/// `MOUSSE_HELPER_TEST_LEASES_WRITE_PAUSE` exists (at most 20 s), and says
-/// so by creating `<that file>.reached`. A test ends the link meanwhile.
-#[cfg(debug_assertions)]
-fn leases_write_pause_for_tests() {
-    let Some(marker) = std::env::var_os("MOUSSE_HELPER_TEST_LEASES_WRITE_PAUSE") else {
-        return;
-    };
-    let marker = std::path::PathBuf::from(marker);
-    if !marker.exists() {
-        return;
-    }
-    let mut reached = marker.clone().into_os_string();
-    reached.push(".reached");
-    let _ = std::fs::write(&reached, b"");
-    let until = std::time::Instant::now() + Duration::from_secs(20);
-    while marker.exists() && std::time::Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 /// Take blocks out of the leases file (released, or gone with a relay
