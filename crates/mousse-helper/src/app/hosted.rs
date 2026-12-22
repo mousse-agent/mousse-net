@@ -362,8 +362,7 @@ pub struct Runtime {
     /// Salts whose registration has had a try since this start (whatever
     /// came of it): until then a relay is not taken for down.
     tried: HashSet<String>,
-    fleet: Option<Vec<FleetRelay>>,
-    fleet_at: Option<u64>,
+    fleet: Option<ReadFleet>,
     /// Read the fleet again at the next step (a registration dropped).
     refresh: bool,
     /// When each host's slot was last read (caller side).
@@ -382,6 +381,14 @@ pub struct Runtime {
     /// The link generation both files are bound to ([`bind_to_link`]);
     /// `None` once the link ended ([`end_link`]).
     link: Option<u64>,
+}
+
+/// The fleet as Plus answered it.
+struct ReadFleet {
+    /// The link generation it was read under: it counts for that link only.
+    link: u64,
+    at: u64,
+    relays: Vec<FleetRelay>,
 }
 
 /// A relay's next handle replacement after a refused handle.
@@ -755,11 +762,15 @@ fn routes_of(seed: &[u8; 32], file: &HostedFile, t: u64) -> Vec<ManifestRoute> {
 /// The fleet as last read for this link (empty while not linked or not
 /// read yet).
 pub(super) fn fleet(shared: &Shared) -> Vec<FleetRelay> {
-    let linked = shared.engine.plus().is_some_and(|p| p.is_linked());
-    match &guard(&shared.relay.hosted).fleet {
-        Some(fleet) if linked => fleet.clone(),
-        _ => Vec::new(),
-    }
+    read_for_link(shared).unwrap_or_default()
+}
+
+/// The fleet read under the current link, if there is one and it was read.
+fn read_for_link(shared: &Shared) -> Option<Vec<FleetRelay>> {
+    let link = link_generation(shared)?;
+    let rt = guard(&shared.relay.hosted);
+    let read = rt.fleet.as_ref().filter(|f| f.link == link)?;
+    Some(read.relays.clone())
 }
 
 /// Read the fleet now if it was not read yet for this link.
@@ -767,7 +778,7 @@ pub(super) async fn read_fleet_if_missing(shared: &Shared) {
     let Some(plus) = shared.engine.plus().cloned() else {
         return;
     };
-    if plus.is_linked() && guard(&shared.relay.hosted).fleet.is_none() {
+    if plus.is_linked() && read_for_link(shared).is_none() {
         read_fleet(shared, &plus).await;
     }
 }
@@ -888,12 +899,10 @@ pub async fn run(shared: Arc<Shared>) {
 }
 
 fn stop_all(shared: &Shared) {
-    let mut rt = guard(&shared.relay.hosted);
+    let rt = guard(&shared.relay.hosted);
     for (_, role) in rt.roles.values() {
         role.send_replace(Role::Release);
     }
-    rt.fleet = None;
-    rt.fleet_at = None;
 }
 
 /// Why a registration ended for good.
@@ -993,25 +1002,31 @@ fn renew_backoff(e: &Failure, wait: &mut Duration) -> Duration {
 
 async fn read_fleet(shared: &Shared, plus: &Plus) {
     let t = now();
+    let Some(link) = plus.link_generation() else {
+        return;
+    };
     let due = {
         let rt = guard(&shared.relay.hosted);
         rt.refresh
-            || rt
-                .fleet_at
-                .is_none_or(|at| t >= at.saturating_add(limits().plus_fleet_refresh_secs()))
+            || rt.fleet.as_ref().is_none_or(|f| {
+                f.link != link || t >= f.at.saturating_add(limits().plus_fleet_refresh_secs())
+            })
     };
     if !due {
         return;
     }
     match plus.relays().await {
         Ok(list) => {
-            let fleet = list
+            let relays = list
                 .into_iter()
                 .filter_map(FleetRelay::from_entry)
                 .collect();
             let mut rt = guard(&shared.relay.hosted);
-            rt.fleet = Some(fleet);
-            rt.fleet_at = Some(t);
+            rt.fleet = Some(ReadFleet {
+                link,
+                at: t,
+                relays,
+            });
             rt.refresh = false;
         }
         Err(e) => applog::line(format!("hosted relays: reading the fleet failed: {e}")),
@@ -1030,9 +1045,7 @@ fn sync_endpoints(relay: &mut HostedRelay, fleet: &[FleetRelay]) {
 }
 
 fn current_endpoints(shared: &Shared, relay: &mut HostedRelay) {
-    if let Some(fleet) = guard(&shared.relay.hosted).fleet.as_deref() {
-        sync_endpoints(relay, fleet);
-    }
+    sync_endpoints(relay, &fleet(shared));
 }
 
 fn new_relay(f: &FleetRelay, t: u64) -> HostedRelay {
@@ -1213,7 +1226,7 @@ async fn step(shared: &Arc<Shared>, plus: &Arc<Plus>) {
         }
     }
     read_fleet(shared, plus).await;
-    let Some(fleet) = guard(&shared.relay.hosted).fleet.clone() else {
+    let Some(fleet) = read_for_link(shared) else {
         return;
     };
     let t = now();

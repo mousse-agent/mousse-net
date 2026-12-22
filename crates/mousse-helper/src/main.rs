@@ -139,7 +139,11 @@
         mousse_control = "account-dial-kept",
         mousse_control = "failed-save-not-followed",
         mousse_control = "lan-retry-unchecked",
-        mousse_control = "relays-share-a-reason"
+        mousse_control = "relays-share-a-reason",
+        mousse_control = "unpair-trusts-memory",
+        mousse_control = "listed-route-stays",
+        mousse_control = "failed-save-ends-dial",
+        mousse_control = "queued-route-unchecked"
     )
 ))]
 compile_error!("a mousse_control build has a deliberate defect and is for tests only; build it without --release");
@@ -286,6 +290,10 @@ compile_error!("test-in-person lets a typed ticket count as scanned from the hos
     mousse_control = "failed-save-not-followed",
     mousse_control = "lan-retry-unchecked",
     mousse_control = "relays-share-a-reason",
+    mousse_control = "unpair-trusts-memory",
+    mousse_control = "listed-route-stays",
+    mousse_control = "failed-save-ends-dial",
+    mousse_control = "queued-route-unchecked",
     feature = "test-in-person"
 ))]
 const _: () = {

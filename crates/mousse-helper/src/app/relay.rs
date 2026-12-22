@@ -2431,63 +2431,18 @@ impl RelayTries {
 
     /// The relay at `destination` failed with `e`.
     fn note(&mut self, destination: String, e: &NetError) {
-        let telling = e.telling();
-        let kept = self
-            .failed
-            .iter()
-            .position(|f| f.destination == destination);
-        if let Some(at) = kept {
-            if self.failed[at].telling > telling {
-                return;
-            }
-            self.failed.remove(at);
-        }
-        self.failed.push(RelayFailed {
-            destination,
-            telling,
-            error: super::path_choice::route_error(e, crate::peer::now_secs()),
-        });
+        note(&mut self.failed, destination, e);
     }
 
-    /// The relay `route` leads through failed with `e`.
-    fn note_route(&mut self, route: &RelayRoute, e: &NetError) {
-        let on = self.candidates.iter().find(|c| c.route == *route);
-        if let Some(at) = on.map(Candidate::shown_destination) {
-            self.note(at, e);
-        }
-    }
-
-    /// Every address of a race failed: `errors`, and with `timed_out` also
-    /// the `started` ones that had not answered. A relay whose turn never
-    /// came did not fail. Must-fail control (tests only): each relay gets
-    /// the failure the dial reports.
-    fn note_race(
-        &mut self,
-        errors: &[(RelayTarget, NetError)],
-        started: &[RelayTarget],
-        timed_out: bool,
-    ) {
-        if cfg!(mousse_control = "relays-share-a-reason") {
-            let telling = errors.iter().map(|(_, e)| e).max_by_key(|e| e.telling());
-            let late = NetError::Relay(RelayError::Timeout);
-            let shown: Vec<String> = self
-                .candidates
-                .iter()
-                .map(Candidate::shown_destination)
-                .collect();
-            for at in shown {
-                self.note(at, telling.unwrap_or(&late));
-            }
-            return;
-        }
-        let silent = started
-            .iter()
-            .filter(|t| timed_out && errors.iter().all(|(ended, _)| ended != *t));
-        for target in silent {
-            self.note_route(&target.route, &NetError::Relay(RelayError::Timeout));
-        }
-        for (target, e) in errors {
-            self.note_route(&target.route, e);
+    /// Must-fail control (tests only): each relay gets the failure the dial
+    /// reports.
+    fn share_reason(&mut self, errors: &[(RelayTarget, NetError)]) {
+        let telling = errors.iter().map(|(_, e)| e).max_by_key(|e| e.telling());
+        let late = NetError::Relay(RelayError::Timeout);
+        self.failed.clear();
+        let shown = self.candidates.iter().map(Candidate::shown_destination);
+        for at in shown.collect::<Vec<_>>() {
+            self.note(at, telling.unwrap_or(&late));
         }
     }
 
@@ -2542,13 +2497,26 @@ impl RelayTries {
                 .unwrap_or(NetError::Relay(RelayError::Unreachable)));
         }
         let how = (&*key, join_tag.as_deref(), self.class);
-        let started = std::sync::Mutex::new(Vec::new());
+        let notes = RaceNotes::new(&self.candidates, std::mem::take(&mut self.failed));
         let raced = dialer
             .race_targets(targets.clone(), budget, |t, deadline| {
-                guard(&started).push(t.clone());
-                async move { attempt(shared, pin, how, &t, deadline).await }
+                notes.started(&t);
+                let notes = &notes;
+                async move {
+                    let tried = attempt(shared, pin, how, &t, deadline).await;
+                    notes.ended(&t, tried.as_ref().err());
+                    tried
+                }
             })
             .await;
+        let timed_out = matches!(
+            raced,
+            Err(RaceError::Failed {
+                timed_out: true,
+                ..
+            })
+        );
+        self.failed = notes.over(timed_out);
         match raced {
             Ok(won) => {
                 let (passed, token) = won.conn;
@@ -2568,8 +2536,7 @@ impl RelayTries {
                     candidate,
                 })
             }
-            Err(RaceError::Stopped { target, error }) => {
-                self.note_route(&target.route, &error);
+            Err(RaceError::Stopped { error, .. }) => {
                 self.candidates.clear();
                 Err(error)
             }
@@ -2577,8 +2544,10 @@ impl RelayTries {
                 .last
                 .take()
                 .unwrap_or(NetError::Relay(RelayError::Unreachable))),
-            Err(RaceError::Failed { errors, timed_out }) => {
-                self.note_race(&errors, &guard(&started), timed_out);
+            Err(RaceError::Failed { errors, .. }) => {
+                if cfg!(mousse_control = "relays-share-a-reason") {
+                    self.share_reason(&errors);
+                }
                 self.candidates.clear();
                 Err(race_failure(self.last.take(), errors))
             }
@@ -2602,6 +2571,71 @@ impl RelayTries {
         self.last = Some(NetError::more_telling(self.last.take(), e));
         Ok(())
     }
+}
+
+/// The relays of a race that failed, noted as each one does: however the race
+/// ends, each keeps its own failure.
+struct RaceNotes<'a> {
+    candidates: &'a [Candidate],
+    running: std::sync::Mutex<Vec<RelayTarget>>,
+    failed: std::sync::Mutex<Vec<RelayFailed>>,
+}
+
+impl<'a> RaceNotes<'a> {
+    /// `failed`: what earlier races left.
+    fn new(candidates: &'a [Candidate], failed: Vec<RelayFailed>) -> Self {
+        Self {
+            candidates,
+            running: std::sync::Mutex::default(),
+            failed: std::sync::Mutex::new(failed),
+        }
+    }
+
+    fn started(&self, target: &RelayTarget) {
+        guard(&self.running).push(target.clone());
+    }
+
+    fn ended(&self, target: &RelayTarget, failed: Option<&Attempt<NetError>>) {
+        guard(&self.running).retain(|t| t != target);
+        if let Some(Attempt::Target(e) | Attempt::Answer(e) | Attempt::Final(e)) = failed {
+            self.note(target, e);
+        }
+    }
+
+    fn note(&self, target: &RelayTarget, e: &NetError) {
+        let on = self.candidates.iter().find(|c| c.route == target.route);
+        if let Some(at) = on.map(Candidate::shown_destination) {
+            note(&mut guard(&self.failed), at, e);
+        }
+    }
+
+    /// The race is over. With `timed_out`, the relays that were called and
+    /// had not answered failed too. One whose turn never came did not.
+    fn over(self, timed_out: bool) -> Vec<RelayFailed> {
+        if timed_out {
+            for target in guard(&self.running).iter() {
+                self.note(target, &NetError::Relay(RelayError::Timeout));
+            }
+        }
+        self.failed.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// `destination` failed with `e`: the more telling one is kept.
+fn note(failed: &mut Vec<RelayFailed>, destination: String, e: &NetError) {
+    let telling = e.telling();
+    let kept = failed.iter().position(|f| f.destination == destination);
+    if let Some(at) = kept {
+        if failed[at].telling > telling {
+            return;
+        }
+        failed.remove(at);
+    }
+    failed.push(RelayFailed {
+        destination,
+        telling,
+        error: super::path_choice::route_error(e, crate::peer::now_secs()),
+    });
 }
 
 /// What a relay race in which every address failed reports: the most
@@ -3745,17 +3779,14 @@ mod tests {
                 name: None,
             },
         };
-        let mut tries = RelayTries::among(
-            vec![candidate(1), candidate(2), candidate(3)],
-            Class::Interactive,
-        );
-        tries.note_race(
-            &[(target(1), NetError::Relay(RelayError::WrongRelay))],
-            &[target(1), target(2)],
-            true,
-        );
-        let mut failed: Vec<(String, String)> = tries
-            .failed
+        let candidates = [candidate(1), candidate(2), candidate(3)];
+        let notes = RaceNotes::new(&candidates, Vec::new());
+        notes.started(&target(1));
+        notes.started(&target(2));
+        let wrong = Attempt::Answer(NetError::Relay(RelayError::WrongRelay));
+        notes.ended(&target(1), Some(&wrong));
+        let mut failed: Vec<(String, String)> = notes
+            .over(true)
             .iter()
             .map(|f| (f.destination.clone(), f.error.code.clone()))
             .collect();

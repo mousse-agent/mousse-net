@@ -51,7 +51,7 @@ id = "device-record.journeys"
 title = "Two real helpers, both restarted part way, and what both list at the end: a way off is off for both directions until it is on again; a removed route stays removed until a pairing goes over it, while the other side still calls; an unpaired device is gone and pairs again at once; a computer with new keys replaces its old entry in one step. Stopped at each point of a pairing back, a route or ways change, an unpair, a replace or a forget, the next start has the whole change or none. A choice that answers after a change chooses nothing"
 plan = "docs/device-record.md"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
-min_tests = 12
+min_tests = 13
 local = [
   { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_devices", "--no-fail-fast"] },
   { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_devices", "--no-fail-fast"] },
@@ -60,6 +60,7 @@ local = [
 control = [
   { name = "choice-ignores-changes", breaks = "a choice of route ignores what changed while it was tried", env = { RUSTFLAGS = '--cfg mousse_control="choice-ignores-changes"' } },
   { name = "failed-save-not-followed", breaks = "a change whose save failed late is listed, and what this computer opened does not follow it", env = { RUSTFLAGS = '--cfg mousse_control="failed-save-not-followed"' } },
+  { name = "unpair-trusts-memory", breaks = "a removal counts as done once the grant is gone from memory, while the saved table still lets the device in", env = { RUSTFLAGS = '--cfg mousse_control="unpair-trusts-memory"' } },
 ]
 
 [[check]]
