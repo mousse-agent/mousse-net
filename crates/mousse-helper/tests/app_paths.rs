@@ -958,6 +958,45 @@ fn a_lan_that_dropped_is_backed_off_then_taken_back() {
     }
 }
 
+/// The LAN path drops at the moment B notes that it is on the LAN. The
+/// note is about a path that is gone, so B, back on the tailnet, still
+/// looks for the LAN and moves to it.
+#[test]
+fn a_lan_that_drops_as_it_is_noted_is_still_taken_back() {
+    // The LAN backs off long enough that the redial takes the tailnet.
+    let slow = [
+        ("KEEP_RETRY_FIRST_MS", "2000"),
+        ("KEEP_RETRY_MAX_MS", "2000"),
+    ];
+    let mut fx = off_lan_with("lnn", &slow, Some("climb-on-lan"));
+    let a_id = fx.a.identity.clone();
+    let lan = forwarder(&route_of(&mut fx.a), Duration::ZERO);
+    list_browse(&fx, &[&lan.route]);
+    let first = fx.first;
+    let reopen = fx.b.event("path.reopen", |m| m["from"] == first);
+    let moved = reopen["conn"].as_u64().unwrap();
+    fx.b.call("path.reopened", json!({"conn": moved}));
+    let hold = fx.hold.clone().unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while !hold.exists() {
+        assert!(
+            Instant::now() < until,
+            "B never noted that it is on the LAN"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let seen = outbound_ups(&fx.b, &a_id);
+    lan.drop_all();
+    fx.b.event("conn.down", |m| m["conn"] == moved);
+    wait_outbound(&fx.b, &a_id, seen);
+    let back = fx.b.events("conn.up").last().cloned().unwrap();
+    assert_eq!(back["route"]["class"], "tailnet", "{back}");
+    std::fs::remove_file(&hold).unwrap();
+    let again = fx.b.event("path.reopen", |m| m["from"] == back["conn"]);
+    let up = fx.b.event("conn.up", |m| m["conn"] == again["conn"]);
+    assert_eq!(up["route"]["class"], "lan", "{up}");
+}
+
 /// What the browse finds that is not this host on the LAN never touches
 /// the live path: another endpoint on a LAN address fails its pin, and a
 /// host the browse lists at a tailnet address is never dialled (the
