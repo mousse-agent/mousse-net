@@ -36,7 +36,9 @@ use tokio::time::Instant;
 
 use super::{lock, Caller, Paths};
 use crate::clock::Clock;
-use crate::conn::{self, CloseReason, Cmd, ConnStatus, Connection, Outbox, Role as ConnRole};
+use crate::conn::{
+    self, CloseReason, Cmd, CmdSender, ConnStatus, Connection, Outbox, Role as ConnRole,
+};
 use crate::direct_records::DirectRecords;
 use crate::error::NetError;
 use crate::limits::ms;
@@ -330,7 +332,7 @@ struct DirectFlow<F: CodeExchangeFactory> {
     state: watch::Sender<DirectJoinerState>,
     /// The connection the flow is on, and its commands. Only that
     /// connection's role reaches the pairing.
-    active: Option<(ConnectionId, mpsc::UnboundedSender<Cmd>)>,
+    active: Option<(ConnectionId, CmdSender)>,
     /// A store failure that ended the flow.
     failed: Option<NetError>,
     clock: Arc<dyn Clock>,
@@ -1675,15 +1677,11 @@ mod tests {
         /// The flow takes its hold and loads, then is on connection `id`
         /// (its role returned), with the host's `HELLO` heard.
         fn connect(&self, id: u64) -> DirectRole<CpaceExchangeFactory> {
-            let (tx, _rx) = mpsc::unbounded_channel();
+            let (tx, _rx) = conn::channel();
             self.connect_on(id, tx)
         }
 
-        fn connect_on(
-            &self,
-            id: u64,
-            tx: mpsc::UnboundedSender<Cmd>,
-        ) -> DirectRole<CpaceExchangeFactory> {
+        fn connect_on(&self, id: u64, tx: CmdSender) -> DirectRole<CpaceExchangeFactory> {
             let mut f = lock_flow(&self.flow);
             if f.pairing.state() != DirectJoinerState::Connecting {
                 f.step(|p| p.start());
@@ -1886,7 +1884,7 @@ mod tests {
     #[test]
     fn a_connected_cancel_is_one_step_queued_before_the_state() {
         let rig = first_contact();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = conn::channel();
         let mut role = rig.connect_on(1, tx);
         let mut out = Outbox::default();
         deliver(
@@ -1977,7 +1975,7 @@ mod tests {
             assert!(session.current().is_none());
         }
         // Open, it is admitted and current.
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = conn::channel();
         lock(&caller.paths).conns.insert(paired, tx);
         assert!(caller.admit_paired(paired, pin, &handshake));
         let paths = lock(&caller.paths);

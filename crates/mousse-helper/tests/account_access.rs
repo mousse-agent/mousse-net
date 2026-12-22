@@ -9,7 +9,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use account_device::device;
+use account_device::{device, device_with_key};
 use common::plus_standin::PlusStandIn;
 use common::*;
 use mousse_net_core::account::AccountKind;
@@ -262,6 +262,99 @@ fn a_clock_moved_back_does_not_extend_account_access() {
     wait_grant(&mut app, &phone, "the monotonic deadline ends it", |g| {
         g.is_none()
     });
+}
+
+/// A computer's own connection to a phone on its account, on which the phone
+/// opened a call. The account's list runs out while Plus does not answer, so
+/// the phone's access ends, and the next list brings it back under the same
+/// grant id before the computer got to the calls the end cut (held at
+/// `served-reset`). The call from before still ends: the time without access
+/// is not forgotten. The connection, which is the computer's own, stays, and
+/// a new call on it is served.
+#[test]
+fn a_call_from_before_an_account_lapse_ends_though_the_same_grant_is_back() {
+    let standin = PlusStandIn::start();
+    standin.set_account_list_secs(6);
+    let (end, phone_end) = (Endpoint::init("lapse"), Endpoint::init("lapse-phone"));
+    let mut phone = phone_end.app("phone", &[]);
+    phone.hello();
+    let key = mousse_net_io::keystore::IdentityStore::new(&phone_end.dir)
+        .load(true)
+        .unwrap();
+    device_with_key(&standin, AccountKind::ClientApp, key.software_key().clone());
+    let hold = end.dir.join("hold");
+    let held_at = format!("served-reset={}", hold.display());
+    let mut app = computer_with(
+        &end,
+        &standin,
+        &[("MOUSSE_HELPER_TEST_HOLD", std::path::Path::new(&held_at))],
+    );
+    let id = phone.identity.clone();
+    wait_grant(&mut app, &id, "the phone gets an account grant", |g| {
+        g.is_some()
+    });
+    let grant = grant_of(&mut app, &id).unwrap()["grant"].clone();
+
+    // The computer dials and calls the phone, which calls back on that
+    // connection.
+    let routes = route_of(&mut phone);
+    trust(&mut phone, &mut app, &[&routes]);
+    let (at_phone, conn) = connect(&mut phone, &mut app);
+    let first = app.open(conn, "mousse.rpc", "interactive");
+    app.send(first, b"hello", true);
+    phone.incoming(at_phone, 0);
+    let call = phone.open(at_phone, "mousse.rpc", "interactive");
+    phone.send(call, b"before", false);
+    let served = app.incoming(conn, 0);
+    app.accept(served);
+    app.credit(served, 1 << 20);
+    app.wait("the call's first bytes", WAIT, |st| {
+        (st.rx.get(&served)?.bytes == b"before").then_some(())
+    });
+
+    standin.refuse_all(Some("internal"));
+    let deadline = Instant::now() + WAIT;
+    while !hold.exists() {
+        assert!(Instant::now() < deadline, "the lapse cuts the call");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    standin.set_account_list_secs(600);
+    standin.expire_account_cache();
+    standin.refuse_all(None);
+    wait_grant(&mut app, &id, "the same grant is back", |g| {
+        g.is_some_and(|g| g["grant"] == grant)
+    });
+    std::fs::remove_file(&hold).unwrap();
+
+    let reset = app.event("stream.reset", |m| m["handle"] == served);
+    assert_eq!(reset["code"], "grant_revoked", "{reset}");
+    let reset = phone.event("stream.reset", |m| m["handle"] == call);
+    assert_eq!(reset["code"], "grant_revoked", "{reset}");
+
+    let next = phone.open(at_phone, "mousse.rpc", "interactive");
+    phone.send(next, b"again", true);
+    let again = app.incoming(conn, 1);
+    app.accept(again);
+    app.credit(again, 1 << 20);
+    assert_eq!(app.until_fin(again, WAIT), b"again");
+    assert!(app.events("conn.down").is_empty());
+}
+
+/// [`computer`] with account access, and the debug-build test hooks `raw`.
+fn computer_with(end: &Endpoint, standin: &PlusStandIn, raw: &[(&str, &std::path::Path)]) -> App {
+    let url = standin.url();
+    let env = [
+        ("PLUS_URL", url.as_str()),
+        ("PLUS_RETRY_FIRST_MS", "100"),
+        ("PLUS_ACCOUNT_POLL_SECS", "1"),
+    ];
+    let mut app = end.app_raw("account", &env, 0, raw);
+    app.hello();
+    let link = app.call("plus.link.start", json!({}));
+    let approval = link["browser_url"].as_str().or(link["user_code"].as_str());
+    standin.approve(approval.unwrap()).unwrap();
+    app.event("plus.link", |m| m["state"] == "approved");
+    app
 }
 
 /// A computer with account access, returning its endpoint id too.

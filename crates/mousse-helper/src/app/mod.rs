@@ -331,7 +331,8 @@ struct StreamEntry {
     tx_done: bool,
     /// A stream the peer opened, on its connection to this computer or (a
     /// host-opened stream, minor 3) on this computer's own connection to
-    /// it: what it is served under, and ends with ([`unserved`]).
+    /// it: what it is served under, and ends with ([`unserved`]). `None`: a
+    /// stream the app opened, which ends with its connection alone.
     served: Option<Served>,
 }
 
@@ -342,6 +343,9 @@ struct StreamEntry {
 /// a way it took away.
 struct Served {
     grant: GrantId,
+    /// How often that grant had come back after it was gone: an account
+    /// grant can come back under its old id.
+    returns: u64,
     role: Role,
 }
 
@@ -1815,6 +1819,14 @@ fn drop_stream(core: &mut Core, handle: u32) -> bool {
 }
 
 impl Core {
+    /// The code this computer closed the connection of `handle` with, if it
+    /// did, with the stream's writer.
+    fn closed_here(&self, handle: u32) -> Option<(StreamWriter, ErrorCode)> {
+        let s = self.streams.get(&handle)?;
+        let code = self.conns.get(&s.conn)?.conn.closed_here()?;
+        Some((s.writer.clone(), code))
+    }
+
     fn maybe_remove(&mut self, handle: u32) {
         if let Some(s) = self.streams.get(&handle) {
             if s.rx == Rx::Done && s.tx_done {
@@ -1908,6 +1920,16 @@ async fn write_stdout(shared: Arc<Shared>) {
         let next = {
             let mut core = lock(&shared.core);
             match core.out.next() {
+                // Data that was queued before this computer closed the
+                // stream's connection: the app gets none of it, whatever
+                // closed it, and hears that the stream ended.
+                Some((_, Meta::Data { handle, .. })) if core.closed_here(handle).is_some() => {
+                    if let Some((writer, code)) = core.closed_here(handle) {
+                        end_stream(&mut core, handle, &writer, code);
+                        core.regrant(&shared.limits);
+                    }
+                    continue;
+                }
                 Some(next) => Some(next),
                 None => {
                     if let Some(end) = core.ending.take() {
@@ -1996,6 +2018,7 @@ fn deliver(
     if let Some(entry) = core.streams.get_mut(&handle) {
         entry.served = Some(Served {
             grant: grant.id,
+            returns: shared.host.grant_returns(grant.id),
             role: grant.role.clone(),
         });
     }
@@ -2046,7 +2069,7 @@ fn cut_role(shared: &Shared, identity: &IdentityPublicKey) -> Vec<Arc<Connection
     closed
 }
 
-/// Reset every peer stream that is [`unserved`] now, on every change to
+/// Reset every stream that is [`unserved`] now, on every change to
 /// the grant table and when networking pauses. An edit or a removal the app
 /// asked for has reset them already, before its reply ([`reset_unserved`]).
 async fn watch_served(shared: Arc<Shared>) {
@@ -2067,21 +2090,27 @@ async fn watch_served(shared: Arc<Shared>) {
     }
 }
 
-/// The peer's streams that end now, with the code each is reset with
-/// ([`served_code`]): those whose connection no longer serves the grant and
-/// role they were let in under ([`Served`]). A caller's connection here
+/// The streams that end now, with the code each is reset with.
+///
+/// Whoever opened it, a stream ends once this computer closed its
+/// connection ([`closed_code`]). One the peer opened also ends
+/// ([`served_code`]) once its connection no longer serves the grant and
+/// role it was let in under ([`Served`]). A caller's connection here
 /// serves the grant it is bound to, and stops for good when that grant
 /// goes, its role is edited or the connection's way is taken away. This
 /// computer's own connection to a host serves the host's live grant; no way
 /// is checked on it, as the ways are those the peer may come in on. While
-/// networking is paused, all of them end.
+/// networking is paused, all the peer opened end.
 fn unserved(shared: &Shared, core: &Core) -> Vec<(u32, StreamWriter, ErrorCode)> {
     let paused = shared.removal.is_paused();
     core.streams
         .iter()
         .filter_map(|(h, s)| {
-            let served = s.served.as_ref()?;
             let entry = core.conns.get(&s.conn)?;
+            let ended = |code| Some((*h, s.writer.clone(), code));
+            let Some(served) = &s.served else {
+                return closed_code(shared, entry).and_then(ended);
+            };
             // Read before the grant: one removed in between reads as gone.
             let bound = !entry.inbound
                 || shared
@@ -2095,12 +2124,26 @@ fn unserved(shared: &Shared, core: &Core) -> Vec<(u32, StreamWriter, ErrorCode)>
                     .host
                     .live_grant(&entry.identity)
                     .filter(|g| g.id == served.grant)
+                    .filter(|g| shared.host.grant_returns(g.id) == served.returns)
             };
             let suspended = !paused && shared.host.is_suspended(served.grant);
-            let code = served_code(now.map(|g| g.role), &served.role, bound, suspended)?;
-            Some((*h, s.writer.clone(), code))
+            served_code(now.map(|g| g.role), &served.role, bound, suspended)
+                .or_else(|| closed_code(shared, entry))
+                .and_then(ended)
         })
         .collect()
+}
+
+/// The code a stream ends with because its connection is over here: this
+/// computer closed it, or it is a caller's connection that ended on its own
+/// and that the host let go of, so a removal no longer finds it to close.
+fn closed_code(shared: &Shared, entry: &ConnEntry) -> Option<ErrorCode> {
+    entry.conn.closed_here().or_else(|| {
+        let let_go = entry.inbound
+            && entry.conn.is_closing()
+            && shared.host.connection_way(entry.conn.id()).is_none();
+        let_go.then_some(ErrorCode::Cancelled)
+    })
 }
 
 /// Reset the [`unserved`] streams under the core lock streams are
@@ -2111,19 +2154,24 @@ fn reset_unserved(shared: &Shared) {
     reset_ended(shared, &mut lock(&shared.core));
 }
 
-/// Reset the [`unserved`] streams: the peer gets the code, the app a
-/// `stream.reset`, and data queued for the app on them is dropped, as is
-/// any that arrives later.
+/// Reset the [`unserved`] streams ([`end_stream`]).
 fn reset_ended(shared: &Shared, core: &mut Core) {
     for (handle, writer, code) in unserved(shared, core) {
-        writer.reset(code);
-        if drop_stream(core, handle) {
-            let event = json!({"ev": "stream.reset", "handle": handle, "code": code.name()});
-            core.out.json(&event);
-        }
+        end_stream(core, handle, &writer, code);
     }
     core.regrant(&shared.limits);
     shared.queued(core);
+}
+
+/// End a stream from here: the peer gets the code, the app a
+/// `stream.reset`, and data queued for the app on it is dropped, as is any
+/// that arrives later.
+fn end_stream(core: &mut Core, handle: u32, writer: &StreamWriter, code: ErrorCode) {
+    writer.reset(code);
+    if drop_stream(core, handle) {
+        let event = json!({"ev": "stream.reset", "handle": handle, "code": code.name()});
+        core.out.json(&event);
+    }
 }
 
 /// How a stream served under a grant with `role` ends, now that the grant

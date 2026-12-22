@@ -649,6 +649,12 @@ open:
   connection still serves the grant and the role it was let in under. The
   revision only guards edits: a ways edit raises it and ends no stream but
   those on a connection whose way it took away, and those before its reply.
+  An account grant that was gone and came back under its old id (its list
+  ran out, and the next one lists the phone again) does not carry on a
+  stream from before. A stream this app opened lasts while its connection
+  does. Once this computer closed a connection, for whatever reason, the
+  app gets nothing more from any stream on it, whoever opened it: not what
+  waited for the app, and not to a read that was waiting.
 - **Not serving.** While an enrollment save's outcome is unknown, no grant
   reads as live, on this computer's own outbound connections too; nor does
   an expired grant, before the expiry is swept.
