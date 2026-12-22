@@ -573,7 +573,7 @@ impl Mux {
                 .is_some_and(|at| now.since(at) < GROWTH_IDLE_MS);
             // A room's budget is one initial window per place, so a window
             // that grows takes places from streams not open yet. Bot, Control
-            // and Engine streams must all find theirs: only App's grow.
+            // and Engine streams must not lose theirs to it: only App's grow.
             let may_grow = !self.partitioned || s.budget == Room::App as usize;
             let granted = if may_grow && active && s.recv_consumed >= GROW_AFTER_BYTES {
                 let free = self.receive_budget[s.budget] - self.receive_reserved[s.budget];
