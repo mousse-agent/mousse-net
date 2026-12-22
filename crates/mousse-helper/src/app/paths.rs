@@ -568,6 +568,7 @@ pub(super) fn publish_reached(
                 via: relay,
                 reached,
                 last_route,
+                paired: Some(by_pairing(record)),
             },
             fields,
         )
@@ -1370,6 +1371,12 @@ pub(super) fn account_link(shared: &Shared, pin: &IdentityPublicKey) -> bool {
         })
 }
 
+/// Whether [`find_peer`] read `record` from the pairings, not from the
+/// account's link, which has no time of pairing.
+fn by_pairing(record: &PeerRecord) -> bool {
+    record.paired_at != 0
+}
+
 pub(super) fn find_peer(shared: &Shared, pin: &IdentityPublicKey) -> Result<PeerRecord, DialError> {
     let key = hex(pin.as_bytes());
     PeerStore::in_dir(&shared.info.state_dir)
@@ -1393,7 +1400,7 @@ pub(super) fn find_peer(shared: &Shared, pin: &IdentityPublicKey) -> Result<Peer
                 addresses: vec![],
                 offered: vec![],
                 last_route,
-                paired_at: g.granted_at.secs(),
+                paired_at: 0,
             })
         })
         .ok_or_else(|| DialError::NoPeer("not paired with that identity".into()))
@@ -1591,6 +1598,7 @@ pub(super) fn announce(
             super::PathPublication {
                 routes: Some(routes),
                 network: Some(network),
+                paired: Some(by_pairing(record)),
                 ..Default::default()
             },
             fields,
