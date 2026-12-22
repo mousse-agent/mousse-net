@@ -1,7 +1,8 @@
 //! Lease blocks on a hosted relay, per registration handle (design A.8,
 //! B.10): prefetch at the threshold, one current and one pending per
-//! class, re-presenting a block refused for `not before`, bulk paused on
-//! a failed refill, and the remaining time per class.
+//! class, re-presenting a block refused for `not before` and those held
+//! before a restart, bulk paused on a failed refill, and the remaining time
+//! per class.
 //!
 //! [`Book`] is the decision logic with no I/O; [`run`] drives it against a
 //! relay registration (through channels) and Plus.
@@ -35,7 +36,34 @@ pub struct StatusEntry {
 struct Held {
     block: Block,
     used: u64,
+    /// Kept from an earlier run: whether the relay has it is not known
+    /// ([`Book::adopt`]).
+    adopted: Option<Adopted>,
 }
+
+impl Held {
+    fn new(block: Block) -> Self {
+        Self {
+            block,
+            used: 0,
+            adopted: None,
+        }
+    }
+}
+
+/// How an adopted block is presented again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Adopted {
+    /// Times the relay refused it.
+    refused: u32,
+    /// Present it again at this monotonic time.
+    again_at: Option<u64>,
+}
+
+/// Refusals of an adopted block after which the relay is taken to have it.
+/// It says no reason, and one for `not before`, or for having no Plus
+/// answer yet, is over a moment later.
+const ADOPTED_REFUSALS: u32 = 5;
 
 /// One class's blocks on one handle.
 #[derive(Clone, Debug, Default)]
@@ -125,20 +153,32 @@ impl Book {
     }
 
     /// Blocks this handle held before a restart or a dropped registration,
-    /// on the same relay boot: the relay still holds them, so they are not
-    /// presented again, but they count for prefetch and are named in
+    /// on the same relay boot. They count for prefetch and are named in
     /// `RELEASE`. Each class's oldest is current, the next pending.
-    pub fn adopt(&mut self, mut blocks: Vec<Block>) {
+    ///
+    /// Each is presented again: a block is kept before it is sent, so the
+    /// helper may have stopped, or lost the registration, before the relay
+    /// got it, and nothing says so. A relay that has it refuses it, which
+    /// changes nothing here.
+    pub fn adopt(&mut self, mut blocks: Vec<Block>) -> Vec<Action> {
+        let mut out = Vec::new();
         blocks.sort_by_key(|b| (b.class, b.sequence));
         for block in blocks {
             let c = self.class(block.class);
-            let held = Held { block, used: 0 };
-            if c.current.is_none() {
-                c.current = Some(held);
+            let place = if c.current.is_none() {
+                &mut c.current
             } else if c.pending.is_none() {
-                c.pending = Some(held);
-            }
+                &mut c.pending
+            } else {
+                continue;
+            };
+            *place = Some(Held {
+                adopted: Some(Adopted::default()),
+                ..Held::new(block.clone())
+            });
+            out.push(Action::Present(block));
         }
+        out
     }
 
     /// The signed blocks held now (current and pending), to keep on disk.
@@ -193,10 +233,7 @@ impl Book {
         let c = self.class(class);
         c.requesting_since = None;
         c.refill_error = None;
-        let held = Held {
-            block: block.clone(),
-            used: 0,
-        };
+        let held = Held::new(block.clone());
         if c.current.is_none() {
             c.current = Some(held);
         } else {
@@ -249,6 +286,19 @@ impl Book {
                 // refused for `not before`, or before the relay's first Plus
                 // answer, is fine a moment later).
                 _ => {
+                    // One held before stays held: the relay refuses a block
+                    // it already has. In case this was another refusal, it
+                    // is presented a few times more.
+                    let adopted = [&mut c.current, &mut c.pending]
+                        .into_iter()
+                        .flatten()
+                        .filter(|h| h.block.lease_id == e.lease_id)
+                        .find_map(|h| h.adopted.as_mut());
+                    if let Some(a) = adopted {
+                        a.refused += 1;
+                        a.again_at = (a.refused < ADOPTED_REFUSALS).then_some(now_ms + retry_ms);
+                        continue;
+                    }
                     let block = if is(&c.current) {
                         c.current.take().map(|h| h.block)
                     } else if is(&c.pending) {
@@ -289,17 +339,18 @@ impl Book {
                 } else if now_ms >= at {
                     c.retry = None;
                     if c.current.is_none() {
-                        c.current = Some(Held {
-                            block: block.clone(),
-                            used: 0,
-                        });
+                        c.current = Some(Held::new(block.clone()));
                     } else {
-                        c.pending = Some(Held {
-                            block: block.clone(),
-                            used: 0,
-                        });
+                        c.pending = Some(Held::new(block.clone()));
                     }
                     out.push(Action::Present(block));
+                }
+            }
+            for h in [&mut c.current, &mut c.pending].into_iter().flatten() {
+                let due = |a: &&mut Adopted| a.again_at.is_some_and(|at| now_ms >= at);
+                if let Some(a) = h.adopted.as_mut().filter(due) {
+                    a.again_at = None;
+                    out.push(Action::Present(h.block.clone()));
                 }
             }
             let empty = c
@@ -518,13 +569,13 @@ pub async fn run_funded(
 ) {
     if plus.link_generation() != Some(gen) {
         let mut book = Book::new();
-        book.adopt(held.adopted);
+        let _ = book.adopt(held.adopted);
         let _ = commands.send(RelayCommand::Release(book.held_ids()));
         return;
     }
     let mut book = Book::new();
     book.set_funding(funding);
-    book.adopt(held.adopted);
+    let mut actions = book.adopt(held.adopted);
     let mut kept = book.held_envelopes();
     (held.keep)(kept.clone());
     let (got, mut blocks) = mpsc::unbounded_channel::<(Class, Result<Block, Failure>)>();
@@ -532,16 +583,22 @@ pub async fn run_funded(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let settings = super::settings();
     let mut backoff = [Backoff::new(&settings), Backoff::new(&settings)];
-    let mut actions: Vec<Action> = [Class::Interactive, Class::Bulk]
-        .into_iter()
-        .filter(|c| book.wants(*c))
-        .map(Action::Request)
-        .collect();
+    actions.extend(
+        [Class::Interactive, Class::Bulk]
+            .into_iter()
+            .filter(|c| book.wants(*c))
+            .map(Action::Request),
+    );
     loop {
         let now_held = book.held_envelopes();
         if now_held != kept {
             (held.keep)(now_held.clone());
             kept = now_held;
+            // Test hook: stop here, before the relay got the interactive block
+            // just kept.
+            if book.class(Class::Interactive).current.is_some() {
+                crate::peer::crash_point("lease-kept");
+            }
         }
         for action in std::mem::take(&mut actions) {
             match action {
@@ -766,6 +823,40 @@ mod tests {
             out.contains(&Action::Request(Class::Interactive)),
             "{out:?}"
         );
+    }
+
+    /// Blocks held before a restart are presented again, as the relay may
+    /// never have got them. One it refuses, because it has it, stays held:
+    /// no new one is asked for, and it is presented a few times more only.
+    #[test]
+    fn an_adopted_block_is_presented_again_and_stays_held_when_refused() {
+        let one = || block(Class::Interactive, 1, 1000, 10_000);
+        let two = || block(Class::Interactive, 2, 1000, 10_000);
+        let mut b = Book::with(50, 5_000, 1_000);
+        assert_eq!(
+            b.adopt(vec![two(), one()]),
+            vec![Action::Present(one()), Action::Present(two())]
+        );
+        let held = b.held_ids();
+        assert_eq!(held, vec![[1; 16], [2; 16]]);
+
+        let mut presented = 0;
+        for at in (0..20_000).step_by(1_000) {
+            let out = b.on_status(&[status(Class::Interactive, 1, 0, 1000, 3)], at);
+            assert!(!out.contains(&Action::Request(Class::Interactive)));
+            assert!(!b.tick(at + 999, 50).contains(&Action::Present(one())));
+            let out = b.tick(at + 1_000, 50);
+            assert!(!out.contains(&Action::Present(two())), "it was taken");
+            if !out.contains(&Action::Present(one())) {
+                break;
+            }
+            presented += 1;
+        }
+        assert_eq!(presented, ADOPTED_REFUSALS - 1);
+        assert_eq!(b.held_ids(), held);
+        // Its use still counts: spent, the pending one takes over.
+        b.on_status(&[status(Class::Interactive, 1, 1000, 1000, 2)], 30_000);
+        assert_eq!(b.held_ids(), vec![[2; 16]]);
     }
 
     #[test]
