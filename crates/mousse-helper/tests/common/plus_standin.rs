@@ -377,6 +377,9 @@ struct State {
     /// Lose the answers to this many next link polls with a code.
     lose_coded_polls: u32,
     lease_ids: Vec<[u8; 16]>,
+    /// The handle of every well-formed `relay-admission` request, and when
+    /// it came, refused ones included.
+    admission_requests: Vec<([u8; 32], Instant)>,
     /// The highest API minor served (1: account trust).
     serve_minor: u64,
     /// Account trust: the restore epoch, sequences per account, the key
@@ -552,6 +555,7 @@ impl State {
             fail_next_coded_poll: None,
             lose_coded_polls: 0,
             lease_ids: Vec::new(),
+            admission_requests: Vec::new(),
             serve_minor: 1,
             account_epoch: 1,
             account_seq: HashMap::new(),
@@ -1450,6 +1454,10 @@ impl State {
         let registration: [u8; 65] = f.fixed(3)?;
         let proof = f.bytes(4)?;
         f.finish()?;
+        self.admission_requests.push((
+            sha256(&[b"mousse-relay-handle-v1", &relay, &registration]),
+            Instant::now(),
+        ));
         PublicKey::from_sec1(&registration).map_err(|_| fail("invalid"))?;
         let proof = RawSignature::from_slice(&proof).map_err(|_| fail("invalid"))?;
         self.once(&ep, "/v1/relay-admission", id, body, |s| {
@@ -2915,6 +2923,20 @@ impl PlusStandIn {
     /// Requests seen on `path`, failed ones included.
     pub fn request_count(&self, path: &str) -> usize {
         self.s().counts.get(path).copied().unwrap_or(0)
+    }
+
+    /// The handle of every well-formed admission request so far, and when
+    /// it came, refused ones included.
+    pub fn admission_requests(&self) -> Vec<([u8; 32], Instant)> {
+        self.s().admission_requests.clone()
+    }
+
+    /// Hand `handle` to endpoint `ep`, as if `ep` had been admitted for it
+    /// first: anyone else asking for it gets `handle_taken`.
+    pub fn give_handle(&self, handle: [u8; 32], ep: [u8; 16]) {
+        if let Some(h) = self.s().handles.get_mut(&handle) {
+            h.endpoint = ep;
+        }
     }
 
     /// Lease request ids seen, in order, repeats included.

@@ -35,10 +35,10 @@ control = [
 
 [[check]]
 id = "pair-with-ip.helper"
-title = "The helper's app channel at minor 4 over loopback, from the ops: a wrong code costing one attempt on both sides, Allow with the joiner's short id on both screens, the same connection carrying the first stream that commits the grant, Remove; Allow while away kept on the same request and enrolled only when a restarted joiner recovers its pending record and a join with the same address and code takes it; a joiner cancel crossing Allow leaving no grant and nothing stored; decline; expiry; the completion listed by join.status until join.ack; every Pair with IP op unsupported on a helper lowered to minor 3; ticket approvals unchanged"
+title = "The helper's app channel at minor 4 over loopback, from the ops: a wrong code costing one attempt on both sides, Allow with the joiner's short id on both screens, the same connection carrying the first stream that commits the grant, Remove; Allow while away kept on the same request and enrolled only when a restarted joiner recovers its pending record and a join with the same address and code takes it; a joiner cancel crossing Allow leaving no grant and nothing stored; decline; expiry; the completion listed by join.status until join.ack; ticket approvals unchanged"
 plan = "docs/pair-with-ip-design.md §4, §1.4 steps 8 and 9, §1.6 and §7 (phase 2, helper)"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
-min_tests = 25
+min_tests = 24
 local = [
   { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_pair_ip", "--no-fail-fast"] },
   { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_pair_ip", "--no-fail-fast"] },
@@ -48,10 +48,8 @@ control = [
   { name = "direct-skip-allow", breaks = "the code alone pairs, with no Allow", env = { RUSTFLAGS = '--cfg mousse_control="direct-skip-allow"' } },
   { name = "direct-enroll-without-connection", breaks = "Allow while the device is away grants at once, with no connection of it", env = { RUSTFLAGS = '--cfg mousse_control="direct-enroll-without-connection"' } },
   { name = "direct-allow-beats-cancel", breaks = "a cancel crossing Allow leaves the provisional grant", env = { RUSTFLAGS = '--cfg mousse_control="direct-allow-beats-cancel"' } },
-  { name = "direct-ops-ungated", breaks = "the Pair with IP ops answer without wire minor 4", env = { RUSTFLAGS = '--cfg mousse_control="direct-ops-ungated"' } },
   { name = "direct-done-pin-only", breaks = "the joiner stores the pin with no completion record for join.status", env = { RUSTFLAGS = '--cfg mousse_control="direct-done-pin-only"' } },
   { name = "direct-approval-per-connection", breaks = "an approval request gets a new id when its device comes back", env = { RUSTFLAGS = '--cfg mousse_control="direct-approval-per-connection"' } },
-  { name = "direct-cli-ungated", breaks = "join-direct and invite --direct run on a build that does not speak minor 4", env = { RUSTFLAGS = '--cfg mousse_control="direct-cli-ungated"' } },
   { name = "direct-cli-denied-unread", breaks = "join-direct takes a grant list it cannot read as an empty deny list", env = { RUSTFLAGS = '--cfg mousse_control="direct-cli-denied-unread"' } },
   { name = "direct-cli-echoes-args", breaks = "a join-direct command line error echoes the argument after the address", env = { RUSTFLAGS = '--cfg mousse_control="direct-cli-echoes-args"' } },
   { name = "direct-cli-any-route", breaks = "invite --direct shows any IPv4 listener address that is not tailnet as the local network one", env = { RUSTFLAGS = '--cfg mousse_control="direct-cli-any-route"' } },

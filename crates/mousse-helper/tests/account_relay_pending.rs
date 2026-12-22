@@ -14,6 +14,7 @@ mod hosted;
 mod test_issuer_standin;
 
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -68,10 +69,19 @@ const SLOW_CHECK_MS: &str = "600000";
 /// check), then restarts with it at [`SLOW_CHECK_MS`]: from then on the
 /// allow-set changes only when something pushes it.
 fn computer(fleet: &Fleet, end: &Endpoint) -> App {
+    computer_stopped(fleet, end, None)
+}
+
+/// [`computer`], whose first run stops by itself at the crash point `stop`,
+/// if one is given, instead of at any moment after its handle was admitted.
+fn computer_stopped(fleet: &Fleet, end: &Endpoint, stop: Option<&str>) -> App {
     let url = fleet.plus.url();
     let mut env: Vec<(&str, &str)> = ENV.to_vec();
     env.push(("PLUS_URL", &url));
-    let app = signed_in(fleet, end, &env);
+    let mut app = signed_in(fleet, end, &env, stop);
+    if stop.is_some() {
+        assert_eq!(app.exit_within(WAIT), Some(86), "{}", app.err());
+    }
     drop(app);
     for (k, v) in env.iter_mut() {
         if *k == "VIA_RELAY_CHECK_MS" {
@@ -83,8 +93,12 @@ fn computer(fleet: &Fleet, end: &Endpoint) -> App {
     app
 }
 
-fn signed_in(fleet: &Fleet, end: &Endpoint, env: &[(&str, &str)]) -> App {
-    let mut app = end.app("desk", env);
+fn signed_in(fleet: &Fleet, end: &Endpoint, env: &[(&str, &str)], stop: Option<&str>) -> App {
+    let hook: Vec<(&str, &Path)> = stop
+        .map(|point| ("MOUSSE_HELPER_TEST_CRASH", Path::new(point)))
+        .into_iter()
+        .collect();
+    let mut app = end.app_raw("desk", env, 0, &hook);
     app.hello();
     let started = app.call("plus.link.start", json!({}));
     fleet
@@ -212,7 +226,15 @@ impl Phone {
 
     /// Dial until the outcome is `want`.
     fn until_dial(&self, what: &str, want: Result<(), &str>) {
-        until(what, || self.dial() == want.map_err(str::to_owned));
+        let mut last = None;
+        let start = Instant::now();
+        while last.as_ref() != Some(&want.map_err(str::to_owned)) {
+            assert!(start.elapsed() < WAIT, "{what}: last {last:?}");
+            if last.is_some() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            last = Some(self.dial());
+        }
     }
 }
 
@@ -234,6 +256,23 @@ fn a_waiting_phone_hears_awaiting_approval_through_the_relay_and_gets_in_once_al
         json!({"request": asked["request"], "yes": true, "role": "client"}),
     );
     phone.until_dial("the phone gets in once allowed", Ok(()));
+}
+
+/// The computer stops right after it kept a block that funds its hosted
+/// relay, before the relay got it. Started again, it presents the block
+/// again, so the relay lets a phone through; else every call there would be
+/// refused until the block expires.
+#[test]
+fn a_phone_reaches_a_computer_that_stopped_before_the_relay_got_its_block() {
+    let fleet = Fleet::start(1);
+    let end = Endpoint::init("account-pending-block");
+    let app = computer_stopped(&fleet, &end, Some("lease-kept"));
+    let phone = phone(&fleet);
+    card(&app, &phone.device);
+    phone.until_dial(
+        "the phone reaches the gate through the relay",
+        Err("awaiting_approval"),
+    );
 }
 
 /// A waiting phone that is blocked, or that leaves the account, loses its

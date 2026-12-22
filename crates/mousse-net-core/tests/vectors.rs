@@ -919,21 +919,14 @@ fn mux_frames() {
 #[test]
 fn control_messages() {
     let doc = load("control.json");
-    // Cases without `minor` hold for every agreed minor version this build
-    // speaks.
-    let minor = |case: &J| {
-        case["minor"]
-            .as_u64()
-            .unwrap_or(VersionSupport::LOCAL.minor)
-    };
     for case in list(&doc["valid"]) {
         let bytes = unhex(&case["hex"]);
-        let m = ControlMessage::decode_at(&bytes, minor(case)).expect("valid");
+        let m = ControlMessage::decode(&bytes).expect("valid");
         assert_eq!(m.type_number(), u(&case["type"]));
         assert_eq!(m.encode(), bytes);
     }
     for case in list(&doc["invalid"]) {
-        let got = ControlMessage::decode_at(&unhex(&case["hex"]), minor(case));
+        let got = ControlMessage::decode(&unhex(&case["hex"]));
         let name = s(&case["name"]);
         let Err(error) = got else {
             panic!("{name} decoded");
@@ -941,13 +934,6 @@ fn control_messages() {
         if let Some(expected) = case["error"].as_str() {
             assert_eq!(control_error_name(&error), expected, "{name}");
         }
-    }
-    for case in list(&doc["before_minor_4"]) {
-        let bytes = unhex(&case["hex"]);
-        let name = s(&case["name"]);
-        assert!(ControlMessage::decode_at(&bytes, 4).is_ok(), "{name}");
-        let error = ControlMessage::decode_at(&bytes, 3).expect_err(name);
-        assert_eq!(control_error_name(&error), s(&case["error"]), "{name}");
     }
 }
 

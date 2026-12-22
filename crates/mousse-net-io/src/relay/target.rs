@@ -6,15 +6,18 @@
 //! [`TargetLink::run`] then keeps it: it pushes the allow-set at once and
 //! on every change, answers and sends keepalives, for each `INCOMING` opens
 //! an accept leg on a new connection, signed by the registration key, and
-//! hands the spliced pipe out. On a hosted relay it also sends `LEASE`,
-//! `RELEASE` and `ADMIT` and reports `LEASE_STATUS`.
+//! hands the spliced pipe out. On a hosted relay it also sends `LEASE` and
+//! `ADMIT` and reports `LEASE_STATUS`.
+//! [`TargetLink::release`] is the end of a hosted registration, and all a
+//! registration made only to clean up ever does: it lets nobody in, gives
+//! the leases back and waits for the relay to confirm.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mousse_net_core::relay::msg::{InvitationEntry, LeaseStatusEntry};
-use mousse_net_core::relay::{Class, RefuseReason, RelayClientKey, RelayId, RelayMessage};
+use mousse_net_core::relay::msg::{InvitationEntry, LeaseStatusEntry, RELEASE_MAX};
+use mousse_net_core::relay::{close, Class, RefuseReason, RelayClientKey, RelayId, RelayMessage};
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
@@ -39,7 +42,8 @@ pub enum TargetCommand {
     Successor { new_key: Arc<RelayClientKey> },
     /// `LEASE` with a signed block (hosted, §B.10).
     Lease(Vec<u8>),
-    /// `RELEASE` these leases (hosted, §B.10).
+    /// Stop hosting on this registration: [`TargetLink::release`] with
+    /// these leases (hosted, §B.10). [`TargetLink::run`] ends with it.
     Release(Vec<[u8; 16]>),
     /// `ADMIT` with a renewed admission token (hosted, §B.4).
     Admit(Vec<u8>),
@@ -68,7 +72,8 @@ pub enum TargetEvent {
     /// `REFUSED(chain_full)`: the relay did not take a `SUCCESSOR` because
     /// the key chain is full. The registration goes on.
     ChainFull,
-    /// A `RELEASE` naming these leases was sent (hosted, §B.10).
+    /// The relay confirmed that it no longer holds these leases (hosted,
+    /// §B.10); the last event of a registration told to release.
     Released(Vec<[u8; 16]>),
 }
 
@@ -245,6 +250,50 @@ impl TargetLink {
         self.link.boot_id()
     }
 
+    /// Hosted: give `leases` back and close, within `within`. The
+    /// registration lets nobody in from here on: it pushes an empty
+    /// allow-set, which also closes the handle's open calls at the relay,
+    /// and opens no accept leg.
+    ///
+    /// `Ok` only once the relay holds none of `leases`: it answered a
+    /// `PING` sent after the `RELEASE` (it reads a connection in order), or
+    /// closed with 4004, which it does only when the handle has no usable
+    /// lease. After any other end it may still hold them.
+    pub async fn release(
+        mut self,
+        leases: &[[u8; 16]],
+        within: Duration,
+    ) -> Result<(), RelayError> {
+        let done = tokio::time::timeout(within, self.send_release(leases))
+            .await
+            .unwrap_or(Err(RelayError::Timeout));
+        let _ = tokio::time::timeout(within, self.link.close(1000)).await;
+        done
+    }
+
+    async fn send_release(&mut self, leases: &[[u8; 16]]) -> Result<(), RelayError> {
+        let asked = crate::rng::random_bytes::<8>();
+        let sent = async {
+            self.link.send(&allow_message(AllowSet::default())).await?;
+            for ids in leases.chunks(RELEASE_MAX) {
+                let leases = ids.to_vec();
+                self.link.send(&RelayMessage::Release { leases }).await?;
+            }
+            self.link.send(&RelayMessage::Ping { data: asked }).await
+        }
+        .await;
+        // The relay may close with 4004 before the last of these is sent:
+        // what it sent is still there to read.
+        loop {
+            match self.link.recv().await {
+                Ok(RelayMessage::Pong { data }) if data == asked => return Ok(()),
+                Ok(_) => {}
+                Err(RelayError::Closed(Some(close::ADMISSION_EXPIRED))) => return Ok(()),
+                Err(e) => return Err(sent.err().unwrap_or(e)),
+            }
+        }
+    }
+
     /// Keep the registration until it ends; returns why. The allow-set is
     /// pushed at once and again on every change of `allow`. At most
     /// `accept_legs` accept legs are dialled at once: an `INCOMING` past
@@ -310,16 +359,22 @@ impl TargetLink {
                             }
                         }
                         Some(TargetCommand::Lease(block)) => RelayMessage::Lease { block },
-                        Some(TargetCommand::Release(leases)) => RelayMessage::Release { leases },
+                        Some(TargetCommand::Release(leases)) => {
+                            let within = self.within;
+                            return match self.release(&leases, within).await {
+                                Ok(()) => {
+                                    let _ = events.send(TargetEvent::Released(leases));
+                                    RelayError::Closed(None)
+                                }
+                                Err(e) => e,
+                            };
+                        }
                         Some(TargetCommand::Admit(token)) => RelayMessage::Admit { token },
                     };
                     if let Err(e) = self.link.send(&msg).await {
                         return e;
                     }
                     last_sent = Instant::now();
-                    if let RelayMessage::Release { leases } = msg {
-                        let _ = events.send(TargetEvent::Released(leases));
-                    }
                 }
                 got = self.link.recv() => {
                     last_heard = Instant::now();

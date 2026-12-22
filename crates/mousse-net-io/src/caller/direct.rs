@@ -36,7 +36,9 @@ use tokio::time::Instant;
 
 use super::{lock, Caller, Paths};
 use crate::clock::Clock;
-use crate::conn::{self, CloseReason, Cmd, ConnStatus, Connection, Outbox, Role as ConnRole};
+use crate::conn::{
+    self, CloseReason, Cmd, CmdSender, ConnStatus, Connection, Outbox, Role as ConnRole,
+};
 use crate::direct_records::DirectRecords;
 use crate::error::NetError;
 use crate::limits::ms;
@@ -110,14 +112,20 @@ pub enum DirectDialFailure {
     /// The typed name did not resolve (or not within the time a name's dial
     /// has): "Can't find that computer".
     NotFound,
+    /// A Mousse of another major version answered: its TLS and this
+    /// build's found no common ALPN (wire.md 2). An update is required.
+    NeedsUpdate,
 }
 
 /// Of two failures of addresses a dial tried, the one that tells the
-/// person more: something that answered but is not Mousse says more than
-/// an address nothing answered at.
+/// person more: a Mousse that needs an update says more than something
+/// that answered but is not Mousse, which says more than an address
+/// nothing answered at.
 fn telling(before: Option<DirectDialFailure>, now: DirectDialFailure) -> DirectDialFailure {
-    match before {
-        Some(DirectDialFailure::NotMousse) => DirectDialFailure::NotMousse,
+    match (before, now) {
+        (Some(DirectDialFailure::NeedsUpdate), _) => DirectDialFailure::NeedsUpdate,
+        (_, DirectDialFailure::NeedsUpdate) => DirectDialFailure::NeedsUpdate,
+        (Some(DirectDialFailure::NotMousse), _) => DirectDialFailure::NotMousse,
         _ => now,
     }
 }
@@ -324,7 +332,7 @@ struct DirectFlow<F: CodeExchangeFactory> {
     state: watch::Sender<DirectJoinerState>,
     /// The connection the flow is on, and its commands. Only that
     /// connection's role reaches the pairing.
-    active: Option<(ConnectionId, mpsc::UnboundedSender<Cmd>)>,
+    active: Option<(ConnectionId, CmdSender)>,
     /// A store failure that ended the flow.
     failed: Option<NetError>,
     clock: Arc<dyn Clock>,
@@ -770,12 +778,12 @@ where
     F::Exchange: Send,
 {
     fn on_start(&mut self, _out: &mut Outbox) {
-        // Nothing goes out before the host's HELLO: JOIN_DIRECT needs the
-        // agreed minor.
+        // Nothing goes out before the host's HELLO: JOIN_DIRECT goes once
+        // a version is agreed.
     }
 
-    fn on_hello(&mut self, minor: u64, out: &mut Outbox) {
-        self.step(|p| p.on_hello(minor), out);
+    fn on_hello(&mut self, _minor: u64, out: &mut Outbox) {
+        self.step(|p| p.on_hello(), out);
     }
 
     fn wake_at(&self) -> Option<Millis> {
@@ -1298,6 +1306,11 @@ where
                     lock_flow(flow).step(|p| p.on_connected(own_key, [0u8; EXPORTER_LEN]));
                     return None;
                 }
+                // Another major version's ALPN: a Mousse that needs an
+                // update, not "no Mousse here".
+                Err(NetError::Version { .. }) => {
+                    tried = Some(telling(tried, DirectDialFailure::NeedsUpdate))
+                }
                 Err(_) => tried = Some(telling(tried, DirectDialFailure::NotMousse)),
             }
         }
@@ -1664,15 +1677,11 @@ mod tests {
         /// The flow takes its hold and loads, then is on connection `id`
         /// (its role returned), with the host's `HELLO` heard.
         fn connect(&self, id: u64) -> DirectRole<CpaceExchangeFactory> {
-            let (tx, _rx) = mpsc::unbounded_channel();
+            let (tx, _rx) = conn::channel();
             self.connect_on(id, tx)
         }
 
-        fn connect_on(
-            &self,
-            id: u64,
-            tx: mpsc::UnboundedSender<Cmd>,
-        ) -> DirectRole<CpaceExchangeFactory> {
+        fn connect_on(&self, id: u64, tx: CmdSender) -> DirectRole<CpaceExchangeFactory> {
             let mut f = lock_flow(&self.flow);
             if f.pairing.state() != DirectJoinerState::Connecting {
                 f.step(|p| p.start());
@@ -1875,7 +1884,7 @@ mod tests {
     #[test]
     fn a_connected_cancel_is_one_step_queued_before_the_state() {
         let rig = first_contact();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = conn::channel();
         let mut role = rig.connect_on(1, tx);
         let mut out = Outbox::default();
         deliver(
@@ -1966,7 +1975,7 @@ mod tests {
             assert!(session.current().is_none());
         }
         // Open, it is admitted and current.
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = conn::channel();
         lock(&caller.paths).conns.insert(paired, tx);
         assert!(caller.admit_paired(paired, pin, &handshake));
         let paths = lock(&caller.paths);

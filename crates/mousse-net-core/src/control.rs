@@ -8,19 +8,19 @@ use std::fmt;
 use crate::cbor::{self, FieldError, Fields, Value};
 use crate::grants::{validate_name, Role};
 use crate::pairing::{AttemptId, DirectLookup, InvitationId};
-use crate::{ErrorCode, PROTOCOL_MINOR_VERSION, PROTOCOL_VERSION};
+use crate::{ErrorCode, OLDEST_MINOR_VERSION, PROTOCOL_MINOR_VERSION, PROTOCOL_VERSION};
 
-/// The minor version that adds `JOIN_DIRECT` and `AUTHORIZED` keys 2 and 3
-/// (Pair with IP). Neither is defined on a connection that agreed an older
-/// minor version.
+/// The minor version that added `JOIN_DIRECT` and `AUTHORIZED` keys 2 and 3
+/// (Pair with IP). Below [`OLDEST_MINOR_VERSION`], so every connection has
+/// them.
 pub const DIRECT_MINOR_VERSION: u64 = 4;
 
-/// The minor version that adds `AUTHORIZED` key 4: the role of the live
+/// The minor version that added `AUTHORIZED` key 4: the role of the live
 /// grant the host bound the connection to ([`ControlMessage::AuthorizedRole`]),
 /// so a caller learns what it may do here (an owner may also punch a direct
 /// QUIC path) from the authenticated handshake, account callers included,
-/// with no app-layer question. Every connection agrees this minor now
-/// ([`VersionSupport::LOCAL`]).
+/// with no app-layer question. Below [`OLDEST_MINOR_VERSION`], so every
+/// connection has it.
 pub const ROLE_MINOR_VERSION: u64 = 5;
 
 /// Largest encoded control message, in bytes.
@@ -209,23 +209,6 @@ impl ControlMessage {
         }
     }
 
-    /// The oldest agreed minor version on which this message is defined.
-    pub fn since_minor(&self) -> u64 {
-        match self {
-            ControlMessage::JoinDirect { .. } | ControlMessage::AuthorizedDirect { .. } => {
-                DIRECT_MINOR_VERSION
-            }
-            ControlMessage::AuthorizedRole { .. } => ROLE_MINOR_VERSION,
-            _ => 0,
-        }
-    }
-
-    /// Whether this message is defined on a connection that agreed minor
-    /// version `agreed`. A receiver closes with `PROTOCOL_ERROR` otherwise.
-    pub fn defined_at(&self, agreed: u64) -> bool {
-        self.since_minor() <= agreed
-    }
-
     /// Canonical CBOR encoding.
     pub fn encode(&self) -> Vec<u8> {
         let mut entries = vec![(0, Value::Uint(self.type_number()))];
@@ -289,31 +272,6 @@ impl ControlMessage {
             }
         }
         cbor::encode(&Value::Map(entries))
-    }
-
-    /// Decode and validate one message received on a connection that agreed
-    /// minor version `agreed`. A message the agreed version does not define
-    /// is rejected as a decoder of that version rejects it: `JOIN_DIRECT` as
-    /// an unknown type, `AUTHORIZED` key 2 as an unknown field.
-    pub fn decode_at(bytes: &[u8], agreed: u64) -> Result<Self, ControlError> {
-        // `AUTHORIZED` key 4 is an unknown field below its minor, whatever
-        // it holds: as a decoder of that version sees it.
-        if agreed < ROLE_MINOR_VERSION && bytes.len() <= MAX_CONTROL_MESSAGE {
-            if let Ok(mut f) = Fields::decode(bytes) {
-                if f.uint(0) == Ok(2) && f.optional(4).is_some() {
-                    return Err(FieldError::Unknown(4).into());
-                }
-            }
-        }
-        let message = Self::decode(bytes)?;
-        if message.defined_at(agreed) {
-            return Ok(message);
-        }
-        Err(match message {
-            ControlMessage::AuthorizedDirect { .. } => FieldError::Unknown(2).into(),
-            ControlMessage::AuthorizedRole { .. } => FieldError::Unknown(4).into(),
-            other => ControlError::UnknownType(other.type_number()),
-        })
     }
 
     /// Decode and validate one message.
@@ -473,13 +431,15 @@ pub struct VersionSupport {
 }
 
 impl VersionSupport {
-    /// What this build speaks: the current minor version only. Both ends
-    /// need it (no fallback to older minors): a peer that offers less is
-    /// told to update.
+    /// What this build speaks: this major version, from minor
+    /// [`OLDEST_MINOR_VERSION`] to [`PROTOCOL_MINOR_VERSION`]. The agreed
+    /// minor is the lower of the two peers' minors, and features added in
+    /// minor `N` stay off below `N`. A different major version, or a peer
+    /// older than the oldest minor, is refused with `UNSUPPORTED_VERSION`.
     pub const LOCAL: VersionSupport = VersionSupport {
         major: PROTOCOL_VERSION,
         minor: PROTOCOL_MINOR_VERSION,
-        oldest_minor: PROTOCOL_MINOR_VERSION,
+        oldest_minor: OLDEST_MINOR_VERSION,
     };
 }
 
@@ -487,8 +447,9 @@ impl VersionSupport {
 ///
 /// Both sides use the lower of the two minor versions. The connection closes
 /// with `UNSUPPORTED_VERSION` if the major versions differ or the lower minor
-/// version is older than the oldest one `local` speaks. Each side decides on
-/// its own; both reach the same minor version when both accept.
+/// version is older than the oldest one `local` speaks
+/// ([`OLDEST_MINOR_VERSION`] for [`VersionSupport::LOCAL`]). Each side
+/// decides on its own; both reach the same minor version when both accept.
 pub fn negotiate_version(
     local: VersionSupport,
     peer_major: u64,
@@ -504,13 +465,12 @@ pub fn negotiate_version(
     Ok(agreed)
 }
 
-/// Whether a peer whose `HELLO` named `peer_minor` accepts `agreed`. A peer
-/// speaks its newest minor and the one before it (wire.md 2), so it closes
-/// with `UNSUPPORTED_VERSION` below that. A side that sees this may close
-/// first: a caller then never goes live on a connection the host refuses
-/// as soon as it reads the caller's `HELLO`.
-pub fn peer_accepts(agreed: u64, peer_minor: u64) -> bool {
-    agreed >= peer_minor.saturating_sub(1)
+/// Whether a peer accepts `agreed` within the same major version.
+/// Peers with the same major connect at the lower minor (wire.md 2), each
+/// side refusing only a minor below its own oldest one; features added in
+/// later minors are gated off below their minor.
+pub fn peer_accepts(_agreed: u64, _peer_minor: u64) -> bool {
+    true
 }
 
 /// The decision a connection makes on the peer's first `HELLO`:
@@ -562,6 +522,11 @@ impl HelloState {
         self.decided.and_then(Result::ok)
     }
 
+    /// Whether the agreed minor version is at least `min_minor`.
+    pub fn supports(&self, min_minor: u64) -> bool {
+        self.agreed().is_some_and(|m| m >= min_minor)
+    }
+
     /// A `HELLO` arrived from the peer.
     pub fn on_hello(&mut self, peer_major: u64, peer_minor: u64) -> HelloOutcome {
         if self.decided.is_some() {
@@ -608,12 +573,110 @@ mod tests {
     }
 
     #[test]
-    fn a_peer_accepts_its_newest_minor_and_the_one_before() {
+    fn a_peer_accepts_any_agreed_minor_within_the_same_major() {
         assert!(peer_accepts(3, 3));
         assert!(peer_accepts(2, 3));
-        assert!(!peer_accepts(1, 3));
+        assert!(peer_accepts(1, 3));
+        assert!(peer_accepts(0, 3));
         assert!(peer_accepts(0, 0));
-        assert!(peer_accepts(0, 1));
+    }
+
+    #[test]
+    fn local_accepts_minors_from_the_oldest_on_and_refuses_other_majors() {
+        let local = VersionSupport::LOCAL;
+        assert_eq!(local.oldest_minor, 6);
+        for peer in [
+            OLDEST_MINOR_VERSION,
+            local.minor,
+            local.minor + 1,
+            local.minor + 3,
+        ] {
+            let expected = local.minor.min(peer);
+            let mut state = HelloState::new(local);
+            assert_eq!(
+                state.on_hello(local.major, peer),
+                HelloOutcome::Agreed(expected)
+            );
+            assert_eq!(state.agreed(), Some(expected));
+            assert!(state.supports(expected));
+            assert!(!state.supports(expected + 1));
+        }
+        // Minors before the oldest one carried another wire format: they
+        // are refused at `HELLO` as another major version is.
+        for peer in [0, 4, OLDEST_MINOR_VERSION - 1] {
+            let mut state = HelloState::new(local);
+            assert_eq!(
+                state.on_hello(local.major, peer),
+                HelloOutcome::Close(ErrorCode::UnsupportedVersion)
+            );
+            assert_eq!(state.agreed(), None);
+            assert!(!state.supports(0));
+        }
+        for other_major in [0, local.major + 1] {
+            let mut state = HelloState::new(local);
+            assert_eq!(
+                state.on_hello(other_major, local.minor),
+                HelloOutcome::Close(ErrorCode::UnsupportedVersion)
+            );
+            assert_eq!(state.agreed(), None);
+            assert!(!state.supports(0));
+        }
+    }
+
+    /// Punching needs the ready step of minor 7: a build at the oldest
+    /// minor connects to a newer one but neither punches there, while two
+    /// builds of minor 7 or later do. The gate is that fixed minor, never
+    /// the build's newest, so raising the newest does not move it.
+    #[test]
+    fn punching_is_gated_on_the_ready_steps_minor() {
+        assert_eq!(crate::PUNCH_MIN_MINOR, 7);
+        let newer = VersionSupport {
+            minor: PROTOCOL_MINOR_VERSION + 1,
+            ..VersionSupport::LOCAL
+        };
+        let mut state = HelloState::new(newer);
+        assert_eq!(
+            state.on_hello(newer.major, OLDEST_MINOR_VERSION),
+            HelloOutcome::Agreed(OLDEST_MINOR_VERSION)
+        );
+        assert!(!state.supports(crate::PUNCH_MIN_MINOR));
+        let mut state = HelloState::new(newer);
+        assert_eq!(
+            state.on_hello(newer.major, PROTOCOL_MINOR_VERSION),
+            HelloOutcome::Agreed(PROTOCOL_MINOR_VERSION)
+        );
+        assert!(state.supports(crate::PUNCH_MIN_MINOR));
+    }
+
+    /// A later build of this major (minor 7, the same oldest minor) and a
+    /// build at the oldest minor (6) agree on 6 whichever side decides; a
+    /// minor-7 feature stays off there. Minors 5 and 4 stay refused.
+    #[test]
+    fn a_newer_minor_and_the_oldest_agree_on_the_oldest() {
+        let newer = VersionSupport {
+            minor: 7,
+            ..VersionSupport::LOCAL
+        };
+        let oldest = VersionSupport {
+            minor: OLDEST_MINOR_VERSION,
+            ..VersionSupport::LOCAL
+        };
+        for (local, peer) in [(newer, oldest), (oldest, newer)] {
+            let mut state = HelloState::new(local);
+            assert_eq!(
+                state.on_hello(peer.major, peer.minor),
+                HelloOutcome::Agreed(6)
+            );
+            assert!(state.supports(6));
+            assert!(!state.supports(7));
+        }
+        for old in [5, 4] {
+            let mut state = HelloState::new(newer);
+            assert_eq!(
+                state.on_hello(newer.major, old),
+                HelloOutcome::Close(ErrorCode::UnsupportedVersion)
+            );
+        }
     }
 
     #[test]
@@ -735,16 +798,12 @@ mod tests {
     }
 
     #[test]
-    fn authorized_names_the_granted_role_from_the_role_minor_on() {
+    fn authorized_names_the_granted_role() {
         let role = Role::new("work").unwrap();
         let named = ControlMessage::AuthorizedRole { role: role.clone() };
         assert_eq!(named.granted_role(), Some(&role));
         let bytes = named.encode();
         assert_eq!(ControlMessage::decode(&bytes).unwrap(), named);
-        assert_eq!(
-            ControlMessage::decode_at(&bytes, ROLE_MINOR_VERSION).unwrap(),
-            named
-        );
         // Key 4 only with a live state and no invitation.
         let bad = |entries: Vec<(u64, Value)>| {
             ControlMessage::decode(&cbor::encode(&Value::Map(entries))).unwrap_err()

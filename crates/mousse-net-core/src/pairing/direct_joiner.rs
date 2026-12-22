@@ -43,7 +43,7 @@ use super::proof::{attempt_sid, direct_binding_transcript, EXPORTER_LEN};
 use super::route::{parse_host, parse_port, RouteHost};
 use super::{AttemptId, InvitationId};
 use crate::cbor::{self, Fields, Value};
-use crate::control::{AuthorizedState, ControlMessage, DirectRecovery, DIRECT_MINOR_VERSION};
+use crate::control::{AuthorizedState, ControlMessage, DirectRecovery};
 use crate::grants::{validate_name, Role};
 use crate::identity::IdentityPublicKey;
 use crate::limits::Limits;
@@ -349,7 +349,8 @@ impl std::error::Error for DirectJoinError {}
 pub enum DirectEnd {
     /// Paired: the pin is stored and the pending record cleared.
     Paired,
-    /// The host speaks an older Mousse (agreed minor below 4).
+    /// The host speaks an older Mousse: no version in common
+    /// (`UNSUPPORTED_VERSION` before its `HELLO` agreed one).
     NeedsUpdate,
     /// The far end showed this device's own identity key.
     OwnDevice,
@@ -861,20 +862,14 @@ impl<F: CodeExchangeFactory> DirectJoinerPairing<F> {
         Vec::new()
     }
 
-    /// The host's `HELLO` agreed on `agreed`. Below minor 4 the host cannot
-    /// pair this way: close with `UNSUPPORTED_VERSION` (needs update).
-    /// Otherwise send `JOIN_DIRECT`.
-    pub fn on_hello(&mut self, agreed: u64) -> Vec<DirectJoinerAction> {
+    /// The host's `HELLO` agreed a version: send `JOIN_DIRECT`. Every
+    /// minor version a connection can agree has Pair with IP (it came in
+    /// minor 4, before the oldest one spoken); a host too old to agree one
+    /// closes the connection with `UNSUPPORTED_VERSION` before this
+    /// ([`Self::on_closed`]: the host needs an update).
+    pub fn on_hello(&mut self) -> Vec<DirectJoinerAction> {
         if self.state != DirectJoinerState::AwaitingHello {
             return Vec::new();
-        }
-        if agreed < DIRECT_MINOR_VERSION {
-            // A pending record stays: only the host's answer settles it. A
-            // recovery goes back away for a later try; a first contact ends.
-            if self.recovering {
-                return self.broken(Some(ErrorCode::UnsupportedVersion), true);
-            }
-            return self.end_connected(ErrorCode::UnsupportedVersion, DirectEnd::NeedsUpdate);
         }
         let recovery = if self.recovering {
             self.pending.as_ref().map(|p| DirectRecovery {

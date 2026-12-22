@@ -50,7 +50,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use mousse_net_core::authz::{
     CallerGate, CallerTraffic, ConnectionGate, GateState, Traffic, Verdict,
 };
-use mousse_net_core::control::{AuthorizedState, ControlMessage, DIRECT_MINOR_VERSION};
+use mousse_net_core::control::{AuthorizedState, ControlMessage};
 use mousse_net_core::grants::{GrantEvent, GrantId, GrantTable, OwnerRef, Role};
 use mousse_net_core::identity::{IdentityPublicKey, SoftwareKey};
 use mousse_net_core::pairing::{
@@ -100,7 +100,7 @@ type Factory = CountingFactory;
 /// What a connection carries.
 #[derive(Clone, Debug)]
 enum Wire {
-    /// The host's `HELLO`; it agrees on minor 4.
+    /// The host's `HELLO`; it agrees a version.
     Hello,
     /// An encoded control message.
     Control(Vec<u8>),
@@ -817,7 +817,7 @@ impl<'a> Drive<'a> {
             }
             Wire::Stream => self.host_stream(conn, j),
             Wire::Control(bytes) => {
-                let Ok(message) = ControlMessage::decode_at(&bytes, DIRECT_MINOR_VERSION) else {
+                let Ok(message) = ControlMessage::decode(&bytes) else {
                     self.host_close(conn, ErrorCode::ProtocolError);
                     return;
                 };
@@ -1380,7 +1380,7 @@ impl<'a> Drive<'a> {
             return;
         }
         let message = match &wire {
-            Wire::Control(bytes) => match ControlMessage::decode_at(bytes, DIRECT_MINOR_VERSION) {
+            Wire::Control(bytes) => match ControlMessage::decode(bytes) {
                 Ok(m) => Some(m),
                 Err(_) => {
                     self.joiner_close(j, ErrorCode::ProtocolError);
@@ -1452,7 +1452,7 @@ impl<'a> Drive<'a> {
                 return;
             }
             (Wire::Hello, _) => {
-                let actions = flow.on_hello(DIRECT_MINOR_VERSION);
+                let actions = flow.on_hello();
                 self.joiner_did(j, actions);
                 return;
             }

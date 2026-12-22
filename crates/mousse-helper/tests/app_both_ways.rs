@@ -85,6 +85,17 @@ fn removing_the_grant_cuts_the_hosts_calls_and_keeps_the_connection() {
     a.send(h, b"open call", false);
     let incoming = incoming_on_b(&b, j.b_conn, 0);
     let bh = incoming["handle"].as_u64().unwrap();
+    // B changes the ways A may come in on. A came in on none of them: this
+    // is B's own connection, and A's call on it goes on.
+    let edited = set_ways(&mut b, &a.identity, &["relay"]);
+    assert_eq!(edited["changed"], true, "{edited}");
+    b.accept(bh as u32);
+    b.credit(bh as u32, 1 << 20);
+    a.send(h, b", still open", false);
+    b.wait("A's call after the ways edit", WAIT, |st| {
+        let got = st.rx.get(&(bh as u32))?;
+        (got.bytes == b"open call, still open").then_some(())
+    });
     b.call("grant.remove", json!({"grant": grant}));
     let reset = b.event("stream.reset", |m| m["handle"] == bh);
     assert_eq!(reset["code"], "grant_revoked", "{reset}");
@@ -115,28 +126,69 @@ fn removing_the_grant_cuts_the_hosts_calls_and_keeps_the_connection() {
     );
 }
 
+/// A build at minor 5 or 4 (from before the oldest minor, 6, whose wire
+/// format the current code carries) is refused at `HELLO` with
+/// `UNSUPPORTED_VERSION` whichever side dials: the dial says update
+/// required, with the other side's minor, and the current side never
+/// announces a connection, so nothing breaks mid-session.
 #[test]
-fn a_minor_5_caller_cannot_open_a_connection_to_the_current_host() {
-    let (ae, be) = (Endpoint::init("bya"), Endpoint::init("byb"));
-    let mut a = ae.app("hostA", &[]);
-    let hello = a.hello();
-    let mut b = be.app_raw(
-        "peerB",
-        &[],
-        0,
-        &[("MOUSSE_NET_TEST_HELLO_MINOR", Path::new("5"))],
-    );
-    b.hello();
-    a.call(
-        "grant.add",
-        json!({"identity": b.identity, "name": "peerB", "ways": ALL_WAYS}),
-    );
-    b.call(
-        "peer.add",
-        json!({"identity": a.identity, "name": "hostA", "routes": hello["routes"]}),
-    );
-    let dial = b.request("dial", json!({"identity": a.identity}));
-    assert_eq!(dial["error"], "unsupported_version", "{dial}");
-    assert_eq!(dial["peer_minor"], mousse_net_core::PROTOCOL_MINOR_VERSION);
-    assert!(b.events("conn.up").is_empty());
+fn a_minor_5_or_4_peer_is_refused_at_connect_both_ways() {
+    let current = mousse_net_core::PROTOCOL_MINOR_VERSION;
+    for old in ["5", "4"] {
+        let (ae, be) = (
+            Endpoint::init(&format!("bya{old}")),
+            Endpoint::init(&format!("byb{old}")),
+        );
+        let mut a = ae.app("hostA", &[]);
+        let a_hello = a.hello();
+        let mut b = be.app_raw(
+            "peerB",
+            &[],
+            0,
+            &[("MOUSSE_NET_TEST_HELLO_MINOR", Path::new(old))],
+        );
+        let b_hello = b.hello();
+        a.call(
+            "grant.add",
+            json!({"identity": b.identity, "name": "peerB", "ways": ALL_WAYS}),
+        );
+        b.call(
+            "grant.add",
+            json!({"identity": a.identity, "name": "hostA", "ways": ALL_WAYS}),
+        );
+        b.call(
+            "peer.add",
+            json!({"identity": a.identity, "name": "hostA", "routes": a_hello["routes"]}),
+        );
+        a.call(
+            "peer.add",
+            json!({"identity": b.identity, "name": "peerB", "routes": b_hello["routes"]}),
+        );
+
+        // The old build dials the current one: refused, told A's minor.
+        let dial = b.request("dial", json!({"identity": a.identity}));
+        assert_eq!(dial["error"], "unsupported_version", "minor {old}: {dial}");
+        assert_eq!(dial["peer_minor"], current, "minor {old}: {dial}");
+        // Its own dial never went up. (A simulated old build accepts the
+        // current one's dials, which a real one refused too: only the
+        // current side's view is checked for those.)
+        let out: Vec<Value> = b
+            .events("conn.up")
+            .into_iter()
+            .filter(|m| m["dir"] == "out")
+            .collect();
+        assert!(out.is_empty(), "{out:?}");
+
+        // The current build dials the old one: refused, told B's minor.
+        let dial = a.request("dial", json!({"identity": b.identity}));
+        assert_eq!(dial["error"], "unsupported_version", "minor {old}: {dial}");
+        assert_eq!(
+            dial["peer_minor"],
+            old.parse::<u64>().unwrap(),
+            "minor {old}: {dial}"
+        );
+
+        // The current build never announced a connection with it.
+        assert!(a.events("conn.up").is_empty(), "{:?}", a.events("conn.up"));
+    }
 }

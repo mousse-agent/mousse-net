@@ -16,16 +16,18 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mousse_net_core::identity::SoftwareKey;
 use mousse_net_core::relay::{RelayId, RelayLimits};
 use mousse_net_core::relay_hosted::HostedLimits;
 use mousse_net_io::relay::{RelayAddr, RelayLink};
 use mousse_relay::server::{self, HostedConfig, Running, ServerConfig, ISSUER_KEYS_FILE};
 use mousse_relay::state::{hex, StateDir};
 use mousse_relay_plus::settings::{HostedSettings, PlusUrl};
+use tokio::sync::watch;
 
 use crate::common::plus_standin::PlusStandIn;
 use crate::test_issuer_standin::TestIssuerStandIn;
@@ -39,6 +41,18 @@ pub struct HostedRelay {
     pub addr: SocketAddr,
     path: PathBuf,
     running: Option<Running>,
+    /// A forwarder Plus lists instead of `addr`, and the connections open
+    /// through it ([`Fleet::front`]).
+    front: Option<(SocketAddr, Arc<AtomicUsize>)>,
+}
+
+/// Counts a forwarded connection as open until both directions end.
+struct Open(Arc<AtomicUsize>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Plus (both stand-ins) and its relay fleet.
@@ -47,6 +61,9 @@ pub struct Fleet {
     pub plus: Arc<PlusStandIn>,
     pub issuer: Arc<TestIssuerStandIn>,
     pub relays: Vec<HostedRelay>,
+    /// Forwarders added with [`Fleet::add_front`]: relay, address, open
+    /// connections, and whether each hangs ([`Fleet::hang_front`]).
+    fronts: Vec<(usize, SocketAddr, Arc<AtomicUsize>, watch::Sender<bool>)>,
     stop: Arc<AtomicBool>,
     bridge: Option<std::thread::JoinHandle<()>>,
 }
@@ -86,6 +103,7 @@ impl Fleet {
             plus,
             issuer,
             relays,
+            fronts: Vec::new(),
             stop,
             bridge: Some(bridge),
         };
@@ -107,10 +125,114 @@ impl Fleet {
                 .iter()
                 .map(|&(i, load)| {
                     let r = &self.relays[i];
-                    (r.key, "test".to_owned(), vec![r.addr.to_string()], load)
+                    let addr = r.front.as_ref().map_or(r.addr, |(front, _)| *front);
+                    (r.key, "test".to_owned(), vec![addr.to_string()], load)
                 })
                 .collect(),
         );
+    }
+
+    /// Put a forwarder in front of relay `i` that counts the connections
+    /// open through it, and list it in place of the relay (in the listed
+    /// order, unloaded). Before a helper reads the fleet.
+    pub fn front(&mut self, i: usize, listed: &[usize]) {
+        let (addr, open, _) = self.start_front(i);
+        self.relays[i].front = Some((addr, open));
+        self.list(listed);
+    }
+
+    /// Another counting forwarder in front of relay `i` (see
+    /// [`Fleet::front`]), not listed yet: its number, for
+    /// [`Fleet::list_front`] and [`Fleet::open_through`]. One per computer
+    /// counts each computer's connections apart.
+    pub fn add_front(&mut self, i: usize) -> usize {
+        let (addr, open, hang) = self.start_front(i);
+        self.fronts.push((i, addr, open, hang));
+        self.fronts.len() - 1
+    }
+
+    /// The fleet Plus lists from now on: forwarder `f`'s relay, through
+    /// `f`. A helper keeps the address it read when it chose the relay.
+    pub fn list_front(&self, f: usize) {
+        let (i, addr, ..) = &self.fronts[f];
+        let r = &self.relays[*i];
+        self.plus
+            .set_relays(vec![(r.key, "test".to_owned(), vec![addr.to_string()], 0)]);
+    }
+
+    /// Connections open through forwarder `f` ([`Fleet::add_front`]).
+    pub fn open_through(&self, f: usize) -> usize {
+        self.fronts[f].2.load(Ordering::SeqCst)
+    }
+
+    /// Forwarder `f` goes silent (`true`): its connections stay open, but
+    /// nothing sent on them arrives any more, then or later. `false` drops
+    /// them and forwards new ones again.
+    pub fn hang_front(&self, f: usize, hang: bool) {
+        self.fronts[f].3.send_replace(hang);
+    }
+
+    /// Whether relay `i` knows the key Plus signs with. Without it the
+    /// relay refuses every admission token, and keeps the blocks it holds.
+    pub fn know_issuer(&self, i: usize, known: bool) {
+        let key = if known {
+            self.plus.issuer_public_key()
+        } else {
+            *SoftwareKey::from_secret_bytes(&[42; 32])
+                .unwrap()
+                .public_key()
+                .as_bytes()
+        };
+        std::fs::write(
+            self.relays[i].path.join(ISSUER_KEYS_FILE),
+            format!("{}\n", hex(&key)),
+        )
+        .unwrap();
+        // The relay reads its state directory every 100 ms here.
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    fn start_front(&self, i: usize) -> (SocketAddr, Arc<AtomicUsize>, watch::Sender<bool>) {
+        let target = self.relays[i].addr;
+        let open = Arc::new(AtomicUsize::new(0));
+        let (hang, hung) = watch::channel(false);
+        let listener = self
+            .rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let front = listener.local_addr().unwrap();
+        self.rt.spawn({
+            let open = open.clone();
+            async move {
+                while let Ok((mut inbound, _)) = listener.accept().await {
+                    open.fetch_add(1, Ordering::SeqCst);
+                    let held = Open(open.clone());
+                    let mut hung = hung.clone();
+                    tokio::spawn(async move {
+                        let _held = held;
+                        if let Ok(mut out) = tokio::net::TcpStream::connect(target).await {
+                            let silent = tokio::select! {
+                                biased;
+                                Ok(_) = hung.wait_for(|h| *h) => true,
+                                _ = tokio::io::copy_bidirectional(&mut inbound, &mut out) => false,
+                            };
+                            if silent {
+                                let _ = hung.wait_for(|h| !*h).await;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        (front, open, hang)
+    }
+
+    /// Connections open through relay `i`'s forwarder ([`Fleet::front`]).
+    pub fn open_on(&self, i: usize) -> usize {
+        self.relays[i]
+            .front
+            .as_ref()
+            .map_or(0, |(_, open)| open.load(Ordering::SeqCst))
     }
 
     /// The destination a caller approves for relay `i`.
@@ -241,5 +363,6 @@ fn start_relay(
         addr,
         path,
         running: Some(running),
+        front: None,
     }
 }

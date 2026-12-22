@@ -208,12 +208,25 @@ pub use time::{Millis, UnixTime};
 /// carried in every pairing ticket. A new major version means re-pairing.
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Minor protocol version this build speaks. Peers exchange it in `HELLO`;
-/// both ends need this one (no older minor is spoken).
-pub const PROTOCOL_MINOR_VERSION: u64 = 6;
+/// Newest minor protocol version this build speaks. Peers exchange it in
+/// `HELLO` and use the lower of the two (wire.md 2). Minor versions only
+/// add features, each used when the agreed minor is at least the one it
+/// came in. Minor 7 adds the `mousse-punch` ready step.
+pub const PROTOCOL_MINOR_VERSION: u64 = 7;
 
-/// The oldest minor that speaks the current punch and QUIC Initial format.
-pub const PUNCH_MIN_MINOR: u64 = PROTOCOL_MINOR_VERSION;
+/// The oldest minor version this build speaks: the oldest one whose wire
+/// format the current code carries (wire.md 2). Every minor before it
+/// changed the format (the `AUTHORIZED` role field in 5, the 8-byte
+/// `CREDIT` in 6), so a peer that offers less is refused with
+/// `UNSUPPORTED_VERSION` at its `HELLO`, as one of another major version is.
+/// It never rises within a major version: a format break bumps the major.
+pub const OLDEST_MINOR_VERSION: u64 = 6;
+
+/// The oldest agreed minor on which either side punches: the one with the
+/// ready step, so the host confirms before the caller sends any candidate
+/// (wire.md 14.1). Below it both sides stay on their other ways, and say
+/// so (`peer_minor_too_old`).
+pub const PUNCH_MIN_MINOR: u64 = 7;
 
 /// TLS ALPN protocol identifier for peer sessions. It carries the major
 /// version only.

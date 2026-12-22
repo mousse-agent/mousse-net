@@ -283,6 +283,69 @@ fn automatic_computers_use_the_hosted_relay_until_sign_out() {
     });
 }
 
+/// Two computers on one Mousse ID account move from the Plus-hosted relay
+/// to a direct QUIC path: their grants have the `work` role and `quic` in
+/// their default ways, and no pairing, role or added route is involved.
+#[test]
+fn automatic_computers_punch_direct_quic_over_the_hosted_relay() {
+    let fleet = Fleet::start(1);
+    let left = Endpoint::init("quic-left");
+    let right = Endpoint::init("quic-right");
+    let opts = [("ACCOUNT_COMPUTERS", "1"), ("QUIC", "1")];
+    let mut a = host_with(&fleet, &left, true, false, &opts);
+    let mut b = host_with(&fleet, &right, true, false, &opts);
+    sign_in(&mut a, &fleet);
+    sign_in_count(&mut b, &fleet, 2);
+    let peer = b.identity.clone();
+    until("A's automatic grant for B", || {
+        a.call("grants.list", json!({}))["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["identity"] == peer)
+    });
+    let grants = a.call("grants.list", json!({}));
+    let grant = grants["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["identity"] == peer)
+        .unwrap()
+        .clone();
+    assert_eq!(grant["role"], "work", "{grant}");
+    assert_eq!(grant["source"], "account", "{grant}");
+    assert!(
+        grant["ways"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w == "quic"),
+        "{grant}"
+    );
+    let relayed = a.event("conn.up", |m| {
+        m["dir"] == "out" && m["identity"] == b.identity
+    });
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    let reopen = a.event("path.reopen", |m| m["from"] == relayed["conn"]);
+    let quic = reopen["conn"].clone();
+    let up = a.event("conn.up", |m| m["conn"] == quic);
+    assert_eq!(up["route"]["kind"], "quic", "{up}");
+    let identity = a.identity.clone();
+    b.event("conn.up", |m| {
+        m["dir"] == "in" && m["identity"] == identity && m["route"]["kind"] == "quic"
+    });
+    let reply = a.call("path.reopened", json!({"conn": quic}));
+    assert!(reply.get("error").is_none(), "{reply}");
+    a.event("conn.down", |m| m["conn"] == relayed["conn"]);
+    let h = a.open(quic.as_u64().unwrap(), "mousse.rpc", "interactive");
+    a.send(h, b"over quic", true);
+    let incoming = b.event("stream.incoming", |_| true);
+    let handle = incoming["handle"].as_u64().unwrap() as u32;
+    b.accept(handle);
+    b.credit(handle, 1 << 20);
+    assert_eq!(b.until_fin(handle, WAIT), b"over quic");
+}
+
 #[test]
 fn automatic_computer_manual_pairback_survives_sign_out() {
     let fleet = Fleet::start(1);

@@ -11,7 +11,7 @@ pub mod spaces;
 // The client itself is shared with the phone engine (`mousse-plus-client`).
 pub use mousse_plus_client::{client, proto};
 
-pub use client::{Failure, Plus};
+pub use client::{CurrentLink, Failure, Plus};
 
 /// The client's limits, from the helper's `MOUSSE_NET_PLUS_*` settings.
 pub fn settings() -> mousse_plus_client::Settings {

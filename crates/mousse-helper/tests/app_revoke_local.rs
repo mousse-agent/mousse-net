@@ -87,6 +87,9 @@ enum Hook<'a> {
     Hold(&'a str),
     /// Stop at this point, as a crash would.
     Crash(&'a str),
+    /// Keep a closed connection this many milliseconds before `conn.down`,
+    /// as a slow close would.
+    SlowDown(&'a str),
 }
 
 /// The variable and value that set `hook` on the helper of `end`.
@@ -98,6 +101,7 @@ fn hook_var(end: &Endpoint, hook: Hook<'_>) -> Option<(&'static str, String)> {
             format!("{point}={}", hold_file(end).display()),
         )),
         Hook::Crash(point) => Some(("MOUSSE_HELPER_TEST_CRASH", point.to_owned())),
+        Hook::SlowDown(ms) => Some(("MOUSSE_HELPER_TEST_DOWN_HOLD_MS", ms.to_owned())),
     }
 }
 
@@ -541,12 +545,24 @@ fn after_a_grant_removal_replies_no_data_from_the_peers_call_arrives() {
     no_data_from_the_peers_call_after_the_reply("rl-rm-after", "grant.remove");
 }
 
-/// B has a stream open on its own connection to A, which A's app accepted
-/// and has not credited, so B's bytes wait at A. A runs `op` on its grant
-/// for B, and the end of that connection here is held (`inbound-down`),
-/// as a slow close would be. A's app credits the stream after the reply:
-/// none of B's bytes reach it.
-fn no_data_from_the_peers_inbound_stream_after_the_reply(tag: &str, op: &str) {
+/// The side that opened a stream.
+#[derive(Clone, Copy, PartialEq)]
+enum Opener {
+    A,
+    B,
+}
+
+/// A stream is open on B's own connection to A, opened by either app, and
+/// A's app has not credited it, so B's bytes wait at A. A runs `op` on its
+/// grant for B, which ends that connection, and the end of it here is held
+/// (`inbound-down`), as a slow close would be. A's app hears that the
+/// stream ended before the reply, and credits it after: none of B's bytes
+/// reach it.
+fn no_data_from_a_stream_on_the_peers_connection_after_the_reply(
+    tag: &str,
+    opener: Opener,
+    op: impl Fn(&mut Both) -> Value,
+) {
     let mut both = both_ways_hooked(tag, &[], Hook::Hold("inbound-down"));
     let b_identity = both.b.identity.clone();
     let a_from_b = both.a.event("conn.up", |m| {
@@ -554,37 +570,176 @@ fn no_data_from_the_peers_inbound_stream_after_the_reply(tag: &str, op: &str) {
     })["conn"]
         .as_u64()
         .unwrap();
-    let open = both.b.open(both.b_to_a, "mousse.rpc", "bulk");
-    both.b.send(open, &[b'x'; 4096], true);
-    let incoming = both.a.event("stream.incoming", |m| m["conn"] == a_from_b);
-    let handle = incoming["handle"].as_u64().unwrap() as u32;
-    both.a.accept(handle);
+    let b_to_a = both.b_to_a;
+    let (opening, on, accepting, at) = match opener {
+        Opener::A => (&mut both.a, a_from_b, &mut both.b, b_to_a),
+        Opener::B => (&mut both.b, b_to_a, &mut both.a, a_from_b),
+    };
+    let opened = opening.open(on, "mousse.rpc", "bulk");
+    let incoming = accepting.event("stream.incoming", |m| m["conn"] == at);
+    let accepted = incoming["handle"].as_u64().unwrap() as u32;
+    accepting.accept(accepted);
+    let (at_a, at_b) = match opener {
+        Opener::A => (opened, accepted),
+        Opener::B => (accepted, opened),
+    };
+    both.b.send(at_b, &[b'x'; 4096], true);
     until("B's bytes waiting at A", || {
         both.a.stats()["queued_bytes"].as_u64().unwrap_or(0) > 0
     });
-    let reply = both.a.call(op, json!({"grant": both.grant}));
-    assert_eq!(reply["removed"], true, "{reply}");
+    let reply = op(&mut both);
     let hold = hold_file(&both.a_end);
     until("the end of B's connection held at A", || hold.exists());
-    both.a.credit(handle, 1 << 20);
+    both.a.credit(at_a, 1 << 20);
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = std::fs::remove_file(&hold);
     both.a.event("conn.down", |m| m["conn"] == a_from_b);
     assert_eq!(
-        both.a.received(handle),
+        both.a.received(at_a),
         (0, false),
-        "B's bytes on its own connection reached A's app after {op} replied"
+        "B's bytes on its own connection reached A's app after the reply"
     );
+    let st = both.a.st();
+    let place = |pred: &dyn Fn(&Value) -> bool| st.messages.iter().position(pred);
+    let reset = place(&|m| m["ev"] == "stream.reset" && m["handle"] == at_a);
+    assert!(
+        reset.is_some_and(|reset| Some(reset) < place(&|m| *m == reply)),
+        "A's app did not hear that the stream ended before the reply {reply}"
+    );
+}
+
+/// `op` removes A's grant for B.
+fn removes(both: &mut Both, op: &str) -> Value {
+    let reply = both.a.call(op, json!({"grant": both.grant}));
+    assert_eq!(reply["removed"], true, "{reply}");
+    reply
+}
+
+/// A takes B's way away and gives it back at once: B may come in on it
+/// again, but the connection it was taken from and the streams on it are
+/// over all the same. The reply to the first edit.
+fn takes_the_way_away(both: &mut Both) -> Value {
+    let b_identity = both.b.identity.clone();
+    let taken = set_ways(&mut both.a, &b_identity, &["relay"]);
+    assert_eq!(taken["changed"], true, "{taken}");
+    let given = set_ways(&mut both.a, &b_identity, &["lan", "relay"]);
+    assert_eq!(given["changed"], true, "{given}");
+    taken
 }
 
 #[test]
 fn after_a_local_revocation_replies_no_data_from_the_peers_own_connection_arrives() {
-    no_data_from_the_peers_inbound_stream_after_the_reply("rl-in-after", "grant.revoke_local");
+    no_data_from_a_stream_on_the_peers_connection_after_the_reply(
+        "rl-in-after",
+        Opener::B,
+        |both| removes(both, "grant.revoke_local"),
+    );
 }
 
 #[test]
 fn after_a_grant_removal_replies_no_data_from_the_peers_own_connection_arrives() {
-    no_data_from_the_peers_inbound_stream_after_the_reply("rl-rm-in-after", "grant.remove");
+    no_data_from_a_stream_on_the_peers_connection_after_the_reply(
+        "rl-rm-in-after",
+        Opener::B,
+        |both| removes(both, "grant.remove"),
+    );
+}
+
+#[test]
+fn after_a_ways_edit_takes_the_way_away_no_data_from_a_stream_on_it_arrives() {
+    no_data_from_a_stream_on_the_peers_connection_after_the_reply(
+        "rl-ways-after",
+        Opener::B,
+        takes_the_way_away,
+    );
+}
+
+/// The same three for a stream A's app opened on B's connection: it ends
+/// with the connection like one B opened.
+#[test]
+fn after_a_local_revocation_replies_no_data_on_this_apps_own_stream_arrives() {
+    no_data_from_a_stream_on_the_peers_connection_after_the_reply(
+        "rl-own-after",
+        Opener::A,
+        |both| removes(both, "grant.revoke_local"),
+    );
+}
+
+#[test]
+fn after_a_grant_removal_replies_no_data_on_this_apps_own_stream_arrives() {
+    no_data_from_a_stream_on_the_peers_connection_after_the_reply(
+        "rl-rm-own-after",
+        Opener::A,
+        |both| removes(both, "grant.remove"),
+    );
+}
+
+#[test]
+fn after_a_ways_edit_takes_the_way_away_no_data_on_this_apps_own_stream_arrives() {
+    no_data_from_a_stream_on_the_peers_connection_after_the_reply(
+        "rl-ways-own-after",
+        Opener::A,
+        takes_the_way_away,
+    );
+}
+
+/// A's app stopped reading, so B's answer on A's own connection to B waits
+/// in A's helper, already taken from the connection. A forgets B, which
+/// closes that connection, slowly here. Once A's app reads again it gets
+/// the reply and none of B's bytes after it, only the end of the stream.
+#[test]
+fn after_a_peer_is_forgotten_no_queued_data_from_it_arrives() {
+    let mut both = both_ways_hooked("rl-forget", &[], Hook::SlowDown("10000"));
+    let a_to_b = both.a_to_b;
+    let seen = both.b.events("stream.incoming").len();
+    let mine = both.a.open(a_to_b, "mousse.blob", "bulk");
+    both.a.credit(mine, 16 << 20);
+    both.a.send(mine, b"all of it", true);
+    let at_b = both.b.wait("A's call on B", WAIT, |st| {
+        st.messages
+            .iter()
+            .filter(|m| m["ev"] == "stream.incoming")
+            .nth(seen)
+            .cloned()
+    })["handle"]
+        .as_u64()
+        .unwrap() as u32;
+    both.b.accept(at_b);
+    both.a.pause();
+    // More than the pipe to A's app and every buffer on the way hold, so
+    // once B's helper took it all, much of it waits for A's app.
+    let size = 6 << 20;
+    both.b.send(at_b, &pattern(size, 3), false);
+    both.b.wait("B's bytes to go", WAIT, |st| {
+        (st.tx[&at_b].sent == size as u64).then_some(())
+    });
+    let identity = both.b.identity.clone();
+    let forget = both
+        .a
+        .start("peer.forget", json!({"identity": identity.as_str()}));
+    // B learns of the close, so A has made it, with its app still not
+    // reading.
+    both.b
+        .event("conn.down", |m| m["identity"] == both.a.identity.as_str());
+    both.a.resume();
+    let reply = both.a.reply(forget);
+    assert!(reply.get("error").is_none(), "{reply}");
+    // What comes on the stream after the reply: its end, not a frame of
+    // B's data.
+    let next = both.a.wait("what follows the reply", WAIT, |st| {
+        let nth = st.messages.iter().position(|m| *m == reply)?;
+        let mut json = 0;
+        let data = st.order.iter().any(|kind| {
+            json += usize::from(kind == "j");
+            json > nth && *kind == format!("d{mine}")
+        });
+        let reset = |m: &Value| m["ev"] == "stream.reset" && m["handle"] == mine;
+        if data {
+            return Some("data");
+        }
+        st.messages.iter().any(reset).then_some("the end")
+    });
+    assert_eq!(next, "the end", "B's queued data came after {reply}");
 }
 
 /// The save fails: networking pauses until a retry saves it. B stays out

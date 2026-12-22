@@ -65,7 +65,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use zeroize::Zeroize;
 
-use mousse_net_core::grants::GrantId;
+use mousse_net_core::grants::{GrantId, Role};
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::PriorityClass;
 use mousse_net_core::ErrorCode;
@@ -331,10 +331,22 @@ struct StreamEntry {
     tx_done: bool,
     /// A stream the peer opened, on its connection to this computer or (a
     /// host-opened stream, minor 3) on this computer's own connection to
-    /// it: the id and revision of the grant of this computer's it is served
-    /// under. It is reset with `GRANT_REVOKED` when that grant stops being
-    /// live, and with `CANCELLED` when its role is edited.
-    served: Option<(u64, u64)>,
+    /// it: what it is served under, and ends with ([`unserved`]). `None`: a
+    /// stream the app opened, which ends with its connection alone.
+    served: Option<Served>,
+}
+
+/// What a stream the peer opened was let in under: this computer's grant
+/// for the peer and the role it had. The stream lasts while its connection
+/// still serves that grant with that role. The grant's revision is not part
+/// of it: a ways edit raises the revision, but ends only the connections on
+/// a way it took away.
+struct Served {
+    grant: GrantId,
+    /// How often that grant had come back after it was gone: an account
+    /// grant can come back under its old id.
+    returns: u64,
+    role: Role,
 }
 
 struct Core {
@@ -629,8 +641,18 @@ impl App {
         }
         let shown = route_words(&fields["route"]);
         let conn_id = conn.conn_id();
+        // On a relayed session too old for direct QUIC, this side says so
+        // once, as the caller does when it skips the punch.
+        let quic_off = (fields["route"]["class"] == "relay")
+            .then(|| quic::minor_gate(&self.shared, &conn))
+            .flatten();
         let no = self.shared.add_conn(conn, true, fields).ok()?;
         applog::line(format!("connected {peer} (in) {shown} conn_id={conn_id}"));
+        if let Some(reason) = quic_off {
+            applog::line(format!(
+                "direct QUIC from {peer} is off: peer_minor_too_old ({reason})"
+            ));
+        }
         Some(no)
     }
 
@@ -640,23 +662,26 @@ impl App {
     /// the agreed minor decides. A caller may send keepalives before its
     /// `HELLO`, so the wait is bounded; past it the connection is closed.
     async fn caller_hello(&self, conn: &Connection, peer: &str) -> bool {
-        if !conn.settled(true).await.is_live() {
-            applog::line(format!("refused {peer}: not live"));
-            return false;
-        }
+        // The host decides step 2 only once the caller's `HELLO` agreed a
+        // version: that comes first.
         let wait = crate::limits::ms(self.shared.limits.inbound_hello_wait_ms());
         match tokio::time::timeout(wait, conn.hello_minor()).await {
-            Ok(Some(_)) => true,
+            Ok(Some(_)) => {}
             Ok(None) => {
                 applog::line(format!("refused {peer}: closed before HELLO"));
-                false
+                return false;
             }
             Err(_) => {
                 applog::line(format!("refused {peer}: no HELLO"));
                 conn.close(ErrorCode::ProtocolError);
-                false
+                return false;
             }
         }
+        if !conn.settled(true).await.is_live() {
+            applog::line(format!("refused {peer}: not live"));
+            return false;
+        }
+        true
     }
 
     /// Close inbound connection `no` when the socket that accepted it
@@ -691,6 +716,12 @@ impl App {
     /// Queue an event for the app.
     pub fn event(&self, value: Value) {
         self.shared.event(value);
+    }
+
+    /// An inbound connection failed before it was announced: see
+    /// [`Shared::inbound_refused`].
+    pub fn inbound_refused(&self, e: &NetError, from: Option<std::net::SocketAddr>) {
+        self.shared.inbound_refused(e, from);
     }
 
     /// Close every connection the channel opened (the host closes its own).
@@ -808,6 +839,49 @@ impl Shared {
                 "ev": "peer.incompatible",
                 "identity": hex(identity.as_bytes()),
                 "peer_minor": seen.peer_minor,
+            }));
+        }
+    }
+
+    /// A dial to the paired device `pin` ended at another major version's
+    /// TLS ALPN, at every way it tried: kept as the device's refusal for
+    /// version, with no peer minor (no `HELLO` was read), as a `HELLO`
+    /// refusal is kept.
+    fn alpn_refused(&self, pin: &IdentityPublicKey) {
+        let kept = self.refusals.note(
+            pin,
+            None,
+            mousse_net_io::conn::local_minor(),
+            crate::peer::now_secs(),
+            tokio::time::Instant::now(),
+        );
+        if kept {
+            applog::line(format!(
+                "{} speaks another major version: no common ALPN",
+                short_id(pin)
+            ));
+        }
+    }
+
+    /// An inbound connection was refused at the TLS ALPN: a device of
+    /// another major version, whose identity is not known yet (its
+    /// certificate comes after the ALPN). Raises `peer.incompatible` with
+    /// no identity, at most once per `PEER_INCOMPATIBLE_GAP_MS` for all such
+    /// devices together.
+    pub(crate) fn inbound_refused(&self, e: &NetError, from: Option<std::net::SocketAddr>) {
+        if !mousse_net_io::caller::refused_at_alpn(e) {
+            return;
+        }
+        let gap = crate::limits::ms(self.limits.peer_incompatible_gap_ms());
+        if self
+            .refusals
+            .take_unknown_turn(crate::peer::now_secs(), gap)
+        {
+            self.event(json!({
+                "ev": "peer.incompatible",
+                "identity": null,
+                "peer_minor": null,
+                "from": from.map(|a| a.ip().to_string()),
             }));
         }
     }
@@ -965,10 +1039,26 @@ impl Shared {
                 ));
                 return Err(Stale::Rerouted);
             }
+            let quic = fields.pointer("/route/kind").and_then(Value::as_str)
+                == Some(RouteKind::Quic.name());
             // Under the core lock `path.reopened` takes, so the app can
             // reopen this path as soon as it sees `conn.up`.
             let reopen = !inbound && self.caller.is_reopening(&conn);
             let conn = Arc::new(conn);
+            // A direct QUIC path, either way, only while the peer's policy
+            // allows it ([`quic::Quic::admit`]): a `quic://direct` removal
+            // either marks this path closing or is seen here.
+            if quic {
+                if let Err(denied) = self.quic.admit(&identity, &conn, inbound) {
+                    drop(core);
+                    conn.close(ErrorCode::RouteNotAllowed);
+                    applog::line(format!(
+                        "closed a new direct QUIC path with {}: {denied}",
+                        short_id(&identity)
+                    ));
+                    return Err(Stale::Rerouted);
+                }
+            }
             let no = core.next_conn;
             core.next_conn += 1;
             let gen = core.peer_gen.get(&identity).copied().unwrap_or(0);
@@ -990,8 +1080,7 @@ impl Shared {
                     .or_else(|| fields.pointer("/route/destination"))
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                quic: fields.pointer("/route/kind").and_then(Value::as_str)
-                    == Some(RouteKind::Quic.name()),
+                quic,
                 net_gen: self.net_gen(),
                 gen,
             };
@@ -1046,6 +1135,11 @@ impl Shared {
         let Some(entry) = core.conns.remove(&no) else {
             return;
         };
+        // Drop any bulk companion synchronously under `core` so a queued
+        // `stream.open` cannot recreate a slot after `conn.down` removes `no`.
+        if !entry.inbound && entry.via.is_some() {
+            relay::drop_companion(self, no);
+        }
         let handles: Vec<u32> = core
             .streams
             .iter()
@@ -1110,10 +1204,6 @@ impl Shared {
                     CloseReason::Local(_) | CloseReason::Peer(_) => Ended::Closed,
                 };
                 relay::dialer(self.caller.addr_policy()).ended(target, *established, how);
-            }
-            if entry.via.is_some() {
-                let shared = self.clone();
-                tokio::spawn(async move { relay::drop_companion(&shared, no).await });
             }
         }
         applog::line(format!(
@@ -1349,21 +1439,27 @@ impl Shared {
                         drop(core);
                         let shared = self.clone();
                         tokio::spawn(async move {
-                            // Bulk through a relay has its own outer
-                            // connection and peer session (Phase 3 B.6).
-                            let conn = match via {
-                                Some(route) if class == PriorityClass::Bulk => {
+                            // Bulk through a Plus-hosted relay has its own
+                            // outer connection and peer session (Phase 3 B.6);
+                            // own and other relays reuse the muxed connection.
+                            let (conn, is_bulk) = match via {
+                                Some(route)
+                                    if class == PriorityClass::Bulk
+                                        && relay::uses_bulk_companion(&shared, &route) =>
+                                {
+                                    #[cfg(debug_assertions)]
+                                    bulk_open_pause_for_tests().await;
                                     match relay::bulk_companion(&shared, no, pin, route).await {
-                                        Ok(bulk) => bulk,
+                                        Ok(bulk) => (bulk, true),
                                         Err(e) => {
                                             shared.event(error(&id, "no_conn", e.to_string()));
                                             return;
                                         }
                                     }
                                 }
-                                _ => conn,
+                                _ => (conn, false),
                             };
-                            open_stream(shared, id, no, conn, label, class).await;
+                            open_stream(shared, id, no, conn, label, class, is_bulk).await;
                         });
                     }
                     (None, _, _) => {
@@ -1723,6 +1819,14 @@ fn drop_stream(core: &mut Core, handle: u32) -> bool {
 }
 
 impl Core {
+    /// The code this computer closed the connection of `handle` with, if it
+    /// did, with the stream's writer.
+    fn closed_here(&self, handle: u32) -> Option<(StreamWriter, ErrorCode)> {
+        let s = self.streams.get(&handle)?;
+        let code = self.conns.get(&s.conn)?.conn.closed_here()?;
+        Some((s.writer.clone(), code))
+    }
+
     fn maybe_remove(&mut self, handle: u32) {
         if let Some(s) = self.streams.get(&handle) {
             if s.rx == Rx::Done && s.tx_done {
@@ -1816,6 +1920,16 @@ async fn write_stdout(shared: Arc<Shared>) {
         let next = {
             let mut core = lock(&shared.core);
             match core.out.next() {
+                // Data that was queued before this computer closed the
+                // stream's connection: the app gets none of it, whatever
+                // closed it, and hears that the stream ended.
+                Some((_, Meta::Data { handle, .. })) if core.closed_here(handle).is_some() => {
+                    if let Some((writer, code)) = core.closed_here(handle) {
+                        end_stream(&mut core, handle, &writer, code);
+                        core.regrant(&shared.limits);
+                    }
+                    continue;
+                }
                 Some(next) => Some(next),
                 None => {
                     if let Some(end) = core.ending.take() {
@@ -1902,7 +2016,11 @@ fn deliver(
         return;
     };
     if let Some(entry) = core.streams.get_mut(&handle) {
-        entry.served = Some((grant.id.0, grant.revision));
+        entry.served = Some(Served {
+            grant: grant.id,
+            returns: shared.host.grant_returns(grant.id),
+            role: grant.role.clone(),
+        });
     }
     let event = json!({
         "ev": "stream.incoming",
@@ -1924,39 +2042,21 @@ fn deliver(
     shared.queued(&core);
 }
 
-/// Cut what this channel serves `identity` under its grant `grant` after
-/// that grant's role was edited to `revision`, under the core lock streams
-/// are delivered under: every stream served under an older revision is
-/// reset with `CANCELLED` and dropped with what was queued for it, and
-/// every outbound connection to `identity` (each may carry streams the
-/// peer opens under the grant) closes with `CANCELLED`. The host closed
-/// the inbound connections bound to the grant already. Returns the
-/// outbound connections it closed, for their fences.
-fn cut_role(
-    shared: &Shared,
-    grant: u64,
-    revision: u64,
-    identity: &IdentityPublicKey,
-) -> Vec<Arc<Connection>> {
+/// Cut what this channel serves `identity` after its grant's role was
+/// edited, under the core lock streams are delivered under: every stream
+/// served under the old role is reset and dropped with what was queued for
+/// it ([`reset_ended`]), and every outbound connection to `identity` (each
+/// may carry streams the peer opens under the grant) closes with
+/// `CANCELLED`. The host closed the inbound connections bound to the grant
+/// already. Returns the outbound connections it closed, for their fences.
+fn cut_role(shared: &Shared, identity: &IdentityPublicKey) -> Vec<Arc<Connection>> {
     let mut core = lock(&shared.core);
     // Must-fail control (tests only): streams and paths under the old role
     // stay.
     if cfg!(mousse_control = "role-edit-keeps-reverse-path") {
         return Vec::new();
     }
-    let stale: Vec<(u32, StreamWriter)> = core
-        .streams
-        .iter()
-        .filter(|(_, s)| s.served.is_some_and(|(g, r)| g == grant && r != revision))
-        .map(|(h, s)| (*h, s.writer.clone()))
-        .collect();
-    for (handle, writer) in stale {
-        writer.reset(ErrorCode::Cancelled);
-        if drop_stream(&mut core, handle) {
-            let event = json!({"ev": "stream.reset", "handle": handle, "code": ErrorCode::Cancelled.name()});
-            core.out.json(&event);
-        }
-    }
+    reset_ended(shared, &mut core);
     let mut closed = Vec::new();
     for entry in core.conns.values() {
         if !entry.inbound && entry.identity == *identity {
@@ -1966,15 +2066,12 @@ fn cut_role(
             closed.push(entry.conn.clone());
         }
     }
-    core.regrant(&shared.limits);
-    shared.queued(&core);
     closed
 }
 
-/// Reset every peer stream whose grant here is no longer live (a
-/// removal, an expiry, a pause) or whose role was edited, on every change
-/// to the grant table and when networking pauses. A removal the app asked
-/// for has reset them already, before its reply ([`reset_unserved`]).
+/// Reset every stream that is [`unserved`] now, on every change to
+/// the grant table and when networking pauses. An edit or a removal the app
+/// asked for has reset them already, before its reply ([`reset_unserved`]).
 async fn watch_served(shared: Arc<Shared>) {
     let mut grants = shared.host.grants_changed();
     paths::sync_automatic(&shared);
@@ -1993,65 +2090,107 @@ async fn watch_served(shared: Arc<Shared>) {
     }
 }
 
-/// The peer's streams that end now, with the code each is reset with
-/// ([`served_code`]): those the host opened on this computer's connection
-/// to it, and those a caller opened on its connection here. While
-/// networking is paused, all of them.
+/// The streams that end now, with the code each is reset with.
+///
+/// Whoever opened it, a stream ends once this computer closed its
+/// connection ([`closed_code`]). One the peer opened also ends
+/// ([`served_code`]) once its connection no longer serves the grant and
+/// role it was let in under ([`Served`]). A caller's connection here
+/// serves the grant it is bound to, and stops for good when that grant
+/// goes, its role is edited or the connection's way is taken away. This
+/// computer's own connection to a host serves the host's live grant; no way
+/// is checked on it, as the ways are those the peer may come in on. While
+/// networking is paused, all the peer opened end.
 fn unserved(shared: &Shared, core: &Core) -> Vec<(u32, StreamWriter, ErrorCode)> {
     let paused = shared.removal.is_paused();
     core.streams
         .iter()
         .filter_map(|(h, s)| {
-            let (grant, revision) = s.served?;
-            let identity = core.conns.get(&s.conn)?.identity;
+            let entry = core.conns.get(&s.conn)?;
+            let ended = |code| Some((*h, s.writer.clone(), code));
+            let Some(served) = &s.served else {
+                return closed_code(shared, entry).and_then(ended);
+            };
+            // Read before the grant: one removed in between reads as gone.
+            let bound = !entry.inbound
+                || shared
+                    .host
+                    .grant_of(entry.conn.id())
+                    .is_some_and(|g| g.id == served.grant);
             let now = if paused {
                 None
             } else {
                 shared
                     .host
-                    .live_grant(&identity)
-                    .filter(|g| g.id.0 == grant)
+                    .live_grant(&entry.identity)
+                    .filter(|g| g.id == served.grant)
+                    .filter(|g| shared.host.grant_returns(g.id) == served.returns)
             };
-            let suspended = !paused && shared.host.is_suspended(GrantId(grant));
-            let code = served_code(now.map(|g| g.revision), revision, suspended)?;
-            Some((*h, s.writer.clone(), code))
+            let suspended = !paused && shared.host.is_suspended(served.grant);
+            served_code(now.map(|g| g.role), &served.role, bound, suspended)
+                .or_else(|| closed_code(shared, entry))
+                .and_then(ended)
         })
         .collect()
 }
 
-/// Reset the [`unserved`] streams under the core lock streams are
-/// delivered under: the peer gets the code, the app a `stream.reset`, and
-/// data queued for the app on them is dropped, as is any that arrives
-/// later. `grant.remove` and `grant.revoke_local` call it before they
-/// reply, so no data from the peer's streams reaches the app after a reply
-/// saying it was removed.
-fn reset_unserved(shared: &Shared) {
-    let mut core = lock(&shared.core);
-    for (handle, writer, code) in unserved(shared, &core) {
-        writer.reset(code);
-        if drop_stream(&mut core, handle) {
-            let event = json!({"ev": "stream.reset", "handle": handle, "code": code.name()});
-            core.out.json(&event);
-        }
-    }
-    core.regrant(&shared.limits);
-    shared.queued(&core);
+/// The code a stream ends with because its connection is over here: this
+/// computer closed it, or it is a caller's connection that ended on its own
+/// and that the host let go of, so a removal no longer finds it to close.
+fn closed_code(shared: &Shared, entry: &ConnEntry) -> Option<ErrorCode> {
+    entry.conn.closed_here().or_else(|| {
+        let let_go = entry.inbound
+            && entry.conn.is_closing()
+            && shared.host.connection_way(entry.conn.id()).is_none();
+        let_go.then_some(ErrorCode::Cancelled)
+    })
 }
 
-/// How a stream served under a grant at `revision` ends, now that the
-/// grant is served at `now` (`None`: not served), or `None` if it stays.
-/// The grant is gone (or not served): revoked. Its role was edited:
-/// cancelled, also while that edit waits to settle (`suspended`: the grant
-/// is still there, served under neither role), which is not a removal.
-/// Must-fail controls (tests only): only the grant id is compared; a grant
-/// waiting so reads as revoked.
-fn served_code(now: Option<u64>, revision: u64, suspended: bool) -> Option<ErrorCode> {
+/// Reset the [`unserved`] streams under the core lock streams are
+/// delivered under. `grant.remove`, `grant.revoke_local` and
+/// `grant.set_ways` call it before they reply, so no data from a stream
+/// they ended reaches the app after the reply.
+fn reset_unserved(shared: &Shared) {
+    reset_ended(shared, &mut lock(&shared.core));
+}
+
+/// Reset the [`unserved`] streams ([`end_stream`]).
+fn reset_ended(shared: &Shared, core: &mut Core) {
+    for (handle, writer, code) in unserved(shared, core) {
+        end_stream(core, handle, &writer, code);
+    }
+    core.regrant(&shared.limits);
+    shared.queued(core);
+}
+
+/// End a stream from here: the peer gets the code, the app a
+/// `stream.reset`, and data queued for the app on it is dropped, as is any
+/// that arrives later.
+fn end_stream(core: &mut Core, handle: u32, writer: &StreamWriter, code: ErrorCode) {
+    writer.reset(code);
+    if drop_stream(core, handle) {
+        let event = json!({"ev": "stream.reset", "handle": handle, "code": code.name()});
+        core.out.json(&event);
+    }
+}
+
+/// How a stream served under a grant with `role` ends, now that the grant
+/// is served with the role `now` (`None`: not served) and the stream's
+/// connection does or does not serve it (`bound`), or `None` if it stays.
+/// The grant is gone (or not served): revoked. Its role was edited, or its
+/// connection ended (its way was taken away): cancelled, also while an edit
+/// waits to settle (`suspended`: the grant is still there, served neither
+/// as it was nor as edited), which is not a removal. Must-fail controls
+/// (tests only): a new role is not looked at; a grant waiting so reads as
+/// revoked.
+fn served_code(now: Option<Role>, role: &Role, bound: bool, suspended: bool) -> Option<ErrorCode> {
     match now {
         None if suspended && !cfg!(mousse_control = "suspended-reads-as-revoked") => {
             Some(ErrorCode::Cancelled)
         }
         None => Some(ErrorCode::GrantRevoked),
-        Some(now) if now != revision && !cfg!(mousse_control = "role-edit-keeps-reverse-path") => {
+        Some(_) if !bound => Some(ErrorCode::Cancelled),
+        Some(now) if now != *role && !cfg!(mousse_control = "role-edit-keeps-reverse-path") => {
             Some(ErrorCode::Cancelled)
         }
         Some(_) => None,
@@ -2086,26 +2225,18 @@ async fn conn_task(shared: Arc<Shared>, no: u64, conn: Arc<Connection>, inbound:
                 }
             }
             if stream.label().starts_with(ENGINE_PREFIX) {
-                // The relay's engine streams (minor 1), then Phase 4's.
-                let keys = conn.minor().unwrap_or(0) >= relay::KEYS_MINOR;
+                // The relay's engine streams, then Phase 4's.
                 match stream.label() {
-                    relay::MANIFEST_LABEL if keys && !inbound => {
+                    relay::MANIFEST_LABEL if !inbound => {
                         tokio::spawn(relay::read_manifest(shared.clone(), *conn.peer(), stream));
                     }
-                    relay::KEYS_LABEL if keys && inbound => {
+                    relay::KEYS_LABEL if inbound => {
                         tokio::spawn(relay::serve_keys(shared.clone(), conn.clone(), stream));
                     }
-                    // Direct QUIC (Phase 7): with the switch off the engine
-                    // refuses it.
-                    mousse_net_core::punch::PUNCH_LABEL
-                        if inbound && quic::takes_punch(&shared, &conn) =>
-                    {
-                        let (shared, conn) = (shared.clone(), conn.clone());
-                        tokio::spawn(async move {
-                            if let Some(puncher) = shared.quic.puncher() {
-                                puncher.serve_punch(&shared.host, &conn, stream).await;
-                            }
-                        });
+                    // Direct QUIC (Phase 7): the puncher answers or refuses
+                    // it, and a refusal is logged with its reason.
+                    mousse_net_core::punch::PUNCH_LABEL if inbound => {
+                        quic::serve_punch(&shared, conn.clone(), stream);
                     }
                     _ => shared.engine.on_stream(conn.clone(), inbound, stream),
                 }
@@ -2164,6 +2295,29 @@ async fn test_hold(name: &str) {
     }
 }
 
+/// Debug builds only: a bulk `stream.open` that passed the request's
+/// connection check waits here, before it looks up the bulk companion,
+/// while the file named by `MOUSSE_HELPER_TEST_BULK_OPEN_PAUSE` exists (at
+/// most 20 s), and says so by creating `<that file>.reached`. A test tears
+/// the connection down in between.
+#[cfg(debug_assertions)]
+async fn bulk_open_pause_for_tests() {
+    let Some(marker) = std::env::var_os("MOUSSE_HELPER_TEST_BULK_OPEN_PAUSE") else {
+        return;
+    };
+    let marker = PathBuf::from(marker);
+    if !marker.exists() {
+        return;
+    }
+    let mut reached = marker.clone().into_os_string();
+    reached.push(".reached");
+    let _ = std::fs::write(&reached, b"");
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while marker.exists() && tokio::time::Instant::now() < until {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 async fn open_stream(
     shared: Arc<Shared>,
     id: Value,
@@ -2171,13 +2325,19 @@ async fn open_stream(
     conn: Arc<Connection>,
     label: String,
     class: PriorityClass,
+    is_bulk: bool,
 ) {
     let opened = conn.open_stream(class, &label).await;
     let mut core = lock(&shared.core);
     let reply = match opened {
         Ok(stream) => match shared.add_stream(&mut core, no, stream, true) {
             Some(handle) => json!({"re": id, "handle": handle}),
-            None => error(&id, "no_conn", "the connection closed"),
+            None => {
+                if is_bulk {
+                    relay::drop_companion(&shared, no);
+                }
+                error(&id, "no_conn", "the connection closed")
+            }
         },
         Err(NetError::StreamLimit) => error(
             &id,
@@ -2362,14 +2522,25 @@ async fn ssh_dial_op(shared: Arc<Shared>, id: Value, map: Map<String, Value>) {
 mod served_tests {
     use super::*;
 
-    /// A grant served at the stream's revision keeps it; an edit cancels
-    /// it, and so does an edit waiting to settle; only a grant that is
-    /// gone revokes it.
+    /// A stream stays while its connection serves its grant with its role;
+    /// a new role, a connection that ended and an edit waiting to settle
+    /// cancel it; only a grant that is gone revokes it.
     #[test]
-    fn an_edit_waiting_to_settle_cancels_where_a_removal_revokes() {
-        assert_eq!(served_code(Some(1), 1, false), None);
-        assert_eq!(served_code(Some(2), 1, false), Some(ErrorCode::Cancelled));
-        assert_eq!(served_code(None, 1, true), Some(ErrorCode::Cancelled));
-        assert_eq!(served_code(None, 1, false), Some(ErrorCode::GrantRevoked));
+    fn an_edit_cancels_where_a_removal_revokes() {
+        let role = |name: &str| Role::new(name).unwrap();
+        let ends = |now: Option<&str>, bound, suspended| {
+            served_code(now.map(role), &role("viewer"), bound, suspended)
+        };
+        assert_eq!(ends(Some("viewer"), true, false), None);
+        assert_eq!(
+            ends(Some("member"), true, false),
+            Some(ErrorCode::Cancelled)
+        );
+        assert_eq!(
+            ends(Some("viewer"), false, false),
+            Some(ErrorCode::Cancelled)
+        );
+        assert_eq!(ends(None, false, true), Some(ErrorCode::Cancelled));
+        assert_eq!(ends(None, false, false), Some(ErrorCode::GrantRevoked));
     }
 }

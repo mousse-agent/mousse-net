@@ -511,33 +511,1107 @@ fn the_relay_carries_the_host_again_when_the_quic_path_dies() {
     );
 }
 
-/// A grant that is not the owner's gets no QUIC path: B sends no offer
-/// (so no candidates) and the session stays relayed.
+/// A work grant without `quic` in its allowed ways gets no QUIC path:
+/// the host refuses the punch before the caller sends any candidates, says
+/// why in its log, and the session stays relayed.
 #[test]
-fn a_non_owner_grant_gets_no_quic_path() {
-    let fx = setup_as("q5", "1", Some("member"));
+fn a_work_grant_without_quic_way_gets_no_punch_and_keeps_relay() {
+    let mut fx = setup_self_hosted("qw0", "work", &["lan", "relay"], true, false, false, &[]);
     let relayed = nth_up(&fx.b, 0);
     assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
-    std::thread::sleep(Duration::from_millis(3_000));
+    let relayed = relayed["conn"].as_u64().unwrap();
+    let why = fx.b.event("path.direct", |m| m["kind"] == "quic");
+    assert_eq!(why["conn"], relayed, "{why}");
+    assert_eq!(why["why"], "host_off", "{why}");
+    wait_until("A logs why it refused the punch", || {
+        log_of(&fx.a).contains("refused direct QUIC from")
+    });
+    let refused = line_with(&log_of(&fx.a), "refused direct QUIC from");
+    assert!(
+        refused.contains(": way_off (the peer has no live grant here whose ways include quic)"),
+        "{refused}"
+    );
+    assert!(
+        !log_of(&fx.a).contains("direct QUIC attempt from"),
+        "A armed a punch for a grant without quic"
+    );
     assert!(fx.b.events("path.reopen").is_empty());
     assert!(fx
         .a
         .events("conn.up")
         .iter()
         .all(|m| m["route"]["kind"] != "quic"));
-    // No attempt was made: the host never saw an offer.
-    // Only what the switch and the interfaces offer is logged (at start
-    // and after a network change), nothing about an attempt.
-    let log = std::fs::read_to_string(fx.b.dir.join("helper.log")).unwrap_or_default();
+    carry(
+        &mut fx.b,
+        relayed,
+        &mut fx.a,
+        "mousse.rpc",
+        "interactive",
+        b"still relayed",
+    );
+}
+
+/// A self-hosted relay (not Plus) with a `work` grant and no manual
+/// `quic://direct` route automatically attempts and upgrades to QUIC.
+#[test]
+fn a_work_grant_on_self_hosted_relay_punches_without_manual_quic_route() {
+    let mut fx = setup_self_hosted(
+        "qw1",
+        "work",
+        &["lan", "quic", "relay"],
+        true,
+        false,
+        false,
+        &[],
+    );
+    let relayed = nth_up(&fx.b, 0);
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    let relayed = relayed["conn"].as_u64().unwrap();
+    let reopen = fx.b.event("path.reopen", |m| m["from"] == relayed);
+    let quic = reopen["conn"].as_u64().unwrap();
+    let up = fx.b.event("conn.up", |m| m["conn"] == quic);
+    assert_eq!(up["route"]["kind"], "quic", "{up}");
+    fx.a.event("conn.up", |m| {
+        m["dir"] == "in" && m["route"]["kind"] == "quic"
+    });
+    let reply = fx.b.call("path.reopened", json!({"conn": quic}));
+    assert!(reply.get("error").is_none(), "{reply}");
+    fx.b.event("conn.down", |m| m["conn"] == relayed);
+    carry(
+        &mut fx.b,
+        quic,
+        &mut fx.a,
+        "mousse.rpc",
+        "interactive",
+        b"over quic",
+    );
+}
+
+/// A self-hosted relay (not Plus) with a `work` grant and a manually added
+/// `quic://direct` route punches and upgrades to QUIC.
+#[test]
+fn a_work_grant_with_manual_quic_route_on_self_hosted_relay_punches() {
+    let mut fx = setup_self_hosted(
+        "qw4",
+        "work",
+        &["lan", "quic", "relay"],
+        true,
+        true,
+        false,
+        &[],
+    );
+    let relayed = nth_up(&fx.b, 0);
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    let relayed = relayed["conn"].as_u64().unwrap();
+    let reopen = fx.b.event("path.reopen", |m| m["from"] == relayed);
+    let quic = reopen["conn"].as_u64().unwrap();
+    let up = fx.b.event("conn.up", |m| m["conn"] == quic);
+    assert_eq!(up["route"]["kind"], "quic", "{up}");
+    fx.a.event("conn.up", |m| {
+        m["dir"] == "in" && m["route"]["kind"] == "quic"
+    });
+    let reply = fx.b.call("path.reopened", json!({"conn": quic}));
+    assert!(reply.get("error").is_none(), "{reply}");
+    fx.b.event("conn.down", |m| m["conn"] == relayed);
+    carry(
+        &mut fx.b,
+        quic,
+        &mut fx.a,
+        "mousse.rpc",
+        "interactive",
+        b"over manual quic",
+    );
+}
+
+/// Removing `quic://direct` keeps a self-hosted relay peer on the relay
+/// and does not punch.
+#[test]
+fn a_removed_quic_route_stays_on_relay_for_self_hosted_relay() {
+    let mut fx = setup_self_hosted(
+        "qw2",
+        "work",
+        &["lan", "quic", "relay"],
+        true,
+        false,
+        true,
+        &[],
+    );
+    let relayed = nth_up(&fx.b, 0);
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    let relayed = relayed["conn"].as_u64().unwrap();
+    std::thread::sleep(Duration::from_millis(2_000));
+    assert!(fx.b.events("path.reopen").is_empty());
+    assert!(fx
+        .a
+        .events("conn.up")
+        .iter()
+        .all(|m| m["route"]["kind"] != "quic"));
+    let log = log_of(&fx.b);
+    let skipped = line_with(&log, "skipping direct QUIC to");
+    assert!(
+        skipped.contains(": route_removed (quic://direct was removed for this peer here)"),
+        "{skipped}"
+    );
+    assert_eq!(
+        log.matches("skipping direct QUIC to").count(),
+        1,
+        "the reason is logged once, not on every round: {log}"
+    );
     let tried = log.lines().any(|l| {
         l.contains("QUIC")
             && !l.contains("direct QUIC on;")
             && !l.contains("direct QUIC after the change:")
+            && !l.contains("skipping direct QUIC to")
     });
-    assert!(!tried, "B tried to punch: {log}");
+    assert!(!tried, "B tried to punch after removing quic: {log}");
+    carry(
+        &mut fx.b,
+        relayed,
+        &mut fx.a,
+        "mousse.rpc",
+        "interactive",
+        b"still relayed",
+    );
+}
+
+/// On a v1 self-hosted relay (no observe token) with LAN punching off,
+/// the punch attempt backs off cleanly with `no_path` while the relay
+/// stays up.
+#[test]
+fn a_v1_self_hosted_relay_without_lan_backs_off_cleanly() {
+    let mut fx = setup_self_hosted(
+        "qw3",
+        "work",
+        &["lan", "quic", "relay"],
+        false,
+        false,
+        false,
+        &[("QUIC_LAN", "0")],
+    );
+    let relayed = nth_up(&fx.b, 0);
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    let relayed = relayed["conn"].as_u64().unwrap();
+    let why = fx.b.event("path.direct", |m| m["kind"] == "quic");
+    assert_eq!(why["conn"], relayed, "{why}");
+    assert_eq!(why["why"], "no_path", "{why}");
+    assert!(fx.b.events("path.reopen").is_empty());
+    carry(
+        &mut fx.b,
+        relayed,
+        &mut fx.a,
+        "mousse.rpc",
+        "interactive",
+        b"still relayed",
+    );
+}
+
+fn hello_grant_roles(app: &mut App, name: &str) {
+    let reply = app.call(
+        "hello",
+        json!({"proto": [1, 2], "name": name, "features": ["grant-roles"]}),
+    );
+    assert!(reply.get("error").is_none(), "hello: {reply}");
+    app.identity = reply["identity"].as_str().unwrap().to_owned();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn setup_self_hosted(
+    tag: &str,
+    role: &str,
+    host_ways: &[&str],
+    udp_relay: bool,
+    manual_quic: bool,
+    remove_quic: bool,
+    extra: &[(&'static str, &'static str)],
+) -> Fx {
+    setup_self_hosted_raw(
+        tag,
+        role,
+        host_ways,
+        (udp_relay, manual_quic, remove_quic),
+        extra,
+        &[],
+        (&[], &[]),
+    )
+}
+
+/// Raw variables (the debug-build test hooks) for a helper start.
+type Raw<'a> = &'a [(&'static str, &'a std::path::Path)];
+
+/// [`setup_self_hosted`], with raw variables for every start of A
+/// (`a_raw`), and for B's starts during the setup and its last start (the
+/// one the test talks to).
+fn setup_self_hosted_raw(
+    tag: &str,
+    role: &str,
+    host_ways: &[&str],
+    (udp_relay, manual_quic, remove_quic): (bool, bool, bool),
+    extra: &[(&'static str, &'static str)],
+    a_raw: Raw,
+    (b_early_raw, b_last_raw): (Raw, Raw),
+) -> Fx {
+    let no_interfaces = extra.contains(&("QUIC_LAN", "0"));
+    let mut env = FAST.to_vec();
+    env.push(("QUIC", "1"));
+    env.extend_from_slice(extra);
+    let relay = if udp_relay {
+        Relay::start_udp()
+    } else {
+        Relay::start()
+    };
+    let a_end = Endpoint::init(&format!("{tag}a"));
+    let b_end = Endpoint::init(&format!("{tag}b"));
+    let mut a = a_end.app_raw("hostA", &env, 0, a_raw);
+    hello_grant_roles(&mut a, "hostA");
+    let enrolled = a.call("relay.enroll", json!({"link": relay.link()}));
+    assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
+    let cut = b_end.dir.join("udp-cut");
+    let b_ifaces = b_end.dir.join("ifaces");
+    let mut raw = vec![("MOUSSE_HELPER_TEST_UDP_CUT_FILE", cut.as_path())];
+    if no_interfaces {
+        std::fs::write(&b_ifaces, b"").unwrap();
+        raw.push(("MOUSSE_HELPER_INTERFACES_FILE", b_ifaces.as_path()));
+    }
+    let mut early = raw.clone();
+    early.extend_from_slice(b_early_raw);
+    raw.extend_from_slice(b_last_raw);
+    let mut b = b_end.app_raw("peerB", &env, 0, &early);
+    hello_grant_roles(&mut b, "peerB");
+    pair_as(&mut a, &mut b, Some(role));
+    set_ways(&mut a, &b.identity.clone(), host_ways);
+    let b_id = b.identity.clone();
+    wait_until("A lists B's caller key", || {
+        let list = a.call("grants.list", json!({}));
+        list["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["identity"] == b_id.as_str() && g["relay"] == "listed")
+    });
+    b.event("peer.manifest", |m| m["identity"] == a.identity.as_str());
+    b.call(
+        "peer.relay.allow",
+        json!({"identity": a.identity, "destination": relay.destination()}),
+    );
+    a.kill();
+    let a_ifaces = a_end.dir.join("ifaces");
+    let mut a_raw = a_raw.to_vec();
+    if no_interfaces {
+        std::fs::write(&a_ifaces, b"").unwrap();
+        a_raw.push(("MOUSSE_HELPER_INTERFACES_FILE", a_ifaces.as_path()));
+    }
+    a = a_end.app_raw("hostA", &env, 0, &a_raw);
+    hello_grant_roles(&mut a, "hostA");
+    wait_until("A registered again", || {
+        let list = a.call("relay.list", json!({}));
+        list["relays"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["state"] == "registered")
+    });
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let route = format!("tcp://{}", dead.local_addr().unwrap());
+    drop(dead);
+    let mut routes = vec![route];
+    if manual_quic {
+        routes.push("quic".into());
+    }
+    b.call(
+        "peer.addresses.set",
+        json!({"identity": a.identity, "routes": routes}),
+    );
+    if remove_quic {
+        let removed = b.call(
+            "peer.route.remove",
+            json!({"identity": a.identity, "destination": "quic://direct"}),
+        );
+        assert!(removed.get("error").is_none(), "{removed}");
+    }
+    let b_log = b.dir.join("helper.log");
+    b.kill();
+    let _ = std::fs::remove_file(&b_log);
+    b = b_end.app_raw("peerB", &env, 0, &raw);
+    hello_grant_roles(&mut b, "peerB");
+    Fx {
+        flapping: None,
+        cut,
+        relay,
+        a_end,
+        _b_end: b_end,
+        a,
+        b,
+    }
+}
+
+/// Removing `quic://direct` on the host side stops the host from answering
+/// inbound punches from that peer too, even though the caller still allows
+/// QUIC and both grants include `quic` in `ways`.
+#[test]
+fn a_host_that_removed_quic_route_refuses_inbound_punch() {
+    let env = {
+        let mut e = FAST.to_vec();
+        e.push(("QUIC", "1"));
+        e
+    };
+    let relay = Relay::start_udp();
+    let a_end = Endpoint::init("qw5a");
+    let b_end = Endpoint::init("qw5b");
+    let mut a = a_end.app("hostA", &env);
+    hello_grant_roles(&mut a, "hostA");
+    let enrolled = a.call("relay.enroll", json!({"link": relay.link()}));
+    assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
+    let mut b = b_end.app("peerB", &env);
+    hello_grant_roles(&mut b, "peerB");
+    // Pair both ways so A has B in its peer list and can remove quic://direct.
+    pair_as(&mut a, &mut b, Some("work"));
+    pair_as(&mut b, &mut a, Some("work"));
+    set_ways(&mut a, &b.identity.clone(), &["lan", "quic", "relay"]);
+    let b_id = b.identity.clone();
+    wait_until("A lists B's caller key", || {
+        let list = a.call("grants.list", json!({}));
+        list["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["identity"] == b_id.as_str() && g["relay"] == "listed")
+    });
+    b.event("peer.manifest", |m| m["identity"] == a.identity.as_str());
+    b.call(
+        "peer.relay.allow",
+        json!({"identity": a.identity, "destination": relay.destination()}),
+    );
+    // Remove quic://direct on A (the host) for B (the caller).
+    let removed = a.call(
+        "peer.route.remove",
+        json!({"identity": b.identity, "destination": "quic://direct"}),
+    );
+    assert!(removed.get("error").is_none(), "{removed}");
+    // Restart A to verify the block persists across restart, and B to connect cleanly.
+    a.kill();
+    a = a_end.app("hostA", &env);
+    hello_grant_roles(&mut a, "hostA");
+    wait_until("A registered again", || {
+        let list = a.call("relay.list", json!({}));
+        list["relays"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["state"] == "registered")
+    });
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let route = format!("tcp://{}", dead.local_addr().unwrap());
+    drop(dead);
+    b.call(
+        "peer.addresses.set",
+        json!({"identity": a.identity, "routes": [route]}),
+    );
+    b.kill();
+    b = b_end.app("peerB", &env);
+    hello_grant_roles(&mut b, "peerB");
+    let relayed = nth_up(&b, 0);
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    let relayed = relayed["conn"].as_u64().unwrap();
+    let why = b.event("path.direct", |m| m["kind"] == "quic");
+    assert_eq!(why["conn"], relayed, "{why}");
+    assert_eq!(why["why"], "host_off", "{why}");
+    assert!(b.events("path.reopen").is_empty());
+    assert!(a
+        .events("conn.up")
+        .iter()
+        .all(|m| m["route"]["kind"] != "quic"));
+    let refused = line_with(&log_of(&a), "refused direct QUIC from");
     assert!(
-        !log_of(&fx.a).contains("direct QUIC attempt"),
-        "an offer reached A"
+        refused.contains(": route_removed (quic://direct was removed for this peer here)"),
+        "{refused}"
+    );
+    carry(
+        &mut b,
+        relayed,
+        &mut a,
+        "mousse.rpc",
+        "interactive",
+        b"still relayed",
+    );
+}
+
+/// A session that agreed wire minor 6 (both helpers lowered to it with the
+/// helper's version override, as a minor-6 peer makes any session it is
+/// on) never punches: punching needs the ready step of minor 7. B logs why
+/// and opens no `mousse-punch` stream, so A is never asked and the relay
+/// keeps carrying the session.
+#[test]
+fn a_minor_6_session_gets_no_punch_and_the_host_reads_no_offer() {
+    let minor6 = [("MOUSSE_NET_TEST_HELLO_MINOR", std::path::Path::new("6"))];
+    let mut fx = setup_self_hosted_raw(
+        "qm6",
+        "work",
+        &["lan", "quic", "relay"],
+        (true, false, false),
+        &[],
+        &minor6,
+        (&minor6, &minor6),
+    );
+    let relayed = nth_up(&fx.b, 0);
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    let relayed = relayed["conn"].as_u64().unwrap();
+    let why = fx.b.event("path.direct", |m| m["kind"] == "quic");
+    assert_eq!(why["conn"], relayed, "{why}");
+    assert_eq!(why["why"], "peer_minor_too_old", "{why}");
+    let skipped = line_with(&log_of(&fx.b), "skipping direct QUIC to");
+    assert!(
+        skipped.contains(
+            ": peer_minor_too_old (feature=direct_quic state=off reason=minor_below_required agreed_minor=6 required_minor=7)"
+        ),
+        "{skipped}"
+    );
+    std::thread::sleep(Duration::from_millis(1_500));
+    let a_log = log_of(&fx.a);
+    assert!(
+        !a_log.contains("refused direct QUIC from") && !a_log.contains("direct QUIC attempt from"),
+        "B asked A for a punch on a minor-6 session: {a_log}"
+    );
+    assert!(fx.b.events("path.reopen").is_empty());
+    assert!(fx
+        .a
+        .events("conn.up")
+        .iter()
+        .all(|m| m["route"]["kind"] != "quic"));
+    carry(
+        &mut fx.b,
+        relayed,
+        &mut fx.a,
+        "mousse.rpc",
+        "interactive",
+        b"still relayed on minor 6",
+    );
+}
+
+/// One helper at minor 7 and the other lowered to minor 6 with the version
+/// override, `host_old` saying which: they connect over the relay at
+/// agreed minor 6, nobody punches, both say why (`peer_minor_too_old`),
+/// and the relay keeps carrying the session.
+fn minor_7_meets_minor_6(tag: &str, host_old: bool) {
+    let minor6 = [("MOUSSE_NET_TEST_HELLO_MINOR", std::path::Path::new("6"))];
+    let none: [(&str, &std::path::Path); 0] = [];
+    let (a_raw, b_raw): (Raw, Raw) = if host_old {
+        (&minor6, &none)
+    } else {
+        (&none, &minor6)
+    };
+    let mut fx = setup_self_hosted_raw(
+        tag,
+        "work",
+        &["lan", "quic", "relay"],
+        (true, false, false),
+        &[],
+        a_raw,
+        (b_raw, b_raw),
+    );
+    let relayed = nth_up(&fx.b, 0);
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    let relayed = relayed["conn"].as_u64().unwrap();
+    let gate = "peer_minor_too_old (feature=direct_quic state=off reason=minor_below_required agreed_minor=6 required_minor=7)";
+    let why = fx.b.event("path.direct", |m| m["kind"] == "quic");
+    assert_eq!(why["conn"], relayed, "{why}");
+    assert_eq!(why["why"], "peer_minor_too_old", "{why}");
+    let skipped = line_with(&log_of(&fx.b), "skipping direct QUIC to");
+    assert!(skipped.contains(gate), "{skipped}");
+    wait_until("A says direct QUIC is off", || {
+        log_of(&fx.a).contains("is off: peer_minor_too_old")
+    });
+    let off = line_with(&log_of(&fx.a), "is off: peer_minor_too_old");
+    assert!(off.contains(gate), "{off}");
+    std::thread::sleep(Duration::from_millis(1_500));
+    let a_log = log_of(&fx.a);
+    assert!(
+        !a_log.contains("refused direct QUIC from") && !a_log.contains("direct QUIC attempt from"),
+        "a punch was tried at minor 6: {a_log}"
+    );
+    assert!(fx.b.events("path.reopen").is_empty());
+    for app in [&fx.a, &fx.b] {
+        assert!(app
+            .events("conn.up")
+            .iter()
+            .all(|m| m["route"]["kind"] != "quic"));
+    }
+    carry(
+        &mut fx.b,
+        relayed,
+        &mut fx.a,
+        "mousse.rpc",
+        "interactive",
+        b"relayed at minor 6",
+    );
+}
+
+/// A minor-7 caller and a minor-6 host (see [`minor_7_meets_minor_6`]).
+#[test]
+fn a_minor_7_caller_and_a_minor_6_host_stay_on_the_relay() {
+    minor_7_meets_minor_6("q76", true);
+}
+
+/// A minor-6 caller and a minor-7 host (see [`minor_7_meets_minor_6`]).
+#[test]
+fn a_minor_6_caller_and_a_minor_7_host_stay_on_the_relay() {
+    minor_7_meets_minor_6("q67", false);
+}
+
+/// A wins B's punch, and while that QUIC path waits to be published A
+/// removes `quic://direct` for B: the path is closed, never published,
+/// with the reason in A's log. Fails if publishing skips the peer's QUIC
+/// policy.
+#[test]
+fn a_route_removed_while_a_punch_is_claimed_publishes_no_quic_path() {
+    let env = {
+        let mut e = FAST.to_vec();
+        e.push(("QUIC", "1"));
+        e
+    };
+    let relay = Relay::start_udp();
+    let a_end = Endpoint::init("qrca");
+    let b_end = Endpoint::init("qrcb");
+    let mut a = a_end.app("hostA", &env);
+    hello_grant_roles(&mut a, "hostA");
+    let enrolled = a.call("relay.enroll", json!({"link": relay.link()}));
+    assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
+    let mut b = b_end.app("peerB", &env);
+    hello_grant_roles(&mut b, "peerB");
+    // Both ways, so B is one of A's peers and A can remove its route.
+    pair_as(&mut a, &mut b, Some("work"));
+    pair_as(&mut b, &mut a, Some("work"));
+    set_ways(&mut a, &b.identity.clone(), &["lan", "quic", "relay"]);
+    let b_id = b.identity.clone();
+    wait_until("A lists B's caller key", || {
+        let list = a.call("grants.list", json!({}));
+        list["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["identity"] == b_id.as_str() && g["relay"] == "listed")
+    });
+    b.event("peer.manifest", |m| m["identity"] == a.identity.as_str());
+    b.call(
+        "peer.relay.allow",
+        json!({"identity": a.identity, "destination": relay.destination()}),
+    );
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let route = format!("tcp://{}", dead.local_addr().unwrap());
+    drop(dead);
+    b.call(
+        "peer.addresses.set",
+        json!({"identity": a.identity, "routes": [route]}),
+    );
+    b.kill();
+    // A again, on a new port, holding each won QUIC path before it is
+    // published.
+    let held = a_end.dir.join("quic-inbound");
+    let hold = format!("quic-inbound={}", held.display());
+    a.kill();
+    a = a_end.app_raw(
+        "hostA",
+        &env,
+        0,
+        &[("MOUSSE_HELPER_TEST_HOLD", std::path::Path::new(&hold))],
+    );
+    hello_grant_roles(&mut a, "hostA");
+    wait_until("A registered again", || {
+        let list = a.call("relay.list", json!({}));
+        list["relays"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["state"] == "registered")
+    });
+    b = b_end.app("peerB", &env);
+    hello_grant_roles(&mut b, "peerB");
+    let relayed = nth_up(&b, 0);
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    wait_until("A holds B's won QUIC path", || held.exists());
+    let removed = a.call(
+        "peer.route.remove",
+        json!({"identity": b.identity, "destination": "quic://direct"}),
+    );
+    assert!(removed.get("error").is_none(), "{removed}");
+    std::fs::remove_file(&held).unwrap();
+    wait_until("A is done with the held path", || {
+        a_end.dir.join("quic-inbound.done").exists()
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        a.events("conn.up")
+            .iter()
+            .all(|m| m["route"]["kind"] != "quic"),
+        "A published a QUIC path after removing quic://direct: {:?}",
+        a.events("conn.up")
+    );
+    let closed = line_with(&log_of(&a), "closed a new direct QUIC path with");
+    assert!(closed.contains(": route_removed ("), "{closed}");
+}
+
+/// A removes `quic://direct` for B, and the removal is saved in the
+/// approvals but saving `peers.json` after it fails (the request reports
+/// `store_failed`). The saved removal still holds: B's later punch is
+/// refused as `route_removed` and no QUIC path comes up. Fails if the QUIC
+/// policy is updated only after every write succeeded.
+#[test]
+fn a_saved_quic_removal_holds_when_a_later_write_fails() {
+    let env = {
+        let mut e = FAST.to_vec();
+        e.push(("QUIC", "1"));
+        e
+    };
+    let relay = Relay::start_udp();
+    let a_end = Endpoint::init("qpwa");
+    let b_end = Endpoint::init("qpwb");
+    let mut a = a_end.app("hostA", &env);
+    hello_grant_roles(&mut a, "hostA");
+    let enrolled = a.call("relay.enroll", json!({"link": relay.link()}));
+    assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
+    let mut b = b_end.app("peerB", &env);
+    hello_grant_roles(&mut b, "peerB");
+    pair_as(&mut a, &mut b, Some("work"));
+    pair_as(&mut b, &mut a, Some("work"));
+    set_ways(&mut a, &b.identity.clone(), &["lan", "quic", "relay"]);
+    let b_id = b.identity.clone();
+    wait_until("A lists B's caller key", || {
+        let list = a.call("grants.list", json!({}));
+        list["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["identity"] == b_id.as_str() && g["relay"] == "listed")
+    });
+    b.event("peer.manifest", |m| m["identity"] == a.identity.as_str());
+    b.call(
+        "peer.relay.allow",
+        json!({"identity": a.identity, "destination": relay.destination()}),
+    );
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let route = format!("tcp://{}", dead.local_addr().unwrap());
+    drop(dead);
+    b.call(
+        "peer.addresses.set",
+        json!({"identity": a.identity, "routes": [route]}),
+    );
+    b.kill();
+    let fails = a_end.dir.join("peers-save-fails");
+    a.kill();
+    a = a_end.app_raw(
+        "hostA",
+        &env,
+        0,
+        &[("MOUSSE_HELPER_TEST_PEERS_SAVE_FAILS", fails.as_path())],
+    );
+    hello_grant_roles(&mut a, "hostA");
+    wait_until("A registered again", || {
+        let list = a.call("relay.list", json!({}));
+        list["relays"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["state"] == "registered")
+    });
+    std::fs::write(&fails, b"").unwrap();
+    let removed = a.request(
+        "peer.route.remove",
+        json!({"identity": b.identity, "destination": "quic://direct"}),
+    );
+    assert_eq!(removed["error"], "store_failed", "{removed}");
+    std::fs::remove_file(&fails).unwrap();
+    b = b_end.app("peerB", &env);
+    hello_grant_roles(&mut b, "peerB");
+    let relayed = nth_up(&b, 0);
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    let relayed = relayed["conn"].as_u64().unwrap();
+    let why = b.event("path.direct", |m| m["kind"] == "quic");
+    assert_eq!(why["why"], "host_off", "{why}");
+    assert!(b.events("path.reopen").is_empty());
+    assert!(a
+        .events("conn.up")
+        .iter()
+        .all(|m| m["route"]["kind"] != "quic"));
+    let refused = line_with(&log_of(&a), "refused direct QUIC from");
+    assert!(refused.contains(": route_removed ("), "{refused}");
+    carry(
+        &mut b,
+        relayed,
+        &mut a,
+        "mousse.rpc",
+        "interactive",
+        b"still relayed",
+    );
+}
+
+/// `ssh.forget` changes A's approvals (B has the forgotten SSH address)
+/// and is paused between loading them and saving its change. A
+/// `quic://direct` removal for B is asked for in that gap. Whatever order
+/// they end in, the saved removal holds: B's later punch is refused as
+/// `route_removed`. Fails if the forget can apply the approvals it loaded
+/// before the removal after the removal applied its own.
+#[test]
+fn an_older_approvals_snapshot_never_undoes_a_quic_removal() {
+    let env = {
+        let mut e = FAST.to_vec();
+        e.push(("QUIC", "1"));
+        e
+    };
+    let relay = Relay::start_udp();
+    let a_end = Endpoint::init("qsfa");
+    let b_end = Endpoint::init("qsfb");
+    let mut a = a_end.app("hostA", &env);
+    hello_grant_roles(&mut a, "hostA");
+    let enrolled = a.call("relay.enroll", json!({"link": relay.link()}));
+    assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
+    let mut b = b_end.app("peerB", &env);
+    hello_grant_roles(&mut b, "peerB");
+    pair_as(&mut a, &mut b, Some("work"));
+    pair_as(&mut b, &mut a, Some("work"));
+    set_ways(&mut a, &b.identity.clone(), &["lan", "quic", "relay"]);
+    let b_id = b.identity.clone();
+    wait_until("A lists B's caller key", || {
+        let list = a.call("grants.list", json!({}));
+        list["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["identity"] == b_id.as_str() && g["relay"] == "listed")
+    });
+    b.event("peer.manifest", |m| m["identity"] == a.identity.as_str());
+    b.call(
+        "peer.relay.allow",
+        json!({"identity": a.identity, "destination": relay.destination()}),
+    );
+    // B is one of the peers an `ssh.forget` of this route touches on A.
+    let route_id = "0123456789abcdef01234567";
+    let ssh = format!("ssh://mousse-{route_id}");
+    let set = a.call(
+        "peer.addresses.set",
+        json!({"identity": b.identity, "routes": [ssh]}),
+    );
+    assert!(set.get("error").is_none(), "{set}");
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let route = format!("tcp://{}", dead.local_addr().unwrap());
+    drop(dead);
+    b.call(
+        "peer.addresses.set",
+        json!({"identity": a.identity, "routes": [route]}),
+    );
+    b.kill();
+    let held = a_end.dir.join("ssh-forget-approvals");
+    let hold = format!("ssh-forget-approvals={}", held.display());
+    a.kill();
+    a = a_end.app_raw(
+        "hostA",
+        &env,
+        0,
+        &[("MOUSSE_HELPER_TEST_HOLD", std::path::Path::new(&hold))],
+    );
+    hello_grant_roles(&mut a, "hostA");
+    wait_until("A registered again", || {
+        let list = a.call("relay.list", json!({}));
+        list["relays"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["state"] == "registered")
+    });
+    let forget = a.start("ssh.forget", json!({"route_id": route_id}));
+    wait_until("the forget is paused with its approvals loaded", || {
+        held.exists()
+    });
+    let remove = a.start(
+        "peer.route.remove",
+        json!({"identity": b.identity, "destination": "quic://direct"}),
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::remove_file(&held).unwrap();
+    let removed = a.reply(remove);
+    assert!(removed.get("error").is_none(), "{removed}");
+    let forgot = a.reply(forget);
+    assert!(forgot.get("error").is_none(), "{forgot}");
+    b = b_end.app("peerB", &env);
+    hello_grant_roles(&mut b, "peerB");
+    let relayed = nth_up(&b, 0);
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    let why = b.event("path.direct", |m| m["kind"] == "quic");
+    assert_eq!(why["why"], "host_off", "{why}");
+    assert!(b.events("path.reopen").is_empty());
+    assert!(a
+        .events("conn.up")
+        .iter()
+        .all(|m| m["route"]["kind"] != "quic"));
+    let refused = line_with(&log_of(&a), "refused direct QUIC from");
+    assert!(refused.contains(": route_removed ("), "{refused}");
+}
+
+/// A (host) and B (caller), each a peer of the other, B's own routes to A
+/// dead: B reaches A through the relay and moves to direct QUIC. Returns
+/// A's inbound QUIC path. With `relay_back`, B is on the relay too and A
+/// approved it, so A may add direct QUIC for B.
+struct QuicPair {
+    _relay: Relay,
+    env: Vec<(&'static str, &'static str)>,
+    _a_end: Endpoint,
+    b_end: Endpoint,
+    a: App,
+    b: App,
+}
+
+fn quic_pair(tag: &str, relay_back: bool) -> (QuicPair, u64) {
+    let mut env = FAST.to_vec();
+    env.push(("QUIC", "1"));
+    let relay = Relay::start_udp();
+    let a_end = Endpoint::init(&format!("{tag}a"));
+    let b_end = Endpoint::init(&format!("{tag}b"));
+    let mut a = a_end.app("hostA", &env);
+    hello_grant_roles(&mut a, "hostA");
+    let enrolled = a.call("relay.enroll", json!({"link": relay.link()}));
+    assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
+    let mut b = b_end.app("peerB", &env);
+    hello_grant_roles(&mut b, "peerB");
+    pair_as(&mut a, &mut b, Some("work"));
+    pair_as(&mut b, &mut a, Some("work"));
+    set_ways(&mut a, &b.identity.clone(), &["lan", "quic", "relay"]);
+    let b_id = b.identity.clone();
+    wait_until("A lists B's caller key", || {
+        let list = a.call("grants.list", json!({}));
+        list["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["identity"] == b_id.as_str() && g["relay"] == "listed")
+    });
+    b.event("peer.manifest", |m| m["identity"] == a.identity.as_str());
+    b.call(
+        "peer.relay.allow",
+        json!({"identity": a.identity, "destination": relay.destination()}),
+    );
+    if relay_back {
+        let enrolled = b.call("relay.enroll", json!({"link": relay.link()}));
+        assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
+        set_ways(&mut b, &a.identity.clone(), &["lan", "quic", "relay"]);
+        let a_id = a.identity.clone();
+        wait_until("B lists A's caller key", || {
+            let list = b.call("grants.list", json!({}));
+            list["grants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g["identity"] == a_id.as_str() && g["relay"] == "listed")
+        });
+        a.event("peer.manifest", |m| m["identity"] == b.identity.as_str());
+        a.call(
+            "peer.relay.allow",
+            json!({"identity": b.identity, "destination": relay.destination()}),
+        );
+    }
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let route = format!("tcp://{}", dead.local_addr().unwrap());
+    drop(dead);
+    b.call(
+        "peer.addresses.set",
+        json!({"identity": a.identity, "routes": [route]}),
+    );
+    b.kill();
+    a.kill();
+    a = a_end.app("hostA", &env);
+    hello_grant_roles(&mut a, "hostA");
+    wait_until("A registered again", || {
+        let list = a.call("relay.list", json!({}));
+        list["relays"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["state"] == "registered")
+    });
+    b = b_end.app("peerB", &env);
+    hello_grant_roles(&mut b, "peerB");
+    let up = a.event("conn.up", |m| {
+        m["dir"] == "in" && m["route"]["kind"] == "quic"
+    });
+    let quic = up["conn"].as_u64().unwrap();
+    let pair = QuicPair {
+        _relay: relay,
+        env,
+        _a_end: a_end,
+        b_end,
+        a,
+        b,
+    };
+    (pair, quic)
+}
+
+/// Once A's `quic://direct` removal for B has returned, B's inbound QUIC
+/// path is already closing on A: a stream B opens on it then never reaches
+/// A's app. Fails if the path is marked closing only some time after the
+/// removal returned.
+#[test]
+fn a_quic_path_takes_no_stream_once_its_removal_returned() {
+    let (mut p, quic) = quic_pair("qcs", false);
+    let up = p.b.event("conn.up", |m| {
+        m["dir"] == "out" && m["route"]["kind"] == "quic"
+    });
+    let b_quic = up["conn"].as_u64().unwrap();
+    let removed = p.a.request(
+        "peer.route.remove",
+        json!({"identity": p.b.identity, "destination": "quic://direct"}),
+    );
+    assert!(removed.get("error").is_none(), "{removed}");
+    let opened = p.b.request(
+        "stream.open",
+        json!({"conn": b_quic, "label": "mousse.rpc", "class": "interactive"}),
+    );
+    if let Some(handle) = opened["handle"].as_u64() {
+        p.b.send(handle as u32, b"after the removal", true);
+    }
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert!(
+        p.a.events("stream.incoming")
+            .iter()
+            .all(|m| m["conn"] != quic),
+        "A took a stream on a QUIC path whose removal had returned: {:?}",
+        p.a.events("stream.incoming")
+    );
+}
+
+/// A stream B opened on its QUIC path before A removed `quic://direct`
+/// for B carries nothing more once the removal returned: what B keeps
+/// writing never reaches A's app.
+#[test]
+fn an_open_quic_stream_carries_nothing_once_its_removal_returned() {
+    let (mut p, quic) = quic_pair("qco", false);
+    let up = p.b.event("conn.up", |m| {
+        m["dir"] == "out" && m["route"]["kind"] == "quic"
+    });
+    let b_quic = up["conn"].as_u64().unwrap();
+    let hb = p.b.open(b_quic, "mousse.rpc", "interactive");
+    p.b.send(hb, b"before", false);
+    let incoming = p.a.event("stream.incoming", |m| m["conn"] == quic);
+    let ha = incoming["handle"].as_u64().unwrap() as u32;
+    p.a.accept(ha);
+    p.a.credit(ha, 1 << 20);
+    wait_until("A has what B sent before", || p.a.received(ha).0 == 6);
+    let removed = p.a.request(
+        "peer.route.remove",
+        json!({"identity": p.b.identity, "destination": "quic://direct"}),
+    );
+    assert!(removed.get("error").is_none(), "{removed}");
+    p.b.send(hb, b"after the removal", false);
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert_eq!(
+        p.a.received(ha).0,
+        6,
+        "A got bytes B sent after the removal returned"
+    );
+}
+
+/// A removes `quic://direct` for B, B goes away, A adds it back, and B
+/// punches again: the new QUIC path stays up. The removal touched only
+/// the paths that were up when it was made. Fails if anything left over
+/// from the removal closes the peer's paths by identity later.
+#[test]
+fn a_quic_path_after_a_re_enable_stays_up() {
+    let (mut p, old) = quic_pair("qcr", true);
+    let removed = p.a.request(
+        "peer.route.remove",
+        json!({"identity": p.b.identity, "destination": "quic://direct"}),
+    );
+    assert!(removed.get("error").is_none(), "{removed}");
+    p.b.kill();
+    p.a.event("conn.down", |m| m["conn"] == old);
+    let routes = p.a.call(
+        "peer.addresses.set",
+        json!({"identity": p.b.identity, "routes": ["quic"]}),
+    );
+    assert!(routes.get("error").is_none(), "{routes}");
+    p.b = p.b_end.app("peerB", &p.env);
+    hello_grant_roles(&mut p.b, "peerB");
+    let up = p.a.event("conn.up", |m| {
+        m["dir"] == "in" && m["route"]["kind"] == "quic" && m["conn"] != old
+    });
+    let new = up["conn"].as_u64().unwrap();
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert!(
+        p.a.events("conn.down").iter().all(|m| m["conn"] != new),
+        "the new QUIC path closed: {:?}",
+        p.a.events("conn.down")
+    );
+}
+
+/// B removes `quic://direct` with the app's own `peer.route.remove` while
+/// its punch waits between A's ready message and its offer: B sends no
+/// offer (so no candidates), logs why, and the session stays relayed. A
+/// reads no offer and arms nothing.
+#[test]
+fn removing_quic_while_a_punch_is_set_up_sends_no_offer() {
+    let dir = temp_dir("qrrhold");
+    std::fs::create_dir_all(&dir).unwrap();
+    let held = dir.join("punch-ready");
+    let hold = format!("punch-ready={}", held.display());
+    // B punches only once the setup is done (its earlier starts would
+    // leave attempts in A's log), and its punch is held right after A's
+    // ready message.
+    let mut fx = setup_self_hosted_raw(
+        "qrr",
+        "work",
+        &["lan", "quic", "relay"],
+        (true, false, false),
+        &[],
+        &[],
+        (
+            &[("MOUSSE_NET_QUIC", std::path::Path::new("0"))],
+            &[("MOUSSE_HELPER_TEST_HOLD", std::path::Path::new(&hold))],
+        ),
+    );
+    let relayed = nth_up(&fx.b, 0);
+    assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
+    let relayed = relayed["conn"].as_u64().unwrap();
+    wait_until("B's punch is held after A's ready message", || {
+        held.exists()
+    });
+    let removed = fx.b.call(
+        "peer.route.remove",
+        json!({"identity": fx.a.identity, "destination": "quic://direct"}),
+    );
+    assert!(removed.get("error").is_none(), "{removed}");
+    std::fs::remove_file(&held).unwrap();
+    // An earlier attempt may have ended otherwise on a slow machine (no
+    // ready message in time, say): this one ends with the way off.
+    fx.b.event("path.direct", |m| {
+        m["kind"] == "quic" && m["why"] == "route_removed"
+    });
+    let b_log = log_of(&fx.b);
+    assert!(
+        b_log.contains(
+            "route_removed (quic://direct was removed for this peer here); it changed while the punch was set up, so no candidates were sent"
+        ),
+        "{b_log}"
+    );
+    wait_until("A logs that no offer came", || {
+        log_of(&fx.a).contains("refused direct QUIC from")
+    });
+    let refused = line_with(&log_of(&fx.a), "refused direct QUIC from");
+    assert!(refused.contains(": no_offer ("), "{refused}");
+    std::thread::sleep(Duration::from_millis(1_500));
+    let a_log = log_of(&fx.a);
+    assert!(
+        !a_log.contains("direct QUIC attempt from"),
+        "A received an offer after B removed quic: {a_log}"
+    );
+    assert!(fx.b.events("path.reopen").is_empty());
+    assert!(fx
+        .a
+        .events("conn.up")
+        .iter()
+        .all(|m| m["route"]["kind"] != "quic"));
+    carry(
+        &mut fx.b,
+        relayed,
+        &mut fx.a,
+        "mousse.rpc",
+        "interactive",
+        b"still relayed",
     );
 }
 

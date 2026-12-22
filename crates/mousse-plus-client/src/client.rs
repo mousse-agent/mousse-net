@@ -286,6 +286,12 @@ struct PlusFile {
     origin: String,
     #[serde(default)]
     endpoint_id: Option<String>,
+    /// This link's own id (hex), new at every approval, also one that
+    /// names the same endpoint again. State kept for a link names it, so a
+    /// later link never takes that state for its own. Set and cleared with
+    /// `endpoint_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link_id: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     revoked: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -328,6 +334,10 @@ impl PlusFile {
         unhex(self.endpoint_id.as_deref()?).ok()?.try_into().ok()
     }
 
+    fn link_id(&self) -> Option<[u8; 16]> {
+        unhex(self.link_id.as_deref()?).ok()?.try_into().ok()
+    }
+
     fn clear_account(&mut self) {
         self.account = None;
         self.usage = None;
@@ -350,9 +360,10 @@ impl LinkState {
     fn from_file(file: &PlusFile) -> Self {
         if file.revoked {
             Self::Revoked
-        } else if let Some(endpoint) = file.endpoint() {
+        } else if let (Some(endpoint), Some(link_id)) = (file.endpoint(), file.link_id()) {
             Self::Linked(Linked {
                 endpoint,
+                link_id,
                 refresh: Arc::default(),
             })
         } else if file.link.is_some() {
@@ -416,7 +427,17 @@ pub enum Hosting {
 #[derive(Clone)]
 struct Linked {
     endpoint: [u8; 16],
+    link_id: [u8; 16],
     refresh: Arc<tokio::sync::Mutex<Refresh>>,
+}
+
+/// The current link in one read ([`Plus::current_link`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CurrentLink {
+    /// Its generation in this process.
+    pub gen: u64,
+    /// Its own id, new at every approval and kept across restarts.
+    pub id: [u8; 16],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -961,6 +982,7 @@ impl Plus {
         self.link_changing();
         let saved = self.update_checked(|file| {
             file.endpoint_id = None;
+            file.link_id = None;
             file.link = None;
             file.link_result = None;
             file.revoked = false;
@@ -1135,6 +1157,19 @@ impl Plus {
     pub fn link_generation(&self) -> Option<u64> {
         let link = self.link.borrow();
         (!self.is_closed() && matches!(link.state, LinkState::Linked(_))).then_some(link.gen)
+    }
+
+    /// The current link in one read: its generation and id, taken together
+    /// so work bound to a link can never pair one link's generation with
+    /// another link's id.
+    pub fn current_link(&self) -> Option<CurrentLink> {
+        if self.is_closed() {
+            return None;
+        }
+        self.linked().ok().map(|(binding, linked)| CurrentLink {
+            gen: binding.gen,
+            id: linked.link_id,
+        })
     }
 
     /// Run a local sign-out action only while no linked generation is held.
@@ -2128,6 +2163,7 @@ impl Plus {
         // The pending link this result ends: `id`, or for an adoption the
         // link started meanwhile.
         let mut ended = None;
+        let link_id = random_bytes::<16>();
         let saved = self.update_checked(|f| {
             let current = f.link.as_ref().is_some_and(|pending| pending.id == id);
             let settled = match (current, result, endpoint) {
@@ -2145,6 +2181,7 @@ impl Plus {
                 f.clear_account();
                 f.revoked = false;
                 f.endpoint_id = Some(hex(&ep));
+                f.link_id = Some(hex(&link_id));
                 f.linked_account = account.map(str::to_owned);
             }
             decided = settled;
@@ -2175,6 +2212,7 @@ impl Plus {
         if let Some(endpoint) = endpoint {
             self.publish_link(LinkState::Linked(Linked {
                 endpoint,
+                link_id,
                 refresh: Arc::default(),
             }));
         } else {
@@ -2704,7 +2742,23 @@ impl Plus {
         relay_id: &[u8; 32],
         registration: &SoftwareKey,
     ) -> Result<AdmissionToken, Failure> {
+        let gen = self.link_generation().ok_or(Failure::NotLinked)?;
+        self.admission_for(gen, relay_id, registration).await
+    }
+
+    /// [`Plus::admission`] only for the link generation `gen` that owns the
+    /// registration: under any other link (signed out and back in since)
+    /// nothing is sent and it fails with [`Failure::NotLinked`].
+    pub async fn admission_for(
+        &self,
+        gen: u64,
+        relay_id: &[u8; 32],
+        registration: &SoftwareKey,
+    ) -> Result<AdmissionToken, Failure> {
         let (binding, _) = self.linked()?;
+        if binding.gen != gen {
+            return Err(Failure::NotLinked);
+        }
         let key = format!(
             "{}|{}",
             hex(relay_id),

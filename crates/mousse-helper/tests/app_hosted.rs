@@ -419,6 +419,198 @@ fn plus_hosted_mousse_relay_routes_show_no_address_and_ops_take_the_key() {
     assert_eq!(on["changed"], true, "{on}");
 }
 
+/// Plus-hosted relays track separate interactive and bulk leases, so a
+/// bulk stream still opens a dedicated `relay_bulk` companion connection.
+#[test]
+fn plus_hosted_relay_still_uses_bulk_companion() {
+    let fleet = Fleet::start(1);
+    let a_end = Endpoint::init("hbca");
+    let b_end = Endpoint::init("hbcb");
+    let url = fleet.plus.url();
+    let mut a = funded_host(&fleet, &a_end, &[], &[]);
+    let mut b = app(&b_end, "peerB", &url, false, &[]);
+    link(&mut b, &fleet);
+    let key = format!("mousse-relay:{}", relay_hex(&fleet, 0));
+    pair_and_allow(&mut a, &mut b, std::slice::from_ref(&key));
+    a.kill();
+    let mut a = app(&a_end, "hostA", &url, false, &[]);
+    let up = b.event("conn.up", |m| {
+        m["dir"] == "out" && m["route"]["relay_kind"] == "mousse"
+    });
+    let b_conn = up["conn"].as_u64().unwrap();
+    let inbound = a.event("conn.up", |m| {
+        m["dir"] == "in" && m["route"]["kind"] == "relay"
+    });
+    let a_in = inbound["conn"].as_u64().unwrap();
+    let bytes = pattern(64_000, 9);
+    let before = a.events("stream.incoming").len();
+    let handle = b.open(b_conn, "mousse.blob", "bulk");
+    b.send(handle, &bytes, true);
+    let incoming = a.wait("the incoming bulk stream", WAIT, |st| {
+        st.messages
+            .iter()
+            .filter(|m| m["ev"] == "stream.incoming")
+            .nth(before)
+            .cloned()
+    });
+    let ah = incoming["handle"].as_u64().unwrap() as u32;
+    let a_bulk = incoming["conn"].as_u64().unwrap();
+    a.accept(ah);
+    a.credit(ah, 1 << 20);
+    assert_eq!(a.until_fin(ah, WAIT), bytes);
+    assert_ne!(a_bulk, a_in, "Plus-hosted relay should open relay_bulk");
+    let bulk_up = a.event("conn.up", |m| m["conn"] == a_bulk);
+    assert_eq!(bulk_up["route"]["class"], "relay_bulk", "{bulk_up}");
+    assert_eq!(bulk_up["route"]["relay_kind"], "mousse", "{bulk_up}");
+}
+
+/// Removing the grant closes the Plus-hosted main connection and its bulk
+/// companion, and a later `stream.open` on the dead connection returns
+/// `no_conn` without opening another `relay_bulk` connection.
+#[test]
+fn plus_hosted_bulk_companion_closes_and_a_later_open_gets_no_conn() {
+    let fleet = Fleet::start(1);
+    let a_end = Endpoint::init("hbda");
+    let b_end = Endpoint::init("hbdb");
+    let url = fleet.plus.url();
+    let mut a = funded_host(&fleet, &a_end, &[], &[]);
+    let mut b = app(&b_end, "peerB", &url, false, &[]);
+    link(&mut b, &fleet);
+    let key = format!("mousse-relay:{}", relay_hex(&fleet, 0));
+    pair_and_allow(&mut a, &mut b, std::slice::from_ref(&key));
+    a.kill();
+    let mut a = app(&a_end, "hostA", &url, false, &[]);
+    let up = b.event("conn.up", |m| {
+        m["dir"] == "out" && m["route"]["relay_kind"] == "mousse"
+    });
+    let b_conn = up["conn"].as_u64().unwrap();
+    let inbound = a.event("conn.up", |m| {
+        m["dir"] == "in" && m["route"]["kind"] == "relay"
+    });
+    let a_in = inbound["conn"].as_u64().unwrap();
+    let bytes = pattern(32_000, 11);
+    let before = a.events("stream.incoming").len();
+    let handle = b.open(b_conn, "mousse.blob", "bulk");
+    b.send(handle, &bytes, true);
+    let incoming = a.wait("the incoming bulk stream", WAIT, |st| {
+        st.messages
+            .iter()
+            .filter(|m| m["ev"] == "stream.incoming")
+            .nth(before)
+            .cloned()
+    });
+    let ah = incoming["handle"].as_u64().unwrap() as u32;
+    let a_bulk = incoming["conn"].as_u64().unwrap();
+    assert_ne!(a_bulk, a_in);
+    a.accept(ah);
+    a.credit(ah, 1 << 20);
+    assert_eq!(a.until_fin(ah, WAIT), bytes);
+
+    // Tear down through production grant removal.
+    let b_grant = a.call("grants.list", json!({}))["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["identity"] == b.identity.as_str())
+        .unwrap()["grant"]
+        .clone();
+    a.call("grant.remove", json!({"grant": b_grant}));
+    a.event("conn.down", |m| m["conn"] == a_bulk);
+    b.event("conn.down", |m| m["conn"] == b_conn);
+
+    // A bulk stream.open on the closed connection fails with no_conn and opens no new relay_bulk.
+    let open_id = b.start(
+        "stream.open",
+        json!({"conn": b_conn, "label": "mousse.blob", "class": "bulk"}),
+    );
+    let open_reply = b.reply(open_id);
+    assert_eq!(open_reply["error"], "no_conn", "{open_reply}");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let bulk_ups = a
+        .events("conn.up")
+        .into_iter()
+        .filter(|m| m["route"]["class"] == "relay_bulk")
+        .count();
+    assert_eq!(
+        bulk_ups, 1,
+        "expected only the original relay_bulk connection"
+    );
+}
+
+/// A bulk `stream.open` that already passed the request's connection
+/// check, and is on its way to the bulk companion when the connection goes
+/// down, fails with `no_conn`: it makes no new companion slot, so no
+/// `relay_bulk` connection is dialed after the teardown and none is left
+/// open.
+#[test]
+fn plus_hosted_bulk_open_in_flight_at_teardown_dials_no_companion() {
+    let fleet = Fleet::start(1);
+    let a_end = Endpoint::init("hbea");
+    let b_end = Endpoint::init("hbeb");
+    let url = fleet.plus.url();
+    let marker = b_end.dir.with_extension("bulk-open-pause");
+    let reached = b_end.dir.with_extension("bulk-open-pause.reached");
+    let mut a = funded_host(&fleet, &a_end, &[], &[]);
+    let raw = [("MOUSSE_HELPER_TEST_BULK_OPEN_PAUSE", marker.as_path())];
+    let mut b = app_raw(&b_end, "peerB", &url, &raw, &[]);
+    link(&mut b, &fleet);
+    let key = format!("mousse-relay:{}", relay_hex(&fleet, 0));
+    pair_and_allow(&mut a, &mut b, std::slice::from_ref(&key));
+    a.kill();
+    let a = app(&a_end, "hostA", &url, false, &[]);
+    let up = b.event("conn.up", |m| {
+        m["dir"] == "out" && m["route"]["relay_kind"] == "mousse"
+    });
+    let b_conn = up["conn"].as_u64().unwrap();
+    a.event("conn.up", |m| {
+        m["dir"] == "in" && m["route"]["kind"] == "relay"
+    });
+
+    // The open passes the request's check, then waits before the bulk
+    // companion lookup.
+    std::fs::write(&marker, b"").unwrap();
+    let open_id = b.start(
+        "stream.open",
+        json!({"conn": b_conn, "label": "mousse.blob", "class": "bulk"}),
+    );
+    let start = Instant::now();
+    while !reached.exists() {
+        assert!(
+            start.elapsed() < WAIT,
+            "the bulk open never reached the pause"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // The connection goes down: B takes the relay away, which closes its
+    // connection through it, then approves it again, so a bulk companion
+    // dial for the dead connection would get through to A.
+    b.call(
+        "peer.relay.disallow",
+        json!({"identity": a.identity, "destination": key}),
+    );
+    b.event("conn.down", |m| m["conn"] == b_conn);
+    b.call(
+        "peer.relay.allow",
+        json!({"identity": a.identity, "destination": key}),
+    );
+    std::fs::remove_file(&marker).unwrap();
+
+    let open_reply = b.reply(open_id);
+    assert_eq!(open_reply["error"], "no_conn", "{open_reply}");
+    // Give a wrongly recreated slot time to dial its companion.
+    std::thread::sleep(Duration::from_secs(2));
+    let bulk_ups: Vec<Value> = a
+        .events("conn.up")
+        .into_iter()
+        .filter(|m| m["route"]["class"] == "relay_bulk")
+        .collect();
+    assert!(
+        bulk_ups.is_empty(),
+        "a bulk companion was dialed after its connection closed: {bulk_ups:?}"
+    );
+}
+
 #[test]
 fn mailbox_an_offline_caller_finds_the_rotated_route_in_its_directory_slot() {
     let fleet = Fleet::start(1);
@@ -541,4 +733,1024 @@ fn plus_hosted_a_new_link_gets_its_own_handle_blocks_and_mailbox() {
     let _a = app(&a_end, "hostA", &fleet.plus.url(), false, &[]);
     let up = dial_up(&mut b, &host);
     assert_eq!(up["route"]["kind"], "relay", "{up}");
+}
+
+/// The hosted relays' check runs every 30 s by default, so a link's end
+/// reaches a registration's lease driver long before the check sees it.
+/// 3 s keeps that order here.
+const SLOW_CHECK: [(&str, &str); 1] = [("VIA_RELAY_CHECK_MS", "3000")];
+
+/// How many admission requests named `handle` since `since`.
+fn admissions_for(fleet: &Fleet, handle: [u8; 32], since: Instant) -> usize {
+    fleet
+        .plus
+        .admission_requests()
+        .iter()
+        .filter(|(h, at)| *h == handle && *at >= since)
+        .count()
+}
+
+/// Plus answers a renewal with `handle_taken` (the handle is another
+/// endpoint's): asking again cannot help, so the registration asks once,
+/// ends, and the relay gets a new handle. (It used to ask again about once
+/// a second for as long as the helper ran.)
+#[test]
+fn plus_hosted_a_renewal_refused_with_handle_taken_is_not_asked_again() {
+    let mut fleet = Fleet::start(1);
+    fleet.front(0, &[0]);
+    // Renewals come halfway through a token's window: after 2 s.
+    fleet.plus.set_admission_secs(4);
+    let a_end = Endpoint::init("hrta");
+    let _a = funded_host(&fleet, &a_end, &[], &[]);
+    let taken = fleet.handles_on(0)[0];
+    let since = Instant::now();
+    fleet.plus.give_handle(taken, [7; 16]);
+    fleet.until("the renewal refused", |f| {
+        admissions_for(f, taken, since) >= 1
+    });
+    // Retries came every PLUS_RETRY_FIRST_MS (100 ms here) before.
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(
+        admissions_for(&fleet, taken, since),
+        1,
+        "the refused handle was asked for again"
+    );
+    fleet.until("a new handle admitted for the relay", |f| {
+        f.handles_on(0).iter().any(|h| *h != taken)
+    });
+    // The refused registration's connection closed; the new one is open.
+    fleet.until("one registration connection open", |f| f.open_on(0) == 1);
+    let log = std::fs::read_to_string(a_end.dir.join("helper.log")).unwrap();
+    assert_eq!(log.matches("ended for good").count(), 1, "{log}");
+}
+
+/// The computer is removed on the website. Its hosted registration ends
+/// at once and closes its relay connection, well before its token's window
+/// ends, and is not renewed. (It used to keep the connection until the
+/// relay closed it at the end of the window, trying to renew once a second
+/// with "this device is not signed in to Plus".)
+#[test]
+fn plus_hosted_removed_on_the_website_ends_the_registration_and_its_connections() {
+    let mut fleet = Fleet::start(1);
+    fleet.front(0, &[0]);
+    // A 20 s window: the renewal is due 10 s after the token came, and the
+    // relay keeps an unfunded registration until the window ends.
+    fleet.plus.set_admission_secs(20);
+    let a_end = Endpoint::init("hrsa");
+    let a = funded_host(&fleet, &a_end, &[], &SLOW_CHECK);
+    let funded = Instant::now();
+    assert!(
+        fleet.open_on(0) >= 1,
+        "the registration goes through the front"
+    );
+    let linked = fleet.plus.linked_endpoints();
+    assert_eq!(linked.len(), 1);
+    fleet.plus.unlink_endpoint(linked[0]);
+    a.event("plus.link", |m| m["state"] == "unlinked");
+    let unlinked = Instant::now();
+    while fleet.open_on(0) != 0 {
+        assert!(
+            unlinked.elapsed() < Duration::from_secs(8),
+            "the relay connection stayed open after the sign-out"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Past the renewal time: no renewal tried, no connection back.
+    std::thread::sleep(
+        (funded + Duration::from_secs(12)).saturating_duration_since(Instant::now()),
+    );
+    assert_eq!(fleet.open_on(0), 0, "a relay connection came back");
+    let log = std::fs::read_to_string(a_end.dir.join("helper.log")).unwrap();
+    let renewals = log.matches("renewing the token failed").count();
+    assert!(renewals <= 1, "{renewals} failed renewals:\n{log}");
+}
+
+/// A renewal that fails for a while (Plus answers `internal`) is retried
+/// with a growing wait, not at a fixed one.
+#[test]
+fn plus_hosted_a_failing_renewal_backs_off() {
+    let fleet = Fleet::start(1);
+    fleet.plus.set_admission_secs(4);
+    let a_end = Endpoint::init("hrba");
+    let _a = funded_host(&fleet, &a_end, &[], &[]);
+    let path = "/v1/relay-admission";
+    let since = Instant::now();
+    fleet.plus.refuse_path(path, Some("internal"));
+    let tries = |f: &Fleet| -> Vec<Instant> {
+        f.plus
+            .request_times(path)
+            .into_iter()
+            .filter(|at| *at >= since)
+            .collect()
+    };
+    fleet.until("the renewal failed", |f| !tries(f).is_empty());
+    // From 100 ms (PLUS_RETRY_FIRST_MS here), doubling: about 6 tries in
+    // 4 s, where a fixed 100 ms wait makes about 40.
+    std::thread::sleep(Duration::from_secs(4));
+    let times = tries(&fleet);
+    assert!(
+        times.len() >= 3,
+        "too few retries to see a wait: {}",
+        times.len()
+    );
+    assert!(times.len() <= 8, "{} renewals in about 4 s", times.len());
+    let gaps: Vec<Duration> = times.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(
+        *gaps.last().unwrap() >= gaps[0] * 3,
+        "the wait did not grow: {gaps:?}"
+    );
+}
+
+/// Signed out and back in (a new endpoint): the old link's registration is
+/// never renewed under the new link. (It stayed up, and once its renewal
+/// was due Plus answered each try with `handle_taken`, about once a
+/// second.)
+#[test]
+fn plus_hosted_after_signing_in_again_the_old_registration_is_not_renewed() {
+    let fleet = Fleet::start(1);
+    // The old token's renewal is due 10 s after it came.
+    fleet.plus.set_admission_secs(20);
+    let a_end = Endpoint::init("hrna");
+    let mut a = funded_host(&fleet, &a_end, &[], &SLOW_CHECK);
+    let funded = Instant::now();
+    let old_handle = fleet.handles_on(0)[0];
+    let old = fleet.plus.linked_endpoints()[0];
+    a.call("plus.unlink", json!({}));
+    a.event("plus.link", |m| m["state"] == "unlinked");
+    let relinked = Instant::now();
+    link(&mut a, &fleet);
+    fleet.until("the host linked again", |f| {
+        f.plus.linked_endpoints().len() == 1 && f.plus.linked_endpoints()[0] != old
+    });
+    let new = fleet.plus.linked_endpoints()[0];
+    fleet.until("a handle admitted for the new endpoint", |f| {
+        f.plus.handle_owners().iter().any(|(_, ep)| *ep == new)
+    });
+    // Past the old token's renewal time.
+    std::thread::sleep(
+        (funded + Duration::from_secs(13)).saturating_duration_since(Instant::now()),
+    );
+    assert_eq!(
+        admissions_for(&fleet, old_handle, relinked),
+        0,
+        "the old link's handle was renewed under the new link"
+    );
+}
+
+/// A renewal already on its way to Plus when the computer signs out and
+/// back in is not sent under the new link: renewals are bound to the link
+/// they were made under. (One went out for the old handle, under the new
+/// endpoint's sign-in.)
+#[test]
+fn plus_hosted_a_renewal_in_flight_across_signing_in_again_is_not_sent() {
+    let fleet = Fleet::start(1);
+    // The renewal is due 2 s after the token came.
+    fleet.plus.set_admission_secs(4);
+    let a_end = Endpoint::init("hrfa");
+    let marker = a_end.dir.with_extension("renew-pause");
+    let reached = a_end.dir.with_extension("renew-pause.reached");
+    let raw = [("MOUSSE_HELPER_TEST_RENEW_PAUSE", marker.as_path())];
+    let mut a = funded_host(&fleet, &a_end, &raw, &[]);
+    let old_handle = fleet.handles_on(0)[0];
+    let old = fleet.plus.linked_endpoints()[0];
+    std::fs::write(&marker, b"").unwrap();
+    let start = Instant::now();
+    while !reached.exists() {
+        assert!(start.elapsed() < WAIT, "no renewal reached the pause");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Signed out and back in while the renewal waits.
+    a.call("plus.unlink", json!({}));
+    a.event("plus.link", |m| m["state"] == "unlinked");
+    link(&mut a, &fleet);
+    fleet.until("the host linked again", |f| {
+        f.plus.linked_endpoints().len() == 1 && f.plus.linked_endpoints()[0] != old
+    });
+    let resumed = Instant::now();
+    std::fs::remove_file(&marker).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        admissions_for(&fleet, old_handle, resumed),
+        0,
+        "the old handle's renewal went out under the new link"
+    );
+}
+
+/// Plus refuses the endpoint itself (`revoked`) while the computer still
+/// thinks it is signed in: hosting stops until the link changes, with one
+/// admission request, not a new handle asked for again and again. (A new
+/// handle was asked for at every check: 13 requests in about 1.25 s.)
+#[test]
+fn plus_hosted_a_revoked_endpoint_stops_asking_for_handles() {
+    let fleet = Fleet::start(1);
+    fleet.plus.set_admission_secs(4);
+    let a_end = Endpoint::init("hrva");
+    let _a = funded_host(&fleet, &a_end, &[], &[]);
+    let path = "/v1/relay-admission";
+    let before = fleet.plus.request_count(path);
+    fleet.plus.refuse_path(path, Some("revoked"));
+    fleet.until("the renewal refused", |f| {
+        f.plus.request_count(path) > before
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(
+        fleet.plus.request_count(path) - before,
+        1,
+        "admissions went on after Plus refused the endpoint"
+    );
+}
+
+/// A refused handle is replaced at once, also at the default 30 s check
+/// interval: the relay is not left without a registration until the next
+/// check. (The replacement waited for it: about 25 s with no registration.)
+#[test]
+fn plus_hosted_a_refused_handle_is_replaced_without_waiting_for_the_check() {
+    let fleet = Fleet::start(1);
+    fleet.plus.set_admission_secs(4);
+    let a_end = Endpoint::init("hrwa");
+    let mut a = funded_host(&fleet, &a_end, &[], &[]);
+    let taken = fleet.handles_on(0)[0];
+    a.kill();
+    fleet.plus.give_handle(taken, [7; 16]);
+    let since = Instant::now();
+    // Linked at start: its first check runs at once, the next in 30 s.
+    let _a = app(
+        &a_end,
+        "hostA",
+        &fleet.plus.url(),
+        false,
+        &[("VIA_RELAY_CHECK_MS", "30000")],
+    );
+    fleet.until("the taken handle refused", |f| {
+        admissions_for(f, taken, since) >= 1
+    });
+    let refused = Instant::now();
+    while !fleet.handles_on(0).iter().any(|h| *h != taken) {
+        assert!(
+            refused.elapsed() < Duration::from_secs(10),
+            "no new handle 10 s after the refusal"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A hosted check that read the link just before the computer signed out
+/// and back in pairs nothing of the old link with the new one: no
+/// admission goes out for the old handle. (Reading the endpoint and the
+/// generation apart, a check paused between the two reads paired the old
+/// stored handle with the new link and asked Plus for it.)
+#[test]
+fn plus_hosted_a_check_across_signing_in_again_asks_nothing_for_the_old_handle() {
+    let fleet = Fleet::start(1);
+    fleet.plus.set_admission_secs(4);
+    let a_end = Endpoint::init("hrca");
+    let mut a = funded_host(&fleet, &a_end, &[], &[]);
+    let funded = Instant::now();
+    let old_handle = fleet.handles_on(0)[0];
+    let old = fleet.plus.linked_endpoints()[0];
+    // Restarted, its first check stops after reading the link: nothing of
+    // the old link runs yet.
+    a.kill();
+    let marker = a_end.dir.with_extension("step-pause");
+    let reached = a_end.dir.with_extension("step-pause.reached");
+    std::fs::write(&marker, b"").unwrap();
+    let raw = [("MOUSSE_HELPER_TEST_STEP_PAUSE", marker.as_path())];
+    let mut a = app_raw(&a_end, "hostA", &fleet.plus.url(), &raw, &[]);
+    let start = Instant::now();
+    while !reached.exists() {
+        assert!(start.elapsed() < WAIT, "no check reached the pause");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Signed out and back in while the check waits.
+    a.call("plus.unlink", json!({}));
+    a.event("plus.link", |m| m["state"] == "unlinked");
+    link(&mut a, &fleet);
+    fleet.until("the host linked again", |f| {
+        f.plus.linked_endpoints().len() == 1 && f.plus.linked_endpoints()[0] != old
+    });
+    let new = fleet.plus.linked_endpoints()[0];
+    // The old handle's kept token has expired: a registration of it under
+    // the new link would ask Plus for one at once.
+    std::thread::sleep((funded + Duration::from_secs(5)).saturating_duration_since(Instant::now()));
+    let resumed = Instant::now();
+    std::fs::remove_file(&marker).unwrap();
+    // Hosting goes on under the new link, with a handle of its own.
+    fleet.until("a handle admitted for the new endpoint", |f| {
+        f.plus.handle_owners().iter().any(|(_, ep)| *ep == new)
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        admissions_for(&fleet, old_handle, resumed),
+        0,
+        "the old handle was asked for under the new link"
+    );
+}
+
+/// A registration that took up the blocks it held before a restart, and
+/// whose link ended before its lease driver started, gives those blocks
+/// back at once: the relay frees them now, not when they expire. (The
+/// driver ended without a word, and the relay kept them until expiry.)
+#[test]
+fn plus_hosted_blocks_taken_up_across_signing_in_again_are_released_at_once() {
+    let fleet = Fleet::start(1);
+    let a_end = Endpoint::init("hrla");
+    let mut a = funded_host(&fleet, &a_end, &[], &[]);
+    let old_handle = fleet.handles_on(0)[0];
+    let old = fleet.plus.linked_endpoints()[0];
+    // Restarted, the registration stops after taking up its blocks, before
+    // its lease driver starts.
+    a.kill();
+    let marker = a_end.dir.with_extension("lease-pause");
+    let reached = a_end.dir.with_extension("lease-pause.reached");
+    std::fs::write(&marker, b"").unwrap();
+    let raw = [("MOUSSE_HELPER_TEST_LEASE_PAUSE", marker.as_path())];
+    let mut a = app_raw(&a_end, "hostA", &fleet.plus.url(), &raw, &[]);
+    let start = Instant::now();
+    while !reached.exists() {
+        assert!(start.elapsed() < WAIT, "no registration reached the pause");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let open_old = |f: &Fleet| {
+        f.leases_on(0)
+            .iter()
+            .filter(|l| l.1 == old_handle && !l.3)
+            .count()
+    };
+    assert!(open_old(&fleet) > 0, "the old handle holds no blocks");
+    // Signed out and back in while it waits.
+    a.call("plus.unlink", json!({}));
+    a.event("plus.link", |m| m["state"] == "unlinked");
+    link(&mut a, &fleet);
+    fleet.until("the host linked again", |f| {
+        f.plus.linked_endpoints().len() == 1 && f.plus.linked_endpoints()[0] != old
+    });
+    let resumed = Instant::now();
+    std::fs::remove_file(&marker).unwrap();
+    while open_old(&fleet) > 0 {
+        assert!(
+            resumed.elapsed() < Duration::from_secs(10),
+            "the old handle's blocks were not released: {} still open",
+            open_old(&fleet)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Both hosted files of the helper on `end`.
+fn hosted_files(end: &Endpoint) -> [std::path::PathBuf; 2] {
+    [
+        end.dir.join("hosted.json"),
+        end.dir.join("hosted-leases.json"),
+    ]
+}
+
+fn hosted_files_left(end: &Endpoint) -> Vec<std::path::PathBuf> {
+    hosted_files(end)
+        .into_iter()
+        .filter(|p| p.exists())
+        .collect()
+}
+
+/// Wait up to `within` for `ok`.
+fn within(what: &str, within: Duration, mut ok: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ok() {
+        assert!(start.elapsed() < within, "not within {within:?}: {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The handle `ep` was admitted for on relay 0.
+fn handle_of(fleet: &Fleet, ep: [u8; 16]) -> [u8; 32] {
+    fleet
+        .plus
+        .handle_owners()
+        .into_iter()
+        .find(|(_, owner)| *owner == ep)
+        .map(|(h, _)| h)
+        .unwrap()
+}
+
+/// Two computers on one Plus, each hosted on relay 0 through a forwarder
+/// of its own, so each one's relay connections are counted apart. A
+/// checks every 30 s, as by default (a link's end must not wait for it);
+/// `a_raw` and `a_extra` go to A as well.
+struct TwoHosts {
+    a_end: Endpoint,
+    a: App,
+    a_front: usize,
+    a_ep: [u8; 16],
+    b_end: Endpoint,
+    _b: App,
+    b_front: usize,
+    b_ep: [u8; 16],
+}
+
+fn two_hosts(
+    fleet: &mut Fleet,
+    tag: &str,
+    a_raw: &[(&str, &Path)],
+    a_extra: &[(&str, &str)],
+) -> TwoHosts {
+    let url = fleet.plus.url();
+    let a_front = fleet.add_front(0);
+    fleet.list_front(a_front);
+    let a_end = Endpoint::init(&format!("{tag}a"));
+    let mut a = app(&a_end, "hostA", &url, false, &[]);
+    link(&mut a, fleet);
+    a.event("plus.relay", |m| {
+        m["interactive"]["state"] == "funded" && m["bulk"]["state"] == "funded"
+    });
+    // Restarted linked, with the default 30 s check: its first check runs
+    // at once, the next in 30 s.
+    a.kill();
+    let mut extra = vec![("VIA_RELAY_CHECK_MS", "30000")];
+    extra.extend_from_slice(a_extra);
+    let a = app_raw(&a_end, "hostA", &url, a_raw, &extra);
+    a.event("plus.relay", |m| {
+        m["interactive"]["state"] == "funded" && m["bulk"]["state"] == "funded"
+    });
+    let a_ep = fleet.plus.linked_endpoints()[0];
+    let b_front = fleet.add_front(0);
+    fleet.list_front(b_front);
+    let b_end = Endpoint::init(&format!("{tag}b"));
+    let mut b = app(&b_end, "hostB", &url, false, &[]);
+    link(&mut b, fleet);
+    b.event("plus.relay", |m| {
+        m["interactive"]["state"] == "funded" && m["bulk"]["state"] == "funded"
+    });
+    let b_ep = *fleet
+        .plus
+        .linked_endpoints()
+        .iter()
+        .find(|ep| **ep != a_ep)
+        .unwrap();
+    assert!(
+        fleet.open_through(a_front) >= 1,
+        "A registers through its front"
+    );
+    assert!(
+        fleet.open_through(b_front) >= 1,
+        "B registers through its front"
+    );
+    assert!(hosted_files_left(&a_end).len() == 2, "A keeps both files");
+    TwoHosts {
+        a_end,
+        a,
+        a_front,
+        a_ep,
+        b_end,
+        _b: b,
+        b_front,
+        b_ep,
+    }
+}
+
+/// After A's link ended: its relay connections closed, its blocks
+/// released, both its files gone, and none of it comes back. B, still
+/// signed in, keeps its registration, blocks and files.
+fn a_torn_down_b_kept(fleet: &Fleet, h: &TwoHosts) {
+    let a_handle = handle_of(fleet, h.a_ep);
+    let b_handle = handle_of(fleet, h.b_ep);
+    within(
+        "A's relay connections closed",
+        Duration::from_secs(5),
+        || fleet.open_through(h.a_front) == 0,
+    );
+    within("A's hosted files removed", Duration::from_secs(5), || {
+        hosted_files_left(&h.a_end).is_empty()
+    });
+    within("A's blocks released", Duration::from_secs(10), || {
+        fleet
+            .leases_on(0)
+            .iter()
+            .filter(|l| l.1 == a_handle)
+            .all(|l| l.3)
+    });
+    let since = Instant::now();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        fleet.open_through(h.a_front),
+        0,
+        "A reconnected to the relay"
+    );
+    assert_eq!(
+        hosted_files_left(&h.a_end),
+        Vec::<std::path::PathBuf>::new(),
+        "a hosted file came back"
+    );
+    assert_eq!(
+        admissions_for(fleet, a_handle, since),
+        0,
+        "A's handle asked for after the link ended"
+    );
+    assert!(
+        fleet.open_through(h.b_front) >= 1,
+        "B lost its registration"
+    );
+    assert_eq!(hosted_files_left(&h.b_end).len(), 2, "B lost a hosted file");
+    assert!(
+        fleet.leases_on(0).iter().any(|l| l.1 == b_handle && !l.3),
+        "B's blocks were released"
+    );
+}
+
+/// Signed out here: the computer's hosted registration is released and
+/// closed and its hosted files removed at once, also with the default
+/// 30 s check; the other computer keeps hosting. (The relay connection and
+/// both files stayed.)
+#[test]
+fn plus_hosted_signing_out_tears_down_hosting_and_the_other_computer_keeps_its_own() {
+    let mut fleet = Fleet::start(1);
+    let mut h = two_hosts(&mut fleet, "hco", &[], &[]);
+    h.a.call("plus.unlink", json!({}));
+    h.a.event("plus.link", |m| m["state"] == "unlinked");
+    a_torn_down_b_kept(&fleet, &h);
+}
+
+/// Removed on the website: once the computer learns it (the next Plus
+/// answer says `unlinked`), its hosting is torn down as on a sign-out
+/// here; the other computer keeps hosting. (Two relay connections stayed
+/// open, and both files.)
+#[test]
+fn plus_hosted_removed_on_the_website_tears_down_hosting_and_the_other_computer_keeps_its_own() {
+    let mut fleet = Fleet::start(1);
+    // The renewal, due 10 s after the token came, finds it out at the
+    // latest.
+    fleet.plus.set_admission_secs(20);
+    let h = two_hosts(&mut fleet, "hcw", &[], &[]);
+    fleet.plus.unlink_endpoint(h.a_ep);
+    h.a.event("plus.link", |m| m["state"] == "unlinked");
+    a_torn_down_b_kept(&fleet, &h);
+}
+
+/// A renewal already on its way to Plus when the computer signs out
+/// brings nothing back: no admission, no relay connection, no file.
+#[test]
+fn plus_hosted_a_renewal_in_flight_at_sign_out_brings_nothing_back() {
+    let mut fleet = Fleet::start(1);
+    // Renewals are due 2 s after a token came.
+    fleet.plus.set_admission_secs(4);
+    let probe = Endpoint::init("hcrp");
+    let marker = probe.dir.with_extension("renew-pause");
+    let reached = probe.dir.with_extension("renew-pause.reached");
+    let raw = [("MOUSSE_HELPER_TEST_RENEW_PAUSE", marker.as_path())];
+    let mut h = two_hosts(&mut fleet, "hcr", &raw, &[]);
+    std::fs::write(&marker, b"").unwrap();
+    within("a renewal reached the pause", WAIT, || reached.exists());
+    h.a.call("plus.unlink", json!({}));
+    h.a.event("plus.link", |m| m["state"] == "unlinked");
+    within("A's hosted files removed", Duration::from_secs(5), || {
+        hosted_files_left(&h.a_end).is_empty()
+    });
+    std::fs::remove_file(&marker).unwrap();
+    a_torn_down_b_kept(&fleet, &h);
+}
+
+/// A peer's session through the computer's hosted relay ends with the
+/// link: signing out closes it rather than leaving it on the relay. (The
+/// relay keeps a circuit after its registration closes, so it stayed.)
+#[test]
+fn plus_hosted_signing_out_closes_sessions_through_the_hosted_relay() {
+    let fleet = Fleet::start(1);
+    let a_end = Endpoint::init("hcpa");
+    let b_end = Endpoint::init("hcpb");
+    let url = fleet.plus.url();
+    let mut a = funded_host(&fleet, &a_end, &[], &[]);
+    let mut b = app(&b_end, "peerB", &url, false, &[]);
+    link(&mut b, &fleet);
+    let key = format!("mousse-relay:{}", relay_hex(&fleet, 0));
+    pair_and_allow(&mut a, &mut b, std::slice::from_ref(&key));
+    // On a port B does not know: B reaches it through the hosted relay only.
+    a.kill();
+    let mut a = app(&a_end, "hostA", &url, false, &[]);
+    b.event("conn.up", |m| {
+        m["dir"] == "out" && m["route"]["relay_kind"] == "mousse"
+    });
+    let inbound = a.event("conn.up", |m| {
+        m["dir"] == "in" && m["route"]["kind"] == "relay"
+    });
+    let a_in = inbound["conn"].as_u64().unwrap();
+    a.call("plus.unlink", json!({}));
+    a.event("plus.link", |m| m["state"] == "unlinked");
+    a.wait(
+        "the session through the hosted relay closed",
+        Duration::from_secs(5),
+        |st| {
+            st.messages
+                .iter()
+                .find(|m| m["ev"] == "conn.down" && m["conn"] == a_in)
+                .cloned()
+        },
+    );
+}
+
+/// A funded host on `a_end` (through forwarder `front`), stopped with its
+/// blocks unreleased, then restarted with `extra` and its first hosted
+/// check paused (`MOUSSE_HELPER_TEST_STEP_PAUSE`) right after it read the
+/// link. Returns the helper, the pause marker, and A's handle.
+fn paused_restart(
+    fleet: &Fleet,
+    a_end: &Endpoint,
+    extra: &[(&str, &str)],
+) -> (App, std::path::PathBuf, [u8; 32]) {
+    let mut a = funded_host(fleet, a_end, &[], &[]);
+    let handle = fleet.handles_on(0)[0];
+    a.kill();
+    let marker = a_end.dir.with_extension("step-pause");
+    let reached = a_end.dir.with_extension("step-pause.reached");
+    std::fs::write(&marker, b"").unwrap();
+    let raw = [("MOUSSE_HELPER_TEST_STEP_PAUSE", marker.as_path())];
+    let a = app_raw(a_end, "hostA", &fleet.plus.url(), &raw, extra);
+    within("the first check reached the pause", WAIT, || {
+        reached.exists()
+    });
+    (a, marker, handle)
+}
+
+/// Every block issued for `handle` is final at Plus: the relay gave it up.
+fn all_final(fleet: &Fleet, handle: [u8; 32]) -> bool {
+    fleet
+        .leases_on(0)
+        .iter()
+        .filter(|l| l.1 == handle)
+        .all(|l| l.3)
+}
+
+/// Signed out while a hosted check runs (here paused after it read the
+/// link), with the default 30 s check: the teardown follows as soon as the
+/// check ends, not at the next one. The blocks the stopped helper left
+/// are released and both files go. (The files stayed until the next
+/// check.)
+#[test]
+fn plus_hosted_signing_out_during_a_check_tears_down_when_it_ends() {
+    let mut fleet = Fleet::start(1);
+    let front = fleet.add_front(0);
+    fleet.list_front(front);
+    let a_end = Endpoint::init("hcda");
+    let (mut a, marker, handle) =
+        paused_restart(&fleet, &a_end, &[("VIA_RELAY_CHECK_MS", "30000")]);
+    a.call("plus.unlink", json!({}));
+    a.event("plus.link", |m| m["state"] == "unlinked");
+    std::fs::remove_file(&marker).unwrap();
+    within("the hosted files removed", Duration::from_secs(5), || {
+        hosted_files_left(&a_end).is_empty()
+    });
+    within("the left blocks released", Duration::from_secs(10), || {
+        all_final(&fleet, handle)
+    });
+    within(
+        "the relay connections closed",
+        Duration::from_secs(5),
+        || fleet.open_through(front) == 0,
+    );
+}
+
+/// Signed out and back in while a hosted check runs, with the default 30 s
+/// check: the new link is hosted as soon as the check ends. (Its first
+/// handle waited for the next check.)
+#[test]
+fn plus_hosted_signing_in_again_during_a_check_hosts_the_new_link_when_it_ends() {
+    let fleet = Fleet::start(1);
+    let a_end = Endpoint::init("hcna");
+    let (mut a, marker, _) = paused_restart(&fleet, &a_end, &[("VIA_RELAY_CHECK_MS", "30000")]);
+    let old = fleet.plus.linked_endpoints()[0];
+    a.call("plus.unlink", json!({}));
+    a.event("plus.link", |m| m["state"] == "unlinked");
+    link(&mut a, &fleet);
+    fleet.until("the host linked again", |f| {
+        f.plus.linked_endpoints().len() == 1 && f.plus.linked_endpoints()[0] != old
+    });
+    let new = fleet.plus.linked_endpoints()[0];
+    std::fs::remove_file(&marker).unwrap();
+    within(
+        "a handle admitted for the new link",
+        Duration::from_secs(5),
+        || fleet.plus.handle_owners().iter().any(|(_, ep)| *ep == new),
+    );
+}
+
+/// Plus approves the computer again as the same endpoint: a new link all
+/// the same, so the hosting starts over with a new handle. (The old
+/// registration salt stayed on disk into the new link.)
+#[test]
+fn plus_hosted_approved_again_as_the_same_endpoint_starts_over() {
+    let fleet = Fleet::start(1);
+    let a_end = Endpoint::init("hcsa");
+    let mut a = funded_host(&fleet, &a_end, &[], &[]);
+    let ep = fleet.plus.linked_endpoints()[0];
+    let old_salt = hosted_file(&a_end)["primary"]["salt"].clone();
+    assert!(old_salt.is_string(), "no primary salt");
+    let old_handle = fleet.handles_on(0)[0];
+    link(&mut a, &fleet);
+    fleet.until("approved again", |f| f.plus.linked_endpoints() == vec![ep]);
+    within(
+        "a new handle for the new link",
+        Duration::from_secs(10),
+        || fleet.handles_on(0).iter().any(|h| *h != old_handle),
+    );
+    assert_ne!(
+        hosted_file(&a_end)["primary"]["salt"],
+        old_salt,
+        "the old link's salt carried into the new link"
+    );
+}
+
+/// Stopped (here killed) after the link ended but before its cleanup ran,
+/// with blocks still reserved on the relay: the restart, signed out,
+/// starts no hosting, releases those blocks from their records over the
+/// relay without asking Plus, and only then removes the files. (The
+/// records went and the relay kept the blocks until they expired.)
+#[test]
+fn plus_hosted_a_signed_out_restart_after_a_crash_releases_before_removing() {
+    let mut fleet = Fleet::start(1);
+    let front = fleet.add_front(0);
+    fleet.list_front(front);
+    let a_end = Endpoint::init("hcka");
+    let (mut a, marker, handle) = paused_restart(&fleet, &a_end, &[]);
+    a.call("plus.unlink", json!({}));
+    a.event("plus.link", |m| m["state"] == "unlinked");
+    a.kill();
+    std::fs::remove_file(&marker).unwrap();
+    assert!(!all_final(&fleet, handle), "no block left reserved");
+    assert_eq!(hosted_files_left(&a_end).len(), 2, "the files went early");
+    let asked = fleet.plus.request_count("/v1/relay-admission");
+    let _a = app(&a_end, "hostA", &fleet.plus.url(), false, &[]);
+    within(
+        "the reserved blocks released",
+        Duration::from_secs(10),
+        || all_final(&fleet, handle),
+    );
+    within("the hosted files removed", Duration::from_secs(5), || {
+        hosted_files_left(&a_end).is_empty()
+    });
+    within(
+        "the relay connections closed",
+        Duration::from_secs(5),
+        || fleet.open_through(front) == 0,
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        fleet.open_through(front),
+        0,
+        "hosting started while signed out"
+    );
+    assert_eq!(fleet.plus.request_count("/v1/relay-admission"), asked);
+}
+
+/// The hosted files' handles on `end`: `(salt, holds a token, blocks)`.
+fn lease_entries(end: &Endpoint) -> Vec<(String, bool, usize)> {
+    let Ok(bytes) = std::fs::read(end.dir.join("hosted-leases.json")) else {
+        return Vec::new();
+    };
+    let file: Value = serde_json::from_slice(&bytes).unwrap();
+    let handles = file["handles"].as_object().unwrap();
+    handles
+        .iter()
+        .map(|(salt, e)| {
+            let blocks = e["blocks"].as_array().unwrap().len();
+            (salt.clone(), e["token"].is_string(), blocks)
+        })
+        .collect()
+}
+
+/// A handle that is only cleaned up lets nobody in: a paired peer that
+/// could call it while it was hosted gets no session through it, though its
+/// blocks would still pay for one. (The cleanup registered the handle as
+/// an ordinary one, with every caller listed, and took its calls.)
+#[test]
+fn plus_hosted_a_handle_being_cleaned_up_lets_nobody_in() {
+    let fleet = Fleet::start(1);
+    let a_end = Endpoint::init("hcia");
+    let b_end = Endpoint::init("hcib");
+    let url = fleet.plus.url();
+    let mut a = funded_host(&fleet, &a_end, &[], &[]);
+    let handle = fleet.handles_on(0)[0];
+    let mut b = app(&b_end, "peerB", &url, false, &[]);
+    link(&mut b, &fleet);
+    let key = format!("mousse-relay:{}", relay_hex(&fleet, 0));
+    pair_and_allow(&mut a, &mut b, std::slice::from_ref(&key));
+    // On a port B does not know: B reaches it through the hosted relay only.
+    a.kill();
+    let mut a = app(&a_end, "hostA", &url, false, &[]);
+    a.event("conn.up", |m| {
+        m["dir"] == "in" && m["route"]["kind"] == "relay"
+    });
+    // Signed out, stopped before the cleanup ran.
+    a.kill();
+    let step = a_end.dir.with_extension("step-pause");
+    let step_reached = a_end.dir.with_extension("step-pause.reached");
+    std::fs::write(&step, b"").unwrap();
+    let raw = [("MOUSSE_HELPER_TEST_STEP_PAUSE", step.as_path())];
+    let mut a = app_raw(&a_end, "hostA", &url, &raw, &[]);
+    within("the first check reached the pause", WAIT, || {
+        step_reached.exists()
+    });
+    a.call("plus.unlink", json!({}));
+    a.event("plus.link", |m| m["state"] == "unlinked");
+    a.kill();
+    // The cleanup is registered and has not released yet.
+    let release = a_end.dir.with_extension("release-pause");
+    let release_reached = a_end.dir.with_extension("release-pause.reached");
+    std::fs::write(&release, b"").unwrap();
+    let raw = [("MOUSSE_HELPER_TEST_RELEASE_PAUSE", release.as_path())];
+    let a = app_raw(&a_end, "hostA", &url, &raw, &[]);
+    within("the cleanup reached the pause", WAIT, || {
+        release_reached.exists()
+    });
+    assert!(
+        !all_final(&fleet, handle),
+        "no block left to pay for a call"
+    );
+    // B tries again every 500 ms at most.
+    std::thread::sleep(Duration::from_secs(5));
+    let came_in = |a: &App| {
+        a.events("conn.up")
+            .iter()
+            .filter(|m| m["dir"] == "in" && m["route"]["kind"] == "relay")
+            .count()
+    };
+    assert_eq!(came_in(&a), 0, "a peer came in through the cleanup");
+    std::fs::remove_file(&release).unwrap();
+    within("the blocks released", Duration::from_secs(10), || {
+        all_final(&fleet, handle)
+    });
+    assert_eq!(came_in(&a), 0, "a peer came in through the cleanup");
+}
+
+/// A released handle's token goes with its blocks, not at a later pass and
+/// not once every other handle is released too: here the other handle's
+/// relay does not answer, so its record stays. (The token stayed on disk
+/// with nothing left to release.)
+#[test]
+fn plus_hosted_a_released_handles_token_goes_with_its_blocks() {
+    let mut fleet = Fleet::start(2);
+    fleet.list(&[0, 1]);
+    let a_end = Endpoint::init("hcta");
+    let mut a = funded_host(&fleet, &a_end, &[], &[]);
+    within("both relays hold blocks", WAIT, || {
+        let held = lease_entries(&a_end);
+        held.len() == 2 && held.iter().all(|(_, token, blocks)| *token && *blocks == 2)
+    });
+    a.kill();
+    fleet.stop_relay(1);
+    let marker = a_end.dir.with_extension("step-pause");
+    let reached = a_end.dir.with_extension("step-pause.reached");
+    std::fs::write(&marker, b"").unwrap();
+    let raw = [("MOUSSE_HELPER_TEST_STEP_PAUSE", marker.as_path())];
+    let mut a = app_raw(&a_end, "hostA", &fleet.plus.url(), &raw, &[]);
+    within("the first check reached the pause", WAIT, || {
+        reached.exists()
+    });
+    a.call("plus.unlink", json!({}));
+    a.event("plus.link", |m| m["state"] == "unlinked");
+    std::fs::remove_file(&marker).unwrap();
+    // Until relay 0's handle is gone, no handle is kept without blocks.
+    let start = Instant::now();
+    loop {
+        let entries = lease_entries(&a_end);
+        assert!(
+            entries.iter().all(|(_, _, blocks)| *blocks > 0),
+            "a released handle's token is still on disk: {entries:?}"
+        );
+        if entries.len() == 1 {
+            break;
+        }
+        assert!(start.elapsed() < WAIT, "relay 0's handle never released");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A release counts once the relay confirmed it, not once it was sent: here
+/// the connection hangs as the computer signs out, so the `RELEASE` never
+/// arrives. The record stays, and the blocks are released when the relay
+/// can be reached again. (The record went as soon as the bytes were
+/// written, and the relay kept the blocks until they expired.)
+#[test]
+fn plus_hosted_a_release_that_never_arrived_is_sent_again() {
+    let mut fleet = Fleet::start(1);
+    let front = fleet.add_front(0);
+    fleet.list_front(front);
+    let a_end = Endpoint::init("hcua");
+    let quick = [
+        ("VIA_RELAY_DIAL_MS", "1000"),
+        ("VIA_RELAY_RETRY_MAX_MS", "1000"),
+    ];
+    let mut a = funded_host(&fleet, &a_end, &[], &quick);
+    let handle = fleet.handles_on(0)[0];
+    fleet.hang_front(front, true);
+    a.call("plus.unlink", json!({}));
+    a.event("plus.link", |m| m["state"] == "unlinked");
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        !all_final(&fleet, handle),
+        "the hung front let a RELEASE by"
+    );
+    fleet.hang_front(front, false);
+    within("the blocks released", Duration::from_secs(10), || {
+        all_final(&fleet, handle)
+    });
+    within("the hosted files removed", Duration::from_secs(5), || {
+        hosted_files_left(&a_end).is_empty()
+    });
+}
+
+/// Plus approved the computer again as the same endpoint, and the helper
+/// stopped before its hosted state started over: the restart still starts
+/// it over. (Both files named the endpoint only, so the next process took
+/// the old link's salt and token for its own.)
+#[test]
+fn plus_hosted_a_restart_after_a_same_endpoint_approval_starts_over() {
+    let fleet = Fleet::start(1);
+    let a_end = Endpoint::init("hcqa");
+    let (mut a, marker, old_handle) = paused_restart(&fleet, &a_end, &[]);
+    let ep = fleet.plus.linked_endpoints()[0];
+    let old_salt = hosted_file(&a_end)["primary"]["salt"].clone();
+    assert!(old_salt.is_string(), "no primary salt");
+    link(&mut a, &fleet);
+    assert_eq!(fleet.plus.linked_endpoints(), vec![ep], "the same endpoint");
+    a.kill();
+    assert_eq!(
+        hosted_file(&a_end)["primary"]["salt"],
+        old_salt,
+        "the state started over before the stop"
+    );
+    std::fs::remove_file(&marker).unwrap();
+    let _a = app(&a_end, "hostA", &fleet.plus.url(), false, &[]);
+    within(
+        "a new handle for the new link",
+        Duration::from_secs(10),
+        || fleet.handles_on(0).iter().any(|h| *h != old_handle),
+    );
+    assert_ne!(hosted_file(&a_end)["primary"]["salt"], old_salt);
+    within("the old link's blocks released", WAIT, || {
+        all_final(&fleet, old_handle)
+    });
+}
+
+/// Plus refuses a renewal for good while the handle holds blocks: the
+/// blocks are released all the same, whether Plus refused the handle or the
+/// whole computer. (The registration closed without a `RELEASE` and its
+/// record was deleted, so the relay kept the blocks until they expired.)
+#[test]
+fn plus_hosted_a_refused_renewal_still_releases_the_blocks() {
+    for (tag, code) in [("hcxa", None), ("hcya", Some("revoked"))] {
+        let fleet = Fleet::start(1);
+        // The renewal is due 2 s after the token came.
+        fleet.plus.set_admission_secs(4);
+        let a_end = Endpoint::init(tag);
+        let _a = funded_host(&fleet, &a_end, &[], &[]);
+        let handle = fleet.handles_on(0)[0];
+        assert!(!all_final(&fleet, handle), "no blocks held");
+        match code {
+            None => fleet.plus.give_handle(handle, [7; 16]),
+            Some(_) => fleet.plus.refuse_path("/v1/relay-admission", code),
+        }
+        within("the refused handle's blocks released", WAIT, || {
+            all_final(&fleet, handle)
+        });
+    }
+}
+
+/// The relay refuses the cleanup's token, past its window, for a reason of
+/// its own (it does not know the issuer's key for a while) and still holds
+/// the blocks: the record stays, and the blocks are released once the relay
+/// takes the token. (Any such refusal of an old token was read as "nothing
+/// left to release", and the record was deleted.)
+#[test]
+fn plus_hosted_a_relay_refusing_the_cleanup_does_not_end_it() {
+    let mut fleet = Fleet::start(1);
+    let front = fleet.add_front(0);
+    fleet.list_front(front);
+    fleet.plus.set_admission_secs(4);
+    let a_end = Endpoint::init("hcza");
+    let (mut a, marker, handle) = paused_restart(&fleet, &a_end, &[]);
+    let paused = Instant::now();
+    a.call("plus.unlink", json!({}));
+    a.event("plus.link", |m| m["state"] == "unlinked");
+    a.kill();
+    std::fs::remove_file(&marker).unwrap();
+    // Past the kept token's window.
+    std::thread::sleep((paused + Duration::from_secs(6)).saturating_duration_since(Instant::now()));
+    fleet.know_issuer(0, false);
+    let _a = app(
+        &a_end,
+        "hostA",
+        &fleet.plus.url(),
+        false,
+        &[("VIA_RELAY_RETRY_MAX_MS", "1000")],
+    );
+    let log = || std::fs::read_to_string(a_end.dir.join("helper.log")).unwrap();
+    within("the cleanup refused", WAIT, || {
+        log().contains("hosted relay registration failed: relay_not_authorized")
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!all_final(&fleet, handle), "released while refused");
+    fleet.know_issuer(0, true);
+    within("the blocks released", Duration::from_secs(10), || {
+        all_final(&fleet, handle)
+    });
+    within("the hosted files removed", Duration::from_secs(5), || {
+        hosted_files_left(&a_end).is_empty()
+    });
 }

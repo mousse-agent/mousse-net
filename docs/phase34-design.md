@@ -355,11 +355,14 @@ code as above.
      refusal keeps the link.
    - **Linking again:** Plus makes a new endpoint, which owns none of
      the old endpoint's handles and has none of its inbox or slots. The
-     hosted relay state (`hosted.json`, `hosted-leases.json`) and the
-     mailbox (`mailbox.json`) name the endpoint they were made under,
-     and start over for a new one: a new registration key, token and
-     blocks, and a new inbox, token set and slots. Files that name no
-     endpoint (from before this) start over once too.
+     mailbox (`mailbox.json`) names the endpoint it was made under, and
+     starts over for a new one: a new inbox, token set and slots. Each
+     approved link also gets an id of its own (`plus.json`), new even when
+     Plus approves the same endpoint again. The hosted relay state
+     (`hosted.json`, `hosted-leases.json`) names that id, and starts over
+     for a new link: a new registration key, token and blocks. Only its
+     release records, the handles that still hold blocks, are kept until
+     the relay confirmed their release (§B.10).
 10. **Results:** a result is stored before the app hears it; a save
    that fails is tried again with the same answer, and the link stays
    pending meanwhile. A result for a link no longer stored (a new start
@@ -1260,7 +1263,10 @@ bulk stays a mux class on the same session.
   `BLOCK_MAX_LIFETIME`, and that the block
   sequence is above the last accepted for that handle and class in this
   boot. It holds at most a current and a pending per class and handle. A
-  refused `LEASE` is answered `LEASE_STATUS` with state 3.
+  refused `LEASE` is answered `LEASE_STATUS` with state 3. After a restart
+  or a lost registration the helper presents the blocks it kept again: it
+  keeps a block before it sends it, so the relay may never have got it. A
+  relay that has it refuses it, and the helper goes on holding it.
 - **Counting** (the shared lease counters, A.9 duties 3 to 7): per lease,
   cumulative, byte-exact across message boundaries. When the current lease
   is spent it is final, the pending lease becomes current, and a snapshot
@@ -1279,6 +1285,15 @@ bulk stays a mux class on the same session.
   final at once with their counters, so Plus finishes with them and returns the unused bytes to the account. The
   helper uses it when a relay stops being its primary or backup, and when
   it stops using a handle.
+  - It keeps the handle's token and blocks on disk until the relay
+    confirmed: a `PONG` to a `PING` sent after the `RELEASE`, or a close
+    with 4004. Until then, or until the blocks expire, it tries again. A
+    refusal (from Plus, or `REFUSED(admission)` from the relay) confirms
+    nothing.
+  - From the `RELEASE` on, the registration lets nobody in: the helper
+    pushes an empty allow-set with it and opens no accept leg. A
+    registration made only to release (after a restart, a lost connection
+    or the end of the link) does nothing else, and asks Plus for nothing.
 - **Rate:** A.9 duty 8.
 - **Status to the target:** `LEASE_STATUS` when the current lease crosses
   the threshold the target gave in `REGISTER` (key 4, its

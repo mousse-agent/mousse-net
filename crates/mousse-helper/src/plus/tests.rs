@@ -286,10 +286,10 @@ async fn bulk_pauses_alone_when_its_refill_fails() {
 }
 
 /// `RELEASE` is asked for, but the kept blocks stay: the registration
-/// forgets each only once its `RELEASE` is sent, so a crash before that
-/// still releases it after the restart.
+/// forgets them only once the relay confirmed, so a crash before that still
+/// releases them after the restart.
 #[tokio::test(flavor = "multi_thread")]
-async fn release_all_leaves_the_kept_blocks_for_the_registration_to_clear_once_sent() {
+async fn release_all_leaves_the_kept_blocks_for_the_registration_to_clear_once_confirmed() {
     let standin = PlusStandIn::start();
     let dir = temp_dir("release-kept");
     let (plus, _rx) = linked(&standin, &dir).await;
@@ -299,8 +299,10 @@ async fn release_all_leaves_the_kept_blocks_for_the_registration_to_clear_once_s
     let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
     let kept = Arc::new(std::sync::Mutex::new(Vec::<Vec<Vec<u8>>>::new()));
     let sink = kept.clone();
+    let gen = plus.link_generation().unwrap();
     tokio::spawn(lease::run_funded(
         plus.clone(),
+        gen,
         r.reg,
         lease::Funding::Full,
         lease::HeldBlocks {
@@ -332,7 +334,7 @@ async fn release_all_leaves_the_kept_blocks_for_the_registration_to_clear_once_s
     let last = kept.lock().unwrap().last().cloned().unwrap_or_default();
     assert!(
         last.contains(&first.envelope),
-        "the kept blocks were cleared before the RELEASE was sent"
+        "the driver cleared the kept blocks itself"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

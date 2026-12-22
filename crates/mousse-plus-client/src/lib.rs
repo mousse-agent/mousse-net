@@ -23,8 +23,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use client::{
-    Backoff, Failure, Hosting, KeyLoad, Plus, PlusKeyStore, PlusState, Returned, StoredLink,
-    PLUS_FILE,
+    Backoff, CurrentLink, Failure, Hosting, KeyLoad, Plus, PlusKeyStore, PlusState, Returned,
+    StoredLink, PLUS_FILE,
 };
 pub use http::Replay;
 pub use mousse_net_io::pipe::{ResolveFuture, Resolver};

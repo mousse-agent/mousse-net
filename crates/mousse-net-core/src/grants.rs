@@ -484,6 +484,9 @@ pub struct GrantTable {
     /// Each bound channel: its grant, and the way it came in on.
     bindings: BTreeMap<ConnectionId, (GrantId, Way)>,
     next_id: u64,
+    /// How often a grant came back under an id used before
+    /// ([`GrantTable::returns`]; not stored).
+    returns: BTreeMap<GrantId, u64>,
     /// The owner's account choices, by identity (stored by the caller).
     account_choices: BTreeMap<IdentityPublicKey, AccountChoice>,
     /// The owner's ways for automatic computer links, by identity (stored
@@ -1049,6 +1052,14 @@ impl GrantTable {
         self.grants.get(&id)
     }
 
+    /// How often grant `id` was gone and came back: an account grant keeps
+    /// its id when a list that ran out is followed by a fresh one. Whatever
+    /// was let in under a grant compares this too, or it would outlive the
+    /// time in between without access.
+    pub fn returns(&self, id: GrantId) -> u64 {
+        self.returns.get(&id).copied().unwrap_or(0)
+    }
+
     /// Bind a channel that came in on `way` to the grant that authorized
     /// it, or to a provisional grant. The grant must be live and allow
     /// `way` ([`GrantError::RouteNotAllowed`]).
@@ -1376,6 +1387,9 @@ impl GrantTable {
             .filter(|c| c.matches(&source))
             .and_then(|c| c.grant)
             .filter(|id| id.0 < self.next_id && !self.grants.contains_key(id));
+        if let Some(id) = kept {
+            *self.returns.entry(id).or_default() += 1;
+        }
         let id = kept.unwrap_or_else(|| {
             let id = GrantId(self.next_id);
             self.next_id += 1;
@@ -2589,6 +2603,23 @@ mod account_tests {
         assert_eq!(t.drop_account().len(), 1);
         assert!(t.live_grant(&id(&w.phone), NOW).is_none());
         assert_eq!(t.account_choices().count(), 1);
+    }
+
+    /// The next list gives the phone its grant back under the same id, and
+    /// the table still tells that it was gone in between.
+    #[test]
+    fn a_grant_back_under_its_old_id_counts_as_returned() {
+        let w = world();
+        let mut t = allowed_table(&w.phone);
+        t.sync_account(&list(&[&w.me, &w.phone], 1), &me_of(&w.me), NOW);
+        let gid = t.live_grant(&id(&w.phone), NOW).unwrap().id;
+        let before = t.returns(gid);
+        t.sync_account(&list(&[&w.me, &w.phone], 2), &me_of(&w.me), NOW);
+        assert_eq!(t.returns(gid), before, "it was never gone");
+        t.drop_account();
+        t.sync_account(&list(&[&w.me, &w.phone], 3), &me_of(&w.me), NOW);
+        assert_eq!(t.live_grant(&id(&w.phone), NOW).unwrap().id, gid);
+        assert_eq!(t.returns(gid), before + 1);
     }
 
     #[test]

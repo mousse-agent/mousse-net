@@ -289,30 +289,46 @@ struct Watchdog {
 /// version, as an older peer does (tests only; release builds ignore it).
 pub const TEST_HELLO_MINOR_VAR: &str = "MOUSSE_NET_TEST_HELLO_MINOR";
 
+/// The variable that makes a debug build send a different major version in
+/// `HELLO`, to exercise `UNSUPPORTED_VERSION` refusals (tests only; release
+/// builds ignore it).
+pub const TEST_HELLO_MAJOR_VAR: &str = "MOUSSE_NET_TEST_HELLO_MAJOR";
+
 /// The versions this side speaks: [`VersionSupport::LOCAL`], or in a debug
-/// build with [`TEST_HELLO_MINOR_VAR`] set, what `test_version` makes of it.
+/// build with [`TEST_HELLO_MINOR_VAR`] / [`TEST_HELLO_MAJOR_VAR`] set, what
+/// `test_version` makes of them.
 fn local_version() -> VersionSupport {
     #[cfg(debug_assertions)]
-    if let Some(version) = std::env::var(TEST_HELLO_MINOR_VAR)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .and_then(test_version)
     {
-        return version;
+        let mut version = std::env::var(TEST_HELLO_MINOR_VAR)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .and_then(test_version)
+            .unwrap_or(VersionSupport::LOCAL);
+        if let Some(major) = std::env::var(TEST_HELLO_MAJOR_VAR)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            version.major = major;
+        }
+        version
     }
+    #[cfg(not(debug_assertions))]
     VersionSupport::LOCAL
 }
 
 /// The versions a debug build speaks when a test asks for newest minor
-/// `minor`: an older one than the build's own (never a newer one), with
-/// the one before it. `None` keeps [`VersionSupport::LOCAL`].
+/// `minor`: an older one than the build's own (never a newer one), down to
+/// the build's oldest minor, or to `minor` itself when it is older still
+/// (a build from before the oldest minor, which a current peer refuses).
+/// `None` keeps [`VersionSupport::LOCAL`].
 #[cfg(debug_assertions)]
 fn test_version(minor: u64) -> Option<VersionSupport> {
     let local = VersionSupport::LOCAL;
     (minor < local.minor).then_some(VersionSupport {
         major: local.major,
         minor,
-        oldest_minor: minor.saturating_sub(1),
+        oldest_minor: minor.min(local.oldest_minor),
     })
 }
 
@@ -643,7 +659,9 @@ impl StreamTx {
 pub struct StreamReader {
     id: StreamId,
     rx: Arc<RxQueue>,
-    cmd: mpsc::UnboundedSender<Cmd>,
+    /// With the connection's liveness: once this side closed it, nothing
+    /// more is read ([`Liveness::silence`]).
+    cmd: CmdSender,
     ended: Option<Result<(), NetError>>,
     closing: watch::Receiver<bool>,
     _permit: Arc<StreamPermit>,
@@ -663,7 +681,8 @@ impl Drop for StreamReader {
 impl StreamReader {
     /// The next bytes. `Ok(None)` after the peer finished the stream. A reset
     /// or a closed connection is an error. Reading returns credit to the
-    /// peer.
+    /// peer. Once this side closed the connection, bytes that wait here are
+    /// not given any more, also not to a read that was waiting already.
     pub async fn read(&mut self) -> Result<Option<Vec<u8>>, NetError> {
         if let Some(end) = &self.ended {
             return match end {
@@ -673,6 +692,12 @@ impl StreamReader {
         }
         let result = loop {
             {
+                // Looked at on every wake, and held while bytes are taken:
+                // a read that waited since before the close takes none.
+                let silenced = self.cmd.liveness.silenced();
+                if let Some(code) = *silenced {
+                    break Err(NetError::Closed(CloseReason::Local(code)));
+                }
                 let mut st = self.rx.lock();
                 if let Some(bytes) = st.chunks.pop_front() {
                     drop(st);
@@ -699,6 +724,76 @@ impl StreamReader {
         };
         self.ended = Some(result);
         out
+    }
+
+    /// Wait until the bytes queued for [`StreamReader::read`] satisfy
+    /// `complete`, without taking any off the queue: a reader can check
+    /// whether it still wants them before it reads one. `complete` sees the
+    /// first `max` queued bytes at most. `false` if the stream ended (or was
+    /// read to its end) first.
+    pub async fn wait_queued(&self, max: usize, complete: impl Fn(&[u8]) -> bool) -> bool {
+        if self.ended.is_some() {
+            return false;
+        }
+        let mut seen = Vec::new();
+        loop {
+            if self.cmd.liveness.silenced().is_some() {
+                return false;
+            }
+            {
+                let st = self.rx.lock();
+                seen.clear();
+                for chunk in &st.chunks {
+                    let take = chunk.len().min(max - seen.len());
+                    seen.extend_from_slice(&chunk[..take]);
+                    if seen.len() == max {
+                        break;
+                    }
+                }
+                if complete(&seen) {
+                    return true;
+                }
+                if st.end.is_some() {
+                    return false;
+                }
+            }
+            // `read` looks at the queue before it waits: a wake taken here
+            // is not one it misses.
+            self.rx.ready.notified().await;
+        }
+    }
+
+    /// Take the first `n` queued bytes off the stream, without waiting:
+    /// `None` (and nothing taken) unless that many are queued. Returns the
+    /// credit for them, as [`StreamReader::read`] does.
+    pub fn take_queued(&mut self, n: usize) -> Option<Vec<u8>> {
+        let silenced = self.cmd.liveness.silenced();
+        if self.ended.is_some() || silenced.is_some() {
+            return None;
+        }
+        let mut st = self.rx.lock();
+        if st.chunks.iter().map(Vec::len).sum::<usize>() < n {
+            return None;
+        }
+        let admission = &self.rx.admission;
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            let want = n - out.len();
+            let Some(front) = st.chunks.front_mut() else {
+                break;
+            };
+            if front.len() <= want {
+                let chunk = st.chunks.pop_front().unwrap_or_default();
+                admission.sub_held(chunk.capacity() as u64 + RX_BUFFER_OVERHEAD);
+                out.extend_from_slice(&chunk);
+            } else {
+                out.extend(front.drain(..want));
+            }
+        }
+        drop(st);
+        admission.sub_queued(out.len() as u64);
+        let _ = self.cmd.send(Cmd::Release(self.id, out.len() as u64));
+        Some(out)
     }
 
     /// Wait until the connection starts closing (see
@@ -743,7 +838,7 @@ fn clone_err(e: &NetError) -> NetError {
 pub struct StreamWriter {
     id: StreamId,
     rx: Arc<RxQueue>,
-    cmd: mpsc::UnboundedSender<Cmd>,
+    cmd: CmdSender,
     closing: watch::Receiver<bool>,
 }
 
@@ -829,12 +924,46 @@ impl MuxStream {
 #[derive(Debug, Default)]
 struct Liveness {
     closing: AtomicBool,
-    gate: Mutex<()>,
+    /// This side asked to close ([`Connection::close`]): from then on the
+    /// driver gives no stream another byte and sends nothing but the close.
+    cut: AtomicBool,
+    /// Held to mark, by a [`LivePermit`], and by the driver while it hands
+    /// bytes to a stream or a frame to the writer. Holds the code of the
+    /// close this side asked for.
+    gate: Mutex<Option<ErrorCode>>,
+    /// The code this side closes with, whichever part of it decided to
+    /// ([`Liveness::silence`]). A reader holds it while it takes bytes. The
+    /// last lock taken with any other, and never held while waiting.
+    silenced: Mutex<Option<ErrorCode>>,
 }
 
 impl Liveness {
+    /// This side closes the connection with `code`: once this returns, no
+    /// stream gives its reader another byte. The first code counts. Unlike
+    /// [`Liveness::mark_close`] it waits for no [`LivePermit`] and leaves
+    /// what still goes out alone (a message that comes before the close).
+    fn silence(&self, code: ErrorCode) {
+        self.silenced().get_or_insert(code);
+    }
+
+    fn silenced(&self) -> MutexGuard<'_, Option<ErrorCode>> {
+        self.silenced.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Mark closing, once every permit held now is dropped.
     fn mark(&self) {
+        self.mark_with(None);
+    }
+
+    /// Mark closing because this side closes with `code`: once this
+    /// returns, the driver delivers nothing more to any stream and the
+    /// writer is handed only the close. What a stream holds already stops
+    /// with [`Liveness::silence`].
+    fn mark_close(&self, code: ErrorCode) {
+        self.mark_with(Some(code));
+    }
+
+    fn mark_with(&self, code: Option<ErrorCode>) {
         if self.is_set() {
             return;
         }
@@ -844,13 +973,26 @@ impl Liveness {
             self.closing.store(true, Ordering::SeqCst);
             return;
         }
-        let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(code) = code {
+            *gate = Some(code);
+            self.cut.store(true, Ordering::SeqCst);
+        }
         self.closing.store(true, Ordering::SeqCst);
     }
 
     /// Whether it is marked; never waits.
     fn is_set(&self) -> bool {
         self.closing.load(Ordering::SeqCst)
+    }
+
+    /// The code of the close this side asked for, if it did; never waits
+    /// unless it did.
+    fn cut_code(&self) -> Option<ErrorCode> {
+        if !self.cut.load(Ordering::SeqCst) {
+            return None;
+        }
+        *self.gate.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -859,7 +1001,7 @@ impl Liveness {
 /// wait for it before the connection reads as closing. Hold one only for
 /// a short in-memory step, never across an `.await` or I/O.
 pub struct LivePermit<'a> {
-    _gate: MutexGuard<'a, ()>,
+    _gate: MutexGuard<'a, Option<ErrorCode>>,
 }
 
 #[derive(Default)]
@@ -884,16 +1026,15 @@ pub struct Connection {
     kx_group: String,
     conn_id: ConnId,
     deadline: UnixTime,
-    cmd: mpsc::UnboundedSender<Cmd>,
+    /// With the liveness that [`Connection::close`] marks at once, and the
+    /// driver when the connection starts to close for any reason.
+    cmd: CmdSender,
     status: watch::Receiver<ConnStatus>,
     incoming: tokio::sync::Mutex<mpsc::UnboundedReceiver<MuxStream>>,
     /// The minor version both sides agreed, once the peer's `HELLO` came.
     minor: watch::Receiver<Option<u64>>,
     /// The peer's first `HELLO` and the caller's granted role.
     peer_handshake: Arc<PeerHandshake>,
-    /// Set by [`Connection::close`] at once and by the driver when the
-    /// connection starts to close for any reason.
-    shutting: Arc<Liveness>,
     /// A direct QUIC path's counters, read synchronously (boxed: most
     /// connections have none).
     probe: Option<Box<PathProbe>>,
@@ -952,8 +1093,33 @@ impl Connection {
     /// accepted only after its `HELLO`, so it is known on any connection
     /// the peer has opened a stream on; a host may be live before its
     /// caller's `HELLO` arrives ([`Connection::hello_minor`] waits).
+    /// The session's agreed minor version (`min(local, peer)`), once the
+    /// peer's first `HELLO` arrived and matched this side's major version.
+    /// Gate features added in minor `N` on `minor()` being `Some(m)` with
+    /// `m >= N` (or use [`Self::supports_minor`] / [`Self::minor_gate_reason`]).
     pub fn minor(&self) -> Option<u64> {
         *self.minor.borrow()
+    }
+
+    /// Whether the session's agreed minor version is at least `min_minor`.
+    /// Features added in minor `min_minor` stay off when this returns `false`.
+    pub fn supports_minor(&self, min_minor: u64) -> bool {
+        self.minor().is_some_and(|m| m >= min_minor)
+    }
+
+    /// Structured reason when `feature` (added in `min_minor`) is turned off
+    /// because this session's agreed minor is below `min_minor` or unset.
+    /// Returns `None` when the feature is allowed.
+    pub fn minor_gate_reason(&self, feature: &str, min_minor: u64) -> Option<String> {
+        match self.minor() {
+            Some(m) if m >= min_minor => None,
+            Some(m) => Some(format!(
+                "feature={feature} state=off reason=minor_below_required agreed_minor={m} required_minor={min_minor}"
+            )),
+            None => Some(format!(
+                "feature={feature} state=off reason=minor_not_agreed required_minor={min_minor}"
+            )),
+        }
     }
 
     /// The role the authenticated host granted this caller, available
@@ -992,9 +1158,10 @@ impl Connection {
     /// `HELLO` was read, otherwise [`NetError::Closed`].
     pub fn closed_error(&self, reason: CloseReason) -> NetError {
         match (reason.code(), self.peer_minor()) {
-            (Some(ErrorCode::UnsupportedVersion), Some(peer_minor)) => {
-                NetError::Version { reason, peer_minor }
-            }
+            (Some(ErrorCode::UnsupportedVersion), Some(peer_minor)) => NetError::Version {
+                reason,
+                peer_minor: Some(peer_minor),
+            },
             _ => NetError::Closed(reason),
         }
     }
@@ -1131,10 +1298,11 @@ impl Connection {
         let _ = self.cmd.send(Cmd::ProbeAfterChange(within));
     }
 
-    /// Close with `code`. [`Connection::is_closing`] is true from now on.
-    /// Waits for a [`LivePermit`] held elsewhere to be dropped.
+    /// Close with `code`. [`Connection::is_closing`] is true from now on,
+    /// and no stream gives its reader another byte. Waits for a
+    /// [`LivePermit`] held elsewhere to be dropped.
     pub fn close(&self, code: ErrorCode) {
-        self.shutting.mark();
+        self.cmd.liveness.mark_close(code);
         let _ = self.cmd.send(Cmd::Close(code));
     }
 
@@ -1142,7 +1310,7 @@ impl Connection {
     /// time: like [`Connection::close`] with `IDLE_TIMEOUT`, but it ends
     /// with [`CloseReason::Unresponsive`].
     pub fn close_unresponsive(&self) {
-        self.shutting.mark();
+        self.cmd.liveness.mark();
         let _ = self.cmd.send(Cmd::CloseUnresponsive);
     }
 
@@ -1153,7 +1321,16 @@ impl Connection {
     /// [`ConnStatus::Closed`] only once the driver is done, this is true
     /// for the whole of the shutdown.
     pub fn is_closing(&self) -> bool {
-        self.shutting.is_set() || matches!(*self.status.borrow(), ConnStatus::Closed(_))
+        self.cmd.liveness.is_set() || matches!(*self.status.borrow(), ConnStatus::Closed(_))
+    }
+
+    /// The code this side closed the connection with, once it did, before
+    /// the driver has shut it down: [`Connection::close`], or the host
+    /// closing it (the grant was removed, its way taken away, a pause), or
+    /// the driver's own reasons. From then on no stream gives its reader
+    /// another byte. `None` when the peer closed or the pipe broke first.
+    pub fn closed_here(&self) -> Option<ErrorCode> {
+        *self.cmd.liveness.silenced()
     }
 
     /// A permit that holds off [`Connection::is_closing`] while it is
@@ -1162,7 +1339,8 @@ impl Connection {
     /// commits under it.
     pub fn live_permit(&self) -> Option<LivePermit<'_>> {
         let gate = self
-            .shutting
+            .cmd
+            .liveness
             .gate
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -1207,8 +1385,33 @@ pub(crate) struct Start<P: Pipe> {
 
 /// A command sender for a driver that is about to start. The host registers
 /// it before the driver runs, so pairing actions can reach the connection.
-pub(crate) fn channel() -> (mpsc::UnboundedSender<Cmd>, mpsc::UnboundedReceiver<Cmd>) {
-    mpsc::unbounded_channel()
+pub(crate) fn channel() -> (CmdSender, mpsc::UnboundedReceiver<Cmd>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let liveness = Arc::new(Liveness::default());
+    (CmdSender { tx, liveness }, rx)
+}
+
+/// Sends a driver its commands. A close takes effect on this side when it
+/// is sent, not when the driver gets to it: once [`CmdSender::send`]
+/// returned, no stream of the connection gives its reader another byte.
+#[derive(Clone)]
+pub(crate) struct CmdSender {
+    tx: mpsc::UnboundedSender<Cmd>,
+    liveness: Arc<Liveness>,
+}
+
+impl CmdSender {
+    pub(crate) fn send(&self, cmd: Cmd) -> Result<(), ()> {
+        match &cmd {
+            Cmd::Close(code)
+            | Cmd::Apply(Outbox {
+                close: Some(code), ..
+            }) => self.liveness.silence(*code),
+            Cmd::CloseUnresponsive => self.liveness.silence(ErrorCode::IdleTimeout),
+            _ => {}
+        }
+        self.tx.send(cmd).map_err(drop)
+    }
 }
 
 /// The mux limits of a connection admitted by `streams`: `MAX_PEER_STREAMS`
@@ -1263,7 +1466,7 @@ fn quic_pong_wait_ms(limits: &Limits) -> u64 {
 pub(crate) fn spawn<P: Pipe>(
     start: Start<P>,
     role: Box<dyn Role>,
-    cmd_tx: mpsc::UnboundedSender<Cmd>,
+    cmd_tx: CmdSender,
     cmd_rx: mpsc::UnboundedReceiver<Cmd>,
 ) -> Connection {
     let (status_tx, status_rx) = watch::channel(ConnStatus::Pending);
@@ -1271,7 +1474,7 @@ pub(crate) fn spawn<P: Pipe>(
     let (accept_tx, accept_rx) = mpsc::unbounded_channel();
     let (minor, minor_rx) = watch::channel(None);
     let peer_handshake = Arc::new(PeerHandshake::default());
-    let shutting = Arc::new(Liveness::default());
+    let shutting = cmd_tx.liveness.clone();
     let connection = Connection {
         id: start.conn,
         peer: start.peer,
@@ -1283,7 +1486,6 @@ pub(crate) fn spawn<P: Pipe>(
         incoming: tokio::sync::Mutex::new(accept_rx),
         minor: minor_rx,
         peer_handshake: peer_handshake.clone(),
-        shutting: shutting.clone(),
         probe: start.probe.clone().map(Box::new),
     };
     let now = start.clock.mono();
@@ -1343,7 +1545,7 @@ struct Driver {
     clock: Arc<dyn Clock>,
     deadline: Deadline,
     role: Box<dyn Role>,
-    cmd_tx: mpsc::UnboundedSender<Cmd>,
+    cmd_tx: CmdSender,
     status: watch::Sender<ConnStatus>,
     closing: watch::Sender<bool>,
     /// The handle's view of closing ([`Connection::is_closing`]).
@@ -1437,6 +1639,11 @@ impl Driver {
                 self.close(ErrorCode::CertExpired);
                 self.before_close.clear();
             }
+            // A close this side asked for takes effect before anything
+            // else is sent or delivered.
+            if let Some(code) = self.shutting.cut_code() {
+                self.close(code);
+            }
             if self.reason.is_some() || self.mux.is_closing() {
                 self.mark_closing();
             }
@@ -1452,6 +1659,14 @@ impl Driver {
                 }
             }
             if slot.is_some() {
+                // Under the gate a close of this side is marked under: one
+                // asked for before is applied first, so after it the writer
+                // is handed nothing but the close.
+                let liveness = self.shutting.clone();
+                let gate = liveness.gate.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(code) = *gate {
+                    self.close(code);
+                }
                 if let Some(frame) = self.next_frame() {
                     if let Some(tx) = slot.take() {
                         let challenge = frame.get(4) == Some(&frame_type::PING);
@@ -1460,6 +1675,7 @@ impl Driver {
                         self.writer_busy = true;
                     }
                 }
+                drop(gate);
             }
             self.release_blocked();
             self.sweep_permits();
@@ -1585,6 +1801,14 @@ impl Driver {
     /// minor from its `HELLO`; if that still waits in the mux, which
     /// closing empties, it goes out ahead of the `GOAWAY` instead.
     fn refuse_version(&mut self) -> Verdict {
+        self.keep_own_hello();
+        Verdict::Close(ErrorCode::UnsupportedVersion)
+    }
+
+    /// Before a close: this side's `HELLO` still waiting in the mux, which
+    /// closing empties, goes out ahead of the `GOAWAY` instead, so the peer
+    /// always learns this side's version first (wire.md 2).
+    fn keep_own_hello(&mut self) {
         if !self.own_hello_out && !self.mux.is_closing() {
             let local = local_version();
             let hello = ControlMessage::Hello {
@@ -1597,8 +1821,8 @@ impl Driver {
                 }
                 .encode(),
             );
+            self.own_hello_out = true;
         }
-        Verdict::Close(ErrorCode::UnsupportedVersion)
     }
 
     fn next_wake(&self) -> Instant {
@@ -1772,6 +1996,13 @@ impl Driver {
     }
 
     fn mark_closing(&self) {
+        match &self.reason {
+            Some(CloseReason::Local(code)) => self.shutting.silence(*code),
+            Some(CloseReason::Unresponsive) => self.shutting.silence(ErrorCode::IdleTimeout),
+            // The peer closed or the pipe broke: what arrived before can
+            // still be read.
+            Some(CloseReason::Peer(_) | CloseReason::PipeClosed | CloseReason::Io(_)) | None => {}
+        }
         self.shutting.mark();
         self.closing
             .send_if_modified(|closing| !std::mem::replace(closing, true));
@@ -1809,6 +2040,7 @@ impl Driver {
             // then one GOAWAY (wire.md 10.6, rule 9). Closing the mux drops
             // what it has queued, so these wait outside it.
             Some(_) if !self.mux.is_closing() => {
+                self.keep_own_hello();
                 for message in out.control {
                     let payload = self.encode_control(message);
                     if !payload.is_empty() && payload.len() <= MAX_CONTROL_PAYLOAD {
@@ -2065,6 +2297,9 @@ impl Driver {
 
     fn process_inbound(&mut self, inbuf: &mut Vec<u8>) {
         loop {
+            if let Some(code) = self.shutting.cut_code() {
+                self.close(code);
+            }
             if self.mux.is_closing() {
                 inbuf.clear();
                 return;
@@ -2162,15 +2397,10 @@ impl Driver {
                 }
             }
             Traffic::Keepalive | Traffic::GoAway => {}
-            _ => match self.hello.agreed() {
-                None => return Verdict::Close(ErrorCode::ProtocolError),
-                // A message the agreed minor version does not define
-                // (JOIN_DIRECT and AUTHORIZED key 2 before minor 4).
-                Some(agreed) if message.is_some_and(|m| !m.defined_at(agreed)) => {
-                    return Verdict::Close(ErrorCode::ProtocolError)
-                }
-                Some(_) => {}
-            },
+            // Nothing but `HELLO` before a version is agreed. Every minor
+            // version a connection can agree defines every message.
+            _ if self.hello.agreed().is_none() => return Verdict::Close(ErrorCode::ProtocolError),
+            _ => {}
         }
         self.role.check(traffic, message)
     }
@@ -2263,10 +2493,21 @@ impl Driver {
             MuxEvent::Data { stream, bytes } => {
                 let chunk = self.limits.rx_chunk;
                 let n = bytes.len() as u64;
+                // Under the gate a close of this side is marked under:
+                // after such a close nothing more reaches a stream.
+                let liveness = self.shutting.clone();
+                let gate = liveness.gate.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(code) = *gate {
+                    drop(gate);
+                    self.mux.discard(stream, n);
+                    self.close(code);
+                    return;
+                }
                 let delivered = self
                     .streams
                     .get(&stream.0)
                     .is_some_and(|tx| tx.rx.push(bytes, chunk));
+                drop(gate);
                 if !delivered {
                     self.mux.discard(stream, n);
                     if let Some(tx) = self.streams.remove(&stream.0) {
@@ -2471,8 +2712,8 @@ mod tests {
             .unwrap_or_else(|_| panic!("timed out: {what}"))
     }
 
-    /// The test hook speaks an older minor (with the one before it), and
-    /// never the build's own or a newer one.
+    /// The test hook speaks an older minor (down to the build's oldest one,
+    /// or only itself below that), and never the build's own or a newer one.
     #[cfg(debug_assertions)]
     #[test]
     fn the_test_hook_speaks_older_minors_only() {
@@ -2480,13 +2721,17 @@ mod tests {
         let older = test_version(local.minor - 1).expect("older minor");
         assert_eq!(
             (older.major, older.minor, older.oldest_minor),
-            (local.major, local.minor - 1, local.minor - 2)
+            (
+                local.major,
+                local.minor - 1,
+                local.oldest_minor.min(local.minor - 1)
+            )
         );
         assert_eq!(test_version(local.minor), None);
         assert_eq!(test_version(local.minor + 1), None);
         assert_eq!(test_version(u64::MAX), None);
         let two_back = test_version(2).expect("older minor");
-        assert_eq!((two_back.minor, two_back.oldest_minor), (2, 1));
+        assert_eq!((two_back.minor, two_back.oldest_minor), (2, 2));
     }
 
     /// A sleep moves the wall clock and the monotonic clock (which counts
@@ -3134,6 +3379,99 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// A stream this side opened, on which the peer sent bytes that wait
+    /// for the reader.
+    async fn with_bytes_waiting() -> (Connection, Peer, MuxStream) {
+        let (conn, mut peer, _valve, _clock) = connected(3_600).await;
+        let stream = answered(&conn, &mut peer).await;
+        peer.mux.send(stream.id(), b"late").unwrap();
+        peer.flush().await;
+        queued(&stream.reader.rx).await;
+        (conn, peer, stream)
+    }
+
+    /// A stream this side opened, once the peer knows it.
+    async fn answered(conn: &Connection, peer: &mut Peer) -> MuxStream {
+        let stream = conn
+            .open_stream(PriorityClass::Interactive, "terminal")
+            .await
+            .unwrap();
+        stream.writer.write(b"open").await.unwrap();
+        let open = peer.read_until(|f| matches!(f, Frame::Data { .. }));
+        assert!(within("the open", open).await);
+        stream
+    }
+
+    /// Once the driver put bytes in `rx`. It runs only while this waits.
+    async fn queued(rx: &RxQueue) {
+        within("the bytes", async {
+            while rx.lock().chunks.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+    }
+
+    fn assert_closed(read: Result<Option<Vec<u8>>, NetError>, want: ErrorCode) {
+        assert!(
+            matches!(&read, Err(NetError::Closed(CloseReason::Local(code))) if *code == want),
+            "{read:?}"
+        );
+    }
+
+    /// A read waits, bytes come in for it, and this side closes before the
+    /// read wakes: it ends with the close and gives none of them.
+    #[tokio::test]
+    async fn a_read_already_waiting_at_a_close_gives_nothing() {
+        let (conn, mut peer, _valve, _clock) = connected(3_600).await;
+        let mut stream = answered(&conn, &mut peer).await;
+        let (id, rx) = (stream.id(), stream.reader.rx.clone());
+        let mut read = Box::pin(stream.reader.read());
+        let first =
+            std::future::poll_fn(|cx| Poll::Ready(std::future::Future::poll(read.as_mut(), cx)))
+                .await;
+        assert!(first.is_pending(), "{first:?}");
+        peer.mux.send(id, b"late").unwrap();
+        peer.flush().await;
+        queued(&rx).await;
+        conn.close(ErrorCode::Cancelled);
+        assert_closed(within("the read", read).await, ErrorCode::Cancelled);
+    }
+
+    /// The host closes a connection through its driver's commands (a grant
+    /// removed, a way taken away). That stops the streams when the command
+    /// is sent, not when the driver gets to it.
+    #[tokio::test]
+    async fn a_close_command_silences_the_streams_before_the_driver_runs() {
+        let (conn, _peer, mut stream) = with_bytes_waiting().await;
+        assert_eq!(conn.closed_here(), None);
+        let _ = conn.cmd.send(Cmd::Close(ErrorCode::GrantRevoked));
+        assert_eq!(conn.closed_here(), Some(ErrorCode::GrantRevoked));
+        assert_eq!(stream.reader.take_queued(4), None);
+        assert!(!stream.reader.wait_queued(4, |_| true).await);
+        assert_closed(stream.reader.read().await, ErrorCode::GrantRevoked);
+    }
+
+    /// The peer closed first, so the connection was closing already: bytes
+    /// that came before are still read, until this side closes it too.
+    #[tokio::test]
+    async fn a_close_after_the_peers_goaway_still_silences_the_streams() {
+        let (conn, mut peer, mut stream) = with_bytes_waiting().await;
+        peer.mux.send(stream.id(), b"r").unwrap();
+        peer.mux.close(ErrorCode::Cancelled);
+        peer.flush().await;
+        within("the GOAWAY", async {
+            while !conn.is_closing() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert_eq!(conn.closed_here(), None);
+        assert_eq!(stream.reader.take_queued(1).as_deref(), Some(&b"l"[..]));
+        conn.close(ErrorCode::GrantRevoked);
+        assert_closed(stream.reader.read().await, ErrorCode::GrantRevoked);
     }
 
     /// A close waits for a live permit held elsewhere: until the permit

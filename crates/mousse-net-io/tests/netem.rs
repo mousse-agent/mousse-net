@@ -405,7 +405,7 @@ async fn mux_connect() {
                         .unwrap();
                     relay_ms = millis(started.elapsed());
                     let (conn, reached) = caller_punch
-                        .punch(&caller, &relay, host.identity())
+                        .punch(&caller, &relay, host.identity(), || Ok(()))
                         .await
                         .unwrap();
                     let timing = reached.timing;

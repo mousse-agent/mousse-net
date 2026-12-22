@@ -11,11 +11,12 @@ use mousse_net_core::ErrorCode;
 use mousse_net_io::pipe::{route_uri, AddrClass, AddrPolicy, BoxPipe, LocalRoute, RouteKind};
 use mousse_net_io::store::{
     hex, is_stale, short_id, Approval, ApprovalStore, CompletionRecord, CompletionRelay,
-    CompletionStore, PeerRecord, PeerStore, PeersLock, APPROVAL_SOURCE_TICKET, COMPLETION_PAIRED,
+    CompletionStore, PeerRecord, PeerStore, PeersLock, PeersLockHold, APPROVAL_SOURCE_TICKET,
+    COMPLETION_PAIRED,
 };
 use mousse_net_io::{
     Caller, CloseReason, CodeEntry, Connection, Endpoint, JoinOutcome, NetError, Reached,
-    Step1Failures, SystemClock,
+    SystemClock,
 };
 use serde_json::json;
 
@@ -521,10 +522,10 @@ pub(crate) async fn join_routes<C: CodeEntry>(
     caller
         .check_join(ticket, arrival, name, resume)
         .map_err(|e| Failure::of(&e))?;
-    let mut last = Failure::new("no route answered", "unreachable");
-    // Any step 1 failure on an address means "try the next one"; one is
-    // shown only when no address passed (wire.md 5.4).
-    let mut step1 = Step1Failures::default();
+    // Any step 1 failure on an address means "try the next one"; the most
+    // telling one ([`NetError::telling`]) is shown only when no address
+    // passed (wire.md 5.4).
+    let mut found: Option<(u8, Failure)> = None;
     // Pipe-generic (Phase 1b §1.4): `tcp` candidates first, then `ws`/`wss`,
     // then `ssh`, each pipe from `Caller::open_route` (resolved once, the
     // classified address dialled); then the relays (Phase 3 B.7).
@@ -534,7 +535,8 @@ pub(crate) async fn join_routes<C: CodeEntry>(
         let (pipe, reached) = match route.open(caller).await {
             Ok(p) => p,
             Err(e) => {
-                last = Failure::new(format!("{hint}: {e}"), &reason_of(&e));
+                let failure = Failure::new(format!("{hint}: {e}"), &reason_of(&e));
+                keep_telling(&mut found, &e, failure);
                 continue;
             }
         };
@@ -623,29 +625,38 @@ pub(crate) async fn join_routes<C: CodeEntry>(
                 return Ok((conn, record, already, reached));
             }
             // Another endpoint at this address: try the next one.
-            Err(NetError::PeerCertificate(CertError::PinMismatch)) => {
-                step1.note(CertError::PinMismatch);
-                last = Failure::new(
+            Err(e @ NetError::PeerCertificate(CertError::PinMismatch)) => {
+                let failure = Failure::new(
                     format!("{hint}: another device answered (pin mismatch)"),
                     "pin_mismatch",
                 );
+                keep_telling(&mut found, &e, failure);
             }
             // Any other certificate failure: the next address may pass.
-            Err(NetError::PeerCertificate(e)) => {
-                step1.note(e);
-                last = Failure::of(&NetError::PeerCertificate(e));
+            Err(e @ NetError::PeerCertificate(_)) => {
+                let failure = Failure::of(&e);
+                keep_telling(&mut found, &e, failure);
             }
             // A step 1 failure of another kind (TLS, timeout, no answer):
             // the next address may pass too.
             Err(e) if e.is_step1() => {
-                last = Failure::new(format!("{hint}: {}", describe(&e)), &reason_of(&e));
+                let failure = Failure::new(format!("{hint}: {}", describe(&e)), &reason_of(&e));
+                keep_telling(&mut found, &e, failure);
             }
             Err(e) => return Err(Failure::of(&e)),
         }
     }
-    match step1.report() {
-        Some(e) => Err(Failure::of(&e)),
-        None => Err(last),
+    Err(found.map_or_else(
+        || Failure::new("no route answered", "unreachable"),
+        |(_, failure)| failure,
+    ))
+}
+
+/// Keep `failure` (of `e`) if it tells at least as much as the one kept
+/// ([`NetError::telling`]; the later one on a tie).
+fn keep_telling(found: &mut Option<(u8, Failure)>, e: &NetError, failure: Failure) {
+    if found.as_ref().is_none_or(|(rank, _)| e.telling() >= *rank) {
+        *found = Some((e.telling(), failure));
     }
 }
 
@@ -955,9 +966,10 @@ pub(crate) struct Dropped {
 /// removal holds.
 pub(crate) fn drop_completions(
     dir: &Path,
-    held: &PeersLock<'_>,
+    held: &impl PeersLockHold,
     identity: &str,
 ) -> Result<Dropped, NetError> {
+    held.check_dir(dir)?;
     // Must-fail control: the records stay, and a later replay restores
     // the removed host.
     if cfg!(mousse_control = "replay-after-removal") {

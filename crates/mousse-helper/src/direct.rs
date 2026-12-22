@@ -1,7 +1,6 @@
 //! Pair with IP on this helper (`docs/pair-with-ip-design.md` §1.4 step 9,
-//! §1.6 and §4): what a joiner stores when the host's `PAIRED` arrives, the
-//! completion records `join.status` lists by invitation, and the rule that
-//! keeps every Pair with IP operation off until the wire speaks minor 4.
+//! §1.6 and §4): what a joiner stores when the host's `PAIRED` arrives,
+//! and the completion records `join.status` lists by invitation.
 //!
 //! - **Pins** ([`DirectStore`], the io joiner's `DirectPins`): under the
 //!   peers lock, the host's row (its pin, name and role) with the typed
@@ -13,10 +12,6 @@
 //! - **Completion records** in `direct-joins/<invitation>.done`: listed by
 //!   `join.status {}`, dropped by `join.ack {invitation}` and by a removal
 //!   of the host.
-//! - **The gate** ([`enabled`]): every Pair with IP operation answers
-//!   `unsupported` unless this build speaks wire minor 4, as it does since
-//!   `PROTOCOL_MINOR_VERSION` is 4; a debug build lowered with
-//!   `MOUSSE_NET_TEST_HELLO_MINOR=3` does not.
 //! - **The code** is never logged and never put in an error message: store
 //!   errors of the joiner's records name files after the code's lookup, so
 //!   they are reported in fixed words, never by their text.
@@ -26,27 +21,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use mousse_net_core::control::DIRECT_MINOR_VERSION;
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::pairing::{DirectAddress, DirectPaired, InvitationId};
 use mousse_net_io::pipe::{AddrPolicy, LocalRoute};
 use mousse_net_io::store::{
     hex, unhex, write_atomic, Approval, ApprovalStore, PeerRecord, PeerStore, PeersLock,
-    APPROVAL_SOURCE_OWNER,
+    PeersLockHold, APPROVAL_SOURCE_OWNER,
 };
 use mousse_net_io::tls::DeniedCheck;
 use mousse_net_io::{DirectPins, DirectRecordStore, DirectRecords, DirectSetup, NetError};
 use serde::{Deserialize, Serialize};
-
-/// Whether Pair with IP is on: this build speaks wire minor 4. Must-fail
-/// control (tests only): always on.
-pub fn enabled() -> bool {
-    cfg!(mousse_control = "direct-ops-ungated")
-        || mousse_net_io::conn::local_minor() >= DIRECT_MINOR_VERSION
-}
-
-/// The reason given with `unsupported`.
-pub const UNSUPPORTED: &str = "Pair with IP needs wire minor 4, which this helper does not speak";
 
 /// The typed address as the owner route it is stored as: `tcp://<address>`.
 /// `None` when the address policy never dials it (unspecified, multicast,
@@ -192,7 +176,8 @@ impl Completions {
 
     /// Drop every record naming the host `identity` (hex), under the peers
     /// lock: the host was removed, and `join.status` must not list it.
-    pub fn remove_naming(&self, _held: &PeersLock<'_>, identity: &str) -> Result<(), NetError> {
+    pub fn remove_naming(&self, held: &impl PeersLockHold, identity: &str) -> Result<(), NetError> {
+        held.check_dir(self.dir.parent().unwrap_or(Path::new(".")))?;
         for record in self.list()? {
             if record.host_identity == identity {
                 if let Some(invitation) = parse_invitation(&record.invitation) {
@@ -552,7 +537,12 @@ impl ForgetJournal {
 /// that may name it is gone: a record that cannot be read or deleted is
 /// an error, never skipped, and the drop is retried with every later one
 /// and at each start.
-pub fn forget_pending(dir: &Path, held: &PeersLock<'_>, identity: &str) -> Result<(), NetError> {
+pub fn forget_pending(
+    dir: &Path,
+    held: &impl PeersLockHold,
+    identity: &str,
+) -> Result<(), NetError> {
+    held.check_dir(dir)?;
     ForgetJournal::in_dir(dir).add(identity)?;
     retry_forgets(dir, held)
 }
@@ -560,7 +550,8 @@ pub fn forget_pending(dir: &Path, held: &PeersLock<'_>, identity: &str) -> Resul
 /// Finish the drops of every journaled host (see [`forget_pending`]). The
 /// hosts still journaled after an error stay fenced. Must-fail control
 /// (tests only): the pending records stay.
-pub fn retry_forgets(dir: &Path, held: &PeersLock<'_>) -> Result<(), NetError> {
+pub fn retry_forgets(dir: &Path, held: &impl PeersLockHold) -> Result<(), NetError> {
+    held.check_dir(dir)?;
     let journal = ForgetJournal::in_dir(dir);
     for identity in journal.load()? {
         Completions::in_dir(dir).remove_naming(held, &identity)?;
@@ -572,7 +563,8 @@ pub fn retry_forgets(dir: &Path, held: &PeersLock<'_>) -> Result<(), NetError> {
     Ok(())
 }
 
-fn purge_pending(dir: &Path, _held: &PeersLock<'_>, identity: &str) -> Result<(), NetError> {
+fn purge_pending(dir: &Path, held: &impl PeersLockHold, identity: &str) -> Result<(), NetError> {
+    held.check_dir(dir)?;
     let records = DirectRecordStore::in_dir(dir);
     let found = records.pending_slots()?;
     if !found.unreadable.is_empty() || found.slots.iter().any(|s| s.attempt.is_none()) {
@@ -770,6 +762,9 @@ pub async fn join_cli(
         },
         DirectEnd::Closed(None) => match joined.dial {
             Some(DirectDialFailure::NotMousse) => "can't reach Mousse at that address".into(),
+            Some(DirectDialFailure::NeedsUpdate) => {
+                "that computer runs another Mousse version; update it".into()
+            }
             Some(DirectDialFailure::NotFound) => {
                 "can't find that computer by name; try its IP address".into()
             }

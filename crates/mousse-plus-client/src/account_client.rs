@@ -1364,7 +1364,7 @@ mod tests {
             (
                 DialError::from_net(&NetError::Version {
                     reason: CloseReason::Peer(ErrorCode::UnsupportedVersion),
-                    peer_minor: 0,
+                    peer_minor: Some(0),
                 }),
                 "update_needed",
             ),

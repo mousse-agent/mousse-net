@@ -59,6 +59,7 @@ use std::time::Duration;
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::pairing::Route;
 use mousse_net_core::route_select::{Step, Way};
+use mousse_net_io::caller::refused_at_alpn;
 use mousse_net_io::discovery::{BrowseSource, CachedBrowse};
 use mousse_net_io::pipe::{AddrPolicy, LocalRoute, RouteKind};
 use mousse_net_io::store::{
@@ -611,14 +612,26 @@ pub(super) async fn reach(
 ) -> Result<(Connection, Via), NetError> {
     let pin = record.pin()?;
     let relay_first = shared.select.take_relay_recovery(&pin);
+    // The chosen path's failure, when it has one: reported if it tells
+    // more than what the other ways found ([`NetError::telling`]).
+    let mut chosen = None;
     if let Some(choice) = super::path_choice::preference(shared, &pin) {
         match super::path_choice::reach(shared, record, pin, &choice, None).await {
             Ok(found) => return Ok(found),
             Err(error) if super::relay::host_refused(&error) => return Err(error),
-            Err(_) => {}
+            Err(error) => chosen = Some(error),
         }
     }
-    reach_automatic(shared, record, pin, relay_first).await
+    let reached = match reach_automatic(shared, record, pin, relay_first).await {
+        Err(e) if !super::relay::host_refused(&e) => Err(NetError::more_telling(chosen, e)),
+        other => other,
+    };
+    if let Err(e) = &reached {
+        if refused_at_alpn(e) {
+            shared.alpn_refused(&pin);
+        }
+    }
+    reached
 }
 
 async fn reach_automatic(
@@ -628,6 +641,11 @@ async fn reach_automatic(
     relay_first: bool,
 ) -> Result<(Connection, Via), NetError> {
     let mut read_slot = false;
+    // The most telling failure of every way, every round
+    // ([`NetError::telling`]): another major version's ALPN is reported
+    // over a timeout of another way, and never ends the dial (it came
+    // before step 1).
+    let mut found: Option<NetError> = None;
     loop {
         let local = local_search(shared, record, &pin);
         let ways = super::select::ways(shared, record, &local);
@@ -657,7 +675,6 @@ async fn reach_automatic(
         let direct: Vec<Way> = order.iter().copied().filter(|w| *w != Way::Relay).collect();
         let mut local =
             (!direct.is_empty() && !read_slot).then(|| super::select::only(shared, local, &direct));
-        let mut last = None;
         // For this recovery only, keep the proven relay ahead of rediscovery.
         // Once up, the selector can still move to a cheaper direct route.
         let relay_first = relay_first && !read_slot;
@@ -671,12 +688,18 @@ async fn reach_automatic(
                     Err(e) if super::relay::host_refused(&e) => return Err(e),
                     Err(e) => {
                         failed(&[Way::Relay]);
-                        last = Some(e);
+                        found = Some(NetError::more_telling(found.take(), e));
                     }
                 }
             } else if let Some(search) = local.take() {
                 match shared.caller.search(search, pin).await {
                     Ok((conn, used)) => return Ok((conn, Via::Local(used))),
+                    // Another major version's ALPN: not the host's answer
+                    // (before step 1); the relay is still tried.
+                    Err(e) if refused_at_alpn(&e) => {
+                        failed(&direct);
+                        found = Some(NetError::more_telling(found.take(), e));
+                    }
                     // The host's own answer ends the dial; a refusal of the
                     // direct ways only (`ROUTE_NOT_ALLOWED`) leaves the relay.
                     Err(e @ (NetError::Closed(_) | NetError::Version { .. }))
@@ -686,16 +709,15 @@ async fn reach_automatic(
                     }
                     Err(e) => {
                         failed(&direct);
-                        last = Some(e);
+                        found = Some(NetError::more_telling(found.take(), e));
                     }
                 }
             }
         }
-        let first = last.unwrap_or_else(|| NetError::Refused("no route to try".into()));
         // Every way failed: the host's directory slot may hold a newer
         // manifest (a rotated handle or a moved relay, Phase 4 §B.12).
         if read_slot || !super::relay::hosted::from_slot(shared, &pin).await {
-            return Err(first);
+            return Err(found.unwrap_or_else(|| NetError::Refused("no route to try".into())));
         }
         read_slot = true;
     }
@@ -707,6 +729,16 @@ async fn reach_automatic(
 /// route) from bringing it back, restarts included. Only setting it again
 /// with `peer.addresses.set` lifts it. `destination` is canonical, as
 /// `approvals.list` shows it (`"quic"` for direct QUIC).
+/// Debug builds: saving `peers.json` in `peer.route.remove` fails while the
+/// file named by `MOUSSE_HELPER_TEST_PEERS_SAVE_FAILS` exists.
+fn peers_save_fails_for_tests() -> bool {
+    #[cfg(debug_assertions)]
+    if let Some(marker) = std::env::var_os("MOUSSE_HELPER_TEST_PEERS_SAVE_FAILS") {
+        return std::path::Path::new(&marker).exists();
+    }
+    false
+}
+
 pub fn remove_route(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Value {
     let identity = match map
         .get("identity")
@@ -751,6 +783,9 @@ pub fn remove_route(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) 
                 });
             }
         })?;
+        if peers_save_fails_for_tests() {
+            return Err(NetError::Store("peers.json: test failure".into()));
+        }
         held.update(|list| {
             if let Some(p) = list.iter_mut().find(|p| p.identity == key) {
                 p.addresses.retain(|a| !all.contains(a));
@@ -966,7 +1001,11 @@ pub enum DialError {
 pub struct Failure {
     pub why: String,
     pub reason: String,
-    /// Refused for version: the newest minor version the host speaks.
+    /// Refused for version (at `HELLO` or at the TLS ALPN): an update is
+    /// required.
+    pub version: bool,
+    /// Refused for version at `HELLO`: the newest minor version the host
+    /// speaks.
     pub peer_minor: Option<u64>,
 }
 
@@ -975,6 +1014,7 @@ impl Failure {
         Failure {
             why: crate::peer::reason_of(e),
             reason: crate::peer::describe(e),
+            version: matches!(e, NetError::Version { .. }),
             peer_minor: peer_minor_of(e),
         }
     }
@@ -983,22 +1023,23 @@ impl Failure {
 /// The newest minor version of a host that refused for version.
 fn peer_minor_of(e: &NetError) -> Option<u64> {
     match e {
-        NetError::Version { peer_minor, .. } => Some(*peer_minor),
+        NetError::Version { peer_minor, .. } => *peer_minor,
         _ => None,
     }
 }
 
-/// A failed dial's reply: `unsupported_version {peer_minor}` when the host
-/// shares no version with this computer, else `unreachable`.
+/// A failed dial's reply: `unsupported_version` when the host shares no
+/// version with this computer (with `peer_minor` when its `HELLO` named
+/// one; none when it was refused at the TLS ALPN, another major version),
+/// else `unreachable`.
 fn dial_failed(id: &Value, f: Failure) -> Value {
     let mut reply = json!({
         "re": id,
-        "error": "unreachable",
+        "error": if f.version { "unsupported_version" } else { "unreachable" },
         "reason": f.reason,
         "why": f.why,
     });
     if let Some(peer_minor) = f.peer_minor {
-        reply["error"] = json!("unsupported_version");
         reply["peer_minor"] = json!(peer_minor);
     }
     reply
@@ -1253,6 +1294,8 @@ pub(super) fn find_peer(shared: &Shared, pin: &IdentityPublicKey) -> Result<Peer
             let last_route = core.automatic_last_route.get(pin).cloned();
             drop(core);
             let g = shared.host.live_grant(pin).filter(|g| g.id == grant)?;
+            // The role is a label here: direct QUIC follows the ways, and
+            // an account computer's grant has `quic` by default.
             Some(PeerRecord {
                 identity: key,
                 name: g.name,
@@ -2029,6 +2072,8 @@ pub(super) fn forget_address(shared: &Shared, uri: &str) -> Result<(), NetError>
                     true
                 }
             });
+            // Test hook: between this change's load and its save.
+            crate::peer::crash_point("ssh-forget-approvals");
         })?;
         held.update(|list| {
             for p in list.iter_mut() {

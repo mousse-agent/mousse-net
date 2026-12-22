@@ -38,7 +38,7 @@ The code exchange used by "Send link" pairing (CPace) is specified in
 | Name | Value | Where |
 |---|---|---|
 | Major protocol version | `1` | Session certificate (record and extension), pairing ticket, `HELLO` |
-| Minor protocol version | `6` | `HELLO` |
+| Minor protocol version | `6` (oldest spoken: `6`) | `HELLO` |
 | TLS ALPN | `mousse/1` | TLS ClientHello and ServerHello |
 
 - A peer MUST reject a certificate or ticket whose major version it does not
@@ -69,74 +69,127 @@ The code exchange used by "Send link" pairing (CPace) is specified in
   verifies. The host's checks do not change, and every other dial,
   including a Pair with IP recovery, is pinned.
 
-**Minor version negotiation.** Each side speaks one major version and a
-range of minor versions, from its oldest to its newest. An implementation
-speaks its current minor version only (oldest = current, 6): both ends
-need it, with no fallback to an older minor. Each side sends `HELLO {1: major, 2: newest minor}` (section 11).
+**Version policy.**
+- **Major = breaking.** A peer of another major version is refused with
+  the typed `UNSUPPORTED_VERSION` ("update required"), never a hang. The
+  refusal comes where the major first shows: the TLS handshake finds no
+  common ALPN (the peer offers or selects `mousse/<other major>`, and the
+  side that sees it fails the handshake with `no_application_protocol`),
+  or, past that, the `HELLO`. An implementation reports both as the same
+  version refusal, not as a generic TLS failure.
+- **Minor = compatible additions.** Two builds that follow this policy,
+  with the same major and a minor from the oldest one spoken (below) on,
+  connect. Builds from before it do less (end of this section). The session's agreed minor
+  is the lower of the two (`min(local, peer)`). Each feature added in minor
+  `N` is used only when the agreed minor is at least `N`. Below `N`, the
+  feature is simply off, with one structured log line saying why: no
+  fallback to an old flow, and no silent skip.
+- **The oldest minor is `6`.** The minors before it changed the wire
+  format of what older minors already sent: minor `5`'s `AUTHORIZED`
+  key 4 is an unknown field to a minor `4` decoder, and minor `6` turned
+  the 4-byte `CREDIT` payload into 8 bytes (9.1). The current code carries
+  only the minor `6` format, so a peer whose `HELLO` names a minor below
+  `6` is refused at `HELLO` with `UNSUPPORTED_VERSION`, the same "update
+  required" as another major version: at connect, before any step 2
+  answer, never mid-session. From minor `6` on, any change that breaks the
+  format bumps the major version, and the oldest minor never rises within
+  a major version.
+
+**When to bump major vs minor.** Ask whether a peer at the oldest minor
+of this major, which knows nothing of the change, still reads everything
+it is sent correctly and is never asked for something it lacks.
+- Yes: bump the **minor**. New control message types, new optional keys,
+  new engine streams and new handshake steps (such as `PUNCH_READY` at
+  minor `7`), each sent, opened or awaited only when `agreed >= N`; new
+  error codes (an unknown code is not a frame error, 9.1).
+- No: bump the **major**. A new layout or meaning for a frame, control
+  message, key or engine stream message an older peer already sends or
+  reads (as `CREDIT` in minor `6`); a key that becomes required; changes
+  to the TLS, ALPN, certificate or canonical CBOR rules; removing anything
+  an older peer relies on.
+
+In `mousse-net-core`, `VersionSupport::LOCAL` speaks `OLDEST_MINOR_VERSION`
+(`6`) to `PROTOCOL_MINOR_VERSION` and `peer_accepts` accepts any agreed
+minor within the same major; `HelloState::agreed()` and
+`HelloState::supports(min_minor)` expose the decision. In
+`mousse-net-io`, `Connection::minor()` exposes the session's agreed minor,
+`Connection::supports_minor(min_minor)` gates features on it, and
+`Connection::minor_gate_reason(feature, min_minor)` returns the
+structured log line when a feature is off. A version refusal, at the ALPN
+or at `HELLO`, is `NetError::Version`.
+
+**Minor version negotiation.** Each side sends `HELLO {1: major, 2: newest minor}` (section 11).
 When the peer's `HELLO` arrives, each side decides on its own:
 
 1. If the peer's major version is not its own, close with
    `UNSUPPORTED_VERSION`.
 2. `agreed = min(own newest minor, peer minor)`.
-3. If `agreed` is below its own oldest minor, close with
+3. If `agreed` is below its own oldest minor (`6`), close with
    `UNSUPPORTED_VERSION`.
 4. Otherwise the connection uses `agreed`.
 
 When both sides accept, they reach the same `agreed`.
 
-**What each minor adds.** Minor `1` adds two engine streams (9.5),
-`mousse-keys` and `mousse-manifest`, for relays; minor `2` adds
-`mousse-grants` and `mousse-removal`. Each is opened only on a connection
-whose `agreed` minor is at least the one that added it; a minor `0` peer
-never sees them. Minor `3` makes one connection carry calls both ways: on a
-connection whose `agreed` minor is at least `3`, the host may open
-application streams, and the caller serves them under its own grant for the
-host (8, step 5). Below minor `3` a host opens no application stream, and a
-caller resets any it receives with `REFUSED_STREAM`. Minor `4` adds Pair
-with IP: `JOIN_DIRECT` and
-`AUTHORIZED` keys 2 and 3 (section 11). They are defined only on a
-connection whose `agreed` minor is at least `4`; a receiver closes with
-`PROTOCOL_ERROR` on one that arrives below it, as on any message its
-version does not define. Vectors: `control.json` `before_minor_4`. A
-minor `4` side speaks minors 3 and 4: it still connects to a minor `3`
-peer (agreed `3`, no Pair with IP), and refuses a minor `2` peer at
-`HELLO` with `UNSUPPORTED_VERSION`, whichever side dialled. The minor `2`
-build itself would agree `2`; the refusal comes from the minor `4` side
-(`hello.json` `peer_previous_minor` and `peer_two_minors_back`).
-Minor `4` also adds Direct QUIC: the `mousse-punch` engine stream (9.5)
-and the outer QUIC transport of section 14. A caller opens `mousse-punch`
-only on a connection whose `agreed` minor is at least `4`. A minor `4`
-build without punch support answers it with `RESET REFUSED_STREAM`, as for
-any unknown engine stream, and the caller stays where it is.
+**What each minor added.** Every connection now agrees minor `6` or
+later, so minors `1` to `6` are always on and nothing checks for them:
 
-Minor `5` adds `AUTHORIZED` key 4, `role` (text, a valid role name).
-A host that agreed minor `5` sends `AUTHORIZED {state: live, role}`
-with the role of the grant bound to the connection. A caller learns its
-role from the authenticated handshake. The `owner` role permits it to
-request `mousse-punch`. Key 4 is valid only with `state: live` and without
-key 2. A minor `5` peer speaks minors `4` and `5`. At agreed minor `4`
-the host sends plain `AUTHORIZED {state: live}`. A minor `3` peer is
-refused with `UNSUPPORTED_VERSION`.
+- Minor `1`: the engine streams `mousse-keys` and `mousse-manifest` (9.5),
+  for relays.
+- Minor `2`: the engine streams `mousse-grants` and `mousse-removal`.
+- Minor `3`: one connection carries calls both ways: the host may open
+  application streams, and the caller serves them under its own grant for
+  the host (8, step 5).
+- Minor `4`: Pair with IP (`JOIN_DIRECT`, `AUTHORIZED` keys 2 and 3,
+  section 11) and Direct QUIC (the `mousse-punch` engine stream, 9.5, and
+  the outer QUIC transport of section 14), which from minor `7` needs the
+  ready step (below).
+- Minor `5`: `AUTHORIZED` key 4, `role` (text, a valid role name), valid
+  only with `state: live` and without key 2. The host sends
+  `AUTHORIZED {state: live, role}` with the role of the grant bound to the
+  connection, so a caller learns its role from the authenticated
+  handshake. The role plays no part in `mousse-punch`: the grant's
+  `ways` decide (section 14).
+  A format break (above).
+- Minor `6`: the `CREDIT` frame carries returned bytes and new credit as
+  two values (9.1, 9.3). A format break (above).
+- Minor `7`, gated on the agreed minor: the `mousse-punch` ready message
+  (`{1: 1}`, 9.5, 14.1), sent host → caller before the caller gathers or
+  sends any candidates.
 
-Minor `6` changes the `CREDIT` frame to distinguish returned bytes from a
-new grant (§9.1, §9.3). It refuses minor `5` and earlier at `HELLO`.
+Direct QUIC needs the ready message: it runs only on a connection whose
+`agreed` minor is at least `7`. At agreed minor `6` neither side punches:
+a minor `7` caller opens no `mousse-punch` stream, and a minor `7` host
+resets one it is sent with `REFUSED_STREAM` without reading it, since a
+minor `6` caller sends its offer before the host could refuse. Each side
+logs `peer_minor_too_old`. Everything else on such a connection, relay
+included, works as before.
 
 **Only the first `HELLO` counts.** The peer's first `HELLO` on a connection
 fixes `agreed` or closes the connection. A later `HELLO` on the same
 connection is ignored. Each side sends its own `HELLO` immediately.
-A host at minor `5` or later waits for the caller's `HELLO` before sending
-live authorization. A Pair with IP joiner
-waits for the host's `HELLO` before it sends `JOIN_DIRECT`. If `agreed`
-is below `4` it closes with `UNSUPPORTED_VERSION`. Vectors:
+A host runs step 2 (section 8) only once the caller's `HELLO` agreed a
+version, so a caller it refuses for version meets that refusal and nothing
+else: no route check, no approval request, no live authorization. Any
+close a side sends goes after its own `HELLO`. A Pair with IP joiner
+waits for the host's `HELLO` before it sends `JOIN_DIRECT`. Vectors:
 `hello.json` `cases` and `repeated`.
 
-Since a peer speaks only its newest minor, a side MAY also close with
-`UNSUPPORTED_VERSION` when `agreed` is below the peer's minor: the peer
-refuses it anyway. Doing so at the peer's `HELLO` keeps
-a caller from going live on a connection the host refuses once it reads the
-caller's `HELLO`. A side that closes with `UNSUPPORTED_VERSION` sends its
-own `HELLO` before the `GOAWAY` (it does not drop a `HELLO` still queued),
-so the peer always learns its newest minor.
+A side that closes with `UNSUPPORTED_VERSION` sends its own `HELLO` before
+the `GOAWAY` (it does not drop a `HELLO` still queued), so the peer always
+learns its newest minor.
+
+**Builds from before this policy.** Minor `6` builds made before it
+behave as they were built, and nothing in this protocol works around them:
+
+- They accept a peer only up to their own minor + 1: they speak minor `6`
+  only and close with `UNSUPPORTED_VERSION` when `agreed` is below the
+  peer's minor − 1, so they connect to peers at minor `6` and `7` and
+  refuse minor `8` and later.
+- They do not know `ROUTE_NOT_ALLOWED` (19, section 12) and read it as
+  `INTERNAL_ERROR`: a host that refuses only the way they came in on ends
+  their dial there, and they do not go on to their next route.
+
+They need an update to work with builds past either limit.
 
 ## 3. Canonical CBOR
 
@@ -589,7 +642,10 @@ Rules:
   same way: same id and everything else, the revision one higher, the edit
   stored before it takes effect. Then only the grant's connections bound on
   a way the edit took away close, with `ROUTE_NOT_ALLOWED`; its other
-  connections stay, and so does every other grant's.
+  connections stay, with every stream open on them, and so does every
+  other grant's. The host's own connections to that device are bound to no
+  grant here (section 8, step 5), so a ways edit leaves them and the
+  streams the device opened on them alone.
 
 **Removal from another device (later phases).** Phase 0 removes grants only
 locally. When removal messages are added, an endpoint accepts one only from
@@ -608,10 +664,13 @@ the TLS client and the **host** is the TLS server.
    for the peer's (section 2). Message logs in the vectors
    (`pairing-attempts.json`) leave these two out and start at the next
    message, such as `JOIN_PROOF`.
-2. The host runs **step 2** for the peer identity from step 1, as soon as
-   the connection starts and before it reads any control message from the
-   caller. A minor `5` host sends the live authorization after it reads
-   the caller's `HELLO`. It sends nothing to say that it awaits a proof:
+2. The host runs **step 2** for the peer identity from step 1 once the
+   caller's `HELLO` agreed a version (section 2), before it reads any
+   other control message from the caller. Nothing about the peer is
+   decided or recorded before then: no grant or route check, no approval
+   request. A caller that sends no `HELLO` within the join-proof wait
+   (10 s) is closed with `NOT_AUTHORIZED`. It sends nothing to say that it
+   awaits a proof:
    - identity denied: close with `NOT_AUTHORIZED`;
    - a provisional grant (Pair with IP, 10.9), whether or not the identity
      also holds a grant, or else a live grant, whose `ways` do not include
@@ -913,7 +972,7 @@ stream (`RESET PROTOCOL_ERROR`).
 | `mousse-manifest` | 1 | host, once the caller has opened a stream, and again on every change | one signed manifest envelope (below); then the host finishes |
 | `mousse-grants` | 2 | host, to a caller whose live grant has role `owner` | `{1: [{1: identity key (65), 2: grant id (uint), 3: role (text), 4: name (text)}]}`: every grant on the host, at the stream's start and again on every change |
 | `mousse-removal` | 2 | caller | caller → host: one signed removal envelope; host → caller: `{1: removal id (16), 2: result (0 applied, 1 stale, 2 refused)}`; then both finish |
-| `mousse-punch` | 4 | caller, one stream per direct QUIC attempt (section 14) | caller → host: one offer; host → caller: one answer; then both finish. Each message is at most 4096 bytes. The host answers only on a connection bound to a live grant, never on a join-only one |
+| `mousse-punch` | 4 (opened from agreed minor 7, section 2) | caller, one stream per direct QUIC attempt (section 14) | host → caller: ready (`{1: 1}`); caller → host: one offer; host → caller: one answer; then both finish. Each message is at most 4096 bytes. The host sends ready and answers only on a connection bound to a live grant whose `ways` include `quic` and where neither side removed `quic://direct`, never on a join-only one |
 
 **The caller key** is one P-256 key per caller and host; a relay admits a
 call by its fingerprint (`relay.md`). The pair secret is one 32-byte
@@ -2090,14 +2149,33 @@ The inner TLS session, step 1 and everything after it are unchanged and
 run inside QUIC stream 0, so the inner session is still the only authority
 for who the peer is.
 
-The host arms a punch only for a caller whose grant has the `owner` role
-and `quic` among its `ways` (section 7); for any other it refuses the
-`mousse-punch` stream and the connection it came on stays up. Taking
-`quic` out of a grant's ways (or the role) disarms what was armed, and a
+The host sends ready (`{1: 1}`) and arms a punch only for a caller whose
+grant includes `quic` among its `ways` (section 7) and for which the host
+has not removed `quic://direct`; for any other it resets the
+`mousse-punch` stream with `REFUSED_STREAM` before the caller sends any
+candidates, and the connection it came on stays up. The grant's role plays
+no part, and neither does the kind of relay: any approved relay, self-hosted
+or Mousse-hosted, carries the setup. A caller punches when its own policy
+allows the `quic` way for the host (an approved relay route or an added
+`quic://`, and no removed `quic://direct`). Each side checks again after
+the ready message: the caller before it gathers and again before it sends
+its offer, the host once the whole offer is queued (within one 4 s wait
+from the ready message) and before it reads a byte of it, so a permission
+taken away in between, even while the offer is part way, refuses the
+punch with no candidate read. A won QUIC path is published, on either
+side, only while the same rule still allows it: a `quic://direct` removed
+while a path is being won closes that path. Taking `quic` out of a
+grant's ways (or removing `quic://direct`) disarms what was armed, and a
 QUIC path whose inner session reaches step 2 with a grant without `quic`
 is refused there with `ROUTE_NOT_ALLOWED` (section 8).
 
 ### 14.1 The `mousse-punch` messages
+
+**Ready** (host → caller): `{1: 1}`, from agreed minor `7`. Sent before
+the host reads any offer, confirming that the host allows direct QUIC for
+this connection. The caller waits for this message before gathering or
+sending its offer (and candidates), so a host that refuses never reads
+them.
 
 **Offer** (caller → host): `{1: attempt id (16), 2: attempt secret (32),
 3: caller outer pin (32), 4: candidates}`.
