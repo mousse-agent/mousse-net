@@ -843,10 +843,10 @@ pub async fn run(
         });
         // The device records follow the grants here too.
         engine.peers.end_pending(&removal);
+        let mut grants = engine.host.grants_changed();
         engine.peers.settle().map_err(|e| e.to_string())?;
         let engine = engine.clone();
         tokio::spawn(async move {
-            let mut grants = engine.host.grants_changed();
             while grants.changed().await.is_ok() {
                 if let Err(e) = engine.peers.settle() {
                     print_line(format!("settling the device records failed: {e}"));

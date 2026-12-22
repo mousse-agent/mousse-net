@@ -2132,6 +2132,8 @@ fn cut_role(
 /// asked for has reset them already, before its reply ([`reset_unserved`]).
 async fn watch_served(shared: Arc<Shared>) {
     let mut grants = shared.host.grants_changed();
+    // What changed before this listened.
+    shared.settle_peers();
     paths::sync_automatic(&shared);
     let mut pause = shared.removal.watch();
     loop {
