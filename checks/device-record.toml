@@ -32,6 +32,7 @@ control = [
   { name = "forget-keeps-number", breaks = "a pairing saved before a device was forgotten brings it back after a stop", env = { RUSTFLAGS = '--cfg mousse_control="forget-keeps-number"' } },
   { name = "identity-any-case", breaks = "an identity in another spelling reads as a second device", env = { RUSTFLAGS = '--cfg mousse_control="identity-any-case"' } },
   { name = "tombstones-unlimited", breaks = "addresses a device never had are remembered as removed without a limit", env = { RUSTFLAGS = '--cfg mousse_control="tombstones-unlimited"' } },
+  { name = "found-address-forgotten", breaks = "an address found on the local network is known only until another way worked", env = { RUSTFLAGS = '--cfg mousse_control="found-address-forgotten"' } },
 ]
 
 [[check]]
