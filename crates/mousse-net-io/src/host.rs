@@ -65,7 +65,9 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use crate::admission::StreamAdmission;
 use crate::certs::CertManager;
 use crate::clock::Clock;
-use crate::conn::{self, CloseReason, Cmd, ConnStatus, Connection, Outbox, Role as ConnRole};
+use crate::conn::{
+    self, CloseReason, Cmd, CmdSender, ConnStatus, Connection, Outbox, Role as ConnRole,
+};
 use crate::endpoint::Endpoint;
 use crate::error::NetError;
 use crate::limits::{ms, Limits};
@@ -466,7 +468,7 @@ struct Inner<F: CodeExchangeFactory> {
     /// TCP listener answer Pair with IP.
     listened: HashMap<ConnectionId, Option<SourceKey>>,
     gates: HashMap<ConnectionId, ConnectionGate>,
-    conns: HashMap<ConnectionId, mpsc::UnboundedSender<Cmd>>,
+    conns: HashMap<ConnectionId, CmdSender>,
     store: Option<GrantStore>,
     /// The last save failed; the ticker retries it.
     unsaved: bool,
@@ -680,6 +682,9 @@ where
         self.gates.get(&conn).map(ConnectionGate::way)
     }
 
+    /// Close `conn` with `code`. Its driver sends the `GOAWAY` when it gets
+    /// to it; the streams on `conn`, whoever opened them, give their
+    /// readers nothing more once this returns ([`CmdSender::send`]).
     fn close_conn(&mut self, conn: ConnectionId, code: ErrorCode) {
         if let Some(gate) = self.gates.get_mut(&conn) {
             gate.close(code);
@@ -2450,6 +2455,12 @@ where
             .cloned()
     }
 
+    /// How often `grant` was gone and came back under the same id
+    /// ([`GrantTable::returns`]).
+    pub fn grant_returns(&self, grant: GrantId) -> u64 {
+        lock(&self.shared).grants.returns(grant)
+    }
+
     /// Whether `grant` waits for its last role edit to settle (a save
     /// whose outcome is unknown): it exists, and is served under neither
     /// role until the stored table is read back or saved again.
@@ -3522,7 +3533,7 @@ struct Pending {
     slot: Option<PreAuthSlot>,
     /// A direct QUIC path's expected peer and grant.
     expect: Option<QuicExpect>,
-    cmd_tx: mpsc::UnboundedSender<Cmd>,
+    cmd_tx: CmdSender,
     /// Told how the registration went.
     registered: oneshot::Sender<Result<(), NetError>>,
     /// The peer's `HELLO` is due by then (the join-proof wait), on the

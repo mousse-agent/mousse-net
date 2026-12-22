@@ -60,6 +60,16 @@ pub fn device(standin: &PlusStandIn, kind: AccountKind) -> Device {
     )
 }
 
+/// [`device`], for a device whose identity key is `identity`.
+pub fn device_with_key(standin: &PlusStandIn, kind: AccountKind, identity: SoftwareKey) -> Device {
+    link(
+        standin,
+        kind,
+        identity,
+        AgreementKey::generate(&mut os_rng()),
+    )
+}
+
 /// The same device, unlinked and linked again with the same keys: a new
 /// endpoint, so a new membership incarnation.
 pub fn relink(standin: &PlusStandIn, old: &Device) -> Device {

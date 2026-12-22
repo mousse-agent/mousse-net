@@ -659,11 +659,11 @@ impl StreamTx {
 pub struct StreamReader {
     id: StreamId,
     rx: Arc<RxQueue>,
-    cmd: mpsc::UnboundedSender<Cmd>,
+    /// With the connection's liveness: once this side closed it, nothing
+    /// more is read ([`Liveness::silence`]).
+    cmd: CmdSender,
     ended: Option<Result<(), NetError>>,
     closing: watch::Receiver<bool>,
-    /// The connection's: once this side closed it, nothing more is read.
-    liveness: Arc<Liveness>,
     _permit: Arc<StreamPermit>,
     reset: watch::Receiver<Option<ErrorCode>>,
 }
@@ -681,7 +681,8 @@ impl Drop for StreamReader {
 impl StreamReader {
     /// The next bytes. `Ok(None)` after the peer finished the stream. A reset
     /// or a closed connection is an error. Reading returns credit to the
-    /// peer.
+    /// peer. Once this side closed the connection, bytes that wait here are
+    /// not given any more, also not to a read that was waiting already.
     pub async fn read(&mut self) -> Result<Option<Vec<u8>>, NetError> {
         if let Some(end) = &self.ended {
             return match end {
@@ -689,13 +690,14 @@ impl StreamReader {
                 Err(e) => Err(clone_err(e)),
             };
         }
-        if let Some(code) = self.liveness.cut_code() {
-            let end = NetError::Closed(CloseReason::Local(code));
-            self.ended = Some(Err(clone_err(&end)));
-            return Err(end);
-        }
         let result = loop {
             {
+                // Looked at on every wake, and held while bytes are taken:
+                // a read that waited since before the close takes none.
+                let silenced = self.cmd.liveness.silenced();
+                if let Some(code) = *silenced {
+                    break Err(NetError::Closed(CloseReason::Local(code)));
+                }
                 let mut st = self.rx.lock();
                 if let Some(bytes) = st.chunks.pop_front() {
                     drop(st);
@@ -730,11 +732,14 @@ impl StreamReader {
     /// first `max` queued bytes at most. `false` if the stream ended (or was
     /// read to its end) first.
     pub async fn wait_queued(&self, max: usize, complete: impl Fn(&[u8]) -> bool) -> bool {
-        if self.ended.is_some() || self.liveness.cut_code().is_some() {
+        if self.ended.is_some() {
             return false;
         }
         let mut seen = Vec::new();
         loop {
+            if self.cmd.liveness.silenced().is_some() {
+                return false;
+            }
             {
                 let st = self.rx.lock();
                 seen.clear();
@@ -762,7 +767,8 @@ impl StreamReader {
     /// `None` (and nothing taken) unless that many are queued. Returns the
     /// credit for them, as [`StreamReader::read`] does.
     pub fn take_queued(&mut self, n: usize) -> Option<Vec<u8>> {
-        if self.ended.is_some() || self.liveness.cut_code().is_some() {
+        let silenced = self.cmd.liveness.silenced();
+        if self.ended.is_some() || silenced.is_some() {
             return None;
         }
         let mut st = self.rx.lock();
@@ -832,7 +838,7 @@ fn clone_err(e: &NetError) -> NetError {
 pub struct StreamWriter {
     id: StreamId,
     rx: Arc<RxQueue>,
-    cmd: mpsc::UnboundedSender<Cmd>,
+    cmd: CmdSender,
     closing: watch::Receiver<bool>,
 }
 
@@ -918,25 +924,41 @@ impl MuxStream {
 #[derive(Debug, Default)]
 struct Liveness {
     closing: AtomicBool,
-    /// This side asked to close ([`Connection::close`]): from then on no
-    /// stream is given or reads another byte, and the driver sends nothing
-    /// but the close.
+    /// This side asked to close ([`Connection::close`]): from then on the
+    /// driver gives no stream another byte and sends nothing but the close.
     cut: AtomicBool,
     /// Held to mark, by a [`LivePermit`], and by the driver while it hands
     /// bytes to a stream or a frame to the writer. Holds the code of the
     /// close this side asked for.
     gate: Mutex<Option<ErrorCode>>,
+    /// The code this side closes with, whichever part of it decided to
+    /// ([`Liveness::silence`]). A reader holds it while it takes bytes. The
+    /// last lock taken with any other, and never held while waiting.
+    silenced: Mutex<Option<ErrorCode>>,
 }
 
 impl Liveness {
+    /// This side closes the connection with `code`: once this returns, no
+    /// stream gives its reader another byte. The first code counts. Unlike
+    /// [`Liveness::mark_close`] it waits for no [`LivePermit`] and leaves
+    /// what still goes out alone (a message that comes before the close).
+    fn silence(&self, code: ErrorCode) {
+        self.silenced().get_or_insert(code);
+    }
+
+    fn silenced(&self) -> MutexGuard<'_, Option<ErrorCode>> {
+        self.silenced.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Mark closing, once every permit held now is dropped.
     fn mark(&self) {
         self.mark_with(None);
     }
 
     /// Mark closing because this side closes with `code`: once this
-    /// returns, the driver delivers nothing more to any stream, no stream
-    /// reads anything more, and the writer is handed only the close.
+    /// returns, the driver delivers nothing more to any stream and the
+    /// writer is handed only the close. What a stream holds already stops
+    /// with [`Liveness::silence`].
     fn mark_close(&self, code: ErrorCode) {
         self.mark_with(Some(code));
     }
@@ -1004,16 +1026,15 @@ pub struct Connection {
     kx_group: String,
     conn_id: ConnId,
     deadline: UnixTime,
-    cmd: mpsc::UnboundedSender<Cmd>,
+    /// With the liveness that [`Connection::close`] marks at once, and the
+    /// driver when the connection starts to close for any reason.
+    cmd: CmdSender,
     status: watch::Receiver<ConnStatus>,
     incoming: tokio::sync::Mutex<mpsc::UnboundedReceiver<MuxStream>>,
     /// The minor version both sides agreed, once the peer's `HELLO` came.
     minor: watch::Receiver<Option<u64>>,
     /// The peer's first `HELLO` and the caller's granted role.
     peer_handshake: Arc<PeerHandshake>,
-    /// Set by [`Connection::close`] at once and by the driver when the
-    /// connection starts to close for any reason.
-    shutting: Arc<Liveness>,
     /// A direct QUIC path's counters, read synchronously (boxed: most
     /// connections have none).
     probe: Option<Box<PathProbe>>,
@@ -1277,10 +1298,11 @@ impl Connection {
         let _ = self.cmd.send(Cmd::ProbeAfterChange(within));
     }
 
-    /// Close with `code`. [`Connection::is_closing`] is true from now on.
-    /// Waits for a [`LivePermit`] held elsewhere to be dropped.
+    /// Close with `code`. [`Connection::is_closing`] is true from now on,
+    /// and no stream gives its reader another byte. Waits for a
+    /// [`LivePermit`] held elsewhere to be dropped.
     pub fn close(&self, code: ErrorCode) {
-        self.shutting.mark_close(code);
+        self.cmd.liveness.mark_close(code);
         let _ = self.cmd.send(Cmd::Close(code));
     }
 
@@ -1288,7 +1310,7 @@ impl Connection {
     /// time: like [`Connection::close`] with `IDLE_TIMEOUT`, but it ends
     /// with [`CloseReason::Unresponsive`].
     pub fn close_unresponsive(&self) {
-        self.shutting.mark();
+        self.cmd.liveness.mark();
         let _ = self.cmd.send(Cmd::CloseUnresponsive);
     }
 
@@ -1299,7 +1321,16 @@ impl Connection {
     /// [`ConnStatus::Closed`] only once the driver is done, this is true
     /// for the whole of the shutdown.
     pub fn is_closing(&self) -> bool {
-        self.shutting.is_set() || matches!(*self.status.borrow(), ConnStatus::Closed(_))
+        self.cmd.liveness.is_set() || matches!(*self.status.borrow(), ConnStatus::Closed(_))
+    }
+
+    /// The code this side closed the connection with, once it did, before
+    /// the driver has shut it down: [`Connection::close`], or the host
+    /// closing it (the grant was removed, its way taken away, a pause), or
+    /// the driver's own reasons. From then on no stream gives its reader
+    /// another byte. `None` when the peer closed or the pipe broke first.
+    pub fn closed_here(&self) -> Option<ErrorCode> {
+        *self.cmd.liveness.silenced()
     }
 
     /// A permit that holds off [`Connection::is_closing`] while it is
@@ -1308,7 +1339,8 @@ impl Connection {
     /// commits under it.
     pub fn live_permit(&self) -> Option<LivePermit<'_>> {
         let gate = self
-            .shutting
+            .cmd
+            .liveness
             .gate
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -1353,8 +1385,33 @@ pub(crate) struct Start<P: Pipe> {
 
 /// A command sender for a driver that is about to start. The host registers
 /// it before the driver runs, so pairing actions can reach the connection.
-pub(crate) fn channel() -> (mpsc::UnboundedSender<Cmd>, mpsc::UnboundedReceiver<Cmd>) {
-    mpsc::unbounded_channel()
+pub(crate) fn channel() -> (CmdSender, mpsc::UnboundedReceiver<Cmd>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let liveness = Arc::new(Liveness::default());
+    (CmdSender { tx, liveness }, rx)
+}
+
+/// Sends a driver its commands. A close takes effect on this side when it
+/// is sent, not when the driver gets to it: once [`CmdSender::send`]
+/// returned, no stream of the connection gives its reader another byte.
+#[derive(Clone)]
+pub(crate) struct CmdSender {
+    tx: mpsc::UnboundedSender<Cmd>,
+    liveness: Arc<Liveness>,
+}
+
+impl CmdSender {
+    pub(crate) fn send(&self, cmd: Cmd) -> Result<(), ()> {
+        match &cmd {
+            Cmd::Close(code)
+            | Cmd::Apply(Outbox {
+                close: Some(code), ..
+            }) => self.liveness.silence(*code),
+            Cmd::CloseUnresponsive => self.liveness.silence(ErrorCode::IdleTimeout),
+            _ => {}
+        }
+        self.tx.send(cmd).map_err(drop)
+    }
 }
 
 /// The mux limits of a connection admitted by `streams`: `MAX_PEER_STREAMS`
@@ -1409,7 +1466,7 @@ fn quic_pong_wait_ms(limits: &Limits) -> u64 {
 pub(crate) fn spawn<P: Pipe>(
     start: Start<P>,
     role: Box<dyn Role>,
-    cmd_tx: mpsc::UnboundedSender<Cmd>,
+    cmd_tx: CmdSender,
     cmd_rx: mpsc::UnboundedReceiver<Cmd>,
 ) -> Connection {
     let (status_tx, status_rx) = watch::channel(ConnStatus::Pending);
@@ -1417,7 +1474,7 @@ pub(crate) fn spawn<P: Pipe>(
     let (accept_tx, accept_rx) = mpsc::unbounded_channel();
     let (minor, minor_rx) = watch::channel(None);
     let peer_handshake = Arc::new(PeerHandshake::default());
-    let shutting = Arc::new(Liveness::default());
+    let shutting = cmd_tx.liveness.clone();
     let connection = Connection {
         id: start.conn,
         peer: start.peer,
@@ -1429,7 +1486,6 @@ pub(crate) fn spawn<P: Pipe>(
         incoming: tokio::sync::Mutex::new(accept_rx),
         minor: minor_rx,
         peer_handshake: peer_handshake.clone(),
-        shutting: shutting.clone(),
         probe: start.probe.clone().map(Box::new),
     };
     let now = start.clock.mono();
@@ -1489,7 +1545,7 @@ struct Driver {
     clock: Arc<dyn Clock>,
     deadline: Deadline,
     role: Box<dyn Role>,
-    cmd_tx: mpsc::UnboundedSender<Cmd>,
+    cmd_tx: CmdSender,
     status: watch::Sender<ConnStatus>,
     closing: watch::Sender<bool>,
     /// The handle's view of closing ([`Connection::is_closing`]).
@@ -1940,6 +1996,13 @@ impl Driver {
     }
 
     fn mark_closing(&self) {
+        match &self.reason {
+            Some(CloseReason::Local(code)) => self.shutting.silence(*code),
+            Some(CloseReason::Unresponsive) => self.shutting.silence(ErrorCode::IdleTimeout),
+            // The peer closed or the pipe broke: what arrived before can
+            // still be read.
+            Some(CloseReason::Peer(_) | CloseReason::PipeClosed | CloseReason::Io(_)) | None => {}
+        }
         self.shutting.mark();
         self.closing
             .send_if_modified(|closing| !std::mem::replace(closing, true));
@@ -2218,7 +2281,6 @@ impl Driver {
                 cmd: self.cmd_tx.clone(),
                 ended: None,
                 closing: self.closing.subscribe(),
-                liveness: self.shutting.clone(),
                 _permit: permit,
                 reset: reset_rx,
             },
@@ -3317,6 +3379,99 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// A stream this side opened, on which the peer sent bytes that wait
+    /// for the reader.
+    async fn with_bytes_waiting() -> (Connection, Peer, MuxStream) {
+        let (conn, mut peer, _valve, _clock) = connected(3_600).await;
+        let stream = answered(&conn, &mut peer).await;
+        peer.mux.send(stream.id(), b"late").unwrap();
+        peer.flush().await;
+        queued(&stream.reader.rx).await;
+        (conn, peer, stream)
+    }
+
+    /// A stream this side opened, once the peer knows it.
+    async fn answered(conn: &Connection, peer: &mut Peer) -> MuxStream {
+        let stream = conn
+            .open_stream(PriorityClass::Interactive, "terminal")
+            .await
+            .unwrap();
+        stream.writer.write(b"open").await.unwrap();
+        let open = peer.read_until(|f| matches!(f, Frame::Data { .. }));
+        assert!(within("the open", open).await);
+        stream
+    }
+
+    /// Once the driver put bytes in `rx`. It runs only while this waits.
+    async fn queued(rx: &RxQueue) {
+        within("the bytes", async {
+            while rx.lock().chunks.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+    }
+
+    fn assert_closed(read: Result<Option<Vec<u8>>, NetError>, want: ErrorCode) {
+        assert!(
+            matches!(&read, Err(NetError::Closed(CloseReason::Local(code))) if *code == want),
+            "{read:?}"
+        );
+    }
+
+    /// A read waits, bytes come in for it, and this side closes before the
+    /// read wakes: it ends with the close and gives none of them.
+    #[tokio::test]
+    async fn a_read_already_waiting_at_a_close_gives_nothing() {
+        let (conn, mut peer, _valve, _clock) = connected(3_600).await;
+        let mut stream = answered(&conn, &mut peer).await;
+        let (id, rx) = (stream.id(), stream.reader.rx.clone());
+        let mut read = Box::pin(stream.reader.read());
+        let first =
+            std::future::poll_fn(|cx| Poll::Ready(std::future::Future::poll(read.as_mut(), cx)))
+                .await;
+        assert!(first.is_pending(), "{first:?}");
+        peer.mux.send(id, b"late").unwrap();
+        peer.flush().await;
+        queued(&rx).await;
+        conn.close(ErrorCode::Cancelled);
+        assert_closed(within("the read", read).await, ErrorCode::Cancelled);
+    }
+
+    /// The host closes a connection through its driver's commands (a grant
+    /// removed, a way taken away). That stops the streams when the command
+    /// is sent, not when the driver gets to it.
+    #[tokio::test]
+    async fn a_close_command_silences_the_streams_before_the_driver_runs() {
+        let (conn, _peer, mut stream) = with_bytes_waiting().await;
+        assert_eq!(conn.closed_here(), None);
+        let _ = conn.cmd.send(Cmd::Close(ErrorCode::GrantRevoked));
+        assert_eq!(conn.closed_here(), Some(ErrorCode::GrantRevoked));
+        assert_eq!(stream.reader.take_queued(4), None);
+        assert!(!stream.reader.wait_queued(4, |_| true).await);
+        assert_closed(stream.reader.read().await, ErrorCode::GrantRevoked);
+    }
+
+    /// The peer closed first, so the connection was closing already: bytes
+    /// that came before are still read, until this side closes it too.
+    #[tokio::test]
+    async fn a_close_after_the_peers_goaway_still_silences_the_streams() {
+        let (conn, mut peer, mut stream) = with_bytes_waiting().await;
+        peer.mux.send(stream.id(), b"r").unwrap();
+        peer.mux.close(ErrorCode::Cancelled);
+        peer.flush().await;
+        within("the GOAWAY", async {
+            while !conn.is_closing() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert_eq!(conn.closed_here(), None);
+        assert_eq!(stream.reader.take_queued(1).as_deref(), Some(&b"l"[..]));
+        conn.close(ErrorCode::GrantRevoked);
+        assert_closed(stream.reader.read().await, ErrorCode::GrantRevoked);
     }
 
     /// A close waits for a live permit held elsewhere: until the permit

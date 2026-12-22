@@ -101,7 +101,9 @@ use tokio::time::Instant;
 use crate::admission::StreamAdmission;
 use crate::certs::CertManager;
 use crate::clock::Clock;
-use crate::conn::{self, CloseReason, Cmd, ConnStatus, Connection, Outbox, Role as ConnRole};
+use crate::conn::{
+    self, CloseReason, Cmd, CmdSender, ConnStatus, Connection, Outbox, Role as ConnRole,
+};
 use crate::error::NetError;
 use crate::limits::{ms, IoLimits, Limits};
 use crate::pipe::{
@@ -278,7 +280,7 @@ pub enum PathEvent {
 #[derive(Default)]
 struct Paths {
     sessions: HashMap<IdentityPublicKey, PeerSession>,
-    conns: HashMap<ConnectionId, mpsc::UnboundedSender<Cmd>>,
+    conns: HashMap<ConnectionId, CmdSender>,
     /// Where each pinned host was last reached, best first, with the
     /// generation of its routes when they were kept.
     routes: HashMap<IdentityPublicKey, (u64, Vec<LocalRoute>)>,
