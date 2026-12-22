@@ -75,8 +75,8 @@ pub use direct_records::{
 pub use endpoint::{Endpoint, PortChoice};
 pub use error::NetError;
 pub use host::{
-    AppliedRemoval, ApprovalRequest, ConnectedGrantError, DirectEvent, DirectInvite, Host,
-    HostConfig, HostEvent, Refusal, RemovedGrant, RoleEditError, RoleEditing,
+    AppliedRemoval, ApprovalRequest, ConnectedGrantError, DeviceLinks, DirectEvent, DirectInvite,
+    Host, HostConfig, HostEvent, Refusal, RemovedGrant, RoleEditError, RoleEditing,
 };
 pub use limits::Limits;
 pub use preauth::{ListenerKind, PreAuthSlot, PreAuthStats};

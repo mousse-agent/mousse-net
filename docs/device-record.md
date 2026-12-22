@@ -60,6 +60,13 @@ then tell it.
 - **Hearing.** The device drops its own half and says `peer.ended {by:
   "device"}`. The word ends the pairing that was there when the connection
   came up or the call began, and no later one.
+- **What a device is told when it calls.** Only one whose pairing ended
+  here hears `NOT_PAIRED`, or `SIGNED_OUT` when the Mousse ID linked the two
+  and this computer signed out. A blocked device and one never known here
+  hear `NOT_AUTHORIZED`. A device called back in, or one this computer is
+  pairing with at the moment, hears neither. The record keeps this in
+  `pairing_over` and `account_over`, two flags next to its floors, for as
+  long as the record is there; a new pairing clears them.
 - **One direction off is not an end.** While either side still pairs the
   two, the refusal is `NOT_AUTHORIZED` and both keep the other half.
 - A device refused with `NOT_PAIRED` is taken as told. The tombstone keeps
@@ -213,9 +220,12 @@ Unknown fields are `bad_request`. The app-channel protocol is 1.4.
 
 `peer.routes.changed {identity}` says to read the device again: a route, the
 ways, the SSH route, `dial_state`, `last_error`, a round trip or `active`
-changed. `peer.ended {identity, name, by}` says that a pairing ended on both
-sides: `by` is `here` once the device this computer ended it with knows, and
-`device` when the device ended it.
+changed. `peer.ended {identity, name, by, why?}` says that a pairing ended on
+both sides: `by` is `here` once the device this computer ended it with knows,
+and `device` when the device ended it. Then `why` is `not_paired` (removed
+there) or `signed_out` (that computer left the Mousse ID, too). The entry is
+gone by then. A `dial` that finds it out fails with the same `why`, and there
+is no `dial.failed` for it.
 
 `peer.replace` is for a computer that lost its keys and paired again. In
 one write under the lock, the old identity gets its unpair and the new one
@@ -270,5 +280,12 @@ its own profile and sockets, restart both part way and read what both list.
 | `late-removal-takes-new-grant` | A removal that finishes late takes the new pairing along. |
 | `dials-over-pairing` | A call to the device takes the place of the pairing under way. |
 | `end-closes-pairing` | A device that hears of the end while the two pair again closes the new pairing with the old one. |
+| `removed-not-kept` | Nothing is kept to say that a pairing ended, so a removed device only hears that it may not come in. |
+| `blocked-reads-removed` | A blocked device is told that it was removed. |
+| `unknown-reads-removed` | A device never known here is told that it was removed. |
+| `removed-reads-signed-out` | On a computer with no Mousse ID, a removal reads as a sign-out. |
+| `removed-despite-grant` | A device is told that it was removed while it has a grant the records do not name yet. |
+| `removed-while-paused` | A paused computer tells devices that they were removed. |
+| `removed-while-pairing` | A device that calls while the two pair again is told that it was removed. |
 | `device-route-stays` | An address the device no longer names stays. |
 | `device-undoes-removal` | An address the owner removed comes back because the device names it. |

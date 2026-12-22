@@ -378,18 +378,13 @@ impl ConnectionGate {
         }
     }
 
-    /// What links the peer to this device now: `Some` when nothing does
-    /// (`NOT_PAIRED`, or `SIGNED_OUT` while this device is on no account),
-    /// which is then what a refused peer is told; `None` leaves
-    /// `NOT_AUTHORIZED`. Call it when the connection registers and right
-    /// before [`ConnectionGate::check`] or [`ConnectionGate::on_timeout`].
+    /// What a peer whose link with this device ended is told if it is
+    /// refused (`NOT_PAIRED` or `SIGNED_OUT`); `None` leaves
+    /// `NOT_AUTHORIZED`, which a peer refused at the door, a denied one,
+    /// always hears. Call it when the connection registers and right before
+    /// [`ConnectionGate::check`] or [`ConnectionGate::on_timeout`].
     pub fn set_unlinked(&mut self, code: Option<ErrorCode>) {
         self.unlinked = code;
-        if let (GateState::Closed(told @ ErrorCode::NotAuthorized), Some(code)) =
-            (&mut self.state, code)
-        {
-            *told = code;
-        }
     }
 
     /// For a connection that opened as an account phone waiting for Allow
@@ -1112,9 +1107,8 @@ mod tests {
         );
     }
 
-    /// A device nothing links to this one any more hears so instead of
-    /// "not authorized": at once when it is refused at the door, and in
-    /// place of any later refusal.
+    /// A device whose link with this one ended hears so instead of "not
+    /// authorized". A denied one never does.
     #[test]
     fn a_device_nothing_links_hears_that() {
         let open = |grants: &mut GrantTable, arrival| {
@@ -1124,7 +1118,7 @@ mod tests {
         denied.deny(id(1), NOW);
         let mut gate = open(&mut denied, Arrival::on(Way::Lan));
         gate.set_unlinked(Some(ErrorCode::NotPaired));
-        assert_eq!(gate.state(), &GateState::Closed(ErrorCode::NotPaired));
+        assert_eq!(gate.state(), &GateState::Closed(ErrorCode::NotAuthorized));
 
         for (unlinked, told) in [
             (Some(ErrorCode::NotPaired), ErrorCode::NotPaired),

@@ -847,6 +847,9 @@ pub enum DialError {
     NoPeer(String),
     Paused,
     Failed(Failure),
+    /// The device said that nothing links the two any more, and its entry
+    /// is gone (`peer.ended`).
+    Over(Failure),
     /// The device was paired again meanwhile: how this dial ended is about
     /// the pairing before.
     Stale,
@@ -1445,11 +1448,14 @@ fn dial_ended(
         }
         // Must-fail control (tests only): this side keeps its half.
         if !cfg!(mousse_control = "end-not-heard") {
-            ending::heard(shared, pin, (record.peer_gen, record.grant));
+            ending::heard(shared, pin, (record.peer_gen, record.grant), code);
         }
     }
     let now = match find_peer(shared, pin) {
         Ok(now) => now,
+        Err(_) if ending::over(e).is_some() => {
+            return DialError::Over(Failure::of(e, DialEnd::Refused));
+        }
         Err(gone) => return gone,
     };
     // Must-fail control (tests only): the refusal of an earlier pairing
@@ -1623,7 +1629,9 @@ pub async fn dial_op(shared: Arc<Shared>, id: Value, identity: String) {
                 Ok(d) => json!({"re": id, "conn": d.conn, "already": d.already}),
                 Err(DialError::NoPeer(why)) => error(&id, "no_peer", why),
                 Err(DialError::Paused) => super::pairing::paused(&shared, &id),
-                Err(DialError::Failed(f) | DialError::Same(f)) => dial_failed(&id, &f),
+                Err(DialError::Failed(f) | DialError::Same(f) | DialError::Over(f)) => {
+                    dial_failed(&id, &f)
+                }
                 Err(DialError::Stale) => {
                     error(&id, "stale_route", "the device was paired again meanwhile")
                 }

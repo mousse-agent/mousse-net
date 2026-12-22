@@ -99,13 +99,17 @@ id = "device-record.ended"
 title = "Two real helpers, both restarted part way, and what both list at the end: a device removed on one side is gone on both, at once or when the two next meet, and pairs again at once as one entry; a word about an earlier pairing does not end a new one; one direction off leaves the other; a block from before is lifted by a new pairing; a crash while the end is told, or a removal that finishes late, leaves nothing half; a call that is out does not take the place of a pairing; an address a device names is used until it names it no more"
 plan = "docs/device-record.md"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
-min_tests = 13
+min_tests = 17
 local = [
   { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_ended", "--no-fail-fast"] },
   { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_ended", "--no-fail-fast"] },
   { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_ended", "--no-fail-fast"] },
 ]
 control = [
+  { name = "removed-not-kept", breaks = "nothing is kept to say that a pairing ended, so a removed device only hears that it may not come in", env = { RUSTFLAGS = '--cfg mousse_control="removed-not-kept"' } },
+  { name = "blocked-reads-removed", breaks = "a blocked device is told that it was removed", env = { RUSTFLAGS = '--cfg mousse_control="blocked-reads-removed"' } },
+  { name = "unknown-reads-removed", breaks = "a device never known here is told that it was removed", env = { RUSTFLAGS = '--cfg mousse_control="unknown-reads-removed"' } },
+  { name = "removed-while-pairing", breaks = "a device that calls while the two pair again is told that it was removed", env = { RUSTFLAGS = '--cfg mousse_control="removed-while-pairing"' } },
   { name = "end-not-told", breaks = "a removed device is told only that it is not let in, and keeps its side", env = { RUSTFLAGS = '--cfg mousse_control="end-not-told"' } },
   { name = "end-not-heard", breaks = "a device told that the pairing ended keeps its side", env = { RUSTFLAGS = '--cfg mousse_control="end-not-heard"' } },
   { name = "end-not-kept", breaks = "what is still to be told of an ended pairing is forgotten", env = { RUSTFLAGS = '--cfg mousse_control="end-not-kept"' } },
@@ -145,4 +149,21 @@ local = [
 ]
 control = [
   { name = "ended-caller-unlisted", breaks = "a removed device away from home never hears of it, because the relay no longer lets it through", env = { RUSTFLAGS = '--cfg mousse_control="ended-caller-unlisted"' } },
+]
+
+[[check]]
+id = "device-record.ended-answer"
+title = "What a refused device is told: that its pairing ended only when it did, never while a grant or a pairing links it, never when it is blocked or was never known, nor by a paused computer; a sign-out reads as one only where the Mousse ID linked the two"
+plan = "spec/wire.md §8"
+targets = ["windows-x64", "macos-arm64", "linux-x64"]
+min_tests = 1
+local = [
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "--lib", "only_a_device_whose_link_ended", "--no-fail-fast"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-net-io", "--lib", "only_a_device_whose_link_ended", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "--lib", "only_a_device_whose_link_ended", "--no-fail-fast"] },
+]
+control = [
+  { name = "removed-reads-signed-out", breaks = "on a computer with no Mousse ID, a removal reads as a sign-out", env = { RUSTFLAGS = '--cfg mousse_control="removed-reads-signed-out"' } },
+  { name = "removed-despite-grant", breaks = "a device is told that it was removed while it has a grant the records do not name yet", env = { RUSTFLAGS = '--cfg mousse_control="removed-despite-grant"' } },
+  { name = "removed-while-paused", breaks = "a paused computer tells devices that they were removed", env = { RUSTFLAGS = '--cfg mousse_control="removed-while-paused"' } },
 ]

@@ -924,6 +924,13 @@ pub fn grant_row(a: &mut App, identity: &str) -> Value {
         .unwrap_or_else(|| panic!("no grant of {identity}: {list}"))
 }
 
+/// `dial` found that the other side removed this computer: this very call
+/// was told so, or one of its own accord before it, and the entry is gone.
+pub fn assert_removed(reply: &Value) {
+    let told = reply["error"] == "no_peer" || reply["why"] == "not_paired";
+    assert!(told, "{reply}");
+}
+
 /// `app` uses `ways` with the device `identity`, both ways round
 /// (`peer.set_ways`).
 pub fn set_ways(app: &mut App, identity: &str, ways: &[&str]) -> Value {

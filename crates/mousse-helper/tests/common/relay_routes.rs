@@ -207,7 +207,7 @@ pub fn app_cases_run_over_a_relay_route_with_bulk_on_its_own_connection_and_remo
     // C is not let through again: it is told that nothing pairs the two.
     c.event("peer.ended", |m| m["identity"] == a.identity.as_str());
     let again = c.request("dial", json!({"identity": a.identity}));
-    assert_eq!(again["error"], "no_peer", "{again}");
+    assert_removed(&again);
     b.assert_clean();
     a.assert_clean();
 }

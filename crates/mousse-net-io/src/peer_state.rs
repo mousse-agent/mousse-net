@@ -368,6 +368,15 @@ pub struct PeerStateRecord {
     /// The pairing ended here, and the device may not know it yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<EndedLink>,
+    /// Its pairing with this computer ended, and there was none since: what
+    /// it is told when it calls ([`Host::set_links`](crate::Host::set_links)).
+    /// Stays with the floors, for a device that comes back much later.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pairing_over: bool,
+    /// The account linked it to this computer and does no longer, and the
+    /// two were not paired since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_over: bool,
     /// It was blocked when this computer paired with it again: the block at
     /// the host goes ([`PeerStateLock::block_lifted`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -403,6 +412,8 @@ impl PeerStateRecord {
             applied_ops: Vec::new(),
             unpair_intent: None,
             ended: None,
+            pairing_over: false,
+            account_over: false,
             lift_block: false,
         }
     }
@@ -579,23 +590,48 @@ impl PeerStateRecord {
         }
         self.grant = Some(grant);
         self.ended = None;
+        self.nothing_over();
         self.policy_gen = self.policy_gen.saturating_add(1);
+    }
+
+    /// The two are paired from now on: no earlier end counts any more.
+    fn nothing_over(&mut self) {
+        self.pairing_over = false;
+        self.account_over = false;
+    }
+
+    /// Whether the device is told, when it calls and nothing links the two,
+    /// that its pairing with this computer ended. Also while the removal is
+    /// being finished; not for a removal that blocks it.
+    pub fn is_pairing_over(&self) -> bool {
+        // Must-fail control (tests only): nothing is kept to say so.
+        if cfg!(mousse_control = "removed-not-kept") {
+            return false;
+        }
+        match &self.unpair_intent {
+            Some(intent) => !intent.block && (self.is_paired() || self.pairing_over),
+            None => !self.is_linked() && self.pairing_over,
+        }
     }
 
     /// The account links the device from now on. Its list stays as it is.
     fn add_account(&mut self) {
         self.account = true;
+        self.account_over = false;
         self.policy_gen = self.policy_gen.saturating_add(1);
     }
 
     /// The account links the device no longer.
     fn drop_account(&mut self) {
+        self.account_over |= self.account;
         self.account = false;
         self.policy_gen = self.policy_gen.saturating_add(1);
     }
 
     fn strip_to_tombstone(&mut self, block: bool) {
         self.peer_gen = self.peer_gen.saturating_add(1);
+        self.pairing_over |= self.is_paired();
+        self.account_over |= self.account;
         self.paired = false;
         self.grant = None;
         self.account = false;
@@ -619,6 +655,7 @@ impl PeerStateRecord {
     /// routes, ways and floors are kept.
     fn drop_local_only(&mut self) {
         self.peer_gen = self.peer_gen.saturating_add(1);
+        self.pairing_over |= self.is_paired();
         self.paired = false;
         self.grant = None;
         self.role = None;
@@ -640,6 +677,8 @@ impl PeerStateRecord {
         if grant.is_some() || account {
             (self.grant, self.account, self.name) = (grant, account, name);
             self.ways = ways;
+            self.pairing_over &= grant.is_none();
+            self.account_over &= !account;
         }
     }
 }
@@ -1070,6 +1109,7 @@ impl PeerStateStore {
         // computer starts to dial it.
         if !record.paired && !record.account {
             record.paired = true;
+            record.nothing_over();
             record.paired_at = Some(req.now);
         }
         record.applied_ops.push(AppliedOp {
@@ -1736,6 +1776,7 @@ impl PeerStateLock<'_> {
         record.peer_gen = record.peer_gen.saturating_add(1);
         record.pairing_number = Some(pairing.number);
         record.paired = true;
+        record.nothing_over();
         record.name = Some(pairing.name.clone());
         record.role = Some(pairing.role.clone());
         record.paired_at = Some(pairing.at);
@@ -2055,6 +2096,7 @@ impl PeerStateLock<'_> {
                 record.drop_account();
             }
             if was_paired && !record.is_paired() {
+                record.pairing_over = true;
                 record.note_ended(had, sources.now);
             }
             // Must-fail control (tests only): a record nothing links any

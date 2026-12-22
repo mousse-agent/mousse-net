@@ -159,7 +159,7 @@ fn an_unpaired_device_is_gone_and_pairs_again_at_once() {
     let grants = a.app.call("grants.list", json!({}));
     assert_eq!(grants["grants"], json!([]), "{grants}");
     let refused = b.app.request("dial", json!({"identity": a_id}));
-    assert_eq!(refused["error"], "no_peer", "{refused}");
+    assert_removed(&refused);
 
     pair_apps(&mut a.app, &mut b.app);
     pair_apps(&mut b.app, &mut a.app);
@@ -210,7 +210,7 @@ fn a_computer_with_new_keys_replaces_its_old_entry_in_one_step() {
         assert_eq!(row["paired"], true, "{point}: {row}");
         assert_eq!(new.only(&a_id)["paired"], true);
         let refused = old.app.request("dial", json!({"identity": a_id}));
-        assert_eq!(refused["error"], "no_peer", "{point}: {refused}");
+        assert_removed(&refused);
     }
 }
 
@@ -279,7 +279,7 @@ fn a_stop_anywhere_in_a_removal_is_finished_at_the_next_start() {
         let grants = a.app.call("grants.list", json!({}));
         assert_eq!(grants["grants"], json!([]), "{point}: {grants}");
         let refused = b.app.request("dial", json!({"identity": a_id}));
-        assert_eq!(refused["error"], "no_peer", "{point}: {refused}");
+        assert_removed(&refused);
         let dial = a.app.request("dial", json!({"identity": b_id}));
         assert_eq!(dial["error"], "no_peer", "{point}: {dial}");
         let kept = std::fs::read_to_string(a.end.dir.join("peers.json")).unwrap();

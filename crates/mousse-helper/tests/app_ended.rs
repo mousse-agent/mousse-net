@@ -132,8 +132,80 @@ fn a_device_this_computer_cannot_call_hears_it_when_it_calls() {
     until("B drops A", || lists_nothing(&mut b));
     let heard = b.app.event("peer.ended", |m| m["identity"] == a_id);
     assert_eq!(heard["by"], "device", "{heard}");
+    // Control `removed-not-kept`.
+    assert_eq!(heard["why"], "not_paired", "{heard}");
     until("A has nothing to tell", || still_to_tell(&mut a).is_empty());
     assert!(lists_nothing(&mut a));
+}
+
+/// Journey: a device was blocked while it was off, one way as every new
+/// pairing is, and this computer started again. The device hears only that
+/// it may not come in, keeps its entry, also after its own restart, and
+/// says so.
+#[test]
+fn a_blocked_device_does_not_hear_that_it_was_removed() {
+    let mut a = Computer::new("blkoff", "hostA");
+    let mut b = Computer::new("blkoff", "peerB");
+    pair_apps(&mut a.app, &mut b.app);
+    let (a_id, b_id) = (a.id(), b.id());
+    until("B calls A", || b.connected_to(&a_id));
+    b.app.kill();
+    let block = json!({"identity": b_id, "block": true});
+    a.app.call("peer.unpair", block);
+    a.restart();
+    for _ in 0..2 {
+        b.restart();
+        // Control `blocked-reads-removed`.
+        let failed = b.app.event("dial.failed", |m| m["identity"] == a_id);
+        assert_eq!(failed["why"], "not_authorized", "{failed}");
+        assert_eq!(b.only(&a_id)["paired"], true);
+        assert!(b.app.events("peer.ended").is_empty());
+    }
+}
+
+/// Journey: a device calls a computer that never knew it. It hears only
+/// that it may not come in, and keeps its entry.
+#[test]
+fn a_device_never_known_does_not_hear_that_it_was_removed() {
+    let mut a = Computer::new("unknown", "hostA");
+    let mut b = Computer::new("unknown", "peerB");
+    let a_id = a.id();
+    let add = json!({"identity": a_id, "name": "hostA", "routes": [a.route()]});
+    b.app.call("peer.add", add);
+    a.restart();
+    b.restart();
+    // Control `unknown-reads-removed`.
+    let failed = b.app.event("dial.failed", |m| m["identity"] == a_id);
+    assert_eq!(failed["why"], "not_authorized", "{failed}");
+    assert_eq!(b.only(&a_id)["paired"], true);
+    assert!(lists_nothing(&mut a));
+}
+
+/// Journey: a device was removed while it was off, and its owner let it in
+/// again before it came back. It just connects, and never hears of the end.
+#[test]
+fn a_device_let_in_again_before_it_is_back_just_connects() {
+    let mut a = Computer::new("again", "hostA");
+    let mut b = Computer::new("again", "peerB");
+    pair_apps(&mut a.app, &mut b.app);
+    let (a_id, b_id) = (a.id(), b.id());
+    until("B calls A", || b.connected_to(&a_id));
+    b.app.kill();
+    unpair(&mut a, &b_id);
+    a.restart();
+    let grant = json!({"identity": b_id, "name": "peerB"});
+    a.app.call("grant.add", grant);
+    for restarted in [false, true] {
+        if restarted {
+            a.restart();
+        }
+        b.restart();
+        until("B is connected to A", || b.connected_to(&a_id));
+        assert!(b.app.events("peer.ended").is_empty());
+        assert!(b.app.events("dial.failed").is_empty());
+        assert_eq!(b.only(&a_id)["paired"], true);
+        assert_eq!(a.only(&b_id)["blocked"], false);
+    }
 }
 
 /// Journey: a device was removed while it was off, and the two pair again
@@ -211,29 +283,26 @@ fn a_call_under_way_does_not_take_the_place_of_a_pairing() {
     }
 }
 
-/// Journey: a device was removed while it was off. It comes back, and hears
-/// of that only while the two are pairing again and its owner is being
-/// asked. The new pairing goes on over the same connection, and each lists
-/// the other, also after a restart of both. Control `end-closes-pairing`.
+/// Journey: a device was removed while it was off. It comes back, hears of
+/// that, and has not finished with it when the two pair again and its owner
+/// is asked. The new pairing goes on over the same connection, and each
+/// lists the other, also after a restart of both. Control
+/// `end-closes-pairing`.
 #[test]
 fn an_end_heard_while_pairing_again_leaves_the_pairing() {
     let (mut a, mut b) = pair("during");
     let (a_id, b_id) = (a.id(), b.id());
-    let gate = gate_to(&a.route());
-    set_routes(&mut b.app, &a_id, &[&gate.route]);
     b.app.kill();
     assert_eq!(unpair(&mut a, &b_id)["state"], "waiting");
     // A does not call by itself for the moment.
     a.restart_with(&[("MOUSSE_NET_END_RETRY_FIRST_MS", Path::new("60000"))]);
-    b.restart();
+    let held = b.app.dir.join("held");
+    let hook = format!("end-heard={}", held.display());
+    b.restart_with(&[("MOUSSE_HELPER_TEST_HOLD", Path::new(&hook))]);
+    until("B heard that A removed it", || held.exists());
 
-    let invite = b.app.call("invite.create", json!({"way": "lan"}));
-    let join = json!({"ticket": invite["uri"], "pinned": true});
-    let join = a.app.start("join", join);
-    let approval = b
-        .app
-        .event("approval", |m| m["invitation"] == invite["invitation"]);
-    gate.open();
+    let (join, approval) = ask_to_join(&mut a, &mut b);
+    std::fs::remove_file(&held).unwrap();
     b.app.event("peer.ended", |m| m["identity"] == a_id);
     let yes = json!({"request": approval["request"], "yes": true});
     b.app.call("approval.answer", yes);
@@ -244,6 +313,49 @@ fn an_end_heard_while_pairing_again_leaves_the_pairing() {
     a.restart();
     b.restart();
     one_entry_each(&mut a, &mut b);
+}
+
+/// Journey: a device was removed while it was off. Its first call back
+/// arrives while the owner is asked about pairing the two again: it is not
+/// told of the end, only to call again, and keeps its entry throughout.
+/// Control `removed-while-pairing`.
+#[test]
+fn a_call_that_arrives_while_pairing_again_hears_of_no_end() {
+    let (mut a, mut b) = pair("midway");
+    let (a_id, b_id) = (a.id(), b.id());
+    let gate = gate_to(&a.route());
+    set_routes(&mut b.app, &a_id, &[&gate.route]);
+    b.app.kill();
+    assert_eq!(unpair(&mut a, &b_id)["state"], "waiting");
+    a.restart_with(&[("MOUSSE_NET_END_RETRY_FIRST_MS", Path::new("60000"))]);
+    b.restart();
+
+    let (join, approval) = ask_to_join(&mut a, &mut b);
+    gate.open();
+    let failed = b.app.event("dial.failed", |m| m["identity"] == a_id);
+    assert_eq!(failed["why"], "internal_error", "{failed}");
+    assert!(failed["retry_ms"].is_u64(), "{failed}");
+    let yes = json!({"request": approval["request"], "yes": true});
+    b.app.call("approval.answer", yes);
+    let joined = a.app.reply(join);
+    assert!(joined.get("error").is_none(), "join: {joined}");
+    assert!(b.app.events("peer.ended").is_empty());
+    assert_eq!(b.only(&a_id)["identity"], a_id);
+    pair_apps(&mut a.app, &mut b.app);
+    one_entry_each(&mut a, &mut b);
+    a.restart();
+    b.restart();
+    one_entry_each(&mut a, &mut b);
+}
+
+/// `a` joins an invitation of `b`, whose owner is being asked: the join's
+/// request and the question.
+fn ask_to_join(a: &mut Computer, b: &mut Computer) -> (u64, Value) {
+    let invite = b.app.call("invite.create", json!({"way": "lan"}));
+    let join = json!({"ticket": invite["uri"], "pinned": true});
+    let join = a.app.start("join", join);
+    let asked = |m: &Value| m["invitation"] == invite["invitation"];
+    (join, b.app.event("approval", asked))
 }
 
 /// Journey: one computer stops letting the other in, and both start again.

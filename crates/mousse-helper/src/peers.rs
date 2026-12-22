@@ -23,7 +23,7 @@ use mousse_net_core::route_select::{Way, QUIC_ROUTE};
 use mousse_net_io::peer_state::{PeerStateError, PeerStateLock, PeerStateRecord, PeerStateStore};
 use mousse_net_io::punch::PeerBlock;
 use mousse_net_io::store::{hex, identity_from_hex};
-use mousse_net_io::Host;
+use mousse_net_io::{DeviceLinks, Host};
 
 use crate::applog;
 use crate::revoke::Removal;
@@ -166,15 +166,19 @@ impl Peers {
     fn mirror(&self, records: &[PeerStateRecord]) {
         let mut quic_off = HashMap::new();
         let mut limited = HashSet::new();
-        let (mut linked, mut ended) = (HashSet::new(), HashSet::new());
+        let mut links = DeviceLinks::default();
         for record in records {
             let Ok(pin) = identity_from_hex(&record.identity) else {
                 continue;
             };
             if record.is_listed() {
-                linked.insert(pin);
-            } else {
-                ended.insert(pin);
+                links.linked.insert(pin);
+            }
+            if record.is_pairing_over() {
+                links.pairing_over.insert(pin);
+            }
+            if record.account_over {
+                links.account_over.insert(pin);
             }
             let ways = record.enforced_ways();
             if ways.is_some() {
@@ -192,7 +196,7 @@ impl Peers {
                 self.host.set_peer_ways(&pin, None);
             }
         }
-        self.host.set_links(linked, ended);
+        self.host.set_links(links);
         if let Some(follow) = self.quic_off.get() {
             follow(quic_off);
         }

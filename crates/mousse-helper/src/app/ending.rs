@@ -399,6 +399,7 @@ pub(super) fn waiting(records: &[PeerStateRecord]) -> Vec<Value> {
 /// neither to say that the last pairing ended nor to keep a path to it.
 pub(super) async fn before_pairing(shared: &Arc<Shared>, pin: &IdentityPublicKey) -> Pairing {
     shared.keep.pairing(*pin);
+    shared.host.pairing_with(pin, true);
     let pairing = Pairing {
         shared: shared.clone(),
         pin: *pin,
@@ -429,6 +430,7 @@ pub(super) struct Pairing {
 
 impl Drop for Pairing {
     fn drop(&mut self) {
+        self.shared.host.pairing_with(&self.pin, false);
         self.shared.keep.pairing_over(self.pin);
         self.shared.ending.look();
     }
@@ -455,7 +457,12 @@ pub(super) type Seen = (u64, Option<u64>);
 /// The device `pin` ended the pairing `seen`: its record goes here too, and
 /// nobody is told. `true` once it is gone, or was before; `false` when it
 /// could not be written down, or the two paired again since `seen`.
-pub(super) fn heard(shared: &Arc<Shared>, pin: &IdentityPublicKey, seen: Seen) -> bool {
+pub(super) fn heard(
+    shared: &Arc<Shared>,
+    pin: &IdentityPublicKey,
+    seen: Seen,
+    code: ErrorCode,
+) -> bool {
     let identity = hex(pin.as_bytes());
     let before = shared.record(pin);
     let done = shared
@@ -484,6 +491,7 @@ pub(super) fn heard(shared: &Arc<Shared>, pin: &IdentityPublicKey, seen: Seen) -
         "identity": identity,
         "name": before.as_ref().map_or("", |r| r.shown_name()),
         "by": "device",
+        "why": code.name(),
     }));
     true
 }
@@ -505,7 +513,7 @@ pub(super) async fn serve(
     }
     // Must-fail control (tests only): it is answered, and nothing ends.
     let done = cfg!(mousse_control = "end-not-heard")
-        || seen.is_none_or(|seen| heard(&shared, &pin, seen));
+        || seen.is_none_or(|seen| heard(&shared, &pin, seen, ErrorCode::NotPaired));
     if !done {
         return writer.reset(ErrorCode::InternalError);
     }

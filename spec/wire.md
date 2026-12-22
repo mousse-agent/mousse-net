@@ -712,16 +712,26 @@ the TLS client and the **host** is the TLS server.
    - otherwise: wait for a `JOIN_PROOF`. If none arrives within **10 s**,
      close with `NOT_AUTHORIZED`.
 
-   **Not linked any more.** Where these close with `NOT_AUTHORIZED` and
-   nothing links the host to the peer, the host closes with `NOT_PAIRED`
-   instead, or with `SIGNED_OUT` while the host itself is on no account.
-   Something links the two while the host lists the peer as paired (a
-   pairing the host made, so it may still call the peer), holds a grant of
-   any kind for it, or has it waiting for Allow. A peer whose pairing with
-   the host ended, and that the host still remembers, is closed so at once
-   when no invitation is open. The peer then drops its own half of the
-   pairing (9.5, `mousse-ended`). `NOT_AUTHORIZED` says only that the peer
-   may not come in; it ends nothing.
+   **Not linked any more.** Where the wait ends with `NOT_AUTHORIZED`, a
+   peer whose link with the host ended is told so instead, and nothing
+   else changes for it:
+   - `SIGNED_OUT` when the account linked the two, no longer does, and the
+     host itself is on no account;
+   - else `NOT_PAIRED` when the two were paired and the host ended that,
+     or its last grant for the peer ran out.
+
+   With no invitation open the host does not wait, and closes so at once.
+   It says neither while anything links the two: it lists the peer as
+   paired (a pairing the host made, so it may still call the peer), holds a
+   grant of any kind for it, or has it waiting for Allow. A peer that is
+   denied, or that the host never was linked with, hears `NOT_AUTHORIZED`,
+   and so does everyone while the host has not read its records; a host
+   that is paused closes with `INTERNAL_ERROR`. So does one that is just
+   pairing with the peer as the joiner (10): the peer calls again. A new
+   pairing ends the answer. The host keeps it with its record of the peer,
+   across restarts and without a time limit. The peer then drops its own
+   half of the pairing (9.5, `mousse-ended`). `NOT_AUTHORIZED` says only
+   that the peer may not come in; it ends nothing.
 3. The host answers a `JOIN_PROOF` (10.3) with one `AUTHORIZED` or a close:
    - a valid join proof for an open invitation of another way than the
      connection's (10.8) closes it with `ROUTE_NOT_ALLOWED`, live or not;
@@ -2164,8 +2174,8 @@ Carried as uint16 in `RESET`, `GOAWAY` and `CODE_ABORT`. Values never change.
 | 17 | `INTERNAL_ERROR` | Internal failure on the sender, or an unknown code |
 | 18 | `AWAITING_APPROVAL` | Step 2: a client app on the host's Plus account that the owner has not allowed on this host yet (account trust, `docs/account-trust-design.md` §15) |
 | 19 | `ROUTE_NOT_ALLOWED` | Step 2 or pairing: the device's grant, or the invitation it pairs with, does not allow the way this connection came in on (section 7); or a ways edit took that way away. Only this route is refused: a caller skips it and tries its next route |
-| 20 | `NOT_PAIRED` | Step 2: nothing links the two any more (section 8). The peer drops its half of the pairing |
-| 21 | `SIGNED_OUT` | As `NOT_PAIRED`, and the sender is on no account any more: its membership of the account ended too |
+| 20 | `NOT_PAIRED` | Step 2: the two were paired and the host ended that (section 8). Never for a denied peer or one the host never knew. The peer drops its half of the pairing |
+| 21 | `SIGNED_OUT` | Step 2: the account linked the two and the host is on no account any more; nothing else links them either. The peer drops what the account said of the host, and its half of a pairing |
 
 ## 13. Test vectors
 

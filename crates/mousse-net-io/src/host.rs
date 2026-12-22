@@ -489,6 +489,9 @@ struct Inner<F: CodeExchangeFactory> {
     /// What links devices to this computer, as its device records say
     /// ([`Host::set_links`]).
     links: Option<Links>,
+    /// The devices this computer is pairing with now, as the joiner, and
+    /// how many times over ([`Host::pairing_with`]).
+    pairing_with: HashMap<IdentityPublicKey, usize>,
     /// The device list the account grants were last installed from: its
     /// order and members digest (§16: an approval applies only while the
     /// list it was checked against is still the one in force). Cleared
@@ -888,30 +891,61 @@ where
         }
     }
 
-    /// What a refused `peer` is told when nothing links it to this computer
-    /// any more (`NOT_PAIRED`, or `SIGNED_OUT` on no account); `None` while
-    /// something does, or while the device records were not read yet.
+    /// What a refused `peer` is told when its link with this computer ended:
+    /// `NOT_PAIRED`, or `SIGNED_OUT` when the account linked it and this
+    /// computer is on none now. `None` leaves `NOT_AUTHORIZED`: for a
+    /// device never linked, a blocked one, while something links it, and
+    /// while this computer serves nobody or read no records yet.
     fn unlinked(&self, peer: &IdentityPublicKey) -> Option<ErrorCode> {
         // Must-fail control (tests only): a removed device is told only
         // that it is not let in, and keeps its side.
         if cfg!(mousse_control = "end-not-told") {
             return None;
         }
-        let links = self.links.as_ref()?;
+        // Must-fail control (tests only): a paused computer says it too.
+        if !self.serving() || (self.paused && !cfg!(mousse_control = "removed-while-paused")) {
+            return None;
+        }
+        // Must-fail control (tests only): a blocked device reads as removed.
+        if self.grants.is_denied(peer) && !cfg!(mousse_control = "blocked-reads-removed") {
+            return None;
+        }
+        let links = &self.links.as_ref()?.devices;
         // Must-fail control (tests only): a direction turned off reads as
         // the end of the pairing.
         let linked = links.linked.contains(peer) && !cfg!(mousse_control = "one-way-off-ends-link");
-        if linked || self.grants.holds_any(peer) {
+        // Must-fail control (tests only): a grant the records do not name
+        // yet is not looked at.
+        let granted =
+            self.grants.holds_any(peer) && !cfg!(mousse_control = "removed-despite-grant");
+        if linked || granted {
             return None;
         }
         // Must-fail control (tests only): see `Engine::signed_out`.
-        Some(
-            if links.signed_out && !cfg!(mousse_control = "sign-out-not-told") {
-                ErrorCode::SignedOut
-            } else {
-                ErrorCode::NotPaired
-            },
-        )
+        let signed_out = self.links.as_ref().is_some_and(|l| l.signed_out)
+            && !cfg!(mousse_control = "sign-out-not-told");
+        // Must-fail control (tests only): with no account here, any end
+        // reads as a sign-out.
+        let by_account = links.account_over.contains(peer)
+            || (cfg!(mousse_control = "removed-reads-signed-out")
+                && links.pairing_over.contains(peer));
+        // Must-fail control (tests only): a device never known here is told
+        // that its pairing ended.
+        let by_pairing =
+            links.pairing_over.contains(peer) || cfg!(mousse_control = "unknown-reads-removed");
+        let code = if signed_out && by_account {
+            ErrorCode::SignedOut
+        } else if by_pairing {
+            ErrorCode::NotPaired
+        } else {
+            return None;
+        };
+        // This computer is pairing with it: neither is true for long, so it
+        // calls again. Must-fail control (tests only): it is told anyway.
+        if self.pairing_with.contains_key(peer) && !cfg!(mousse_control = "removed-while-pairing") {
+            return Some(ErrorCode::InternalError);
+        }
+        Some(code)
     }
 
     /// Whether `conn` is live under a grant that is still live at `now`.
@@ -1885,6 +1919,7 @@ where
                 unsaved: false,
                 account_deadline: None,
                 links: None,
+                pairing_with: HashMap::new(),
                 account_list: None,
                 reconcile: false,
                 paused: false,
@@ -3454,20 +3489,33 @@ where
             .collect()
     }
 
-    /// What the device records say: the devices something links to this
-    /// computer now (`linked`), and those that were linked before
-    /// (`ended`). A refused device nothing links is told so
-    /// (`NOT_PAIRED`), one linked before at once. Until this is called every
-    /// refusal is `NOT_AUTHORIZED`.
-    pub fn set_links(&self, linked: HashSet<IdentityPublicKey>, ended: HashSet<IdentityPublicKey>) {
-        let mut inner = lock(&self.shared);
-        let links = inner.links.get_or_insert_with(Links::default);
-        links.linked = linked;
-        links.ended = ended;
+    /// What the device records say. Until this is called every refusal is
+    /// `NOT_AUTHORIZED`.
+    pub fn set_links(&self, devices: DeviceLinks) {
+        lock(&self.shared)
+            .links
+            .get_or_insert_with(Links::default)
+            .devices = devices;
     }
 
-    /// Whether this computer is on no account: a device nothing links is
-    /// told `SIGNED_OUT` then, and drops what the account says of this one.
+    /// This computer began to pair with `identity` as the joiner (`on`), or
+    /// that ended. Meanwhile the device is not told that an earlier pairing
+    /// ended: it is refused with `INTERNAL_ERROR`, and calls again.
+    pub fn pairing_with(&self, identity: &IdentityPublicKey, on: bool) {
+        let mut inner = lock(&self.shared);
+        let times = inner.pairing_with.entry(*identity).or_default();
+        *times = if on {
+            *times + 1
+        } else {
+            times.saturating_sub(1)
+        };
+        if *times == 0 {
+            inner.pairing_with.remove(identity);
+        }
+    }
+
+    /// Whether this computer is on no account: a device the account linked
+    /// is told `SIGNED_OUT` then, and drops what the account says of this one.
     pub fn set_signed_out(&self, signed_out: bool) {
         lock(&self.shared)
             .links
@@ -3673,11 +3721,20 @@ fn refuses_device(code: ErrorCode) -> bool {
     )
 }
 
-/// What links devices to this computer ([`Host::set_links`]).
+/// The devices of this computer's records ([`Host::set_links`]).
+#[derive(Clone, Debug, Default)]
+pub struct DeviceLinks {
+    /// Something links them now.
+    pub linked: HashSet<IdentityPublicKey>,
+    /// They were paired, and that ended.
+    pub pairing_over: HashSet<IdentityPublicKey>,
+    /// The account linked them, and does no longer.
+    pub account_over: HashSet<IdentityPublicKey>,
+}
+
 #[derive(Default)]
 struct Links {
-    linked: HashSet<IdentityPublicKey>,
-    ended: HashSet<IdentityPublicKey>,
+    devices: DeviceLinks,
     signed_out: bool,
 }
 
@@ -3739,11 +3796,7 @@ impl<F: CodeExchangeFactory> HostRole<F> {
         gate.set_unlinked(unlinked);
         // A device whose link ended hears it at once: with no invitation
         // open it has no proof to bring.
-        let ended = inner
-            .links
-            .as_ref()
-            .is_some_and(|l| l.ended.contains(&peer));
-        if let (Some(code), true, false) = (unlinked, ended, arrival.invited) {
+        if let (Some(code), false) = (unlinked, arrival.invited) {
             if matches!(gate.state(), GateState::AwaitingJoinProof { .. }) {
                 gate.close(code);
             }
@@ -4227,6 +4280,69 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), fut)
             .await
             .unwrap_or_else(|_| panic!("timed out: {what}"))
+    }
+
+    /// What a refused device is told about an earlier link: only one whose
+    /// pairing ended hears `NOT_PAIRED`, and never while anything links it,
+    /// it is blocked, a new pairing is under way or this computer is paused.
+    #[tokio::test]
+    async fn only_a_device_whose_link_ended_hears_that() {
+        let (host, _events) = host_in(None);
+        let id = |_| SoftwareKey::generate(&mut os_rng()).public_key();
+        let [removed, left, both, unknown] = [0, 1, 2, 3].map(id);
+        let told = |peer| lock(&host.shared).unlinked(peer);
+        assert_eq!(told(&removed), None, "no records read yet");
+        let links = DeviceLinks {
+            linked: HashSet::new(),
+            pairing_over: [removed, both].into(),
+            account_over: [left, both].into(),
+        };
+        host.set_links(links.clone());
+        assert_eq!(told(&removed), Some(ErrorCode::NotPaired));
+        assert_eq!(told(&left), None, "this computer is still on the account");
+        assert_eq!(told(&both), Some(ErrorCode::NotPaired));
+        // Control `unknown-reads-removed`.
+        assert_eq!(told(&unknown), None);
+        host.set_signed_out(true);
+        // Control `removed-reads-signed-out`.
+        assert_eq!(told(&removed), Some(ErrorCode::NotPaired));
+        assert_eq!(told(&left), Some(ErrorCode::SignedOut));
+        assert_eq!(told(&both), Some(ErrorCode::SignedOut));
+        assert_eq!(told(&unknown), None);
+
+        // Control `removed-while-paused`.
+        host.set_fence(true);
+        assert_eq!(told(&removed), None);
+        host.set_fence(false);
+
+        // Twice over, and each has to end. Control `removed-while-pairing`.
+        host.pairing_with(&removed, true);
+        host.pairing_with(&removed, true);
+        host.pairing_with(&removed, false);
+        assert_eq!(told(&removed), Some(ErrorCode::InternalError));
+        assert_eq!(told(&unknown), None);
+        host.pairing_with(&removed, false);
+        assert_eq!(told(&removed), Some(ErrorCode::NotPaired));
+
+        // A grant made before the records name it. Control
+        // `removed-despite-grant`.
+        let all = mousse_net_core::route_select::WaySet::ALL;
+        let (grant, _) = host.add_grant(removed, "again".into(), None, all).unwrap();
+        assert_eq!(told(&removed), None);
+        host.remove_grant(grant.id).unwrap();
+        assert_eq!(told(&removed), Some(ErrorCode::NotPaired));
+
+        // Control `blocked-reads-removed`.
+        host.deny(removed).unwrap();
+        assert_eq!(told(&removed), None);
+        host.undeny(&removed).unwrap();
+        assert_eq!(told(&removed), Some(ErrorCode::NotPaired));
+
+        host.set_links(DeviceLinks {
+            linked: [removed].into(),
+            ..links
+        });
+        assert_eq!(told(&removed), None);
     }
 
     /// When the only account state is phones waiting for Allow, ending the
