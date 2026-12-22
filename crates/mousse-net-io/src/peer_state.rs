@@ -55,6 +55,10 @@ pub const DEFAULT_APPLIED_OPS_LIMIT: usize = 64;
 /// never had can no longer be added to them.
 pub const MAX_REMOVED_ROUTES: usize = 128;
 
+/// Addresses kept per device from finding it on the local network. One
+/// more takes the place of the one that worked longest ago.
+pub const MAX_FOUND_ROUTES: usize = 4;
+
 /// Who introduced a route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +66,8 @@ pub enum RouteSource {
     Owner,
     Ticket,
     PairbackOffered,
+    /// An address the device was found and reached at on the local network.
+    Found,
 }
 
 /// Lifecycle state of one route entry.
@@ -1717,7 +1723,9 @@ impl PeerStateLock<'_> {
         // The hints of the pairing before go; what the owner added stays.
         let named = |d: &String| pairing.routes.iter().any(|r| r.destination == *d);
         record.routes.retain(|destination, r| {
-            r.is_persistent_tombstone() || r.source == RouteSource::Owner || named(destination)
+            r.is_persistent_tombstone()
+                || matches!(r.source, RouteSource::Owner | RouteSource::Found)
+                || named(destination)
         });
         for route in &pairing.routes {
             name_route(record, pairing.source, route);
@@ -1791,7 +1799,10 @@ impl PeerStateLock<'_> {
         })
     }
 
-    /// Note that `destination` reached the device: tried first next time.
+    /// Note that `destination` reached the device: tried first next time. An
+    /// address found on the local network is kept as a route of the device,
+    /// so it is tried again after another route worked since. That changes
+    /// nothing a route change is decided against, so `route_gen` stays.
     /// `false`, and nothing is noted, when it may not be used any more: the
     /// device or the route was removed, or its way turned off.
     pub fn note_reached(
@@ -1814,6 +1825,10 @@ impl PeerStateLock<'_> {
             entry.way = way;
             entry.last_good_at = Some(now);
             entry.last_error = None;
+        } else if way == Way::Lan && !cfg!(mousse_control = "found-address-forgotten") {
+            // Must-fail control (tests only): it is known only while it is
+            // the last route that worked.
+            keep_found(record, destination, now);
         }
         record.refused = None;
         record.last_route = Some(destination.to_owned());
@@ -2131,6 +2146,36 @@ fn name_route(record: &mut PeerStateRecord, source: RouteSource, route: &PairedR
             );
         }
     }
+}
+
+/// Keep `destination`, where the device was just found on the local network,
+/// at most [`MAX_FOUND_ROUTES`] of them.
+fn keep_found(record: &mut PeerStateRecord, destination: &str, now: u64) {
+    let mut found: Vec<(Option<u64>, String)> = record
+        .routes
+        .iter()
+        .filter(|(_, r)| r.source == RouteSource::Found && r.status == RouteStatus::Active)
+        .map(|(d, r)| (r.last_good_at, d.clone()))
+        .collect();
+    found.sort();
+    let over = (found.len() + 1).saturating_sub(MAX_FOUND_ROUTES);
+    for (_, oldest) in found.into_iter().take(over) {
+        record.routes.remove(&oldest);
+    }
+    record.routes.insert(
+        destination.to_owned(),
+        RouteEntry {
+            way: Way::Lan,
+            source: RouteSource::Found,
+            status: RouteStatus::Active,
+            route_gen: 1,
+            refused_op_ids: BTreeSet::new(),
+            ssh: None,
+            ms: None,
+            last_error: None,
+            last_good_at: Some(now),
+        },
+    );
 }
 
 /// Make `destination` a tombstone and clear what pointed at it. `listed`:
@@ -2980,6 +3025,50 @@ mod tests {
 
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Where a device was found on the local network stays known when another
+    /// way worked since, over a new pairing too, a few of them, until the
+    /// owner removes it. Any other address is not kept by being reached.
+    #[test]
+    fn a_found_address_stays_known_until_it_is_removed() {
+        let dir = temp_dir("found-address");
+        let store = PeerStateStore::in_dir(&dir);
+        let id = peer_hex(0x89);
+        let before = store.paired(&id, "mac", 1, 10);
+        let at = |n: usize| format!("tcp://192.168.0.{n}:1");
+        let kept = || {
+            let r = store.get(&id).unwrap().unwrap();
+            let active = r.routes.iter().filter(|(d, _)| r.is_active(d));
+            active.map(|(d, r)| (d.clone(), r.source)).collect()
+        };
+        assert!(store.note(&id, &at(1), Way::Lan, 20));
+        assert!(store.note(&id, TAILNET, Way::Tailscale, 21));
+        let found = vec![(at(1), RouteSource::Found)];
+        assert_eq!(kept(), found, "found, then the tailnet worked");
+        assert_eq!(
+            store.get(&id).unwrap().unwrap().route_gen,
+            before.route_gen,
+            "a change of the owner's under way still holds"
+        );
+        store.paired(&id, "mac", 2, 22);
+        assert_eq!(kept(), found, "after a new pairing");
+
+        for n in 2..=MAX_FOUND_ROUTES {
+            assert!(store.note(&id, &at(n), Way::Lan, 20 + n as u64));
+        }
+        // The first works again, so the second is the oldest.
+        assert!(store.note(&id, &at(1), Way::Lan, 40));
+        assert!(store.note(&id, &at(9), Way::Lan, 41));
+        let now: Vec<(String, RouteSource)> = kept();
+        assert_eq!(now.len(), MAX_FOUND_ROUTES);
+        let has = |n: usize| now.iter().any(|(d, _)| *d == at(n));
+        assert!(has(1) && !has(2) && has(9), "{now:?}");
+
+        store.remove_route(&id, &at(1), Way::Lan, &[]).unwrap();
+        assert!(!store.note(&id, &at(1), Way::Lan, 50), "it stays removed");
+        assert!(!kept().contains(&found[0]));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Only a route that may still be used becomes the last one: never a
