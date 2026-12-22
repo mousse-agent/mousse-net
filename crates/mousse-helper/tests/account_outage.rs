@@ -49,10 +49,7 @@ impl Desk {
     fn pair(tag: &str) -> [Desk; 2] {
         let desk = |name: &'static str| Desk {
             end: Endpoint::init(&format!("{tag}-{name}")),
-            port: std::net::TcpListener::bind("127.0.0.1:0")
-                .and_then(|l| l.local_addr())
-                .unwrap()
-                .port(),
+            port: free_port(),
             name,
         };
         let pair = [desk("left"), desk("right")];
