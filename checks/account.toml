@@ -292,6 +292,11 @@ breaks = "account phones get no relay caller key, so away from home they can nev
 env = { RUSTFLAGS = '--cfg mousse_control="account-no-relay-entry"' }
 
 [[check.control]]
+name = "stream-outlives-grant"
+breaks = "a stream let in under the account grant goes on under the pairing's once the account ends"
+env = { RUSTFLAGS = '--cfg mousse_control="stream-outlives-grant"' }
+
+[[check.control]]
 name = "account-keys-enroll"
 breaks = "mousse-keys enrolls a caller key for an account grant, mixing pairing material into account access"
 env = { RUSTFLAGS = '--cfg mousse_control="account-keys-enroll"' }

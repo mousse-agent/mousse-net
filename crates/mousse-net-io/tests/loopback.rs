@@ -1341,6 +1341,68 @@ async fn an_account_phone_waits_for_allow_then_connects() {
     host.stop().await;
 }
 
+/// A device allowed on the account and then paired holds both grants. The
+/// pairing never takes the account's for its own, a connection the pairing's
+/// ways refuse is served under the account's, and each ends alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pairing_and_an_account_grant_serve_side_by_side() {
+    let phone_key =
+        mousse_net_core::identity::SoftwareKey::generate(&mut mousse_net_io::rng::os_rng());
+    let host = host_with_pending_phone(&phone_key).await;
+    let caller = new_caller(Arc::new(phone_key.clone()));
+    let id = caller.identity();
+    host.host
+        .allow_account(
+            &id,
+            &mousse_net_core::account::EndpointId([2; 16]),
+            Role::new("client").unwrap(),
+        )
+        .unwrap();
+    let account = host.host.live_account(&id).unwrap();
+    assert!(host.host.live_local(&id).is_none());
+
+    let tunnel =
+        mousse_net_core::route_select::WaySet::only(mousse_net_core::route_select::Way::Tunnel);
+    let (paired, already) = host
+        .host
+        .add_grant(id, "phone".into(), None, tunnel)
+        .unwrap();
+    assert!(!already, "an account grant is not a pairing");
+    assert_ne!(paired.id, account.id);
+    assert_eq!(host.host.live_local(&id).unwrap().id, paired.id);
+    assert_eq!(host.host.live_account(&id).unwrap().id, account.id);
+    assert_eq!(host.host.live_grant(&id).unwrap().id, paired.id);
+    let (same, already) = host
+        .host
+        .add_grant(id, "phone".into(), None, tunnel)
+        .unwrap();
+    assert!(already && same.id == paired.id);
+
+    // In on the LAN, which only the account's grant allows.
+    let conn = dial(&caller, &host.route(), host.identity()).await.unwrap();
+    let mut stream = open_echo(&conn).await;
+    assert_echo(&mut stream, b"account\n").await;
+    assert_eq!(host.grant_of(&id), Some(account.id));
+
+    host.host.end_account_binding().unwrap();
+    let reason = within("the account's connection ends", conn.closed()).await;
+    assert!(
+        matches!(
+            &reason,
+            mousse_net_io::CloseReason::Peer(ErrorCode::GrantRevoked)
+        ),
+        "{reason:?}"
+    );
+    assert!(host.host.served_grant(account.id).is_none());
+    assert_eq!(host.host.served_grant(paired.id).unwrap().id, paired.id);
+    let refused = dial_refused(&caller, &host).await;
+    assert!(
+        closed_with(&refused, ErrorCode::RouteNotAllowed),
+        "{refused:?}"
+    );
+    host.stop().await;
+}
+
 /// A pending account phone may still pair with an invitation: its join
 /// proof goes through, and the pairing ends its wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

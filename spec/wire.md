@@ -613,15 +613,23 @@ grant deletes them.
 
 Rules:
 
-- At most one grant per identity on an endpoint. A new grant for the same
-  identity replaces the old one entirely (name, role and authorizing owner),
-  and the old one's channels close with `GRANT_REVOKED`.
+- At most two grants per identity on an endpoint, one of each source: a
+  **pairing** grant (made by a pairing or by the owner) and an **account**
+  grant (made from the Plus account's signed list). They stand side by side:
+  neither replaces, changes or ends the other. A new grant replaces the old
+  one of the same source entirely (name, role and authorizing owner), and
+  the old one's channels close with `GRANT_REVOKED`.
+- Where a rule asks for *the* live grant of an identity, it is the pairing
+  grant, else the account grant. A connection is let in under the first of
+  the two whose `ways` include the way it came in on; when neither does, it
+  is refused with `ROUTE_NOT_ALLOWED`. A provisional grant (8.1) comes
+  before both.
 - Each authorized connection is **bound** to the grant that authorized it,
   with the way it came in on; a grant never binds a connection on a way
   outside its `ways`. Removing, expiring or denying that grant closes the
   bound connections at once with `GRANT_REVOKED`.
 - A **local denial** covers the whole endpoint and always wins: denying an
-  identity removes its grant, closes its connections, and blocks new grants
+  identity removes its grants, closes its connections, and blocks new grants
   until the denial is lifted. Lifting a denial grants nothing. It has no
   effect on other endpoints of the same device.
 - Grant ids are local and never reused, also across restarts: an endpoint

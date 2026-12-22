@@ -382,7 +382,7 @@ pub(super) fn approved(shared: &Shared, pin: &IdentityPublicKey, destination: &s
     let Ok(list) = ApprovalStore::in_dir(&shared.info.state_dir).load() else {
         return false;
     };
-    let account = super::paths::automatic(shared, pin);
+    let account = super::paths::account_link(shared, pin);
     let pin = hex(pin.as_bytes());
     let me = hex(shared.info.identity.as_bytes());
     // A relay the owner removed for this host stays removed, whatever a
@@ -476,7 +476,7 @@ fn allow_again(shared: &Shared, identity: &str, destination: &str) -> Result<(),
 /// no replay of one approves it again until the owner does. Under the
 /// peers lock. Whether there was an approval.
 fn disallow(shared: &Shared, pin: &IdentityPublicKey, destination: &str) -> Result<bool, String> {
-    let account = super::paths::automatic(shared, pin);
+    let account = super::paths::account_link(shared, pin);
     let identity = hex(pin.as_bytes());
     let peers = PeerStore::in_dir(&shared.info.state_dir);
     let held = peers.lock().map_err(|e| e.to_string())?;
@@ -1647,7 +1647,6 @@ async fn read_one(stream: mousse_net_io::StreamReader, max: usize) -> Option<Vec
     }
 }
 
-/// Host: a caller enrolls its caller key for this pairing.
 /// Whether `mousse-keys` may enroll a caller key for `grant`: pairing
 /// grants only. An account grant's caller key and slot come from the
 /// account pair secret (docs/account-trust-design.md §7.1).
@@ -1655,6 +1654,18 @@ fn keys_allowed(grant: &mousse_net_core::grants::Grant) -> bool {
     grant.source == GrantSource::Local || cfg!(mousse_control = "account-keys-enroll")
 }
 
+/// The grant a caller key sent on `conn` is for: the pairing's, which the
+/// device may hold beside the account grant `conn` is live under. `None`
+/// when `conn` serves no grant.
+fn keys_grant(shared: &Shared, conn: &Connection) -> Option<mousse_net_core::grants::Grant> {
+    let bound = shared.host.grant_of(conn.id())?;
+    if keys_allowed(&bound) {
+        return Some(bound);
+    }
+    Some(shared.host.live_local(conn.peer()).unwrap_or(bound))
+}
+
+/// Host: a caller enrolls its caller key for this pairing.
 pub async fn serve_keys(shared: Arc<Shared>, conn: Arc<Connection>, stream: MuxStream) {
     let (reader, writer) = stream.split();
     let peer = short_id(conn.peer());
@@ -1670,7 +1681,7 @@ pub async fn serve_keys(shared: Arc<Shared>, conn: Arc<Connection>, stream: MuxS
         refuse(ErrorCode::ProtocolError, "malformed request");
         return;
     };
-    let Some(grant) = shared.host.grant_of(conn.id()) else {
+    let Some(grant) = keys_grant(&shared, &conn) else {
         refuse(ErrorCode::RefusedStream, "no live grant on the connection");
         return;
     };
@@ -1692,7 +1703,7 @@ pub async fn serve_keys(shared: Arc<Shared>, conn: Arc<Connection>, stream: MuxS
         let _io = guard(&shared.relay.io);
         // The grant may have ended (or been replaced) since it was read; a
         // key for it would erase the replacement's.
-        if shared.host.grant_of(conn.id()).map(|g| g.id) != Some(grant.id) {
+        if keys_grant(&shared, &conn).map(|g| g.id) != Some(grant.id) {
             refuse(ErrorCode::RefusedStream, "the grant ended meanwhile");
             return;
         }

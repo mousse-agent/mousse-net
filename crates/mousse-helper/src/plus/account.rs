@@ -2090,7 +2090,7 @@ async fn sync_slots(engine: &Engine, plus: &Plus, account: &Account) -> Result<(
             // Retain a disabled computer's slot without publishing updates.
             // Deleting it would permanently retire this binding's slot id.
             if pair.outbound.is_some()
-                && !engine.host.live_grant(&pair.identity).is_some_and(|g| {
+                && !engine.host.live_account(&pair.identity).is_some_and(|g| {
                     matches!(
                         g.source,
                         mousse_net_core::grants::GrantSource::Account {
@@ -2379,23 +2379,12 @@ fn apply(
         }
         ok
     };
-    // A one-way manual pairing also wins. If we cannot read the peer
-    // store we cannot prove that this identity is unpaired.
-    let manual = (crate::limits::helper().account_computers() == 1)
-        .then(|| {
-            mousse_net_io::store::PeerStore::in_dir(&engine.state_dir)
-                .load()
-                .ok()
-        })
-        .flatten();
-    let automatic = |pin: &IdentityPublicKey| {
-        manual
-            .as_ref()
-            .is_some_and(|rows| !rows.iter().any(|p| p.identity == hex(pin.as_bytes())))
-    };
+    // Every computer of the account is linked, paired here or not: the
+    // account's grant stands beside a pairing's and never replaces it.
+    let automatic = crate::limits::helper().account_computers() == 1;
     let (accepted, joined, saved) = engine
         .host
-        .sync_account_for_peers(list, me, deadline, epoch, &checked, &automatic);
+        .sync_account_for_peers(list, me, deadline, epoch, &checked, automatic);
     // Only a list the host took counts as installed (for the next poll's
     // half-life), and only in the binding it was taken under: a binding
     // that ended after the host answered keeps nothing of it.

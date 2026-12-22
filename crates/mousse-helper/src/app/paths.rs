@@ -767,7 +767,7 @@ pub fn remove_route(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) 
     let dir = &shared.info.state_dir;
     let at = crate::peer::now_secs();
     let store = PeerStore::in_dir(dir);
-    let account = automatic(shared, &identity);
+    let account = account_link(shared, &identity);
     let changed = store.lock().and_then(|held| {
         if !account && !held.load()?.iter().any(|p| p.identity == key) {
             return Ok(false);
@@ -1238,6 +1238,12 @@ pub(super) fn sync_automatic(shared: &Shared) {
         })
         .map(|g| (g.identity, g.id))
         .collect();
+    let paired: HashSet<IdentityPublicKey> = PeerStore::in_dir(&shared.info.state_dir)
+        .load()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|p| p.pin().ok())
+        .collect();
     let mut core = super::lock(&shared.core);
     if core.automatic == current {
         return;
@@ -1246,12 +1252,12 @@ pub(super) fn sync_automatic(shared: &Shared) {
     for (pin, id) in &old {
         if core.automatic.get(pin) != Some(id) {
             core.automatic_last_route.remove(pin);
-            *core.peer_gen.entry(*pin).or_default() += 1;
-            for path in core
-                .conns
-                .values()
-                .filter(|p| !p.inbound && p.identity == *pin)
-            {
+            // A paired peer keeps its pairing's paths and dials: only what
+            // was dialled under the account link ends with it.
+            if !paired.contains(pin) {
+                *core.peer_gen.entry(*pin).or_default() += 1;
+            }
+            for path in core.conns.values().filter(|p| p.account == Some(*id)) {
                 path.conn.close(mousse_net_core::ErrorCode::Cancelled);
             }
         }
@@ -1268,9 +1274,27 @@ pub(super) fn sync_automatic(shared: &Shared) {
     }
 }
 
+/// Whether this computer is paired with the host `pin` (it may dial it
+/// whatever the account says). A store that cannot be read counts as
+/// paired: a pairing's credentials are never swapped for the account's.
+pub(super) fn paired(shared: &Shared, pin: &IdentityPublicKey) -> bool {
+    let key = hex(pin.as_bytes());
+    PeerStore::in_dir(&shared.info.state_dir)
+        .load()
+        .map_or(true, |list| list.iter().any(|p| p.identity == key))
+}
+
+/// Whether this computer dials `pin` under the account link: they share an
+/// account and are not paired. A pairing's own credentials come first.
 pub(super) fn automatic(shared: &Shared, pin: &IdentityPublicKey) -> bool {
+    account_link(shared, pin) && !paired(shared, pin)
+}
+
+/// Whether the computer `pin` is linked to this one through the account
+/// now, paired as well or not.
+pub(super) fn account_link(shared: &Shared, pin: &IdentityPublicKey) -> bool {
     shared.limits.account_computers() == 1
-        && shared.host.live_grant(pin).is_some_and(|g| {
+        && shared.host.live_account(pin).is_some_and(|g| {
             matches!(
                 g.source,
                 mousse_net_core::grants::GrantSource::Account {
@@ -1293,7 +1317,7 @@ pub(super) fn find_peer(shared: &Shared, pin: &IdentityPublicKey) -> Result<Peer
             let grant = core.automatic.get(pin).copied()?;
             let last_route = core.automatic_last_route.get(pin).cloned();
             drop(core);
-            let g = shared.host.live_grant(pin).filter(|g| g.id == grant)?;
+            let g = shared.host.served_grant(grant)?;
             // The role is a label here: direct QUIC follows the ways, and
             // an account computer's grant has `quic` by default.
             Some(PeerRecord {
@@ -1872,13 +1896,13 @@ fn refused(e: &NetError, shared: &Shared, pin: &IdentityPublicKey) -> bool {
     if let NetError::Ssh { reason, .. } = e {
         return reason.needs_owner();
     }
-    // The other computer may still be loading its roster. While our
-    // automatic grant is live, use the bounded retry delay: its id need
-    // not change when the other computer becomes ready.
+    // The other computer may still be loading its roster. While the
+    // account links us, use the bounded retry delay: nothing here need
+    // change when the other computer becomes ready.
     matches!(
         crate::peer::reason_of(e).as_str(),
         "not_authorized" | "grant_revoked"
-    ) && !automatic(shared, pin)
+    ) && !account_link(shared, pin)
 }
 
 /// Keep a path for calls to every paired host (§6). Runs from the first

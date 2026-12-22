@@ -18,6 +18,7 @@
 //! Nothing Plus serves is ever accepted here: a removal counts only if an
 //! owner-role device on this endpoint signed it, however it arrived.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use sha2::{Digest, Sha256};
@@ -371,9 +372,18 @@ pub struct GrantList {
 }
 
 impl GrantList {
-    /// The list for a host's grants.
+    /// The list for a host's grants: one entry per device. A device with
+    /// both a pairing and an account grant shows its pairing's, the one a
+    /// signed removal can end ([`decide`], check 5).
     pub fn of<'a>(grants: impl IntoIterator<Item = &'a Grant>) -> Self {
-        let mut grants: Vec<GrantEntry> = grants.into_iter().map(GrantEntry::of).collect();
+        let mut shown: BTreeMap<IdentityPublicKey, &Grant> = BTreeMap::new();
+        for g in grants {
+            let slot = shown.entry(g.identity).or_insert(g);
+            if g.source == GrantSource::Local {
+                *slot = g;
+            }
+        }
+        let mut grants: Vec<GrantEntry> = shown.into_values().map(GrantEntry::of).collect();
         grants.sort_by_key(|g| g.grant);
         Self { grants }
     }
@@ -505,7 +515,7 @@ pub fn decide(
 ) -> Decision {
     let r = removal.removal();
     // Check 1.
-    let signer_grant = grants.live_grant(&r.signer, now).filter(|g| {
+    let signer_grant = grants.live_grants(&r.signer, now).find(|g| {
         // Must-fail controls (tests only): any live grant may sign; a grant
         // whose role was edited (a demoted owner) still may.
         cfg!(mousse_control = "accept-any-signer")
@@ -542,8 +552,8 @@ pub fn decide(
     }
     // Check 4.
     let held = grants
-        .live_grant(&r.removed, now)
-        .filter(|g| cfg!(mousse_control = "ignore-grant-id") || g.id == r.grant);
+        .live_grants(&r.removed, now)
+        .find(|g| cfg!(mousse_control = "ignore-grant-id") || g.id == r.grant);
     let Some(held) = held else {
         return Decision::Journal {
             result: RemovalResult::Stale,
@@ -711,7 +721,7 @@ mod tests {
                 .unwrap();
         }
         let phone_grant = table.live_grant(&phone.public_key(), NOW).unwrap().id;
-        let w = World {
+        let mut w = World {
             host,
             admin,
             phone,
@@ -719,6 +729,31 @@ mod tests {
             phone_grant,
         };
         let r = removal(&w, w.phone_grant, 1, NOW);
+        assert_eq!(
+            run(&w, &r, None),
+            Decision::Journal {
+                result: RemovalResult::Refused,
+                grant: None
+            }
+        );
+        // Both are paired here too: the list shows each device once, with
+        // its pairing's grant, and a removal ends that one.
+        let (admin, phone) = (w.admin.clone(), w.phone.clone());
+        grant(&mut w.table, &admin, Role::owner(), 9);
+        let paired = grant(&mut w.table, &phone, Role::owner(), 9);
+        assert_eq!(w.table.grants().count(), 4);
+        let shown = GrantList::decode(&GrantList::of(w.table.grants()).encode()).unwrap();
+        assert_eq!(shown.grants.len(), 2);
+        assert!(shown.grants.iter().any(|g| g.grant == paired));
+        let r = removal(&w, paired, 2, NOW);
+        assert_eq!(
+            run(&w, &r, None),
+            Decision::Journal {
+                result: RemovalResult::Applied,
+                grant: Some(paired)
+            }
+        );
+        let r = removal(&w, w.phone_grant, 3, NOW);
         assert_eq!(
             run(&w, &r, None),
             Decision::Journal {

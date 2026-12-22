@@ -369,6 +369,242 @@ fn automatic_computer_manual_pairback_survives_sign_out() {
     assert_eq!(grant["receipt"], "ab".repeat(16));
 }
 
+/// Two computers signed in to one account, each linked to the other. Bind
+/// the ends first, so the apps stop before their directories go.
+fn linked(fleet: &Fleet, ends: [&Endpoint; 2]) -> (App, App) {
+    let opts = [("ACCOUNT_COMPUTERS", "1")];
+    let mut a = host_with(fleet, ends[0], true, false, &opts);
+    let mut b = host_with(fleet, ends[1], true, false, &opts);
+    sign_in(&mut a, fleet);
+    sign_in_count(&mut b, fleet, 2);
+    for (from, to) in [(&a, &b), (&b, &a)] {
+        from.event("conn.up", |m| {
+            m["dir"] == "out" && m["identity"] == to.identity
+        });
+    }
+    (a, b)
+}
+
+/// The grants `app` holds for `identity`, by source.
+fn grants_of(app: &mut App, identity: &str) -> Vec<(String, Value)> {
+    let mut rows: Vec<(String, Value)> = app.call("grants.list", json!({}))["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|g| g["identity"] == identity)
+        .map(|g| (g["source"].as_str().unwrap().to_owned(), g.clone()))
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
+}
+
+fn sources(app: &mut App, identity: &str) -> Vec<String> {
+    grants_of(app, identity)
+        .into_iter()
+        .map(|(source, _)| source)
+        .collect()
+}
+
+/// `from` sends `bytes` to `to` on its own connection `conn`.
+fn send_over(from: &mut App, conn: u64, to: &mut App, bytes: &[u8]) {
+    let seen = to.events("stream.incoming").len();
+    let h = from.open(conn, "mousse.rpc", "interactive");
+    from.send(h, bytes, true);
+    let handle = to.wait("the stream", WAIT, |st| {
+        st.messages
+            .iter()
+            .filter(|m| m["ev"] == "stream.incoming")
+            .nth(seen)
+            .map(|m| m["handle"].as_u64().unwrap() as u32)
+    });
+    to.accept(handle);
+    to.credit(handle, 1 << 20);
+    assert_eq!(to.until_fin(handle, WAIT), bytes);
+}
+
+/// A computer paired one way with another of its account: both hold what
+/// the account gave them beside it. Signing out ends the account's part
+/// alone. The pairing dials on, over its own route and role, and gives the
+/// paired computer nothing the other way.
+#[test]
+fn a_one_way_pairing_beside_the_account_outlives_sign_out() {
+    let fleet = Fleet::start(1);
+    let ends = [
+        Endpoint::init("beside-left"),
+        Endpoint::init("beside-right"),
+    ];
+    let (mut a, mut b) = linked(&fleet, [&ends[0], &ends[1]]);
+    let (a_id, b_id) = (a.identity.clone(), b.identity.clone());
+    b.call(
+        "grant.add",
+        json!({"identity": a_id, "name": "left", "ways": ALL_WAYS, "role": "client"}),
+    );
+    let route = route_of(&mut b);
+    a.call(
+        "peer.add",
+        json!({"identity": b_id, "name": "right", "routes": [route]}),
+    );
+    assert_eq!(sources(&mut b, &a_id), ["account", "paired"]);
+    assert_eq!(sources(&mut a, &b_id), ["account"]);
+
+    // The path the account made is there still, and ends with the account.
+    let linked = a.event("conn.up", |m| m["dir"] == "out");
+    assert!(a
+        .events("conn.down")
+        .iter()
+        .all(|m| m["conn"] != linked["conn"]));
+    let seen = outbound_ups(&a, &b_id);
+    a.call("plus.unlink", json!({}));
+    a.event("conn.down", |m| m["conn"] == linked["conn"]);
+    wait_outbound(&a, &b_id, seen);
+    until("only the pairing is left", || {
+        sources(&mut b, &a_id) == ["paired"] && sources(&mut a, &b_id).is_empty()
+    });
+    let up = a.wait("the pairing's own path", WAIT, |st| {
+        st.messages
+            .iter()
+            .rfind(|m| m["ev"] == "conn.up" && m["dir"] == "out")
+            .cloned()
+    });
+    assert_eq!(up["route"]["kind"], "tcp", "{up}");
+    send_over(&mut a, up["conn"].as_u64().unwrap(), &mut b, b"paired");
+    assert_eq!(grants_of(&mut b, &a_id)[0].1["role"], "client");
+    // A dial under way when the account ended may answer for this one.
+    until("B has no way to dial A", || {
+        b.request("dial", json!({"identity": a_id}))["error"] == "no_peer"
+    });
+}
+
+/// Removing the pairing of a computer the account links too: its
+/// connections close, and it comes back under the account with the
+/// account's role, on both sides.
+#[test]
+fn a_removed_pairing_falls_back_to_the_account() {
+    let fleet = Fleet::start(1);
+    let ends = [Endpoint::init("back-left"), Endpoint::init("back-right")];
+    let (mut a, mut b) = linked(&fleet, [&ends[0], &ends[1]]);
+    let (a_id, b_id) = (a.identity.clone(), b.identity.clone());
+    let added = b.call(
+        "grant.add",
+        json!({"identity": a_id, "name": "left", "ways": ALL_WAYS, "role": "client"}),
+    );
+    let route = route_of(&mut b);
+    a.call(
+        "peer.add",
+        json!({"identity": b_id, "name": "right", "routes": [route]}),
+    );
+    let (at_b, paired) = connect(&mut b, &mut a);
+
+    let seen = outbound_ups(&a, &b_id);
+    a.call("peer.forget", json!({"identity": b_id}));
+    b.call("grant.remove", json!({"grant": added["grant"]}));
+    a.event("conn.down", |m| m["conn"] == paired);
+    b.event("conn.down", |m| m["conn"] == at_b);
+    wait_outbound(&a, &b_id, seen);
+    let left = grants_of(&mut b, &a_id);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(
+        (left[0].0.as_str(), &left[0].1["role"]),
+        ("account", &json!("work"))
+    );
+    let up = a.wait("the account's path", WAIT, |st| {
+        st.messages
+            .iter()
+            .rfind(|m| m["ev"] == "conn.up" && m["dir"] == "out")
+            .cloned()
+    });
+    assert_eq!(up["route"]["kind"], "relay", "{up}");
+    send_over(&mut a, up["conn"].as_u64().unwrap(), &mut b, b"linked");
+}
+
+/// What a peer opened under its account grant ends when that grant does,
+/// though the peer is paired with the same role by then and the
+/// connection, this computer's own pairing's, stays.
+#[test]
+fn a_stream_ends_with_its_own_grant_though_another_stays() {
+    let fleet = Fleet::start(1);
+    let ends = [Endpoint::init("own-left"), Endpoint::init("own-right")];
+    let (mut a, mut b) = linked(&fleet, [&ends[0], &ends[1]]);
+    let (a_id, b_id) = (a.identity.clone(), b.identity.clone());
+    b.call(
+        "grant.add",
+        json!({"identity": a_id, "name": "left", "ways": ALL_WAYS}),
+    );
+    // A is paired with B before it dials, so the path is the pairing's.
+    let route = route_of(&mut b);
+    a.call(
+        "peer.add",
+        json!({"identity": b_id, "name": "right", "routes": [route]}),
+    );
+    let (at_b, conn) = connect(&mut b, &mut a);
+    send_over(&mut a, conn, &mut b, b"first");
+    let call = b.open(at_b, "mousse.rpc", "interactive");
+    b.send(call, b"before", false);
+    let served = a.incoming(conn, 0);
+    a.accept(served);
+    a.credit(served, 1 << 20);
+    a.wait("the call's first bytes", WAIT, |st| {
+        (st.rx.get(&served)?.bytes == b"before").then_some(())
+    });
+    a.call(
+        "grant.add",
+        json!({"identity": b_id, "name": "right", "ways": ALL_WAYS, "role": "work"}),
+    );
+
+    a.call("plus.unlink", json!({}));
+    // Must-fail control `stream-outlives-grant`: the pairing's grant keeps
+    // the call open.
+    let reset = a.event("stream.reset", |m| m["handle"] == served);
+    assert_eq!(reset["code"], "grant_revoked", "{reset}");
+    b.event("stream.reset", |m| m["handle"] == call);
+    // The path stays, and serves B under the pairing.
+    let next = b.open(at_b, "mousse.rpc", "interactive");
+    b.send(next, b"again", true);
+    let again = a.incoming(conn, 1);
+    a.accept(again);
+    a.credit(again, 1 << 20);
+    assert_eq!(a.until_fin(again, WAIT), b"again");
+    assert!(a.events("conn.down").iter().all(|m| m["conn"] != conn));
+}
+
+/// A paired computer that comes in on a way only its account grant allows
+/// still enrolls its caller key, for the pairing: the account's own key
+/// would end with the account.
+#[test]
+fn a_caller_key_is_kept_for_the_pairing_over_an_account_connection() {
+    let fleet = Fleet::start(1);
+    let ends = [Endpoint::init("keys-left"), Endpoint::init("keys-right")];
+    let (mut a, mut b) = linked(&fleet, [&ends[0], &ends[1]]);
+    let (a_id, b_id) = (a.identity.clone(), b.identity.clone());
+    let added = b.call(
+        "grant.add",
+        json!({"identity": a_id, "name": "left", "ways": ["relay"]}),
+    );
+    let route = route_of(&mut b);
+    a.call(
+        "peer.add",
+        json!({"identity": b_id, "name": "right", "routes": [route]}),
+    );
+    let (at_b, _) = connect(&mut b, &mut a);
+    let up = b.event("conn.up", |m| m["conn"] == at_b);
+    assert_eq!(
+        up["route"]["kind"], "tcp",
+        "the LAN, the account's way: {up}"
+    );
+    let rows = grants_of(&mut b, &a_id);
+    let serving = |source: &str| {
+        let (_, row) = rows.iter().find(|(s, _)| s == source).unwrap();
+        row["connections"].as_u64().unwrap()
+    };
+    assert!(serving("account") >= 1, "{rows:?}");
+    assert_eq!(serving("paired"), 0, "{rows:?}");
+    until("the pairing's caller key is listed", || {
+        grants_of(&mut b, &a_id)
+            .iter()
+            .any(|(_, g)| g["grant"] == added["grant"] && g["relay"] == "listed")
+    });
+}
+
 #[test]
 fn automatic_computer_retries_a_lan_refusal_until_the_peer_is_ready() {
     let fleet = Fleet::start(1);

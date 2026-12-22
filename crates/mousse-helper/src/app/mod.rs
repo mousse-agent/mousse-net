@@ -304,6 +304,10 @@ struct ConnEntry {
     /// How often `peer.forget` had removed the peer when this was published
     /// ([`Core::peer_gen`]): once it differs, the path is closing.
     gen: u64,
+    /// Outbound, dialled under the peer's account link because it was not
+    /// paired: the account grant it hangs on. It closes when that grant
+    /// ends; one dialled under a pairing (`None`) closes with the pairing.
+    account: Option<GrantId>,
 }
 
 struct StreamEntry {
@@ -973,6 +977,9 @@ impl Shared {
                 && (cfg!(mousse_control = "manifest-unapproved")
                     || relay::approved(self, &identity, &route.endpoint.destination()))
         });
+        // Read before the core lock: a forget after this bumps the peer's
+        // generation, which is checked under it.
+        let paired = inbound || paths::paired(self, &identity);
         let no = {
             let mut core = lock(&self.core);
             // Checked under the lock `watch_pause` closes connections
@@ -986,11 +993,14 @@ impl Shared {
                 ));
                 return Err(Stale::Paused);
             }
+            let account = if paired {
+                None
+            } else {
+                core.automatic.get(&identity).copied()
+            };
             if let Some(gen) = gen {
                 if core.peer_gen.get(&identity).copied().unwrap_or(0) != gen
-                    || core.automatic.get(&identity).is_some_and(|id| {
-                        self.host.live_grant(&identity).is_none_or(|g| g.id != *id)
-                    })
+                    || account.is_some_and(|id| self.host.served_grant(id).is_none())
                 {
                     drop(core);
                     conn.close(ErrorCode::Cancelled);
@@ -1083,6 +1093,7 @@ impl Shared {
                 quic,
                 net_gen: self.net_gen(),
                 gen,
+                account,
             };
             if !inbound
                 && path_choice::preference(self, &identity)
@@ -1970,6 +1981,8 @@ async fn write_stdout(shared: Arc<Shared>) {
 fn serve_host_stream(shared: &Arc<Shared>, no: u64, conn: &Connection, stream: MuxStream) {
     let both = LABELS.contains(&stream.label());
     let core = lock(&shared.core);
+    // What the host may do here is this computer's own grant for it, however
+    // this computer came to dial it: the pairing's, else the account's.
     let grant = if both && !shared.removal.is_paused() {
         shared.host.live_grant(conn.peer())
     } else {
@@ -2047,9 +2060,20 @@ fn deliver(
 /// served under the old role is reset and dropped with what was queued for
 /// it ([`reset_ended`]), and every outbound connection to `identity` (each
 /// may carry streams the peer opens under the grant) closes with
-/// `CANCELLED`. The host closed the inbound connections bound to the grant
-/// already. Returns the outbound connections it closed, for their fences.
-fn cut_role(shared: &Shared, identity: &IdentityPublicKey) -> Vec<Arc<Connection>> {
+/// `CANCELLED`, unless those streams are served under the peer's other
+/// grant (its pairing's, when the account's was edited). The host closed the
+/// inbound connections bound to the grant already. Returns the outbound
+/// connections it closed, for their fences.
+fn cut_role(
+    shared: &Shared,
+    identity: &IdentityPublicKey,
+    edited: GrantId,
+) -> Vec<Arc<Connection>> {
+    let serves = !shared.host.grants().iter().any(|g| {
+        g.identity == *identity
+            && g.id != edited
+            && g.source == mousse_net_core::grants::GrantSource::Local
+    });
     let mut core = lock(&shared.core);
     // Must-fail control (tests only): streams and paths under the old role
     // stay.
@@ -2057,6 +2081,9 @@ fn cut_role(shared: &Shared, identity: &IdentityPublicKey) -> Vec<Arc<Connection
         return Vec::new();
     }
     reset_ended(shared, &mut core);
+    if !serves {
+        return Vec::new();
+    }
     let mut closed = Vec::new();
     for entry in core.conns.values() {
         if !entry.inbound && entry.identity == *identity {
@@ -2120,10 +2147,14 @@ fn unserved(shared: &Shared, core: &Core) -> Vec<(u32, StreamWriter, ErrorCode)>
             let now = if paused {
                 None
             } else {
-                shared
-                    .host
-                    .live_grant(&entry.identity)
-                    .filter(|g| g.id == served.grant)
+                // The grant it was let in under, not another one the peer
+                // holds: each ends only its own streams.
+                let held = if cfg!(mousse_control = "stream-outlives-grant") {
+                    shared.host.live_grant(&entry.identity)
+                } else {
+                    shared.host.served_grant(served.grant)
+                };
+                held.filter(|g| g.identity == entry.identity)
                     .filter(|g| shared.host.grant_returns(g.id) == served.returns)
             };
             let suspended = !paused && shared.host.is_suspended(served.grant);

@@ -15,9 +15,10 @@
 //!   an edit or removal, the peer's `GOAWAY`, the certificate's deadline).
 //!   The pause, revocation and denial are decided under the host's lock
 //!   too. The core lock is not held while the table is saved.
-//! - An inbound connection is live only under a grant of this computer: that
-//!   grant is the answer. A grant that existed is returned as it is, with
-//!   its own role, never widened.
+//! - An inbound connection is live only under a grant of this computer. A
+//!   pairing grant that existed is returned as it is, with its own role,
+//!   never widened; an account grant is not a pairing, and stays beside the
+//!   new one.
 //! - A new grant lets the peer in on `ways`; without them, on the one way
 //!   this connection came in on (inbound) or went out on (outbound).
 //! - The grant is saved before the reply, also when it existed and an

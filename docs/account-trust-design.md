@@ -422,10 +422,19 @@ today, through `ConnectionGate::open_with_limits` (`io/src/host.rs:1799`).
   (`grants.rs:620`; a denial already beats every grant). A block also
   drops the phone's stored choice, so after Unblock it is pending again
   and asks at the next reconcile.
-- **Pairing wins:** pairing a device that holds an account grant replaces it
-  with a `Local` one (`GrantTable::add` already replaces by identity,
-  `grants.rs:352-354`). Removing that pairing lets the next reconcile add
-  the account grant back.
+- **Side by side with a pairing:** a device can hold a pairing grant
+  (`Local`) and an account grant at once, each with its own id, role, ways,
+  expiry and connections. Pairing never replaces the account grant, and no
+  account change (a new list, one that ran out, unlink, sign-out) replaces
+  or ends a pairing. The pairing's grant comes first where one is asked
+  for; a connection it does not allow on its way is served under the
+  account's. A stream ends with the grant it was let in under, even when
+  the other one stays. Removing the pairing leaves the account grant in
+  charge, with the account's role, and "Block on this computer" ends both.
+- **Dialling follows the same split:** this computer dials a paired computer
+  with the pairing's routes and relay credentials, and one it is not paired
+  with through its account link. A connection dialled under the account link
+  closes with it; a pairing's stays.
 - **Part D:** `removal::decide` refuses (`refused`) a removal naming an
   account grant: those are managed by unlinking. A removal signed by an
   account client is refused for paired grants by D.4 check 5 already, since
@@ -666,9 +675,9 @@ long-poll this lasts seconds.
 ### 8.1 Model
 
 Pairing, self-hosted relays, Pair with IP and "remove on all my hosts"
-are unchanged (P6); Plus stays optional for them. One grant per
-identity: a device both paired and on the account keeps its `Local`
-grant (§5.2; owner question 2).
+are unchanged (P6); Plus stays optional for them. A device both paired
+and on the account holds a grant of each source, side by side (§5.2), and
+`grants.list` shows a row for each.
 
 ### 8.2 Helper control API (app channel)
 
@@ -849,6 +858,7 @@ control build fails its tests.
 | `account-keep-removed` | `account.grants` | a phone that left the list keeps its grant |
 | `account-ignore-expiry` | `account.grants` | account grants never expire |
 | `account-replaces-paired` | `account.grants` | the account replaces a pairing |
+| `stream-outlives-grant` | `account.provision` | a stream let in under the account grant goes on under the pairing's once the account ends |
 | `account-grants-stored` | `account.grants` | account grants are written to `grants.json` |
 | `account-keep-on-signout` | `account.helper` | account grants outlive a closed account or unlinked computer |
 | `account-no-relay-entry` | `account.provision` | account phones get no relay caller key |
@@ -1124,8 +1134,8 @@ Only another computer on the verified list qualifies. Each connection
 authenticates its pinned identity. Sign-in therefore authorizes work by a
 newly linked computer. The kind is a claim checked against the approved
 link, not hardware attestation. A signed-in phone still needs Allow.
-A local block or an existing manual pairing takes precedence. A manual
-pairing retains its own access and lifetime.
+A local block takes precedence over both grants. A manual pairing keeps
+its own access, role and lifetime beside the account's (§5.2).
 
 A computer grant lives in memory until the list expires, the binding ends,
 or the peer disappears. A change of endpoint or agreement key replaces the

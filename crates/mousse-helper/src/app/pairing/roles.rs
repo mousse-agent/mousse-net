@@ -144,11 +144,11 @@ pub(super) fn set_role(
     // this channel cuts its own at once, before any of them is waited on.
     let editing = shared.host.edit_role(GrantId(grant), expected, role);
     let cut = match editing.outcome() {
-        Ok((now, true)) => cut_role(shared, &now.identity),
+        Ok((now, true)) => cut_role(shared, &now.identity, GrantId(grant)),
         Err(RoleEditError::Unsettled(_)) => match &identity {
             // The grant is served under neither role now: cut what this
             // channel serves under it too.
-            Some(identity) => cut_role(shared, identity),
+            Some(identity) => cut_role(shared, identity, GrantId(grant)),
             None => Vec::new(),
         },
         _ => Vec::new(),

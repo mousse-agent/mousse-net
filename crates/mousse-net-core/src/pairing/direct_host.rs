@@ -641,7 +641,7 @@ impl<F: CodeExchangeFactory> DirectHostPairing<F> {
             .map(|g| (g.id, g.role.clone(), true))
             .or_else(|| {
                 grants
-                    .live_grant(joiner, now)
+                    .live_local(joiner, now)
                     .filter(made_here)
                     .map(|g| (g.id, g.role.clone(), false))
             });

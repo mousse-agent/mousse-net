@@ -794,10 +794,14 @@ where
                 .then(|| self.grants.get(*grant))
                 .flatten();
         }
-        let held = self.grants.get(*grant)?;
+        self.served(*grant, now)
+    }
+
+    /// Grant `id` if it is live at `now` and served ([`Host::served_grant`]).
+    fn served(&self, id: GrantId, now: UnixTime) -> Option<&Grant> {
         self.grants
-            .live_grant(&held.identity, now)
-            .filter(|g| g.id == *grant && self.serving() && !self.is_suspended(g.id))
+            .live(id, now)
+            .filter(|g| self.serving() && !self.is_suspended(g.id))
     }
 
     /// Whether the admission fence stops connections of `kind`.
@@ -2357,14 +2361,15 @@ where
 
     /// Grant `identity`, the authenticated peer of `conn`, access to this
     /// computer with `role` on `ways` (not empty), for
-    /// `grant.add_connected`. Returns the grant and whether it existed; an
-    /// existing grant is returned as it is, never widened or narrowed.
+    /// `grant.add_connected`. Returns its pairing grant and whether it
+    /// existed; an existing one is returned as it is, never widened or
+    /// narrowed. What the Plus account gives the device does not count: it
+    /// ends with the account, so the device is paired beside it.
     ///
     /// Under the host's lock: refused while networking is paused; the
     /// grant is committed under a [`crate::LivePermit`] of `conn`, so never
-    /// on a connection that started to close; an inbound connection is
-    /// answered with the grant it is live under, if this computer still
-    /// serves it. The table is saved before success is returned, also when
+    /// on a connection that started to close; an inbound connection must be
+    /// live under a grant this computer still serves. The table is saved before success is returned, also when
     /// the grant existed and an earlier save failed.
     pub fn add_grant_connected(
         &self,
@@ -2387,17 +2392,17 @@ where
         if permit.is_none() && !any_conn {
             return Err(ConnectedGrantError::Closing);
         }
-        let existing = if inbound {
-            // Live only under a grant of this computer: that grant is the
-            // answer, and no grant means the connection is ending.
-            match inner.grant_of(conn.id(), now) {
-                Some(grant) if grant.identity == identity => Some(grant.clone()),
-                _ if !any_conn => return Err(ConnectedGrantError::Closing),
-                _ => None,
-            }
-        } else {
-            inner.grants.live_grant(&identity, now).cloned()
-        };
+        // Live only under a grant of this computer: none means the
+        // connection is ending.
+        if inbound
+            && !any_conn
+            && inner
+                .grant_of(conn.id(), now)
+                .is_none_or(|g| g.identity != identity)
+        {
+            return Err(ConnectedGrantError::Closing);
+        }
+        let existing = inner.grants.live_local(&identity, now).cloned();
         if let Some(grant) = existing {
             drop(permit);
             if inner.unsaved && !cfg!(mousse_control = "connected-grant-answers-unsaved") {
@@ -2441,9 +2446,40 @@ where
         lock(&self.shared).grants.is_denied(identity)
     }
 
-    /// The live grant `identity` holds on this endpoint, if any and if it
-    /// is served: the host serves grants (no enrollment waits for a save
-    /// to settle) and this one is not waiting for a role edit to settle.
+    /// Grant `id` if it is live and served now, whatever other grant its
+    /// device holds: what a stream or key accepted under `id` is checked
+    /// against later.
+    pub fn served_grant(&self, id: GrantId) -> Option<Grant> {
+        let inner = lock(&self.shared);
+        let now = self.shared.clock.now();
+        if cfg!(mousse_control = "grant-served-while-not-serving") {
+            return inner.grants.live(id, now).cloned();
+        }
+        inner.served(id, now).cloned()
+    }
+
+    /// The live pairing grant of `identity`, if it is served
+    /// ([`Host::live_grant`]). Never its account grant.
+    pub fn live_local(&self, identity: &IdentityPublicKey) -> Option<Grant> {
+        let inner = lock(&self.shared);
+        let now = self.shared.clock.now();
+        let id = inner.grants.live_local(identity, now)?.id;
+        inner.served(id, now).cloned()
+    }
+
+    /// The live account grant of `identity`, if it is served, whether the
+    /// device is also paired or not.
+    pub fn live_account(&self, identity: &IdentityPublicKey) -> Option<Grant> {
+        let inner = lock(&self.shared);
+        let now = self.shared.clock.now();
+        let id = inner.grants.live_account(identity, now)?.id;
+        inner.served(id, now).cloned()
+    }
+
+    /// The live grant `identity` holds on this endpoint (its pairing's,
+    /// else its account's), if any and if it is served: the host serves
+    /// grants (no enrollment waits for a save to settle) and this one is
+    /// not waiting for a role edit to settle.
     pub fn live_grant(&self, identity: &IdentityPublicKey) -> Option<Grant> {
         let now = self.shared.clock.now();
         let inner = lock(&self.shared);
@@ -2510,8 +2546,8 @@ where
         let signer = signed.removal().signer;
         if inner
             .grants
-            .live_grant(&signer, now)
-            .is_some_and(|g| inner.is_suspended(g.id))
+            .live_grants(&signer, now)
+            .any(|g| inner.is_suspended(g.id))
         {
             return Ok(AppliedRemoval {
                 decision: Decision::Refuse,
@@ -2641,7 +2677,11 @@ where
         let removed = RemovedGrant {
             identity,
             provisional,
-            still_granted: provisional && inner.grants.grants().any(|g| g.identity == identity),
+            still_granted: provisional
+                && inner
+                    .grants
+                    .grants()
+                    .any(|g| g.identity == identity && g.source == GrantSource::Local),
         };
         // An account grant is the Plus account's to change, never this
         // removal's (docs/account-trust-design.md §5.2).
@@ -2761,11 +2801,11 @@ where
         epoch: u64,
         still: &dyn Fn() -> bool,
     ) -> (bool, Vec<IdentityPublicKey>, Result<(), NetError>) {
-        self.sync_account_for_peers(list, me, deadline, epoch, still, &|_| false)
+        self.sync_account_for_peers(list, me, deadline, epoch, still, false)
     }
 
-    /// As sync_account_if, also linking computers allowed by the local
-    /// app. The predicate is a snapshot, with no I/O under the host lock.
+    /// As sync_account_if, also linking the account's other computers when
+    /// `automatic` (the local app enforces the account computer policy).
     pub fn sync_account_for_peers(
         &self,
         list: &VerifiedList,
@@ -2773,7 +2813,7 @@ where
         deadline: Option<Millis>,
         epoch: u64,
         still: &dyn Fn() -> bool,
-        automatic: &dyn Fn(&IdentityPublicKey) -> bool,
+        automatic: bool,
     ) -> (bool, Vec<IdentityPublicKey>, Result<(), NetError>) {
         let mut inner = lock(&self.shared);
         if self.shared.account_epoch.load(Ordering::SeqCst) != epoch || !still() {
@@ -3088,9 +3128,9 @@ where
     /// (Phase 1a §5.1). `receipt` is the invitation of the pairing this
     /// answers, kept as the grant's enrollment receipt.
     ///
-    /// Idempotent: if the identity already holds a non-automatic live grant, it
-    /// is returned with `true` and nothing changes (its connections stay
-    /// up), apart from saving a table whose last save failed. An error
+    /// Idempotent: if the identity already holds a live pairing grant, it is
+    /// returned with `true` and nothing changes (its connections stay up),
+    /// apart from saving a table whose last save failed. An error
     /// after the grant was added means it is in effect now but was not
     /// saved: the host keeps retrying, and the caller may repeat the call.
     pub fn add_grant(
@@ -3104,9 +3144,9 @@ where
     }
 
     /// [`Host::add_grant`] with the role of a new grant (`None`: owner, as
-    /// [`Host::add_grant`]). An automatic computer grant cannot satisfy
-    /// manual pairing: the reverse grant must survive sign-out. Any other
-    /// existing live grant is returned with its own role and ways.
+    /// [`Host::add_grant`]). An account grant never satisfies a pairing: the
+    /// pairing's must survive sign-out, so it is made beside it. An existing
+    /// pairing grant is returned with its own role and ways.
     pub fn add_grant_as(
         &self,
         identity: IdentityPublicKey,
@@ -3117,20 +3157,7 @@ where
     ) -> Result<(Grant, bool), NetError> {
         let now = self.shared.clock.now();
         let mut inner = lock(&self.shared);
-        if let Some(grant) = inner
-            .grants
-            .live_grant(&identity, now)
-            .filter(|g| {
-                !matches!(
-                    g.source,
-                    GrantSource::Account {
-                        automatic: Some(_),
-                        ..
-                    }
-                )
-            })
-            .cloned()
-        {
+        if let Some(grant) = inner.grants.live_local(&identity, now).cloned() {
             if inner.unsaved {
                 inner.persist()?;
             }

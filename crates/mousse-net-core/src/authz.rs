@@ -123,9 +123,16 @@ pub fn decide(
     if grants.is_denied(peer) {
         return Step2::Close(ErrorCode::NotAuthorized);
     }
+    // The pairing's grant, else the account's: the first whose ways include
+    // this one, so neither takes away a way the other gives. When none
+    // does, the first is what refuses.
     let found = match grants.provisional_grant(peer, now) {
         Some(grant) => Some((grant, true)),
-        None => grants.live_grant(peer, now).map(|g| (g, false)),
+        None => grants
+            .live_grants(peer, now)
+            .find(|g| allows(g.ways, arrival.way))
+            .or_else(|| grants.live_grant(peer, now))
+            .map(|g| (g, false)),
     };
     match found {
         Some((grant, _)) if !allows(grant.ways, arrival.way) => {

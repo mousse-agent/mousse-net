@@ -56,7 +56,7 @@
 //!   reports it done; the tag only before the host's keys arrive, before
 //!   it expires and from the host's newest record.
 //! - **Grants:** `grants.list` (each with its role revision), `grant.add
-//!   {role?}` (idempotent; a manual grant replaces automatic computer access),
+//!   {role?}` (idempotent; it stands beside what the account gives the device),
 //!   `grant.set_role` (an in-place role edit, see [`roles`]),
 //!   `grant.remove` (journaled, see [`crate::revoke`]); events
 //!   `grant.closed`, `grant.role_changed`, `store.failed`, `net.paused`
@@ -1288,8 +1288,8 @@ fn add_grant(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
         Ok(None) => return error(id, "bad_request", "grant.add needs ways"),
         Err(e) => return error(id, "bad_request", e),
     };
-    // Absent: owner for a new grant. An existing non-automatic grant
-    // comes back with its own role and ways.
+    // Absent: owner for a new grant. An existing pairing grant comes back
+    // with its own role and ways; an account grant stays beside it.
     match shared
         .host
         .add_grant_as(identity, name.to_owned(), receipt, role, ways)
@@ -1463,6 +1463,10 @@ fn forget_peer(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
         }
     }
     drop(core);
+    if super::paths::account_link(shared, &identity) {
+        // The account still links it: dialled again under that.
+        shared.keep.kick(super::paths::Kick::Reset(Some(identity)));
+    }
     if let Err(e) = direct {
         // The host stays journaled, so fenced, until the drop finishes on a
         // later removal or at start.
