@@ -1119,6 +1119,8 @@ pub(super) fn sync_automatic(shared: &Shared) {
             // was dialled under the account link ends with it.
             if !paired.contains(pin) {
                 *core.peer_gen.entry(*pin).or_default() += 1;
+                // A dial out now stops trying its addresses.
+                shared.routes_edited(&mut core, pin);
             }
             for path in core.conns.values().filter(|p| p.account == Some(*id)) {
                 path.conn.close(mousse_net_core::ErrorCode::Cancelled);

@@ -904,6 +904,41 @@ fn a_removed_lan_route_is_not_tried_again_behind_a_silent_relay() {
     no_more_lan_tries(&fx, "after its removal");
 }
 
+/// The same once the removal is saved.
+#[test]
+fn a_lan_route_removed_for_good_is_not_tried_again_behind_a_silent_relay() {
+    let mut fx = away_behind_a_silent_relay("rf12", &[QUICK_TRIES]);
+    fx.b.call(
+        "peer.route.remove",
+        json!({"identity": fx.a.identity, "destination": fx.proxy.route}),
+    );
+    no_more_lan_tries(&fx, "after its removal");
+}
+
+/// The owner turns the LAN off for A while B tries it again: it is not
+/// dialled any more, and not used when it is back.
+#[test]
+fn a_lan_turned_off_is_not_tried_again_behind_a_silent_relay() {
+    let mut fx = away_behind_a_silent_relay("rf13", &[QUICK_TRIES]);
+    set_ways(&mut fx.b, &fx.a.identity.clone(), &["relay"]);
+    no_more_lan_tries(&fx, "after it was turned off");
+    fx.proxy.restore();
+    no_more_lan_tries(&fx, "after it was turned off and came back");
+    assert!(outs(&fx.b).is_empty(), "{:?}", outs(&fx.b));
+}
+
+/// The owner removes the device A while B tries its LAN again: it is not
+/// dialled any more.
+#[test]
+fn a_removed_devices_lan_is_not_tried_again_behind_a_silent_relay() {
+    let mut fx = away_behind_a_silent_relay("rf14", &[QUICK_TRIES]);
+    fx.b.call("peer.unpair", json!({"identity": fx.a.identity}));
+    no_more_lan_tries(&fx, "after its device was removed");
+    fx.proxy.restore();
+    no_more_lan_tries(&fx, "after its device was removed and it came back");
+    assert!(outs(&fx.b).is_empty(), "{:?}", outs(&fx.b));
+}
+
 /// The owner replaces A's address while a dial that read the old one is on
 /// its first way, the preferred relay: that dial may try the old address
 /// once, and does not go on trying it.
