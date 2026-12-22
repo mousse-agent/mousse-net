@@ -357,15 +357,6 @@ impl Book {
             .collect()
     }
 
-    /// Forget every block (after `RELEASE`).
-    pub fn released(&mut self) {
-        for c in &mut self.classes {
-            c.current = None;
-            c.pending = None;
-            c.retry = None;
-        }
-    }
-
     /// What the app shows for `class`: bytes left, when the blocks expire,
     /// and how long they last at the recent rate (the outage display:
     /// a host stays reachable through a Plus outage this long).
@@ -450,7 +441,8 @@ pub enum RelayEvent {
 pub enum RelayCommand {
     /// `LEASE {block}`.
     Lease(Vec<u8>),
-    /// `RELEASE {lease ids}`.
+    /// Give these leases back and end the registration: always the
+    /// driver's last command, also when it holds none.
     Release(Vec<[u8; 16]>),
 }
 
@@ -509,9 +501,9 @@ pub struct HeldBlocks {
 
 /// [`run`] for the registration's own link generation `gen`, starting with
 /// `funding` (a backup, an older handle), with the blocks held before.
-/// Under any other link it asks Plus for nothing: it sends `RELEASE` for
-/// the blocks it was handed, so the relay frees them now rather than at
-/// their expiry, and ends.
+/// Under any other link it asks Plus for nothing: it gives back the blocks
+/// it was handed, so the relay frees them now rather than at their expiry,
+/// and ends.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_funded(
     plus: Arc<Plus>,
@@ -527,13 +519,7 @@ pub async fn run_funded(
     if plus.link_generation() != Some(gen) {
         let mut book = Book::new();
         book.adopt(held.adopted);
-        // The registration forgets each block once its RELEASE is sent.
-        for ids in book
-            .held_ids()
-            .chunks(mousse_net_core::relay::msg::RELEASE_MAX)
-        {
-            let _ = commands.send(RelayCommand::Release(ids.to_vec()));
-        }
+        let _ = commands.send(RelayCommand::Release(book.held_ids()));
         return;
     }
     let mut book = Book::new();
@@ -595,13 +581,10 @@ pub async fn run_funded(
                         .collect();
                 }
                 Some(RelayEvent::ReleaseAll) => {
-                    for ids in book.held_ids().chunks(mousse_net_core::relay::msg::RELEASE_MAX) {
-                        let _ = commands.send(RelayCommand::Release(ids.to_vec()));
-                    }
-                    // The stored blocks stay until each RELEASE is sent: the
+                    // The stored blocks stay until the relay confirms: the
                     // registration forgets them then (a restart before
                     // that still releases them).
-                    book.released();
+                    let _ = commands.send(RelayCommand::Release(book.held_ids()));
                     return;
                 }
                 Some(RelayEvent::Closed) | None => return,
@@ -639,9 +622,7 @@ pub async fn run_funded(
                 }));
             }
             () = plus.link_ended(gen) => {
-                for ids in book.held_ids().chunks(mousse_net_core::relay::msg::RELEASE_MAX) {
-                    let _ = commands.send(RelayCommand::Release(ids.to_vec()));
-                }
+                let _ = commands.send(RelayCommand::Release(book.held_ids()));
                 return;
             },
             () = commands.closed() => return,
