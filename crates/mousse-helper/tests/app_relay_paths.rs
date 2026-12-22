@@ -817,6 +817,40 @@ fn a_silent_relay_does_not_hold_back_a_working_direct_route() {
     assert!(fx.b.events("conn.down").is_empty());
 }
 
+/// The LAN is away when B dials and the relay takes B's circuit without
+/// ever answering: once the LAN is back B is on it within seconds, without
+/// waiting out the relay's dial limit.
+#[test]
+fn a_silent_relay_does_not_hold_back_a_lan_that_returns() {
+    let mut fx = setup_case(
+        "rf8",
+        Case {
+            relay_silent: true,
+            direct_cut: true,
+            b_env: vec![RELAY_STALLS],
+            ..Case::default()
+        },
+    );
+    // Long enough for the direct try to fail and the relay's to start.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(outs(&fx.b).is_empty(), "{:?}", outs(&fx.b));
+    assert!(
+        fx.b.events("dial.failed").is_empty(),
+        "the relay try is still out"
+    );
+    fx.proxy.restore();
+    let back = Instant::now();
+    let first = nth_up(&fx.b, 0);
+    assert_eq!(first["route"]["class"], "lan", "{first}");
+    assert!(
+        back.elapsed() < Duration::from_secs(5),
+        "on the LAN after {:?}",
+        back.elapsed()
+    );
+    let direct = first["conn"].as_u64().unwrap();
+    carry(&mut fx.b, direct, &mut fx.a, b"back on the LAN");
+}
+
 /// The host itself refuses B on the direct route while the relay is
 /// silent: that refusal is B's answer, without waiting for the relay,
 /// and B does not dial A again until something changes.
