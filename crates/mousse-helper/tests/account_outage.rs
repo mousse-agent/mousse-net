@@ -407,6 +407,10 @@ fn a_kept_list_writes_slots_and_deletes_none() {
         let mut slots = state["slots"].as_array().unwrap().iter();
         slots.any(|s| s["deleting"] == true)
     });
+    // Its request was refused, so none is left that the servers read late.
+    until("the deletion was refused", || {
+        fleet.plus.request_count("/v1/dir/delete") > 0
+    });
     app.kill();
     fleet.plus.refuse_path(LISTS, Some("internal"));
     fleet.plus.refuse_path("/v1/dir/delete", None);
