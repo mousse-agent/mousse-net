@@ -384,7 +384,7 @@ async fn climb(shared: Arc<Shared>, pin: IdentityPublicKey, gen: u64) {
         let now = now_ms();
         let step = shared.select.with(pin, ways, backoff(&shared), |s| {
             if s.current() != Some(on) {
-                s.proven(on);
+                s.live_on(on);
             }
             s.step(now)
         });

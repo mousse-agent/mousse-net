@@ -623,6 +623,39 @@ fn a_work_grant_with_manual_quic_route_on_self_hosted_relay_punches() {
     );
 }
 
+/// A direct path that closes right after it came up is tried again: a role
+/// change closes every path of the grant, and B, on the relay again, goes
+/// direct once more. Fails when B records the closed path as still live.
+#[test]
+fn a_device_goes_direct_again_after_its_role_changed() {
+    let mut fx = setup_self_hosted(
+        "q5r",
+        "work",
+        &["lan", "quic", "relay"],
+        true,
+        false,
+        false,
+        &[],
+    );
+    let (_, quic) = move_to_quic(&mut fx);
+    fx.b.call("path.reopened", json!({"conn": quic}));
+    let b_id = fx.b.identity.clone();
+    let row = grant_row(&mut fx.a, &b_id);
+    fx.a.call(
+        "grant.set_role",
+        json!({"grant": row["grant"], "expected_revision": row["revision"], "role": "view"}),
+    );
+    fx.b.event("conn.down", |m| m["conn"] == quic);
+    fx.b.wait("B direct again", WAIT, |st| {
+        st.messages
+            .iter()
+            .filter(|m| m["ev"] == "conn.up" && m["dir"] == "out" && m["route"]["kind"] == "quic")
+            .nth(1)
+            .cloned()
+    });
+    assert_eq!(grant_row(&mut fx.a, &b_id)["role"], "view");
+}
+
 /// Removing `quic://direct` keeps a self-hosted relay peer on the relay
 /// and does not punch.
 #[test]
