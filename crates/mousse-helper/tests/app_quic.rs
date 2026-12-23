@@ -1581,13 +1581,12 @@ fn removing_quic_while_a_punch_is_set_up_sends_no_offer() {
     fx.b.event("path.direct", |m| {
         m["kind"] == "quic" && m["why"] == "route_removed"
     });
-    let b_log = log_of(&fx.b);
-    assert!(
-        b_log.contains(
+    // The helper's log has its own thread: a line may land after the event.
+    wait_until("B logs why it sent no offer", || {
+        log_of(&fx.b).contains(
             "route_removed (quic://direct was removed for this peer here); it changed while the punch was set up, so no candidates were sent"
-        ),
-        "{b_log}"
-    );
+        )
+    });
     wait_until("A logs that no offer came", || {
         log_of(&fx.a).contains("refused direct QUIC from")
     });
@@ -1814,10 +1813,9 @@ fn a_failed_punch_is_explained_on_both_sides_and_a_later_one_recovers() {
     let quic = reopen["conn"].as_u64().unwrap();
     let up = fx.b.event("conn.up", |m| m["conn"] == quic);
     assert_eq!(up["route"]["kind"], "quic", "{up}");
-    assert!(
-        log_of(&fx.b).contains(": won;"),
-        "the winning attempt is logged too"
-    );
+    wait_until("the winning attempt is logged too", || {
+        log_of(&fx.b).contains(": won;")
+    });
 }
 
 /// The interface list of a computer like the Mac in the field: Wi-Fi on
