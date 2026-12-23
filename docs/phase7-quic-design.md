@@ -239,11 +239,11 @@ re-exported):
   a failed IPv6 bind only means no IPv6 candidates (the view gets
   `Ports { v4, v6: None }`), and the host runs a second accept loop on it
   that, like the IPv4 one, waits on the socket's change signal (a bind, a
-  network change or a resume) rather than a timer. At most 2 global unicast IPv6
-  candidates (`2000::/3`, class `public`, interface up, not deprecated or
-  tentative, temporary first where the OS says so) come after the IPv4
-  ones, so they never push an IPv4 candidate past the 8-candidate cap.
-  They need no relay observation and no `lan` way; ULA is not offered in
+  network change or a resume) rather than a timer. One global unicast IPv6
+  candidate (`2000::/3`, class `public`) comes after the IPv4 ones: the
+  address the OS sends from to the internet, which is the temporary one
+  where the computer has one. A permanent address is not offered then.
+  It needs no relay observation and no `lan` way; ULA is not offered in
   this pass. Relay observation stays IPv4 only.
 - Accepted from a peer: class `lan` or `public` only. Dropped: `tailnet`,
   `forbidden`, IPv4 link-local `169.254.0.0/16` (covers cloud metadata),
