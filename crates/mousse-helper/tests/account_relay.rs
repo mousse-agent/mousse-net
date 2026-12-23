@@ -499,6 +499,65 @@ fn automatic_computer_retries_a_lan_refusal_until_the_peer_is_ready() {
     assert_eq!(up["route"]["kind"], "tcp");
 }
 
+/// A paired B by hand and B holds no grant of that pairing: B lets A in
+/// under the account they share, and A's own record keeps B from being an
+/// automatic computer there. Both just started, and neither has read the
+/// account's list, so B refuses A. A tries again once the list names B, and
+/// goes on trying until B has read it too.
+#[test]
+fn a_computer_paired_by_hand_on_one_side_is_dialled_until_the_account_lets_it_in() {
+    let fleet = Fleet::start(1);
+    let left = Endpoint::init("byhand-left");
+    let right = Endpoint::init("byhand-right");
+    let opts = [("ACCOUNT_COMPUTERS", "1")];
+    let mut b = host_with(&fleet, &right, true, false, &opts);
+    sign_in(&mut b, &fleet);
+    b.kill();
+    let mut b = right.app(
+        "hostB",
+        &[("JOIN_PROOF_WAIT_MS", "1000"), ("ACCOUNT_ACCESS", "0")],
+    );
+    b.hello();
+    let b_id = b.identity.clone();
+    let route = route_of(&mut b);
+
+    let mut a = host_with(&fleet, &left, true, false, &opts);
+    a.call(
+        "peer.add",
+        json!({"identity": b_id, "name": "Desk", "routes": [route]}),
+    );
+    let refused = |m: &Value| {
+        m["ev"] == "dial.failed" && m["identity"] == b_id && m["why"] == "not_authorized"
+    };
+    let failed = a.event("dial.failed", refused);
+    assert_eq!(failed["retry_ms"], Value::Null, "no list yet: {failed}");
+
+    sign_in_count(&mut a, &fleet, 2);
+    // It slows down to the longest wait and stays there, though the list
+    // is read again every second.
+    let longest = |m: &Value| refused(m) && m["retry_ms"] == 500;
+    a.event("dial.failed", longest);
+    std::thread::sleep(Duration::from_millis(2_500));
+    let waits: Vec<Value> = a
+        .events("dial.failed")
+        .into_iter()
+        .filter(refused)
+        .map(|m| m["retry_ms"].clone())
+        .skip_while(|ms| *ms != 500)
+        .collect();
+    assert!(waits.len() <= 7, "too many dials: {waits:?}");
+    assert!(waits.iter().all(|ms| *ms == 500), "{waits:?}");
+    let grants = a.call("grants.list", json!({}));
+    assert_eq!(grants["grants"], json!([]), "B is not automatic for A");
+
+    // B has read the list. Nothing on A says so.
+    b.call(
+        "grant.add",
+        json!({"identity": a.identity, "name": "caller", "ways": ALL_WAYS}),
+    );
+    wait_outbound(&a, &b_id, 0);
+}
+
 #[test]
 fn automatic_computer_removed_relay_stays_removed() {
     let fleet = Fleet::start(1);
