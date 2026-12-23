@@ -2221,6 +2221,9 @@ pub struct Candidate {
     /// Once it won a race: the address and when it was ready, so the
     /// dialer's pool hears how the connection ends.
     pub(super) reached: Option<(RelayTarget, tokio::time::Instant)>,
+    /// It got in by `JOIN`, not `CALL`: the relay gives such a circuit no
+    /// observe token.
+    pub(super) joined: bool,
 }
 
 impl Candidate {
@@ -2231,6 +2234,7 @@ impl Candidate {
             kind,
             from_ticket: false,
             reached: None,
+            joined: false,
         }
     }
 
@@ -2295,14 +2299,15 @@ pub fn candidates(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
 /// device stored the pair secret, and then holds the tag no more. Nothing
 /// is admitted into the host's session here. The host's own refusal ends
 /// the race; a relay that failed cools off in the dialer's pool. Gives too
-/// whether the account's key got through ([`CallKey`]).
+/// whether the account's key got through ([`CallKey`]), and whether it was
+/// `JOIN` that did.
 async fn attempt(
     shared: &Shared,
     pin: &IdentityPublicKey,
     (keys, join_tag, class): (&[CallKey], Option<&[u8; 32]>, Class),
     target: &RelayTarget,
     deadline: tokio::time::Instant,
-) -> Result<(Step1<WsPipe>, Option<ObserveToken>, bool), Attempt<NetError>> {
+) -> Result<(Step1<WsPipe>, Option<ObserveToken>, bool, bool), Attempt<NetError>> {
     let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
     let route = &target.route;
     // A refusal the relay delays past the dial's time ends in a timeout, so
@@ -2312,6 +2317,7 @@ async fn attempt(
     };
     let mut called = Err(RelayError::Unreachable);
     let mut account = false;
+    let mut joined = false;
     for (key, by_account) in keys {
         account = *by_account;
         called = dial_call(&target.addr, route.relay, route.handle, key, class, left()).await;
@@ -2322,6 +2328,7 @@ async fn attempt(
     let pipe = match (called, join_tag) {
         (called, Some(tag)) if not_admitted(&called) && class == Class::Interactive => {
             account = false;
+            joined = true;
             dial_join(&target.addr, route.relay, route.handle, *tag, left()).await
         }
         (called, _) => called,
@@ -2335,7 +2342,7 @@ async fn attempt(
     })?;
     let token = pipe.take_observe_token();
     match tokio::time::timeout(dial_within(), shared.caller.step1(pipe, *pin)).await {
-        Ok(Ok(passed)) => Ok((passed, token, account)),
+        Ok(Ok(passed)) => Ok((passed, token, account, joined)),
         Ok(Err(e)) => Err(step1_failure(e)),
         Err(_) => Err(Attempt::Answer(NetError::Timeout(
             "peer TLS through the relay",
@@ -2572,7 +2579,7 @@ impl RelayTries {
         }
         match raced {
             Ok(won) => {
-                let (passed, token, _) = won.conn;
+                let (passed, token, _, joined) = won.conn;
                 let mut candidate = self
                     .candidates
                     .iter()
@@ -2580,6 +2587,7 @@ impl RelayTries {
                     .cloned()
                     .unwrap_or_else(|| Candidate::new(shared, won.target.route.clone()));
                 candidate.reached = Some((won.target.clone(), won.established));
+                candidate.joined = joined;
                 self.targets = Some(targets.into_iter().filter(|t| *t != won.target).collect());
                 Ok(RelayPassed {
                     passed,
@@ -3703,6 +3711,7 @@ mod tests {
             },
             kind: RelayKind::Other,
             reached: None,
+            joined: false,
         };
         let mut tries = RelayTries::among(
             vec![
