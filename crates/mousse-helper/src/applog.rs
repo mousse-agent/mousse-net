@@ -14,6 +14,10 @@
 //!   dropped and counted, and the count is written once the budget is back
 //!   (`applog: dropped N lines`). Rotation then caps what stays on disk at
 //!   `APP_LOG_MAX_BYTES` x `APP_LOG_FILES` (1 MiB x 2 by default).
+//! - **Repeats are counted.** A line that keeps coming back (a device
+//!   retrying every few seconds for days) is written [`REPEAT_FIRST`]
+//!   times, then counted: one line per [`REPEAT_EVERY`] says how often it
+//!   came again (`... [repeated 199x since <time>]`).
 //! - **No fsync.** Lines go to the page cache in one `write` each; the
 //!   kernel writes them back in its own time.
 //!
@@ -22,11 +26,12 @@
 //!
 //! Lines never carry secrets: no keys, tickets or pairing codes.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -39,6 +44,16 @@ pub const LINE_MAX: usize = 8 * 1_024;
 /// Bytes a second the writer puts in the file at most, after a burst of
 /// as much again.
 pub const BYTES_PER_SEC: u64 = 64 * 1_024;
+
+/// How often one line's text is written before its repeats are counted.
+pub const REPEAT_FIRST: u32 = 3;
+
+/// How long repeats are counted before their number is written. A text not
+/// seen for as long starts over.
+pub const REPEAT_EVERY: Duration = Duration::from_secs(600);
+
+/// Different texts whose repeats are followed at once.
+const REPEAT_TEXTS: usize = 16;
 
 /// The log file's name in the state directory.
 pub const LOG_FILE: &str = "helper.log";
@@ -159,6 +174,118 @@ impl Budget {
     }
 }
 
+/// One text the writer wrote lately.
+struct Recent {
+    text: String,
+    /// When its period began, on this clock and as the log's time.
+    began: Instant,
+    began_secs: String,
+    /// Times written, up to [`REPEAT_FIRST`].
+    written: u32,
+    /// Times it came again since `began` and was only counted.
+    repeats: u64,
+    /// The log's time of the last one.
+    last_secs: String,
+}
+
+impl Recent {
+    /// The line that stands for the repeats counted so far, which it takes.
+    fn note(&mut self) -> Option<String> {
+        let n = std::mem::take(&mut self.repeats);
+        (n > 0).then(|| {
+            format!(
+                "{} {} [repeated {n}x since {}]\n",
+                self.last_secs, self.text, self.began_secs
+            )
+        })
+    }
+}
+
+/// Counts lines whose text keeps coming back instead of writing each. Holds
+/// at most [`REPEAT_TEXTS`] texts, the one seen longest ago first.
+#[derive(Default)]
+struct Repeats(VecDeque<Recent>);
+
+impl Repeats {
+    /// Whether `line` is only counted, because its text was written
+    /// [`REPEAT_FIRST`] times already.
+    fn counted(&mut self, line: &str) -> bool {
+        let (secs, text) = split(line);
+        let Some(at) = self.0.iter().position(|r| r.text == text) else {
+            return false;
+        };
+        let Some(mut r) = self.0.remove(at) else {
+            return false;
+        };
+        let counted = r.written >= REPEAT_FIRST;
+        if counted {
+            r.repeats += 1;
+            secs.clone_into(&mut r.last_secs);
+        }
+        self.0.push_back(r);
+        counted
+    }
+
+    /// `line` was written at `now`. The count of the text this pushes out,
+    /// if it has one.
+    fn wrote(&mut self, line: &str, now: Instant) -> Option<String> {
+        let (secs, text) = split(line);
+        if let Some(r) = self.0.iter_mut().find(|r| r.text == text) {
+            r.written += 1;
+            return None;
+        }
+        self.0.push_back(Recent {
+            text: text.to_owned(),
+            began: now,
+            began_secs: secs.to_owned(),
+            written: 1,
+            repeats: 0,
+            last_secs: secs.to_owned(),
+        });
+        if self.0.len() <= REPEAT_TEXTS {
+            return None;
+        }
+        self.0.pop_front()?.note()
+    }
+
+    /// The counts whose period is over at `now`; the next period begins. A
+    /// text with no repeat in its period is forgotten.
+    fn due(&mut self, now: Instant) -> Vec<String> {
+        let mut out = Vec::new();
+        self.0.retain_mut(|r| {
+            if now.saturating_duration_since(r.began) < REPEAT_EVERY {
+                return true;
+            }
+            let Some(note) = r.note() else {
+                return false;
+            };
+            out.push(note);
+            r.began = now;
+            r.began_secs.clone_from(&r.last_secs);
+            true
+        });
+        out
+    }
+
+    /// When the next count is due; `None` while nothing is counted, so an
+    /// idle log never wakes the writer.
+    fn next_due(&self) -> Option<Instant> {
+        let counting = self.0.iter().filter(|r| r.repeats > 0);
+        counting.map(|r| r.began + REPEAT_EVERY).min()
+    }
+
+    /// Every count so far, on a flush or a stop.
+    fn all(&mut self) -> Vec<String> {
+        self.0.iter_mut().filter_map(Recent::note).collect()
+    }
+}
+
+/// A line's time and its text.
+fn split(line: &str) -> (&str, &str) {
+    let line = line.trim_end_matches('\n');
+    line.split_once(' ').unwrap_or(("", line))
+}
+
 /// The queue into the writer thread.
 struct Queue {
     tx: SyncSender<Msg>,
@@ -254,23 +381,48 @@ fn writer(
     total: &AtomicU64,
 ) {
     let mut budget = Budget::new(rate, Instant::now());
-    while let Ok(msg) = rx.recv() {
+    let mut repeats = Repeats::default();
+    // Writes `line` if the budget allows it, else counts it as dropped.
+    let put = |log: &mut FileLog, budget: &mut Budget, line: &str| {
+        let fits = budget.take(line.len() as u64, Instant::now());
+        if fits {
+            log.write(line);
+        } else {
+            dropped.fetch_add(1, Ordering::Relaxed);
+            total.fetch_add(1, Ordering::Relaxed);
+        }
+        fits
+    };
+    loop {
+        let msg = match repeats.next_due() {
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+        };
+        for note in repeats.due(Instant::now()) {
+            put(log, &mut budget, &note);
+        }
         match msg {
-            Msg::Line(line) => {
+            Ok(Msg::Line(line)) => {
                 note_drops(log, &mut budget, dropped, false);
-                if budget.take(line.len() as u64, Instant::now()) {
-                    log.write(&line);
-                } else {
-                    dropped.fetch_add(1, Ordering::Relaxed);
-                    total.fetch_add(1, Ordering::Relaxed);
+                if !repeats.counted(&line) && put(log, &mut budget, &line) {
+                    if let Some(note) = repeats.wrote(&line, Instant::now()) {
+                        put(log, &mut budget, &note);
+                    }
                 }
             }
-            Msg::Flush(done) => {
+            Ok(Msg::Flush(done)) => {
+                for note in repeats.all() {
+                    put(log, &mut budget, &note);
+                }
                 note_drops(log, &mut budget, dropped, true);
                 let _ = done.send(());
             }
-            Msg::Stop => break,
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
         }
+    }
+    for note in repeats.all() {
+        put(log, &mut budget, &note);
     }
     note_drops(log, &mut budget, dropped, true);
 }
@@ -380,12 +532,14 @@ mod tests {
         let rate = 8 * 1_024;
         let log = FileLog::open(d.join(LOG_FILE), max, 2).unwrap();
         let q = Queue::start(log, 64, rate).unwrap();
-        let text = format!("{} burst line {}\n", unix_secs(), "z".repeat(80));
+        // Every line differs: a repeated one would only be counted.
+        let text = |n: u32| format!("{} burst line {n:04} {}\n", unix_secs(), "z".repeat(80));
         let mut slowest = Duration::ZERO;
         let started = Instant::now();
-        for _ in 0..5_000 {
+        for n in 0..5_000 {
+            let line = text(n);
             let t = Instant::now();
-            q.push(text.clone());
+            q.push(line);
             slowest = slowest.max(t.elapsed());
         }
         let took = started.elapsed();
@@ -404,14 +558,14 @@ mod tests {
         let allowed = rate + (rate as f64 * (took.as_secs_f64() + 0.5)) as u64;
         assert!(on_disk <= allowed.min(2 * max), "{on_disk} > {allowed}");
         let dropped = q.dropped_total.load(Ordering::Relaxed);
-        let written = on_disk / text.len() as u64;
+        let written = on_disk / text(0).len() as u64;
         assert!(
             dropped >= 5_000 - written - 64,
             "{dropped} dropped, {written} written"
         );
         // Once the budget is back, the count is written.
         std::thread::sleep(Duration::from_millis(1_100));
-        q.push(text.clone());
+        q.push(text(5_000));
         q.flush(Duration::from_secs(5));
         let current = std::fs::read_to_string(d.join(LOG_FILE)).unwrap();
         assert!(current.contains("applog: dropped "), "{current}");
@@ -433,6 +587,86 @@ mod tests {
         assert!(text.contains("applog: dropped "), "{text}");
         q.stop();
         assert!(q.thread.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A device refused every 3 s for an hour: three lines, then one count
+    /// per ten minutes, and every refusal is in one of them.
+    #[test]
+    fn a_line_that_keeps_coming_back_is_counted_not_written() {
+        let t0 = Instant::now();
+        let mut repeats = Repeats::default();
+        let mut wrote = Vec::new();
+        for n in 0..1_200_u64 {
+            let now = t0 + Duration::from_secs(3 * n);
+            wrote.extend(repeats.due(now));
+            let line = format!("{} refused ab12cd34: not live\n", 1_000 + 3 * n);
+            if !repeats.counted(&line) {
+                assert_eq!(repeats.wrote(&line, now), None);
+                wrote.push(line);
+            }
+        }
+        wrote.extend(repeats.all());
+        assert_eq!(wrote.len(), 3 + 6, "{wrote:?}");
+        assert_eq!(wrote[0], "1000 refused ab12cd34: not live\n");
+        assert_eq!(
+            wrote[3],
+            "1597 refused ab12cd34: not live [repeated 197x since 1000]\n"
+        );
+        let count = |l: &String| -> u64 {
+            let n = l
+                .split("[repeated ")
+                .nth(1)
+                .and_then(|n| n.split('x').next());
+            n.map_or(1, |n| n.parse().unwrap())
+        };
+        assert_eq!(wrote.iter().map(count).sum::<u64>(), 1_200);
+    }
+
+    /// Texts taking turns are each counted, a text pushed out leaves its
+    /// count behind, and one that stopped is forgotten and wakes no one.
+    #[test]
+    fn several_repeating_lines_are_counted_side_by_side() {
+        let t0 = Instant::now();
+        let mut repeats = Repeats::default();
+        let mut say = |text: &str| {
+            let line = format!("7 {text}\n");
+            let counted = repeats.counted(&line);
+            let note = (!counted).then(|| repeats.wrote(&line, t0)).flatten();
+            (counted, note)
+        };
+        for _ in 0..REPEAT_FIRST {
+            assert_eq!(say("a"), (false, None));
+            assert_eq!(say("b"), (false, None));
+        }
+        assert_eq!(say("a"), (true, None));
+        for n in 0..REPEAT_TEXTS - 2 {
+            assert_eq!(say(&format!("other {n}")), (false, None));
+        }
+        // `b` was seen longest ago but has no count; then `a` goes.
+        assert_eq!(say("c"), (false, None));
+        let gone = "7 a [repeated 1x since 7]\n".to_owned();
+        assert_eq!(say("d"), (false, Some(gone)));
+        assert_eq!(repeats.next_due(), None);
+        assert!(repeats.due(t0 + REPEAT_EVERY).is_empty());
+        assert!(repeats.0.is_empty());
+    }
+
+    /// The writer thread: repeats reach the file as a count, by the flush.
+    #[test]
+    fn a_flush_writes_the_count_of_repeats() {
+        let d = dir("repeat");
+        let log = FileLog::open(d.join(LOG_FILE), 1 << 20, 2).unwrap();
+        let q = Queue::start(log, 64, BYTES_PER_SEC).unwrap();
+        for _ in 0..10 {
+            q.push("5 same\n".into());
+        }
+        q.push("6 other\n".into());
+        q.flush(Duration::from_secs(5));
+        let text = std::fs::read_to_string(d.join(LOG_FILE)).unwrap();
+        let want = "5 same\n5 same\n5 same\n6 other\n5 same [repeated 7x since 5]\n";
+        assert_eq!(text, want);
+        q.stop();
         let _ = std::fs::remove_dir_all(&d);
     }
 
