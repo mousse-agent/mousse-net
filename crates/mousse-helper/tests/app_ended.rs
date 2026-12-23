@@ -39,6 +39,13 @@ fn unpair(at: &mut Computer, other: &str) -> Value {
     done
 }
 
+fn block(at: &mut Computer, other: &str) -> Value {
+    let done = json!({"identity": other, "block": true});
+    let done = at.app.call("peer.unpair", done);
+    assert_eq!(done["unpaired"], true, "{done}");
+    done
+}
+
 /// Pair both ways, and check that each lists the other once and calls it.
 fn pair_again(a: &mut Computer, b: &mut Computer) {
     pair_apps(&mut a.app, &mut b.app);
@@ -138,28 +145,213 @@ fn a_device_this_computer_cannot_call_hears_it_when_it_calls() {
     assert!(lists_nothing(&mut a));
 }
 
-/// Journey: a device was blocked while it was off, one way as every new
-/// pairing is, and this computer started again. The device hears only that
-/// it may not come in, keeps its entry, also after its own restart, and
-/// says so.
+/// Journey: a device was removed and blocked while it was off, one way as
+/// every new pairing is, and this computer started again. It cannot call the
+/// device, which hears of the end when it calls.
 #[test]
-fn a_blocked_device_does_not_hear_that_it_was_removed() {
+fn a_blocked_device_hears_that_its_pairing_ended() {
     let mut a = Computer::new("blkoff", "hostA");
     let mut b = Computer::new("blkoff", "peerB");
     pair_apps(&mut a.app, &mut b.app);
     let (a_id, b_id) = (a.id(), b.id());
     until("B calls A", || b.connected_to(&a_id));
     b.app.kill();
-    let block = json!({"identity": b_id, "block": true});
-    a.app.call("peer.unpair", block);
+    assert_eq!(block(&mut a, &b_id)["state"], "waiting");
     a.restart();
+    b.restart();
+    until("B drops A", || lists_nothing(&mut b));
+    until("A has nothing to tell", || still_to_tell(&mut a).is_empty());
+    assert!(lists_nothing(&mut a));
+}
+
+/// Journey: a device is blocked that never was paired here, though it has
+/// this computer on its list. It hears only that it may not come in, keeps
+/// its entry, also after a restart of either, and says so.
+#[test]
+fn a_device_that_is_only_blocked_hears_of_no_end() {
+    let mut a = Computer::new("blkonly", "hostA");
+    let mut b = Computer::new("blkonly", "peerB");
+    let (a_id, b_id) = (a.id(), b.id());
+    let add = json!({"identity": a_id, "name": "hostA", "routes": [a.route()]});
+    b.app.call("peer.add", add);
+    let blocked = json!({"identity": b_id, "block": true});
+    assert_eq!(a.app.call("peer.unpair", blocked)["unpaired"], false);
     for _ in 0..2 {
+        a.restart();
         b.restart();
         let failed = b.app.event("dial.failed", |m| m["identity"] == a_id);
         assert_eq!(failed["why"], "not_authorized", "{failed}");
         assert_eq!(b.only(&a_id)["paired"], true);
         assert!(b.app.events("peer.ended").is_empty());
     }
+}
+
+/// `peer.unpair` on both at the same moment: what each answers.
+fn both_unpair(a: &mut Computer, b: &mut Computer, block: bool) -> [Value; 2] {
+    let of = |other: String| json!({"identity": other, "block": block});
+    let (for_a, for_b) = (of(b.id()), of(a.id()));
+    let ids = [
+        a.app.start("peer.unpair", for_a),
+        b.app.start("peer.unpair", for_b),
+    ];
+    [a.app.reply(ids[0]), b.app.reply(ids[1])]
+}
+
+/// Neither lists the other or has anything left to tell, and neither calls
+/// the other any more, also after a restart of both. Then they pair again by
+/// address and code, and that pairing stays.
+fn settled_and_pairs_again(a: &mut Computer, b: &mut Computer, what: &str) {
+    for restarted in [false, true] {
+        if restarted {
+            a.restart();
+            b.restart();
+        }
+        for at in [&mut *a, &mut *b] {
+            until(what, || still_to_tell(at).is_empty() && lists_nothing(at));
+        }
+        let calls = |a: &Computer, b: &Computer| {
+            let of = |at: &Computer| {
+                at.end
+                    .log()
+                    .matches("that its pairing ended failed")
+                    .count()
+            };
+            (of(a), of(b))
+        };
+        // A call that was out when the other's word came has ended by then.
+        std::thread::sleep(Duration::from_millis(500));
+        let before = calls(a, b);
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(calls(a, b), before, "{what}: {}", b.end.log());
+    }
+    join_again(a, b, Again::Address);
+    let (a_id, b_id) = (a.id(), b.id());
+    for restarted in [false, true] {
+        if restarted {
+            a.restart();
+            b.restart();
+        }
+        until("B is connected to A", || b.connected_to(&a_id));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(b.only(&a_id)["paired"], true, "{what}");
+        assert!(a.only(&b_id)["grant"].is_u64(), "{what}");
+        assert!(b.connected_to(&a_id), "{what}");
+    }
+}
+
+/// No second try within a test: what is settled was settled by the first.
+const ONE_TRY: [(&str, &str); 1] = [("MOUSSE_NET_END_RETRY_FIRST_MS", "60000")];
+
+/// Two computers that try once to tell each other of an end. `both_ways`:
+/// each is paired with the other, else only B may call.
+fn one_try(tag: &str, both_ways: bool) -> (Computer, Computer) {
+    let mut a = Computer::new(tag, "hostA");
+    let mut b = Computer::new(tag, "peerB");
+    let hooks = ONE_TRY.map(|(k, v)| (k, Path::new(v)));
+    a.restart_with(&hooks);
+    b.restart_with(&hooks);
+    pair_apps(&mut a.app, &mut b.app);
+    if both_ways {
+        pair_apps(&mut b.app, &mut a.app);
+        both_connected(&mut a, &mut b);
+    }
+    let a_id = a.id();
+    until("B is connected to A", || b.connected_to(&a_id));
+    (a, b)
+}
+
+/// Journey: both owners remove the other computer in the same moment, with
+/// and without a block. Both answers say that it is done, neither has
+/// anything left to tell, and the two can pair again.
+#[test]
+fn two_ends_at_once_settle_each_other() {
+    for block in [false, true] {
+        for both_ways in [false, true] {
+            let what = format!("block: {block}, both ways: {both_ways}");
+            let tag = format!("x{}{}", u8::from(block), u8::from(both_ways));
+            let (mut a, mut b) = one_try(&tag, both_ways);
+            // Control `crossed-ends-wait`.
+            for done in both_unpair(&mut a, &mut b, block) {
+                assert_eq!(done["unpaired"], true, "{what}: {done}");
+                assert_eq!(done["state"], "done", "{what}: {done}\n{}", b.app.err());
+            }
+            settled_and_pairs_again(&mut a, &mut b, &what);
+        }
+    }
+}
+
+/// Journey: the same, and the two are apart when it happens. Once they meet
+/// again both ends are settled.
+#[test]
+fn two_ends_made_apart_are_settled_when_the_two_meet() {
+    for block in [false, true] {
+        let what = format!("block: {block}");
+        let mut a = Computer::new(&format!("apart{}", u8::from(block)), "hostA");
+        let mut b = Computer::new(&format!("apart{}", u8::from(block)), "peerB");
+        pair_apps(&mut a.app, &mut b.app);
+        let (a_id, b_id) = (a.id(), b.id());
+        until("B is connected to A", || b.connected_to(&a_id));
+        b.app.kill();
+        let by = |other: &str| json!({"identity": other, "block": block});
+        let done = a.app.call("peer.unpair", by(&b_id));
+        assert_eq!(done["state"], "waiting", "{what}: {done}");
+        a.app.kill();
+        b.restart();
+        let done = b.app.call("peer.unpair", by(&a_id));
+        assert_eq!(done["state"], "waiting", "{what}: {done}");
+        a.restart();
+        settled_and_pairs_again(&mut a, &mut b, &what);
+    }
+}
+
+/// The device says that the pairing ended while this computer's own removal
+/// is under way, and that closes the connection before the word is read. The
+/// device calls again at once, so both ends are settled all the same.
+#[test]
+fn an_end_that_cuts_off_the_word_of_another_is_settled() {
+    let (mut a, mut b) = one_try("cutoff", false);
+    let hold = Hold::new(&a, &["end-word", "unpair-closed"]);
+    let mut hooks = ONE_TRY.map(|(k, v)| (k, Path::new(v))).to_vec();
+    hooks.extend(hold.hooks());
+    a.restart_with(&hooks);
+    let (a_id, b_id) = (a.id(), b.id());
+    until("B is connected to A", || b.connected_to(&a_id));
+    hold.arm();
+    let by_b = b.app.start("peer.unpair", json!({"identity": a_id}));
+    until("B's word is on its way", || hold.at("end-word"));
+    let by_a = a.app.start("peer.unpair", json!({"identity": b_id}));
+    until("A ends it too", || hold.at("unpair-closed"));
+    hold.go_on("unpair-closed");
+    // Control `cut-off-end-not-asked`.
+    let done = a.app.reply(by_a);
+    assert_eq!(done["state"], "done", "{done}");
+    hold.go_on("end-word");
+    let done = b.app.reply(by_b);
+    assert_eq!(done["state"], "done", "{done}");
+    settled_and_pairs_again(&mut a, &mut b, "cut off");
+}
+
+/// Journey: an app let the paired device in once more, to add this computer
+/// there over SSH, and that add was never done. Later the device removes this
+/// computer: it names no such add, and is heard all the same.
+#[test]
+fn an_end_is_heard_after_an_add_that_was_never_done() {
+    let mut a = Computer::new("undone", "hostA");
+    let mut b = Computer::new("undone", "peerB");
+    // One way: A never calls B, which would find out too.
+    pair_apps(&mut a.app, &mut b.app);
+    let (a_id, b_id) = (a.id(), b.id());
+    let receipt = "5a".repeat(16);
+    let grant = json!({"identity": b_id, "name": "peerB", "receipt": receipt});
+    a.app.call("grant.add", grant);
+    b.restart();
+    until("B is connected to A", || b.connected_to(&a_id));
+    std::thread::sleep(Duration::from_millis(300));
+    // Control `receipt-counts-as-pairing`.
+    assert_eq!(unpair(&mut b, &a_id)["state"], "done");
+    until("A drops B", || lists_nothing(&mut a));
+    a.restart();
+    assert!(lists_nothing(&mut a) && lists_nothing(&mut b));
 }
 
 /// Journey: a device calls a computer that never knew it. It hears only
@@ -699,6 +891,16 @@ impl Hold {
         std::fs::read_dir(&self.dir).unwrap().next().is_some()
     }
 
+    /// Whether it is held at `point`.
+    fn at(&self, point: &str) -> bool {
+        self.dir.join(point).exists()
+    }
+
+    /// Let it go on from `point`, which holds it again the next time.
+    fn go_on(&self, point: &str) {
+        std::fs::remove_file(self.dir.join(point)).unwrap();
+    }
+
     fn release(&self) {
         std::fs::remove_dir_all(&self.dir).unwrap();
     }
@@ -776,7 +978,9 @@ fn pairs_again_after(end: End, how: Again, restarted: bool) {
         End::ToldByRefusal => {
             until("B is connected to A", || b.connected_to(&a_id));
             unpair(&mut a, &b_id);
-            until("B heard of it", || lists_nothing(&mut b));
+            b.app
+                .event("peer.ended", |m| m["identity"] == a_id.as_str());
+            assert!(lists_nothing(&mut b), "{what}");
             until("A knows that", || still_to_tell(&mut a).is_empty());
         }
     }

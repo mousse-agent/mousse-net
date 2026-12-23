@@ -182,7 +182,7 @@ fn invitation_hex(id: &InvitationId) -> String {
     hex(&id.0)
 }
 
-fn parse_invitation(text: Option<&str>) -> Option<InvitationId> {
+pub(super) fn parse_invitation(text: Option<&str>) -> Option<InvitationId> {
     let bytes = unhex(text?).ok()?;
     Some(InvitationId(bytes.try_into().ok()?))
 }
@@ -1188,6 +1188,10 @@ fn add_grant(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
         Ok(role) => role,
         Err(e) => return error(id, "bad_request", e),
     };
+    // Before the grant follows: to a pairing that stands it only adds.
+    if let Some(receipt) = &receipt {
+        super::ending::add_under_way(shared, &identity, &hex(&receipt.0));
+    }
     // Absent: owner for a new grant. An existing pairing grant comes back
     // with its own role; an account grant stays beside it. A new device has
     // every way, one that is known keeps its list.

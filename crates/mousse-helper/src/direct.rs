@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::pairing::{DirectAddress, DirectPaired, InvitationId};
+use mousse_net_core::time::UnixTime;
 use mousse_net_io::peer_state::{
     PairedPeer, PairedRoute, PeerStateLock, PeerStateStore, RouteSource,
 };
@@ -704,10 +705,12 @@ pub async fn join_cli(
         .ok()
         .flatten()
         .ok_or("no code was typed")?;
+    // One denied before is what the owner pairs with again.
+    let asked = UnixTime(crate::peer::now_secs());
     let denied: DeniedCheck = Arc::new(move |identity| {
         denied
             .as_ref()
-            .is_some_and(|table| table.is_denied(identity))
+            .is_some_and(|table| table.is_denied_since(identity, asked))
     });
     let (setup, _) = setup(&dir, policy, denied, None, None);
     let started = side

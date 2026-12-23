@@ -910,8 +910,10 @@ where
     /// What a refused `peer` is told when its link with this computer ended:
     /// `NOT_PAIRED`, or `SIGNED_OUT` when the account linked it and this
     /// computer is on none now. `None` leaves `NOT_AUTHORIZED`: for a
-    /// device never linked, a blocked one, while something links it, and
-    /// while this computer serves nobody or read no records yet.
+    /// device never linked, while something links it, and while this computer
+    /// serves nobody or read no records yet. A blocked device hears it only
+    /// while the end is kept to be told: it may have ended the pairing as
+    /// well, and then neither side has another way to tell the other.
     fn unlinked(&self, peer: &IdentityPublicKey) -> Option<ErrorCode> {
         // Must-fail control (tests only): a removed device is told only
         // that it is not let in, and keeps its side.
@@ -922,11 +924,14 @@ where
         if !self.serving() || (self.paused && !cfg!(mousse_control = "removed-while-paused")) {
             return None;
         }
-        // Must-fail control (tests only): a blocked device reads as removed.
-        if self.grants.is_denied(peer) && !cfg!(mousse_control = "blocked-reads-removed") {
+        let links = &self.links.as_ref()?.devices;
+        // Must-fail controls (tests only): ends that cross with a block are
+        // never settled; a device that is only blocked reads as removed.
+        let tells = links.ended.contains_key(peer) && !cfg!(mousse_control = "crossed-ends-wait");
+        if self.grants.is_denied(peer) && !tells && !cfg!(mousse_control = "blocked-reads-removed")
+        {
             return None;
         }
-        let links = &self.links.as_ref()?.devices;
         // Must-fail control (tests only): a direction turned off reads as
         // the end of the pairing.
         let linked = links.linked.contains(peer) && !cfg!(mousse_control = "one-way-off-ends-link");
@@ -2580,10 +2585,12 @@ where
         lock(&self.shared).way_of(conn)
     }
 
-    /// Whether this profile denied `identity`: a Pair with IP first contact
-    /// refuses such a far end before its own certificate goes out.
-    pub fn is_denied(&self, identity: &IdentityPublicKey) -> bool {
-        lock(&self.shared).grants.is_denied(identity)
+    /// Whether this profile denied `identity` at `opened` or later: the
+    /// first contact of a Pair with IP join started then refuses such a far
+    /// end before its own certificate goes out. The owner who pairs with a
+    /// host denied before wants it back.
+    pub fn is_denied_since(&self, identity: &IdentityPublicKey, opened: UnixTime) -> bool {
+        lock(&self.shared).grants.is_denied_since(identity, opened)
     }
 
     /// Grant `id` if it is live and served now, whatever other grant its
@@ -3859,9 +3866,7 @@ impl<F: CodeExchangeFactory> HostRole<F> {
         // A device whose link ended hears it at once: with no invitation
         // open it has no proof to bring.
         if let (Some(code), false) = (unlinked, arrival.invited) {
-            if matches!(gate.state(), GateState::AwaitingJoinProof { .. }) {
-                gate.close(code);
-            }
+            gate.refuse_unlinked(code);
         }
         // The fence at gate registration: a handshake that finished
         // after the fence was set is closed here, whenever its
@@ -4361,7 +4366,7 @@ mod tests {
 
     /// What a refused device is told about an earlier link: only one whose
     /// pairing ended hears `NOT_PAIRED`, and never while anything links it,
-    /// it is blocked, a new pairing is under way or this computer is paused.
+    /// it is only blocked, a new pairing is under way or this computer is paused.
     #[tokio::test]
     async fn only_a_device_whose_link_ended_hears_that() {
         let (host, _events) = host_in(None);
@@ -4412,6 +4417,16 @@ mod tests {
 
         // Control `blocked-reads-removed`.
         host.deny(removed).unwrap();
+        assert_eq!(told(&removed), None);
+        // Its end is still kept to be told. Control `crossed-ends-wait`.
+        let kept = serde_json::json!({"at": 1, "can_dial": false, "ways": []});
+        let kept: crate::peer_state::EndedLink = serde_json::from_value(kept).unwrap();
+        host.set_links(DeviceLinks {
+            ended: [(removed, kept.end())].into(),
+            ..links.clone()
+        });
+        assert_eq!(told(&removed), Some(ErrorCode::NotPaired));
+        host.set_links(links.clone());
         assert_eq!(told(&removed), None);
         host.undeny(&removed).unwrap();
         assert_eq!(told(&removed), Some(ErrorCode::NotPaired));

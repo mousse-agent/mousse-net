@@ -104,10 +104,10 @@ control = [
 
 [[check]]
 id = "device-record.ended"
-title = "Two real helpers, both restarted part way, and what both list at the end: a device removed on one side is gone on both, at once or when the two next meet, and pairs again at once as one entry; a word about an earlier pairing does not end a new one, made by address or by ticket, however the earlier one ended; one direction off leaves the other; a block from before is lifted by a new pairing; a crash while the end is told, or a removal that finishes late, leaves nothing half; a call that is out does not take the place of a pairing; an address a device names is used until it names it no more"
+title = "Two real helpers, both restarted part way, and what both list at the end: a device removed on one side is gone on both, at once or when the two next meet, and pairs again at once as one entry; a word about an earlier pairing does not end a new one, made by address or by ticket, however the earlier one ended; one direction off leaves the other; a block from before is lifted by a new pairing; a crash while the end is told, or a removal that finishes late, leaves nothing half; two ends that cross, or were made apart, settle each other, with a block too; a call that is out does not take the place of a pairing; an address a device names is used until it names it no more"
 plan = "docs/device-record.md"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
-min_tests = 28
+min_tests = 33
 local = [
   { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_ended", "--no-fail-fast"] },
   { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_ended", "--no-fail-fast"] },
@@ -129,21 +129,26 @@ control = [
   { name = "old-end-told-to-new-pairing", breaks = "a device that was let in again is told of the end of the pairing before, until the records follow the grant", env = { RUSTFLAGS = '--cfg mousse_control="old-end-told-to-new-pairing"' } },
   { name = "provisional-outlives-removal", breaks = "a device removed right after it was let in stays let in", env = { RUSTFLAGS = '--cfg mousse_control="provisional-outlives-removal"' } },
   { name = "late-add-lifts-block", breaks = "a pairing back from before a block lifts it", env = { RUSTFLAGS = '--cfg mousse_control="late-add-lifts-block"' } },
+  { name = "crossed-ends-wait", breaks = "a blocked device whose pairing ended hears only that it may not come in, so two ends that cross are never settled", env = { RUSTFLAGS = '--cfg mousse_control="crossed-ends-wait"' } },
+  { name = "cut-off-end-not-asked", breaks = "a call that the other side's own removal cut off waits for the next try", env = { RUSTFLAGS = '--cfg mousse_control="cut-off-end-not-asked"' } },
+  { name = "receipt-counts-as-pairing", breaks = "the receipt of an add to a standing pairing names a new pairing, so the end of it is not heard", env = { RUSTFLAGS = '--cfg mousse_control="receipt-counts-as-pairing"' } },
 ]
 
 [[check]]
 id = "device-record.ended-ssh"
-title = "Two real helpers and an SSH server: a device reached over SSH alone hears that it was removed, also after a restart and when the app forgot the route; the route's files stay until then, or while another device has the route, and are gone after"
+title = "Two real helpers and an SSH server: a device reached over SSH alone hears that it was removed, also after a restart and when the app forgot the route; the route's files stay until then, or while another device has the route, and are gone after; the end is heard whether or not the app gave both sides a receipt, and a device added again at once stays"
 plan = "docs/device-record.md"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
-min_tests = 3
+min_tests = 6
 local = [
-  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_ssh", "--no-fail-fast", "--", "a_removal_is_told_over_ssh", "a_route_two_devices_share", "a_route_kept_for_an_end"] },
-  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_ssh", "--no-fail-fast", "--", "a_removal_is_told_over_ssh", "a_route_two_devices_share", "a_route_kept_for_an_end"] },
-  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_ssh", "--no-fail-fast", "--", "a_removal_is_told_over_ssh", "a_route_two_devices_share", "a_route_kept_for_an_end"] },
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_ssh", "--no-fail-fast", "--", "a_removal_is_told_over_ssh", "a_route_two_devices_share", "a_route_kept_for_an_end", "an_end_over_ssh", "a_device_added_over_ssh_again"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_ssh", "--no-fail-fast", "--", "a_removal_is_told_over_ssh", "a_route_two_devices_share", "a_route_kept_for_an_end", "an_end_over_ssh", "a_device_added_over_ssh_again"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--test", "app_ssh", "--no-fail-fast", "--", "a_removal_is_told_over_ssh", "a_route_two_devices_share", "a_route_kept_for_an_end", "an_end_over_ssh", "a_device_added_over_ssh_again"] },
 ]
 control = [
   { name = "ended-ssh-dropped", breaks = "the setup of an SSH route goes with the device, before the device could be told over it", env = { RUSTFLAGS = '--cfg mousse_control="ended-ssh-dropped"' } },
+  { name = "nameless-end-ignored", breaks = "a word that names no pairing reads as one about an older pairing", env = { RUSTFLAGS = '--cfg mousse_control="nameless-end-ignored"' } },
+  { name = "end-beats-add-under-way", breaks = "a word about the last pairing ends the one being added over SSH at that moment", env = { RUSTFLAGS = '--cfg mousse_control="end-beats-add-under-way"' } },
 ]
 
 [[check]]
@@ -178,7 +183,7 @@ control = [
 
 [[check]]
 id = "device-record.ended-answer"
-title = "What a refused device is told: that its pairing ended only when it did, never while a grant or a pairing links it, never when it is blocked or was never known, nor by a paused computer; a sign-out reads as one only where the Mousse ID linked the two; it counts as told only once it heard it"
+title = "What a refused device is told: that its pairing ended only when it did, never while a grant or a pairing links it, never when it is only blocked or was never known, nor by a paused computer; a sign-out reads as one only where the Mousse ID linked the two; it counts as told only once it heard it"
 plan = "spec/wire.md §8"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
 min_tests = 3
@@ -188,7 +193,7 @@ local = [
   { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-net-io", "--lib", "--no-fail-fast", "--", "only_a_device_whose_link_ended", "a_close_counts_as_heard", "closes_that_cross"] },
 ]
 control = [
-  { name = "blocked-reads-removed", breaks = "a blocked device is told that it was removed", env = { RUSTFLAGS = '--cfg mousse_control="blocked-reads-removed"' } },
+  { name = "blocked-reads-removed", breaks = "a device that is only blocked is told that it was removed", env = { RUSTFLAGS = '--cfg mousse_control="blocked-reads-removed"' } },
   { name = "one-way-off-ends-link", breaks = "a direction turned off reads as the end of the pairing", env = { RUSTFLAGS = '--cfg mousse_control="one-way-off-ends-link"' } },
   { name = "removed-reads-signed-out", breaks = "on a computer with no Mousse ID, a removal reads as a sign-out", env = { RUSTFLAGS = '--cfg mousse_control="removed-reads-signed-out"' } },
   { name = "removed-despite-grant", breaks = "a device is told that it was removed while it has a grant the records do not name yet", env = { RUSTFLAGS = '--cfg mousse_control="removed-despite-grant"' } },

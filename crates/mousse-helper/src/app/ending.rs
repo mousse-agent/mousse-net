@@ -17,6 +17,10 @@
 //! - **Ended there** ([`heard`]). The device said so on a call of its own
 //!   ([`serve`]) or refused one of this computer's. Its record goes, unless
 //!   the two paired again since the word was asked for.
+//! - **Ended on both sides.** One call settles both ends, whichever side it
+//!   comes from: it is refused as not paired, so the one that calls knows, and
+//!   the one that refused knows that ([`refused`]), also when each blocked the
+//!   other.
 //! - **Paired again.** What is said of an end names the pairings that ended,
 //!   so it never ends one that the device made since, however late it gets
 //!   there. And nothing old is said to a device that was let in again
@@ -32,7 +36,9 @@ use mousse_net_core::cbor::{self, Fields, Value as Cbor};
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::PriorityClass;
 use mousse_net_core::ErrorCode;
-use mousse_net_io::peer_state::{EndName, EndedLink, PeerStateRecord, PAIRINGS_KEPT};
+use mousse_net_io::peer_state::{
+    EndName, EndedLink, PeerStateError, PeerStateRecord, PAIRINGS_KEPT,
+};
 use mousse_net_io::store::{hex, short_id, unhex};
 use mousse_net_io::{CloseReason, Connection, MuxStream, NetError};
 use serde_json::{json, Value};
@@ -56,12 +62,18 @@ const ENDED_MIN_MINOR: u64 = 7;
 /// it again.
 const KEPT_ONCE_TOLD_SECS: u64 = 86_400;
 
+/// How long an app has to add this computer at the device it let in here.
+const ADD_COMPLETES: Duration = Duration::from_secs(120);
+
 /// How long to wait for the reason a connection ended, once its stream did.
 const CLOSE_WAIT: Duration = Duration::from_secs(1);
 
 /// How long a device that said a pairing ended stays listed at the relays,
 /// for the answer to reach it.
 const ANSWER_ARRIVES: Duration = Duration::from_secs(2);
+
+/// How long a device that cut a call off is tried again before the reply.
+const CALL_AGAIN: Duration = Duration::from_secs(2);
 
 /// How long a pairing waits for a call to the device to let go.
 const LET_GO: Duration = Duration::from_secs(1);
@@ -82,6 +94,9 @@ pub(super) struct State {
     /// When this computer last called a device again because it called in
     /// and was refused.
     called_back: Mutex<HashMap<IdentityPublicKey, Instant>>,
+    /// The devices an app lets in again while the pairing stands here, with
+    /// which receipt and since when ([`add_under_way`]).
+    adding: Mutex<HashMap<IdentityPublicKey, (String, Instant)>>,
 }
 
 impl Default for State {
@@ -91,6 +106,7 @@ impl Default for State {
             wake: Notify::new(),
             through: watch::Sender::new(0),
             called_back: Mutex::default(),
+            adding: Mutex::default(),
         }
     }
 }
@@ -103,6 +119,16 @@ impl State {
     /// Look at what is to be told again.
     pub(super) fn look(&self) {
         self.wake.notify_one();
+    }
+
+    fn adding(&self) -> std::sync::MutexGuard<'_, HashMap<IdentityPublicKey, (String, Instant)>> {
+        self.adding.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `pin` uses a connection of its own for more than to say an end: it
+    /// has this computer, so an add under way there is done.
+    pub(super) fn add_done(&self, pin: &IdentityPublicKey) {
+        self.adding().remove(pin);
     }
 
     /// `pin` is there now, or was only just removed: tell it at once.
@@ -198,11 +224,14 @@ fn round(shared: &Arc<Shared>) -> Option<Instant> {
 }
 
 /// The end of `record` when its device was only taken off the Mousse ID, and
-/// Mousse's servers have confirmed that: they tell it.
+/// Mousse's servers have confirmed that: they tell it. The same once it
+/// knows of the pairing that ended too.
 fn told_by_the_servers(shared: &Shared, record: &PeerStateRecord) -> Option<EndName> {
     let ended = record.ended.as_ref().filter(|e| e.told_at.is_none())?;
     let endpoint = ended.membership.as_ref()?;
-    if ended.can_dial || ended.grant.is_some() {
+    // Must-fail control (tests only): what a refusal said does not count.
+    let told = ended.pairing_told && !cfg!(mousse_control = "half-told-waits");
+    if (ended.can_dial || ended.grant.is_some()) && !told {
         return None;
     }
     let waits = |r: &Removing| r.endpoint == *endpoint;
@@ -211,6 +240,7 @@ fn told_by_the_servers(shared: &Shared, record: &PeerStateRecord) -> Option<EndN
 
 /// The device `identity` knows of the end `end`, or is told by others.
 fn note_told(shared: &Shared, identity: &str, end: &EndName) {
+    crate::peer::crash_point("end-told");
     let done = shared
         .peers()
         .locked(|held| held.end_told(identity, end, crate::peer::now_secs()));
@@ -272,10 +302,13 @@ async fn tell(shared: &Arc<Shared>, pin: &IdentityPublicKey, record: &PeerStateR
         // The account still links the two: over what is up. A connection
         // from before the pairing cannot end it: the next one can.
         let told = say(shared, pin, &end, &conn).await;
-        if !told {
+        if told == Answer::None {
             conn.close(ErrorCode::Cancelled);
         }
-        told
+        match told {
+            Answer::CutOff if record.to_tell().is_some() => call(shared, pin, &end).await,
+            told => told != Answer::None,
+        }
     } else if record.to_tell().is_some() {
         call(shared, pin, &end).await
     } else {
@@ -308,12 +341,28 @@ fn live(shared: &Shared, pin: &IdentityPublicKey) -> Option<Arc<Connection>> {
         .map(|e| e.conn.clone())
 }
 
-/// Call the device once, over the routes it had when the pairing ended,
-/// only to tell it. Whether it knows.
+/// Call the device, over the routes it had when the pairing ended, only to
+/// tell it. Whether it knows.
+///
+/// Cut off because it took this computer's access away, it is called once
+/// more at once: it may have ended the pairing itself, and then still has to
+/// tell this computer. Out of reach by now, it is taken to have heard.
 async fn call(shared: &Arc<Shared>, pin: &IdentityPublicKey, end: &EndName) -> bool {
     let Some(_turn) = shared.caller.try_path_turn(pin) else {
         return false;
     };
+    match call_once(shared, pin, end).await {
+        // Must-fail control (tests only): it is left waiting to tell.
+        Answer::CutOff if !cfg!(mousse_control = "cut-off-end-not-asked") => {
+            let again = call_once(shared, pin, end);
+            let _ = tokio::time::timeout(CALL_AGAIN, again).await;
+            true
+        }
+        answer => answer != Answer::None,
+    }
+}
+
+async fn call_once(shared: &Arc<Shared>, pin: &IdentityPublicKey, end: &EndName) -> Answer {
     let routes_gen = shared.caller.route_generation(pin);
     // Read again after the generation: the two may have paired meanwhile.
     let Some(record) = shared
@@ -321,7 +370,7 @@ async fn call(shared: &Arc<Shared>, pin: &IdentityPublicKey, end: &EndName) -> b
         .filter(|r| r.ended.as_ref().is_some_and(|e| e.end() == *end))
         .and_then(|r| r.to_tell())
     else {
-        return false;
+        return Answer::None;
     };
     let reached = paths::reach(shared, &record, routes_gen).await;
     // Nothing of this call is about a device the app has.
@@ -338,15 +387,28 @@ async fn call(shared: &Arc<Shared>, pin: &IdentityPublicKey, end: &EndName) -> b
                 "telling {} that its pairing ended failed: {e}",
                 short_id(pin)
             ));
-            over(&e).is_some()
+            match over(&e) {
+                Some(_) => Answer::Knows,
+                None => Answer::None,
+            }
         }
     }
 }
 
-/// Say it on `conn` and wait for the answer. Whether the device knows.
-async fn say(shared: &Shared, pin: &IdentityPublicKey, end: &EndName, conn: &Connection) -> bool {
+/// What came of telling a device.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    /// It knows.
+    Knows,
+    /// It took this computer's access away before it answered.
+    CutOff,
+    None,
+}
+
+/// Say it on `conn` and wait for the answer.
+async fn say(shared: &Shared, pin: &IdentityPublicKey, end: &EndName, conn: &Connection) -> Answer {
     if conn.hello_minor().await.is_none() || !conn.supports_minor(ENDED_MIN_MINOR) {
-        return false;
+        return Answer::None;
     }
     // Paired again while the call was out: there is nothing to say any more.
     let Some(message) = shared
@@ -354,37 +416,31 @@ async fn say(shared: &Shared, pin: &IdentityPublicKey, end: &EndName, conn: &Con
         .filter(|_| !paired_again(shared, pin))
         .and_then(|r| {
             let ended = r.ended.as_ref().filter(|e| e.end() == *end)?;
-            Some(message(ended, &r.pairings))
+            Some(message(ended, &r.names()))
         })
     else {
-        return false;
+        return Answer::None;
     };
     let Ok(stream) = conn
         .open_stream(PriorityClass::Interactive, ENDED_LABEL)
         .await
     else {
-        return false;
+        return Answer::None;
     };
     let (reader, writer) = stream.split();
     if stream::write(&writer, &message).await.is_err() {
-        return false;
+        return Answer::None;
     }
     writer.finish();
     let wait = ms(shared.limits.removal_answer_wait_ms());
     match MessageReader::new(reader).next_within(wait).await {
-        Ok(Some(answer)) => answer == empty(),
-        // It heard it and took this computer's access away, which closed
-        // the connection before its answer got here: asked again it may
-        // not be reachable any more.
-        _ => {
-            let closed = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
-            matches!(
-                closed,
-                Ok(CloseReason::Peer(
-                    ErrorCode::GrantRevoked | ErrorCode::NotPaired | ErrorCode::SignedOut
-                ))
-            )
-        }
+        Ok(Some(answer)) if answer == empty() => Answer::Knows,
+        Ok(Some(_)) => Answer::None,
+        _ => match tokio::time::timeout(CLOSE_WAIT, conn.closed()).await {
+            Ok(CloseReason::Peer(ErrorCode::NotPaired | ErrorCode::SignedOut)) => Answer::Knows,
+            Ok(CloseReason::Peer(ErrorCode::GrantRevoked)) => Answer::CutOff,
+            _ => Answer::None,
+        },
     }
 }
 
@@ -559,6 +615,47 @@ impl Drop for Pairing {
     }
 }
 
+/// The app lets `pin` in with `receipt` (`grant.add`), and adds this computer
+/// there next. When the pairing stands here, the device may have ended it and
+/// not have got through to say so: until the add is done there, or
+/// [`ADD_COMPLETES`] is over, it is asked to say that again later
+/// ([`put_off`]), or it would end what is just being made.
+pub(super) fn add_under_way(shared: &Shared, pin: &IdentityPublicKey, receipt: &String) {
+    let identity = hex(pin.as_bytes());
+    let mut standing = false;
+    let noted = shared.peers().locked(|held| {
+        held.edit(&identity, |record| {
+            let known = record.names().contains(receipt);
+            standing = record.is_paired() && record.unpair_intent.is_none() && !known;
+            if standing {
+                record.note_receipt(receipt);
+            }
+            Ok(())
+        })
+    });
+    match noted {
+        Ok(_) | Err(PeerStateError::NoPeer) => {}
+        Err(e) => applog::line(format!("keeping the receipt of an add failed: {e}")),
+    }
+    if standing {
+        let mut adding = shared.ending.adding();
+        adding.insert(*pin, (receipt.clone(), Instant::now()));
+    }
+}
+
+/// Whether what `pin` said is about a pairing that is being made again at
+/// this moment ([`add_under_way`]), and does not say that this one ended too.
+fn put_off(shared: &Shared, pin: &IdentityPublicKey, said: &Said) -> bool {
+    let mut adding = shared.ending.adding();
+    adding.retain(|_, (_, since)| since.elapsed() < ADD_COMPLETES);
+    let Some((receipt, _)) = adding.get(pin) else {
+        return false;
+    };
+    // Must-fail control (tests only): it is heard all the same.
+    let stands = shared.record(pin).is_some_and(|r| r.is_paired());
+    stands && !said.pairings.contains(receipt) && !cfg!(mousse_control = "end-beats-add-under-way")
+}
+
 // ---------------------------------------------------------------------------
 // The other side ended it
 
@@ -581,13 +678,16 @@ pub(super) type Seen = (u64, Option<u64>);
 /// nobody is told. `named`: the pairings (invitations) it says ended, when it
 /// said so in words. `true` once it is gone, or was before, or when the
 /// pairing here is newer than those named; `false` when it could not be
-/// written down, or the two paired again since `seen`.
+/// written down, or the two paired again since `seen`. `on`: the connection
+/// it came in on, which closes with `NOT_PAIRED` when nothing else links the
+/// two: the device is sure to have been heard then.
 pub(super) fn heard(
     shared: &Arc<Shared>,
     pin: &IdentityPublicKey,
     seen: Seen,
     named: Option<&[String]>,
     code: ErrorCode,
+    on: Option<&Connection>,
 ) -> bool {
     let identity = hex(pin.as_bytes());
     let before = shared.record(pin);
@@ -604,13 +704,16 @@ pub(super) fn heard(
         Ok(false) if newer => return true,
         Ok(true) => {}
         Ok(false) => return !shared.record(pin).is_some_and(|r| r.is_paired()),
-        Err(mousse_net_io::peer_state::PeerStateError::NoPeer) => return true,
+        Err(PeerStateError::NoPeer) => return true,
         Err(e) => {
             applog::line(format!("ending a pairing the device ended failed: {e}"));
             return false;
         }
     }
     crate::peer::crash_point("end-heard");
+    if let Some(conn) = on.filter(|_| before.as_ref().is_some_and(|r| !r.account)) {
+        conn.close(ErrorCode::NotPaired);
+    }
     applog::line(format!(
         "{} ended its pairing with this computer",
         short_id(pin)
@@ -634,10 +737,14 @@ pub(super) fn heard(
 /// Answered once this side has written it down.
 pub(super) async fn serve(
     shared: Arc<Shared>,
-    pin: IdentityPublicKey,
+    conn: Arc<Connection>,
+    inbound: bool,
     seen: Option<Seen>,
     stream: MuxStream,
 ) {
+    let pin = *conn.peer();
+    // Test hook: said, and not read yet.
+    crate::peer::crash_point("end-word");
     let (reader, writer) = stream.split();
     let wait = ms(shared.limits.removal_answer_wait_ms());
     let read = match MessageReader::new(reader).next_within(wait).await {
@@ -647,12 +754,16 @@ pub(super) async fn serve(
     let Ok(said) = read else {
         return writer.reset(ErrorCode::ProtocolError);
     };
+    if put_off(&shared, &pin, &said) {
+        return writer.reset(ErrorCode::InternalError);
+    }
     let _listed = relay::keep_listed(&shared, &pin);
     // Must-fail control (tests only): it is answered, and nothing ends.
     let done = cfg!(mousse_control = "end-not-heard")
         || seen.is_none_or(|seen| {
             let named = Some(&said.pairings[..]);
-            heard(&shared, &pin, seen, named, ErrorCode::NotPaired)
+            let on = inbound.then_some(&*conn);
+            heard(&shared, &pin, seen, named, ErrorCode::NotPaired, on)
         });
     if let (Some(endpoint), Some(account)) = (said.membership, shared.engine.account()) {
         account.taken_off(&shared.engine, &pin, endpoint);
@@ -666,6 +777,17 @@ pub(super) async fn serve(
         writer.finish();
     }
     tokio::time::sleep(ANSWER_ARRIVES).await;
+}
+
+/// The device knows that the pairing ended, not that it was taken off the
+/// Mousse ID as well.
+fn note_pairing_told(shared: &Shared, identity: &str, end: &EndName) {
+    let done = shared
+        .peers()
+        .locked(|held| held.pairing_end_told(identity, end));
+    if let Err(e) = done {
+        applog::line(format!("keeping that a device was told failed: {e}"));
+    }
 }
 
 /// `identity` called and was refused with `code`, which was about the end
@@ -702,6 +824,10 @@ pub(super) fn refused(
         note_told(shared, &record.identity, &ended.end());
         shared.ending.now(&identity);
         return;
+    }
+    if let Some(ended) = untold.filter(|e| code == ErrorCode::NotPaired && named(e)) {
+        note_pairing_told(shared, &record.identity, &ended.end());
+        shared.ending.look();
     }
     let to_tell = untold.is_some() && record.to_tell().is_some();
     if !to_tell && (!record.is_listed() || !paths::dialable(shared, &record, &identity)) {

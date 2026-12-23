@@ -147,8 +147,8 @@ separate `tls::connect_unpinned` with its own `UnpinnedPairVerifier`:
 - the checks of `wire.md` 5.4 except check 9 (the host side already verifies
   with no pin, `tls.rs:494`), with the full TLS policy;
 - it refuses a certificate whose identity is this endpoint's own key, or a
-  key this profile denied, **inside** `verify_server_cert`, before the
-  client certificate goes out;
+  key this profile denied since the join was started, **inside**
+  `verify_server_cert`, before the client certificate goes out;
 - the identity it saw is a candidate, trusted only after the host's CPace
   confirmation verifies.
 

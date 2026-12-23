@@ -243,9 +243,6 @@ struct Shared {
     relay: relay::State,
     /// SSH routes: `ssh.*` and the connection window (Phase 1b §3).
     ssh: Arc<crate::ssh::Ssh>,
-    /// The identities a Pair with IP first contact refuses before its own
-    /// certificate goes out: those this profile denied.
-    direct_denied: mousse_net_io::tls::DeniedCheck,
     info: AppInfo,
     limits: HelperLimits,
     engine: Arc<Engine>,
@@ -511,9 +508,6 @@ impl App {
         let loopback = caller.addr_policy().dials_loopback();
         let (ended, _) = watch::channel(None);
         let (keep, kicks) = paths::Keep::new();
-        let denied_by = host.clone();
-        let direct_denied: mousse_net_io::tls::DeniedCheck =
-            Arc::new(move |identity| denied_by.is_denied(identity));
         let shared = Arc::new_cyclic(|me| Shared {
             me: me.clone(),
             core: Mutex::new(Core {
@@ -559,7 +553,6 @@ impl App {
             refusals: refusals::Refusals::in_dir(&info.state_dir),
             relay: relay::State::new(&info),
             ssh: info.ssh.clone(),
-            direct_denied,
             quic: quic::Quic::new(&limits, loopback),
             net_gen: netgen::NetGen::default(),
             info,
@@ -2357,6 +2350,9 @@ async fn conn_task(
                     relay::send_manifest(&shared, no, conn.clone());
                 }
             }
+            if inbound && stream.label() != ending::ENDED_LABEL {
+                shared.ending.add_done(conn.peer());
+            }
             if stream.label().starts_with(ENGINE_PREFIX) {
                 // The relay's engine streams, then Phase 4's.
                 match stream.label() {
@@ -2367,7 +2363,13 @@ async fn conn_task(
                         tokio::spawn(relay::serve_keys(shared.clone(), conn.clone(), stream));
                     }
                     ending::ENDED_LABEL => {
-                        tokio::spawn(ending::serve(shared.clone(), *conn.peer(), seen, stream));
+                        tokio::spawn(ending::serve(
+                            shared.clone(),
+                            conn.clone(),
+                            inbound,
+                            seen,
+                            stream,
+                        ));
                     }
                     // Direct QUIC (Phase 7): the puncher answers or refuses
                     // it, and a refusal is logged with its reason.

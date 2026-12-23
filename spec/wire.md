@@ -460,7 +460,10 @@ Each side verifies the peer's certificate at its own wall time `now`, with an
 - **a Pair with IP joiner's first contact** (10.9): no pin. Checks 1 to 8
   and 10 and the full TLS policy still apply, and the caller refuses a
   certificate whose identity is its own endpoint's key or one this profile
-  denied before its own certificate goes out. The identity it saw is only a
+  denied since the owner started the join, before its own certificate goes
+  out. A denial from before does not refuse it: who types that computer's
+  address and code wants it back (section 7), and the denial goes once the
+  pairing is stored. A recovery refuses any denied identity. The identity it saw is only a
   candidate: the connection is pairing only (8.2) and the caller trusts that
   identity only once the host's code-exchange confirmation verifies. A
   recovery connection after that is pinned to the verified identity;
@@ -699,7 +702,7 @@ the TLS client and the **host** is the TLS server.
    (10 s) is closed with `NOT_AUTHORIZED`. It sends nothing to say that it
    awaits a proof:
    - identity denied, and no invitation made since is open (section 7):
-     close with `NOT_AUTHORIZED`;
+     close with `NOT_AUTHORIZED`, or with `NOT_PAIRED` as below;
    - a provisional grant (Pair with IP, 10.9), whether or not the identity
      also holds a grant, or else a live grant, whose `ways` do not include
      the connection's way (section 7): if an invitation of that way is open
@@ -732,7 +735,10 @@ the TLS client and the **host** is the TLS server.
    It says neither while anything links the two: it lists the peer as
    paired (a pairing the host made, so it may still call the peer), holds a
    grant of any kind for it, or has it waiting for Allow. A peer that is
-   denied, or that the host never was linked with, hears `NOT_AUTHORIZED`,
+   denied hears `NOT_AUTHORIZED`, except while the host still has the end of
+   their pairing to tell it: then it hears that, also when an account names
+   both, because it may have ended the pairing too and be waiting to say so.
+   A peer the host never was linked with hears `NOT_AUTHORIZED`,
    and so does everyone while the host has not read its records; a host
    that is paused closes with `INTERNAL_ERROR`. So does one that is just
    pairing with the peer as the joiner (10): the peer calls again. A new
@@ -1031,7 +1037,7 @@ stream (`RESET PROTOCOL_ERROR`).
 | `mousse-removal` | 2 | caller | caller → host: one signed removal envelope; host → caller: `{1: removal id (16), 2: result (0 applied, 1 stale, 2 refused)}`; then both finish |
 | `mousse-punch` | 4 (opened from agreed minor 7, section 2) | caller, one stream per direct QUIC attempt (section 14) | host → caller: ready (`{1: 1}`); caller → host: one offer; host → caller: one answer; then both finish. Each message is at most 4096 bytes. The host sends ready and answers only on a connection bound to a live grant whose `ways` include `quic` and where neither side removed `quic://direct`, never on a join-only one |
 | `mousse-devices` | 7 | either side, between two computers of one account: the caller on every new connection, and either side when its list changes | opener → other: `{1: signed account device list envelope (bytes), 2: [account key link envelope (bytes)]}`; other → opener: the same map with the list it holds then; then both finish. A side answers `RESET NOT_AUTHORIZED` to a peer its own list does not name as a computer. A list counts only by its signature and order (`docs/account-trust-design.md` §5.3). A computer that signed out sends `{3: endpoint id (16)}` instead, the membership of it that ended, to the computers that still name it: those whose list names that one stop listing it at once, until a newer list settles it, and it changes nothing for one that is a member under another id by now |
-| `mousse-ended` | 7 | either side, on a connection whose opener it lets open streams | opener → other: `{1: endpoint id (16), 2: [invitation id (16)]}`, each key only when there is something to say: the pairing between the two ended. Key 2 lists the invitations of the pairings that ended, 1 to 8, the newest last. Key 1: the opener also took the other off their account, where it was that member; other → opener: `{}` once it has written that down; then both finish. If the invitation the receiver last paired with the opener by is not in key 2, the two paired again since: nothing ends, and it answers `{}`. Otherwise only what paired the two when this connection came up ends: a side that paired with the opener again since answers `RESET INTERNAL_ERROR`, and the opener closes the connection. An account link is touched only by key 1, and only if it names the membership the receiver has now: it then drops the opener as if that had left the account. Ending the pairing may close the connection before the answer arrives: a close with `GRANT_REVOKED`, `NOT_PAIRED` or `SIGNED_OUT` counts as the answer |
+| `mousse-ended` | 7 | either side, on a connection whose opener it lets open streams | opener → other: `{1: endpoint id (16), 2: [invitation id (16)]}`, each key only when there is something to say: the pairing between the two ended. Key 2 lists the names of the pairings that ended, 1 to 8: the invitation of each, or the receipt an application gave both sides of one made without an invitation, the newest last, before them the receipts of later additions to the last one. Key 1: the opener also took the other off their account, where it was that member; other → opener: `{}` once it has written that down; then both finish. If key 2 is there and does not list the name the receiver last paired with the opener by, the two paired again since: nothing ends, and it answers `{}`. A receipt the receiver only added to a standing pairing does not count for that. Without key 2 the message is about the pairing there was when the connection came up. While the receiver's application is adding the opener again to a pairing that stands there, it answers `RESET INTERNAL_ERROR` to a message that does not name that receipt, until the opener opens any other stream and for at most two minutes, and the opener says it again later. Otherwise only what paired the two when this connection came up ends: a side that paired with the opener again since answers `RESET INTERNAL_ERROR`, and the opener closes the connection. An account link is touched only by key 1, and only if it names the membership the receiver has now: it then drops the opener as if that had left the account. Ending the pairing may close the connection before the answer arrives: a close with `NOT_PAIRED` or `SIGNED_OUT` counts as the answer, and the receiver closes with `NOT_PAIRED` when nothing else links the two. A close with `GRANT_REVOKED` does not say whether it read the message: the opener calls once more at once, and is answered or refused. |
 
 **The caller key** is one P-256 key per caller and host; a relay admits a
 call by its fingerprint (`relay.md`). The pair secret is one 32-byte
@@ -2190,7 +2196,7 @@ Carried as uint16 in `RESET`, `GOAWAY` and `CODE_ABORT`. Values never change.
 | 17 | `INTERNAL_ERROR` | Internal failure on the sender, or an unknown code |
 | 18 | `AWAITING_APPROVAL` | Step 2: a client app on the host's Plus account that the owner has not allowed on this host yet (account trust, `docs/account-trust-design.md` §15) |
 | 19 | `ROUTE_NOT_ALLOWED` | Step 2 or pairing: the device's grant, or the invitation it pairs with, does not allow the way this connection came in on (section 7); or a ways edit took that way away. Only this route is refused: a caller skips it and tries its next route |
-| 20 | `NOT_PAIRED` | Step 2: the two were paired and the host ended that (section 8). Never for a denied peer or one the host never knew. The peer drops its half of the pairing |
+| 20 | `NOT_PAIRED` | Step 2: the two were paired and the host ended that (section 8). Never for one the host never knew, and for a denied peer only while the host still has that end to tell it. The peer drops its half of the pairing |
 | 21 | `SIGNED_OUT` | Step 2: the account linked the two and the host is on no account any more; nothing else links them either. The peer drops what the account said of the host, and its half of a pairing |
 
 ## 13. Test vectors

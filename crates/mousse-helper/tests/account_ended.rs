@@ -21,7 +21,7 @@ mod test_issuer_standin;
 use std::path::Path;
 
 use account_device::device;
-use common::{pair_apps, App};
+use common::{pair_apps, set_ways, App};
 use desk::*;
 use hosted::Fleet;
 use mousse_net_core::account::AccountKind;
@@ -730,4 +730,101 @@ fn a_removal_outlives_a_sign_out() {
     let mut want = [a_ep, c_ep];
     want.sort_unstable();
     assert_eq!(left, want);
+}
+
+/// Journey: two computers paired by hand and linked by the Mousse ID too.
+/// Both owners end the pairing in the same moment, with and without a block.
+/// Both answers say that it is done, though the Mousse ID still links the
+/// two, neither has anything left to tell, also after a restart, and a new
+/// pairing by hand stays.
+#[test]
+fn two_ends_at_once_settle_each_other_on_one_mousse_id() {
+    for block in [false, true] {
+        let fleet = Fleet::start(1);
+        let desks = Desk::pair(if block { "crossb" } else { "cross" });
+        // What is settled was settled by the first try.
+        let once = [("MOUSSE_NET_END_RETRY_FIRST_MS", Path::new("60000"))];
+        let start = |i: usize| desks[i].start_with(&fleet, &once);
+        let (mut a, mut b) = (start(0), start(1));
+        pair_apps(&mut a, &mut b);
+        pair_apps(&mut b, &mut a);
+        sign_in(&mut a, &fleet);
+        sign_in(&mut b, &fleet);
+        until("linked", || all_linked(&mut [&mut a, &mut b]));
+        reach_directly(&mut a, &mut b);
+        let (a_id, b_id) = (a.identity.clone(), b.identity.clone());
+
+        let of = |other: &String| json!({"identity": other, "block": block});
+        let ids = [
+            a.start("peer.unpair", of(&b_id)),
+            b.start("peer.unpair", of(&a_id)),
+        ];
+        // Control `crossed-ends-wait`.
+        for done in [a.reply(ids[0]), b.reply(ids[1])] {
+            assert_eq!(done["unpaired"], true, "block: {block}: {done}");
+            assert_eq!(done["state"], "done", "block: {block}: {done}");
+        }
+        let by_hand = |app: &mut App| entries(app).iter().any(|(_, source)| source == "local");
+        for restarted in [false, true] {
+            if restarted {
+                a.kill();
+                b.kill();
+                (a, b) = (start(0), start(1));
+            }
+            for app in [&mut a, &mut b] {
+                assert_eq!(untold(app), Vec::<String>::new(), "block: {block}");
+                assert!(!by_hand(app), "block: {block}");
+            }
+            if !block {
+                until("the Mousse ID links them", || {
+                    all_linked(&mut [&mut a, &mut b])
+                });
+            }
+        }
+
+        // An invitation lifts the blocks of an earlier second.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        pair_apps(&mut a, &mut b);
+        pair_apps(&mut b, &mut a);
+        for restarted in [false, true] {
+            if restarted {
+                a.kill();
+                b.kill();
+                (a, b) = (start(0), start(1));
+            }
+            // After a block the Mousse ID's own entry is back with the next
+            // start.
+            if restarted || !block {
+                until("linked again", || all_linked(&mut [&mut a, &mut b]));
+            }
+            reach_directly(&mut a, &mut b);
+            assert!(by_hand(&mut a) && by_hand(&mut b), "block: {block}");
+        }
+    }
+}
+
+/// Journey: a computer that is paired by hand too is off, and this one may
+/// not call it. It is taken off the Mousse ID: the servers know at once. It
+/// starts again, calls and hears that the pairing ended, and then there is
+/// nothing left to tell.
+#[test]
+fn a_removed_computer_that_is_never_called_leaves_nothing_to_tell() {
+    let fleet = Fleet::start(1);
+    let desks = Desk::pair("uncalled");
+    let (mut a, mut b) = (desks[0].start(&fleet), desks[1].start(&fleet));
+    pair_apps(&mut a, &mut b);
+    sign_in(&mut a, &fleet);
+    sign_in(&mut b, &fleet);
+    until("linked", || all_linked(&mut [&mut a, &mut b]));
+    let b_id = b.identity.clone();
+    b.kill();
+    set_ways(&mut a, &b_id, &[]);
+    let removed = a.call("plus.device.remove", json!({"identity": b_id}));
+    assert_eq!(removed["account"], "done", "{removed}");
+    assert_eq!(removed["device"], "waiting", "{removed}");
+    assert_eq!(untold(&mut a), std::slice::from_ref(&b_id));
+    b = desks[1].start(&fleet);
+    until("the removed computer drops it", || lists_nothing(&mut b));
+    // Control `half-told-waits`.
+    until("nothing is left to tell", || untold(&mut a).is_empty());
 }
