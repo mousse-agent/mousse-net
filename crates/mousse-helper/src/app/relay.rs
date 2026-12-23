@@ -2234,11 +2234,6 @@ impl Candidate {
         }
     }
 
-    /// Whether it is a Mousse ID (Plus) relay: the host is Plus-linked.
-    pub(super) fn is_mousse_id(&self) -> bool {
-        self.kind == RelayKind::Mousse
-    }
-
     pub(super) fn route_json(&self) -> Value {
         route_json(&self.route, self.kind, false)
     }
