@@ -338,10 +338,12 @@ fn memory(name: &str, streams: usize) {
     );
 }
 
+type Scenario = fn(&str);
+
 fn main() {
     // Cargo passes `--bench`; any other argument picks scenarios by name.
     let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
-    let scenarios: [(&str, fn(&str)); 13] = [
+    let scenarios: [(&str, Scenario); 13] = [
         ("bulk, 1 stream", |n| bulk(n, 1, 0)),
         ("bulk, 1 stream among 31 idle", |n| bulk(n, 1, 31)),
         ("bulk, 1 stream among 1000 idle", |n| bulk(n, 1, 1_000)),
